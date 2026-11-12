@@ -1,6 +1,6 @@
 [package]
 name = "apex-drive"
-description = "First drivable build: the car on a flat plane, driven with wheel and pedals, felt through FFB."
+description = "Drivable build: the car on a track, driven with wheel and pedals, felt through FFB."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 apex-core.workspace = true
 apex-platform.workspace = true
 apex-render.workspace = true
+apex-track.workspace = true
 apex-vehicle.workspace = true
 serde.workspace = true
 toml.workspace = true

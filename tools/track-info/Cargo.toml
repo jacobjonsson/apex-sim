@@ -1,0 +1,18 @@
+[package]
+name = "apex-track-info"
+description = "Track statistics and centreline export."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "track-info"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-track.workspace = true
+
+[lints]
+workspace = true

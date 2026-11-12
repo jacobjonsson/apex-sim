@@ -44,10 +44,32 @@ pub struct BoxInstance {
     pub color: [f32; 3],
 }
 
+/// A vertex of a static mesh, relative to the mesh origin.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// Linear RGB.
+    pub color: [f32; 3],
+}
+
+/// Geometry that never moves (a track), uploaded once to GPU memory.
+/// Positions are f32 relative to `origin`, which keeps millimetre precision
+/// across a few kilometres; the camera offset is applied in f64.
+#[derive(Debug, Clone, Default)]
+pub struct StaticMesh {
+    pub origin: Vec3,
+    pub vertices: Vec<MeshVertex>,
+    pub indices: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Scene<'a> {
     pub camera: Camera,
     pub boxes: &'a [BoxInstance],
+    /// Ground beyond any static mesh: grey paving (proving ground) or grass.
+    pub paved_ground: bool,
 }
 
 /// Row-major 4x4 matrix for the GPU, column-vector convention (p' = M p).
@@ -69,6 +91,20 @@ fn box_world(b: &BoxInstance, camera: Vec3) -> Mat4 {
     m[7] = t.y as f32;
     m[11] = t.z as f32;
     m[15] = 1.0;
+    m
+}
+
+/// Object-to-camera-relative-world matrix for a static mesh: a translation.
+fn mesh_world(origin: Vec3, camera: Vec3) -> Mat4 {
+    let t = origin - camera;
+    let mut m = [0.0f32; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m[3] = t.x as f32;
+    m[7] = t.y as f32;
+    m[11] = t.z as f32;
     m
 }
 

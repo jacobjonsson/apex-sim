@@ -1,14 +1,18 @@
-//! First drivable build: the car on a flat proving ground (cone-lined straight,
-//! skidpad, slalom), driven with your wheel and pedals, felt through force
-//! feedback, seen through the Direct3D 12 renderer.
+//! Drivable build: the car on a track (or the flat proving ground), driven
+//! with your wheel and pedals, felt through force feedback, seen through the
+//! Direct3D 12 renderer.
 //!
 //!   drive calibrate            detect pedal axes, write config/controls.toml
 //!   drive calibrate-buttons    detect shift paddles and reset button
 //!   drive [options]            drive
-//!   drive preview [SECONDS]    renderer check: no devices, the car drives itself
+//!   drive preview [SECONDS]    renderer check: no devices, a robot drives
+//!   drive lap [LAPS]           headless: the robot drives laps, as fast as
+//!                              the CPU allows, and reports times
 //!
-//! Options: --car FILE (relative to data/, default cars/ff1600_placeholder.toml)
-//!          --gain F    override ffb_gain from the config
+//! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
+//!          --track FILE  relative to data/, default tracks/apex_park.toml
+//!          --proving-ground   the flat proving ground instead of a track
+//!          --gain F      override ffb_gain from the config
 //!
 //! Threads: render (main: window, D3D12, keys), physics (1 kHz: inputs, car,
 //! telemetry), force feedback (~1 kHz, apex_platform::ffb). Physics hands the
@@ -33,6 +37,8 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod autopilot;
 #[cfg(windows)]
 mod scene;
 
@@ -43,7 +49,9 @@ mod app {
     use apex_platform::console;
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
     use apex_platform::ffb::{DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
+    use crate::autopilot::Autopilot;
     use crate::scene::{self, CarShape, Snapshot};
+    use apex_track::{LapTimer, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
     use apex_render::{Renderer, Scene};
@@ -63,6 +71,7 @@ mod app {
 
     const CONFIG_PATH: &str = "config/controls.toml";
     const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+    const DEFAULT_TRACK: &str = "tracks/apex_park.toml";
     const PHYSICS_HZ: u32 = 1000;
     /// Soft lock reaches full opposing force this far past the car's lock.
     const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
@@ -144,29 +153,63 @@ mod app {
         /// Keyboard shift requests, counted on the render thread.
         shift_up: AtomicU32,
         shift_down: AtomicU32,
+        /// Switch cockpit/chase camera (set by the preview).
+        toggle_camera: AtomicBool,
     }
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
-        match args.first().map(String::as_str) {
-            Some("calibrate") => return calibrate(&args[1..]),
-            Some("calibrate-buttons") => return calibrate_buttons(),
-            Some("preview") => {
-                let seconds = args.get(1).map(|s| s.parse::<f64>()).transpose()?.unwrap_or(10.0);
-                return preview(seconds);
-            }
-            _ => {}
-        }
+        let (command, rest) = match args.first().map(String::as_str) {
+            Some(c @ ("calibrate" | "calibrate-buttons" | "preview" | "lap")) => (Some(c), &args[1..]),
+            _ => (None, &args[..]),
+        };
+        let mut positional = Vec::new();
         let mut car_file = DEFAULT_CAR.to_string();
+        let mut track_file = Some(DEFAULT_TRACK.to_string());
         let mut gain = None;
-        let mut it = args.iter();
+        let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--car" => car_file = it.next().ok_or("--car needs a file")?.clone(),
+                "--track" => track_file = Some(it.next().ok_or("--track needs a file")?.clone()),
+                "--proving-ground" => track_file = None,
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
+                other if !other.starts_with("--") => positional.push(other.to_string()),
                 other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
             }
         }
-        drive(&car_file, gain)
+        let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
+        let venue = || -> AnyResult<Venue> {
+            let def = CarDefinition::load(Path::new("data"), &car_file)?;
+            let track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?.map(Arc::new);
+            Ok(Venue { def, track })
+        };
+        match command {
+            Some("calibrate") => calibrate(rest),
+            Some("calibrate-buttons") => calibrate_buttons(),
+            Some("preview") => preview(&venue()?, number(10.0)?),
+            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize),
+            _ => drive(&venue()?, &car_file, gain),
+        }
+    }
+
+    /// The car and where it drives.
+    #[derive(Debug, Clone)]
+    struct Venue {
+        def: CarDefinition,
+        track: Option<Arc<Track>>,
+    }
+
+    impl Venue {
+        /// A fresh car on the grid (or at the proving ground's origin).
+        fn new_car(&self) -> Car {
+            let mut car = Car::new(self.def.clone());
+            if let Some(track) = &self.track {
+                car.set_surface(track.clone());
+                let (x, y, yaw) = track.start_position();
+                car.place(x, y, yaw);
+            }
+            car
+        }
     }
 
     // ---------------------------------------------------------------- calibrate
@@ -351,28 +394,71 @@ mod app {
         }
         ch.push(Channel::new("rpm", "rpm"));
         ch.push(Channel::new("gear", "-"));
+        ch.push(Channel::new("track_distance", "m"));
+        ch.push(Channel::new("track_offset", "m"));
         ch
     }
 
-    fn drive(car_file: &str, gain_override: Option<f64>) -> AnyResult<()> {
+    fn format_lap(t: f64) -> String {
+        format!("{}:{:06.3}", (t / 60.0).floor(), t % 60.0)
+    }
+
+    /// The robot drives `laps` timed laps headless, as fast as the CPU
+    /// allows: a check that the track and car work together.
+    fn headless_laps(venue: &Venue, laps: usize) -> AnyResult<()> {
+        let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
+        let mut car = venue.new_car();
+        let mut pilot = Autopilot::new();
+        let mut timer = LapTimer::new();
+        let dt = 1.0 / f64::from(PHYSICS_HZ);
+        let mut out = CarOutput::default();
+        let mut worst_offset: f64 = 0.0;
+        let mut hint = None;
+        let wall = Instant::now();
+        let mut t = 0.0;
+        println!("robot driving {laps} timed laps of {} ({:.0} m)", track.name(), track.length());
+        while timer.laps.len() < laps {
+            let controls = pilot.controls(track, &mut car, &out, dt);
+            out = car.step(&controls, dt);
+            t += dt;
+            let loc = track.locate(car.position, hint);
+            hint = Some(loc.index);
+            worst_offset = worst_offset.max(loc.offset.abs());
+            if let Some(lap) = timer.update(track, car.position, t) {
+                println!("  lap {}: {}", timer.laps.len(), format_lap(lap));
+            }
+            if t > 600.0 * laps as f64 {
+                return Err("robot stopped making progress".into());
+            }
+        }
+        println!(
+            "{:.0} s simulated in {:.2} s ({:.0}x real time); furthest from the centreline {:.1} m",
+            t,
+            wall.elapsed().as_secs_f64(),
+            t / wall.elapsed().as_secs_f64(),
+            worst_offset
+        );
+        Ok(())
+    }
+
+    fn drive(venue: &Venue, car_file: &str, gain_override: Option<f64>) -> AnyResult<()> {
         let cfg_text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
         let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
         if let Some(g) = gain_override {
             cfg.ffb_gain = g;
         }
-        let def = CarDefinition::load(Path::new("data"), car_file)?;
         console::install_ctrl_c_handler()?;
 
         let shared = Arc::new(Shared::default());
         let physics_thread = {
-            let (cfg, def, car_file, shared) = (cfg.clone(), def.clone(), car_file.to_string(), Arc::clone(&shared));
-            thread::Builder::new().name("physics".into()).spawn(move || physics(cfg, def, &car_file, &shared))?
+            let (cfg, venue, car_file, shared) = (cfg.clone(), venue.clone(), car_file.to_string(), Arc::clone(&shared));
+            thread::Builder::new().name("physics".into()).spawn(move || physics(cfg, &venue, &car_file, &shared))?
         };
 
         // Whatever happens on the render side, physics must be stopped and
         // joined: that is what zeroes the wheel's force on the way out.
-        let render_result = render_loop(&cfg, &def, &shared, &physics_thread);
+        let render_result = render_loop(&cfg, venue, &shared, &physics_thread);
         shared.stop.store(true, Ordering::SeqCst);
         let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
         match render_result {
@@ -382,27 +468,51 @@ mod app {
         physics_result
     }
 
-    /// Renderer check with no devices and no force feedback: the car drives
-    /// itself round a circle and the window closes after `seconds`.
-    fn preview(seconds: f64) -> AnyResult<()> {
-        let def = CarDefinition::load(Path::new("data"), DEFAULT_CAR)?;
+    /// Renderer check with no devices and no force feedback: a robot drives
+    /// (round the track, or in circles on the proving ground) and the window
+    /// closes after `seconds`. The second half is seen from the chase camera.
+    fn preview(venue: &Venue, seconds: f64) -> AnyResult<()> {
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         let fov = cfg.map_or(default_fov(), |c| c.vertical_fov_deg);
         let shared = Arc::new(Shared::default());
         let physics_thread = {
-            let (def, shared) = (def.clone(), Arc::clone(&shared));
+            let (venue, shared) = (venue.clone(), Arc::clone(&shared));
             thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
-                let mut car = Car::new(def);
+                let mut car = venue.new_car();
+                let mut pilot = Autopilot::new();
+                let mut timer = LapTimer::new();
                 let dt = 1.0 / f64::from(PHYSICS_HZ);
                 let start = Instant::now();
                 let mut steps = 0u64;
+                let mut out = CarOutput::default();
+                let mut toggled = false;
                 while !shared.stop.load(Ordering::SeqCst) && start.elapsed().as_secs_f64() < seconds {
+                    // Second half of the preview from the chase camera.
+                    if !toggled && start.elapsed().as_secs_f64() > 0.5 * seconds {
+                        toggled = true;
+                        shared.toggle_camera.store(true, Ordering::SeqCst);
+                    }
+                    if shared.reset.swap(false, Ordering::SeqCst) {
+                        car = venue.new_car();
+                        pilot.reset();
+                        timer.abort();
+                    }
                     let target = (start.elapsed().as_secs_f64() / dt) as u64;
                     while steps < target {
-                        let err = 15.0 - car.body_velocity().x;
-                        let c = Controls { steering_wheel_angle: 0.6, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None };
-                        let out = car.step(&c, dt);
+                        let c = match &venue.track {
+                            Some(track) => pilot.controls(track, &mut car, &out, dt),
+                            None => {
+                                let err = 15.0 - car.body_velocity().x;
+                                Controls { steering_wheel_angle: 0.6, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None }
+                            }
+                        };
+                        out = car.step(&c, dt);
                         steps += 1;
+                        if let Some(track) = &venue.track
+                            && let Some(lap) = timer.update(track, car.position, steps as f64 * dt)
+                        {
+                            println!("robot lap: {}", format_lap(lap));
+                        }
                         if let Ok(mut s) = shared.snapshot.lock() {
                             *s = Snapshot::of(&car, &out);
                         }
@@ -426,7 +536,7 @@ mod app {
             clutch: None,
             buttons: ButtonMap::default(),
         };
-        let render_result = render_loop(&cfg_for_render, &def, &shared, &physics_thread);
+        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let fps = render_result?;
@@ -437,15 +547,21 @@ mod app {
     /// Main thread: window, renderer, keys. Returns the average frame rate.
     fn render_loop(
         cfg: &ControlsConfig,
-        def: &CarDefinition,
+        venue: &Venue,
         shared: &Shared,
         physics_thread: &thread::JoinHandle<AnyResult<()>>,
     ) -> AnyResult<f64> {
         let mut window = Window::new("apex-sim", 1600, 900)?;
         let (w, h) = window.client_size();
         let mut renderer = Renderer::new(window.hwnd(), w, h)?;
-        let track = scene::track();
-        let shape = CarShape::new(def);
+        let scenery = match &venue.track {
+            Some(track) => {
+                renderer.add_static_mesh(&scene::track_mesh(track))?;
+                scene::track_scenery(track)
+            }
+            None => scene::proving_ground(),
+        };
+        let shape = CarShape::new(&venue.def);
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let start = Instant::now();
@@ -469,21 +585,25 @@ mod app {
                     _ => {}
                 }
             }
+            if shared.toggle_camera.swap(false, Ordering::SeqCst) {
+                chase = !chase;
+            }
             if let Some((w, h)) = window.take_resize() {
                 renderer.resize(w, h)?;
             }
             let snap = *shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")?;
-            let mut boxes = track.clone();
+            let mut boxes = scenery.clone();
             boxes.extend(shape.boxes(&snap));
             boxes.extend(shape.dash(&snap));
             let camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
-            renderer.render(&Scene { camera, boxes: &boxes })?;
+            renderer.render(&Scene { camera, boxes: &boxes, paved_ground: venue.track.is_none() })?;
         }
         Ok(renderer.frames() as f64 / start.elapsed().as_secs_f64())
     }
 
     /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
-    fn physics(cfg: ControlsConfig, def: CarDefinition, car_file: &str, shared: &Shared) -> AnyResult<()> {
+    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared) -> AnyResult<()> {
+        let def = &venue.def;
         let di = DirectInput::new()?;
         let pedal_info = di
             .devices()?
@@ -502,6 +622,10 @@ mod app {
             ..Default::default()
         })?;
         println!("car:    {car_file}");
+        match &venue.track {
+            Some(t) => println!("track:  {} ({:.0} m)", t.name(), t.length()),
+            None => println!("track:  proving ground"),
+        }
         println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
         println!("pedals: {}", pedal_info.product_name);
         println!(
@@ -526,7 +650,9 @@ mod app {
         let sleeper = PreciseSleeper::new()?;
         let mut clock = FixedStep::from_rate_hz(PHYSICS_HZ, 20);
         let dt = clock.dt();
-        let mut car = Car::new(def.clone());
+        let mut car = venue.new_car();
+        let mut timer = LapTimer::new();
+        let mut track_hint = None;
         let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
 
         let start = Instant::now();
@@ -575,7 +701,8 @@ mod app {
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
             if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
-                car = Car::new(def.clone());
+                car = venue.new_car();
+                timer.abort();
                 resets += 1;
                 println!("-- reset --");
             }
@@ -596,6 +723,13 @@ mod app {
                 ffb.set_torque(device);
 
                 steps += 1;
+                let sim_time = steps as f64 * dt;
+                if let Some(track) = &venue.track
+                    && let Some(lap) = timer.update(track, car.position, sim_time)
+                {
+                    let best = timer.best().is_some_and(|b| b >= lap);
+                    println!("LAP {}: {}{}", timer.laps.len(), format_lap(lap), if best { "  (best)" } else { "" });
+                }
                 if steps.is_multiple_of(10) {
                     let v = car.body_velocity();
                     let mut row = vec![
@@ -614,6 +748,15 @@ mod app {
                     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
                     row.extend([RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
                     row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
+                    let (s, offset) = match &venue.track {
+                        Some(track) => {
+                            let loc = track.locate(car.position, track_hint);
+                            track_hint = Some(loc.index);
+                            (loc.s, loc.offset)
+                        }
+                        None => (0.0, 0.0),
+                    };
+                    row.extend([s, offset]);
                     rec.record(&row);
                 }
             }
@@ -626,8 +769,9 @@ mod app {
             if t >= next_print {
                 next_print += 0.5;
                 let clip = if ffb_out.abs() > cfg.ffb_max_output { "CLIP" } else { "" };
+                let lap = timer.current(steps as f64 * dt).map_or("  -:--.---".to_string(), format_lap);
                 println!(
-                    "{:4.0}km/h G{} {:4.0}rpm T{:3.0} B{:3.0} | steer{:5.0} | lat{:5.2}g lon{:5.2}g | rack{:5.1}Nm {:3.0}%{clip}",
+                    "{lap} {:4.0}km/h G{} {:4.0}rpm T{:3.0} B{:3.0} | steer{:5.0} | lat{:5.2}g lon{:5.2}g | rack{:5.1}Nm {:3.0}%{clip}",
                     car.body_velocity().x * 3.6,
                     out.drivetrain.gear,
                     out.drivetrain.rpm,
@@ -653,6 +797,9 @@ mod app {
             (Instant::now() - start).as_secs_f64(),
             dropped.as_secs_f64() * 1e3
         );
+        if let Some(best) = timer.best() {
+            println!("laps: {}, best {}", timer.laps.len(), format_lap(best));
+        }
         println!(
             "ffb: {} writes, max write {:.2} ms, {} late, {} stale, {} errors",
             stats.writes,

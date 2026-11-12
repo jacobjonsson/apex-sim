@@ -1,0 +1,79 @@
+//! Track statistics: length, corners (with radius and where), elevation,
+//! and a centreline CSV for plotting.
+//!
+//! Usage: track-info [FILE]   (relative to data/, default tracks/apex_park.toml)
+//! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
+
+use apex_core::telemetry::{Channel, Recorder};
+use apex_track::Track;
+use std::path::Path;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::env::args().nth(1).unwrap_or_else(|| "tracks/apex_park.toml".into());
+    let track = Track::load(Path::new("data"), &file)?;
+    let st = track.stations();
+    let def = &track.definition;
+    println!("{}: {:.0} m, {} m wide, {} stations", track.name(), track.length(), def.width, st.len());
+    let (lo, hi) = st.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
+    println!("elevation {lo:.1} .. {hi:.1} m");
+
+    // Corners: runs where the radius is under 150 m.
+    println!("\ncorners (radius < 150 m):");
+    let n = st.len();
+    let mut i = 0;
+    // Start outside a corner so none is split across the line.
+    while i < n && st[i].curvature.abs() > 1.0 / 150.0 {
+        i += 1;
+    }
+    let start = i;
+    let mut count = 0;
+    for k in 0..n {
+        let idx = (start + k) % n;
+        let curved = st[idx].curvature.abs() > 1.0 / 150.0;
+        let prev = st[(idx + n - 1) % n].curvature.abs() > 1.0 / 150.0;
+        if curved && !prev {
+            // Walk the corner.
+            let mut j = idx;
+            let mut tightest = idx;
+            let mut turn = 0.0;
+            while st[j].curvature.abs() > 1.0 / 150.0 {
+                if st[j].curvature.abs() > st[tightest].curvature.abs() {
+                    tightest = j;
+                }
+                turn += st[j].curvature * track.length() / n as f64;
+                j = (j + 1) % n;
+                if j == idx {
+                    break;
+                }
+            }
+            count += 1;
+            let dir = if turn > 0.0 { "left" } else { "right" };
+            println!(
+                "  T{count:<2} s = {:>5.0} m  {dir:<5} {:>4.0} deg  min radius {:>5.1} m at ({:.0}, {:.0})",
+                st[idx].s,
+                turn.to_degrees().abs(),
+                1.0 / st[tightest].curvature.abs(),
+                st[tightest].centre.x,
+                st[tightest].centre.y
+            );
+        }
+    }
+
+    let reach = 0.5 * def.width + def.kerb_width;
+    let close = track.close_approaches(2.0 * (reach + def.verge_width));
+    if !close.is_empty() {
+        println!("\nverges overlap at (s1, s2, distance): {close:.0?}");
+    }
+
+    let channels = ["s", "x", "y", "z", "bank_deg", "radius"].map(|name| Channel::new(name, ""));
+    let mut rec = Recorder::new(channels.to_vec());
+    for s in st {
+        rec.record(&[s.s, s.centre.x, s.centre.y, s.centre.z, s.bank.to_degrees(), 1.0 / s.curvature.abs().max(1e-6)]);
+    }
+    let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+    let out = Path::new("out/track-info").join(format!("{stem}.csv"));
+    std::fs::create_dir_all("out/track-info")?;
+    rec.write_csv(std::io::BufWriter::new(std::fs::File::create(&out)?))?;
+    println!("\nwrote {}", out.display());
+    Ok(())
+}

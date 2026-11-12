@@ -21,6 +21,7 @@ dependencies = [
  "apex-core",
  "apex-platform",
  "apex-render",
+ "apex-track",
  "apex-vehicle",
  "serde",
  "toml",
@@ -73,6 +74,23 @@ dependencies = [
  "apex-core",
  "apex-tire",
  "apex-vehicle",
+]
+
+[[package]]
+name = "apex-track"
+version = "0.1.0"
+dependencies = [
+ "apex-core",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "apex-track-info"
+version = "0.1.0"
+dependencies = [
+ "apex-core",
+ "apex-track",
 ]
 
 [[package]]

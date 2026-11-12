@@ -7,8 +7,8 @@
 //!   advanced by the exponential map. Semi-implicit Euler.
 //! - **Corners:** an anchor on the body above each contact patch. Suspension
 //!   wheel rate in series with the tire's vertical stiffness, bump/rebound
-//!   damping, anti-roll bar, along world vertical. Free lengths are set so the
-//!   car sits level at its design ride height under static load.
+//!   damping, anti-roll bar, along the ground normal. Free lengths are set so
+//!   the car sits level at its design ride height under static load.
 //! - **Wheels:** [`Wheel`] per corner (spin dynamics + transient tire).
 //!   Contact forces act at the ground point under each anchor.
 //! - **Steering:** ratio, lock, partial Ackermann. Column torque = sum of front
@@ -16,7 +16,10 @@
 //! - **Power:** engine, clutch, sequential gearbox and open differential (see
 //!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag and
 //!   downforce at the CG.
-//! - **Ground:** flat plane z = 0.
+//! - **Ground:** any [`Surface`] (flat by default, or a track): height,
+//!   normal, grip and rolling resistance under each wheel. Tire forces act in
+//!   the ground plane. Point contact: the tire does not envelop bumps
+//!   shorter than its contact patch yet.
 //!
 //! # Deliberate simplifications, each with a roadmap item
 //!
@@ -31,6 +34,8 @@ use crate::drivetrain::{Drivetrain, DrivetrainOutput};
 use crate::params::CarDefinition;
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Vec3};
+use apex_core::surface::{FlatGround, Surface};
+use std::sync::Arc;
 
 const AIR_DENSITY: f64 = 1.225; // kg/m^3, sea level
 
@@ -112,6 +117,7 @@ pub struct Car {
     /// None right after creation, so a wheel that is already turned does
     /// not read as an instant steering jump (it used to kick the wheel).
     prev_steer: Option<[f64; 4]>,
+    surface: Arc<dyn Surface>,
 }
 
 impl Car {
@@ -160,8 +166,42 @@ impl Car {
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
             prev_steer: None,
+            surface: Arc::new(FlatGround),
             def,
         }
+    }
+
+    /// Drive on `surface` from now on (flat ground by default).
+    pub fn set_surface(&mut self, surface: Arc<dyn Surface>) {
+        self.surface = surface;
+    }
+
+    pub fn surface(&self) -> &Arc<dyn Surface> {
+        &self.surface
+    }
+
+    /// Put the car at rest at horizontal position (x, y) facing `yaw`,
+    /// sitting on the surface at its design ride height (the suspension
+    /// settles any slope within a second). Engine back to idle in first.
+    pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
+        let fresh = Self::new(self.def.clone());
+        self.wheels = fresh.wheels;
+        self.drivetrain = fresh.drivetrain;
+        self.prev_steer = None;
+        self.velocity = Vec3::ZERO;
+        self.angular_velocity = Vec3::ZERO;
+        self.orientation = Quat::from_axis_angle(Vec3::Z, yaw);
+        // Height of the ground under each corner; level the body over their
+        // average (it pitches/rolls onto a slope by itself).
+        let probe = Vec3::new(x, y, 0.0);
+        let mut sum = 0.0;
+        for c in &self.corners {
+            let a = probe + self.orientation.rotate(Vec3::new(c.anchor.x, c.anchor.y, 0.0));
+            // Query from well above so overlapping surfaces resolve upward.
+            sum += self.surface.contact(a + Vec3::Z * 2.0).point.z;
+        }
+        let cg_height = self.def.params.mass.cg_height;
+        self.position = Vec3::new(x, y, sum / 4.0 + cg_height);
     }
 
     pub fn definition(&self) -> &CarDefinition {
@@ -226,14 +266,22 @@ impl Car {
         let steer = self.steer_angles(controls.steering_wheel_angle);
 
         // Corner kinematics first: the anti-roll bars need both sides.
+        // Compression is measured along the ground normal, from the anchor
+        // to the ground plane under it.
         let mut anchor_w = [Vec3::ZERO; 4];
         let mut vel_w = [Vec3::ZERO; 4];
         let mut comp = [0.0; 4];
+        let mut ground = [None; 4];
+        let body_up = rot.column(2);
         for i in 0..4 {
             let r = rot.mul_vec(self.corners[i].anchor);
             anchor_w[i] = self.position + r;
             vel_w[i] = self.velocity + omega_world.cross(r);
-            comp[i] = self.corners[i].free_length - anchor_w[i].z;
+            // Ask from a little above the anchor: the anchor sits at ground
+            // level at ride height and dips below it under compression.
+            let g = self.surface.contact(anchor_w[i] + body_up * 0.3);
+            comp[i] = self.corners[i].free_length - g.normal.dot(anchor_w[i] - g.point);
+            ground[i] = Some(g);
         }
 
         let brake_total = controls.brake.clamp(0.0, 1.0) * p.brakes.max_torque;
@@ -246,7 +294,9 @@ impl Car {
         for i in 0..4 {
             let c = self.corners[i];
             let front = i < 2;
-            let rate = -vel_w[i].z; // compression rate
+            let g = ground[i].expect("queried above");
+            let n = g.normal;
+            let rate = -vel_w[i].dot(n); // compression rate (static ground)
             let damping = if rate > 0.0 { c.bump } else { c.rebound };
             let fz = if comp[i] > 0.0 {
                 (c.stiffness * comp[i] + damping * rate + c.anti_roll * (comp[i] - comp[i ^ 1])).max(0.0)
@@ -257,8 +307,8 @@ impl Car {
             // Wheel heading projected onto the ground plane.
             let (s, cs) = steer[i].sin_cos();
             let h = rot.mul_vec(Vec3::new(cs, s, 0.0));
-            let hx = Vec3::new(h.x, h.y, 0.0).try_normalize().unwrap_or(Vec3::X);
-            let hy = Vec3::Z.cross(hx);
+            let hx = (h - n * n.dot(h)).try_normalize().unwrap_or(Vec3::X);
+            let hy = n.cross(hx);
 
             let brake_share = if front { p.brakes.front_bias } else { 1.0 - p.brakes.front_bias } / 2.0;
             let input = WheelInput {
@@ -268,15 +318,16 @@ impl Car {
                 camber: c.camber,
                 drive_torque: 0.0, // rear: applied below, after the drivetrain solve
                 brake_torque: brake_total * brake_share,
-                yaw_rate: omega_world.z + self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt),
+                yaw_rate: omega_world.dot(n) + self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt),
+                surface: g.properties,
             };
             brakes[i] = input.brake_torque;
             let w = self.wheels[i].update_contact(&input, dt);
 
-            let f = hx * w.forces.fx + hy * w.forces.fy + Vec3::Z * fz;
-            let contact = Vec3::new(anchor_w[i].x, anchor_w[i].y, 0.0);
+            let f = hx * w.forces.fx + hy * w.forces.fy + n * fz;
+            let contact = anchor_w[i] - n * n.dot(anchor_w[i] - g.point);
             force += f;
-            torque += (contact - self.position).cross(f) + Vec3::Z * w.forces.mz;
+            torque += (contact - self.position).cross(f) + n * w.forces.mz;
 
             out.corners[i] = CornerOutput {
                 wheel: w,
@@ -580,5 +631,93 @@ mod tests {
         };
         let (a, b) = (yaw(1.0 / 360.0), yaw(1e-3));
         assert!((a / b - 1.0).abs() < 0.02, "360 Hz {a} vs 1 kHz {b}");
+    }
+
+    /// The same material everywhere, on a plane that falls `grade` per metre
+    /// towards +x.
+    #[derive(Debug)]
+    struct Plane {
+        grade: f64,
+        properties: apex_core::surface::SurfaceProperties,
+    }
+
+    impl Surface for Plane {
+        fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+            apex_core::surface::SurfaceContact {
+                point: Vec3::new(p.x, p.y, -self.grade * p.x),
+                normal: Vec3::new(self.grade, 0.0, 1.0).try_normalize().unwrap(),
+                properties: self.properties,
+            }
+        }
+    }
+
+    fn on(grade: f64, grip: f64, rolling_resistance: f64) -> Car {
+        let mut car = new_car();
+        let properties = apex_core::surface::SurfaceProperties { grip, rolling_resistance };
+        car.set_surface(Arc::new(Plane { grade, properties }));
+        car.place(0.0, 0.0, 0.0);
+        car
+    }
+
+    #[test]
+    fn low_grip_surface_scales_braking() {
+        let decel = |grip: f64| {
+            let mut car = on(0.0, grip, 0.0);
+            drive(&mut car, 0.0, 0.0, 0.5, 1e-3);
+            car.set_speed(20.0);
+            let v0 = car.body_velocity().x;
+            let held = Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() };
+            for _ in 0..800 {
+                car.step(&held, 1e-3);
+            }
+            (v0 - car.body_velocity().x) / 0.8
+        };
+        let (asphalt, grass) = (decel(1.0), decel(0.55));
+        assert!(asphalt > 10.0, "asphalt decel {asphalt}");
+        let ratio = grass / asphalt;
+        assert!((0.45..0.68).contains(&ratio), "grass/asphalt braking {ratio:.2} ({grass:.1} vs {asphalt:.1} m/s^2)");
+    }
+
+    #[test]
+    fn soft_surface_drags() {
+        let coast = |rr: f64| {
+            let mut car = on(0.0, 1.0, rr);
+            drive(&mut car, 0.0, 0.0, 0.5, 1e-3);
+            car.set_speed(15.0);
+            let declutched = Controls { clutch: Some(1.0), ..Default::default() };
+            for _ in 0..3000 {
+                car.step(&declutched, 1e-3);
+            }
+            car.body_velocity().x
+        };
+        let extra_loss = coast(0.0) - coast(0.04);
+        let expected = 0.04 * GRAVITY * 3.0;
+        assert!((extra_loss / expected - 1.0).abs() < 0.2, "extra loss {extra_loss:.2} m/s vs {expected:.2}");
+    }
+
+    #[test]
+    fn brakes_hold_on_a_slope_and_it_rolls_without() {
+        let grade = 0.10;
+        let mut car = on(grade, 1.0, 0.0);
+        let braked = Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() };
+        let start = car.position;
+        for _ in 0..3000 {
+            car.step(&braked, 1e-3);
+        }
+        assert!(car.velocity.length() < 0.02, "creeping at {:?}", car.velocity);
+        assert!((car.position - start).length() < 0.15, "moved {:?}", car.position - start);
+        // The body sits parallel to the slope.
+        let pitch = car.orientation.rotate(Vec3::X).z;
+        assert!((pitch + grade).abs() < 0.02, "body slope {pitch}");
+
+        let rolling = Controls { clutch: Some(1.0), ..Default::default() };
+        for _ in 0..2000 {
+            car.step(&rolling, 1e-3);
+        }
+        // Gravity along the slope less rolling resistance.
+        let rr = car.definition().front_tire.structure.rolling_resistance;
+        let expected = 2.0 * GRAVITY * (grade.atan().sin() - rr * grade.atan().cos());
+        let v = car.body_velocity().x;
+        assert!((v / expected - 1.0).abs() < 0.15, "rolled to {v:.2} m/s, expected ~{expected:.2}");
     }
 }

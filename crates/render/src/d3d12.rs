@@ -1,6 +1,7 @@
 //! Direct3D 12 backend.
 
-use crate::{Mat4, Scene, box_world, view_projection};
+use crate::{Mat4, MeshVertex, Scene, StaticMesh, box_world, mesh_world, view_projection};
+use apex_core::math::Vec3;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of, transmute_copy};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
@@ -44,6 +45,17 @@ struct DrawConstants {
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
 
+/// A static mesh in GPU memory.
+#[derive(Debug)]
+struct GpuMesh {
+    _vertices: ID3D12Resource,
+    _indices: ID3D12Resource,
+    vbv: D3D12_VERTEX_BUFFER_VIEW,
+    ibv: D3D12_INDEX_BUFFER_VIEW,
+    index_count: u32,
+    origin: Vec3,
+}
+
 // Index ranges inside the shared index buffer.
 const CUBE_INDICES: u32 = 36;
 const CUBE_VERTICES: i32 = 24;
@@ -65,6 +77,8 @@ pub struct Renderer {
     root_signature: ID3D12RootSignature,
     mesh_pso: ID3D12PipelineState,
     ground_pso: ID3D12PipelineState,
+    colored_pso: ID3D12PipelineState,
+    static_meshes: Vec<GpuMesh>,
     _vertex_buffer: ID3D12Resource,
     _index_buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
@@ -141,8 +155,16 @@ impl Renderer {
 
             let root_signature = create_root_signature(&device)?;
             let vs = compile(s!("vs_main"), s!("vs_5_1"))?;
-            let mesh_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_mesh"), s!("ps_5_1"))?)?;
-            let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?)?;
+            let layout = input_layout(false);
+            let mesh_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_mesh"), s!("ps_5_1"))?, &layout)?;
+            let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout)?;
+            let colored_pso = create_pso(
+                &device,
+                &root_signature,
+                &compile(s!("vs_colored"), s!("vs_5_1"))?,
+                &compile(s!("ps_colored"), s!("ps_5_1"))?,
+                &input_layout(true),
+            )?;
 
             let (vertices, indices) = geometry();
             let vertex_buffer = upload_buffer(&device, as_bytes(&vertices))?;
@@ -176,6 +198,8 @@ impl Renderer {
                 root_signature,
                 mesh_pso,
                 ground_pso,
+                colored_pso,
+                static_meshes: Vec::new(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
                 vbv,
@@ -190,6 +214,59 @@ impl Renderer {
             };
             r.create_size_dependent()?;
             Ok(r)
+        }
+    }
+
+    /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
+    pub fn add_static_mesh(&mut self, mesh: &StaticMesh) -> Result<()> {
+        if mesh.indices.is_empty() {
+            return Ok(());
+        }
+        let vertices = self.upload_static(as_bytes(&mesh.vertices))?;
+        let indices = self.upload_static(as_bytes(&mesh.indices))?;
+        // SAFETY: querying addresses of buffers we own.
+        let (vb, ib) = unsafe { (vertices.GetGPUVirtualAddress(), indices.GetGPUVirtualAddress()) };
+        self.static_meshes.push(GpuMesh {
+            vbv: D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: vb,
+                SizeInBytes: std::mem::size_of_val(mesh.vertices.as_slice()) as u32,
+                StrideInBytes: size_of::<MeshVertex>() as u32,
+            },
+            ibv: D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: ib,
+                SizeInBytes: std::mem::size_of_val(mesh.indices.as_slice()) as u32,
+                Format: DXGI_FORMAT_R32_UINT,
+            },
+            index_count: mesh.indices.len() as u32,
+            origin: mesh.origin,
+            _vertices: vertices,
+            _indices: indices,
+        });
+        Ok(())
+    }
+
+    /// Copy `data` into a new default-heap (GPU-local) buffer, through a
+    /// temporary upload buffer. Blocks until the copy is done.
+    fn upload_static(&mut self, data: &[u8]) -> Result<ID3D12Resource> {
+        let staging = upload_buffer(&self.device, data)?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = buffer_desc(data.len() as u64);
+        self.wait_idle()?;
+        // SAFETY: resources created and used on our own queue; we wait for
+        // the copy to finish before the staging buffer drops.
+        unsafe {
+            let mut buffer: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)?;
+            let buffer = buffer.ok_or_else(Error::empty)?;
+            let alloc = &self.allocators[0];
+            alloc.Reset()?;
+            self.list.Reset(alloc, None)?;
+            self.list.CopyBufferRegion(&buffer, 0, &staging, 0, data.len() as u64);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
+            self.list.Close()?;
+            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            self.wait_idle()?;
+            Ok(buffer)
         }
     }
 
@@ -317,22 +394,36 @@ impl Renderer {
 
             let cam = scene.camera;
             let view_proj = view_projection(&cam, f64::from(self.width) / f64::from(self.height));
-            let camera = [cam.position.x.rem_euclid(100.0) as f32, cam.position.y.rem_euclid(100.0) as f32, cam.position.z as f32, 0.0];
+            let paved = if scene.paved_ground { 1.0 } else { 0.0 };
+            let camera = [cam.position.x.rem_euclid(100.0) as f32, cam.position.y.rem_euclid(100.0) as f32, cam.position.z as f32, paved];
             let draw = |c: &DrawConstants, index_count: u32, first_index: u32, base_vertex: i32| {
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, c as *const DrawConstants as *const c_void, 0);
                 list.DrawIndexedInstanced(index_count, 1, first_index, base_vertex, 0);
             };
 
-            // Ground: a 20 km quad under the camera, on the z = 0 plane.
+            // Ground: a 20 km quad under the camera, just below the z = 0
+            // plane so terrain-level track geometry draws over it cleanly.
             list.SetPipelineState(&self.ground_pso);
             let half = 10_000.0f32;
             let mut ground = [0.0f32; 16];
             ground[0] = half;
             ground[5] = half;
             ground[10] = 1.0;
-            ground[11] = -cam.position.z as f32;
+            ground[11] = (-cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
             draw(&DrawConstants { view_proj, world: ground, color: [1.0; 4], camera }, QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
+
+            if !self.static_meshes.is_empty() {
+                list.SetPipelineState(&self.colored_pso);
+                for m in &self.static_meshes {
+                    list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                    list.IASetIndexBuffer(Some(&m.ibv));
+                    let c = DrawConstants { view_proj, world: mesh_world(m.origin, cam.position), color: [1.0; 4], camera };
+                    draw(&c, m.index_count, 0, 0);
+                }
+                list.IASetVertexBuffers(0, Some(&[self.vbv]));
+                list.IASetIndexBuffer(Some(&self.ibv));
+            }
 
             list.SetPipelineState(&self.mesh_pso);
             for b in scene.boxes {
@@ -445,23 +536,29 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     code.ok_or_else(Error::empty)
 }
 
-fn create_pso(device: &ID3D12Device, root: &ID3D12RootSignature, vs: &ID3DBlob, ps: &ID3DBlob) -> Result<ID3D12PipelineState> {
-    let layout = [
-        D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: s!("POSITION"),
-            Format: DXGI_FORMAT_R32G32B32_FLOAT,
-            AlignedByteOffset: 0,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            ..Default::default()
-        },
-        D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: s!("NORMAL"),
-            Format: DXGI_FORMAT_R32G32B32_FLOAT,
-            AlignedByteOffset: 12,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            ..Default::default()
-        },
-    ];
+/// Vertex layout: position and normal, plus a colour for static meshes.
+fn input_layout(colored: bool) -> Vec<D3D12_INPUT_ELEMENT_DESC> {
+    let element = |name: PCSTR, offset: u32| D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: name,
+        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+        AlignedByteOffset: offset,
+        InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+        ..Default::default()
+    };
+    let mut layout = vec![element(s!("POSITION"), 0), element(s!("NORMAL"), 12)];
+    if colored {
+        layout.push(element(s!("COLOR"), 24));
+    }
+    layout
+}
+
+fn create_pso(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &ID3DBlob,
+    ps: &ID3DBlob,
+    layout: &[D3D12_INPUT_ELEMENT_DESC],
+) -> Result<ID3D12PipelineState> {
     let mut blend = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
     blend[0] = D3D12_RENDER_TARGET_BLEND_DESC {
         BlendEnable: false.into(),
@@ -529,20 +626,24 @@ fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-/// A CPU-written buffer in the upload heap. Fine for small static geometry;
-/// a copy to a default-heap buffer comes with real track meshes.
-fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
+fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: data.len() as u64,
+        Width: size,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
-    };
+    }
+}
+
+/// A CPU-written buffer in the upload heap: the small shared box/quad
+/// geometry, and staging for static meshes (see `upload_static`).
+fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = buffer_desc(data.len() as u64);
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: mapped range is exactly `data.len()` bytes of a buffer we created.
     unsafe {

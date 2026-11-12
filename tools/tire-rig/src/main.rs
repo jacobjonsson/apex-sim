@@ -166,6 +166,7 @@ fn combined(tire: &MagicFormula) -> Recorder {
                 slip_angle: a.to_radians(),
                 slip_ratio: k / 100.0,
                 camber: 0.0,
+                ..Default::default()
             });
             row.extend([f.fx, f.fy, f.mz]);
         }

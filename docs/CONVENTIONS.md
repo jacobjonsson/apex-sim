@@ -19,6 +19,17 @@ converts to camera-relative `f32` at the boundary.
 - Vehicle and wheel frames: **x forward, y left, z up** (right-handed).
 - Positive yaw is counter-clockwise viewed from above (turning left).
 
+## Tracks and surfaces
+
+- World frame: x east, y north, z up. Terrain off the track is z = 0.
+- Track points are listed in driving order; the first is the start/finish
+  line. Track distance `s` runs from 0 there to the lap length.
+- Lateral offset from the centreline is positive to the left.
+- Bank angle is positive when the **left** edge is higher, so a banked
+  left-hander has a negative bank.
+- Surface grip is relative to the surface the tire data was measured on
+  (1.0 = dry racing asphalt) and scales peak forces only (MF lambda_mu).
+
 ## Tire slip
 
 - Slip angle: `tan(alpha) = -v_y / |v_x|` (contact-patch velocities in the

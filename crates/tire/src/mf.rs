@@ -129,7 +129,7 @@ pub struct CombinedCoeffs {
 }
 
 /// Contact-patch state the tire model needs.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TireInput {
     /// Vertical load [N]. Zero or negative means the tire is off the ground.
     pub fz: f64,
@@ -139,6 +139,16 @@ pub struct TireInput {
     pub slip_ratio: f64,
     /// Inclination (camber) angle gamma [rad].
     pub camber: f64,
+    /// Surface friction relative to the reference surface (MF 5.2
+    /// lambda_mu_x = lambda_mu_y): scales the peak forces, not the
+    /// cornering/slip stiffness, so on low grip the peak comes at less slip.
+    pub grip: f64,
+}
+
+impl Default for TireInput {
+    fn default() -> Self {
+        Self { fz: 0.0, slip_angle: 0.0, slip_ratio: 0.0, camber: 0.0, grip: 1.0 }
+    }
 }
 
 /// Forces [N] and aligning moment [N m] in the wheel (contact patch) frame.
@@ -250,7 +260,7 @@ impl MagicFormula {
         ((p.pdx1 + p.pdx2 * self.dfz(fz)) * (1.0 - p.pdx3 * gamma * gamma) * fz).max(0.0)
     }
 
-    fn lateral_eval(&self, fz: f64, alpha: f64, gamma: f64) -> LateralEval {
+    fn lateral_eval(&self, fz: f64, alpha: f64, gamma: f64, grip: f64) -> LateralEval {
         let p = &self.lateral;
         let dfz = self.dfz(fz);
 
@@ -259,7 +269,7 @@ impl MagicFormula {
         let alpha_y = alpha + shy;
 
         let cy = p.pcy1;
-        let dy = (p.pdy1 + p.pdy2 * dfz) * (1.0 - p.pdy3 * gamma * gamma) * fz;
+        let dy = (p.pdy1 + p.pdy2 * dfz) * (1.0 - p.pdy3 * gamma * gamma) * fz * grip;
         let ey = ((p.pey1 + p.pey2 * dfz) * (1.0 - (p.pey3 + p.pey4 * gamma) * alpha_y.signum()))
             .min(1.0);
         let ky = self.cornering_stiffness(fz, gamma);
@@ -273,11 +283,15 @@ impl MagicFormula {
         if fz <= 0.0 {
             return 0.0;
         }
-        self.lateral_eval(fz, alpha, gamma).fy
+        self.lateral_eval(fz, alpha, gamma, 1.0).fy
     }
 
     /// Pure longitudinal-slip force Fx0 [N].
     pub fn pure_longitudinal(&self, fz: f64, kappa: f64, gamma: f64) -> f64 {
+        self.longitudinal_eval(fz, kappa, gamma, 1.0)
+    }
+
+    fn longitudinal_eval(&self, fz: f64, kappa: f64, gamma: f64, grip: f64) -> f64 {
         if fz <= 0.0 {
             return 0.0;
         }
@@ -289,7 +303,7 @@ impl MagicFormula {
         let kappa_x = kappa + shx;
 
         let cx = p.pcx1;
-        let dx = (p.pdx1 + p.pdx2 * dfz) * (1.0 - p.pdx3 * gamma * gamma) * fz;
+        let dx = (p.pdx1 + p.pdx2 * dfz) * (1.0 - p.pdx3 * gamma * gamma) * fz * grip;
         let ex = ((p.pex1 + p.pex2 * dfz + p.pex3 * dfz * dfz) * (1.0 - p.pex4 * kappa_x.signum()))
             .min(1.0);
         let bx = self.slip_stiffness(fz) / (cx * dx + EPS);
@@ -352,7 +366,7 @@ impl MagicFormula {
         if fz <= 0.0 {
             return 0.0;
         }
-        let lat = self.lateral_eval(fz, alpha, gamma);
+        let lat = self.lateral_eval(fz, alpha, gamma, 1.0);
         let cos_a = alpha.cos();
         let alpha_t = alpha + self.trail_shift(self.dfz(fz), gamma);
         -self.trail_at(fz, alpha_t, cos_a, gamma) * lat.fy
@@ -364,7 +378,7 @@ impl MagicFormula {
     /// and G_yk (longitudinal slip reduces Fy). Mz uses equivalent slip
     /// angles that fold kappa into alpha, plus the Fx moment arm s.
     pub fn forces(&self, input: &TireInput) -> TireForces {
-        let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma } = *input;
+        let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma, grip } = *input;
         if fz <= 0.0 {
             return TireForces::default();
         }
@@ -379,8 +393,8 @@ impl MagicFormula {
         let gyk = (r.rcy1 * (byk * (kappa + r.rhy1)).atan()).cos()
             / (r.rcy1 * (byk * r.rhy1).atan()).cos();
 
-        let lat = self.lateral_eval(fz, alpha, gamma);
-        let fx = gxa * self.pure_longitudinal(fz, kappa, gamma);
+        let lat = self.lateral_eval(fz, alpha, gamma, grip);
+        let fx = gxa * self.longitudinal_eval(fz, kappa, gamma, grip);
         let fy = gyk * lat.fy;
 
         // Equivalent slip angles: longitudinal slip, scaled by the stiffness
@@ -437,10 +451,29 @@ mod tests {
     }
 
     #[test]
+    fn grip_scales_peak_but_not_stiffness() {
+        let t = tire();
+        let fz = t.nominal_load;
+        let at = |alpha: f64, grip: f64| t.forces(&TireInput { fz, slip_angle: alpha, grip, ..Default::default() }).fy;
+        let peak = |grip: f64| (0..=3000).map(|i| at(deg(i as f64 * 0.01), grip).abs()).fold(0.0, f64::max);
+        let ratio = peak(0.6) / peak(1.0);
+        assert!((ratio - 0.6).abs() < 0.01, "peak ratio {ratio}");
+        // Same slope through zero slip.
+        let a = deg(0.05);
+        let stiffness = |grip: f64| at(a, grip) / a;
+        assert!((stiffness(0.6) / stiffness(1.0) - 1.0).abs() < 0.01);
+        // Longitudinal too.
+        let px = |grip: f64| {
+            (0..=300).map(|i| t.forces(&TireInput { fz, slip_ratio: i as f64 * 0.001, grip, ..Default::default() }).fx).fold(0.0, f64::max)
+        };
+        assert!((px(0.6) / px(1.0) - 0.6).abs() < 0.01);
+    }
+
+    #[test]
     fn no_load_no_force() {
         let t = tire();
         for fz in [0.0, -100.0] {
-            let f = t.forces(&TireInput { fz, slip_angle: 0.1, slip_ratio: 0.1, camber: 0.0 });
+            let f = t.forces(&TireInput { fz, slip_angle: 0.1, slip_ratio: 0.1, camber: 0.0, grip: 1.0 });
             assert_eq!(f, TireForces::default());
             assert_eq!(t.pure_aligning(fz, 0.1, 0.0), 0.0);
         }
@@ -489,7 +522,7 @@ mod tests {
         let t = tire();
         let fz = t.nominal_load;
         let at = |alpha: f64, kappa: f64| {
-            t.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: 0.0 })
+            t.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: 0.0, grip: 1.0 })
         };
         assert!(at(deg(4.0), 0.1).fy < at(deg(4.0), 0.0).fy);
         assert!(at(deg(4.0), 0.1).fx < at(0.0, 0.1).fx);
@@ -534,7 +567,7 @@ mod tests {
         let t = tire();
         let fz = t.nominal_load;
         let mz = |kappa: f64| {
-            t.forces(&TireInput { fz, slip_angle: deg(3.0), slip_ratio: kappa, camber: 0.0 }).mz.abs()
+            t.forces(&TireInput { fz, slip_angle: deg(3.0), slip_ratio: kappa, camber: 0.0, grip: 1.0 }).mz.abs()
         };
         assert!(mz(-0.15) < 0.5 * mz(0.0), "heavy braking must lighten the steering");
     }

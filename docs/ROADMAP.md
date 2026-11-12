@@ -110,8 +110,40 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [ ] Measure input-to-photon latency
 
 ## Phase 4: Track surface
-- [ ] High-resolution road surface and fast wheel contact queries
-- [ ] Kerbs, bumps, surface types
+- [x] `apex_core::surface::Surface`: ground height, normal and material under
+      a point. The car measures suspension compression along the ground
+      normal and puts tire forces in the ground plane; flat ground gives
+      exactly the old results
+- [x] Surface grip as MF 5.2 lambda_mu (scales peak force, not stiffness)
+      and extra rolling resistance per material. Tests: braking scales with
+      grip, grass drags, brakes hold on a 10 % slope and the car rolls down
+      it at g sin(theta) less rolling resistance
+- [x] `apex-track`: closed centreline spline (centripetal Catmull-Rom,
+      elevation, banking) resampled every metre into cross-sections:
+      asphalt with edge lines, kerbs on bends (ramped ends, rumble ridges),
+      grass verge sloping to terrain; uniform-grid triangle lookup; asphalt
+      and grass roughness from deterministic noise; render mesh; centreline
+      queries; lap timer
+- [x] First circuit: Apex Park (`data/tracks/apex_park.toml`), an original
+      1.87 km club layout with 5 m of elevation, a banked sweeper, esses
+      and a hairpin. `tools/track-info` prints corners and exports the
+      centreline
+- [x] Drive tool: track by default (`--proving-ground` for the old flat
+      area), grid start, reset to the grid, lap timing; `drive lap` runs a
+      robot driver headless (~250x real time), `drive preview` shows it
+- [x] Kerb check: riding the kerbs raises peak front load ~45 % but not to a
+      spike (square kerb ends doubled it with point contact)
+- [x] Smooth contact normals (interpolated vertex normals). Facet edges
+      tilted up to 0.7 deg on the banked hairpin; crossing them at speed
+      kicked the suspension, felt as rumble at the limit and bouncing the
+      lightly loaded inside front off the road ~20 times a lap
+- [ ] Tire enveloping: the contact is a single point, so bumps shorter than
+      the contact patch are felt at full height (needs unsprung mass too;
+      ground motion currently bypasses the damper)
+- [ ] Terrain heightfield: off the track the ground is flat at z = 0, so the
+      verge of an elevated section is an embankment (~24 deg at 5 m)
+- [ ] Track limits and lap invalidation; sectors
+- [ ] Surface detail from data (bump maps, painted lines' grip, wet)
 - [ ] First track from public LiDAR data
 
 ## Phase 5: Advanced tires

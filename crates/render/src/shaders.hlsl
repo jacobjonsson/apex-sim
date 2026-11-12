@@ -8,7 +8,7 @@ cbuffer Draw : register(b0)
     row_major float4x4 view_proj; // camera-relative world -> clip
     row_major float4x4 world;     // object -> camera-relative world
     float4 color;                 // linear RGB
-    float4 camera;                // xy: camera world xy mod 100 m, z: camera height
+    float4 camera;                // xy: camera world xy mod 100 m, z: camera height, w: 1 = paved ground
 };
 
 static const float3 SKY = float3(0.35, 0.55, 0.85);
@@ -37,6 +37,33 @@ PSIn vs_main(VSIn i)
     return o;
 }
 
+// Static meshes (the track) carry a colour per vertex.
+struct VSColoredIn
+{
+    float3 pos : POSITION;
+    float3 nrm : NORMAL;
+    float3 col : COLOR;
+};
+
+struct PSColoredIn
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float3 nrm : TEXCOORD1;
+    float3 col : TEXCOORD2;
+};
+
+PSColoredIn vs_colored(VSColoredIn i)
+{
+    PSColoredIn o;
+    float4 w = mul(world, float4(i.pos, 1.0));
+    o.wpos = w.xyz;
+    o.pos = mul(view_proj, w);
+    o.nrm = i.nrm;
+    o.col = i.col;
+    return o;
+}
+
 float3 fog(float3 c, float distance)
 {
     return lerp(SKY, c, exp(-distance / 1500.0));
@@ -47,6 +74,13 @@ float4 ps_mesh(PSIn i) : SV_Target
     float3 n = normalize(i.nrm);
     float light = 0.3 + 0.7 * saturate(dot(n, SUN));
     return float4(fog(color.rgb * light, length(i.wpos)), 1.0);
+}
+
+float4 ps_colored(PSColoredIn i) : SV_Target
+{
+    float3 n = normalize(i.nrm);
+    float light = 0.3 + 0.7 * saturate(dot(n, SUN));
+    return float4(fog(i.col * light, length(i.wpos)), 1.0);
 }
 
 // Anti-aliased grid lines: 1 where p is within width/2 of a multiple of spacing.
@@ -67,8 +101,9 @@ float4 ps_ground(PSIn i) : SV_Target
     float distance = length(i.wpos);
     float fine = grid_lines(p, 1.0, 0.03) * saturate(1.0 - distance / 80.0);
     float coarse = grid_lines(p, 10.0, 0.12);
-    float3 c = float3(0.07, 0.07, 0.075);
-    c = lerp(c, float3(0.16, 0.16, 0.17), fine);
-    c = lerp(c, float3(0.55, 0.55, 0.55), coarse);
+    // Terrain: mown grass, with a faint survey grid for judging speed.
+    float3 c = lerp(float3(0.035, 0.085, 0.02), float3(0.07, 0.07, 0.075), camera.w);
+    c = lerp(c, c * 1.6, fine);
+    c = lerp(c, lerp(c * 2.5, float3(0.55, 0.55, 0.55), camera.w), coarse);
     return float4(fog(c, distance), 1.0);
 }

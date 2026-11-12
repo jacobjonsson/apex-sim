@@ -34,6 +34,7 @@
 //! state, then spin from those forces. The fastest mode (spin inertia on the
 //! carcass spring, ~30 Hz for a 13" wheel) is stable well below 360 Hz.
 
+use apex_core::surface::SurfaceProperties;
 use apex_tire::{Tire, TireForces, TireInput};
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -88,7 +89,7 @@ impl WheelParams {
 }
 
 /// Per-step inputs, in the wheel frame (x along the wheel heading, y left).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WheelInput {
     /// Vertical load [N].
     pub fz: f64,
@@ -105,6 +106,23 @@ pub struct WheelInput {
     /// Rotation rate of the wheel heading about the vertical [rad/s]: body
     /// yaw rate plus steering rate. Twists the contact patch (bore torque).
     pub yaw_rate: f64,
+    /// The ground under the tire.
+    pub surface: SurfaceProperties,
+}
+
+impl Default for WheelInput {
+    fn default() -> Self {
+        Self {
+            fz: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            camber: 0.0,
+            drive_torque: 0.0,
+            brake_torque: 0.0,
+            yaw_rate: 0.0,
+            surface: SurfaceProperties::ASPHALT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -119,6 +137,8 @@ pub struct WheelOutput {
     pub effective_radius: f64,
     /// Contact-patch twist moment included in `forces.mz` [N m].
     pub bore_torque: f64,
+    /// Rolling-resistance coefficient this step: tire plus surface [-].
+    pub rolling_resistance: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -174,14 +194,20 @@ impl Wheel {
         let speed = input.vx.abs();
         let slip_velocity_x = self.omega * r_eff - input.vx;
 
-        let mut out = WheelOutput { loaded_radius: r_loaded, effective_radius: r_eff, ..Default::default() };
+        let grip = input.surface.grip;
+        let mut out = WheelOutput {
+            loaded_radius: r_loaded,
+            effective_radius: r_eff,
+            rolling_resistance: tire.structure.rolling_resistance + input.surface.rolling_resistance,
+            ..Default::default()
+        };
 
         if fz > 0.0 {
             let sigma_x = tire.relaxation_length_x(fz);
             let sigma_y = tire.relaxation_length_y(fz, input.camber);
             let (ux0, uy0) = (self.deflection_x, self.deflection_y);
-            let peak_x = tire.mf.peak_longitudinal(fz, input.camber);
-            let peak_y = tire.mf.peak_lateral(fz, input.camber);
+            let peak_x = tire.mf.peak_longitudinal(fz, input.camber) * grip;
+            let peak_y = tire.mf.peak_lateral(fz, input.camber) * grip;
             let w = low_speed_weight(speed, p.low_speed_threshold);
             // Past the caps the contact patch is sliding: the carcass can't
             // wind up further, so it can't unwind later either. At speed the
@@ -214,6 +240,7 @@ impl Wheel {
                 slip_angle: out.slip_angle,
                 slip_ratio: out.slip_ratio,
                 camber: input.camber,
+                grip,
             });
 
             // Carcass damping acts on the deflection *rate* (a damper in
@@ -231,7 +258,7 @@ impl Wheel {
             // `Tire::twist_relaxation_length`), so it is the weight of
             // parking-speed steering and fades once moving.
             let twist0 = self.twist;
-            let max_bore = tire.max_bore_torque(fz, input.camber);
+            let max_bore = tire.max_bore_torque(fz, input.camber) * grip;
             let max_twist = max_bore / s.torsional_stiffness;
             let twist_relaxation = speed / tire.twist_relaxation_length(fz, input.camber);
             self.twist = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
@@ -257,7 +284,7 @@ impl Wheel {
     /// given this step's contact output. The drivetrain needs it to solve the
     /// coupled driveline before the wheel integrates.
     pub fn load_torque(&self, out: &WheelOutput, fz: f64) -> f64 {
-        let rolling = self.tire.structure.rolling_resistance
+        let rolling = out.rolling_resistance
             * fz.max(0.0)
             * out.loaded_radius
             * (self.omega * out.effective_radius / ROLLING_RESISTANCE_SMOOTHING).tanh();

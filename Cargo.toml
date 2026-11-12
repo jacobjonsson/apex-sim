@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 apex-platform = { path = "crates/platform" }
 apex-render = { path = "crates/render" }
+apex-track = { path = "crates/track" }
 windows = "0.62"
 
 [workspace.lints.rust]

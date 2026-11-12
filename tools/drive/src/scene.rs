@@ -1,7 +1,9 @@
-//! The proving ground and the car's bodywork, as boxes for the first renderer.
+//! Scenery (proving ground, track mesh, horizon towers) and the car's
+//! bodywork, for the renderer.
 
 use apex_core::math::{Quat, Vec3};
-use apex_render::{BoxInstance, Camera};
+use apex_render::{BoxInstance, Camera, MeshVertex, StaticMesh};
+use apex_track::Track;
 use apex_vehicle::car::{FL, FR};
 use apex_vehicle::{Car, CarDefinition, CarOutput};
 use std::f64::consts::TAU;
@@ -48,9 +50,9 @@ fn cone(x: f64, y: f64) -> BoxInstance {
     }
 }
 
-/// Static scenery: a cone-lined straight, a skidpad circle, a slalom, a
-/// start line, and distant towers for a horizon reference.
-pub fn track() -> Vec<BoxInstance> {
+/// The flat proving ground: a cone-lined straight, a skidpad circle, a
+/// slalom and a start line.
+pub fn proving_ground() -> Vec<BoxInstance> {
     let mut b = Vec::new();
     // 2 km straight, 14 m wide, cones every 25 m.
     for i in 0..=80 {
@@ -75,18 +77,50 @@ pub fn track() -> Vec<BoxInstance> {
     for i in 0..15 {
         b.push(cone(40.0 + 18.0 * f64::from(i), -40.0));
     }
-    // Towers on a 1.2 km ring: something to judge yaw against at speed.
-    for i in 0..24 {
-        let a = TAU * f64::from(i) / 24.0;
-        let h = 30.0 + 50.0 * (0.5 + 0.5 * (3.0 * a).sin());
-        b.push(BoxInstance {
-            center: Vec3::new(600.0 + 1200.0 * a.cos(), 1200.0 * a.sin(), 0.5 * h),
-            orientation: Quat::from_axis_angle(Vec3::Z, a),
-            size: Vec3::new(25.0, 25.0, h),
-            color: TOWER,
-        });
-    }
+    b.extend(towers(Vec3::new(600.0, 0.0, 0.0), 1200.0));
     b
+}
+
+/// Towers on a ring: something to judge yaw against at speed.
+pub fn towers(centre: Vec3, radius: f64) -> Vec<BoxInstance> {
+    (0..24)
+        .map(|i| {
+            let a = TAU * f64::from(i) / 24.0;
+            let h = 30.0 + 50.0 * (0.5 + 0.5 * (3.0 * a).sin());
+            BoxInstance {
+                center: centre + Vec3::new(radius * a.cos(), radius * a.sin(), 0.5 * h),
+                orientation: Quat::from_axis_angle(Vec3::Z, a),
+                size: Vec3::new(25.0, 25.0, h),
+                color: TOWER,
+            }
+        })
+        .collect()
+}
+
+/// Scenery around a track: towers on a ring well outside it.
+pub fn track_scenery(track: &Track) -> Vec<BoxInstance> {
+    let st = track.stations();
+    let (lo, hi) = st.iter().fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), s| {
+        ((lo.0.min(s.centre.x), lo.1.min(s.centre.y)), (hi.0.max(s.centre.x), hi.1.max(s.centre.y)))
+    });
+    let centre = Vec3::new(0.5 * (lo.0 + hi.0), 0.5 * (lo.1 + hi.1), 0.0);
+    let radius = 0.5 * ((hi.0 - lo.0).hypot(hi.1 - lo.1)) + 600.0;
+    towers(centre, radius)
+}
+
+/// The track surface as a static mesh.
+pub fn track_mesh(track: &Track) -> StaticMesh {
+    let (vertices, indices) = track.render_mesh();
+    let origin = track.stations()[0].centre;
+    let f = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
+    StaticMesh {
+        origin,
+        vertices: vertices
+            .iter()
+            .map(|v| MeshVertex { position: f(v.position - origin), normal: f(v.normal), color: v.color })
+            .collect(),
+        indices,
+    }
 }
 
 /// Body-frame geometry of the car, derived from its definition.
