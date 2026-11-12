@@ -5,6 +5,7 @@
 //! Writes one CSV per test into OUT_DIR (default `out/tire-rig`):
 //!   lateral_sweep.csv       Fy vs slip angle at several loads
 //!   longitudinal_sweep.csv  Fx vs slip ratio at several loads
+//!   aligning_sweep.csv      Mz and pneumatic trail vs slip angle
 //!   combined.csv            Fx/Fy vs slip ratio at several slip angles
 //!   transient.csv           step steer at 1 kHz through the relaxation lag
 
@@ -44,6 +45,7 @@ fn run(tire_path: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let loads = LOAD_FACTORS.map(|f| f * tire.nominal_load);
     save(&lateral_sweep(&tire, &loads), out_dir, "lateral_sweep.csv")?;
     save(&longitudinal_sweep(&tire, &loads), out_dir, "longitudinal_sweep.csv")?;
+    save(&aligning_sweep(&tire, &loads), out_dir, "aligning_sweep.csv")?;
     save(&combined(&tire), out_dir, "combined.csv")?;
     save(&transient(&tire), out_dir, "transient.csv")?;
 
@@ -100,6 +102,38 @@ fn longitudinal_sweep(tire: &MagicFormula, loads: &[f64]) -> Recorder {
     rec
 }
 
+/// Mz and pneumatic trail vs slip angle. Mz is restoring (negative for
+/// positive alpha); the summary compares where |Mz| and Fy peak, since the
+/// gap between them is the steering's early warning of the grip limit.
+fn aligning_sweep(tire: &MagicFormula, loads: &[f64]) -> Recorder {
+    let mut ch = vec![Channel::new("slip_angle", "deg")];
+    ch.extend(loads.iter().map(|fz| Channel::new(format!("mz_fz{fz:.0}"), "N m")));
+    ch.extend(loads.iter().map(|fz| Channel::new(format!("trail_fz{fz:.0}"), "mm")));
+    let mut rec = Recorder::new(ch);
+    for a in range(-15.0, 15.0, 301) {
+        let r = a.to_radians();
+        let mut row = vec![a];
+        row.extend(loads.iter().map(|&fz| tire.pure_aligning(fz, r, 0.0)));
+        row.extend(loads.iter().map(|&fz| tire.pneumatic_trail(fz, r, 0.0) * 1e3));
+        rec.record(&row);
+    }
+
+    println!("aligning moment:");
+    let alphas: Vec<f64> = range(0.0, 15.0, 1501).collect();
+    let peak = |f: &dyn Fn(f64) -> f64| {
+        alphas.iter().map(|&a| (a, f(a.to_radians()).abs())).fold((0.0, 0.0), |b, x| if x.1 > b.1 { x } else { b })
+    };
+    for &fz in loads {
+        let (mz_at, mz) = peak(&|r| tire.pure_aligning(fz, r, 0.0));
+        let (fy_at, _) = peak(&|r| tire.pure_lateral(fz, r, 0.0));
+        println!(
+            "  Fz {fz:6.0} N: trail {:4.1} mm, peak |Mz| {mz:5.1} N m at {mz_at:.2} deg (Fy peaks at {fy_at:.2} deg)",
+            tire.pneumatic_trail(fz, 0.0, 0.0) * 1e3
+        );
+    }
+    rec
+}
+
 fn combined(tire: &MagicFormula) -> Recorder {
     let alphas: [f64; 5] = [0.0, 2.0, 4.0, 6.0, 8.0];
     let fz = tire.nominal_load;
@@ -107,6 +141,7 @@ fn combined(tire: &MagicFormula) -> Recorder {
     for a in alphas {
         ch.push(Channel::new(format!("fx_a{a}"), "N"));
         ch.push(Channel::new(format!("fy_a{a}"), "N"));
+        ch.push(Channel::new(format!("mz_a{a}"), "N m"));
     }
     let mut rec = Recorder::new(ch);
     for k in range(-30.0, 30.0, 241) {
@@ -118,7 +153,7 @@ fn combined(tire: &MagicFormula) -> Recorder {
                 slip_ratio: k / 100.0,
                 camber: 0.0,
             });
-            row.extend([f.fx, f.fy]);
+            row.extend([f.fx, f.fy, f.mz]);
         }
         rec.record(&row);
     }
@@ -140,6 +175,7 @@ fn transient(tire: &MagicFormula) -> Recorder {
         Channel::new("slip_angle_kinematic", "deg"),
         Channel::new("slip_angle_effective", "deg"),
         Channel::new("fy", "N"),
+        Channel::new("mz", "N m"),
     ]);
 
     let steps = (1.0 / dt).round() as u64;
@@ -149,7 +185,8 @@ fn transient(tire: &MagicFormula) -> Recorder {
         let target = if t >= STEP_AT { STEP_DEG.to_radians() } else { 0.0 };
         let eff = lag.step(target, SPEED, dt);
         let fy = tire.pure_lateral(tire.nominal_load, eff, 0.0);
-        rec.record(&[t, target.to_degrees(), eff.to_degrees(), fy]);
+        let mz = tire.pure_aligning(tire.nominal_load, eff, 0.0);
+        rec.record(&[t, target.to_degrees(), eff.to_degrees(), fy, mz]);
         if t63.is_none() && eff >= 0.632 * STEP_DEG.to_radians() {
             t63 = Some(t - STEP_AT);
         }

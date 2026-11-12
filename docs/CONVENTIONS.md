@@ -27,6 +27,8 @@ converts to camera-relative `f32` at the boundary.
   negative means braking, and -1 is a locked wheel.
 - Inclination (camber) `gamma` is positive when the top of the wheel leans
   left (+y), following ISO.
+- Aligning moment Mz is about +z (up). For positive alpha it is negative: it
+  turns the wheel back toward its direction of travel.
 
 ## Time
 

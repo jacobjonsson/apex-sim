@@ -22,7 +22,9 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 ## Phase 1: Headless vehicle dynamics
 - [x] Magic Formula 5.2 tire baseline (pure + combined slip)
 - [x] Slip relaxation length
-- [ ] Aligning moment Mz and pneumatic trail (needed for FFB)
+- [x] Aligning moment Mz and pneumatic trail, pure and combined slip (MF 5.2)
+- [ ] Steering rack force: both front tires' Mz plus Fy x mechanical trail
+      (caster), through kingpin geometry, fed to the FFB thread
 - [ ] Wheel spin dynamics, rolling radius, rolling resistance
 - [ ] 6-DOF chassis rigid body
 - [ ] Suspension: double wishbone kinematics, springs, dampers, ARBs

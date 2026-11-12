@@ -8,10 +8,13 @@
 # Target characteristics at nominal load:
 #   peak lateral mu ~1.40 at ~6-7 deg slip angle
 #   peak longitudinal mu ~1.45 at ~9-10 % slip ratio
+#   pneumatic trail ~26 mm at zero slip, collapsing to ~0 near 7-8 deg,
+#   so the aligning moment peaks around 3 deg (~half the Fy peak angle)
 #
 # Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
 
 nominal_load = 1500.0 # N (approx. static corner load incl. driver)
+unloaded_radius = 0.265 # m (13" rim, ~530 mm diameter)
 
 [lateral]
 pcy1 = 1.40   # shape
@@ -50,6 +53,33 @@ phx2 = 0.0
 pvx1 = 0.0
 pvx2 = 0.0
 
+[aligning]
+qbz1 = 11.0   # trail curve stiffness: where the trail collapses
+qbz2 = -2.0   # ...earlier at light load, later at heavy load
+qbz3 = 0.0
+qbz4 = 0.0
+qbz5 = 0.0
+qbz9 = 10.0   # residual moment stiffness
+qbz10 = 0.0
+qcz1 = 1.2    # trail curve shape
+qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.265 m = 26.5 mm)
+qdz2 = -0.035 # trail grows sub-linearly with load (contact length)
+qdz3 = 0.0
+qdz4 = 0.0
+qdz6 = 0.0    # residual moment (conicity, camber moment): none yet
+qdz7 = 0.0
+qdz8 = 0.0
+qdz9 = 0.0
+qez1 = -2.0   # trail curvature
+qez2 = 0.0
+qez3 = 0.0
+qez4 = 0.0
+qez5 = 0.0
+qhz1 = 0.0    # trail horizontal shifts
+qhz2 = 0.0
+qhz3 = 0.0
+qhz4 = 0.0
+
 [combined]
 rbx1 = 12.0
 rbx2 = 10.0
@@ -60,3 +90,7 @@ rby2 = 8.0
 rby3 = 0.0
 rcy1 = 1.0
 rhy1 = 0.0
+ssz1 = 0.0    # Fx moment arm (as a fraction of R0)
+ssz2 = 0.02
+ssz3 = 0.0
+ssz4 = 0.0

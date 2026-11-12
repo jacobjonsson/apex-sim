@@ -1,16 +1,24 @@
-//! Pacejka Magic Formula (MF 5.2 subset): pure and combined slip forces.
+//! Pacejka Magic Formula (MF 5.2 subset): pure and combined slip forces and
+//! aligning moment.
 //!
 //! Equations follow Pacejka, *Tire and Vehicle Dynamics* (3rd ed.), ch. 4,
 //! with scaling factors (lambda) omitted and coefficient names matching the
 //! TNO `.tir` convention (lower-cased), so published coefficient sets can be
-//! dropped in. Aligning moment and overturning/rolling moments come in the
-//! force-feedback phase.
+//! dropped in. Overturning and rolling resistance moments come later.
 //!
 //! Conventions (ISO 8855 / Pacejka): slip angle `tan(alpha) = -v_y / |v_x|`
 //! so positive alpha produces positive (leftward) Fy; slip ratio
 //! `kappa = (omega * r_e - v_x) / |v_x|` so positive kappa is driving.
+//! Mz is about +z (up): for positive alpha the aligning moment is negative,
+//! i.e. it turns the wheel back toward its direction of travel.
+//!
+//! Simplifications vs. full MF 5.2, to revisit when fitting real data:
+//! - forward rolling only (no sign(v_x) handling);
+//! - the trail term multiplies the full Fy rather than Fy evaluated at zero
+//!   camber with the vertical shift removed.
 
 use serde::Deserialize;
+use std::f64::consts::FRAC_2_PI;
 use std::fmt;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -18,8 +26,11 @@ use std::fmt;
 pub struct MagicFormula {
     /// Fz0: load at which the coefficients are referenced [N].
     pub nominal_load: f64,
+    /// R0: unloaded tire radius [m]. Sets the scale of the aligning moment.
+    pub unloaded_radius: f64,
     pub lateral: LateralCoeffs,
     pub longitudinal: LongitudinalCoeffs,
+    pub aligning: AligningCoeffs,
     pub combined: CombinedCoeffs,
 }
 
@@ -66,6 +77,38 @@ pub struct LongitudinalCoeffs {
     pub pvx2: f64,
 }
 
+/// Aligning moment: pneumatic trail (q?z1..5 for B, C, D, E, H) plus the
+/// residual moment (qbz9/10, qdz6..9).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AligningCoeffs {
+    pub qbz1: f64,
+    pub qbz2: f64,
+    pub qbz3: f64,
+    pub qbz4: f64,
+    pub qbz5: f64,
+    pub qbz9: f64,
+    pub qbz10: f64,
+    pub qcz1: f64,
+    pub qdz1: f64,
+    pub qdz2: f64,
+    pub qdz3: f64,
+    pub qdz4: f64,
+    pub qdz6: f64,
+    pub qdz7: f64,
+    pub qdz8: f64,
+    pub qdz9: f64,
+    pub qez1: f64,
+    pub qez2: f64,
+    pub qez3: f64,
+    pub qez4: f64,
+    pub qez5: f64,
+    pub qhz1: f64,
+    pub qhz2: f64,
+    pub qhz3: f64,
+    pub qhz4: f64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CombinedCoeffs {
@@ -78,6 +121,11 @@ pub struct CombinedCoeffs {
     pub rby3: f64,
     pub rcy1: f64,
     pub rhy1: f64,
+    /// Fx moment arm s = R0 (ssz1 + ssz2 Fy/Fz0 + (ssz3 + ssz4 dfz) gamma).
+    pub ssz1: f64,
+    pub ssz2: f64,
+    pub ssz3: f64,
+    pub ssz4: f64,
 }
 
 /// Contact-patch state the tire model needs.
@@ -93,11 +141,12 @@ pub struct TireInput {
     pub camber: f64,
 }
 
-/// Forces in the wheel (contact patch) frame [N].
+/// Forces [N] and aligning moment [N m] in the wheel (contact patch) frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TireForces {
     pub fx: f64,
     pub fy: f64,
+    pub mz: f64,
 }
 
 #[derive(Debug)]
@@ -127,6 +176,17 @@ fn magic(b: f64, c: f64, d: f64, e: f64, x: f64) -> f64 {
 /// Guards divisions where the denominator scales with load.
 const EPS: f64 = 1e-9;
 
+/// Pure lateral force plus the intermediate terms the aligning moment needs.
+#[derive(Debug, Clone, Copy)]
+struct LateralEval {
+    fy: f64,
+    by: f64,
+    cy: f64,
+    ky: f64,
+    shy: f64,
+    svy: f64,
+}
+
 impl MagicFormula {
     pub fn from_toml_str(s: &str) -> Result<Self, ParamError> {
         let mf: Self = toml::from_str(s).map_err(ParamError::Parse)?;
@@ -137,6 +197,7 @@ impl MagicFormula {
     pub fn validate(&self) -> Result<(), ParamError> {
         let checks = [
             (self.nominal_load > 0.0, "nominal_load must be > 0"),
+            (self.unloaded_radius > 0.0, "unloaded_radius must be > 0"),
             (self.lateral.pcy1 > 0.0, "lateral.pcy1 must be > 0"),
             (self.lateral.pdy1 > 0.0, "lateral.pdy1 must be > 0"),
             (self.lateral.pky1 > 0.0, "lateral.pky1 must be > 0 (sign convention: positive)"),
@@ -144,6 +205,8 @@ impl MagicFormula {
             (self.longitudinal.pcx1 > 0.0, "longitudinal.pcx1 must be > 0"),
             (self.longitudinal.pdx1 > 0.0, "longitudinal.pdx1 must be > 0"),
             (self.longitudinal.pkx1 > 0.0, "longitudinal.pkx1 must be > 0"),
+            (self.aligning.qcz1 > 0.0, "aligning.qcz1 must be > 0"),
+            (self.aligning.qdz1 > 0.0, "aligning.qdz1 must be > 0 (positive trail)"),
         ];
         for (ok, msg) in checks {
             if !ok {
@@ -173,11 +236,7 @@ impl MagicFormula {
         fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).exp()
     }
 
-    /// Pure side-slip lateral force Fy0 [N].
-    pub fn pure_lateral(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
-        if fz <= 0.0 {
-            return 0.0;
-        }
+    fn lateral_eval(&self, fz: f64, alpha: f64, gamma: f64) -> LateralEval {
         let p = &self.lateral;
         let dfz = self.dfz(fz);
 
@@ -189,9 +248,18 @@ impl MagicFormula {
         let dy = (p.pdy1 + p.pdy2 * dfz) * (1.0 - p.pdy3 * gamma * gamma) * fz;
         let ey = ((p.pey1 + p.pey2 * dfz) * (1.0 - (p.pey3 + p.pey4 * gamma) * alpha_y.signum()))
             .min(1.0);
-        let by = self.cornering_stiffness(fz, gamma) / (cy * dy + EPS);
+        let ky = self.cornering_stiffness(fz, gamma);
+        let by = ky / (cy * dy + EPS);
 
-        magic(by, cy, dy, ey, alpha_y) + svy
+        LateralEval { fy: magic(by, cy, dy, ey, alpha_y) + svy, by, cy, ky, shy, svy }
+    }
+
+    /// Pure side-slip lateral force Fy0 [N].
+    pub fn pure_lateral(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        self.lateral_eval(fz, alpha, gamma).fy
     }
 
     /// Pure longitudinal-slip force Fx0 [N].
@@ -215,14 +283,79 @@ impl MagicFormula {
         magic(bx, cx, dx, ex, kappa_x) + svx
     }
 
-    /// Combined-slip forces: pure forces scaled by the MF 5.2 weighting
-    /// functions G_xa (side slip reduces Fx) and G_yk (long. slip reduces Fy).
+    /// Horizontal shift of the trail curve, SHt.
+    fn trail_shift(&self, dfz: f64, gamma: f64) -> f64 {
+        let q = &self.aligning;
+        q.qhz1 + q.qhz2 * dfz + (q.qhz3 + q.qhz4 * dfz) * gamma
+    }
+
+    /// Pneumatic trail t at the (already shifted) slip angle `alpha_t` [m].
+    /// `cos_alpha` is cos of the *unshifted* slip angle, per MF 5.2.
+    fn trail_at(&self, fz: f64, alpha_t: f64, cos_alpha: f64, gamma: f64) -> f64 {
+        let q = &self.aligning;
+        let dfz = self.dfz(fz);
+        let bt = (q.qbz1 + q.qbz2 * dfz + q.qbz3 * dfz * dfz) * (1.0 + q.qbz4 * gamma + q.qbz5 * gamma.abs());
+        let ct = q.qcz1;
+        let dt = fz
+            * (self.unloaded_radius / self.nominal_load)
+            * (q.qdz1 + q.qdz2 * dfz)
+            * (1.0 + q.qdz3 * gamma + q.qdz4 * gamma * gamma);
+        let et = ((q.qez1 + q.qez2 * dfz + q.qez3 * dfz * dfz)
+            * (1.0 + (q.qez4 + q.qez5 * gamma) * FRAC_2_PI * (bt * ct * alpha_t).atan()))
+        .min(1.0);
+        let x = bt * alpha_t;
+        dt * (ct * (x - et * (x - x.atan())).atan()).cos() * cos_alpha
+    }
+
+    /// Residual aligning moment Mzr at the shifted slip angle `alpha_r` [N m]
+    /// (conicity, camber moment: the part not explained by trail x Fy).
+    fn residual_at(&self, fz: f64, alpha_r: f64, cos_alpha: f64, gamma: f64, lat: &LateralEval) -> f64 {
+        let q = &self.aligning;
+        let dfz = self.dfz(fz);
+        let br = q.qbz9 + q.qbz10 * lat.by * lat.cy;
+        let dr = fz * self.unloaded_radius * ((q.qdz6 + q.qdz7 * dfz) + (q.qdz8 + q.qdz9 * dfz) * gamma);
+        dr * (br * alpha_r).atan().cos() * cos_alpha
+    }
+
+    /// Residual-moment slip angle: alpha shifted so it is zero where Fy is.
+    fn residual_alpha(alpha: f64, lat: &LateralEval) -> f64 {
+        alpha + lat.shy + lat.svy / (lat.ky + EPS)
+    }
+
+    /// Pneumatic trail under pure side slip [m]: how far behind the contact
+    /// centre the lateral force acts. Collapses toward zero near the grip
+    /// limit, which is why steering goes light before the front lets go.
+    pub fn pneumatic_trail(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        let alpha_t = alpha + self.trail_shift(self.dfz(fz), gamma);
+        self.trail_at(fz, alpha_t, alpha.cos(), gamma)
+    }
+
+    /// Pure side-slip aligning moment Mz0 [N m].
+    pub fn pure_aligning(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        let lat = self.lateral_eval(fz, alpha, gamma);
+        let cos_a = alpha.cos();
+        let alpha_t = alpha + self.trail_shift(self.dfz(fz), gamma);
+        -self.trail_at(fz, alpha_t, cos_a, gamma) * lat.fy
+            + self.residual_at(fz, Self::residual_alpha(alpha, &lat), cos_a, gamma, &lat)
+    }
+
+    /// Combined-slip forces and aligning moment. Forces are the pure forces
+    /// scaled by the MF 5.2 weighting functions G_xa (side slip reduces Fx)
+    /// and G_yk (longitudinal slip reduces Fy). Mz uses equivalent slip
+    /// angles that fold kappa into alpha, plus the Fx moment arm s.
     pub fn forces(&self, input: &TireInput) -> TireForces {
         let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma } = *input;
         if fz <= 0.0 {
             return TireForces::default();
         }
         let r = &self.combined;
+        let dfz = self.dfz(fz);
 
         let bxa = r.rbx1 * (r.rbx2 * kappa).atan().cos();
         let gxa = (r.rcx1 * (bxa * (alpha + r.rhx1)).atan()).cos()
@@ -232,10 +365,26 @@ impl MagicFormula {
         let gyk = (r.rcy1 * (byk * (kappa + r.rhy1)).atan()).cos()
             / (r.rcy1 * (byk * r.rhy1).atan()).cos();
 
-        TireForces {
-            fx: gxa * self.pure_longitudinal(fz, kappa, gamma),
-            fy: gyk * self.pure_lateral(fz, alpha, gamma),
-        }
+        let lat = self.lateral_eval(fz, alpha, gamma);
+        let fx = gxa * self.pure_longitudinal(fz, kappa, gamma);
+        let fy = gyk * lat.fy;
+
+        // Equivalent slip angles: longitudinal slip, scaled by the stiffness
+        // ratio, behaves like extra side slip as far as the trail is concerned.
+        let k2 = (self.slip_stiffness(fz) / (lat.ky + EPS) * kappa).powi(2);
+        let alpha_t = alpha + self.trail_shift(dfz, gamma);
+        let alpha_r = Self::residual_alpha(alpha, &lat);
+        let alpha_t_eq = (alpha_t * alpha_t + k2).sqrt() * alpha_t.signum();
+        let alpha_r_eq = (alpha_r * alpha_r + k2).sqrt() * alpha_r.signum();
+
+        let cos_a = alpha.cos();
+        let s = self.unloaded_radius
+            * (r.ssz1 + r.ssz2 * (fy / self.nominal_load) + (r.ssz3 + r.ssz4 * dfz) * gamma);
+        let mz = -self.trail_at(fz, alpha_t_eq, cos_a, gamma) * fy
+            + self.residual_at(fz, alpha_r_eq, cos_a, gamma, &lat)
+            + s * fx;
+
+        TireForces { fx, fy, mz }
     }
 }
 
@@ -257,11 +406,20 @@ mod tests {
         (0..=3000).map(|i| t.pure_lateral(fz, deg(i as f64 * 0.01), 0.0).abs() / fz).fold(0.0, f64::max)
     }
 
+    /// Slip angle [deg] in 0..30 where |f| peaks.
+    fn argmax_deg(f: impl Fn(f64) -> f64) -> f64 {
+        (0..=3000)
+            .map(|i| i as f64 * 0.01)
+            .map(|a| (a, f(deg(a)).abs()))
+            .fold((0.0, 0.0), |best, x| if x.1 > best.1 { x } else { best })
+            .0
+    }
+
     #[test]
-    fn zero_slip_gives_zero_force() {
+    fn zero_slip_gives_zero_force_and_moment() {
         let t = tire();
         let f = t.forces(&TireInput { fz: t.nominal_load, ..Default::default() });
-        assert!(f.fx.abs() < 1e-9 && f.fy.abs() < 1e-9, "{f:?}");
+        assert!(f.fx.abs() < 1e-9 && f.fy.abs() < 1e-9 && f.mz.abs() < 1e-9, "{f:?}");
     }
 
     #[test]
@@ -270,6 +428,7 @@ mod tests {
         for fz in [0.0, -100.0] {
             let f = t.forces(&TireInput { fz, slip_angle: 0.1, slip_ratio: 0.1, camber: 0.0 });
             assert_eq!(f, TireForces::default());
+            assert_eq!(t.pure_aligning(fz, 0.1, 0.0), 0.0);
         }
     }
 
@@ -320,5 +479,49 @@ mod tests {
         };
         assert!(at(deg(4.0), 0.1).fy < at(deg(4.0), 0.0).fy);
         assert!(at(deg(4.0), 0.1).fx < at(0.0, 0.1).fx);
+    }
+
+    #[test]
+    fn aligning_moment_is_restoring_and_odd() {
+        let t = tire();
+        let fz = t.nominal_load;
+        for a in [0.5, 2.0, 4.0] {
+            let mz = t.pure_aligning(fz, deg(a), 0.0);
+            assert!(mz < 0.0, "Mz must oppose positive slip angle, got {mz} at {a} deg");
+            assert!((mz + t.pure_aligning(fz, deg(-a), 0.0)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn initial_aligning_stiffness_is_trail_times_cornering_stiffness() {
+        let t = tire();
+        let fz = t.nominal_load;
+        let h = 1e-7;
+        let slope = (t.pure_aligning(fz, h, 0.0) - t.pure_aligning(fz, -h, 0.0)) / (2.0 * h);
+        let expected = -t.pneumatic_trail(fz, 0.0, 0.0) * t.cornering_stiffness(fz, 0.0);
+        assert!((slope / expected - 1.0).abs() < 1e-5, "slope {slope} vs {expected}");
+    }
+
+    #[test]
+    fn trail_collapses_and_mz_peaks_before_fy() {
+        let t = tire();
+        let fz = t.nominal_load;
+        let t0 = t.pneumatic_trail(fz, 0.0, 0.0);
+        assert!(t0 > 0.01 && t0 < 0.06, "trail at zero slip {t0} m is implausible");
+        assert!(t.pneumatic_trail(fz, deg(8.0), 0.0) < 0.3 * t0);
+
+        let mz_peak = argmax_deg(|a| t.pure_aligning(fz, a, 0.0));
+        let fy_peak = argmax_deg(|a| t.pure_lateral(fz, a, 0.0));
+        assert!(mz_peak < 0.75 * fy_peak, "Mz peak {mz_peak} deg vs Fy peak {fy_peak} deg");
+    }
+
+    #[test]
+    fn longitudinal_slip_unloads_the_steering() {
+        let t = tire();
+        let fz = t.nominal_load;
+        let mz = |kappa: f64| {
+            t.forces(&TireInput { fz, slip_angle: deg(3.0), slip_ratio: kappa, camber: 0.0 }).mz.abs()
+        };
+        assert!(mz(-0.15) < 0.5 * mz(0.0), "heavy braking must lighten the steering");
     }
 }
