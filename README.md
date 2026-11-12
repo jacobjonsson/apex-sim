@@ -11,7 +11,9 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan and
 |---|---|
 | `crates/core` | Fixed-step clock, vector math, telemetry recorder |
 | `crates/tire` | Tire models (Magic Formula baseline, slip relaxation) |
+| `crates/platform` | OS layer (the only crate with `unsafe`): DirectInput, FFB, precise timing |
 | `tools/tire-rig` | Headless tire test rig that writes telemetry CSVs |
+| `tools/ffb-spike` | Wheel/pedal readout and 1 kHz force-feedback loop with timing stats |
 | `data/` | Data-driven definitions (tires; later cars and tracks) |
 | `docs/` | Design docs |
 

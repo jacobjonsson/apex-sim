@@ -7,8 +7,8 @@ First target car: a Formula Ford 1600-class single-seater. Open wheels, no
 wings, so the suspension and tires are exposed. It has a manual H-pattern
 gearbox and modest power, and it's honest to drive.
 
-Target hardware: Simagic direct-drive wheelbase, Simucube/PURE-style load-cell
-pedals, Windows. No VR.
+Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
+1 ms sample period), PurrPRO Formula pedals, Windows. No VR.
 
 ## Phase 0: Foundations ✅ (started)
 - [x] Cargo workspace, lints, release profile tuned for profiling
@@ -32,8 +32,14 @@ pedals, Windows. No VR.
       against published FF1600 data
 
 ## Phase 2: Input and force feedback
-- [ ] DirectInput device enumeration and axes (wheel, pedals)
-- [ ] Constant-force FFB stream at ~1 kHz on a dedicated thread
+- [x] DirectInput device enumeration and axes (wheel, pedals)
+- [x] Constant-force FFB stream at ~1 kHz (spike: `tools/ffb-spike`)
+- [x] Verify on hardware (Alpha EVO, 2026-11-12): force sign correct (positive =
+      +X); 1 kHz loop holds (p99 period 1.3 ms). **`SetParameters` blocks for
+      ~1 ms (one USB frame) whenever the magnitude changes** and costs ~25 us
+      when unchanged (the driver skips duplicates).
+- [ ] Therefore: FFB gets its own thread, paced by the blocking USB write.
+      Physics publishes the latest torque through an atomic, never waits on USB.
 - [ ] Steering column and rack model: rack force from tire Mz and the steering
       geometry, plus column inertia and friction
 - [ ] Latency measurement from input to physics to force

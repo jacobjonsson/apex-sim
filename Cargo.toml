@@ -13,6 +13,8 @@ apex-core = { path = "crates/core" }
 apex-tire = { path = "crates/tire" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
+apex-platform = { path = "crates/platform" }
+windows = "0.62"
 
 [workspace.lints.rust]
 # Unsafe is denied by default. Platform crates (DirectInput FFB, Vulkan) will

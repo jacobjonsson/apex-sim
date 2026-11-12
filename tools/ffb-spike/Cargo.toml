@@ -1,0 +1,18 @@
+[package]
+name = "apex-ffb-spike"
+description = "Force-feedback spike: DirectInput wheel I/O and a 1 kHz FFB loop with timing stats."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ffb-spike"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-platform.workspace = true
+
+[lints]
+workspace = true
