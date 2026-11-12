@@ -38,8 +38,14 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       +X); 1 kHz loop holds (p99 period 1.3 ms). **`SetParameters` blocks for
       ~1 ms (one USB frame) whenever the magnitude changes** and costs ~25 us
       when unchanged (the driver skips duplicates).
-- [ ] Therefore: FFB gets its own thread, paced by the blocking USB write.
-      Physics publishes the latest torque through an atomic, never waits on USB.
+- [x] Therefore: FFB gets its own thread (`apex_platform::ffb`), paced by the
+      blocking USB write. Physics publishes the latest torque through an
+      atomic and never waits on USB. Safety policy on the FFB thread: output
+      cap, ramp-in, zero force if physics stops updating for 50 ms.
+- [x] Verified on hardware (`ffb-spike thread --stall-at 5`): 15001 ticks in
+      15 s, 0 late, 0 errors; force writes only when the value changes
+      (mean 626 us, max 1.13 ms); stale cut-off engaged 50 ms into a 1 s
+      physics hang and recovered cleanly.
 - [ ] Steering column and rack model: rack force from tire Mz and the steering
       geometry, plus column inertia and friction
 - [ ] Latency measurement from input to physics to force

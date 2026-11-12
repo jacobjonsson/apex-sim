@@ -11,4 +11,6 @@ pub mod console;
 #[cfg(windows)]
 pub mod dinput;
 #[cfg(windows)]
+pub mod ffb;
+#[cfg(windows)]
 pub mod timing;

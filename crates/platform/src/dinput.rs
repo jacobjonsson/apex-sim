@@ -302,8 +302,7 @@ impl Device {
         let Some(effect) = &self.effect else {
             return Err(Error::new(DIERR_NOTINITIALIZED, "force effect not started"));
         };
-        let magnitude = (fraction.clamp(-1.0, 1.0) * f64::from(DI_FFNOMINALMAX)).round() as i32;
-        let mut cf = DICONSTANTFORCE { lMagnitude: magnitude };
+        let mut cf = DICONSTANTFORCE { lMagnitude: quantize_force(fraction) };
         let mut eff = effect_params(&mut cf);
         eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
         // SAFETY: `eff` points at `cf`, alive for this call.
@@ -327,6 +326,16 @@ impl Drop for Device {
             let _ = self.dev.Unacquire();
         }
     }
+}
+
+/// The device-level magnitude a force fraction maps to. Two fractions with
+/// the same quantized value are indistinguishable at the wheel, so callers
+/// can skip the (blocking) write. Non-finite input maps to zero.
+pub fn quantize_force(fraction: f64) -> i32 {
+    if !fraction.is_finite() {
+        return 0;
+    }
+    (fraction.clamp(-1.0, 1.0) * f64::from(DI_FFNOMINALMAX)).round() as i32
 }
 
 fn effect_params(cf: &mut DICONSTANTFORCE) -> DIEFFECT {

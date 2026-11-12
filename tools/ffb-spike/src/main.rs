@@ -5,10 +5,12 @@
 //!   ffb-spike axes   <dev> [--seconds N]   live axis readout (wheel, pedals)
 //!   ffb-spike spring <dev> [options]       closed-loop centering spring
 //!   ffb-spike sine   <dev> [options]       open-loop sine torque
+//!   ffb-spike thread [options]             spring via the FFB thread, 360 Hz physics
 //!
 //! Options: --max F (fraction of base torque, default 0.10, capped at 0.50)
 //!          --seconds N (default 15)   --rate HZ (default 1000)
 //!          --hz F (sine frequency, default 1.0)   --invert (flip force sign)
+//!          --stall-at S (thread: simulate a 1 s physics hang at S seconds)
 //!
 //! SAFETY FIRST: direct-drive bases are strong. Hold the wheel, start with the
 //! default --max, and keep hands clear of the spokes. Ctrl+C stops at once and
@@ -32,9 +34,11 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(windows)]
 mod app {
+    use apex_core::clock::FixedStep;
     use apex_core::telemetry::{Channel, Recorder};
     use apex_platform::console;
     use apex_platform::dinput::{AXIS_NAMES, Access, DeviceInfo, DirectInput};
+    use apex_platform::ffb::{FfbConfig, ForceFeedback};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use std::error::Error;
     use std::fs::{self, File};
@@ -62,6 +66,7 @@ mod app {
         rate_hz: u32,
         sine_hz: f64,
         invert: bool,
+        stall_at: Option<f64>,
     }
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
@@ -82,7 +87,8 @@ mod app {
                 let mode = Mode::Sine { hz: opts.sine_hz };
                 ffb(&di, &dev, mode, &opts)
             }
-            other => Err(format!("unknown command {other:?} (list | axes | spring | sine)").into()),
+            "thread" => threaded(&parse_options(rest)?),
+            other => Err(format!("unknown command {other:?} (list | axes | spring | sine | thread)").into()),
         }
     }
 
@@ -94,9 +100,13 @@ mod app {
             .map_err(|_| "device number must be an integer")?;
         let devices = di.devices()?;
         let dev = devices.get(index).cloned().ok_or(format!("no device {index}"))?;
+        Ok((dev, parse_options(&args[1..])?))
+    }
 
-        let mut o = Options { max: 0.10, seconds: 15.0, rate_hz: 1000, sine_hz: 1.0, invert: false };
-        let mut it = args[1..].iter();
+    fn parse_options(args: &[String]) -> AnyResult<Options> {
+        let mut o =
+            Options { max: 0.10, seconds: 15.0, rate_hz: 1000, sine_hz: 1.0, invert: false, stall_at: None };
+        let mut it = args.iter();
         while let Some(flag) = it.next() {
             let mut value = || -> AnyResult<f64> {
                 let v = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -108,6 +118,7 @@ mod app {
                 "--rate" => o.rate_hz = value()? as u32,
                 "--hz" => o.sine_hz = value()?,
                 "--invert" => o.invert = true,
+                "--stall-at" => o.stall_at = Some(value()?),
                 f => return Err(format!("unknown option {f}").into()),
             }
         }
@@ -117,7 +128,7 @@ mod app {
         if !(100..=4000).contains(&o.rate_hz) {
             return Err("--rate must be within 100..=4000 Hz".into());
         }
-        Ok((dev, o))
+        Ok(o)
     }
 
     fn list(di: &DirectInput) -> AnyResult<()> {
@@ -249,8 +260,7 @@ mod app {
                 * o.max
                 * match mode {
                     // Full force at 10% of lock, plus light damping.
-                    Mode::Spring => (-(10.0 * pos).clamp(-1.0, 1.0) - (0.3 * vel).clamp(-0.5, 0.5))
-                        .clamp(-1.0, 1.0),
+                    Mode::Spring => spring(pos, vel),
                     Mode::Sine { hz } => (std::f64::consts::TAU * hz * t).sin(),
                 };
 
@@ -288,6 +298,114 @@ mod app {
         let path = format!("out/ffb-spike/{name}.csv");
         rec.write_csv(BufWriter::new(File::create(&path)?))?;
         println!("\ntelemetry written to {path}");
+        Ok(())
+    }
+
+    /// Centering spring (full force at 10% of lock) with light damping, -1..=1.
+    fn spring(pos: f64, vel: f64) -> f64 {
+        (-(10.0 * pos).clamp(-1.0, 1.0) - (0.3 * vel).clamp(-0.5, 0.5)).clamp(-1.0, 1.0)
+    }
+
+    /// The production shape: physics on this thread at its own rate, the
+    /// wheelbase on the FFB thread at ~1 kHz, connected only by atomics.
+    fn threaded(o: &Options) -> AnyResult<()> {
+        const PHYSICS_HZ: u32 = 360; // deliberately not 1 kHz: the rates are decoupled
+        console::install_ctrl_c_handler()?;
+        let ffb = ForceFeedback::start(FfbConfig { max_output: o.max, ..Default::default() })?;
+        println!(
+            "{} | FFB thread | physics {PHYSICS_HZ} Hz | max {:.0}% | {} s{}",
+            ffb.device_name(),
+            o.max * 100.0,
+            o.seconds,
+            if o.invert { " | inverted" } else { "" }
+        );
+        if let Some(s) = o.stall_at {
+            println!("physics will hang at {s} s for 1 s: the wheel should go limp, then recover");
+        }
+        println!("HOLD THE WHEEL. Force ramps in over 0.5 s. Ctrl+C stops.\n");
+        println!("     t  writes/s  write max  late  stale  errors  position");
+
+        let sign = if o.invert { -1.0 } else { 1.0 };
+        let mut clock = FixedStep::from_rate_hz(PHYSICS_HZ, 8);
+        let dt = clock.dt();
+        let sleeper = PreciseSleeper::new()?;
+        let start = Instant::now();
+        let mut last = start;
+        let mut next_report = 1.0;
+        let mut last_writes = 0;
+        let mut prev_pos: Option<f64> = None;
+        let mut vel = 0.0;
+        let mut stall_announced = false;
+        let mut stop_reason = "completed";
+
+        loop {
+            let now = Instant::now();
+            let t = (now - start).as_secs_f64();
+            if t >= o.seconds {
+                break;
+            }
+            if console::stop_requested() {
+                stop_reason = "Ctrl+C";
+                break;
+            }
+            if !ffb.is_running() {
+                stop_reason = "FFB thread exited";
+                break;
+            }
+
+            let plan = clock.advance(now - last);
+            last = now;
+            let stalled = o.stall_at.is_some_and(|s| t >= s && t < s + 1.0);
+            if stalled && !stall_announced {
+                println!("  -- physics hang: no torque updates for 1 s --");
+                stall_announced = true;
+            }
+            if !stalled {
+                for _ in 0..plan.steps {
+                    let pos = ffb.wheel_position();
+                    let raw_vel = prev_pos.map_or(0.0, |p| (pos - p) / dt);
+                    prev_pos = Some(pos);
+                    vel += (raw_vel - vel) * 0.15; // ~18 ms low-pass at 360 Hz
+                    ffb.set_torque(sign * spring(pos, vel));
+                }
+            }
+
+            let pos = ffb.wheel_position();
+            if pos.abs() > WATCHDOG_POSITION {
+                stop_reason = "watchdog: wheel near full lock (spring sign wrong? try --invert)";
+                break;
+            }
+
+            if t >= next_report {
+                let s = ffb.stats();
+                println!(
+                    "{t:6.1}  {:8}  {:6.0} us  {:4}  {:5}  {:6}  {pos:8.3}",
+                    s.writes - last_writes,
+                    us(s.write_time_max),
+                    s.late_ticks,
+                    s.stale_ticks,
+                    s.errors
+                );
+                last_writes = s.writes;
+                next_report += 1.0;
+            }
+            sleeper.sleep_until(now + Duration::from_millis(1));
+        }
+
+        let s = ffb.stats();
+        let result = ffb.stop();
+        println!("\nstopped: {stop_reason}");
+        println!(
+            "FFB thread: {} ticks, {} writes (mean {:.0} us, max {:.0} us), {} late, {} stale, {} errors",
+            s.ticks,
+            s.writes,
+            if s.writes > 0 { us(s.write_time_total) / s.writes as f64 } else { 0.0 },
+            us(s.write_time_max),
+            s.late_ticks,
+            s.stale_ticks,
+            s.errors
+        );
+        result?;
         Ok(())
     }
 
