@@ -1,0 +1,12 @@
+# PLACEHOLDER: Formula Ford 1600-class front wheel (13x5.5 rim + tire + hub
+# + brake disc). Estimated, not measured.
+
+inertia = 0.5 # kg m^2
+
+# Low-speed carcass damping. The x value is near critical for the spin mode
+# (wheel inertia on the longitudinal carcass spring); y is sized for a
+# ~140 kg corner mass on the lateral carcass spring. Both fade out by
+# low_speed_threshold.
+low_speed_damping_x = 3000.0 # N s/m
+low_speed_damping_y = 6000.0 # N s/m
+low_speed_threshold = 3.0    # m/s

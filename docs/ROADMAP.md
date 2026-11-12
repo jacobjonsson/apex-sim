@@ -25,7 +25,13 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Aligning moment Mz and pneumatic trail, pure and combined slip (MF 5.2)
 - [ ] Steering rack force: both front tires' Mz plus Fy x mechanical trail
       (caster), through kingpin geometry, fed to the FFB thread
-- [ ] Wheel spin dynamics, rolling radius, rolling resistance
+- [x] Wheel spin dynamics (`apex-vehicle::wheel`): carcass-deflection
+      transient slip (well-defined at standstill, load-dependent relaxation
+      lengths), Coulomb brake clamp, loaded/effective rolling radius, rolling
+      resistance. Quarter-car checks: locks in 9 ms, 20 m/s stop in 20.0 m at
+      the tire's sliding mu, held still afterwards; 360 Hz vs 1 kHz within 1 %
+- [ ] Revisit deep-wheelspin slip cap (kappa clamped at 1.5) once the
+      drivetrain limits wheel speed
 - [ ] 6-DOF chassis rigid body
 - [ ] Suspension: double wishbone kinematics, springs, dampers, ARBs
 - [ ] Drivetrain: engine torque map, clutch, gearbox, open/LSD diff

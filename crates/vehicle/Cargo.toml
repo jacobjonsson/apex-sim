@@ -1,0 +1,15 @@
+[package]
+name = "apex-vehicle"
+description = "Vehicle dynamics: wheels, and later chassis, suspension and drivetrain."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+apex-tire.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

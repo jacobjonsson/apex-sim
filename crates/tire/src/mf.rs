@@ -188,6 +188,8 @@ struct LateralEval {
 }
 
 impl MagicFormula {
+    /// Parse a file containing *only* Magic Formula sections. Full tire files
+    /// (with `[structure]`) go through [`crate::Tire::from_toml_str`].
     pub fn from_toml_str(s: &str) -> Result<Self, ParamError> {
         let mf: Self = toml::from_str(s).map_err(ParamError::Parse)?;
         mf.validate()?;
@@ -234,6 +236,18 @@ impl MagicFormula {
         let p = &self.longitudinal;
         let dfz = self.dfz(fz);
         fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).exp()
+    }
+
+    /// Peak (friction-limited) lateral force Dy [N], ignoring shifts.
+    pub fn peak_lateral(&self, fz: f64, gamma: f64) -> f64 {
+        let p = &self.lateral;
+        ((p.pdy1 + p.pdy2 * self.dfz(fz)) * (1.0 - p.pdy3 * gamma * gamma) * fz).max(0.0)
+    }
+
+    /// Peak (friction-limited) longitudinal force Dx [N], ignoring shifts.
+    pub fn peak_longitudinal(&self, fz: f64, gamma: f64) -> f64 {
+        let p = &self.longitudinal;
+        ((p.pdx1 + p.pdx2 * self.dfz(fz)) * (1.0 - p.pdx3 * gamma * gamma) * fz).max(0.0)
     }
 
     fn lateral_eval(&self, fz: f64, alpha: f64, gamma: f64) -> LateralEval {
@@ -395,7 +409,7 @@ mod tests {
     const DATA: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");
 
     fn tire() -> MagicFormula {
-        MagicFormula::from_toml_str(DATA).expect("bundled tire data must parse")
+        crate::Tire::from_toml_str(DATA).expect("bundled tire data must parse").mf
     }
 
     fn deg(d: f64) -> f64 {

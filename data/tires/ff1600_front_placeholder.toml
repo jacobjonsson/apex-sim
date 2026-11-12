@@ -16,6 +16,12 @@
 nominal_load = 1500.0 # N (approx. static corner load incl. driver)
 unloaded_radius = 0.265 # m (13" rim, ~530 mm diameter)
 
+[structure]
+vertical_stiffness = 180000.0             # N/m
+longitudinal_carcass_stiffness = 350000.0 # N/m -> sigma_x ~0.15 m at Fz0
+lateral_carcass_stiffness = 120000.0      # N/m -> sigma_y ~0.35 m at Fz0
+rolling_resistance = 0.012
+
 [lateral]
 pcy1 = 1.40   # shape
 pdy1 = 1.40   # peak friction

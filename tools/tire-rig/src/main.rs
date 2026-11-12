@@ -1,6 +1,6 @@
 //! Headless tire test rig, the software equivalent of a flat-track tire tester.
 //!
-//! Usage: tire-rig [TIRE_TOML] [OUT_DIR]
+//! Usage: tire-rig [TIRE_TOML] [WHEEL_TOML] [OUT_DIR]
 //!
 //! Writes one CSV per test into OUT_DIR (default `out/tire-rig`):
 //!   lateral_sweep.csv       Fy vs slip angle at several loads
@@ -8,10 +8,15 @@
 //!   aligning_sweep.csv      Mz and pneumatic trail vs slip angle
 //!   combined.csv            Fx/Fy vs slip ratio at several slip angles
 //!   transient.csv           step steer at 1 kHz through the relaxation lag
+//!   lockup.csv              quarter car: 20 m/s, brakes locked, to a stop
+//!   launch.csv              quarter car: standing start just under traction limit
 
 use apex_core::clock::FixedStep;
 use apex_core::telemetry::{Channel, Recorder};
-use apex_tire::{MagicFormula, SlipLag, TireInput};
+use apex_tire::{MagicFormula, SlipLag, Tire, TireInput};
+use apex_vehicle::quarter_car::QuarterCar;
+use apex_vehicle::{Wheel, WheelParams};
+use std::sync::Arc;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -19,14 +24,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const DEFAULT_TIRE: &str = "data/tires/ff1600_front_placeholder.toml";
+const DEFAULT_WHEEL: &str = "data/wheels/ff1600_front_placeholder.toml";
 const DEFAULT_OUT: &str = "out/tire-rig";
+/// FF1600 with driver, per corner [kg].
+const CORNER_MASS: f64 = 140.0;
 const LOAD_FACTORS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
+    let wheel_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_WHEEL.into()));
     let out_dir = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_OUT.into()));
-    match run(&tire_path, &out_dir) {
+    match run(&tire_path, &wheel_path, &out_dir) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("tire-rig: {e}");
@@ -35,10 +44,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(tire_path: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let text = fs::read_to_string(tire_path)
-        .map_err(|e| format!("reading {}: {e}", tire_path.display()))?;
-    let tire = MagicFormula::from_toml_str(&text)?;
+fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()));
+    let full_tire = Arc::new(Tire::from_toml_str(&read(tire_path)?)?);
+    let wheel_params = WheelParams::from_toml_str(&read(wheel_path)?)?;
+    let tire = full_tire.mf.clone();
     fs::create_dir_all(out_dir)?;
     println!("tire: {}  (Fz0 = {} N)\n", tire_path.display(), tire.nominal_load);
 
@@ -48,6 +58,10 @@ fn run(tire_path: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     save(&aligning_sweep(&tire, &loads), out_dir, "aligning_sweep.csv")?;
     save(&combined(&tire), out_dir, "combined.csv")?;
     save(&transient(&tire), out_dir, "transient.csv")?;
+
+    let new_car = |vx| QuarterCar::new(Wheel::new(Arc::clone(&full_tire), wheel_params.clone()), CORNER_MASS, vx);
+    save(&lockup(new_car(20.0)), out_dir, "lockup.csv")?;
+    save(&launch(new_car(0.0)), out_dir, "launch.csv")?;
 
     println!("\nwrote CSVs to {}", out_dir.display());
     Ok(())
@@ -157,6 +171,79 @@ fn combined(tire: &MagicFormula) -> Recorder {
         }
         rec.record(&row);
     }
+    rec
+}
+
+fn quarter_car_channels() -> Vec<Channel> {
+    vec![
+        Channel::new("time", "s"),
+        Channel::new("speed", "m/s"),
+        Channel::new("wheel_speed", "m/s"),
+        Channel::new("slip_ratio", "-"),
+        Channel::new("fx", "N"),
+        Channel::new("accel", "g"),
+    ]
+}
+
+/// Runs the quarter car at 1 kHz for `seconds` with fixed torques.
+fn run_quarter_car(mut car: QuarterCar, drive: f64, brake: f64, seconds: f64) -> Recorder {
+    let dt = FixedStep::from_rate_hz(1000, 1).dt();
+    let steps = (seconds / dt).round() as usize;
+    let mut rec = Recorder::with_capacity(quarter_car_channels(), steps);
+    for i in 0..steps {
+        let out = car.step(drive, brake, dt);
+        rec.record(&[
+            (i + 1) as f64 * dt,
+            car.vx,
+            car.wheel.omega() * out.effective_radius,
+            out.slip_ratio,
+            out.forces.fx,
+            out.forces.fx / car.mass / 9.81,
+        ]);
+    }
+    rec
+}
+
+/// Index of the first row where `pred` holds for channel `ch`.
+fn first_row(rec: &Recorder, ch: &str, pred: impl Fn(f64) -> bool) -> Option<usize> {
+    rec.column(rec.channel_index(ch).expect("channel exists")).position(pred)
+}
+
+fn lockup(car: QuarterCar) -> Recorder {
+    const BRAKE: f64 = 5000.0; // N m, far beyond what the tire can react
+    let rec = run_quarter_car(car, 0.0, BRAKE, 4.0);
+    let time = |i: usize| rec.row(i)[0];
+    let lock = first_row(&rec, "wheel_speed", |w| w == 0.0);
+    let stop = first_row(&rec, "speed", |v| v <= 0.0);
+    let dt = time(0);
+    let distance: f64 = rec.column(1).take(stop.unwrap_or(rec.rows())).map(|v| v.max(0.0) * dt).sum();
+    let tail_max = rec.column(1).skip(rec.rows() - 1000).map(f64::abs).fold(0.0, f64::max);
+    println!(
+        "lock-up from 20 m/s: wheel locked after {:.0} ms, stopped after {:.2} s in {distance:.1} m, \
+         residual motion in last 1 s {:.1} mm/s",
+        lock.map_or(f64::NAN, |i| time(i) * 1e3),
+        stop.map_or(f64::NAN, time),
+        tail_max * 1e3
+    );
+    rec
+}
+
+fn launch(car: QuarterCar) -> Recorder {
+    // Just under the traction limit (~515 N m for this load). Excess torque
+    // with no engine to limit it just spins the wheel up without bound; that
+    // case is covered by the wheel tests and comes back with the drivetrain.
+    const DRIVE: f64 = 450.0;
+    let rec = run_quarter_car(car, DRIVE, 0.0, 2.0);
+    let at = |t: f64| rec.row(((t / rec.row(0)[0]).round() as usize).min(rec.rows()) - 1).to_vec();
+    let peak_g = rec.column(5).fold(0.0, f64::max);
+    for t in [0.5, 1.0, 2.0] {
+        let r = at(t);
+        println!(
+            "launch t={t:.1} s: speed {:5.2} m/s, wheel {:5.2} m/s, slip {:.2}, accel {:.2} g",
+            r[1], r[2], r[3], r[5]
+        );
+    }
+    println!("launch peak accel {peak_g:.3} g");
     rec
 }
 

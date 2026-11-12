@@ -35,6 +35,16 @@ version = "0.1.0"
 dependencies = [
  "apex-core",
  "apex-tire",
+ "apex-vehicle",
+]
+
+[[package]]
+name = "apex-vehicle"
+version = "0.1.0"
+dependencies = [
+ "apex-tire",
+ "serde",
+ "toml",
 ]
 
 [[package]]

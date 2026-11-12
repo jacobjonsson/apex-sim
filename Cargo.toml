@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 apex-core = { path = "crates/core" }
 apex-tire = { path = "crates/tire" }
+apex-vehicle = { path = "crates/vehicle" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 apex-platform = { path = "crates/platform" }
