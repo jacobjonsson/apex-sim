@@ -1,0 +1,8 @@
+# PLACEHOLDER: Formula Ford 1600-class rear wheel (wider rim, driveshaft
+# stub and CV joint included). Driveline inertia comes with the drivetrain.
+
+inertia = 0.6 # kg m^2
+
+low_speed_damping_x = 3000.0 # N s/m
+low_speed_damping_y = 6000.0 # N s/m
+low_speed_threshold = 3.0    # m/s

@@ -16,6 +16,13 @@ pub struct Structure {
     pub lateral_carcass_stiffness: f64,
     /// Rolling resistance coefficient [-] (resisting moment / (Fz * R_loaded)).
     pub rolling_resistance: f64,
+    /// Torsional stiffness of the contact patch about the vertical [N m/rad].
+    pub torsional_stiffness: f64,
+    /// Torsional damping of the contact patch [N m s/rad].
+    pub torsional_damping: f64,
+    /// Equivalent contact-patch radius for bore (twisting) friction [m]:
+    /// the patch can resist at most (2/3) mu Fz r before it spins on the spot.
+    pub patch_radius: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +56,9 @@ impl Tire {
             (s.longitudinal_carcass_stiffness > 0.0, "structure.longitudinal_carcass_stiffness must be > 0"),
             (s.lateral_carcass_stiffness > 0.0, "structure.lateral_carcass_stiffness must be > 0"),
             (s.rolling_resistance >= 0.0, "structure.rolling_resistance must be >= 0"),
+            (s.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
+            (s.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
+            (s.patch_radius > 0.0, "structure.patch_radius must be > 0"),
         ];
         for (ok, msg) in checks {
             if !ok {
@@ -76,6 +86,32 @@ impl Tire {
     /// stiffness, so it grows with load the way real tires do.
     pub fn relaxation_length_x(&self, fz: f64) -> f64 {
         (self.mf.slip_stiffness(fz) / self.structure.longitudinal_carcass_stiffness).max(MIN_RELAXATION_LENGTH)
+    }
+
+    /// Half the contact-patch length [m], from the geometry of a circle
+    /// pressed flat by the radial deflection: a = sqrt(R0 * deflection).
+    pub fn contact_half_length(&self, fz: f64) -> f64 {
+        let r0 = self.mf.unloaded_radius;
+        (r0 * (r0 - self.loaded_radius(fz))).max(0.0).sqrt()
+    }
+
+    /// Rolling distance over which contact-patch twist relaxes [m].
+    ///
+    /// Chosen so the steady moment from turn slip (the wheel heading rotating
+    /// while rolling, as in any corner) matches brush theory: moment per unit
+    /// path curvature = Ky a^2 / 3. With twist stiffness k and relaxation
+    /// length s, the model's steady moment per curvature is k s, hence
+    /// s = Ky a^2 / (3 k). That is a couple of centimetres: parking effort
+    /// fades within a few cm of rolling and is negligible at speed.
+    pub fn twist_relaxation_length(&self, fz: f64, camber: f64) -> f64 {
+        let a = self.contact_half_length(fz);
+        (self.mf.cornering_stiffness(fz, camber) * a * a / (3.0 * self.structure.torsional_stiffness)).max(1e-4)
+    }
+
+    /// Largest moment the contact patch can resist about the vertical before
+    /// it slides in rotation (bore torque) [N m]: (2/3) mu Fz r for a disc.
+    pub fn max_bore_torque(&self, fz: f64, camber: f64) -> f64 {
+        2.0 / 3.0 * self.mf.peak_lateral(fz, camber) * self.structure.patch_radius
     }
 
     /// Lateral relaxation length [m].

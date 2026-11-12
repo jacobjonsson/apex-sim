@@ -21,6 +21,9 @@ vertical_stiffness = 180000.0             # N/m
 longitudinal_carcass_stiffness = 350000.0 # N/m -> sigma_x ~0.15 m at Fz0
 lateral_carcass_stiffness = 120000.0      # N/m -> sigma_y ~0.35 m at Fz0
 rolling_resistance = 0.012
+torsional_stiffness = 1500.0  # N m/rad, contact patch twist
+torsional_damping = 50.0      # N m s/rad
+patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
 
 [lateral]
 pcy1 = 1.40   # shape

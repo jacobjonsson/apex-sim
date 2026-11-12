@@ -15,6 +15,7 @@ apex-vehicle = { path = "crates/vehicle" }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 apex-platform = { path = "crates/platform" }
+apex-render = { path = "crates/render" }
 windows = "0.62"
 
 [workspace.lints.rust]

@@ -52,6 +52,8 @@ pub struct FfbConfig {
     pub ramp_in: Duration,
     /// Tick rate when the force is unchanged (writes self-pace at ~1 kHz).
     pub rate_hz: u32,
+    /// Virtual end stop, rendered on this thread (see [`SoftLock`]).
+    pub soft_lock: Option<SoftLock>,
 }
 
 impl Default for FfbConfig {
@@ -62,7 +64,52 @@ impl Default for FfbConfig {
             stale_timeout: Duration::from_millis(50),
             ramp_in: Duration::from_millis(500),
             rate_hz: 1000,
+            soft_lock: None,
         }
+    }
+}
+
+/// A virtual end stop at the car's steering lock.
+///
+/// It is rendered on the FFB thread, from the freshest wheel position, because
+/// a stiff wall is a stability problem: with loop delay `T`, a wall of
+/// stiffness `K` needs damping above roughly `K * T / 2` or it bounces
+/// (Colgate & Schenkel's passivity condition for sampled virtual walls).
+/// Computed here, T is about one tick; computed in physics, it was several ms
+/// plus a velocity filter, and the wall chattered at ~10 Hz.
+///
+/// Units are the wheel axis (-1..=1 of full rotation) and output fractions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoftLock {
+    /// Axis position where the stop begins (0..1).
+    pub position: f64,
+    /// Output per axis unit beyond `position` (saturates at 1).
+    pub stiffness: f64,
+    /// Output per axis unit/s of wheel speed, applied inside the stop.
+    pub damping: f64,
+}
+
+impl SoftLock {
+    /// A stop at `lock` of `half_rotation` (same angle units), reaching full
+    /// force `ramp` beyond it, damped well inside the passivity limit.
+    pub fn new(lock: f64, half_rotation: f64, ramp: f64) -> Self {
+        let position = (lock / half_rotation).clamp(0.0, 1.0);
+        let stiffness = half_rotation / ramp;
+        // Damping time constant 40 ms: about critically damped (zeta ~0.7)
+        // for a hands-off rim on a ~12 N m base, and ~20x the passivity
+        // minimum (stiffness * delay / 2 with ~4 ms effective delay).
+        let damping = 0.04 * stiffness;
+        Self { position, stiffness, damping }
+    }
+
+    /// Output contribution at axis `pos` moving at `vel` (axis units/s).
+    pub fn force(&self, pos: f64, vel: f64) -> f64 {
+        let excess = pos.abs() - self.position;
+        if excess <= 0.0 {
+            return 0.0;
+        }
+        let spring = -pos.signum() * (self.stiffness * excess).min(1.0);
+        (spring - self.damping * vel).clamp(-1.0, 1.0)
     }
 }
 
@@ -119,6 +166,8 @@ struct Shared {
     /// ns since `epoch` of the last `set_torque`, or NEVER.
     target_time_ns: AtomicU64,
     position: AtomicF64,
+    /// Bit i set = button i pressed: low and high 64 of 128 buttons.
+    buttons: [AtomicU64; 2],
     stop: AtomicBool,
     ticks: AtomicU64,
     writes: AtomicU64,
@@ -159,6 +208,7 @@ impl ForceFeedback {
             target: AtomicF64::default(),
             target_time_ns: AtomicU64::new(NEVER),
             position: AtomicF64::default(),
+            buttons: [AtomicU64::new(0), AtomicU64::new(0)],
             stop: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -200,6 +250,13 @@ impl ForceFeedback {
     /// Latest steering axis reading (-1..=1 of full lock), at most ~1 ms old.
     pub fn wheel_position(&self) -> f64 {
         self.shared.position.load()
+    }
+
+    /// Buttons on the force-feedback device (rim buttons on most bases):
+    /// bit i set = button i held. At most ~1 ms old.
+    pub fn wheel_buttons(&self) -> u128 {
+        let [lo, hi] = &self.shared.buttons;
+        u128::from(lo.load(Ordering::Acquire)) | (u128::from(hi.load(Ordering::Acquire)) << 64)
     }
 
     pub fn stats(&self) -> FfbStats {
@@ -248,13 +305,17 @@ fn policy(target: f64, target_age: Option<Duration>, running_for: Duration, cfg:
     if stale || !target.is_finite() {
         return (0.0, stale);
     }
-    let ramp = if cfg.ramp_in.is_zero() {
-        1.0
-    } else {
-        (running_for.as_secs_f64() / cfg.ramp_in.as_secs_f64()).min(1.0)
-    };
-    (target.clamp(-1.0, 1.0) * cfg.max_output * ramp, false)
+    (target.clamp(-1.0, 1.0) * cfg.max_output * ramp(running_for, cfg), false)
 }
+
+/// 0 -> 1 over `cfg.ramp_in` after start.
+fn ramp(running_for: Duration, cfg: &FfbConfig) -> f64 {
+    if cfg.ramp_in.is_zero() { 1.0 } else { (running_for.as_secs_f64() / cfg.ramp_in.as_secs_f64()).min(1.0) }
+}
+
+/// Wheel-speed low-pass time constant for soft-lock damping [s]. Short: every
+/// ms of filter delay eats into the wall's stability margin.
+const VELOCITY_FILTER_TAU: f64 = 0.003;
 
 fn select(di: &DirectInput, selector: &DeviceSelector) -> Result<DeviceInfo, FfbError> {
     let devices = di.devices()?;
@@ -295,6 +356,8 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
     let mut deadline = start;
     let mut last_sent: Option<i32> = None;
     let mut consecutive_errors = 0u32;
+    let mut last_position: Option<(Instant, f64)> = None;
+    let mut velocity = 0.0; // axis units/s, low-passed
 
     let result = loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -306,15 +369,35 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
 
         let mut ok = true;
         match dev.poll() {
-            Ok(state) => shared.position.store(state.axes[0]),
+            Ok(state) => {
+                let now = Instant::now();
+                let pos = state.axes[0];
+                if let Some((t, p)) = last_position {
+                    let dt = (now - t).as_secs_f64();
+                    if dt > 0.0 {
+                        velocity += ((pos - p) / dt - velocity) * (1.0 - (-dt / VELOCITY_FILTER_TAU).exp());
+                    }
+                }
+                last_position = Some((now, pos));
+                shared.position.store(pos);
+                let mask = state.button_mask();
+                shared.buttons[0].store(mask as u64, Ordering::Release);
+                shared.buttons[1].store((mask >> 64) as u64, Ordering::Release);
+            }
             Err(_) => ok = false,
         }
 
         let t_ns = shared.target_time_ns.load(Ordering::Acquire);
         let age = (t_ns != NEVER).then(|| Duration::from_nanos(shared.now_ns().saturating_sub(t_ns)));
-        let (output, stale) = policy(shared.target.load(), age, start.elapsed(), &cfg);
+        let (mut output, stale) = policy(shared.target.load(), age, start.elapsed(), &cfg);
         if stale {
             shared.stale.fetch_add(1, Ordering::Relaxed);
+        }
+        // The end stop is local and safe on its own, so it stays active even
+        // when physics is stale; the output cap still applies.
+        if let (Some(lock), Some((_, pos))) = (cfg.soft_lock, last_position) {
+            output += lock.force(pos, velocity) * ramp(start.elapsed(), &cfg);
+            output = output.clamp(-cfg.max_output, cfg.max_output);
         }
 
         let q = dinput::quantize_force(output);
@@ -383,6 +466,57 @@ mod tests {
     fn stale_or_missing_target_is_zero() {
         assert_eq!(policy(1.0, None, 10 * 500 * MS, &cfg()), (0.0, true));
         assert_eq!(policy(1.0, Some(51 * MS), 10 * 500 * MS, &cfg()), (0.0, true));
+    }
+
+    #[test]
+    fn soft_lock_pushes_back_only_past_the_lock() {
+        let lock = SoftLock::new(200.0, 450.0, 10.0);
+        let at = |deg: f64| lock.force(deg / 450.0, 0.0);
+        assert_eq!(at(150.0), 0.0);
+        assert!(at(205.0) < -0.4 && at(205.0) > -0.6, "half force 5 deg in: {}", at(205.0));
+        assert_eq!(at(230.0), -1.0);
+        assert_eq!(at(-230.0), 1.0);
+        // Damping opposes motion inside the stop.
+        assert!(lock.force(205.0 / 450.0, 1.0) < at(205.0));
+    }
+
+    /// Rim (0.05 kg m^2) on a 12 N m base hits the stop at 3 rad/s while a
+    /// steady 2 N m (car torque, a hand) keeps pushing it into the stop, as in
+    /// the logged session. The controller samples at 1 kHz and its output
+    /// lands `delay_ms` later.
+    /// Returns how many times the wheel reverses direction after contact.
+    fn bounces(lock: SoftLock, delay_ms: usize, velocity_tau: f64) -> usize {
+        let (inertia, torque, half_rot) = (0.05, 12.0, 450f64.to_radians());
+        let (mut angle, mut speed) = (lock.position * half_rot - 0.01, 3.0);
+        let mut pipeline = vec![0.0; delay_ms + 1];
+        let (mut filtered, mut last_pos) = (0.0, angle / half_rot);
+        let mut reversals = 0;
+        let mut last_sign = 1.0;
+        for ms in 0..2000 {
+            let pos = angle / half_rot;
+            filtered += ((pos - last_pos) / 1e-3 - filtered) * (1.0 - (-1e-3 / velocity_tau).exp());
+            last_pos = pos;
+            pipeline.push(lock.force(pos, filtered));
+            let applied = pipeline[ms] * torque + 2.0;
+            for _ in 0..10 {
+                speed += applied / inertia * 1e-4;
+                angle += speed * 1e-4;
+            }
+            if speed.abs() > 0.05 && speed.signum() != last_sign {
+                reversals += 1;
+                last_sign = speed.signum();
+            }
+        }
+        reversals
+    }
+
+    #[test]
+    fn soft_lock_settles_where_the_old_one_chattered() {
+        let old = SoftLock { position: 200.0 / 450.0, stiffness: 450.0 / 5.0, damping: 0.0 };
+        assert!(bounces(old, 12, 0.010) >= 5, "old wall should chatter");
+        let new = SoftLock::new(200.0, 450.0, 10.0);
+        let n = bounces(new, 2, VELOCITY_FILTER_TAU);
+        assert!(n <= 1, "new wall reversed {n} times");
     }
 
     #[test]

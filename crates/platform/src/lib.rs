@@ -14,3 +14,5 @@ pub mod dinput;
 pub mod ffb;
 #[cfg(windows)]
 pub mod timing;
+#[cfg(windows)]
+pub mod window;

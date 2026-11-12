@@ -24,7 +24,9 @@ pub type Result<T> = windows::core::Result<T>;
 /// Axis values are normalised to this range on the device (-MAX..=MAX).
 const AXIS_MAX: i32 = 32767;
 const AXIS_COUNT: usize = 8;
-const BUTTON_COUNT: usize = 32;
+/// DirectInput's maximum (DIJOYSTATE2). Wheelbases expose many: the Alpha
+/// EVO reports 116, and paddles are not necessarily among the first 32.
+pub const BUTTON_COUNT: usize = 128;
 /// Required by the DirectInput data format API and absent from the crate.
 const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 
@@ -37,24 +39,43 @@ fn diprop(id: usize) -> *const GUID {
 const DIPROP_RANGE_ID: usize = 4;
 const DIPROP_AUTOCENTER_ID: usize = 9;
 
-/// Our device data format: 8 axes then 32 buttons. Layout must match the
+/// Our device data format: 8 axes then 128 buttons. Layout must match the
 /// object table built in [`set_data_format`].
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct RawState {
     axes: [i32; AXIS_COUNT],
     buttons: [u8; BUTTON_COUNT],
+}
+
+impl Default for RawState {
+    fn default() -> Self {
+        Self { axes: [0; AXIS_COUNT], buttons: [0; BUTTON_COUNT] }
+    }
 }
 
 /// Names of the 8 axis slots, in data-format order.
 pub const AXIS_NAMES: [&str; AXIS_COUNT] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
 
 /// One sample of device input.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputState {
     /// Normalised -1..=1. Axes the device does not have read 0.
     pub axes: [f64; AXIS_COUNT],
     pub buttons: [bool; BUTTON_COUNT],
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self { axes: [0.0; AXIS_COUNT], buttons: [false; BUTTON_COUNT] }
+    }
+}
+
+impl InputState {
+    /// Buttons as a bit mask: bit i set = button i held.
+    pub fn button_mask(&self) -> u128 {
+        self.buttons.iter().enumerate().fold(0u128, |m, (i, &b)| m | (u128::from(b) << i))
+    }
 }
 
 #[derive(Debug, Clone)]

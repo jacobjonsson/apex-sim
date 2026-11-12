@@ -1,0 +1,233 @@
+//! The proving ground and the car's bodywork, as boxes for the first renderer.
+
+use apex_core::math::{Quat, Vec3};
+use apex_render::{BoxInstance, Camera};
+use apex_vehicle::car::{FL, FR};
+use apex_vehicle::{Car, CarDefinition, CarOutput};
+use std::f64::consts::TAU;
+
+/// What the render thread needs from physics each frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Snapshot {
+    pub position: Vec3,
+    pub orientation: Quat,
+    /// Road-wheel steer angles, front left and right [rad].
+    pub steer: [f64; 2],
+    pub rpm: f64,
+    /// 0 = neutral / shifting.
+    pub gear: usize,
+    pub rev_limit: f64,
+}
+
+impl Snapshot {
+    pub fn of(car: &Car, out: &CarOutput) -> Self {
+        Self {
+            position: car.position,
+            orientation: car.orientation,
+            steer: [out.corners[FL].steer_angle, out.corners[FR].steer_angle],
+            rpm: out.drivetrain.rpm,
+            gear: out.drivetrain.gear,
+            rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
+        }
+    }
+}
+
+const CONE: [f32; 3] = [0.9, 0.25, 0.02];
+const WHITE: [f32; 3] = [0.8, 0.8, 0.8];
+const TOWER: [f32; 3] = [0.25, 0.25, 0.28];
+const BODY: [f32; 3] = [0.02, 0.06, 0.25];
+const TIRE: [f32; 3] = [0.02, 0.02, 0.02];
+const HOOP: [f32; 3] = [0.3, 0.3, 0.3];
+
+fn cone(x: f64, y: f64) -> BoxInstance {
+    BoxInstance {
+        center: Vec3::new(x, y, 0.25),
+        orientation: Quat::IDENTITY,
+        size: Vec3::new(0.3, 0.3, 0.5),
+        color: CONE,
+    }
+}
+
+/// Static scenery: a cone-lined straight, a skidpad circle, a slalom, a
+/// start line, and distant towers for a horizon reference.
+pub fn track() -> Vec<BoxInstance> {
+    let mut b = Vec::new();
+    // 2 km straight, 14 m wide, cones every 25 m.
+    for i in 0..=80 {
+        let x = -50.0 + 25.0 * f64::from(i);
+        b.push(cone(x, 7.0));
+        b.push(cone(x, -7.0));
+    }
+    // Start line.
+    b.push(BoxInstance {
+        center: Vec3::new(0.0, 0.0, 0.005),
+        orientation: Quat::IDENTITY,
+        size: Vec3::new(0.5, 14.0, 0.01),
+        color: WHITE,
+    });
+    // Skidpad: 40 m radius circle to the left of the straight.
+    let (cx, cy, r) = (150.0, 60.0, 40.0);
+    for i in 0..48 {
+        let a = TAU * f64::from(i) / 48.0;
+        b.push(cone(cx + r * a.cos(), cy + r * a.sin()));
+    }
+    // Slalom to the right: cones every 18 m.
+    for i in 0..15 {
+        b.push(cone(40.0 + 18.0 * f64::from(i), -40.0));
+    }
+    // Towers on a 1.2 km ring: something to judge yaw against at speed.
+    for i in 0..24 {
+        let a = TAU * f64::from(i) / 24.0;
+        let h = 30.0 + 50.0 * (0.5 + 0.5 * (3.0 * a).sin());
+        b.push(BoxInstance {
+            center: Vec3::new(600.0 + 1200.0 * a.cos(), 1200.0 * a.sin(), 0.5 * h),
+            orientation: Quat::from_axis_angle(Vec3::Z, a),
+            size: Vec3::new(25.0, 25.0, h),
+            color: TOWER,
+        });
+    }
+    b
+}
+
+/// Body-frame geometry of the car, derived from its definition.
+#[derive(Debug, Clone, Copy)]
+pub struct CarShape {
+    front_axle: f64,
+    rear_axle: f64,
+    track_front: f64,
+    track_rear: f64,
+    cg_height: f64,
+    wheel_radius: f64,
+}
+
+impl CarShape {
+    pub fn new(def: &CarDefinition) -> Self {
+        let p = &def.params;
+        Self {
+            front_axle: p.geometry.wheelbase * (1.0 - p.mass.weight_front),
+            rear_axle: -p.geometry.wheelbase * p.mass.weight_front,
+            track_front: p.geometry.track_front,
+            track_rear: p.geometry.track_rear,
+            cg_height: p.mass.cg_height,
+            wheel_radius: def.front_tire.mf.unloaded_radius,
+        }
+    }
+
+    /// Bodywork and wheels as world-space boxes.
+    pub fn boxes(&self, s: &Snapshot) -> Vec<BoxInstance> {
+        let q = s.orientation;
+        // `z` below is height above the ground at design ride height.
+        let at = |x: f64, y: f64, z: f64| s.position + q.rotate(Vec3::new(x, y, z - self.cg_height));
+        let body = |x: f64, z: f64, size: Vec3, color| BoxInstance { center: at(x, 0.0, z), orientation: q, size, color };
+        let mut b = vec![
+            body(-0.5, 0.30, Vec3::new(1.9, 0.70, 0.50), BODY), // cockpit + engine
+            body(1.2, 0.25, Vec3::new(1.5, 0.40, 0.34), BODY),  // nose
+            body(-0.75, 0.75, Vec3::new(0.08, 0.45, 0.45), HOOP), // roll hoop
+        ];
+        let r = self.wheel_radius;
+        let wheels = [
+            (self.front_axle, 0.5 * self.track_front, s.steer[0]),
+            (self.front_axle, -0.5 * self.track_front, s.steer[1]),
+            (self.rear_axle, 0.5 * self.track_rear, 0.0),
+            (self.rear_axle, -0.5 * self.track_rear, 0.0),
+        ];
+        for (x, y, steer) in wheels {
+            b.push(BoxInstance {
+                center: at(x, y, r),
+                orientation: q * Quat::from_axis_angle(Vec3::Z, steer),
+                size: Vec3::new(2.0 * r, 0.22, 2.0 * r),
+                color: TIRE,
+            });
+        }
+        b
+    }
+
+    /// Driver's eye: just behind the CG, ~0.85 m above the ground.
+    pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
+        Camera {
+            position: s.position + s.orientation.rotate(Vec3::new(-0.35, 0.0, 0.85 - self.cg_height)),
+            orientation: s.orientation,
+            vertical_fov,
+        }
+    }
+
+    /// Behind and above, following heading only (no roll/pitch), so you can
+    /// see what the car is doing.
+    pub fn chase_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
+        let fwd = s.orientation.rotate(Vec3::X);
+        let yaw = fwd.y.atan2(fwd.x);
+        let heading = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        Camera {
+            position: s.position - heading * 6.5 + Vec3::Z * 2.3,
+            orientation: Quat::from_axis_angle(Vec3::Z, yaw) * Quat::from_axis_angle(Vec3::Y, 0.18),
+            vertical_fov,
+        }
+    }
+}
+
+/// Seven-segment patterns (a b c d e f g) for 0-9; index 10 is "-".
+const SEGMENTS: [[bool; 7]; 11] = [
+    [true, true, true, true, true, true, false],
+    [false, true, true, false, false, false, false],
+    [true, true, false, true, true, false, true],
+    [true, true, true, true, false, false, true],
+    [false, true, true, false, false, true, true],
+    [true, false, true, true, false, true, true],
+    [true, false, true, true, true, true, true],
+    [true, true, true, false, false, false, false],
+    [true, true, true, true, true, true, true],
+    [true, true, true, true, false, true, true],
+    [false, false, false, false, false, false, true],
+];
+
+const LIGHT_OFF: [f32; 3] = [0.03, 0.03, 0.03];
+const PANEL: [f32; 3] = [0.01, 0.01, 0.012];
+
+impl CarShape {
+    /// A small dash in front of the driver: ten rev lights (green, yellow,
+    /// red, all lit at the limiter) over a seven-segment gear digit.
+    pub fn dash(&self, s: &Snapshot) -> Vec<BoxInstance> {
+        let q = s.orientation;
+        // Dash plane ~0.7 m ahead of the eye, facing the driver; y is left.
+        // Above the cockpit bodywork (top at 0.55 m) and below the sightline.
+        let (x, z_lights, z_digit) = (0.40, 0.705, 0.645);
+        let at = |y: f64, z: f64| s.position + q.rotate(Vec3::new(x, y, z - self.cg_height));
+        let b = |y: f64, z: f64, size: Vec3, color| BoxInstance { center: at(y, z), orientation: q, size, color };
+
+        let mut out = vec![b(0.0, 0.67, Vec3::new(0.004, 0.25, 0.115), PANEL)];
+        let shift_light_start = s.rev_limit - 2200.0;
+        for i in 0..10 {
+            let threshold = shift_light_start + 2000.0 * f64::from(i) / 9.0;
+            let lit = s.rpm >= threshold || s.rpm >= s.rev_limit - 50.0;
+            let color = match (lit, i) {
+                (false, _) => LIGHT_OFF,
+                (true, 0..=3) => [0.05, 0.9, 0.1],
+                (true, 4..=6) => [1.0, 0.75, 0.0],
+                (true, _) => [1.0, 0.05, 0.02],
+            };
+            // Left to right as the driver sees it: +y is left.
+            let y = 0.099 - 0.022 * f64::from(i);
+            out.push(b(y, z_lights, Vec3::new(0.006, 0.016, 0.016), color));
+        }
+
+        let pattern = SEGMENTS[if s.gear == 0 { 10 } else { s.gear.min(9) }];
+        let (w, h, t) = (0.026, 0.024, 0.006); // half-height h per stroke
+        let horizontal = Vec3::new(0.006, w, t);
+        let vertical = Vec3::new(0.006, t, h);
+        // (y, z, size) for segments a..g; driver's right is -y.
+        let segs = [
+            (0.0, h, horizontal),
+            (-w / 2.0, h / 2.0, vertical),
+            (-w / 2.0, -h / 2.0, vertical),
+            (0.0, -h, horizontal),
+            (w / 2.0, -h / 2.0, vertical),
+            (w / 2.0, h / 2.0, vertical),
+            (0.0, 0.0, horizontal),
+        ];
+        for (on, (y, dz, size)) in pattern.iter().zip(segs) {
+            let color = if *on { [1.0, 0.95, 0.85] } else { LIGHT_OFF };
+            out.push(b(y, z_digit + dz, size, color));
+        }
+        out
+    }
+}

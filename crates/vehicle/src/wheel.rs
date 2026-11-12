@@ -43,11 +43,22 @@ use std::sync::Arc;
 /// zero wheel speed (avoids a sign discontinuity at rest).
 const ROLLING_RESISTANCE_SMOOTHING: f64 = 0.1;
 
-/// Transient slip caps: far past the force peak, where the contact patch is
-/// fully sliding. Known simplification: in deep wheelspin (true kappa > 1.5)
-/// the force is evaluated at 1.5, a few percent off the MF sliding value.
+/// Transient slip caps at speed: far past the force peak, where the contact
+/// patch is fully sliding. Known simplification: in deep wheelspin (true
+/// kappa > 1.5) the force is evaluated at 1.5, a few percent off the MF
+/// sliding value.
 const MAX_SLIP_RATIO: f64 = 1.5;
 const MAX_SLIP_ANGLE: f64 = 80.0 * PI / 180.0;
+
+/// At standstill nothing relaxes the carcass, so its deflection must be
+/// limited by friction instead: past full sliding the patch slips rather than
+/// deflecting further. Brush theory puts full sliding at 3 x (peak force /
+/// carcass stiffness). Without this, a low-speed spin wound the carcass up by
+/// metres and released it seconds later as a jolt (seen on hardware).
+const STANDSTILL_SLIDING_FACTOR: f64 = 3.0;
+
+/// Time constant smoothing the contact-patch twist rate [s].
+const TWIST_RATE_FILTER: f64 = 0.005;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +102,9 @@ pub struct WheelInput {
     pub drive_torque: f64,
     /// Brake torque capacity [N m], >= 0. Always opposes rotation.
     pub brake_torque: f64,
+    /// Rotation rate of the wheel heading about the vertical [rad/s]: body
+    /// yaw rate plus steering rate. Twists the contact patch (bore torque).
+    pub yaw_rate: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -103,6 +117,8 @@ pub struct WheelOutput {
     pub slip_angle: f64,
     pub loaded_radius: f64,
     pub effective_radius: f64,
+    /// Contact-patch twist moment included in `forces.mz` [N m].
+    pub bore_torque: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -115,11 +131,15 @@ pub struct Wheel {
     deflection_x: f64,
     /// Lateral carcass deflection [m].
     deflection_y: f64,
+    /// Contact-patch twist relative to the rim [rad].
+    twist: f64,
+    /// Low-passed twist rate for the patch damper [rad/s].
+    twist_rate: f64,
 }
 
 impl Wheel {
     pub fn new(tire: Arc<Tire>, params: WheelParams) -> Self {
-        Self { tire, params, omega: 0.0, deflection_x: 0.0, deflection_y: 0.0 }
+        Self { tire, params, omega: 0.0, deflection_x: 0.0, deflection_y: 0.0, twist: 0.0, twist_rate: 0.0 }
     }
 
     pub fn tire(&self) -> &Tire {
@@ -139,9 +159,13 @@ impl Wheel {
         self.omega = vx / self.tire.effective_rolling_radius(fz);
         self.deflection_x = 0.0;
         self.deflection_y = 0.0;
+        self.twist = 0.0;
+        self.twist_rate = 0.0;
     }
 
-    pub fn step(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
+    /// Contact phase: carcass deflection, slip, tire forces and bore torque.
+    /// Does not change the spin rate (see [`Self::integrate_spin`]).
+    pub fn update_contact(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
         let tire = &*self.tire;
         let p = &self.params;
         let fz = input.fz.max(0.0);
@@ -156,12 +180,32 @@ impl Wheel {
             let sigma_x = tire.relaxation_length_x(fz);
             let sigma_y = tire.relaxation_length_y(fz, input.camber);
             let (ux0, uy0) = (self.deflection_x, self.deflection_y);
+            let peak_x = tire.mf.peak_longitudinal(fz, input.camber);
+            let peak_y = tire.mf.peak_lateral(fz, input.camber);
+            let w = low_speed_weight(speed, p.low_speed_threshold);
             // Past the caps the contact patch is sliding: the carcass can't
-            // wind up further, so it can't unwind later either.
-            let cap_x = MAX_SLIP_RATIO * sigma_x;
-            let cap_y = MAX_SLIP_ANGLE.tan() * sigma_y;
-            self.deflection_x = relax(ux0, slip_velocity_x, speed / sigma_x, dt).clamp(-cap_x, cap_x);
-            self.deflection_y = relax(uy0, -input.vy, speed / sigma_y, dt).clamp(-cap_y, cap_y);
+            // wind up further, so it can't unwind later either. At speed the
+            // caps are wide (rolling relaxes the carcass in milliseconds); at
+            // standstill they shrink to the friction limit.
+            let s = &tire.structure;
+            let blend = |moving: f64, still: f64| moving * (1.0 - w) + still * w;
+            let cap_x = blend(
+                MAX_SLIP_RATIO * sigma_x,
+                STANDSTILL_SLIDING_FACTOR * peak_x / s.longitudinal_carcass_stiffness,
+            );
+            let cap_y = blend(
+                MAX_SLIP_ANGLE.tan() * sigma_y,
+                STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness,
+            );
+            let ux_free = relax(ux0, slip_velocity_x, speed / sigma_x, dt);
+            let uy_free = relax(uy0, -input.vy, speed / sigma_y, dt);
+            self.deflection_x = ux_free.clamp(-cap_x, cap_x);
+            self.deflection_y = uy_free.clamp(-cap_y, cap_y);
+            // Elastic carcass speed for the damper: zero while the patch slides
+            // (clamped), so cap changes never masquerade as carcass motion.
+            let elastic_rate = |free: f64, clamped: f64, before: f64| if free == clamped { (clamped - before) / dt } else { 0.0 };
+            let rate_x = elastic_rate(ux_free, self.deflection_x, ux0);
+            let rate_y = elastic_rate(uy_free, self.deflection_y, uy0);
 
             out.slip_ratio = self.deflection_x / sigma_x;
             out.slip_angle = (self.deflection_y / sigma_y).atan();
@@ -175,29 +219,69 @@ impl Wheel {
             // Carcass damping acts on the deflection *rate* (a damper in
             // parallel with the carcass spring): it vanishes once the patch
             // slides, and can never push past the friction limit.
-            let w = low_speed_weight(speed, p.low_speed_threshold);
-            f.fx += p.low_speed_damping_x * (self.deflection_x - ux0) / dt * w;
-            f.fy += p.low_speed_damping_y * (self.deflection_y - uy0) / dt * w;
-            let peak_x = tire.mf.peak_longitudinal(fz, input.camber);
-            let peak_y = tire.mf.peak_lateral(fz, input.camber);
+            f.fx += p.low_speed_damping_x * rate_x * w;
+            f.fy += p.low_speed_damping_y * rate_y * w;
             f.fx = f.fx.clamp(-peak_x, peak_x);
             f.fy = f.fy.clamp(-peak_y, peak_y);
+
+            // Bore torque: turning the wheel against the ground twists the
+            // contact patch, a damped torsional spring up to the friction
+            // limit, after which the patch rotates on the spot. Rolling
+            // relaxes the twist within a few cm (see
+            // `Tire::twist_relaxation_length`), so it is the weight of
+            // parking-speed steering and fades once moving.
+            let twist0 = self.twist;
+            let max_bore = tire.max_bore_torque(fz, input.camber);
+            let max_twist = max_bore / s.torsional_stiffness;
+            let twist_relaxation = speed / tire.twist_relaxation_length(fz, input.camber);
+            self.twist = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
+            // The rate comes from differencing a quantised wheel position at
+            // 1 kHz: smooth it (5 ms) so the damper doesn't add grain.
+            let raw_rate = (self.twist - twist0) / dt;
+            self.twist_rate += (raw_rate - self.twist_rate) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
+            out.bore_torque = -(s.torsional_stiffness * self.twist + s.torsional_damping * self.twist_rate)
+                .clamp(-max_bore, max_bore);
+            f.mz += out.bore_torque;
             out.forces = f;
         } else {
             // Airborne: the carcass springs back, no contact forces.
             self.deflection_x = 0.0;
             self.deflection_y = 0.0;
+            self.twist = 0.0;
+            self.twist_rate = 0.0;
         }
+        out
+    }
 
-        let rolling = tire.structure.rolling_resistance
-            * fz
-            * r_loaded
-            * (self.omega * r_eff / ROLLING_RESISTANCE_SMOOTHING).tanh();
-        let free_torque = input.drive_torque - out.forces.fx * r_loaded - rolling;
-        let omega_free = self.omega + free_torque * dt / p.inertia;
-        let brake_dw = input.brake_torque.max(0.0) * dt / p.inertia;
+    /// Torque the road and rolling resistance put against forward spin [N m],
+    /// given this step's contact output. The drivetrain needs it to solve the
+    /// coupled driveline before the wheel integrates.
+    pub fn load_torque(&self, out: &WheelOutput, fz: f64) -> f64 {
+        let rolling = self.tire.structure.rolling_resistance
+            * fz.max(0.0)
+            * out.loaded_radius
+            * (self.omega * out.effective_radius / ROLLING_RESISTANCE_SMOOTHING).tanh();
+        out.forces.fx * out.loaded_radius + rolling
+    }
+
+    /// Spin dynamics: `I domega/dt = drive - load`, with the brake as an
+    /// implicit Coulomb clamp (holds the wheel at exactly zero when it can).
+    pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) {
+        let inertia = self.params.inertia;
+        let free_torque = drive_torque - self.load_torque(out, fz);
+        let omega_free = self.omega + free_torque * dt / inertia;
+        let brake_dw = brake_torque.max(0.0) * dt / inertia;
         self.omega = if omega_free.abs() <= brake_dw { 0.0 } else { omega_free - brake_dw * omega_free.signum() };
+    }
 
+    pub fn inertia(&self) -> f64 {
+        self.params.inertia
+    }
+
+    /// Contact then spin, for a wheel with no driveline coupling.
+    pub fn step(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
+        let out = self.update_contact(input, dt);
+        self.integrate_spin(&out, input.fz, input.drive_torque, input.brake_torque, dt);
         out
     }
 }
@@ -231,6 +315,74 @@ mod tests {
         let tire = Arc::new(Tire::from_toml_str(TIRE).unwrap());
         let wheel = Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap());
         QuarterCar::new(wheel, CORNER_MASS, vx)
+    }
+
+    fn bare_wheel() -> Wheel {
+        let tire = Arc::new(Tire::from_toml_str(TIRE).unwrap());
+        Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap())
+    }
+
+    #[test]
+    fn standstill_slide_does_not_wind_up_the_carcass() {
+        // The end of a low-speed spin: sliding sideways at 1 m/s with no
+        // rolling, then stopped. The slip state must stay at the friction
+        // limit, not metres of stored "deflection" to release later.
+        let mut w = bare_wheel();
+        let fz = CORNER_MASS * crate::GRAVITY;
+        let input = |vy| WheelInput { fz, vy, ..Default::default() };
+        for _ in 0..1000 {
+            w.step(&input(1.0), 1e-3);
+        }
+        let out = w.step(&input(0.0), 1e-3);
+        let full_sliding = (3.0 * w.tire().mf.peak_lateral(fz, 0.0) / w.tire().mf.cornering_stiffness(fz, 0.0)).atan();
+        assert!(out.slip_angle.abs() <= full_sliding + 1e-9, "slip angle {} deg", out.slip_angle.to_degrees());
+        assert!(out.slip_angle.abs().to_degrees() < 12.0);
+    }
+
+    #[test]
+    fn sliding_at_speed_still_reaches_large_slip_angles() {
+        // A real spin at speed: the narrow standstill cap must not apply.
+        let mut w = bare_wheel();
+        let fz = CORNER_MASS * crate::GRAVITY;
+        w.set_rolling(20.0, fz);
+        let vy = -20.0 * 60f64.to_radians().tan();
+        let mut out = WheelOutput::default();
+        for _ in 0..500 {
+            out = w.step(&WheelInput { fz, vx: 20.0, vy, ..Default::default() }, 1e-3);
+        }
+        assert!((out.slip_angle.to_degrees() - 60.0).abs() < 1.0, "{} deg", out.slip_angle.to_degrees());
+    }
+
+    #[test]
+    fn bore_torque_resists_steering_at_standstill() {
+        let mut w = bare_wheel();
+        let fz = CORNER_MASS * crate::GRAVITY;
+        let max = w.tire().max_bore_torque(fz, 0.0);
+        let turn = |w: &mut Wheel, rate| w.step(&WheelInput { fz, yaw_rate: rate, ..Default::default() }, 1e-3).bore_torque;
+        let mut m = 0.0;
+        for _ in 0..200 {
+            m = turn(&mut w, 1.0); // turning left
+        }
+        assert!(m < 0.0 && (m + max).abs() < 1e-6, "saturates at -max: {m} vs {max}");
+        for _ in 0..200 {
+            m = turn(&mut w, -1.0);
+        }
+        assert!((m - max).abs() < 1e-6, "reverses: {m}");
+        assert!((30.0..80.0).contains(&max), "bore limit {max} N m implausible");
+    }
+
+    #[test]
+    fn bore_torque_fades_once_rolling() {
+        // Steady cornering at 10 m/s: the wheel heading yaws with the car at
+        // ~0.3 rad/s, but rolling keeps relaxing the twist.
+        let mut w = bare_wheel();
+        let fz = CORNER_MASS * crate::GRAVITY;
+        w.set_rolling(10.0, fz);
+        let mut m = 0.0;
+        for _ in 0..1000 {
+            m = w.step(&WheelInput { fz, vx: 10.0, yaw_rate: 0.3, ..Default::default() }, 1e-3).bore_torque;
+        }
+        assert!(m.abs() < 0.1 * w.tire().max_bore_torque(fz, 0.0), "bore torque {m} N m while rolling");
     }
 
     #[test]

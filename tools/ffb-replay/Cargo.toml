@@ -1,0 +1,19 @@
+[package]
+name = "apex-ffb-replay"
+description = "Replays a recorded drive's inputs through the physics and breaks steering torque into its sources."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ffb-replay"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-tire.workspace = true
+apex-vehicle.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "apex-chassis-rig"
+description = "Headless vehicle test scenarios: step steer, steering ramp, braking."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "chassis-rig"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-vehicle.workspace = true
+
+[lints]
+workspace = true

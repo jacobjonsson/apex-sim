@@ -1,0 +1,107 @@
+# PLACEHOLDER tire: Formula Ford 1600-class REAR tire (wider: more load capacity
+# and cornering stiffness than the front, which is what keeps a rear-biased car
+# from oversteering). Derived from the front placeholder; not measured.
+#
+# These coefficients are hand-picked to be *plausible*, NOT fitted to any
+# measurement. They exist so the model and tooling can be developed and
+# tested. Replace with fitted data (published .tir sets or our own fits)
+# before judging handling.
+#
+# Target characteristics at nominal load:
+#   peak lateral mu ~1.40 at ~6-7 deg slip angle
+#   peak longitudinal mu ~1.45 at ~9-10 % slip ratio
+#   pneumatic trail ~26 mm at zero slip, collapsing to ~0 near 7-8 deg,
+#   so the aligning moment peaks around 3 deg (~half the Fy peak angle)
+#
+# Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
+
+nominal_load = 2000.0 # N (wider tire: rated for more load than the front)
+unloaded_radius = 0.270 # m (13" rim, taller rear tire)
+
+[structure]
+vertical_stiffness = 180000.0             # N/m
+longitudinal_carcass_stiffness = 350000.0 # N/m -> sigma_x ~0.15 m at Fz0
+lateral_carcass_stiffness = 120000.0      # N/m -> sigma_y ~0.35 m at Fz0
+rolling_resistance = 0.012
+torsional_stiffness = 1500.0  # N m/rad, contact patch twist
+torsional_damping = 50.0      # N m s/rad
+patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
+
+[lateral]
+pcy1 = 1.40   # shape
+pdy1 = 1.40   # peak friction
+pdy2 = -0.08  # friction load sensitivity
+pdy3 = 3.0    # friction camber sensitivity [1/rad^2]
+pey1 = -0.5   # curvature
+pey2 = -0.2
+pey3 = 0.0
+pey4 = 0.0
+pky1 = 38.0   # cornering stiffness / Fz0 (max)
+pky2 = 2.0    # load at which Ky peaks / Fz0
+pky3 = 0.0
+phy1 = 0.0    # horizontal shifts (conicity, ply steer)
+phy2 = 0.0
+phy3 = 0.0
+pvy1 = 0.0    # vertical shifts
+pvy2 = 0.0
+pvy3 = 0.15   # camber thrust
+pvy4 = 0.0
+
+[longitudinal]
+pcx1 = 1.60
+pdx1 = 1.45
+pdx2 = -0.08
+pdx3 = 0.0
+pex1 = 0.30
+pex2 = 0.0
+pex3 = 0.0
+pex4 = 0.0
+pkx1 = 35.0   # slip stiffness / Fz
+pkx2 = 0.0
+pkx3 = -0.2
+phx1 = 0.0
+phx2 = 0.0
+pvx1 = 0.0
+pvx2 = 0.0
+
+[aligning]
+qbz1 = 11.0   # trail curve stiffness: where the trail collapses
+qbz2 = -2.0   # ...earlier at light load, later at heavy load
+qbz3 = 0.0
+qbz4 = 0.0
+qbz5 = 0.0
+qbz9 = 10.0   # residual moment stiffness
+qbz10 = 0.0
+qcz1 = 1.2    # trail curve shape
+qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.265 m = 26.5 mm)
+qdz2 = -0.035 # trail grows sub-linearly with load (contact length)
+qdz3 = 0.0
+qdz4 = 0.0
+qdz6 = 0.0    # residual moment (conicity, camber moment): none yet
+qdz7 = 0.0
+qdz8 = 0.0
+qdz9 = 0.0
+qez1 = -2.0   # trail curvature
+qez2 = 0.0
+qez3 = 0.0
+qez4 = 0.0
+qez5 = 0.0
+qhz1 = 0.0    # trail horizontal shifts
+qhz2 = 0.0
+qhz3 = 0.0
+qhz4 = 0.0
+
+[combined]
+rbx1 = 12.0
+rbx2 = 10.0
+rcx1 = 1.0
+rhx1 = 0.0
+rby1 = 10.0
+rby2 = 8.0
+rby3 = 0.0
+rcy1 = 1.0
+rhy1 = 0.0
+ssz1 = 0.0    # Fx moment arm (as a fraction of R0)
+ssz2 = 0.02
+ssz3 = 0.0
+ssz4 = 0.0

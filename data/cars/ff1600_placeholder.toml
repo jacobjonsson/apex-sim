@@ -1,0 +1,67 @@
+# PLACEHOLDER: Formula Ford 1600-class car. Every number here is a plausible
+# estimate for the class, not measured data. Paths are relative to data/.
+
+[mass]
+mass = 560.0                   # kg, car + driver
+cg_height = 0.30               # m
+weight_front = 0.40            # static fraction on the front axle
+inertia = [60.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z)
+
+[geometry]
+wheelbase = 2.30   # m
+track_front = 1.30 # m
+track_rear = 1.30  # m
+
+[front]
+tire = "tires/ff1600_front_placeholder.toml"
+wheel = "wheels/ff1600_front_placeholder.toml"
+wheel_rate = 35000.0      # N/m, spring rate at the wheel (motion ratio applied)
+bump_damping = 1800.0     # N s/m at the wheel
+rebound_damping = 2700.0  # N s/m at the wheel
+anti_roll_rate = 10000.0  # N/m per wheel of left-right travel difference
+static_camber_deg = -1.5  # negative = top of wheel leans inboard
+
+[rear]
+tire = "tires/ff1600_rear_placeholder.toml"
+wheel = "wheels/ff1600_rear_placeholder.toml"
+wheel_rate = 40000.0
+bump_damping = 2000.0
+rebound_damping = 3000.0
+anti_roll_rate = 0.0
+static_camber_deg = -1.0
+
+[steering]
+ratio = 8.0                # steering-wheel angle / road-wheel angle
+max_wheel_angle_deg = 25.0 # road-wheel lock
+ackermann = 0.5            # 0 = parallel steer, 1 = full Ackermann
+mechanical_trail = 0.020   # m, caster trail at the ground
+
+[brakes]
+max_torque = 2400.0 # N m, all four wheels at full pedal (locks at ~85-90% pedal)
+front_bias = 0.60
+
+# Lotus/Ford Kent 1600-like engine: ~107 hp at 6000 rpm. PLACEHOLDER curve.
+[engine]
+inertia = 0.12          # kg m^2, crank + flywheel + clutch
+idle_rpm = 1000.0
+rev_limit_rpm = 6800.0
+torque_curve = [
+  [1000.0, 80.0], [2000.0, 100.0], [3000.0, 118.0], [4000.0, 132.0], [4500.0, 138.0],
+  [5000.0, 137.0], [5500.0, 133.0], [6000.0, 127.0], [6500.0, 118.0], [7000.0, 105.0],
+]
+friction = [8.0, 0.004] # closed-throttle drag: 8 + 0.004 * rpm N m (32 N m at 6000)
+
+[clutch]
+max_torque = 280.0               # N m, ~2x peak engine torque
+auto_engage_rpm = [1400.0, 2600.0] # automatic clutch bite / full engagement
+
+# Hewland-style 4-speed, sequential here (shift with paddles/keys).
+[gearbox]
+ratios = [2.31, 1.62, 1.20, 0.92]
+final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~187 km/h at the limiter
+shift_time = 0.05   # s in neutral
+engage_time = 0.08  # s clutch re-engagement ramp after a shift
+
+[aero]
+drag_area = 0.55     # m^2, Cd * frontal area
+downforce_area = 0.0 # m^2, Cl * area (no wings)

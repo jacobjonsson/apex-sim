@@ -6,7 +6,7 @@
 
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
 
-pub const GRAVITY: f64 = 9.81;
+pub use crate::GRAVITY;
 
 #[derive(Debug, Clone)]
 pub struct QuarterCar {
