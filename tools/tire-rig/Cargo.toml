@@ -1,0 +1,18 @@
+[package]
+name = "apex-tire-rig"
+description = "Headless tire test rig: sweeps a tire model and writes telemetry CSVs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tire-rig"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-tire.workspace = true
+
+[lints]
+workspace = true

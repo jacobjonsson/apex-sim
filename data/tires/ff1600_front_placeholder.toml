@@ -1,0 +1,62 @@
+# PLACEHOLDER tire: Formula Ford 1600-class front tire.
+#
+# These coefficients are hand-picked to be *plausible*, NOT fitted to any
+# measurement. They exist so the model and tooling can be developed and
+# tested. Replace with fitted data (published .tir sets or our own fits)
+# before judging handling.
+#
+# Target characteristics at nominal load:
+#   peak lateral mu ~1.40 at ~6-7 deg slip angle
+#   peak longitudinal mu ~1.45 at ~9-10 % slip ratio
+#
+# Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
+
+nominal_load = 1500.0 # N (approx. static corner load incl. driver)
+
+[lateral]
+pcy1 = 1.40   # shape
+pdy1 = 1.40   # peak friction
+pdy2 = -0.08  # friction load sensitivity
+pdy3 = 3.0    # friction camber sensitivity [1/rad^2]
+pey1 = -0.5   # curvature
+pey2 = -0.2
+pey3 = 0.0
+pey4 = 0.0
+pky1 = 35.0   # cornering stiffness / Fz0 (max)
+pky2 = 2.0    # load at which Ky peaks / Fz0
+pky3 = 0.0
+phy1 = 0.0    # horizontal shifts (conicity, ply steer)
+phy2 = 0.0
+phy3 = 0.0
+pvy1 = 0.0    # vertical shifts
+pvy2 = 0.0
+pvy3 = 0.15   # camber thrust
+pvy4 = 0.0
+
+[longitudinal]
+pcx1 = 1.60
+pdx1 = 1.45
+pdx2 = -0.08
+pdx3 = 0.0
+pex1 = 0.30
+pex2 = 0.0
+pex3 = 0.0
+pex4 = 0.0
+pkx1 = 35.0   # slip stiffness / Fz
+pkx2 = 0.0
+pkx3 = -0.2
+phx1 = 0.0
+phx2 = 0.0
+pvx1 = 0.0
+pvx2 = 0.0
+
+[combined]
+rbx1 = 12.0
+rbx2 = 10.0
+rcx1 = 1.0
+rhx1 = 0.0
+rby1 = 10.0
+rby2 = 8.0
+rby3 = 0.0
+rcy1 = 1.0
+rhy1 = 0.0

@@ -1,0 +1,324 @@
+//! Pacejka Magic Formula (MF 5.2 subset): pure and combined slip forces.
+//!
+//! Equations follow Pacejka, *Tire and Vehicle Dynamics* (3rd ed.), ch. 4,
+//! with scaling factors (lambda) omitted and coefficient names matching the
+//! TNO `.tir` convention (lower-cased), so published coefficient sets can be
+//! dropped in. Aligning moment and overturning/rolling moments come in the
+//! force-feedback phase.
+//!
+//! Conventions (ISO 8855 / Pacejka): slip angle `tan(alpha) = -v_y / |v_x|`
+//! so positive alpha produces positive (leftward) Fy; slip ratio
+//! `kappa = (omega * r_e - v_x) / |v_x|` so positive kappa is driving.
+
+use serde::Deserialize;
+use std::fmt;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MagicFormula {
+    /// Fz0: load at which the coefficients are referenced [N].
+    pub nominal_load: f64,
+    pub lateral: LateralCoeffs,
+    pub longitudinal: LongitudinalCoeffs,
+    pub combined: CombinedCoeffs,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LateralCoeffs {
+    pub pcy1: f64,
+    pub pdy1: f64,
+    pub pdy2: f64,
+    pub pdy3: f64,
+    pub pey1: f64,
+    pub pey2: f64,
+    pub pey3: f64,
+    pub pey4: f64,
+    pub pky1: f64,
+    pub pky2: f64,
+    pub pky3: f64,
+    pub phy1: f64,
+    pub phy2: f64,
+    pub phy3: f64,
+    pub pvy1: f64,
+    pub pvy2: f64,
+    pub pvy3: f64,
+    pub pvy4: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongitudinalCoeffs {
+    pub pcx1: f64,
+    pub pdx1: f64,
+    pub pdx2: f64,
+    pub pdx3: f64,
+    pub pex1: f64,
+    pub pex2: f64,
+    pub pex3: f64,
+    pub pex4: f64,
+    pub pkx1: f64,
+    pub pkx2: f64,
+    pub pkx3: f64,
+    pub phx1: f64,
+    pub phx2: f64,
+    pub pvx1: f64,
+    pub pvx2: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CombinedCoeffs {
+    pub rbx1: f64,
+    pub rbx2: f64,
+    pub rcx1: f64,
+    pub rhx1: f64,
+    pub rby1: f64,
+    pub rby2: f64,
+    pub rby3: f64,
+    pub rcy1: f64,
+    pub rhy1: f64,
+}
+
+/// Contact-patch state the tire model needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TireInput {
+    /// Vertical load [N]. Zero or negative means the tire is off the ground.
+    pub fz: f64,
+    /// Slip angle alpha [rad].
+    pub slip_angle: f64,
+    /// Longitudinal slip ratio kappa [-].
+    pub slip_ratio: f64,
+    /// Inclination (camber) angle gamma [rad].
+    pub camber: f64,
+}
+
+/// Forces in the wheel (contact patch) frame [N].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TireForces {
+    pub fx: f64,
+    pub fy: f64,
+}
+
+#[derive(Debug)]
+pub enum ParamError {
+    Parse(toml::de::Error),
+    Invalid(String),
+}
+
+impl fmt::Display for ParamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(e) => write!(f, "tire parameter file: {e}"),
+            Self::Invalid(msg) => write!(f, "invalid tire parameters: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ParamError {}
+
+/// The core Magic Formula curve: y = D sin(C atan(Bx - E(Bx - atan(Bx)))).
+#[inline]
+fn magic(b: f64, c: f64, d: f64, e: f64, x: f64) -> f64 {
+    let bx = b * x;
+    d * (c * (bx - e * (bx - bx.atan())).atan()).sin()
+}
+
+/// Guards divisions where the denominator scales with load.
+const EPS: f64 = 1e-9;
+
+impl MagicFormula {
+    pub fn from_toml_str(s: &str) -> Result<Self, ParamError> {
+        let mf: Self = toml::from_str(s).map_err(ParamError::Parse)?;
+        mf.validate()?;
+        Ok(mf)
+    }
+
+    pub fn validate(&self) -> Result<(), ParamError> {
+        let checks = [
+            (self.nominal_load > 0.0, "nominal_load must be > 0"),
+            (self.lateral.pcy1 > 0.0, "lateral.pcy1 must be > 0"),
+            (self.lateral.pdy1 > 0.0, "lateral.pdy1 must be > 0"),
+            (self.lateral.pky1 > 0.0, "lateral.pky1 must be > 0 (sign convention: positive)"),
+            (self.lateral.pky2 > 0.0, "lateral.pky2 must be > 0"),
+            (self.longitudinal.pcx1 > 0.0, "longitudinal.pcx1 must be > 0"),
+            (self.longitudinal.pdx1 > 0.0, "longitudinal.pdx1 must be > 0"),
+            (self.longitudinal.pkx1 > 0.0, "longitudinal.pkx1 must be > 0"),
+        ];
+        for (ok, msg) in checks {
+            if !ok {
+                return Err(ParamError::Invalid(msg.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Normalised load increment dfz = (Fz - Fz0) / Fz0.
+    #[inline]
+    fn dfz(&self, fz: f64) -> f64 {
+        (fz - self.nominal_load) / self.nominal_load
+    }
+
+    /// Cornering stiffness Ky = dFy/dalpha at zero slip [N/rad].
+    pub fn cornering_stiffness(&self, fz: f64, camber: f64) -> f64 {
+        let p = &self.lateral;
+        let fz0 = self.nominal_load;
+        p.pky1 * fz0 * (2.0 * (fz / (p.pky2 * fz0)).atan()).sin() * (1.0 - p.pky3 * camber.abs())
+    }
+
+    /// Longitudinal slip stiffness Kx = dFx/dkappa at zero slip [N].
+    pub fn slip_stiffness(&self, fz: f64) -> f64 {
+        let p = &self.longitudinal;
+        let dfz = self.dfz(fz);
+        fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).exp()
+    }
+
+    /// Pure side-slip lateral force Fy0 [N].
+    pub fn pure_lateral(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        let p = &self.lateral;
+        let dfz = self.dfz(fz);
+
+        let shy = p.phy1 + p.phy2 * dfz + p.phy3 * gamma;
+        let svy = fz * (p.pvy1 + p.pvy2 * dfz + (p.pvy3 + p.pvy4 * dfz) * gamma);
+        let alpha_y = alpha + shy;
+
+        let cy = p.pcy1;
+        let dy = (p.pdy1 + p.pdy2 * dfz) * (1.0 - p.pdy3 * gamma * gamma) * fz;
+        let ey = ((p.pey1 + p.pey2 * dfz) * (1.0 - (p.pey3 + p.pey4 * gamma) * alpha_y.signum()))
+            .min(1.0);
+        let by = self.cornering_stiffness(fz, gamma) / (cy * dy + EPS);
+
+        magic(by, cy, dy, ey, alpha_y) + svy
+    }
+
+    /// Pure longitudinal-slip force Fx0 [N].
+    pub fn pure_longitudinal(&self, fz: f64, kappa: f64, gamma: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        let p = &self.longitudinal;
+        let dfz = self.dfz(fz);
+
+        let shx = p.phx1 + p.phx2 * dfz;
+        let svx = fz * (p.pvx1 + p.pvx2 * dfz);
+        let kappa_x = kappa + shx;
+
+        let cx = p.pcx1;
+        let dx = (p.pdx1 + p.pdx2 * dfz) * (1.0 - p.pdx3 * gamma * gamma) * fz;
+        let ex = ((p.pex1 + p.pex2 * dfz + p.pex3 * dfz * dfz) * (1.0 - p.pex4 * kappa_x.signum()))
+            .min(1.0);
+        let bx = self.slip_stiffness(fz) / (cx * dx + EPS);
+
+        magic(bx, cx, dx, ex, kappa_x) + svx
+    }
+
+    /// Combined-slip forces: pure forces scaled by the MF 5.2 weighting
+    /// functions G_xa (side slip reduces Fx) and G_yk (long. slip reduces Fy).
+    pub fn forces(&self, input: &TireInput) -> TireForces {
+        let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma } = *input;
+        if fz <= 0.0 {
+            return TireForces::default();
+        }
+        let r = &self.combined;
+
+        let bxa = r.rbx1 * (r.rbx2 * kappa).atan().cos();
+        let gxa = (r.rcx1 * (bxa * (alpha + r.rhx1)).atan()).cos()
+            / (r.rcx1 * (bxa * r.rhx1).atan()).cos();
+
+        let byk = r.rby1 * (r.rby2 * (alpha - r.rby3)).atan().cos();
+        let gyk = (r.rcy1 * (byk * (kappa + r.rhy1)).atan()).cos()
+            / (r.rcy1 * (byk * r.rhy1).atan()).cos();
+
+        TireForces {
+            fx: gxa * self.pure_longitudinal(fz, kappa, gamma),
+            fy: gyk * self.pure_lateral(fz, alpha, gamma),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DATA: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");
+
+    fn tire() -> MagicFormula {
+        MagicFormula::from_toml_str(DATA).expect("bundled tire data must parse")
+    }
+
+    fn deg(d: f64) -> f64 {
+        d.to_radians()
+    }
+
+    fn peak_lateral_mu(t: &MagicFormula, fz: f64) -> f64 {
+        (0..=3000).map(|i| t.pure_lateral(fz, deg(i as f64 * 0.01), 0.0).abs() / fz).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn zero_slip_gives_zero_force() {
+        let t = tire();
+        let f = t.forces(&TireInput { fz: t.nominal_load, ..Default::default() });
+        assert!(f.fx.abs() < 1e-9 && f.fy.abs() < 1e-9, "{f:?}");
+    }
+
+    #[test]
+    fn no_load_no_force() {
+        let t = tire();
+        for fz in [0.0, -100.0] {
+            let f = t.forces(&TireInput { fz, slip_angle: 0.1, slip_ratio: 0.1, camber: 0.0 });
+            assert_eq!(f, TireForces::default());
+        }
+    }
+
+    #[test]
+    fn lateral_force_is_odd_without_shifts() {
+        let t = tire();
+        for a in [1.0, 4.0, 8.0, 20.0] {
+            let fz = t.nominal_load;
+            let pos = t.pure_lateral(fz, deg(a), 0.0);
+            assert!(pos > 0.0, "positive slip angle must give positive Fy");
+            assert!((pos + t.pure_lateral(fz, deg(-a), 0.0)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn peak_friction_matches_d_coefficient_at_nominal_load() {
+        let t = tire();
+        let mu = peak_lateral_mu(&t, t.nominal_load);
+        assert!((mu - t.lateral.pdy1).abs() < 1e-4, "mu = {mu}");
+    }
+
+    #[test]
+    fn friction_falls_with_load() {
+        let t = tire();
+        assert!(peak_lateral_mu(&t, 2.0 * t.nominal_load) < peak_lateral_mu(&t, t.nominal_load));
+    }
+
+    #[test]
+    fn initial_slope_is_cornering_stiffness() {
+        let t = tire();
+        let fz = 1.3 * t.nominal_load;
+        let h = 1e-7;
+        let slope = (t.pure_lateral(fz, h, 0.0) - t.pure_lateral(fz, -h, 0.0)) / (2.0 * h);
+        let ky = t.cornering_stiffness(fz, 0.0);
+        assert!((slope / ky - 1.0).abs() < 1e-5, "slope {slope} vs Ky {ky}");
+
+        let slope_x = (t.pure_longitudinal(fz, h, 0.0) - t.pure_longitudinal(fz, -h, 0.0)) / (2.0 * h);
+        let kx = t.slip_stiffness(fz);
+        assert!((slope_x / kx - 1.0).abs() < 1e-5, "slope {slope_x} vs Kx {kx}");
+    }
+
+    #[test]
+    fn combined_slip_reduces_both_forces() {
+        let t = tire();
+        let fz = t.nominal_load;
+        let at = |alpha: f64, kappa: f64| {
+            t.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: 0.0 })
+        };
+        assert!(at(deg(4.0), 0.1).fy < at(deg(4.0), 0.0).fy);
+        assert!(at(deg(4.0), 0.1).fx < at(0.0, 0.1).fx);
+    }
+}

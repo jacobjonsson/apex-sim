@@ -1,0 +1,10 @@
+[package]
+name = "apex-core"
+description = "Foundation types shared by every simulation crate: clock, math, telemetry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

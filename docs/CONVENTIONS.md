@@ -1,0 +1,35 @@
+# Conventions
+
+These rules apply across every crate. Changing one means changing it everywhere.
+
+## Units
+
+SI everywhere internally: metres, kilograms, seconds, newtons, radians, kelvin.
+If a value is in another unit, its name says so (`slip_angle_deg`, `rpm`,
+`pressure_kpa`). Telemetry channels always carry a unit string.
+
+## Precision
+
+`f64` for all simulation state. Tracks span kilometres while suspension and
+tire deflections are sub-millimetre, and `f32` cannot hold both. The renderer
+converts to camera-relative `f32` at the boundary.
+
+## Axes (ISO 8855)
+
+- Vehicle and wheel frames: **x forward, y left, z up** (right-handed).
+- Positive yaw is counter-clockwise viewed from above (turning left).
+
+## Tire slip
+
+- Slip angle: `tan(alpha) = -v_y / |v_x|` (contact-patch velocities in the
+  wheel frame). Positive alpha gives positive (leftward) Fy.
+- Slip ratio: `kappa = (omega * r_e - v_x) / |v_x|`. Positive means driving,
+  negative means braking, and -1 is a locked wheel.
+- Inclination (camber) `gamma` is positive when the top of the wheel leans
+  left (+y), following ISO.
+
+## Time
+
+Physics runs on a fixed step from `apex_core::clock::FixedStep`. Nothing in
+physics reads wall-clock time. Same inputs give same outputs: avoid
+`HashMap` iteration order, uninitialised data and thread races in sim code.

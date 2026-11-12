@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tools/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+apex-core = { path = "crates/core" }
+apex-tire = { path = "crates/tire" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[workspace.lints.rust]
+# Unsafe is denied by default. Platform crates (DirectInput FFB, Vulkan) will
+# opt back in explicitly and keep their unsafe surface small and audited.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Physics code is unusably slow unoptimized; keep our own crates debuggable
+# while compiling dependencies at full speed.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only" # keeps profilers (Tracy, VTune, perf) useful
