@@ -3,8 +3,10 @@
 //! Frame: the 3D views (one, or one per physical screen) render into a
 //! multisampled target, which is resolved (in linear light: sRGB-aware) and
 //! copied to the back buffer; the 2D overlay is drawn on top of that without
-//! multisampling, and the frame is presented.
+//! multisampling, and the frame is presented. Before the views, the sun's
+//! shadow map is drawn: one depth-only pass per cascade (`shadow.rs`).
 
+use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world,
     geometry, instance_world, mesh_world, normal_scale, views,
@@ -34,6 +36,13 @@ const RTV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 /// UNORM back buffer.
 const TYPELESS_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_TYPELESS;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+/// Shadow map: written as depth, read as a float texture.
+const SHADOW_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
+const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+/// Timestamps per frame: start, after the shadow pass, end.
+const TIMESTAMPS: u32 = 3;
+/// Constant buffers are placed at 256-byte boundaries.
+const FRAME_CONSTANTS_STRIDE: u64 = 256;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 /// Linear sky colour, matching the shader's fog colour.
 const SKY: [f32; 4] = [0.35, 0.55, 0.85, 1.0];
@@ -48,12 +57,26 @@ pub struct RenderOptions {
     /// MSAA samples per pixel (1 = off). The largest count the GPU supports
     /// at or below this is used.
     pub msaa_samples: u32,
+    /// Sun shadows (a shadow map with two cascades around
+    /// `Scene::shadow_focus`).
+    pub shadows: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { msaa_samples: 4 }
+        Self { msaa_samples: 4, shadows: true }
     }
+}
+
+/// Mean GPU time per frame since the renderer was made, from timestamps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuTimes {
+    pub frames: u64,
+    /// Whole frame (shadow pass, views, resolve, overlay, screenshot copy)
+    /// [ms].
+    pub frame_ms: f64,
+    /// The shadow pass alone [ms].
+    pub shadow_ms: f64,
 }
 
 /// When the most recently displayed frame reached the screen, from DXGI's
@@ -92,7 +115,20 @@ struct DrawConstants {
     camera: [f32; 4],
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
-const _: () = assert!(ROOT_CONSTANT_COUNT <= 64, "root signatures hold at most 64 DWORDs");
+// Root constants, a root CBV (2 DWORDs) and a descriptor table (1 DWORD).
+const _: () = assert!(ROOT_CONSTANT_COUNT + 3 <= 64, "root signatures hold at most 64 DWORDs");
+
+/// Per-frame constants; layout matches `cbuffer Frame` in the shaders.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameConstants {
+    shadow_proj: [Mat4; CASCADES],
+    /// Texel size [m], depth per metre, 1 / map size, unused.
+    shadow_params: [[f32; 4]; CASCADES],
+    /// x: 1 = shadows on.
+    shadow_on: [f32; 4],
+}
+const _: () = assert!(size_of::<FrameConstants>() as u64 <= FRAME_CONSTANTS_STRIDE);
 
 /// Per-draw object constants: world matrix, material and normal scale.
 #[derive(Clone, Copy)]
@@ -135,6 +171,9 @@ struct GpuMesh {
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
     index_count: u32,
+    /// Bounding sphere in mesh coordinates, for culling shadow casters.
+    center: Vec3,
+    radius: f64,
 }
 
 /// A static mesh: drawn every frame where it was put.
@@ -160,6 +199,31 @@ struct Readback {
     fence: u64,
 }
 
+/// The sun's shadow map: one depth slice per cascade.
+#[derive(Debug)]
+struct ShadowMap {
+    texture: ID3D12Resource,
+    /// Depth-only pass: back faces, slope-scaled bias, no depth clip.
+    pso: ID3D12PipelineState,
+}
+
+/// GPU timestamps, resolved into a readback buffer per frame slot.
+#[derive(Debug)]
+struct GpuTimer {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    /// Ticks per second.
+    frequency: u64,
+    /// Whether slot i has results waiting.
+    pending: [bool; FRAME_COUNT],
+    /// Shadow pass included in slot i (else its time is not counted).
+    with_shadows: [bool; FRAME_COUNT],
+    frames: u64,
+    frame_s: f64,
+    shadow_frames: u64,
+    shadow_s: f64,
+}
+
 #[derive(Debug)]
 pub struct Renderer {
     device: ID3D12Device,
@@ -183,6 +247,15 @@ pub struct Renderer {
     ground_pso: ID3D12PipelineState,
     colored_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
+    /// None: shadows off.
+    shadow: Option<ShadowMap>,
+    /// Shader-visible: the shadow map's SRV (a 1-texel stand-in when
+    /// shadows are off, so the shaders' table is always valid).
+    srv_heap: ID3D12DescriptorHeap,
+    _shadow_stand_in: Option<ID3D12Resource>,
+    /// Per-frame constants, one 256-byte slot per frame in flight.
+    frame_constants: ID3D12Resource,
+    timer: Option<GpuTimer>,
     static_meshes: Vec<GpuStaticMesh>,
     /// Uploaded with `add_mesh`, indexed by `MeshId`; `None` for an empty
     /// mesh (nothing to draw).
@@ -254,7 +327,8 @@ impl Renderer {
             let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let dsv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                NumDescriptors: 1,
+                // The scene's depth, then one per shadow cascade.
+                NumDescriptors: 1 + CASCADES as u32,
                 ..Default::default()
             })?;
 
@@ -310,6 +384,49 @@ impl Renderer {
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let fence_event = CreateEventW(None, false, false, None)?;
 
+            // Shadow map (or a 1-texel stand-in), its DSVs and its SRV.
+            let shadow_size = if options.shadows { SHADOW_MAP_SIZE } else { 1 };
+            let shadow_texture = create_shadow_texture(&device, shadow_size)?;
+            let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+            let dsv_start = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            for k in 0..CASCADES {
+                let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DEPTH_FORMAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: k as u32, ArraySize: 1 },
+                    },
+                    ..Default::default()
+                };
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_start.ptr + (1 + k) * dsv_size };
+                device.CreateDepthStencilView(&shadow_texture, Some(&desc), handle);
+            }
+            let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })?;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: SHADOW_SRV_FORMAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: CASCADES as u32, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(&shadow_texture, Some(&srv), srv_heap.GetCPUDescriptorHandleForHeapStart());
+            let (shadow, shadow_stand_in) = if options.shadows {
+                let vs = compile(s!("vs_shadow"), s!("vs_5_1"))?;
+                let layout = [element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0)];
+                let pso = create_shadow_pso(&device, &root_signature, &vs, &layout)?;
+                (Some(ShadowMap { texture: shadow_texture, pso }), None)
+            } else {
+                (None, Some(shadow_texture))
+            };
+            let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
+            let timer = create_timer(&device, &queue).ok();
+
             let mut r = Self {
                 device,
                 queue,
@@ -330,6 +447,11 @@ impl Renderer {
                 ground_pso,
                 colored_pso,
                 overlay_pso,
+                shadow,
+                srv_heap,
+                _shadow_stand_in: shadow_stand_in,
+                frame_constants,
+                timer,
                 static_meshes: Vec::new(),
                 meshes: Vec::new(),
                 _vertex_buffer: vertex_buffer,
@@ -355,6 +477,22 @@ impl Renderer {
     /// MSAA samples per pixel in use (1 = off).
     pub fn msaa_samples(&self) -> u32 {
         self.samples
+    }
+
+    /// Whether sun shadows are drawn.
+    pub fn shadows(&self) -> bool {
+        self.shadow.is_some()
+    }
+
+    /// Mean GPU time per frame so far; None without timestamp support or
+    /// before the first frame has come back.
+    pub fn gpu_times(&self) -> Option<GpuTimes> {
+        let t = self.timer.as_ref()?;
+        if t.frames == 0 {
+            return None;
+        }
+        let shadow_ms = if t.shadow_frames > 0 { t.shadow_s * 1e3 / t.shadow_frames as f64 } else { 0.0 };
+        Some(GpuTimes { frames: t.frames, frame_ms: t.frame_s * 1e3 / t.frames as f64, shadow_ms })
     }
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
@@ -383,6 +521,8 @@ impl Renderer {
         if indices.is_empty() || vertices.is_empty() {
             return Ok(None);
         }
+        let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
+        let center = Vec3::new(f64::from(center[0]), f64::from(center[1]), f64::from(center[2]));
         let vb = self.upload_static(as_bytes(vertices))?;
         let ib = self.upload_static(as_bytes(indices))?;
         // SAFETY: querying addresses of buffers we own.
@@ -399,6 +539,8 @@ impl Renderer {
                 Format: DXGI_FORMAT_R32_UINT,
             },
             index_count: indices.len() as u32,
+            center,
+            radius: f64::from(radius),
             _vertices: vb,
             _indices: ib,
         }))
@@ -500,6 +642,75 @@ impl Renderer {
         // SAFETY: reading the start handle of a heap we own.
         let start = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * self.rtv_size }
+    }
+
+    /// Depth-stencil view `slot`: 0 is the scene's, 1.. the shadow cascades'.
+    fn dsv(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: reading the start handle and increment of a heap we own.
+        let (start, size) = unsafe {
+            (
+                self.dsv_heap.GetCPUDescriptorHandleForHeapStart(),
+                self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize,
+            )
+        };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * size }
+    }
+
+    /// This frame slot's constants: the shadow cascades.
+    fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES]) -> Result<()> {
+        let c = FrameConstants {
+            shadow_proj: cascades.map(|c| c.view_proj),
+            shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / SHADOW_MAP_SIZE as f32, 0.0]),
+            shadow_on: [if self.shadow.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+        };
+        let bytes = as_bytes(std::slice::from_ref(&c));
+        let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
+        // SAFETY: the buffer holds FRAME_COUNT slots of 256 bytes and the
+        // constants fit in one (asserted at compile time); the GPU is done
+        // with this slot (its frame fence was waited on before this call).
+        unsafe {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            self.frame_constants.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (ptr as *mut u8).add(offset), bytes.len());
+            self.frame_constants.Unmap(0, None);
+        }
+        Ok(())
+    }
+
+    /// Add up the timestamps this frame slot's previous frame left (its
+    /// fence has been waited on).
+    fn collect_gpu_times(&mut self, idx: usize) -> Result<()> {
+        let Some(t) = &mut self.timer else { return Ok(()) };
+        if !std::mem::take(&mut t.pending[idx]) {
+            return Ok(());
+        }
+        let first = idx * TIMESTAMPS as usize;
+        let range = D3D12_RANGE { Begin: first * 8, End: (first + TIMESTAMPS as usize) * 8 };
+        let mut ticks = [0u64; TIMESTAMPS as usize];
+        // SAFETY: the readback buffer holds FRAME_COUNT * TIMESTAMPS u64s;
+        // this slot's were resolved by a frame whose fence has completed.
+        unsafe {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            t.readback.Map(0, Some(&range), Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            std::ptr::copy_nonoverlapping((ptr as *const u64).add(first), ticks.as_mut_ptr(), ticks.len());
+            t.readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+        let f = t.frequency as f64;
+        if f > 0.0 && ticks[0] <= ticks[1] && ticks[1] <= ticks[2] {
+            t.frames += 1;
+            t.frame_s += (ticks[2] - ticks[0]) as f64 / f;
+            if t.with_shadows[idx] {
+                t.shadow_frames += 1;
+                t.shadow_s += (ticks[1] - ticks[0]) as f64 / f;
+            }
+        }
+        Ok(())
     }
 
     fn create_size_dependent(&mut self) -> Result<()> {
@@ -684,13 +895,26 @@ impl Renderer {
                 self.wait_for(self.frame_fence[idx])?;
             }
             apex_core::profile_scope!("record");
+            self.collect_gpu_times(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
+            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position);
+            self.write_frame_constants(idx, &cascades)?;
 
             let alloc = &self.allocators[idx];
             alloc.Reset()?;
             let list = &self.list;
             list.Reset(alloc, &self.mesh_pso)?;
             list.SetGraphicsRootSignature(&self.root_signature);
+            list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            let frame_slot = self.frame_constants.GetGPUVirtualAddress() + idx as u64 * FRAME_CONSTANTS_STRIDE;
+            list.SetGraphicsRootConstantBufferView(1, frame_slot);
+            list.SetGraphicsRootDescriptorTable(2, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
+            let timestamp = |k: u32| {
+                if let Some(t) = &self.timer {
+                    list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx as u32 * TIMESTAMPS + k);
+                }
+            };
+            timestamp(0);
 
             let back = &self.back_buffers[idx];
             let (scene_rtv, msaa) = match &self.msaa_targets {
@@ -723,26 +947,77 @@ impl Renderer {
             ground[11] = (-cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
             let ground = ObjectConstants::new(ground, &Material::default(), [1.0; 4]);
-            // Per-object constants once per frame, shared by every view.
-            let boxes: Vec<ObjectConstants> = scene
+            // Per-object constants once per frame, shared by every view and
+            // the shadow pass, with world bounding spheres (for culling
+            // shadow casters per cascade).
+            let boxes: Vec<(ObjectConstants, Vec3, f64)> = scene
                 .boxes
                 .iter()
-                .map(|b| ObjectConstants::new(box_world(b, cam.position), &Material::matte(b.color), normal_scale(b.size)))
+                .map(|b| {
+                    let c = ObjectConstants::new(box_world(b, cam.position), &Material::matte(b.color), normal_scale(b.size));
+                    (c, b.center, 0.5 * b.size.length())
+                })
                 .collect();
-            let statics: Vec<(&GpuMesh, ObjectConstants)> = self
+            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = self
                 .static_meshes
                 .iter()
-                .map(|m| (&m.gpu, ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4])))
+                .map(|m| {
+                    let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
+                    (&m.gpu, c, m.origin + m.gpu.center, m.gpu.radius)
+                })
                 .collect();
-            let instances: Vec<(&GpuMesh, ObjectConstants)> = scene
+            let instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = scene
                 .meshes
                 .iter()
                 .filter_map(|i| {
                     let gpu = self.meshes.get(i.mesh.0 as usize)?.as_ref()?;
                     let world = instance_world(i.position, i.orientation, i.scale, cam.position);
-                    Some((gpu, ObjectConstants::new(world, &i.material, normal_scale(i.scale))))
+                    let c = ObjectConstants::new(world, &i.material, normal_scale(i.scale));
+                    let s = i.scale;
+                    let center = i.position + i.orientation.rotate(Vec3::new(gpu.center.x * s.x, gpu.center.y * s.y, gpu.center.z * s.z));
+                    let radius = gpu.radius * s.x.abs().max(s.y.abs()).max(s.z.abs());
+                    Some((gpu, c, center, radius))
                 })
                 .collect();
+
+            // Shadow pass: each cascade's depth seen from the sun, with only
+            // the casters that can reach it.
+            if let Some(sm) = &self.shadow {
+                apex_core::profile_scope!("shadow pass");
+                list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
+                list.SetPipelineState(&sm.pso);
+                let size = SHADOW_MAP_SIZE;
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: size as f32, Height: size as f32, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
+                for (k, cascade) in cascades.iter().enumerate() {
+                    let shadow_dsv = self.dsv(1 + k);
+                    list.OMSetRenderTargets(0, None, false, Some(&shadow_dsv));
+                    list.ClearDepthStencilView(shadow_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
+                    list.IASetVertexBuffers(0, Some(&[self.vbv]));
+                    list.IASetIndexBuffer(Some(&self.ibv));
+                    for (b, center, radius) in &boxes {
+                        if cascade.may_cast(*center, *radius) {
+                            draw(&b.with(cascade.view_proj, camera), CUBE_INDICES, 0, 0);
+                        }
+                    }
+                    let mut bound: Option<*const GpuMesh> = None;
+                    for (m, c, center, radius) in statics.iter().chain(&instances) {
+                        if !cascade.may_cast(*center, *radius) {
+                            continue;
+                        }
+                        let id = *m as *const GpuMesh;
+                        if bound != Some(id) {
+                            list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                            list.IASetIndexBuffer(Some(&m.ibv));
+                            bound = Some(id);
+                        }
+                        draw(&c.with(cascade.view_proj, camera), m.index_count, 0, 0);
+                    }
+                }
+                list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
+            }
+            timestamp(1);
 
             for (x, w, view_proj) in views(scene, self.width, self.height) {
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -760,7 +1035,7 @@ impl Renderer {
                 draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
 
                 list.SetPipelineState(&self.mesh_pso);
-                for b in &boxes {
+                for (b, _, _) in &boxes {
                     draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
                 }
 
@@ -769,7 +1044,7 @@ impl Renderer {
                     // Buffers are bound only when the mesh changes, so the
                     // same mesh drawn many times in a row binds once.
                     let mut bound: Option<*const GpuMesh> = None;
-                    for (m, c) in statics.iter().chain(&instances) {
+                    for (m, c, _, _) in statics.iter().chain(&instances) {
                         let id = *m as *const GpuMesh;
                         if bound != Some(id) {
                             list.IASetVertexBuffers(0, Some(&[m.vbv]));
@@ -858,6 +1133,17 @@ impl Renderer {
                 list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
 
+            timestamp(2);
+            if let Some(t) = &self.timer {
+                let first = idx as u32 * TIMESTAMPS;
+                list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
+            }
+            let with_shadows = self.shadow.is_some();
+            if let Some(t) = &mut self.timer {
+                t.pending[idx] = true;
+                t.with_shadows[idx] = with_shadows;
+            }
+
             list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             {
@@ -885,6 +1171,130 @@ impl Drop for Renderer {
             let _ = CloseHandle(self.fence_event);
             let _ = CloseHandle(self.latency_waitable);
         }
+    }
+}
+
+/// The shadow map: `size`^2 per cascade, one array slice each, readable
+/// by the pixel shaders (the state it rests in between shadow passes).
+fn create_shadow_texture(device: &ID3D12Device, size: u32) -> Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size),
+        Height: size,
+        DepthOrArraySize: CASCADES as u16,
+        MipLevels: 1,
+        Format: SHADOW_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let clear = D3D12_CLEAR_VALUE {
+        Format: DEPTH_FORMAT,
+        Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 } },
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: descriptors are locals that outlive the call.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            Some(&clear),
+            &mut r,
+        )?;
+    }
+    r.ok_or_else(Error::empty)
+}
+
+/// Timestamp queries for every frame slot and a readback buffer they are
+/// resolved into. Fails on queues without timestamps.
+fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<GpuTimer> {
+    let count = FRAME_COUNT as u32 * TIMESTAMPS;
+    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    // SAFETY: descriptors are locals that outlive the calls.
+    unsafe {
+        let frequency = queue.GetTimestampFrequency()?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&desc, &mut heap)?;
+        let mut readback: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(u64::from(count) * 8),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut readback,
+        )?;
+        Ok(GpuTimer {
+            heap: heap.ok_or_else(Error::empty)?,
+            readback: readback.ok_or_else(Error::empty)?,
+            frequency,
+            pending: [false; FRAME_COUNT],
+            with_shadows: [false; FRAME_COUNT],
+            frames: 0,
+            frame_s: 0.0,
+            shadow_frames: 0,
+            shadow_s: 0.0,
+        })
+    }
+}
+
+/// The shadow pass: depth only, from the sun, into one cascade's slice.
+///
+/// It draws back faces (front faces culled). Every caster is closed, so the
+/// depth stored is the far side of each object: a lit surface sits a whole
+/// thickness nearer the sun than its own shadow and cannot shadow itself
+/// (no acne), while its far side still meets the ground where it touches it
+/// (no peter-panning: contact shadows stay attached). Surfaces turned from
+/// the sun are dark from N.L anyway. The small slope-scaled bias and the
+/// shaders' normal offset cover smooth normals near the terminator. The
+/// ground and track face the sun, so they are culled here: they receive
+/// shadows but never cast them, as on level ground they could not. Depth
+/// clipping is off so casters nearer the sun than the cascade's near plane
+/// are clamped onto it instead of lost.
+fn create_shadow_pso(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &ID3DBlob,
+    layout: &[D3D12_INPUT_ELEMENT_DESC],
+) -> Result<ID3D12PipelineState> {
+    // SAFETY: the bytecode blob and the layout array outlive the call. The
+    // root signature is copied without AddRef into a ManuallyDrop: balanced.
+    unsafe {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: transmute_copy(root),
+            VS: bytecode(vs),
+            BlendState: D3D12_BLEND_DESC::default(),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_FRONT,
+                FrontCounterClockwise: true.into(),
+                // Reverse-Z: away from the sun is smaller depth, so the bias
+                // is negative.
+                DepthBias: -16,
+                SlopeScaledDepthBias: -1.5,
+                DepthBiasClamp: -0.001,
+                DepthClipEnable: false.into(),
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_GREATER,
+                ..Default::default()
+            },
+            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: layout.as_ptr(), NumElements: layout.len() as u32 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            DSVFormat: DEPTH_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        device.CreateGraphicsPipelineState(&desc)
     }
 }
 
@@ -932,23 +1342,62 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
     }
 }
 
+/// Root signature: per-draw constants (b0), the per-frame constant buffer
+/// (b1), the shadow map (t0) and its comparison sampler (s0).
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
-    let param = D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: ROOT_CONSTANT_COUNT },
+    let shadow_range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: ROOT_CONSTANT_COUNT },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &shadow_range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+    // Bilinear depth comparison (2x2 PCF per tap); lit where the
+    // receiver's reverse-Z depth is at least the stored one.
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        MaxLOD: 0.0,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..Default::default()
     };
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: 1,
-        pParameters: &param,
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
         Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-        ..Default::default()
     };
     let mut blob: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: desc and param outlive the calls; blob contents read in place.
+    // SAFETY: desc, params, the range and the sampler outlive the calls;
+    // blob contents read in place.
     unsafe {
         if let Err(e) = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut errors)) {
             return Err(Error::new(e.code(), errors.map(|b| blob_text(&b)).unwrap_or_default()));

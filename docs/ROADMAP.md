@@ -501,6 +501,34 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       -90 and 180 deg). `drive preview 20`: 238 -> 240 fps; input -> present
       p50 1.12 -> 1.21 ms, input -> vblank 4.96 -> 5.02 ms (run to run
       noise); `drive lap 1` unchanged (0:59.830)
+- [x] Sun shadows (V4, `apex_render::shadow`): a shadow map of two 2048^2
+      cascades along the sun, the first fitted around the car (3.5 m half
+      width, 3.4 mm texels: wishbones, wheels, helmet and cockpit shadow the
+      car and themselves), the second the track within 40 m (faded out over
+      its last 20 %); `Scene::shadow_focus` says what they follow. Reverse-Z
+      like the main view, centres snapped to whole texels in f64 world space
+      (no shimmer as the car moves), matrices camera-relative. The depth
+      pass draws back faces (every caster is closed): a lit face is a whole
+      thickness from its stored depth, so no acne, while the far side still
+      meets the ground at contact, so no peter-panning; a small slope-scaled
+      bias and a 1.5-texel normal offset cover smooth normals at the
+      terminator; no depth clip, so casters above a cascade are clamped, not
+      lost. 3 x 3 bilinear PCF taps (4 x 4 texels). Shadow scales only the
+      sun's share (diffuse and highlight), and the unlit ground keeps the
+      ambient ratio. Casters culled per cascade by bounding sphere. On by
+      default; `[display] shadows = false` or `--no-shadows` turns them off.
+      GPU timestamps (`Renderer::gpu_times`, printed by `drive preview`):
+      0.066 -> 0.103 ms per frame, the pass 0.031 ms; `drive preview 20`
+      236 fps before, 236-237 with shadows, 240 with `--no-shadows` (all
+      vsync-bound, 240 Hz); input -> present p50 1.11 -> 1.13-1.17 ms,
+      input -> vblank 4.97 -> 4.96-5.00 ms; triple screen 237 fps. Tests:
+      cascade maths (focus at the centre and half depth, reverse-Z towards
+      the sun, orthonormal sun basis, 0.66 m shadow per metre of height,
+      whole-texel moves, caster culling, bounding spheres); GPU smoke test
+      (`tests/shadows.rs`: a cube's shadow by its base at 0.34 of the lit
+      ground's linear light, its sunlit top unchanged, nothing with shadows
+      off). `drive preview --shots` adds `preview_shadow.png`, from the
+      sun's side with the shadow beyond the car; `drive lap 1` unchanged
 - [ ] Mirror glass rendering (housings only so far), driver's arms and
       gloves, optional head movement from accelerations (off by default)
 - [x] Triple-screen projection (APE-11, `[display.triple_screen]`, off by

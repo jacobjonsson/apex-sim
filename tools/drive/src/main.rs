@@ -31,6 +31,7 @@
 //!                        [display.triple_screen] in the config, or defaults)
 //!          --msaa N      MSAA samples (1 = off), overrides [display]
 //!          --no-hud      hide the HUD
+//!          --no-shadows  no sun shadows, overrides [display]
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (from 40 % of the run) and chase view (at 90 %),
@@ -40,7 +41,8 @@
 //!                        the 90 % one wait a little for the wheels to be
 //!                        steered; the cockpit with the steering wheel
 //!                        turned left and right, and posed at +-90 and
-//!                        180 deg (20-24 %)
+//!                        180 deg (20-24 %); the car from the sun's side
+//!                        with its shadow beyond it (45 %)
 //!          --test-scene  the procedural mesh primitives on a plinth left
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
@@ -72,7 +74,8 @@
 //!          --volume V    master volume 0..1 (default 0.7)
 //!
 //! Display settings live in `[display]` in config/controls.toml (all
-//! optional): `msaa_samples` (4), `hud` (true), and `[display.triple_screen]`
+//! optional): `msaa_samples` (4), `hud` (true), `shadows` (true: sun
+//! shadows from a shadow map fitted around the car), and `[display.triple_screen]`
 //! with `enabled` (false), `screen_width_mm` (lit width of one screen),
 //! `bezel_mm` (gap between neighbouring lit areas), `distance_mm` (eye to
 //! the centre screen), `side_angle_deg` (side screens turned in from flat)
@@ -313,12 +316,14 @@ mod app {
         /// MSAA samples per pixel; 1 = off. The GPU's best at or below.
         msaa_samples: u32,
         hud: bool,
+        /// Sun shadows (the car on the track, and on itself).
+        shadows: bool,
         triple_screen: TripleScreenConfig,
     }
 
     impl Default for DisplayConfig {
         fn default() -> Self {
-            Self { msaa_samples: 4, hud: true, triple_screen: TripleScreenConfig::default() }
+            Self { msaa_samples: 4, hud: true, shadows: true, triple_screen: TripleScreenConfig::default() }
         }
     }
 
@@ -375,6 +380,7 @@ mod app {
         triple: bool,
         msaa: Option<u32>,
         no_hud: bool,
+        no_shadows: bool,
         size: Option<(u32, u32)>,
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
@@ -426,6 +432,9 @@ mod app {
         /// ahead [rad], distance and height from the CG [m], looking at a
         /// body-frame point.
         Orbit { bearing: f64, distance: f64, height: f64, target: Vec3 },
+        /// Like `Orbit`, but the bearing is from the sun's side (0 = the
+        /// sun behind the camera), so the car's shadow lies beyond it.
+        SunOrbit { bearing: f64, distance: f64, height: f64, target: Vec3 },
     }
 
     impl ShotView {
@@ -435,6 +444,12 @@ mod app {
                 ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov)),
                 ShotView::Fixed(c) => Some(c),
                 ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
+                ShotView::SunOrbit { bearing, distance, height, target } => {
+                    let fwd = s.orientation.rotate(Vec3::X);
+                    let sun = apex_render::shadow::SUN;
+                    let from_sun = sun.y.atan2(sun.x) - fwd.y.atan2(fwd.x);
+                    Some(shape.orbit_camera(s, fov, from_sun + bearing, distance, height, target))
+                }
             }
         }
     }
@@ -449,6 +464,7 @@ mod app {
         fn apply(&self, mut d: DisplayConfig) -> DisplayConfig {
             d.triple_screen.enabled |= self.triple;
             d.hud &= !self.no_hud;
+            d.shadows &= !self.no_shadows;
             if let Some(m) = self.msaa {
                 d.msaa_samples = m;
             }
@@ -558,6 +574,7 @@ mod app {
             match a.as_str() {
                 "--triple" => display.triple = true,
                 "--no-hud" => display.no_hud = true,
+                "--no-shadows" => display.no_shadows = true,
                 "--no-sound" => display.sound.enabled = false,
                 "--volume" => {
                     let v = it.next().ok_or("--volume needs a level 0..1")?.parse::<f32>()?;
@@ -1546,6 +1563,9 @@ mod app {
                     // The chase view and the car from above in a tight corner.
                     (0.55, 0.97, 0.10, "preview_chase_corner.png", ShotView::Live),
                     (0.55, 0.97, 0.10, "preview_top.png", orbit(PI, 0.6, 5.5, Vec3::new(0.25, 0.0, -0.3))),
+                    // From the sun's side, a little round: the car's shadow
+                    // on the track beyond it, and on itself.
+                    (0.45, 0.50, 0.0, "preview_shadow.png", ShotView::SunOrbit { bearing: 0.5, distance: 5.0, height: 2.2, target: Vec3::new(-0.3, 0.0, -0.3) }),
                 ];
                 for (at, until, min_steer, name, view) in views {
                     shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
@@ -1994,13 +2014,15 @@ mod app {
         let mut window = Window::new("apex-sim", ww, wh)?;
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: display.msaa_samples.max(1) })?;
+        let options = RenderOptions { msaa_samples: display.msaa_samples.max(1), shadows: display.shadows };
+        let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
-            "display: MSAA {}x, HUD {}, {}",
+            "display: MSAA {}x, HUD {}, shadows {}, {}",
             renderer.msaa_samples(),
             if display.hud { "on" } else { "off" },
+            if renderer.shadows() { "on" } else { "off" },
             match &triple {
                 Some(t) => format!(
                     "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9)",
@@ -2118,6 +2140,8 @@ mod app {
                 paved_ground: venue.track.is_none(),
                 screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
                 overlay: &overlay,
+                // The finest shadow cascade follows the car.
+                shadow_focus: Some(snap.position),
             })?;
             photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
             if let Some(shot) = pending_shot.take() {
@@ -2155,6 +2179,12 @@ mod app {
             }
         }
         sound::print_stats(audio.as_ref());
+        if let Some(g) = renderer.gpu_times() {
+            println!(
+                "gpu: {:.3} ms per frame, of which shadow pass {:.3} ms (mean of {} frames, timestamps)",
+                g.frame_ms, g.shadow_ms, g.frames
+            );
+        }
         Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })
     }
 
@@ -2684,6 +2714,20 @@ mod app {
             let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
             assert_eq!(cfg.display, DisplayConfig::default());
             assert!(!cfg.display.triple_screen.enabled && cfg.display.hud && cfg.display.msaa_samples == 4);
+            assert!(cfg.display.shadows, "shadows on by default");
+            // A [display] without `shadows` (as written before it existed)
+            // keeps them on; `shadows = false` turns them off.
+            let older = format!("{minimal}
+[display]
+msaa_samples = 4
+hud = true
+");
+            assert!(toml::from_str::<ControlsConfig>(&older).unwrap().display.shadows);
+            let off = format!("{minimal}
+[display]
+shadows = false
+");
+            assert!(!toml::from_str::<ControlsConfig>(&off).unwrap().display.shadows);
             // Partial triple-screen section: the rest keeps its defaults.
             let triple = format!("{minimal}\n[display.triple_screen]\nenabled = true\nbezel_mm = 30.0\n");
             let cfg: ControlsConfig = toml::from_str(&triple).unwrap();
@@ -2699,9 +2743,9 @@ mod app {
 
         #[test]
         fn display_args_override_the_config() {
-            let args = DisplayArgs { triple: true, msaa: Some(1), no_hud: true, ..Default::default() };
+            let args = DisplayArgs { triple: true, msaa: Some(1), no_hud: true, no_shadows: true, ..Default::default() };
             let d = args.apply(DisplayConfig::default());
-            assert!(d.triple_screen.enabled && !d.hud && d.msaa_samples == 1);
+            assert!(d.triple_screen.enabled && !d.hud && d.msaa_samples == 1 && !d.shadows);
             // No flags: the config stands.
             let cfg = DisplayConfig { msaa_samples: 8, ..DisplayConfig::default() };
             assert_eq!(DisplayArgs::default().apply(cfg.clone()), cfg);

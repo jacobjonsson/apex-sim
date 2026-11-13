@@ -21,7 +21,7 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
     };
-    let mut renderer = match Renderer::new(window.hwnd(), 320, 200, &RenderOptions { msaa_samples: 4 }) {
+    let mut renderer = match Renderer::new(window.hwnd(), 320, 200, &RenderOptions { msaa_samples: 4, ..RenderOptions::default() }) {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
     };
@@ -69,6 +69,7 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
         paved_ground: true,
         screens: &[],
         overlay: &overlay,
+        shadow_focus: None,
     };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();

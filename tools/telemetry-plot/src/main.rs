@@ -212,7 +212,7 @@ fn windowed(args: &Args) -> AnyResult<()> {
     let listening = rx.local_addr()?.to_string();
     let mut window = Window::new("apex-sim telemetry", args.size.0, args.size.1)?;
     let (w, h) = window.client_size();
-    let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1 })?;
+    let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1, shadows: false })?;
     let mut store = Streams::new(args.window);
     // While paused the display shows this copy; the live store keeps up.
     let mut frozen: Option<Streams> = None;
@@ -257,12 +257,12 @@ fn windowed(args: &Args) -> AnyResult<()> {
             w as f32,
             h as f32,
         );
-        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay })?;
+        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
     }
     if let Some(path) = &args.shot {
         // One more frame, read back.
         renderer.request_screenshot();
-        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay })?;
+        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
         let mut tries = 0;
         let img = loop {
             if let Some(img) = renderer.take_screenshot()? {
@@ -272,7 +272,7 @@ fn windowed(args: &Args) -> AnyResult<()> {
             if tries > 10 {
                 return Err("screenshot did not arrive".into());
             }
-            renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay })?;
+            renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
         };
         std::fs::write(path, encode_png(img.width, img.height, &img.rgba))?;
         println!("screenshot: {} ({}x{})", path.display(), img.width, img.height);

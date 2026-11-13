@@ -2,7 +2,8 @@
 //!
 //! Lit boxes, a procedural ground grid, static meshes (the track) and
 //! dynamic meshes (uploaded once, drawn any number of times per frame, each
-//! with its own pose and [`Material`]). [`mesh`] builds meshes procedurally.
+//! with its own pose and [`Material`]), lit by a sun that casts shadows
+//! ([`shadow`]). [`mesh`] builds meshes procedurally.
 //!
 //! Design choices that matter for a sim:
 //! - **Low latency:** flip-model swapchain with a frame-latency waitable
@@ -20,9 +21,10 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{PresentTiming, RenderOptions, Renderer, Screenshot};
+pub use d3d12::{GpuTimes, PresentTiming, RenderOptions, Renderer, Screenshot};
 pub mod mesh;
 mod overlay;
+pub mod shadow;
 mod png;
 pub use mesh::Mesh;
 pub use overlay::{Overlay, OverlayRect};
@@ -156,6 +158,10 @@ pub struct Scene<'a> {
     pub screens: &'a [ScreenRect],
     /// 2D overlay (HUD) drawn last, in window pixels.
     pub overlay: &'a Overlay,
+    /// What the sun's shadow map is fitted around (the car): its finest
+    /// cascade covers [`shadow::CASCADE_RADII`]`[0]` around it. None: the
+    /// camera position.
+    pub shadow_focus: Option<Vec3>,
 }
 
 /// The lit area of a physical screen, in the camera frame (x forward, y
@@ -626,7 +632,7 @@ mod tests {
         let overlay = Overlay::default();
         let screens = rig().screens(1.0);
         let cam = Camera { position: Vec3::ZERO, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
-        let scene = Scene { camera: cam, boxes: &[], meshes: &[], paved_ground: false, screens: &screens, overlay: &overlay };
+        let scene = Scene { camera: cam, boxes: &[], meshes: &[], paved_ground: false, screens: &screens, overlay: &overlay, shadow_focus: None };
         let v = views(&scene, 5761, 1080);
         assert_eq!(v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(0, 1920), (1920, 1920), (3840, 1921)]);
         let single = Scene { screens: &[], ..scene };

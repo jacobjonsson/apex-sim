@@ -583,7 +583,7 @@ mod tests {
             Ok(w) => w,
             Err(e) => return eprintln!("skipped: no window ({e})"),
         };
-        let mut renderer = match Renderer::new(window.hwnd(), 240, 240, &RenderOptions { msaa_samples: 4 }) {
+        let mut renderer = match Renderer::new(window.hwnd(), 240, 240, &RenderOptions { msaa_samples: 4, ..RenderOptions::default() }) {
             Ok(r) => r,
             Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
         };
@@ -608,7 +608,7 @@ mod tests {
             let overlay = Overlay::new();
             renderer.request_screenshot();
             renderer
-                .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay })
+                .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })
                 .unwrap();
             let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
             let at = |u: f64, v: f64| {
