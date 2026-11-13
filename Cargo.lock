@@ -16,6 +16,7 @@ name = "apex-chassis-rig"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-tire",
  "apex-vehicle",
 ]
 
@@ -33,6 +34,7 @@ dependencies = [
  "apex-core",
  "apex-platform",
  "apex-render",
+ "apex-tire",
  "apex-track",
  "apex-vehicle",
  "serde",

@@ -426,8 +426,58 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [ ] First track from public LiDAR data
 
 ## Phase 5: Advanced tires
-- [ ] Physical tire model (brush/ring), thermal (surface/carcass/core), wear,
-      pressure, rubbering, wet
+- [x] Tire temperatures and pressure, first slice (N3, `apex_tire::thermal`,
+      `[thermal]` in the tire files, all [est]): three lumped nodes per
+      tire. Surface (outer 0.5 mm of tread, 260 J/K front) takes 80 % of
+      the patch friction power |Fx Vsx| + |Fy Vy| (30 % of that straight
+      into the carcass as tread hysteresis); carcass (7000 J/K) also takes
+      the rolling-resistance power; air convection a + b v^0.8 on both,
+      conduction to the road ~ sqrt(Fz); gas (40 J/K) between carcass and
+      rim (rim at air temperature). Exact exponential step per node: 1 kHz
+      vs 360 Hz within 1 % after 60 s, converges to the solved steady state
+      within 0.01 K, energy balance closes. Pressure: ideal gas at constant
+      volume, 140 kPa set at 20 degC -> +32.9 kPa at 60 degC (tested).
+      Grip = MF lambda_mu (peak only, stiffness unchanged) x a surface
+      window: optimum 65 degC, -5 % at 50 K below / 35 K above, quadratic,
+      capped at -8 %; x a pressure term (-2 % at 20 % off 165 kPa hot).
+      Conservative on purpose: no thermal data for the Avon ACB10.
+      `Car::new` starts warm (grip factor exactly 1, so the validation is
+      the warm car); `drive`/`preview`/`lap` start at ambient
+      (`--ambient C`, `--track-temp C`, `--warm-tires`,
+      `--no-thermal-grip`), a reset keeps the temperatures (so does
+      `Car::place`), and the log and stream carry surface temperature and
+      pressure per tire (34 channels, was 26).
+      tire-rig `thermal.csv` (1500 N, 25 m/s, from 20 degC): 2 deg slip
+      (1.1 kW) warms the surface 20 -> 47 degC and grip 0.953 -> 0.992 in
+      4 min (carcass 44, 154 kPa); then 7 deg (at the Fy peak, 6 kW) puts
+      the surface at 100-116 degC and Fy fades 2093 -> 1929 N (-8 %, grip
+      at the 0.92 floor after 30 s); a straight cools the surface to
+      44 degC in 60 s (carcass 62 degC, 166 kPa), and back at 2 deg it
+      settles at 57 degC, grip 0.999. A locked wheel from 30 m/s heats its
+      surface +89 K in 2.2 s (grip 0.92). chassis-rig ramp steer: max
+      1.320 g warm, 1.291 g from 20 degC, 1.250 g from 5 degC; steering
+      torque peak 9.31 -> 9.10 -> 8.86 N m (at 1.17 -> 1.14 -> 1.11 g), at
+      0.5 g 4.67 N m in all three; 0.89 g skidpad from 20 degC: outside front
+      surface 30 -> 45 degC in 5 min, grip 0.965 -> 0.989, torque
+      7.84 -> 7.86 N m. Full braking locks the fronts and overheats them: 100-0
+      33.10 -> 33.94 m warm (mean 1.17 -> 1.13 g, still in the band),
+      33.71 m from 20 degC. Robot laps (0.8 g) from 20 degC: 1:11.417 /
+      1:10.341 / 1:10.339 vs 1:11.392 / 1:10.322 / 1:10.322 isothermal
+      (bit-identical with `--no-thermal-grip`); front surface 29 -> 35 degC
+      mean, grip 0.963 -> 0.976; from 5 degC +0.057 s on lap 1. The robot
+      plans fixed speeds, so lap time barely moves; at 1.1 g it is already
+      marginal and spins at s ~1340 m with grip within 0.6 % of 1 (the
+      near-limit test now runs isothermal). Replay (`ffb-replay --variant
+      no-thermal --variant new|cold`): mean felt torque above 60 km/h
+      3.19 vs 3.21 (warm) / 3.19 (20 degC) N m, within the open-loop drift
+      (rms difference 0.74 N m between two runs 1 % apart in grip). Physics
+      per loop in `drive preview` p50 19 us (was 16.6)
+- [ ] Tire thermal, next: temperature- and pressure-dependent cornering and
+      vertical stiffness (pressure only scales grip now), brake heat into
+      the rim and gas, inner/middle/outer tread (camber), a hot spot for a
+      locked wheel instead of the whole surface, HUD tire page, and real
+      numbers (IR/pyrometer laps, TPMS) to fit the window and conductances
+- [ ] Physical tire model (brush/ring), core, wear, rubbering, wet
 
 ## Phase 6: Audio
 ## Phase 7: Netcode, AI, replays, UI, content tools

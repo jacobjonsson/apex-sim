@@ -22,6 +22,10 @@
 //!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s, driveline
 //!                    torque ringing (shunt) and how fast the tires damp it
 //!
+//! Tire temperatures: the ramp steer and full braking from 100 km/h with
+//! warm tires (as `Car::new`, what the validation uses) and with tires at
+//! 20 and 5 degC (a first lap), and a sustained skidpad that warms them up.
+//!
 //! Ends with the validation table (`apex_vehicle::validation`): each target,
 //! its band and basis (reg = class rules, pub = published, est = our
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
@@ -29,6 +33,8 @@
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
 use apex_core::telemetry::{Channel, Recorder};
+use apex_tire::Ambient;
+use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
@@ -69,9 +75,68 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
     save(&acceleration(Car::new(def.clone())), out_dir, "acceleration.csv")?;
     save(&driveline(&def), out_dir, "shunt.csv")?;
+    tire_temperatures(&def);
 
     println!("\nwrote CSVs to {}", out_dir.display());
     validate(&def)
+}
+
+/// Grip limit, steering torque and braking with warm and cold tires, and a
+/// skidpad warming cold tires (estimated thermal model, `apex_tire::thermal`).
+fn tire_temperatures(def: &CarDefinition) {
+    println!("\ntire temperatures (estimated model): ramp steer at 20 m/s and full braking from 100 km/h");
+    println!("  {:<22} {:>7} {:>9} {:>9} {:>11} {:>9} {:>9}", "tires", "max g", "Nm@0.5g", "Nm@1.0g", "peak Nm @g", "100-0 m", "decel g");
+    let cases: [(&str, Option<f64>); 4] =
+        [("warm (optimum)", None), ("20 degC (cold)", Some(20.0)), ("5 degC (cold)", Some(5.0)), ("thermal grip off", Some(-1.0))];
+    for (name, start) in cases {
+        let car = || {
+            let mut car = Car::new(def.clone());
+            match start {
+                Some(c) if c < 0.0 => car.set_thermal_grip(false),
+                Some(c) => {
+                    car.set_ambient(Ambient::from_celsius(c, c + 5.0));
+                    car.set_tire_temperatures(c + ZERO_CELSIUS);
+                }
+                None => {}
+            }
+            car
+        };
+        let r = validation::ramp_steer_with(car());
+        let b = validation::braking_with(car(), 100.0);
+        println!(
+            "  {name:<22} {:>7.3} {:>9.2} {:>9.2} {:>6.2} @{:.2} {:>9.2} {:>9.3}",
+            r.max_ay, r.torque_at_half_g, r.torque_at_1g, r.torque_peak, r.torque_peak_ay, b.distance, b.mean_decel
+        );
+    }
+
+    // Skidpad: 3.5 deg road-wheel steer held at 20 m/s (~1 g), from 20 degC.
+    let mut car = Car::new(def.clone());
+    car.set_tire_temperatures(Ambient::default().air);
+    const SPEED: f64 = 20.0;
+    car.set_speed(SPEED);
+    let sw = 3.5_f64.to_radians() * def.params.steering.ratio;
+    println!("  skidpad 20 m/s, 3.5 deg road-wheel steer, tires from 20 degC (outside tires):");
+    println!("    {:>5}  {:>6}  {:>7}  {:>17}  {:>11}  {:>7}", "t s", "lat g", "torque", "surface FR/RR C", "grip FR/RR", "FR kPa");
+    for ms in 0..=300_000u32 {
+        let err = SPEED - car.body_velocity().x;
+        let c = Controls { steering_wheel_angle: sw, throttle: (0.5 * err).clamp(0.0, 1.0), brake: (-0.5 * err).clamp(0.0, 1.0), clutch: None };
+        let out = car.step(&c, 1e-3);
+        let print_every = if ms <= 60_000 { 10_000 } else { 60_000 };
+        if ms % print_every == 0 {
+            let (fr, rr) = (car.wheel(FR), car.wheel(RR));
+            println!(
+                "    {:5.0}  {:6.3}  {:7.2}  {:8.1}/{:<8.1}  {:.3}/{:.3}  {:7.0}",
+                f64::from(ms) / 1e3,
+                out.acceleration.y / GRAVITY,
+                -out.steering_torque,
+                fr.thermal().surface - ZERO_CELSIUS,
+                rr.thermal().surface - ZERO_CELSIUS,
+                out.corners[FR].wheel.thermal_grip,
+                out.corners[RR].wheel.thermal_grip,
+                fr.pressure() / 1e3
+            );
+        }
+    }
 }
 
 /// Prints the validation table; an error if any target fails.

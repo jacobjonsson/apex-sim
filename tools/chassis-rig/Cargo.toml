@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 apex-core.workspace = true
+apex-tire.workspace = true
 apex-vehicle.workspace = true
 
 [lints]

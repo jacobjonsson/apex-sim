@@ -41,6 +41,30 @@ shift = 0.8           # cam spacing / static contact length -> 0.077 m at the st
 max_step = 0.05       # m, tallest step searched for (sets the sample window)
 sample_spacing = 0.02 # m, road samples along the patch
 
+[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
+# the front tire's values scaled to the rear's size: tread 7/6 as wide and
+# 1.05 x the radius (area x1.22, heat capacities x1.25). See the front file.
+surface_heat_capacity = 325.0
+carcass_heat_capacity = 8700.0
+gas_heat_capacity = 50.0
+slip_heat_share = 0.8
+slip_heat_to_carcass = 0.3
+surface_to_carcass = 30.0
+carcass_to_gas = 10.0
+gas_to_rim = 3.5
+road_conductance = 12.0
+surface_convection = [1.8, 1.0]
+carcass_convection = [1.8, 1.0]
+optimum_temperature_c = 65.0
+cold_window = 50.0
+hot_window = 35.0
+window_grip_loss = 0.05
+max_grip_loss = 0.08
+cold_pressure_kpa = 140.0
+set_temperature_c = 20.0
+optimum_pressure_kpa = 165.0
+pressure_grip_loss = 0.02
+
 [lateral]
 pcy1 = 1.40   # shape
 pdy1 = 1.40   # peak friction

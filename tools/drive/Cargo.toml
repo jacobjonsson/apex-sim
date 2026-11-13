@@ -19,6 +19,7 @@ tracy = ["apex-core/tracy"]
 apex-core.workspace = true
 apex-platform.workspace = true
 apex-render.workspace = true
+apex-tire.workspace = true
 apex-track.workspace = true
 apex-vehicle.workspace = true
 serde.workspace = true

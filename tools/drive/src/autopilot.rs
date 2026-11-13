@@ -284,12 +284,18 @@ mod limit_tests {
     /// keeps the lightly loaded inside front on the road. Faceted track
     /// normals used to make it rumble here and bounce that wheel off the
     /// ground ~20 times a lap (seen on hardware).
+    ///
+    /// Isothermal tires: this robot at 1.1 g is marginal (the car is
+    /// already sliding at 1.3 g into the corner at s ~1340 m), and grip
+    /// within 0.6 % of the isothermal value is enough to tip it into a spin
+    /// there; that is the robot, not the track surface this test is about.
     #[test]
     fn near_limit_lap_is_smooth() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
         let mut car = Car::new(def);
+        car.set_thermal_grip(false);
         car.set_surface(track.clone());
         let (x, y, yaw) = track.start_position();
         car.place(x, y, yaw);
@@ -319,7 +325,9 @@ mod limit_tests {
         }
         assert!(!timer.laps.is_empty(), "no lap");
         let rms = (sum / count).sqrt();
+        println!("near-limit lap {:.3} s, rumble {rms:.4} N m per step, {lift_offs} lift-offs", timer.laps[0]);
         assert!(rms < 0.03, "column torque changes {rms:.3} N m per step (rumble)");
         assert_eq!(lift_offs, 0, "inside front bounced off the road");
     }
 }
+

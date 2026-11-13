@@ -17,7 +17,9 @@
 //! - **Wheels:** [`Wheel`] per corner (spin dynamics + transient tire).
 //!   Contact forces act at the ground point under each contact patch. The
 //!   inclination the tire sees is the wheel's camber relative to the ground,
-//!   so it includes body roll.
+//!   so it includes body roll. Tire temperatures and pressures scale the
+//!   grip; `Car::new` starts the tires warm (grip factor 1), the drive tool
+//!   starts them at ambient (`set_tire_temperatures`).
 //! - **Steering:** ratio, lock, partial Ackermann. Each front wheel turns
 //!   about its own steering axis (caster, KPI, trail, scrub; see
 //!   [`crate::steering`]), which cambers it as it steers. Column torque = the
@@ -66,6 +68,7 @@ use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Vec3};
 use apex_core::surface::{FlatGround, Surface};
+use apex_tire::{Ambient, ThermalState};
 use std::sync::Arc;
 
 const AIR_DENSITY: f64 = 1.225; // kg/m^3, sea level
@@ -265,6 +268,49 @@ impl Car {
         self.enveloping = on;
     }
 
+    /// Air and road temperature for every tire.
+    pub fn set_ambient(&mut self, ambient: Ambient) {
+        for w in &mut self.wheels {
+            w.set_ambient(ambient);
+        }
+    }
+
+    /// Every node of every tire at `temperature` [K]: a car that has stood
+    /// in the paddock, before an out-lap (pressures as set cold).
+    pub fn set_tire_temperatures(&mut self, temperature: f64) {
+        for w in &mut self.wheels {
+            w.set_thermal(ThermalState::uniform(temperature));
+        }
+    }
+
+    /// Tires warm, at their optimum (`Thermal::warm`): how `Car::new` starts.
+    pub fn warm_tires(&mut self) {
+        for w in &mut self.wheels {
+            let warm = w.tire().thermal.warm();
+            w.set_thermal(warm);
+        }
+    }
+
+    /// Every tire's temperatures [FL, FR, RL, RR].
+    pub fn tire_temperatures(&self) -> [ThermalState; 4] {
+        std::array::from_fn(|i| *self.wheels[i].thermal())
+    }
+
+    /// Restore temperatures taken with [`Self::tire_temperatures`] (e.g.
+    /// across a reset to the grid).
+    pub fn set_tire_states(&mut self, states: [ThermalState; 4]) {
+        for (w, s) in self.wheels.iter_mut().zip(states) {
+            w.set_thermal(s);
+        }
+    }
+
+    /// Whether tire temperature and pressure change the grip (default on).
+    pub fn set_thermal_grip(&mut self, on: bool) {
+        for w in &mut self.wheels {
+            w.set_thermal_grip(on);
+        }
+    }
+
     pub fn tire_enveloping(&self) -> bool {
         self.enveloping
     }
@@ -276,9 +322,15 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first.
+    /// The tires keep their temperatures, ambient and thermal-grip setting.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
-        self.wheels = fresh.wheels;
+        for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
+            new.set_thermal(*old.thermal());
+            new.set_ambient(*old.ambient());
+            new.set_thermal_grip(old.thermal_grip_enabled());
+            *old = new;
+        }
         self.corners = fresh.corners;
         self.drivetrain = fresh.drivetrain;
         self.prev_steer = None;
@@ -1147,6 +1199,24 @@ mod tests {
         car.set_surface(Arc::new(Plane { grade, properties }));
         car.place(0.0, 0.0, 0.0);
         car
+    }
+
+    /// Placing the car (a reset) keeps its tires' temperatures, ambient and
+    /// thermal-grip setting; Car::new starts them warm (grip factor 1).
+    #[test]
+    fn place_keeps_tire_temperatures() {
+        let mut car = new_car();
+        for i in 0..4 {
+            assert_eq!(car.wheel(i).thermal_grip(), 1.0);
+        }
+        let ambient = apex_tire::Ambient::from_celsius(8.0, 12.0);
+        car.set_ambient(ambient);
+        car.set_tire_temperatures(ambient.air);
+        car.set_thermal_grip(false);
+        car.place(3.0, 4.0, 1.0);
+        assert_eq!(car.tire_temperatures(), [ThermalState::uniform(ambient.air); 4]);
+        assert_eq!(car.wheel(RR).ambient(), &ambient);
+        assert!(!car.wheel(FL).thermal_grip_enabled());
     }
 
     #[test]

@@ -30,12 +30,21 @@
 //! the wheel within this step, the wheel is held at exactly zero. That gives
 //! clean lock-up and a chatter-free held wheel at any step size.
 //!
+//! # Temperatures
+//!
+//! Each wheel carries its tire's lumped temperatures (`apex_tire::thermal`):
+//! the contact patch's friction power (`|Fx Vsx| + |Fy Vy|`, true slip
+//! velocities, so a burnout heats the tire too) and the rolling-hysteresis
+//! power heat it, the air and road cool it. The surface temperature and the
+//! gas pressure scale the grip (MF lambda_mu, on top of the surface's) from
+//! the state at the start of the step.
+//!
 //! The update is semi-implicit: deflection and forces from the current
 //! state, then spin from those forces. The fastest mode (spin inertia on the
 //! carcass spring, ~30 Hz for a 13" wheel) is stable well below 360 Hz.
 
 use apex_core::surface::SurfaceProperties;
-use apex_tire::{Tire, TireForces, TireInput};
+use apex_tire::{Ambient, HeatInput, ThermalState, Tire, TireForces, TireInput};
 use serde::Deserialize;
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -147,6 +156,11 @@ pub struct WheelOutput {
     pub bore_torque: f64,
     /// Rolling-resistance coefficient this step: tire plus surface [-].
     pub rolling_resistance: f64,
+    /// Grip factor from tire temperature and pressure this step [-]
+    /// (1 with the thermal model off).
+    pub thermal_grip: f64,
+    /// Contact-patch friction power [W] (part of it heats the tire).
+    pub slip_power: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -163,11 +177,67 @@ pub struct Wheel {
     twist: f64,
     /// Low-passed twist rate for the patch damper [rad/s].
     twist_rate: f64,
+    /// Tire temperatures [K].
+    thermal: ThermalState,
+    /// Air and road temperature the tire exchanges heat with.
+    ambient: Ambient,
+    /// Whether temperature and pressure change the grip.
+    thermal_grip: bool,
 }
 
 impl Wheel {
+    /// A wheel at rest with a warm tire (`Thermal::warm`: grip factor 1).
     pub fn new(tire: Arc<Tire>, params: WheelParams) -> Self {
-        Self { tire, params, omega: 0.0, deflection_x: 0.0, deflection_y: 0.0, twist: 0.0, twist_rate: 0.0 }
+        let thermal = tire.thermal.warm();
+        Self {
+            tire,
+            params,
+            omega: 0.0,
+            deflection_x: 0.0,
+            deflection_y: 0.0,
+            twist: 0.0,
+            twist_rate: 0.0,
+            thermal,
+            ambient: Ambient::default(),
+            thermal_grip: true,
+        }
+    }
+
+    /// Tire temperatures [K].
+    pub fn thermal(&self) -> &ThermalState {
+        &self.thermal
+    }
+
+    pub fn set_thermal(&mut self, state: ThermalState) {
+        self.thermal = state;
+    }
+
+    pub fn ambient(&self) -> &Ambient {
+        &self.ambient
+    }
+
+    pub fn set_ambient(&mut self, ambient: Ambient) {
+        self.ambient = ambient;
+    }
+
+    /// Whether temperature and pressure scale the grip (default on). The
+    /// temperatures are tracked either way.
+    pub fn set_thermal_grip(&mut self, on: bool) {
+        self.thermal_grip = on;
+    }
+
+    pub fn thermal_grip_enabled(&self) -> bool {
+        self.thermal_grip
+    }
+
+    /// Gauge inflation pressure [Pa].
+    pub fn pressure(&self) -> f64 {
+        self.tire.thermal.pressure(self.thermal.gas)
+    }
+
+    /// Grip factor from temperature and pressure [-] (1 when switched off).
+    pub fn thermal_grip(&self) -> f64 {
+        if self.thermal_grip { self.tire.thermal.grip(&self.thermal) } else { 1.0 }
     }
 
     pub fn tire(&self) -> &Tire {
@@ -202,11 +272,13 @@ impl Wheel {
         let speed = input.vx.abs();
         let slip_velocity_x = self.omega * r_eff - input.vx;
 
-        let grip = input.surface.grip;
+        let thermal_grip = self.thermal_grip();
+        let grip = input.surface.grip * thermal_grip;
         let mut out = WheelOutput {
             loaded_radius: r_loaded,
             effective_radius: r_eff,
             rolling_resistance: tire.structure.rolling_resistance + input.surface.rolling_resistance,
+            thermal_grip,
             ..Default::default()
         };
 
@@ -293,6 +365,19 @@ impl Wheel {
             self.twist = 0.0;
             self.twist_rate = 0.0;
         }
+
+        // Heat: friction in the patch and hysteresis in the carcass (the
+        // tire's own rolling resistance; a soft surface's extra drag works
+        // the ground, not the tire).
+        out.slip_power = (out.forces.fx * slip_velocity_x).abs() + (out.forces.fy * input.vy).abs();
+        let heat = HeatInput {
+            slip_power: out.slip_power,
+            rolling_power: tire.structure.rolling_resistance * fz * speed,
+            speed,
+            fz,
+            nominal_load: tire.mf.nominal_load,
+        };
+        tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
         out
     }
 
@@ -354,15 +439,74 @@ mod tests {
     const WHEEL: &str = include_str!("../../../data/wheels/ff1600_front_placeholder.toml");
     const CORNER_MASS: f64 = 140.0; // kg, FF1600 with driver / 4
 
+    /// The slip mechanics tests compare against the isothermal Magic
+    /// Formula: a locked or spinning tire heats fast (seconds), which is
+    /// tested on its own below.
     fn car(vx: f64) -> QuarterCar {
-        let tire = Arc::new(Tire::from_toml_str(TIRE).unwrap());
-        let wheel = Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap());
-        QuarterCar::new(wheel, CORNER_MASS, vx)
+        QuarterCar::new(bare_wheel(), CORNER_MASS, vx)
     }
 
     fn bare_wheel() -> Wheel {
+        let mut w = thermal_wheel();
+        w.set_thermal_grip(false);
+        w
+    }
+
+    fn thermal_wheel() -> Wheel {
         let tire = Arc::new(Tire::from_toml_str(TIRE).unwrap());
         Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap())
+    }
+
+    /// Steady cornering: the slip power is |Fy vy| (free rolling, no Fx
+    /// slip), a cold tire warms and grips more, and the grip it gains is the
+    /// thermal model's factor.
+    #[test]
+    fn cornering_warms_a_cold_tire() {
+        let mut w = thermal_wheel();
+        let amb = w.ambient().air;
+        w.set_thermal(apex_tire::ThermalState::uniform(amb));
+        let (fz, vx) = (1500.0, 25.0);
+        w.set_rolling(vx, fz);
+        let vy = -vx * 4f64.to_radians().tan();
+        let input = WheelInput { fz, vx, vy, ..Default::default() };
+        let mut first = WheelOutput::default();
+        let mut out = WheelOutput::default();
+        for i in 0..60_000 {
+            out = w.step(&input, 1e-3);
+            if i == 1000 {
+                first = out;
+            }
+        }
+        assert!((out.slip_power / (out.forces.fy * vy).abs() - 1.0).abs() < 0.02, "{} W vs Fy vy", out.slip_power);
+        assert!(w.thermal().surface > amb + 20.0, "surface {:.1} K", w.thermal().surface - amb);
+        assert!(out.thermal_grip > first.thermal_grip + 0.02, "grip {} -> {}", first.thermal_grip, out.thermal_grip);
+        let ratio = out.forces.fy / first.forces.fy;
+        let expected = out.thermal_grip / first.thermal_grip;
+        // Fy at 4 deg is near the peak, so it rises nearly with the factor.
+        assert!(ratio > 1.0 && ratio < expected + 1e-3, "Fy x{ratio:.4}, grip x{expected:.4}");
+        assert!(w.pressure() > 140e3 + 3e3, "pressure {:.1} kPa", w.pressure() / 1e3);
+    }
+
+    /// A locked wheel slides with the full sliding power through one spot
+    /// of the tread (the same patch, here the lumped surface): it overheats
+    /// within a second or two and loses grip.
+    #[test]
+    fn locked_wheel_overheats_the_surface() {
+        let mut c = QuarterCar::new(thermal_wheel(), CORNER_MASS, 30.0);
+        let start = c.wheel.thermal().surface;
+        let grip0 = c.wheel.thermal_grip();
+        let mut t = 0.0;
+        while c.vx > 10.0 {
+            c.step(0.0, 5000.0, 1e-3);
+            t += 1e-3;
+        }
+        let rise = c.wheel.thermal().surface - start;
+        let carcass = c.wheel.thermal().carcass - c.wheel.tire().thermal.warm().carcass;
+        println!("locked 30 -> 10 m/s in {t:.2} s: surface +{rise:.1} K, carcass {carcass:+.1} K, grip {grip0:.3} -> {:.3}", c.wheel.thermal_grip());
+        assert!(rise > 40.0, "surface +{rise:.1} K in {t:.2} s of sliding");
+        assert!(c.wheel.thermal_grip() < grip0 - 0.01, "grip {grip0} -> {}", c.wheel.thermal_grip());
+        // The carcass, 30 x the heat capacity, follows far behind.
+        assert!(carcass < 0.2 * rise, "carcass {carcass:+.1} K");
     }
 
     #[test]
@@ -564,6 +708,7 @@ mod tests {
         let tire = Arc::new(Tire::from_toml_str(include_str!("../../../data/tires/ff1600_rear_placeholder.toml")).unwrap());
         let params = WheelParams::from_toml_str(include_str!("../../../data/wheels/ff1600_rear_placeholder.toml")).unwrap();
         let mut w = Wheel::new(tire, params);
+        w.set_thermal_grip(false); // isothermal MF reference
         let (fz, vx) = (1700.0, 4.0);
         w.set_rolling(vx, fz);
         let mut checked = 0;

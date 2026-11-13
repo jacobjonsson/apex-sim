@@ -12,7 +12,7 @@ and the handling targets it is checked against.
 | Path | What |
 |---|---|
 | `crates/core` | Fixed-step clock, vector math, telemetry recorder and live stream, latency histograms, Tracy profiling hooks (`tracy` feature) |
-| `crates/tire` | Tire models (Magic Formula baseline, slip relaxation) |
+| `crates/tire` | Tire models (Magic Formula baseline, slip relaxation, lumped temperatures and pressure) |
 | `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses |
 | `crates/track` | Tracks: centreline spline, surface geometry and materials, lap timing |
 | `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): MSAA, back-face culling, triple-screen frusta, 2D overlay, screenshots |

@@ -10,12 +10,16 @@
 //!   transient.csv           step steer at 1 kHz through the relaxation lag
 //!   lockup.csv              quarter car: 20 m/s, brakes locked, to a stop
 //!   launch.csv              quarter car: standing start just under traction limit
+//!   thermal.csv             temperatures, pressure and grip: a cold tire
+//!                           warmed by sustained cornering, overheated by
+//!                           sliding at the peak, cooled on a straight
 
 use apex_core::clock::FixedStep;
 use apex_core::telemetry::{Channel, Recorder};
-use apex_tire::{MagicFormula, SlipLag, Tire, TireInput};
+use apex_tire::thermal::ZERO_CELSIUS;
+use apex_tire::{MagicFormula, SlipLag, ThermalState, Tire, TireInput};
 use apex_vehicle::quarter_car::QuarterCar;
-use apex_vehicle::{Wheel, WheelParams};
+use apex_vehicle::{Wheel, WheelInput, WheelParams};
 use std::sync::Arc;
 use std::error::Error;
 use std::fs::{self, File};
@@ -62,6 +66,7 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
     let new_car = |vx| QuarterCar::new(Wheel::new(Arc::clone(&full_tire), wheel_params.clone()), CORNER_MASS, vx);
     save(&lockup(new_car(20.0)), out_dir, "lockup.csv")?;
     save(&launch(new_car(0.0)), out_dir, "launch.csv")?;
+    save(&thermal(Wheel::new(Arc::clone(&full_tire), wheel_params.clone())), out_dir, "thermal.csv")?;
 
     println!("\nwrote CSVs to {}", out_dir.display());
     Ok(())
@@ -285,5 +290,76 @@ fn transient(tire: &MagicFormula) -> Recorder {
         t63.unwrap_or(f64::NAN) * 1e3,
         SIGMA / SPEED * 1e3
     );
+    rec
+}
+
+/// Temperatures and grip through a stint on the flat track: the tire at the
+/// nominal load rolling at 25 m/s from 20 degC, held at a slip angle per
+/// phase. Fy is the force at that slip angle (not the peak); `grip` is the
+/// thermal factor on the peak.
+fn thermal(mut wheel: Wheel) -> Recorder {
+    const SPEED: f64 = 25.0;
+    /// (name, slip angle [deg], duration [s])
+    const PHASES: [(&str, f64, f64); 4] = [
+        ("warm-up, 2 deg", 2.0, 240.0),
+        ("overheat at the peak, 7 deg", 7.0, 60.0),
+        ("straight, 0 deg", 0.0, 60.0),
+        ("back to 2 deg", 2.0, 60.0),
+    ];
+    let dt = FixedStep::from_rate_hz(1000, 1).dt();
+    let fz = wheel.tire().mf.nominal_load;
+    let th = wheel.tire().thermal;
+    wheel.set_thermal(ThermalState::uniform(wheel.ambient().air));
+    wheel.set_rolling(SPEED, fz);
+    let mut rec = Recorder::new(vec![
+        Channel::new("time", "s"),
+        Channel::new("slip_angle", "deg"),
+        Channel::new("surface", "degC"),
+        Channel::new("carcass", "degC"),
+        Channel::new("gas", "degC"),
+        Channel::new("pressure", "kPa"),
+        Channel::new("grip", "-"),
+        Channel::new("fy", "N"),
+        Channel::new("slip_power", "W"),
+    ]);
+    println!(
+        "\nthermal: Fz {fz:.0} N at {SPEED} m/s from {:.0} degC (optimum surface {:.0} degC, {:.0} kPa hot)",
+        wheel.ambient().air - ZERO_CELSIUS,
+        th.optimum_temperature_c,
+        th.optimum_pressure_kpa
+    );
+    println!("  {:>5}  {:>5}  {:>7} {:>7} {:>5}  {:>8}  {:>6}  {:>6}  {:>6}", "t s", "alpha", "surface", "carcass", "gas", "pressure", "grip", "Fy N", "P kW");
+    let mut t = 0.0;
+    let mut first_fy = None;
+    for (name, alpha_deg, seconds) in PHASES {
+        println!("  -- {name}");
+        let vy = -SPEED * alpha_deg.to_radians().tan();
+        let steps = (seconds / dt).round() as usize;
+        let mut peak_grip: f64 = 0.0;
+        for i in 1..=steps {
+            let out = wheel.step(&WheelInput { fz, vx: SPEED, vy, ..Default::default() }, dt);
+            t += dt;
+            peak_grip = peak_grip.max(out.thermal_grip);
+            let s = *wheel.thermal();
+            let c = |k: f64| k - ZERO_CELSIUS;
+            let row = [t, alpha_deg, c(s.surface), c(s.carcass), c(s.gas), wheel.pressure() / 1e3, out.thermal_grip, out.forces.fy, out.slip_power];
+            if i % 100 == 0 {
+                rec.record(&row);
+            }
+            if i == 1000 && first_fy.is_none() {
+                first_fy = Some(out.forces.fy);
+            }
+            let every = if seconds > 100.0 { 30_000 } else { 10_000 };
+            if i % every == 0 || i == 1000 {
+                println!(
+                    "  {:5.0}  {:5.1}  {:7.1} {:7.1} {:5.1}  {:8.1}  {:6.3}  {:6.0}  {:6.2}",
+                    row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8] / 1e3
+                );
+            }
+        }
+        if alpha_deg == 7.0 {
+            println!("  peak grip in this phase {peak_grip:.3}, at its end {:.3}", th.grip(wheel.thermal()));
+        }
+    }
     rec
 }

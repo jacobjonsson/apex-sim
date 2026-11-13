@@ -40,12 +40,16 @@
 //! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
 //! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
-//! model), no-bore. Default: old and new, compared.
+//! model), no-bore, cold (new with the tires starting at --ambient C,
+//! default 20 degC; the others start warm, as `Car::new`), no-thermal (new
+//! with tire temperature not changing the grip). Default: old and new,
+//! compared; two variants named on the command line are compared too.
 
 mod track;
 
 use apex_core::telemetry::{Channel, Recorder};
-use apex_tire::Tire;
+use apex_tire::thermal::ZERO_CELSIUS;
+use apex_tire::{Ambient, Tire};
 use apex_vehicle::car::{FL, FR};
 use apex_vehicle::steering::ColumnParams;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
@@ -116,21 +120,25 @@ fn sample(time: &[f64], values: &[f64], t: f64, hint: &mut usize) -> f64 {
 struct Losses {
     column: ColumnParams,
     velocity_tau: f64,
+    /// Tires at the start: None = warm (`Car::new`), Some(degC) = at that
+    /// ambient; `thermal_grip` false = temperatures do not change the grip.
+    cold_tires: Option<f64>,
+    thermal_grip: bool,
 }
 
 impl Losses {
     fn old() -> Self {
         let column = ColumnParams { inertia: 0.0, friction: 0.0, damping: OLD_DAMPING, friction_speed: 1.0 };
-        Self { column, velocity_tau: OLD_VELOCITY_TAU }
+        Self { column, velocity_tau: OLD_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
     }
 
     fn new(def: &CarDefinition) -> Self {
-        Self { column: def.params.steering.column, velocity_tau: FFB_VELOCITY_TAU }
+        Self { column: def.params.steering.column, velocity_tau: FFB_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
     }
 }
 
 /// Car and column losses for a variant.
-fn variant(def: &CarDefinition, name: &str) -> AnyResult<(CarDefinition, Losses)> {
+fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDefinition, Losses)> {
     let mut def = def.clone();
     let losses = match name {
         "new" => Losses::new(&def),
@@ -145,6 +153,8 @@ fn variant(def: &CarDefinition, name: &str) -> AnyResult<(CarDefinition, Losses)
             def.front_tire = Arc::new(t);
             Losses::new(&def)
         }
+        "cold" => Losses { cold_tires: Some(ambient_c), ..Losses::new(&def) },
+        "no-thermal" => Losses { thermal_grip: false, ..Losses::new(&def) },
         other => return Err(format!("unknown variant {other:?}").into()),
     };
     Ok((def, losses))
@@ -193,6 +203,11 @@ struct Replay {
 
 fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_dir: &Path) -> AnyResult<Replay> {
     let mut car = Car::new(def.clone());
+    car.set_thermal_grip(losses.thermal_grip);
+    if let Some(c) = losses.cold_tires {
+        car.set_ambient(Ambient::from_celsius(c, c + 5.0));
+        car.set_tire_temperatures(c + ZERO_CELSIUS);
+    }
     let mut bands = [Band::default(); SPEED_BANDS.len()];
     let mut rec = Recorder::new(vec![
         Channel::new("time", "s"),
@@ -285,7 +300,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     Ok(Replay { felt: felt_series, bands })
 }
 
-fn compare(old: &Replay, new: &Replay) {
+fn compare(old: &Replay, new: &Replay, a: &str, b: &str) {
     let n = old.felt.len().min(new.felt.len());
     let rms = |v: &mut dyn Iterator<Item = f64>| {
         let (s, c) = v.fold((0.0, 0usize), |(s, c), x| (s + x * x, c + 1));
@@ -293,20 +308,33 @@ fn compare(old: &Replay, new: &Replay) {
     };
     let diff = rms(&mut (0..n).map(|i| new.felt[i] - old.felt[i]));
     let old_rms = rms(&mut old.felt[..n].iter().copied());
-    println!("new vs old, torque felt at the steering wheel (N m):");
-    println!("  rms old {old_rms:.2}, rms difference {diff:.2} (open loop: the paths drift apart)");
-    println!("  {:>11} {:>9} {:>9} {:>11} {:>11}", "speed", "old felt", "new felt", "old column", "new column");
-    for ((lo, hi), (o, w)) in SPEED_BANDS.iter().zip(old.bands.iter().zip(&new.bands)) {
-        if o.n == 0 || w.n == 0 {
+    println!("{b} vs {a}, torque felt at the steering wheel (N m):");
+    println!("  rms {a} {old_rms:.2}, rms difference {diff:.2} (open loop: the paths drift apart)");
+    let h = |x: &str, y: &str| format!("{x} {y}");
+    let w = [h(a, "column"), h(b, "column")].iter().map(String::len).max().unwrap_or(0).max(9);
+    println!(
+        "  {:>11} {:>w$} {:>w$} {:>w$} {:>w$} {:>w$} {:>w$}",
+        "speed",
+        h(a, "felt"),
+        h(b, "felt"),
+        h(a, "column"),
+        h(b, "column"),
+        h(a, "peak"),
+        h(b, "peak")
+    );
+    for ((lo, hi), (o, n)) in SPEED_BANDS.iter().zip(old.bands.iter().zip(&new.bands)) {
+        if o.n == 0 || n.n == 0 {
             continue;
         }
-        let (on, wn) = (o.n as f64, w.n as f64);
+        let (on, nn) = (o.n as f64, n.n as f64);
         println!(
-            "  {lo:>4.0}-{hi:<3.0}km/h {:>9.2} {:>9.2} {:>11.3} {:>11.3}",
+            "  {lo:>4.0}-{hi:<3.0}km/h {:>w$.2} {:>w$.2} {:>w$.3} {:>w$.3} {:>w$.2} {:>w$.2}",
             o.felt / on,
-            w.felt / wn,
+            n.felt / nn,
             o.s[5] / on,
-            w.s[5] / wn
+            n.s[5] / nn,
+            o.peak,
+            n.peak
         );
     }
 }
@@ -506,6 +534,7 @@ fn try_main() -> AnyResult<()> {
     let (mut linear, mut suspension) = (false, false);
     let mut track_file = DEFAULT_TRACK.to_string();
     let mut max_offset = 7.0;
+    let mut ambient_c = 20.0;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |what: &str| -> AnyResult<f64> {
@@ -528,6 +557,7 @@ fn try_main() -> AnyResult<()> {
             "--ffb-delay" => rig.ffb_delay_ms = value("--ffb-delay")? as usize,
             "--damping" => damping = Some(value("--damping")?),
             "--friction" => friction = Some(value("--friction")?),
+            "--ambient" => ambient_c = value("--ambient")?,
             "--geometry" => geometry = args.next().ok_or("--geometry needs old or new")?,
             _ => session = a,
         }
@@ -540,26 +570,26 @@ fn try_main() -> AnyResult<()> {
     column.damping = damping.unwrap_or(column.damping);
     column.friction = friction.unwrap_or(column.friction);
     if hands_off_mode {
-        run_hands_off(&variant(&def, &geometry)?.0, rig);
+        run_hands_off(&variant(&def, &geometry, ambient_c)?.0, rig);
         return Ok(());
     }
     if track_mode {
         return track::run(Path::new(&session), &def, &track_file, max_offset, suspension);
     }
-    let compare_default = variants.is_empty();
-    if compare_default {
+    if variants.is_empty() {
         variants = vec!["old".into(), "new".into()];
     }
+    let compare_two = variants.len() == 2;
     let inputs = load_inputs(Path::new(&session))?;
     println!("replaying {session}: {:.0} s of inputs\n", inputs.time.last().copied().unwrap_or(0.0));
     let mut results = Vec::new();
     for v in &variants {
-        let (d, losses) = variant(&def, v)?;
+        let (d, losses) = variant(&def, v, ambient_c)?;
         results.push(replay(&inputs, &d, losses, v, Path::new("out/ffb-replay"))?);
         println!();
     }
-    if compare_default {
-        compare(&results[0], &results[1]);
+    if compare_two {
+        compare(&results[0], &results[1], &variants[0], &variants[1]);
     }
     Ok(())
 }

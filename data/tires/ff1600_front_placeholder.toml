@@ -40,6 +40,30 @@ shift = 0.8           # cam spacing / static contact length -> 0.061 m at the st
 max_step = 0.05       # m, tallest step searched for (sets the sample window)
 sample_spacing = 0.02 # m, road samples along the patch
 
+[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
+# no thermal data for the Avon ACB10. Tread 0.15 m wide x 1.68 m round
+# (0.25 m^2); rubber ~1150 kg/m^3, c ~1800 J/(kg K), k ~0.25 W/(m K).
+surface_heat_capacity = 260.0   # J/K: outer 0.5 mm of tread (0.14 kg), tau ~5 s
+carcass_heat_capacity = 7000.0  # J/K: rest of the ~5.5 kg tire (incl. plies, beads), tau ~minutes
+gas_heat_capacity = 40.0        # J/K: ~20 l of air at ~2.4 bar abs, c_v 718 J/(kg K)
+slip_heat_share = 0.8           # of the patch friction power into the tire (rest heats the road)
+slip_heat_to_carcass = 0.3      # of the tire's share dissipated in the tread bulk (hysteresis)
+surface_to_carcass = 25.0       # W/K: k A / d over ~2.5 mm
+carcass_to_gas = 8.0            # W/K: inner liner ~0.4 m^2 x h ~20 W/(m^2 K)
+gas_to_rim = 3.0                # W/K: rim at air temperature (no brake heat yet)
+road_conductance = 10.0         # W/K at the nominal load, ~ sqrt(Fz)
+surface_convection = [1.5, 0.8] # W/K: a + b v^0.8 (tread, ~13 W/K at 25 m/s)
+carcass_convection = [1.5, 0.8] # W/K: sidewalls
+optimum_temperature_c = 65.0    # degC, surface; cross-ply club tire, works low
+cold_window = 50.0              # K below the optimum where grip is down window_grip_loss
+hot_window = 35.0               # K above it
+window_grip_loss = 0.05         # -> 4 % down at 20 degC, 5 % at 100 degC (conservative)
+max_grip_loss = 0.08          # cap: a locked wheel's surface runs far past the window
+cold_pressure_kpa = 140.0       # gauge, set at set_temperature_c (~20 psi)
+set_temperature_c = 20.0
+optimum_pressure_kpa = 165.0    # gauge, hot (gas at ~50 degC)
+pressure_grip_loss = 0.02       # grip loss at 20 % off the optimum pressure
+
 [lateral]
 pcy1 = 1.40   # shape
 pdy1 = 1.40   # peak friction

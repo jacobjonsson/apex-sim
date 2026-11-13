@@ -23,6 +23,12 @@
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (at 40 % of the run) and chase view (at 90 %)
+//!          --ambient C   air temperature [degC], default 20; the tires
+//!                        start at it (cold), pressures as set cold
+//!          --track-temp C   road temperature [degC], default air + 5
+//!          --warm-tires  start with the tires at their optimum instead
+//!          --no-thermal-grip  temperatures tracked but grip unaffected
+//!          --pace G      lap only: the robot plans corners at G (default 0.8)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
 //!          --no-stream   no live telemetry
 //!
@@ -100,6 +106,8 @@ mod app {
     use apex_render::PresentTiming;
     use apex_vehicle::car::{FL, FR, RL, RR};
     use apex_vehicle::steering::ColumnParams;
+    use apex_tire::Ambient;
+    use apex_tire::thermal::ZERO_CELSIUS;
     use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
@@ -342,6 +350,10 @@ mod app {
         let mut gain = None;
         let mut display = DisplayArgs::default();
         let mut stream_port = Some(stream::DEFAULT_PORT);
+        let mut air_c = 20.0;
+        let mut road_c = None;
+        let mut tires = TireStart::default();
+        let mut pace = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -359,23 +371,29 @@ mod app {
                 "--proving-ground" => track_file = None,
                 "--stream-port" => stream_port = Some(it.next().ok_or("--stream-port needs a port")?.parse()?),
                 "--no-stream" => stream_port = None,
+                "--ambient" => air_c = it.next().ok_or("--ambient needs degC")?.parse()?,
+                "--track-temp" => road_c = Some(it.next().ok_or("--track-temp needs degC")?.parse()?),
+                "--warm-tires" => tires.warm = true,
+                "--no-thermal-grip" => tires.thermal_grip = false,
+                "--pace" => pace = Some(it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?),
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
                 other if !other.starts_with("--") => positional.push(other.to_string()),
                 other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
             }
         }
+        tires.ambient = Ambient::from_celsius(air_c, road_c.unwrap_or(air_c + 5.0));
         let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
         let venue = || -> AnyResult<Venue> {
             let def = CarDefinition::load(Path::new("data"), &car_file)?;
             let track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?.map(Arc::new);
-            Ok(Venue { def, track })
+            Ok(Venue { def, track, tires })
         };
         match command {
             Some("calibrate") => calibrate(rest),
             Some("calibrate-buttons") => calibrate_buttons(),
             Some("calibrate-shifter") => calibrate_shifter(&venue()?),
             Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port),
-            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize),
+            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, pace),
             _ => drive(&venue()?, &car_file, gain, &display, stream_port),
         }
     }
@@ -385,10 +403,28 @@ mod app {
     struct Venue {
         def: CarDefinition,
         track: Option<Arc<Track>>,
+        tires: TireStart,
+    }
+
+    /// Weather and the tires' state at the start of a session.
+    #[derive(Debug, Clone, Copy)]
+    struct TireStart {
+        ambient: Ambient,
+        /// Start at the optimum (as after an out-lap) instead of at ambient.
+        warm: bool,
+        /// Temperature and pressure change the grip.
+        thermal_grip: bool,
+    }
+
+    impl Default for TireStart {
+        fn default() -> Self {
+            Self { ambient: Ambient::default(), warm: false, thermal_grip: true }
+        }
     }
 
     impl Venue {
-        /// A fresh car on the grid (or at the proving ground's origin).
+        /// A fresh car on the grid (or at the proving ground's origin),
+        /// tires at ambient (or warm, `--warm-tires`).
         fn new_car(&self) -> Car {
             let mut car = Car::new(self.def.clone());
             if let Some(track) = &self.track {
@@ -396,6 +432,18 @@ mod app {
                 let (x, y, yaw) = track.start_position();
                 car.place(x, y, yaw);
             }
+            car.set_ambient(self.tires.ambient);
+            car.set_thermal_grip(self.tires.thermal_grip);
+            if !self.tires.warm {
+                car.set_tire_temperatures(self.tires.ambient.air);
+            }
+            car
+        }
+
+        /// Back to the grid; the tires keep their temperatures.
+        fn reset_car(&self, old: &Car) -> Car {
+            let mut car = self.new_car();
+            car.set_tire_states(old.tire_temperatures());
             car
         }
     }
@@ -647,6 +695,12 @@ mod app {
         ch.push(Channel::new("track_offset", "m"));
         ch.push(Channel::new("clutch", "-"));
         ch.push(Channel::new("shaft_torque", "N m"));
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("tire_surface_{c}"), "degC"));
+        }
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("tire_pressure_{c}"), "kPa"));
+        }
         ch
     }
 
@@ -691,6 +745,8 @@ mod app {
         };
         row.extend([s, offset]);
         row.extend([controls.clutch.unwrap_or(0.0), out.drivetrain.shaft_torque]);
+        row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS));
+        row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).pressure() / 1e3));
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -754,10 +810,15 @@ mod app {
 
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
-    fn headless_laps(venue: &Venue, laps: usize) -> AnyResult<()> {
+    fn headless_laps(venue: &Venue, laps: usize, pace: Option<f64>) -> AnyResult<()> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
         let mut pilot = Autopilot::new();
+        if let Some(g) = pace {
+            pilot.corner_accel = g * GRAVITY;
+            pilot.max_speed = 60.0;
+        }
+        let mut tires = TireLapStats::default();
         let mut timer = LapTimer::new();
         let dt = 1.0 / f64::from(PHYSICS_HZ);
         let mut out = CarOutput::default();
@@ -765,7 +826,18 @@ mod app {
         let mut hint = None;
         let wall = Instant::now();
         let mut t = 0.0;
-        println!("robot driving {laps} timed laps of {} ({:.0} m)", track.name(), track.length());
+        let a = venue.tires.ambient;
+        println!(
+            "robot driving {laps} timed laps of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}",
+            track.name(),
+            track.length(),
+            pilot.corner_accel / GRAVITY,
+            a.air - ZERO_CELSIUS,
+            a.road - ZERO_CELSIUS,
+            if venue.tires.warm { "warm" } else { "at ambient" },
+            if venue.tires.thermal_grip { "" } else { " (grip not affected)" },
+        );
+        println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
             let controls = pilot.controls(track, &mut car, &out, dt);
             out = car.step(&controls, dt);
@@ -773,8 +845,9 @@ mod app {
             let loc = track.locate(car.position, hint);
             hint = Some(loc.index);
             worst_offset = worst_offset.max(loc.offset.abs());
+            tires.add(&car, &out);
             if let Some(lap) = timer.update(track, car.position, t) {
-                println!("  lap {}: {}", timer.laps.len(), format_lap(lap));
+                println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap), tires.take());
             }
             if t > 600.0 * laps as f64 {
                 return Err("robot stopped making progress".into());
@@ -788,6 +861,54 @@ mod app {
             worst_offset
         );
         Ok(())
+    }
+
+    /// Tire temperatures, pressures and thermal grip averaged over a lap
+    /// (per axle) for `drive lap`.
+    #[derive(Debug, Default)]
+    struct TireLapStats {
+        steps: f64,
+        /// Per axle: surface, carcass, gas pressure, grip sums; lowest grip.
+        sums: [[f64; 4]; 2],
+        lowest: [f64; 2],
+    }
+
+    impl TireLapStats {
+        fn add(&mut self, car: &Car, out: &CarOutput) {
+            if self.steps == 0.0 {
+                self.lowest = [f64::INFINITY; 2];
+            }
+            self.steps += 1.0;
+            for i in [FL, FR, RL, RR] {
+                let axle = usize::from(i >= RL);
+                let w = car.wheel(i);
+                let s = &mut self.sums[axle];
+                s[0] += 0.5 * w.thermal().surface;
+                s[1] += 0.5 * w.thermal().carcass;
+                s[2] += 0.5 * w.pressure();
+                s[3] += 0.5 * out.corners[i].wheel.thermal_grip;
+                self.lowest[axle] = self.lowest[axle].min(out.corners[i].wheel.thermal_grip);
+            }
+        }
+
+        /// The lap's summary; starts the next lap.
+        fn take(&mut self) -> String {
+            let n = self.steps.max(1.0);
+            let axle = |a: usize| {
+                let s = self.sums[a];
+                format!(
+                    "{:.0}/{:.0} degC {:.0} kPa grip {:.3}/{:.3}",
+                    s[0] / n - ZERO_CELSIUS,
+                    s[1] / n - ZERO_CELSIUS,
+                    s[2] / n / 1e3,
+                    s[3] / n,
+                    self.lowest[a]
+                )
+            };
+            let line = format!("{} | {}", axle(0), axle(1));
+            *self = Self::default();
+            line
+        }
     }
 
     fn drive(
@@ -885,7 +1006,7 @@ mod app {
                         shared.toggle_camera.store(true, Ordering::SeqCst);
                     }
                     if shared.reset.swap(false, Ordering::SeqCst) {
-                        car = venue.new_car();
+                        car = venue.reset_car(&car);
                         pilot.reset();
                         timer.abort();
                     }
@@ -1394,7 +1515,7 @@ mod app {
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
             if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
-                car = venue.new_car();
+                car = venue.reset_car(&car);
                 timer.abort();
                 resets += 1;
                 println!("-- reset --");
@@ -1531,6 +1652,41 @@ mod app {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn venue(tires: TireStart) -> Venue {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            Venue { def: CarDefinition::load(&data, DEFAULT_CAR).unwrap(), track: None, tires }
+        }
+
+        /// The session starts the tires at ambient (cold), a reset keeps
+        /// what they have since gained, and the log carries them.
+        #[test]
+        fn tires_start_at_ambient_and_survive_a_reset() {
+            let ambient = Ambient::from_celsius(12.0, 18.0);
+            let v = venue(TireStart { ambient, ..TireStart::default() });
+            let mut car = v.new_car();
+            for t in car.tire_temperatures() {
+                assert_eq!((t.surface, t.carcass, t.gas), (ambient.air, ambient.air, ambient.air));
+            }
+            assert_eq!(car.wheel(FL).ambient(), &ambient);
+            let c = Controls { steering_wheel_angle: 0.6, throttle: 0.4, ..Default::default() };
+            for _ in 0..3000 {
+                car.step(&c, 1e-3);
+            }
+            let warmed = car.tire_temperatures();
+            assert!(warmed[FL].surface > ambient.air, "no heating");
+            assert_eq!(v.reset_car(&car).tire_temperatures(), warmed);
+            let warm = venue(TireStart { warm: true, ..TireStart::default() }).new_car();
+            assert_eq!(warm.wheel(RL).thermal(), &warm.wheel(RL).tire().thermal.warm());
+
+            let mut row = Vec::new();
+            telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
+            let channels = telemetry_channels();
+            assert_eq!(row.len(), channels.len());
+            let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
+            assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
+            assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
+        }
 
         #[test]
         fn shifter_slots_decode_to_gears() {

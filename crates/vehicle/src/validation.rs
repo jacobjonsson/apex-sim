@@ -256,10 +256,15 @@ pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
 /// Slow steering ramp (8 deg/s at the wheel) at 20 m/s until the car is past
 /// the limit.
 pub fn ramp_steer(def: &CarDefinition) -> RampSteer {
+    ramp_steer_with(Car::new(def.clone()))
+}
+
+/// [`ramp_steer`] with a prepared car (e.g. tires at another temperature).
+pub fn ramp_steer_with(mut car: Car) -> RampSteer {
     const SPEED: f64 = 20.0;
     const RATE: f64 = 8.0; // deg/s, steering wheel
+    let def = car.definition().clone();
     let p = &def.params;
-    let mut car = Car::new(def.clone());
     car.set_speed(SPEED);
     let kin = |ay_g: f64| (p.geometry.wheelbase * ay_g * GRAVITY / (SPEED * SPEED)).to_degrees();
     let mut r = RampSteer::default();
@@ -331,7 +336,11 @@ pub fn step_steer(def: &CarDefinition) -> StepSteer {
 
 /// Full pedal from `kmh` to a stop.
 pub fn braking(def: &CarDefinition, kmh: f64) -> Braking {
-    let mut car = Car::new(def.clone());
+    braking_with(Car::new(def.clone()), kmh)
+}
+
+/// [`braking`] with a prepared car.
+pub fn braking_with(mut car: Car, kmh: f64) -> Braking {
     car.set_speed(kmh / 3.6);
     let (mut b, mut t90, mut t20) = (Braking::default(), None, None);
     while car.body_velocity().x > 0.05 && b.time < 10.0 {

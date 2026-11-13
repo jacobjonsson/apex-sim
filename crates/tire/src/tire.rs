@@ -2,6 +2,7 @@
 //! (stiffnesses, radii) that the transient and wheel models need.
 
 use crate::mf::{MagicFormula, ParamError};
+use crate::thermal::Thermal;
 use serde::Deserialize;
 
 /// Structural tire properties, the `[structure]` section of a tire file.
@@ -66,6 +67,9 @@ pub struct Tire {
     pub mf: MagicFormula,
     pub structure: Structure,
     pub enveloping: Enveloping,
+    /// Temperatures and pressure (`[thermal]`, optional: defaults are the
+    /// FF1600 front tire's estimates).
+    pub thermal: Thermal,
 }
 
 /// Floor for relaxation lengths, so zero load never divides by zero.
@@ -83,9 +87,14 @@ impl Tire {
             Some(e) => e.try_into().map_err(ParamError::Parse)?,
             None => Enveloping::default(),
         };
+        let thermal: Thermal = match table.remove("thermal") {
+            Some(t) => t.try_into().map_err(ParamError::Parse)?,
+            None => Thermal::default(),
+        };
+        thermal.validate().map_err(ParamError::Invalid)?;
         let mf: MagicFormula = toml::Value::Table(table).try_into().map_err(ParamError::Parse)?;
         mf.validate()?;
-        let tire = Self { mf, structure, enveloping };
+        let tire = Self { mf, structure, enveloping, thermal };
         tire.validate()?;
         Ok(tire)
     }
@@ -198,6 +207,21 @@ mod tests {
         assert_eq!((t.enveloping.shift, t.enveloping.order, t.enveloping.length), (0.5, 2.0, 1.0));
         assert!(Tire::from_toml_str(&DATA.replace("max_step = 0.05 ", "max_step = 0.0 ")).is_err());
         assert!(Tire::from_toml_str(&DATA.replace("shift = 0.8 ", "shfit = 0.8 ")).is_err());
+    }
+
+    #[test]
+    fn thermal_defaults_and_overrides() {
+        // The front file spells out the defaults; without the section they apply.
+        assert_eq!(Tire::from_toml_str(DATA).unwrap().thermal, Thermal::default());
+        let (head, rest) = DATA.split_once("[thermal]").expect("a [thermal] section");
+        let without = format!("{head}{}", &rest[rest.find("\n[").expect("a section after it")..]);
+        assert_eq!(Tire::from_toml_str(&without).unwrap().thermal, Thermal::default());
+        let custom = DATA.replace("optimum_temperature_c = 65.0", "optimum_temperature_c = 80.0");
+        assert_eq!(Tire::from_toml_str(&custom).unwrap().thermal.optimum_temperature_c, 80.0);
+        assert!(Tire::from_toml_str(&DATA.replace("slip_heat_share = 0.8", "slip_heat_share = 1.5")).is_err());
+        assert!(Tire::from_toml_str(&DATA.replace("hot_window =", "hot_widow =")).is_err());
+        let rear = Tire::from_toml_str(include_str!("../../../data/tires/ff1600_rear_placeholder.toml")).unwrap();
+        assert!(rear.thermal.carcass_heat_capacity > Thermal::default().carcass_heat_capacity);
     }
 
     #[test]
