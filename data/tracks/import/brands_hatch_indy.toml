@@ -23,9 +23,9 @@ edges = "raw/brands_hatch/brands_osm_grass_barriers.json"
 # Curve, (link back onto Brabham Straight). Clockwise.
 ways = [25805012, 25804653, 171570161, 25804669, 171570167, 25804846, 25804824, 25804875, 4928103, 820329315, 25804641, 171570166]
 
-# Start/finish line: on Brabham Straight level with the middle of the pit
-# lane (estimated, not surveyed).
-start = [51.359771, 0.258974]
+# Start/finish line: the OpenStreetMap node tagged raceway=start-finish on
+# Brabham Straight (node 1825805766).
+start = [51.3602384, 0.260075]
 
 kerb_width = 1.0
 verge_width = 8.0
@@ -43,7 +43,8 @@ notes = [
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
     "",
-    "Approximate: the start/finish line position, the width (from mapped grass",
-    "edges), and detail shorter than ~10 m (the LiDAR is smoothed; the track",
-    "file adds synthetic fine roughness). Not an official or surveyed model.",
+    "Approximate: the width (from mapped grass edges), the kerbs (placed by",
+    "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
+    "smoothed; the track file adds synthetic fine roughness). The start/finish",
+    "line is OpenStreetMap's. Not an official or surveyed model.",
 ]

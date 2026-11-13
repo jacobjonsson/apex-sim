@@ -758,13 +758,30 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       default 1.1 g it can run wide over the Paddock Hill crest (the speed
       profile ignores grade). Apex Park unchanged (0:59.830). Preview
       239 fps
-- [ ] Imported tracks, next: the robot's speed profile with grade and
-      crests (Paddock Hill); kerbs where the real ones are (OSM or the
-      LiDAR) instead of by curvature; crown and camber across the track
-      (a cross-section, not one plane); the start/finish line and sectors
-      from the real timing lines (now estimated); the exact OSTN15 datum
-      shift; finer surface detail from the LiDAR point cloud; run-off,
-      gravel and barriers from the map; drive it on the rig
+- [x] Hills in the robot's speed profile (`apex_track::racing_line`):
+      grade along the line takes g sin(grade) off acceleration uphill and
+      adds it to braking; vertical curvature scales every grip limit by the
+      load (g cos(grade) + v^2 k_v, at least 5 %: less over a crest, more
+      in a dip); banking into a corner adds g sin(bank) of lateral grip.
+      Brands Hatch at the default 1.1 g: 3/3 valid (1:01.410, 0:57.103,
+      0:57.103) where it ran wide over Paddock Hill before. Apex Park's
+      banked corners make it a little faster: 0:59.830 / 0:58.426 ->
+      0:59.619 / 0:58.210. Brands Hatch's start/finish line is now the
+      OpenStreetMap `raceway=start-finish` node (it was estimated ~80 m
+      early); driven on the rig and liked
+- [x] Apex and exit kerbs (`Track::build`): a bend (smoothed curvature
+      tighter than `kerb_radius`, held while tighter than twice it, bends
+      the same way within 15 m joined) gets a kerb on the inside through
+      the bend and one on the outside from its apex to 12 m past its end,
+      instead of both sides throughout. `track-info` lists them per side.
+      Robot laps unchanged on both tracks (it stays inside the edges)
+- [ ] Imported tracks, next: kerbs where the real ones are (no open data
+      has them: OpenStreetMap maps none at Brands Hatch and 3-5 cm kerbs
+      are below the 1 m LiDAR's ~0.15 m accuracy; an optional kerb list in
+      the track file would let them be placed by hand); crown and camber across
+      the track (a cross-section, not one plane); sectors from the real
+      timing lines; the exact OSTN15 datum shift; finer surface detail from
+      the LiDAR point cloud; run-off, gravel and barriers from the map
 
 ## Phase 5: Advanced tires
 - [x] Tire temperatures and pressure, first slice (N3, `apex_tire::thermal`,

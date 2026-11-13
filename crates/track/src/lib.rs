@@ -55,7 +55,8 @@ pub struct TrackDefinition {
     /// Grass from the kerb out to the terrain [m].
     #[serde(default = "defaults::verge_width")]
     pub verge_width: f64,
-    /// Kerbs line bends tighter than this radius [m].
+    /// Bends tighter than this radius [m] get an apex kerb inside and an
+    /// exit kerb outside (see `Track::build`).
     #[serde(default = "defaults::kerb_radius")]
     pub kerb_radius: f64,
     /// Amplitude of asphalt roughness [m].
@@ -248,6 +249,10 @@ const KERB_RIDGE_LENGTH: f64 = 0.5;
 /// Kerbs reach full height this far from their ends [m] (no square edge
 /// to hit when driving along them).
 const KERB_END_RAMP: f64 = 4.0;
+/// The exit kerb (outside of a bend) runs this far past the bend's end [m].
+const KERB_EXIT: f64 = 12.0;
+/// Bends the same way less than this far apart are one bend [m].
+const KERB_MERGE: f64 = 15.0;
 /// Grass sits a little below the asphalt.
 const GRASS_DROP: f64 = 0.03;
 /// Width of the painted edge line [m].
@@ -464,8 +469,15 @@ impl Track {
             st.curvature = d / (2.0 * ds);
         }
 
-        // Kerbs: where the bend (curvature averaged over 6 m) is tighter than
-        // kerb_radius, extended 8 m either side.
+        // Kerbs, apex and exit. A bend is where the curvature (averaged over
+        // 6 m) is tighter than kerb_radius one way, carried on (hysteresis)
+        // while it stays tighter than twice that radius the same way, so a
+        // bend whose curvature dips for a moment is still one bend; bends
+        // the same way within KERB_MERGE are joined. The inside gets a kerb
+        // through the whole bend (the apex kerb), the outside one from the
+        // apex (its tightest point) to KERB_EXIT past its end (the exit
+        // kerb, where the car runs out). Both reach far enough that their
+        // ramped ends lie outside the bend.
         let window = (3.0 / ds).ceil() as isize;
         let smooth: Vec<f64> = (0..n as isize)
             .map(|i| {
@@ -473,14 +485,65 @@ impl Track {
                 sum / (2 * window + 1) as f64
             })
             .collect();
-        let curved: Vec<bool> = smooth.iter().map(|k| k.abs() > 1.0 / def.kerb_radius).collect();
-        let reach = (8.0 / ds).ceil() as isize;
-        let kerbs: Vec<[bool; 2]> = (0..n as isize)
-            .map(|i| {
-                let any = (-reach..=reach).any(|k| curved[(i + k).rem_euclid(n as isize) as usize]);
-                [any, any]
-            })
-            .collect();
+        let at = |i: isize| smooth[i.rem_euclid(n as isize) as usize];
+        let way = |i: isize, radius: f64| if at(i).abs() > 1.0 / radius { at(i).signum() as i8 } else { 0 };
+        // Grow each core (tighter than kerb_radius) while it stays tighter
+        // than twice the radius the same way.
+        let mut dir = vec![0i8; n];
+        for i in 0..n as isize {
+            let d = way(i, def.kerb_radius);
+            if d == 0 || dir[i as usize] != 0 {
+                continue;
+            }
+            for step in [-1isize, 1] {
+                let mut j = i;
+                for _ in 0..n {
+                    if way(j, 2.0 * def.kerb_radius) != d {
+                        break;
+                    }
+                    dir[j.rem_euclid(n as isize) as usize] = d;
+                    j += step;
+                }
+            }
+        }
+        // Runs of one direction: (first, last, direction), first < n.
+        let start = (0..n).find(|&i| dir[i] != dir[(i + n - 1) % n]).unwrap_or(0);
+        let mut runs: Vec<(isize, isize, i8)> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let d = dir[(start + i) % n];
+            let mut len = 1;
+            while i + len < n && dir[(start + i + len) % n] == d {
+                len += 1;
+            }
+            if d != 0 {
+                let a = (start + i) as isize;
+                match runs.last_mut() {
+                    Some(last) if last.2 == d && a - last.1 <= (KERB_MERGE / ds) as isize => last.1 = a + len as isize - 1,
+                    _ => runs.push((a, a + len as isize - 1, d)),
+                }
+            }
+            i += len;
+        }
+        if runs.len() > 1 {
+            let (first, last) = (runs[0], runs[runs.len() - 1]);
+            if first.2 == last.2 && first.0 + n as isize - last.1 <= (KERB_MERGE / ds) as isize {
+                runs[0].0 = last.0 - n as isize;
+                runs.pop();
+            }
+        }
+        let mut kerbs = vec![[false; 2]; n];
+        let (ramp, exit) = ((KERB_END_RAMP / ds).ceil() as isize, (KERB_EXIT / ds).ceil() as isize);
+        for (a, b, d) in runs {
+            let apex = (a..=b).max_by(|&p, &q| at(p).abs().total_cmp(&at(q).abs())).unwrap_or(a);
+            // Left bend (k > 0): the inside is the left (side 1).
+            let inside = usize::from(d > 0);
+            for (from, to, side) in [(a - ramp, b + ramp, inside), (apex, b + exit, 1 - inside)] {
+                for k in from..=to {
+                    kerbs[k.rem_euclid(n as isize) as usize][side] = true;
+                }
+            }
+        }
 
         // Kerb height factor per station, 0 at a kerb's ends rising to 1.
         let ramp = (KERB_END_RAMP / ds).ceil() as isize;
@@ -688,6 +751,11 @@ impl Track {
 
     pub fn stations(&self) -> &[Station] {
         &self.stations
+    }
+
+    /// Kerb flags per station: [right, left].
+    pub fn kerbs(&self) -> &[[bool; 2]] {
+        &self.kerbs
     }
 
     /// The ground off the track mesh.
@@ -1225,6 +1293,27 @@ mod tests {
         let c = t.contact(kerb_point + Vec3::Z);
         assert_eq!(c.properties, Material::Kerb.properties());
         assert!(c.point.z > 0.02, "kerb raised: {}", c.point.z);
+    }
+
+    /// Apex and exit kerbs: on the oval's left-hand ends the inside (left)
+    /// has a kerb through the bend; the outside (right) has none on the way
+    /// in, and one from the apex out past the exit; the straights have none.
+    #[test]
+    fn kerbs_on_the_inside_and_at_the_exit() {
+        let t = Track::from_toml_str(OVAL).unwrap();
+        let side = |x: f64, y: f64, sign: f64| {
+            let st = t.stations()[t.locate(Vec3::new(x, y, 0.0), None).index];
+            t.material_at(st.centre + st.left * (sign * (st.half_width + 0.7)))
+        };
+        // The right-hand end: a circle of ~60 m round (200, 60), entered
+        // at the bottom, apex at (260, 60), left at the top.
+        let (entry, exit) = ((200.0 + 60.0 * 0.707, 60.0 - 60.0 * 0.707), (200.0 + 60.0 * 0.45, 60.0 + 60.0 * 0.89));
+        assert_eq!(side(entry.0, entry.1, 1.0), Material::Kerb, "apex kerb on the inside");
+        assert_eq!(side(entry.0, entry.1, -1.0), Material::Grass, "no kerb outside on the way in");
+        assert_eq!(side(exit.0, exit.1, 1.0), Material::Kerb);
+        assert_eq!(side(exit.0, exit.1, -1.0), Material::Kerb, "exit kerb outside");
+        assert_eq!(side(100.0, 0.0, 1.0), Material::Grass);
+        assert_eq!(side(100.0, 0.0, -1.0), Material::Grass);
     }
 
     #[test]

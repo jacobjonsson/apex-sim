@@ -17,10 +17,23 @@
 //! then a forward pass (traction and engine power, less drag) and a
 //! backward pass (braking plus drag), each limited by the lateral grip the
 //! curvature is already using. Twice round the lap so the passes wrap.
-//! Flat-track physics: grade and banking are ignored.
+//!
+//! **Hills and banking.** Grade takes `g sin(grade)` off the forward pass
+//! (uphill) and adds it to braking. Vertical curvature changes the load:
+//! the tires are pressed down by `g cos(grade) + v^2 k_v` (k_v > 0 in a
+//! dip, < 0 over a crest), so every grip limit scales with that load over
+//! `g` (a crest at speed leaves less grip to turn and brake with; the load
+//! never drops below 5 % here). Banking into the corner adds `g sin(bank)`
+//! of lateral grip, banking away takes it off.
 
 use crate::Track;
 use apex_core::math::Vec3;
+
+/// Standard gravity [m/s^2].
+const GRAVITY: f64 = 9.81;
+/// The speed profile never counts on less normal load than this share of
+/// the car's weight (over a sharp crest at speed).
+const MIN_LOAD: f64 = 0.05;
 
 /// A line round the track, sampled at the centreline stations.
 #[derive(Debug, Clone)]
@@ -35,6 +48,13 @@ pub struct RacingLine {
     pub curvature: Vec<f64>,
     /// Distance along the line from station 0 to each station [m].
     pub distance: Vec<f64>,
+    /// Grade along the line (rise over horizontal run) [-].
+    pub grade: Vec<f64>,
+    /// Vertical curvature of the line's profile [1/m]: positive in a dip
+    /// (compression), negative over a crest.
+    pub vertical_curvature: Vec<f64>,
+    /// Bank angle at each station [rad], positive raises the left edge.
+    pub bank: Vec<f64>,
     /// Lap length along the line [m].
     pub length: f64,
 }
@@ -141,7 +161,21 @@ impl RacingLine {
             distance.push(d);
             d += (horiz(at(i as isize + 1)) - horiz(at(i as isize))).length();
         }
-        Self { offsets, points, tangents, curvature, distance, length: d }
+        // Grade and vertical curvature over V stations either side (the
+        // track's height is smooth over a few metres; shorter is noise).
+        const V: isize = 5;
+        let run = |a: isize, b: isize| (horiz(at(b)) - horiz(at(a))).length().max(1e-6);
+        let mut grade = Vec::with_capacity(n);
+        let mut vertical_curvature = Vec::with_capacity(n);
+        for i in 0..n as isize {
+            let (h0, h1) = (run(i - V, i), run(i, i + V));
+            let (g0, g1) = ((at(i).z - at(i - V).z) / h0, (at(i + V).z - at(i).z) / h1);
+            let g = (at(i + V).z - at(i - V).z) / (h0 + h1);
+            grade.push(g);
+            vertical_curvature.push((g1 - g0) / (0.5 * (h0 + h1)) * (1.0 + g * g).powf(-1.5));
+        }
+        let bank = st.iter().map(|s| s.bank).collect();
+        Self { offsets, points, tangents, curvature, distance, grade, vertical_curvature, bank, length: d }
     }
 
     /// Length of the segment from station `i` to the next [m].
@@ -159,29 +193,45 @@ impl RacingLine {
     /// deceleration from drag and rolling resistance at `v`.
     pub fn speed_profile(&self, grip: &GripLimits, power: impl Fn(f64) -> f64, drag: impl Fn(f64) -> f64) -> SpeedProfile {
         let n = self.curvature.len();
-        let corner: Vec<f64> = self
-            .curvature
-            .iter()
-            .map(|k| (grip.lateral / k.abs().max(1e-6)).sqrt().min(grip.top_speed))
+        let cos = |i: usize| 1.0 / (1.0 + self.grade[i] * self.grade[i]).sqrt();
+        // Normal load at speed v over g (1 on level ground), at least 5 %.
+        let load = |i: usize, v: f64| (cos(i) + v * v * self.vertical_curvature[i] / GRAVITY).max(MIN_LOAD);
+        // Banking into the corner: a left-hand bend has k > 0, and a
+        // positive bank raises the left edge, leaning away from it.
+        let into = |i: usize| (-self.bank[i] * self.curvature[i].signum()).sin();
+        let lateral = |i: usize, v: f64| (grip.lateral * load(i, v) + GRAVITY * into(i)).max(MIN_LOAD * grip.lateral);
+        let corner: Vec<f64> = (0..n)
+            .map(|i| {
+                // v^2 |k| = lateral grip at v, solved for v (unless the
+                // dip's load grows faster than the corner's demand).
+                let k = self.curvature[i].abs().max(1e-6);
+                let denom = k - grip.lateral * self.vertical_curvature[i] / GRAVITY;
+                let rhs = grip.lateral * cos(i) + GRAVITY * into(i);
+                let v = if denom > 0.0 && rhs > 0.0 { (rhs / denom).sqrt() } else { grip.top_speed };
+                // Where the load floor applies, the floor sets the limit.
+                v.min((lateral(i, v) / k).sqrt()).min(grip.top_speed)
+            })
             .collect();
-        // Share of the longitudinal grip left at speed v on curvature k.
-        let ellipse = |v: f64, k: f64| {
-            let used = (v * v * k.abs() / grip.lateral).min(1.0);
+        // Share of the longitudinal grip left at speed v at station i.
+        let ellipse = |i: usize, v: f64| {
+            let used = (v * v * self.curvature[i].abs() / lateral(i, v)).min(1.0);
             (1.0 - used * used).sqrt()
         };
+        // Gravity along the line, positive uphill [m/s^2].
+        let climb = |i: usize| GRAVITY * self.grade[i] * cos(i);
         let mut v = corner.clone();
         // Backward (braking), twice round so it wraps.
         for step in 0..2 * n {
             let i = (2 * n - 1 - step) % n;
             let j = (i + 1) % n;
-            let a = grip.braking * ellipse(v[j], self.curvature[j]) + drag(v[j]);
-            v[i] = v[i].min((v[j] * v[j] + 2.0 * a * self.segment(i)).sqrt());
+            let a = grip.braking * load(j, v[j]) * ellipse(j, v[j]) + drag(v[j]) + climb(i);
+            v[i] = v[i].min((v[j] * v[j] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
         }
         // Forward (traction and power).
         for step in 0..2 * n {
             let i = step % n;
             let j = (i + 1) % n;
-            let a = (grip.traction * ellipse(v[i], self.curvature[i])).min(power(v[i])) - drag(v[i]);
+            let a = (grip.traction * load(i, v[i]) * ellipse(i, v[i])).min(power(v[i])) - drag(v[i]) - climb(i);
             v[j] = v[j].min((v[i] * v[i] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
         }
         let accel = (0..n).map(|i| (v[(i + 1) % n].powi(2) - v[i].powi(2)) / (2.0 * self.segment(i).max(1e-6))).collect();
@@ -344,11 +394,17 @@ mod tests {
         let n = prof.speed.len();
         for i in 0..n {
             let v = prof.speed[i];
-            // Lateral never above the grip.
-            assert!(v * v * line.curvature[i].abs() <= g.lateral * (1.0 + 1e-9), "station {i}: {v} m/s on k {}", line.curvature[i]);
-            // Never decelerating faster than braking plus drag.
+            // Lateral never above the grip, with the load from the hills
+            // and the help (or not) from the banking.
+            let load = (1.0 + v * v * line.vertical_curvature[i] / GRAVITY).max(MIN_LOAD);
+            let bank = GRAVITY * (-line.bank[i] * line.curvature[i].signum()).sin();
+            let limit = g.lateral * load + bank;
+            assert!(v * v * line.curvature[i].abs() <= limit * (1.0 + 1e-6) + 1e-9, "station {i}: {v} m/s on k {}", line.curvature[i]);
+            // Never decelerating faster than braking (with the load) plus
+            // drag plus the climb.
             let a = prof.accel[i];
-            assert!(a >= -(g.braking + 0.5 * 1.2 * 0.55 * 60.0 * 60.0 / 500.0) - 1e-6, "station {i}: {a} m/s^2");
+            let most = g.braking * load.max(1.2) + 0.5 * 1.2 * 0.55 * 60.0 * 60.0 / 500.0 + GRAVITY * line.grade[i].max(0.0) + 0.5;
+            assert!(a >= -most, "station {i}: {a} m/s^2");
             assert!(v <= g.top_speed + 1e-9);
         }
         let t = prof.lap_time(&line);
@@ -374,5 +430,76 @@ mod tests {
             .map(|(k, s)| (k - s.curvature).abs())
             .fold(0.0, f64::max);
         assert!(worst < 2e-3, "curvature differs by {worst} 1/m");
+    }
+
+    /// A circle of radius `r` [m] sampled every metre, flat and unbanked.
+    fn ring(r: f64) -> RacingLine {
+        let n = (std::f64::consts::TAU * r).round() as usize;
+        let ds = std::f64::consts::TAU * r / n as f64;
+        RacingLine {
+            offsets: vec![0.0; n],
+            points: vec![Vec3::ZERO; n],
+            tangents: vec![Vec3::new(1.0, 0.0, 0.0); n],
+            curvature: vec![1.0 / r; n],
+            distance: (0..n).map(|i| i as f64 * ds).collect(),
+            grade: vec![0.0; n],
+            vertical_curvature: vec![0.0; n],
+            bank: vec![0.0; n],
+            length: n as f64 * ds,
+        }
+    }
+
+    /// Hills and banking: a crest (the road falling away) lowers the corner
+    /// speed, a dip raises it, banking into the corner raises it and
+    /// banking away lowers it; the flat circle is sqrt(mu g r).
+    #[test]
+    fn crests_dips_and_banking_change_the_corner_speed() {
+        let g = grip(1.0);
+        let speed = |line: &RacingLine| line.speed_profile(&g, |_| 50.0, |_| 0.0).speed[0];
+        let flat = ring(50.0);
+        let v_flat = speed(&flat);
+        assert!((v_flat - (g.lateral * 50.0).sqrt()).abs() < 1e-9, "{v_flat}");
+        let with = |f: &dyn Fn(&mut RacingLine)| {
+            let mut l = ring(50.0);
+            f(&mut l);
+            speed(&l)
+        };
+        // Crest radius 300 m: v^2 / 50 = mu (g - v^2 / 300).
+        let crest = with(&|l| l.vertical_curvature.fill(-1.0 / 300.0));
+        let expected = (g.lateral / (1.0 / 50.0 + g.lateral / GRAVITY / 300.0)).sqrt();
+        assert!((crest - expected).abs() < 1e-6 && crest < v_flat, "crest {crest} vs {expected}");
+        let dip = with(&|l| l.vertical_curvature.fill(1.0 / 300.0));
+        assert!(dip > v_flat, "dip {dip}");
+        // The circle turns left (k > 0); a negative bank raises the right
+        // (outer) edge: banked into the corner.
+        let into = with(&|l| l.bank.fill(-5f64.to_radians()));
+        let away = with(&|l| l.bank.fill(5f64.to_radians()));
+        assert!(into > v_flat && away < v_flat, "into {into}, away {away}, flat {v_flat}");
+        assert!((into * into / 50.0 - (g.lateral + GRAVITY * 5f64.to_radians().sin())).abs() < 1e-6);
+    }
+
+    /// Braking from 50 m/s to a hairpin: uphill the braking zone is shorter,
+    /// downhill longer, by the share of g along the slope.
+    #[test]
+    fn grade_helps_braking_uphill() {
+        let g = grip(1.0);
+        let braking_zone = |grade: f64| {
+            let mut line = ring(2000.0);
+            // A tight spot at the end of a long straight-ish arc.
+            let n = line.curvature.len();
+            for k in n - 20..n {
+                line.curvature[k] = 1.0 / 20.0;
+            }
+            line.grade.fill(grade);
+            let prof = line.speed_profile(&GripLimits { top_speed: 50.0, ..g }, |_| 50.0, |_| 0.0);
+            // Count back from the hairpin while the car is still braking.
+            prof.speed[..n - 20].iter().rev().take_while(|&&v| v < 49.99).count()
+        };
+        let (level, up, down) = (braking_zone(0.0), braking_zone(0.1), braking_zone(-0.1));
+        assert!(up < level && level < down, "braking zone up {up}, level {level}, down {down} m");
+        // v^2 = 2 a d: the zone scales with 1 / a.
+        let ratio = down as f64 / up as f64;
+        let expected = (g.braking + 0.0995 * GRAVITY) / (g.braking - 0.0995 * GRAVITY);
+        assert!((ratio / expected - 1.0).abs() < 0.1, "{ratio} vs {expected}");
     }
 }

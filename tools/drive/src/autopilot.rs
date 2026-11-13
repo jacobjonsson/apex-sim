@@ -615,9 +615,14 @@ mod racing_tests {
         let (t, tc) = (plan.predicted_lap(), centre.predicted_lap());
         println!("predicted at {} g: racing line {t:.3} s, centreline {tc:.3} s", Autopilot::RACING_PACE);
         assert!(t < tc - 4.0, "racing line {t:.2} s vs centreline {tc:.2} s");
-        // The profile never asks for more than the planned lateral grip.
-        for (v, k) in plan.profile.speed.iter().zip(&plan.line.curvature) {
-            assert!(v * v * k.abs() <= plan.grip.lateral * (1.0 + 1e-9));
+        // The profile never asks for more than the planned lateral grip,
+        // given the load from the hills and the banking (Apex Park's banked
+        // sweeper and hairpin: a little more than on the flat).
+        let l = &plan.line;
+        for (i, v) in plan.profile.speed.iter().enumerate() {
+            let load = (1.0 + v * v * l.vertical_curvature[i] / GRAVITY).max(0.05);
+            let bank = GRAVITY * (-l.bank[i] * l.curvature[i].signum()).sin();
+            assert!(v * v * l.curvature[i].abs() <= (plan.grip.lateral * load + bank) * (1.0 + 1e-6) + 1e-9, "station {i}");
         }
     }
 

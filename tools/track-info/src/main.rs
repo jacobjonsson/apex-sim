@@ -101,6 +101,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Kerbs: runs per side.
+    println!("\nkerbs:");
+    let kerbs = track.kerbs();
+    for (side, name) in [(1, "left"), (0, "right")] {
+        let first = (0..n).find(|&i| !kerbs[i][side]).unwrap_or(0);
+        let mut runs = Vec::new();
+        let mut from = None;
+        for k in 1..=n {
+            let i = (first + k) % n;
+            match (kerbs[i][side], from) {
+                (true, None) => from = Some(st[i].s),
+                (false, Some(a)) => {
+                    runs.push(format!("{a:.0}-{:.0}", st[i].s));
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        println!("  {name:<5}: {}", if runs.is_empty() { "none".to_string() } else { runs.join(", ") });
+    }
+
     let reach = wide + def.kerb_width;
     let close = track.close_approaches(2.0 * (reach + def.verge_width));
     if !close.is_empty() {
