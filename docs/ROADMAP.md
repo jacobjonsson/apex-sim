@@ -409,7 +409,12 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       waitable swapchain (max latency 1), resize, borderless fullscreen (F11)
 - [x] Cockpit and chase cameras; render thread separate from 1 kHz physics
       (latest pose shared, so the image is at most ~1 ms behind physics)
-- [x] `drive preview`: device-free renderer check (240 fps on dev machine)
+- [x] `drive preview`: device-free renderer check (240 fps on dev machine,
+      still 240 with the V1-V4 car, cockpit and shadows: `drive preview 30`,
+      7173 frames against main's 7190, input -> present p50 1.21 vs 1.28 ms,
+      input -> vblank 5.03 vs 5.13 ms. Runs with `--shots` read 236-238:
+      each PNG readback and encode stalls the render thread, so 14 shots
+      cost about 75 frames over 30 s; compare fps without `--shots`)
 - [x] Back-face culling (APE-11). Boxes and the ground quad wind counter-
       clockwise seen from outside and the projections do not mirror, so the
       pipelines declare counter-clockwise as front. D3D's default (clockwise)
