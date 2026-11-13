@@ -32,9 +32,12 @@
 //!                             [--rim-inertia KG_M2] [--gain G]
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
-//!        ffb-replay track [SESSION_CSV] [--car FILE] [--track FILE]
+//!        ffb-replay track [SESSION_CSV] [--car FILE] [--track TRACK]
 //!                         [--max-offset M] [--suspension | --lines]
 //!                         [--wet W]
+//! TRACK: a track library id (`brands_hatch_indy`, see
+//! data/tracks/library.toml) or a track file relative to data/; default
+//! the library's first track (apex_park).
 //! --damping and --friction override the car's column (all modes); --linear
 //! drops the car's linkage, bump stops and droop limits (kinematics
 //! linearised about ride height). track --suspension compares that linear
@@ -65,7 +68,6 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 
 const DEFAULT_SESSION: &str = "out/drive/session.csv";
 const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
-const DEFAULT_TRACK: &str = "tracks/apex_park.toml";
 const DT: f64 = 1e-3;
 const SPEED_BANDS: [(f64, f64); 5] = [(0.0, 2.0), (2.0, 10.0), (10.0, 30.0), (30.0, 60.0), (60.0, 400.0)];
 
@@ -535,7 +537,7 @@ fn try_main() -> AnyResult<()> {
     let mut linear = false;
     let mut track_compare = track::Compare::Contact;
     let mut wetness = None;
-    let mut track_file = DEFAULT_TRACK.to_string();
+    let mut track_arg = None;
     let mut max_offset = 7.0;
     let mut ambient_c = 20.0;
     let mut args = std::env::args().skip(1);
@@ -550,7 +552,7 @@ fn try_main() -> AnyResult<()> {
             "--suspension" => track_compare = track::Compare::Suspension,
             "--lines" => track_compare = track::Compare::Lines,
             "--wet" => wetness = Some(value("--wet")?),
-            "--track" => track_file = args.next().ok_or("--track needs a file")?,
+            "--track" => track_arg = Some(args.next().ok_or("--track needs a track id or file")?),
             "--max-offset" => max_offset = value("--max-offset")?,
             "--car" => car_file = args.next().ok_or("--car needs a file")?,
             "--variant" => variants.push(args.next().ok_or("--variant needs a name")?),
@@ -579,7 +581,8 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if track_mode {
-        return track::run(Path::new(&session), &def, &track_file, max_offset, track_compare, wetness);
+        let sel = apex_track::TrackLibrary::select(Path::new("data"), track_arg.as_deref())?;
+        return track::run(Path::new(&session), &def, &sel.file, max_offset, track_compare, wetness);
     }
     if variants.is_empty() {
         variants = vec!["old".into(), "new".into()];

@@ -58,15 +58,26 @@ writes it). Two keys set the steering force:
 
 ## Tracks
 
-- `tracks/apex_park.toml` (the default): an original 1.9 km club circuit.
-- `tracks/brands_hatch_indy.toml`: the Brands Hatch Indy circuit, built by
+The track library, `data/tracks/library.toml`, lists every track with its
+id, display name, layout, length, country, credits and licence. Every tool
+(`drive`, `drive preview`, `drive lap`, `drive audio`, `track-info`,
+`ffb-replay track`) takes `--track ID` (`track-info ID`); a track file
+relative to `data/` (`--track tracks/brands_hatch_indy.toml`) still works.
+`drive tracks` lists the library (it touches no devices). A new track
+needs an entry there to be picked by id. Replays record the track's id and
+a digest of its data (track file and heightmap), and `drive replay` warns
+when the track has changed since.
+
+- `apex_park` (the default): an original 1.9 km club circuit.
+- `brands_hatch_indy`: the Brands Hatch Indy circuit, built by
   `track-import` from public data: Environment Agency 1 m LiDAR terrain
   (Open Government Licence) and an OpenStreetMap outline (ODbL; the track
   file and its `.height` file are under the ODbL). Approximate, not a
   survey: see the notes at the top of the file.
 
 ```bash
-cargo run --release -p apex-drive -- preview 60 --track tracks/brands_hatch_indy.toml
+cargo run --release -p apex-drive -- tracks
+cargo run --release -p apex-drive -- preview 60 --track brands_hatch_indy
 ```
 
 To rebuild it, fetch the inputs (the commands are in

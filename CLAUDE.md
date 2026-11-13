@@ -43,10 +43,13 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- preview [SECONDS]`: renderer
     check, a robot drives
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
+    (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session
     (`out/drive/session.csv`) and splits steering torque by source
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
+  - `cargo run --release -p apex-drive -- tracks`: lists the track
+    library (`data/tracks/library.toml`) and exits; touches no devices
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK)

@@ -23,18 +23,24 @@
 //!   limits, lap invalidation.
 //! - **A racing line and speed profile** (`racing_line`): minimum-curvature
 //!   offsets within the track width, speeds from the car's grip.
+//!
+//! Tracks are picked by id from the track library
+//! (`data/tracks/library.toml`, [`TrackLibrary`]; [`Track::open`]).
 
+mod library;
 pub mod racing_line;
 mod spline;
 mod terrain;
 mod timing;
 
+pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use racing_line::{GripLimits, RacingLine, SpeedProfile};
 pub use terrain::Terrain;
 pub use timing::{
     InvalidReason, Invalidation, Lap, LapInProgress, LapTimer, LimitStatus, SECTORS, SectorSplit, TimingEvents, WheelContacts,
 };
 
+use apex_core::digest::{Fnv64, debug_digest};
 use apex_core::math::Vec3;
 use apex_core::surface::{Surface, SurfaceContact, SurfaceProperties};
 use serde::Deserialize;
@@ -367,6 +373,8 @@ pub struct Track {
     /// Properties per material (`Material as usize`) under the current
     /// conditions.
     materials: [SurfaceProperties; 4],
+    /// Digest of the data the track was built from: see [`Track::data_digest`].
+    data_digest: u64,
 }
 
 /// Steepest verge (the strip from the end of the flat grass out to the
@@ -391,21 +399,40 @@ impl Track {
         let path = data_dir.join(file);
         let text = std::fs::read_to_string(&path).map_err(TrackError::Io)?;
         let def: TrackDefinition = toml::from_str(&text).map_err(TrackError::Parse)?;
+        let mut digest = Fnv64::new();
+        digest.bytes(text.as_bytes());
         let terrain = match &def.heightmap {
             Some(h) => {
                 let dir = path.parent().unwrap_or(Path::new("."));
                 let bytes = std::fs::read(dir.join(&h.file)).map_err(TrackError::Io)?;
+                digest.bytes(&bytes);
                 Some(Terrain::from_heightmap(h, &bytes).map_err(TrackError::Invalid)?)
             }
             None => None,
         };
-        Self::build_with_terrain(def, terrain)
+        let mut track = Self::build_with_terrain(def, terrain)?;
+        track.data_digest = digest.finish();
+        Ok(track)
     }
 
     /// A track from TOML text. A `[heightmap]` needs [`Track::load`].
     pub fn from_toml_str(text: &str) -> Result<Self, TrackError> {
         let def: TrackDefinition = toml::from_str(text).map_err(TrackError::Parse)?;
-        Self::build(def)
+        let mut track = Self::build(def)?;
+        let mut digest = Fnv64::new();
+        digest.bytes(text.as_bytes());
+        track.data_digest = digest.finish();
+        Ok(track)
+    }
+
+    /// Digest (FNV-1a 64, `apex_core::digest`) of the data the track was
+    /// built from: the track file's bytes then its heightmap file's
+    /// ([`Track::load`]), the TOML text ([`Track::from_toml_str`]), or the
+    /// definition's `Debug` rendering ([`Track::build`]). Replays record
+    /// it, so playback can tell a changed track from the recorded one.
+    /// Wetness set after loading (`set_wetness`) does not change it.
+    pub fn data_digest(&self) -> u64 {
+        self.data_digest
     }
 
     /// A track from its definition. A `[heightmap]` needs [`Track::load`]
@@ -686,7 +713,8 @@ impl Track {
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
         let materials = material_table(&def.surface);
-        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts, materials })
+        let data_digest = debug_digest(&def);
+        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts, materials, data_digest })
     }
 
     /// Grip and rolling resistance of `material` on this track under its

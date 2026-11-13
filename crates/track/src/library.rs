@@ -1,0 +1,246 @@
+//! The track library: `data/tracks/library.toml` names every track the
+//! tools can pick by id, with what to show about it (display name, layout,
+//! length, country, credits and licence).
+//!
+//! Every tool's `--track` takes an id (`--track brands_hatch_indy`) or, as
+//! before the library, a track file relative to `data/`
+//! (`--track tracks/brands_hatch_indy.toml`): [`TrackLibrary::select`]
+//! turns either into a [`Selection`], and [`Track::open`] loads it.
+
+use crate::{Track, TrackError};
+use serde::Deserialize;
+use std::path::Path;
+
+/// One track in the library.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackEntry {
+    /// What `--track` takes: lower-case ASCII letters, digits and `_`.
+    pub id: String,
+    /// Track file, relative to `data/`.
+    pub file: String,
+    /// Display name.
+    pub name: String,
+    /// Which layout of the venue.
+    pub layout: String,
+    /// Lap length as built [m].
+    pub length_m: f64,
+    /// ISO 3166-1 alpha-2 code, or `--` for an invented track.
+    pub country: String,
+    /// Where the data comes from.
+    pub credits: String,
+    /// Licence of the track file and its data files.
+    pub licence: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryFile {
+    track: Vec<TrackEntry>,
+}
+
+/// All tracks in `data/tracks/library.toml`, in file order; the first is
+/// the default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackLibrary {
+    pub tracks: Vec<TrackEntry>,
+}
+
+/// Which track a tool was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    /// The library id; None for a file the library does not list.
+    pub id: Option<String>,
+    /// Track file, relative to `data/`.
+    pub file: String,
+}
+
+impl TrackLibrary {
+    /// Where the library is, relative to `data/`.
+    pub const FILE: &'static str = "tracks/library.toml";
+
+    /// Read `data_dir/tracks/library.toml`.
+    pub fn load(data_dir: &Path) -> Result<Self, TrackError> {
+        let text = std::fs::read_to_string(data_dir.join(Self::FILE)).map_err(TrackError::Io)?;
+        Self::from_toml_str(&text)
+    }
+
+    /// A library from TOML text; checks the ids and files are unique and
+    /// well formed.
+    pub fn from_toml_str(text: &str) -> Result<Self, TrackError> {
+        let file: LibraryFile = toml::from_str(text).map_err(TrackError::Parse)?;
+        let invalid = |m: String| Err(TrackError::Invalid(format!("track library: {m}")));
+        if file.track.is_empty() {
+            return invalid("no tracks".into());
+        }
+        for (i, t) in file.track.iter().enumerate() {
+            if t.id.is_empty() || !t.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+                return invalid(format!("id {:?}: use lower-case letters, digits and _", t.id));
+            }
+            if !t.file.ends_with(".toml") {
+                return invalid(format!("{}: file {:?} is not a .toml file", t.id, t.file));
+            }
+            if !(t.length_m > 0.0 && t.length_m.is_finite()) {
+                return invalid(format!("{}: length_m {} must be > 0", t.id, t.length_m));
+            }
+            if let Some(dup) = file.track[..i].iter().find(|o| o.id == t.id || o.file == t.file) {
+                return invalid(format!("{} and {} share an id or a file", dup.id, t.id));
+            }
+        }
+        Ok(Self { tracks: file.track })
+    }
+
+    /// The default track (the first listed).
+    pub fn default_entry(&self) -> &TrackEntry {
+        &self.tracks[0]
+    }
+
+    /// The track with this id.
+    pub fn get(&self, id: &str) -> Option<&TrackEntry> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    /// The track whose file (relative to `data/`) this is.
+    pub fn by_file(&self, file: &str) -> Option<&TrackEntry> {
+        let file = normalise(file);
+        self.tracks.iter().find(|t| normalise(&t.file) == file)
+    }
+
+    /// `arg` as given to `--track`: an id, or a track file relative to
+    /// `data/` (ending `.toml`; given its id when the library lists it).
+    pub fn resolve(&self, arg: &str) -> Result<Selection, TrackError> {
+        if let Some(t) = self.get(arg) {
+            return Ok(Selection { id: Some(t.id.clone()), file: t.file.clone() });
+        }
+        if is_file(arg) {
+            return Ok(Selection { id: self.by_file(arg).map(|t| t.id.clone()), file: arg.to_string() });
+        }
+        let ids: Vec<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
+        Err(TrackError::Invalid(format!(
+            "unknown track {arg:?}: known ids are {} (or give a track file relative to data/, e.g. tracks/apex_park.toml)",
+            ids.join(", ")
+        )))
+    }
+
+    /// `arg` (an id or a file, see [`Self::resolve`]) against the library
+    /// in `data_dir`, or the default track for None. A file still works
+    /// without a library (it then has no id).
+    pub fn select(data_dir: &Path, arg: Option<&str>) -> Result<Selection, TrackError> {
+        match (Self::load(data_dir), arg) {
+            (Ok(lib), Some(a)) => lib.resolve(a),
+            (Ok(lib), None) => {
+                let t = lib.default_entry();
+                Ok(Selection { id: Some(t.id.clone()), file: t.file.clone() })
+            }
+            (Err(TrackError::Io(e)), Some(a)) if e.kind() == std::io::ErrorKind::NotFound && is_file(a) => {
+                Ok(Selection { id: None, file: a.to_string() })
+            }
+            (Err(e), _) => Err(e),
+        }
+    }
+}
+
+/// An argument that names a track file rather than an id.
+fn is_file(arg: &str) -> bool {
+    arg.ends_with(".toml")
+}
+
+/// Forward slashes, no leading `./`: how two spellings of one file compare.
+fn normalise(file: &str) -> String {
+    let f = file.replace('\\', "/");
+    f.strip_prefix("./").unwrap_or(&f).to_string()
+}
+
+impl Track {
+    /// Load the track `arg` names (an id or a file, see
+    /// [`TrackLibrary::resolve`]; None: the default track) from `data_dir`.
+    pub fn open(data_dir: &Path, arg: Option<&str>) -> Result<(Selection, Self), TrackError> {
+        let sel = TrackLibrary::select(data_dir, arg)?;
+        let track = Self::load(data_dir, &sel.file)?;
+        Ok((sel, track))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn data() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    /// Every listed track loads, its length matches the manifest within
+    /// 1 %, its file carries a licence note, and the default is Apex Park.
+    #[test]
+    fn the_library_lists_loadable_tracks() {
+        let lib = TrackLibrary::load(&data()).expect("library");
+        assert_eq!(lib.default_entry().id, "apex_park");
+        assert!(lib.get("brands_hatch_indy").is_some());
+        for t in &lib.tracks {
+            let track = Track::load(&data(), &t.file).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+            let err = (track.length() - t.length_m).abs() / t.length_m;
+            assert!(err < 0.01, "{}: {:.0} m built, {} m listed", t.id, track.length(), t.length_m);
+            assert!(!t.credits.is_empty() && !t.licence.is_empty() && !t.name.is_empty() && !t.layout.is_empty(), "{}", t.id);
+        }
+        let brands = lib.get("brands_hatch_indy").unwrap();
+        assert!(brands.licence.contains("Open Database License") && brands.licence.contains("Open Government Licence"));
+    }
+
+    #[test]
+    fn ids_and_files_both_select_a_track() {
+        let lib = TrackLibrary::load(&data()).unwrap();
+        let by_id = lib.resolve("brands_hatch_indy").unwrap();
+        assert_eq!(by_id, Selection { id: Some("brands_hatch_indy".into()), file: "tracks/brands_hatch_indy.toml".into() });
+        // The old way, a file relative to data/: the id is found too.
+        assert_eq!(lib.resolve("tracks/brands_hatch_indy.toml").unwrap(), by_id);
+        assert_eq!(lib.resolve(".\\tracks\\brands_hatch_indy.toml").unwrap().id.as_deref(), Some("brands_hatch_indy"));
+        // A file the library does not list: no id.
+        assert_eq!(lib.resolve("tracks/elsewhere.toml").unwrap(), Selection { id: None, file: "tracks/elsewhere.toml".into() });
+        let e = lib.resolve("brands").unwrap_err().to_string();
+        assert!(e.contains("apex_park") && e.contains("brands_hatch_indy"), "{e}");
+        assert_eq!(TrackLibrary::select(&data(), None).unwrap().id.as_deref(), Some("apex_park"));
+        let (sel, track) = Track::open(&data(), Some("apex_park")).unwrap();
+        assert_eq!((sel.file.as_str(), track.name()), ("tracks/apex_park.toml", "Apex Park"));
+        // No library: files still load, ids do not.
+        let nowhere = data().join("no-such-dir");
+        assert_eq!(TrackLibrary::select(&nowhere, Some("tracks/a.toml")).unwrap().id, None);
+        assert!(TrackLibrary::select(&nowhere, Some("apex_park")).is_err());
+    }
+
+    /// The data digest is stable across loads, differs between tracks, and
+    /// sees the heightmap and a one-byte change to the track file.
+    #[test]
+    fn data_digest_follows_the_data() {
+        let a = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        let b = Track::load(&data(), "tracks/brands_hatch_indy.toml").unwrap();
+        assert_eq!(a.data_digest(), Track::load(&data(), "tracks/apex_park.toml").unwrap().data_digest());
+        assert_ne!(a.data_digest(), b.data_digest());
+        let text = std::fs::read_to_string(data().join("tracks/apex_park.toml")).unwrap();
+        assert_eq!(Track::from_toml_str(&text).unwrap().data_digest(), a.data_digest());
+        let changed = text.replace("[200, 0, 0.2]", "[200, 0, 0.3]");
+        assert_ne!(Track::from_toml_str(&changed).unwrap().data_digest(), a.data_digest());
+        // Brands: more than the TOML text (the heightmap is in it).
+        let brands_text = std::fs::read_to_string(data().join("tracks/brands_hatch_indy.toml")).unwrap();
+        let mut toml_only = apex_core::digest::Fnv64::new();
+        toml_only.bytes(brands_text.as_bytes());
+        assert_ne!(toml_only.finish(), b.data_digest());
+    }
+
+    #[test]
+    fn bad_libraries_are_rejected() {
+        let entry = |id: &str, file: &str| {
+            format!(
+                "[[track]]\nid = \"{id}\"\nfile = \"{file}\"\nname = \"N\"\nlayout = \"L\"\nlength_m = 1000\ncountry = \"--\"\ncredits = \"c\"\nlicence = \"l\"\n"
+            )
+        };
+        assert!(TrackLibrary::from_toml_str(&entry("ok_1", "tracks/a.toml")).is_ok());
+        assert!(TrackLibrary::from_toml_str("track = []").is_err());
+        assert!(TrackLibrary::from_toml_str(&entry("Bad-Id", "tracks/a.toml")).is_err());
+        assert!(TrackLibrary::from_toml_str(&entry("a", "tracks/a.txt")).is_err());
+        let dup = format!("{}{}", entry("a", "tracks/a.toml"), entry("a", "tracks/b.toml"));
+        assert!(TrackLibrary::from_toml_str(&dup).is_err());
+        let dup_file = format!("{}{}", entry("a", "tracks/a.toml"), entry("b", "tracks/a.toml"));
+        assert!(TrackLibrary::from_toml_str(&dup_file).is_err());
+    }
+}

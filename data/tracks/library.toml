@@ -1,0 +1,35 @@
+# The track library: every track the tools can pick by id
+# (`--track brands_hatch_indy`; `drive tracks` lists them). A file path
+# relative to data/ (`--track tracks/apex_park.toml`) still works.
+#
+# Per track:
+#   id        what --track takes: lower case, digits and _
+#   file      the track file, relative to data/
+#   name      display name
+#   layout    which layout of the venue
+#   length_m  lap length of the track as built [m] (checked against the
+#             centreline by a test in crates/track)
+#   country   ISO 3166-1 alpha-2 code, or "--" for an invented track
+#   credits   where the data comes from
+#   licence   the licence of the track file and its data files
+# The first entry is the default track.
+
+[[track]]
+id = "apex_park"
+file = "tracks/apex_park.toml"
+name = "Apex Park"
+layout = "Club circuit"
+length_m = 1871
+country = "--"
+credits = "Original layout for apex-sim"
+licence = "Original apex-sim data, no third-party sources (the same terms as the rest of the repository)"
+
+[[track]]
+id = "brands_hatch_indy"
+file = "tracks/brands_hatch_indy.toml"
+name = "Brands Hatch"
+layout = "Indy"
+length_m = 1932
+country = "GB"
+credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."

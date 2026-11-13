@@ -3,16 +3,25 @@
 //! terrain (its range and steepest slope, and the steepest verge against
 //! the old flat z = 0 ground), and a centreline CSV for plotting.
 //!
-//! Usage: track-info [FILE]   (relative to data/, default tracks/apex_park.toml)
+//! Usage: track-info [TRACK]   (a library id such as brands_hatch_indy, or a
+//!                              track file relative to data/; default: the
+//!                              library's first track, apex_park)
 //! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
 
 use apex_core::telemetry::{Channel, Recorder};
-use apex_track::{Material, Track};
+use apex_track::{Material, Track, TrackLibrary};
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let file = std::env::args().nth(1).unwrap_or_else(|| "tracks/apex_park.toml".into());
-    let track = Track::load(Path::new("data"), &file)?;
+    let arg = std::env::args().nth(1);
+    let data = Path::new("data");
+    let (sel, track) = Track::open(data, arg.as_deref())?;
+    let file = sel.file.clone();
+    match sel.id.as_deref().and_then(|id| TrackLibrary::load(data).ok()?.get(id).cloned()) {
+        Some(e) => println!("track {}: {} ({}), {}\n  credits: {}\n  licence: {}", e.id, e.name, e.layout, e.country, e.credits, e.licence),
+        None => println!("track file {file} (not in the track library)"),
+    }
+    println!("  data digest {:016x}", track.data_digest());
     let st = track.stations();
     let def = &track.definition;
     let (narrow, wide) = track.edge_offset_range();

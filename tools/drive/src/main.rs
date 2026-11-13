@@ -16,6 +16,8 @@
 //!                              and its sound goes to out/audio/robot.wav
 //!   drive audio FILE [SECONDS] a recorded session's sound to a WAV file
 //!                              (--record sets the WAV path for both)
+//!   drive tracks               lists the track library (data/tracks/
+//!                              library.toml) and exits: no devices
 //!   drive replay FILE          plays a recorded session back, rendered like
 //!                              the preview: no devices, no force feedback.
 //!                              Checks that it ends bit-identical to the
@@ -24,7 +26,10 @@
 //!                              time)
 //!
 //! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
-//!          --track FILE  relative to data/, default tracks/apex_park.toml
+//!          --track TRACK a track library id (`drive tracks` lists them,
+//!                        e.g. brands_hatch_indy) or a track file relative
+//!                        to data/ (tracks/brands_hatch_indy.toml); default
+//!                        the library's first track, apex_park
 //!          --proving-ground   the flat proving ground instead of a track
 //!          --gain F      override ffb_gain from the config
 //!          --triple      triple-screen projection (geometry from
@@ -180,7 +185,7 @@ mod app {
     use crate::scene::{self, CarShape, Snapshot};
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
-    use apex_track::{LapTimer, Material, Track};
+    use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
     use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
@@ -205,7 +210,6 @@ mod app {
 
     const CONFIG_PATH: &str = "config/controls.toml";
     const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
-    const DEFAULT_TRACK: &str = "tracks/apex_park.toml";
     const PHYSICS_HZ: u32 = 1000;
     /// Soft lock reaches full opposing force this far past the car's lock.
     const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
@@ -551,11 +555,15 @@ mod app {
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
             Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
+            // Lists the track library and returns: no devices, no FFB.
+            Some("tracks") => return list_tracks(Path::new("data")),
             _ => (None, &args[..]),
         };
         let mut positional = Vec::new();
         let mut car_file = DEFAULT_CAR.to_string();
-        let mut track_file = Some(DEFAULT_TRACK.to_string());
+        // None: the library's default track.
+        let mut track_arg = None;
+        let mut proving_ground = false;
         let mut gain = None;
         let mut display = DisplayArgs::default();
         let mut stream_port = Some(stream::DEFAULT_PORT);
@@ -592,8 +600,11 @@ mod app {
                     display.size = Some((w.parse()?, h.parse()?));
                 }
                 "--car" => car_file = it.next().ok_or("--car needs a file")?.clone(),
-                "--track" => track_file = Some(it.next().ok_or("--track needs a file")?.clone()),
-                "--proving-ground" => track_file = None,
+                "--track" => {
+                    track_arg = Some(it.next().ok_or("--track needs a track id or file")?.clone());
+                    proving_ground = false;
+                }
+                "--proving-ground" => proving_ground = true,
                 "--stream-port" => stream_port = Some(it.next().ok_or("--stream-port needs a port")?.parse()?),
                 "--no-stream" => stream_port = None,
                 "--ambient" => air_c = it.next().ok_or("--ambient needs degC")?.parse()?,
@@ -628,12 +639,19 @@ mod app {
         let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
         let venue = || -> AnyResult<Venue> {
             let def = CarDefinition::load(Path::new("data"), &car_file)?;
-            let mut track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?;
+            let (selection, mut track) = match proving_ground {
+                true => (None, None),
+                false => {
+                    let (sel, track) = Track::open(Path::new("data"), track_arg.as_deref())?;
+                    (Some(sel), Some(track))
+                }
+            };
             if let (Some(t), Some(w)) = (track.as_mut(), wet) {
                 t.set_wetness(w);
             }
             let track = track.map(Arc::new);
-            Ok(Venue { def, track, tires, auto_start, car_file: car_file.clone(), track_file: track_file.clone(), wet })
+            let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
+            Ok(Venue { def, track, tires, auto_start, car_file: car_file.clone(), track_file, track_id, wet })
         };
         let record_to = |default: &str| record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         match command {
@@ -697,6 +715,9 @@ mod app {
         /// `--wet` override: what a replay needs to rebuild the venue.
         car_file: String,
         track_file: Option<String>,
+        /// The track's library id (None: the proving ground, or a file the
+        /// library does not list).
+        track_id: Option<String>,
         wet: Option<f64>,
     }
 
@@ -748,6 +769,8 @@ mod app {
                 dt: 1.0 / f64::from(PHYSICS_HZ),
                 car: self.car_file.clone(),
                 track: self.track_file.clone(),
+                track_id: self.track_id.clone(),
+                track_digest: self.track.as_ref().map(|t| t.data_digest()),
                 wetness: self.wet,
                 air: self.tires.ambient.air,
                 road: self.tires.ambient.road,
@@ -773,6 +796,7 @@ mod app {
                 auto_start: h.auto_start,
                 car_file: h.car.clone(),
                 track_file: h.track.clone(),
+                track_id: h.track_id.clone(),
                 wet: h.wetness,
             })
         }
@@ -790,6 +814,33 @@ mod app {
                 path.display()
             ),
             Err(e) => eprintln!("warning: replay not saved to {}: {e}", path.display()),
+        }
+    }
+
+    /// `drive tracks`: the track library, one track per line. Reads
+    /// data/tracks/library.toml only: no devices, no force feedback.
+    fn list_tracks(data: &Path) -> AnyResult<()> {
+        let lib = TrackLibrary::load(data)?;
+        println!("{} tracks in data/{} (--track ID; the first is the default):\n", lib.tracks.len(), TrackLibrary::FILE);
+        for t in &lib.tracks {
+            println!("  {:<20} {} ({}), {:.2} km, {}", t.id, t.name, t.layout, t.length_m / 1e3, t.country);
+            println!("  {:<20} credits: {}", "", t.credits);
+            println!("  {:<20} licence: {}", "", t.licence);
+        }
+        Ok(())
+    }
+
+    /// Why the track loaded for a replay is not the recorded one (a changed
+    /// track file or heightmap: the data digests differ), or None. Replays
+    /// from before the digest was recorded are not checked.
+    fn track_mismatch(h: &replay::Header, venue: &Venue) -> Option<String> {
+        let track = venue.track.as_ref()?;
+        match h.track_digest {
+            Some(d) if d != track.data_digest() => Some(format!(
+                "track data changed since the recording (digest {d:016x}, now {:016x}): it will not replay exactly",
+                track.data_digest()
+            )),
+            _ => None,
         }
     }
 
@@ -1740,6 +1791,9 @@ mod app {
     fn render_replay_audio(path: &Path, seconds: Option<f64>, out_path: &Path, volume: f32) -> AnyResult<()> {
         let tape = Tape::read(path)?;
         let venue = Venue::from_replay(&tape.header, Path::new("data"))?;
+        if let Some(w) = track_mismatch(&tape.header, &venue) {
+            eprintln!("warning: {w}");
+        }
         let mut pb = Playback::new(&tape, &venue);
         let mut tap = SoundTap::new(&pb.car);
         let limit = seconds.map_or(u64::MAX, |s| (s / pb.dt) as u64);
@@ -1794,7 +1848,7 @@ mod app {
             "  car {}, {}; air {:.0} degC, road {:.0} degC, tires {}{}{}",
             h.car,
             match &venue.track {
-                Some(t) => format!("{} ({})", t.name(), surface_text(t)),
+                Some(t) => format!("{} [{}] ({})", t.name(), h.track_id.as_deref().or(h.track.as_deref()).unwrap_or("?"), surface_text(t)),
                 None => "proving ground".into(),
             },
             h.air - ZERO_CELSIUS,
@@ -1805,6 +1859,9 @@ mod app {
         );
         if venue.new_car().state_digest() != h.start_digest {
             println!("  WARNING: the car as set up now differs from the recording's (changed car or tire data?): it will not replay exactly");
+        }
+        if let Some(w) = track_mismatch(h, &venue) {
+            println!("  WARNING: {w}");
         }
         if headless {
             let wall = Instant::now();
@@ -2538,6 +2595,7 @@ mod app {
                 auto_start: true,
                 car_file: DEFAULT_CAR.into(),
                 track_file: None,
+                track_id: None,
                 wet: None,
             }
         }
@@ -2623,21 +2681,29 @@ mod app {
         #[test]
         fn replay_header_rebuilds_the_venue_and_plays_back() {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-            let mut track = Track::load(&data, DEFAULT_TRACK).unwrap();
+            // By id, as `--track apex_park`.
+            let (sel, mut track) = Track::open(&data, Some("apex_park")).unwrap();
             track.set_wetness(0.35);
+            let digest = track.data_digest();
             let v = Venue {
                 track: Some(Arc::new(track)),
-                track_file: Some(DEFAULT_TRACK.into()),
+                track_file: Some(sel.file),
+                track_id: sel.id,
                 wet: Some(0.35),
                 auto_start: false,
                 ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, thermal_grip: false })
             };
             let h = v.replay_header("test");
+            assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/apex_park.toml"), Some("apex_park"), Some(digest)));
             let bytes = TapeWriter::new(&h).finish(&v.new_car());
             let tape = Tape::parse(bytes).unwrap();
             assert_eq!(tape.header, h);
             let back = Venue::from_replay(&tape.header, &data).unwrap();
             assert_eq!((&back.car_file, &back.track_file, back.wet, back.auto_start), (&v.car_file, &v.track_file, v.wet, false));
+            assert_eq!(back.track_id.as_deref(), Some("apex_park"));
+            assert_eq!(track_mismatch(&tape.header, &back), None);
+            let changed = replay::Header { track_digest: Some(digest ^ 1), ..tape.header.clone() };
+            assert!(track_mismatch(&changed, &back).is_some_and(|w| w.contains("track data changed")));
             assert_eq!(back.track.as_ref().unwrap().conditions().wetness, 0.35);
             assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
             assert_eq!(back.new_car().state_digest(), h.start_digest);

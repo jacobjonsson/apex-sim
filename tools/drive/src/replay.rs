@@ -11,14 +11,16 @@
 //! car's final [`Car::state_digest`], so playback can prove it ended where
 //! the recording did.
 //!
-//! # File format (version 1, little-endian)
+//! # File format (version 2, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
-//! version      u16      1
+//! version      u16      2 (1 is read too: it has no track id or digest)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
+//! track id     str      track library id; empty = none (v2 only)
+//! track digest u8 + u64 1 and Track::data_digest, or 0 and 0 (v2 only)
 //! wetness      u8 + f64 1 and the --wet override, or 0 and 0.0 (track's own)
 //! air, road    f64 f64  ambient temperatures [K]
 //! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start
@@ -55,14 +57,17 @@
 //! f64 controls would be 33.
 //!
 //! Exactness needs the same build and the same data: the header names the
-//! car and track files, and the start digest catches a changed car or tire
-//! file (not a changed track). The file is written when the session ends.
+//! car and track files (and the track's library id), the start digest
+//! catches a changed car or tire file, and the track digest a changed track
+//! file or heightmap. The file is written when the session ends.
 
 use apex_vehicle::{Car, Controls};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// The oldest version this build reads.
+const OLDEST_VERSION: u16 = 1;
 
 const TAG_STEP: u8 = 0x80;
 const TAG_RESET: u8 = 0x01;
@@ -88,6 +93,12 @@ pub struct Header {
     pub car: String,
     /// None: the proving ground.
     pub track: Option<String>,
+    /// The track's library id; None for the proving ground, a file the
+    /// library does not list, or a version 1 file.
+    pub track_id: Option<String>,
+    /// `Track::data_digest` of the track as recorded; None for the proving
+    /// ground or a version 1 file.
+    pub track_digest: Option<u64>,
     /// `--wet` override; None keeps the track file's.
     pub wetness: Option<f64>,
     /// Air and road temperature [K].
@@ -201,6 +212,9 @@ impl TapeWriter {
         h.extend_from_slice(&header.dt.to_le_bytes());
         put_str(&mut h, &header.car);
         put_str(&mut h, header.track.as_deref().unwrap_or(""));
+        put_str(&mut h, header.track_id.as_deref().unwrap_or(""));
+        h.push(u8::from(header.track_digest.is_some()));
+        h.extend_from_slice(&header.track_digest.unwrap_or(0).to_le_bytes());
         h.push(u8::from(header.wetness.is_some()));
         h.extend_from_slice(&header.wetness.unwrap_or(0.0).to_le_bytes());
         h.extend_from_slice(&header.air.to_le_bytes());
@@ -446,10 +460,10 @@ impl Tape {
             return Err("not an apex-sim replay (bad magic)".into());
         }
         let version = c.u16().map_err(|_| "header cut short".to_string())?;
-        if version != VERSION {
-            return Err(format!("replay format version {version}; this build reads {VERSION}"));
+        if !(OLDEST_VERSION..=VERSION).contains(&version) {
+            return Err(format!("replay format version {version}; this build reads {OLDEST_VERSION} to {VERSION}"));
         }
-        let header = Self::header(&mut c).map_err(|_| "header cut short".to_string())?;
+        let header = Self::header(&mut c, version).map_err(|_| "header cut short".to_string())?;
         if !(header.dt > 0.0 && header.dt.is_finite()) {
             return Err(format!("bad step length {}", header.dt));
         }
@@ -480,10 +494,19 @@ impl Tape {
     }
 
     /// The header after the magic and version.
-    fn header(c: &mut Cursor) -> Result<Header, Bad> {
+    fn header(c: &mut Cursor, version: u16) -> Result<Header, Bad> {
         let dt = c.f64()?;
         let car = c.str()?;
         let track = c.str()?;
+        let (track_id, track_digest) = match version {
+            1 => (None, None),
+            _ => {
+                let id = c.str()?;
+                let flag = c.u8()?;
+                let digest = c.u64()?;
+                ((!id.is_empty()).then_some(id), (flag != 0).then_some(digest))
+            }
+        };
         let wet_flag = c.u8()?;
         let wet = c.f64()?;
         let air = c.f64()?;
@@ -495,6 +518,8 @@ impl Tape {
             dt,
             car,
             track: (!track.is_empty()).then_some(track),
+            track_id,
+            track_digest,
             wetness: (wet_flag != 0).then_some(wet),
             air,
             road,
@@ -587,6 +612,8 @@ mod tests {
             dt: 1e-3,
             car: "cars/ff1600_placeholder.toml".into(),
             track: Some("tracks/apex_park.toml".into()),
+            track_id: Some("apex_park".into()),
+            track_digest: Some(0x0123_4567_89ab_cdef),
             wetness: None,
             air: 293.15,
             road: 298.15,
@@ -741,7 +768,8 @@ mod tests {
             None,
             Some(Command::ShiftUp), // after the last step
         ];
-        let mut w = TapeWriter::new(&Header { wetness: Some(0.4), track: None, warm_tires: false, start_digest: 77, ..header() });
+        let proving = Header { wetness: Some(0.4), track: None, track_id: None, track_digest: None, warm_tires: false, start_digest: 77, ..header() };
+        let mut w = TapeWriter::new(&proving);
         let mut expected = Vec::new();
         let mut k = 0;
         let mut seen = (None, None);
@@ -771,7 +799,7 @@ mod tests {
         }
         let bytes = w.finish(&Car::new(setup_def()));
         let tape = Tape::parse(bytes.clone()).unwrap();
-        assert_eq!(tape.header, Header { wetness: Some(0.4), track: None, warm_tires: false, start_digest: 77, ..header() });
+        assert_eq!(tape.header, proving);
         assert_eq!(tape.steps(), steps.len() as u64);
         let mut c = Cursor { b: &bytes, pos: tape.body };
         let mut d = Decoder::default();
@@ -798,6 +826,28 @@ mod tests {
                 .collect()
         };
         assert_eq!(bits(&got), bits(&expected));
+    }
+
+    /// The header round-trips the track id and digest; a version 1 file
+    /// (no id, no digest) still reads, with neither.
+    #[test]
+    fn track_id_and_digest_round_trip_and_version_1_still_reads() {
+        let h = header();
+        let mut w = TapeWriter::new(&h);
+        w.step(&Controls { throttle: 0.5, ..Default::default() });
+        let v2 = w.finish(&Car::new(setup_def()));
+        let tape = Tape::parse(v2.clone()).unwrap();
+        assert_eq!(tape.header, h);
+        assert_eq!((tape.header.track_id.as_deref(), tape.header.track_digest), (Some("apex_park"), Some(0x0123_4567_89ab_cdef)));
+
+        // Version 1: the same file without the id and digest fields.
+        let at = 8 + 2 + 8 + (2 + h.car.len()) + (2 + h.track.as_ref().unwrap().len());
+        let mut v1 = v2[..at].to_vec();
+        v1.extend_from_slice(&v2[at + 2 + "apex_park".len() + 1 + 8..]);
+        v1[8] = 1;
+        let old = Tape::parse(v1).expect("version 1 reads");
+        assert_eq!(old.header, Header { track_id: None, track_digest: None, ..h });
+        assert_eq!((old.steps(), old.end), (tape.steps(), tape.end));
     }
 
     fn setup_def() -> CarDefinition {
@@ -830,9 +880,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v2 = full.clone();
-        v2[8] = 2;
-        assert!(Tape::parse(v2).unwrap_err().contains("version 2"));
+        let mut v3 = full.clone();
+        v3[8] = 3;
+        assert!(Tape::parse(v3).unwrap_err().contains("version 3"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");
