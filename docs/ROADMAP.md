@@ -276,8 +276,8 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       stop in gear with the pedal released crept along at 2.6 m/s under
       full brake with 1.8 kN m shaft spikes. Now the engine dies below
       30 % of idle and stays dead while the clutch transmits; it restarts
-      at idle (idealised starter) once the clutch is free or in neutral,
-      or bump-starts above half idle. Same stop: 0.00 m/s, shaft < 50 N m,
+      at idle (idealised starter; since N4 through the starter motor) once
+      the clutch is free or in neutral, or bump-starts above half idle. Same stop: 0.00 m/s, shaft < 50 N m,
       at 1 kHz and 360 Hz. Status line shows STALL. Reverse on the
       H-pattern now has the same ~1.4 m/s lockout as sequential (dumping
       the clutch in R at 144 km/h gave a 3.4 kN m shaft spike)
@@ -336,7 +336,12 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       Effect of the new data: roll 1.28 -> 0.85 deg/g, yaw overshoot
       20 -> 13 %, steering torque peak 10.6 -> 9.3 N m (still at 1.17 g,
       before the limit), replayed session ~10 % lighter above 30 km/h,
-      hands-off settles in 0.79 s (was 1.19 s), robot lap 1:11.00 -> 1:10.33
+      hands-off settles in 0.79 s (was 1.19 s), robot lap 1:11.00 -> 1:10.33.
+      Now (after N2-N4, 2026-11-13; all nine still PASS): 0-100 km/h 5.21
+      -> 5.23 s, step overshoot 13.49 -> 13.54 %, 100-0 km/h 33.10 ->
+      34.00 m and mean decel 1.17 -> 1.13 g (locked fronts overheat, 0.03 g
+      above the band floor). Centreline robot 1:11.398 / 1:10.327 ->
+      1:11.427 / 1:10.346; the default racing-line robot 0:59.830 / 0:58.426
 - [ ] Real Magic Formula coefficients for the FF1600 tires: no public
       force-and-moment data or .tir set exists for the Avon ACB10 (TTC data
       is FSAE-only and licence-restricted), so the MF terms stay estimates.
@@ -497,7 +502,9 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       centreline
 - [x] Drive tool: track by default (`--proving-ground` for the old flat
       area), grid start, reset to the grid, lap timing; `drive lap` runs a
-      robot driver headless (~250x real time), `drive preview` shows it
+      robot driver headless (~250x real time then; 48x after the overnight
+      physics, 2026-11-13: 121 s of racing-line laps in 2.54 s),
+      `drive preview` shows it
 - [x] Kerb check: riding the kerbs raises peak front load ~45 % but not to a
       spike (square kerb ends doubled it with point contact)
 - [x] Smooth contact normals (interpolated vertex normals). Facet edges
@@ -666,7 +673,11 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       no-thermal --variant new|cold`): mean felt torque above 60 km/h
       3.19 vs 3.21 (warm) / 3.19 (20 degC) N m, within the open-loop drift
       (rms difference 0.74 N m between two runs 1 % apart in grip). Physics
-      per loop in `drive preview` p50 19 us (was 16.6)
+      per loop in `drive preview` p50 19 us (was 16.6). After all the
+      overnight items (2026-11-13): p50 24.8 / p99 55.1 us with the racing
+      robot, 23.1 / 46.8 us with `--centreline`, vs 5.0 / 14.7 us on main
+      before them (enveloping, linkage solve, thermal); every latency
+      target still passes (input -> force 2.07 / 3.24 ms)
 - [ ] Tire thermal, next: temperature- and pressure-dependent cornering and
       vertical stiffness (pressure only scales grip now), brake heat into
       the rim and gas, inner/middle/outer tread (camber), a hot spot for a
