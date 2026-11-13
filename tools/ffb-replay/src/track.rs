@@ -199,7 +199,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         let lookahead = 5.0 + 0.4 * speed;
         let q = sample_ahead(k, loc.s, lookahead);
         let target = on_track(track, line.s[q], line.offset[q]);
-        let to = car.orientation.conjugate().rotate(target - car.position);
+        let to = car.pose().inverse_transform_point(target);
         let alpha = to.y.atan2(to.x);
         let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / to.x.hypot(to.y).max(1.0)).atan();
         steer += (road_wheel * p.steering.ratio - steer) * (1.0 - (-DT / 0.03f64).exp());
@@ -241,7 +241,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         n_line += 1;
         let late = (step + SHORT / 2) % SHORT; // 10 steps back: the average's centre
         let ripple = (torques[late] - torque_sum / SHORT as f64).powi(2);
-        let on_kerb = [FL, FR].iter().any(|&i| track.contact(car.position + car.orientation.rotate(patch(i))).properties == kerb);
+        let on_kerb = [FL, FR].iter().any(|&i| track.contact(car.pose().transform_point(patch(i))).properties == kerb);
         if on_kerb {
             n_kerb += 1;
             r.kerb_step += change;

@@ -48,7 +48,7 @@ impl Autopilot {
         let frac = s / ds - i;
         let (a, b) = (stations[i as usize % n], stations[(i as usize + 1) % n]);
         let target = a.centre + (b.centre - a.centre) * frac + (a.left + (b.left - a.left) * frac) * self.offset;
-        let to = car.orientation.conjugate().rotate(target - car.position);
+        let to = car.pose().inverse_transform_point(target);
         let alpha = to.y.atan2(to.x);
         let p = &car.definition().params;
         let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / lookahead).atan();
@@ -208,7 +208,7 @@ mod kerb_tests {
                 peaks.load = peaks.load.max(fz);
                 peaks.slow_load = peaks.slow_load.max(sum / WINDOW as f64);
                 peaks.torque = peaks.torque.max(torque.abs());
-                let patch = car.position + car.orientation.rotate(fl);
+                let patch = car.pose().transform_point(fl);
                 if track.contact(patch).properties == apex_track::Material::Kerb.properties() {
                     on_kerb += 1;
                     rumble += (torque - prev_torque).powi(2);

@@ -1,7 +1,7 @@
 //! Scenery (proving ground, track mesh, horizon towers) and the car's
 //! bodywork, for the renderer.
 
-use apex_core::math::{Quat, Vec3};
+use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, MeshVertex, StaticMesh};
 use apex_track::Track;
 use apex_vehicle::car::{FL, FR};
@@ -39,6 +39,11 @@ impl Snapshot {
             hud: HudData::default(),
             input_stamp: apex_core::latency::NO_STAMP,
         }
+    }
+
+    /// Body frame (origin at the CG) in the world.
+    pub fn pose(&self) -> Transform {
+        Transform::new(self.position, self.orientation)
     }
 }
 
@@ -157,9 +162,9 @@ impl CarShape {
 
     /// Bodywork and wheels as world-space boxes.
     pub fn boxes(&self, s: &Snapshot) -> Vec<BoxInstance> {
-        let q = s.orientation;
+        let (q, pose) = (s.orientation, s.pose());
         // `z` below is height above the ground at design ride height.
-        let at = |x: f64, y: f64, z: f64| s.position + q.rotate(Vec3::new(x, y, z - self.cg_height));
+        let at = |x: f64, y: f64, z: f64| pose.transform_point(Vec3::new(x, y, z - self.cg_height));
         let body = |x: f64, z: f64, size: Vec3, color| BoxInstance { center: at(x, 0.0, z), orientation: q, size, color };
         let mut b = vec![
             body(-0.5, 0.30, Vec3::new(1.9, 0.70, 0.50), BODY), // cockpit + engine
@@ -187,7 +192,7 @@ impl CarShape {
     /// Driver's eye: just behind the CG, ~0.85 m above the ground.
     pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
         Camera {
-            position: s.position + s.orientation.rotate(Vec3::new(-0.35, 0.0, 0.85 - self.cg_height)),
+            position: s.pose().transform_point(Vec3::new(-0.35, 0.0, 0.85 - self.cg_height)),
             orientation: s.orientation,
             vertical_fov,
         }
@@ -237,11 +242,11 @@ impl CarShape {
     /// A small dash in front of the driver: ten rev lights (green, yellow,
     /// red, all lit at the limiter) over a seven-segment gear digit.
     pub fn dash(&self, s: &Snapshot) -> Vec<BoxInstance> {
-        let q = s.orientation;
+        let (q, pose) = (s.orientation, s.pose());
         // Dash plane ~0.7 m ahead of the eye, facing the driver; y is left.
         // Above the cockpit bodywork (top at 0.55 m) and below the sightline.
         let (x, z_lights, z_digit) = (0.40, 0.705, 0.645);
-        let at = |y: f64, z: f64| s.position + q.rotate(Vec3::new(x, y, z - self.cg_height));
+        let at = |y: f64, z: f64| pose.transform_point(Vec3::new(x, y, z - self.cg_height));
         let b = |y: f64, z: f64, size: Vec3, color| BoxInstance { center: at(y, z), orientation: q, size, color };
 
         let mut out = vec![b(0.0, 0.67, Vec3::new(0.004, 0.25, 0.115), PANEL)];

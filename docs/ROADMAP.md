@@ -36,7 +36,24 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       Space pauses. `--headless S` prints counts and min/max/last without a
       window (late join during `drive preview`: 4053 rows in 4.0 s, 0 lost,
       947 discarded before the schema arrived); `--shot` saves a PNG
-- [ ] Quaternion / rigid-body transform types
+- [x] Quaternion / rigid-body transform types (`apex_core::math`): `Quat`
+      gains Shepperd matrix -> quaternion (`from_mat3`, every branch incl.
+      180 deg), the log map (`to_rotation_vector`, shorter way round),
+      `angle`/`angle_to` (atan2, resolves 1e-12 rad), `inverse`,
+      `try_normalized`, `inverse_rotate`, `slerp`, and `integrate`
+      (body-frame rate, `q * exp(w dt)`) / `integrate_world`. New
+      `Transform` (rotation + translation): point/vector maps both ways,
+      `inverse`, composition. Tests: matrix round trip worst 1.6e-15 rad over
+      515 rotations; 10 000 steps of a constant 1 rad/s spin end 1.1e-14 rad
+      from exact; coning motion integrated with the start-of-step rate is
+      first order (1.27e-3 -> 6.35e-4 rad at dt 1 -> 0.5 ms), midpoint rate
+      second order (3.6e-7 -> 9.1e-8); an hour at 1 kHz of random tumbling
+      keeps |q| within 3.3e-16 of 1. The car already kept its orientation as
+      a `Quat`; adopted where the arithmetic is identical (`Car::pose`,
+      `Quat::integrate` in the step, autopilot, ffb-replay, render
+      snapshot), and a test checks that bit for bit: chassis-rig stdout and
+      all six CSVs byte-identical, `drive lap 2` still 1:11.427 / 1:10.346,
+      ffb-replay output identical
 - [x] Profiling hooks (APE-14, `apex_core::profile`, Tracy 0.14 via
       `tracy-client` 0.19): `profile_scope!`, `profile_frame!`,
       `profile_plot!`, behind apex-core's `tracy` feature (`drive

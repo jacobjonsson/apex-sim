@@ -66,7 +66,7 @@ use crate::params::CarDefinition;
 use crate::steering::{KingpinAxis, KingpinGeometry};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
-use apex_core::math::{Quat, Vec3};
+use apex_core::math::{Quat, Transform, Vec3};
 use apex_core::surface::{FlatGround, Surface};
 use apex_tire::{Ambient, ThermalState};
 use std::sync::Arc;
@@ -419,7 +419,13 @@ impl Car {
 
     /// CG velocity in body coordinates [m/s].
     pub fn body_velocity(&self) -> Vec3 {
-        self.orientation.conjugate().rotate(self.velocity)
+        self.orientation.inverse_rotate(self.velocity)
+    }
+
+    /// Body frame (origin at the CG) in the world: `pose().transform_point`
+    /// takes a body-frame point to world coordinates.
+    pub fn pose(&self) -> Transform {
+        Transform::new(self.position, self.orientation)
     }
 
     /// Road-wheel steer angles for a steering-wheel angle: [FL, FR, RL, RR].
@@ -631,7 +637,7 @@ impl Car {
         let iw = Vec3::new(i.x * w.x, i.y * w.y, i.z * w.z);
         let net = tau - w.cross(iw);
         self.angular_velocity += Vec3::new(net.x / i.x, net.y / i.y, net.z / i.z) * dt;
-        self.orientation = (self.orientation * Quat::from_rotation_vector(self.angular_velocity * dt)).normalized();
+        self.orientation = self.orientation.integrate(self.angular_velocity, dt);
 
         out
     }
