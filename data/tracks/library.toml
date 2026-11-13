@@ -39,3 +39,14 @@ country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
 robot_lap = [56.60, 57.60] # measured 0:57.103
+
+[[track]]
+id = "brands_hatch_gp"
+file = "tracks/brands_hatch_gp.toml"
+name = "Brands Hatch"
+layout = "Grand Prix"
+length_m = 3905
+country = "GB"
+credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
+robot_lap = [110.35, 111.35] # measured 1:50.846

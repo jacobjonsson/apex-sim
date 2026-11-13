@@ -1,0 +1,59 @@
+# Recipe for track-import: the Brands Hatch GP circuit from public data.
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/brands_hatch_gp.toml
+#
+# writes data/tracks/brands_hatch_gp.toml and .height. The inputs live in
+# the git-ignored data/raw/brands_hatch/; download them (it shows each file,
+# URL and size and asks first; --dry-run only shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/brands_hatch_gp.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes an overlay, plots and a checklist to out/track-import/ to check.)
+
+name = "Brands Hatch GP"
+output = "tracks/brands_hatch_gp"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees. The terrain
+# tile reaches dtm_margin (default 2 x margin) beyond it.
+bbox = [51.3518, 0.2550, 51.3615, 0.2700]
+raw = "raw/brands_hatch"
+# The files this track was first imported from (new recipes can leave these
+# out and use the defaults). The edges file also holds barrier ways from the
+# first, hand-written query; the importer uses only the grass.
+dtm = "brands_dtm_1m.tif"
+outline = "brands_gp_osm_raceway.json"
+edges = "brands_gp_osm_grass.json"
+
+# The lap: from the start/finish line (the OpenStreetMap node tagged
+# raceway=start-finish on Brabham Straight) the importer follows the
+# connected raceway ways round to it again. Indy is the loop through
+# McLaren (the GP leaves at Surtees for Pilgrims Drop: via = ["Pilgrims
+# Drop"], or pick = "longest"). It finds, clockwise: Brabham Straight,
+# Paddock Hill, Hailwoods Hill, Druids Bend, (link), Graham Hill Bend,
+# Cooper Straight, Surtees, McLaren, Clearways, Clark Curve, (link back
+# onto Brabham Straight).
+start_node = 1825805766
+layout = { via = ["Pilgrims Drop", "Westfield Bend", "Stirlings Bend"] }
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 15.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Brands Hatch Grand Prix circuit (3.9 km), built from public data for apex-sim.",
+    "",
+    "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
+    "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (from mapped grass edges), the kerbs (placed by",
+    "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
+    "smoothed; the track file adds synthetic fine roughness). The start/finish",
+    "line is OpenStreetMap's. Not an official or surveyed model.",
+]
