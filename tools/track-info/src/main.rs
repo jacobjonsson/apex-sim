@@ -1,5 +1,6 @@
 //! Track statistics: length, corners (with radius and where), elevation,
-//! and a centreline CSV for plotting.
+//! terrain (its range and steepest slope, and the steepest verge against
+//! the old flat z = 0 ground), and a centreline CSV for plotting.
 //!
 //! Usage: track-info [FILE]   (relative to data/, default tracks/apex_park.toml)
 //! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
@@ -16,6 +17,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}: {:.0} m, {} m wide, {} stations", track.name(), track.length(), def.width, st.len());
     let (lo, hi) = st.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
     println!("elevation {lo:.1} .. {hi:.1} m");
+
+    // Terrain, and the verges against the old flat z = 0 ground.
+    let mut flat_def = def.clone();
+    flat_def.terrain = false;
+    let flat = Track::build(flat_def)?;
+    let (t_lo, t_hi) = track.terrain().range();
+    let (steepest, sx, sy) = track.terrain_max_slope();
+    println!(
+        "terrain {t_lo:.2} .. {t_hi:.2} m, steepest off the track {:.2} deg at ({sx:.0}, {sy:.0}); verge meets it within {:.2} mm",
+        steepest.to_degrees(),
+        1e3 * track.verge_edge_step()
+    );
+    for (label, t) in [("flat ground", &flat), ("terrain", &track)] {
+        let v = t.verge_slope();
+        println!(
+            "  verge slope, {label:<11}: max {:>5.2} deg at s = {:>4.0} m ({}), 95 % under {:.2} deg",
+            v.max.to_degrees(),
+            v.s,
+            if v.side > 0.0 { "left" } else { "right" },
+            v.p95.to_degrees()
+        );
+    }
 
     // Corners: runs where the radius is under 150 m.
     println!("\ncorners (radius < 150 m):");

@@ -11,12 +11,18 @@
 //!   height detail the geometry doesn't carry: kerb ridges and the
 //!   roughness of asphalt and grass (deterministic noise), which is what
 //!   makes the wheel come alive over a kerb or onto the grass.
-//! - **A render mesh** with per-quad colours (kerb stripes, lines).
+//! - **Terrain** (`terrain`): a heightfield blended from the track's edge
+//!   heights, which the verge slopes down (or up) to and which fades to
+//!   z = 0 far from the track. Everything outside the track mesh is this
+//!   terrain (grass).
+//! - **A render mesh** with per-quad colours (kerb stripes, lines) plus the
+//!   terrain.
 //! - **Centreline queries and lap timing.**
-//!
-//! Everything outside the track mesh is flat terrain at z = 0 (grass).
 
 mod spline;
+mod terrain;
+
+pub use terrain::Terrain;
 
 use apex_core::math::Vec3;
 use apex_core::surface::{Surface, SurfaceContact, SurfaceProperties};
@@ -50,6 +56,10 @@ pub struct TrackDefinition {
     /// Where the grid starts, behind the start/finish line [m].
     #[serde(default = "defaults::grid_offset")]
     pub grid_offset: f64,
+    /// Terrain heightfield around the track (default). `false`: the old flat
+    /// z = 0 ground, which leaves elevated sections on embankments.
+    #[serde(default = "defaults::terrain")]
+    pub terrain: bool,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z] or [x, y, z, bank_deg] (bank: positive raises the left
     /// edge). The first point is the start/finish line.
@@ -74,6 +84,9 @@ mod defaults {
     }
     pub fn grid_offset() -> f64 {
         15.0
+    }
+    pub fn terrain() -> bool {
+        true
     }
 }
 
@@ -121,6 +134,11 @@ const GRASS_DROP: f64 = 0.03;
 const LINE_WIDTH: f64 = 0.2;
 /// Flat grass beyond the kerb before the verge slopes to the terrain [m].
 const VERGE_FLAT: f64 = 3.0;
+/// Render-only: terrain vertices under the track mesh are drawn this far
+/// below it (and below the terrain), so the terrain never shows through [m].
+const TERRAIN_UNDER_TRACK: f64 = 0.15;
+/// Terrain colour (matches the outer verge strip).
+const TERRAIN_COLOR: [f32; 3] = [0.035, 0.09, 0.02];
 /// Kerb stripe length [m].
 const STRIPE: f64 = 1.5;
 /// Fraction of a bend's radius the inside of the cross-section may use, so
@@ -213,6 +231,20 @@ pub struct Track {
     /// Kerb flag per station: [right, left].
     kerbs: Vec<[bool; 2]>,
     grid: Grid,
+    terrain: Terrain,
+}
+
+/// Steepest verge (the strip from the end of the flat grass out to the
+/// terrain), as reported by [`Track::verge_slope`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VergeSlope {
+    /// Steepest verge slope [rad].
+    pub max: f64,
+    /// Where it is: track distance [m] and side (+1 left, -1 right).
+    pub s: f64,
+    pub side: f64,
+    /// Slope that 95 % of the verge cross-sections are gentler than [rad].
+    pub p95: f64,
 }
 
 /// Nodes per cross-section, right outer edge to left outer edge.
@@ -358,6 +390,8 @@ impl Track {
                     match j {
                         2 | 3 => p.z += -GRASS_DROP + (KERB_HEIGHT + GRASS_DROP) * raise[side],
                         4 => p.z -= GRASS_DROP,
+                        // Outer edge: horizontal (unbanked); its height comes
+                        // from the terrain below.
                         5 => p = Vec3::new(st.centre.x + st.left.x * sign * d, st.centre.y + st.left.y * sign * d, 0.0),
                         _ => {}
                     }
@@ -367,6 +401,23 @@ impl Track {
                 }
             }
             nodes.extend(ring.iter().map(|&position| Node { position, s, normal: Vec3::Z }));
+        }
+
+        // Terrain from the grass heights at the ends of the flat verges
+        // (every ~2 m), then the outer verge edge sits on it.
+        let terrain = if def.terrain {
+            let stride = (2.0 / ds).round().max(1.0) as usize;
+            let samples: Vec<Vec3> =
+                (0..n).step_by(stride).flat_map(|i| [nodes[i * RING + 1].position, nodes[i * RING + RING - 2].position]).collect();
+            Terrain::from_edges(&samples)
+        } else {
+            Terrain::flat()
+        };
+        for i in 0..=n {
+            for k in [i * RING, i * RING + RING - 1] {
+                let p = nodes[k].position;
+                nodes[k].position.z = terrain.height(p.x, p.y);
+            }
         }
 
         let mut triangles = Vec::with_capacity(n * (RING - 1) * 2);
@@ -411,7 +462,7 @@ impl Track {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
-        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid })
+        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain })
     }
 
     pub fn name(&self) -> &str {
@@ -425,6 +476,58 @@ impl Track {
 
     pub fn stations(&self) -> &[Station] {
         &self.stations
+    }
+
+    /// The ground off the track mesh.
+    pub fn terrain(&self) -> &Terrain {
+        &self.terrain
+    }
+
+    /// The steepest verge cross-section (flat grass end to terrain).
+    pub fn verge_slope(&self) -> VergeSlope {
+        let n = self.stations.len();
+        let mut all = Vec::with_capacity(2 * n);
+        let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
+        for i in 0..n {
+            for (side, inner, outer) in [(-1.0, 1, 0), (1.0, RING - 2, RING - 1)] {
+                let (a, b) = (self.nodes[i * RING + inner].position, self.nodes[i * RING + outer].position);
+                let slope = (b.z - a.z).abs().atan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
+                all.push(slope);
+                if slope > worst.max {
+                    worst = VergeSlope { max: slope, s: self.stations[i].s, side, p95: 0.0 };
+                }
+            }
+        }
+        all.sort_by(f64::total_cmp);
+        worst.p95 = all[(0.95 * (all.len() - 1) as f64).round() as usize];
+        worst
+    }
+
+    /// Steepest terrain slope [rad] off the track mesh (where it is the
+    /// ground a car would drive on), and where it is (x, y).
+    pub fn terrain_max_slope(&self) -> (f64, f64, f64) {
+        self.terrain.max_slope_where(|x, y| self.triangle_at(Vec3::new(x, y, 1e6)).is_none())
+    }
+
+    /// Largest height step [m] where the verge meets the terrain: the
+    /// smooth mesh height just inside the outer edge, halfway between
+    /// cross-sections (where the two interpolations differ most), against
+    /// the terrain at the same point. Zero by construction at the nodes.
+    pub fn verge_edge_step(&self) -> f64 {
+        let n = self.stations.len();
+        let mut worst: f64 = 0.0;
+        for i in 0..n {
+            for (inner, outer) in [(1, 0), (RING - 2, RING - 1)] {
+                let at = |k: usize| self.nodes[(i + k) * RING + outer].position;
+                let edge = (at(0) + at(1)) * 0.5;
+                let inward = (self.nodes[i * RING + inner].position - at(0)).try_normalize().unwrap_or(Vec3::ZERO);
+                let p = Vec3::new(edge.x + 1e-3 * inward.x, edge.y + 1e-3 * inward.y, 1e6);
+                let Some((tri, w, _)) = self.triangle_at(p) else { continue };
+                let mesh = self.smooth_height(tri, w, p);
+                worst = worst.max((mesh - self.terrain.height(p.x, p.y)).abs());
+            }
+        }
+        worst
     }
 
     /// Nearest centreline position to `p` (horizontal). With a hint (the
@@ -488,8 +591,50 @@ impl Track {
     }
 
     /// Geometry for the renderer: one quad per strip per cross-section
-    /// interval, flat-shaded with its material's colour.
+    /// interval, flat-shaded with its material's colour, then the terrain.
     pub fn render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
+        let (mut vertices, mut indices) = self.track_render_mesh();
+        self.append_terrain_mesh(&mut vertices, &mut indices);
+        (vertices, indices)
+    }
+
+    /// The terrain grid cells that are not flat (the renderer's ground plane
+    /// covers the rest), smooth-shaded. Vertices under the track mesh are
+    /// pushed below it so the terrain never shows through the road.
+    fn append_terrain_mesh(&self, vertices: &mut Vec<RenderVertex>, indices: &mut Vec<u32>) {
+        let (cols, rows, origin, cell) = self.terrain.grid();
+        if cols < 2 || rows < 2 {
+            return;
+        }
+        let raised = |ix: usize, iy: usize| self.terrain.node_height(ix, iy).abs() > 1e-4;
+        let mut index = vec![u32::MAX; cols * rows];
+        for iy in 0..rows - 1 {
+            for ix in 0..cols - 1 {
+                let corners = [(ix, iy), (ix + 1, iy), (ix + 1, iy + 1), (ix, iy + 1)];
+                if !corners.iter().any(|&(x, y)| raised(x, y)) {
+                    continue;
+                }
+                let ids = corners.map(|(x, y)| {
+                    let k = y * cols + x;
+                    if index[k] == u32::MAX {
+                        index[k] = vertices.len() as u32;
+                        let (px, py) = (origin.0 + x as f64 * cell, origin.1 + y as f64 * cell);
+                        let mut z = self.terrain.node_height(x, y);
+                        if let Some((_, _, road)) = self.triangle_at(Vec3::new(px, py, 1e6)) {
+                            z = z.min(road) - TERRAIN_UNDER_TRACK;
+                        }
+                        let normal = self.terrain.normal(px, py);
+                        vertices.push(RenderVertex { position: Vec3::new(px, py, z), normal, color: TERRAIN_COLOR });
+                    }
+                    index[k]
+                });
+                // Counter-clockwise from above (x east, y north).
+                indices.extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
+            }
+        }
+    }
+
+    fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
         let n = self.stations.len();
         let mut vertices = Vec::with_capacity(n * (RING - 1) * 4);
         let mut indices = Vec::with_capacity(n * (RING - 1) * 6);
@@ -602,7 +747,10 @@ impl Surface for Track {
                     .unwrap_or(tri.normal);
                 (tri.material, self.smooth_height(tri, w, p), normal, s)
             }
-            None => (Material::Grass, 0.0, Vec3::Z, 0.0),
+            None => {
+                let (h, gx, gy) = self.terrain.height_and_gradient(p.x, p.y);
+                (Material::Grass, h, Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z), 0.0)
+            }
         };
         z += self.definition.roughness * material.roughness_scale() * roughness(p.x, p.y);
         if material == Material::Kerb {
@@ -1028,5 +1176,151 @@ mod continuity_tests {
         }
         // Per 5 cm step; the flat facets kinked by up to 0.013.
         assert!(worst < 0.002, "slope kinked by {worst:.4}");
+    }
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::*;
+
+    fn apex_park(terrain: bool) -> Track {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let text = std::fs::read_to_string(data.join("tracks/apex_park.toml")).unwrap();
+        let mut def: TrackDefinition = toml::from_str(&text).unwrap();
+        def.roughness = 0.0;
+        def.terrain = terrain;
+        Track::build(def).unwrap()
+    }
+
+    /// The terrain only moves the outer verge edge: asphalt and kerbs are
+    /// bit-identical and the flat grass keeps its heights. Only the flat
+    /// grass's interpolated normal changes: the vertex normal at the verge
+    /// crease averaged in the steep verge, so on the old flat ground the
+    /// normal on the (level) grass leaned toward the embankment.
+    #[test]
+    fn track_surface_is_unchanged() {
+        let (flat, terrain) = (apex_park(false), apex_park(true));
+        let def = &flat.definition;
+        let kerb_end = 0.5 * def.width + def.kerb_width;
+        let mut checked = 0;
+        // Lean of the flat grass's contact normal from its facet's normal.
+        let mut lean = [0.0f64; 2];
+        for (i, st) in flat.stations().iter().enumerate().step_by(3) {
+            let next = flat.stations()[(i + 1) % flat.stations().len()];
+            for along in [0.0, 0.37, 0.81] {
+                let centre = st.centre + (next.centre - st.centre) * along;
+                let left = (st.left + (next.left - st.left) * along).try_normalize().unwrap();
+                for k in -45..=45 {
+                    let offset = 0.2 * f64::from(k); // out to +-9 m (the flat grass ends at 9.2)
+                    let p = centre + left * offset + Vec3::Z * 0.5;
+                    let (a, b) = (flat.contact(p), terrain.contact(p));
+                    assert_eq!(a.properties, b.properties, "s = {} offset {offset}", st.s);
+                    assert_eq!(a.point.z, b.point.z, "s = {} offset {offset}", st.s);
+                    if offset.abs() < kerb_end - 1e-6 {
+                        assert_eq!(a.normal, b.normal, "s = {} offset {offset}", st.s);
+                    } else {
+                        for (lean, (t, c)) in lean.iter_mut().zip([(&flat, a), (&terrain, b)]) {
+                            let facet = t.triangle_at(p).unwrap().0.normal;
+                            *lean = lean.max((c.normal - facet).length());
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        let [before, after] = lean.map(f64::to_degrees);
+        println!("{checked} points; flat-grass normal leans from its facet by up to {before:.2} deg (flat ground), {after:.2} deg (terrain)");
+        assert!(checked > 100_000);
+        // What remains is the crease where banked grass (the sweeper, 3 deg,
+        // s ~ 720 m) meets a verge leaning the other way.
+        assert!(before > 10.0 && after < 5.0);
+    }
+
+    #[test]
+    fn verges_are_gentle() {
+        let (flat, terrain) = (apex_park(false), apex_park(true));
+        let (before, after) = (flat.verge_slope(), terrain.verge_slope());
+        println!(
+            "verge slope max / p95: flat ground {:.1} / {:.1} deg, terrain {:.2} / {:.2} deg",
+            before.max.to_degrees(),
+            before.p95.to_degrees(),
+            after.max.to_degrees(),
+            after.p95.to_degrees()
+        );
+        assert!(before.max.to_degrees() > 20.0);
+        assert!(after.max.to_degrees() < 3.0 && after.p95.to_degrees() < 1.0);
+        let (steepest, x, y) = terrain.terrain_max_slope();
+        println!("steepest terrain off the track {:.2} deg at ({x:.0}, {y:.0})", steepest.to_degrees());
+        assert!(steepest.to_degrees() < 6.0);
+        let (lo, hi) = terrain.terrain().range();
+        assert!(lo > -0.1 && hi < 5.5, "{lo} {hi}");
+    }
+
+    /// Walking straight out from the flat grass across the verge and onto
+    /// the terrain, halfway between cross-sections (where the verge's and
+    /// the terrain's interpolations differ most), the ground never steps.
+    #[test]
+    fn verge_meets_terrain_continuously() {
+        let t = apex_park(true);
+        let def = &t.definition;
+        let start = 0.5 * def.width + def.kerb_width + VERGE_FLAT;
+        assert!(t.verge_edge_step() < 0.002, "step {} mm", 1e3 * t.verge_edge_step());
+        let st = t.stations();
+        let n = st.len();
+        let mut worst: f64 = 0.0;
+        for i in (0..n).step_by(5) {
+            let (a, b) = (st[i], st[(i + 1) % n]);
+            let centre = (a.centre + b.centre) * 0.5;
+            let left = (a.left + b.left).try_normalize().unwrap();
+            for side in [-1.0, 1.0] {
+                let mut prev: Option<f64> = None;
+                for k in 0..1000 {
+                    let d = start + 0.02 * f64::from(k); // to 29 m
+                    let z = t.contact(centre + left * (side * d) + Vec3::Z * 50.0).point.z;
+                    if let Some(z0) = prev {
+                        worst = worst.max((z - z0).abs());
+                    }
+                    prev = Some(z);
+                }
+            }
+        }
+        // Per 2 cm: the verge and terrain are under ~8 % (1.6 mm).
+        assert!(worst < 0.0025, "height jumped {:.2} mm in 2 cm", 1e3 * worst);
+    }
+
+    /// Off the mesh, contact comes from the terrain: its normal matches the
+    /// height's slope, and far away it is still the z = 0 plane.
+    #[test]
+    fn off_track_contact_follows_the_terrain() {
+        let t = apex_park(true);
+        let far = t.contact(Vec3::new(5000.0, 5000.0, 1.0));
+        assert_eq!((far.point.z, far.normal), (0.0, Vec3::Z));
+        let (_, x, y) = t.terrain_max_slope();
+        let c = t.contact(Vec3::new(x, y, 50.0));
+        assert_eq!(c.properties, Material::Grass.properties());
+        assert_eq!(c.point.z, t.terrain().height(x, y));
+        let e = 1e-3;
+        let h = |dx: f64, dy: f64| t.contact(Vec3::new(x + dx, y + dy, 50.0)).point.z;
+        let expect = Vec3::new(-(h(e, 0.0) - h(-e, 0.0)) / (2.0 * e), -(h(0.0, e) - h(0.0, -e)) / (2.0 * e), 1.0).try_normalize().unwrap();
+        assert!((c.normal - expect).length() < 1e-6, "{:?} vs {expect:?}", c.normal);
+        assert!(c.normal.z < 0.999, "the steepest point is not level");
+    }
+
+    /// The renderer's terrain stays under the road everywhere it overlaps.
+    #[test]
+    fn rendered_terrain_stays_under_the_road() {
+        let t = apex_park(true);
+        let (track_vertices, _) = t.track_render_mesh();
+        let (all, _) = t.render_mesh();
+        let terrain = &all[track_vertices.len()..];
+        let mut under = 0;
+        for v in terrain {
+            if let Some((_, _, road)) = t.triangle_at(Vec3::new(v.position.x, v.position.y, 1e6)) {
+                assert!(v.position.z <= road - TERRAIN_UNDER_TRACK + 1e-9);
+                under += 1;
+            }
+        }
+        println!("{} terrain vertices, {under} under the track", terrain.len());
+        assert!(under > 1000 && terrain.len() > 10_000);
     }
 }

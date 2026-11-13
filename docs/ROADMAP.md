@@ -457,8 +457,26 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [ ] Tire enveloping across the tread (lateral cams: driving along a kerb
       edge or the verge crease still meets a point), cams scaled with the
       live load, and parameters fitted to a cleat/step test
-- [ ] Terrain heightfield: off the track the ground is flat at z = 0, so the
-      verge of an elevated section is an embankment (~24 deg at 5 m)
+- [x] Terrain heightfield (`apex_track::Terrain`): off the track the ground
+      was flat at z = 0, so the verge of an elevated section was an
+      embankment. Now a heightfield is blended from the track's own edge
+      heights (grass at the end of the flat verge, both sides, every 2 m):
+      Shepard weights 1 / (d^2 + 10 m^2)^2 (a convex blend: no hills or pits
+      beyond the edge heights), faded to z = 0 between 60 and 260 m
+      from the track, sampled every 4 m and read back bicubic (height and
+      slope continuous). The verge's outer edge sits on it. Apex Park
+      (`track-info` prints both): steepest verge 40.3 -> 1.24 deg (inside of
+      the hairpin; 95 % of verges under 24.5 -> 0.50 deg); terrain -0.03 ..
+      5.20 m, steepest off the track 4.3 deg (between the esses and the
+      infield straight, 2 m apart in height); verge meets terrain within
+      1.1 mm. Asphalt and kerbs bit-identical (tested at 170 k points), flat
+      grass heights identical; its normal no longer leans into the
+      embankment (up to 23.1 -> 3.7 deg off its facet, the rest is banked
+      grass meeting the verge). Robot laps unchanged (1:11.427, 1:10.346);
+      `ffb-replay track` changes only where the follower runs onto the grass
+      (one restart fewer). Render: terrain mesh (48 k vertices) drawn under
+      the road; the ground plane still covers beyond it. `terrain = false`
+      in the track file gives the old flat ground
 - [ ] Track limits and lap invalidation; sectors
 - [ ] Surface detail from data (bump maps, painted lines' grip, wet)
 - [ ] First track from public LiDAR data

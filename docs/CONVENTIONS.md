@@ -21,7 +21,10 @@ converts to camera-relative `f32` at the boundary.
 
 ## Tracks and surfaces
 
-- World frame: x east, y north, z up. Terrain off the track is z = 0.
+- World frame: x east, y north, z up. Off the track the ground is the
+  track's terrain heightfield (`apex_track::Terrain`), which fades to z = 0
+  far (260 m) from the track; `terrain = false` in a track file keeps the
+  old flat z = 0.
 - Track points are listed in driving order; the first is the start/finish
   line. Track distance `s` runs from 0 there to the lap length.
 - Lateral offset from the centreline is positive to the left.
