@@ -130,7 +130,6 @@ mod tests {
 #[cfg(test)]
 mod kerb_tests {
     use super::*;
-    use apex_core::surface::Surface;
     use apex_track::LapTimer;
     use apex_vehicle::CarDefinition;
     use std::path::Path;
@@ -209,7 +208,7 @@ mod kerb_tests {
                 peaks.slow_load = peaks.slow_load.max(sum / WINDOW as f64);
                 peaks.torque = peaks.torque.max(torque.abs());
                 let patch = car.pose().transform_point(fl);
-                if track.contact(patch).properties == apex_track::Material::Kerb.properties() {
+                if track.material_at(patch) == apex_track::Material::Kerb {
                     on_kerb += 1;
                     rumble += (torque - prev_torque).powi(2);
                     // Centred 20 ms average, 10 ms late: compare with the

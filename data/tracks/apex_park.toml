@@ -55,3 +55,12 @@ points = [
     [-51, 9, 0],
     [-30, 0, 0],
 ]
+
+# Painted lines (edge lines, start/finish line) and water. line_grip: dry
+# grip of the paint relative to dry asphalt [est, road-marking skid tests];
+# wetness: 0 dry .. 1 fully wet (`drive --wet W` overrides it). Wet grip by
+# material and the dry-to-wet curve: apex_track::Material::wet_ratio and
+# apex_track::wet_blend.
+[surface]
+line_grip = 0.9
+wetness = 0.0

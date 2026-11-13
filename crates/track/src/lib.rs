@@ -7,7 +7,9 @@
 //!   edge lines, kerbs on the bends, a grass verge that slopes down to the
 //!   surrounding terrain), triangulated and indexed in a uniform grid so a
 //!   wheel's ground query costs a handful of triangle tests.
-//! - **Materials:** grip and rolling resistance per surface, plus small
+//! - **Materials:** grip and rolling resistance per surface (asphalt, the
+//!   painted lines on it, kerbs, grass), scaled for a wet track by
+//!   `[surface]` in the track file or [`Track::set_wetness`], plus small
 //!   height detail the geometry doesn't carry: kerb ridges and the
 //!   roughness of asphalt and grass (deterministic noise), which is what
 //!   makes the wheel come alive over a kerb or onto the grass.
@@ -69,6 +71,9 @@ pub struct TrackDefinition {
     /// thirds of the lap.
     #[serde(default)]
     pub sectors: Vec<f64>,
+    /// Painted-line grip and wetness (`[surface]`, after `points`).
+    #[serde(default)]
+    pub surface: SurfaceConditions,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z] or [x, y, z, bank_deg] (bank: positive raises the left
     /// edge). The first point is the start/finish line.
@@ -99,17 +104,62 @@ mod defaults {
     }
 }
 
+/// Painted lines and water on the track (`[surface]` in the track file).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SurfaceConditions {
+    /// Dry grip of the painted lines (edge lines, start/finish line),
+    /// relative to dry asphalt [-]. Wet, they keep [`LINE_WET_RATIO`] of it.
+    pub line_grip: f64,
+    /// Water on the track: 0 dry (the default) .. 1 fully wet (a water film
+    /// everywhere, no standing water). Every material's grip goes from dry
+    /// to wet along [`wet_blend`]. `drive --wet W` overrides it.
+    pub wetness: f64,
+}
+
+impl Default for SurfaceConditions {
+    fn default() -> Self {
+        Self { line_grip: DEFAULT_LINE_GRIP, wetness: 0.0 }
+    }
+}
+
+/// Dry grip of painted lines [est]. Thermoplastic road markings test ~10 %
+/// below the asphalt around them in pendulum (SRT/BPN) skid tests; a
+/// racing tire's adhesion on the smooth paint is assumed to suffer as much.
+pub const DEFAULT_LINE_GRIP: f64 = 0.9;
+/// Painted lines keep this share of their dry grip when wet [est]: wet
+/// markings test ~45-50 BPN against ~60-65 for wet asphalt, so a wet line
+/// (0.9 x 0.58 = 0.52) is ~75 % of wet asphalt (0.70).
+pub const LINE_WET_RATIO: f64 = 0.58;
+
+/// How far grip has gone from dry to wet at `wetness` (0..1) [est]:
+/// 1 - (1 - w)^2. The first film of water does most of the harm (it
+/// lubricates the micro-texture the rubber keys into), deeper water adds
+/// less: a damp track (w = 0.5) has gone 75 % of the way to fully wet.
+/// Standing water and aquaplaning are not modelled.
+pub fn wet_blend(wetness: f64) -> f64 {
+    let w = wetness.clamp(0.0, 1.0);
+    1.0 - (1.0 - w) * (1.0 - w)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Material {
     Asphalt,
+    /// Paint on the asphalt: the edge lines and the start/finish line.
+    Line,
     Kerb,
     Grass,
 }
 
 impl Material {
+    pub const ALL: [Self; 4] = [Self::Asphalt, Self::Line, Self::Kerb, Self::Grass];
+
+    /// Dry properties, painted lines at [`DEFAULT_LINE_GRIP`] (a track file
+    /// can set its own, and wetness changes all: [`Track::properties`]).
     pub fn properties(self) -> SurfaceProperties {
         match self {
             Self::Asphalt => SurfaceProperties::ASPHALT,
+            Self::Line => SurfaceProperties { grip: DEFAULT_LINE_GRIP, rolling_resistance: 0.0 },
             // Painted concrete: a little slippery.
             Self::Kerb => SurfaceProperties { grip: 0.85, rolling_resistance: 0.0 },
             // Dry grass on soil: low grip, soft (drags).
@@ -117,15 +167,44 @@ impl Material {
         }
     }
 
+    /// Fully wet grip as a share of dry grip [est, no data for this tire].
+    /// Asphalt 0.70: a treaded tire (the FF1600's Avon ACB10 races in both)
+    /// on a wet but not flooded track; road tires on wet asphalt keep about
+    /// 0.6-0.75 of their dry friction. Paint (lines, kerbs) loses more, see
+    /// [`LINE_WET_RATIO`] (kerbs 0.85 -> 0.50); wet grass is close to ice
+    /// (0.55 -> 0.30).
+    pub fn wet_ratio(self) -> f64 {
+        match self {
+            Self::Asphalt => 0.70,
+            Self::Line => LINE_WET_RATIO,
+            Self::Kerb => 0.50 / 0.85,
+            Self::Grass => 0.30 / 0.55,
+        }
+    }
+
     /// Amplitude of height noise for this material, relative to the
     /// track's asphalt roughness.
     fn roughness_scale(self) -> f64 {
         match self {
-            Self::Asphalt => 1.0,
+            Self::Asphalt | Self::Line => 1.0,
             Self::Kerb => 0.5,
             Self::Grass => 8.0,
         }
     }
+}
+
+/// Each material's properties under `conditions`, indexed by `Material as
+/// usize`. Rolling resistance does not change with water.
+fn material_table(conditions: &SurfaceConditions) -> [SurfaceProperties; 4] {
+    let blend = wet_blend(conditions.wetness);
+    Material::ALL.map(|m| {
+        let mut p = m.properties();
+        if m == Material::Line {
+            p.grip = conditions.line_grip;
+        }
+        p.grip *= 1.0 - blend * (1.0 - m.wet_ratio());
+        p
+    })
 }
 
 /// Kerb profile: rises this much over its first `KERB_RAMP` metres.
@@ -243,6 +322,9 @@ pub struct Track {
     terrain: Terrain,
     /// Start of each sector [m]; the first is the start/finish line.
     sector_starts: [f64; SECTORS],
+    /// Properties per material (`Material as usize`) under the current
+    /// conditions.
+    materials: [SurfaceProperties; 4],
 }
 
 /// Steepest verge (the strip from the end of the flat grass out to the
@@ -294,6 +376,10 @@ impl Track {
             &[a, b] if 0.0 < a && a < b && b < length => [0.0, a, b],
             other => return invalid(format!("sectors {other:?}: expected two increasing distances inside the {length:.0} m lap")),
         };
+        let SurfaceConditions { line_grip, wetness } = def.surface;
+        if !(line_grip > 0.0 && line_grip <= 2.0 && (0.0..=1.0).contains(&wetness)) {
+            return invalid(format!("[surface] line_grip {line_grip} must be in (0, 2] and wetness {wetness} in [0, 1]"));
+        }
         let n = samples.len();
         let ds = length / n as f64;
         let at = |i: usize| {
@@ -439,7 +525,7 @@ impl Track {
         let mut triangles = Vec::with_capacity(n * (RING - 1) * 2);
         for (i, &kerb) in kerbs.iter().enumerate() {
             for j in 0..RING - 1 {
-                let material = strip_material(j, kerb);
+                let material = strip_material(j, kerb, i == 0);
                 let a = (i * RING + j) as u32;
                 let b = a + 1;
                 let c = b + RING as u32;
@@ -478,7 +564,41 @@ impl Track {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
-        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts })
+        let materials = material_table(&def.surface);
+        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts, materials })
+    }
+
+    /// Grip and rolling resistance of `material` on this track under its
+    /// current conditions (line grip and wetness).
+    pub fn properties(&self, material: Material) -> SurfaceProperties {
+        self.materials[material as usize]
+    }
+
+    /// Painted-line grip and wetness in effect.
+    pub fn conditions(&self) -> SurfaceConditions {
+        self.definition.surface
+    }
+
+    /// Water on the track, 0 dry .. 1 fully wet (clamped), overriding the
+    /// track file's.
+    pub fn set_wetness(&mut self, wetness: f64) {
+        self.set_conditions(SurfaceConditions { wetness, ..self.definition.surface });
+    }
+
+    /// Painted-line grip and wetness, overriding the track file's (wetness
+    /// clamped to 0..1, line grip to 0.05..2).
+    pub fn set_conditions(&mut self, conditions: SurfaceConditions) {
+        self.definition.surface = SurfaceConditions {
+            line_grip: conditions.line_grip.clamp(0.05, 2.0),
+            wetness: conditions.wetness.clamp(0.0, 1.0),
+        };
+        self.materials = material_table(&self.definition.surface);
+    }
+
+    /// The material under the horizontal position of `p` (the same layering
+    /// rule as [`Surface::contact`]); off the track mesh, grass.
+    pub fn material_at(&self, p: Vec3) -> Material {
+        self.triangle_at(p).map_or(Material::Grass, |(tri, _, _)| tri.material)
     }
 
     pub fn name(&self) -> &str {
@@ -670,8 +790,8 @@ impl Track {
         for i in 0..n {
             let s = self.stations[i].s;
             for j in 0..RING - 1 {
-                let material = strip_material(j, self.kerbs[i]);
-                let color = strip_color(j, material, s, self.definition.spacing);
+                let material = strip_material(j, self.kerbs[i], i == 0);
+                let color = strip_color(j, material, s);
                 let q = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j]
                     .map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
@@ -786,21 +906,26 @@ impl Surface for Track {
             z += KERB_RIDGE * 0.5 * (1.0 - (TAU * s / KERB_RIDGE_LENGTH).cos());
         }
         // The plane through the surface point with the interpolated normal.
-        SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: material.properties() }
+        SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: self.properties(material) }
     }
 }
 
-/// Strip j of a cross-section (between ring nodes j and j+1).
-fn strip_material(j: usize, kerb: [bool; 2]) -> Material {
+/// Strip j of a cross-section (between ring nodes j and j+1). `start`: the
+/// first interval, where the start/finish line is painted across the
+/// asphalt.
+fn strip_material(j: usize, kerb: [bool; 2], start: bool) -> Material {
     match j {
         0 | 1 | 9 | 10 => Material::Grass,
         2 | 3 => if kerb[0] { Material::Kerb } else { Material::Grass },
         7 | 8 => if kerb[1] { Material::Kerb } else { Material::Grass },
+        // The edge lines.
+        4 | 6 => Material::Line,
+        _ if start => Material::Line,
         _ => Material::Asphalt,
     }
 }
 
-fn strip_color(j: usize, material: Material, s: f64, spacing: f64) -> [f32; 3] {
+fn strip_color(j: usize, material: Material, s: f64) -> [f32; 3] {
     match material {
         Material::Grass if j == 0 || j == 10 => [0.035, 0.09, 0.02],
         Material::Grass => [0.04, 0.11, 0.025],
@@ -811,8 +936,7 @@ fn strip_color(j: usize, material: Material, s: f64, spacing: f64) -> [f32; 3] {
                 [0.7, 0.7, 0.68]
             }
         }
-        // Edge lines, and the start/finish line across the first interval.
-        Material::Asphalt if j == 4 || j == 6 || s < 0.5 * spacing => [0.6, 0.6, 0.58],
+        Material::Line => [0.6, 0.6, 0.58],
         Material::Asphalt => [0.045, 0.045, 0.05],
     }
 }
@@ -957,6 +1081,72 @@ mod tests {
         // Far away: terrain.
         let far = t.contact(Vec3::new(5000.0, 5000.0, 0.5));
         assert_eq!(far.point.z, 0.0);
+    }
+
+    /// The edge lines (0.2 m inside each asphalt edge) and the start/finish
+    /// line (the first metre, across the asphalt) are paint, at the track's
+    /// line grip; the asphalt between and the kerbs and grass are as before.
+    #[test]
+    fn painted_lines_are_their_own_material() {
+        let t = Track::from_toml_str(OVAL).unwrap();
+        let at = |s: usize, offset: f64| {
+            let st = t.stations()[s];
+            t.contact(st.centre + st.left * offset + st.tangent * 0.5 + Vec3::Z)
+        };
+        let line = Material::Line.properties();
+        assert_eq!(line.grip, DEFAULT_LINE_GRIP);
+        assert_eq!(t.properties(Material::Line), line);
+        for offset in [4.81, 4.9, 4.99, -4.81, -4.9, -4.99] {
+            assert_eq!(at(50, offset).properties, line, "edge line at {offset}");
+            assert_eq!(t.material_at(at(50, offset).point), Material::Line);
+        }
+        for offset in [0.0, 4.79, -4.79] {
+            assert_eq!(at(50, offset).properties, SurfaceProperties::ASPHALT, "asphalt at {offset}");
+        }
+        assert_eq!(at(50, 5.1).properties, Material::Grass.properties());
+        // Start/finish line across the track in the first interval only.
+        for offset in [-4.5, 0.0, 3.0] {
+            assert_eq!(at(0, offset).properties, line, "start line at {offset}");
+            assert_eq!(at(1, offset).properties, SurfaceProperties::ASPHALT);
+        }
+        // Paint keeps the asphalt's height detail; render colours as before
+        // (light grey for the lines).
+        assert_eq!(Material::Line.roughness_scale(), Material::Asphalt.roughness_scale());
+        assert_eq!(strip_color(4, Material::Line, 7.0), [0.6, 0.6, 0.58]);
+        assert_eq!(strip_color(5, Material::Asphalt, 7.0), [0.045, 0.045, 0.05]);
+        assert_eq!(t.material_at(Vec3::new(5000.0, 5000.0, 0.0)), Material::Grass);
+    }
+
+    /// `[surface]` in the track file: line grip and wetness; wet grip by
+    /// material along `wet_blend`; `set_wetness` matches the file.
+    #[test]
+    fn surface_conditions_from_the_track_file() {
+        let dry = Track::from_toml_str(OVAL).unwrap();
+        assert_eq!(dry.conditions(), SurfaceConditions::default());
+        for m in Material::ALL {
+            assert_eq!(dry.properties(m), m.properties(), "{m:?}");
+        }
+        let custom = Track::from_toml_str(&format!("{OVAL}\n[surface]\nline_grip = 0.8\nwetness = 1.0\n")).unwrap();
+        let grip = |m: Material| custom.properties(m).grip;
+        assert!((grip(Material::Asphalt) - 0.70).abs() < 1e-12);
+        assert!((grip(Material::Line) - 0.8 * LINE_WET_RATIO).abs() < 1e-12);
+        assert!((grip(Material::Kerb) - 0.50).abs() < 1e-12);
+        assert!((grip(Material::Grass) - 0.30).abs() < 1e-12);
+        // Water does not change rolling resistance.
+        assert_eq!(custom.properties(Material::Grass).rolling_resistance, 0.04);
+        // Damp: 75 % of the way to wet.
+        let mut damp = Track::from_toml_str(OVAL).unwrap();
+        damp.set_wetness(0.5);
+        assert!((damp.properties(Material::Asphalt).grip - 0.775).abs() < 1e-12);
+        assert!((damp.properties(Material::Line).grip - 0.9 * (1.0 - 0.75 * (1.0 - LINE_WET_RATIO))).abs() < 1e-12);
+        let c = damp.contact(Vec3::new(100.0, 0.0, 0.5));
+        assert_eq!(c.properties, damp.properties(Material::Asphalt));
+        // Monotonic from dry to wet, 0 and 1 at the ends.
+        assert_eq!((wet_blend(0.0), wet_blend(1.0), wet_blend(-1.0), wet_blend(2.0)), (0.0, 1.0, 0.0, 1.0));
+        assert!((1..=10).all(|k| wet_blend(0.1 * f64::from(k)) > wet_blend(0.1 * f64::from(k - 1))));
+        for bad in ["line_grip = 0.0", "line_grip = 2.5", "wetness = 1.5", "wetness = -0.1", "dryness = 1.0"] {
+            assert!(Track::from_toml_str(&format!("{OVAL}\n[surface]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

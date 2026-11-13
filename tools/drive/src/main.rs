@@ -29,6 +29,9 @@
 //!          --track-temp C   road temperature [degC], default air + 5
 //!          --warm-tires  start with the tires at their optimum instead
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
+//!          --wet W       track wetness, 0 dry .. 1 fully wet (overrides
+//!                        `[surface] wetness` in the track file, default 0):
+//!                        grip falls by material, see apex_track::wet_blend
 //!          --no-auto-start   a stalled engine restarts only on the starter
 //!                        (S key or the wheel's starter button); default:
 //!                        it cranks by itself once the clutch is pressed
@@ -116,7 +119,7 @@ mod app {
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
     use crate::scene::{self, CarShape, Snapshot};
-    use apex_track::{LapTimer, Track};
+    use apex_track::{LapTimer, Material, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
     use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
@@ -413,6 +416,7 @@ mod app {
         let mut tires = TireStart::default();
         let mut auto_start = true;
         let mut pace = None;
+        let mut wet = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -434,6 +438,13 @@ mod app {
                 "--track-temp" => road_c = Some(it.next().ok_or("--track-temp needs degC")?.parse()?),
                 "--warm-tires" => tires.warm = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
+                "--wet" => {
+                    let w = it.next().ok_or("--wet needs a wetness 0..1")?.parse::<f64>()?;
+                    if !(0.0..=1.0).contains(&w) {
+                        return Err(format!("--wet {w}: expected 0 (dry) .. 1 (fully wet)").into());
+                    }
+                    wet = Some(w);
+                }
                 "--no-auto-start" => auto_start = false,
                 "--pace" => pace = Some(it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?),
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
@@ -445,7 +456,11 @@ mod app {
         let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
         let venue = || -> AnyResult<Venue> {
             let def = CarDefinition::load(Path::new("data"), &car_file)?;
-            let track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?.map(Arc::new);
+            let mut track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?;
+            if let (Some(t), Some(w)) = (track.as_mut(), wet) {
+                t.set_wetness(w);
+            }
+            let track = track.map(Arc::new);
             Ok(Venue { def, track, tires, auto_start })
         };
         match command {
@@ -871,6 +886,21 @@ mod app {
         format!("{}:{:06.3}", (t / 60.0).floor(), t % 60.0)
     }
 
+    /// Surface conditions and grip by material, e.g. "surface: dry; grip
+    /// asphalt 1.00, painted lines 0.90, kerbs 0.85, grass 0.55".
+    fn surface_text(track: &Track) -> String {
+        let c = track.conditions();
+        let grip = |m: Material| track.properties(m).grip;
+        format!(
+            "surface: {}; grip asphalt {:.2}, painted lines {:.2}, kerbs {:.2}, grass {:.2}",
+            if c.wetness > 0.0 { format!("wetness {:.2}", c.wetness) } else { "dry".into() },
+            grip(Material::Asphalt),
+            grip(Material::Line),
+            grip(Material::Kerb),
+            grip(Material::Grass)
+        )
+    }
+
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
     fn headless_laps(venue: &Venue, laps: usize, pace: Option<f64>) -> AnyResult<()> {
@@ -903,6 +933,7 @@ mod app {
             if venue.tires.warm { "warm" } else { "at ambient" },
             if venue.tires.thermal_grip { "" } else { " (grip not affected)" },
         );
+        println!("  {}", surface_text(track));
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
             let controls = pilot.controls(track, &mut car, &out, dt);
@@ -1488,7 +1519,7 @@ mod app {
         })?;
         println!("car:    {car_file}");
         match &venue.track {
-            Some(t) => println!("track:  {} ({:.0} m)", t.name(), t.length()),
+            Some(t) => println!("track:  {} ({:.0} m), {}", t.name(), t.length(), surface_text(t)),
             None => println!("track:  proving ground"),
         }
         println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());

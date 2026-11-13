@@ -33,7 +33,8 @@
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
 //!        ffb-replay track [SESSION_CSV] [--car FILE] [--track FILE]
-//!                         [--max-offset M] [--suspension]
+//!                         [--max-offset M] [--suspension | --lines]
+//!                         [--wet W]
 //! --damping and --friction override the car's column (all modes); --linear
 //! drops the car's linkage, bump stops and droop limits (kinematics
 //! linearised about ride height). track --suspension compares that linear
@@ -531,7 +532,9 @@ fn try_main() -> AnyResult<()> {
     let (mut damping, mut friction) = (None, None);
     let mut hands_off_mode = false;
     let mut track_mode = false;
-    let (mut linear, mut suspension) = (false, false);
+    let mut linear = false;
+    let mut track_compare = track::Compare::Contact;
+    let mut wetness = None;
     let mut track_file = DEFAULT_TRACK.to_string();
     let mut max_offset = 7.0;
     let mut ambient_c = 20.0;
@@ -544,7 +547,9 @@ fn try_main() -> AnyResult<()> {
             "hands-off" => hands_off_mode = true,
             "track" => track_mode = true,
             "--linear" => linear = true,
-            "--suspension" => suspension = true,
+            "--suspension" => track_compare = track::Compare::Suspension,
+            "--lines" => track_compare = track::Compare::Lines,
+            "--wet" => wetness = Some(value("--wet")?),
             "--track" => track_file = args.next().ok_or("--track needs a file")?,
             "--max-offset" => max_offset = value("--max-offset")?,
             "--car" => car_file = args.next().ok_or("--car needs a file")?,
@@ -574,7 +579,7 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if track_mode {
-        return track::run(Path::new(&session), &def, &track_file, max_offset, suspension);
+        return track::run(Path::new(&session), &def, &track_file, max_offset, track_compare, wetness);
     }
     if variants.is_empty() {
         variants = vec!["old".into(), "new".into()];

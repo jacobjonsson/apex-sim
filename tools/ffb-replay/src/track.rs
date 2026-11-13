@@ -13,9 +13,12 @@
 //! car itself spins or stalls (under 4 m/s forward), the car is put
 //! back on the line at the next clean second of the recording, and the
 //! first 1.5 s after each restart are left out of the statistics.
+//!
+//! `--lines` compares unpainted lines (grip 1, as before they had their own
+//! material) with the track's painted-line grip instead, both enveloping;
+//! `--wet W` sets the track's wetness for both runs.
 
 use apex_core::math::Vec3;
-use apex_core::surface::Surface;
 use apex_track::{Material, Track};
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::{Car, CarDefinition, Controls};
@@ -62,6 +65,10 @@ pub fn load_line(path: &Path) -> AnyResult<Line> {
 pub struct Rumble {
     /// Time with a front tire on a kerb [s], and in total [s].
     pub kerb_time: f64,
+    /// Time with any tire's patch centre on a painted line [s], and the mean
+    /// |rack torque| then [N m].
+    pub line_time: f64,
+    pub line_torque: f64,
     pub time: f64,
     /// Rack torque at the steering wheel, rms of its change per 1 ms step
     /// [N m]: on kerbs, elsewhere.
@@ -157,13 +164,12 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         let y = 0.5 * p.geometry.track_front * if i == FL { 1.0 } else { -1.0 };
         Vec3::new(x, y, -p.mass.cg_height)
     };
-    let kerb = Material::Kerb.properties();
 
     let mut r = Rumble::default();
     let (mut torques, mut loads) = ([0.0; SHORT], [[0.0; 2]; SHORT]);
     let (mut torque_sum, mut load_sum) = (0.0, [0.0; 2]);
-    let (mut n_kerb, mut n_other) = (0usize, 0usize);
-    let (mut line_error, mut n_line) = (0.0, 0usize);
+    let (mut n_kerb, mut n_other, mut n_line) = (0usize, 0usize, 0usize);
+    let (mut line_error, mut n_error) = (0.0, 0usize);
     let (mut prev_torque, mut steer, mut hint) = (0.0, 0.0, None);
     let (mut lost, mut quiet) = (0usize, QUIET);
     let mut step = 0usize;
@@ -238,10 +244,14 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
             continue;
         }
         line_error += (loc.offset - line.offset[k]).powi(2);
-        n_line += 1;
+        n_error += 1;
         let late = (step + SHORT / 2) % SHORT; // 10 steps back: the average's centre
         let ripple = (torques[late] - torque_sum / SHORT as f64).powi(2);
-        let on_kerb = [FL, FR].iter().any(|&i| track.contact(car.pose().transform_point(patch(i))).properties == kerb);
+        let on_kerb = [FL, FR].iter().any(|&i| track.material_at(car.pose().transform_point(patch(i))) == Material::Kerb);
+        if out.corners.iter().any(|c| track.material_at(c.contact) == Material::Line) {
+            n_line += 1;
+            r.line_torque += torque.abs();
+        }
         if on_kerb {
             n_kerb += 1;
             r.kerb_step += change;
@@ -278,6 +288,8 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
     }
     let (nk, no) = (n_kerb.max(1) as f64, n_other.max(1) as f64);
     r.kerb_time = n_kerb as f64 * DT;
+    r.line_time = n_line as f64 * DT;
+    r.line_torque /= n_line.max(1) as f64;
     r.time = (n_kerb + n_other) as f64 * DT;
     r.kerb_step = (r.kerb_step / nk).sqrt();
     r.other_step = (r.other_step / no).sqrt();
@@ -285,7 +297,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
     r.other_ripple = (r.other_ripple / no).sqrt();
     r.kerb_load_ripple = (r.kerb_load_ripple / nk).sqrt();
     r.mean_torque /= (n_kerb + n_other).max(1) as f64;
-    r.line_error = (line_error / n_line.max(1) as f64).sqrt();
+    r.line_error = (line_error / n_error.max(1) as f64).sqrt();
     r
 }
 
@@ -299,11 +311,26 @@ pub fn linear_suspension(def: &CarDefinition) -> CarDefinition {
     d
 }
 
-/// Track replay. `suspension`: compare the linear suspension against the
-/// car file's (both enveloping) instead of point contact against
-/// enveloping.
-pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f64, suspension: bool) -> AnyResult<()> {
-    let track = Arc::new(Track::load(Path::new("data"), track_file)?);
+/// What a track replay compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compare {
+    /// Point contact against enveloping tires (the default).
+    Contact,
+    /// The linear suspension against the car file's, both enveloping.
+    Suspension,
+    /// Unpainted lines (grip 1) against the track's painted-line grip, both
+    /// enveloping.
+    Lines,
+}
+
+/// Track replay (see [`Compare`]); `wetness` overrides the track file's.
+pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f64, compare: Compare, wetness: Option<f64>) -> AnyResult<()> {
+    let mut loaded = Track::load(Path::new("data"), track_file)?;
+    if let Some(w) = wetness {
+        loaded.set_wetness(w);
+    }
+    let conditions = loaded.conditions();
+    let track = Arc::new(loaded);
     let line = load_line(session)?;
     if line.time.len() < 200 {
         return Err("session too short".into());
@@ -314,11 +341,22 @@ pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f6
         line.time[line.time.len() - 1] - line.time[0],
         track.name(),
     );
-    let (point, cams, heads) = if suspension {
-        let linear = replay(&track, &linear_suspension(def), &line, max_offset, true);
-        (linear, replay(&track, def, &line, max_offset, true), ["linear", "car file"])
-    } else {
-        (replay(&track, def, &line, max_offset, false), replay(&track, def, &line, max_offset, true), ["point contact", "enveloping"])
+    println!("surface: painted lines {:.2} dry, wetness {:.2}
+", conditions.line_grip, conditions.wetness);
+    let (point, cams, heads) = match compare {
+        Compare::Suspension => {
+            let linear = replay(&track, &linear_suspension(def), &line, max_offset, true);
+            (linear, replay(&track, def, &line, max_offset, true), ["linear", "car file"])
+        }
+        Compare::Lines => {
+            let mut unpainted = Track::load(Path::new("data"), track_file)?;
+            unpainted.set_conditions(apex_track::SurfaceConditions { line_grip: 1.0, ..conditions });
+            let unpainted = Arc::new(unpainted);
+            (replay(&unpainted, def, &line, max_offset, true), replay(&track, def, &line, max_offset, true), ["lines grip 1", "painted"])
+        }
+        Compare::Contact => {
+            (replay(&track, def, &line, max_offset, false), replay(&track, def, &line, max_offset, true), ["point contact", "enveloping"])
+        }
     };
     println!("rack torque at the steering wheel (N m) and front loads (N); kerb = a front tire on a kerb");
     println!("  {:<28} {:>13} {:>13}", "", heads[0], heads[1]);
@@ -329,6 +367,8 @@ pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f6
     row("restarts on the line", point.restarts as f64, cams.restarts as f64, 0);
     row("line error rms [m]", point.line_error, cams.line_error, 2);
     row("time on kerbs [s]", point.kerb_time, cams.kerb_time, 1);
+    row("time on painted lines [s]", point.line_time, cams.line_time, 2);
+    row("on lines: mean |torque|", point.line_torque, cams.line_torque, 3);
     row("kerb: change per step rms", point.kerb_step, cams.kerb_step, 4);
     row("kerb: >10 Hz rms", point.kerb_ripple, cams.kerb_ripple, 3);
     row("kerb: front load >10 Hz rms", point.kerb_load_ripple, cams.kerb_load_ripple, 0);

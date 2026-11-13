@@ -1,4 +1,5 @@
-//! Track statistics: length, sectors and track limits, corners (with radius and where), elevation,
+//! Track statistics: length, sectors and track limits, surface grip by
+//! material (painted lines, wetness), corners (with radius and where), elevation,
 //! terrain (its range and steepest slope, and the steepest verge against
 //! the old flat z = 0 ground), and a centreline CSV for plotting.
 //!
@@ -6,7 +7,7 @@
 //! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
 
 use apex_core::telemetry::{Channel, Recorder};
-use apex_track::Track;
+use apex_track::{Material, Track};
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,6 +23,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sectors: 0 .. {s2:.0} .. {s3:.0} .. {:.0} m; track limits {:.1} m either side of the centreline (edge line inside)",
         track.length(),
         track.edge_offset()
+    );
+    let c = track.conditions();
+    let grip = |m: Material| track.properties(m).grip;
+    println!(
+        "surface: painted lines {:.2} dry, wetness {:.2}: grip asphalt {:.3}, lines {:.3}, kerbs {:.3}, grass {:.3}",
+        c.line_grip,
+        c.wetness,
+        grip(Material::Asphalt),
+        grip(Material::Line),
+        grip(Material::Kerb),
+        grip(Material::Grass)
     );
 
     // Terrain, and the verges against the old flat z = 0 ground.

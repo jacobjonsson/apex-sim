@@ -519,7 +519,42 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       warning/penalty count instead of a hard invalidation, the previous lap
       invalidated when an excursion on the run to the line gains time,
       tread edges from the tire's actual footprint (camber, steer)
-- [ ] Surface detail from data (bump maps, painted lines' grip, wet)
+- [x] Painted lines and a wet track, first slice (N8, `[surface]` in the
+      track file, all [est]). New `Material::Line` for the edge lines
+      (0.2 m inside each asphalt edge) and the start/finish line (the first
+      metre, across the asphalt), the same paint as rendered: dry grip
+      `line_grip` 0.90 (road markings test ~10 % below asphalt). `wetness`
+      0..1 (file, or `drive --wet W`) blends each material from dry to wet
+      grip along 1 - (1 - w)^2 (the first film does most of the harm: damp
+      0.5 is 75 % of the way); fully wet keeps asphalt 0.70 (a treaded tire
+      on a wet, not flooded, track), paint 0.58 of its own (lines 0.52,
+      kerbs 0.50), grass 0.30. Rolling resistance unchanged, no standing
+      water. Real car, threshold braking 25 m/s to rest (best pedal, no
+      ABS): asphalt 24.16 m (1.32 g), all four tires on the lines 27.74 m
+      (x1.15; 1/0.9 = 1.11, the fixed brake bias suits the lower grip
+      less), damp 33.27 m (x1.38), wet 36.67 m (x1.52), wet lines 48.89 m;
+      grip-1 lines give exactly the asphalt stop. Dry default: robot laps
+      1:11.427 / 1:10.346 / 1:10.342 unchanged at the ms (bit-identical up
+      to the first tire on paint, the start/finish line; lap times -0.004
+      / -0.048 ms; the robot never reaches the edge lines), flat
+      `ffb-replay` bit-identical, chassis-rig untouched (flat asphalt).
+      `ffb-replay track --lines` (new: grip-1 lines against painted) on the
+      logged session: a tire on paint 3.4 s of 93 s, mean |rack torque|
+      then 5.32 -> 5.04 N m (-5 %), one more restart where the follower
+      lost the car (8 vs 7), the grip-1 column equals the old enveloping
+      run exactly. Wet (`--wet`): the logged dry line at dry speeds,
+      restarts 7 -> 20 (0.5) -> 30 (1.0), mean |torque| 5.30 -> 4.08 ->
+      3.30 N m. Robot laps damp (`--wet 0.5 --pace 0.65`) 1:16.278 /
+      1:15.229, valid; fully wet it loses the car even at 0.5 g (no
+      traction control, full-pedal braking). Kerb detection in the robot
+      and ffb-replay now asks `Track::material_at` (properties change with
+      wetness); `track-info` and `drive lap` print grip by material
+- [ ] Surface detail from data, next: bump maps; paint grip blended over
+      the tread's share on the line instead of the patch centre; wetness
+      varying along the track (puddles, a drying line) and in time;
+      standing water and aquaplaning; water cooling the tires; a robot that
+      can lap a fully wet track (traction, threshold braking); rendering a
+      wet track
 - [ ] First track from public LiDAR data
 
 ## Phase 5: Advanced tires

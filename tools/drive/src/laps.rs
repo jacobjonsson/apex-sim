@@ -216,4 +216,57 @@ mod tests {
         assert_eq!(validity_text(&lap), "INVALID (track limits at s = 412 m, 2 excursions)");
         assert_eq!(sectors_text(&lap.sectors), "25.000 / 24.000 / 22.500");
     }
+
+    /// Painted lines (grip 0.9, apex_track::Material::Line) change the
+    /// robot's laps only where a tire is on one: bit-identical up to the
+    /// first step with a contact point on paint (the start/finish line; the
+    /// robot never reaches the edge lines), lap times within a millisecond.
+    #[test]
+    fn painted_lines_change_the_robot_lap_only_at_the_lines() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let painted = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        let mut unpainted = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        unpainted.set_conditions(apex_track::SurfaceConditions { line_grip: 1.0, ..painted.conditions() });
+        let run = |track: Track| {
+            let track = Arc::new(track);
+            let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+            let mut car = Car::new(def);
+            car.set_surface(track.clone());
+            let (x, y, yaw) = track.start_position();
+            car.place(x, y, yaw);
+            let mut pilot = Autopilot::new();
+            let mut timer = LapTimer::new();
+            let mut out = CarOutput::default();
+            let (dt, mut t) = (1e-3, 0.0);
+            let (mut path, mut on_line) = (Vec::new(), Vec::new());
+            while timer.laps.len() < 2 && t < 300.0 {
+                let c = pilot.controls(&track, &mut car, &out, dt);
+                out = car.step(&c, dt);
+                t += dt;
+                timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+                path.push((car.position, out.steering_torque));
+                on_line.push(out.corners.iter().any(|c| track.material_at(c.contact) == apex_track::Material::Line));
+            }
+            (timer.laps.iter().map(|l| l.time).collect::<Vec<_>>(), path, on_line)
+        };
+        let (laps_a, path_a, line_a) = run(unpainted);
+        let (laps_b, path_b, line_b) = run(painted);
+        let first = line_a.iter().position(|&l| l).expect("crosses the start/finish line");
+        assert_eq!(line_a[..=first], line_b[..=first]);
+        assert_eq!(path_a[..first], path_b[..first], "identical before the first line");
+        let steps_on_lines = line_b.iter().filter(|&&l| l).count();
+        let torque = |p: &[(apex_core::math::Vec3, f64)]| p.iter().map(|x| x.1.abs()).sum::<f64>() / p.len() as f64;
+        println!(
+            "first tire on paint at step {first}; {steps_on_lines} steps with a tire on paint; laps {laps_a:?} unpainted vs {laps_b:?} painted; mean |torque| {:.4} vs {:.4} N m",
+            torque(&path_a),
+            torque(&path_b)
+        );
+        assert_eq!(laps_a.len(), 2);
+        for (a, b) in laps_a.iter().zip(&laps_b) {
+            assert!((a - b).abs() < 1e-3, "lap {a} vs {b}");
+        }
+        // Only the three start/finish line crossings: 1 m of paint plus the
+        // 2.45 m wheelbase, the first slowly out of the grid.
+        assert!(steps_on_lines < 400, "{steps_on_lines} steps on paint");
+    }
 }

@@ -106,6 +106,7 @@ name = "apex-track"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-vehicle",
  "serde",
  "toml",
 ]
