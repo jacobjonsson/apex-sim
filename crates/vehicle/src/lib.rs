@@ -8,6 +8,7 @@
 
 pub mod car;
 pub mod drivetrain;
+pub mod envelope;
 pub mod params;
 pub mod quarter_car;
 pub mod steering;

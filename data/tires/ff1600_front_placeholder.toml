@@ -31,6 +31,15 @@ torsional_stiffness = 1500.0  # N m/rad, contact patch twist
 torsional_damping = 50.0      # N m s/rad
 patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
 
+[enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
+# values, not fitted to this tire (needs a cleat or step test)
+length = 1.0          # cam half-length / R0
+height = 1.0          # cam height / R0
+order = 1.8           # super-ellipse exponent
+shift = 0.8           # cam spacing / static contact length -> 0.061 m at the static ~980 N
+max_step = 0.05       # m, tallest step searched for (sets the sample window)
+sample_spacing = 0.02 # m, road samples along the patch
+
 [lateral]
 pcy1 = 1.40   # shape
 pdy1 = 1.40   # peak friction

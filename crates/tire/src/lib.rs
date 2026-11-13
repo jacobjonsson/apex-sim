@@ -14,4 +14,4 @@ pub mod tire;
 
 pub use mf::{MagicFormula, ParamError, TireForces, TireInput};
 pub use relaxation::SlipLag;
-pub use tire::{Structure, Tire};
+pub use tire::{Enveloping, Structure, Tire};

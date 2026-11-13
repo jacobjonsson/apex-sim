@@ -363,8 +363,34 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       to 0.013 every metre; with unsprung mass that rang the 19 Hz wheel
       hop and doubled column rumble near the limit (0.053 -> 0.013 N m per
       step after the fix)
-- [ ] Tire enveloping: the contact is a single point, so bumps shorter than
-      the contact patch are felt at full height
+- [x] Tire enveloping (`apex-vehicle::envelope`): Schmeitz's tandem
+      elliptical cams in the wheel's plane, along its heading. Two
+      super-elliptical cams (a_e = b_e = R0, c_e 1.8, `[enveloping]` in the
+      tire file, all estimates) 0.8 x the static contact length apart
+      (61/77 mm front/rear) rest on the road; effective height = their
+      mean, effective slope = their difference. The road is sampled every
+      ~2 cm at points fixed on the ground and each cam's rest height on that
+      polyline is solved exactly, so an edge is climbed continuously, not
+      in a 2 cm staircase. Heights are relative to the tangent plane under
+      the patch, so planes pass through: flat ground, slopes, chassis-rig
+      and the flat-ground `ffb-replay` are bit-identical to point contact
+      (tested). Measured: a 20 mm square step rises from 0.116 m before
+      the edge to 0.024 m after it (largest rise 0.29 mm per mm of travel;
+      point contact: all 20 mm at once), peak front load 4585 -> 1587 /
+      2700 / 4210 N at 2 / 5 / 20 m/s; bumps 50/100/200/500 mm long are
+      felt at 0.56/0.75/0.86/0.97 of their height; sine roads keep
+      0.31/0.70/0.93/0.98 of their peak-to-peak at 0.1/0.25/0.5/1 m. On
+      Apex Park only the kerb ridges (0.5 m) are short enough to change:
+      robot kerb lap ripple -7 to -8 % (rumble 0.202 -> 0.186 N m per
+      step, front load >10 Hz 334 -> 307 N rms, peak 3056 -> 3037 N);
+      `ffb-replay track` (new: the logged line on the track, path
+      follower, 93 s replayed) kerb rack torque >10 Hz 2.27 -> 2.13 N m
+      rms, front load ripple 305 -> 285 N. Robot lap unchanged (1:11.398);
+      physics per loop p50 5-7 -> 16.6 us (~25 surface queries per tire),
+      latency targets still pass
+- [ ] Tire enveloping across the tread (lateral cams: driving along a kerb
+      edge or the verge crease still meets a point), cams scaled with the
+      live load, and parameters fitted to a cleat/step test
 - [ ] Terrain heightfield: off the track the ground is flat at z = 0, so the
       verge of an elevated section is an embankment (~24 deg at 5 m)
 - [ ] Track limits and lap invalidation; sectors

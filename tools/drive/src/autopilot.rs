@@ -127,6 +127,7 @@ mod tests {
 #[cfg(test)]
 mod kerb_tests {
     use super::*;
+    use apex_core::surface::Surface;
     use apex_track::LapTimer;
     use apex_vehicle::CarDefinition;
     use std::path::Path;
@@ -142,15 +143,29 @@ mod kerb_tests {
         slow_load: f64,
         /// Column torque magnitude [N m].
         torque: f64,
+        /// Time the front-left tire spent on kerb [s].
+        kerb_time: f64,
+        /// Column torque rumble while the front left is on a kerb: rms of
+        /// its change per 1 ms step [N m].
+        kerb_rumble: f64,
+        /// Column torque above ~10 Hz while on a kerb: rms of the torque
+        /// less its 20 ms moving average [N m].
+        kerb_ripple: f64,
+        /// Front-left load ripple while on a kerb: rms of the load less its
+        /// 20 ms moving average [N].
+        kerb_load_ripple: f64,
     }
 
-    fn lap_peaks(offset: f64) -> Peaks {
+    fn lap_peaks(offset: f64, enveloping: bool) -> Peaks {
         const WINDOW: usize = 60; // steps of 1 ms
+        const SHORT: usize = 20;
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+        let p = def.params.clone();
         let mut car = Car::new(def);
         car.set_surface(track.clone());
+        car.set_tire_enveloping(enveloping);
         let (x, y, yaw) = track.start_position();
         car.place(x, y, yaw);
         let mut pilot = Autopilot::new();
@@ -158,8 +173,18 @@ mod kerb_tests {
         pilot.corner_accel = 0.5 * GRAVITY;
         let mut out = CarOutput::default();
         let mut timer = LapTimer::new();
-        let mut peaks = Peaks { load: 0.0, slow_load: 0.0, torque: 0.0 };
+        let mut peaks = Peaks { load: 0.0, slow_load: 0.0, torque: 0.0, kerb_time: 0.0, kerb_rumble: 0.0, kerb_ripple: 0.0, kerb_load_ripple: 0.0 };
         let (mut recent, mut sum) = ([0.0; WINDOW], 0.0);
+        let (mut torques, mut loads) = ([0.0; SHORT], [0.0; SHORT]);
+        let (mut torque_sum, mut load_sum) = (0.0, 0.0);
+        let (mut rumble, mut ripple, mut load_ripple, mut on_kerb) = (0.0, 0.0, 0.0, 0usize);
+        let mut prev_torque = 0.0;
+        // Front-left contact patch in body coordinates (design ride height).
+        let fl = apex_core::math::Vec3::new(
+            p.geometry.wheelbase * (1.0 - p.mass.weight_front),
+            0.5 * p.geometry.track_front,
+            -p.mass.cg_height,
+        );
         let mut step = 0;
         let mut t = 0.0;
         while timer.laps.is_empty() && t < 300.0 {
@@ -170,14 +195,35 @@ mod kerb_tests {
             let fz = out.corners[0].fz;
             sum += fz - recent[step % WINDOW];
             recent[step % WINDOW] = fz;
+            let torque = out.steering_torque;
+            torque_sum += torque - torques[step % SHORT];
+            torques[step % SHORT] = torque;
+            load_sum += fz - loads[step % SHORT];
+            loads[step % SHORT] = fz;
             step += 1;
             if t > 1.0 {
                 peaks.load = peaks.load.max(fz);
                 peaks.slow_load = peaks.slow_load.max(sum / WINDOW as f64);
-                peaks.torque = peaks.torque.max(out.steering_torque.abs());
+                peaks.torque = peaks.torque.max(torque.abs());
+                let patch = car.position + car.orientation.rotate(fl);
+                if track.contact(patch).properties == apex_track::Material::Kerb.properties() {
+                    on_kerb += 1;
+                    rumble += (torque - prev_torque).powi(2);
+                    // Centred 20 ms average, 10 ms late: compare with the
+                    // sample 10 steps back.
+                    let (late_torque, late_load) = (torques[(step + SHORT / 2) % SHORT], loads[(step + SHORT / 2) % SHORT]);
+                    ripple += (late_torque - torque_sum / SHORT as f64).powi(2);
+                    load_ripple += (late_load - load_sum / SHORT as f64).powi(2);
+                }
             }
+            prev_torque = torque;
         }
         assert!(!timer.laps.is_empty(), "no lap at offset {offset}");
+        let n = on_kerb.max(1) as f64;
+        peaks.kerb_time = on_kerb as f64 * 1e-3;
+        peaks.kerb_rumble = (rumble / n).sqrt();
+        peaks.kerb_ripple = (ripple / n).sqrt();
+        peaks.kerb_load_ripple = (load_ripple / n).sqrt();
         peaks
     }
 
@@ -190,12 +236,38 @@ mod kerb_tests {
     /// skips from ridge to ridge at speed.
     #[test]
     fn kerbs_are_felt_but_do_not_spike() {
-        let centre = lap_peaks(0.0);
-        let kerb = lap_peaks(4.6);
+        let centre = lap_peaks(0.0, true);
+        let kerb = lap_peaks(4.6, true);
         assert!(kerb.load > 1.1 * centre.load, "kerbs not felt: {kerb:?} vs {centre:?}");
         assert!(kerb.slow_load < 1.8 * centre.slow_load, "kerb load spike: {kerb:?} vs {centre:?}");
         assert!(kerb.load < 2.2 * centre.load, "kerb ridge ripple too big: {kerb:?} vs {centre:?}");
         assert!(kerb.torque < 1.4 * centre.torque, "kerb torque spike: {kerb:?} vs {centre:?}");
+    }
+
+    /// The same laps with point contact and with enveloping tires. The kerb
+    /// ridges (0.5 m) and the kerb and verge ramps are longer than the
+    /// ~8 cm contact patch, so enveloping only takes the edge off the
+    /// ridges (~7 %); off the kerbs the track has nothing short enough for
+    /// it to change.
+    #[test]
+    fn enveloping_on_kerbs() {
+        let (point, cams) = (lap_peaks(4.6, false), lap_peaks(4.6, true));
+        let (point_c, cams_c) = (lap_peaks(0.0, false), lap_peaks(0.0, true));
+        println!("centre line, point contact: {point_c:?}");
+        println!("centre line, enveloping:    {cams_c:?}");
+        println!("kerb line,   point contact: {point:?}");
+        println!("kerb line,   enveloping:    {cams:?}");
+        let near = |a: f64, b: f64, tol: f64| (a / b - 1.0).abs() < tol;
+        assert!(near(cams_c.load, point_c.load, 0.01) && near(cams_c.torque, point_c.torque, 0.01), "centre line changed");
+        assert!(cams.kerb_time > 10.0, "kerb lap spent {:.1} s on kerbs", cams.kerb_time);
+        for (what, c, p) in [
+            ("rumble", cams.kerb_rumble, point.kerb_rumble),
+            ("torque ripple", cams.kerb_ripple, point.kerb_ripple),
+            ("load ripple", cams.kerb_load_ripple, point.kerb_load_ripple),
+        ] {
+            assert!(c < 0.97 * p && c > 0.8 * p, "kerb {what}: {c:.3} enveloping vs {p:.3} point contact");
+        }
+        assert!(cams.load <= point.load, "kerb peak load {:.0} vs {:.0}", cams.load, point.load);
     }
 }
 

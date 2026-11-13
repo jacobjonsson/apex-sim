@@ -27,8 +27,11 @@
 //!   downforce at the CG.
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
-//!   the ground plane. Point contact: the tire does not envelop bumps
-//!   shorter than its contact patch yet.
+//!   the ground plane. The tire envelops the road along its heading
+//!   (tandem elliptical cams, see [`crate::envelope`]): height and slope
+//!   are filtered over the contact patch, so bumps shorter than the patch
+//!   are bridged and steps are climbed over ~0.15 m. Material and lateral
+//!   tilt come from the point under the patch centre.
 //!
 //! # Unsprung mass
 //!
@@ -52,6 +55,7 @@
 
 use crate::GRAVITY;
 use crate::drivetrain::{Drivetrain, DrivetrainOutput};
+use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
 use crate::steering::KingpinAxis;
 use crate::suspension::CornerKinematics;
@@ -159,6 +163,10 @@ pub struct Car {
     /// CG acceleration at the previous step, world, gravity included [m/s^2].
     prev_accel: Vec3,
     surface: Arc<dyn Surface>,
+    /// Each tire's enveloping cams, at its static load.
+    envelopes: [TireEnvelope; 4],
+    /// Tires envelop the road (default); false for point contact.
+    enveloping: bool,
 }
 
 impl Car {
@@ -201,6 +209,10 @@ impl Car {
         let fw = || Wheel::new(def.front_tire.clone(), def.front_wheel.clone());
         let rw = || Wheel::new(def.rear_tire.clone(), def.rear_wheel.clone());
         let wheels = [fw(), fw(), rw(), rw()];
+        let envelopes = std::array::from_fn(|i| {
+            let tire = if i < 2 { &def.front_tire } else { &def.rear_tire };
+            TireEnvelope::for_tire(tire, corners[i].static_load)
+        });
         let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
         let drivetrain = Drivetrain::new(p.drivetrain());
 
@@ -216,6 +228,8 @@ impl Car {
             prev_steer: None,
             prev_accel: Vec3::ZERO,
             surface: Arc::new(FlatGround),
+            envelopes,
+            enveloping: true,
             def,
         }
     }
@@ -223,6 +237,17 @@ impl Car {
     /// Drive on `surface` from now on (flat ground by default).
     pub fn set_surface(&mut self, surface: Arc<dyn Surface>) {
         self.surface = surface;
+    }
+
+    /// Tires envelop the road over their contact patch (true, the default)
+    /// or touch it at one point (false: the model before enveloping, kept
+    /// for comparisons). Planes give the same results either way.
+    pub fn set_tire_enveloping(&mut self, on: bool) {
+        self.enveloping = on;
+    }
+
+    pub fn tire_enveloping(&self) -> bool {
+        self.enveloping
     }
 
     pub fn surface(&self) -> &Arc<dyn Surface> {
@@ -367,17 +392,27 @@ impl Car {
             let point = self.position + r;
             travel_dir[i] = rot.mul_vec(k.contact_rate);
             let vel = self.velocity + omega_world.cross(r) + travel_dir[i] * c.travel_rate;
-            // Ask from a little above: the patch dips below the ground as
-            // the tire deflects.
-            let g = self.surface.contact(point + body_up * 0.3);
-            let n = g.normal;
-            let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
-            let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
-
             // Wheel orientation: steer (driver + bump steer) and camber
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
             steer[i] = driver_steer[i] + k.steer_rate * c.travel;
+
+            // Ask from a little above: the patch dips below the ground as
+            // the tire deflects. The tire envelops the road over its patch
+            // along its heading (see `crate::envelope`).
+            let query = point + body_up * 0.3;
+            let mut g = self.surface.contact(query);
+            if self.enveloping {
+                let (ss, cs) = steer[i].sin_cos();
+                let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
+                if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
+                    g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
+                }
+            }
+            let n = g.normal;
+            let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
+            let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
+
             // Turning about the tilted steering axis cambers the wheel.
             let kingpin = c.kingpin.map(|axis| {
                 let (delta, rate) = axis.solve(steer[i]);
@@ -1135,5 +1170,109 @@ mod tests {
         let expected = 2.0 * GRAVITY * (grade.atan().sin() - rr * grade.atan().cos());
         let v = car.body_velocity().x;
         assert!((v / expected - 1.0).abs() < 0.15, "rolled to {v:.2} m/s, expected ~{expected:.2}");
+    }
+
+    /// A manoeuvre touching every corner: accelerate, turn in, brake.
+    fn manoeuvre(car: &mut Car) -> Vec<CarOutput> {
+        let mut outs = Vec::new();
+        for k in 0..4000 {
+            let t = k as f64 * 1e-3;
+            let c = Controls {
+                steering_wheel_angle: if t > 1.0 { 0.6 * (t - 1.0).min(1.0) } else { 0.0 },
+                throttle: if t < 2.5 { 0.7 } else { 0.0 },
+                brake: if t > 3.0 { 0.6 } else { 0.0 },
+                clutch: None,
+            };
+            outs.push(car.step(&c, 1e-3));
+        }
+        outs
+    }
+
+    /// Enveloping filters road detail only: on flat ground and on a plane
+    /// (any slope) the results are bit-identical to point contact.
+    #[test]
+    fn enveloping_leaves_planes_unchanged() {
+        for grade in [0.0, 0.08] {
+            let run = |enveloping: bool| {
+                let mut car = if grade == 0.0 { new_car() } else { on(grade, 1.0, 0.0) };
+                car.set_tire_enveloping(enveloping);
+                car.set_speed(15.0);
+                let outs = manoeuvre(&mut car);
+                (outs, car.position, car.velocity, car.orientation, car.angular_velocity)
+            };
+            let (with, without) = (run(true), run(false));
+            assert!(with.0 == without.0, "outputs differ on grade {grade}");
+            assert_eq!((with.1, with.2), (without.1, without.2), "state differs on grade {grade}");
+            assert_eq!((with.3, with.4), (without.3, without.4), "attitude differs on grade {grade}");
+        }
+    }
+
+    /// Road along x: z = f(x), level across.
+    #[derive(Debug)]
+    struct Profile(fn(f64) -> f64);
+
+    impl Surface for Profile {
+        fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+            apex_core::surface::SurfaceContact {
+                point: Vec3::new(p.x, p.y, (self.0)(p.x)),
+                normal: Vec3::Z,
+                properties: apex_core::surface::SurfaceProperties::ASPHALT,
+            }
+        }
+    }
+
+    /// Peak front-left load [N] and peak |travel rate| [m/s] rolling over
+    /// `road` at `speed` (coasting, clutch in), point contact or enveloping.
+    fn over(road: fn(f64) -> f64, speed: f64, enveloping: bool) -> (f64, f64) {
+        let mut car = new_car();
+        car.set_surface(Arc::new(Profile(road)));
+        car.set_tire_enveloping(enveloping);
+        car.place(-5.0, 0.0, 0.0);
+        for _ in 0..1500 {
+            car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        car.set_speed(speed);
+        let (mut load, mut rate): (f64, f64) = (0.0, 0.0);
+        while car.position.x < 4.0 {
+            let out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+            load = load.max(out.corners[FL].fz);
+            rate = rate.max(car.corners[FL].travel_rate.abs());
+        }
+        (load, rate)
+    }
+
+    /// A 20 mm square step: point contact compresses the tire by the full
+    /// 20 mm in one step; the enveloping tire climbs it over ~0.14 m. That
+    /// is slow next to the 19 Hz wheel hop at walking pace, so the peak load
+    /// drops a lot; at 20 m/s the climb takes 7 ms, still quick for the
+    /// unsprung mass, and the peak drops only a little.
+    #[test]
+    fn enveloping_softens_a_square_step() {
+        let step = |x: f64| if x >= 0.0 { 0.02 } else { 0.0 };
+        let mut ratio = vec![];
+        for speed in [2.0, 5.0, 20.0] {
+            let (point, cams) = (over(step, speed, false), over(step, speed, true));
+            println!(
+                "20 mm step at {speed:>2.0} m/s, front left: peak load {:.0} -> {:.0} N, peak travel rate {:.2} -> {:.2} m/s",
+                point.0, cams.0, point.1, cams.1
+            );
+            assert!(cams.0 < point.0 && cams.1 <= point.1 * 1.01, "worse at {speed} m/s: {cams:?} vs {point:?}");
+            ratio.push(cams.0 / point.0);
+        }
+        assert!(ratio[0] < 0.75, "walking pace peak load ratio {:.2}", ratio[0]);
+        assert!(ratio.windows(2).all(|w| w[1] > w[0]), "relief should shrink with speed: {ratio:?}");
+    }
+
+    /// A 15 mm high, 80 mm long (1 - cos) bump, about the patch length:
+    /// bridged in part, so the peak load drops. The effective bump is lower
+    /// but longer (the cams touch it before and after the contact point),
+    /// so at 20 m/s it lasts long enough to move the wheel more: the peak
+    /// travel rate goes up.
+    #[test]
+    fn enveloping_bridges_a_short_bump() {
+        let bump = |x: f64| if (0.0..0.08).contains(&x) { 0.0075 * (1.0 - (std::f64::consts::TAU * x / 0.08).cos()) } else { 0.0 };
+        let (point, cams) = (over(bump, 20.0, false), over(bump, 20.0, true));
+        println!("15 x 80 mm bump at 20 m/s, front left: peak load {:.0} -> {:.0} N, peak travel rate {:.2} -> {:.2} m/s", point.0, cams.0, point.1, cams.1);
+        assert!(cams.0 < 0.85 * point.0, "peak load {:.0} vs {:.0} N", cams.0, point.0);
     }
 }

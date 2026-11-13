@@ -25,10 +25,47 @@ pub struct Structure {
     pub patch_radius: f64,
 }
 
+/// How the tire envelops short road features, the optional `[enveloping]`
+/// section of a tire file: Schmeitz's tandem elliptical cams (Pacejka, *Tire
+/// and Vehicle Dynamics*, ch. 10). Two cams, `shift` x the contact length
+/// apart, slide over the road profile; the effective road height is their
+/// mean and the effective slope their difference over the spacing. Each cam
+/// is the lower half of a super-ellipse
+/// (|x| / a_e)^c_e + (|z| / b_e)^c_e = 1. Names follow the dimensionless
+/// TNO .tir `ELLIPS_*` keys (cam lengths relative to the unloaded radius).
+/// The defaults are estimates in the range used for car tires, not a fit to
+/// the FF1600 tires (that needs cleat or step tests).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Enveloping {
+    /// Cam half-length a_e over the unloaded radius [-] (ELLIPS_LENGTH).
+    pub length: f64,
+    /// Cam height b_e over the unloaded radius [-] (ELLIPS_HEIGHT).
+    pub height: f64,
+    /// Super-ellipse exponent c_e [-] (ELLIPS_ORDER); 2 is an ellipse.
+    pub order: f64,
+    /// Cam spacing l_s over the static contact length 2a [-] (ELLIPS_SHIFT).
+    pub shift: f64,
+    /// Tallest step the cams are searched for [m] (ELLIPS_MAX_STEP): road
+    /// points that could touch a cam only higher up than this are ignored,
+    /// which bounds the search length.
+    pub max_step: f64,
+    /// Target spacing of the road samples along the patch [m] (shrunk so
+    /// that both cam centres fall on a sample).
+    pub sample_spacing: f64,
+}
+
+impl Default for Enveloping {
+    fn default() -> Self {
+        Self { length: 1.0, height: 1.0, order: 1.8, shift: 0.8, max_step: 0.05, sample_spacing: 0.02 }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tire {
     pub mf: MagicFormula,
     pub structure: Structure,
+    pub enveloping: Enveloping,
 }
 
 /// Floor for relaxation lengths, so zero load never divides by zero.
@@ -42,9 +79,13 @@ impl Tire {
             .remove("structure")
             .ok_or_else(|| ParamError::Invalid("missing [structure] section".into()))?;
         let structure: Structure = structure.try_into().map_err(ParamError::Parse)?;
+        let enveloping: Enveloping = match table.remove("enveloping") {
+            Some(e) => e.try_into().map_err(ParamError::Parse)?,
+            None => Enveloping::default(),
+        };
         let mf: MagicFormula = toml::Value::Table(table).try_into().map_err(ParamError::Parse)?;
         mf.validate()?;
-        let tire = Self { mf, structure };
+        let tire = Self { mf, structure, enveloping };
         tire.validate()?;
         Ok(tire)
     }
@@ -59,6 +100,12 @@ impl Tire {
             (s.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
             (s.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
             (s.patch_radius > 0.0, "structure.patch_radius must be > 0"),
+            (self.enveloping.length > 0.0, "enveloping.length must be > 0"),
+            (self.enveloping.height > 0.0, "enveloping.height must be > 0"),
+            (self.enveloping.order >= 1.0, "enveloping.order must be >= 1"),
+            (self.enveloping.shift >= 0.0, "enveloping.shift must be >= 0"),
+            (self.enveloping.max_step > 0.0, "enveloping.max_step must be > 0"),
+            (self.enveloping.sample_spacing > 0.0, "enveloping.sample_spacing must be > 0"),
         ];
         for (ok, msg) in checks {
             if !ok {
@@ -137,6 +184,20 @@ mod tests {
         assert!((0.05..0.3).contains(&sx), "sigma_x {sx}");
         assert!((0.2..0.6).contains(&sy), "sigma_y {sy}");
         assert!(t.relaxation_length_y(2.0 * fz, 0.0) > sy, "relaxation length grows with load");
+    }
+
+    #[test]
+    fn enveloping_defaults_and_overrides() {
+        // The file spells out the defaults; without the section they apply.
+        assert_eq!(Tire::from_toml_str(DATA).unwrap().enveloping, Enveloping::default());
+        let (head, rest) = DATA.split_once("[enveloping]").expect("an [enveloping] section");
+        let without = format!("{head}{}", &rest[rest.find("\n[").expect("a section after it")..]);
+        assert_eq!(Tire::from_toml_str(&without).unwrap().enveloping, Enveloping::default());
+        let custom = DATA.replace("shift = 0.8 ", "shift = 0.5 ").replace("order = 1.8 ", "order = 2.0 ");
+        let t = Tire::from_toml_str(&custom).unwrap();
+        assert_eq!((t.enveloping.shift, t.enveloping.order, t.enveloping.length), (0.5, 2.0, 1.0));
+        assert!(Tire::from_toml_str(&DATA.replace("max_step = 0.05 ", "max_step = 0.0 ")).is_err());
+        assert!(Tire::from_toml_str(&DATA.replace("shift = 0.8 ", "shfit = 0.8 ")).is_err());
     }
 
     #[test]

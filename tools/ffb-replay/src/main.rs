@@ -22,15 +22,24 @@
 //! centre: the numbers behind putting column friction and damping on the
 //! FFB thread.
 //!
+//! **Track** (`track`): the session's recorded line and speed driven on the
+//! track by a path follower, with point-contact and enveloping tires;
+//! prints the rack-torque rumble on kerbs and elsewhere (see `track.rs`).
+//! The default replay runs on flat ground, where both tire models agree.
+//!
 //! Usage: ffb-replay [SESSION_CSV] [--car FILE] [--variant NAME]...
 //!        ffb-replay hands-off [--car FILE] [--speed KMH] [--release DEG]
 //!                             [--rim-inertia KG_M2] [--gain G]
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
+//!        ffb-replay track [SESSION_CSV] [--car FILE] [--track FILE]
+//!                         [--max-offset M]
 //! --damping and --friction override the car's column (both modes).
 //! Variants: old (before APE-9: vertical steering axis through the trail,
 //! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
 //! model), no-bore. Default: old and new, compared.
+
+mod track;
 
 use apex_core::telemetry::{Channel, Recorder};
 use apex_tire::Tire;
@@ -48,6 +57,7 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 
 const DEFAULT_SESSION: &str = "out/drive/session.csv";
 const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+const DEFAULT_TRACK: &str = "tracks/apex_park.toml";
 const DT: f64 = 1e-3;
 const SPEED_BANDS: [(f64, f64); 5] = [(0.0, 2.0), (2.0, 10.0), (10.0, 30.0), (30.0, 60.0), (60.0, 400.0)];
 
@@ -489,6 +499,9 @@ fn try_main() -> AnyResult<()> {
     let mut geometry = "new".to_string();
     let (mut damping, mut friction) = (None, None);
     let mut hands_off_mode = false;
+    let mut track_mode = false;
+    let mut track_file = DEFAULT_TRACK.to_string();
+    let mut max_offset = 7.0;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |what: &str| -> AnyResult<f64> {
@@ -496,6 +509,9 @@ fn try_main() -> AnyResult<()> {
         };
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
+            "track" => track_mode = true,
+            "--track" => track_file = args.next().ok_or("--track needs a file")?,
+            "--max-offset" => max_offset = value("--max-offset")?,
             "--car" => car_file = args.next().ok_or("--car needs a file")?,
             "--variant" => variants.push(args.next().ok_or("--variant needs a name")?),
             "--speed" => rig.speed = value("--speed")? / 3.6,
@@ -517,6 +533,9 @@ fn try_main() -> AnyResult<()> {
     if hands_off_mode {
         run_hands_off(&variant(&def, &geometry)?.0, rig);
         return Ok(());
+    }
+    if track_mode {
+        return track::run(Path::new(&session), &def, &track_file, max_offset);
     }
     let compare_default = variants.is_empty();
     if compare_default {
