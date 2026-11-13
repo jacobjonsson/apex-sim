@@ -4,6 +4,9 @@
 //!   track-import fetch [--dry-run] [--force] RECIPE   download the inputs
 //!   track-import [RECIPE]   build (default data/tracks/import/brands_hatch_indy.toml)
 //!
+//! A build whose recipe has a `[library]` table also adds or refreshes the
+//! track's entry in `data/tracks/library.toml` (see `library`).
+//!
 //! The recipe gives the area (`bbox`, WGS84 south, west, north, east), the
 //! folder for its raw inputs (`raw`, relative to `data/`, normally under
 //! the git-ignored `data/raw/`), the lap, and options. The lap is found
@@ -30,6 +33,7 @@ mod fetch;
 mod geotiff;
 mod json;
 mod lap;
+mod library;
 mod osgb;
 mod osm;
 
@@ -85,6 +89,9 @@ struct Recipe {
     cell: f64,
     /// Comment lines for the top of the track file (sources, licences).
     notes: Vec<String>,
+    /// The track's entry in the track library (`data/tracks/library.toml`),
+    /// written by the build: venue name, layout, country, a credits note.
+    library: Option<library::Info>,
 }
 
 fn default_dtm() -> String {
@@ -104,7 +111,7 @@ const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] RECIPE | tr
 
 /// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
 /// British National Grid.
-fn read_intensity(raw: &Path, recipe_path: &str) -> Result<Vec<geotiff::Raster>, Box<dyn std::error::Error>> {
+fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>, Vec<String>), Box<dyn std::error::Error>> {
     let mut names: Vec<_> = std::fs::read_dir(raw)?
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
         .filter(|n| n.starts_with("intensity_") && n.ends_with(".tif"))
@@ -113,8 +120,13 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<Vec<geotiff::Raster>,
     if names.is_empty() {
         return Err(format!("{}: no intensity_*.tif tiles (fetch them with: track-import fetch {recipe_path})", raw.display()).into());
     }
-    let mut tiles = Vec::new();
+    let (mut tiles, mut years) = (Vec::new(), Vec::new());
     for name in &names {
+        // intensity_<tile>_<survey year>.tif (as fetch names them).
+        match name.trim_end_matches(".tif").rsplit_once('_').map(|(_, y)| y) {
+            Some(y) if y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) => years.push(y.to_string()),
+            _ => return Err(format!("{name}: expected intensity_<tile>_<year>.tif (fetch it with: track-import fetch {recipe_path})").into()),
+        }
         let r = geotiff::Raster::read(&std::fs::read(raw.join(name))?).map_err(|e| format!("{name}: {e}"))?;
         if r.epsg.is_some_and(|e| e != 27700) {
             return Err(format!("{name}: expected British National Grid (EPSG:27700), found {:?}", r.epsg).into());
@@ -122,7 +134,7 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<Vec<geotiff::Raster>,
         println!("intensity: {name}, {} x {} at {} m", r.cols, r.rows, r.pixel.0);
         tiles.push(r);
     }
-    Ok(tiles)
+    Ok((tiles, years))
 }
 
 fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
@@ -207,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grass_ways.iter().filter(|w| w.points.len() > 3 && w.points.first() == w.points.last()).map(|w| w.points.iter().map(to_grid).collect()).collect();
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
-    let intensity = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { Vec::new() };
+    let (intensity, intensity_years) = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { (Vec::new(), Vec::new()) };
     let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
     let built = build::build(&outline, &edges, &intensity, &dtm, &settings)?;
     for line in &built.report {
@@ -263,6 +275,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let failed = checks.iter().filter(|(s, _)| *s == diagnostics::Status::Fail).count();
     if failed > 0 {
         return Err(format!("{failed} check(s) failed; see {}", dir.join("report.txt").display()).into());
+    }
+
+    // The track's library entry.
+    match (&recipe.library, &facts) {
+        (Some(info), Ok(f)) => {
+            let path = data.join(apex_track::TrackLibrary::FILE);
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { intensity_years });
+            let (new_text, change) = library::upsert(&text, &entry)?;
+            if change != library::Change::Unchanged {
+                std::fs::write(&path, new_text)?;
+            }
+            let what = match change {
+                library::Change::Added => "added (no robot_lap yet: run `drive lap 3 --track ID` and add one)",
+                library::Change::Updated => "updated (re-run `drive lap 3` if the lap changed: its robot_lap window is kept)",
+                library::Change::Unchanged => "unchanged",
+            };
+            println!("library: {stem} {what}");
+        }
+        (None, _) => println!("library: no [library] table in the recipe; {} not updated", apex_track::TrackLibrary::FILE),
+        (Some(_), Err(_)) => {}
     }
     Ok(())
 }

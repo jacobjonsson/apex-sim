@@ -59,7 +59,9 @@ We track the project in Linear, team **APE**
     writes `out/track-import/<track>/overlay.png`, `intensity.png` (when
     the recipe measures edges in LiDAR intensity), `profile.svg` and
     `report.txt` (checklist); look at the overlays (Read the PNGs) before
-    trusting an import
+    trusting an import. It also adds or refreshes the track's entry in
+    `data/tracks/library.toml` (from the recipe's `[library]` table); a
+    new entry still needs a `robot_lap` window from `drive lap 3`
   - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
     download (name, URL, size) without fetching. Run `fetch` without
     `--dry-run` only after the user has OKed those downloads in chat

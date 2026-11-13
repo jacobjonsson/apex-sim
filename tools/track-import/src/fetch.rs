@@ -11,7 +11,7 @@
 //!   Programme intensity tiles (5 x 5 km, 1 m, LZW GeoTIFF in a zip) that
 //!   cover the bbox, the latest survey of each, found through the survey
 //!   catalogue's search and unzipped with the system `tar` to
-//!   `intensity_<tile>.tif`.
+//!   `intensity_<tile>_<year>.tif` (the year goes into the credits).
 //!
 //! It prints each file's name, URL and estimated size and asks before
 //! downloading anything (`--dry-run` only prints). Files already on disk
@@ -226,7 +226,7 @@ pub fn intensity_downloads(tiles: &[Tile], dir: &Path) -> Vec<Download> {
         .map(|t| Download {
             what: "intensity (EA National LIDAR Programme, 1 m, zip)",
             kind: Kind::Zip,
-            path: dir.join(format!("intensity_{}.tif", t.id)),
+            path: dir.join(format!("intensity_{}_{}.tif", t.id, t.year)),
             url: t.uri.clone(),
             query: None,
             estimate: INTENSITY_ESTIMATE,
@@ -641,7 +641,7 @@ mod tests {
         let tiles = intensity_tiles(answer).unwrap();
         assert_eq!(tiles.iter().map(|t| (t.id.as_str(), t.year.as_str())).collect::<Vec<_>>(), [("TL9585", "2018"), ("TM0080", "2021")]);
         let d = intensity_downloads(&tiles, Path::new("raw/snetterton"));
-        assert_eq!(d[1].path, Path::new("raw/snetterton").join("intensity_TM0080.tif"));
+        assert_eq!(d[1].path, Path::new("raw/snetterton").join("intensity_TM0080_2021.tif"));
         assert_eq!((d[1].url.as_str(), d[1].kind), ("https://x/i2021", Kind::Zip));
         assert_eq!(check(Kind::Zip, b"PK\x03\x04rest"), Attempt::Ok);
         assert!(matches!(check(Kind::Zip, b"<html>"), Attempt::Fail(_)));

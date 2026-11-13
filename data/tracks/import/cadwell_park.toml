@@ -55,3 +55,10 @@ notes = [
     "smoothed; the track file adds synthetic fine roughness). The start/finish line is placed by hand beside the pit lane (OpenStreetMap does not map it).",
     "Not an official or surveyed model.",
 ]
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Cadwell Park"
+layout = "Full circuit"
+country = "GB"
+note = "start/finish line placed by hand"

@@ -64,3 +64,9 @@ notes = [
     "smoothed; the track file adds synthetic fine roughness). The start/finish",
     "line is OpenStreetMap's. Not an official or surveyed model.",
 ]
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Brands Hatch"
+layout = "Grand Prix"
+country = "GB"

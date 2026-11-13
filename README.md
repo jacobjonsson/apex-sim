@@ -63,8 +63,12 @@ id, display name, layout, length, country, credits and licence. Every tool
 (`drive`, `drive preview`, `drive lap`, `drive audio`, `track-info`,
 `ffb-replay track`) takes `--track ID` (`track-info ID`); a track file
 relative to `data/` (`--track tracks/brands_hatch_indy.toml`) still works.
-`drive tracks` lists the library (it touches no devices). A new track
-needs an entry there to be picked by id. Replays record the track's id and
+`drive tracks` lists the library (it touches no devices). A track needs
+an entry there to be picked by id: `track-import` writes an imported
+track's entry itself (from the recipe's `[library]` table: venue, layout,
+country, a note), with the built length and credits and licence for the
+data it used, replacing only that entry and keeping its `robot_lap`.
+Replays record the track's id and
 a digest of its data (track file and heightmap), and `drive replay` warns
 when the track has changed since.
 
@@ -74,7 +78,7 @@ is asphalt all the way round (`every_library_track_is_sound` in
 `crates/track`), and the robot drives `drive lap 3`'s three laps on it, all
 valid, with the flying laps inside the entry's `robot_lap` window
 ([fastest, slowest] s; `every_library_track_has_a_valid_robot_lap` in
-`tools/drive`, about 5 s for both tracks). A new track needs a `robot_lap`
+`tools/drive`, a few seconds per track). A new track needs a `robot_lap`
 window: run `drive lap 3 --track ID` and put about +-0.5 s around lap 2.
 A change that is meant to alter the robot's laps updates the windows.
 
@@ -137,7 +141,7 @@ OGL): asphalt returns little of the laser and grass, paint and kerbs much
 more, so the edge is the middle of that step across the track. `fetch` asks
 the Environment Agency's survey catalogue which 5 km tiles cover the bbox,
 downloads the latest survey of each (a ~40 MB zip) and unzips it to
-`intensity_<tile>.tif`. Where the intensity shows no clear edge, the mapped
+`intensity_<tile>_<year>.tif` (the year goes into the credits). Where the intensity shows no clear edge, the mapped
 grass edge is used. Measured this way the imported tracks are 8-10 m wide
 (typical), about 1 m narrower than the grass edges made them: OpenStreetMap's
 grass starts beyond the kerb.
