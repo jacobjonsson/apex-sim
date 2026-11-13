@@ -2609,7 +2609,7 @@ mod app {
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
             let channels = telemetry_channels();
-            // The count docs/ROADMAP.md quotes for the log and stream.
+            // The channel count of the log and stream (26 before tire temperatures).
             assert_eq!(channels.len(), 34);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];

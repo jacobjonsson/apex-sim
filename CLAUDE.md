@@ -5,9 +5,32 @@ simulator in Rust. Start with [README.md](README.md) for the crate layout.
 
 ## Read first
 
-- [docs/ROADMAP.md](docs/ROADMAP.md): the plan, what is done, what is next
+- The APE projects in Linear (see below): the plan, what is next. Each
+  project's "Roadmap history" document records finished work and its
+  measurements.
 - [docs/CONVENTIONS.md](docs/CONVENTIONS.md): units, axes and sign rules.
   Follow them in all physics code.
+
+## Tracking work in Linear
+
+We track the project in Linear, team **APE**
+(<https://linear.app/apex-sim/team/APE/overview>). Use the Linear tools.
+
+- **Start new work from an issue.** Before starting a task, find its
+  issue in APE. If it has none, create one first, then work from it. Keep
+  its status current: In Progress when you start, Done when it lands.
+- **File new work when you find it.** If you spot a bug, a follow-up or
+  missing work that is outside the current task, create an APE issue for it
+  rather than fixing it in passing or only mentioning it. Check for an
+  existing issue first so you don't add a duplicate.
+- Mention the issue ID (for example `APE-12`) in commit messages and PRs.
+- **Record results in Linear, not in markdown files.** When an issue is
+  done, put what was built and measured (numbers, before -> after) in a
+  closing comment on the issue, and add a line to its project's "Roadmap
+  history" document. Don't add a roadmap or status file to the repo.
+- Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
+  Tracks, Audio, Foundations and tooling, Local racing. Label hardware
+  tests **Rig**; those are for Jacob on the wheel, never for Claude.
 
 ## Rules
 
