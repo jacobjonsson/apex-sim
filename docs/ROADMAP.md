@@ -33,8 +33,8 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       torque a heavy viscous drag up to 60 km/h; found by replaying a logged
       session (`tools/ffb-replay`) and splitting column torque by source
 - [x] No steering kick on reset with the wheel already turned
-- [ ] Re-test parking-speed weight on hardware; `patch_radius` (0.035 m) is
-      the knob if it is still too heavy
+- [x] Re-tested on hardware after APE-8 (2026-11-12): parking weight, slow
+      spins, kerbs and grass all good; `patch_radius` stays 0.035 m
 - [x] Low-speed carcass wind-up limited by friction (it used to store metres
       of "deflection" in a slow spin and release it seconds later as a jolt;
       seen on hardware)
