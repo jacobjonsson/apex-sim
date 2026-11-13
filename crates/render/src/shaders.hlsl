@@ -107,3 +107,30 @@ float4 ps_ground(PSIn i) : SV_Target
     c = lerp(c, lerp(c * 2.5, float3(0.55, 0.55, 0.55), camera.w), coarse);
     return float4(fog(c, distance), 1.0);
 }
+
+// 2D overlay (HUD): clip-space rectangles with a linear RGBA colour, alpha
+// blended over the resolved 3D image.
+struct VSOverlayIn
+{
+    float2 pos : POSITION;
+    float4 col : COLOR;
+};
+
+struct PSOverlayIn
+{
+    float4 pos : SV_Position;
+    float4 col : TEXCOORD0;
+};
+
+PSOverlayIn vs_overlay(VSOverlayIn i)
+{
+    PSOverlayIn o;
+    o.pos = float4(i.pos, 0.0, 1.0);
+    o.col = i.col;
+    return o;
+}
+
+float4 ps_overlay(PSOverlayIn i) : SV_Target
+{
+    return i.col;
+}

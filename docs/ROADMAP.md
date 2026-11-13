@@ -15,9 +15,42 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Deterministic fixed-step clock (integer ns accumulator)
 - [x] Telemetry channels and recorder, CSV export
 - [x] f64 vector math
-- [ ] Live telemetry plotting tool (stream channels from a running sim)
+- [x] Live telemetry streaming (APE-14, `apex_core::telemetry::stream`):
+      `drive` and `drive preview` send every physics step (1 kHz, the 26
+      log channels) over UDP to localhost:47474 (`--no-stream`,
+      `--stream-port`). The physics thread only pushes into a 512-row
+      single-producer ring (atomic stores, no lock, allocation or system
+      call); a `telemetry` thread sends, and a full ring drops the row and
+      counts it. Rows carry sequence numbers, so overflow and UDP loss show
+      as gaps; the channel list is resent every second, so a plotter can
+      join late. `drive preview` 20 s: 19 999 rows sent, 0 dropped, 0 lost;
+      row + push 1.1-1.2 us per step; physics busy per loop p50 5-7 us,
+      p99 17-21 us with or without streaming (run-to-run noise is larger
+      than the difference); input -> force write p50/p99 2.07/3.27 ms either
+      way. Tests: protocol round trip bit-exact, torn rows impossible under
+      a racing producer, full ring drops without blocking, localhost loop
+- [x] `tools/telemetry-plot`: live strip charts (D3D12 overlay), one strip
+      per channel (`telemetry-plot steering_torque ffb_output ...`, default
+      six), 10 s window, each pixel column drawn min to max so a one-sample
+      spike at 1 kHz is never lost; stream/rate/received/lost status line;
+      Space pauses. `--headless S` prints counts and min/max/last without a
+      window (late join during `drive preview`: 4053 rows in 4.0 s, 0 lost,
+      947 discarded before the schema arrived); `--shot` saves a PNG
 - [ ] Quaternion / rigid-body transform types
-- [ ] Profiling hooks (Tracy)
+- [x] Profiling hooks (APE-14, `apex_core::profile`, Tracy 0.14 via
+      `tracy-client` 0.19): `profile_scope!`, `profile_frame!`,
+      `profile_plot!`, behind apex-core's `tracy` feature (`drive
+      --features tracy`), off by default. Off, the zone is a `()` and plotted
+      expressions are never evaluated (tested); the default `drive.exe`
+      contains no Tracy code (1.56 MB, no "tracy" string; 1.67 MB with it).
+      On-demand and localhost-only when on. Zones: physics tick/sleep, pedal
+      poll, car step; FFB tick, poll, write, sleep (+ output plot); render
+      frame, swapchain wait, GPU fence, record, present; telemetry send.
+      Frame marks per rendered frame, secondary per physics and FFB tick.
+      `drive preview` with the feature and no profiler: all latency targets
+      still pass (input -> force 2.07/3.24 ms)
+- [ ] Profile a real session in the Tracy GUI on the rig (needs the 0.14
+      profiler; not checked yet: no profiler on the dev machine)
 
 ## Phase 1: Headless vehicle dynamics
 - [x] Magic Formula 5.2 tire baseline (pure + combined slip)
@@ -38,23 +71,64 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Low-speed carcass wind-up limited by friction (it used to store metres
       of "deflection" in a slow spin and release it seconds later as a jolt;
       seen on hardware)
-- [ ] Steering column model (inertia, friction, damping) to replace the
-      `ffb_damping` stand-in in the drive tool
-- [ ] Proper kingpin geometry (caster, KPI, scrub) and column inertia/friction
+- [x] Kingpin geometry (`apex-vehicle::steering`): each front wheel turns
+      about its own axis (caster 7, KPI 9 deg, trail 20, scrub 25 mm,
+      placeholders). One exact statics formula, e . ((C - P) x F) + e_z Mz,
+      gives Fy x trail, Fx x scrub and the Fz jacking moments; tests check
+      the Fz part against the virtual work of lifting the car and the KPI
+      centring against the spindle-offset estimate (within 5 %). Steering
+      about the tilted axis cambers the wheels (caster leans both into the
+      turn, +0.24 deg on the outer front at 2 deg steer). Each kingpin
+      moment reaches the column through its own gear (Ackermann), checked
+      by finite differences. chassis-rig after: 1.31 g, +0.34 deg/g,
+      torque peak at 1.14 g (was 1.29 g, +0.36, 1.18 g)
+- [x] Steering column model replaces the `ffb_damping` stand-in (now
+      ignored in controls.toml): `[steering.column]` friction 0.3 N m
+      (tanh over 0.3 rad/s), damping 0.5 N m s/rad at the car's wheel,
+      scaled by `ffb_gain`. Tuned on hardware (2026-11-12): the first
+      defaults (0.5 N m, 0.8 N m s/rad) felt heavy and too smooth; 0.3/0.5
+      feel right and still settle hands-off (13 deg overshoot, 1.8 s). Rendered on the FFB thread (`ffb::ColumnFeel`):
+      they need only the rim's own motion, stay on if physics stalls (but
+      only on a fresh wheel speed: off for a tick whose poll failed), and
+      delay limits how crisp friction can be (`ffb-replay hands-off`: a
+      free rim flicked at 3 rad/s with a 0.05 rad/s friction band reverses
+      68 times computed in physics, 0 on the FFB thread). Rack force stays
+      in physics. Inertia (0.025 kg m^2 estimated) is not rendered: a
+      direct-drive rim and rotor carry about that much already
+- [x] Hands-off check (`ffb-replay hands-off`, 0.04 kg m^2 rim, gain 0.5,
+      12 ms physics delay): let go at 10 deg and 100 km/h, the old
+      stand-in (0.36 N m s/rad equivalent) and no damping both let the
+      wheel run away; the column settles in 1.2 s (6 swings, 11.5 deg
+      overshoot). Damping below ~0.5 N m s/rad does not settle. Placement
+      barely matters for this ~3 Hz mode (0.9 s computed in physics)
+- [x] Replay of the 255 s logged session (`ffb-replay`, old vs new):
+      mean |torque| at the wheel 0.54/0.57/0.81/2.39/3.15 N m -> 0.58/
+      0.79/0.88/2.29/2.88 N m in the 0-2/2-10/10-30/30-60/60+ km/h bands.
+      Rack torque -9 % above 60 km/h (KPI/caster jacking 0.24 N m mean,
+      mostly against the trail moment); column losses 0.09-0.15 -> 0.41-
+      0.59 N m mean. rms difference 0.60 N m of 3.17
+- [ ] Re-test on hardware: column friction/damping feel, hands-on return
+      to centre, parking with KPI centring (then retune `[steering.column]`)
+- [ ] Steering geometry from travel (axis tilt and contact-patch motion
+      with bump and with steer), body lift from steering
 - [x] Wheel spin dynamics (`apex-vehicle::wheel`): carcass-deflection
       transient slip (well-defined at standstill, load-dependent relaxation
       lengths), Coulomb brake clamp, loaded/effective rolling radius, rolling
       resistance. Quarter-car checks: locks in 9 ms, 20 m/s stop in 20.0 m at
       the tire's sliding mu, held still afterwards; 360 Hz vs 1 kHz within 1 %
-- [ ] Revisit deep-wheelspin slip cap (kappa clamped at 1.5) once the
-      drivetrain limits wheel speed
+- [x] Deep-wheelspin slip cap revisited (APE-10): the carcass deflection
+      still stops at kappa 1.5, but while it is held there (patch sliding)
+      the force follows the true slip ratio (faded out below the low-speed
+      threshold, capped at 50). The cap overstated deep wheelspin: rear
+      tire at 1700 N gives 1647 N at kappa 1.5, 1490 N at 10, 1461 N fully
+      sliding. A clutch dump at 6500 rpm now reaches kappa 6.7
 - [x] 6-DOF chassis (`apex-vehicle::car`): rigid body, four corners (wheel
       rate in series with tire, bump/rebound damping, ARBs), Ackermann
       steering, rear drive through an open diff, brakes with
       bias, aero drag/downforce. Load transfer matches m a h / L and
       2 m ay h / t within 5 %; 360 Hz vs 1 kHz within 2 %
 - [x] `tools/chassis-rig`: step steer, steering ramp, full braking,
-      acceleration run (placeholder car now: 1.29 g max, +0.36 deg/g mild
+      acceleration run (placeholder car then: 1.29 g max, +0.36 deg/g mild
       understeer with the wider placeholder rear tire; steering torque peaks
       at 1.18 g, before the grip limit; 0-100 km/h 5.3 s, 189 km/h top)
 - [x] Placeholder rear tire (more load capacity and cornering stiffness);
@@ -79,10 +153,76 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       downshift blip; open diff. Tests: idle without creep, 0-100 km/h,
       limiter, top speed, clutch locked at cruise, engine braking, downshift
       without rear lock-up
-- [ ] Driveline compliance (shunt), transmission losses, LSD, reverse gear,
-      H-pattern with a clutch pedal
-- [ ] Validation: skidpad, step steer, straight-line acceleration and braking
-      against published FF1600 data
+- [x] Driveline compliance (APE-10): gear node (gearbox output, diff,
+      shafts; 0.06 kg m^2) on one lumped torsional spring at the carrier
+      (12 kN m/rad, 20 N m s/rad, placeholder: two ~25 mm half-shafts less
+      joint compliance). Spring implicit and Coulomb clutch solved in closed
+      form together, so still no chatter at any step. Shunt against
+      road-held wheels matches sqrt(k / (Ie G^2 + Ig)) within 3 % (5.6 Hz
+      in 1st, 13.8 Hz in 4th) at 1 kHz and 360 Hz. In the car the tires
+      lower and damp it (chassis-rig tip-in: 6.9 Hz in 2nd vs 7.9 rigid,
+      9.3 Hz in 3rd vs 10.6; shaft torque overshoot 26-28 %, longitudinal
+      g overshoot 35 %, settled within 5 % in 0.13-0.18 s)
+- [x] Transmission losses: 95 % mesh efficiency either power direction
+      (power-flow direction picked from the clutch torque sign) plus spin
+      drag 1 + 0.01 omega N m at the carrier. 6.2 % of engine power at
+      180 km/h. 0-100 km/h 5.34 -> 5.62 s, top speed still 189 km/h, robot
+      lap 1:10.57 -> 1:11.00
+- [x] Limited-slip differential, optional (`[lsd]`: clutch-pack preload +
+      power/coast ramps, solved like the clutch). Off on the FF1600, whose
+      rules require an open diff. Test: one wheel unloaded, transfer sits
+      at preload + ramp |Ts|; a locked LSD keeps the wheels together
+- [x] Reverse gear (2.8, overall -10.9): sequential R-N-1 with down from
+      1st and N only below ~1.4 m/s; chassis-rig: -11.5 km/h after 3.5 s
+      at 30 % throttle. 7-segment shows r
+- [x] H-pattern with a real clutch pedal: `Car::set_lever` each step; a dog
+      box without synchromesh only engages with the clutch free (pedal
+      past 95 % of the bite range) or the speeds across the dogs within
+      300 rpm, otherwise it grinds in neutral (`grinding`). Clutch pedal
+      bite range `pedal_travel` [0.3, 0.7]. Drive tool: optional
+      `[shifter]` (`drive calibrate-shifter`, any device's buttons); a
+      missing or failing shifter falls back to sequential, a missing clutch
+      axis to the automatic clutch. Sequential + auto clutch unchanged for
+      the robot
+- [ ] Re-test on hardware: clutch pedal bite and launch, shunt feel on
+      tip-in/tip-out, reverse; H-pattern once a shifter is connected
+- [x] Stall (APE-10 review): the old instant restart at idle fed a clutch
+      torque pulse each time the engine was dragged down, so braking to a
+      stop in gear with the pedal released crept along at 2.6 m/s under
+      full brake with 1.8 kN m shaft spikes. Now the engine dies below
+      30 % of idle and stays dead while the clutch transmits; it restarts
+      at idle (idealised starter) once the clutch is free or in neutral,
+      or bump-starts above half idle. Same stop: 0.00 m/s, shaft < 50 N m,
+      at 1 kHz and 360 Hz. Status line shows STALL. Reverse on the
+      H-pattern now has the same ~1.4 m/s lockout as sequential (dumping
+      the clutch in R at 144 km/h gave a 3.4 kN m shaft spike)
+- [ ] Starter motor as a real model (cranking speed, key/button);
+      gearbox input-shaft inertia (dog engagement crunch, synchro-less
+      upshift timing)
+- [x] FF1600 data from the class rules (APE-13, sources in
+      docs/VALIDATION.md): 500 kg with driver, 13 x 5.5 in rims, Avon
+      6.0/21.0-13 front and 7.0/22.0-13 rear (R0 0.2667 / 0.2794 m), open
+      diff, H-pattern, 6800 rpm red line; wheelbase 2.45 m and tracks
+      1.52/1.50 m from a published Ray FF1600 listing. Every value in the
+      car and tire files is tagged [reg]/[pub]/[est]
+- [x] Validation targets with tolerances (`apex-vehicle::validation`, test
+      plus a PASS/FAIL table in chassis-rig): 80.3 kW (Ford 105 PS to
+      116 hp), 0-100 km/h 5.21 s (listings ~5-6 s), 1.32 g ramp-steer
+      limit, +0.36 deg/g, step-steer rise 64 ms / overshoot 13 %, 100-0 km/h
+      33.1 m (all nine also pass with the manoeuvres run at 360 Hz).
+      Effect of the new data: roll 1.28 -> 0.85 deg/g, yaw overshoot
+      20 -> 13 %, steering torque peak 10.6 -> 9.3 N m (still at 1.17 g,
+      before the limit), replayed session ~10 % lighter above 30 km/h,
+      hands-off settles in 0.79 s (was 1.19 s), robot lap 1:11.00 -> 1:10.33
+- [ ] Real Magic Formula coefficients for the FF1600 tires: no public
+      force-and-moment data or .tir set exists for the Avon ACB10 (TTC data
+      is FSAE-only and licence-restricted), so the MF terms stay estimates.
+      Needs a tire test or a fit to logged data
+- [ ] Validation against measured FF1600 handling (skidpad g, step steer,
+      braking): none published; the lateral, step-steer and braking bands
+      are estimates until a real car's logger file (GPS + IMU) replaces them
+- [ ] Re-test on hardware with the APE-13 car: lighter steering at speed,
+      faster hands-off return, roll and turn-in feel
 
 ## Phase 2: Input and force feedback
 - [x] DirectInput device enumeration and axes (wheel, pedals)
@@ -102,9 +242,25 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Soft lock rendered on the FFB thread (`ffb::SoftLock`) with passivity-
       sized damping. It used to live in physics, where ~12 ms of loop delay
       plus filtering made the end stop chatter at ~10 Hz (seen on hardware)
-- [ ] Steering column and rack model: rack force from tire Mz and the steering
-      geometry, plus column inertia and friction
-- [ ] Latency measurement from input to physics to force
+- [x] Steering column and rack model: rack force from tire Mz and the
+      kingpin geometry, plus column friction and damping on the FFB thread
+      (see Phase 1). Column inertia left to the rim (not rendered)
+- [x] Latency measurement from input to physics to force (APE-12,
+      `apex_core::latency`): every wheel poll on the FFB thread is stamped,
+      physics stamps each torque with the older of the wheel and pedal
+      samples it used (`set_torque_stamped`), and the FFB thread records
+      input -> write returned and set_torque -> write returned (first write
+      carrying each update) in lock-free histograms; `drive` prints them
+      with PASS/FAIL against targets at the end of a session. Targets:
+      input -> force write p50 <= 3 ms, p99 <= 5 ms; set_torque -> write
+      p50 <= 2, p99 <= 3 ms. Device-free check: `drive preview` runs the
+      same FFB thread on a simulated wheel (1 ms blocking writes, like the
+      Alpha EVO): 2.08 / 3.30 ms (p50/p99, max 3.6), set -> write 1.58 /
+      2.32 ms, as budgeted (wheel sample <= 1 ms old + 0.5 ms physics loop
+      + <= 1 ms FFB tick + 1 ms write); a unit test runs it too
+- [ ] Re-test on hardware: input -> force on the Alpha EVO (`drive`
+      prints it on exit), then wheel-to-motor with a rim-mounted IMU or
+      phone slow-motion if the software number looks right but feel lags
 
 ## Phase 3: Renderer v1
 - [x] API: Direct3D 12 (`apex-render`). We are Windows-only through
@@ -115,10 +271,64 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Cockpit and chase cameras; render thread separate from 1 kHz physics
       (latest pose shared, so the image is at most ~1 ms behind physics)
 - [x] `drive preview`: device-free renderer check (240 fps on dev machine)
-- [ ] Back-face culling (winding check), MSAA, real meshes and materials
-- [ ] Triple-screen projection (per-screen frusta, bezel correction)
-- [ ] On-screen HUD (speed, gear, inputs, FFB clip)
-- [ ] Measure input-to-photon latency
+- [x] Back-face culling (APE-11). Boxes and the ground quad wind counter-
+      clockwise seen from outside and the projections do not mirror, so the
+      pipelines declare counter-clockwise as front. D3D's default (clockwise)
+      culled the ground and track and showed the inside of every box: caught
+      in a `drive preview` screenshot, since a CPU test cannot know the
+      GPU's rule. The track mesh was wound clockwise from above in every
+      quad; `render_mesh` now winds each one from the side its normal points
+      to. Tests: every cube face towards the eye is front-facing (and every
+      one facing away is not) from four poses, under the symmetric and an
+      off-axis side-screen projection; every Apex Park triangle winds
+      counter-clockwise about its upward normal
+- [x] MSAA (APE-11): 4x by default (`[display] msaa_samples`, the GPU's best
+      at or below), resolved as sRGB (averaged in linear light) into a
+      typeless texture and copied to the back buffer. 238 fps in
+      `drive preview` with it, the same as before (vsync-bound)
+- [ ] Real meshes and materials
+- [x] Triple-screen projection (APE-11, `[display.triple_screen]`, off by
+      default, or `--triple`): the window is split into three columns, each
+      with an off-axis frustum through that monitor's lit area as measured
+      on the rig (lit width, gap between lit areas, eye distance, side
+      angle; screen height from the pixel aspect). Bezels are skipped, not
+      drawn over. Tests: a centred screen reproduces the symmetric
+      projection; each screen's corners land on its viewport corners; a
+      point in the bezel gap is outside both neighbouring frusta; flat rigs
+      span 2 atan((1.5 W + gap) / d). Defaults (27 in 16:9, 18 mm gap,
+      650 mm, 60 deg) give 157 deg across and 29 deg tall (109 deg flat).
+      `span_all_monitors` makes F11 cover every monitor for three separate
+      displays; with Surround/Eyefinity the driver's bezel correction must
+      be off
+- [ ] Re-test on hardware: triple-screen geometry on the real rig (straight
+      lines across the bezels, horizon level across all three)
+- [x] On-screen HUD (APE-11, `tools/drive/src/hud.rs`, `--no-hud`): lap
+      number, current/last/best lap; gear, speed, rpm bar (dash colours),
+      steering bar against the car's lock; clutch/brake/throttle bars; FFB
+      bar against full scale (the FFB thread clamps the command to +-1
+      and then scales it by `ffb_max_output`, so it clips at 1, not at the
+      cap; the console CLIP flag now uses the same point), red while
+      clipping (held 0.5 s so a single clipped step is visible) with the
+      clipped share of the last ~10 s. The rpm bar turns yellow and red at
+      the dash's 5th and 8th shift lights (shared `shift_light_rpm`). Drawn on the centre screen as rectangles with a built-in 5 x 7
+      font (no textures). In `drive preview` the FFB bar shows what the
+      configured wheel would get; nothing is sent to a device
+- [x] `drive preview --shots DIR`: PNG screenshots (cockpit at 40 %, chase
+      at 90 % of the run) read back from the presented frame
+- [x] Measure input-to-photon latency (APE-12): each physics snapshot
+      carries its input stamp; the render thread logs it per present, and
+      DXGI's frame statistics (present count, vblank QPC time) say at which
+      vblank each frame was shown. Found and fixed: the render loop took
+      the snapshot *before* blocking on the latency waitable, so every
+      frame drew state a refresh old. Now `Renderer::wait_for_frame` comes
+      first. `drive preview` at 240 Hz windowed: input -> present 4.98 ->
+      1.31 ms p50 (p99 5.95 -> 2.03), input -> vblank 8.77 -> 5.04 ms p50
+      (p99 9.77 -> 5.90), present -> vblank 3.7 ms. Targets: input ->
+      present p50 <= 3, p99 <= 6 ms; input -> vblank p50 <= 3 ms + 1
+      refresh, p99 <= 3 ms + 2 refreshes
+- [ ] Re-test on hardware: input -> vblank on the rig's monitors (windowed
+      and F11, single and triple), then vblank -> photon (scanout and the
+      monitor's processing) with a camera or photodiode
 
 ## Phase 4: Track surface
 - [x] `apex_core::surface::Surface`: ground height, normal and material under

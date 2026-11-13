@@ -1,7 +1,8 @@
 //! Car definition files.
 
+use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::suspension::AxleGeometry;
-use crate::drivetrain::{ClutchParams, DrivetrainParams, EngineParams, GearboxParams};
+use crate::drivetrain::{ClutchParams, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
 use apex_tire::Tire;
 use serde::Deserialize;
@@ -21,6 +22,10 @@ pub struct CarParams {
     pub engine: EngineParams,
     pub clutch: ClutchParams,
     pub gearbox: GearboxParams,
+    pub driveline: DrivelineParams,
+    /// Limited-slip differential; absent = open differential.
+    #[serde(default)]
+    pub lsd: Option<LsdParams>,
     pub aero: AeroParams,
 }
 
@@ -85,7 +90,25 @@ pub struct SteeringParams {
     pub ratio: f64,
     pub max_wheel_angle_deg: f64,
     pub ackermann: f64,
+    /// Kingpin geometry, see [`crate::steering`]. Trail and scrub radius are
+    /// measured at the ground [m]; positive scrub = axis meets the ground
+    /// inboard of the contact patch.
     pub mechanical_trail: f64,
+    pub caster_deg: f64,
+    pub kpi_deg: f64,
+    pub scrub_radius: f64,
+    pub column: ColumnParams,
+}
+
+impl SteeringParams {
+    pub fn kingpin(&self) -> KingpinGeometry {
+        KingpinGeometry {
+            caster: self.caster_deg.to_radians(),
+            kpi: self.kpi_deg.to_radians(),
+            trail: self.mechanical_trail,
+            scrub: self.scrub_radius,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -138,11 +161,18 @@ impl CarDefinition {
 
 impl CarParams {
     pub fn drivetrain(&self) -> DrivetrainParams {
-        DrivetrainParams { engine: self.engine.clone(), clutch: self.clutch.clone(), gearbox: self.gearbox.clone() }
+        DrivetrainParams {
+            engine: self.engine.clone(),
+            clutch: self.clutch.clone(),
+            gearbox: self.gearbox.clone(),
+            driveline: self.driveline.clone(),
+            lsd: self.lsd.clone(),
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
+        self.steering.column.validate()?;
         let m = &self.mass;
         let checks = [
             (m.mass > 0.0, "mass.mass must be > 0"),
@@ -170,6 +200,10 @@ impl CarParams {
             ),
             (self.steering.ratio > 0.0, "steering.ratio must be > 0"),
             ((0.0..=1.0).contains(&self.steering.ackermann), "steering.ackermann must be in [0, 1]"),
+            (
+                self.steering.caster_deg.abs() < 30.0 && self.steering.kpi_deg.abs() < 30.0,
+                "steering.caster_deg and kpi_deg must be within +-30",
+            ),
             ((0.0..=1.0).contains(&self.brakes.front_bias), "brakes.front_bias must be in [0, 1]"),
         ];
         match checks.iter().find(|(ok, _)| !ok) {

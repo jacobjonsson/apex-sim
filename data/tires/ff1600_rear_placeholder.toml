@@ -1,11 +1,16 @@
-# PLACEHOLDER tire: Formula Ford 1600-class REAR tire (wider: more load capacity
-# and cornering stiffness than the front, which is what keeps a rear-biased car
-# from oversteering). Derived from the front placeholder; not measured.
+# Formula Ford 1600 REAR tire: size from the class rules, Magic Formula
+# coefficients still ESTIMATES.
 #
-# These coefficients are hand-picked to be *plausible*, NOT fitted to any
-# measurement. They exist so the model and tooling can be developed and
-# tested. Replace with fitted data (published .tir sets or our own fits)
-# before judging handling.
+# Size [reg]: Avon 7.0/22.0-13 (Kent FF1600 technical regulations, Appendix C;
+# Dunlop's approved rear is 170-575 13) on a 13 x 5.5 in steel wheel. 22.0 in
+# overall diameter -> unloaded radius 0.2794 m. One inch wider and taller than
+# the front, which is why it carries more load and cornering stiffness here.
+#
+# No fitted Magic Formula set for an FF1600 tire (Avon ACB10 / Dunlop CR-series
+# cross-ply) is publicly available; see docs/VALIDATION.md for what was
+# searched. The coefficients below are hand-picked to be *plausible*, NOT
+# fitted to any measurement. Replace them with a fit (TTC-style flat-track or
+# trailer data) before judging handling against the real car.
 #
 # Target characteristics at nominal load:
 #   peak lateral mu ~1.40 at ~6-7 deg slip angle
@@ -15,8 +20,8 @@
 #
 # Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
 
-nominal_load = 2000.0 # N (wider tire: rated for more load than the front)
-unloaded_radius = 0.270 # m (13" rim, taller rear tire)
+nominal_load = 2000.0 # N, reference load of the coefficients [est] (static rear corner ~1470 N at 500 kg)
+unloaded_radius = 0.2794 # m [reg] 7.0/22.0-13: 22.0 in / 2
 
 [structure]
 vertical_stiffness = 180000.0             # N/m
@@ -73,7 +78,7 @@ qbz5 = 0.0
 qbz9 = 10.0   # residual moment stiffness
 qbz10 = 0.0
 qcz1 = 1.2    # trail curve shape
-qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.265 m = 26.5 mm)
+qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.2794 m = 27.9 mm)
 qdz2 = -0.035 # trail grows sub-linearly with load (contact length)
 qdz3 = 0.0
 qdz4 = 0.0

@@ -27,6 +27,7 @@ pub mod keys {
     pub const R: u32 = 0x52;
     pub const UP: u32 = 0x26;
     pub const DOWN: u32 = 0x28;
+    pub const SPACE: u32 = 0x20;
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -62,6 +63,7 @@ pub struct Window {
     hwnd: HWND,
     windowed_rect: RECT,
     fullscreen: bool,
+    span_all_monitors: bool,
 }
 
 impl Window {
@@ -100,7 +102,7 @@ impl Window {
                 Some(instance.into()),
                 None,
             )?;
-            Ok(Self { hwnd, windowed_rect: RECT::default(), fullscreen: false })
+            Ok(Self { hwnd, windowed_rect: RECT::default(), fullscreen: false, span_all_monitors: false })
         }
     }
 
@@ -139,8 +141,16 @@ impl Window {
         KEYS.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default()
     }
 
+    /// Make fullscreen cover the whole virtual desktop (every monitor)
+    /// instead of the window's current monitor: triple screens that are not
+    /// combined into one display by the graphics driver.
+    pub fn set_fullscreen_spans_all_monitors(&mut self, span: bool) {
+        self.span_all_monitors = span;
+    }
+
     /// Switch between a normal window and borderless fullscreen on the
-    /// current monitor.
+    /// current monitor (or across all of them, see
+    /// `set_fullscreen_spans_all_monitors`).
     pub fn toggle_fullscreen(&mut self) -> Result<()> {
         // SAFETY: plain window-style/position calls on our own window.
         unsafe {
@@ -150,10 +160,15 @@ impl Window {
                 SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED)?;
             } else {
                 GetWindowRect(self.hwnd, &mut self.windowed_rect)?;
-                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(monitor, &mut mi);
-                let r = mi.rcMonitor;
+                let r = if self.span_all_monitors {
+                    let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+                    RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+                } else {
+                    let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let _ = GetMonitorInfoW(monitor, &mut mi);
+                    mi.rcMonitor
+                };
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
                 SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED)?;
             }

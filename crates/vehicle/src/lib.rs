@@ -1,14 +1,18 @@
 //! Vehicle dynamics.
 //!
 //! Built bottom-up: the wheel (spin dynamics + transient tire), the drivetrain
-//! (engine, clutch, gearbox, open diff), the suspension kinematics, then the
+//! (engine, clutch, gearbox, compliant driveline, differential), the suspension kinematics, the
+//! steering (kingpin geometry, column), then the
 //! car (6-DOF chassis on four corners, each with its own unsprung mass).
+//! `validation` runs the standard manoeuvres against targets for the class.
 
 pub mod car;
 pub mod drivetrain;
 pub mod params;
 pub mod quarter_car;
+pub mod steering;
 pub mod suspension;
+pub mod validation;
 pub mod wheel;
 
 pub use car::{Car, CarOutput, Controls, CornerOutput};

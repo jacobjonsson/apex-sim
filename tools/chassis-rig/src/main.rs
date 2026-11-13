@@ -15,11 +15,18 @@
 //!                    and whether steering torque peaks before grip does
 //!   braking.csv      30 m/s, full brakes to a stop
 //!   acceleration.csv standing start, full throttle, upshifts at 6500 rpm
+//!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s, driveline
+//!                    torque ringing (shunt) and how fast the tires damp it
+//!
+//! Ends with the validation table (`apex_vehicle::validation`): each target,
+//! its band and basis (reg = class rules, pub = published, est = our
+//! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
 
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
 use apex_core::telemetry::{Channel, Recorder};
 use apex_vehicle::car::{FL, FR, RL, RR};
+use apex_vehicle::validation::{self, FF1600_TARGETS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
 use std::error::Error;
 use std::fs::{self, File};
@@ -55,9 +62,42 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     save(&step_steer(Car::new(def.clone())), out_dir, "step_steer.csv")?;
     save(&ramp_steer(Car::new(def.clone())), out_dir, "ramp_steer.csv")?;
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
-    save(&acceleration(Car::new(def)), out_dir, "acceleration.csv")?;
+    save(&acceleration(Car::new(def.clone())), out_dir, "acceleration.csv")?;
+    save(&driveline(&def), out_dir, "shunt.csv")?;
 
     println!("\nwrote CSVs to {}", out_dir.display());
+    validate(&def)
+}
+
+/// Prints the validation table; an error if any target fails.
+fn validate(def: &CarDefinition) -> Result<(), Box<dyn Error>> {
+    let m = validation::measure(def);
+    println!("\nvalidation (FF1600 targets; sources in docs/VALIDATION.md):");
+    let mut failed = 0;
+    for (t, v, ok) in validation::check(FF1600_TARGETS, &m) {
+        failed += usize::from(!ok);
+        println!(
+            "  {:<42} {v:>8.2} {:<6} [{:>6.2}, {:>6.2}] {}  {}",
+            t.name,
+            t.unit,
+            t.min,
+            t.max,
+            t.basis.label(),
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+    let (r, s) = (&m.ramp, &m.step);
+    println!(
+        "  peak power at {:.0} rpm; steering torque {:.1} N m at 0.5 g, {:.1} N m at 1.0 g, peak {:.1} N m at {:.2} g (grip {:.2} g); step steer {:.1} N m",
+        m.peak_power_rpm, r.torque_at_half_g, r.torque_at_1g, r.torque_peak, r.torque_peak_ay, r.max_ay, s.torque
+    );
+    println!(
+        "  braking 100-0: {:.2} s; step steer yaw rate {:.1} deg/s (neutral {:.1})",
+        m.braking.time, s.yaw_rate, s.neutral_yaw_rate
+    );
+    if failed > 0 {
+        return Err(format!("{failed} validation target(s) failed").into());
+    }
     Ok(())
 }
 
@@ -373,16 +413,20 @@ fn skidpad(mut car: Car) -> Recorder {
             axle.roll_centre_height * 1e3
         );
     }
-    // Outer front camber relative to the ground: static + gain x travel,
-    // less body roll (ISO: positive leans the top to the left).
+    // Outer front camber relative to the ground: static + gain x travel +
+    // the camber from steering about the tilted kingpin, less body roll
+    // (ISO: positive leans the top to the left).
     let g = p.front.geometry(p.geometry.track_front);
-    let predicted = -p.front.static_camber_deg.to_radians() - g.camber_gain() * c[FR].travel - roll;
+    let static_camber = -p.front.static_camber_deg.to_radians();
+    let steer_camber = car.kingpin(FR).map_or(0.0, |k| k.steer(k.solve(c[FR].steer_angle).0).camber - static_camber);
+    let predicted = static_camber - g.camber_gain() * c[FR].travel + steer_camber - roll;
     println!(
-        "  outer front: {:+.1} mm travel, camber {:+.2} deg ISO vs {:+.2} predicted (static {:+.2})",
+        "  outer front: {:+.1} mm travel, camber {:+.2} deg ISO vs {:+.2} predicted (static {:+.2}, steering {:+.2})",
         c[FR].travel * 1e3,
         c[FR].camber.to_degrees(),
         predicted.to_degrees(),
-        rest.corners[FR].camber.to_degrees()
+        rest.corners[FR].camber.to_degrees(),
+        steer_camber.to_degrees()
     );
     rec
 }
@@ -434,4 +478,155 @@ fn anti_pitch(def: &CarDefinition) {
         out.corners[RL].travel * 1e3
     );
     println!("  (geometry: the textbook figure, which leaves out the unsprung masses' own inertia)\n");
+}
+
+/// Tip-in from steady part throttle in `gear` at `speed`: the shaft torque
+/// rings at the shunt frequency. Returns the shaft-torque trace after the
+/// step and the dt.
+fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f64) {
+    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let mut car = Car::new(def.clone());
+    car.set_speed(speed);
+    assert_eq!(car.drivetrain().gear(), gear, "set_speed picks the gear for this speed");
+    car.set_lever(Some(gear));
+    let mut shaft = Vec::new();
+    let mut accel = Vec::new();
+    let mut t = 0.0;
+    while t < 4.0 {
+        // Hold the speed at part throttle, then floor it.
+        let throttle = if t < 3.0 { hold_speed(&car, speed).0.min(0.3) } else { 1.0 };
+        let out = car.step(&Controls { throttle, clutch: Some(0.0), ..Default::default() }, dt);
+        if t >= 3.0 - 0.1 {
+            shaft.push(out.drivetrain.shaft_torque);
+            accel.push(out.acceleration.x / GRAVITY);
+        }
+        t += dt;
+    }
+    (shaft, accel, dt)
+}
+
+/// Ringing after a step: frequency from the first two peaks [Hz], overshoot
+/// of the first peak over the value 0.4-0.6 s after the step, and the time
+/// to settle within 5 % of that value [s].
+fn ringing(trace: &[f64], dt: f64) -> (f64, f64, f64) {
+    let window = &trace[(0.4 / dt) as usize..(0.6 / dt) as usize];
+    let settled = window.iter().sum::<f64>() / window.len() as f64;
+    let peaks: Vec<usize> = (1..(0.6 / dt) as usize).filter(|&i| trace[i] > trace[i - 1] && trace[i] >= trace[i + 1]).collect();
+    let freq = if peaks.len() >= 2 { 1.0 / ((peaks[1] - peaks[0]) as f64 * dt) } else { f64::NAN };
+    let overshoot = peaks.first().map_or(0.0, |&i| trace[i] / settled - 1.0);
+    let last_out = (0..(0.6 / dt) as usize).rev().find(|&i| (trace[i] - settled).abs() > 0.05 * settled.abs()).unwrap_or(0);
+    (freq, overshoot, last_out as f64 * dt)
+}
+
+fn driveline(def: &CarDefinition) -> Recorder {
+    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let p = def.params.drivetrain();
+    let d = &p.driveline;
+    println!("
+driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 100.0, if p.lsd.is_some() { ", LSD" } else { ", open diff" });
+    let mut rec = Recorder::new(vec![
+        Channel::new("time", "s"),
+        Channel::new("shaft_torque", "N m"),
+        Channel::new("long_accel", "g"),
+    ]);
+    for (gear, speed) in [(2, 17.0), (3, 24.0)] {
+        let (shaft, accel, h) = tip_in(def, gear, speed);
+        let skip = (0.1 / h) as usize;
+        let (f, overshoot, settle) = ringing(&shaft[skip..], h);
+        let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
+        let g = p.overall_ratio(gear);
+        let held = (d.stiffness / (p.engine.inertia * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        println!(
+            "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
+            speed * 3.6,
+            overshoot * 100.0,
+            accel_overshoot * 100.0,
+            settle,
+        );
+        if gear == 2 {
+            for (i, (s, a)) in shaft.iter().zip(&accel).enumerate() {
+                rec.record(&[i as f64 * h - 0.1, *s, *a]);
+            }
+        }
+    }
+
+    // Standing start on the clutch pedal (H-pattern): hold 4000 rpm, drop
+    // the pedal through the bite over 0.3 s, full throttle, no upshift.
+    let mut car = Car::new(def.clone());
+    car.set_lever(Some(1));
+    let (mut t, mut peak_kappa, mut min_rpm, mut t50): (f64, f64, f64, Option<f64>) = (0.0, 0.0, f64::MAX, None);
+    let mut released: Option<f64> = None;
+    while t < 6.0 && t50.is_none() {
+        let rpm = car.drivetrain().rpm();
+        let (throttle, pedal) = match released {
+            None => ((0.002 * (4000.0 - rpm)).clamp(0.0, 1.0), 1.0),
+            Some(t0) => (1.0, (1.0 - (t - t0) / 0.3).max(0.0)),
+        };
+        if released.is_none() && t > 1.0 {
+            released = Some(t);
+        }
+        let out = car.step(&Controls { throttle, clutch: Some(pedal), ..Default::default() }, dt);
+        if released.is_some() {
+            peak_kappa = peak_kappa.max(out.corners[RL].wheel.slip_ratio);
+            min_rpm = min_rpm.min(out.drivetrain.rpm);
+        }
+        if car.body_velocity().x >= 50.0 / 3.6 {
+            t50 = released.map(|t0| t - t0);
+        }
+        t += dt;
+    }
+    println!(
+        "  clutch-pedal start at 4000 rpm: 0-50 km/h {}, rpm dips to {min_rpm:.0}, peak rear slip ratio {peak_kappa:.2}",
+        t50.map_or("not reached".into(), |t| format!("{t:.2} s")),
+    );
+
+    // Clutch dump at 6500 rpm: deep wheelspin, the force follows the true slip.
+    let mut car = Car::new(def.clone());
+    car.set_lever(Some(1));
+    let mut t = 0.0;
+    let mut peak_kappa: f64 = 0.0;
+    let mut kmh_1s = 0.0;
+    while t < 2.0 {
+        let rpm = car.drivetrain().rpm();
+        let dumped = t >= 1.0;
+        let throttle = if dumped { 1.0 } else { (0.002 * (6500.0 - rpm)).clamp(0.0, 1.0) };
+        let out = car.step(&Controls { throttle, clutch: Some(if dumped { 0.0 } else { 1.0 }), ..Default::default() }, dt);
+        if dumped {
+            peak_kappa = peak_kappa.max(out.corners[RL].wheel.slip_ratio);
+        }
+        t += dt;
+        if (t - 2.0).abs() < dt / 2.0 {
+            kmh_1s = car.body_velocity().x * 3.6;
+        }
+    }
+    println!("  clutch dump at 6500 rpm: peak rear slip ratio {peak_kappa:.1}, {kmh_1s:.0} km/h after 1 s");
+
+    // Reverse: from rest, sequential down twice (1 -> N -> R), part throttle.
+    let mut car = Car::new(def.clone());
+    let mut t = 0.0;
+    while t < 4.0 {
+        if t < 0.5 {
+            car.shift_down();
+        }
+        car.step(&Controls { throttle: if t > 0.5 { 0.3 } else { 0.0 }, ..Default::default() }, dt);
+        t += dt;
+    }
+    println!("  reverse (gear {}): {:.1} km/h after 3.5 s at 30% throttle", car.drivetrain().gear(), car.body_velocity().x * 3.6);
+
+    // Losses at speed.
+    let mut car = Car::new(def.clone());
+    car.set_speed(50.0);
+    let mut out = CarOutput::default();
+    for _ in 0..3000 {
+        let (throttle, brake) = hold_speed(&car, 50.0);
+        out = car.step(&Controls { throttle, brake, ..Default::default() }, dt);
+    }
+    let engine_power = out.drivetrain.clutch_torque * out.drivetrain.rpm * std::f64::consts::TAU / 60.0;
+    println!(
+        "  cruising at 180 km/h: gearbox loses {:.1} kW of {:.1} kW ({:.1}%)",
+        out.drivetrain.loss_power / 1e3,
+        engine_power / 1e3,
+        100.0 * out.drivetrain.loss_power / engine_power
+    );
+    rec
 }

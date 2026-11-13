@@ -19,7 +19,11 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::Renderer;
+pub use d3d12::{PresentTiming, RenderOptions, Renderer, Screenshot};
+mod overlay;
+mod png;
+pub use overlay::{Overlay, OverlayRect};
+pub use png::encode_png;
 
 use apex_core::math::{Quat, Vec3};
 
@@ -70,10 +74,148 @@ pub struct Scene<'a> {
     pub boxes: &'a [BoxInstance],
     /// Ground beyond any static mesh: grey paving (proving ground) or grass.
     pub paved_ground: bool,
+    /// Physical screens the window is split into, left to right, in equal
+    /// columns, each with its own off-axis frustum. Empty: one symmetric
+    /// view over the whole window with `camera.vertical_fov`.
+    pub screens: &'a [ScreenRect],
+    /// 2D overlay (HUD) drawn last, in window pixels.
+    pub overlay: &'a Overlay,
+}
+
+/// The lit area of a physical screen, in the camera frame (x forward, y
+/// left, z up) with the eye at the origin [m].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenRect {
+    pub center: Vec3,
+    /// Unit vector towards the screen's right-hand edge, as the viewer sees it.
+    pub right: Vec3,
+    /// Unit vector towards the screen's top edge.
+    pub up: Vec3,
+    pub half_width: f64,
+    pub half_height: f64,
+}
+
+impl ScreenRect {
+    /// Unit normal pointing from the screen towards the eye.
+    pub fn normal(&self) -> Vec3 {
+        self.right.cross(self.up)
+    }
+
+    /// Distance from the eye to the screen's plane [m].
+    pub fn eye_distance(&self) -> f64 {
+        -self.normal().dot(self.center)
+    }
+
+    /// Where the ray from the eye through `p` (camera frame) meets this
+    /// screen, in normalised device coordinates: -1..1 across the lit area,
+    /// +y up. None when `p` is not in front of the screen's plane.
+    pub fn ndc(&self, p: Vec3) -> Option<(f64, f64)> {
+        let depth = -self.normal().dot(p);
+        if depth <= 0.0 {
+            return None;
+        }
+        let hit = p * (self.eye_distance() / depth) - self.center;
+        Some((hit.dot(self.right) / self.half_width, hit.dot(self.up) / self.half_height))
+    }
+}
+
+/// Three monitors around the driver: the centre one square to the line of
+/// sight, the side ones hinged at the middle of the bezel gap and turned
+/// towards the driver. Distances are measured on the real rig.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TripleScreen {
+    /// Width of each screen's lit area [m].
+    pub screen_width: f64,
+    /// Gap between the lit areas of neighbouring screens (both bezels) [m].
+    pub bezel: f64,
+    /// Eye to the centre screen, along the line of sight [m].
+    pub distance: f64,
+    /// Angle of each side screen to the centre screen's plane: 0 = flat
+    /// (all three in one plane), larger = wrapped around the driver [rad].
+    pub side_angle: f64,
+}
+
+impl TripleScreen {
+    /// The three screens, left to right as the driver sees them. `aspect`
+    /// is one screen's width over height (from its pixels: square pixels).
+    pub fn screens(&self, aspect: f64) -> [ScreenRect; 3] {
+        let hw = 0.5 * self.screen_width;
+        let centre = ScreenRect {
+            center: Vec3::new(self.distance, 0.0, 0.0),
+            right: -Vec3::Y,
+            up: Vec3::Z,
+            half_width: hw,
+            half_height: hw / aspect,
+        };
+        let (s, c) = self.side_angle.sin_cos();
+        let hinge = hw + 0.5 * self.bezel;
+        // From each hinge, away from the centre screen and back towards the
+        // driver; the lit area starts half a bezel gap past the hinge, so
+        // the picture skips what the bezels hide.
+        let along = 0.5 * self.bezel + hw;
+        let right_dir = Vec3::new(-s, -c, 0.0);
+        let left_dir = Vec3::new(-s, c, 0.0);
+        let right = ScreenRect { center: Vec3::new(self.distance, -hinge, 0.0) + right_dir * along, right: right_dir, ..centre };
+        let left = ScreenRect { center: Vec3::new(self.distance, hinge, 0.0) + left_dir * along, right: -left_dir, ..centre };
+        [left, centre, right]
+    }
+
+    /// Horizontal angle the three lit areas span, edge to edge [rad].
+    pub fn horizontal_fov(&self, aspect: f64) -> f64 {
+        let [left, _, _] = self.screens(aspect);
+        let edge = left.center - left.right * left.half_width;
+        2.0 * edge.y.atan2(edge.x)
+    }
 }
 
 /// Row-major 4x4 matrix for the GPU, column-vector convention (p' = M p).
 type Mat4 = [f32; 16];
+
+/// Vertex of the shared box/quad geometry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Vertex {
+    pos: [f32; 3],
+    nrm: [f32; 3],
+}
+
+/// Unit cube (24 vertices, flat normals) followed by a unit quad in the
+/// z = 0 plane (4 vertices, +z normal). Every triangle runs counter-clockwise
+/// seen from outside (from the side its normal points to); the projections
+/// do not mirror, so it stays counter-clockwise on screen, which the
+/// pipelines declare as the front face (`FrontCounterClockwise`).
+fn geometry() -> (Vec<Vertex>, Vec<u16>) {
+    // (normal, u, v) with u x v = normal, so corners run counter-clockwise
+    // seen from outside.
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut vertices = Vec::with_capacity(28);
+    let mut indices = Vec::with_capacity(42);
+    for (n, u, v) in faces {
+        let base = vertices.len() as u16;
+        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let pos = [0, 1, 2].map(|k| 0.5 * (n[k] + su * u[k] + sv * v[k]));
+            vertices.push(Vertex { pos, nrm: n });
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        vertices.push(Vertex { pos: [x, y, 0.0], nrm: [0.0, 0.0, 1.0] });
+    }
+    indices.extend([0u16, 1, 2, 0, 2, 3]);
+    (vertices, indices)
+}
+
+/// Index ranges inside the shared index buffer.
+const CUBE_INDICES: u32 = 36;
+const CUBE_VERTICES: i32 = 24;
+const QUAD_INDICES: u32 = 6;
 
 /// Object-to-camera-relative-world matrix for a box.
 fn box_world(b: &BoxInstance, camera: Vec3) -> Mat4 {
@@ -108,10 +250,12 @@ fn mesh_world(origin: Vec3, camera: Vec3) -> Mat4 {
     m
 }
 
+/// Near plane distance [m]: reverse-Z, so the far plane is at infinity.
+const NEAR: f64 = 0.05;
+
 /// Camera-relative world to clip space: reverse-Z, infinite far plane,
 /// D3D's left-handed view space (x right, y up, z into the screen).
 fn view_projection(cam: &Camera, aspect: f64) -> Mat4 {
-    const NEAR: f64 = 0.05;
     let f = 1.0 / (0.5 * cam.vertical_fov).tan();
     let fwd = cam.orientation.rotate(Vec3::X);
     let left = cam.orientation.rotate(Vec3::Y);
@@ -126,9 +270,61 @@ fn view_projection(cam: &Camera, aspect: f64) -> Mat4 {
     ]
 }
 
+/// Camera-relative world to clip space for one physical screen: the off-axis
+/// ("generalised perspective") frustum from the eye through the screen's lit
+/// area, reverse-Z with an infinite far plane. Depth is measured along the
+/// screen's normal, so each screen's near plane is parallel to it.
+fn screen_projection(cam: &Camera, screen: &ScreenRect) -> Mat4 {
+    let q = cam.orientation;
+    let d = screen.eye_distance();
+    let (cr, cu) = (screen.right.dot(screen.center), screen.up.dot(screen.center));
+    let r = q.rotate(screen.right);
+    let u = q.rotate(screen.up);
+    let f = -q.rotate(screen.normal());
+    let x = (r * d - f * cr) / screen.half_width;
+    let y = (u * d - f * cu) / screen.half_height;
+    [
+        x.x as f32, x.y as f32, x.z as f32, 0.0,
+        y.x as f32, y.y as f32, y.z as f32, 0.0,
+        0.0, 0.0, 0.0, NEAR as f32,
+        f.x as f32, f.y as f32, f.z as f32, 0.0,
+    ]
+}
+
+/// The views of a scene in a `width` x `height` pixel window, left to right:
+/// (viewport x, viewport width, view-projection).
+fn views(scene: &Scene, width: u32, height: u32) -> Vec<(u32, u32, Mat4)> {
+    if scene.screens.is_empty() {
+        return vec![(0, width, view_projection(&scene.camera, f64::from(width) / f64::from(height)))];
+    }
+    let n = scene.screens.len() as u32;
+    (0..n)
+        .zip(scene.screens)
+        .map(|(i, s)| {
+            let (x0, x1) = (width * i / n, width * (i + 1) / n);
+            (x0, x1 - x0, screen_projection(&scene.camera, s))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// True if triangle `tri` (camera-relative world) is front-facing under
+    /// `vp` with the pipelines' `FrontCounterClockwise = true`: counter-
+    /// clockwise as seen on screen (the sense D3D means: what the viewer
+    /// sees, not the sign in y-down pixel coordinates).
+    fn front_facing(vp: &Mat4, tri: [[f64; 3]; 3]) -> bool {
+        let ndc = tri.map(|p| {
+            let c = apply(vp, p);
+            [c[0] / c[3], c[1] / c[3]]
+        });
+        // Signed area with NDC y up (as on screen): positive is
+        // counter-clockwise.
+        let area = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1]) - (ndc[2][0] - ndc[0][0]) * (ndc[1][1] - ndc[0][1]);
+        area > 0.0
+    }
 
     fn apply(m: &Mat4, p: [f64; 3]) -> [f64; 4] {
         let v = [p[0], p[1], p[2], 1.0];
@@ -166,5 +362,161 @@ mod tests {
         // Local +x half-extent (1 m after scaling) rotates onto world +y.
         let p = apply(&m, [0.5, 0.0, 0.0]);
         assert!((p[0] - 0.0).abs() < 1e-6 && (p[1] - 6.0).abs() < 1e-6 && (p[2] - 1.0).abs() < 1e-6, "{p:?}");
+    }
+
+    /// Back-face culling is only safe if every triangle facing the eye is
+    /// front-facing and every one facing away is not, for any camera pose and
+    /// both kinds of projection (symmetric, off-axis side screen).
+    #[test]
+    fn box_faces_towards_the_eye_are_front_facing() {
+        let (vertices, indices) = geometry();
+        let b = BoxInstance {
+            center: Vec3::new(8.0, -1.0, 0.5),
+            orientation: Quat::from_axis_angle(Vec3::new(0.3, 0.2, 1.0).try_normalize().unwrap(), 0.7),
+            size: Vec3::new(2.0, 1.0, 1.5),
+            color: [1.0; 3],
+        };
+        let side = TripleScreen { screen_width: 0.6, bezel: 0.02, distance: 0.7, side_angle: 1.0 }.screens(16.0 / 9.0)[2];
+        let mut checked = (0, 0);
+        for (eye, yaw, pitch) in [
+            (Vec3::ZERO, -0.1, 0.0),
+            (Vec3::new(4.0, 3.0, 3.0), -0.5, 0.4),
+            (Vec3::new(14.0, 2.0, 1.0), 2.8, 0.0),
+            (Vec3::new(8.0, -1.0, 6.0), 0.0, 1.4),
+        ] {
+            let orientation = Quat::from_axis_angle(Vec3::Z, yaw) * Quat::from_axis_angle(Vec3::Y, pitch);
+            let cam = Camera { position: eye, orientation, vertical_fov: 1.0 };
+            let world = box_world(&b, eye);
+            for vp in [view_projection(&cam, 16.0 / 9.0), screen_projection(&cam, &side)] {
+                for tri in indices[..CUBE_INDICES as usize].chunks(3) {
+                    let p = [0, 1, 2].map(|k| {
+                        let w = apply(&world, vertices[tri[k] as usize].pos.map(f64::from));
+                        [w[0], w[1], w[2]]
+                    });
+                    if p.iter().any(|&q| apply(&vp, q)[3] <= 0.0) {
+                        continue; // behind the eye: clipped anyway
+                    }
+                    let n = vertices[tri[0] as usize].nrm.map(f64::from);
+                    let n = b.orientation.rotate(Vec3::new(n[0], n[1], n[2]));
+                    let to_eye = -Vec3::new(p[0][0], p[0][1], p[0][2]);
+                    let facing = n.dot(to_eye) > 0.0;
+                    assert_eq!(front_facing(&vp, p), facing, "eye {eye:?}");
+                    if facing {
+                        checked.0 += 1;
+                    } else {
+                        checked.1 += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked.0 > 10 && checked.1 > 10, "{checked:?}");
+    }
+
+    #[test]
+    fn ground_quad_is_front_facing_from_above() {
+        let (vertices, indices) = geometry();
+        let cam = Camera { position: Vec3::ZERO, orientation: Quat::from_axis_angle(Vec3::Y, 0.3), vertical_fov: 1.0 };
+        let vp = view_projection(&cam, 1.5);
+        // The quad scaled to 20 m, 1.5 m below the eye, ahead of it.
+        let tri = &indices[CUBE_INDICES as usize..][..3];
+        let p = [0, 1, 2].map(|k| {
+            let v = vertices[CUBE_VERTICES as usize + tri[k] as usize].pos;
+            [f64::from(v[0]) * 3.0 + 10.0, f64::from(v[1]) * 3.0, -1.5]
+        });
+        assert!(front_facing(&vp, p));
+    }
+
+    #[test]
+    fn centred_screen_matches_the_symmetric_projection() {
+        let cam = Camera {
+            position: Vec3::new(5.0, 1.0, 2.0),
+            orientation: Quat::from_axis_angle(Vec3::new(0.1, 0.3, 1.0).try_normalize().unwrap(), 0.9),
+            vertical_fov: 0.8,
+        };
+        let aspect = 16.0 / 9.0;
+        let d = 0.7;
+        let hh = d * (0.5 * cam.vertical_fov).tan();
+        let screen = ScreenRect { center: Vec3::new(d, 0.0, 0.0), right: -Vec3::Y, up: Vec3::Z, half_width: hh * aspect, half_height: hh };
+        let (a, b) = (view_projection(&cam, aspect), screen_projection(&cam, &screen));
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 1e-5, "{a:?}\n{b:?}");
+        }
+    }
+
+    fn rig() -> TripleScreen {
+        // 27 in 16:9 monitors (0.598 m lit width), 18 mm gap, 0.65 m away,
+        // side screens turned in 60 deg.
+        TripleScreen { screen_width: 0.598, bezel: 0.018, distance: 0.65, side_angle: 60f64.to_radians() }
+    }
+
+    #[test]
+    fn triple_screen_edges_land_on_viewport_edges() {
+        let aspect = 16.0 / 9.0;
+        let [left, centre, right] = rig().screens(aspect);
+        let close = |a: Option<(f64, f64)>, b: (f64, f64)| {
+            let tol = if b.0.abs() == 1.0 { 1e-9 } else { 1e-6 }; // matrix in f32
+            let a = a.expect("in front");
+            assert!((a.0 - b.0).abs() < tol && (a.1 - b.1).abs() < tol, "{a:?} vs {b:?}");
+        };
+        for s in [left, centre, right] {
+            assert!((s.normal().length() - 1.0).abs() < 1e-12);
+            assert!(s.eye_distance() > 0.0, "every screen faces the eye");
+            // Corners of each lit area map to the corners of its viewport.
+            close(s.ndc(s.center + s.right * s.half_width + s.up * s.half_height), (1.0, 1.0));
+            close(s.ndc(s.center - s.right * s.half_width - s.up * s.half_height), (-1.0, -1.0));
+            // And the projection matrix agrees with the geometric ray cast.
+            let cam = Camera { position: Vec3::ZERO, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
+            let vp = screen_projection(&cam, &s);
+            let p = s.center * 3.0 + s.right * 0.4 + s.up * 0.1;
+            let c = apply(&vp, [p.x, p.y, p.z]);
+            close(s.ndc(p), (c[0] / c[3], c[1] / c[3]));
+        }
+        // Inner edge of the right screen and right edge of the centre one sit
+        // either side of the bezel gap, which is hidden from both.
+        let inner = right.center - right.right * right.half_width;
+        let centre_edge = centre.center + centre.right * centre.half_width;
+        let gap = (inner + centre_edge) * 0.5;
+        // The gap is measured along the bezels, half each side of the hinge
+        // (the straight chord across the fold is shorter: 0.866 x at 60 deg).
+        let hinge = Vec3::new(0.65, -(0.5 * 0.598 + 0.009), 0.0);
+        assert!(((inner - hinge).length() - 0.009).abs() < 1e-12);
+        assert!(((centre_edge - hinge).length() - 0.009).abs() < 1e-12);
+        assert!(((inner - centre_edge).length() - 0.018 * 30f64.to_radians().cos()).abs() < 1e-12);
+        assert!(centre.ndc(gap).unwrap().0 > 1.0);
+        assert!(right.ndc(gap).unwrap().0 < -1.0);
+        // The left screen mirrors the right one.
+        assert!((left.center.y + right.center.y).abs() < 1e-12 && (left.center.x - right.center.x).abs() < 1e-12);
+        // A point straight ahead is in the centre screen only.
+        assert!(centre.ndc(Vec3::new(50.0, 0.0, 0.0)).unwrap().0.abs() < 1e-12);
+    }
+
+    #[test]
+    fn triple_screen_field_of_view_follows_the_rig() {
+        let aspect = 16.0 / 9.0;
+        // Flat (side angle 0): all three in one plane, edge at 1.5 W + gap.
+        let flat = TripleScreen { side_angle: 0.0, ..rig() };
+        let expected = 2.0 * ((1.5 * 0.598 + 0.018) / 0.65f64).atan();
+        assert!((flat.horizontal_fov(aspect) - expected).abs() < 1e-12);
+        // Wrapping the side screens in widens the view: 109 deg flat, 157
+        // deg at 60 deg (outer edge 0.12 m ahead of the eye, 0.61 m aside).
+        assert!((flat.horizontal_fov(aspect).to_degrees() - 109.2).abs() < 0.1);
+        let fov = rig().horizontal_fov(aspect).to_degrees();
+        assert!((fov - 157.0).abs() < 0.5, "{fov}");
+        // Vertical field of view of the centre screen: 2 atan(h / 2d).
+        let centre = rig().screens(aspect)[1];
+        let vfov = 2.0 * (centre.half_height / 0.65f64).atan();
+        assert!((vfov.to_degrees() - 29.0).abs() < 0.1, "{}", vfov.to_degrees());
+    }
+
+    #[test]
+    fn views_split_the_window_into_columns() {
+        let overlay = Overlay::default();
+        let screens = rig().screens(1.0);
+        let cam = Camera { position: Vec3::ZERO, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
+        let scene = Scene { camera: cam, boxes: &[], paved_ground: false, screens: &screens, overlay: &overlay };
+        let v = views(&scene, 5761, 1080);
+        assert_eq!(v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(0, 1920), (1920, 1920), (3840, 1921)]);
+        let single = Scene { screens: &[], ..scene };
+        assert_eq!(views(&single, 1600, 900).len(), 1);
     }
 }

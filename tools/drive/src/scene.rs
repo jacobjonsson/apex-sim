@@ -5,6 +5,7 @@ use apex_core::math::{Quat, Vec3};
 use apex_render::{BoxInstance, Camera, MeshVertex, StaticMesh};
 use apex_track::Track;
 use apex_vehicle::car::{FL, FR};
+use crate::hud::HudData;
 use apex_vehicle::{Car, CarDefinition, CarOutput};
 use std::f64::consts::TAU;
 
@@ -17,8 +18,13 @@ pub struct Snapshot {
     pub steer: [f64; 2],
     pub rpm: f64,
     /// 0 = neutral / shifting.
-    pub gear: usize,
+    pub gear: i32,
     pub rev_limit: f64,
+    /// Filled in by the physics loop (inputs, FFB and laps live there).
+    pub hud: HudData,
+    /// Latency stamp of the oldest input behind this state
+    /// (`apex_core::latency`), for input-to-photon measurement.
+    pub input_stamp: u64,
 }
 
 impl Snapshot {
@@ -30,6 +36,8 @@ impl Snapshot {
             rpm: out.drivetrain.rpm,
             gear: out.drivetrain.gear,
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
+            hud: HudData::default(),
+            input_stamp: apex_core::latency::NO_STAMP,
         }
     }
 }
@@ -199,8 +207,15 @@ impl CarShape {
     }
 }
 
+/// Engine speed at which dash shift light `i` (0..10, left to right) comes
+/// on: lights 0-3 green, 4-6 yellow, 7-9 red. The HUD's rpm bar uses the
+/// same bands.
+pub fn shift_light_rpm(rev_limit: f64, i: u32) -> f64 {
+    rev_limit - 2200.0 + 2000.0 * f64::from(i) / 9.0
+}
+
 /// Seven-segment patterns (a b c d e f g) for 0-9; index 10 is "-".
-const SEGMENTS: [[bool; 7]; 11] = [
+const SEGMENTS: [[bool; 7]; 12] = [
     [true, true, true, true, true, true, false],
     [false, true, true, false, false, false, false],
     [true, true, false, true, true, false, true],
@@ -212,6 +227,7 @@ const SEGMENTS: [[bool; 7]; 11] = [
     [true, true, true, true, true, true, true],
     [true, true, true, true, false, true, true],
     [false, false, false, false, false, false, true],
+    [false, false, false, false, true, false, true], // r (reverse)
 ];
 
 const LIGHT_OFF: [f32; 3] = [0.03, 0.03, 0.03];
@@ -229,10 +245,8 @@ impl CarShape {
         let b = |y: f64, z: f64, size: Vec3, color| BoxInstance { center: at(y, z), orientation: q, size, color };
 
         let mut out = vec![b(0.0, 0.67, Vec3::new(0.004, 0.25, 0.115), PANEL)];
-        let shift_light_start = s.rev_limit - 2200.0;
         for i in 0..10 {
-            let threshold = shift_light_start + 2000.0 * f64::from(i) / 9.0;
-            let lit = s.rpm >= threshold || s.rpm >= s.rev_limit - 50.0;
+            let lit = s.rpm >= shift_light_rpm(s.rev_limit, i) || s.rpm >= s.rev_limit - 50.0;
             let color = match (lit, i) {
                 (false, _) => LIGHT_OFF,
                 (true, 0..=3) => [0.05, 0.9, 0.1],
@@ -244,7 +258,11 @@ impl CarShape {
             out.push(b(y, z_lights, Vec3::new(0.006, 0.016, 0.016), color));
         }
 
-        let pattern = SEGMENTS[if s.gear == 0 { 10 } else { s.gear.min(9) }];
+        let pattern = SEGMENTS[match s.gear {
+            0 => 10,
+            g if g < 0 => 11,
+            g => g.min(9) as usize,
+        }];
         let (w, h, t) = (0.026, 0.024, 0.006); // half-height h per stroke
         let horizontal = Vec3::new(0.006, w, t);
         let vertical = Vec3::new(0.006, t, h);

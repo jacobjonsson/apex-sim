@@ -45,10 +45,17 @@ use std::sync::Arc;
 const ROLLING_RESISTANCE_SMOOTHING: f64 = 0.1;
 
 /// Transient slip caps at speed: far past the force peak, where the contact
-/// patch is fully sliding. Known simplification: in deep wheelspin (true
-/// kappa > 1.5) the force is evaluated at 1.5, a few percent off the MF
-/// sliding value.
+/// patch is fully sliding. The carcass deflection stops there, but the force
+/// keeps following the wheel: while the cap holds (the patch slides) and the
+/// wheel is moving, the force is evaluated at the true slip ratio, up to
+/// `MAX_FORCE_SLIP_RATIO`. Evaluating at the cap instead overstated deep
+/// wheelspin: with the rear placeholder tire at 1700 N, Fx is 1647 N at
+/// kappa 1.5 but 1490 N at 10 (first gear at the limiter, 2 m/s) and 1461 N
+/// fully sliding.
 const MAX_SLIP_RATIO: f64 = 1.5;
+/// Beyond this the MF longitudinal force is within ~0.5 % of its sliding
+/// limit; also keeps the combined-slip weighting finite.
+const MAX_FORCE_SLIP_RATIO: f64 = 50.0;
 const MAX_SLIP_ANGLE: f64 = 80.0 * PI / 180.0;
 
 /// At standstill nothing relaxes the carcass, so its deflection must be
@@ -129,7 +136,8 @@ impl Default for WheelInput {
 pub struct WheelOutput {
     /// Contact-patch forces on the vehicle, wheel frame.
     pub forces: TireForces,
-    /// Transient slip ratio kappa' fed to the force model.
+    /// Slip ratio fed to the force model: the transient kappa', or the true
+    /// slip ratio while the patch slides past the cap.
     pub slip_ratio: f64,
     /// Transient slip angle alpha' fed to the force model [rad].
     pub slip_angle: f64,
@@ -234,6 +242,14 @@ impl Wheel {
             let rate_y = elastic_rate(uy_free, self.deflection_y, uy0);
 
             out.slip_ratio = self.deflection_x / sigma_x;
+            if ux_free != self.deflection_x {
+                // Sliding at the cap: follow the true slip (see
+                // MAX_SLIP_RATIO), faded out towards standstill where it is
+                // singular and the friction cap rules.
+                let true_slip = (slip_velocity_x / speed.max(1e-3)).abs().min(MAX_FORCE_SLIP_RATIO);
+                let extra = (true_slip - out.slip_ratio.abs()).max(0.0) * (1.0 - w);
+                out.slip_ratio += extra * out.slip_ratio.signum();
+            }
             out.slip_angle = (self.deflection_y / sigma_y).atan();
             let mut f = tire.mf.forces(&TireInput {
                 fz,
@@ -538,5 +554,32 @@ mod tests {
         }
         let expected = sigma_y / 30.0;
         assert!((t / expected - 1.0).abs() < 0.01, "63% after {t} s, expected {expected} s");
+    }
+
+    #[test]
+    fn deep_wheelspin_force_follows_the_true_slip() {
+        // A rear wheel spun far past the cap at 4 m/s (first gear near the
+        // limiter): the force must be the MF force at the true slip ratio,
+        // not at the 1.5 cap.
+        let tire = Arc::new(Tire::from_toml_str(include_str!("../../../data/tires/ff1600_rear_placeholder.toml")).unwrap());
+        let params = WheelParams::from_toml_str(include_str!("../../../data/wheels/ff1600_rear_placeholder.toml")).unwrap();
+        let mut w = Wheel::new(tire, params);
+        let (fz, vx) = (1700.0, 4.0);
+        w.set_rolling(vx, fz);
+        let mut checked = 0;
+        for _ in 0..3000 {
+            let out = w.step(&WheelInput { fz, vx, drive_torque: 900.0, ..Default::default() }, 1e-3);
+            let true_slip = (w.omega() * out.effective_radius - vx) / vx;
+            // Once the carcass has caught up with the cap (relaxation lag).
+            if out.slip_ratio > MAX_SLIP_RATIO {
+                let expected = w.tire().mf.pure_longitudinal(fz, true_slip.min(MAX_FORCE_SLIP_RATIO), 0.0);
+                assert!((out.forces.fx / expected - 1.0).abs() < 0.01, "kappa {true_slip:.2}: {} vs {expected}", out.forces.fx);
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "never reached deep wheelspin");
+        let at_cap = w.tire().mf.pure_longitudinal(fz, MAX_SLIP_RATIO, 0.0);
+        let sliding = w.tire().mf.pure_longitudinal(fz, MAX_FORCE_SLIP_RATIO, 0.0);
+        assert!(at_cap > 1.1 * sliding, "cap {at_cap} vs sliding {sliding}");
     }
 }

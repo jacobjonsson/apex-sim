@@ -1,5 +1,6 @@
-# PLACEHOLDER: Formula Ford 1600-class front wheel (13x5.5 rim + tire + hub
-# + brake disc). Estimated, not measured.
+# Formula Ford 1600 front wheel: 13 x 5.5 in steel rim [reg: steel, 13 in,
+# max 5.5 in wide] + 6.0/21.0-13 tire + hub + ~10 in brake disc.
+# Inertia and damping are estimates, not measured.
 
 inertia = 0.5 # kg m^2
 

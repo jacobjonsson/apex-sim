@@ -1,0 +1,132 @@
+# Validation: Formula Ford 1600
+
+What the bundled FF1600 (`data/cars/ff1600_placeholder.toml`) is checked
+against, where each number comes from, and what is still missing.
+
+Every value in the car and tire files carries a tag:
+
+- **[reg]** fixed by the class regulations
+- **[pub]** published for a real FF1600 (manufacturer or a secondary listing)
+- **[est]** our estimate. Plausible for the class, **not measured**
+
+The targets live in `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`).
+`cargo test -p apex-vehicle validation` fails when the car leaves a band, and
+`cargo run --release -p apex-chassis-rig` prints the table and exits non-zero
+on a FAIL.
+
+## Sources
+
+| # | Source | Used for |
+|---|--------|----------|
+| S1 | Ford Motor Company, *Formula Ford 1600 Kent Technical Regulations*, published copy 22 Mar 2023 ([PDF via sbf.se](https://www.sbf.se/download/18.3824262719a1556a66b6e8d4/1761564835477/2023-FF1600-KENT-TECHNICAL-PUBLISHED-22.03.2023-1.pdf)) | Art. 10 wheels: 13 in steel, max rim width 5.5 in. Art. 11: max four forward gears plus reverse, ratios and final drive free, open differential only (torque-biasing, limited-slip and locked diffs prohibited), H-pattern gate (sequential-only mechanisms not permitted). Art. 13: min 420 kg without driver, 500 kg with driver. Appendix B: aerofoils prohibited, max width 185 cm. Appendix C: approved tyres Avon 6.0/21.0-13 front (spec 7317), 7.0/22.0-13 rear (spec 7319); Dunlop 160-535 13 front, 170-575 13 rear. Parts list: recommended red line 6800 rpm (steel crank) |
+| S2 | BRSCC, *2023 National Formula Ford 1600 Championship Sporting & Technical Regulations*, 29 Mar 2023 ([PDF](https://brscc.co.uk/wp-content/uploads/2023/03/2023-National-Formula-Ford-Championship-Sporting-and-Technical-Regulations-PUBLISHED-29.03.2023.pdf)) | 5.13: control tyre Avon ACB10. 5.14: min 500 kg with fuel and driver in race kit, 420 kg without driver |
+| S3 | Ford press release on the Kent engine and the Duratec FF engine, 2012 ([mirror](https://ophelia.sdsu.edu:8443/ford/03-03-2012/news-center/press-releases-detail/pr-legendary-kent-formula-ford-engine-31216.html)) | Kent 1600 for Formula Ford: 105 PS |
+| S4 | Ray FF1600 car listing on iracebuddy.com ([page](https://iracebuddy.com/cars/ray-ff1600)) | Wheelbase 96.5 in, front track 60 in, rear track 59 in, 504 kg with an 80 kg driver, 116 hp, Hewland LD200, 10 in discs. **Secondary source** describing the car as modelled in iRacing; treat as a typical modern chassis, not a measurement |
+| S5 | iRacing coaching notes for the Ray FF1600 ([GitHub](https://github.com/leonvanbokhorst/iracing-adaptive-coach/blob/main/cars/car-ray-ff1600.md)) | 116 hp at ~6500 rpm, 0-100 km/h ~6.0 s, ~232 km/h top speed. **Approximate figures from a sim-racing guide: low confidence** |
+| S6 | lapmeta.com Ford F1600 entry ([page](https://lapmeta.com/de/model/412/ford-f1600)) | 115 hp, 0-60 mph 5 s. **Unsourced database: low confidence** |
+| S7 | Motor Sport magazine, June 1985, "The Constructors: 5 Formula Ford 1600 engine builders" ([archive](https://www.motorsportmagazine.com/archive/article/june-1985/29/the-constructors-5-formula-ford-1600-engine-buil/)) | Context only: tuners add about 20 bhp to the standard Kent's 85 bhp, so race Kents sit near 105 bhp |
+
+Chassis dimensions vary between makes and eras. The rules leave wheelbase
+and track free, and a period Alexis was quoted (on an unsourced web page) at
+about 2.32 m wheelbase and 1.37/1.40 m tracks. We model a modern car, so we
+use S4.
+
+## What changed (APE-13)
+
+| Parameter | Before (placeholder) | Now | Tag |
+|-----------|---------------------|-----|-----|
+| Mass with driver | 560 kg | 500 kg | reg (S1, S2) |
+| Roll inertia | 60 kg m^2 | 55 kg m^2 (scaled with mass) | est |
+| Wheelbase | 2.30 m | 2.45 m | pub (S4) |
+| Track front / rear | 1.30 / 1.30 m | 1.52 / 1.50 m | pub (S4) |
+| Front tire radius | 0.265 m | 0.2667 m (6.0/21.0-13) | reg (S1) |
+| Rear tire radius | 0.270 m | 0.2794 m (7.0/22.0-13) | reg (S1) |
+| Rims | "wider rear" | 13 x 5.5 in both ends | reg (S1) |
+| Brake capacity | 2400 N m | 2150 N m (scaled with mass) | est |
+
+Unchanged but now sourced: open differential and H-pattern [reg, S1]; red
+line 6800 rpm [reg, S1]; engine curve peaking at 80 kW (109 PS), between
+Ford's 105 PS (S3) and the 110-116 hp listings (S4-S6); no aero downforce
+[reg, S1].
+
+## Tire data: what was searched, and why the MF coefficients are still estimates
+
+The ticket asks for real Magic Formula coefficients. None could be found:
+
+- **Avon / Dunlop** publish no force-and-moment data for the FF1600 control
+  tires (ACB10 cross-ply), and no `.tir` file for them turned up.
+- **FSAE Tire Test Consortium** (Calspan) data covers 13 in Hoosier/Avon
+  FSAE tires of similar size (e.g. Hoosier 20.5x7.0-13 R25B, close to the
+  7.0/22.0-13 rear). Its licence forbids redistributing the data, and it is a
+  different construction and compound on a sandpaper belt, so even a fit to
+  it would need scaling. Public repositories fitting it (e.g.
+  [quantumllama/tire-modeling](https://github.com/quantumllama/tire-modeling))
+  publish fitting code but no coefficients.
+- Published MF sets (Pacejka's textbook, the Vehicle System Dynamics study of
+  MF fitting by Ortiz et al., 2006) are for passenger-car radials.
+
+So the MF coefficients stay hand-picked **[est]**: peak mu 1.40 lateral and
+1.45 longitudinal at the nominal load, falling 0.04 per extra nominal load,
+peak slip angle 6-7 deg, zero-slip trail 0.10 R0. Only the tire **sizes**
+(and so the radii, gearing and trail length) are now from the rules. To
+finish this, the tires need to be measured or fitted. A flat-track or
+trailer test of an ACB10 front and rear at 3-4 loads, 2-3 cambers and race
+pressures is enough for MF 5.2.
+
+## Validation targets and results
+
+Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-12):
+
+| Target | Band | Basis | Result |
+|--------|------|-------|--------|
+| Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
+| Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
+| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.21 s |
+| Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
+| Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.36 deg/g |
+| Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 64 ms |
+| Step steer yaw rate overshoot | 0-30 % | est | 13 % |
+| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 33.1 m |
+| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.17 g (fronts lock at full pedal) |
+
+**Not validated, for lack of public data:** published skidpad g, step-steer
+response, braking distances and lap times for a real FF1600. Lap records
+exist but only for real circuits, and Apex Park is fictional. Top speed
+(S5's ~232 km/h) depends on gearing, which is free and set per track. Ours
+is club-circuit gearing at about 195 km/h on the limiter.
+
+What would close the gap: a data-logger file (GPS + IMU, e.g. AiM/MoTeC)
+from a real FF1600. Its steady-state cornering g, braking g and 0-100 km/h
+would replace the [est] bands.
+
+## Effect on handling and steering torque (before -> after)
+
+chassis-rig:
+
+- Max lateral 1.31 -> 1.32 g; understeer gradient +0.34 -> +0.36 deg/g.
+  Grip is still set by the (unchanged) tire coefficients
+- Roll gradient 1.28 -> 0.85 deg/g. The wider track and lighter car cut
+  lateral load transfer at the 2 deg skidpad from 1418 N (0.56 g) to 1028 N
+  (0.53 g). It still matches 2 m ay h / t within 0.2 %
+- Step steer: yaw-rate overshoot 20 -> 13 %, rise 60 -> 64 ms. Steady yaw
+  rate is unchanged (24.2 deg/s); the neutral-steer value fell to 30.6 deg/s
+  on the longer wheelbase
+- 0-100 km/h 5.62 -> 5.21 s (11 % lighter); top speed 189 -> 196 km/h
+  (taller rear tire); 30-0 m/s full braking 37.3 -> 38.0 m, the fronts
+  still lock at full pedal
+- Robot lap of Apex Park 1:11.00 -> 1:10.33
+
+Steering torque (what the wheel will feel):
+
+- Ramp steer: peak 10.6 -> 9.3 N m (-12 %), still at 1.17 g, before the
+  1.32 g grip limit, so the lightening that warns of the limit is kept.
+  4.7 N m at 0.5 g and 8.7 N m at 1.0 g
+- Replay of the logged 255 s session (`ffb-replay --variant new`), mean
+  |torque at the wheel| in the 0-2 / 2-10 / 10-30 / 30-60 / 60+ km/h
+  bands: 0.59 / 0.78 / 0.86 / 2.25 / 2.85 -> 0.33 / 0.84 / 0.98 / 2.05 /
+  2.52 N m. That is about 10 % lighter at speed (lighter front axle) and
+  lighter when parked (bore torque 0.52 -> 0.19 N m mean; the replay is
+  open loop, so the parked path differs). Mid speeds are slightly heavier
+- Hands-off at 100 km/h (`ffb-replay hands-off`, column on the FFB thread):
+  settles in 0.79 s (was 1.19 s), 4 swings (was 6), 9.0 deg overshoot (was
+  11.4)

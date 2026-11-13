@@ -2,7 +2,10 @@
 //!
 //! Every subsystem exposes its internals as named, unit-tagged channels so
 //! they can be logged, plotted and compared against real-world data. This is
-//! the in-memory recorder; live streaming and a binary log format come later.
+//! the in-memory recorder; [`stream`] sends rows live to a plotter
+//! (`tools/telemetry-plot`).
+
+pub mod stream;
 
 use std::io::{self, Write};
 

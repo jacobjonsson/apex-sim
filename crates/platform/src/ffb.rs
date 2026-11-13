@@ -20,9 +20,18 @@
 //! Safety policy, applied on the FFB thread so it holds even if physics
 //! hangs or crashes: output is capped at `max_output`, ramped in at start,
 //! and cut to zero if physics stops updating for `stale_timeout`.
+//!
+//! Latency (APE-12): every wheel poll is stamped
+//! ([`ForceFeedback::wheel_position_stamped`]); physics hands the stamp of the
+//! oldest input a torque depends on back with
+//! [`ForceFeedback::set_torque_stamped`], and this thread records input to
+//! write-returned and set to write-returned in histograms
+//! ([`ForceFeedback::latency`]). [`SimulatedWheel`] runs the same thread
+//! against no device, for device-free timing checks.
 
 use crate::dinput::{self, Access, Device, DeviceInfo, DirectInput};
 use crate::timing::{PreciseSleeper, set_current_thread_time_critical};
+use apex_core::latency::{self, Histogram, NO_STAMP, Summary};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,6 +63,9 @@ pub struct FfbConfig {
     pub rate_hz: u32,
     /// Virtual end stop, rendered on this thread (see [`SoftLock`]).
     pub soft_lock: Option<SoftLock>,
+    /// Steering column friction and damping, rendered on this thread (see
+    /// [`ColumnFeel`]).
+    pub column: Option<ColumnFeel>,
 }
 
 impl Default for FfbConfig {
@@ -65,6 +77,7 @@ impl Default for FfbConfig {
             ramp_in: Duration::from_millis(500),
             rate_hz: 1000,
             soft_lock: None,
+            column: None,
         }
     }
 }
@@ -113,6 +126,35 @@ impl SoftLock {
     }
 }
 
+/// Steering column friction and viscous damping: the car's rack and column
+/// losses, in device units.
+///
+/// Rendered here rather than in physics for the same reason as the soft
+/// lock: they depend only on the rim's own motion, and they want the
+/// freshest velocity. Friction especially: it changes sign with velocity,
+/// and with physics' several ms of delay and a 10 ms velocity filter it
+/// lags the rim's reversals and fights it. Both terms only dissipate, so
+/// like the soft lock they stay on when physics stalls.
+///
+/// Units: output fractions, axis units (-1..=1) and axis units/s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnFeel {
+    /// Coulomb friction (output fraction), reached well above `friction_speed`.
+    pub friction: f64,
+    /// Output per axis unit/s.
+    pub damping: f64,
+    /// Speed over which friction builds up (tanh) [axis units/s].
+    pub friction_speed: f64,
+}
+
+impl ColumnFeel {
+    /// Output contribution at wheel speed `vel` (axis units/s).
+    pub fn force(&self, vel: f64) -> f64 {
+        let friction = if self.friction_speed > 0.0 { self.friction * (vel / self.friction_speed).tanh() } else { 0.0 };
+        (-(friction + self.damping * vel)).clamp(-1.0, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FfbStats {
     /// Loop iterations.
@@ -139,6 +181,82 @@ impl fmt::Display for FfbError {
 
 impl std::error::Error for FfbError {}
 
+/// What the FFB thread drives: a DirectInput wheel, or a stand-in.
+pub trait FfbDevice {
+    /// Steering axis (-1..=1) and button mask.
+    fn poll(&mut self) -> Result<(f64, u128), FfbError>;
+    /// Constant force, -1..=1 of the device's maximum.
+    fn set_force(&mut self, fraction: f64) -> Result<(), FfbError>;
+}
+
+impl FfbDevice for Device {
+    fn poll(&mut self) -> Result<(f64, u128), FfbError> {
+        let s = Device::poll(self)?;
+        Ok((s.axes[0], s.button_mask()))
+    }
+    fn set_force(&mut self, fraction: f64) -> Result<(), FfbError> {
+        Ok(Device::set_force(self, fraction)?)
+    }
+}
+
+/// A steering axis value shared with a [`SimulatedWheel`] (set it from the
+/// thread that "turns the wheel").
+#[derive(Debug, Clone, Default)]
+pub struct SimulatedAxis(Arc<AtomicF64>);
+
+impl SimulatedAxis {
+    pub fn set(&self, value: f64) {
+        self.0.store(value);
+    }
+    pub fn get(&self) -> f64 {
+        self.0.load()
+    }
+}
+
+/// No device at all: a wheel whose position is a [`SimulatedAxis`] and whose
+/// force writes block for `write_time`, as the Alpha EVO's do when the value
+/// changes (~1 ms, one USB frame). For device-free latency checks.
+#[derive(Debug)]
+pub struct SimulatedWheel {
+    pub axis: SimulatedAxis,
+    pub write_time: Duration,
+    /// Last force written.
+    pub last_force: SimulatedAxis,
+    sleeper: Option<PreciseSleeper>,
+}
+
+impl SimulatedWheel {
+    /// Create it on the thread that uses it (the sleeper's timer stays there).
+    pub fn new(axis: SimulatedAxis, write_time: Duration) -> Self {
+        Self { axis, write_time, last_force: SimulatedAxis::default(), sleeper: PreciseSleeper::new().ok() }
+    }
+}
+
+impl FfbDevice for SimulatedWheel {
+    fn poll(&mut self) -> Result<(f64, u128), FfbError> {
+        Ok((self.axis.get(), 0))
+    }
+    fn set_force(&mut self, fraction: f64) -> Result<(), FfbError> {
+        let deadline = Instant::now() + self.write_time;
+        match &self.sleeper {
+            Some(s) => s.sleep_until(deadline),
+            None => thread::sleep(self.write_time),
+        }
+        self.last_force.set(fraction);
+        Ok(())
+    }
+}
+
+/// Latency through the FFB thread so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FfbLatency {
+    /// Oldest input a torque depended on (wheel poll or pedal poll) to the
+    /// write carrying it returning.
+    pub input_to_write: Summary,
+    /// `set_torque` to the write carrying it returning.
+    pub set_to_write: Summary,
+}
+
 impl From<dinput::Error> for FfbError {
     fn from(e: dinput::Error) -> Self {
         Self(format!("DirectInput: {e}"))
@@ -146,7 +264,7 @@ impl From<dinput::Error> for FfbError {
 }
 
 #[derive(Debug, Default)]
-struct AtomicF64(AtomicU64);
+pub(crate) struct AtomicF64(AtomicU64);
 
 impl AtomicF64 {
     fn load(&self) -> f64 {
@@ -165,7 +283,13 @@ struct Shared {
     target: AtomicF64,
     /// ns since `epoch` of the last `set_torque`, or NEVER.
     target_time_ns: AtomicU64,
+    /// Latency stamp of the oldest input behind `target`.
+    target_input: AtomicU64,
     position: AtomicF64,
+    /// Latency stamp of the poll that read `position`.
+    position_stamp: AtomicU64,
+    input_to_write: Histogram,
+    set_to_write: Histogram,
     /// Bit i set = button i pressed: low and high 64 of 128 buttons.
     buttons: [AtomicU64; 2],
     stop: AtomicBool,
@@ -197,6 +321,22 @@ impl ForceFeedback {
     /// Open the device and start the thread. Returns once the device is
     /// acquired and the effect is running (or failed to).
     pub fn start(config: FfbConfig) -> Result<Self, FfbError> {
+        let device = config.device.clone();
+        Self::start_with(config, move || setup(&device))
+    }
+
+    /// Run the FFB thread with no device: a [`SimulatedWheel`] built on the
+    /// thread from `axis` and `write_time`. Nothing touches any hardware.
+    pub fn start_simulated(config: FfbConfig, axis: SimulatedAxis, write_time: Duration) -> Result<Self, FfbError> {
+        Self::start_with(config, move || Ok((SimulatedWheel::new(axis, write_time), "simulated wheel".to_string())))
+    }
+
+    /// Start the thread on the device `open` creates (on the thread itself:
+    /// COM devices are not `Send`).
+    fn start_with<D: FfbDevice>(
+        config: FfbConfig,
+        open: impl FnOnce() -> Result<(D, String), FfbError> + Send + 'static,
+    ) -> Result<Self, FfbError> {
         if !(0.0..=1.0).contains(&config.max_output) {
             return Err(FfbError("max_output must be within 0..=1".into()));
         }
@@ -207,7 +347,11 @@ impl ForceFeedback {
             epoch: Instant::now(),
             target: AtomicF64::default(),
             target_time_ns: AtomicU64::new(NEVER),
+            target_input: AtomicU64::new(NO_STAMP),
             position: AtomicF64::default(),
+            position_stamp: AtomicU64::new(NO_STAMP),
+            input_to_write: Histogram::new(),
+            set_to_write: Histogram::new(),
             buttons: [AtomicU64::new(0), AtomicU64::new(0)],
             stop: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
@@ -222,7 +366,7 @@ impl ForceFeedback {
         let thread_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("ffb".into())
-            .spawn(move || run(config, thread_shared, ready_tx))
+            .spawn(move || run(config, thread_shared, ready_tx, open))
             .map_err(|e| FfbError(format!("spawning FFB thread: {e}")))?;
 
         match ready_rx.recv() {
@@ -243,8 +387,28 @@ impl ForceFeedback {
     /// positive pushes toward +X). Never blocks. Call it from every physics
     /// step: if calls stop, the FFB thread cuts the force.
     pub fn set_torque(&self, fraction: f64) {
+        self.set_torque_stamped(fraction, NO_STAMP);
+    }
+
+    /// [`Self::set_torque`], saying when the oldest input this torque depends
+    /// on was sampled (an [`apex_core::latency`] stamp, e.g. from
+    /// [`Self::wheel_position_stamped`]), for the latency histograms.
+    pub fn set_torque_stamped(&self, fraction: f64, input_stamp: u64) {
+        self.shared.target_input.store(input_stamp, Ordering::Release);
         self.shared.target.store(fraction);
         self.shared.target_time_ns.store(self.shared.now_ns(), Ordering::Release);
+    }
+
+    /// [`Self::wheel_position`] and the [`apex_core::latency`] stamp of the
+    /// poll that read it ([`NO_STAMP`] before the first poll).
+    pub fn wheel_position_stamped(&self) -> (f64, u64) {
+        let stamp = self.shared.position_stamp.load(Ordering::Acquire);
+        (self.shared.position.load(), stamp)
+    }
+
+    /// Latency histograms so far (see [`FfbLatency`]).
+    pub fn latency(&self) -> FfbLatency {
+        FfbLatency { input_to_write: self.shared.input_to_write.summary(), set_to_write: self.shared.set_to_write.summary() }
     }
 
     /// Latest steering axis reading (-1..=1 of full lock), at most ~1 ms old.
@@ -331,17 +495,22 @@ fn select(di: &DirectInput, selector: &DeviceSelector) -> Result<DeviceInfo, Ffb
     found.ok_or_else(|| FfbError(format!("no device matching {selector:?}")))
 }
 
-fn setup(cfg: &FfbConfig) -> Result<(Device, PreciseSleeper, String), FfbError> {
+fn setup(device: &DeviceSelector) -> Result<(Device, String), FfbError> {
     let di = DirectInput::new()?;
-    let info = select(&di, &cfg.device)?;
+    let info = select(&di, device)?;
     let mut dev = di.open(&info, Access::ExclusiveForceFeedback)?;
     dev.start_constant_force()?;
-    let sleeper = PreciseSleeper::new()?;
-    Ok((dev, sleeper, info.product_name))
+    Ok((dev, info.product_name))
 }
 
-fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<String, FfbError>>) -> Result<(), FfbError> {
-    let (mut dev, sleeper, name) = match setup(&cfg) {
+fn run<D: FfbDevice>(
+    cfg: FfbConfig,
+    shared: Arc<Shared>,
+    ready: mpsc::SyncSender<Result<String, FfbError>>,
+    open: impl FnOnce() -> Result<(D, String), FfbError>,
+) -> Result<(), FfbError> {
+    let opened = open().and_then(|(dev, name)| Ok((dev, PreciseSleeper::new()?, name)));
+    let (mut dev, sleeper, name) = match opened {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(e.clone()));
@@ -349,6 +518,7 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
         }
     };
     let _ = set_current_thread_time_critical(); // best effort
+    apex_core::profile::thread_name("ffb");
     let _ = ready.send(Ok(name));
 
     let period = Duration::from_secs_f64(1.0 / f64::from(cfg.rate_hz));
@@ -358,8 +528,11 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
     let mut consecutive_errors = 0u32;
     let mut last_position: Option<(Instant, f64)> = None;
     let mut velocity = 0.0; // axis units/s, low-passed
+    let mut last_recorded_input = NO_STAMP;
 
     let result = loop {
+        apex_core::profile_frame!("ffb");
+        apex_core::profile_scope!("ffb tick");
         if shared.stop.load(Ordering::Acquire) {
             break Ok(());
         }
@@ -368,10 +541,15 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
         }
 
         let mut ok = true;
-        match dev.poll() {
-            Ok(state) => {
+        let mut polled = false;
+        let poll = {
+            apex_core::profile_scope!("ffb poll");
+            dev.poll()
+        };
+        match poll {
+            Ok((pos, mask)) => {
+                polled = true;
                 let now = Instant::now();
-                let pos = state.axes[0];
                 if let Some((t, p)) = last_position {
                     let dt = (now - t).as_secs_f64();
                     if dt > 0.0 {
@@ -380,7 +558,7 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
                 }
                 last_position = Some((now, pos));
                 shared.position.store(pos);
-                let mask = state.button_mask();
+                shared.position_stamp.store(latency::stamp(now), Ordering::Release);
                 shared.buttons[0].store(mask as u64, Ordering::Release);
                 shared.buttons[1].store((mask >> 64) as u64, Ordering::Release);
             }
@@ -388,6 +566,7 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
         }
 
         let t_ns = shared.target_time_ns.load(Ordering::Acquire);
+        let input_stamp = shared.target_input.load(Ordering::Acquire);
         let age = (t_ns != NEVER).then(|| Duration::from_nanos(shared.now_ns().saturating_sub(t_ns)));
         let (mut output, stale) = policy(shared.target.load(), age, start.elapsed(), &cfg);
         if stale {
@@ -399,17 +578,42 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
             output += lock.force(pos, velocity) * ramp(start.elapsed(), &cfg);
             output = output.clamp(-cfg.max_output, cfg.max_output);
         }
+        // Column losses: local and dissipative, so also on while stale. Only
+        // on a fresh wheel speed: a speed frozen by a failed poll would hold
+        // a constant push on the rim, which is no longer dissipative.
+        if let (Some(column), true) = (cfg.column, polled) {
+            output += column.force(velocity) * ramp(start.elapsed(), &cfg);
+            output = output.clamp(-cfg.max_output, cfg.max_output);
+        }
 
         let q = dinput::quantize_force(output);
         if last_sent != Some(q) {
             let t0 = Instant::now();
-            match dev.set_force(output) {
+            let write = {
+                apex_core::profile_scope!("ffb write");
+                dev.set_force(output)
+            };
+            apex_core::profile_plot!("ffb output", output);
+            match write {
                 Ok(()) => {
                     let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     shared.writes.fetch_add(1, Ordering::Relaxed);
                     shared.write_ns_total.fetch_add(ns, Ordering::Relaxed);
                     shared.write_ns_max.fetch_max(ns, Ordering::Relaxed);
                     last_sent = Some(q);
+                    // Latency of the physics torque this write carries (a
+                    // stale target carries none).
+                    // Only the first write carrying a given physics update counts:
+                    // later ones (soft lock or column changes on an unchanged
+                    // target) are not delivering anything new.
+                    if !stale && input_stamp != NO_STAMP && input_stamp != last_recorded_input {
+                        last_recorded_input = input_stamp;
+                        shared.input_to_write.record_between(input_stamp, latency::now());
+                        if t_ns != NEVER {
+                            // target_time_ns is on this module's own epoch.
+                            shared.set_to_write.record(Duration::from_nanos(shared.now_ns().saturating_sub(t_ns)));
+                        }
+                    }
                 }
                 Err(_) => {
                     ok = false;
@@ -432,11 +636,12 @@ fn run(cfg: FfbConfig, shared: Arc<Shared>, ready: mpsc::SyncSender<Result<Strin
             shared.late.fetch_add(1, Ordering::Relaxed);
             deadline = now; // resync rather than burst to catch up
         }
+        apex_core::profile_scope!("ffb sleep");
         sleeper.sleep_until(deadline);
     };
 
     let _ = dev.set_force(0.0);
-    drop(dev); // stops and unloads the effect
+    drop(dev); // a DirectInput device stops and unloads its effect here
     result
 }
 
@@ -517,6 +722,51 @@ mod tests {
         let new = SoftLock::new(200.0, 450.0, 10.0);
         let n = bounces(new, 2, VELOCITY_FILTER_TAU);
         assert!(n <= 1, "new wall reversed {n} times");
+    }
+
+    #[test]
+    fn column_feel_opposes_motion() {
+        let c = ColumnFeel { friction: 0.02, damping: 0.05, friction_speed: 0.1 };
+        assert_eq!(c.force(0.0), 0.0);
+        assert!(c.force(0.5) < 0.0 && c.force(-0.5) > 0.0);
+        assert!((c.force(1.0) + 0.02 + 0.05).abs() < 1e-6);
+        assert_eq!(c.force(1e3), -1.0);
+        let none = ColumnFeel { friction: 0.02, damping: 0.0, friction_speed: 0.0 };
+        assert_eq!(none.force(1.0), 0.0);
+    }
+
+    /// Device-free regression check of the input-to-force chain: the real
+    /// FFB thread on a simulated wheel whose writes block 1 ms (like the
+    /// Alpha EVO), driven by a stand-in physics loop paced like `drive`'s
+    /// (0.5 ms sleeps), stamping each torque with the wheel poll it read.
+    #[test]
+    fn simulated_wheel_input_to_force_latency() {
+        let axis = SimulatedAxis::default();
+        let ffb = ForceFeedback::start_simulated(FfbConfig { ramp_in: Duration::ZERO, ..Default::default() }, axis.clone(), MS)
+            .expect("simulated FFB thread");
+        let sleeper = PreciseSleeper::new().unwrap();
+        let start = Instant::now();
+        let mut i = 0u32;
+        while start.elapsed() < Duration::from_millis(600) {
+            let now = Instant::now();
+            // The "driver" turns the wheel; the torque changes every step.
+            axis.set((f64::from(i) * 1e-3).sin());
+            let (pos, stamp) = ffb.wheel_position_stamped();
+            ffb.set_torque_stamped(0.3 * pos + 1e-3 * f64::from(i % 7), stamp);
+            i += 1;
+            sleeper.sleep_until(now + Duration::from_micros(500));
+        }
+        let lat = ffb.latency();
+        let stats = ffb.stats();
+        ffb.stop().unwrap();
+        assert!(stats.writes > 300, "{stats:?}");
+        let s = lat.input_to_write;
+        assert!(s.count > 300, "{s}");
+        // A write takes 1 ms, so nothing can arrive sooner; the budget is
+        // ~2-3.5 ms. Bounds are loose so a loaded test machine passes.
+        assert!(s.p50 >= MS, "{s}");
+        assert!(s.p50 <= 6 * MS, "{s}");
+        assert!(lat.set_to_write.p50 >= MS && lat.set_to_write.p50 <= lat.input_to_write.p50, "{lat:?}");
     }
 
     #[test]

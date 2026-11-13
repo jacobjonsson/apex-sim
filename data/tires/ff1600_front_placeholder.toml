@@ -1,9 +1,15 @@
-# PLACEHOLDER tire: Formula Ford 1600-class front tire.
+# Formula Ford 1600 FRONT tire: size from the class rules, Magic Formula
+# coefficients still ESTIMATES.
 #
-# These coefficients are hand-picked to be *plausible*, NOT fitted to any
-# measurement. They exist so the model and tooling can be developed and
-# tested. Replace with fitted data (published .tir sets or our own fits)
-# before judging handling.
+# Size [reg]: Avon 6.0/21.0-13 (Kent FF1600 technical regulations, Appendix C;
+# Dunlop's approved front is 160-535 13) on a 13 x 5.5 in steel wheel. 21.0 in
+# overall diameter -> unloaded radius 0.2667 m.
+#
+# No fitted Magic Formula set for an FF1600 tire (Avon ACB10 / Dunlop CR-series
+# cross-ply) is publicly available; see docs/VALIDATION.md for what was
+# searched. The coefficients below are hand-picked to be *plausible*, NOT
+# fitted to any measurement. Replace them with a fit (TTC-style flat-track or
+# trailer data) before judging handling against the real car.
 #
 # Target characteristics at nominal load:
 #   peak lateral mu ~1.40 at ~6-7 deg slip angle
@@ -13,8 +19,8 @@
 #
 # Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
 
-nominal_load = 1500.0 # N (approx. static corner load incl. driver)
-unloaded_radius = 0.265 # m (13" rim, ~530 mm diameter)
+nominal_load = 1500.0 # N, reference load of the coefficients [est] (static front corner ~980 N at 500 kg)
+unloaded_radius = 0.2667 # m [reg] 6.0/21.0-13: 21.0 in / 2
 
 [structure]
 vertical_stiffness = 180000.0             # N/m
@@ -71,7 +77,7 @@ qbz5 = 0.0
 qbz9 = 10.0   # residual moment stiffness
 qbz10 = 0.0
 qcz1 = 1.2    # trail curve shape
-qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.265 m = 26.5 mm)
+qdz1 = 0.10   # trail at zero slip / R0 (0.10 * 0.2667 m = 26.7 mm)
 qdz2 = -0.035 # trail grows sub-linearly with load (contact length)
 qdz3 = 0.0
 qdz4 = 0.0

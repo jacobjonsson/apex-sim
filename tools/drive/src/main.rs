@@ -4,8 +4,11 @@
 //!
 //!   drive calibrate            detect pedal axes, write config/controls.toml
 //!   drive calibrate-buttons    detect shift paddles and reset button
+//!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
-//!   drive preview [SECONDS]    renderer check: no devices, a robot drives
+//!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
+//!                              prints input-to-force (simulated wheel) and
+//!                              input-to-photon latency against the targets
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports times
 //!
@@ -13,13 +16,46 @@
 //!          --track FILE  relative to data/, default tracks/apex_park.toml
 //!          --proving-ground   the flat proving ground instead of a track
 //!          --gain F      override ffb_gain from the config
+//!          --triple      triple-screen projection (geometry from
+//!                        [display.triple_screen] in the config, or defaults)
+//!          --msaa N      MSAA samples (1 = off), overrides [display]
+//!          --no-hud      hide the HUD
+//!          --size WxH    initial window size, default 1600x900
+//!          --shots DIR   preview only: save PNG screenshots of the cockpit
+//!                        (at 40 % of the run) and chase view (at 90 %)
+//!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
+//!          --no-stream   no live telemetry
+//!
+//! Display settings live in `[display]` in config/controls.toml (all
+//! optional): `msaa_samples` (4), `hud` (true), and `[display.triple_screen]`
+//! with `enabled` (false), `screen_width_mm` (lit width of one screen),
+//! `bezel_mm` (gap between neighbouring lit areas), `distance_mm` (eye to
+//! the centre screen), `side_angle_deg` (side screens turned in from flat)
+//! and `span_all_monitors` (F11 covers every monitor; for three separate
+//! displays, not one Surround/Eyefinity display). Turn the graphics
+//! driver's own bezel correction off: the projection skips the bezels.
 //!
 //! Threads: render (main: window, D3D12, keys), physics (1 kHz: inputs, car,
 //! telemetry), force feedback (~1 kHz, apex_platform::ffb). Physics hands the
 //! renderer only the latest car pose. Keys: Up/Down arrows shift, R resets,
 //! C toggles cockpit/chase camera, F11 fullscreen, Esc or Ctrl+C quits.
 //! Wheel buttons for shifting and reset come from drive calibrate-buttons.
+//! Sequential shifting (arrows/paddles) runs R, N, 1, 2, ...: down from 1st
+//! and from N only when nearly stopped. With an H-pattern shifter configured
+//! (drive calibrate-shifter) and found, the lever selects the gear instead;
+//! if it is missing or stops answering, sequential shifting takes over. The
+//! clutch pedal is used when `drive calibrate` found one, otherwise an
+//! automatic clutch.
 //! Each session is logged to out/drive/session.csv at 100 Hz.
+//!
+//! Live telemetry: `drive` and `drive preview` stream the same channels at
+//! the full 1 kHz over UDP to localhost (`apex_core::telemetry::stream`);
+//! run `telemetry-plot` to see them. Pushing a row is a few atomic stores
+//! and never waits: a separate thread sends, and a full queue drops rows.
+//!
+//! Profiling: build with `--features tracy` and connect the Tracy profiler
+//! (see `apex_core::profile`). Zones cover the physics, FFB and render
+//! threads; frames are marked per rendered frame, physics tick and FFB tick.
 
 #[cfg(not(windows))]
 fn main() {
@@ -39,29 +75,37 @@ fn main() -> std::process::ExitCode {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autopilot;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod hud;
 #[cfg(windows)]
 mod scene;
 
 #[cfg(windows)]
 mod app {
     use apex_core::clock::FixedStep;
+    use apex_core::latency::{self, Histogram, PresentLog, RefreshEstimate};
+    use apex_core::telemetry::stream::{self, Streamer};
     use apex_core::telemetry::{Channel, Recorder};
+    use apex_core::{profile, profile_frame, profile_plot, profile_scope};
     use apex_platform::console;
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
-    use apex_platform::ffb::{DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
+    use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, ForceFeedback, SimulatedAxis, SoftLock};
     use crate::autopilot::Autopilot;
+    use crate::hud::{self, ClipMeter, FfbMeter, HudData, LapInfo};
     use crate::scene::{self, CarShape, Snapshot};
     use apex_track::{LapTimer, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{Renderer, Scene};
+    use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
+    use apex_render::PresentTiming;
     use apex_vehicle::car::{FL, FR, RL, RR};
+    use apex_vehicle::steering::ColumnParams;
     use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
     use std::fs::{self, File};
     use std::io::{BufWriter, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -85,9 +129,51 @@ mod app {
     }
 
     impl PedalAxis {
+        /// 0 released .. 1 pressed; 0 for an axis the device does not have.
         fn read(&self, s: &InputState) -> f64 {
             let span = self.pressed - self.released;
-            if span.abs() < 1e-6 { 0.0 } else { ((s.axes[self.axis] - self.released) / span).clamp(0.0, 1.0) }
+            match s.axes.get(self.axis) {
+                Some(&v) if span.abs() >= 1e-6 => ((v - self.released) / span).clamp(0.0, 1.0),
+                _ => 0.0,
+            }
+        }
+    }
+
+    /// H-pattern shifter: H shifters report each gear slot as a button.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ShifterMap {
+        /// Substring of the shifter's product name.
+        device: String,
+        /// Button (0-based) for each forward gear, 1st first.
+        gears: Vec<u32>,
+        reverse: Option<u32>,
+    }
+
+    impl ShifterMap {
+        /// Lever position from the device's buttons: -1 reverse, 0 neutral
+        /// (no slot pressed), 1.. gears.
+        fn lever(&self, mask: u128) -> i32 {
+            let on = |b: u32| b < 128 && mask >> b & 1 == 1;
+            if self.reverse.is_some_and(on) {
+                return -1;
+            }
+            self.gears.iter().position(|&b| on(b)).map_or(0, |i| i as i32 + 1)
+        }
+    }
+
+    /// Where the shifter's buttons come from.
+    enum ShifterInput {
+        Pedals,
+        Wheel,
+        Device(Device),
+    }
+
+    fn gear_label(gear: i32) -> String {
+        match gear {
+            0 => "N".into(),
+            g if g < 0 => "R".into(),
+            g => g.to_string(),
         }
     }
 
@@ -106,10 +192,11 @@ mod app {
         ffb_gain: f64,
         /// Hard safety cap, fraction of the base's peak torque.
         ffb_max_output: f64,
-        /// Column damping: device fraction per rad/s of steering-wheel speed.
-        /// Stands in for steering column friction/damping until it is modelled.
-        #[serde(default = "default_damping")]
-        ffb_damping: f64,
+        /// Old column-damping stand-in, now ignored: column friction and
+        /// damping come from the car (`[steering.column]` in the car file).
+        /// Still accepted so existing configs load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ffb_damping: Option<f64>,
         /// Vertical field of view of the 3D view [deg].
         #[serde(default = "default_fov")]
         vertical_fov_deg: f64,
@@ -118,6 +205,97 @@ mod app {
         clutch: Option<PedalAxis>,
         #[serde(default)]
         buttons: ButtonMap,
+        /// H-pattern shifter; absent = sequential (paddles, arrow keys).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shifter: Option<ShifterMap>,
+        #[serde(default)]
+        display: DisplayConfig,
+    }
+
+    /// Renderer settings (`[display]`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct DisplayConfig {
+        /// MSAA samples per pixel; 1 = off. The GPU's best at or below.
+        msaa_samples: u32,
+        hud: bool,
+        triple_screen: TripleScreenConfig,
+    }
+
+    impl Default for DisplayConfig {
+        fn default() -> Self {
+            Self { msaa_samples: 4, hud: true, triple_screen: TripleScreenConfig::default() }
+        }
+    }
+
+    /// Triple-screen rig geometry (`[display.triple_screen]`), measured on
+    /// the rig. Defaults: three 27 in 16:9 monitors (598 mm lit width),
+    /// 18 mm between lit areas, 650 mm from the eye, sides turned in 60 deg.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct TripleScreenConfig {
+        enabled: bool,
+        screen_width_mm: f64,
+        bezel_mm: f64,
+        distance_mm: f64,
+        side_angle_deg: f64,
+        span_all_monitors: bool,
+    }
+
+    impl Default for TripleScreenConfig {
+        fn default() -> Self {
+            Self {
+                enabled: false,
+                screen_width_mm: 598.0,
+                bezel_mm: 18.0,
+                distance_mm: 650.0,
+                side_angle_deg: 60.0,
+                span_all_monitors: false,
+            }
+        }
+    }
+
+    impl TripleScreenConfig {
+        fn geometry(&self) -> AnyResult<TripleScreen> {
+            let ok = self.screen_width_mm > 0.0
+                && self.bezel_mm >= 0.0
+                && self.distance_mm > 0.0
+                && (0.0..90.0).contains(&self.side_angle_deg);
+            if !ok {
+                return Err(format!("[display.triple_screen]: widths and distance must be positive, side_angle_deg in 0..90: {self:?}").into());
+            }
+            Ok(TripleScreen {
+                screen_width: self.screen_width_mm / 1000.0,
+                bezel: self.bezel_mm / 1000.0,
+                distance: self.distance_mm / 1000.0,
+                side_angle: self.side_angle_deg.to_radians(),
+            })
+        }
+    }
+
+    /// Display options from the command line, applied over `[display]`.
+    #[derive(Debug, Clone, Default)]
+    struct DisplayArgs {
+        triple: bool,
+        msaa: Option<u32>,
+        no_hud: bool,
+        size: Option<(u32, u32)>,
+        shots: Option<PathBuf>,
+    }
+
+    /// Live telemetry stream: rows queued for the sender thread. Enough for
+    /// half a second of 1 kHz rows before a stalled sender drops any.
+    const STREAM_QUEUE_ROWS: usize = 512;
+
+    impl DisplayArgs {
+        fn apply(&self, mut d: DisplayConfig) -> DisplayConfig {
+            d.triple_screen.enabled |= self.triple;
+            d.hud &= !self.no_hud;
+            if let Some(m) = self.msaa {
+                d.msaa_samples = m;
+            }
+            d
+        }
     }
 
     /// Wheel button indices (0-based) for in-car functions.
@@ -134,10 +312,6 @@ mod app {
         fn pressed(button: Option<u32>, now: u128, before: u128) -> bool {
             button.is_some_and(|b| b < 128 && (now & !before) >> b & 1 == 1)
         }
-    }
-
-    fn default_damping() -> f64 {
-        0.015
     }
 
     fn default_fov() -> f64 {
@@ -159,19 +333,32 @@ mod app {
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "preview" | "lap")) => (Some(c), &args[1..]),
+            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap")) => (Some(c), &args[1..]),
             _ => (None, &args[..]),
         };
         let mut positional = Vec::new();
         let mut car_file = DEFAULT_CAR.to_string();
         let mut track_file = Some(DEFAULT_TRACK.to_string());
         let mut gain = None;
+        let mut display = DisplayArgs::default();
+        let mut stream_port = Some(stream::DEFAULT_PORT);
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
+                "--triple" => display.triple = true,
+                "--no-hud" => display.no_hud = true,
+                "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
+                "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
+                "--size" => {
+                    let v = it.next().ok_or("--size needs WxH")?;
+                    let (w, h) = v.split_once('x').ok_or("--size needs WxH, e.g. 1920x1080")?;
+                    display.size = Some((w.parse()?, h.parse()?));
+                }
                 "--car" => car_file = it.next().ok_or("--car needs a file")?.clone(),
                 "--track" => track_file = Some(it.next().ok_or("--track needs a file")?.clone()),
                 "--proving-ground" => track_file = None,
+                "--stream-port" => stream_port = Some(it.next().ok_or("--stream-port needs a port")?.parse()?),
+                "--no-stream" => stream_port = None,
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
                 other if !other.starts_with("--") => positional.push(other.to_string()),
                 other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
@@ -186,9 +373,10 @@ mod app {
         match command {
             Some("calibrate") => calibrate(rest),
             Some("calibrate-buttons") => calibrate_buttons(),
-            Some("preview") => preview(&venue()?, number(10.0)?),
+            Some("calibrate-shifter") => calibrate_shifter(&venue()?),
+            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port),
             Some("lap") => headless_laps(&venue()?, number(2.0)? as usize),
-            _ => drive(&venue()?, &car_file, gain),
+            _ => drive(&venue()?, &car_file, gain, &display, stream_port),
         }
     }
 
@@ -302,12 +490,14 @@ mod app {
                 base_max_torque_nm: 12.0,
                 ffb_gain: 0.5,
                 ffb_max_output: 0.8,
-                ffb_damping: default_damping(),
+                ffb_damping: None,
                 vertical_fov_deg: default_fov(),
                 throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 clutch: None,
                 buttons: ButtonMap::default(),
+                shifter: None,
+                display: DisplayConfig::default(),
             })
         };
         save_config(&cfg)?;
@@ -359,9 +549,68 @@ mod app {
         Ok(())
     }
 
+    /// Detect an H-pattern shifter: put the lever in each slot when asked.
+    /// Any connected device may be the shifter (a standalone one, or slots
+    /// on the wheel or pedal base); the first slot found picks the device.
+    fn calibrate_shifter(venue: &Venue) -> AnyResult<()> {
+        let text = fs::read_to_string(CONFIG_PATH)
+            .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
+        let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+        let di = DirectInput::new()?;
+        let mut devices: Vec<(String, Device)> = di
+            .devices()?
+            .iter()
+            .filter_map(|info| di.open(info, Access::Shared).ok().map(|d| (info.product_name.clone(), d)))
+            .collect();
+        if devices.is_empty() {
+            return Err("no input devices found".into());
+        }
+        println!("Watching {} device(s): {:?}\n", devices.len(), devices.iter().map(|d| &d.0).collect::<Vec<_>>());
+        wait_enter("Put the shifter in NEUTRAL, let go of all buttons, then press Enter.")?;
+        let masks = |devices: &mut Vec<(String, Device)>| -> Vec<u128> {
+            devices.iter_mut().map(|(_, d)| d.poll().map(|s| s.button_mask()).unwrap_or(0)).collect()
+        };
+        let rest = masks(&mut devices);
+
+        let mut detect = |what: &str, only: Option<usize>| -> AnyResult<Option<(usize, u32)>> {
+            println!("Put the lever in {what} and hold it (15 s; wait to skip).");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                let now = masks(&mut devices);
+                let hit = (0..now.len())
+                    .filter(|&i| only.is_none_or(|o| o == i))
+                    .find_map(|i| Some(now[i] & !rest[i]).filter(|&m| m != 0).map(|m| (i, m.trailing_zeros())));
+                if let Some((i, b)) = hit {
+                    println!("  -> {what}: {} button {b}", devices[i].0);
+                    println!("     Back to neutral.");
+                    while masks(&mut devices)[i] & !rest[i] != 0 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    return Ok(Some((i, b)));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            println!("  -> {what}: skipped");
+            Ok(None)
+        };
+        let (device, first) = detect("1st gear", None)?.ok_or("no shifter slot detected for 1st gear")?;
+        let mut gears = vec![first];
+        for g in 2..=venue.def.params.gearbox.ratios.len() {
+            let (_, b) = detect(&format!("gear {g}"), Some(device))?.ok_or(format!("no slot detected for gear {g}"))?;
+            gears.push(b);
+        }
+        let reverse = detect("REVERSE", Some(device))?.map(|(_, b)| b);
+        let name = devices[device].0.clone();
+        cfg.shifter = Some(ShifterMap { device: name, gears, reverse });
+        save_config(&cfg)?;
+        println!("\nSaved {CONFIG_PATH}. Remove the [shifter] section to go back to sequential shifting.");
+        Ok(())
+    }
+
     fn save_config(cfg: &ControlsConfig) -> AnyResult<()> {
         fs::create_dir_all("config")?;
-        let header = "# Written by `drive calibrate` / `drive calibrate-buttons`. Edit wheel_rotation_deg\n\
+        let header = "# Written by `drive calibrate` / `drive calibrate-buttons` / `drive calibrate-shifter`.\n\
+                      # Edit wheel_rotation_deg\n\
                       # to match the rotation set in SimPro Manager, and base_max_torque_nm to your\n\
                       # base's peak torque.\n\n";
         fs::write(CONFIG_PATH, format!("{header}{}", toml::to_string(cfg)?))?;
@@ -396,7 +645,107 @@ mod app {
         ch.push(Channel::new("gear", "-"));
         ch.push(Channel::new("track_distance", "m"));
         ch.push(Channel::new("track_offset", "m"));
+        ch.push(Channel::new("clutch", "-"));
+        ch.push(Channel::new("shaft_torque", "N m"));
         ch
+    }
+
+    /// One telemetry row (the channels of `telemetry_channels`) into `row`,
+    /// reusing its storage: no allocation on the physics thread once warm.
+    #[allow(clippy::too_many_arguments)]
+    fn telemetry_row(
+        row: &mut Vec<f64>,
+        time: f64,
+        car: &Car,
+        out: &CarOutput,
+        controls: &Controls,
+        ffb_out: f64,
+        track: Option<&Track>,
+        hint: &mut Option<usize>,
+    ) {
+        let v = car.body_velocity();
+        row.clear();
+        row.extend([
+            time,
+            v.x * 3.6,
+            controls.steering_wheel_angle.to_degrees(),
+            controls.throttle,
+            controls.brake,
+            out.acceleration.y / GRAVITY,
+            out.acceleration.x / GRAVITY,
+            car.angular_velocity.z.to_degrees(),
+            out.steering_torque,
+            ffb_out,
+        ]);
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
+        row.extend([RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
+        row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
+        let (s, offset) = match track {
+            Some(track) => {
+                let loc = track.locate(car.position, *hint);
+                *hint = Some(loc.index);
+                (loc.s, loc.offset)
+            }
+            None => (0.0, 0.0),
+        };
+        row.extend([s, offset]);
+        row.extend([controls.clutch.unwrap_or(0.0), out.drivetrain.shaft_torque]);
+    }
+
+    /// The live telemetry stream, if wanted. Failing to start it is not
+    /// fatal: driving matters more than plotting.
+    fn start_stream(port: Option<u16>) -> Option<Streamer> {
+        let port = port?;
+        match Streamer::start(telemetry_channels(), f64::from(PHYSICS_HZ), ("127.0.0.1", port), STREAM_QUEUE_ROWS) {
+            Ok(s) => {
+                println!("telemetry: streaming {} channels at {PHYSICS_HZ} Hz to 127.0.0.1:{port} (telemetry-plot)", s.width());
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("warning: no live telemetry: {e}");
+                None
+            }
+        }
+    }
+
+    fn print_stream_stats(streamer: Option<&Streamer>) {
+        if let Some(s) = streamer {
+            let st = s.stats();
+            println!("telemetry stream: {} rows, {} dropped (queue full)", st.rows, st.dropped);
+        }
+    }
+
+    /// Time the physics thread spends per loop iteration on car steps (and
+    /// telemetry rows): what streaming must not visibly add to.
+    #[derive(Debug, Default)]
+    struct PhysicsStepTime {
+        samples_us: Vec<f64>,
+    }
+
+    impl PhysicsStepTime {
+        fn add(&mut self, d: Duration) {
+            if self.samples_us.len() < 1_000_000 {
+                self.samples_us.push(d.as_secs_f64() * 1e6);
+            }
+        }
+
+        fn print(&mut self, streaming: bool) {
+            let v = &mut self.samples_us;
+            if v.is_empty() {
+                return;
+            }
+            v.sort_by(f64::total_cmp);
+            let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+            println!(
+                "physics busy per loop ({}): p50 {:.1} us, p99 {:.1} us, max {:.0} us over {} loops",
+                if streaming { "streaming" } else { "not streaming" },
+                q(0.5),
+                q(0.99),
+                q(1.0),
+                v.len()
+            );
+        }
     }
 
     fn format_lap(t: f64) -> String {
@@ -441,7 +790,13 @@ mod app {
         Ok(())
     }
 
-    fn drive(venue: &Venue, car_file: &str, gain_override: Option<f64>) -> AnyResult<()> {
+    fn drive(
+        venue: &Venue,
+        car_file: &str,
+        gain_override: Option<f64>,
+        display: &DisplayArgs,
+        stream_port: Option<u16>,
+    ) -> AnyResult<()> {
         let cfg_text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
         let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
@@ -453,16 +808,21 @@ mod app {
         let shared = Arc::new(Shared::default());
         let physics_thread = {
             let (cfg, venue, car_file, shared) = (cfg.clone(), venue.clone(), car_file.to_string(), Arc::clone(&shared));
-            thread::Builder::new().name("physics".into()).spawn(move || physics(cfg, &venue, &car_file, &shared))?
+            thread::Builder::new()
+                .name("physics".into())
+                .spawn(move || physics(cfg, &venue, &car_file, &shared, stream_port))?
         };
 
         // Whatever happens on the render side, physics must be stopped and
         // joined: that is what zeroes the wheel's force on the way out.
-        let render_result = render_loop(&cfg, venue, &shared, &physics_thread);
+        let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[]);
         shared.stop.store(true, Ordering::SeqCst);
         let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
         match render_result {
-            Ok(fps) => println!("render: {fps:.0} fps average"),
+            Ok(report) => {
+                println!("render: {:.0} fps average", report.fps);
+                report.photon.print();
+            }
             Err(e) => eprintln!("renderer: {e}"),
         }
         physics_result
@@ -471,22 +831,54 @@ mod app {
     /// Renderer check with no devices and no force feedback: a robot drives
     /// (round the track, or in circles on the proving ground) and the window
     /// closes after `seconds`. The second half is seen from the chase camera.
-    fn preview(venue: &Venue, seconds: f64) -> AnyResult<()> {
+    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>) -> AnyResult<()> {
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
-        let fov = cfg.map_or(default_fov(), |c| c.vertical_fov_deg);
+        let fov = cfg.as_ref().map_or(default_fov(), |c| c.vertical_fov_deg);
+        // The FFB meter shows what the configured wheel would get (nothing
+        // is sent to any device).
+        let ffb_scale = cfg.as_ref().map(|c| c.ffb_gain / c.base_max_torque_nm);
         let shared = Arc::new(Shared::default());
+        let lock_deg = steering_lock_deg(&venue.def);
+        // The FFB thread runs against a simulated wheel (no device): the
+        // robot turns it, physics stamps each torque with the wheel poll it
+        // read, and the writes block ~1 ms like the real base's. This times
+        // the software part of input to force exactly as `drive` runs it.
+        let half_rotation = (cfg.as_ref().map_or(900.0, |c| c.wheel_rotation_deg) / 2.0).to_radians();
+        let wheel_axis = SimulatedAxis::default();
+        let ffb = Arc::new(ForceFeedback::start_simulated(FfbConfig::default(), wheel_axis.clone(), SIMULATED_WRITE_TIME)?);
         let physics_thread = {
-            let (venue, shared) = (venue.clone(), Arc::clone(&shared));
+            let (venue, shared, ffb) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb));
             thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
+                profile::thread_name("physics");
+                if let Err(e) = set_current_thread_time_critical() {
+                    eprintln!("warning: could not raise thread priority: {e}");
+                }
+                let sleeper = PreciseSleeper::new()?;
+                let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE);
                 let mut car = venue.new_car();
                 let mut pilot = Autopilot::new();
                 let mut timer = LapTimer::new();
+                let mut clip = ClipMeter::new();
+                let mut meter = None;
+                let mut c = Controls::default();
                 let dt = 1.0 / f64::from(PHYSICS_HZ);
                 let start = Instant::now();
                 let mut steps = 0u64;
                 let mut out = CarOutput::default();
                 let mut toggled = false;
+                let streamer = start_stream(stream_port);
+                let mut row = Vec::with_capacity(telemetry_channels().len());
+                let mut track_hint = None;
+                let mut step_time = PhysicsStepTime::default();
+                let mut stream_time = Duration::ZERO;
                 while !shared.stop.load(Ordering::SeqCst) && start.elapsed().as_secs_f64() < seconds {
+                    profile_frame!("physics");
+                    profile_scope!("physics tick");
+                    let now = Instant::now();
+                    // The robot's "pedals" are read now; the wheel was polled
+                    // by the FFB thread up to a tick ago.
+                    let (_, wheel_stamp) = ffb.wheel_position_stamped();
+                    let input_stamp = latency::oldest(wheel_stamp, latency::stamp(now));
                     // Second half of the preview from the chase camera.
                     if !toggled && start.elapsed().as_secs_f64() > 0.5 * seconds {
                         toggled = true;
@@ -498,8 +890,9 @@ mod app {
                         timer.abort();
                     }
                     let target = (start.elapsed().as_secs_f64() / dt) as u64;
+                    let busy = Instant::now();
                     while steps < target {
-                        let c = match &venue.track {
+                        c = match &venue.track {
                             Some(track) => pilot.controls(track, &mut car, &out, dt),
                             None => {
                                 let err = 15.0 - car.body_velocity().x;
@@ -508,16 +901,38 @@ mod app {
                         };
                         out = car.step(&c, dt);
                         steps += 1;
+                        wheel_axis.set(-c.steering_wheel_angle / half_rotation);
+                        let device = -out.steering_torque * device_scale;
+                        ffb.set_torque_stamped(device, input_stamp);
+                        profile_plot!("ffb command", device);
+                        meter = ffb_scale.map(|scale| clip.update(-out.steering_torque * scale, dt));
+                        if let Some(s) = &streamer {
+                            let t0 = Instant::now();
+                            let t = (now - start).as_secs_f64();
+                            telemetry_row(&mut row, t, &car, &out, &c, device, venue.track.as_deref(), &mut track_hint);
+                            s.push(&row);
+                            stream_time += t0.elapsed();
+                        }
                         if let Some(track) = &venue.track
                             && let Some(lap) = timer.update(track, car.position, steps as f64 * dt)
                         {
                             println!("robot lap: {}", format_lap(lap));
                         }
-                        if let Ok(mut s) = shared.snapshot.lock() {
-                            *s = Snapshot::of(&car, &out);
-                        }
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    step_time.add(busy.elapsed());
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        *s = Snapshot::of(&car, &out);
+                        s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
+                        s.input_stamp = input_stamp;
+                    }
+                    // Paced like `drive`'s physics loop.
+                    profile_scope!("physics sleep");
+                    sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
+                }
+                step_time.print(streamer.is_some());
+                print_stream_stats(streamer.as_ref());
+                if streamer.is_some() && steps > 0 {
+                    println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
                 }
                 Ok(())
             })?
@@ -529,31 +944,170 @@ mod app {
             base_max_torque_nm: 1.0,
             ffb_gain: 0.0,
             ffb_max_output: 0.0,
-            ffb_damping: 0.0,
+            ffb_damping: None,
             vertical_fov_deg: fov,
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             clutch: None,
             buttons: ButtonMap::default(),
+            shifter: None,
+            display: cfg.map(|c| c.display).unwrap_or_default(),
         };
-        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread);
+        // Screenshots: cockpit at 40 % of the run, chase (from 50 %) at 90 %.
+        let shots: Vec<(f64, PathBuf)> = match &display.shots {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                vec![(0.4 * seconds, dir.join("preview_cockpit.png")), (0.9 * seconds, dir.join("preview_chase.png"))]
+            }
+            None => Vec::new(),
+        };
+        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
-        let fps = render_result?;
-        println!("preview ok: {fps:.0} fps average");
+        let ffb_latency = ffb.latency();
+        drop(ffb);
+        let report = render_result?;
+        println!("preview ok: {:.0} fps average", report.fps);
+        println!("latency, input to force (simulated wheel, {} ms writes):", SIMULATED_WRITE_TIME.as_millis());
+        print_ffb_latency(&ffb_latency);
+        report.photon.print();
         Ok(())
     }
 
+    /// The FFB chain's latency against its targets.
+    fn print_ffb_latency(l: &FfbLatency) {
+        println!("  {}", latency::INPUT_TO_FORCE.report(&l.input_to_write));
+        println!("  {}", latency::SET_TO_FORCE.report(&l.set_to_write));
+    }
+
+    /// What the render loop measured.
+    #[derive(Debug)]
+    struct RenderReport {
+        fps: f64,
+        photon: PhotonMeter,
+    }
+
+    /// Input to photon, measured on the render thread: each frame carries
+    /// the input stamp of the physics snapshot it drew; DXGI's frame
+    /// statistics say at which vblank each presented frame was shown.
+    /// What happens after the vblank (scanout down to a given row, the
+    /// monitor's own processing, pixel response) needs a camera or photodiode.
+    #[derive(Debug, Default)]
+    struct PhotonMeter {
+        log: PresentLog,
+        refresh: RefreshEstimate,
+        input_to_present: Histogram,
+        present_to_vblank: Histogram,
+        input_to_vblank: Histogram,
+        /// Frames presented.
+        frames: u64,
+    }
+
+    impl PhotonMeter {
+        /// Frame presented (`render` returned) drawing state with `input_stamp`.
+        fn presented(&mut self, present_id: Option<u32>, input_stamp: u64, timing: Option<PresentTiming>) {
+            let presented = latency::now();
+            self.frames += 1;
+            self.input_to_present.record_between(input_stamp, presented);
+            if let Some(id) = present_id {
+                self.log.presented(id, input_stamp, presented);
+            }
+            if let Some(t) = timing {
+                let ago = u64::try_from(t.displayed_ago.as_nanos()).unwrap_or(u64::MAX);
+                let vblank = latency::now().saturating_sub(ago).max(1);
+                self.refresh.update(t.sync_refresh_count, vblank);
+                if let Some(d) = self.log.displayed(t.present_count, vblank) {
+                    if let Some(x) = d.present_to_vblank {
+                        self.present_to_vblank.record(x);
+                    }
+                    if let Some(x) = d.input_to_vblank {
+                        self.input_to_vblank.record(x);
+                    }
+                }
+            }
+        }
+
+        fn print(&self) {
+            println!("latency, input to photon ({} frames):", self.frames);
+            println!("  {}", latency::INPUT_TO_PRESENT.report(&self.input_to_present.summary()));
+            match self.refresh.period() {
+                Some(refresh) => {
+                    let vblank = self.input_to_vblank.summary();
+                    println!("  {}", latency::input_to_vblank(refresh).report(&vblank));
+                    println!(
+                        "       {:<22} {}   [refresh {:.2} ms, {:.0} Hz; {} of {} frames matched]",
+                        "present -> vblank",
+                        self.present_to_vblank.summary(),
+                        refresh.as_secs_f64() * 1e3,
+                        1.0 / refresh.as_secs_f64(),
+                        vblank.count,
+                        self.frames
+                    );
+                }
+                None => println!("  n/a  input -> vblank: no DXGI frame statistics (try fullscreen, F11)"),
+            }
+            println!("       (photon = vblank + scanout to the row + the monitor's processing: measure on the rig)");
+        }
+    }
+
+    /// Simulated force writes block this long (Alpha EVO, measured).
+    const SIMULATED_WRITE_TIME: Duration = Duration::from_millis(1);
+    /// Physics loop pacing: sleep this long after each pass.
+    const PHYSICS_LOOP_SLEEP: Duration = Duration::from_micros(500);
+    /// Device units per N m in the preview without a config (gain 1 on a
+    /// 10 N m base).
+    const PREVIEW_FFB_SCALE: f64 = 0.1;
+
+    #[cfg(test)]
+    mod photon_tests {
+        use super::*;
+
+        #[test]
+        fn photon_meter_matches_frames_without_statistics() {
+            let mut m = PhotonMeter::default();
+            let input = latency::now();
+            m.presented(Some(1), input, None);
+            assert_eq!(m.frames, 1);
+            assert_eq!(m.input_to_present.count(), 1);
+            assert_eq!(m.input_to_vblank.count(), 0);
+            // DXGI reports frame 1 shown just now.
+            let t = PresentTiming { present_count: 1, sync_refresh_count: 10, displayed_ago: Duration::ZERO };
+            m.presented(Some(2), latency::now(), Some(t));
+            assert_eq!(m.input_to_vblank.count(), 1);
+            assert!(m.input_to_vblank.summary().p50 >= m.present_to_vblank.summary().p50);
+        }
+    }
+
     /// Main thread: window, renderer, keys. Returns the average frame rate.
+    /// `shots`: (seconds after start, file) for PNG screenshots.
     fn render_loop(
         cfg: &ControlsConfig,
         venue: &Venue,
         shared: &Shared,
         physics_thread: &thread::JoinHandle<AnyResult<()>>,
-    ) -> AnyResult<f64> {
-        let mut window = Window::new("apex-sim", 1600, 900)?;
+        args: &DisplayArgs,
+        shots: &[(f64, PathBuf)],
+    ) -> AnyResult<RenderReport> {
+        let display = args.apply(cfg.display.clone());
+        let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
+        let (ww, wh) = args.size.unwrap_or((1600, 900));
+        let mut window = Window::new("apex-sim", ww, wh)?;
+        window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let mut renderer = Renderer::new(window.hwnd(), w, h)?;
+        let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: display.msaa_samples.max(1) })?;
+        println!(
+            "display: MSAA {}x, HUD {}, {}",
+            renderer.msaa_samples(),
+            if display.hud { "on" } else { "off" },
+            match &triple {
+                Some(t) => format!(
+                    "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9)",
+                    t.horizontal_fov(16.0 / 9.0).to_degrees(),
+                    2.0 * (0.5 * t.screen_width / (16.0 / 9.0) / t.distance).atan().to_degrees()
+                ),
+                None => format!("single screen, {:.0} deg vertical FOV", cfg.vertical_fov_deg),
+            }
+        );
         let scenery = match &venue.track {
             Some(track) => {
                 renderer.add_static_mesh(&scene::track_mesh(track))?;
@@ -565,8 +1119,15 @@ mod app {
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let start = Instant::now();
+        let mut overlay = Overlay::new();
+        let mut next_shot = 0;
+        let mut pending_shot: Option<&PathBuf> = None;
+        let mut photon = PhotonMeter::default();
 
+        profile::thread_name("render");
         'frames: loop {
+            profile_frame!();
+            profile_scope!("render frame");
             if !window.pump() || console::stop_requested() || physics_thread.is_finished() {
                 break;
             }
@@ -591,18 +1152,109 @@ mod app {
             if let Some((w, h)) = window.take_resize() {
                 renderer.resize(w, h)?;
             }
+            // Wait for the swapchain first, then take the newest physics
+            // state: taken before the wait, it was up to a refresh old by
+            // the time the frame was drawn (input -> present 5.0 ms at
+            // 240 Hz in `drive preview`, now 1.3 ms).
+            {
+                profile_scope!("wait for swapchain");
+                renderer.wait_for_frame();
+            }
             let snap = *shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")?;
             let mut boxes = scenery.clone();
             boxes.extend(shape.boxes(&snap));
             boxes.extend(shape.dash(&snap));
             let camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
-            renderer.render(&Scene { camera, boxes: &boxes, paved_ground: venue.track.is_none() })?;
+            let (w, h) = renderer.size();
+            // Triple screens: each third of the window is one monitor.
+            let screens = triple.map(|t| t.screens(f64::from(w) / 3.0 / f64::from(h)));
+            overlay.clear();
+            if display.hud {
+                let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
+                hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
+            }
+            if pending_shot.is_none()
+                && let Some((at, path)) = shots.get(next_shot)
+                && start.elapsed().as_secs_f64() >= *at
+            {
+                renderer.request_screenshot();
+                pending_shot = Some(path);
+                next_shot += 1;
+            }
+            profile_scope!("render submit");
+            renderer.render(&Scene {
+                camera,
+                boxes: &boxes,
+                paved_ground: venue.track.is_none(),
+                screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
+                overlay: &overlay,
+            })?;
+            photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
+            if let Some(path) = pending_shot.take() {
+                match renderer.take_screenshot()? {
+                    Some(img) => {
+                        fs::write(path, encode_png(img.width, img.height, &img.rgba))?;
+                        println!("screenshot: {} ({}x{})", path.display(), img.width, img.height);
+                    }
+                    None => pending_shot = Some(path),
+                }
+            }
         }
-        Ok(renderer.frames() as f64 / start.elapsed().as_secs_f64())
+        Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })
+    }
+
+    /// The car's column friction and damping (N m and rad/s at the car's
+    /// steering wheel, ISO) in the FFB thread's device units (output
+    /// fraction, axis units, + = right), through the same gain as the rack.
+    fn column_feel(column: &ColumnParams, gain: f64, base_max_torque: f64, half_rotation: f64) -> ColumnFeel {
+        ColumnFeel {
+            friction: column.friction * gain / base_max_torque,
+            damping: column.damping * half_rotation * gain / base_max_torque,
+            friction_speed: column.friction_speed / half_rotation,
+        }
+    }
+
+    /// The car's steering lock at the steering wheel [deg].
+    fn steering_lock_deg(def: &CarDefinition) -> f64 {
+        def.params.steering.max_wheel_angle_deg * def.params.steering.ratio
+    }
+
+    /// HUD contents from the physics thread's state.
+    fn hud_data(
+        car: &Car,
+        out: &CarOutput,
+        controls: &Controls,
+        steering_lock_deg: f64,
+        ffb: Option<FfbMeter>,
+        timer: &LapTimer,
+        sim_time: f64,
+    ) -> HudData {
+        let current = timer.current(sim_time);
+        HudData {
+            speed_kmh: car.body_velocity().x * 3.6,
+            gear: out.drivetrain.gear,
+            rpm: out.drivetrain.rpm,
+            rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
+            stalled: out.drivetrain.stalled,
+            grinding: out.drivetrain.grinding,
+            throttle: controls.throttle,
+            brake: controls.brake,
+            clutch: controls.clutch,
+            steering_deg: controls.steering_wheel_angle.to_degrees(),
+            steering_lock_deg,
+            ffb,
+            lap: LapInfo {
+                number: if current.is_some() { timer.laps.len() + 1 } else { 0 },
+                current,
+                last: timer.laps.last().copied(),
+                best: timer.best(),
+            },
+        }
     }
 
     /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
-    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared) -> AnyResult<()> {
+    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>) -> AnyResult<()> {
+        profile::thread_name("physics");
         let def = &venue.def;
         let di = DirectInput::new()?;
         let pedal_info = di
@@ -617,8 +1269,11 @@ mod app {
         let ffb = ForceFeedback::start(FfbConfig {
             device: DeviceSelector::ProductNameContains(cfg.wheel_device.clone()),
             max_output: cfg.ffb_max_output,
-            // The end stop is rendered on the FFB thread: lowest delay = stable wall.
+            // The end stop and the column's losses are rendered on the FFB
+            // thread: they need the freshest wheel speed. The rack force
+            // (tires through the kingpins) comes from physics.
             soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
+            column: Some(column_feel(&steering.column, cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
             ..Default::default()
         })?;
         println!("car:    {car_file}");
@@ -628,13 +1283,45 @@ mod app {
         }
         println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
         println!("pedals: {}", pedal_info.product_name);
+        match &cfg.clutch {
+            Some(c) => println!("clutch: pedal (axis {})", c.axis),
+            None => println!("clutch: automatic (no clutch axis in {CONFIG_PATH}; `drive calibrate` detects one)"),
+        }
+        // The H-pattern shifter is optional: if it is configured but not
+        // connected, sequential shifting (paddles, arrows) stays available.
+        let mut shifter: Option<(&ShifterMap, ShifterInput)> = match &cfg.shifter {
+            None => None,
+            Some(map) if pedal_info.product_name.contains(&map.device) => Some((map, ShifterInput::Pedals)),
+            Some(map) if ffb.device_name().contains(&map.device) => Some((map, ShifterInput::Wheel)),
+            Some(map) => match di.devices()?.into_iter().find(|d| d.product_name.contains(&map.device)) {
+                Some(info) => match di.open(&info, Access::Shared) {
+                    Ok(dev) => Some((map, ShifterInput::Device(dev))),
+                    Err(e) => {
+                        println!("shifter: {:?} would not open ({e}); sequential shifting", map.device);
+                        None
+                    }
+                },
+                None => {
+                    println!("shifter: {:?} not connected; sequential shifting", map.device);
+                    None
+                }
+            },
+        };
+        if let Some((map, _)) = &shifter {
+            let r = if map.reverse.is_some() { " + R" } else { "" };
+            println!("shifter: H-pattern on {:?} ({} gears{r}); paddles and arrows ignored", map.device, map.gears.len());
+        }
         println!(
-            "ffb:    gain {}, damping {} on a {} N m base, capped at {:.0}%",
+            "ffb:    gain {} on a {} N m base, capped at {:.0}%; column friction {} N m, damping {} N m s/rad (car)",
             cfg.ffb_gain,
-            cfg.ffb_damping,
             cfg.base_max_torque_nm,
-            cfg.ffb_max_output * 100.0
+            cfg.ffb_max_output * 100.0,
+            steering.column.friction,
+            steering.column.damping,
         );
+        if cfg.ffb_damping.is_some() {
+            println!("        (ffb_damping in {CONFIG_PATH} is ignored now: the car's [steering.column] replaces it)");
+        }
         println!("\nHOLD THE WHEEL. Throttle to go.");
         let b = &cfg.buttons;
         let name = |x: Option<u32>| x.map_or("not set".to_string(), |i| format!("button {i}"));
@@ -654,6 +1341,8 @@ mod app {
         let mut timer = LapTimer::new();
         let mut track_hint = None;
         let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
+        let streamer = start_stream(stream_port);
+        let mut row = Vec::with_capacity(telemetry_channels().len());
 
         let start = Instant::now();
         let mut last = start;
@@ -662,13 +1351,16 @@ mod app {
         let mut out = CarOutput::default();
         let mut controls = Controls::default();
         let mut ffb_out = 0.0;
+        let mut clip = ClipMeter::new();
+        let mut ffb_meter = None;
+        let lock_deg = steering_lock_deg(def);
         let mut dropped = Duration::ZERO;
         let mut resets = 0;
         let mut steps: u64 = 0;
-        let mut prev_sw = 0.0;
-        let mut sw_vel = 0.0;
 
         let result: AnyResult<()> = loop {
+            profile_frame!("physics");
+            profile_scope!("physics tick");
             if console::stop_requested() || shared.stop.load(Ordering::SeqCst) {
                 break Ok(());
             }
@@ -676,27 +1368,28 @@ mod app {
                 break Err("force-feedback thread stopped".into());
             }
             let now = Instant::now();
-            let frame_dt = (now - last).as_secs_f64();
             let plan = clock.advance(now - last);
             last = now;
             dropped += plan.dropped;
 
             // Inputs, once per frame (both are at most ~1 ms old).
-            let p = match pedals.poll() {
+            let polled = {
+                profile_scope!("pedal poll");
+                pedals.poll()
+            };
+            let p = match polled {
                 Ok(p) => p,
                 Err(e) => break Err(format!("pedals: {e}").into()),
             };
+            let pedal_stamp = latency::now();
             controls.throttle = cfg.throttle.read(&p);
             controls.brake = cfg.brake.read(&p);
             controls.clutch = cfg.clutch.as_ref().map(|c| c.read(&p));
             // Device +X is clockwise (right); ISO steering angle is positive left.
-            controls.steering_wheel_angle = -ffb.wheel_position() * half_rotation;
-            if frame_dt > 0.0 {
-                // Low-passed steering-wheel speed (~10 ms) for column damping.
-                let raw = (controls.steering_wheel_angle - prev_sw) / frame_dt;
-                sw_vel += (raw - sw_vel) * (1.0 - (-frame_dt / 0.010).exp());
-            }
-            prev_sw = controls.steering_wheel_angle;
+            let (wheel, wheel_stamp) = ffb.wheel_position_stamped();
+            controls.steering_wheel_angle = -wheel * half_rotation;
+            // Latency is measured from the older of the two inputs.
+            let input_stamp = latency::oldest(wheel_stamp, pedal_stamp);
 
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
@@ -713,14 +1406,35 @@ mod app {
                 car.shift_down();
             }
             prev_buttons = buttons;
+            let mut shifter_lost = false;
+            if let Some((map, input)) = &mut shifter {
+                let mask = match input {
+                    ShifterInput::Pedals => Ok(p.button_mask()),
+                    ShifterInput::Wheel => Ok(buttons),
+                    ShifterInput::Device(dev) => dev.poll().map(|s| s.button_mask()).map_err(|e| e.to_string()),
+                };
+                match mask {
+                    Ok(m) => car.set_lever(Some(map.lever(m))),
+                    Err(e) => {
+                        println!("shifter stopped answering ({e}): sequential shifting from here");
+                        car.set_lever(None);
+                        shifter_lost = true;
+                    }
+                }
+            }
+            if shifter_lost {
+                shifter = None;
+            }
 
             for _ in 0..plan.steps {
                 out = car.step(&controls, dt);
-                // Car torque (ISO, + = turns wheel left) to device (+ = right).
-                let mut device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;
-                device += cfg.ffb_damping * sw_vel; // opposes wheel motion
+                // Rack torque (ISO, + = turns wheel left) to device (+ = right).
+                // Column friction and damping are added on the FFB thread.
+                let device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;
                 ffb_out = device;
-                ffb.set_torque(device);
+                ffb.set_torque_stamped(device, input_stamp);
+                profile_plot!("ffb command", device);
+                ffb_meter = Some(clip.update(device, dt));
 
                 steps += 1;
                 let sim_time = steps as f64 * dt;
@@ -730,53 +1444,48 @@ mod app {
                     let best = timer.best().is_some_and(|b| b >= lap);
                     println!("LAP {}: {}{}", timer.laps.len(), format_lap(lap), if best { "  (best)" } else { "" });
                 }
-                if steps.is_multiple_of(10) {
-                    let v = car.body_velocity();
-                    let mut row = vec![
-                        (now - start).as_secs_f64(),
-                        v.x * 3.6,
-                        controls.steering_wheel_angle.to_degrees(),
-                        controls.throttle,
-                        controls.brake,
-                        out.acceleration.y / GRAVITY,
-                        out.acceleration.x / GRAVITY,
-                        car.angular_velocity.z.to_degrees(),
-                        out.steering_torque,
-                        ffb_out,
-                    ];
-                    row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
-                    row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
-                    row.extend([RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
-                    row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
-                    let (s, offset) = match &venue.track {
-                        Some(track) => {
-                            let loc = track.locate(car.position, track_hint);
-                            track_hint = Some(loc.index);
-                            (loc.s, loc.offset)
-                        }
-                        None => (0.0, 0.0),
-                    };
-                    row.extend([s, offset]);
-                    rec.record(&row);
+                // Every step to the live stream (1 kHz), every 10th to the log.
+                let log = steps.is_multiple_of(10);
+                if log || streamer.is_some() {
+                    let t = (now - start).as_secs_f64();
+                    telemetry_row(&mut row, t, &car, &out, &controls, ffb_out, venue.track.as_deref(), &mut track_hint);
+                    if let Some(s) = &streamer {
+                        s.push(&row);
+                    }
+                    if log {
+                        rec.record(&row);
+                    }
                 }
             }
 
             if let Ok(mut s) = shared.snapshot.lock() {
                 *s = Snapshot::of(&car, &out);
+                s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
+                s.input_stamp = input_stamp;
             }
 
             let t = (now - start).as_secs_f64();
             if t >= next_print {
                 next_print += 0.5;
-                let clip = if ffb_out.abs() > cfg.ffb_max_output { "CLIP" } else { "" };
+                // The FFB thread clamps the command to -1..=1 and then scales
+                // it by ffb_max_output: it clips above 1, not above the cap.
+                let clip = if ffb_out.abs() > 1.0 { "CLIP" } else { "" };
                 let lap = timer.current(steps as f64 * dt).map_or("  -:--.---".to_string(), format_lap);
                 println!(
-                    "{lap} {:4.0}km/h G{} {:4.0}rpm T{:3.0} B{:3.0} | steer{:5.0} | lat{:5.2}g lon{:5.2}g | rack{:5.1}Nm {:3.0}%{clip}",
+                    "{lap} {:4.0}km/h G{}{} {:4.0}rpm T{:3.0} B{:3.0} C{:3.0} | steer{:5.0} | lat{:5.2}g lon{:5.2}g | rack{:5.1}Nm {:3.0}%{clip}",
                     car.body_velocity().x * 3.6,
-                    out.drivetrain.gear,
+                    gear_label(out.drivetrain.gear),
+                    if out.drivetrain.grinding {
+                        " GRIND"
+                    } else if out.drivetrain.stalled {
+                        " STALL"
+                    } else {
+                        ""
+                    },
                     out.drivetrain.rpm,
                     controls.throttle * 100.0,
                     controls.brake * 100.0,
+                    controls.clutch.unwrap_or(0.0) * 100.0,
                     controls.steering_wheel_angle.to_degrees(),
                     out.acceleration.y / GRAVITY,
                     out.acceleration.x / GRAVITY,
@@ -784,10 +1493,13 @@ mod app {
                     ffb_out.abs() * 100.0
                 );
             }
-            sleeper.sleep_until(now + Duration::from_micros(500));
+            profile_scope!("physics sleep");
+            sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
         };
 
         let stats = ffb.stats();
+        let ffb_latency = ffb.latency();
+        let ffb_device_name = ffb.device_name().to_string();
         let ffb_result = ffb.stop();
         fs::create_dir_all("out/drive")?;
         let path = "out/drive/session.csv";
@@ -808,8 +1520,105 @@ mod app {
             stats.stale_ticks,
             stats.errors
         );
+        println!("latency, input to force ({}):", ffb_device_name);
+        print_ffb_latency(&ffb_latency);
         println!("telemetry: {path}");
+        print_stream_stats(streamer.as_ref());
         ffb_result?;
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn shifter_slots_decode_to_gears() {
+            let map = ShifterMap { device: "shifter".into(), gears: vec![0, 1, 2, 3], reverse: Some(6) };
+            assert_eq!(map.lever(0), 0);
+            assert_eq!(map.lever(1 << 0), 1);
+            assert_eq!(map.lever(1 << 3), 4);
+            assert_eq!(map.lever(1 << 6), -1);
+            assert_eq!(map.lever(1 << 5), 0, "unmapped button is neutral");
+            let no_reverse = ShifterMap { reverse: None, ..map };
+            assert_eq!(no_reverse.lever(1 << 6), 0);
+        }
+
+        #[test]
+        fn configs_without_clutch_or_shifter_still_load() {
+            let minimal = r#"
+                wheel_device = "W"
+                pedal_device = "P"
+                wheel_rotation_deg = 900.0
+                base_max_torque_nm = 12.0
+                ffb_gain = 0.5
+                ffb_max_output = 0.8
+                [throttle]
+                axis = 2
+                released = -1.0
+                pressed = 1.0
+                [brake]
+                axis = 99
+                released = -1.0
+                pressed = 1.0
+            "#;
+            let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
+            assert!(cfg.clutch.is_none() && cfg.shifter.is_none());
+            // An axis the device does not have reads released, not a panic.
+            let state = InputState::default();
+            assert_eq!(cfg.brake.read(&state), 0.0);
+            // Round trip without a shifter writes no [shifter] section.
+            assert!(!toml::to_string(&cfg).unwrap().contains("shifter"));
+
+            let with_shifter = format!("{minimal}\n[shifter]\ndevice = \"H\"\ngears = [0, 1, 2, 3]\n");
+            let cfg: ControlsConfig = toml::from_str(&with_shifter).unwrap();
+            assert_eq!(cfg.shifter.as_ref().unwrap().reverse, None);
+
+            // No [display]: 4x MSAA, HUD on, triple screens off.
+            let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
+            assert_eq!(cfg.display, DisplayConfig::default());
+            assert!(!cfg.display.triple_screen.enabled && cfg.display.hud && cfg.display.msaa_samples == 4);
+            // Partial triple-screen section: the rest keeps its defaults.
+            let triple = format!("{minimal}\n[display.triple_screen]\nenabled = true\nbezel_mm = 30.0\n");
+            let cfg: ControlsConfig = toml::from_str(&triple).unwrap();
+            let t = &cfg.display.triple_screen;
+            assert!(t.enabled && t.bezel_mm == 30.0 && t.distance_mm == 650.0);
+            let g = t.geometry().unwrap();
+            assert!((g.bezel - 0.030).abs() < 1e-12 && (g.side_angle - 60f64.to_radians()).abs() < 1e-12);
+            // Typos and impossible rigs are errors, not silent defaults.
+            assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nmsaa = 4\n")).is_err());
+            let flat_out = TripleScreenConfig { side_angle_deg: 95.0, ..TripleScreenConfig::default() };
+            assert!(flat_out.geometry().is_err());
+        }
+
+        #[test]
+        fn display_args_override_the_config() {
+            let args = DisplayArgs { triple: true, msaa: Some(1), no_hud: true, ..Default::default() };
+            let d = args.apply(DisplayConfig::default());
+            assert!(d.triple_screen.enabled && !d.hud && d.msaa_samples == 1);
+            // No flags: the config stands.
+            let cfg = DisplayConfig { msaa_samples: 8, ..DisplayConfig::default() };
+            assert_eq!(DisplayArgs::default().apply(cfg.clone()), cfg);
+        }
+
+        #[test]
+        fn gear_labels() {
+            assert_eq!(gear_label(-1), "R");
+            assert_eq!(gear_label(0), "N");
+            assert_eq!(gear_label(3), "3");
+        }
+
+        #[test]
+        fn column_feel_is_the_car_column_through_the_gain() {
+            let column = ColumnParams { inertia: 0.025, friction: 0.3, damping: 0.2, friction_speed: 0.3 };
+            let (gain, base, half) = (0.5, 12.0, 450f64.to_radians());
+            let feel = column_feel(&column, gain, base, half);
+            for omega in [-6.0, -1.0, -0.2, 0.0, 0.05, 0.4, 3.0] {
+                // ISO + = left; device + = right.
+                let device = feel.force(-omega / half);
+                let expected = -column.torque(omega) * gain / base;
+                assert!((device - expected).abs() < 1e-12, "omega {omega}: {device} vs {expected}");
+            }
+        }
     }
 }

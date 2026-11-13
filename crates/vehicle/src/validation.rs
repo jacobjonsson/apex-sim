@@ -1,0 +1,426 @@
+//! Handling validation: the standard proving-ground manoeuvres, measured the
+//! same way every time, and checked against targets with tolerances.
+//!
+//! Every target says where its band comes from ([`Basis`]): the class
+//! regulations, a published figure for a real car, or our own estimate.
+//! An estimate is a plausibility band, not a measurement; see
+//! `docs/VALIDATION.md` for the sources and for what could not be found.
+//!
+//! Used by `tools/chassis-rig` (prints the table) and by this module's tests
+//! (fail the build when the bundled FF1600 drifts out of a band).
+
+use crate::car::{Car, CarOutput, Controls};
+use crate::params::CarDefinition;
+use crate::GRAVITY;
+
+/// Where a target's band comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// Fixed by the class regulations.
+    Regulation,
+    /// Published for a real car (manufacturer or secondary listing).
+    Published,
+    /// Our estimate for the class: plausibility only, not measured.
+    Estimate,
+}
+
+impl Basis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Basis::Regulation => "reg",
+            Basis::Published => "pub",
+            Basis::Estimate => "est",
+        }
+    }
+}
+
+/// A measured quantity and the band it must fall in.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    pub key: Metric,
+    pub name: &'static str,
+    pub unit: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub basis: Basis,
+    /// Short citation; full references in docs/VALIDATION.md.
+    pub source: &'static str,
+}
+
+/// What a target measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metric {
+    Mass,
+    PeakPower,
+    ZeroTo100,
+    MaxLateral,
+    UndersteerGradient,
+    StepSteerRise,
+    StepSteerOvershoot,
+    BrakingDistance100,
+    MeanBrakingDecel,
+}
+
+/// Validation targets for the Formula Ford 1600 (Kent).
+pub const FF1600_TARGETS: &[Target] = &[
+    Target {
+        key: Metric::Mass,
+        name: "mass with driver",
+        unit: "kg",
+        min: 500.0,
+        max: 510.0,
+        basis: Basis::Regulation,
+        source: "Ford FF1600 Kent tech regs 2023 / BRSCC 2023 5.14: min 500 kg with driver",
+    },
+    Target {
+        key: Metric::PeakPower,
+        name: "peak engine power",
+        unit: "kW",
+        min: 75.0,
+        max: 87.0,
+        basis: Basis::Published,
+        source: "Ford: Kent 105 PS (77 kW); listings 110-116 hp (82-87 kW)",
+    },
+    Target {
+        key: Metric::ZeroTo100,
+        name: "0-100 km/h",
+        unit: "s",
+        min: 4.8,
+        max: 6.5,
+        basis: Basis::Published,
+        source: "secondary listings: ~6.0 s 0-100 km/h, ~5 s 0-60 mph (low confidence)",
+    },
+    Target {
+        key: Metric::MaxLateral,
+        name: "max steady lateral (ramp steer, 72 km/h)",
+        unit: "g",
+        min: 1.2,
+        max: 1.5,
+        basis: Basis::Estimate,
+        source: "no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)",
+    },
+    Target {
+        key: Metric::UndersteerGradient,
+        name: "understeer gradient (0.1-0.4 g)",
+        unit: "deg/g",
+        min: 0.0,
+        max: 1.5,
+        basis: Basis::Estimate,
+        source: "mild understeer, a stable club setup",
+    },
+    Target {
+        key: Metric::StepSteerRise,
+        name: "step steer yaw rate 90% rise (90 km/h)",
+        unit: "ms",
+        min: 40.0,
+        max: 150.0,
+        basis: Basis::Estimate,
+        source: "light single-seater, short relaxation lengths",
+    },
+    Target {
+        key: Metric::StepSteerOvershoot,
+        name: "step steer yaw rate overshoot",
+        unit: "%",
+        min: 0.0,
+        max: 30.0,
+        basis: Basis::Estimate,
+        source: "well-damped yaw mode",
+    },
+    Target {
+        key: Metric::BrakingDistance100,
+        name: "100-0 km/h, full pedal",
+        unit: "m",
+        min: 26.0,
+        max: 36.0,
+        basis: Basis::Estimate,
+        source: "v^2 / (2 mu g) with mu 1.1-1.5 (fronts may lock at full pedal)",
+    },
+    Target {
+        key: Metric::MeanBrakingDecel,
+        name: "mean decel 90-20 km/h, full pedal",
+        unit: "g",
+        min: 1.1,
+        max: 1.55,
+        basis: Basis::Estimate,
+        source: "tire mu, no downforce",
+    },
+];
+
+const DT: f64 = 1e-3;
+
+/// Results of the standard manoeuvres.
+#[derive(Debug, Clone, Default)]
+pub struct Measurements {
+    pub mass: f64,
+    /// [kW] and where [rpm].
+    pub peak_power: f64,
+    pub peak_power_rpm: f64,
+    /// 0-100 km/h [s], full throttle, automatic clutch, upshift at 6500 rpm.
+    pub zero_to_100: f64,
+    /// Ramp steer at 20 m/s.
+    pub ramp: RampSteer,
+    /// 3 deg road-wheel step at 25 m/s.
+    pub step: StepSteer,
+    /// Full pedal from 100 km/h.
+    pub braking: Braking,
+}
+
+impl Measurements {
+    pub fn value(&self, m: Metric) -> f64 {
+        match m {
+            Metric::Mass => self.mass,
+            Metric::PeakPower => self.peak_power,
+            Metric::ZeroTo100 => self.zero_to_100,
+            Metric::MaxLateral => self.ramp.max_ay,
+            Metric::UndersteerGradient => self.ramp.understeer_gradient,
+            Metric::StepSteerRise => self.step.rise * 1e3,
+            Metric::StepSteerOvershoot => self.step.overshoot * 100.0,
+            Metric::BrakingDistance100 => self.braking.distance,
+            Metric::MeanBrakingDecel => self.braking.mean_decel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RampSteer {
+    /// Peak lateral acceleration [g].
+    pub max_ay: f64,
+    /// Road-wheel steer above the kinematic angle per g, from 0.1-0.4 g [deg/g].
+    pub understeer_gradient: f64,
+    /// Steering-wheel torque at 0.5 g and 1.0 g [N m] (magnitude), and its peak
+    /// with the lateral acceleration there [g].
+    pub torque_at_half_g: f64,
+    pub torque_at_1g: f64,
+    pub torque_peak: f64,
+    pub torque_peak_ay: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepSteer {
+    /// Steady yaw rate [deg/s] and the neutral-steer value [deg/s].
+    pub yaw_rate: f64,
+    pub neutral_yaw_rate: f64,
+    /// Time from the step to 90 % of the steady yaw rate [s].
+    pub rise: f64,
+    /// Peak over steady, minus one.
+    pub overshoot: f64,
+    /// Steady steering-wheel torque [N m] (magnitude).
+    pub torque: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Braking {
+    /// Stopping distance [m] and time [s].
+    pub distance: f64,
+    pub time: f64,
+    /// Mean deceleration between 90 and 20 km/h [g].
+    pub mean_decel: f64,
+}
+
+/// Speed-holding throttle/brake.
+fn hold_speed(car: &Car, target: f64) -> (f64, f64) {
+    let err = target - car.body_velocity().x;
+    ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0))
+}
+
+/// Peak full-throttle engine power [kW] and its rpm, up to the rev limiter.
+pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
+    let p = def.params.drivetrain();
+    (100..=(p.engine.rev_limit_rpm / 10.0) as u32)
+        .map(|r| r * 10)
+        .map(|rpm| {
+            let rpm = rpm as f64;
+            (p.full_throttle_torque(rpm) * rpm * std::f64::consts::TAU / 60.0 / 1e3, rpm)
+        })
+        .fold((0.0, 0.0), |best, x| if x.0 > best.0 { x } else { best })
+}
+
+/// Standing start, full throttle, automatic clutch, upshifts at `shift_rpm`:
+/// time to `kmh` [s] (NaN if not reached in 30 s).
+pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
+    let mut car = Car::new(def.clone());
+    let mut t = 0.0;
+    while t < 30.0 {
+        let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+        if out.drivetrain.rpm > shift_rpm {
+            car.shift_up();
+        }
+        t += DT;
+        if car.body_velocity().x * 3.6 >= kmh {
+            return t;
+        }
+    }
+    f64::NAN
+}
+
+/// Slow steering ramp (8 deg/s at the wheel) at 20 m/s until the car is past
+/// the limit.
+pub fn ramp_steer(def: &CarDefinition) -> RampSteer {
+    const SPEED: f64 = 20.0;
+    const RATE: f64 = 8.0; // deg/s, steering wheel
+    let p = &def.params;
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let kin = |ay_g: f64| (p.geometry.wheelbase * ay_g * GRAVITY / (SPEED * SPEED)).to_degrees();
+    let mut r = RampSteer::default();
+    let (mut lin, mut half, mut one) = (Vec::new(), None, None);
+    let mut t = 0.0;
+    while t < 20.0 && car.body_velocity().y.abs() < 5.0 {
+        let sw = (RATE * t).to_radians();
+        let (throttle, brake) = hold_speed(&car, SPEED);
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        let ay = out.acceleration.y / GRAVITY;
+        let tq = -out.steering_torque; // restoring torque is negative in a left turn
+        if ay > r.max_ay {
+            r.max_ay = ay;
+        }
+        if tq > r.torque_peak {
+            r.torque_peak = tq;
+            r.torque_peak_ay = ay;
+        }
+        if (0.1..0.4).contains(&ay) {
+            lin.push((ay, sw.to_degrees() / p.steering.ratio - kin(ay)));
+        }
+        if half.is_none() && ay >= 0.5 {
+            half = Some(tq);
+        }
+        if one.is_none() && ay >= 1.0 {
+            one = Some(tq);
+        }
+        t += DT;
+    }
+    r.understeer_gradient = match (lin.first(), lin.last()) {
+        (Some(a), Some(b)) if b.0 > a.0 + 0.1 => (b.1 - a.1) / (b.0 - a.0),
+        _ => f64::NAN,
+    };
+    r.torque_at_half_g = half.unwrap_or(f64::NAN);
+    r.torque_at_1g = one.unwrap_or(f64::NAN);
+    r
+}
+
+/// 3 deg road-wheel step steer at 25 m/s.
+pub fn step_steer(def: &CarDefinition) -> StepSteer {
+    const SPEED: f64 = 25.0;
+    const STEP_AT: f64 = 1.0;
+    let road = 3.0_f64.to_radians();
+    let p = &def.params;
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let mut trace = Vec::new();
+    let mut out = CarOutput::default();
+    let mut t = 0.0;
+    while t < 5.0 {
+        let (throttle, brake) = hold_speed(&car, SPEED);
+        let sw = if t >= STEP_AT { road * p.steering.ratio } else { 0.0 };
+        out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        if t >= STEP_AT {
+            trace.push((t - STEP_AT, car.angular_velocity.z.to_degrees()));
+        }
+        t += DT;
+    }
+    let steady = trace.last().map_or(f64::NAN, |x| x.1);
+    let peak = trace.iter().map(|x| x.1).fold(f64::MIN, f64::max);
+    StepSteer {
+        yaw_rate: steady,
+        neutral_yaw_rate: (SPEED * road / p.geometry.wheelbase).to_degrees(),
+        rise: trace.iter().find(|x| x.1 >= 0.9 * steady).map_or(f64::NAN, |x| x.0),
+        overshoot: peak / steady - 1.0,
+        torque: out.steering_torque.abs(),
+    }
+}
+
+/// Full pedal from `kmh` to a stop.
+pub fn braking(def: &CarDefinition, kmh: f64) -> Braking {
+    let mut car = Car::new(def.clone());
+    car.set_speed(kmh / 3.6);
+    let (mut b, mut t90, mut t20) = (Braking::default(), None, None);
+    while car.body_velocity().x > 0.05 && b.time < 10.0 {
+        car.step(&Controls { brake: 1.0, ..Default::default() }, DT);
+        let v = car.body_velocity().x;
+        b.distance += v * DT;
+        b.time += DT;
+        if t90.is_none() && v * 3.6 <= 90.0 {
+            t90 = Some(b.time);
+        }
+        if t20.is_none() && v * 3.6 <= 20.0 {
+            t20 = Some(b.time);
+        }
+    }
+    b.mean_decel = match (t90, t20) {
+        (Some(a), Some(z)) => (70.0 / 3.6) / (z - a) / GRAVITY,
+        _ => f64::NAN,
+    };
+    b
+}
+
+/// Runs every manoeuvre.
+pub fn measure(def: &CarDefinition) -> Measurements {
+    let (peak_power, peak_power_rpm) = peak_power(def);
+    Measurements {
+        mass: def.params.mass.mass,
+        peak_power,
+        peak_power_rpm,
+        zero_to_100: acceleration(def, 100.0, 6500.0),
+        ramp: ramp_steer(def),
+        step: step_steer(def),
+        braking: braking(def, 100.0),
+    }
+}
+
+/// Each target with its measured value and whether it passes.
+pub fn check<'a>(targets: &'a [Target], m: &Measurements) -> Vec<(&'a Target, f64, bool)> {
+    targets
+        .iter()
+        .map(|t| {
+            let v = m.value(t.key);
+            (t, v, (t.min..=t.max).contains(&v))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn ff1600() -> CarDefinition {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data")
+    }
+
+    #[test]
+    fn ff1600_meets_every_validation_target() {
+        let m = measure(&ff1600());
+        let failed: Vec<String> = check(FF1600_TARGETS, &m)
+            .into_iter()
+            .filter(|(_, _, ok)| !ok)
+            .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+    }
+
+    #[test]
+    fn steering_torque_builds_then_lightens_before_the_grip_limit() {
+        let r = ramp_steer(&ff1600());
+        assert!(r.torque_at_1g > r.torque_at_half_g, "{r:?}");
+        assert!(r.torque_peak_ay < r.max_ay - 0.05, "torque must peak before grip does: {r:?}");
+    }
+
+    #[test]
+    fn braking_distance_agrees_with_the_mean_deceleration() {
+        // v^2 / (2 a) from the measured mean deceleration, within the
+        // ramp-in and the last few km/h.
+        let b = braking(&ff1600(), 100.0);
+        let ideal = (100.0_f64 / 3.6).powi(2) / (2.0 * b.mean_decel * GRAVITY);
+        assert!((b.distance / ideal - 1.0).abs() < 0.12, "{b:?} vs {ideal:.1} m");
+    }
+
+    #[test]
+    fn a_heavier_car_fails_the_mass_target() {
+        let mut def = ff1600();
+        def.params.mass.mass = 560.0;
+        let m = Measurements { mass: def.params.mass.mass, ..Default::default() };
+        let mass = check(FF1600_TARGETS, &m).into_iter().find(|(t, _, _)| t.key == Metric::Mass).unwrap();
+        assert!(!mass.2);
+    }
+}

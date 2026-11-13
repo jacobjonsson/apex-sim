@@ -1,16 +1,19 @@
-# PLACEHOLDER: Formula Ford 1600-class car. Every number here is a plausible
-# estimate for the class, not measured data. Paths are relative to data/.
+# Formula Ford 1600 (Kent) class car. Each value is tagged:
+#   [reg]  set by the class regulations (sources in docs/VALIDATION.md)
+#   [pub]  published for a real FF1600 chassis (secondary source, see VALIDATION.md)
+#   [est]  our estimate: plausible for the class, NOT measured
+# Untagged numbers are estimates. Paths are relative to data/.
 
 [mass]
-mass = 560.0                   # kg, car + driver
-cg_height = 0.30               # m
-weight_front = 0.40            # static fraction on the front axle
-inertia = [60.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z)
+mass = 500.0                   # kg, car + driver + fuel [reg: minimum 500 kg; cars are ballasted to it]
+cg_height = 0.30               # m [est]
+weight_front = 0.40            # static fraction on the front axle [est]
+inertia = [55.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z) [est]
 
 [geometry]
-wheelbase = 2.30   # m
-track_front = 1.30 # m
-track_rear = 1.30  # m
+wheelbase = 2.45   # m [pub: Ray FF1600, 96.5 in]
+track_front = 1.52 # m [pub: Ray FF1600, 60 in]
+track_rear = 1.50  # m [pub: Ray FF1600, 59 in]
 
 [front]
 tire = "tires/ff1600_front_placeholder.toml"
@@ -47,13 +50,28 @@ bump_steer_deg_per_m = 0.0
 ratio = 8.0                # steering-wheel angle / road-wheel angle
 max_wheel_angle_deg = 25.0 # road-wheel lock
 ackermann = 0.5            # 0 = parallel steer, 1 = full Ackermann
-mechanical_trail = 0.020   # m, caster trail at the ground
+mechanical_trail = 0.020   # m, steering axis meets the ground this far ahead of the patch
+caster_deg = 7.0           # top of the steering axis rearward
+kpi_deg = 9.0              # top of the steering axis inboard
+scrub_radius = 0.025       # m, axis meets the ground this far inboard of the patch
+
+# Column and rack as felt at the steering wheel (see crates/vehicle/src/steering.rs).
+# Friction and damping are rendered on the FFB thread; inertia is not rendered
+# (a direct-drive rim and rotor already carry about this much).
+[steering.column]
+inertia = 0.025       # kg m^2: 0.015 rim + column, 0.5 kg m^2 of wheels/uprights about the kingpins / 8^2
+friction = 0.3        # N m, manual rack, column bearings, UJs (0.5 felt heavy and too smooth on hardware, 2026-11-12)
+damping = 0.5         # N m s/rad: lowest that still settles hands-off at 100 km/h with friction 0.3 (ffb-replay hands-off: 13 deg overshoot, 1.8 s); 0.8 felt heavy
+friction_speed = 0.3  # rad/s over which friction builds up (tanh)
 
 [brakes]
-max_torque = 2400.0 # N m, all four wheels at full pedal (locks at ~85-90% pedal)
+max_torque = 2150.0 # N m, all four wheels at full pedal [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near full pedal]
 front_bias = 0.60
 
-# Lotus/Ford Kent 1600-like engine: ~107 hp at 6000 rpm. PLACEHOLDER curve.
+# Ford Kent 1600 (FF1600 spec: Weber 32/36 DGV, sealed camshaft). Ford quotes
+# 105 PS for the race Kent [pub]; other listings give 110-116 hp. The curve
+# shape is [est]; it peaks at 80 kW (109 PS) at 6500 rpm, between those.
+# Ford's recommended red line with the steel crank is 6800 rpm [reg].
 [engine]
 inertia = 0.12          # kg m^2, crank + flywheel + clutch
 idle_rpm = 1000.0
@@ -67,14 +85,35 @@ friction = [8.0, 0.004] # closed-throttle drag: 8 + 0.004 * rpm N m (32 N m at 6
 [clutch]
 max_torque = 280.0               # N m, ~2x peak engine torque
 auto_engage_rpm = [1400.0, 2600.0] # automatic clutch bite / full engagement
+pedal_travel = [0.3, 0.7]          # clutch pedal: fully engaged below 30 %, free above 70 %
 
-# Hewland-style 4-speed, sequential here (shift with paddles/keys).
+# Hewland-style 4-speed dog box (no synchromesh). The rules allow at most four
+# forward gears and a reverse, with an H-pattern gate [reg]; ratios and final
+# drive are free [reg], so these are [est] (club-circuit gearing). The sim also
+# offers sequential (paddles/keys, with cut/blip aids) when no shifter is set.
 [gearbox]
 ratios = [2.31, 1.62, 1.20, 0.92]
-final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~187 km/h at the limiter
-shift_time = 0.05   # s in neutral
-engage_time = 0.08  # s clutch re-engagement ramp after a shift
+reverse_ratio = 2.8 # overall 10.9
+final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~195 km/h at the limiter on the 22.0 in rear
+shift_time = 0.05   # s in neutral (sequential)
+engage_time = 0.08  # s clutch re-engagement ramp after a sequential shift
+
+# Gearbox output to the wheels, referred to the differential carrier.
+# PLACEHOLDER: two ~25 mm steel half-shafts (~7.7 kN m/rad each, in parallel)
+# less CV-joint and gearbox-shaft compliance. Shunt ~5.6 Hz in 1st, ~14 Hz in 4th.
+[driveline]
+inertia = 0.06      # kg m^2: gearbox output, crown wheel, diff, shafts
+stiffness = 12000.0 # N m/rad
+damping = 20.0      # N m s/rad (the tires add most of the shunt's damping)
+efficiency = 0.95   # gear mesh + crown wheel and pinion, either power direction
+drag = [1.0, 0.01]  # spin losses: 1 + 0.01 * omega N m (~500 W at 180 km/h)
+
+# FF1600 rules require an open differential [reg]. A clutch-pack LSD for other cars:
+# [lsd]
+# preload = 40.0    # N m
+# power_ramp = 0.3  # locking torque per N m of shaft torque on power
+# coast_ramp = 0.2  # ... on the overrun
 
 [aero]
-drag_area = 0.55     # m^2, Cd * frontal area
-downforce_area = 0.0 # m^2, Cl * area (no wings)
+drag_area = 0.55     # m^2, Cd * frontal area [est]
+downforce_area = 0.0 # m^2, Cl * area (no wings: aerofoils prohibited [reg])

@@ -1,0 +1,341 @@
+//! Steering: kingpin geometry (how tire forces become a moment about the
+//! steering axis) and the steering column (inertia, friction, damping).
+//!
+//! # Kingpin geometry
+//!
+//! Each front upright turns about a steering axis through the ball joints.
+//! At design ride height, in the body frame (ISO: x forward, y left, z up)
+//! with the origin at the contact patch:
+//!
+//! - **Caster** `nu` tilts the axis rearward at the top.
+//! - **KPI** (kingpin inclination) `lambda` tilts it inboard at the top.
+//! - **Mechanical trail** `t`: the axis meets the ground `t` ahead of the
+//!   contact patch.
+//! - **Scrub radius** `s`: the axis meets the ground `s` inboard of the
+//!   contact patch (positive scrub).
+//!
+//! Trail and scrub are given at the ground rather than derived from caster
+//! and KPI, because the spindle and caster offsets decouple them.
+//!
+//! Steering turns the wheel (a disc of loaded radius `R`) by `delta` about
+//! that axis. The ground holds the wheel at its lowest point C. The moment
+//! about the axis is then exact statics:
+//!
+//! ```text
+//!   M = e . ((C - P) x F) + (e . z) Mz        F = Fx hx + Fy hy + Fz z
+//! ```
+//!
+//! with `e` the axis direction, `P` its ground point and `hx`, `hy` the
+//! wheel's heading in the ground plane. That one formula holds every
+//! steering-geometry effect the textbooks list separately (Gillespie, ch. 8):
+//! Fy x trail; Fx x scrub (torque steer, split-mu braking); and the
+//! vertical-load moments from the wheel lifting the car as it turns (KPI
+//! and caster "jacking", the low-speed self-centring). By virtual work the
+//! vertical part equals `Fz dz_C/d(delta)`, which the tests check.
+//!
+//! Turning about a tilted axis also cambers the wheel: with positive caster
+//! both front wheels lean into the turn. [`KingpinAxis::steer`] returns the
+//! wheel's heading and camber for a rotation about the axis; the car uses
+//! that camber.
+//!
+//! Simplifications: the geometry is fixed in the body at design ride height
+//! (suspension travel does not tilt the axis), and the body does not
+//! actually rise as the wheels steer (the jacking moment is there, the
+//! millimetres of lift are not).
+//!
+//! # Column
+//!
+//! The column torque is the kingpin moments of both front wheels, each
+//! through its own steering-gear ratio (with Ackermann the inner and outer
+//! wheels turn at different rates), plus the column's own friction and
+//! damping. See [`ColumnParams`].
+
+use apex_core::math::Vec3;
+use serde::Deserialize;
+
+/// Kingpin geometry of one front axle, as in the car file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingpinGeometry {
+    /// Caster angle [rad], positive = top of the axis rearward.
+    pub caster: f64,
+    /// Kingpin inclination [rad], positive = top of the axis inboard.
+    pub kpi: f64,
+    /// Ground-level distance the axis meets the ground ahead of the contact
+    /// patch [m].
+    pub trail: f64,
+    /// Ground-level distance the axis meets the ground inboard of the
+    /// contact patch [m].
+    pub scrub: f64,
+}
+
+/// One wheel's steering axis, set up at design ride height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KingpinAxis {
+    /// Axis direction (unit, upward), body frame.
+    e: Vec3,
+    /// Axis ground point relative to the design contact patch.
+    p: Vec3,
+    /// Wheel centre and spin axis at zero steer, relative to the contact patch.
+    centre: Vec3,
+    spin: Vec3,
+    radius: f64,
+}
+
+/// The wheel turned about its steering axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SteeredWheel {
+    /// Rotation about the steering axis [rad].
+    pub delta: f64,
+    /// Wheel heading in the body x-y plane [rad], ISO (positive = left).
+    pub heading: f64,
+    /// ISO inclination relative to the body [rad].
+    pub camber: f64,
+    /// Contact point (lowest point of the wheel) relative to the design
+    /// contact patch [m].
+    pub contact: Vec3,
+    /// Spin axis (unit).
+    pub spin: Vec3,
+}
+
+/// Rodrigues: rotate `v` about unit axis `e` by `angle`.
+fn rotate(v: Vec3, e: Vec3, angle: f64) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    v * c + e.cross(v) * s + e * (e.dot(v) * (1.0 - c))
+}
+
+impl KingpinAxis {
+    /// Axis for the wheel on side `left`, with static ISO inclination
+    /// `camber` relative to the body and loaded radius `radius`.
+    pub fn new(g: &KingpinGeometry, left: bool, camber: f64, radius: f64) -> Self {
+        let side = if left { 1.0 } else { -1.0 };
+        let e = Vec3::new(-g.caster.tan(), -side * g.kpi.tan(), 1.0).try_normalize().unwrap_or(Vec3::Z);
+        let (sg, cg) = camber.sin_cos();
+        Self {
+            e,
+            p: Vec3::new(g.trail, -side * g.scrub, 0.0),
+            centre: Vec3::new(0.0, sg, cg) * radius,
+            spin: Vec3::new(0.0, cg, -sg),
+            radius,
+        }
+    }
+
+    /// Axis direction (unit), body frame.
+    pub fn axis(&self) -> Vec3 {
+        self.e
+    }
+
+    /// The wheel turned by `delta` about the axis.
+    pub fn steer(&self, delta: f64) -> SteeredWheel {
+        let spin = rotate(self.spin, self.e, delta);
+        let centre = self.p + rotate(self.centre - self.p, self.e, delta);
+        // Lowest point of the disc: straight down within the wheel plane.
+        let down = -(Vec3::Z - spin * spin.z).try_normalize().unwrap_or(Vec3::Z);
+        SteeredWheel {
+            delta,
+            heading: (-spin.x).atan2(spin.y),
+            camber: (-spin.z).clamp(-1.0, 1.0).asin(),
+            contact: centre + down * self.radius,
+            spin,
+        }
+    }
+
+    /// d(heading)/d(delta) at `delta`.
+    fn heading_rate(&self, delta: f64) -> f64 {
+        let a = rotate(self.spin, self.e, delta);
+        let da = self.e.cross(a);
+        (a.x * da.y - da.x * a.y) / (a.x * a.x + a.y * a.y)
+    }
+
+    /// Rotation about the axis that gives the wheel `heading`, and
+    /// d(delta)/d(heading) there.
+    pub fn solve(&self, heading: f64) -> (f64, f64) {
+        let mut delta = heading / self.e.z;
+        for _ in 0..4 {
+            delta += (heading - self.steer(delta).heading) / self.heading_rate(delta);
+        }
+        (delta, 1.0 / self.heading_rate(delta))
+    }
+
+    /// Moment about the steering axis [N m] (positive = turning the wheel
+    /// left) from the tire's ground forces: `fx`, `fy` along the wheel's
+    /// heading and across it, `fz` up, and aligning moment `mz` about the
+    /// ground normal. Ground taken level in the body frame.
+    pub fn moment(&self, w: &SteeredWheel, fx: f64, fy: f64, fz: f64, mz: f64) -> f64 {
+        let (s, c) = w.heading.sin_cos();
+        let force = Vec3::new(c, s, 0.0) * fx + Vec3::new(-s, c, 0.0) * fy + Vec3::Z * fz;
+        self.e.dot((w.contact - self.p).cross(force)) + self.e.z * mz
+    }
+}
+
+/// The steering column and rack as the driver's hands feel them, at the
+/// steering wheel. The kingpin moments arrive through the rack; these add
+/// the mechanism's own losses and mass.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnParams {
+    /// Rim, column and rack plus the front wheels and uprights about their
+    /// kingpins, reflected through the steering ratio [kg m^2].
+    pub inertia: f64,
+    /// Coulomb friction of rack, pinion, column bearings and joints [N m].
+    pub friction: f64,
+    /// Viscous damping [N m s/rad].
+    pub damping: f64,
+    /// Wheel speed over which friction builds up to its full value [rad/s]
+    /// (tanh). A true Coulomb step cannot be rendered: velocity from the
+    /// wheel's encoder is noisy around zero and would make it buzz.
+    pub friction_speed: f64,
+}
+
+impl ColumnParams {
+    /// Friction and damping torque at the steering wheel [N m] for wheel
+    /// speed `omega` [rad/s]. Always opposes the motion.
+    pub fn torque(&self, omega: f64) -> f64 {
+        -(self.friction * (omega / self.friction_speed).tanh() + self.damping * omega)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.inertia >= 0.0 && self.friction >= 0.0 && self.damping >= 0.0) {
+            return Err("steering.column: inertia, friction and damping must be >= 0".into());
+        }
+        if self.friction_speed.is_nan() || self.friction_speed <= 0.0 {
+            return Err("steering.column.friction_speed must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: f64 = 0.26;
+
+    fn geometry() -> KingpinGeometry {
+        KingpinGeometry { caster: 7f64.to_radians(), kpi: 9f64.to_radians(), trail: 0.02, scrub: 0.025 }
+    }
+
+    fn vertical_through_patch() -> KingpinGeometry {
+        KingpinGeometry { caster: 0.0, kpi: 0.0, trail: 0.0, scrub: 0.0 }
+    }
+
+    #[test]
+    fn zero_steer_is_the_design_wheel() {
+        for left in [true, false] {
+            let k = KingpinAxis::new(&geometry(), left, if left { -0.02 } else { 0.02 }, R);
+            let w = k.steer(0.0);
+            assert!(w.contact.length() < 1e-12, "{:?}", w.contact);
+            assert!(w.heading.abs() < 1e-12);
+            assert!((w.camber - if left { -0.02 } else { 0.02 }).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn solve_hits_the_heading() {
+        let k = KingpinAxis::new(&geometry(), true, -0.02, R);
+        for heading in [-0.45, -0.1, 0.0, 0.05, 0.3, 0.45] {
+            let (delta, rate) = k.solve(heading);
+            assert!((k.steer(delta).heading - heading).abs() < 1e-12);
+            // Tilted axis: a little more rotation than heading.
+            assert!(rate > 1.0 && rate < 1.05, "d delta / d heading {rate}");
+        }
+    }
+
+    #[test]
+    fn vertical_axis_through_the_patch_gives_back_mz() {
+        let k = KingpinAxis::new(&vertical_through_patch(), true, 0.0, R);
+        let w = k.steer(0.3);
+        assert!((k.moment(&w, 500.0, 2000.0, 3000.0, -40.0) + 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trail_alone_is_the_old_fy_times_trail() {
+        let g = KingpinGeometry { trail: 0.02, ..vertical_through_patch() };
+        let k = KingpinAxis::new(&g, true, 0.0, R);
+        let m = k.moment(&k.steer(0.0), 0.0, 2000.0, 3000.0, -30.0);
+        assert!((m - (-30.0 - 2000.0 * 0.02)).abs() < 1e-9, "{m}");
+    }
+
+    #[test]
+    fn braking_with_positive_scrub_toes_the_wheel_out() {
+        let g = KingpinGeometry { scrub: 0.025, ..vertical_through_patch() };
+        for left in [true, false] {
+            let k = KingpinAxis::new(&g, left, 0.0, R);
+            let m = k.moment(&k.steer(0.0), -3000.0, 0.0, 0.0, 0.0);
+            // Left wheel toes out = steers left (+); right wheel steers right.
+            assert!((m - if left { 75.0 } else { -75.0 }).abs() < 1e-9, "{m}");
+        }
+    }
+
+    /// The vertical-load moment is the virtual work of lifting the car:
+    /// M = Fz dz_C/d(delta) with C the wheel's lowest point.
+    #[test]
+    fn vertical_load_moment_is_the_work_of_lifting_the_car() {
+        for left in [true, false] {
+            let k = KingpinAxis::new(&geometry(), left, if left { -0.026 } else { 0.026 }, R);
+            for delta in [-0.4, -0.1, 0.0, 0.2, 0.45] {
+                let h = 1e-6;
+                let dz = (k.steer(delta + h).contact.z - k.steer(delta - h).contact.z) / (2.0 * h);
+                let m = k.moment(&k.steer(delta), 0.0, 0.0, 1100.0, 0.0);
+                assert!((m - 1100.0 * dz).abs() < 1e-5, "delta {delta}: {m} vs {}", 1100.0 * dz);
+            }
+        }
+    }
+
+    /// Equal loads, both wheels turned the same way: KPI lifts the car
+    /// whichever way you steer, so the summed moment centres the wheel and
+    /// grows with steer. Caster's lift is diagonal and cancels.
+    #[test]
+    fn kpi_centres_the_steering_under_load() {
+        let (l, r) = (KingpinAxis::new(&geometry(), true, 0.0, R), KingpinAxis::new(&geometry(), false, 0.0, R));
+        let total = |heading: f64| {
+            let (dl, _) = l.solve(heading);
+            let (dr, _) = r.solve(heading);
+            l.moment(&l.steer(dl), 0.0, 0.0, 1100.0, 0.0) + r.moment(&r.steer(dr), 0.0, 0.0, 1100.0, 0.0)
+        };
+        assert!(total(0.0).abs() < 1e-9);
+        let (small, large) = (total(0.1), total(0.4));
+        assert!(small < 0.0 && large < 2.0 * small, "{small} {large}");
+        assert!(total(-0.4) > 0.0);
+        // KPI alone, against the small-angle estimate: the spindle (scrub +
+        // R tan KPI from the axis at hub height) swings down by its length x
+        // sin KPI x (1 - cos delta), lifting the car. Within 5 %.
+        let g = KingpinGeometry { caster: 0.0, trail: 0.0, ..geometry() };
+        let (l, r) = (KingpinAxis::new(&g, true, 0.0, R), KingpinAxis::new(&g, false, 0.0, R));
+        let m = l.moment(&l.steer(0.1), 0.0, 0.0, 1100.0, 0.0) + r.moment(&r.steer(0.1), 0.0, 0.0, 1100.0, 0.0);
+        let estimate = -2.0 * 1100.0 * (g.scrub + R * g.kpi.tan()) * g.kpi.sin() * 0.1f64.sin();
+        assert!((m / estimate - 1.0).abs() < 0.05, "{m} vs {estimate}");
+        // Caster with trail puts the hub ahead of the axis, which drops as it
+        // swings and gives some of that back.
+        assert!(small < 0.0 && small > m, "{small} vs KPI alone {m}");
+        // Caster alone: the hub (R tan caster - trail ahead of the axis) drops
+        // as it swings and the wheel cambers, so it assists the steer, but
+        // less than KPI centres.
+        let g = KingpinGeometry { kpi: 0.0, scrub: 0.0, ..geometry() };
+        let (l, r) = (KingpinAxis::new(&g, true, 0.0, R), KingpinAxis::new(&g, false, 0.0, R));
+        let c = l.moment(&l.steer(0.1), 0.0, 0.0, 1100.0, 0.0) + r.moment(&r.steer(0.1), 0.0, 0.0, 1100.0, 0.0);
+        assert!(c > 0.0 && c < -m, "caster alone {c}, KPI alone {m}");
+    }
+
+    #[test]
+    fn caster_leans_both_wheels_into_the_turn() {
+        let g = KingpinGeometry { kpi: 0.0, scrub: 0.0, ..geometry() };
+        for left in [true, false] {
+            let k = KingpinAxis::new(&g, left, 0.0, R);
+            let (delta, _) = k.solve(0.3);
+            // Turning left: both tops lean left (+ISO), about sin(caster) sin(delta).
+            let gamma = k.steer(delta).camber;
+            let estimate = g.caster.sin() * 0.3f64.sin();
+            assert!(gamma > 0.0 && (gamma / estimate - 1.0).abs() < 0.05, "{gamma} vs {estimate}");
+        }
+    }
+
+    #[test]
+    fn column_losses_oppose_motion() {
+        let c = ColumnParams { inertia: 0.025, friction: 0.3, damping: 0.2, friction_speed: 0.3 };
+        assert_eq!(c.torque(0.0), 0.0);
+        assert!(c.torque(1.0) < 0.0 && c.torque(-1.0) > 0.0);
+        // Full friction plus damping well above the friction speed.
+        assert!((c.torque(3.0) + 0.3 + 0.6).abs() < 1e-3);
+        assert!(c.torque(0.03).abs() < 0.1 * 0.3 + 0.01);
+    }
+}

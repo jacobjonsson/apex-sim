@@ -18,6 +18,9 @@ apex-platform = { path = "crates/platform" }
 apex-render = { path = "crates/render" }
 apex-track = { path = "crates/track" }
 windows = "0.62"
+# Profiling (behind apex-core's `tracy` feature). 0.19 bundles Tracy 0.14.1
+# (use the 0.14.x profiler GUI); collect only while a profiler is connected, listen on localhost.
+tracy-client = { version = "0.19", default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 
 [workspace.lints.rust]
 # Unsafe is denied by default. Platform crates (DirectInput FFB, Vulkan) will

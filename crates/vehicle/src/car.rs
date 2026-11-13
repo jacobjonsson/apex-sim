@@ -16,9 +16,13 @@
 //!   Contact forces act at the ground point under each contact patch. The
 //!   inclination the tire sees is the wheel's camber relative to the ground,
 //!   so it includes body roll.
-//! - **Steering:** ratio, lock, partial Ackermann. Column torque = sum of front
-//!   kingpin moments (tire Mz plus Fy x mechanical trail) / ratio.
-//! - **Power:** engine, clutch, sequential gearbox and open differential (see
+//! - **Steering:** ratio, lock, partial Ackermann. Each front wheel turns
+//!   about its own steering axis (caster, KPI, trail, scrub; see
+//!   [`crate::steering`]), which cambers it as it steers. Column torque = the
+//!   two kingpin moments (tire Mz, Fx, Fy and Fz about the axis), each
+//!   through its own gear ratio d(kingpin angle)/d(steering-wheel angle).
+//! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
+//!   compliant driveline with losses, open or limited-slip differential (see
 //!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag and
 //!   downforce at the CG.
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
@@ -34,19 +38,22 @@
 //! moving J per metre of bump). The body feels the tire force at the
 //! contact patch less that relative inertia. The body's acceleration seen
 //! by the unsprung masses lags one step, and their rotational coupling is
-//! ignored (both small: 14-16 kg against 560 kg).
+//! ignored (both small: 14-16 kg against 500 kg).
 //!
 //! # Deliberate simplifications
 //!
 //! - Kinematics linearised about ride height (fixed instant centres).
 //! - No bump stops or droop limit: the spring is linear both ways.
-//! - No caster/KPI geometry in the wheel motion (steering column work).
+//! - Steering geometry fixed at design ride height: travel does not tilt the
+//!   kingpin axis, and the contact patch does not move as the wheel steers
+//!   (the car does not rise either; the jacking moment is there).
 //!
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
 use crate::GRAVITY;
 use crate::drivetrain::{Drivetrain, DrivetrainOutput};
 use crate::params::CarDefinition;
+use crate::steering::KingpinAxis;
 use crate::suspension::CornerKinematics;
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Vec3};
@@ -89,6 +96,9 @@ pub struct CornerOutput {
     pub camber: f64,
     /// Moment about the steering axis [N m], front corners only.
     pub kingpin_moment: f64,
+    /// Steering gear seen from this wheel: d(rotation about its steering
+    /// axis)/d(steering-wheel angle). Fronts only.
+    pub kingpin_gear: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -119,6 +129,8 @@ struct Corner {
     anti_roll: f64,
     /// Static ISO inclination relative to the body [rad].
     camber: f64,
+    /// Steering axis (front corners).
+    kingpin: Option<KingpinAxis>,
     /// Suspension travel [m] (positive = bump) and its rate [m/s].
     travel: f64,
     travel_rate: f64,
@@ -178,6 +190,9 @@ impl Car {
                 rebound: axle.rebound_damping,
                 anti_roll: axle.anti_roll_rate,
                 camber,
+                kingpin: front.then(|| {
+                    KingpinAxis::new(&p.steering.kingpin(), left, camber, tire.loaded_radius(static_load))
+                }),
                 travel: 0.0,
                 travel_rate: 0.0,
             }
@@ -244,6 +259,11 @@ impl Car {
         &self.def
     }
 
+    /// Steering axis of a front corner (None for the rears).
+    pub fn kingpin(&self, corner: usize) -> Option<&KingpinAxis> {
+        self.corners[corner].kingpin.as_ref()
+    }
+
     pub fn wheel(&self, corner: usize) -> &Wheel {
         &self.wheels[corner]
     }
@@ -252,13 +272,21 @@ impl Car {
         &self.drivetrain
     }
 
-    /// Sequential shift requests (ignored while a shift is in progress).
+    /// Sequential shift requests (ignored while a shift is in progress or
+    /// in H-pattern mode).
     pub fn shift_up(&mut self) {
         self.drivetrain.shift_up();
     }
 
     pub fn shift_down(&mut self) {
         self.drivetrain.shift_down();
+    }
+
+    /// H-pattern lever position (-1 reverse, 0 neutral, 1.. gears), every
+    /// step while a shifter is in use; None for sequential shifting. See
+    /// [`Drivetrain::set_lever`].
+    pub fn set_lever(&mut self, lever: Option<i32>) {
+        self.drivetrain.set_lever(lever);
     }
 
     /// Put the car in straight-line motion at `speed` along its heading, with
@@ -279,29 +307,44 @@ impl Car {
 
     /// Road-wheel steer angles for a steering-wheel angle: [FL, FR, RL, RR].
     pub fn steer_angles(&self, steering_wheel_angle: f64) -> [f64; 4] {
+        let [l, r] = self.front_steer(steering_wheel_angle).map(|(angle, _)| angle);
+        [l, r, 0.0, 0.0]
+    }
+
+    /// Front road-wheel steer angles and their rates d(angle)/d(steering-wheel
+    /// angle): the steering gear seen from each wheel. Past the lock the
+    /// angles stop and the rates hold their at-lock values (the soft lock
+    /// renders the rack's end stop).
+    pub fn front_steer(&self, steering_wheel_angle: f64) -> [(f64, f64); 2] {
         let p = &self.def.params;
         let s = &p.steering;
         let lock = s.max_wheel_angle_deg.to_radians();
         let d = (steering_wheel_angle / s.ratio).clamp(-lock, lock);
-        if d.abs() < 1e-9 {
-            return [0.0; 4];
-        }
-        // Signed turn radius of the front-axle centre (positive = left), and
-        // inner/outer angles for the chosen fraction of ideal Ackermann.
+        // Turn radius of the front-axle centre r = L / tan(d); the wheels
+        // aim at a centre `half` nearer (inner, left for d > 0) or farther,
+        // for the chosen fraction of ideal Ackermann:
+        // angle = atan(L / (r -+ half)) = atan(L t / (L -+ half t)), t = tan d.
         let l = p.geometry.wheelbase;
-        let r = l / d.tan();
+        let t = d.tan();
         let half = 0.5 * p.geometry.track_front * s.ackermann;
-        [(l / (r - half)).atan(), (l / (r + half)).atan(), 0.0, 0.0]
+        [half, -half].map(|h| {
+            let den = l - h * t;
+            let u = l * t / den;
+            let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio;
+            (u.atan(), rate)
+        })
     }
 
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
+        apex_core::profile_scope!("car step");
         let p = &self.def.params;
         let mass = p.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);
         let rot = self.orientation.to_mat3();
         let omega_world = rot.mul_vec(self.angular_velocity);
         let body_up = rot.column(2);
-        let driver_steer = self.steer_angles(controls.steering_wheel_angle);
+        let front_steer = self.front_steer(controls.steering_wheel_angle);
+        let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
         let brake_total = controls.brake.clamp(0.0, 1.0) * p.brakes.max_torque;
 
         let mut out = CarOutput::default();
@@ -312,6 +355,7 @@ impl Car {
         let mut tire_force = [Vec3::ZERO; 4];
         let mut contact = [Vec3::ZERO; 4];
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
+        let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
 
         for i in 0..4 {
             let c = self.corners[i];
@@ -334,7 +378,14 @@ impl Car {
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
             steer[i] = driver_steer[i] + k.steer_rate * c.travel;
-            let body_camber = c.camber + k.camber_rate * c.travel;
+            // Turning about the tilted steering axis cambers the wheel.
+            let kingpin = c.kingpin.map(|axis| {
+                let (delta, rate) = axis.solve(steer[i]);
+                column_gear[i] = rate * front_steer[i].1;
+                (axis, axis.steer(delta))
+            });
+            let steer_camber = kingpin.map_or(0.0, |(_, w)| w.camber - c.camber);
+            let body_camber = c.camber + k.camber_rate * c.travel + steer_camber;
             let (ss, cs) = steer[i].sin_cos();
             let (sc, cc) = body_camber.sin_cos();
             let axis = rot.mul_vec(Vec3::new(-ss * cc, cs * cc, -sc));
@@ -367,7 +418,8 @@ impl Car {
                 travel: c.travel,
                 suspension_force: 0.0, // below
                 camber,
-                kingpin_moment: if front { w.forces.mz - w.forces.fy * p.steering.mechanical_trail } else { 0.0 },
+                kingpin_moment: kingpin.map_or(0.0, |(axis, s)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
+                kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
             };
         }
         self.prev_steer = Some(steer);
@@ -385,10 +437,12 @@ impl Car {
             self.wheels[RL].inertia(),
             dt,
         );
-        for i in [RL, RR] {
-            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, out.drivetrain.wheel_torque, brakes[i], dt);
+        for (i, torque) in [RL, RR].into_iter().zip(out.drivetrain.wheel_torques) {
+            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
         }
-        out.steering_torque = (out.corners[FL].kingpin_moment + out.corners[FR].kingpin_moment) / p.steering.ratio;
+        self.drivetrain.integrate_twist([self.wheels[RL].omega(), self.wheels[RR].omega()], dt);
+        // Rack: each kingpin moment through its own gear (virtual work).
+        out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
 
         // Suspension forces first: the anti-roll bars need both sides.
         let suspension: [f64; 4] = std::array::from_fn(|i| {
@@ -408,7 +462,7 @@ impl Car {
         for i in 0..4 {
             let c = &mut self.corners[i];
             let j = travel_dir[i];
-            let shaft = if i >= RL { out.drivetrain.wheel_torque } else { 0.0 };
+            let shaft = if i >= RL { out.drivetrain.wheel_torques[i - RL] } else { 0.0 };
             let generalised = tire_force[i].dot(j)
                 + shaft * c.kinematics.pitch_rate
                 + c.unsprung_mass * (gravity - self.prev_accel).dot(j);
@@ -604,6 +658,99 @@ mod tests {
     }
 
     #[test]
+    fn reverses_from_rest_through_neutral() {
+        let mut car = new_car();
+        for i in 0..4000 {
+            if i < 500 {
+                car.shift_down(); // 1 -> N -> R (held: one shift at a time)
+            }
+            let throttle = if i > 500 { 0.3 } else { 0.0 };
+            car.step(&Controls { throttle, ..Default::default() }, 1e-3);
+        }
+        assert_eq!(car.drivetrain().gear(), crate::drivetrain::REVERSE);
+        assert!(car.body_velocity().x < -2.0, "reversing at {} m/s", car.body_velocity().x);
+    }
+
+    /// Part throttle in second at 17 m/s, then floored: shaft torque trace.
+    fn tip_in(dt: f64) -> Vec<f64> {
+        let mut car = new_car();
+        car.set_speed(17.0);
+        assert_eq!(car.drivetrain().gear(), 2);
+        let mut shaft = Vec::new();
+        for i in 0..(4.0 / dt) as usize {
+            let t = i as f64 * dt;
+            let throttle = if t < 3.0 { (0.5 * (17.0 - car.body_velocity().x)).clamp(0.0, 0.3) } else { 1.0 };
+            let out = car.step(&Controls { throttle, ..Default::default() }, dt);
+            if t >= 3.0 {
+                shaft.push(out.drivetrain.shaft_torque);
+            }
+        }
+        shaft
+    }
+
+    #[test]
+    fn tip_in_shunts_then_the_tires_damp_it() {
+        let dt = 1e-3;
+        let shaft = tip_in(dt);
+        let settled = shaft[400..600].iter().sum::<f64>() / 200.0;
+        let peaks: Vec<usize> = (1..600).filter(|&i| shaft[i] > shaft[i - 1] && shaft[i] >= shaft[i + 1]).collect();
+        let freq = 1.0 / ((peaks[1] - peaks[0]) as f64 * dt);
+        let overshoot = shaft[peaks[0]] / settled - 1.0;
+        // Below the rigid-wheel estimate (7.9 Hz): the tires are compliant too.
+        assert!((5.5..7.9).contains(&freq), "shunt {freq:.1} Hz");
+        assert!((0.1..0.5).contains(&overshoot), "overshoot {overshoot:.2}");
+        let late = shaft[300..600].iter().map(|&x| (x - settled).abs()).fold(0.0, f64::max);
+        assert!(late < 0.05 * settled, "still ringing {late:.0} N m about {settled:.0}");
+        // Same first peak at 360 Hz.
+        let coarse = tip_in(1.0 / 360.0);
+        let peak = |s: &[f64]| s.iter().copied().fold(f64::MIN, f64::max);
+        assert!((peak(&coarse) / peak(&shaft) - 1.0).abs() < 0.05, "{} vs {}", peak(&coarse), peak(&shaft));
+    }
+
+    #[test]
+    fn h_pattern_pulls_away_on_the_clutch_pedal() {
+        let mut car = new_car();
+        car.set_lever(Some(1));
+        let mut min_rpm = f64::MAX;
+        let mut pedal: f64 = 1.0;
+        for i in 0..4000 {
+            let t = f64::from(i) * 1e-3;
+            let rpm = car.drivetrain().rpm();
+            // Let the pedal out over ~1.5 s, pausing in the bite (pushing
+            // back in) whenever the revs sag, as a driver does.
+            if t >= 0.5 {
+                pedal = (pedal - 1e-3 / 1.5 + if rpm < 2200.0 { 2e-3 } else { 0.0 }).clamp(0.0, 1.0);
+            }
+            let throttle = (0.002 * (3000.0 - rpm)).clamp(0.0, 1.0);
+            let out = car.step(&Controls { throttle, clutch: Some(pedal), ..Default::default() }, 1e-3);
+            if t > 0.5 {
+                min_rpm = min_rpm.min(out.drivetrain.rpm);
+            }
+        }
+        assert!(min_rpm > 1500.0, "bogged to {min_rpm:.0} rpm");
+        assert!(car.body_velocity().x > 5.0, "only {} m/s", car.body_velocity().x);
+        assert_eq!(car.drivetrain().gear(), 1);
+    }
+
+    #[test]
+    fn braking_to_a_stop_in_gear_stalls_instead_of_creeping() {
+        // Clutch pedal never pressed: the engine stalls as the car stops and
+        // must not push it along (no restart pulses through the clutch).
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut car = new_car();
+            car.set_lever(Some(2));
+            car.set_speed(17.0);
+            let mut out = CarOutput::default();
+            for _ in 0..(6.0 / dt) as usize {
+                out = car.step(&Controls { brake: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
+            }
+            assert!(out.drivetrain.stalled, "dt {dt}: {:?}", out.drivetrain);
+            assert!(car.body_velocity().x.abs() < 0.05, "dt {dt}: creeping at {} m/s", car.body_velocity().x);
+            assert!(out.drivetrain.shaft_torque.abs() < 50.0, "dt {dt}: shaft {}", out.drivetrain.shaft_torque);
+        }
+    }
+
+    #[test]
     fn downshift_does_not_lock_the_rears() {
         let mut car = new_car();
         car.set_speed(25.0);
@@ -727,7 +874,13 @@ mod tests {
         for i in 0..4 {
             let c = &car.corners[i];
             // ISO inclination relative to the ground: body camber, less roll.
-            let expected = c.camber + c.kinematics.camber_rate * out.corners[i].travel - roll;
+            // Fronts: plus the camber from turning about the tilted kingpin.
+            let steer_camber = c.kingpin.map_or(0.0, |k| k.steer(k.solve(out.corners[i].steer_angle).0).camber - c.camber);
+            if i < RL {
+                // Caster leans both fronts into the (left) turn.
+                assert!(steer_camber > 0.0, "corner {i}: {steer_camber}");
+            }
+            let expected = c.camber + c.kinematics.camber_rate * out.corners[i].travel + steer_camber - roll;
             assert!((out.corners[i].camber - expected).abs() < 0.05_f64.to_radians(), "corner {i}");
         }
         // The outer front leans out less than the body rolls: camber gain.
@@ -758,7 +911,7 @@ mod tests {
             p.front.sv_ic_height = p.front.sv_swing_arm_length * k / (bias * m.mass - 2.0 * p.front.unsprung_mass);
             p.rear.sv_ic_height = p.rear.sv_swing_arm_length * k / ((1.0 - bias) * m.mass - 2.0 * p.rear.unsprung_mass);
         }));
-        assert!(base.0 > 0.005 && base.1 < -0.005, "baseline travel {base:?}");
+        assert!(base.0 > 0.003 && base.1 < -0.003, "baseline travel {base:?}");
         assert!(full.0.abs() < 0.1 * base.0 && full.1.abs() < -0.1 * base.1, "{full:?} vs {base:?}");
     }
 
@@ -777,7 +930,7 @@ mod tests {
             // Drive force F at the wheel centre (radius R): the links carry
             // ((F - m_u ax) h_ic - F R) / l per wheel; all of M ax h / L when
             // h_ic = M (R + h l / L) / (M - 2 m_u).
-            let radius = 0.261; // rear loaded radius at static load
+            let radius = 0.271; // rear loaded radius at static load: 0.2794 - 1470 N / 180 kN/m
             let m = &p.mass;
             let l = p.rear.sv_swing_arm_length;
             p.rear.sv_ic_height = m.mass * (radius + m.cg_height * l / p.geometry.wheelbase)
@@ -794,12 +947,16 @@ mod tests {
         for _ in 0..1000 {
             car.step(&Controls::default(), 1e-4);
         }
+        // Time the sign changes of the travel *rate*: the body's own slow
+        // heave and roll (~3 Hz, larger on a wide track with a light body)
+        // shift the travel itself, but weigh ~5x less in its rate. This
+        // mode is damped hard (zeta ~0.65), so it crosses only a few times.
         car.corners[RL].travel_rate = 0.3;
         let mut crossings = Vec::new();
-        let mut last = car.corners[RL].travel;
+        let mut last = car.corners[RL].travel_rate;
         for n in 0..3000 {
             car.step(&Controls::default(), 1e-4);
-            let x = car.corners[RL].travel;
+            let x = car.corners[RL].travel_rate;
             if last > 0.0 && x <= 0.0 || last < 0.0 && x >= 0.0 {
                 crossings.push(f64::from(n) * 1e-4);
             }
@@ -810,7 +967,7 @@ mod tests {
         let zeta = 0.5 * (c.bump + c.rebound) / (2.0 * (c.unsprung_mass * (c.wheel_rate + c.tire_rate)).sqrt());
         let expected = omega * (1.0 - zeta * zeta).sqrt() / std::f64::consts::TAU;
         let measured = 1.0 / (crossings[2] - crossings[0]);
-        assert!((measured / expected - 1.0).abs() < 0.1, "hop at {measured:.1} Hz, expected ~{expected:.1} Hz");
+        assert!((measured / expected - 1.0).abs() < 0.05, "hop at {measured:.1} Hz, expected ~{expected:.1} Hz");
     }
 
     #[test]
@@ -831,11 +988,53 @@ mod tests {
     }
 
     #[test]
-    fn ackermann_turns_the_inner_wheel_more() {        let car = new_car();
+    fn ackermann_turns_the_inner_wheel_more() {
+        let car = new_car();
         let [l, r, _, _] = car.steer_angles(0.5);
         assert!(l > r && r > 0.0, "left {l} right {r}");
         let [l, r, _, _] = car.steer_angles(-0.5);
         assert!(r < l && l < 0.0, "left {l} right {r}");
+    }
+
+    #[test]
+    fn steering_gear_rates_are_the_angle_derivatives() {
+        let car = new_car();
+        let ratio = car.definition().params.steering.ratio;
+        for (i, rate) in car.front_steer(0.0).iter().map(|s| s.1).enumerate() {
+            assert!((rate - 1.0 / ratio).abs() < 1e-12, "wheel {i}: {rate}");
+        }
+        for sw in [-3.0, -1.0, -0.2, 0.1, 0.7, 2.5] {
+            let h = 1e-6;
+            let (lo, hi) = (car.front_steer(sw - h), car.front_steer(sw + h));
+            for (i, s) in car.front_steer(sw).iter().enumerate() {
+                let fd = (hi[i].0 - lo[i].0) / (2.0 * h);
+                assert!((s.1 - fd).abs() < 1e-6, "sw {sw} wheel {i}: {} vs {fd}", s.1);
+            }
+        }
+        // Past the lock the angles stop and the gear holds its at-lock value.
+        let lock = car.definition().params.steering.max_wheel_angle_deg.to_radians() * ratio;
+        assert_eq!(car.front_steer(lock + 0.5)[0].0, car.front_steer(lock)[0].0);
+        assert_eq!(car.front_steer(lock + 0.5)[1].1, car.front_steer(lock)[1].1);
+    }
+
+    /// The column torque is the virtual work of the two kingpin moments:
+    /// sum of M_i d(kingpin angle_i)/d(steering-wheel angle), here with the
+    /// gear found by finite differences through Ackermann and the axis tilt.
+    #[test]
+    fn column_torque_is_the_virtual_work_of_the_kingpin_moments() {
+        let mut car = new_car();
+        let sw = 0.8;
+        let out = drive(&mut car, 15.0, sw, 3.0, 1e-3);
+        let h = 1e-6;
+        let mut expected = 0.0;
+        for i in [FL, FR] {
+            let k = car.corners[i].kingpin.expect("front kingpin");
+            let travel = car.corners[i].kinematics.steer_rate * out.corners[i].travel;
+            let delta = |sw: f64| k.solve(car.front_steer(sw)[i].0 + travel).0;
+            expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
+        }
+        assert!(out.steering_torque.abs() > 1.0);
+        assert!((out.steering_torque - expected).abs() < 1e-6, "{} vs {expected}", out.steering_torque);
     }
 
     #[test]

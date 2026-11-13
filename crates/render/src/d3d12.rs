@@ -1,6 +1,14 @@
 //! Direct3D 12 backend.
+//!
+//! Frame: the 3D views (one, or one per physical screen) render into a
+//! multisampled target, which is resolved (in linear light: sRGB-aware) and
+//! copied to the back buffer; the 2D overlay is drawn on top of that without
+//! multisampling, and the frame is presented.
 
-use crate::{Mat4, MeshVertex, Scene, StaticMesh, box_world, mesh_world, view_projection};
+use crate::{
+    CUBE_INDICES, CUBE_VERTICES, Mat4, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world, geometry, mesh_world,
+    views,
+};
 use apex_core::math::Vec3;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of, transmute_copy};
@@ -12,6 +20,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_T
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx};
 use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s};
 
@@ -20,18 +29,52 @@ const BACKBUFFER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// The flip model forbids sRGB swapchain formats but allows sRGB views:
 /// shaders output linear colour and the hardware encodes it.
 const RTV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+/// The multisampled target and its resolve target are typeless, so they can
+/// be resolved as sRGB (averaging in linear light) and then copied into the
+/// UNORM back buffer.
+const TYPELESS_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_TYPELESS;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 /// Linear sky colour, matching the shader's fog colour.
 const SKY: [f32; 4] = [0.35, 0.55, 0.85, 1.0];
+/// Overlay rectangles drawn per frame; any beyond are dropped.
+const MAX_OVERLAY_RECTS: usize = 16_384;
 
 const SHADERS: &str = include_str!("shaders.hlsl");
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Vertex {
-    pos: [f32; 3],
-    nrm: [f32; 3],
+/// Renderer settings fixed at creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// MSAA samples per pixel (1 = off). The largest count the GPU supports
+    /// at or below this is used.
+    pub msaa_samples: u32,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self { msaa_samples: 4 }
+    }
+}
+
+/// When the most recently displayed frame reached the screen, from DXGI's
+/// frame statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentTiming {
+    /// Present count of the frame being shown (compare with
+    /// [`Renderer::last_present_id`] after each `render`).
+    pub present_count: u32,
+    /// Vblank counter at which it was shown.
+    pub sync_refresh_count: u32,
+    /// How long ago that vblank was (scanout of the frame began then).
+    pub displayed_ago: std::time::Duration,
+}
+
+/// A captured frame: sRGB-encoded RGBA, top row first.
+#[derive(Debug, Clone)]
+pub struct Screenshot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Root constants; layout matches `cbuffer Draw` in the shaders.
@@ -45,6 +88,14 @@ struct DrawConstants {
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
 
+/// Overlay vertex: clip-space position and linear RGBA.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OverlayVertex {
+    pos: [f32; 2],
+    color: [f32; 4],
+}
+
 /// A static mesh in GPU memory.
 #[derive(Debug)]
 struct GpuMesh {
@@ -56,10 +107,20 @@ struct GpuMesh {
     origin: Vec3,
 }
 
-// Index ranges inside the shared index buffer.
-const CUBE_INDICES: u32 = 36;
-const CUBE_VERTICES: i32 = 24;
-const QUAD_INDICES: u32 = 6;
+/// Targets for multisampled rendering (absent when MSAA is off).
+#[derive(Debug)]
+struct MsaaTargets {
+    color: ID3D12Resource,
+    resolved: ID3D12Resource,
+}
+
+/// Readback of one frame for a screenshot.
+#[derive(Debug)]
+struct Readback {
+    buffer: ID3D12Resource,
+    layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    fence: u64,
+}
 
 #[derive(Debug)]
 pub struct Renderer {
@@ -67,22 +128,32 @@ pub struct Renderer {
     queue: ID3D12CommandQueue,
     swap_chain: IDXGISwapChain3,
     latency_waitable: HANDLE,
+    /// The waitable has been waited on for the next frame already.
+    frame_ready: bool,
+    /// Back buffer RTVs, then the multisampled target's RTV.
     rtv_heap: ID3D12DescriptorHeap,
     rtv_size: usize,
     dsv_heap: ID3D12DescriptorHeap,
     back_buffers: Vec<ID3D12Resource>,
     depth: Option<ID3D12Resource>,
+    msaa_targets: Option<MsaaTargets>,
+    samples: u32,
     allocators: Vec<ID3D12CommandAllocator>,
     list: ID3D12GraphicsCommandList,
     root_signature: ID3D12RootSignature,
     mesh_pso: ID3D12PipelineState,
     ground_pso: ID3D12PipelineState,
     colored_pso: ID3D12PipelineState,
+    overlay_pso: ID3D12PipelineState,
     static_meshes: Vec<GpuMesh>,
     _vertex_buffer: ID3D12Resource,
     _index_buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
+    /// Per-frame upload buffers for overlay vertices.
+    overlay_buffers: Vec<ID3D12Resource>,
+    screenshot_requested: bool,
+    readback: Option<Readback>,
     fence: ID3D12Fence,
     fence_event: HANDLE,
     fence_value: u64,
@@ -93,7 +164,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+    pub fn new(hwnd: HWND, width: u32, height: u32, options: &RenderOptions) -> Result<Self> {
         let (width, height) = (width.max(1), height.max(1));
         // SAFETY: standard D3D12 initialisation. Every pointer passed below
         // references a local that outlives the call.
@@ -136,7 +207,7 @@ impl Renderer {
 
             let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: FRAME_COUNT as u32,
+                NumDescriptors: FRAME_COUNT as u32 + 1,
                 ..Default::default()
             })?;
             let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
@@ -153,17 +224,28 @@ impl Renderer {
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocators[0], None)?;
             list.Close()?;
 
+            let samples = supported_samples(&device, options.msaa_samples);
             let root_signature = create_root_signature(&device)?;
             let vs = compile(s!("vs_main"), s!("vs_5_1"))?;
             let layout = input_layout(false);
-            let mesh_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_mesh"), s!("ps_5_1"))?, &layout)?;
-            let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout)?;
+            let scene_pso = PsoKind::Scene { samples };
+            let mesh_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_mesh"), s!("ps_5_1"))?, &layout, scene_pso)?;
+            let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
             let colored_pso = create_pso(
                 &device,
                 &root_signature,
                 &compile(s!("vs_colored"), s!("vs_5_1"))?,
                 &compile(s!("ps_colored"), s!("ps_5_1"))?,
                 &input_layout(true),
+                scene_pso,
+            )?;
+            let overlay_pso = create_pso(
+                &device,
+                &root_signature,
+                &compile(s!("vs_overlay"), s!("vs_5_1"))?,
+                &compile(s!("ps_overlay"), s!("ps_5_1"))?,
+                &overlay_layout(),
+                PsoKind::Overlay,
             )?;
 
             let (vertices, indices) = geometry();
@@ -179,6 +261,9 @@ impl Renderer {
                 SizeInBytes: (indices.len() * size_of::<u16>()) as u32,
                 Format: DXGI_FORMAT_R16_UINT,
             };
+            let overlay_bytes = vec![0u8; MAX_OVERLAY_RECTS * 6 * size_of::<OverlayVertex>()];
+            let overlay_buffers =
+                (0..FRAME_COUNT).map(|_| upload_buffer(&device, &overlay_bytes)).collect::<Result<Vec<_>>>()?;
 
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let fence_event = CreateEventW(None, false, false, None)?;
@@ -188,22 +273,29 @@ impl Renderer {
                 queue,
                 swap_chain,
                 latency_waitable,
+                frame_ready: false,
                 rtv_heap,
                 rtv_size,
                 dsv_heap,
                 back_buffers: Vec::new(),
                 depth: None,
+                msaa_targets: None,
+                samples,
                 allocators,
                 list,
                 root_signature,
                 mesh_pso,
                 ground_pso,
                 colored_pso,
+                overlay_pso,
                 static_meshes: Vec::new(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
                 vbv,
                 ibv,
+                overlay_buffers,
+                screenshot_requested: false,
+                readback: None,
                 fence,
                 fence_event,
                 fence_value: 0,
@@ -215,6 +307,11 @@ impl Renderer {
             r.create_size_dependent()?;
             Ok(r)
         }
+    }
+
+    /// MSAA samples per pixel in use (1 = off).
+    pub fn msaa_samples(&self) -> u32 {
+        self.samples
     }
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
@@ -275,6 +372,46 @@ impl Renderer {
         self.frames
     }
 
+    /// Back buffer size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Capture the next rendered frame; collect it with `take_screenshot`.
+    pub fn request_screenshot(&mut self) {
+        self.screenshot_requested = true;
+    }
+
+    /// The frame captured after `request_screenshot`, once it has been
+    /// rendered (waits for the GPU to finish it).
+    pub fn take_screenshot(&mut self) -> Result<Option<Screenshot>> {
+        let Some(rb) = self.readback.take() else { return Ok(None) };
+        self.wait_for(rb.fence)?;
+        let fp = rb.layout.Footprint;
+        let (w, h, pitch) = (fp.Width as usize, fp.Height as usize, fp.RowPitch as usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        // SAFETY: the buffer is a readback buffer of at least
+        // offset + pitch * h bytes (from GetCopyableFootprints), and the GPU
+        // has finished writing it (fence above).
+        unsafe {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            rb.buffer.Map(0, None, Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            let base = (ptr as *const u8).add(rb.layout.Offset as usize);
+            for y in 0..h {
+                let src = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
+                rgba[y * w * 4..(y + 1) * w * 4].copy_from_slice(src);
+            }
+            rb.buffer.Unmap(0, None);
+        }
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(Some(Screenshot { width: w as u32, height: h as u32, rgba }))
+    }
+
     /// Adapt to a new client size. A zero size (minimised) is ignored.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || (width, height) == (self.width, self.height) {
@@ -283,6 +420,8 @@ impl Renderer {
         self.wait_idle()?;
         self.back_buffers.clear();
         self.depth = None;
+        self.msaa_targets = None;
+        self.readback = None;
         // SAFETY: no outstanding references to the old buffers remain.
         unsafe {
             self.swap_chain.ResizeBuffers(FRAME_COUNT as u32, width, height, BACKBUFFER_FORMAT, SWAPCHAIN_FLAGS)?;
@@ -292,50 +431,83 @@ impl Renderer {
         self.create_size_dependent()
     }
 
+    fn rtv(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: reading the start handle of a heap we own.
+        let start = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * self.rtv_size }
+    }
+
     fn create_size_dependent(&mut self) -> Result<()> {
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: RTV_FORMAT, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
         // SAFETY: descriptor writes into heaps we own; resources created here.
         unsafe {
-            let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: RTV_FORMAT,
-                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            let start = self.rtv_heap.GetCPUDescriptorHandleForHeapStart();
             for i in 0..FRAME_COUNT {
                 let buffer: ID3D12Resource = self.swap_chain.GetBuffer(i as u32)?;
-                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * self.rtv_size };
-                self.device.CreateRenderTargetView(&buffer, Some(&rtv_desc), handle);
+                self.device.CreateRenderTargetView(&buffer, Some(&rtv_desc), self.rtv(i));
                 self.back_buffers.push(buffer);
             }
 
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: u64::from(self.width),
-                Height: self.height,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DEPTH_FORMAT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-                ..Default::default()
+            let texture = |format, samples, flags, state, clear: &D3D12_CLEAR_VALUE| -> Result<ID3D12Resource> {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(self.width),
+                    Height: self.height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, Some(clear), &mut r)?;
+                r.ok_or_else(Error::empty)
             };
-            let clear = D3D12_CLEAR_VALUE {
+
+            let depth_clear = D3D12_CLEAR_VALUE {
                 Format: DEPTH_FORMAT,
                 Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 } },
             };
-            let mut depth: Option<ID3D12Resource> = None;
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
+            let depth = texture(
+                DEPTH_FORMAT,
+                self.samples,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                 D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                Some(&clear),
-                &mut depth,
+                &depth_clear,
             )?;
-            let depth = depth.ok_or_else(Error::empty)?;
-            self.device.CreateDepthStencilView(&depth, None, self.dsv_heap.GetCPUDescriptorHandleForHeapStart());
+            let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DEPTH_FORMAT,
+                ViewDimension: if self.samples > 1 { D3D12_DSV_DIMENSION_TEXTURE2DMS } else { D3D12_DSV_DIMENSION_TEXTURE2D },
+                ..Default::default()
+            };
+            self.device.CreateDepthStencilView(&depth, Some(&dsv_desc), self.dsv_heap.GetCPUDescriptorHandleForHeapStart());
             self.depth = Some(depth);
+
+            if self.samples > 1 {
+                let color_clear = D3D12_CLEAR_VALUE { Format: RTV_FORMAT, Anonymous: D3D12_CLEAR_VALUE_0 { Color: SKY } };
+                let color = texture(
+                    TYPELESS_FORMAT,
+                    self.samples,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    &color_clear,
+                )?;
+                let ms_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: RTV_FORMAT,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                    ..Default::default()
+                };
+                self.device.CreateRenderTargetView(&color, Some(&ms_desc), self.rtv(FRAME_COUNT));
+                let resolved = texture(
+                    TYPELESS_FORMAT,
+                    1,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    &color_clear,
+                )?;
+                self.msaa_targets = Some(MsaaTargets { color, resolved });
+            }
         }
         Ok(())
     }
@@ -358,52 +530,126 @@ impl Renderer {
         self.wait_for(self.fence_value)
     }
 
+    /// Write the overlay's rectangles into this frame's upload buffer as
+    /// clip-space triangles. Returns the vertex count.
+    fn write_overlay(&self, idx: usize, scene: &Scene) -> Result<u32> {
+        let rects = &scene.overlay.rects()[..scene.overlay.rects().len().min(MAX_OVERLAY_RECTS)];
+        if rects.is_empty() {
+            return Ok(0);
+        }
+        let (sx, sy) = (2.0 / self.width as f32, 2.0 / self.height as f32);
+        let mut v = Vec::with_capacity(rects.len() * 6);
+        for r in rects {
+            let (x0, x1) = (r.x * sx - 1.0, (r.x + r.w) * sx - 1.0);
+            let (y0, y1) = (1.0 - r.y * sy, 1.0 - (r.y + r.h) * sy);
+            let c = r.color;
+            let p = |x, y| OverlayVertex { pos: [x, y], color: c };
+            v.extend([p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y0), p(x1, y1), p(x0, y1)]);
+        }
+        let bytes = as_bytes(&v);
+        // SAFETY: the buffer holds MAX_OVERLAY_RECTS * 6 vertices and `v` at
+        // most that many; the GPU finished with this frame's buffer (the
+        // frame fence was waited on before this call).
+        unsafe {
+            let buffer = &self.overlay_buffers[idx];
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            buffer.Unmap(0, None);
+        }
+        Ok(v.len() as u32)
+    }
+
+    /// Block until the swapchain wants a new frame. Call this *before*
+    /// sampling the state to draw, so the frame shows the newest state
+    /// rather than one sampled a refresh earlier (`render` calls it itself
+    /// if you have not). This is what keeps latency at one frame instead of
+    /// a queue of stale ones.
+    pub fn wait_for_frame(&mut self) {
+        if !self.frame_ready {
+            // SAFETY: waiting on a handle owned by self.
+            unsafe { WaitForSingleObjectEx(self.latency_waitable, 1000, true) };
+            self.frame_ready = true;
+        }
+    }
+
+    /// The swapchain's present count after the last `render` (the id DXGI's
+    /// frame statistics report for that frame).
+    pub fn last_present_id(&self) -> Option<u32> {
+        // SAFETY: plain query on a swapchain owned by self.
+        unsafe { self.swap_chain.GetLastPresentCount() }.ok()
+    }
+
+    /// When the latest displayed frame hit the screen. None while DXGI has
+    /// no statistics (some composed windowed modes, or right after a mode
+    /// change).
+    pub fn present_timing(&self) -> Option<PresentTiming> {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: out-parameters are locals.
+        unsafe {
+            self.swap_chain.GetFrameStatistics(&mut stats).ok()?;
+            let (mut now, mut freq) = (0i64, 0i64);
+            QueryPerformanceCounter(&mut now).ok()?;
+            QueryPerformanceFrequency(&mut freq).ok()?;
+            let ticks = now.checked_sub(stats.SyncQPCTime)?;
+            if stats.SyncQPCTime == 0 || ticks < 0 || freq <= 0 {
+                return None;
+            }
+            let ns = i128::from(ticks) * 1_000_000_000 / i128::from(freq);
+            Some(PresentTiming {
+                present_count: stats.PresentCount,
+                sync_refresh_count: stats.SyncRefreshCount,
+                displayed_ago: std::time::Duration::from_nanos(u64::try_from(ns).ok()?),
+            })
+        }
+    }
+
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
+        self.wait_for_frame();
+        self.frame_ready = false;
         // SAFETY: command recording and submission on objects owned by self;
         // root constants point at a local that outlives the call.
         unsafe {
-            // Block until the swapchain wants a new frame: this is what keeps
-            // latency at one frame instead of a queue of stale ones.
-            WaitForSingleObjectEx(self.latency_waitable, 1000, true);
             let idx = self.swap_chain.GetCurrentBackBufferIndex() as usize;
-            self.wait_for(self.frame_fence[idx])?;
+            {
+                apex_core::profile_scope!("gpu frame fence");
+                self.wait_for(self.frame_fence[idx])?;
+            }
+            apex_core::profile_scope!("record");
+            let overlay_vertices = self.write_overlay(idx, scene)?;
 
             let alloc = &self.allocators[idx];
             alloc.Reset()?;
             let list = &self.list;
             list.Reset(alloc, &self.mesh_pso)?;
             list.SetGraphicsRootSignature(&self.root_signature);
-            list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: self.width as f32,
-                Height: self.height as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]);
-            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 }]);
 
             let back = &self.back_buffers[idx];
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            let rtv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + idx * self.rtv_size };
+            let (scene_rtv, msaa) = match &self.msaa_targets {
+                Some(t) => (self.rtv(FRAME_COUNT), Some(t)),
+                None => {
+                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    (self.rtv(idx), None)
+                }
+            };
             let dsv = self.dsv_heap.GetCPUDescriptorHandleForHeapStart();
-            list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
-            list.ClearRenderTargetView(rtv, &SKY, None);
+            list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
+            list.ClearRenderTargetView(scene_rtv, &SKY, None);
             list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list.IASetVertexBuffers(0, Some(&[self.vbv]));
-            list.IASetIndexBuffer(Some(&self.ibv));
 
             let cam = scene.camera;
-            let view_proj = view_projection(&cam, f64::from(self.width) / f64::from(self.height));
             let paved = if scene.paved_ground { 1.0 } else { 0.0 };
             let camera = [cam.position.x.rem_euclid(100.0) as f32, cam.position.y.rem_euclid(100.0) as f32, cam.position.z as f32, paved];
             let draw = |c: &DrawConstants, index_count: u32, first_index: u32, base_vertex: i32| {
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, c as *const DrawConstants as *const c_void, 0);
                 list.DrawIndexedInstanced(index_count, 1, first_index, base_vertex, 0);
             };
-
             // Ground: a 20 km quad under the camera, just below the z = 0
             // plane so terrain-level track geometry draws over it cleanly.
-            list.SetPipelineState(&self.ground_pso);
             let half = 10_000.0f32;
             let mut ground = [0.0f32; 16];
             ground[0] = half;
@@ -411,39 +657,132 @@ impl Renderer {
             ground[10] = 1.0;
             ground[11] = (-cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
-            draw(&DrawConstants { view_proj, world: ground, color: [1.0; 4], camera }, QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
+            let box_worlds: Vec<(Mat4, [f32; 4])> =
+                scene.boxes.iter().map(|b| (box_world(b, cam.position), [b.color[0], b.color[1], b.color[2], 1.0])).collect();
 
-            if !self.static_meshes.is_empty() {
-                list.SetPipelineState(&self.colored_pso);
-                for m in &self.static_meshes {
-                    list.IASetVertexBuffers(0, Some(&[m.vbv]));
-                    list.IASetIndexBuffer(Some(&m.ibv));
-                    let c = DrawConstants { view_proj, world: mesh_world(m.origin, cam.position), color: [1.0; 4], camera };
-                    draw(&c, m.index_count, 0, 0);
-                }
+            for (x, w, view_proj) in views(scene, self.width, self.height) {
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: x as f32,
+                    Width: w as f32,
+                    Height: self.height as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.RSSetScissorRects(&[RECT { left: x as i32, top: 0, right: (x + w) as i32, bottom: self.height as i32 }]);
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
+
+                list.SetPipelineState(&self.ground_pso);
+                draw(&DrawConstants { view_proj, world: ground, color: [1.0; 4], camera }, QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
+
+                if !self.static_meshes.is_empty() {
+                    list.SetPipelineState(&self.colored_pso);
+                    for m in &self.static_meshes {
+                        list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                        list.IASetIndexBuffer(Some(&m.ibv));
+                        let c = DrawConstants { view_proj, world: mesh_world(m.origin, cam.position), color: [1.0; 4], camera };
+                        draw(&c, m.index_count, 0, 0);
+                    }
+                    list.IASetVertexBuffers(0, Some(&[self.vbv]));
+                    list.IASetIndexBuffer(Some(&self.ibv));
+                }
+
+                list.SetPipelineState(&self.mesh_pso);
+                for &(world, color) in &box_worlds {
+                    draw(&DrawConstants { view_proj, world, color, camera }, CUBE_INDICES, 0, 0);
+                }
             }
 
-            list.SetPipelineState(&self.mesh_pso);
-            for b in scene.boxes {
-                let c = DrawConstants {
-                    view_proj,
-                    world: box_world(b, cam.position),
-                    color: [b.color[0], b.color[1], b.color[2], 1.0],
-                    camera,
+            if let Some(t) = msaa {
+                // Resolve as sRGB (linear-light average), then copy into the
+                // back buffer, which the overlay is drawn onto.
+                list.ResourceBarrier(&[
+                    transition(&t.color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
+                ]);
+                list.ResolveSubresource(&t.resolved, 0, &t.color, 0, RTV_FORMAT);
+                list.ResourceBarrier(&[
+                    transition(&t.resolved, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(back, &t.resolved);
+                list.ResourceBarrier(&[
+                    transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    transition(&t.resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                    transition(&t.color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+            }
+
+            if overlay_vertices > 0 {
+                let rtv = self.rtv(idx);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: self.width as f32,
+                    Height: self.height as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 }]);
+                list.SetPipelineState(&self.overlay_pso);
+                let buffer = &self.overlay_buffers[idx];
+                list.IASetVertexBuffers(
+                    0,
+                    Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: buffer.GetGPUVirtualAddress(),
+                        SizeInBytes: overlay_vertices * size_of::<OverlayVertex>() as u32,
+                        StrideInBytes: size_of::<OverlayVertex>() as u32,
+                    }]),
+                );
+                list.DrawInstanced(overlay_vertices, 1, 0, 0);
+            }
+
+            let mut readback = None;
+            if std::mem::take(&mut self.screenshot_requested) {
+                let desc = back.GetDesc();
+                let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                let mut total = 0u64;
+                self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut layout), None, None, Some(&mut total));
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let mut buffer: Option<ID3D12Resource> = None;
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc(total),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )?;
+                let buffer = buffer.ok_or_else(Error::empty)?;
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
                 };
-                draw(&c, CUBE_INDICES, 0, 0);
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+                readback = Some((buffer, layout));
+            } else {
+                list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
 
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            {
+                apex_core::profile_scope!("present");
+                self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            }
 
             self.fence_value += 1;
             self.queue.Signal(&self.fence, self.fence_value)?;
             self.frame_fence[idx] = self.fence_value;
+            if let Some((buffer, layout)) = readback {
+                self.readback = Some(Readback { buffer, layout, fence: self.fence_value });
+            }
         }
         self.frames += 1;
         Ok(())
@@ -459,6 +798,32 @@ impl Drop for Renderer {
             let _ = CloseHandle(self.latency_waitable);
         }
     }
+}
+
+/// The largest MSAA sample count at or below `requested` (1, 2, 4 or 8) that
+/// the device supports for both the colour and the depth format.
+fn supported_samples(device: &ID3D12Device, requested: u32) -> u32 {
+    let supports = |format: DXGI_FORMAT, count: u32| {
+        let mut q = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            Format: format,
+            SampleCount: count,
+            Flags: D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE,
+            NumQualityLevels: 0,
+        };
+        // SAFETY: the struct and its size match the feature queried.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                &mut q as *mut _ as *mut c_void,
+                size_of::<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS>() as u32,
+            )
+        };
+        ok.is_ok() && q.NumQualityLevels > 0
+    };
+    [8, 4, 2]
+        .into_iter()
+        .find(|&n| n <= requested && supports(RTV_FORMAT, n) && supports(DEPTH_FORMAT, n))
+        .unwrap_or(1)
 }
 
 /// A transition barrier. The resource pointer is borrowed without AddRef and
@@ -536,20 +901,40 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     code.ok_or_else(Error::empty)
 }
 
-/// Vertex layout: position and normal, plus a colour for static meshes.
-fn input_layout(colored: bool) -> Vec<D3D12_INPUT_ELEMENT_DESC> {
-    let element = |name: PCSTR, offset: u32| D3D12_INPUT_ELEMENT_DESC {
+fn element(name: PCSTR, format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
+    D3D12_INPUT_ELEMENT_DESC {
         SemanticName: name,
-        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+        Format: format,
         AlignedByteOffset: offset,
         InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
         ..Default::default()
-    };
-    let mut layout = vec![element(s!("POSITION"), 0), element(s!("NORMAL"), 12)];
+    }
+}
+
+/// Vertex layout: position and normal, plus a colour for static meshes.
+fn input_layout(colored: bool) -> Vec<D3D12_INPUT_ELEMENT_DESC> {
+    let f3 = DXGI_FORMAT_R32G32B32_FLOAT;
+    let mut layout = vec![element(s!("POSITION"), f3, 0), element(s!("NORMAL"), f3, 12)];
     if colored {
-        layout.push(element(s!("COLOR"), 24));
+        layout.push(element(s!("COLOR"), f3, 24));
     }
     layout
+}
+
+/// Overlay vertex layout: clip-space xy and RGBA.
+fn overlay_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
+    vec![
+        element(s!("POSITION"), DXGI_FORMAT_R32G32_FLOAT, 0),
+        element(s!("COLOR"), DXGI_FORMAT_R32G32B32A32_FLOAT, 8),
+    ]
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PsoKind {
+    /// 3D: depth-tested, back faces culled, multisampled.
+    Scene { samples: u32 },
+    /// 2D overlay: alpha-blended over the resolved image, no depth.
+    Overlay,
 }
 
 fn create_pso(
@@ -558,16 +943,22 @@ fn create_pso(
     vs: &ID3DBlob,
     ps: &ID3DBlob,
     layout: &[D3D12_INPUT_ELEMENT_DESC],
+    kind: PsoKind,
 ) -> Result<ID3D12PipelineState> {
+    let overlay = matches!(kind, PsoKind::Overlay);
+    let samples = match kind {
+        PsoKind::Scene { samples } => samples,
+        PsoKind::Overlay => 1,
+    };
     let mut blend = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
     blend[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: false.into(),
+        BlendEnable: overlay.into(),
         LogicOpEnable: false.into(),
-        SrcBlend: D3D12_BLEND_ONE,
-        DestBlend: D3D12_BLEND_ZERO,
+        SrcBlend: if overlay { D3D12_BLEND_SRC_ALPHA } else { D3D12_BLEND_ONE },
+        DestBlend: if overlay { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
         BlendOp: D3D12_BLEND_OP_ADD,
         SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: D3D12_BLEND_ZERO,
+        DestBlendAlpha: if overlay { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
         BlendOpAlpha: D3D12_BLEND_OP_ADD,
         LogicOp: D3D12_LOGIC_OP_NOOP,
         RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
@@ -583,23 +974,28 @@ fn create_pso(
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
-                // No culling yet: the box generator's winding has not been
-                // verified against the mirrored (right-to-left-handed) view.
-                CullMode: D3D12_CULL_MODE_NONE,
+                // Every mesh runs counter-clockwise seen from outside, and the
+                // projections do not mirror, so faces towards the eye appear
+                // counter-clockwise on screen. D3D's default front face is
+                // clockwise: with it, culling removed the ground and track and
+                // showed the inside of every box (seen in a screenshot).
+                // Checked by the winding tests in lib.rs and apex-track.
+                CullMode: if overlay { D3D12_CULL_MODE_NONE } else { D3D12_CULL_MODE_BACK },
+                FrontCounterClockwise: true.into(),
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
             DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: true.into(),
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthEnable: (!overlay).into(),
+                DepthWriteMask: if overlay { D3D12_DEPTH_WRITE_MASK_ZERO } else { D3D12_DEPTH_WRITE_MASK_ALL },
                 DepthFunc: D3D12_COMPARISON_FUNC_GREATER, // reverse-Z
                 ..Default::default()
             },
             InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: layout.as_ptr(), NumElements: layout.len() as u32 },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
-            DSVFormat: DEPTH_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            DSVFormat: if overlay { DXGI_FORMAT_UNKNOWN } else { DEPTH_FORMAT },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
             ..Default::default()
         };
         desc.RTVFormats[0] = RTV_FORMAT;
@@ -640,7 +1036,8 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 }
 
 /// A CPU-written buffer in the upload heap: the small shared box/quad
-/// geometry, and staging for static meshes (see `upload_static`).
+/// geometry, the overlay's per-frame vertices, and staging for static
+/// meshes (see `upload_static`).
 fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = buffer_desc(data.len() as u64);
@@ -658,34 +1055,4 @@ fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
         buffer.Unmap(0, None);
         Ok(buffer)
     }
-}
-
-/// Unit cube (24 vertices, flat normals) followed by a unit quad in the
-/// z = 0 plane (4 vertices, +z normal).
-fn geometry() -> (Vec<Vertex>, Vec<u16>) {
-    // (normal, u, v) with u x v = normal, so corners run counter-clockwise
-    // seen from outside.
-    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
-        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
-        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
-        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
-        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
-    ];
-    let mut vertices = Vec::with_capacity(28);
-    let mut indices = Vec::with_capacity(42);
-    for (n, u, v) in faces {
-        let base = vertices.len() as u16;
-        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            let pos = [0, 1, 2].map(|k| 0.5 * (n[k] + su * u[k] + sv * v[k]));
-            vertices.push(Vertex { pos, nrm: n });
-        }
-        indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
-    }
-    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-        vertices.push(Vertex { pos: [x, y, 0.0], nrm: [0.0, 0.0, 1.0] });
-    }
-    indices.extend([0u16, 1, 2, 0, 2, 3]);
-    (vertices, indices)
 }

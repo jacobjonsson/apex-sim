@@ -1,0 +1,21 @@
+[package]
+name = "apex-telemetry-plot"
+description = "Live strip-chart plot of the telemetry a running sim streams over localhost UDP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "telemetry-plot"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-render.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+apex-platform.workspace = true
+
+[lints]
+workspace = true

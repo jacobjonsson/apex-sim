@@ -500,14 +500,13 @@ impl Track {
                 let color = strip_color(j, material, s, self.definition.spacing);
                 let q = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j]
                     .map(|k| self.nodes[k].position);
-                let normal = (q[2] - q[0])
-                    .cross(q[3] - q[1])
-                    .try_normalize()
-                    .map(|v| if v.z < 0.0 { -v } else { v })
-                    .unwrap_or(Vec3::Z);
+                let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
+                // Wind every triangle counter-clockwise seen from above (the
+                // side its normal points to): the renderer culls the others.
+                let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
                 let base = vertices.len() as u32;
                 vertices.extend(q.iter().map(|&position| RenderVertex { position, normal, color }));
-                indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
+                indices.extend(order.map(|k| base + k));
             }
         }
         (vertices, indices)
@@ -903,6 +902,27 @@ mod tests {
             points = [[0, 0, 0], [100, 0, 0], [104, 4, 0], [100, 8, 0], [0, 8, 0], [-4, 4, 0]]
         "#;
         assert!(matches!(Track::from_toml_str(tight), Err(TrackError::Invalid(_))));
+    }
+
+    /// The renderer culls back faces: every triangle must run counter-
+    /// clockwise seen from the side its normal points to, and point up.
+    #[test]
+    fn render_mesh_triangles_wind_counter_clockwise_from_above() {
+        for t in [Track::from_toml_str(OVAL).unwrap(), Track::load(&data(), "tracks/apex_park.toml").unwrap()] {
+            let (v, idx) = t.render_mesh();
+            let mut checked = 0;
+            for tri in idx.chunks(3) {
+                let [a, b, c] = [0, 1, 2].map(|k| v[tri[k] as usize]);
+                let n = (b.position - a.position).cross(c.position - a.position);
+                if n.length() < 1e-9 {
+                    continue; // degenerate sliver
+                }
+                assert!(n.dot(a.normal) > 0.0, "triangle {tri:?} winds clockwise from its normal");
+                assert!(a.normal.z > 0.0);
+                checked += 1;
+            }
+            assert!(checked > 1000, "{checked}");
+        }
     }
 
     #[test]

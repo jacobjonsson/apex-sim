@@ -1,5 +1,7 @@
-# PLACEHOLDER: Formula Ford 1600-class rear wheel (wider rim, driveshaft
-# stub and CV joint included). Driveline inertia comes with the drivetrain.
+# Formula Ford 1600 rear wheel: 13 x 5.5 in steel rim (same width as the
+# front: the rules cap both at 5.5 in [reg]) + the taller 7.0/22.0-13 tire,
+# driveshaft stub and CV joint. Driveline inertia comes with the drivetrain.
+# Inertia is an estimate, not measured.
 
 inertia = 0.6 # kg m^2
 
