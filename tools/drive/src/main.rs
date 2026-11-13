@@ -38,7 +38,9 @@
 //!                        wheel (52-86 %), and the chase view and the car
 //!                        from above in a tight corner after 55 %; all but
 //!                        the 90 % one wait a little for the wheels to be
-//!                        steered
+//!                        steered; the cockpit with the steering wheel
+//!                        turned left and right, and posed at +-90 and
+//!                        180 deg (20-24 %)
 //!          --test-scene  the procedural mesh primitives on a plinth left
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
@@ -147,6 +149,8 @@ mod replay;
 #[cfg(windows)]
 mod car_model;
 #[cfg(windows)]
+mod cockpit;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod sound;
@@ -169,6 +173,7 @@ mod app {
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
     use crate::car_model::{CarMeshes, CarModel};
+    use crate::cockpit::CockpitMeshes;
     use crate::scene::{self, CarShape, Snapshot};
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
@@ -383,9 +388,27 @@ mod app {
         view: ShotView,
         /// From `at` until `until` [s], wait for the front wheels to be
         /// steered at least this much [rad] (a corner: wheels turned, body
-        /// rolled); at `until` it is taken anyway. 0: no wait.
+        /// rolled); at `until` it is taken anyway. 0: no wait. Negative:
+        /// wait for the steering wheel turned right past it [rad].
         min_steer: f64,
         until: f64,
+        /// Wait for the steering wheel turned left by at least `min_steer`
+        /// [rad] instead (cockpit views).
+        wheel_left: bool,
+    }
+
+    impl Shot {
+        /// Whether the car is steered as this shot waits for.
+        fn steered(&self, s: &Snapshot) -> bool {
+            let road = s.wheels[0].steer.abs().max(s.wheels[1].steer.abs());
+            if self.wheel_left {
+                s.steering_wheel_angle >= self.min_steer
+            } else if self.min_steer < 0.0 {
+                s.steering_wheel_angle <= self.min_steer
+            } else {
+                road >= self.min_steer
+            }
+        }
     }
 
     /// Where a screenshot is taken from.
@@ -393,6 +416,11 @@ mod app {
     enum ShotView {
         /// The live cockpit or chase camera.
         Live,
+        /// The driver's eye, whichever camera is live.
+        Cockpit,
+        /// The driver's eye with the steering wheel drawn at this angle
+        /// [rad] for the one frame (a rim check; the car is not steered).
+        CockpitPosed(f64),
         Fixed(apex_render::Camera),
         /// Around the car (see `CarShape::orbit_camera`): bearing from dead
         /// ahead [rad], distance and height from the CG [m], looking at a
@@ -404,6 +432,7 @@ mod app {
         fn camera(&self, shape: &CarShape, s: &Snapshot, fov: f64) -> Option<apex_render::Camera> {
             match *self {
                 ShotView::Live => None,
+                ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov)),
                 ShotView::Fixed(c) => Some(c),
                 ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
             }
@@ -1471,7 +1500,7 @@ mod app {
                     }
                     step_time.add(busy.elapsed());
                     if let Ok(mut s) = shared.snapshot.lock() {
-                        *s = Snapshot::of(&car, &out, steps as f64 * dt, &s);
+                        *s = Snapshot::of(&car, &out, &c, steps as f64 * dt, &s);
                         s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
                         s.input_stamp = input_stamp;
                     }
@@ -1499,8 +1528,8 @@ mod app {
                 if display.test_scene {
                     let anchor = test_scene::anchor(venue.track.as_deref());
                     let [wide, close] = test_scene::cameras(&anchor, cfg_for_render.vertical_fov_deg.to_radians());
-                    shots.push(Shot { at: 0.05 * seconds, path: dir.join("preview_test_scene.png"), view: ShotView::Fixed(wide), min_steer: 0.0, until: 0.0 });
-                    shots.push(Shot { at: 0.08 * seconds, path: dir.join("preview_test_scene_close.png"), view: ShotView::Fixed(close), min_steer: 0.0, until: 0.0 });
+                    shots.push(Shot { at: 0.05 * seconds, path: dir.join("preview_test_scene.png"), view: ShotView::Fixed(wide), min_steer: 0.0, until: 0.0, wheel_left: false });
+                    shots.push(Shot { at: 0.08 * seconds, path: dir.join("preview_test_scene_close.png"), view: ShotView::Fixed(close), min_steer: 0.0, until: 0.0, wheel_left: false });
                 }
                 let cg = venue.def.params.mass.cg_height;
                 let front_axle = venue.def.params.geometry.wheelbase * (1.0 - venue.def.params.mass.weight_front);
@@ -1519,7 +1548,22 @@ mod app {
                     (0.55, 0.97, 0.10, "preview_top.png", orbit(PI, 0.6, 5.5, Vec3::new(0.25, 0.0, -0.3))),
                 ];
                 for (at, until, min_steer, name, view) in views {
-                    shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view });
+                    shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
+                }
+                // The cockpit with the steering wheel turned as the robot
+                // drives: left past 40 deg, right past 20 deg (Apex Park's
+                // right-handers are open); each taken at its end if never.
+                let cockpit = [(0.15, 0.97, 0.7, true, "preview_cockpit_left.png"), (0.15, 0.97, -0.35, false, "preview_cockpit_right.png")];
+                for (at, until, min_steer, wheel_left, name) in cockpit {
+                    shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view: ShotView::Cockpit, wheel_left });
+                }
+                // And posed: the rim drawn a quarter and a half turn either
+                // way, to check its sign and the spokes from the seat.
+                for (k, deg) in [90, -90, 180].into_iter().enumerate() {
+                    let name = format!("preview_cockpit_posed{deg:+}.png");
+                    let view = ShotView::CockpitPosed(f64::from(deg).to_radians());
+                    let at = (0.20 + 0.02 * k as f64) * seconds;
+                    shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
                 }
                 shots
             }
@@ -1800,7 +1844,7 @@ mod app {
                         }
                     }
                     if let Ok(mut s) = shared.snapshot.lock() {
-                        *s = Snapshot::of(&pb.car, &pb.out, pb.time(), &s);
+                        *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
                         s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
                         s.input_stamp = latency::stamp(now);
                     }
@@ -1980,6 +2024,7 @@ mod app {
         };
         let shape = CarShape::new(&venue.def);
         let car = CarMeshes::new(&mut renderer, CarModel::new(&venue.def))?;
+        let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
         let mut meshes = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
@@ -2027,14 +2072,15 @@ mod app {
                 renderer.wait_for_frame();
             }
             let snap = *shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")?;
-            let mut boxes = scenery.clone();
-            boxes.extend(shape.dash(&snap));
+            let boxes = &scenery;
             let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
             meshes.clear();
             if let Some(t) = &test_scene {
                 meshes.extend(t.instances(start.elapsed().as_secs_f64()));
             }
             car.instances(&snap, &mut meshes);
+            let cockpit_from = meshes.len();
+            cockpit.instances(&snap, &mut meshes);
             let (w, h) = renderer.size();
             // Triple screens: each third of the window is one monitor.
             let screens = triple.map(|t| t.screens(f64::from(w) / 3.0 / f64::from(h)));
@@ -2044,11 +2090,10 @@ mod app {
                 hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
             }
             let elapsed = start.elapsed().as_secs_f64();
-            let steer = snap.wheels[0].steer.abs().max(snap.wheels[1].steer.abs());
             if pending_shot.is_none()
                 && let Some(i) = (0..shots.len()).find(|&i| {
                     let s = &shots[i];
-                    !taken[i] && elapsed >= s.at && (steer >= s.min_steer || elapsed >= s.until)
+                    !taken[i] && elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until)
                 })
             {
                 renderer.request_screenshot();
@@ -2059,10 +2104,16 @@ mod app {
             if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov)) {
                 camera = c;
             }
+            // A posed cockpit shot: this one frame's steering wheel is set
+            // to the shot's angle (the rest of the car as it is).
+            if let Some(&Shot { view: ShotView::CockpitPosed(angle), .. }) = pending_shot {
+                meshes.truncate(cockpit_from);
+                cockpit.instances(&Snapshot { steering_wheel_angle: angle, ..snap }, &mut meshes);
+            }
             profile_scope!("render submit");
             renderer.render(&Scene {
                 camera,
-                boxes: &boxes,
+                boxes,
                 meshes: &meshes,
                 paved_ground: venue.track.is_none(),
                 screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
@@ -2077,10 +2128,12 @@ mod app {
                         let (x, y) = (snap.orientation.rotate(Vec3::X), snap.orientation.rotate(Vec3::Y));
                         let w = &snap.wheels;
                         println!(
-                            "screenshot: {} ({}x{}): steer {:+.1}/{:+.1} deg, nose down {:+.2} deg, rolled right {:+.2} deg, travel FL {:+.0} FR {:+.0} RL {:+.0} RR {:+.0} mm",
+                            "screenshot: {} ({}x{}): steering wheel {:+.0} deg, {:.0} rpm, steer {:+.1}/{:+.1} deg, nose down {:+.2} deg, rolled right {:+.2} deg, travel FL {:+.0} FR {:+.0} RL {:+.0} RR {:+.0} mm",
                             shot.path.display(),
                             img.width,
                             img.height,
+                            snap.steering_wheel_angle.to_degrees(),
+                            snap.rpm,
                             w[0].steer.to_degrees(),
                             w[1].steer.to_degrees(),
                             -x.z.asin().to_degrees(),
@@ -2376,7 +2429,7 @@ mod app {
             }
 
             if let Ok(mut s) = shared.snapshot.lock() {
-                *s = Snapshot::of(&car, &out, steps as f64 * dt, &s);
+                *s = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &s);
                 s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
                 s.input_stamp = input_stamp;
             }

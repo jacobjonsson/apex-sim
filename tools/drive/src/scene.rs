@@ -1,11 +1,12 @@
-//! Scenery (proving ground, track mesh, horizon towers), the cameras and
-//! the dash, for the renderer. The car itself is `car_model.rs`.
+//! Scenery (proving ground, track mesh, horizon towers) and the cameras,
+//! for the renderer. The car itself is `car_model.rs`, its cockpit
+//! (steering wheel and dash) `cockpit.rs`.
 
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
 use crate::hud::HudData;
-use apex_vehicle::{Car, CarDefinition, CarOutput};
+use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
 use std::f64::consts::TAU;
 
 /// One wheel as the renderer draws it (read from physics, never fed back).
@@ -34,6 +35,9 @@ pub struct Snapshot {
     pub wheels: [WheelState; 4],
     /// Simulated time of this state [s] (the spin angles integrate over it).
     pub time: f64,
+    /// Steering-wheel angle [rad], ISO (positive = turned left): the
+    /// driver's input, which the rim in the cockpit shows.
+    pub steering_wheel_angle: f64,
     pub rpm: f64,
     /// 0 = neutral / shifting.
     pub gear: i32,
@@ -46,11 +50,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The car's state at simulated time `time`; the wheels' spin angles
+    /// The car's state at simulated time `time`, steered by `controls`;
+    /// the wheels' spin angles
     /// carry on from `prev` (the last snapshot), advanced by the mean spin
     /// rate over the time between them. Rendering only: nothing here goes
     /// back into physics.
-    pub fn of(car: &Car, out: &CarOutput, time: f64, prev: &Snapshot) -> Self {
+    pub fn of(car: &Car, out: &CarOutput, controls: &Controls, time: f64, prev: &Snapshot) -> Self {
         let p = &car.definition().params;
         // A reset or a replay seek can step time backwards or far ahead:
         // the angle is only for show, so hold it then.
@@ -74,6 +79,7 @@ impl Snapshot {
             orientation: car.orientation,
             wheels,
             time,
+            steering_wheel_angle: controls.steering_wheel_angle,
             rpm: out.drivetrain.rpm,
             gear: out.drivetrain.gear,
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
@@ -186,10 +192,11 @@ impl CarShape {
         Self { cg_height: def.params.mass.cg_height }
     }
 
-    /// Driver's eye: just behind the CG, ~0.85 m above the ground.
+    /// Driver's eye (`cockpit::EYE`): just behind the CG, 0.85 m above the
+    /// ground, looking along the car.
     pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
         Camera {
-            position: s.pose().transform_point(Vec3::new(-0.35, 0.0, 0.85 - self.cg_height)),
+            position: s.pose().transform_point(crate::cockpit::EYE - Vec3::new(0.0, 0.0, self.cg_height)),
             orientation: s.orientation,
             vertical_fov,
         }
@@ -233,74 +240,4 @@ impl CarShape {
 /// same bands.
 pub fn shift_light_rpm(rev_limit: f64, i: u32) -> f64 {
     rev_limit - 2200.0 + 2000.0 * f64::from(i) / 9.0
-}
-
-/// Seven-segment patterns (a b c d e f g) for 0-9; index 10 is "-".
-const SEGMENTS: [[bool; 7]; 12] = [
-    [true, true, true, true, true, true, false],
-    [false, true, true, false, false, false, false],
-    [true, true, false, true, true, false, true],
-    [true, true, true, true, false, false, true],
-    [false, true, true, false, false, true, true],
-    [true, false, true, true, false, true, true],
-    [true, false, true, true, true, true, true],
-    [true, true, true, false, false, false, false],
-    [true, true, true, true, true, true, true],
-    [true, true, true, true, false, true, true],
-    [false, false, false, false, false, false, true],
-    [false, false, false, false, true, false, true], // r (reverse)
-];
-
-const LIGHT_OFF: [f32; 3] = [0.03, 0.03, 0.03];
-const PANEL: [f32; 3] = [0.01, 0.01, 0.012];
-
-impl CarShape {
-    /// A small dash in front of the driver: ten rev lights (green, yellow,
-    /// red, all lit at the limiter) over a seven-segment gear digit.
-    pub fn dash(&self, s: &Snapshot) -> Vec<BoxInstance> {
-        let (q, pose) = (s.orientation, s.pose());
-        // Dash plane ~0.7 m ahead of the eye, facing the driver; y is left.
-        // Above the cockpit bodywork (top at 0.55 m) and below the sightline.
-        let (x, z_lights, z_digit) = (0.40, 0.705, 0.645);
-        let at = |y: f64, z: f64| pose.transform_point(Vec3::new(x, y, z - self.cg_height));
-        let b = |y: f64, z: f64, size: Vec3, color| BoxInstance { center: at(y, z), orientation: q, size, color };
-
-        let mut out = vec![b(0.0, 0.67, Vec3::new(0.004, 0.25, 0.115), PANEL)];
-        for i in 0..10 {
-            let lit = s.rpm >= shift_light_rpm(s.rev_limit, i) || s.rpm >= s.rev_limit - 50.0;
-            let color = match (lit, i) {
-                (false, _) => LIGHT_OFF,
-                (true, 0..=3) => [0.05, 0.9, 0.1],
-                (true, 4..=6) => [1.0, 0.75, 0.0],
-                (true, _) => [1.0, 0.05, 0.02],
-            };
-            // Left to right as the driver sees it: +y is left.
-            let y = 0.099 - 0.022 * f64::from(i);
-            out.push(b(y, z_lights, Vec3::new(0.006, 0.016, 0.016), color));
-        }
-
-        let pattern = SEGMENTS[match s.gear {
-            0 => 10,
-            g if g < 0 => 11,
-            g => g.min(9) as usize,
-        }];
-        let (w, h, t) = (0.026, 0.024, 0.006); // half-height h per stroke
-        let horizontal = Vec3::new(0.006, w, t);
-        let vertical = Vec3::new(0.006, t, h);
-        // (y, z, size) for segments a..g; driver's right is -y.
-        let segs = [
-            (0.0, h, horizontal),
-            (-w / 2.0, h / 2.0, vertical),
-            (-w / 2.0, -h / 2.0, vertical),
-            (0.0, -h, horizontal),
-            (w / 2.0, -h / 2.0, vertical),
-            (w / 2.0, h / 2.0, vertical),
-            (0.0, 0.0, horizontal),
-        ];
-        for (on, (y, dz, size)) in pattern.iter().zip(segs) {
-            let color = if *on { [1.0, 0.95, 0.85] } else { LIGHT_OFF };
-            out.push(b(y, z_digit + dz, size, color));
-        }
-        out
-    }
 }

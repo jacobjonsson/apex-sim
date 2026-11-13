@@ -476,7 +476,33 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       for the wheels to be steered, and prints the car's steer, pitch, roll
       and travel with each. `drive preview` 239 fps before and after; input
       -> present p50 1.24 -> 1.20 ms, input -> vblank 5.08 -> 5.04 ms
-- [ ] Real meshes and materials for the cockpit (V3 onwards)
+- [x] Cockpit (V3, `tools/drive/src/cockpit.rs`): a 10 in (251 mm)
+      three-spoke steering wheel (suede rim, dished anodised spokes, hub,
+      quick-release boss, yellow centre marker) on a column inclined 24 deg,
+      turning with the steering-wheel angle, which the `Snapshot` now
+      carries (the driver's input: counter-clockwise as the driver sees it
+      when turning left). The box dash is gone: a panel on the cowl's back
+      with a rev counter (needle over 0..8000 rpm, red from the rev limit),
+      ten emissive shift lights (`shift_light_rpm`, all lit at the limiter),
+      an emissive seven-segment gear digit and oil/charge lamps lit while
+      the engine is stopped. Eye point unchanged (0.85 m up, 5 cm ahead of
+      the helmet's centre) and 50 deg vertical FOV: the wheel is placed
+      low enough that the whole dash shows over its rim and over the
+      scuttle, and the road over the cowl, with both front wheels in view;
+      the HUD stays on top. No head movement (left for the driver to opt
+      into later). Tests: parts closed with unit outward normals; the rim's
+      angle equals the steering-wheel angle (1e-12, either way, half turns)
+      and turns anti-clockwise in the driver's image for left; wheel size,
+      clearances and sight lines (road over the rim, every dash element
+      over the rim and the nose); needle and lights follow the rpm; gear
+      digit; GPU smoke test (marker found where the angle puts it, a
+      quarter turn either way). `drive preview --shots` adds cockpit shots
+      turned left and right as the robot drives and posed ones (rim at +90,
+      -90 and 180 deg). `drive preview 20`: 238 -> 240 fps; input -> present
+      p50 1.12 -> 1.21 ms, input -> vblank 4.96 -> 5.02 ms (run to run
+      noise); `drive lap 1` unchanged (0:59.830)
+- [ ] Mirror glass rendering (housings only so far), driver's arms and
+      gloves, optional head movement from accelerations (off by default)
 - [x] Triple-screen projection (APE-11, `[display.triple_screen]`, off by
       default, or `--triple`): the window is split into three columns, each
       with an off-axis frustum through that monitor's lit area as measured

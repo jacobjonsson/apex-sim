@@ -478,6 +478,20 @@ const NOSE: [Section; 10] = [
     sec(2.12, 0.05, 0.12, 0.225, 2.2),
 ];
 
+/// Front of the cockpit opening: the scuttle, where the nose starts [m].
+#[cfg(test)]
+pub const SCUTTLE_X: f64 = NOSE[0].x;
+
+/// Height of the nose's top on the centreline at `x` (between its
+/// sections), with the stripe on it [m]: what the driver looks over.
+#[cfg(test)]
+pub fn nose_top(x: f64) -> f64 {
+    let i = NOSE.windows(2).position(|w| x <= w[1].x).unwrap_or(NOSE.len() - 2);
+    let (a, b) = (NOSE[i], NOSE[i + 1]);
+    let t = ((x - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
+    a.top + (b.top - a.top) * t + 0.008
+}
+
 /// Behind the driver: the seat-back bulkhead, the hump over the engine and
 /// its carburettor, tapering down over the bellhousing.
 const ENGINE_COVER: [Section; 6] = [
@@ -492,7 +506,7 @@ const ENGINE_COVER: [Section; 6] = [
 /// Cockpit floor and lower sides, between the bulkheads.
 const TUB: [Section; 2] = [sec(-0.60, 0.31, 0.035, 0.33, 4.0), sec(0.25, 0.31, 0.035, 0.33, 4.0)];
 
-/// Instrument cowl over the dash (`CarShape::dash`, a panel at x 0.40),
+/// Instrument cowl over the dash (`cockpit.rs`, a panel at x 0.40),
 /// faired into the nose.
 const COWL: [Section; 3] = [sec(0.405, 0.15, 0.45, 0.745, 3.0), sec(0.55, 0.145, 0.45, 0.70, 3.0), sec(0.78, 0.11, 0.42, 0.53, 2.8)];
 
@@ -987,7 +1001,7 @@ mod tests {
             for _ in 0..steps {
                 let out = car.step(&controls, dt);
                 t += dt;
-                snap = Snapshot::of(&car, &out, t, &snap);
+                snap = Snapshot::of(&car, &out, &controls, t, &snap);
             }
             check(&snap, what);
             if what == "braking" {
@@ -1013,14 +1027,14 @@ mod tests {
         let mut car = Car::new(def());
         car.set_speed(20.0);
         let out = car.step(&Controls::default(), 1e-3);
-        let a = Snapshot::of(&car, &out, 1.0, &Snapshot::default());
+        let a = Snapshot::of(&car, &out, &Controls::default(), 1.0, &Snapshot::default());
         let omega = a.wheels[0].omega;
         assert!(omega > 60.0, "rolling forward at 20 m/s: {omega}");
-        let mut b = Snapshot::of(&car, &out, 1.01, &a);
+        let mut b = Snapshot::of(&car, &out, &Controls::default(), 1.01, &a);
         assert!((b.wheels[0].spin - (a.wheels[0].spin + omega * 0.01).rem_euclid(TAU)).abs() < 1e-9);
         // A reset (time going back) holds the angle.
         let held = b.wheels[0].spin;
-        b = Snapshot::of(&car, &out, 0.0, &b);
+        b = Snapshot::of(&car, &out, &Controls::default(), 0.0, &b);
         assert_eq!(b.wheels[0].spin, held);
     }
 
