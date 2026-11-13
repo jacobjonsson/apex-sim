@@ -109,8 +109,15 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       0.59 N m mean. rms difference 0.60 N m of 3.17
 - [ ] Re-test on hardware: column friction/damping feel, hands-on return
       to centre, parking with KPI centring (then retune `[steering.column]`)
-- [ ] Steering geometry from travel (axis tilt and contact-patch motion
-      with bump and with steer), body lift from steering
+- [x] Steering axis follows the suspension (N2, `KingpinGeometry::moved`):
+      the axis is carried with the upright (front-view camber change, side-
+      view pitch about the anti-dive IC, contact-patch motion) and caster,
+      KPI, trail and scrub are measured again at the ground each step. Front
+      bump: +0.20 deg caster, +0.24 deg KPI, +0.9 mm trail per 10 mm
+      (chassis-rig curve). Replay (`ffb-replay`, new): felt torque 3.21 ->
+      3.19 N m above 60 km/h, the vertical (jacking) part 0.24 -> 0.26 N m;
+      the same with `--linear`, so it is the axis tilt, not the linkage
+- [ ] Contact-patch motion with steer, and body lift from steering
 - [x] Wheel spin dynamics (`apex-vehicle::wheel`): carcass-deflection
       transient slip (well-defined at standstill, load-dependent relaxation
       lengths), Coulomb brake clamp, loaded/effective rolling radius, rolling
@@ -145,8 +152,29 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       geometric transfer matches the roll centres; no suspension roll with
       roll centres at the (sprung) CG; 100 % anti-dive/-lift/-squat hold
       the pitch; chassis-rig prints camber curves and the measured split
-- [ ] Non-linear kinematics (hardpoints: migrating roll centres, camber
-      curve shape), bump stops and droop limits
+- [x] Non-linear kinematics, bump stops and droop limits (N2,
+      `apex-vehicle::suspension`): optional `[front.linkage]` /
+      `[rear.linkage]` front-view hardpoints (ball-joint heights on the
+      upright axis, wishbone lengths [est]); each wishbone points at the
+      linear model's IC, so ride height is unchanged (rates equal to 1e-9;
+      gentle cornering within 0.5 % on yaw rate, loads and 0.2 mm travel)
+      and only the shape away from it is new. The four-bar is solved exactly
+      each step (Newton on the lower arm, < 1e-13 m), side view rotates
+      exactly about its IC. Front: camber gain -0.19 deg/10 mm at -20 mm,
+      -0.23 at 0, -0.27 at +20; heave roll centre 60 / 35 / 10 mm above the
+      ground at -20 / 0 / +20 mm; in roll it moves 52 mm across per 10 mm.
+      Rear RC 96 / 70 / 44 mm. Progressive bump rubbers (rate doubles every
+      8 mm, capped 10x) at 20 / 25 mm and droop limits at 22 / 30 mm
+      (before the springs come loose) [est]. Measured: flat full braking
+      dives 10.6 mm, short of the rubbers; chassis-rig kerb strip under
+      braking 29.7 -> 29.0 mm peak, 381 N on the rubber for 33 ms; track
+      replay of the logged session 0.24 s on rubbers on kerbs (0.01 s
+      elsewhere), peak 311 N; a lifted car hangs at its droop limits.
+      Robot lap 1:10.327 -> 1:10.322, validation table unchanged (step
+      overshoot 13.49 -> 13.52 %)
+- [ ] Side-view hardpoints (anti geometry that changes with travel), tie-rod
+      hardpoint for a bump-steer curve, bump-rubber hysteresis, measured
+      FF1600 hardpoints instead of [est]
 - [x] Drivetrain (`apex-vehicle::drivetrain`): engine torque curve, friction,
       idle governor, rev limiter; Coulomb clutch solved exactly (lock/slip, no
       chatter); automatic clutch; 4-speed sequential with ignition cut and

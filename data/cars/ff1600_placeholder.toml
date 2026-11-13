@@ -30,6 +30,20 @@ fv_swing_arm_length = 2.5   # m -> camber gain 0.23 deg per 10 mm of bump
 sv_swing_arm_length = 3.0   # m, IC behind the front wheels
 sv_ic_height = 0.10         # m -> anti-dive 15 % at 60 % front brakes
 bump_steer_deg_per_m = 0.0  # toe-in per metre of bump
+# Travel limits [est]. The bump rubber touches 20 mm into bump (club FF1600s
+# run ~40 mm ride height and touch the rubbers on the brakes and kerbs); its
+# rate doubles every 8 mm of squash. The damper tops out at 22 mm of droop,
+# just before the spring would come loose (844 N preload / 35 kN/m = 24 mm).
+bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008 }
+droop_limit = 0.022
+
+# Front-view wishbones [est: no FF1600 hardpoints published]. Ball joints on
+# the steering axis (KPI, scrub from [steering]) inside the 13 in rim; each
+# wishbone points at the instant centre above, so ride height is unchanged
+# and these lengths only shape the curves away from it (short-long arms).
+[front.linkage]
+ball_joint_heights = [0.12, 0.36] # m above ground, lower / upper
+arm_lengths = [0.48, 0.34]        # m in the front view, lower / upper
 
 [rear]
 tire = "tires/ff1600_rear_placeholder.toml"
@@ -45,6 +59,14 @@ fv_swing_arm_length = 2.0   # m -> camber gain 0.29 deg per 10 mm
 sv_swing_arm_length = 3.0   # m, IC ahead of the rear wheels
 sv_ic_height = 0.36         # m -> anti-squat 26 %, anti-lift 37 %
 bump_steer_deg_per_m = 0.0
+bump_stop = { gap = 0.025, rate = 30000.0, progression = 0.008 } # [est]
+droop_limit = 0.030 # [est], spring loose at 1314 N / 40 kN/m = 33 mm
+
+[rear.linkage] # [est], as the front
+ball_joint_heights = [0.10, 0.34]
+arm_lengths = [0.50, 0.40]
+kpi_deg = 4.0       # line through the ball joints, top inboard
+scrub_radius = 0.04 # m, where it meets the ground inboard of the patch
 
 [steering]
 ratio = 8.0                # steering-wheel angle / road-wheel angle

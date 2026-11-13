@@ -17,7 +17,7 @@
 use apex_core::math::Vec3;
 use apex_core::surface::Surface;
 use apex_track::{Material, Track};
-use apex_vehicle::car::{FL, FR};
+use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::{Car, CarDefinition, Controls};
 use std::error::Error;
 use std::fs;
@@ -82,6 +82,16 @@ pub struct Rumble {
     pub restarts: usize,
     /// How well the follower held the recorded line: rms offset error [m].
     pub line_error: f64,
+    /// Time with any corner on its bump stop [s]: with a front tire on a
+    /// kerb, elsewhere; and with any corner at its droop limit.
+    pub bump_time_kerb: f64,
+    pub bump_time_other: f64,
+    pub droop_time: f64,
+    /// Peak bump-stop force [N].
+    pub peak_stop: f64,
+    /// Travel range [m] (min, max): fronts, rears.
+    pub travel_front: (f64, f64),
+    pub travel_rear: (f64, f64),
 }
 
 /// World position at track distance `s` and lateral `offset`.
@@ -244,6 +254,24 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
             r.other_step += change;
             r.other_ripple += ripple;
         }
+        let stops = out.corners.map(|c| c.stop_force);
+        if stops.iter().any(|&f| f > 0.0) {
+            if on_kerb {
+                r.bump_time_kerb += DT;
+            } else {
+                r.bump_time_other += DT;
+            }
+        }
+        if stops.iter().any(|&f| f < 0.0) {
+            r.droop_time += DT;
+        }
+        r.peak_stop = stops.iter().fold(r.peak_stop, |m, &f| m.max(f));
+        for (range, corners) in [(&mut r.travel_front, [FL, FR]), (&mut r.travel_rear, [RL, RR])] {
+            for i in corners {
+                range.0 = range.0.min(out.corners[i].travel);
+                range.1 = range.1.max(out.corners[i].travel);
+            }
+        }
         r.peak_load = r.peak_load.max(fz[0]).max(fz[1]);
         r.peak_torque = r.peak_torque.max(torque.abs());
         r.mean_torque += torque.abs();
@@ -261,7 +289,20 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
     r
 }
 
-pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f64) -> AnyResult<()> {
+/// The car without its linkage, bump stops and droop limits: kinematics
+/// linearised about ride height, linear springs both ways.
+pub fn linear_suspension(def: &CarDefinition) -> CarDefinition {
+    let mut d = def.clone();
+    for axle in [&mut d.params.front, &mut d.params.rear] {
+        (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+    }
+    d
+}
+
+/// Track replay. `suspension`: compare the linear suspension against the
+/// car file's (both enveloping) instead of point contact against
+/// enveloping.
+pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f64, suspension: bool) -> AnyResult<()> {
     let track = Arc::new(Track::load(Path::new("data"), track_file)?);
     let line = load_line(session)?;
     if line.time.len() < 200 {
@@ -273,10 +314,14 @@ pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f6
         line.time[line.time.len() - 1] - line.time[0],
         track.name(),
     );
-    let point = replay(&track, def, &line, max_offset, false);
-    let cams = replay(&track, def, &line, max_offset, true);
+    let (point, cams, heads) = if suspension {
+        let linear = replay(&track, &linear_suspension(def), &line, max_offset, true);
+        (linear, replay(&track, def, &line, max_offset, true), ["linear", "car file"])
+    } else {
+        (replay(&track, def, &line, max_offset, false), replay(&track, def, &line, max_offset, true), ["point contact", "enveloping"])
+    };
     println!("rack torque at the steering wheel (N m) and front loads (N); kerb = a front tire on a kerb");
-    println!("  {:<28} {:>13} {:>13}", "", "point contact", "enveloping");
+    println!("  {:<28} {:>13} {:>13}", "", heads[0], heads[1]);
     let row = |name: &str, a: f64, b: f64, digits: usize| {
         println!("  {name:<28} {a:>13.digits$} {b:>13.digits$}");
     };
@@ -292,6 +337,14 @@ pub fn run(session: &Path, def: &CarDefinition, track_file: &str, max_offset: f6
     row("mean |torque|", point.mean_torque, cams.mean_torque, 3);
     row("peak |torque|", point.peak_torque, cams.peak_torque, 2);
     row("peak front load", point.peak_load, cams.peak_load, 0);
+    row("bump stops: on kerbs [s]", point.bump_time_kerb, cams.bump_time_kerb, 2);
+    row("bump stops: elsewhere [s]", point.bump_time_other, cams.bump_time_other, 2);
+    row("bump stop peak force [N]", point.peak_stop, cams.peak_stop, 0);
+    row("at a droop limit [s]", point.droop_time, cams.droop_time, 2);
+    row("front travel min [mm]", point.travel_front.0 * 1e3, cams.travel_front.0 * 1e3, 1);
+    row("front travel max [mm]", point.travel_front.1 * 1e3, cams.travel_front.1 * 1e3, 1);
+    row("rear travel min [mm]", point.travel_rear.0 * 1e3, cams.travel_rear.0 * 1e3, 1);
+    row("rear travel max [mm]", point.travel_rear.1 * 1e3, cams.travel_rear.1 * 1e3, 1);
     Ok(())
 }
 

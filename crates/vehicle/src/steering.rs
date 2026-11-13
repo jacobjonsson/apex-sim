@@ -38,10 +38,17 @@
 //! wheel's heading and camber for a rotation about the axis; the car uses
 //! that camber.
 //!
-//! Simplifications: the geometry is fixed in the body at design ride height
-//! (suspension travel does not tilt the axis), and the body does not
-//! actually rise as the wheels steer (the jacking moment is there, the
-//! millimetres of lift are not).
+//! The axis is fixed in the upright, so it follows the suspension: at each
+//! travel [`KingpinGeometry::moved`] carries it with the upright (camber
+//! change about x, the side-view pitch about y, the contact patch's
+//! displacement) and measures caster, KPI, trail and scrub again at the
+//! ground under the wheel. Front bump with anti-dive geometry pitches the
+//! top of the upright rearward (more caster and trail); camber gain tilts
+//! the axis inboard (more KPI). The car file gives the geometry at ride
+//! height.
+//!
+//! Simplification: the body does not actually rise as the wheels steer (the
+//! jacking moment is there, the millimetres of lift are not).
 //!
 //! # Column
 //!
@@ -50,7 +57,8 @@
 //! wheels turn at different rates), plus the column's own friction and
 //! damping. See [`ColumnParams`].
 
-use apex_core::math::Vec3;
+use crate::suspension::CornerPose;
+use apex_core::math::{Quat, Vec3};
 use serde::Deserialize;
 
 /// Kingpin geometry of one front axle, as in the car file.
@@ -68,7 +76,38 @@ pub struct KingpinGeometry {
     pub scrub: f64,
 }
 
-/// One wheel's steering axis, set up at design ride height.
+impl KingpinGeometry {
+    /// The geometry after the upright has moved to `pose`, for the wheel on
+    /// side `left` with static ISO inclination `camber` (relative to the
+    /// body) and loaded radius `radius`. Build the axis from it with the
+    /// camber `camber + pose.camber`.
+    ///
+    /// The upright turns about x by the camber change and about y by the
+    /// pitch, about the design contact patch, which moves by
+    /// `pose.contact`. The axis turns with it; trail and scrub are measured
+    /// again where it meets the ground, from the wheel's lowest point.
+    pub fn moved(&self, left: bool, camber: f64, radius: f64, pose: &CornerPose) -> Self {
+        let side = if left { 1.0 } else { -1.0 };
+        // Turning about +x by a leans the top towards -y: ISO camber falls.
+        let q = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
+        let e = q.rotate(Vec3::new(-self.caster.tan(), -side * self.kpi.tan(), 1.0));
+        let p = pose.contact + q.rotate(Vec3::new(self.trail, -side * self.scrub, 0.0));
+        let (sg, cg) = camber.sin_cos();
+        let centre = pose.contact + q.rotate(Vec3::new(0.0, sg, cg) * radius);
+        let g = camber + pose.camber;
+        let lowest = centre - Vec3::new(0.0, g.sin(), g.cos()) * radius;
+        let ground = p + e * ((lowest.z - p.z) / e.z);
+        Self {
+            caster: (-e.x).atan2(e.z),
+            kpi: (-side * e.y).atan2(e.z),
+            trail: ground.x - lowest.x,
+            scrub: -side * (ground.y - lowest.y),
+        }
+    }
+}
+
+/// One wheel's steering axis at one suspension position (see
+/// [`KingpinGeometry::moved`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KingpinAxis {
     /// Axis direction (unit, upward), body frame.
@@ -326,6 +365,42 @@ mod tests {
             let gamma = k.steer(delta).camber;
             let estimate = g.caster.sin() * 0.3f64.sin();
             assert!(gamma > 0.0 && (gamma / estimate - 1.0).abs() < 0.05, "{gamma} vs {estimate}");
+        }
+    }
+
+    fn pose(contact: Vec3, camber: f64, pitch: f64) -> CornerPose {
+        CornerPose { travel: contact.z, contact, contact_rate: Vec3::Z, camber, camber_rate: 0.0, steer: 0.0, pitch, pitch_rate: 0.0 }
+    }
+
+    #[test]
+    fn axis_at_ride_height_is_the_car_file_geometry() {
+        for left in [true, false] {
+            let g = geometry();
+            let m = g.moved(left, -0.026, R, &pose(Vec3::ZERO, 0.0, 0.0));
+            assert!((m.caster - g.caster).abs() < 1e-12 && (m.kpi - g.kpi).abs() < 1e-12);
+            assert!((m.trail - g.trail).abs() < 1e-12 && (m.scrub - g.scrub).abs() < 1e-12, "{m:?}");
+        }
+    }
+
+    /// The axis turns with the upright: pitching the top rearward adds that
+    /// much caster, leaning the top inboard (negative camber change on the
+    /// left) adds that much KPI. A pure translation changes nothing.
+    #[test]
+    fn axis_follows_the_upright() {
+        let g = geometry();
+        for (left, side) in [(true, 1.0), (false, -1.0)] {
+            let camber = -side * 0.026;
+            let shifted = g.moved(left, camber, R, &pose(Vec3::new(0.001, side * 0.002, 0.03), 0.0, 0.0));
+            assert!((shifted.trail - g.trail).abs() < 1e-12 && (shifted.scrub - g.scrub).abs() < 1e-12);
+            let pitched = g.moved(left, camber, R, &pose(Vec3::ZERO, 0.0, -0.01));
+            assert!((pitched.caster - g.caster - 0.01).abs() < 2e-4, "{pitched:?}");
+            assert!((pitched.kpi - g.kpi).abs() < 2e-4);
+            // The hub swings back over the patch while the axis' ground point
+            // swings forward: the lowest point moves back, trail grows.
+            assert!(pitched.trail > g.trail + 0.002, "{pitched:?}");
+            let leaned = g.moved(left, camber, R, &pose(Vec3::ZERO, -side * 0.01, 0.0));
+            assert!((leaned.kpi - g.kpi - 0.01).abs() < 2e-4, "{leaned:?}");
+            assert!((leaned.caster - g.caster).abs() < 2e-4);
         }
     }
 

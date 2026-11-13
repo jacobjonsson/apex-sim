@@ -3,10 +3,14 @@
 //!
 //! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR]
 //!
-//! Prints the suspension kinematics (roll centres, camber curves, anti
-//! geometry, wheel-hop frequencies), then checks the running car against
+//! Prints the suspension kinematics (roll centres, camber gain, anti
+//! geometry, wheel-hop frequencies; then per axle camber, roll centre,
+//! steering axis and bump-stop force against travel, and the roll centre in
+//! roll), then checks the running car against
 //! them: lateral load transfer and its geometric/elastic split, camber,
-//! and the anti effects in braking and acceleration.
+//! and the anti effects in braking and acceleration; and bump rubbers and
+//! droop limits in use (full braking, a kerb strip rolling and braking,
+//! each against the linear suspension).
 //!
 //! Writes into OUT_DIR (default `out/chassis-rig`):
 //!   skidpad.csv      20 m/s, constant 2 deg road-wheel steer, steady state
@@ -59,6 +63,7 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     kinematics(&def);
     save(&skidpad(Car::new(def.clone())), out_dir, "skidpad.csv")?;
     anti_pitch(&def);
+    travel_limits(&def);
     save(&step_steer(Car::new(def.clone())), out_dir, "step_steer.csv")?;
     save(&ramp_steer(Car::new(def.clone())), out_dir, "ramp_steer.csv")?;
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
@@ -334,12 +339,20 @@ fn kinematics(def: &CarDefinition) {
     let p = &def.params;
     let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias);
     let rest = settled(def);
-    println!("suspension kinematics (linearised about ride height):");
-    for (front, axle, track, tire) in [
-        (true, &p.front, p.geometry.track_front, &def.front_tire),
-        (false, &p.rear, p.geometry.track_rear, &def.rear_tire),
+    let car = Car::new(def.clone());
+    println!(
+        "suspension kinematics ({}):",
+        if car.corner_kinematics(FL).is_linkage() {
+            "front-view wishbones solved at each travel, side view about a fixed IC; ride-height values"
+        } else {
+            "linearised about ride height"
+        }
+    );
+    for (front, axle, tire) in [
+        (true, &p.front, &def.front_tire),
+        (false, &p.rear, &def.rear_tire),
     ] {
-        let g = axle.geometry(track);
+        let g = def.axle_geometry(front);
         let hop = ((axle.wheel_rate + tire.structure.vertical_stiffness) / axle.unsprung_mass).sqrt() / std::f64::consts::TAU;
         let anti = if front {
             format!("anti-dive {:.0}%", 100.0 * g.anti_brake(bias, h, l))
@@ -358,14 +371,219 @@ fn kinematics(def: &CarDefinition) {
             g.camber_gain().to_degrees() * 0.01,
             axle.bump_steer_deg_per_m * 0.01,
         );
-        // Camber relative to the body (negative = top of the wheel inboard).
-        let curve: Vec<String> = [-40.0_f64, -20.0, 0.0, 20.0, 40.0]
-            .iter()
-            .map(|mm| format!("{mm:+.0} mm {:+.2}", axle.static_camber_deg + (g.camber_gain() * mm * 1e-3).to_degrees()))
-            .collect();
-        println!("        camber curve (deg): {}", curve.join(", "));
+        curves(def, &car, front);
     }
     println!();
+}
+
+/// Camber, roll centre, steering axis and stop force against travel for one
+/// axle (left wheel; both sides together in heave), then the roll centre
+/// as the axle rolls.
+fn curves(def: &CarDefinition, car: &Car, front: bool) {
+    let p = &def.params;
+    let (axle, track, l, r) =
+        if front { (&p.front, p.geometry.track_front, FL, FR) } else { (&p.rear, p.geometry.track_rear, RL, RR) };
+    let (kl, kr) = (car.corner_kinematics(l), car.corner_kinematics(r));
+    let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+    let camber0 = axle.static_camber_deg.to_radians();
+    let stop = |q: f64| axle.bump_stop.map_or(0.0, |b| b.force(q));
+    println!(
+        "        {:>6} {:>8} {:>9} {:>8} {:>7}{} {:>6}",
+        "travel",
+        "camber",
+        "gain",
+        "RC above",
+        "scrub",
+        if front { "  caster    KPI  trail  scrub r" } else { "" },
+        "stop"
+    );
+    println!(
+        "        {:>6} {:>8} {:>9} {:>8} {:>7}{} {:>6}",
+        "mm",
+        "deg",
+        "deg/10mm",
+        "ground mm",
+        "mm",
+        if front { "     deg    deg     mm       mm" } else { "" },
+        "N"
+    );
+    let droop = axle.droop_limit.unwrap_or(0.04);
+    let mut travels: Vec<f64> = vec![-droop, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04];
+    travels.dedup();
+    for q in travels {
+        let (a, b) = (kl.pose(q), kr.pose(q));
+        let rc = apex_vehicle::suspension::roll_centre(track, &a, &b).map_or(f64::NAN, |(_, z)| z - q);
+        let steering = if front {
+            let g = p.steering.kingpin().moved(true, camber0, radius, &a);
+            format!(
+                "  {:>6.2} {:>6.2} {:>6.1} {:>8.1}",
+                g.caster.to_degrees(),
+                g.kpi.to_degrees(),
+                g.trail * 1e3,
+                g.scrub * 1e3
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "        {:>+6.0} {:>+8.2} {:>+9.3} {:>8.1} {:>+7.1}{steering} {:>6.0}{}",
+            q * 1e3,
+            (camber0 + a.camber).to_degrees(),
+            a.camber_rate.to_degrees() * 0.01,
+            rc * 1e3,
+            a.contact.y * 1e3,
+            stop(q),
+            if axle.droop_limit.is_some_and(|d| (q + d).abs() < 1e-9) { "  (droop limit)" } else { "" }
+        );
+    }
+    // Roll: one side up, the other down by the same travel (a left turn
+    // compresses the right). Roll centre relative to the ground plane
+    // through the two contact patches, along it from the centreline.
+    let rolled: Vec<String> = [0.01, 0.02, 0.03]
+        .iter()
+        .filter_map(|&q| {
+            let (a, b) = (kl.pose(-q), kr.pose(q));
+            let (y, z) = apex_vehicle::suspension::roll_centre(track, &a, &b)?;
+            let tilt = (2.0 * q / track).atan(); // ground in the body frame
+            let (s, c) = tilt.sin_cos();
+            Some(format!("{:.0} mm: {:+.0} / {:.0}", q * 1e3, (y * c - z * s) * 1e3, (y * s + z * c) * 1e3))
+        })
+        .collect();
+    println!("        roll (travel each side): roll centre across / above the ground, mm: {}", rolled.join(", "));
+}
+
+/// Bump stops and droop limits in use: full braking on flat ground, then
+/// the left wheels on a kerb strip (Apex Park's profile: 30 mm up over
+/// 0.25 m, 6 mm rumble ridges every 0.5 m, 12 m long) at 25 m/s, rolling
+/// and under full braking. Each with the car file's suspension and with
+/// the linear one (no linkage, stops or droop limits).
+fn travel_limits(def: &CarDefinition) {
+    let mut linear = def.clone();
+    for axle in [&mut linear.params.front, &mut linear.params.rear] {
+        (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+    }
+    let gaps = [&def.params.front, &def.params.rear].map(|a| a.bump_stop.map_or(f64::NAN, |b| b.gap * 1e3));
+    println!(
+        "travel limits: bump rubbers at {:.0} / {:.0} mm (front / rear), droop limits {:.0} / {:.0} mm",
+        gaps[0],
+        gaps[1],
+        def.params.front.droop_limit.map_or(f64::NAN, |d| d * 1e3),
+        def.params.rear.droop_limit.map_or(f64::NAN, |d| d * 1e3)
+    );
+    println!(
+        "  {:<44} {:>15} {:>15} {:>11} {:>11} {:>15} {:>9}",
+        "", "FL travel mm", "RL travel mm", "on rubber", "rubber", "FL load peak N", "rack N m"
+    );
+    for (name, kerb, brake, speed) in [
+        ("full braking from 30 m/s", false, true, 30.0),
+        ("kerb strip, left wheels, 25 m/s", true, false, 25.0),
+        ("kerb strip under full braking", true, true, 25.0),
+    ] {
+        for (label, d) in [("linear", &linear), ("car file", def)] {
+            let s = kerb_run(d, kerb, brake, speed);
+            println!(
+                "  {:<44} {:>+6.1} .. {:>+5.1} {:>+6.1} .. {:>+5.1} {:>9.0}ms {:>9.0} N {:>15.0} {:>9}",
+                format!("{name} ({label})"),
+                s.fl.0 * 1e3,
+                s.fl.1 * 1e3,
+                s.rl.0 * 1e3,
+                s.rl.1 * 1e3,
+                s.rubber_time * 1e3,
+                s.peak_stop,
+                s.peak_load,
+                if s.rack_range.is_nan() { "-".to_string() } else { format!("{:.2}", s.rack_range) },
+            );
+        }
+    }
+    println!("  (on rubber: time any corner's bump rubber carries load; rack: peak-to-peak steering torque on the kerb)\n");
+}
+
+/// Left side of the road (y > 0.3 m) carries a kerb from x = 0 to 12 m.
+#[derive(Debug)]
+struct KerbStrip;
+
+impl KerbStrip {
+    fn height(x: f64, y: f64) -> f64 {
+        if y < 0.3 || !(0.0..12.0).contains(&x) {
+            return 0.0;
+        }
+        let ramp = (x / 0.25).min((12.0 - x) / 0.25).min(1.0);
+        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).sin())
+    }
+}
+
+impl apex_core::surface::Surface for KerbStrip {
+    fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+        let (h, z) = (1e-4, Self::height(p.x, p.y));
+        let slope = (Self::height(p.x + h, p.y) - Self::height(p.x - h, p.y)) / (2.0 * h);
+        apex_core::surface::SurfaceContact {
+            point: Vec3::new(p.x, p.y, z),
+            normal: Vec3::new(-slope, 0.0, 1.0).try_normalize().unwrap_or(Vec3::Z),
+            properties: apex_core::surface::SurfaceProperties::ASPHALT,
+        }
+    }
+}
+
+struct KerbStats {
+    fl: (f64, f64),
+    rl: (f64, f64),
+    rubber_time: f64,
+    peak_stop: f64,
+    peak_load: f64,
+    rack_range: f64,
+}
+
+fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbStats {
+    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let mut car = Car::new(def.clone());
+    if kerb {
+        car.set_surface(std::sync::Arc::new(KerbStrip));
+    }
+    car.place(-20.0, 0.0, 0.0);
+    for _ in 0..1500 {
+        car.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt);
+    }
+    car.set_speed(speed);
+    let mut s = KerbStats { fl: (0.0, 0.0), rl: (0.0, 0.0), rubber_time: 0.0, peak_stop: 0.0, peak_load: 0.0, rack_range: 0.0 };
+    let (mut rack_min, mut rack_max) = (f64::MAX, f64::MIN);
+    let mut t = 0.0;
+    // Kerb runs: from 2 m before the kerb to its end. Braking on flat
+    // ground: 2.5 s from the start of the brakes; on the kerb from 8 m
+    // before it (~20 m/s at the kerb).
+    let brake_from = -2.0;
+    while (kerb && car.position.x < 12.0) || (!kerb && t < 2.5) {
+        let (throttle, _) = hold_speed(&car, speed);
+        let braking = brake && (!kerb || car.position.x > -8.0);
+        let c = Controls {
+            throttle: if braking { 0.0 } else { throttle },
+            brake: if braking { 1.0 } else { 0.0 },
+            clutch: braking.then_some(1.0),
+            ..Default::default()
+        };
+        let out = car.step(&c, dt);
+        if car.body_velocity().x < 1.0 {
+            break;
+        }
+        t += dt;
+        if kerb && car.position.x < brake_from {
+            continue;
+        }
+        let travel = |i: usize| out.corners[i].travel;
+        s.fl = (s.fl.0.min(travel(FL)), s.fl.1.max(travel(FL)));
+        s.rl = (s.rl.0.min(travel(RL)), s.rl.1.max(travel(RL)));
+        let stops = out.corners.map(|c| c.stop_force);
+        if stops.iter().any(|&f| f > 0.0) {
+            s.rubber_time += dt;
+        }
+        s.peak_stop = stops.iter().fold(s.peak_stop, |m, &f| m.max(f));
+        s.peak_load = s.peak_load.max(out.corners[FL].fz);
+        if kerb {
+            rack_min = rack_min.min(out.steering_torque);
+            rack_max = rack_max.max(out.steering_torque);
+        }
+    }
+    s.rack_range = if kerb { rack_max - rack_min } else { f64::NAN };
+    s
 }
 
 fn skidpad(mut car: Car) -> Recorder {
@@ -416,10 +634,10 @@ fn skidpad(mut car: Car) -> Recorder {
     // Outer front camber relative to the ground: static + gain x travel +
     // the camber from steering about the tilted kingpin, less body roll
     // (ISO: positive leans the top to the left).
-    let g = p.front.geometry(p.geometry.track_front);
     let static_camber = -p.front.static_camber_deg.to_radians();
-    let steer_camber = car.kingpin(FR).map_or(0.0, |k| k.steer(k.solve(c[FR].steer_angle).0).camber - static_camber);
-    let predicted = static_camber - g.camber_gain() * c[FR].travel + steer_camber - roll;
+    let travel_camber = static_camber + car.corner_kinematics(FR).pose(c[FR].travel).camber;
+    let steer_camber = car.kingpin(FR).map_or(0.0, |k| k.steer(k.solve(c[FR].steer_angle).0).camber - travel_camber);
+    let predicted = travel_camber + steer_camber - roll;
     println!(
         "  outer front: {:+.1} mm travel, camber {:+.2} deg ISO vs {:+.2} predicted (static {:+.2}, steering {:+.2})",
         c[FR].travel * 1e3,

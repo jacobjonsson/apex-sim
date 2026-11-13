@@ -33,8 +33,11 @@
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
 //!        ffb-replay track [SESSION_CSV] [--car FILE] [--track FILE]
-//!                         [--max-offset M]
-//! --damping and --friction override the car's column (both modes).
+//!                         [--max-offset M] [--suspension]
+//! --damping and --friction override the car's column (all modes); --linear
+//! drops the car's linkage, bump stops and droop limits (kinematics
+//! linearised about ride height). track --suspension compares that linear
+//! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
 //! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
 //! model), no-bore. Default: old and new, compared.
@@ -500,6 +503,7 @@ fn try_main() -> AnyResult<()> {
     let (mut damping, mut friction) = (None, None);
     let mut hands_off_mode = false;
     let mut track_mode = false;
+    let (mut linear, mut suspension) = (false, false);
     let mut track_file = DEFAULT_TRACK.to_string();
     let mut max_offset = 7.0;
     let mut args = std::env::args().skip(1);
@@ -510,6 +514,8 @@ fn try_main() -> AnyResult<()> {
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
             "track" => track_mode = true,
+            "--linear" => linear = true,
+            "--suspension" => suspension = true,
             "--track" => track_file = args.next().ok_or("--track needs a file")?,
             "--max-offset" => max_offset = value("--max-offset")?,
             "--car" => car_file = args.next().ok_or("--car needs a file")?,
@@ -527,6 +533,9 @@ fn try_main() -> AnyResult<()> {
         }
     }
     let mut def = CarDefinition::load(Path::new("data"), &car_file)?;
+    if linear {
+        def = track::linear_suspension(&def);
+    }
     let column = &mut def.params.steering.column;
     column.damping = damping.unwrap_or(column.damping);
     column.friction = friction.unwrap_or(column.friction);
@@ -535,7 +544,7 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if track_mode {
-        return track::run(Path::new(&session), &def, &track_file, max_offset);
+        return track::run(Path::new(&session), &def, &track_file, max_offset, suspension);
     }
     let compare_default = variants.is_empty();
     if compare_default {

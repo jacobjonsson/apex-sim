@@ -8,10 +8,12 @@
 //! - **Corners:** double-wishbone kinematics (see [`crate::suspension`]):
 //!   each wheel moves relative to the body along one travel coordinate, with
 //!   roll centres, camber gain, bump steer and anti-dive/-lift/-squat from
-//!   the linkage's instant centres. Each has its own unsprung mass on the
-//!   tire's vertical spring, under the suspension spring, bump/rebound
-//!   damper and anti-roll bar. Spring preloads are set so the car sits
-//!   level at its design ride height under static load.
+//!   the linkage's instant centres, which move with the travel (a solved
+//!   front-view four-bar). Each has its own unsprung mass on the tire's
+//!   vertical spring, under the suspension spring, bump/rebound damper,
+//!   anti-roll bar, progressive bump rubber and droop limit. Spring
+//!   preloads are set so the car sits level at its design ride height
+//!   under static load. The steering axis rides with the upright.
 //! - **Wheels:** [`Wheel`] per corner (spin dynamics + transient tire).
 //!   Contact forces act at the ground point under each contact patch. The
 //!   inclination the tire sees is the wheel's camber relative to the ground,
@@ -45,11 +47,13 @@
 //!
 //! # Deliberate simplifications
 //!
-//! - Kinematics linearised about ride height (fixed instant centres).
-//! - No bump stops or droop limit: the spring is linear both ways.
-//! - Steering geometry fixed at design ride height: travel does not tilt the
-//!   kingpin axis, and the contact patch does not move as the wheel steers
-//!   (the car does not rise either; the jacking moment is there).
+//! - Side view: the upright rotates about a fixed instant centre (no
+//!   side-view hardpoints); bump steer is a constant rate (no tie-rod
+//!   hardpoint).
+//! - The spring is linear both ways down to the droop limit (set before it
+//!   would come loose); bump rubbers have no hysteresis.
+//! - The contact patch does not move as the wheel steers (the car does not
+//!   rise either; the jacking moment is there).
 //!
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
@@ -57,8 +61,8 @@ use crate::GRAVITY;
 use crate::drivetrain::{Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
-use crate::steering::KingpinAxis;
-use crate::suspension::CornerKinematics;
+use crate::steering::{KingpinAxis, KingpinGeometry};
+use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Vec3};
 use apex_core::surface::{FlatGround, Surface};
@@ -94,8 +98,12 @@ pub struct CornerOutput {
     /// Suspension travel from design ride height [m], positive in bump.
     pub travel: f64,
     /// Force in the suspension (spring, damper, anti-roll bar) along the
-    /// travel [N]. What the links do not carry of `fz`.
+    /// travel [N]. What the links do not carry of `fz`. Includes
+    /// `stop_force`.
     pub suspension_force: f64,
+    /// Part of `suspension_force` from the bump stop (> 0, rubber
+    /// compressed) or the droop limit (< 0, damper topped out) [N].
+    pub stop_force: f64,
     /// ISO inclination relative to the ground [rad] (includes body roll).
     pub camber: f64,
     /// Moment about the steering axis [N m], front corners only.
@@ -120,7 +128,10 @@ pub struct CarOutput {
 struct Corner {
     /// Contact patch in body coordinates at design ride height.
     anchor: Vec3,
+    left: bool,
     kinematics: CornerKinematics,
+    bump_stop: Option<BumpStop>,
+    droop_limit: Option<DroopLimit>,
     /// Static vertical load on the tire [N].
     static_load: f64,
     /// Spring force at zero travel [N]: static load less unsprung weight.
@@ -133,8 +144,12 @@ struct Corner {
     anti_roll: f64,
     /// Static ISO inclination relative to the body [rad].
     camber: f64,
-    /// Steering axis (front corners).
-    kingpin: Option<KingpinAxis>,
+    /// Loaded radius at static load [m].
+    radius: f64,
+    /// Steering geometry at ride height (front corners).
+    kingpin: Option<KingpinGeometry>,
+    /// The steering axis at the travel of the last step.
+    axis: Option<KingpinAxis>,
     /// Suspension travel [m] (positive = bump) and its rate [m/s].
     travel: f64,
     travel_rate: f64,
@@ -174,7 +189,6 @@ impl Car {
     pub fn new(def: CarDefinition) -> Self {
         let p = &def.params;
         let m = &p.mass;
-        let weight = m.mass * GRAVITY;
         let a = p.geometry.wheelbase * (1.0 - m.weight_front); // CG to front axle
         let b = p.geometry.wheelbase * m.weight_front; // CG to rear axle
 
@@ -184,11 +198,16 @@ impl Car {
             let track = if front { p.geometry.track_front } else { p.geometry.track_rear };
             let x = if front { a } else { -b };
             let y = if left { 0.5 * track } else { -0.5 * track };
-            let static_load = weight * if front { m.weight_front } else { 1.0 - m.weight_front } / 2.0;
+            let static_load = def.static_load(front);
             let camber = axle.static_camber_deg.to_radians() * if left { 1.0 } else { -1.0 };
+            let radius = tire.loaded_radius(static_load);
+            let kingpin = front.then(|| p.steering.kingpin());
             Corner {
                 anchor: Vec3::new(x, y, -m.cg_height),
-                kinematics: axle.geometry(track).corner(front, left),
+                left,
+                kinematics: def.axle_geometry(front).corner(front, left),
+                bump_stop: axle.bump_stop,
+                droop_limit: axle.droop_limit.map(|droop| DroopLimit { droop }),
                 static_load,
                 preload: static_load - axle.unsprung_mass * GRAVITY,
                 wheel_rate: axle.wheel_rate,
@@ -198,9 +217,9 @@ impl Car {
                 rebound: axle.rebound_damping,
                 anti_roll: axle.anti_roll_rate,
                 camber,
-                kingpin: front.then(|| {
-                    KingpinAxis::new(&p.steering.kingpin(), left, camber, tire.loaded_radius(static_load))
-                }),
+                radius,
+                kingpin,
+                axis: kingpin.map(|g| KingpinAxis::new(&g, left, camber, radius)),
                 travel: 0.0,
                 travel_rate: 0.0,
             }
@@ -284,9 +303,15 @@ impl Car {
         &self.def
     }
 
-    /// Steering axis of a front corner (None for the rears).
+    /// Steering axis of a front corner as the last step used it, at that
+    /// step's suspension travel (None for the rears).
     pub fn kingpin(&self, corner: usize) -> Option<&KingpinAxis> {
-        self.corners[corner].kingpin.as_ref()
+        self.corners[corner].axis.as_ref()
+    }
+
+    /// Suspension kinematics of a corner.
+    pub fn corner_kinematics(&self, corner: usize) -> &CornerKinematics {
+        &self.corners[corner].kinematics
     }
 
     pub fn wheel(&self, corner: usize) -> &Wheel {
@@ -381,21 +406,23 @@ impl Car {
         let mut contact = [Vec3::ZERO; 4];
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
         let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
+        let mut pitch_rate = [0.0; 4]; // upright pitch per metre of travel
 
         for i in 0..4 {
             let c = self.corners[i];
-            let k = c.kinematics;
+            let pose = c.kinematics.pose(c.travel);
+            pitch_rate[i] = pose.pitch_rate;
             let front = i < 2;
 
             // Where the wheel is: the contact patch moves with the travel.
-            let r = rot.mul_vec(c.anchor + k.contact_rate * c.travel);
+            let r = rot.mul_vec(c.anchor + pose.contact);
             let point = self.position + r;
-            travel_dir[i] = rot.mul_vec(k.contact_rate);
+            travel_dir[i] = rot.mul_vec(pose.contact_rate);
             let vel = self.velocity + omega_world.cross(r) + travel_dir[i] * c.travel_rate;
             // Wheel orientation: steer (driver + bump steer) and camber
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
-            steer[i] = driver_steer[i] + k.steer_rate * c.travel;
+            steer[i] = driver_steer[i] + pose.steer;
 
             // Ask from a little above: the patch dips below the ground as
             // the tire deflects. The tire envelops the road over its patch
@@ -413,14 +440,17 @@ impl Car {
             let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
             let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
 
-            // Turning about the tilted steering axis cambers the wheel.
-            let kingpin = c.kingpin.map(|axis| {
+            // The steering axis where the suspension has carried it; turning
+            // about it cambers the wheel.
+            let travel_camber = c.camber + pose.camber;
+            let kingpin = c.kingpin.map(|g| {
+                let axis = KingpinAxis::new(&g.moved(c.left, c.camber, c.radius, &pose), c.left, travel_camber, c.radius);
                 let (delta, rate) = axis.solve(steer[i]);
                 column_gear[i] = rate * front_steer[i].1;
                 (axis, axis.steer(delta))
             });
-            let steer_camber = kingpin.map_or(0.0, |(_, w)| w.camber - c.camber);
-            let body_camber = c.camber + k.camber_rate * c.travel + steer_camber;
+            self.corners[i].axis = kingpin.map(|(axis, _)| axis);
+            let body_camber = kingpin.map_or(travel_camber, |(_, w)| w.camber);
             let (ss, cs) = steer[i].sin_cos();
             let (sc, cc) = body_camber.sin_cos();
             let axis = rot.mul_vec(Vec3::new(-ss * cc, cs * cc, -sc));
@@ -452,6 +482,7 @@ impl Car {
                 steer_angle: steer[i],
                 travel: c.travel,
                 suspension_force: 0.0, // below
+                stop_force: 0.0,
                 camber,
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
@@ -480,11 +511,15 @@ impl Car {
         out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
 
         // Suspension forces first: the anti-roll bars need both sides.
+        let stops: [f64; 4] = std::array::from_fn(|i| {
+            let c = &self.corners[i];
+            c.bump_stop.map_or(0.0, |b| b.force(c.travel)) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
+        });
         let suspension: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
             let other = &self.corners[i ^ 1];
             let damping = if c.travel_rate > 0.0 { c.bump } else { c.rebound };
-            c.preload + c.wheel_rate * c.travel + damping * c.travel_rate + c.anti_roll * (c.travel - other.travel)
+            c.preload + c.wheel_rate * c.travel + damping * c.travel_rate + c.anti_roll * (c.travel - other.travel) + stops[i]
         });
 
         // Unsprung masses along their travel. Generalised force: the tire
@@ -499,7 +534,7 @@ impl Car {
             let j = travel_dir[i];
             let shaft = if i >= RL { out.drivetrain.wheel_torques[i - RL] } else { 0.0 };
             let generalised = tire_force[i].dot(j)
-                + shaft * c.kinematics.pitch_rate
+                + shaft * pitch_rate[i]
                 + c.unsprung_mass * (gravity - self.prev_accel).dot(j);
             let accel = (generalised - suspension[i]) / (c.unsprung_mass * j.length_squared());
             c.travel_rate += accel * dt;
@@ -509,6 +544,7 @@ impl Car {
             force += f;
             torque += (contact[i] - self.position).cross(f);
             out.corners[i].suspension_force = suspension[i];
+            out.corners[i].stop_force = stops[i];
         }
 
         // Aero at the CG (no wind).
@@ -909,17 +945,20 @@ mod tests {
         for i in 0..4 {
             let c = &car.corners[i];
             // ISO inclination relative to the ground: body camber, less roll.
-            // Fronts: plus the camber from turning about the tilted kingpin.
-            let steer_camber = c.kingpin.map_or(0.0, |k| k.steer(k.solve(out.corners[i].steer_angle).0).camber - c.camber);
+            // Fronts: plus the camber from turning about the tilted kingpin
+            // (where the travel has carried it).
+            let pose = c.kinematics.pose(out.corners[i].travel);
+            let travel_camber = c.camber + pose.camber;
+            let steer_camber = c.axis.map_or(0.0, |k| k.steer(k.solve(out.corners[i].steer_angle).0).camber - travel_camber);
             if i < RL {
                 // Caster leans both fronts into the (left) turn.
                 assert!(steer_camber > 0.0, "corner {i}: {steer_camber}");
             }
-            let expected = c.camber + c.kinematics.camber_rate * out.corners[i].travel + steer_camber - roll;
+            let expected = travel_camber + steer_camber - roll;
             assert!((out.corners[i].camber - expected).abs() < 0.05_f64.to_radians(), "corner {i}");
         }
         // The outer front leans out less than the body rolls: camber gain.
-        assert!(car.corners[FR].kinematics.camber_rate * out.corners[FR].travel > 0.0);
+        assert!(car.corners[FR].kinematics.pose(out.corners[FR].travel).camber > 0.0);
     }
 
     #[test]
@@ -1063,9 +1102,9 @@ mod tests {
         let h = 1e-6;
         let mut expected = 0.0;
         for i in [FL, FR] {
-            let k = car.corners[i].kingpin.expect("front kingpin");
-            let travel = car.corners[i].kinematics.steer_rate * out.corners[i].travel;
-            let delta = |sw: f64| k.solve(car.front_steer(sw)[i].0 + travel).0;
+            let k = *car.kingpin(i).expect("front kingpin");
+            let bump_steer = car.corners[i].kinematics.pose(out.corners[i].travel).steer;
+            let delta = |sw: f64| k.solve(car.front_steer(sw)[i].0 + bump_steer).0;
             expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
         }
         assert!(out.steering_torque.abs() > 1.0);
@@ -1274,5 +1313,192 @@ mod tests {
         let (point, cams) = (over(bump, 20.0, false), over(bump, 20.0, true));
         println!("15 x 80 mm bump at 20 m/s, front left: peak load {:.0} -> {:.0} N, peak travel rate {:.2} -> {:.2} m/s", point.0, cams.0, point.1, cams.1);
         assert!(cams.0 < 0.85 * point.0, "peak load {:.0} vs {:.0} N", cams.0, point.0);
+    }
+
+    /// The car file's suspension without its linkage, bump stops and droop
+    /// limits.
+    fn linear_car() -> Car {
+        car_with(|p| {
+            for axle in [&mut p.front, &mut p.rear] {
+                (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+            }
+        })
+    }
+
+    /// Near ride height (gentle cornering, a few mm of travel, nowhere near
+    /// the stops) the linkage behaves as the linear model it was built from.
+    #[test]
+    fn linkage_matches_the_linear_model_near_ride_height() {
+        let gentle = |car: &mut Car| {
+            car.set_speed(20.0);
+            let out = drive(car, 20.0, 8.0 * 0.75_f64.to_radians(), 8.0, 1e-3);
+            (out, car.angular_velocity.z)
+        };
+        let (mut lin, mut non) = (linear_car(), new_car());
+        assert!(non.corner_kinematics(FL).is_linkage() && !lin.corner_kinematics(FL).is_linkage());
+        let ((a, ra), (b, rb)) = (gentle(&mut lin), gentle(&mut non));
+        assert!(b.corners.iter().all(|c| c.stop_force == 0.0));
+        assert!((rb / ra - 1.0).abs() < 0.005, "yaw rate {rb} vs {ra}");
+        assert!((b.steering_torque / a.steering_torque - 1.0).abs() < 0.01, "{} vs {}", b.steering_torque, a.steering_torque);
+        for i in 0..4 {
+            let (x, y) = (&a.corners[i], &b.corners[i]);
+            assert!((y.fz - x.fz).abs() < 0.005 * x.fz, "corner {i}: {} vs {} N", y.fz, x.fz);
+            assert!((y.travel - x.travel).abs() < 0.2e-3, "corner {i}: {} vs {} m", y.travel, x.travel);
+            assert!((y.camber - x.camber).abs() < 0.01_f64.to_radians(), "corner {i}");
+        }
+        // And at rest: same ride height and loads.
+        let (mut lin, mut non) = (linear_car(), new_car());
+        for _ in 0..2000 {
+            lin.step(&Controls::default(), 1e-3);
+            non.step(&Controls::default(), 1e-3);
+        }
+        assert!((lin.position.z - non.position.z).abs() < 1e-6);
+    }
+
+    /// Lifted clear of the ground, every wheel hangs at its droop limit
+    /// (not at the spring's free length below it), and the car lands again.
+    #[test]
+    fn wheels_hang_at_the_droop_limit() {
+        let mut car = new_car();
+        for _ in 0..1000 {
+            car.step(&Controls::default(), 1e-3);
+        }
+        car.position.z += 0.6;
+        car.velocity = Vec3::ZERO;
+        let mut hanging = [0.0; 4];
+        let mut airborne = true;
+        for _ in 0..250 {
+            let out = car.step(&Controls::default(), 1e-3);
+            airborne &= out.corners.iter().all(|c| c.fz == 0.0);
+            hanging = out.corners.map(|c| c.travel);
+        }
+        assert!(airborne, "touched down early");
+        let p = &car.definition().params;
+        for (i, t) in hanging.iter().enumerate() {
+            let limit = if i < RL { p.front.droop_limit } else { p.rear.droop_limit }.unwrap();
+            // Held there by the stop against the spring preload: a couple of
+            // mm into the stiff rubber, no further.
+            assert!(*t < -limit && *t > -limit - 0.004, "corner {i}: travel {t} vs limit -{limit}");
+        }
+        let mut out = CarOutput::default();
+        for _ in 0..3000 {
+            out = car.step(&Controls::default(), 1e-3);
+        }
+        assert!((fz(&out).iter().sum::<f64>() / weight(&car) - 1.0).abs() < 1e-3);
+        assert!(out.corners.iter().all(|c| c.stop_force == 0.0));
+    }
+
+    /// Peak front-left travel [m] and bump-stop force [N], full braking from
+    /// 20 m/s on `road` from x = -5 m to x = 3 m.
+    fn braking_over(car: &mut Car, road: fn(f64) -> f64) -> (f64, f64) {
+        car.set_surface(Arc::new(Profile(road)));
+        car.place(-5.0, 0.0, 0.0);
+        for _ in 0..1500 {
+            car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        car.set_speed(20.0);
+        let (mut travel, mut stop): (f64, f64) = (0.0, 0.0);
+        while car.position.x < 3.0 {
+            let out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            travel = travel.max(out.corners[FL].travel);
+            stop = stop.max(out.corners[FL].stop_force);
+        }
+        (travel, stop)
+    }
+
+    /// The stiff stops stay stable at the coarse 360 Hz step: a dropped car
+    /// hangs at its droop limits without ringing, and a 60 mm drop onto the
+    /// wheels (rubbers deep in) settles back to its ride height.
+    #[test]
+    fn stops_are_stable_at_360_hz() {
+        let dt = 1.0 / 360.0;
+        let mut car = new_car();
+        for _ in 0..720 {
+            car.step(&Controls::default(), dt);
+        }
+        let rest = car.position.z;
+        car.position.z += 1.0;
+        car.velocity = Vec3::ZERO;
+        let mut swing: [(f64, f64); 4] = [(f64::MAX, f64::MIN); 4];
+        for n in 0..150 {
+            let out = car.step(&Controls::default(), dt);
+            assert!(out.corners.iter().all(|c| c.fz == 0.0), "touched down early");
+            if n >= 100 {
+                // 0.28-0.42 s into the fall, on the stops since ~0.18 s: the
+                // wheels should hang still.
+                for (s, c) in swing.iter_mut().zip(out.corners.iter()) {
+                    *s = (s.0.min(c.travel), s.1.max(c.travel));
+                }
+            }
+        }
+        for (i, (lo, hi)) in swing.iter().enumerate() {
+            assert!(hi - lo < 0.2e-3, "corner {i} rings at the droop limit: {lo} .. {hi}");
+        }
+        // Land, then drop it from 60 mm onto its wheels.
+        for _ in 0..1080 {
+            car.step(&Controls::default(), dt);
+        }
+        car.position.z = rest + 0.06;
+        car.velocity = Vec3::new(0.0, 0.0, -1.5);
+        let mut peak_stop: f64 = 0.0;
+        let mut out = CarOutput::default();
+        for _ in 0..1080 {
+            out = car.step(&Controls::default(), dt);
+            peak_stop = peak_stop.max(out.corners.iter().map(|c| c.stop_force).fold(0.0, f64::max));
+        }
+        println!("360 Hz: drop at 1.5 m/s, peak bump-stop force {peak_stop:.0} N");
+        assert!(peak_stop > 0.0, "the drop should reach the rubbers");
+        // Back to ride height within a millimetre (the tires keep a little
+        // lateral wind-up from the bounce).
+        assert!((car.position.z - rest).abs() < 1e-3, "settled {} vs {rest}", car.position.z);
+        assert!(out.corners.iter().all(|c| c.stop_force == 0.0 && c.travel.abs() < 0.005));
+    }
+
+    /// Full braking alone dives the front ~10 mm, short of the rubbers (20 mm).
+    /// Braking up a kerb-like 30 mm ramp (0.25 m long, as Apex Park's kerb
+    /// edge) adds the climb: the rubbers take it. The peak is the wheel
+    /// thrown up the ramp faster than the body follows, so a soft rubber
+    /// trims it only a little (32.1 -> 31.3 mm, 564 N on the rubber).
+    #[test]
+    fn bump_stops_catch_a_kerb_under_braking() {
+        let gap = new_car().definition().params.front.bump_stop.expect("front bump stop").gap;
+        let (flat, flat_stop) = braking_over(&mut new_car(), |_| 0.0);
+        assert!(flat < gap && flat > 0.005 && flat_stop == 0.0, "flat braking {flat} m");
+        let kerb = |x: f64| 0.03 * (x / 0.25).clamp(0.0, 1.0);
+        let (free, _) = braking_over(&mut linear_car(), kerb);
+        let (held, stop) = braking_over(&mut new_car(), kerb);
+        println!(
+            "braking onto a 30 mm kerb ramp at 20 m/s, front-left peak travel: {:.1} mm without stops, {:.1} mm with (rubber at {:.0} mm, peak {stop:.0} N); flat {:.1} mm",
+            free * 1e3,
+            held * 1e3,
+            gap * 1e3,
+            flat * 1e3
+        );
+        assert!(free > gap + 0.005, "springs alone {free} m");
+        assert!(held > gap && held < free - 0.0005, "{held} vs {free}");
+        assert!(stop > 300.0, "stop force {stop}");
+    }
+
+    /// The steering axis rides with the upright: in front bump (anti-dive
+    /// geometry) its top pitches rearward and camber gain leans it inboard,
+    /// so caster and KPI grow.
+    #[test]
+    fn kingpin_axis_follows_the_travel() {
+        let mut car = new_car();
+        car.step(&Controls::default(), 1e-3);
+        let rest = car.kingpin(FL).unwrap().axis();
+        car.set_speed(30.0);
+        let mut travel = 0.0;
+        for _ in 0..600 {
+            travel = car.step(&Controls { brake: 0.8, clutch: Some(1.0), ..Default::default() }, 1e-3).corners[FL].travel;
+        }
+        let dived = car.kingpin(FL).unwrap().axis();
+        assert!(travel > 0.006, "travel {travel}");
+        let caster = |e: Vec3| (-e.x).atan2(e.z);
+        let kpi = |e: Vec3| (-e.y).atan2(e.z);
+        let pose = car.corner_kinematics(FL).pose(travel);
+        assert!((caster(dived) - caster(rest) + pose.pitch).abs() < 1e-3, "caster {} -> {}", caster(rest), caster(dived));
+        assert!((kpi(dived) - kpi(rest) + pose.camber).abs() < 1e-3, "kpi {} -> {}", kpi(rest), kpi(dived));
+        assert!(caster(dived) > caster(rest) && kpi(dived) > kpi(rest));
     }
 }

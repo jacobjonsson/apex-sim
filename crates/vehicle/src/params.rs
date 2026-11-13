@@ -1,7 +1,8 @@
 //! Car definition files.
 
 use crate::steering::{ColumnParams, KingpinGeometry};
-use crate::suspension::AxleGeometry;
+use crate::GRAVITY;
+use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
 use crate::drivetrain::{ClutchParams, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
 use apex_tire::Tire;
@@ -69,9 +70,40 @@ pub struct AxleParams {
     pub sv_ic_height: f64,
     /// Toe-in per metre of bump [deg/m].
     pub bump_steer_deg_per_m: f64,
+    /// Front-view wishbone hardpoints; absent = kinematics linearised about
+    /// ride height (fixed instant centres).
+    #[serde(default)]
+    pub linkage: Option<LinkageParams>,
+    /// Progressive bump rubber; absent = none.
+    #[serde(default)]
+    pub bump_stop: Option<BumpStop>,
+    /// Rebound travel at which the damper tops out [m]; absent = no limit.
+    #[serde(default)]
+    pub droop_limit: Option<f64>,
+}
+
+/// Front-view hardpoints of one side, see [`crate::suspension`]. The
+/// wishbones point from their ball joints at the instant centre the linear
+/// parameters give, so at ride height both models agree.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkageParams {
+    /// Lower and upper ball joint heights above the ground [m].
+    pub ball_joint_heights: [f64; 2],
+    /// Lower and upper wishbone lengths in the front view [m].
+    pub arm_lengths: [f64; 2],
+    /// Rear only: inclination of the line through the ball joints (top
+    /// inboard) [deg] and where it meets the ground inboard of the contact
+    /// patch [m]. The front uses the steering axis (`[steering]` kpi_deg and
+    /// scrub_radius).
+    #[serde(default)]
+    pub kpi_deg: Option<f64>,
+    #[serde(default)]
+    pub scrub_radius: Option<f64>,
 }
 
 impl AxleParams {
+    /// The linear kinematics alone (no linkage).
     pub fn geometry(&self, track: f64) -> AxleGeometry {
         AxleGeometry {
             track,
@@ -80,6 +112,7 @@ impl AxleParams {
             sv_swing_arm_length: self.sv_swing_arm_length,
             sv_ic_height: self.sv_ic_height,
             bump_steer: self.bump_steer_deg_per_m.to_radians(),
+            linkage: None,
         }
     }
 }
@@ -149,13 +182,50 @@ impl CarDefinition {
             Ok(Arc::new(Tire::from_toml_str(&read(rel)?).map_err(|e| format!("{rel}: {e}"))?))
         };
         let wheel = |rel: &str| WheelParams::from_toml_str(&read(rel)?).map_err(|e| format!("{rel}: {e}"));
-        Ok(Self {
+        let def = Self {
             front_tire: tire(&params.front.tire)?,
             rear_tire: tire(&params.rear.tire)?,
             front_wheel: wheel(&params.front.wheel)?,
             rear_wheel: wheel(&params.rear.wheel)?,
             params,
-        })
+        };
+        for (front, name) in [(true, "front"), (false, "rear")] {
+            def.axle_geometry(front).validate().map_err(|e| format!("{car_file}: {name}: {e}"))?;
+        }
+        Ok(def)
+    }
+
+    /// Static vertical load on one tire of the axle [N].
+    pub fn static_load(&self, front: bool) -> f64 {
+        let m = &self.params.mass;
+        m.mass * GRAVITY * if front { m.weight_front } else { 1.0 - m.weight_front } / 2.0
+    }
+
+    /// The axle's kinematics, with the linkage if the car file has one.
+    pub fn axle_geometry(&self, front: bool) -> AxleGeometry {
+        let p = &self.params;
+        let (axle, track, tire) = if front {
+            (&p.front, p.geometry.track_front, &self.front_tire)
+        } else {
+            (&p.rear, p.geometry.track_rear, &self.rear_tire)
+        };
+        let mut g = axle.geometry(track);
+        g.linkage = axle.linkage.map(|l| {
+            let (kpi_deg, scrub) = if front {
+                (p.steering.kpi_deg, p.steering.scrub_radius)
+            } else {
+                (l.kpi_deg.unwrap_or(0.0), l.scrub_radius.unwrap_or(0.0))
+            };
+            LinkageGeometry {
+                ball_joint_heights: l.ball_joint_heights,
+                arm_lengths: l.arm_lengths,
+                axis_inclination: kpi_deg.to_radians(),
+                axis_offset: scrub,
+                static_camber: axle.static_camber_deg.to_radians(),
+                wheel_radius: tire.loaded_radius(self.static_load(front)),
+            }
+        });
+        g
     }
 }
 
@@ -173,6 +243,20 @@ impl CarParams {
     fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
+            if let Some(b) = &axle.bump_stop {
+                b.validate().map_err(|e| format!("{name}.{e}"))?;
+            }
+            if axle.droop_limit.is_some_and(|d| d.is_nan() || d <= 0.0) {
+                return Err(format!("{name}.droop_limit must be > 0 (rebound travel, m)"));
+            }
+            if let Some(l) = &axle.linkage
+                && name == "front"
+                && (l.kpi_deg.is_some() || l.scrub_radius.is_some())
+            {
+                return Err("front.linkage: kpi_deg and scrub_radius come from [steering]".into());
+            }
+        }
         let m = &self.mass;
         let checks = [
             (m.mass > 0.0, "mass.mass must be > 0"),
