@@ -2209,7 +2209,10 @@ mod app {
                 // The finest shadow cascade follows the car.
                 shadow_focus: Some(snap.position),
             })?;
-            photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
+            // A screenshot frame is copied, not shown (APE-95): no photon.
+            if pending_shot.is_none() {
+                photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
+            }
             if let Some(shot) = pending_shot.take() {
                 match renderer.take_screenshot()? {
                     Some(img) => {

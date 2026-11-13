@@ -75,3 +75,47 @@ fn screenshot_survives_a_resize() {
     let shot = collect(&mut window, &mut renderer, &overlay, 5).expect("a request made before a resize was lost");
     assert_eq!((shot.width, shot.height), (360, 220));
 }
+
+/// A screenshot frame is copied, not shown (APE-95). `drive preview
+/// --shots` draws each shot from its own camera (around the car, above it,
+/// the rim posed at 180 deg); presented, that one frame flashed on screen
+/// and the car seemed to jump for a split second. Now the swapchain never
+/// sees it, and the frames around it carry on without a stall.
+#[test]
+fn screenshot_frame_is_not_presented() {
+    let mut window = match Window::new("apex-render hidden screenshot test", 320, 200) {
+        Ok(w) => w,
+        Err(e) => return eprintln!("skipped: no window ({e})"),
+    };
+    let mut renderer = match Renderer::new(window.hwnd(), 320, 200, &RenderOptions::default()) {
+        Ok(r) => r,
+        Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
+    };
+    let overlay = Overlay::new();
+    let mut frame = |renderer: &mut Renderer| {
+        window.pump();
+        renderer.render(&scene(&overlay)).unwrap();
+    };
+    for _ in 0..3 {
+        frame(&mut renderer);
+    }
+    let (presents, shown) = (renderer.last_present_id(), renderer.frames());
+
+    renderer.request_screenshot();
+    frame(&mut renderer);
+    assert_eq!(renderer.last_present_id(), presents, "the screenshot frame went to the screen");
+    assert_eq!(renderer.frames(), shown);
+    let shot = renderer.take_screenshot().unwrap().expect("the screenshot frame was not captured");
+    assert_eq!((shot.width, shot.height), (320, 200));
+
+    // The next frames are shown again, and the hidden one left no wait on
+    // the latency waitable behind it (that would stall up to its 1 s
+    // timeout per frame).
+    let t = std::time::Instant::now();
+    for _ in 0..3 {
+        frame(&mut renderer);
+    }
+    assert_eq!(renderer.last_present_id(), presents.map(|p| p + 3));
+    assert_eq!(renderer.frames(), shown + 3);
+    assert!(t.elapsed().as_secs_f64() < 0.5, "frames after the screenshot stalled: {:?}", t.elapsed());
+}

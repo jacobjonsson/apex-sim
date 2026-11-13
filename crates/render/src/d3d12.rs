@@ -582,6 +582,10 @@ impl Renderer {
     }
 
     /// Capture the next rendered frame; collect it with `take_screenshot`.
+    /// That frame is copied but not presented: a screenshot is often drawn
+    /// from another camera (`drive preview --shots` orbits the car), and
+    /// shown for a refresh it made the car jump on screen (APE-95). The
+    /// window keeps the last frame shown until the next `render`.
     pub fn request_screenshot(&mut self) {
         self.screenshot_requested = true;
     }
@@ -1146,9 +1150,16 @@ impl Renderer {
 
             list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            {
+            // A screenshot frame is not presented: the back buffer stays
+            // current and the next frame draws over it. Nothing went to the
+            // swapchain, so the latency waitable will not signal for it:
+            // the next frame must not wait on it again.
+            if readback.is_none() {
                 apex_core::profile_scope!("present");
                 self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+                self.frames += 1;
+            } else {
+                self.frame_ready = true;
             }
 
             self.fence_value += 1;
@@ -1158,7 +1169,6 @@ impl Renderer {
                 self.readback = Some(Readback { buffer, layout, fence: self.fence_value });
             }
         }
-        self.frames += 1;
         Ok(())
     }
 }
