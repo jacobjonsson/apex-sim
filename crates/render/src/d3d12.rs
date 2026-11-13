@@ -1,15 +1,20 @@
 //! Direct3D 12 backend.
 //!
-//! Frame: the 3D views (one, or one per physical screen) render into a
-//! multisampled target, which is resolved (in linear light: sRGB-aware) and
-//! copied to the back buffer; the 2D overlay is drawn on top of that without
-//! multisampling, and the frame is presented. Before the views, the sun's
-//! shadow map is drawn: one depth-only pass per cascade (`shadow.rs`).
+//! Frame:
+//! 1. the sun's shadow map: one depth-only pass per cascade (`shadow.rs`);
+//! 2. the 3D views (one, or one per physical screen), lit in HDR into a
+//!    multisampled RGBA16F target (alpha: each sample's share of sky light),
+//!    then the sky behind them;
+//! 3. screen-space ambient occlusion from the depth buffer, per view;
+//! 4. composite into the back buffer: AO, exposure and tone mapping per
+//!    sample, averaged (the MSAA resolve), sRGB encoded with dither;
+//! 5. the 2D overlay on top, and the frame is presented.
 
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
+use crate::sky::{ENV_MIPS, ENV_SIZE, EnvMap, SUN_ANGULAR_RADIUS, Sky, f16_bits};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world,
-    geometry, instance_world, mesh_world, normal_scale, views,
+    geometry, instance_world, invert, mesh_world, normal_scale, views,
 };
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -18,7 +23,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_DEBUG, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -29,23 +34,48 @@ use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s};
 const FRAME_COUNT: usize = 2;
 const BACKBUFFER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// The flip model forbids sRGB swapchain formats but allows sRGB views:
-/// shaders output linear colour and the hardware encodes it.
+/// the overlay outputs linear colour and the hardware encodes it.
 const RTV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-/// The multisampled target and its resolve target are typeless, so they can
-/// be resolved as sRGB (averaging in linear light) and then copied into the
-/// UNORM back buffer.
-const TYPELESS_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+/// The composite pass writes the back buffer through a plain UNORM view:
+/// it encodes sRGB itself, so it can dither the encoded values.
+const OUTPUT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+/// The scene: radiance in RGB, share of sky light in alpha.
+const HDR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// Ambient occlusion and view depth, at half resolution.
+const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+/// The sky's prefiltered cubemap.
+const ENV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+/// The scene's depth is typeless so the AO pass can read it as a float.
+const DEPTH_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
+const DEPTH_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// Shadow map: written as depth, read as a float texture.
 const SHADOW_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
 const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
-/// Timestamps per frame: start, after the shadow pass, end.
-const TIMESTAMPS: u32 = 3;
+/// Timestamps per frame: start, after the shadow pass, after the views,
+/// after the AO pass, end.
+const TIMESTAMPS: u32 = 5;
 /// Constant buffers are placed at 256-byte boundaries.
-const FRAME_CONSTANTS_STRIDE: u64 = 256;
+const FRAME_CONSTANTS_STRIDE: u64 = 512;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-/// Linear sky colour, matching the shader's fog colour.
-const SKY: [f32; 4] = [0.35, 0.55, 0.85, 1.0];
+/// What the scene's HDR target is cleared to (the sky pass covers it).
+const BLACK: [f32; 4] = [0.0; 4];
+/// Fixed exposure: scene radiance is multiplied by this before the tone
+/// curve. Sunlit white (radiance ~1) lands near the top of the curve's
+/// straight part, mid grey in its middle; a clear day needs no auto
+/// exposure.
+const EXPOSURE: f32 = 1.8;
+/// Shader-visible descriptors: shadow map, environment, HDR target, depth,
+/// AO (t0 .. t4).
+const SRV_COUNT: u32 = 5;
+const SRV_SHADOW: usize = 0;
+const SRV_ENV: usize = 1;
+const SRV_HDR: usize = 2;
+const SRV_DEPTH: usize = 3;
+const SRV_AO: usize = 4;
+/// RTV heap slots after the back buffers' two views each.
+const HDR_RTV: usize = 2 * FRAME_COUNT;
+const AO_RTV: usize = 2 * FRAME_COUNT + 1;
 /// Overlay rectangles drawn per frame; any beyond are dropped.
 const MAX_OVERLAY_RECTS: usize = 16_384;
 
@@ -60,11 +90,13 @@ pub struct RenderOptions {
     /// Sun shadows (a shadow map with two cascades around
     /// `Scene::shadow_focus`).
     pub shadows: bool,
+    /// Screen-space ambient occlusion (contact darkening of sky light).
+    pub ambient_occlusion: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { msaa_samples: 4, shadows: true }
+        Self { msaa_samples: 4, shadows: true, ambient_occlusion: true }
     }
 }
 
@@ -72,11 +104,17 @@ impl Default for RenderOptions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuTimes {
     pub frames: u64,
-    /// Whole frame (shadow pass, views, resolve, overlay, screenshot copy)
-    /// [ms].
+    /// Whole frame (all of the below) [ms].
     pub frame_ms: f64,
     /// The shadow pass alone [ms].
     pub shadow_ms: f64,
+    /// The views: ground, boxes, meshes and sky, lit [ms].
+    pub scene_ms: f64,
+    /// Ambient occlusion [ms].
+    pub ao_ms: f64,
+    /// Composite (AO, tone mapping, resolve), overlay and any screenshot
+    /// copy [ms].
+    pub post_ms: f64,
 }
 
 /// When the most recently displayed frame reached the screen, from DXGI's
@@ -106,11 +144,11 @@ pub struct Screenshot {
 struct DrawConstants {
     view_proj: Mat4,
     world: Mat4,
-    /// Material: base colour, roughness.
+    /// Material: base colour, roughness. Full-screen passes: viewport.
     base: [f32; 4],
-    /// Material: emissive colour, specular.
+    /// Material: emissive colour, metallic.
     emissive: [f32; 4],
-    /// 1 / scale^2 per object axis, for normals.
+    /// 1 / scale^2 per object axis, for normals; w: clearcoat.
     normal_scale: [f32; 4],
     camera: [f32; 4],
 }
@@ -125,8 +163,36 @@ struct FrameConstants {
     shadow_proj: [Mat4; CASCADES],
     /// Texel size [m], depth per metre, 1 / map size, unused.
     shadow_params: [[f32; 4]; CASCADES],
-    /// x: 1 = shadows on.
-    shadow_on: [f32; 4],
+    /// Shadows on, AO on, the environment's last mip, exposure.
+    flags: [f32; 4],
+    lighting: Lighting,
+}
+
+/// The sun and sky as the shaders see them (fixed while the sky is).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Lighting {
+    /// Unit vector towards the sun.
+    sun_dir: [f32; 4],
+    /// Irradiance at normal incidence.
+    sun_light: [f32; 4],
+    /// Disc radiance, cos of the angular radius.
+    sun_disc: [f32; 4],
+    /// Sky irradiance / pi (SH9).
+    sh: [[f32; 4]; 9],
+}
+
+impl Lighting {
+    fn new(sky: &Sky, env: &EnvMap) -> Self {
+        let f = |c: [f64; 3], w: f64| [c[0] as f32, c[1] as f32, c[2] as f32, w as f32];
+        let d = sky.sun;
+        Self {
+            sun_dir: f([d.x, d.y, d.z], 0.0),
+            sun_light: f(sky.sun_irradiance, 0.0),
+            sun_disc: f(sky.sun_radiance(), SUN_ANGULAR_RADIUS.cos()),
+            sh: env.sh.map(|c| [c[0], c[1], c[2], 0.0]),
+        }
+    }
 }
 const _: () = assert!(size_of::<FrameConstants>() as u64 <= FRAME_CONSTANTS_STRIDE);
 
@@ -141,12 +207,12 @@ struct ObjectConstants {
 
 impl ObjectConstants {
     fn new(world: Mat4, material: &Material, normal_scale: [f32; 4]) -> Self {
-        let (b, e) = (material.base_color, material.emissive);
+        let (b, e, n) = (material.base_color, material.emissive, normal_scale);
         Self {
             world,
             base: [b[0], b[1], b[2], material.roughness],
-            emissive: [e[0], e[1], e[2], material.specular],
-            normal_scale,
+            emissive: [e[0], e[1], e[2], material.metallic],
+            normal_scale: [n[0], n[1], n[2], material.clearcoat],
         }
     }
 
@@ -184,11 +250,15 @@ struct GpuStaticMesh {
     material: Material,
 }
 
-/// Targets for multisampled rendering (absent when MSAA is off).
+/// The window-sized targets. Between frames (and while the views draw)
+/// `hdr` and `ao` are render targets and `depth` is depth-write; the AO
+/// and composite passes read them as shader resources.
 #[derive(Debug)]
-struct MsaaTargets {
-    color: ID3D12Resource,
-    resolved: ID3D12Resource,
+struct Targets {
+    /// Scene radiance, multisampled (unless MSAA is off).
+    hdr: ID3D12Resource,
+    depth: ID3D12Resource,
+    ao: ID3D12Resource,
 }
 
 /// Readback of one frame for a screenshot.
@@ -219,9 +289,9 @@ struct GpuTimer {
     /// Shadow pass included in slot i (else its time is not counted).
     with_shadows: [bool; FRAME_COUNT],
     frames: u64,
-    frame_s: f64,
     shadow_frames: u64,
-    shadow_s: f64,
+    /// Seconds summed: frame, shadow, scene, AO, post.
+    sums: [f64; 5],
 }
 
 #[derive(Debug)]
@@ -232,13 +302,13 @@ pub struct Renderer {
     latency_waitable: HANDLE,
     /// The waitable has been waited on for the next frame already.
     frame_ready: bool,
-    /// Back buffer RTVs, then the multisampled target's RTV.
+    /// Back buffer RTVs (sRGB, for the overlay), the same as UNORM (for the
+    /// composite), then the HDR and AO targets' RTVs.
     rtv_heap: ID3D12DescriptorHeap,
     rtv_size: usize,
     dsv_heap: ID3D12DescriptorHeap,
     back_buffers: Vec<ID3D12Resource>,
-    depth: Option<ID3D12Resource>,
-    msaa_targets: Option<MsaaTargets>,
+    targets: Option<Targets>,
     samples: u32,
     allocators: Vec<ID3D12CommandAllocator>,
     list: ID3D12GraphicsCommandList,
@@ -246,13 +316,23 @@ pub struct Renderer {
     mesh_pso: ID3D12PipelineState,
     ground_pso: ID3D12PipelineState,
     colored_pso: ID3D12PipelineState,
+    sky_pso: ID3D12PipelineState,
+    ao_pso: ID3D12PipelineState,
+    composite_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
     shadow: Option<ShadowMap>,
-    /// Shader-visible: the shadow map's SRV (a 1-texel stand-in when
-    /// shadows are off, so the shaders' table is always valid).
+    ambient_occlusion: bool,
+    /// Shader-visible SRVs t0 .. t4 (`SRV_*`): the shadow map (a 1-texel
+    /// stand-in when shadows are off, so the table is always valid), the
+    /// environment, and the window-sized targets.
     srv_heap: ID3D12DescriptorHeap,
+    srv_size: usize,
     _shadow_stand_in: Option<ID3D12Resource>,
+    /// The sky's prefiltered cubemap (`sky.rs`), and the sun and sky
+    /// constants that go with it.
+    _env: Option<ID3D12Resource>,
+    lighting: Lighting,
     /// Per-frame constants, one 256-byte slot per frame in flight.
     frame_constants: ID3D12Resource,
     timer: Option<GpuTimer>,
@@ -321,7 +401,7 @@ impl Renderer {
 
             let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: FRAME_COUNT as u32 + 1,
+                NumDescriptors: 2 * FRAME_COUNT as u32 + 2,
                 ..Default::default()
             })?;
             let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
@@ -341,27 +421,28 @@ impl Renderer {
 
             let samples = supported_samples(&device, options.msaa_samples);
             let root_signature = create_root_signature(&device)?;
+            let compile = |entry, target| compile(entry, target, samples);
             let vs = compile(s!("vs_main"), s!("vs_5_1"))?;
             let layout = input_layout(false);
-            let scene_pso = PsoKind::Scene { samples };
+            let scene_pso = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: false, cull: true };
             let ps_lit = compile(s!("ps_lit"), s!("ps_5_1"))?;
-            let mesh_pso = create_pso(&device, &root_signature, &vs, &ps_lit, &layout, scene_pso)?;
-            let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
-            let colored_pso = create_pso(
-                &device,
-                &root_signature,
-                &compile(s!("vs_colored"), s!("vs_5_1"))?,
-                &ps_lit,
-                &input_layout(true),
-                scene_pso,
-            )?;
-            let overlay_pso = create_pso(
-                &device,
-                &root_signature,
+            let pso = |vs: &ID3DBlob, ps: &ID3DBlob, layout: &[D3D12_INPUT_ELEMENT_DESC], kind: Pso| {
+                create_pso(&device, &root_signature, vs, ps, layout, kind)
+            };
+            let mesh_pso = pso(&vs, &ps_lit, &layout, scene_pso)?;
+            let ground_pso = pso(&vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
+            let colored_pso = pso(&compile(s!("vs_colored"), s!("vs_5_1"))?, &ps_lit, &input_layout(true), scene_pso)?;
+            let fullscreen = compile(s!("vs_fullscreen"), s!("vs_5_1"))?;
+            let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: false, cull: false };
+            let sky_pso = pso(&fullscreen, &compile(s!("ps_sky"), s!("ps_5_1"))?, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?;
+            let ao_pso = pso(&fullscreen, &compile(s!("ps_ao"), s!("ps_5_1"))?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
+            let composite_pso =
+                pso(&fullscreen, &compile(s!("ps_composite"), s!("ps_5_1"))?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
+            let overlay_pso = pso(
                 &compile(s!("vs_overlay"), s!("vs_5_1"))?,
                 &compile(s!("ps_overlay"), s!("ps_5_1"))?,
                 &overlay_layout(),
-                PsoKind::Overlay,
+                Pso { blend: true, ..full(RTV_FORMAT, 1, DepthMode::None) },
             )?;
 
             let (vertices, indices) = geometry();
@@ -403,10 +484,12 @@ impl Renderer {
             }
             let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
+                NumDescriptors: SRV_COUNT,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             })?;
+            let srv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let srv_start = srv_heap.GetCPUDescriptorHandleForHeapStart();
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: SHADOW_SRV_FORMAT,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -415,7 +498,8 @@ impl Renderer {
                     Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: CASCADES as u32, ..Default::default() },
                 },
             };
-            device.CreateShaderResourceView(&shadow_texture, Some(&srv), srv_heap.GetCPUDescriptorHandleForHeapStart());
+            let shadow_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_start.ptr + SRV_SHADOW * srv_size };
+            device.CreateShaderResourceView(&shadow_texture, Some(&srv), shadow_handle);
             let (shadow, shadow_stand_in) = if options.shadows {
                 let vs = compile(s!("vs_shadow"), s!("vs_5_1"))?;
                 let layout = [element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0)];
@@ -426,6 +510,8 @@ impl Renderer {
             };
             let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
             let timer = create_timer(&device, &queue).ok();
+            let sky = Sky::default();
+            let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
 
             let mut r = Self {
                 device,
@@ -437,8 +523,7 @@ impl Renderer {
                 rtv_size,
                 dsv_heap,
                 back_buffers: Vec::new(),
-                depth: None,
-                msaa_targets: None,
+                targets: None,
                 samples,
                 allocators,
                 list,
@@ -446,10 +531,17 @@ impl Renderer {
                 mesh_pso,
                 ground_pso,
                 colored_pso,
+                sky_pso,
+                ao_pso,
+                composite_pso,
                 overlay_pso,
                 shadow,
+                ambient_occlusion: options.ambient_occlusion,
                 srv_heap,
+                srv_size,
                 _shadow_stand_in: shadow_stand_in,
+                _env: None,
+                lighting: Lighting::new(&sky, &env),
                 frame_constants,
                 timer,
                 static_meshes: Vec::new(),
@@ -469,6 +561,7 @@ impl Renderer {
                 height,
                 frames: 0,
             };
+            r.upload_environment(&env)?;
             r.create_size_dependent()?;
             Ok(r)
         }
@@ -491,8 +584,112 @@ impl Renderer {
         if t.frames == 0 {
             return None;
         }
-        let shadow_ms = if t.shadow_frames > 0 { t.shadow_s * 1e3 / t.shadow_frames as f64 } else { 0.0 };
-        Some(GpuTimes { frames: t.frames, frame_ms: t.frame_s * 1e3 / t.frames as f64, shadow_ms })
+        let mean = |s: f64| s * 1e3 / t.frames as f64;
+        let shadow_ms = if t.shadow_frames > 0 { t.sums[1] * 1e3 / t.shadow_frames as f64 } else { 0.0 };
+        Some(GpuTimes {
+            frames: t.frames,
+            frame_ms: mean(t.sums[0]),
+            shadow_ms,
+            scene_ms: mean(t.sums[2]),
+            ao_ms: mean(t.sums[3]),
+            post_ms: mean(t.sums[4]),
+        })
+    }
+
+    /// Whether screen-space ambient occlusion is drawn.
+    pub fn ambient_occlusion(&self) -> bool {
+        self.ambient_occlusion
+    }
+
+    /// CPU handle of shader-visible descriptor `slot` (`SRV_*`).
+    fn srv(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: reading the start handle of a heap we own.
+        let start = unsafe { self.srv_heap.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * self.srv_size }
+    }
+
+    /// Upload the prefiltered sky as a half-float cubemap with its mips and
+    /// point descriptor `SRV_ENV` at it. Blocks until the copy is done (a
+    /// load time call).
+    fn upload_environment(&mut self, env: &EnvMap) -> Result<()> {
+        let subresources = 6 * env.mips;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(env.size),
+            Height: env.size,
+            DepthOrArraySize: 6,
+            MipLevels: env.mips as u16,
+            Format: ENV_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources as usize];
+        let mut total = 0u64;
+        // SAFETY: the layout array holds `subresources` entries.
+        unsafe {
+            self.device.GetCopyableFootprints(&desc, 0, subresources, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total));
+        }
+        let mut bytes = vec![0u8; total as usize];
+        for (i, layout) in layouts.iter().enumerate() {
+            let texels = &env.texels[i];
+            let fp = layout.Footprint;
+            let (w, h) = (fp.Width as usize, fp.Height as usize);
+            if texels.len() != w * h {
+                return Err(Error::new(HRESULT(-1), "environment mip has the wrong size"));
+            }
+            for y in 0..h {
+                let row = layout.Offset as usize + y * fp.RowPitch as usize;
+                for x in 0..w {
+                    let c = texels[y * w + x];
+                    let half = [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)];
+                    for (k, v) in half.iter().enumerate() {
+                        bytes[row + x * 8 + k * 2..][..2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let staging = upload_buffer(&self.device, &bytes)?;
+        self.wait_idle()?;
+        // SAFETY: resources created and used on our own queue; we wait for
+        // the copy to finish before the staging buffer drops. Copy
+        // locations borrow the resources without AddRef (ManuallyDrop).
+        unsafe {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)?;
+            let texture = texture.ok_or_else(Error::empty)?;
+            let alloc = &self.allocators[0];
+            alloc.Reset()?;
+            self.list.Reset(alloc, None)?;
+            for (i, layout) in layouts.iter().enumerate() {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&staging),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *layout },
+                };
+                self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            self.list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            self.list.Close()?;
+            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            self.wait_idle()?;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: ENV_FORMAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: env.mips, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_ENV));
+            self._env = Some(texture);
+        }
+        Ok(())
     }
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
@@ -627,8 +824,7 @@ impl Renderer {
         }
         self.wait_idle()?;
         self.back_buffers.clear();
-        self.depth = None;
-        self.msaa_targets = None;
+        self.targets = None;
         // A pending screenshot readback is kept: it is its own buffer, not
         // tied to the swapchain, and `wait_idle` above finished its copy.
         // Dropping it lost that shot and left the caller waiting for a
@@ -660,17 +856,19 @@ impl Renderer {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * size }
     }
 
-    /// This frame slot's constants: the shadow cascades.
+    /// This frame slot's constants: the shadow cascades, the sun and sky.
     fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES]) -> Result<()> {
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
         let c = FrameConstants {
             shadow_proj: cascades.map(|c| c.view_proj),
             shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / SHADOW_MAP_SIZE as f32, 0.0]),
-            shadow_on: [if self.shadow.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, EXPOSURE],
+            lighting: self.lighting,
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
-        // SAFETY: the buffer holds FRAME_COUNT slots of 256 bytes and the
-        // constants fit in one (asserted at compile time); the GPU is done
+        // SAFETY: the buffer holds FRAME_COUNT slots of FRAME_CONSTANTS_STRIDE
+        // bytes and the constants fit in one (asserted at compile time); the GPU is done
         // with this slot (its frame fence was waited on before this call).
         unsafe {
             let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -706,24 +904,30 @@ impl Renderer {
             t.readback.Unmap(0, Some(&D3D12_RANGE::default()));
         }
         let f = t.frequency as f64;
-        if f > 0.0 && ticks[0] <= ticks[1] && ticks[1] <= ticks[2] {
+        if f > 0.0 && ticks.windows(2).all(|w| w[0] <= w[1]) {
+            let s = |a: usize, b: usize| (ticks[b] - ticks[a]) as f64 / f;
             t.frames += 1;
-            t.frame_s += (ticks[2] - ticks[0]) as f64 / f;
+            t.sums[0] += s(0, 4);
             if t.with_shadows[idx] {
                 t.shadow_frames += 1;
-                t.shadow_s += (ticks[1] - ticks[0]) as f64 / f;
+                t.sums[1] += s(0, 1);
             }
+            t.sums[2] += s(1, 2);
+            t.sums[3] += s(2, 3);
+            t.sums[4] += s(3, 4);
         }
         Ok(())
     }
 
     fn create_size_dependent(&mut self) -> Result<()> {
-        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: RTV_FORMAT, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
-        // SAFETY: descriptor writes into heaps we own; resources created here.
+        let rtv_desc = |format| D3D12_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        // SAFETY: descriptor writes into heaps we own (the GPU is idle: at
+        // creation, or after `resize` waited); resources created here.
         unsafe {
             for i in 0..FRAME_COUNT {
                 let buffer: ID3D12Resource = self.swap_chain.GetBuffer(i as u32)?;
-                self.device.CreateRenderTargetView(&buffer, Some(&rtv_desc), self.rtv(i));
+                self.device.CreateRenderTargetView(&buffer, Some(&rtv_desc(RTV_FORMAT)), self.rtv(i));
+                self.device.CreateRenderTargetView(&buffer, Some(&rtv_desc(OUTPUT_FORMAT)), self.rtv(FRAME_COUNT + i));
                 self.back_buffers.push(buffer);
             }
 
@@ -749,8 +953,9 @@ impl Renderer {
                 Format: DEPTH_FORMAT,
                 Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 } },
             };
+            let ms = self.samples > 1;
             let depth = texture(
-                DEPTH_FORMAT,
+                DEPTH_TYPELESS,
                 self.samples,
                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                 D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -758,36 +963,50 @@ impl Renderer {
             )?;
             let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: DEPTH_FORMAT,
-                ViewDimension: if self.samples > 1 { D3D12_DSV_DIMENSION_TEXTURE2DMS } else { D3D12_DSV_DIMENSION_TEXTURE2D },
+                ViewDimension: if ms { D3D12_DSV_DIMENSION_TEXTURE2DMS } else { D3D12_DSV_DIMENSION_TEXTURE2D },
                 ..Default::default()
             };
             self.device.CreateDepthStencilView(&depth, Some(&dsv_desc), self.dsv_heap.GetCPUDescriptorHandleForHeapStart());
-            self.depth = Some(depth);
 
-            if self.samples > 1 {
-                let color_clear = D3D12_CLEAR_VALUE { Format: RTV_FORMAT, Anonymous: D3D12_CLEAR_VALUE_0 { Color: SKY } };
-                let color = texture(
-                    TYPELESS_FORMAT,
-                    self.samples,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    &color_clear,
-                )?;
-                let ms_desc = D3D12_RENDER_TARGET_VIEW_DESC {
-                    Format: RTV_FORMAT,
-                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+            let clear = |format| D3D12_CLEAR_VALUE { Format: format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: BLACK } };
+            let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            let hdr = texture(HDR_FORMAT, self.samples, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear(HDR_FORMAT))?;
+            let ao = {
+                let (w, h) = ao_size(self.width, self.height);
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(w),
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: AO_FORMAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: rt,
                     ..Default::default()
                 };
-                self.device.CreateRenderTargetView(&color, Some(&ms_desc), self.rtv(FRAME_COUNT));
-                let resolved = texture(
-                    TYPELESS_FORMAT,
-                    1,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
-                    &color_clear,
-                )?;
-                self.msaa_targets = Some(MsaaTargets { color, resolved });
-            }
+                let mut r: Option<ID3D12Resource> = None;
+                self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, Some(&clear(AO_FORMAT)), &mut r)?;
+                r.ok_or_else(Error::empty)?
+            };
+            let hdr_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: HDR_FORMAT,
+                ViewDimension: if ms { D3D12_RTV_DIMENSION_TEXTURE2DMS } else { D3D12_RTV_DIMENSION_TEXTURE2D },
+                ..Default::default()
+            };
+            self.device.CreateRenderTargetView(&hdr, Some(&hdr_rtv), self.rtv(HDR_RTV));
+            self.device.CreateRenderTargetView(&ao, Some(&rtv_desc(AO_FORMAT)), self.rtv(AO_RTV));
+
+            let srv = |format, ms: bool| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: if ms { D3D12_SRV_DIMENSION_TEXTURE2DMS } else { D3D12_SRV_DIMENSION_TEXTURE2D },
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            self.device.CreateShaderResourceView(&hdr, Some(&srv(HDR_FORMAT, ms)), self.srv(SRV_HDR));
+            self.device.CreateShaderResourceView(&depth, Some(&srv(DEPTH_SRV_FORMAT, ms)), self.srv(SRV_DEPTH));
+            self.device.CreateShaderResourceView(&ao, Some(&srv(AO_FORMAT, false)), self.srv(SRV_AO));
+            self.targets = Some(Targets { hdr, depth, ao });
         }
         Ok(())
     }
@@ -921,16 +1140,11 @@ impl Renderer {
             timestamp(0);
 
             let back = &self.back_buffers[idx];
-            let (scene_rtv, msaa) = match &self.msaa_targets {
-                Some(t) => (self.rtv(FRAME_COUNT), Some(t)),
-                None => {
-                    list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    (self.rtv(idx), None)
-                }
-            };
+            let targets = self.targets.as_ref().ok_or_else(Error::empty)?;
+            let scene_rtv = self.rtv(HDR_RTV);
             let dsv = self.dsv_heap.GetCPUDescriptorHandleForHeapStart();
             list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
-            list.ClearRenderTargetView(scene_rtv, &SKY, None);
+            list.ClearRenderTargetView(scene_rtv, &BLACK, None);
             list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -1019,11 +1233,13 @@ impl Renderer {
                     }
                 }
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                // The views draw into the HDR target again.
                 list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
             }
             timestamp(1);
 
-            for (x, w, view_proj) in views(scene, self.width, self.height) {
+            let views = views(scene, self.width, self.height);
+            let set_view = |x: u32, w: u32| {
                 list.RSSetViewports(&[D3D12_VIEWPORT {
                     TopLeftX: x as f32,
                     Width: w as f32,
@@ -1032,6 +1248,23 @@ impl Renderer {
                     ..Default::default()
                 }]);
                 list.RSSetScissorRects(&[RECT { left: x as i32, top: 0, right: (x + w) as i32, bottom: self.height as i32 }]);
+            };
+            // A full-screen pass over one view: `world` unprojects its
+            // pixels, `base` is its viewport.
+            let full_screen = |x: u32, w: u32, view_proj: Mat4| {
+                let c = DrawConstants {
+                    view_proj,
+                    world: invert(&view_proj),
+                    base: [x as f32, 0.0, w as f32, self.height as f32],
+                    emissive: [0.0; 4],
+                    normal_scale: [0.0; 4],
+                    camera,
+                };
+                list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &c as *const DrawConstants as *const c_void, 0);
+                list.DrawInstanced(3, 1, 0, 0);
+            };
+            for &(x, w, view_proj) in &views {
+                set_view(x, w);
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
 
@@ -1058,26 +1291,66 @@ impl Renderer {
                         draw(&c.with(view_proj, camera), m.index_count, 0, 0);
                     }
                 }
-            }
 
-            if let Some(t) = msaa {
-                // Resolve as sRGB (linear-light average), then copy into the
-                // back buffer, which the overlay is drawn onto.
-                list.ResourceBarrier(&[
-                    transition(&t.color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
-                ]);
-                list.ResolveSubresource(&t.resolved, 0, &t.color, 0, RTV_FORMAT);
-                list.ResourceBarrier(&[
-                    transition(&t.resolved, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(back, &t.resolved);
-                list.ResourceBarrier(&[
-                    transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                    transition(&t.resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST),
-                    transition(&t.color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                ]);
+                // The sky last, only where nothing was drawn (depth test).
+                list.SetPipelineState(&self.sky_pso);
+                full_screen(x, w, view_proj);
             }
+            timestamp(2);
+
+            // Ambient occlusion from the depth buffer, view by view (each
+            // unprojects with its own frustum).
+            let (rt, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            let depth_write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            list.ResourceBarrier(&[transition(&targets.depth, depth_write, read)]);
+            if self.ambient_occlusion {
+                let ao_rtv = self.rtv(AO_RTV);
+                list.OMSetRenderTargets(1, Some(&ao_rtv), false, None);
+                list.SetPipelineState(&self.ao_pso);
+                let half = self.height.div_ceil(2);
+                for &(x, w, view_proj) in &views {
+                    // Half resolution: the view's columns, halved.
+                    let (x0, x1) = (x / 2, (x + w).div_ceil(2));
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        TopLeftX: x0 as f32,
+                        Width: (x1 - x0) as f32,
+                        Height: half as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]);
+                    list.RSSetScissorRects(&[RECT { left: x0 as i32, top: 0, right: x1 as i32, bottom: half as i32 }]);
+                    full_screen(x, w, view_proj);
+                }
+            }
+            timestamp(3);
+
+            // Composite into the back buffer: AO, exposure, tone curve and
+            // the MSAA resolve, then the overlay on top.
+            list.ResourceBarrier(&[
+                transition(&targets.ao, rt, read),
+                transition(&targets.hdr, rt, read),
+                transition(back, D3D12_RESOURCE_STATE_PRESENT, rt),
+            ]);
+            let output_rtv = self.rtv(FRAME_COUNT + idx);
+            list.OMSetRenderTargets(1, Some(&output_rtv), false, None);
+            set_view(0, self.width);
+            list.SetPipelineState(&self.composite_pso);
+            let whole = DrawConstants {
+                view_proj: [0.0; 16],
+                world: [0.0; 16],
+                base: [0.0, 0.0, self.width as f32, self.height as f32],
+                emissive: [0.0; 4],
+                normal_scale: [0.0; 4],
+                camera,
+            };
+            list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
+            list.DrawInstanced(3, 1, 0, 0);
+            // Back to their resting states for the next frame.
+            list.ResourceBarrier(&[
+                transition(&targets.ao, read, rt),
+                transition(&targets.hdr, read, rt),
+                transition(&targets.depth, read, depth_write),
+            ]);
 
             if overlay_vertices > 0 {
                 let rtv = self.rtv(idx);
@@ -1137,7 +1410,7 @@ impl Renderer {
                 list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
 
-            timestamp(2);
+            timestamp(4);
             if let Some(t) = &self.timer {
                 let first = idx as u32 * TIMESTAMPS;
                 list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
@@ -1245,9 +1518,8 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
             pending: [false; FRAME_COUNT],
             with_shadows: [false; FRAME_COUNT],
             frames: 0,
-            frame_s: 0.0,
             shadow_frames: 0,
-            shadow_s: 0.0,
+            sums: [0.0; 5],
         })
     }
 }
@@ -1308,6 +1580,11 @@ fn create_shadow_pso(
     }
 }
 
+/// The AO target's size: half the window's, rounded up.
+fn ao_size(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(2).max(1), height.div_ceil(2).max(1))
+}
+
 /// The largest MSAA sample count at or below `requested` (1, 2, 4 or 8) that
 /// the device supports for both the colour and the depth format.
 fn supported_samples(device: &ID3D12Device, requested: u32) -> u32 {
@@ -1330,7 +1607,7 @@ fn supported_samples(device: &ID3D12Device, requested: u32) -> u32 {
     };
     [8, 4, 2]
         .into_iter()
-        .find(|&n| n <= requested && supports(RTV_FORMAT, n) && supports(DEPTH_FORMAT, n))
+        .find(|&n| n <= requested && supports(HDR_FORMAT, n) && supports(DEPTH_FORMAT, n))
         .unwrap_or(1)
 }
 
@@ -1353,11 +1630,13 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 }
 
 /// Root signature: per-draw constants (b0), the per-frame constant buffer
-/// (b1), the shadow map (t0) and its comparison sampler (s0).
+/// (b1), a table of textures (t0 .. t4: shadow map, environment, HDR
+/// target, depth, AO), the shadow map's comparison sampler (s0) and a
+/// trilinear clamp sampler for the environment (s1).
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 1,
+        NumDescriptors: SRV_COUNT,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -1385,7 +1664,7 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     ];
     // Bilinear depth comparison (2x2 PCF per tap); lit where the
     // receiver's reverse-Z depth is at least the stored one.
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
+    let shadow_sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -1397,11 +1676,19 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         ..Default::default()
     };
+    let linear = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ShaderRegister: 1,
+        ..shadow_sampler
+    };
+    let samplers = [shadow_sampler, linear];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
-        NumStaticSamplers: 1,
-        pStaticSamplers: &sampler,
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: samplers.as_ptr(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
     };
     let mut blob: Option<ID3DBlob> = None;
@@ -1417,21 +1704,29 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     }
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+/// Compile one entry point of the shaders, with `MSAA_SAMPLES` defined to
+/// the scene's sample count.
+fn compile(entry: PCSTR, target: PCSTR, samples: u32) -> Result<ID3DBlob> {
     let flags = if cfg!(debug_assertions) {
         D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
     } else {
         D3DCOMPILE_OPTIMIZATION_LEVEL3
     };
+    let value = format!("{samples}\0");
+    let macros = [
+        D3D_SHADER_MACRO { Name: s!("MSAA_SAMPLES"), Definition: PCSTR(value.as_ptr()) },
+        D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
+    ];
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: source string outlives the call; outputs are owned blobs.
+    // SAFETY: the source, the macro strings and the (null-terminated)
+    // macro array outlive the call; outputs are owned blobs.
     unsafe {
         let r = D3DCompile(
             SHADERS.as_ptr() as *const c_void,
             SHADERS.len(),
             s!("shaders.hlsl"),
-            None,
+            Some(macros.as_ptr()),
             None,
             entry,
             target,
@@ -1476,12 +1771,28 @@ fn overlay_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
     ]
 }
 
+/// How a pass uses the scene's depth buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepthMode {
+    /// No depth buffer.
+    None,
+    /// Depth-tested and written (reverse-Z: nearer is greater).
+    Write,
+    /// Drawn at depth 0 (infinitely far) only where nothing else was: the
+    /// sky. Tested, not written.
+    Behind,
+}
+
+/// What differs between the pipelines.
 #[derive(Debug, Clone, Copy)]
-enum PsoKind {
-    /// 3D: depth-tested, back faces culled, multisampled.
-    Scene { samples: u32 },
-    /// 2D overlay: alpha-blended over the resolved image, no depth.
-    Overlay,
+struct Pso {
+    rtv: DXGI_FORMAT,
+    samples: u32,
+    depth: DepthMode,
+    /// Alpha blending (the overlay); otherwise the output replaces.
+    blend: bool,
+    /// Back faces culled (the 3D geometry).
+    cull: bool,
 }
 
 fn create_pso(
@@ -1490,13 +1801,9 @@ fn create_pso(
     vs: &ID3DBlob,
     ps: &ID3DBlob,
     layout: &[D3D12_INPUT_ELEMENT_DESC],
-    kind: PsoKind,
+    kind: Pso,
 ) -> Result<ID3D12PipelineState> {
-    let overlay = matches!(kind, PsoKind::Overlay);
-    let samples = match kind {
-        PsoKind::Scene { samples } => samples,
-        PsoKind::Overlay => 1,
-    };
+    let overlay = kind.blend;
     let mut blend = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
     blend[0] = D3D12_RENDER_TARGET_BLEND_DESC {
         BlendEnable: overlay.into(),
@@ -1527,25 +1834,30 @@ fn create_pso(
                 // clockwise: with it, culling removed the ground and track and
                 // showed the inside of every box (seen in a screenshot).
                 // Checked by the winding tests in lib.rs and apex-track.
-                CullMode: if overlay { D3D12_CULL_MODE_NONE } else { D3D12_CULL_MODE_BACK },
+                CullMode: if kind.cull { D3D12_CULL_MODE_BACK } else { D3D12_CULL_MODE_NONE },
                 FrontCounterClockwise: true.into(),
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
             DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: (!overlay).into(),
-                DepthWriteMask: if overlay { D3D12_DEPTH_WRITE_MASK_ZERO } else { D3D12_DEPTH_WRITE_MASK_ALL },
-                DepthFunc: D3D12_COMPARISON_FUNC_GREATER, // reverse-Z
+                DepthEnable: (kind.depth != DepthMode::None).into(),
+                DepthWriteMask: if kind.depth == DepthMode::Write { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+                // Reverse-Z: nearer is greater; the sky at 0 passes only
+                // where the clear value (0) is left.
+                DepthFunc: if kind.depth == DepthMode::Behind { D3D12_COMPARISON_FUNC_GREATER_EQUAL } else { D3D12_COMPARISON_FUNC_GREATER },
                 ..Default::default()
             },
-            InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: layout.as_ptr(), NumElements: layout.len() as u32 },
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: if layout.is_empty() { std::ptr::null() } else { layout.as_ptr() },
+                NumElements: layout.len() as u32,
+            },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
-            DSVFormat: if overlay { DXGI_FORMAT_UNKNOWN } else { DEPTH_FORMAT },
-            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            DSVFormat: if kind.depth == DepthMode::None { DXGI_FORMAT_UNKNOWN } else { DEPTH_FORMAT },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: kind.samples, Quality: 0 },
             ..Default::default()
         };
-        desc.RTVFormats[0] = RTV_FORMAT;
+        desc.RTVFormats[0] = kind.rtv;
         device.CreateGraphicsPipelineState(&desc)
     }
 }

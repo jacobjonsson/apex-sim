@@ -39,7 +39,9 @@ fn pixel(x: f64, y: f64, z: f64) -> (u32, u32) {
 }
 
 fn render(window: &mut Window, shadows: bool) -> Option<Screenshot> {
-    let options = RenderOptions { msaa_samples: 4, shadows };
+    // No AO: it darkens the ground by the cube a little whether or not
+    // there are shadows, and this test is about the shadows alone.
+    let options = RenderOptions { msaa_samples: 4, shadows, ambient_occlusion: false };
     let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => r,
         Err(e) => {

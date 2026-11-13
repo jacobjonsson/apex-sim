@@ -324,6 +324,9 @@ pub struct RenderVertex {
     pub normal: Vec3,
     /// Linear RGB.
     pub color: [f32; 3],
+    /// The surface it belongs to (the terrain is grass), for the renderer
+    /// to pick a material (roughness: paint is smoother than asphalt).
+    pub material: Material,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -968,7 +971,7 @@ impl Track {
                             z = z.min(road) - TERRAIN_UNDER_TRACK;
                         }
                         let normal = self.terrain.normal(px, py);
-                        vertices.push(RenderVertex { position: Vec3::new(px, py, z), normal, color: TERRAIN_COLOR });
+                        vertices.push(RenderVertex { position: Vec3::new(px, py, z), normal, color: TERRAIN_COLOR, material: Material::Grass });
                     }
                     index[k]
                 });
@@ -994,7 +997,7 @@ impl Track {
                 // side its normal points to): the renderer culls the others.
                 let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
                 let base = vertices.len() as u32;
-                vertices.extend(q.iter().map(|&position| RenderVertex { position, normal, color }));
+                vertices.extend(q.iter().map(|&position| RenderVertex { position, normal, color, material }));
                 indices.extend(order.map(|k| base + k));
             }
         }

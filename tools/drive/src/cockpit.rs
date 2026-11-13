@@ -176,17 +176,17 @@ fn segment_boxes() -> [(Vec3, Vec3); 7] {
 
 // ---------------------------------------------------------------- meshes
 
-const SUEDE: Material = Material { base_color: [0.035, 0.035, 0.04], roughness: 0.9, specular: 0.02, emissive: [0.0; 3] };
+const SUEDE: Material = Material::glossy([0.035, 0.035, 0.04], 0.9);
 const ANODISED: Material = Material::metal([0.16, 0.16, 0.18], 0.35);
 const MARKER: Material = Material::glossy([0.95, 0.72, 0.04], 0.3);
-const PANEL: Material = Material { base_color: [0.02, 0.02, 0.022], roughness: 0.6, specular: 0.04, emissive: [0.0; 3] };
+const PANEL: Material = Material::glossy([0.02, 0.02, 0.022], 0.6);
 /// The dial's face and markings carry their colours as vertex colours.
-const DIAL: Material = Material { base_color: [1.0, 1.0, 1.0], roughness: 0.5, specular: 0.04, emissive: [0.0; 3] };
+const DIAL: Material = Material::glossy([1.0, 1.0, 1.0], 0.5);
 const TRIM: Material = Material::metal([0.60, 0.61, 0.63], 0.25);
 const NEEDLE: Material = Material::emissive([1.0, 0.32, 0.04]);
 const LENS_OFF: Material = Material::glossy([0.035, 0.035, 0.04], 0.15);
 const SEGMENT_ON: Material = Material::emissive([1.0, 0.92, 0.75]);
-const SEGMENT_OFF: Material = Material { base_color: [0.03, 0.03, 0.03], roughness: 0.8, specular: 0.0, emissive: [0.0; 3] };
+const SEGMENT_OFF: Material = Material::glossy([0.03, 0.03, 0.03], 0.8);
 const WARNING_COLORS: [[f32; 3]; 2] = [[1.0, 0.05, 0.03], [1.0, 0.45, 0.0]];
 
 /// The cockpit's meshes, built once.

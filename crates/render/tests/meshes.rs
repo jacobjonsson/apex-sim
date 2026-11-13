@@ -77,16 +77,18 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
     // 5 m ahead, 1.5 m aside: 1.5 / (5 tan 0.5 x 1.6) of the half width.
     let off = (1.5 / (5.0 * 0.5f64.tan() * 1.6) * 160.0) as u32;
     let (left, right, middle) = (pixel(&shot, 160 - off, 100), pixel(&shot, 160 + off, 100), pixel(&shot, 160, 100));
+    let (shaded, sky) = (pixel(&shot, 115, 69), pixel(&shot, 160, 5));
+    eprintln!("red {left:?}, green {right:?}, box {middle:?}, shaded {shaded:?}, sky {sky:?}");
     assert!(left[0] > 240 && left[1] < 60 && left[2] < 60, "left instance not red: {left:?}");
-    assert!(right[1] > 240 && right[0] < 60 && right[2] < 60, "right instance not green: {right:?}");
+    // Bright saturated green comes out paler through the tone curve.
+    assert!(right[1] > 200 && right[1] > right[0] + 50 && right[1] > right[2] + 100, "right instance not green: {right:?}");
     // The box between them, lit blue (no green or red from the instances).
     assert!(middle[2] > 100 && middle[0] < 40 && middle[1] < 40, "box not blue: {middle:?}");
-    // Ambient only (30 % of 0.5, sRGB ~108), not black: roughness 1 made
-    // the highlight pow(0, 0) = NaN there, which blackened every face
-    // turned from the sun (seen on the towers in a preview screenshot).
-    let shaded = pixel(&shot, 115, 69);
-    assert!(shaded.iter().all(|&c| (80..140).contains(&c)), "shaded face {shaded:?}");
+    // Sky light only (grey 0.5 under a blue sky: sRGB ~(58, 74, 95)), not
+    // black: roughness 1 once made the highlight pow(0, 0) = NaN there,
+    // which blackened every face turned from the sun (seen on the towers
+    // in a preview screenshot).
+    assert!(shaded.iter().all(|&c| (40..140).contains(&c)) && shaded[2] > shaded[0], "shaded face {shaded:?}");
     // Sky above everything: nothing drawn where nothing was put.
-    let sky = pixel(&shot, 160, 5);
     assert!(sky[2] > sky[1] && sky[1] > sky[0] && sky[0] > 100, "sky {sky:?}");
 }

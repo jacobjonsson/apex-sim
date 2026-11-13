@@ -212,7 +212,7 @@ fn windowed(args: &Args) -> AnyResult<()> {
     let listening = rx.local_addr()?.to_string();
     let mut window = Window::new("apex-sim telemetry", args.size.0, args.size.1)?;
     let (w, h) = window.client_size();
-    let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1, shadows: false })?;
+    let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1, shadows: false, ambient_occlusion: false })?;
     let mut store = Streams::new(args.window);
     // While paused the display shows this copy; the live store keeps up.
     let mut frozen: Option<Streams> = None;

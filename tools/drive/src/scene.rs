@@ -165,20 +165,48 @@ pub fn track_scenery(track: &Track) -> Vec<BoxInstance> {
     towers(centre, radius)
 }
 
-/// The track surface as a static mesh.
-pub fn track_mesh(track: &Track) -> StaticMesh {
+/// How each track surface reflects light; the colour comes from the
+/// vertices. Asphalt is rough with a faint sheen at grazing angles, the
+/// painted kerbs and lines smoother, grass rough.
+pub fn surface_material(surface: apex_track::Material) -> Material {
+    use apex_track::Material as Surface;
+    match surface {
+        Surface::Asphalt => Material::glossy([1.0; 3], 0.8),
+        Surface::Line | Surface::Kerb => Material::glossy([1.0; 3], 0.55),
+        Surface::Grass => Material::glossy([1.0; 3], 0.95),
+    }
+}
+
+/// The track surface and terrain as static meshes, one per surface (each
+/// with its [`surface_material`]). Every triangle's vertices share a
+/// surface, so the split keeps the triangles whole.
+pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
     let (vertices, indices) = track.render_mesh();
     let origin = track.stations()[0].centre;
     let f = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
-    StaticMesh {
-        origin,
-        vertices: vertices
-            .iter()
-            .map(|v| MeshVertex { position: f(v.position - origin), normal: f(v.normal), color: v.color })
-            .collect(),
-        indices,
-        material: Material::default(),
-    }
+    apex_track::Material::ALL
+        .iter()
+        .map(|&surface| {
+            let mut remap = vec![u32::MAX; vertices.len()];
+            let mut mesh = StaticMesh { origin, material: surface_material(surface), ..StaticMesh::default() };
+            for tri in indices.chunks_exact(3) {
+                if vertices[tri[0] as usize].material != surface {
+                    continue;
+                }
+                for &i in tri {
+                    let i = i as usize;
+                    if remap[i] == u32::MAX {
+                        remap[i] = mesh.vertices.len() as u32;
+                        let v = &vertices[i];
+                        mesh.vertices.push(MeshVertex { position: f(v.position - origin), normal: f(v.normal), color: v.color });
+                    }
+                    mesh.indices.push(remap[i]);
+                }
+            }
+            mesh
+        })
+        .filter(|m| !m.indices.is_empty())
+        .collect()
 }
 
 /// Body-frame geometry of the car the cameras and dash need.

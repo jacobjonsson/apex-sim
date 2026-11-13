@@ -37,6 +37,7 @@
 //!          --msaa N      MSAA samples (1 = off), overrides [display]
 //!          --no-hud      hide the HUD
 //!          --no-shadows  no sun shadows, overrides [display]
+//!          --no-ao       no ambient occlusion, overrides [display]
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (from 40 % of the run) and chase view (at 90 %),
@@ -80,7 +81,8 @@
 //!
 //! Display settings live in `[display]` in config/controls.toml (all
 //! optional): `msaa_samples` (4), `hud` (true), `shadows` (true: sun
-//! shadows from a shadow map fitted around the car), and `[display.triple_screen]`
+//! shadows from a shadow map fitted around the car), `ambient_occlusion`
+//! (true: screen-space contact darkening), and `[display.triple_screen]`
 //! with `enabled` (false), `screen_width_mm` (lit width of one screen),
 //! `bezel_mm` (gap between neighbouring lit areas), `distance_mm` (eye to
 //! the centre screen), `side_angle_deg` (side screens turned in from flat)
@@ -326,12 +328,14 @@ mod app {
         hud: bool,
         /// Sun shadows (the car on the track, and on itself).
         shadows: bool,
+        /// Screen-space ambient occlusion (contact darkening).
+        ambient_occlusion: bool,
         triple_screen: TripleScreenConfig,
     }
 
     impl Default for DisplayConfig {
         fn default() -> Self {
-            Self { msaa_samples: 4, hud: true, shadows: true, triple_screen: TripleScreenConfig::default() }
+            Self { msaa_samples: 4, hud: true, shadows: true, ambient_occlusion: true, triple_screen: TripleScreenConfig::default() }
         }
     }
 
@@ -389,6 +393,7 @@ mod app {
         msaa: Option<u32>,
         no_hud: bool,
         no_shadows: bool,
+        no_ao: bool,
         size: Option<(u32, u32)>,
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
@@ -473,6 +478,7 @@ mod app {
             d.triple_screen.enabled |= self.triple;
             d.hud &= !self.no_hud;
             d.shadows &= !self.no_shadows;
+            d.ambient_occlusion &= !self.no_ao;
             if let Some(m) = self.msaa {
                 d.msaa_samples = m;
             }
@@ -587,6 +593,7 @@ mod app {
                 "--triple" => display.triple = true,
                 "--no-hud" => display.no_hud = true,
                 "--no-shadows" => display.no_shadows = true,
+                "--no-ao" => display.no_ao = true,
                 "--no-sound" => display.sound.enabled = false,
                 "--volume" => {
                     let v = it.next().ok_or("--volume needs a level 0..1")?.parse::<f32>()?;
@@ -2080,15 +2087,16 @@ mod app {
         let mut window = Window::new("apex-sim", ww, wh)?;
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let options = RenderOptions { msaa_samples: display.msaa_samples.max(1), shadows: display.shadows };
+        let options = RenderOptions { msaa_samples: display.msaa_samples.max(1), shadows: display.shadows, ambient_occlusion: display.ambient_occlusion };
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
-            "display: MSAA {}x, HUD {}, shadows {}, {}",
+            "display: MSAA {}x, HUD {}, shadows {}, AO {}, {}",
             renderer.msaa_samples(),
             if display.hud { "on" } else { "off" },
             if renderer.shadows() { "on" } else { "off" },
+            if renderer.ambient_occlusion() { "on" } else { "off" },
             match &triple {
                 Some(t) => format!(
                     "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9)",
@@ -2100,7 +2108,9 @@ mod app {
         );
         let scenery = match &venue.track {
             Some(track) => {
-                renderer.add_static_mesh(&scene::track_mesh(track))?;
+                for mesh in scene::track_meshes(track) {
+                    renderer.add_static_mesh(&mesh)?;
+                }
                 scene::track_scenery(track)
             }
             None => scene::proving_ground(),
@@ -2250,8 +2260,8 @@ mod app {
         sound::print_stats(audio.as_ref());
         if let Some(g) = renderer.gpu_times() {
             println!(
-                "gpu: {:.3} ms per frame, of which shadow pass {:.3} ms (mean of {} frames, timestamps)",
-                g.frame_ms, g.shadow_ms, g.frames
+                "gpu: {:.3} ms per frame: shadows {:.3}, scene {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
+                g.frame_ms, g.shadow_ms, g.scene_ms, g.ao_ms, g.post_ms, g.frames
             );
         }
         Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })

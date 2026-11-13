@@ -167,7 +167,7 @@ struct Ids {
 }
 
 const CONCRETE: Material = Material::matte([0.32, 0.31, 0.29]);
-const RUBBER: Material = Material { base_color: [0.025, 0.025, 0.027], roughness: 0.7, specular: 0.03, emissive: [0.0; 3] };
+const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
 const CHROME: Material = Material::metal([0.9, 0.9, 0.92], 0.12);
 const GOLD: Material = Material::metal([0.95, 0.68, 0.25], 0.25);

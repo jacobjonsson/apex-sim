@@ -43,17 +43,17 @@ const HOOP_TOP: f64 = 1.02;
 
 // ---------------------------------------------------------------- livery
 
-const PAINT: Material = Material::glossy([0.02, 0.11, 0.42], 0.22);
-const STRIPE: Material = Material::glossy([0.80, 0.80, 0.78], 0.25);
-const DARK: Material = Material { base_color: [0.025, 0.025, 0.028], roughness: 0.75, specular: 0.03, emissive: [0.0; 3] };
+const PAINT: Material = Material::paint([0.02, 0.11, 0.42], 0.35);
+const STRIPE: Material = Material::paint([0.80, 0.80, 0.78], 0.35);
+const DARK: Material = Material::glossy([0.025, 0.025, 0.028], 0.75);
 const FRAME: Material = Material::metal([0.55, 0.56, 0.58], 0.35);
 const CASTING: Material = Material::metal([0.42, 0.42, 0.40], 0.55);
 const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
-const HELMET_PAINT: Material = Material::glossy([0.85, 0.62, 0.05], 0.2);
-const SUIT: Material = Material { base_color: [0.10, 0.10, 0.12], roughness: 0.8, specular: 0.02, emissive: [0.0; 3] };
+const HELMET_PAINT: Material = Material::paint([0.85, 0.62, 0.05], 0.3);
+const SUIT: Material = Material::glossy([0.10, 0.10, 0.12], 0.85);
 const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
 const GLASS: Material = Material::metal([0.25, 0.27, 0.30], 0.08);
-const RUBBER: Material = Material { base_color: [0.025, 0.025, 0.027], roughness: 0.7, specular: 0.03, emissive: [0.0; 3] };
+const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
 const ARM: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
 const SPRING: Material = Material::glossy([0.85, 0.55, 0.03], 0.3);
@@ -1135,6 +1135,9 @@ mod tests {
         // Helmet in the cockpit.
         let (hc, hr) = HELMET;
         let helmet = px(hc.x, 0.0, hc.z + hr);
-        assert!(helmet[0] > 150 && helmet[2] < 80, "helmet {helmet:?}");
+        // Yellow: the sunlit paint is bright enough that the tone curve
+        // lifts its blue a little, and the clearcoat reflects the sky, so
+        // blue is measured against red rather than a fixed level.
+        assert!(helmet[0] > 150 && i32::from(helmet[2]) < i32::from(helmet[0]) - 70, "helmet {helmet:?}");
     }
 }

@@ -2,8 +2,10 @@
 //!
 //! Lit boxes, a procedural ground grid, static meshes (the track) and
 //! dynamic meshes (uploaded once, drawn any number of times per frame, each
-//! with its own pose and [`Material`]), lit by a sun that casts shadows
-//! ([`shadow`]). [`mesh`] builds meshes procedurally.
+//! with its own pose and PBR [`Material`]), lit by a sun that casts shadows
+//! ([`shadow`]) and by the sky ([`sky`]: image-based lighting), rendered
+//! in HDR with screen-space ambient occlusion and tone mapped before the
+//! HUD goes on top. [`mesh`] builds meshes procedurally.
 //!
 //! Design choices that matter for a sim:
 //! - **Low latency:** flip-model swapchain with a frame-latency waitable
@@ -25,6 +27,7 @@ pub use d3d12::{GpuTimes, PresentTiming, RenderOptions, Renderer, Screenshot};
 pub mod mesh;
 mod overlay;
 pub mod shadow;
+pub mod sky;
 mod png;
 pub use mesh::Mesh;
 pub use overlay::{Overlay, OverlayRect};
@@ -53,43 +56,52 @@ pub struct BoxInstance {
     pub color: [f32; 3],
 }
 
-/// How a surface reflects light; shared by boxes, static and dynamic
-/// meshes. Lambert diffuse with the sun and a sky ambient (as before), plus
-/// an optional glossy layer (sun highlight and a sky/ground reflection,
-/// Schlick Fresnel) and a self-lit term that ignores lighting.
+/// How a surface reflects light, shared by boxes, static and dynamic
+/// meshes: metallic-roughness PBR (GGX specular, Lambert diffuse taking what
+/// the specular does not reflect), lit by the sun and the sky, with an
+/// optional clearcoat and a self-lit term.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Material {
-    /// Linear RGB; multiplied by the vertex colour.
+    /// Linear RGB, multiplied by the vertex colour: the diffuse albedo of a
+    /// dielectric, the specular colour (F0) of a metal.
     pub base_color: [f32; 3],
-    /// 0 (mirror) .. 1 (chalk): how wide the highlight and how blurred the
-    /// reflection.
+    /// Perceptual roughness, 0 (mirror) .. 1 (chalk): how wide the
+    /// highlight and how blurred the reflection.
     pub roughness: f32,
-    /// Reflectance at normal incidence, 0 .. 1: 0 = no glossy layer at
-    /// all, 0.04 = paint or plastic, 0.5 .. 0.9 = metal.
-    pub specular: f32,
-    /// Linear RGB added regardless of light (shift lights, tail light).
+    /// 0 = dielectric (paint, plastic, rubber, asphalt: F0 0.04 with a
+    /// coloured diffuse), 1 = bare metal (tinted reflection, no diffuse).
+    pub metallic: f32,
+    /// Strength of a smooth lacquer over the base (car paint), 0 .. 1.
+    pub clearcoat: f32,
+    /// Emitted radiance, linear RGB (1 = as bright as a sunlit white
+    /// card), added regardless of light: shift lights, tail light.
     pub emissive: [f32; 3],
 }
 
 impl Material {
-    /// Diffuse only: what boxes and the track always were.
+    /// Rough and dull: grass, chalk, unfinished surfaces.
     pub const fn matte(base_color: [f32; 3]) -> Self {
-        Self { base_color, roughness: 1.0, specular: 0.0, emissive: [0.0; 3] }
+        Self::glossy(base_color, 1.0)
     }
 
-    /// Lacquered paint or plastic.
+    /// A dielectric of the given roughness: plastic, rubber, satin paint.
     pub const fn glossy(base_color: [f32; 3], roughness: f32) -> Self {
-        Self { base_color, roughness, specular: 0.04, emissive: [0.0; 3] }
+        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3] }
     }
 
-    /// Bare metal: tinted reflection, little diffuse.
+    /// Lacquered car paint: a coloured base under a smooth clearcoat.
+    pub const fn paint(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { clearcoat: 1.0, ..Self::glossy(base_color, roughness) }
+    }
+
+    /// Bare metal: tinted reflection, no diffuse.
     pub const fn metal(base_color: [f32; 3], roughness: f32) -> Self {
-        Self { base_color, roughness, specular: 0.7, emissive: [0.0; 3] }
+        Self { metallic: 1.0, ..Self::glossy(base_color, roughness) }
     }
 
-    /// Self-lit (a lamp): `color` is added on top of a dark matte body.
+    /// Self-lit (a lamp): `color` is emitted from a dark glossy body.
     pub const fn emissive(color: [f32; 3]) -> Self {
-        Self { base_color: [0.02; 3], roughness: 0.4, specular: 0.04, emissive: color }
+        Self { emissive: color, ..Self::glossy([0.02; 3], 0.4) }
     }
 }
 
@@ -388,6 +400,52 @@ fn screen_projection(cam: &Camera, screen: &ScreenRect) -> Mat4 {
     ]
 }
 
+/// Inverse of a matrix (Gauss-Jordan in f64); the identity if it is
+/// singular. The full-screen passes use the inverse of a view's projection
+/// to turn pixels and depths back into camera-relative positions.
+fn invert(m: &Mat4) -> Mat4 {
+    let mut a = [[0.0f64; 8]; 4];
+    for (i, row) in a.iter_mut().enumerate() {
+        for j in 0..4 {
+            row[j] = f64::from(m[i * 4 + j]);
+        }
+        row[4 + i] = 1.0;
+    }
+    for col in 0..4 {
+        let pivot = (col..4).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs())).unwrap_or(col);
+        if a[pivot][col].abs() < 1e-300 {
+            let mut id = [0.0f32; 16];
+            for k in 0..4 {
+                id[k * 5] = 1.0;
+            }
+            return id;
+        }
+        a.swap(col, pivot);
+        let p = a[col][col];
+        for v in a[col].iter_mut() {
+            *v /= p;
+        }
+        for r in 0..4 {
+            if r != col {
+                let f = a[r][col];
+                if f != 0.0 {
+                    let src = a[col];
+                    for (v, s) in a[r].iter_mut().zip(src) {
+                        *v -= f * s;
+                    }
+                }
+            }
+        }
+    }
+    let mut out = [0.0f32; 16];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i * 4 + j] = a[i][4 + j] as f32;
+        }
+    }
+    out
+}
+
 /// The views of a scene in a `width` x `height` pixel window, left to right:
 /// (viewport x, viewport width, view-projection).
 fn views(scene: &Scene, width: u32, height: u32) -> Vec<(u32, u32, Mat4)> {
@@ -625,6 +683,31 @@ mod tests {
         let centre = rig().screens(aspect)[1];
         let vfov = 2.0 * (centre.half_height / 0.65f64).atan();
         assert!((vfov.to_degrees() - 29.0).abs() < 0.1, "{}", vfov.to_degrees());
+    }
+
+    /// The full-screen passes unproject pixels with the inverse of each
+    /// view's projection: depth and direction come back, also for the
+    /// off-axis side screens and far away (reverse-Z, infinite far plane).
+    #[test]
+    fn inverse_projection_recovers_camera_relative_points() {
+        let cam = Camera { position: Vec3::ZERO, orientation: Quat::from_axis_angle(Vec3::Z, 0.4), vertical_fov: 0.9 };
+        let side = rig().screens(16.0 / 9.0)[2];
+        for vp in [view_projection(&cam, 16.0 / 9.0), screen_projection(&cam, &side)] {
+            let inv = invert(&vp);
+            for p in [[3.0, 0.5, -1.2], [40.0, -20.0, 2.0], [900.0, 150.0, -1.5], [0.3, 0.1, 0.05]] {
+                let c = apply(&vp, p);
+                if c[3] <= 0.0 {
+                    continue;
+                }
+                let ndc = [c[0] / c[3], c[1] / c[3], c[2] / c[3], 1.0];
+                let q = apply(&inv, [ndc[0], ndc[1], ndc[2]]);
+                let back = [q[0] / q[3], q[1] / q[3], q[2] / q[3]];
+                let dist = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                for k in 0..3 {
+                    assert!((back[k] - p[k]).abs() < 1e-4 * dist.max(1.0), "{p:?} -> {back:?}");
+                }
+            }
+        }
     }
 
     #[test]
