@@ -31,8 +31,9 @@ pub struct Plan {
     pub line: RacingLine,
     pub profile: SpeedProfile,
     pub grip: GripLimits,
-    /// The line point is kept this far from the centreline at most [m].
-    pub half_width: f64,
+    /// The line point is kept this far inside the track edge [m] (half
+    /// the car's track and a margin).
+    pub inset: f64,
     /// Full-pedal braking deceleration from the brakes alone [m/s^2].
     brake_full: f64,
 }
@@ -44,17 +45,18 @@ impl Plan {
     pub fn new(track: &Track, def: &CarDefinition, pace_g: f64, margin: f64) -> Self {
         let p = &def.params;
         let half_car = 0.5 * p.geometry.track_front.max(p.geometry.track_rear);
-        let half_width = (track.edge_offset() - half_car - margin).max(0.0);
-        let line = RacingLine::minimum_curvature(track, half_width);
-        Self::on_line(line, def, pace_g, half_width)
+        let inset = half_car + margin;
+        let line = RacingLine::minimum_curvature(track, inset);
+        Self::on_line(line, def, pace_g, inset)
     }
 
     /// The same speed planning on the centreline (for comparison).
     pub fn centreline(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
-        Self::on_line(RacingLine::centreline(track), def, pace_g, 0.0)
+        let inset = track.edge_offset_range().1;
+        Self::on_line(RacingLine::centreline(track), def, pace_g, inset)
     }
 
-    fn on_line(line: RacingLine, def: &CarDefinition, pace_g: f64, half_width: f64) -> Self {
+    fn on_line(line: RacingLine, def: &CarDefinition, pace_g: f64, inset: f64) -> Self {
         let p = &def.params;
         let m = p.mass.mass;
         let mu = pace_g * GRAVITY;
@@ -80,7 +82,7 @@ impl Plan {
         let profile = line.speed_profile(&grip, power, drag);
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
         let brake_full = p.brakes.max_torque / (r * m);
-        Self { line, profile, grip, half_width, brake_full }
+        Self { line, profile, grip, inset, brake_full }
     }
 
     /// Flying-lap time the profile predicts [s].
@@ -606,9 +608,10 @@ mod racing_tests {
         let plan = Plan::new(&track, &def, Autopilot::RACING_PACE, RACING_MARGIN);
         let centre = Plan::centreline(&track, &def, Autopilot::RACING_PACE);
         let half_car = 0.5 * def.params.geometry.track_front.max(def.params.geometry.track_rear);
-        assert!((plan.half_width - (track.edge_offset() - half_car - RACING_MARGIN)).abs() < 1e-12);
-        let widest = plan.line.offsets.iter().fold(0.0f64, |a, o| a.max(o.abs()));
-        assert!(widest <= plan.half_width + 1e-12, "line {widest:.3} m out, band {:.3}", plan.half_width);
+        assert!((plan.inset - (half_car + RACING_MARGIN)).abs() < 1e-12);
+        for (st, o) in track.stations().iter().zip(&plan.line.offsets) {
+            assert!(o.abs() <= st.half_width - plan.inset + 1e-12, "line {o:.3} m out at s = {:.0} m, band {:.3}", st.s, st.half_width - plan.inset);
+        }
         let (t, tc) = (plan.predicted_lap(), centre.predicted_lap());
         println!("predicted at {} g: racing line {t:.3} s, centreline {tc:.3} s", Autopilot::RACING_PACE);
         assert!(t < tc - 4.0, "racing line {t:.2} s vs centreline {tc:.2} s");

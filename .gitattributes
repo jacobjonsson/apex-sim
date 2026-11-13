@@ -1,0 +1,2 @@
+# Binary track data (heightmaps): never convert line endings.
+*.height binary

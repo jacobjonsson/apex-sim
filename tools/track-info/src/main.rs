@@ -15,14 +15,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let track = Track::load(Path::new("data"), &file)?;
     let st = track.stations();
     let def = &track.definition;
-    println!("{}: {:.0} m, {} m wide, {} stations", track.name(), track.length(), def.width, st.len());
+    let (narrow, wide) = track.edge_offset_range();
+    println!("{}: {:.0} m, {:.1} .. {:.1} m wide, {} stations", track.name(), track.length(), 2.0 * narrow, 2.0 * wide, st.len());
     let (lo, hi) = st.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
     println!("elevation {lo:.1} .. {hi:.1} m");
     let [_, s2, s3] = track.sector_starts();
     println!(
-        "sectors: 0 .. {s2:.0} .. {s3:.0} .. {:.0} m; track limits {:.1} m either side of the centreline (edge line inside)",
-        track.length(),
-        track.edge_offset()
+        "sectors: 0 .. {s2:.0} .. {s3:.0} .. {:.0} m; track limits {narrow:.1} .. {wide:.1} m either side of the centreline (edge line inside)",
+        track.length()
     );
     let c = track.conditions();
     let grip = |m: Material| track.properties(m).grip;
@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Terrain, and the verges against the old flat z = 0 ground.
     let mut flat_def = def.clone();
     flat_def.terrain = false;
+    flat_def.heightmap = None;
     let flat = Track::build(flat_def)?;
     let (t_lo, t_hi) = track.terrain().range();
     let (steepest, sx, sy) = track.terrain_max_slope();
@@ -100,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let reach = 0.5 * def.width + def.kerb_width;
+    let reach = wide + def.kerb_width;
     let close = track.close_approaches(2.0 * (reach + def.verge_width));
     if !close.is_empty() {
         println!("\nverges overlap at (s1, s2, distance): {close:.0?}");

@@ -3,7 +3,8 @@
 //! **Line.** A minimum-curvature line: one lateral offset per centreline
 //! station, chosen to minimise the sum of squared second differences of the
 //! horizontal line points (the discrete integral of curvature squared)
-//! with every offset inside `[-half_width, half_width]`. That is a convex
+//! with every offset inside the band `[-w, w]` (`w`: the station's half
+//! width less an inset, see [`RacingLine::minimum_curvature`]). That is a convex
 //! quadratic programme with box constraints; it is solved by projected
 //! successive over-relaxation, coarse to fine (32 m, 16, 8, 4, 2 m grids,
 //! then the stations themselves), so the long wavelengths that Gauss-Seidel
@@ -74,30 +75,31 @@ impl RacingLine {
         Self::from_offsets(track, vec![0.0; track.stations().len()])
     }
 
-    /// Minimum-curvature line with the line point kept within `half_width`
-    /// of the centreline [m] (the track's half width less half the car's
-    /// track and a margin).
-    pub fn minimum_curvature(track: &Track, half_width: f64) -> Self {
+    /// Minimum-curvature line with the line point kept `inset` [m] inside
+    /// the track edge (half the car's track and a margin), wherever the
+    /// track is wider than that; on the centreline where it is not.
+    pub fn minimum_curvature(track: &Track, inset: f64) -> Self {
         let st = track.stations();
         let n = st.len();
         let length = track.length();
-        let w = half_width.max(0.0);
+        let band = |half_width: f64| (half_width - inset).max(0.0);
         // Coarse to fine; each level starts from the previous one's offsets.
         let mut coarse: Option<(Vec<f64>, f64)> = None; // offsets, spacing
         let fine_ds = length / n as f64;
         for h in [32.0, 16.0, 8.0, 4.0, 2.0, fine_ds] {
             let m = if h == fine_ds { n } else { (length / h).round().max(8.0) as usize };
             let ds = length / m as f64;
-            let (centre, left): (Vec<Vec3>, Vec<Vec3>) = if m == n {
-                st.iter().map(|s| (s.centre, s.left)).unzip()
+            let (centre, left, w): (Vec<Vec3>, Vec<Vec3>, Vec<f64>) = if m == n {
+                (st.iter().map(|s| s.centre).collect(), st.iter().map(|s| s.left).collect(), st.iter().map(|s| band(s.half_width)).collect())
             } else {
-                (0..m).map(|j| sample_station(track, j as f64 * ds)).unzip()
+                let samples: Vec<(Vec3, Vec3, f64)> = (0..m).map(|j| sample_station(track, j as f64 * ds)).collect();
+                (samples.iter().map(|q| q.0).collect(), samples.iter().map(|q| q.1).collect(), samples.iter().map(|q| band(q.2)).collect())
             };
             let mut off: Vec<f64> = match &coarse {
                 None => vec![0.0; m],
-                Some((o, cds)) => (0..m).map(|j| interp_closed(o, j as f64 * ds / cds).clamp(-w, w)).collect(),
+                Some((o, cds)) => (0..m).map(|j| interp_closed(o, j as f64 * ds / cds).clamp(-w[j], w[j])).collect(),
             };
-            solve_min_curvature(&centre, &left, &mut off, w, if m == n { 4000 } else { 3000 });
+            solve_min_curvature(&centre, &left, &mut off, &w, if m == n { 4000 } else { 3000 });
             coarse = Some((off, ds));
         }
         let (off, _) = coarse.expect("at least one level");
@@ -193,9 +195,9 @@ impl RacingLine {
     }
 }
 
-/// Centreline point and left vector at distance `s` [m], linear between
-/// stations (left renormalised).
-fn sample_station(track: &Track, s: f64) -> (Vec3, Vec3) {
+/// Centreline point, left vector and half width at distance `s` [m],
+/// linear between stations (left renormalised).
+fn sample_station(track: &Track, s: f64) -> (Vec3, Vec3, f64) {
     let st = track.stations();
     let n = st.len();
     let u = s / (track.length() / n as f64);
@@ -203,7 +205,7 @@ fn sample_station(track: &Track, s: f64) -> (Vec3, Vec3) {
     let f = u - i;
     let (a, b) = (st[i as usize % n], st[(i as usize + 1) % n]);
     let left = (a.left * (1.0 - f) + b.left * f).try_normalize().unwrap_or(a.left);
-    (a.centre * (1.0 - f) + b.centre * f, left)
+    (a.centre * (1.0 - f) + b.centre * f, left, a.half_width * (1.0 - f) + b.half_width * f)
 }
 
 /// Linear interpolation in a closed sequence at fractional index `u`.
@@ -217,8 +219,8 @@ pub(crate) fn interp_closed(v: &[f64], u: f64) -> f64 {
 }
 
 /// Projected SOR on `sum |p[j-1] - 2 p[j] + p[j+1]|^2` (horizontal) with
-/// `p[j] = centre[j] + off[j] left[j]` and `|off[j]| <= w`, closed loop.
-fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], w: f64, max_sweeps: usize) {
+/// `p[j] = centre[j] + off[j] left[j]` and `|off[j]| <= w[j]`, closed loop.
+fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], w: &[f64], max_sweeps: usize) {
     let m = off.len();
     let idx = |j: isize| j.rem_euclid(m as isize) as usize;
     let p = |off: &[f64], j: isize| {
@@ -240,7 +242,7 @@ fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], w: f64, 
             let l = left[k];
             let g = l.x * (em.0 - 2.0 * e0.0 + ep.0) + l.y * (em.1 - 2.0 * e0.1 + ep.1);
             let hess = 6.0 * (l.x * l.x + l.y * l.y);
-            let new = (off[k] - OMEGA * g / hess).clamp(-w, w);
+            let new = (off[k] - OMEGA * g / hess).clamp(-w[k], w[k]);
             biggest = biggest.max((new - off[k]).abs());
             off[k] = new;
         }
@@ -271,7 +273,7 @@ mod tests {
     fn minimum_curvature_line_is_inside_and_straighter() {
         let track = apex_park();
         let w = 3.8;
-        let line = RacingLine::minimum_curvature(&track, w);
+        let line = RacingLine::minimum_curvature(&track, 5.0 - w); // 10 m wide: inset 1.2 m
         let centre = RacingLine::centreline(&track);
         let max_off = line.offsets.iter().fold(0.0f64, |a, o| a.max(o.abs()));
         let at_edge = line.offsets.iter().filter(|o| o.abs() > w - 0.01).count();
@@ -305,7 +307,7 @@ mod tests {
     fn solver_reaches_a_constrained_minimum() {
         let track = apex_park();
         let w = 3.8;
-        let line = RacingLine::minimum_curvature(&track, w);
+        let line = RacingLine::minimum_curvature(&track, 5.0 - w); // 10 m wide: inset 1.2 m
         let st = track.stations();
         let (centre, left): (Vec<Vec3>, Vec<Vec3>) = st.iter().map(|s| (s.centre, s.left)).unzip();
         let objective = |off: &[f64]| {
@@ -336,7 +338,7 @@ mod tests {
     #[test]
     fn speed_profile_respects_grip_and_braking() {
         let track = apex_park();
-        let line = RacingLine::minimum_curvature(&track, 3.8);
+        let line = RacingLine::minimum_curvature(&track, 1.2);
         let g = grip(1.0);
         let prof = line.speed_profile(&g, |v| 80e3 / (500.0 * v.max(1.0)), |v| 0.5 * 1.2 * 0.55 * v * v / 500.0);
         let n = prof.speed.len();

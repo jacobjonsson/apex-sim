@@ -736,7 +736,35 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       standing water and aquaplaning; water cooling the tires; a robot that
       can lap a fully wet track (traction, threshold braking); rendering a
       wet track
-- [ ] First track from public LiDAR data
+- [x] First track from public LiDAR data: Brands Hatch Indy
+      (`data/tracks/brands_hatch_indy.toml`, `tools/track-import`). Inputs:
+      the Environment Agency's LIDAR Composite DTM 2022 at 1 m (a
+      2.1 x 2.0 km GeoTIFF cut from its WCS, OGL) and OpenStreetMap
+      (`highway=raceway` ways of the lap, `landuse=grass` edges; ODbL), in
+      git-ignored `data/raw/`. The importer projects the outline to the
+      National Grid (Helmert + transverse Mercator, ~3-5 m; checked against
+      the OS worked example), smooths it, moves it onto the middle of the
+      mapped grass edges (up to 3 m) and takes the width from them (median
+      11.3 m where both are mapped, 34 % of the lap; interpolated and
+      smoothed elsewhere), fits a plane across the asphalt in the LiDAR at
+      every metre for height and bank, and writes knots every 4 m plus a
+      2 m heightmap (1.17 x 1.02 km, i16 cm, 0.6 MB) faded to its lowest
+      point at the border. Track crate: a width per point (the edges,
+      kerbs, track limits and the robot's racing-line band follow it) and
+      `[heightmap]` terrain. Result: 1932 m (official 1944 m), 23.7 m of
+      elevation (the 16 m drop through Paddock Hill, steepest 16.8 %,
+      the climb to Druids), bank -3 .. +7.5 deg, 10.2-13.7 m wide. Robot:
+      3/3 valid laps at 1.0 g (1:02.31 standing, 0:59.35 flying); at the
+      default 1.1 g it can run wide over the Paddock Hill crest (the speed
+      profile ignores grade). Apex Park unchanged (0:59.830). Preview
+      239 fps
+- [ ] Imported tracks, next: the robot's speed profile with grade and
+      crests (Paddock Hill); kerbs where the real ones are (OSM or the
+      LiDAR) instead of by curvature; crown and camber across the track
+      (a cross-section, not one plane); the start/finish line and sectors
+      from the real timing lines (now estimated); the exact OSTN15 datum
+      shift; finer surface detail from the LiDAR point cloud; run-off,
+      gravel and barriers from the map; drive it on the rig
 
 ## Phase 5: Advanced tires
 - [x] Tire temperatures and pressure, first slice (N3, `apex_tire::thermal`,

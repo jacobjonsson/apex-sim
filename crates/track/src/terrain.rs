@@ -23,10 +23,14 @@
 //! The track mesh's outer verge nodes are then set to the terrain height
 //! under them, so the verge slopes from the flat grass to this surface
 //! instead of to z = 0, and the two meet without a step.
+//!
+//! A track can instead bring measured ground ([`Terrain::from_heightmap`],
+//! `[heightmap]` in the track file): the same bicubic grid at the file's
+//! spacing, its outermost samples zero so it meets the z = 0 plane beyond.
 
 use apex_core::math::Vec3;
 
-/// Grid spacing [m].
+/// Grid spacing of the blended terrain [m].
 const CELL: f64 = 4.0;
 /// Shepard softening length [m]: how far the blend reaches before the
 /// nearest sample stops dominating.
@@ -40,6 +44,8 @@ const FLAT: f64 = 260.0;
 #[derive(Debug, Clone, Default)]
 pub struct Terrain {
     origin: (f64, f64),
+    /// Grid spacing [m].
+    cell: f64,
     dims: (usize, usize),
     z: Vec<f64>,
 }
@@ -82,7 +88,26 @@ impl Terrain {
                 z[iy * dims.0 + ix] = t * t * (3.0 - 2.0 * t) * swz / sw;
             }
         }
-        Self { origin, dims, z }
+        Self { origin, cell: CELL, dims, z }
+    }
+
+    /// Measured ground from a heightmap file's bytes (see
+    /// [`crate::HeightmapDefinition`]). The outermost samples must be zero
+    /// (the ground beyond the grid is the z = 0 plane).
+    pub fn from_heightmap(def: &crate::HeightmapDefinition, bytes: &[u8]) -> Result<Self, String> {
+        let (cols, rows) = (def.cols, def.rows);
+        if cols < 4 || rows < 4 || def.cell.is_nan() || def.cell <= 0.0 || def.scale.is_nan() || def.scale <= 0.0 {
+            return Err(format!("heightmap {}: needs at least 4 x 4 samples, cell > 0 and scale > 0", def.file));
+        }
+        if bytes.len() != 2 * cols * rows {
+            return Err(format!("heightmap {}: {} bytes, expected {} ({cols} x {rows} i16)", def.file, bytes.len(), 2 * cols * rows));
+        }
+        let z: Vec<f64> = bytes.chunks_exact(2).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) * def.scale).collect();
+        let border = (0..cols).flat_map(|x| [x, (rows - 1) * cols + x]).chain((0..rows).flat_map(|y| [y * cols, y * cols + cols - 1]));
+        if let Some(k) = border.into_iter().find(|&k| z[k] != 0.0) {
+            return Err(format!("heightmap {}: border sample ({}, {}) is {} m, must be 0", def.file, k % cols, k / cols, z[k]));
+        }
+        Ok(Self { origin: (def.origin[0], def.origin[1]), cell: def.cell, dims: (cols, rows), z })
     }
 
     fn node(&self, ix: isize, iy: isize) -> f64 {
@@ -96,8 +121,8 @@ impl Terrain {
         if self.z.is_empty() {
             return (0.0, 0.0, 0.0);
         }
-        let gx = (x - self.origin.0) / CELL;
-        let gy = (y - self.origin.1) / CELL;
+        let gx = (x - self.origin.0) / self.cell;
+        let gy = (y - self.origin.1) / self.cell;
         if gx < 0.0 || gy < 0.0 || gx >= (self.dims.0 - 1) as f64 || gy >= (self.dims.1 - 1) as f64 {
             return (0.0, 0.0, 0.0); // the border rows are zero
         }
@@ -114,7 +139,7 @@ impl Terrain {
                 hy += da * b * z;
             }
         }
-        (h, hx / CELL, hy / CELL)
+        (h, hx / self.cell, hy / self.cell)
     }
 
     pub fn height(&self, x: f64, y: f64) -> f64 {
@@ -129,7 +154,7 @@ impl Terrain {
 
     /// Grid layout for rendering: (columns, rows, origin, spacing).
     pub(crate) fn grid(&self) -> (usize, usize, (f64, f64), f64) {
-        (self.dims.0, self.dims.1, self.origin, CELL)
+        (self.dims.0, self.dims.1, self.origin, self.cell)
     }
 
     pub(crate) fn node_height(&self, ix: usize, iy: usize) -> f64 {
@@ -153,7 +178,7 @@ impl Terrain {
         for iy in 0..self.dims.1.saturating_sub(1) {
             for ix in 0..self.dims.0.saturating_sub(1) {
                 for (fx, fy) in [(0.0, 0.0), (0.5, 0.5)] {
-                    let (x, y) = (self.origin.0 + (ix as f64 + fx) * CELL, self.origin.1 + (iy as f64 + fy) * CELL);
+                    let (x, y) = (self.origin.0 + (ix as f64 + fx) * self.cell, self.origin.1 + (iy as f64 + fy) * self.cell);
                     if !include(x, y) {
                         continue;
                     }

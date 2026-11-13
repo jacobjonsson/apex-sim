@@ -1248,8 +1248,8 @@ mod app {
         println!("  {}", surface_text(track));
         match pilot.plan() {
             Some(plan) => println!(
-                "  racing line: minimum curvature within {:.2} m of the centreline, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
-                plan.half_width,
+                "  racing line: minimum curvature with the line {:.2} m inside the track edge, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
+                plan.inset,
                 plan.line.length,
                 format_lap(plan.predicted_lap()),
                 format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),

@@ -25,6 +25,8 @@ simulator in Rust. Start with [README.md](README.md) for the crate layout.
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
+  - `track-import`: rebuilds an imported track from the files in
+    `data/raw/` (downloading new source data needs the user's OK)
 - **`unsafe` only in `crates/platform` and `crates/render`.** The workspace
   denies `unsafe_code`; only those two FFI crates opt back in. Keep their
   unsafe surface small. Put everything else in safe code.

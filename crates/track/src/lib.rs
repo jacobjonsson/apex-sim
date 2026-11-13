@@ -78,10 +78,35 @@ pub struct TrackDefinition {
     /// Painted-line grip and wetness (`[surface]`, after `points`).
     #[serde(default)]
     pub surface: SurfaceConditions,
+    /// Measured ground around the track (`[heightmap]`), in place of the
+    /// terrain blended from the track edges. Needs [`Track::load`], which
+    /// knows where the file is.
+    #[serde(default)]
+    pub heightmap: Option<HeightmapDefinition>,
     /// Closed centreline through these points, in driving order:
-    /// [x, y, z] or [x, y, z, bank_deg] (bank: positive raises the left
-    /// edge). The first point is the start/finish line.
+    /// [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width] (bank:
+    /// positive raises the left edge; width: the asphalt width there,
+    /// default `width`). The first point is the start/finish line.
     pub points: Vec<Vec<f64>>,
+}
+
+/// A heightfield file next to the track file: little-endian `i16` heights,
+/// row by row from the south-west corner (x east, then y north), height =
+/// `value * scale` [m] in the track's own frame.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeightmapDefinition {
+    /// File name, relative to the track file's directory.
+    pub file: String,
+    /// Position of the first sample (south-west corner) [m].
+    pub origin: [f64; 2],
+    /// Sample spacing [m].
+    pub cell: f64,
+    pub cols: usize,
+    pub rows: usize,
+    /// Metres per stored unit.
+    #[serde(default = "defaults::heightmap_scale")]
+    pub scale: f64,
 }
 
 mod defaults {
@@ -105,6 +130,9 @@ mod defaults {
     }
     pub fn terrain() -> bool {
         true
+    }
+    pub fn heightmap_scale() -> f64 {
+        0.01
     }
 }
 
@@ -229,6 +257,8 @@ const VERGE_FLAT: f64 = 3.0;
 /// Render-only: terrain vertices under the track mesh are drawn this far
 /// below it (and below the terrain), so the terrain never shows through [m].
 const TERRAIN_UNDER_TRACK: f64 = 0.15;
+/// Render-only: terrain finer than this is drawn at about this spacing [m].
+const RENDER_TERRAIN_CELL: f64 = 4.0;
 /// Terrain colour (matches the outer verge strip).
 const TERRAIN_COLOR: [f32; 3] = [0.035, 0.09, 0.02];
 /// Kerb stripe length [m].
@@ -270,6 +300,9 @@ pub struct Station {
     pub bank: f64,
     /// Horizontal curvature [1/m], positive = bending left.
     pub curvature: f64,
+    /// Half the asphalt width here [m]: the track edge (the limit) is this
+    /// far either side of the centreline.
+    pub half_width: f64,
 }
 
 /// A vertex of the render mesh.
@@ -348,18 +381,42 @@ pub struct VergeSlope {
 const RING: usize = 12;
 
 impl Track {
+    /// Load `file` (relative to `data_dir`) and its heightmap, if any.
     pub fn load(data_dir: &Path, file: &str) -> Result<Self, TrackError> {
-        let text = std::fs::read_to_string(data_dir.join(file)).map_err(TrackError::Io)?;
-        Self::from_toml_str(&text)
+        let path = data_dir.join(file);
+        let text = std::fs::read_to_string(&path).map_err(TrackError::Io)?;
+        let def: TrackDefinition = toml::from_str(&text).map_err(TrackError::Parse)?;
+        let terrain = match &def.heightmap {
+            Some(h) => {
+                let dir = path.parent().unwrap_or(Path::new("."));
+                let bytes = std::fs::read(dir.join(&h.file)).map_err(TrackError::Io)?;
+                Some(Terrain::from_heightmap(h, &bytes).map_err(TrackError::Invalid)?)
+            }
+            None => None,
+        };
+        Self::build_with_terrain(def, terrain)
     }
 
+    /// A track from TOML text. A `[heightmap]` needs [`Track::load`].
     pub fn from_toml_str(text: &str) -> Result<Self, TrackError> {
         let def: TrackDefinition = toml::from_str(text).map_err(TrackError::Parse)?;
         Self::build(def)
     }
 
+    /// A track from its definition. A `[heightmap]` needs [`Track::load`]
+    /// (or [`Track::build_with_terrain`]).
     pub fn build(def: TrackDefinition) -> Result<Self, TrackError> {
+        Self::build_with_terrain(def, None)
+    }
+
+    /// A track from its definition, with `terrain` (measured ground, from
+    /// the definition's `[heightmap]`) in place of the terrain blended from
+    /// the track edges.
+    pub fn build_with_terrain(def: TrackDefinition, terrain: Option<Terrain>) -> Result<Self, TrackError> {
         let invalid = |m: String| Err(TrackError::Invalid(m));
+        if def.heightmap.is_some() && terrain.is_none() {
+            return invalid("[heightmap]: load the track with Track::load (the heightmap file is next to it)".into());
+        }
         if def.points.len() < 4 {
             return invalid("a track needs at least 4 points".into());
         }
@@ -369,9 +426,10 @@ impl Track {
         let mut knots: Vec<Knot> = Vec::with_capacity(def.points.len());
         for (i, p) in def.points.iter().enumerate() {
             match p.as_slice() {
-                [x, y, z] => knots.push([*x, *y, *z, 0.0]),
-                [x, y, z, bank] => knots.push([*x, *y, *z, bank.to_radians()]),
-                _ => return invalid(format!("point {i}: expected [x, y, z] or [x, y, z, bank_deg]")),
+                [x, y, z] => knots.push([*x, *y, *z, 0.0, def.width]),
+                [x, y, z, bank] => knots.push([*x, *y, *z, bank.to_radians(), def.width]),
+                [x, y, z, bank, width] if *width > 2.0 * LINE_WIDTH => knots.push([*x, *y, *z, bank.to_radians(), *width]),
+                _ => return invalid(format!("point {i}: expected [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width > 0.4]")),
             }
         }
         let (samples, length) = spline::resample_closed(&knots, def.spacing);
@@ -397,7 +455,7 @@ impl Track {
             .map(|(i, k)| {
                 let tangent = (at(i + 1) - at(i + n - 1)).try_normalize().unwrap_or(Vec3::X);
                 let left = Vec3::new(-tangent.y, tangent.x, 0.0).try_normalize().unwrap_or(Vec3::Y);
-                Station { s: i as f64 * ds, centre: at(i), tangent, left, bank: k[3], curvature: 0.0 }
+                Station { s: i as f64 * ds, centre: at(i), tangent, left, bank: k[3], curvature: 0.0, half_width: 0.5 * k[4] }
             })
             .collect();
         let headings: Vec<f64> = stations.iter().map(|st| st.tangent.y.atan2(st.tangent.x)).collect();
@@ -445,7 +503,8 @@ impl Track {
 
         // Inner limit: the tightest curvature within the cross-section's
         // reach along the track, on the side the track bends towards.
-        let outer = 0.5 * def.width + def.kerb_width + def.verge_width;
+        let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
+        let outer = widest + def.kerb_width + def.verge_width;
         let span = (outer / ds).ceil() as isize;
         let mut inner_limit = vec![[f64::INFINITY; 2]; n];
         for i in 0..n as isize {
@@ -459,33 +518,26 @@ impl Track {
             }
         }
 
-        let half = 0.5 * def.width;
-        let kerb_end = half + def.kerb_width;
         for (i, lim) in inner_limit.iter().enumerate() {
             let tight = lim[0].min(lim[1]);
-            if tight < kerb_end {
+            if tight < stations[i].half_width + def.kerb_width {
                 return invalid(format!(
                     "bend at s = {:.0} m is too tight: radius ~{:.1} m for a {:.1} m wide track",
                     stations[i].s,
                     tight / INNER_LIMIT,
-                    def.width
+                    2.0 * stations[i].half_width
                 ));
             }
         }
 
         // Cross-section nodes.
-        let offsets = [
-            half - LINE_WIDTH,
-            half,
-            half + KERB_RAMP,
-            kerb_end,
-            kerb_end + VERGE_FLAT,
-            half + def.kerb_width + def.verge_width,
-        ];
         let mut nodes = Vec::with_capacity((n + 1) * RING);
         for i in 0..=n {
             let st = stations[i % n];
             let s = if i == n { length } else { st.s };
+            let half = st.half_width;
+            let kerb_end = half + def.kerb_width;
+            let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + VERGE_FLAT, kerb_end + def.verge_width];
             let banked_left = st.left * st.bank.cos() + Vec3::Z * st.bank.sin();
             let raise = kerb_height[i % n];
             let mut ring = [Vec3::ZERO; RING];
@@ -511,7 +563,9 @@ impl Track {
 
         // Terrain from the grass heights at the ends of the flat verges
         // (every ~2 m), then the outer verge edge sits on it.
-        let terrain = if def.terrain {
+        let terrain = if let Some(measured) = terrain {
+            measured
+        } else if def.terrain {
             let stride = (2.0 / ds).round().max(1.0) as usize;
             let samples: Vec<Vec3> =
                 (0..n).step_by(stride).flat_map(|i| [nodes[i * RING + 1].position, nodes[i * RING + RING - 2].position]).collect();
@@ -620,11 +674,16 @@ impl Track {
         self.sector_starts
     }
 
-    /// Track limits: the track edge's distance from the centreline [m]. The
-    /// painted edge line is inside it, so it counts as track; kerbs and
-    /// grass are beyond it.
-    pub fn edge_offset(&self) -> f64 {
-        0.5 * self.definition.width
+    /// Track limits at station `index` (a [`Location::index`]): the track
+    /// edge's distance from the centreline [m]. The painted edge line is
+    /// inside it, so it counts as track; kerbs and grass are beyond it.
+    pub fn edge_offset_at(&self, index: usize) -> f64 {
+        self.stations[index % self.stations.len()].half_width
+    }
+
+    /// Narrowest and widest edge offsets round the lap [m].
+    pub fn edge_offset_range(&self) -> (f64, f64) {
+        self.stations.iter().fold((f64::MAX, 0.0), |(lo, hi), st| (lo.min(st.half_width), hi.max(st.half_width)))
     }
 
     pub fn stations(&self) -> &[Station] {
@@ -759,11 +818,14 @@ impl Track {
         if cols < 2 || rows < 2 {
             return;
         }
+        // A fine (measured) grid is drawn at every k-th sample, ~4 m apart.
+        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
         let raised = |ix: usize, iy: usize| self.terrain.node_height(ix, iy).abs() > 1e-4;
         let mut index = vec![u32::MAX; cols * rows];
-        for iy in 0..rows - 1 {
-            for ix in 0..cols - 1 {
-                let corners = [(ix, iy), (ix + 1, iy), (ix + 1, iy + 1), (ix, iy + 1)];
+        for iy in (0..rows - 1).step_by(k) {
+            for ix in (0..cols - 1).step_by(k) {
+                let (x1, y1) = ((ix + k).min(cols - 1), (iy + k).min(rows - 1));
+                let corners = [(ix, iy), (x1, iy), (x1, y1), (ix, y1)];
                 if !corners.iter().any(|&(x, y)| raised(x, y)) {
                     continue;
                 }
@@ -1268,6 +1330,98 @@ mod tests {
             t.triangles.len()
         );
         assert!(1.0 / tightest > 12.0);
+    }
+
+    /// A width per point: the edges (and so the track limits, the edge
+    /// lines and the kerbs) follow it, interpolated along the spline.
+    #[test]
+    fn per_point_width_sets_the_edges() {
+        let text = OVAL.replace(
+            "points = [[0, 0, 0], [100, 0, 0], [200, 0, 0],",
+            "points = [[0, 0, 0, 0, 8], [100, 0, 0, 0, 8], [200, 0, 0, 0, 14],",
+        );
+        let t = Track::from_toml_str(&text).unwrap();
+        // (The spline overshoots a little next to the sudden step.)
+        let (narrow, wide) = t.edge_offset_range();
+        assert!((3.5..=4.0 + 1e-9).contains(&narrow) && (7.0 - 1e-9..7.5).contains(&wide), "{narrow} {wide}");
+        let at = |x: f64| t.locate(Vec3::new(x, 0.0, 0.0), None);
+        // Points without a width take the track's (10 m).
+        assert!((t.edge_offset_at(t.locate(Vec3::new(100.0, 120.0, 0.0), None).index) - 5.0).abs() < 0.05);
+        assert!((t.edge_offset_at(at(100.0).index) - 4.0).abs() < 0.05);
+        assert!((t.edge_offset_at(at(200.0).index) - 7.0).abs() < 0.05);
+        // Between, the spline blends the widths.
+        let mid = t.edge_offset_at(at(150.0).index);
+        assert!(mid > 4.2 && mid < 6.8, "{mid}");
+        // 5 m right of the centreline: grass where 8 m wide, asphalt where 14.
+        assert_eq!(t.material_at(Vec3::new(100.0, -5.0, 0.0)), Material::Grass);
+        assert_eq!(t.material_at(Vec3::new(200.0, -5.0, 0.0)), Material::Asphalt);
+        // The edge line is the outer 0.2 m of each station's own width.
+        let st = t.stations()[at(200.0).index];
+        assert_eq!(t.material_at(st.centre - st.left * (st.half_width - 0.1)), Material::Line);
+        assert_eq!(t.material_at(st.centre - st.left * (st.half_width - 0.3)), Material::Asphalt);
+        // A width must leave room for the edge lines.
+        assert!(Track::from_toml_str(&OVAL.replace("[0, 0, 0],", "[0, 0, 0, 0, 0.3],")).is_err());
+    }
+
+    fn heightmap_def(cols: usize, rows: usize) -> HeightmapDefinition {
+        HeightmapDefinition { file: "test.height".into(), origin: [-100.0, -50.0], cell: 2.0, cols, rows, scale: 0.01 }
+    }
+
+    /// Measured ground: a heightmap with a 1 m (100 cm) plateau inside a
+    /// zero border is the terrain off the track; a bad file is refused, and
+    /// so is a `[heightmap]` without its file.
+    #[test]
+    fn heightmap_terrain_is_measured_ground() {
+        let (cols, rows) = (200, 120);
+        let bytes: Vec<u8> = (0..rows)
+            .flat_map(|y| (0..cols).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let inside = x > 3 && y > 3 && x < cols - 4 && y < rows - 4;
+                i16::from(inside).wrapping_mul(100).to_le_bytes()
+            })
+            .collect();
+        let terrain = Terrain::from_heightmap(&heightmap_def(cols, rows), &bytes).unwrap();
+        assert!((terrain.height(100.0, 60.0) - 1.0).abs() < 1e-9);
+        assert_eq!(terrain.height(-500.0, 0.0), 0.0);
+        let mut def: TrackDefinition = toml::from_str(OVAL).unwrap();
+        def.heightmap = Some(heightmap_def(cols, rows));
+        assert!(Track::build(def.clone()).is_err(), "a heightmap needs its file");
+        let t = Track::build_with_terrain(def, Some(terrain)).unwrap();
+        // The oval's infield, clear of its verges.
+        let ground = t.contact(Vec3::new(100.0, 60.0, 5.0));
+        assert_eq!(ground.properties, Material::Grass.properties());
+        assert!((ground.point.z - 1.0).abs() < 1e-9, "{ground:?}");
+        // The verge's outer edge sits on the measured ground.
+        assert!(t.verge_edge_step() < 0.05, "{}", t.verge_edge_step());
+        assert!(Terrain::from_heightmap(&heightmap_def(cols, rows), &bytes[2..]).unwrap_err().contains("bytes"));
+        let mut raised = bytes.clone();
+        raised[0] = 1;
+        assert!(Terrain::from_heightmap(&heightmap_def(cols, rows), &raised).unwrap_err().contains("border"));
+    }
+
+    /// The imported Brands Hatch Indy circuit (tools/track-import): its
+    /// heightmap loads, the lap is about the real 1.94 km, the asphalt never
+    /// meets another part of the lap, the centreline is asphalt at its own
+    /// height, the measured elevation change is ~24 m and the ground is on
+    /// or above the z = 0 plane.
+    #[test]
+    fn brands_hatch_is_sound() {
+        let t = Track::load(&data(), "tracks/brands_hatch_indy.toml").expect("track loads");
+        assert!((t.length() - 1944.0).abs() < 25.0, "{} m", t.length());
+        let (narrow, wide) = t.edge_offset_range();
+        assert!(narrow > 4.5 && wide < 7.5, "{narrow} .. {wide}");
+        let crossings = t.close_approaches(2.0 * (wide + t.definition.kerb_width) + 4.0);
+        assert!(crossings.is_empty(), "track overlaps itself: {crossings:?}");
+        // (Station 0 is the painted start/finish line.)
+        for st in t.stations().iter().skip(3).step_by(7) {
+            let c = t.contact(st.centre + Vec3::Z * 0.3);
+            assert_eq!(c.properties, Material::Asphalt.properties(), "s = {}", st.s);
+            assert!((c.point.z - st.centre.z).abs() < 0.02, "s = {}: {} vs {}", st.s, c.point.z, st.centre.z);
+        }
+        let (lo, hi) = t.stations().iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
+        assert!((hi - lo - 24.0).abs() < 3.0, "elevation {lo:.1} .. {hi:.1} m");
+        assert!(t.terrain().range().0 >= 0.0);
+        assert!(t.verge_edge_step() < 0.05, "{}", t.verge_edge_step());
     }
 }
 

@@ -1,3 +1,6 @@
 /target
 /out
 /config/controls.toml
+
+# Raw downloaded source data (LiDAR, OpenStreetMap): large, and fetched again by the track tools
+/data/raw

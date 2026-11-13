@@ -126,7 +126,7 @@ pub fn anchor(track: Option<&Track>) -> Transform {
     match track {
         Some(t) => {
             let st = t.stations()[0];
-            let p = st.centre + st.left * (t.edge_offset() + 7.0);
+            let p = st.centre + st.left * (st.half_width + 7.0);
             let ground = t.terrain().height(p.x, p.y).max(st.centre.z);
             let yaw = st.tangent.y.atan2(st.tangent.x);
             Transform::new(Vec3::new(p.x, p.y, ground + PLINTH_HEIGHT), Quat::from_axis_angle(Vec3::Z, yaw))

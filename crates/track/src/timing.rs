@@ -260,7 +260,7 @@ impl LapTimer {
         if let Some(w) = wheels {
             for (i, (&p, &tread)) in w.points.iter().zip(&w.tread_widths).enumerate() {
                 let at = track.locate(p, Some(loc.index));
-                self.limits.beyond[i] = at.offset.abs() - 0.5 * tread - track.edge_offset();
+                self.limits.beyond[i] = at.offset.abs() - 0.5 * tread - track.edge_offset_at(at.index);
             }
             if !self.limits.all_off() {
                 self.off_counted = false;
@@ -459,8 +459,9 @@ mod tests {
     #[test]
     fn track_limits_need_all_four_tires_off() {
         let t = oval();
-        let edge = t.edge_offset();
+        let edge = t.edge_offset_at(t.locate(at(&t, 50.0, 0.0), None).index);
         assert_eq!(edge, 5.0);
+        assert_eq!(t.edge_offset_range(), (5.0, 5.0));
         let mut timer = LapTimer::new();
         let s = 50.0; // on the bottom straight
         let check = |timer: &mut LapTimer, offset: f64, tread: f64| {

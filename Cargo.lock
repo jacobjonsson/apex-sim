@@ -119,6 +119,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-track-import"
+version = "0.1.0"
+dependencies = [
+ "apex-track",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "apex-track-info"
 version = "0.1.0"
 dependencies = [

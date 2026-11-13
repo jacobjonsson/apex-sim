@@ -4,8 +4,9 @@
 //! between control points, unlike uniform Catmull-Rom, so a hand-placed
 //! centreline stays well-behaved.
 
-/// A control point: x, y, z [m] and bank [rad]. Only xyz set the spacing.
-pub type Knot = [f64; 4];
+/// A control point: x, y, z [m], bank [rad] and asphalt width [m]. Only
+/// xyz set the spacing.
+pub type Knot = [f64; 5];
 
 fn dist(a: &Knot, b: &Knot) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
@@ -75,7 +76,7 @@ mod tests {
         let knots: Vec<Knot> = (0..12)
             .map(|i| {
                 let a = TAU * f64::from(i) / 12.0;
-                [r * a.cos(), r * a.sin(), 0.0, 0.0]
+                [r * a.cos(), r * a.sin(), 0.0, 0.0, 10.0]
             })
             .collect();
         let (samples, length) = resample_closed(&knots, 1.0);

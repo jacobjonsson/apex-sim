@@ -1,0 +1,429 @@
+//! From an outline and LiDAR terrain to a track: centreline, width,
+//! elevation, banking and the ground around it.
+//!
+//! 1. **Outline:** the OpenStreetMap ways in driving order, projected to
+//!    the National Grid, resampled every metre and smoothed (Gaussian,
+//!    sigma 5 m) to take the corners off the mapped polyline.
+//! 2. **Edges:** rays left and right from every station to the nearest
+//!    mapped grass edge 3-9 m away. Where both sides are found, the width
+//!    is their sum and the centre is shifted to their middle; where one is,
+//!    the centre is placed half the typical width from it. Both are
+//!    interpolated over the gaps, smoothed over 15 m and limited (shift
+//!    3 m), which also absorbs most of the few metres of datum-shift error.
+//! 3. **Surface:** at every station a plane is fitted to the LiDAR heights
+//!    across the asphalt (0.6 m in from each edge, 1 m either side along
+//!    the track, 0.5 m apart): its height on the centreline is the track
+//!    height, its cross slope the bank. Heights are smoothed with sigma
+//!    3 m and banks with 8 m: the 1 m composite is accurate to ~0.15 m,
+//!    so shorter features are noise (the track file adds its own fine
+//!    roughness).
+//! 4. **Knots** every 4 m: [x, y, z, bank, width] in a frame with its
+//!    horizontal origin on the start/finish line (x east, y north) and z
+//!    up from the lowest ground in the heightmap.
+//! 5. **Ground:** the LiDAR resampled every 2 m over the track's extent
+//!    plus a margin, faded down to that lowest height (z = 0) over the
+//!    outermost 150 m so it meets the flat world beyond. Measuring from the
+//!    lowest ground keeps all of it on or above the renderer's z = 0
+//!    ground plane, which would otherwise hide whatever lies below it.
+
+use crate::geotiff::Raster;
+
+/// What the importer needs besides the data files.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Start/finish line: the station nearest this grid point.
+    pub start: (f64, f64),
+    /// Ground margin around the track's extent [m].
+    pub margin: f64,
+    /// Ground grid spacing [m].
+    pub cell: f64,
+}
+
+/// Station spacing [m].
+const DS: f64 = 1.0;
+/// Outline smoothing [m] (Gaussian sigma).
+const OUTLINE_SIGMA: f64 = 5.0;
+/// A grass edge counts between these distances from the outline [m].
+const EDGE_MIN: f64 = 3.0;
+const EDGE_MAX: f64 = 9.0;
+/// Width and centre-shift smoothing [m].
+const EDGE_SIGMA: f64 = 15.0;
+/// Largest centre shift [m].
+const SHIFT_LIMIT: f64 = 3.0;
+/// Widths are kept within this much of the typical width [m].
+const WIDTH_BELOW: f64 = 1.5;
+const WIDTH_ABOVE: f64 = 3.5;
+/// Final centreline smoothing [m].
+const CENTRE_SIGMA: f64 = 4.0;
+/// The surface fit stays this far inside the edges [m].
+const FIT_INSET: f64 = 0.6;
+/// Height and bank smoothing [m].
+const HEIGHT_SIGMA: f64 = 3.0;
+const BANK_SIGMA: f64 = 8.0;
+/// One knot every this many stations.
+const KNOT_EVERY: usize = 4;
+/// Ground fades to z = 0 over this distance inside its border [m].
+const FADE: f64 = 150.0;
+/// Heightmap resolution [m per stored unit].
+pub const HEIGHT_SCALE: f64 = 0.01;
+
+type P = (f64, f64);
+
+/// The result: the track's knots, the ground and a report.
+#[derive(Debug, Clone)]
+pub struct Built {
+    /// [x, y, z, bank_deg, width] in the local frame.
+    pub knots: Vec<[f64; 5]>,
+    /// Typical asphalt width [m] (median where both edges are mapped).
+    pub width: f64,
+    /// Local frame origin: grid easting, northing and height [m].
+    pub origin: (f64, f64, f64),
+    pub heightmap: Heightmap,
+    pub report: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Heightmap {
+    /// South-west sample, local frame [m].
+    pub origin: (f64, f64),
+    pub cell: f64,
+    pub cols: usize,
+    pub rows: usize,
+    /// Row by row from the south-west, in units of [`HEIGHT_SCALE`].
+    pub z: Vec<i16>,
+}
+
+impl Heightmap {
+    pub fn bytes(&self) -> Vec<u8> {
+        self.z.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings) -> Result<Built, String> {
+    let mut report = Vec::new();
+    let raw_length: f64 = (0..outline.len()).map(|i| dist(outline[i], outline[(i + 1) % outline.len()])).sum();
+
+    // 1. Outline.
+    let pts = resample(&smooth_points(&resample(outline, DS), OUTLINE_SIGMA / DS), DS);
+    let n = pts.len();
+    let lefts = left_normals(&pts);
+
+    // 2. Edges.
+    let hits: Vec<[Option<f64>; 2]> = (0..n)
+        .map(|i| {
+            let (l, p) = (lefts[i], pts[i]);
+            [nearest_edge(p, l, edges), nearest_edge(p, (-l.0, -l.1), edges)]
+        })
+        .collect();
+    let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
+    both.sort_by(f64::total_cmp);
+    let (left_only, right_only) = (hits.iter().filter(|h| h[0].is_some() && h[1].is_none()).count(), hits.iter().filter(|h| h[0].is_none() && h[1].is_some()).count());
+    let typical = if both.len() >= n / 10 { both[both.len() / 2] } else { return Err(format!("only {} of {n} stations have mapped edges on both sides", both.len())) };
+    report.push(format!(
+        "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %; width there {:.1} / {:.1} / {:.1} m (10/50/90 %)",
+        100.0 * both.len() as f64 / n as f64,
+        100.0 * (left_only + right_only) as f64 / n as f64,
+        both[both.len() / 10],
+        typical,
+        both[both.len() * 9 / 10]
+    ));
+    let width_raw: Vec<Option<f64>> = hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
+    let shift_raw: Vec<Option<f64>> = hits
+        .iter()
+        .map(|h| match *h {
+            [Some(l), Some(r)] => Some(0.5 * (l - r)),
+            [Some(l), None] => Some(l - 0.5 * typical),
+            [None, Some(r)] => Some(0.5 * typical - r),
+            [None, None] => None,
+        })
+        .collect();
+    let width: Vec<f64> = smooth_closed(&fill_gaps(&width_raw, typical), EDGE_SIGMA / DS)
+        .into_iter()
+        .map(|w| w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE))
+        .collect();
+    let shift: Vec<f64> = smooth_closed(&fill_gaps(&shift_raw, 0.0), EDGE_SIGMA / DS).into_iter().map(|c| c.clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+    let (s_lo, s_hi) = min_max(&shift);
+    report.push(format!("centre moved {s_lo:+.1} .. {s_hi:+.1} m (positive left) onto the middle of the asphalt"));
+
+    // Shifted centreline, resampled; width carried by fraction of the lap.
+    let moved: Vec<P> = (0..n).map(|i| (pts[i].0 + shift[i] * lefts[i].0, pts[i].1 + shift[i] * lefts[i].1)).collect();
+    let centre = resample(&smooth_points(&resample(&moved, DS), CENTRE_SIGMA / DS), DS);
+    let m = centre.len();
+    let width: Vec<f64> = (0..m).map(|j| interp_closed(&width, j as f64 * n as f64 / m as f64)).collect();
+    let lefts = left_normals(&centre);
+
+    // Start/finish line.
+    let start = (0..m).min_by(|&a, &b| dist(centre[a], settings.start).total_cmp(&dist(centre[b], settings.start))).unwrap_or(0);
+    report.push(format!("start/finish line {:.1} m from the requested point", dist(centre[start], settings.start)));
+    let rot = |v: &[f64]| -> Vec<f64> { (0..m).map(|j| v[(j + start) % m]).collect() };
+    let centre: Vec<P> = (0..m).map(|j| centre[(j + start) % m]).collect();
+    let lefts: Vec<P> = (0..m).map(|j| lefts[(j + start) % m]).collect();
+    let width = rot(&width);
+
+    // 3. Surface fit.
+    let mut height = Vec::with_capacity(m);
+    let mut slope = Vec::with_capacity(m);
+    let mut residual: f64 = 0.0;
+    for j in 0..m {
+        let (p, l, half) = (centre[j], lefts[j], 0.5 * width[j] - FIT_INSET);
+        let t = (l.1, -l.0); // forward
+        let steps = (half / 0.5).floor() as i32;
+        let (mut sum, mut sum_d, mut sum_dd, mut count) = (0.0, 0.0, 0.0, 0.0);
+        let mut samples = Vec::new();
+        for a in [-1.0, 0.0, 1.0] {
+            for k in -steps..=steps {
+                let d = 0.5 * f64::from(k);
+                let q = (p.0 + t.0 * a + l.0 * d, p.1 + t.1 * a + l.1 * d);
+                let z = dtm.sample(q.0, q.1).ok_or(format!("no LiDAR height at grid ({:.1}, {:.1})", q.0, q.1))?;
+                sum += z;
+                sum_d += d * z;
+                sum_dd += d * d;
+                count += 1.0;
+                samples.push((d, z));
+            }
+        }
+        let (z0, g) = (sum / count, sum_d / sum_dd.max(1e-9));
+        let rms = (samples.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / count).sqrt();
+        residual = residual.max(rms);
+        height.push(z0);
+        slope.push(g);
+    }
+    let height = smooth_closed(&height, HEIGHT_SIGMA / DS);
+    let bank: Vec<f64> = smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect();
+
+    // Ground box and its raw heights; the lowest is the frame's z = 0.
+    let (x_lo, x_hi) = min_max(&centre.iter().map(|p| p.0).collect::<Vec<_>>());
+    let (y_lo, y_hi) = min_max(&centre.iter().map(|p| p.1).collect::<Vec<_>>());
+    let cell = settings.cell;
+    let (e0, n0) = (((x_lo - settings.margin) / cell).floor() * cell, ((y_lo - settings.margin) / cell).floor() * cell);
+    let cols = ((x_hi + settings.margin - e0) / cell).ceil() as usize + 1;
+    let rows = ((y_hi + settings.margin - n0) / cell).ceil() as usize + 1;
+    let ground: Vec<Option<f64>> = (0..rows).flat_map(|iy| (0..cols).map(move |ix| (ix, iy))).map(|(ix, iy)| dtm.sample(e0 + ix as f64 * cell, n0 + iy as f64 * cell)).collect();
+    let datum = ground.iter().flatten().copied().fold(f64::MAX, f64::min);
+    if datum == f64::MAX {
+        return Err("no LiDAR heights under the ground box".into());
+    }
+    let origin = (centre[0].0, centre[0].1, datum);
+    let (z_lo, z_hi) = min_max(&height);
+    let (b_lo, b_hi) = min_max(&bank);
+    let (w_lo, w_hi) = min_max(&width);
+    let grade = (0..m).map(|j| (height[(j + 1) % m] - height[j]) / DS).fold(0.0f64, |a, g| a.max(g.abs()));
+    report.push(format!(
+        "elevation {:.1} .. {:.1} m from the start line ({:.1} m range), steepest grade {:.1} %; bank {b_lo:+.1} .. {b_hi:+.1} deg; width {w_lo:.1} .. {w_hi:.1} m; plane fit residual up to {:.0} mm",
+        z_lo - height[0],
+        z_hi - height[0],
+        z_hi - z_lo,
+        100.0 * grade,
+        1e3 * residual
+    ));
+
+    // 4. Knots.
+    let knots: Vec<[f64; 5]> = (0..m)
+        .step_by(KNOT_EVERY)
+        .map(|j| [centre[j].0 - origin.0, centre[j].1 - origin.1, height[j] - origin.2, bank[j], width[j]])
+        .collect();
+
+    // 5. Ground.
+    let mut z = Vec::with_capacity(cols * rows);
+    for (k, h) in ground.iter().enumerate() {
+        let (ix, iy) = (k % cols, k / cols);
+        let border = (ix.min(cols - 1 - ix) as f64).min(iy.min(rows - 1 - iy) as f64) * cell;
+        let t = (border / FADE).clamp(0.0, 1.0);
+        let v = (h.map_or(0.0, |h| h - datum) * t * t * (3.0 - 2.0 * t) / HEIGHT_SCALE).round();
+        z.push(v.clamp(0.0, f64::from(i16::MAX)) as i16);
+    }
+    let missing = ground.iter().filter(|h| h.is_none()).count();
+    if missing > 0 {
+        report.push(format!("ground: {missing} samples outside the LiDAR tile set to the lowest height"));
+    }
+    report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
+    let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
+    Ok(Built { knots, width: typical, origin, heightmap, report })
+}
+
+fn dist(a: P, b: P) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+fn min_max(v: &[f64]) -> (f64, f64) {
+    v.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)))
+}
+
+/// A closed polyline resampled `ds` apart (adjusted to a whole number).
+fn resample(poly: &[P], ds: f64) -> Vec<P> {
+    let n = poly.len();
+    let mut cumulative = vec![0.0; n + 1];
+    for i in 0..n {
+        cumulative[i + 1] = cumulative[i] + dist(poly[i], poly[(i + 1) % n]);
+    }
+    let length = cumulative[n];
+    let count = (length / ds).round().max(3.0) as usize;
+    let step = length / count as f64;
+    let mut out = Vec::with_capacity(count);
+    let mut i = 0;
+    for k in 0..count {
+        let s = k as f64 * step;
+        while cumulative[i + 1] < s {
+            i += 1;
+        }
+        let f = (s - cumulative[i]) / (cumulative[i + 1] - cumulative[i]).max(1e-12);
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        out.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+    }
+    out
+}
+
+/// Gaussian smoothing of a closed sequence, sigma in samples.
+fn smooth_closed(v: &[f64], sigma: f64) -> Vec<f64> {
+    let n = v.len() as isize;
+    let r = (3.0 * sigma).ceil() as isize;
+    let weights: Vec<f64> = (-r..=r).map(|k| (-0.5 * (k as f64 / sigma).powi(2)).exp()).collect();
+    let total: f64 = weights.iter().sum();
+    (0..n).map(|i| (-r..=r).zip(&weights).map(|(k, w)| w * v[(i + k).rem_euclid(n) as usize]).sum::<f64>() / total).collect()
+}
+
+fn smooth_points(p: &[P], sigma: f64) -> Vec<P> {
+    let x = smooth_closed(&p.iter().map(|q| q.0).collect::<Vec<_>>(), sigma);
+    let y = smooth_closed(&p.iter().map(|q| q.1).collect::<Vec<_>>(), sigma);
+    x.into_iter().zip(y).collect()
+}
+
+/// Unit normals to the left of the direction of travel (central
+/// differences 3 samples either side).
+fn left_normals(p: &[P]) -> Vec<P> {
+    let n = p.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (p[(i + n - 3) % n], p[(i + 3) % n]);
+            let (tx, ty) = (b.0 - a.0, b.1 - a.1);
+            let len = tx.hypot(ty).max(1e-12);
+            (-ty / len, tx / len)
+        })
+        .collect()
+}
+
+/// Nearest crossing of the ray `p + t dir` with any edge segment, if it is
+/// between `EDGE_MIN` and `EDGE_MAX`.
+fn nearest_edge(p: P, dir: P, edges: &[(P, P)]) -> Option<f64> {
+    let mut best = f64::MAX;
+    for &(a, b) in edges {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let den = dir.0 * ey - dir.1 * ex;
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let (wx, wy) = (a.0 - p.0, a.1 - p.1);
+        let t = (wx * ey - wy * ex) / den;
+        let u = (wx * dir.1 - wy * dir.0) / den;
+        if t > 0.0 && (0.0..=1.0).contains(&u) {
+            best = best.min(t);
+        }
+    }
+    (EDGE_MIN..=EDGE_MAX).contains(&best).then_some(best)
+}
+
+/// Linear interpolation over the gaps of a closed sequence (all `default`
+/// if nothing is known).
+fn fill_gaps(v: &[Option<f64>], default: f64) -> Vec<f64> {
+    let n = v.len();
+    let known: Vec<usize> = (0..n).filter(|&i| v[i].is_some()).collect();
+    if known.is_empty() {
+        return vec![default; n];
+    }
+    let mut out = vec![0.0; n];
+    for (k, &i) in known.iter().enumerate() {
+        let j = known[(k + 1) % known.len()];
+        let (a, b) = (v[i].unwrap_or(default), v[j].unwrap_or(default));
+        let gap = (j + n - i) % n;
+        let gap = if gap == 0 { n } else { gap };
+        for step in 0..gap {
+            out[(i + step) % n] = a + (b - a) * step as f64 / gap as f64;
+        }
+    }
+    out
+}
+
+/// Linear interpolation in a closed sequence at fractional index `u`.
+fn interp_closed(v: &[f64], u: f64) -> f64 {
+    let n = v.len();
+    let u = u.rem_euclid(n as f64);
+    let i = u.floor() as usize % n;
+    let f = u - u.floor();
+    v[i] * (1.0 - f) + v[(i + 1) % n] * f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    /// A raster of `f(x, y)` over [0, 400] x [0, 400] at 1 m.
+    fn raster(f: impl Fn(f64, f64) -> f64) -> Raster {
+        let (cols, rows) = (400, 400);
+        let data = (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r))).map(|(c, r)| f(c as f64 + 0.5, 400.0 - r as f64 - 0.5) as f32).collect();
+        Raster { cols, rows, origin: (0.0, 400.0), pixel: (1.0, 1.0), data, nodata: None, epsg: Some(27700) }
+    }
+
+    /// An anticlockwise circle of radius 100 round (200, 200).
+    fn circle(r: f64, k: usize) -> Vec<P> {
+        (0..k).map(|i| TAU * i as f64 / k as f64).map(|a| (200.0 + r * a.cos(), 200.0 + r * a.sin())).collect()
+    }
+
+    fn ring_edges(r: f64) -> Vec<(P, P)> {
+        let c = circle(r, 360);
+        (0..c.len()).map(|i| (c[i], c[(i + 1) % c.len()])).collect()
+    }
+
+    /// The outline drawn 2 m off the asphalt's middle (grass edges at radii
+    /// 93 and 105: 12 m wide, centre on radius 99) on a plane that rises
+    /// 5 % to the east: the centre moves onto the asphalt's middle, the
+    /// width is measured, heights follow the plane and the bank is its
+    /// cross slope.
+    #[test]
+    fn centre_width_height_and_bank_from_synthetic_data() {
+        let dtm = raster(|x, _| 100.0 + 0.05 * x);
+        let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0 };
+        let b = build(&circle(101.0, 64), &edges, &dtm, &settings).unwrap();
+        assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
+        // Start line on the east of the circle; z = 0 is the lowest ground,
+        // on the west border of the heightmap.
+        assert!((b.origin.0 - 299.0).abs() < 0.5 && (b.origin.1 - 200.0).abs() < 0.5, "{:?}", b.origin);
+        let west = b.heightmap.origin.0 + b.origin.0;
+        assert!((b.origin.2 - (100.0 + 0.05 * west)).abs() < 1e-6, "{:?} west {west}", b.origin);
+        assert!(b.heightmap.z.iter().all(|&v| v >= 0));
+        for k in &b.knots {
+            let (x, y) = (k[0] + b.origin.0 - 200.0, k[1] + b.origin.1 - 200.0);
+            let r = x.hypot(y);
+            assert!((r - 99.0).abs() < 0.3, "knot at radius {r}");
+            assert!((k[4] - 12.0).abs() < 0.2, "width {}", k[4]);
+            // Height of the plane at the knot.
+            assert!((k[2] + b.origin.2 - (100.0 + 0.05 * (x + 200.0))).abs() < 0.05, "z {} at x {x}", k[2]);
+            // Left is towards the centre (anticlockwise): the plane rises
+            // to the east, so the left edge is higher where the centre is
+            // east of the point (west side of the circle).
+            let expected = (-0.05 * x / r).atan().to_degrees();
+            assert!((k[3] - expected).abs() < 0.3, "bank {} vs {expected} at ({x:.0}, {y:.0})", k[3]);
+        }
+        // Ground: faded to zero at the border, the plane inside.
+        let h = &b.heightmap;
+        assert!(h.z[0] == 0 && h.z[h.z.len() - 1] == 0);
+        let mid = (h.rows / 2) * h.cols + h.cols / 2;
+        let (x, y) = (h.origin.0 + (h.cols / 2) as f64 * h.cell + b.origin.0, h.origin.1 + (h.rows / 2) as f64 * h.cell + b.origin.1);
+        assert!(((y - 200.0).abs()) < 2.0);
+        let fade = {
+            let t = ((h.cols / 2) as f64 * h.cell / FADE).min(1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        assert!((f64::from(h.z[mid]) * HEIGHT_SCALE - fade * (100.0 + 0.05 * x - b.origin.2)).abs() < 0.02);
+    }
+
+    #[test]
+    fn gaps_are_interpolated_round_the_loop() {
+        let v = [None, Some(1.0), None, None, Some(4.0), None];
+        assert_eq!(fill_gaps(&v, 0.0), vec![2.0, 1.0, 2.0, 3.0, 4.0, 3.0]);
+        assert_eq!(fill_gaps(&[None, None], 7.0), vec![7.0, 7.0]);
+        let s = smooth_closed(&[1.0, 1.0, 1.0, 1.0], 1.0);
+        assert!(s.iter().all(|x| (x - 1.0).abs() < 1e-12));
+    }
+}
