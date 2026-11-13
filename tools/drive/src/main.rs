@@ -211,6 +211,10 @@ mod app {
     const CONFIG_PATH: &str = "config/controls.toml";
     const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
     const PHYSICS_HZ: u32 = 1000;
+    /// Air temperature without `--ambient` [degC].
+    const DEFAULT_AIR_C: f64 = 20.0;
+    /// The road is this much warmer than the air without `--track-temp` [K].
+    const ROAD_ABOVE_AIR_C: f64 = 5.0;
     /// Soft lock reaches full opposing force this far past the car's lock.
     const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
@@ -567,7 +571,7 @@ mod app {
         let mut gain = None;
         let mut display = DisplayArgs::default();
         let mut stream_port = Some(stream::DEFAULT_PORT);
-        let mut air_c = 20.0;
+        let mut air_c = DEFAULT_AIR_C;
         let mut road_c = None;
         let mut tires = TireStart::default();
         let mut auto_start = true;
@@ -635,24 +639,9 @@ mod app {
                 other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
             }
         }
-        tires.ambient = Ambient::from_celsius(air_c, road_c.unwrap_or(air_c + 5.0));
+        tires.ambient = Ambient::from_celsius(air_c, road_c.unwrap_or(air_c + ROAD_ABOVE_AIR_C));
         let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
-        let venue = || -> AnyResult<Venue> {
-            let def = CarDefinition::load(Path::new("data"), &car_file)?;
-            let (selection, mut track) = match proving_ground {
-                true => (None, None),
-                false => {
-                    let (sel, track) = Track::open(Path::new("data"), track_arg.as_deref())?;
-                    (Some(sel), Some(track))
-                }
-            };
-            if let (Some(t), Some(w)) = (track.as_mut(), wet) {
-                t.set_wetness(w);
-            }
-            let track = track.map(Arc::new);
-            let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Venue { def, track, tires, auto_start, car_file: car_file.clone(), track_file, track_id, wet })
-        };
+        let venue = || Venue::open(Path::new("data"), &car_file, (!proving_ground).then_some(track_arg.as_deref()), tires, auto_start, wet);
         let record_to = |default: &str| record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         match command {
             Some("calibrate") => calibrate(rest),
@@ -738,6 +727,26 @@ mod app {
     }
 
     impl Venue {
+        /// The car `car_file` on the track `track` names (Some(None): the
+        /// library's default track; None: the proving ground), both
+        /// relative to `data`, as the command line asks for them.
+        fn open(data: &Path, car_file: &str, track: Option<Option<&str>>, tires: TireStart, auto_start: bool, wet: Option<f64>) -> AnyResult<Self> {
+            let def = CarDefinition::load(data, car_file)?;
+            let (selection, mut track) = match track {
+                None => (None, None),
+                Some(arg) => {
+                    let (sel, track) = Track::open(data, arg)?;
+                    (Some(sel), Some(track))
+                }
+            };
+            if let (Some(t), Some(w)) = (track.as_mut(), wet) {
+                t.set_wetness(w);
+            }
+            let track = track.map(Arc::new);
+            let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet })
+        }
+
         /// A fresh car on the grid (or at the proving ground's origin),
         /// tires at ambient (or warm, `--warm-tires`).
         fn new_car(&self) -> Car {
@@ -2598,6 +2607,73 @@ mod app {
                 track_id: None,
                 wet: None,
             }
+        }
+
+        /// The per-track robot check (APE-62): on every track in the library,
+        /// as `drive lap 3 --track ID` runs it (default car, racing robot at
+        /// the default pace, 20 degC air, tires at ambient), all three laps
+        /// are valid and the flying laps (2 and 3) land in the track's
+        /// `robot_lap` window in data/tracks/library.toml. The tracks run in
+        /// parallel; the track crate checks the rest (loads, no self-overlap,
+        /// centreline on asphalt).
+        #[test]
+        fn every_library_track_has_a_valid_robot_lap() {
+            const LAPS: usize = 3;
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let library = TrackLibrary::load(&data).expect("library");
+            let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
+            let robot = Robot { centreline: false, pace: None };
+            let wall = Instant::now();
+            let results: Vec<_> = thread::scope(|s| {
+                let runs: Vec<_> = library
+                    .tracks
+                    .iter()
+                    .map(|entry| {
+                        let data = &data;
+                        s.spawn(move || {
+                            let venue = Venue::open(data, DEFAULT_CAR, Some(Some(&entry.id)), tires, true, None).expect("venue");
+                            let track = venue.track.clone().expect("track");
+                            let mut car = venue.new_car();
+                            let mut pilot = robot.pilot(&venue);
+                            let mut timer = LapTimer::new();
+                            let mut out = CarOutput::default();
+                            let dt = 1.0 / f64::from(PHYSICS_HZ);
+                            let mut t = 0.0;
+                            while timer.laps.len() < LAPS && t < 300.0 * LAPS as f64 {
+                                let controls = pilot.controls(&track, &mut car, &out, dt);
+                                out = car.step(&controls, dt);
+                                t += dt;
+                                timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+                            }
+                            (entry, timer.laps)
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().expect("robot thread")).collect()
+            });
+            let mut failures = Vec::new();
+            for (entry, laps) in &results {
+                let times: Vec<String> = laps.iter().map(|l| format!("{} {}", format_lap(l.time), laps::validity_text(l))).collect();
+                println!("{}: {}", entry.id, times.join(", "));
+                let Some([fastest, slowest]) = entry.robot_lap else {
+                    failures.push(format!("{}: no robot_lap window in library.toml", entry.id));
+                    continue;
+                };
+                if laps.len() < LAPS {
+                    failures.push(format!("{}: only {} of {LAPS} laps finished", entry.id, laps.len()));
+                    continue;
+                }
+                for (k, lap) in laps.iter().enumerate() {
+                    if !lap.valid() {
+                        failures.push(format!("{}: lap {} {}", entry.id, k + 1, laps::validity_text(lap)));
+                    }
+                    if k > 0 && !(fastest..=slowest).contains(&lap.time) {
+                        failures.push(format!("{}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", entry.id, k + 1, format_lap(lap.time)));
+                    }
+                }
+            }
+            println!("{} tracks, {LAPS} laps each, in {:.1} s", results.len(), wall.elapsed().as_secs_f64());
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
         /// One press of the starter (no auto-start) cranks a stalled engine

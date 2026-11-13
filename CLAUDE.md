@@ -49,7 +49,10 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- tracks`: lists the track
-    library (`data/tracks/library.toml`) and exits; touches no devices
+    library (`data/tracks/library.toml`) and exits; touches no devices.
+    `cargo test` checks every library track (loads, no self-overlap,
+    centreline on asphalt, 3 valid robot laps with the flying laps inside
+    its `robot_lap` window); a new track needs a `robot_lap` entry
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It

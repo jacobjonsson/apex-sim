@@ -68,6 +68,16 @@ needs an entry there to be picked by id. Replays record the track's id and
 a digest of its data (track file and heightmap), and `drive replay` warns
 when the track has changed since.
 
+`cargo test --workspace` (and so CI) checks every track in the library:
+it loads, its asphalt never meets another part of the lap, its centreline
+is asphalt all the way round (`every_library_track_is_sound` in
+`crates/track`), and the robot drives `drive lap 3`'s three laps on it, all
+valid, with the flying laps inside the entry's `robot_lap` window
+([fastest, slowest] s; `every_library_track_has_a_valid_robot_lap` in
+`tools/drive`, about 5 s for both tracks). A new track needs a `robot_lap`
+window: run `drive lap 3 --track ID` and put about +-0.5 s around lap 2.
+A change that is meant to alter the robot's laps updates the windows.
+
 - `apex_park` (the default): an original 1.9 km club circuit.
 - `brands_hatch_indy`: the Brands Hatch Indy circuit, built by
   `track-import` from public data: Environment Agency 1 m LiDAR terrain

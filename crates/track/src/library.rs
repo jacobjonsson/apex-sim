@@ -31,6 +31,11 @@ pub struct TrackEntry {
     pub credits: String,
     /// Licence of the track file and its data files.
     pub licence: String,
+    /// Where the robot's flying lap (lap 2 of `drive lap`, default car and
+    /// pace, 20 degC) must land: [fastest, slowest] [s]. The per-track
+    /// tests in apex-drive require it for every listed track.
+    #[serde(default)]
+    pub robot_lap: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,6 +87,11 @@ impl TrackLibrary {
             }
             if !(t.length_m > 0.0 && t.length_m.is_finite()) {
                 return invalid(format!("{}: length_m {} must be > 0", t.id, t.length_m));
+            }
+            if let Some([lo, hi]) = t.robot_lap
+                && !(lo > 0.0 && hi > lo && hi.is_finite())
+            {
+                return invalid(format!("{}: robot_lap [{lo}, {hi}] must be [fastest, slowest] s, fastest > 0", t.id));
             }
             if let Some(dup) = file.track[..i].iter().find(|o| o.id == t.id || o.file == t.file) {
                 return invalid(format!("{} and {} share an id or a file", dup.id, t.id));
@@ -164,6 +174,9 @@ impl Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Material;
+    use apex_core::math::Vec3;
+    use apex_core::surface::Surface;
     use std::path::PathBuf;
 
     fn data() -> PathBuf {
@@ -242,5 +255,39 @@ mod tests {
         assert!(TrackLibrary::from_toml_str(&dup).is_err());
         let dup_file = format!("{}{}", entry("a", "tracks/a.toml"), entry("b", "tracks/a.toml"));
         assert!(TrackLibrary::from_toml_str(&dup_file).is_err());
+        let window = |w: &str| TrackLibrary::from_toml_str(&format!("{}robot_lap = {w}\n", entry("a", "tracks/a.toml")));
+        assert_eq!(window("[57.5, 58.5]").unwrap().tracks[0].robot_lap, Some([57.5, 58.5]));
+        assert!(window("[58.5, 57.5]").is_err());
+        assert!(window("[0, 57.5]").is_err());
+        assert!(window("[57.5]").is_err());
+    }
+
+    /// The per-track checks every library track must pass (APE-62): it
+    /// loads, its asphalt never meets another part of the lap, and its
+    /// centreline is asphalt (or a painted line) at the centreline's own
+    /// height all the way round. The robot lap is checked in apex-drive
+    /// (`every_library_track_has_a_valid_robot_lap`).
+    #[test]
+    fn every_library_track_is_sound() {
+        let lib = TrackLibrary::load(&data()).expect("library");
+        for t in &lib.tracks {
+            let track = Track::load(&data(), &t.file).unwrap_or_else(|e| panic!("{}: does not load: {e}", t.id));
+            let (_, wide) = track.edge_offset_range();
+            let reach = wide + track.definition.kerb_width;
+            let overlaps = track.close_approaches(2.0 * reach + 4.0);
+            assert!(overlaps.is_empty(), "{}: asphalt of separate parts overlaps at (s1, s2, distance) {overlaps:.0?}", t.id);
+            let paint = [Material::Asphalt.properties(), Material::Line.properties()];
+            let mut lines = 0;
+            for st in track.stations() {
+                let c = track.contact(st.centre + Vec3::Z * 0.3);
+                assert!(paint.contains(&c.properties), "{}: centreline off the asphalt at s = {:.1} m", t.id, st.s);
+                lines += usize::from(c.properties == paint[1]);
+                assert!((c.point.z - st.centre.z).abs() < 0.02, "{}: s = {:.1} m: surface {:.3} m vs centreline {:.3} m", t.id, st.s, c.point.z, st.centre.z);
+            }
+            // Paint only at the start/finish line, not along the lap.
+            assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);
+            assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
+            println!("{}: {} stations on asphalt ({lines} on the start line), no self-overlap", t.id, track.stations().len());
+        }
     }
 }

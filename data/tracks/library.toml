@@ -12,6 +12,10 @@
 #   country   ISO 3166-1 alpha-2 code, or "--" for an invented track
 #   credits   where the data comes from
 #   licence   the licence of the track file and its data files
+#   robot_lap where the robot's flying lap must land, [fastest, slowest] [s]:
+#             lap 2 of `drive lap` (default car and pace, 20 degC). The
+#             per-track tests in apex-drive check it; update it (and say why)
+#             when a change is meant to alter the robot's laps.
 # The first entry is the default track.
 
 [[track]]
@@ -23,6 +27,7 @@ length_m = 1871
 country = "--"
 credits = "Original layout for apex-sim"
 licence = "Original apex-sim data, no third-party sources (the same terms as the rest of the repository)"
+robot_lap = [57.71, 58.71] # measured 0:58.210
 
 [[track]]
 id = "brands_hatch_indy"
@@ -33,3 +38,4 @@ length_m = 1932
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
+robot_lap = [56.60, 57.60] # measured 0:57.103
