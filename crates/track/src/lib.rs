@@ -176,6 +176,9 @@ struct Triangle {
     v: [u32; 3],
     normal: Vec3,
     material: Material,
+    /// The quad's other half: `v` is [a, c, d] rather than [a, b, c] (a, b
+    /// across the track on one cross-section; d, c on the next).
+    second: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -374,13 +377,13 @@ impl Track {
                 let b = a + 1;
                 let c = b + RING as u32;
                 let d = a + RING as u32;
-                for v in [[a, b, c], [a, c, d]] {
+                for (second, v) in [(false, [a, b, c]), (true, [a, c, d])] {
                     let [p0, p1, p2] = v.map(|k| nodes[k as usize].position);
                     let Some(mut normal) = (p1 - p0).cross(p2 - p0).try_normalize() else { continue };
                     if normal.z < 0.0 {
                         normal = -normal;
                     }
-                    triangles.push(Triangle { v, normal, material });
+                    triangles.push(Triangle { v, normal, material, second });
                 }
             }
         }
@@ -512,6 +515,49 @@ impl Track {
 
     /// The triangle under (x, y) chosen by the layering rule, with its
     /// barycentric weights.
+    /// Surface height inside `tri` at barycentric weights `w`: a cubic
+    /// (Catmull-Rom over the neighbouring cross-sections) along the quad's
+    /// two lengthwise edges, blended linearly across. The flat facets kink
+    /// in slope at every cross-section and along each quad's diagonal; a
+    /// wheel crossing a kink at speed gets a step in vertical velocity, and
+    /// with the unsprung mass on the tire spring a step every metre rang the
+    /// 19 Hz wheel-hop mode (column rumble near the limit). Across the track
+    /// the profile stays piecewise linear, so its designed creases (kerb,
+    /// verge) stay sharp. Straight, level track gives the facets exactly.
+    fn smooth_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3) -> f64 {
+        let a = tri.v[0] as usize;
+        // Quad coordinates, u across (a -> b) and v along (a -> d): invert
+        // the quad's bilinear map in plan view (Newton, from the triangle's
+        // estimate, exact for a parallelogram). The estimate alone kinks
+        // across the diagonal of a tapered quad, as on a tight bend.
+        let corner = |k: usize| {
+            let q = self.nodes[k].position;
+            (q.x, q.y)
+        };
+        let (qa, qb, qc, qd) = (corner(a), corner(a + 1), corner(a + 1 + RING), corner(a + RING));
+        let e = (qb.0 - qa.0, qb.1 - qa.1);
+        let f = (qd.0 - qa.0, qd.1 - qa.1);
+        let g = (qa.0 - qb.0 + qc.0 - qd.0, qa.1 - qb.1 + qc.1 - qd.1);
+        let (mut u, mut v) = if tri.second { (w[1], w[1] + w[2]) } else { (w[1] + w[2], w[2]) };
+        for _ in 0..3 {
+            let r = (qa.0 + u * e.0 + v * f.0 + u * v * g.0 - p.x, qa.1 + u * e.1 + v * f.1 + u * v * g.1 - p.y);
+            let (ju, jv) = ((e.0 + v * g.0, e.1 + v * g.1), (f.0 + u * g.0, f.1 + u * g.1));
+            let det = ju.0 * jv.1 - jv.0 * ju.1;
+            if det.abs() < 1e-12 {
+                break;
+            }
+            u -= (r.0 * jv.1 - jv.0 * r.1) / det;
+            v -= (ju.0 * r.1 - r.0 * ju.1) / det;
+        }
+        let rings = self.nodes.len() / RING - 1; // the closing ring repeats the first
+        let (ring, j) = (a / RING, a % RING);
+        let along = |j: usize| {
+            let z = |k: isize| self.nodes[(ring as isize + k).rem_euclid(rings as isize) as usize * RING + j].position.z;
+            catmull_rom(z(-1), z(0), z(1), z(2), v)
+        };
+        (1.0 - u) * along(j) + u * along(j + 1)
+    }
+
     fn triangle_at(&self, p: Vec3) -> Option<(&Triangle, [f64; 3], f64)> {
         let cell = self.grid.cell(p.x, p.y)?;
         let mut best: Option<(&Triangle, [f64; 3], f64)> = None;
@@ -546,7 +592,7 @@ impl Track {
 impl Surface for Track {
     fn contact(&self, p: Vec3) -> SurfaceContact {
         let (material, mut z, normal, s) = match self.triangle_at(p) {
-            Some((tri, w, z)) => {
+            Some((tri, w, _flat)) => {
                 let s = tri.v.iter().zip(w).map(|(&k, wk)| self.nodes[k as usize].s * wk).sum::<f64>();
                 let normal = tri
                     .v
@@ -555,7 +601,7 @@ impl Surface for Track {
                     .fold(Vec3::ZERO, |acc, (&k, wk)| acc + self.nodes[k as usize].normal * wk)
                     .try_normalize()
                     .unwrap_or(tri.normal);
-                (tri.material, z, normal, s)
+                (tri.material, self.smooth_height(tri, w, p), normal, s)
             }
             None => (Material::Grass, 0.0, Vec3::Z, 0.0),
         };
@@ -563,7 +609,7 @@ impl Surface for Track {
         if material == Material::Kerb {
             z += KERB_RIDGE * 0.5 * (1.0 - (TAU * s / KERB_RIDGE_LENGTH).cos());
         }
-        // The plane through the surface point with the triangle's normal.
+        // The plane through the surface point with the interpolated normal.
         SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: material.properties() }
     }
 }
@@ -610,6 +656,13 @@ fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<[f64; 3]> {
     let u = 1.0 - v - w;
     const EPS: f64 = -1e-9;
     (u >= EPS && v >= EPS && w >= EPS).then_some([u, v, w])
+}
+
+/// Uniform Catmull-Rom spline between `p1` (t = 0) and `p2` (t = 1).
+fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let (m1, m2) = (0.5 * (p2 - p0), 0.5 * (p3 - p1));
+    let (t2, t3) = (t * t, t * t * t);
+    (2.0 * t3 - 3.0 * t2 + 1.0) * p1 + (t3 - 2.0 * t2 + t) * m1 + (-2.0 * t3 + 3.0 * t2) * p2 + (t3 - t2) * m2
 }
 
 /// Smooth height noise in [-1, 1]: three octaves of value noise with
@@ -918,5 +971,42 @@ mod continuity_tests {
         }
         // Per 5 cm step; facet normals jumped by up to 0.012 rad.
         assert!(worst < 0.002, "normal jumped {worst:.4} rad");
+    }
+
+    /// The same walk for the surface height (roughness off): its slope along
+    /// the line must not kink at facet edges, which rings the wheel-hop mode.
+    #[test]
+    fn surface_slope_is_continuous_along_a_wheel_line() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let text = std::fs::read_to_string(data.join("tracks/apex_park.toml")).unwrap();
+        let mut def: TrackDefinition = toml::from_str(&text).unwrap();
+        def.roughness = 0.0;
+        let t = Track::build(def).unwrap();
+        let st = t.stations();
+        let n = st.len();
+        let mut worst: f64 = 0.0;
+        for offset in [-0.65, 0.65] {
+            let mut prev: Option<(Vec3, f64)> = None;
+            let mut prev_slope: Option<f64> = None;
+            for i in 0..n {
+                let (a, b) = (st[i], st[(i + 1) % n]);
+                for k in 0..20 {
+                    let f = f64::from(k) / 20.0;
+                    let p = a.centre + (b.centre - a.centre) * f + (a.left + (b.left - a.left) * f) * offset;
+                    let z = t.contact(p + Vec3::Z * 0.3).point.z;
+                    if let Some((p0, z0)) = prev {
+                        let ds = Vec3::new(p.x - p0.x, p.y - p0.y, 0.0).length();
+                        let slope = (z - z0) / ds;
+                        if let Some(s0) = prev_slope {
+                            worst = worst.max((slope - s0).abs());
+                        }
+                        prev_slope = Some(slope);
+                    }
+                    prev = Some((p, z));
+                }
+            }
+        }
+        // Per 5 cm step; the flat facets kinked by up to 0.013.
+        assert!(worst < 0.002, "slope kinked by {worst:.4}");
     }
 }

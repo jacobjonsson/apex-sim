@@ -59,9 +59,20 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       at 1.18 g, before the grip limit; 0-100 km/h 5.3 s, 189 km/h top)
 - [x] Placeholder rear tire (more load capacity and cornering stiffness);
       brake capacity 2400 N m so the fronts lock only near full pedal
-- [ ] Unsprung mass (wheel hop) per corner
-- [ ] Suspension: double wishbone kinematics (roll centres, camber gain,
-      anti-dive/squat); currently roll centres at ground, camber fixed
+- [x] Unsprung mass per corner (`apex-vehicle::car`): travel DOF on the
+      tire spring under spring, damper and ARB; road input now goes through
+      the damper. Wheel hop at 19-20 Hz, checked against the damped
+      natural frequency
+- [x] Double-wishbone kinematics (`apex-vehicle::suspension`), linearised
+      about ride height: front/side-view instant centres give roll centres,
+      camber gain, scrub, bump steer, anti-dive/-lift (outboard brakes) and
+      anti-squat (half-shafts), applied by virtual work. Tire inclination is
+      camber relative to the ground, so body roll reaches the tire. Checks:
+      geometric transfer matches the roll centres; no suspension roll with
+      roll centres at the (sprung) CG; 100 % anti-dive/-lift/-squat hold
+      the pitch; chassis-rig prints camber curves and the measured split
+- [ ] Non-linear kinematics (hardpoints: migrating roll centres, camber
+      curve shape), bump stops and droop limits
 - [x] Drivetrain (`apex-vehicle::drivetrain`): engine torque curve, friction,
       idle governor, rev limiter; Coulomb clutch solved exactly (lock/slip, no
       chatter); automatic clutch; 4-speed sequential with ignition cut and
@@ -137,9 +148,13 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       tilted up to 0.7 deg on the banked hairpin; crossing them at speed
       kicked the suspension, felt as rumble at the limit and bouncing the
       lightly loaded inside front off the road ~20 times a lap
+- [x] Smooth surface heights: cubic along the track, linear across (the
+      kerb and verge creases stay sharp). Flat facets kinked in slope by up
+      to 0.013 every metre; with unsprung mass that rang the 19 Hz wheel
+      hop and doubled column rumble near the limit (0.053 -> 0.013 N m per
+      step after the fix)
 - [ ] Tire enveloping: the contact is a single point, so bumps shorter than
-      the contact patch are felt at full height (needs unsprung mass too;
-      ground motion currently bypasses the damper)
+      the contact patch are felt at full height
 - [ ] Terrain heightfield: off the track the ground is flat at z = 0, so the
       verge of an elevated section is an embankment (~24 deg at 5 m)
 - [ ] Track limits and lap invalidation; sectors

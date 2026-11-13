@@ -1,5 +1,6 @@
 //! Car definition files.
 
+use crate::suspension::AxleGeometry;
 use crate::drivetrain::{ClutchParams, DrivetrainParams, EngineParams, GearboxParams};
 use crate::wheel::WheelParams;
 use apex_tire::Tire;
@@ -53,6 +54,29 @@ pub struct AxleParams {
     pub rebound_damping: f64,
     pub anti_roll_rate: f64,
     pub static_camber_deg: f64,
+    /// Mass that moves with the wheel per corner [kg]: wheel, tire, upright,
+    /// brake, half the links. Part of `mass.mass`.
+    pub unsprung_mass: f64,
+    /// Kinematics, see [`crate::suspension`].
+    pub roll_centre_height: f64,
+    pub fv_swing_arm_length: f64,
+    pub sv_swing_arm_length: f64,
+    pub sv_ic_height: f64,
+    /// Toe-in per metre of bump [deg/m].
+    pub bump_steer_deg_per_m: f64,
+}
+
+impl AxleParams {
+    pub fn geometry(&self, track: f64) -> AxleGeometry {
+        AxleGeometry {
+            track,
+            roll_centre_height: self.roll_centre_height,
+            fv_swing_arm_length: self.fv_swing_arm_length,
+            sv_swing_arm_length: self.sv_swing_arm_length,
+            sv_ic_height: self.sv_ic_height,
+            bump_steer: self.bump_steer_deg_per_m.to_radians(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +152,22 @@ impl CarParams {
             (self.geometry.wheelbase > 0.0, "geometry.wheelbase must be > 0"),
             (self.geometry.track_front > 0.0 && self.geometry.track_rear > 0.0, "tracks must be > 0"),
             (self.front.wheel_rate > 0.0 && self.rear.wheel_rate > 0.0, "wheel_rate must be > 0"),
+            (
+                self.front.unsprung_mass > 0.0 && self.rear.unsprung_mass > 0.0,
+                "unsprung_mass must be > 0",
+            ),
+            (
+                2.0 * (self.front.unsprung_mass + self.rear.unsprung_mass) < m.mass,
+                "unsprung masses must be less than mass.mass",
+            ),
+            (
+                self.front.fv_swing_arm_length > 0.0 && self.rear.fv_swing_arm_length > 0.0,
+                "fv_swing_arm_length must be > 0",
+            ),
+            (
+                self.front.sv_swing_arm_length > 0.0 && self.rear.sv_swing_arm_length > 0.0,
+                "sv_swing_arm_length must be > 0",
+            ),
             (self.steering.ratio > 0.0, "steering.ratio must be > 0"),
             ((0.0..=1.0).contains(&self.steering.ackermann), "steering.ackermann must be in [0, 1]"),
             ((0.0..=1.0).contains(&self.brakes.front_bias), "brakes.front_bias must be in [0, 1]"),

@@ -1,13 +1,14 @@
 //! Vehicle dynamics.
 //!
 //! Built bottom-up: the wheel (spin dynamics + transient tire), the drivetrain
-//! (engine, clutch, gearbox, open diff), then the car (6-DOF chassis on four
-//! corners). Suspension kinematics come next.
+//! (engine, clutch, gearbox, open diff), the suspension kinematics, then the
+//! car (6-DOF chassis on four corners, each with its own unsprung mass).
 
 pub mod car;
 pub mod drivetrain;
 pub mod params;
 pub mod quarter_car;
+pub mod suspension;
 pub mod wheel;
 
 pub use car::{Car, CarOutput, Controls, CornerOutput};

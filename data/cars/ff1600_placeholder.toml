@@ -20,6 +20,13 @@ bump_damping = 1800.0     # N s/m at the wheel
 rebound_damping = 2700.0  # N s/m at the wheel
 anti_roll_rate = 10000.0  # N/m per wheel of left-right travel difference
 static_camber_deg = -1.5  # negative = top of wheel leans inboard
+unsprung_mass = 14.0      # kg per corner: wheel, tire, upright, brake, half the links
+# Double-wishbone kinematics (see crates/vehicle/src/suspension.rs).
+roll_centre_height = 0.035  # m above ground
+fv_swing_arm_length = 2.5   # m -> camber gain 0.23 deg per 10 mm of bump
+sv_swing_arm_length = 3.0   # m, IC behind the front wheels
+sv_ic_height = 0.10         # m -> anti-dive 15 % at 60 % front brakes
+bump_steer_deg_per_m = 0.0  # toe-in per metre of bump
 
 [rear]
 tire = "tires/ff1600_rear_placeholder.toml"
@@ -29,6 +36,12 @@ bump_damping = 2000.0
 rebound_damping = 3000.0
 anti_roll_rate = 0.0
 static_camber_deg = -1.0
+unsprung_mass = 16.0
+roll_centre_height = 0.07   # m
+fv_swing_arm_length = 2.0   # m -> camber gain 0.29 deg per 10 mm
+sv_swing_arm_length = 3.0   # m, IC ahead of the rear wheels
+sv_ic_height = 0.36         # m -> anti-squat 26 %, anti-lift 37 %
+bump_steer_deg_per_m = 0.0
 
 [steering]
 ratio = 8.0                # steering-wheel angle / road-wheel angle

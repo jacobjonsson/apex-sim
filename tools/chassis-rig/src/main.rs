@@ -3,7 +3,13 @@
 //!
 //! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR]
 //!
+//! Prints the suspension kinematics (roll centres, camber curves, anti
+//! geometry, wheel-hop frequencies), then checks the running car against
+//! them: lateral load transfer and its geometric/elastic split, camber,
+//! and the anti effects in braking and acceleration.
+//!
 //! Writes into OUT_DIR (default `out/chassis-rig`):
+//!   skidpad.csv      20 m/s, constant 2 deg road-wheel steer, steady state
 //!   step_steer.csv   25 m/s, 3 deg road-wheel step: yaw response
 //!   ramp_steer.csv   20 m/s, slow steering ramp to the limit: understeer,
 //!                    and whether steering torque peaks before grip does
@@ -11,6 +17,7 @@
 //!   acceleration.csv standing start, full throttle, upshifts at 6500 rpm
 
 use apex_core::clock::FixedStep;
+use apex_core::math::Vec3;
 use apex_core::telemetry::{Channel, Recorder};
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
@@ -42,6 +49,9 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(out_dir)?;
     println!("car: {car_file}\n");
 
+    kinematics(&def);
+    save(&skidpad(Car::new(def.clone())), out_dir, "skidpad.csv")?;
+    anti_pitch(&def);
     save(&step_steer(Car::new(def.clone())), out_dir, "step_steer.csv")?;
     save(&ramp_steer(Car::new(def.clone())), out_dir, "ramp_steer.csv")?;
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
@@ -73,6 +83,12 @@ fn channels() -> Vec<Channel> {
     for c in ["fl", "fr", "rl", "rr"] {
         ch.push(Channel::new(format!("slip_angle_{c}"), "deg"));
     }
+    for c in ["fl", "fr", "rl", "rr"] {
+        ch.push(Channel::new(format!("travel_{c}"), "mm"));
+    }
+    for c in ["fl", "fr", "rl", "rr"] {
+        ch.push(Channel::new(format!("camber_{c}"), "deg"));
+    }
     ch
 }
 
@@ -90,6 +106,8 @@ fn record(rec: &mut Recorder, t: f64, car: &Car, c: &Controls, out: &CarOutput) 
     ];
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
+    row.extend([FL, FR, RL, RR].map(|i| out.corners[i].travel * 1e3));
+    row.extend([FL, FR, RL, RR].map(|i| out.corners[i].camber.to_degrees()));
     rec.record(&row);
 }
 
@@ -260,4 +278,160 @@ fn acceleration(mut car: Car) -> Recorder {
     }
     println!("acceleration: {}; top speed after 40 s {:.0} km/h", marks.join(", "), car.body_velocity().x * 3.6);
     rec
+}
+/// The car at rest after settling: the reference loads and spring forces.
+fn settled(def: &CarDefinition) -> CarOutput {
+    let mut car = Car::new(def.clone());
+    let mut out = CarOutput::default();
+    for _ in 0..2000 {
+        out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+    }
+    out
+}
+
+/// Front-view and side-view geometry per axle, from the car file.
+fn kinematics(def: &CarDefinition) {
+    let p = &def.params;
+    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias);
+    let rest = settled(def);
+    println!("suspension kinematics (linearised about ride height):");
+    for (front, axle, track, tire) in [
+        (true, &p.front, p.geometry.track_front, &def.front_tire),
+        (false, &p.rear, p.geometry.track_rear, &def.rear_tire),
+    ] {
+        let g = axle.geometry(track);
+        let hop = ((axle.wheel_rate + tire.structure.vertical_stiffness) / axle.unsprung_mass).sqrt() / std::f64::consts::TAU;
+        let anti = if front {
+            format!("anti-dive {:.0}%", 100.0 * g.anti_brake(bias, h, l))
+        } else {
+            let radius = tire.loaded_radius(rest.corners[RL].fz);
+            format!(
+                "anti-lift {:.0}%, anti-squat {:.0}%",
+                100.0 * g.anti_brake(1.0 - bias, h, l),
+                100.0 * g.anti_squat(radius, h, l)
+            )
+        };
+        println!(
+            "  {} roll centre {:.0} mm, camber gain {:+.2} deg/10 mm, bump steer {:+.2} deg/10 mm, {anti}; wheel hop {hop:.1} Hz",
+            if front { "front" } else { "rear " },
+            g.roll_centre_height * 1e3,
+            g.camber_gain().to_degrees() * 0.01,
+            axle.bump_steer_deg_per_m * 0.01,
+        );
+        // Camber relative to the body (negative = top of the wheel inboard).
+        let curve: Vec<String> = [-40.0_f64, -20.0, 0.0, 20.0, 40.0]
+            .iter()
+            .map(|mm| format!("{mm:+.0} mm {:+.2}", axle.static_camber_deg + (g.camber_gain() * mm * 1e-3).to_degrees()))
+            .collect();
+        println!("        camber curve (deg): {}", curve.join(", "));
+    }
+    println!();
+}
+
+fn skidpad(mut car: Car) -> Recorder {
+    const SPEED: f64 = 20.0;
+    let p = car.definition().params.clone();
+    let sw = 2.0_f64.to_radians() * p.steering.ratio;
+    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let rest = settled(car.definition());
+    car.set_speed(SPEED);
+    let mut rec = Recorder::new(channels());
+    let mut out = CarOutput::default();
+    for i in 0..(8.0 / dt) as usize {
+        let (throttle, brake) = hold_speed(&car, SPEED);
+        let c = Controls { steering_wheel_angle: sw, throttle, brake, clutch: None };
+        out = car.step(&c, dt);
+        record(&mut rec, i as f64 * dt, &car, &c, &out);
+    }
+
+    let ay = out.acceleration.y;
+    let c = &out.corners;
+    let track = 0.5 * (p.geometry.track_front + p.geometry.track_rear);
+    let transfer = (c[FR].fz + c[RR].fz) - (c[FL].fz + c[RL].fz);
+    let expected = 2.0 * p.mass.mass * ay * p.mass.cg_height / track;
+    let roll = car.orientation.rotate(Vec3::Y).z.asin();
+    println!(
+        "skidpad 2 deg at {SPEED} m/s: ay {:.2} g, roll {:.2} deg/g; lateral load transfer {transfer:.0} N vs 2 m ay h / t {expected:.0} N ({:+.1}%)",
+        ay / GRAVITY,
+        roll.to_degrees() / (ay / GRAVITY),
+        (transfer / expected - 1.0) * 100.0
+    );
+    for (name, axle, l, r, t) in [
+        ("front", &p.front, FL, FR, p.geometry.track_front),
+        ("rear ", &p.rear, RL, RR, p.geometry.track_rear),
+    ] {
+        let total = c[r].fz - c[l].fz;
+        let elastic = c[r].suspension_force - c[l].suspension_force;
+        // Lateral force reaching the body: tire force less what accelerates
+        // the unsprung masses.
+        let fy = c[l].wheel.forces.fy + c[r].wheel.forces.fy - 2.0 * axle.unsprung_mass * ay;
+        println!(
+            "  {name} transfer {:.0} N per wheel, {:.0}% through the links: roll centre {:.0} mm measured vs {:.0} mm (body roll moves it)",
+            0.5 * total,
+            100.0 * (1.0 - elastic / total),
+            (total - elastic) * 0.5 * t / fy * 1e3,
+            axle.roll_centre_height * 1e3
+        );
+    }
+    // Outer front camber relative to the ground: static + gain x travel,
+    // less body roll (ISO: positive leans the top to the left).
+    let g = p.front.geometry(p.geometry.track_front);
+    let predicted = -p.front.static_camber_deg.to_radians() - g.camber_gain() * c[FR].travel - roll;
+    println!(
+        "  outer front: {:+.1} mm travel, camber {:+.2} deg ISO vs {:+.2} predicted (static {:+.2})",
+        c[FR].travel * 1e3,
+        c[FR].camber.to_degrees(),
+        predicted.to_degrees(),
+        rest.corners[FR].camber.to_degrees()
+    );
+    rec
+}
+
+/// Share of each axle's longitudinal load transfer carried by the links
+/// (1 - spring force change / load change), against the geometry.
+fn anti_pitch(def: &CarDefinition) {
+    let p = &def.params;
+    let rest = settled(def);
+    let share = |out: &CarOutput, l: usize, r: usize| {
+        let dfz = out.corners[l].fz + out.corners[r].fz - rest.corners[l].fz - rest.corners[r].fz;
+        let ds = out.corners[l].suspension_force + out.corners[r].suspension_force
+            - rest.corners[l].suspension_force
+            - rest.corners[r].suspension_force;
+        1.0 - ds / dfz
+    };
+    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias);
+    let front = p.front.geometry(p.geometry.track_front);
+    let rear = p.rear.geometry(p.geometry.track_rear);
+
+    // Braking, clutch in: engine braking would act through the half-shafts.
+    let mut car = Car::new(def.clone());
+    car.set_speed(25.0);
+    let mut out = CarOutput::default();
+    for _ in 0..1000 {
+        out = car.step(&Controls { brake: 0.5, clutch: Some(1.0), ..Default::default() }, 1e-3);
+    }
+    println!(
+        "braking {:.2} g: anti-dive {:.0}% (geometry {:.0}%), anti-lift {:.0}% (geometry {:.0}%); travel front {:+.1} mm, rear {:+.1} mm",
+        -out.acceleration.x / GRAVITY,
+        100.0 * share(&out, FL, FR),
+        100.0 * front.anti_brake(bias, h, l),
+        100.0 * share(&out, RL, RR),
+        100.0 * rear.anti_brake(1.0 - bias, h, l),
+        out.corners[FL].travel * 1e3,
+        out.corners[RL].travel * 1e3
+    );
+
+    let mut car = Car::new(def.clone());
+    for _ in 0..1500 {
+        out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+    }
+    let radius = def.rear_tire.loaded_radius(rest.corners[RL].fz);
+    println!(
+        "accelerating {:.2} g: anti-squat {:.0}% (geometry {:.0}%); travel rear {:+.1} mm",
+        out.acceleration.x / GRAVITY,
+        100.0 * share(&out, RL, RR),
+        100.0 * rear.anti_squat(radius, h, l),
+        out.corners[RL].travel * 1e3
+    );
+    println!("  (geometry: the textbook figure, which leaves out the unsprung masses' own inertia)\n");
 }
