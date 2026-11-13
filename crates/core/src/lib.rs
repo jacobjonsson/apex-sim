@@ -4,6 +4,7 @@
 //! See `docs/CONVENTIONS.md` for axes and sign conventions.
 
 pub mod clock;
+pub mod digest;
 pub mod latency;
 pub mod math;
 pub mod profile;

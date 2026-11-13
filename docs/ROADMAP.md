@@ -613,3 +613,36 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 
 ## Phase 6: Audio
 ## Phase 7: Netcode, AI, replays, UI, content tools
+- [x] Deterministic input replays, first slice (N9, `tools/drive/src/
+      replay.rs`, format documented there): the session's setup (car and
+      track files, `--wet`, ambient, tire options, auto-start, the car's
+      start state digest) and then, in order, every input that reaches the
+      car: each 1 ms step's controls (XOR-coded against the previous step)
+      and the commands between steps (reset, shifts, starter, H lever; the
+      setters only when they change). Nothing else reaches the car, so
+      nothing else is stored. `drive` records to out/drive/session.replay,
+      `drive preview`/`drive lap` record the robot (it now sends starter and
+      shifts through a `CarInputs` trait, so a recording wrapper sees them;
+      lap times unchanged, 1:11.427 / 1:10.346). `drive replay FILE` plays
+      it into a fresh car, rendered like the preview, no devices, no FFB
+      (`--headless`, `--speed X`), and checks the end against the file's
+      final `Car::state_digest` (new: FNV-1a over the Debug of all evolving
+      state, `apex_core::digest`). Measured: `drive lap 2` (144 239 steps)
+      replays headless to the same laps and sectors and an identical digest
+      in 2.5 s; a 12 s preview replays bit-identical windowed and headless.
+      Size 12.0 bytes per step for the robot (it modulates all three
+      controls every step; 1.72 MB for 144 s), 8.9 in the track preview,
+      2.2 on the proving ground, vs 33 raw. Tests: a recorded robot lap plus
+      a reset plays back to an identical state (digest and full Debug
+      rendering); a 1e-12 rad steering nudge in one step changes the digest
+      (a 1-ulp nudge at 0.3 rad can vanish in the steering ratio); every op
+      round-trips bitwise (-0.0, inf, clutch appearing and disappearing);
+      files cut at every byte play to the last whole op, corrupt ones are
+      errors; the header rebuilds the venue (wet track, 9 degC, options).
+      `drive` itself records through the same calls but has not been
+      driven on the rig with it yet
+- [ ] Replays, next: record `drive` on the rig and replay it; a crash-safe
+      file (written as it goes, not at exit); a digest of the track data in
+      the header; seek/pause/scrub and a free camera; tighter coding (the
+      robot's 12 bytes/step is mostly mantissa noise of smoothly varying
+      values: ~43 MB per hour)

@@ -5,8 +5,9 @@
 //! car's limits so a lap exercises the whole surface pipeline (elevation,
 //! banking, kerbs on the inside of tight bends) without drama.
 
+use crate::replay::CarInputs;
 use apex_track::Track;
-use apex_vehicle::{Car, CarOutput, Controls, GRAVITY};
+use apex_vehicle::{CarOutput, Controls, GRAVITY};
 
 #[derive(Debug, Clone, Default)]
 pub struct Autopilot {
@@ -30,8 +31,10 @@ impl Autopilot {
         self.steer = 0.0;
     }
 
-    /// Controls for the next step of length `dt` [s].
-    pub fn controls(&mut self, track: &Track, car: &mut Car, last: &CarOutput, dt: f64) -> Controls {
+    /// Controls for the next step of length `dt` [s]. Starter and shifts
+    /// go to the car through `inputs` (a plain `Car`, or a recording one).
+    pub fn controls(&mut self, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+        let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
         let loc = track.locate(car.position, self.hint);
         self.hint = Some(loc.index);
@@ -74,11 +77,11 @@ impl Autopilot {
         let dt = &last.drivetrain;
         // A stalled robot presses the starter (whether or not auto-start is
         // on).
-        car.set_starter(dt.stalled);
+        inputs.set_starter(dt.stalled);
         if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
-            car.shift_up();
+            inputs.shift_up();
         } else if dt.gear > 1 && dt.rpm < 3000.0 {
-            car.shift_down();
+            inputs.shift_down();
         }
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
@@ -88,6 +91,7 @@ impl Autopilot {
 mod tests {
     use super::*;
     use apex_track::LapTimer;
+    use apex_vehicle::Car;
     use apex_vehicle::CarDefinition;
     use std::path::Path;
     use std::sync::Arc;
@@ -131,6 +135,7 @@ mod tests {
 mod kerb_tests {
     use super::*;
     use apex_track::LapTimer;
+    use apex_vehicle::Car;
     use apex_vehicle::CarDefinition;
     use std::path::Path;
     use std::sync::Arc;
@@ -278,6 +283,7 @@ mod limit_tests {
     use super::*;
     use apex_track::LapTimer;
     use apex_vehicle::CarDefinition;
+    use apex_vehicle::Car;
     use apex_vehicle::car::FL;
     use std::path::Path;
     use std::sync::Arc;

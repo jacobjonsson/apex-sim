@@ -294,6 +294,28 @@ impl Car {
         }
     }
 
+    /// A 64-bit digest of the car's whole simulated state: body pose and
+    /// velocities, every corner, wheel and tire (slip, temperatures), the
+    /// drivetrain, and the step-to-step memory (previous steer and
+    /// acceleration). The definition and the surface are left out (they do
+    /// not evolve). Equal digests mean bit-identical states with
+    /// overwhelming probability (`apex_core::digest`): what a replay checks
+    /// at its end.
+    pub fn state_digest(&self) -> u64 {
+        apex_core::digest::debug_digest(&(
+            &self.corners,
+            &self.wheels,
+            &self.drivetrain,
+            self.position,
+            self.orientation,
+            self.velocity,
+            self.angular_velocity,
+            self.prev_steer,
+            self.prev_accel,
+            self.enveloping,
+        ))
+    }
+
     /// Every tire's temperatures [FL, FR, RL, RR].
     pub fn tire_temperatures(&self) -> [ThermalState; 4] {
         std::array::from_fn(|i| *self.wheels[i].thermal())
@@ -665,6 +687,36 @@ mod tests {
 
     fn weight(car: &Car) -> f64 {
         car.definition().params.mass.mass * GRAVITY
+    }
+
+    /// The state digest follows the state: equal for a clone and for the
+    /// same inputs run twice, different after a step, a one-ulp change in a
+    /// velocity, or a tire temperature; blind to the surface it drives on
+    /// until that changes the motion.
+    #[test]
+    fn state_digest_tracks_every_bit_of_state() {
+        let mut a = new_car();
+        let d0 = a.state_digest();
+        assert_eq!(a.clone().state_digest(), d0);
+        let c = Controls { steering_wheel_angle: 0.2, throttle: 0.5, ..Default::default() };
+        let mut b = new_car();
+        for _ in 0..500 {
+            a.step(&c, 1e-3);
+            b.step(&c, 1e-3);
+        }
+        assert_ne!(a.state_digest(), d0);
+        assert_eq!(a.state_digest(), b.state_digest());
+        let mut nudged = a.clone();
+        nudged.velocity.y = f64::from_bits(nudged.velocity.y.to_bits() ^ 1);
+        assert_ne!(nudged.state_digest(), a.state_digest());
+        let mut warmer = a.clone();
+        let mut t = warmer.tire_temperatures();
+        t[RR].carcass += 1e-9;
+        warmer.set_tire_states(t);
+        assert_ne!(warmer.state_digest(), a.state_digest());
+        let mut elsewhere = a.clone();
+        elsewhere.set_surface(Arc::new(FlatGround));
+        assert_eq!(elsewhere.state_digest(), a.state_digest());
     }
 
     fn fz(out: &CarOutput) -> [f64; 4] {

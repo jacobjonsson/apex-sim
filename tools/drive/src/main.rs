@@ -12,6 +12,12 @@
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
+//!   drive replay FILE          plays a recorded session back, rendered like
+//!                              the preview: no devices, no force feedback.
+//!                              Checks that it ends bit-identical to the
+//!                              recording (`--headless`: no window, as fast
+//!                              as the CPU allows; `--speed X`: X times real
+//!                              time)
 //!
 //! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
 //!          --track FILE  relative to data/, default tracks/apex_park.toml
@@ -37,6 +43,8 @@
 //!                        it cranks by itself once the clutch is pressed
 //!                        or the box is in neutral
 //!          --pace G      lap only: the robot plans corners at G (default 0.8)
+//!          --record FILE where the replay goes (default out/drive/
+//!                        session.replay, preview.replay or lap.replay)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
 //!          --no-stream   no live telemetry
 //!
@@ -69,7 +77,10 @@
 //! if it is missing or stops answering, sequential shifting takes over. The
 //! clutch pedal is used when `drive calibrate` found one, otherwise an
 //! automatic clutch.
-//! Each session is logged to out/drive/session.csv at 100 Hz.
+//! Each session is logged to out/drive/session.csv at 100 Hz and recorded
+//! as a replay (every step's inputs; the format is documented in
+//! `replay.rs`) to out/drive/session.replay; `drive preview` and `drive lap`
+//! record the robot to preview.replay and lap.replay.
 //!
 //! Live telemetry: `drive` and `drive preview` stream the same channels at
 //! the full 1 kHz over UDP to localhost (`apex_core::telemetry::stream`);
@@ -102,6 +113,8 @@ mod autopilot;
 mod hud;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod laps;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod replay;
 #[cfg(windows)]
 mod scene;
 
@@ -118,6 +131,7 @@ mod app {
     use crate::autopilot::Autopilot;
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
+    use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
     use crate::scene::{self, CarShape, Snapshot};
     use apex_track::{LapTimer, Material, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
@@ -402,7 +416,7 @@ mod app {
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap")) => (Some(c), &args[1..]),
+            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay")) => (Some(c), &args[1..]),
             _ => (None, &args[..]),
         };
         let mut positional = Vec::new();
@@ -417,6 +431,9 @@ mod app {
         let mut auto_start = true;
         let mut pace = None;
         let mut wet = None;
+        let mut record = None;
+        let mut headless = false;
+        let mut speed = 1.0;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -448,6 +465,9 @@ mod app {
                 "--no-auto-start" => auto_start = false,
                 "--pace" => pace = Some(it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?),
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
+                "--record" => record = Some(PathBuf::from(it.next().ok_or("--record needs a file")?)),
+                "--headless" => headless = true,
+                "--speed" => speed = it.next().ok_or("--speed needs a factor")?.parse::<f64>()?,
                 other if !other.starts_with("--") => positional.push(other.to_string()),
                 other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
             }
@@ -461,15 +481,23 @@ mod app {
                 t.set_wetness(w);
             }
             let track = track.map(Arc::new);
-            Ok(Venue { def, track, tires, auto_start })
+            Ok(Venue { def, track, tires, auto_start, car_file: car_file.clone(), track_file: track_file.clone(), wet })
         };
+        let record_to = |default: &str| record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         match command {
             Some("calibrate") => calibrate(rest),
             Some("calibrate-buttons") => calibrate_buttons(),
             Some("calibrate-shifter") => calibrate_shifter(&venue()?),
-            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port),
-            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, pace),
-            _ => drive(&venue()?, &car_file, gain, &display, stream_port),
+            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay")),
+            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, pace, &record_to("lap.replay")),
+            Some("replay") => {
+                let file = positional.first().ok_or("drive replay needs a file, e.g. out/drive/session.replay")?;
+                if !(speed > 0.0 && speed.is_finite()) {
+                    return Err(format!("--speed {speed}: expected a positive factor").into());
+                }
+                play(Path::new(file), headless, speed, &display, stream_port)
+            }
+            _ => drive(&venue()?, &car_file, gain, &display, stream_port, &record_to("session.replay")),
         }
     }
 
@@ -481,6 +509,11 @@ mod app {
         tires: TireStart,
         /// A stalled engine cranks by itself once the clutch is free.
         auto_start: bool,
+        /// Where the car and track came from (relative to data/) and the
+        /// `--wet` override: what a replay needs to rebuild the venue.
+        car_file: String,
+        track_file: Option<String>,
+        wet: Option<f64>,
     }
 
     /// Weather and the tires' state at the start of a session.
@@ -523,6 +556,56 @@ mod app {
             let mut car = self.new_car();
             car.set_tire_states(old.tire_temperatures());
             car
+        }
+
+        /// A replay header for a session in this venue, driven by `source`.
+        fn replay_header(&self, source: &str) -> replay::Header {
+            replay::Header {
+                dt: 1.0 / f64::from(PHYSICS_HZ),
+                car: self.car_file.clone(),
+                track: self.track_file.clone(),
+                wetness: self.wet,
+                air: self.tires.ambient.air,
+                road: self.tires.ambient.road,
+                warm_tires: self.tires.warm,
+                thermal_grip: self.tires.thermal_grip,
+                auto_start: self.auto_start,
+                source: source.into(),
+                start_digest: self.new_car().state_digest(),
+            }
+        }
+
+        /// The venue a replay was recorded in, its files read from `data`.
+        fn from_replay(h: &replay::Header, data: &Path) -> AnyResult<Self> {
+            let def = CarDefinition::load(data, &h.car)?;
+            let mut track = h.track.as_deref().map(|f| Track::load(data, f)).transpose()?;
+            if let (Some(t), Some(w)) = (track.as_mut(), h.wetness) {
+                t.set_wetness(w);
+            }
+            Ok(Self {
+                def,
+                track: track.map(Arc::new),
+                tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, thermal_grip: h.thermal_grip },
+                auto_start: h.auto_start,
+                car_file: h.car.clone(),
+                track_file: h.track.clone(),
+                wet: h.wetness,
+            })
+        }
+    }
+
+    /// Finish a recording and say where it went.
+    fn save_replay(tape: TapeWriter, car: &Car, path: &Path) {
+        let steps = tape.steps();
+        match tape.save(car, path) {
+            Ok(bytes) => println!(
+                "replay: {} ({steps} steps, {:.2} MB, {:.1} bytes per step; `drive replay {}`)",
+                path.display(),
+                bytes as f64 / 1e6,
+                bytes as f64 / steps.max(1) as f64,
+                path.display()
+            ),
+            Err(e) => eprintln!("warning: replay not saved to {}: {e}", path.display()),
         }
     }
 
@@ -903,9 +986,10 @@ mod app {
 
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
-    fn headless_laps(venue: &Venue, laps: usize, pace: Option<f64>) -> AnyResult<()> {
+    fn headless_laps(venue: &Venue, laps: usize, pace: Option<f64>, record: &Path) -> AnyResult<()> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
+        let mut tape = TapeWriter::new(&venue.replay_header("robot (drive lap)"));
         let mut pilot = Autopilot::new();
         if let Some(g) = pace {
             pilot.corner_accel = g * GRAVITY;
@@ -936,7 +1020,8 @@ mod app {
         println!("  {}", surface_text(track));
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
-            let controls = pilot.controls(track, &mut car, &out, dt);
+            let controls = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
+            tape.step(&controls);
             out = car.step(&controls, dt);
             t += dt;
             let loc = track.locate(car.position, hint);
@@ -983,6 +1068,7 @@ mod app {
             hud::lap_text(timer.ideal()),
             -margin
         );
+        save_replay(tape, &car, record);
         Ok(())
     }
 
@@ -1040,6 +1126,7 @@ mod app {
         gain_override: Option<f64>,
         display: &DisplayArgs,
         stream_port: Option<u16>,
+        record: &Path,
     ) -> AnyResult<()> {
         let cfg_text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
@@ -1051,10 +1138,10 @@ mod app {
 
         let shared = Arc::new(Shared::default());
         let physics_thread = {
-            let (cfg, venue, car_file, shared) = (cfg.clone(), venue.clone(), car_file.to_string(), Arc::clone(&shared));
+            let (cfg, venue, car_file, shared, record) = (cfg.clone(), venue.clone(), car_file.to_string(), Arc::clone(&shared), record.to_path_buf());
             thread::Builder::new()
                 .name("physics".into())
-                .spawn(move || physics(cfg, &venue, &car_file, &shared, stream_port))?
+                .spawn(move || physics(cfg, &venue, &car_file, &shared, stream_port, &record))?
         };
 
         // Whatever happens on the render side, physics must be stopped and
@@ -1075,9 +1162,8 @@ mod app {
     /// Renderer check with no devices and no force feedback: a robot drives
     /// (round the track, or in circles on the proving ground) and the window
     /// closes after `seconds`. The second half is seen from the chase camera.
-    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>) -> AnyResult<()> {
+    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path) -> AnyResult<()> {
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
-        let fov = cfg.as_ref().map_or(default_fov(), |c| c.vertical_fov_deg);
         // The FFB meter shows what the configured wheel would get (nothing
         // is sent to any device).
         let ffb_scale = cfg.as_ref().map(|c| c.ffb_gain / c.base_max_torque_nm);
@@ -1091,7 +1177,7 @@ mod app {
         let wheel_axis = SimulatedAxis::default();
         let ffb = Arc::new(ForceFeedback::start_simulated(FfbConfig::default(), wheel_axis.clone(), SIMULATED_WRITE_TIME)?);
         let physics_thread = {
-            let (venue, shared, ffb) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb));
+            let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
             thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
                 profile::thread_name("physics");
                 if let Err(e) = set_current_thread_time_critical() {
@@ -1100,6 +1186,7 @@ mod app {
                 let sleeper = PreciseSleeper::new()?;
                 let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE);
                 let mut car = venue.new_car();
+                let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));
                 let mut pilot = Autopilot::new();
                 let mut timer = LapTimer::new();
                 let mut clip = ClipMeter::new();
@@ -1129,6 +1216,7 @@ mod app {
                         shared.toggle_camera.store(true, Ordering::SeqCst);
                     }
                     if shared.reset.swap(false, Ordering::SeqCst) {
+                        tape.command(Command::Reset);
                         car = venue.reset_car(&car);
                         pilot.reset();
                         timer.abort();
@@ -1137,12 +1225,13 @@ mod app {
                     let busy = Instant::now();
                     while steps < target {
                         c = match &venue.track {
-                            Some(track) => pilot.controls(track, &mut car, &out, dt),
+                            Some(track) => pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt),
                             None => {
                                 let err = 15.0 - car.body_velocity().x;
                                 Controls { steering_wheel_angle: 0.6, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None }
                             }
                         };
+                        tape.step(&c);
                         out = car.step(&c, dt);
                         steps += 1;
                         wheel_axis.set(-c.steering_wheel_angle / half_rotation);
@@ -1179,25 +1268,11 @@ mod app {
                 if streamer.is_some() && steps > 0 {
                     println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
                 }
+                save_replay(tape, &car, &record);
                 Ok(())
             })?
         };
-        let cfg_for_render = ControlsConfig {
-            wheel_device: String::new(),
-            pedal_device: String::new(),
-            wheel_rotation_deg: 900.0,
-            base_max_torque_nm: 1.0,
-            ffb_gain: 0.0,
-            ffb_max_output: 0.0,
-            ffb_damping: None,
-            vertical_fov_deg: fov,
-            throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
-            brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
-            clutch: None,
-            buttons: ButtonMap::default(),
-            shifter: None,
-            display: cfg.map(|c| c.display).unwrap_or_default(),
-        };
+        let cfg_for_render = render_only_config(cfg.as_ref());
         // Screenshots: cockpit at 40 % of the run, chase (from 50 %) at 90 %.
         let shots: Vec<(f64, PathBuf)> = match &display.shots {
             Some(dir) => {
@@ -1216,6 +1291,217 @@ mod app {
         println!("latency, input to force (simulated wheel, {} ms writes):", SIMULATED_WRITE_TIME.as_millis());
         print_ffb_latency(&ffb_latency);
         report.photon.print();
+        Ok(())
+    }
+
+    /// A config for the render loop when no wheel is driven (preview,
+    /// replay): the field of view and `[display]` from config/controls.toml
+    /// if there is one, nothing else.
+    fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig {
+        ControlsConfig {
+            wheel_device: String::new(),
+            pedal_device: String::new(),
+            wheel_rotation_deg: 900.0,
+            base_max_torque_nm: 1.0,
+            ffb_gain: 0.0,
+            ffb_max_output: 0.0,
+            ffb_damping: None,
+            vertical_fov_deg: cfg.map_or(default_fov(), |c| c.vertical_fov_deg),
+            throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
+            brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
+            clutch: None,
+            buttons: ButtonMap::default(),
+            shifter: None,
+            display: cfg.map(|c| c.display.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// A replay being played into a car: the tape's commands and controls,
+    /// the car, and lap timing as the session had it.
+    struct Playback<'a> {
+        player: replay::Player<'a>,
+        venue: &'a Venue,
+        dt: f64,
+        car: Car,
+        out: CarOutput,
+        controls: Controls,
+        timer: LapTimer,
+    }
+
+    impl<'a> Playback<'a> {
+        fn new(tape: &'a Tape, venue: &'a Venue) -> Self {
+            Self {
+                player: tape.player(),
+                venue,
+                dt: tape.header.dt,
+                car: venue.new_car(),
+                out: CarOutput::default(),
+                controls: Controls::default(),
+                timer: LapTimer::new(),
+            }
+        }
+
+        /// Steps played so far.
+        fn steps(&self) -> u64 {
+            self.player.steps()
+        }
+
+        fn time(&self) -> f64 {
+            self.steps() as f64 * self.dt
+        }
+
+        /// One recorded step; false at the end of the tape. Timing events
+        /// come back as console lines.
+        fn step(&mut self, lines: &mut Vec<String>) -> bool {
+            let resets = self.player.resets();
+            let venue = self.venue;
+            let Some(c) = self.player.next_step(&mut self.car, |old| venue.reset_car(old)) else {
+                return false;
+            };
+            if self.player.resets() != resets {
+                self.timer.abort();
+                lines.push("-- reset --".into());
+            }
+            self.controls = c;
+            self.out = self.car.step(&c, self.dt);
+            if let Some(track) = &self.venue.track {
+                let t = self.time();
+                let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
+                lines.extend(laps::event_lines(&ev, &self.timer));
+            }
+            true
+        }
+
+        /// Whether the car ended where the recording did. Err if it did not.
+        fn verdict(&self, tape: &Tape) -> AnyResult<String> {
+            let digest = self.car.state_digest();
+            match tape.end {
+                Some(e) if self.steps() < e.steps => {
+                    Ok(format!("stopped after {} of {} steps: nothing to compare", self.steps(), e.steps))
+                }
+                Some(e) if digest == e.digest => Ok(format!(
+                    "ends bit-identical to the recording: state digest {digest:016x} after {} steps ({:.3} s)",
+                    e.steps,
+                    self.time()
+                )),
+                Some(e) => Err(format!(
+                    "replay DIVERGED: state digest {digest:016x} after {} steps, recording ended at {:016x} \
+                     (different build, or changed car, tire or track data?)",
+                    self.steps(),
+                    e.digest
+                )
+                .into()),
+                None => Ok(format!(
+                    "the file has no end marker (session cut short): {} steps played, state digest {digest:016x}",
+                    self.steps()
+                )),
+            }
+        }
+    }
+
+    /// `drive replay FILE`: a recorded session played into a fresh car,
+    /// shown like the preview (or `headless`). No devices, no force
+    /// feedback.
+    fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArgs, stream_port: Option<u16>) -> AnyResult<()> {
+        let tape = Tape::read(path)?;
+        let h = &tape.header;
+        let venue = Venue::from_replay(h, Path::new("data"))?;
+        println!(
+            "replay {}: {} steps ({:.1} s) by {}, {} bytes",
+            path.display(),
+            tape.steps(),
+            tape.steps() as f64 * h.dt,
+            h.source,
+            tape.size_bytes()
+        );
+        println!(
+            "  car {}, {}; air {:.0} degC, road {:.0} degC, tires {}{}{}",
+            h.car,
+            match &venue.track {
+                Some(t) => format!("{} ({})", t.name(), surface_text(t)),
+                None => "proving ground".into(),
+            },
+            h.air - ZERO_CELSIUS,
+            h.road - ZERO_CELSIUS,
+            if h.warm_tires { "warm" } else { "at ambient" },
+            if h.thermal_grip { "" } else { " (grip not affected)" },
+            if h.auto_start { "" } else { ", no auto-start" },
+        );
+        if venue.new_car().state_digest() != h.start_digest {
+            println!("  WARNING: the car as set up now differs from the recording's (changed car or tire data?): it will not replay exactly");
+        }
+        if headless {
+            let wall = Instant::now();
+            let mut pb = Playback::new(&tape, &venue);
+            let mut lines = Vec::new();
+            while pb.step(&mut lines) {
+                for line in lines.drain(..) {
+                    println!("  {line}");
+                }
+            }
+            println!("{:.0} s played in {:.2} s", pb.time(), wall.elapsed().as_secs_f64());
+            println!("{}", pb.verdict(&tape)?);
+            return Ok(());
+        }
+
+        let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+        let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
+        let shared = Arc::new(Shared::default());
+        let lock_deg = steering_lock_deg(&venue.def);
+        let physics_thread = {
+            let (venue, shared) = (venue.clone(), Arc::clone(&shared));
+            thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
+                profile::thread_name("physics");
+                let sleeper = PreciseSleeper::new()?;
+                let mut pb = Playback::new(&tape, &venue);
+                let streamer = start_stream(stream_port);
+                let mut row = Vec::with_capacity(telemetry_channels().len());
+                let mut track_hint = None;
+                let mut lines = Vec::new();
+                let start = Instant::now();
+                let mut ended: Option<Instant> = None;
+                while !shared.stop.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if let Some(at) = ended {
+                        // Hold the last frame a moment, then close.
+                        if at.elapsed() > Duration::from_secs(1) {
+                            break;
+                        }
+                    } else {
+                        let target = (start.elapsed().as_secs_f64() * speed / pb.dt) as u64;
+                        while pb.steps() < target {
+                            if !pb.step(&mut lines) {
+                                ended = Some(now);
+                                break;
+                            }
+                            for line in lines.drain(..) {
+                                println!("replay {line}");
+                            }
+                            if let Some(s) = &streamer {
+                                let device = -pb.out.steering_torque * device_scale;
+                                let t = pb.time();
+                                telemetry_row(&mut row, t, &pb.car, &pb.out, &pb.controls, device, venue.track.as_deref(), &mut track_hint);
+                                s.push(&row);
+                            }
+                        }
+                    }
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        *s = Snapshot::of(&pb.car, &pb.out);
+                        s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
+                        s.input_stamp = latency::stamp(now);
+                    }
+                    sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
+                }
+                print_stream_stats(streamer.as_ref());
+                println!("{}", pb.verdict(&tape)?);
+                Ok(())
+            })?
+        };
+        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &[]);
+        shared.stop.store(true, Ordering::SeqCst);
+        physics_thread.join().map_err(|_| "physics thread panicked")??;
+        let report = render_result?;
+        println!("render: {:.0} fps average", report.fps);
         Ok(())
     }
 
@@ -1494,7 +1780,7 @@ mod app {
     }
 
     /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
-    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>) -> AnyResult<()> {
+    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>, record: &Path) -> AnyResult<()> {
         profile::thread_name("physics");
         let def = &venue.def;
         let di = DirectInput::new()?;
@@ -1584,6 +1870,8 @@ mod app {
         let mut clock = FixedStep::from_rate_hz(PHYSICS_HZ, 20);
         let dt = clock.dt();
         let mut car = venue.new_car();
+        // Every input that reaches the car, for `drive replay`.
+        let mut tape = TapeWriter::new(&venue.replay_header("driver"));
         let mut timer = LapTimer::new();
         let mut track_hint = None;
         let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
@@ -1641,20 +1929,23 @@ mod app {
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
             if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
+                tape.command(Command::Reset);
                 car = venue.reset_car(&car);
                 timer.abort();
                 resets += 1;
                 println!("-- reset --");
             }
+            // Commands go to the car through the tape, so the replay has them.
+            let mut inputs = Taped { car: &mut car, tape: &mut tape };
             if ButtonMap::pressed(b.upshift, buttons, prev_buttons) || shared.shift_up.swap(0, Ordering::SeqCst) > 0 {
-                car.shift_up();
+                inputs.shift_up();
             }
             if ButtonMap::pressed(b.downshift, buttons, prev_buttons) || shared.shift_down.swap(0, Ordering::SeqCst) > 0 {
-                car.shift_down();
+                inputs.shift_down();
             }
             let start_pressed = ButtonMap::pressed(b.starter, buttons, prev_buttons) || shared.start.swap(false, Ordering::SeqCst);
-            let cranking = starter.update(&car, start_pressed, ButtonMap::held(b.starter, buttons), steps as f64 * dt);
-            car.set_starter(cranking);
+            let cranking = starter.update(inputs.car(), start_pressed, ButtonMap::held(b.starter, buttons), steps as f64 * dt);
+            inputs.set_starter(cranking);
             prev_buttons = buttons;
             let mut shifter_lost = false;
             if let Some((map, input)) = &mut shifter {
@@ -1664,10 +1955,10 @@ mod app {
                     ShifterInput::Device(dev) => dev.poll().map(|s| s.button_mask()).map_err(|e| e.to_string()),
                 };
                 match mask {
-                    Ok(m) => car.set_lever(Some(map.lever(m))),
+                    Ok(m) => inputs.set_lever(Some(map.lever(m))),
                     Err(e) => {
                         println!("shifter stopped answering ({e}): sequential shifting from here");
-                        car.set_lever(None);
+                        inputs.set_lever(None);
                         shifter_lost = true;
                     }
                 }
@@ -1677,6 +1968,7 @@ mod app {
             }
 
             for _ in 0..plan.steps {
+                tape.step(&controls);
                 out = car.step(&controls, dt);
                 // Rack torque (ISO, + = turns wheel left) to device (+ = right).
                 // Column friction and damping are added on the FFB thread.
@@ -1756,6 +2048,7 @@ mod app {
         fs::create_dir_all("out/drive")?;
         let path = "out/drive/session.csv";
         rec.write_csv(BufWriter::new(File::create(path)?))?;
+        save_replay(tape, &car, record);
         println!(
             "\nsession: {:.0} s, {resets} resets, {:.0} ms of physics dropped (hitches)",
             (Instant::now() - start).as_secs_f64(),
@@ -1787,7 +2080,15 @@ mod app {
 
         fn venue(tires: TireStart) -> Venue {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-            Venue { def: CarDefinition::load(&data, DEFAULT_CAR).unwrap(), track: None, tires, auto_start: true }
+            Venue {
+                def: CarDefinition::load(&data, DEFAULT_CAR).unwrap(),
+                track: None,
+                tires,
+                auto_start: true,
+                car_file: DEFAULT_CAR.into(),
+                track_file: None,
+                wet: None,
+            }
         }
 
         /// One press of the starter (no auto-start) cranks a stalled engine
@@ -1861,6 +2162,57 @@ mod app {
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
+        }
+
+        /// A replay header rebuilds the venue it came from: same files,
+        /// weather and options, and a car that starts bit-identical. Then
+        /// the playback (resets included) ends where the recording did.
+        #[test]
+        fn replay_header_rebuilds_the_venue_and_plays_back() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let mut track = Track::load(&data, DEFAULT_TRACK).unwrap();
+            track.set_wetness(0.35);
+            let v = Venue {
+                track: Some(Arc::new(track)),
+                track_file: Some(DEFAULT_TRACK.into()),
+                wet: Some(0.35),
+                auto_start: false,
+                ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, thermal_grip: false })
+            };
+            let h = v.replay_header("test");
+            let bytes = TapeWriter::new(&h).finish(&v.new_car());
+            let tape = Tape::parse(bytes).unwrap();
+            assert_eq!(tape.header, h);
+            let back = Venue::from_replay(&tape.header, &data).unwrap();
+            assert_eq!((&back.car_file, &back.track_file, back.wet, back.auto_start), (&v.car_file, &v.track_file, v.wet, false));
+            assert_eq!(back.track.as_ref().unwrap().conditions().wetness, 0.35);
+            assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
+            assert_eq!(back.new_car().state_digest(), h.start_digest);
+
+            // Record a robot with a reset partway, play it back.
+            let mut car = v.new_car();
+            let mut tape = TapeWriter::new(&h);
+            let mut pilot = Autopilot::new();
+            let mut out = CarOutput::default();
+            let track = v.track.clone().unwrap();
+            for k in 0..8000 {
+                if k == 5000 {
+                    tape.command(Command::Reset);
+                    car = v.reset_car(&car);
+                    pilot.reset();
+                }
+                let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
+                tape.step(&c);
+                out = car.step(&c, 1e-3);
+            }
+            let tape = Tape::parse(tape.finish(&car)).unwrap();
+            let mut pb = Playback::new(&tape, &back);
+            let mut lines = Vec::new();
+            while pb.step(&mut lines) {}
+            assert_eq!(pb.steps(), 8000);
+            assert!(lines.iter().any(|l| l == "-- reset --"));
+            assert!(pb.verdict(&tape).unwrap().starts_with("ends bit-identical"));
+            assert_eq!(pb.car.state_digest(), car.state_digest());
         }
 
         #[test]
