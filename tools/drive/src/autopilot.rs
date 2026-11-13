@@ -1,13 +1,104 @@
-//! A simple robot driver for `drive preview` and `drive lap`: follows the
-//! track centreline (pure pursuit), slows for bends, shifts by rpm.
+//! Robot drivers for `drive preview` and `drive lap`.
 //!
-//! It is a test harness, not an AI opponent: it drives well inside the
-//! car's limits so a lap exercises the whole surface pipeline (elevation,
-//! banking, kerbs on the inside of tight bends) without drama.
+//! Two modes:
+//!
+//! - **Racing line** ([`Autopilot::racing`], the default in the drive tool):
+//!   a minimum-curvature line within the track width (less half the car's
+//!   track and a margin) and a speed profile from the car's grip, power and
+//!   drag (`apex_track::racing_line`). Steering follows the line's
+//!   curvature with feedback on the lateral and heading error; pedals follow
+//!   the profile with feedforward braking.
+//! - **Centreline** ([`Autopilot::new`], `--centreline`): the original test
+//!   harness. Pure pursuit on the centreline (or a fixed offset from it),
+//!   slows for bends, well inside the car's limits, so a lap exercises the
+//!   whole surface pipeline (elevation, banking, kerbs) without drama. The
+//!   kerb, enveloping and near-limit tests depend on it.
+//!
+//! Both shift by rpm and press the starter when stalled.
 
 use crate::replay::CarInputs;
-use apex_track::Track;
-use apex_vehicle::{CarOutput, Controls, GRAVITY};
+use apex_core::math::Vec3;
+use apex_track::{GripLimits, RacingLine, SpeedProfile, Track};
+use apex_vehicle::{CarDefinition, CarOutput, Controls, GRAVITY};
+use std::sync::Arc;
+
+/// Air density for the robot's drag estimate [kg/m^3].
+const AIR_DENSITY: f64 = 1.2;
+
+/// A racing line, its speed profile and what they were planned for.
+#[derive(Debug)]
+pub struct Plan {
+    pub line: RacingLine,
+    pub profile: SpeedProfile,
+    pub grip: GripLimits,
+    /// The line point is kept this far from the centreline at most [m].
+    pub half_width: f64,
+    /// Full-pedal braking deceleration from the brakes alone [m/s^2].
+    brake_full: f64,
+}
+
+impl Plan {
+    /// Plan a minimum-curvature line on `track` for the car in `def`,
+    /// cornering and braking at `pace_g` g, with the outer tires kept
+    /// `margin` m inside the track edge.
+    pub fn new(track: &Track, def: &CarDefinition, pace_g: f64, margin: f64) -> Self {
+        let p = &def.params;
+        let half_car = 0.5 * p.geometry.track_front.max(p.geometry.track_rear);
+        let half_width = (track.edge_offset() - half_car - margin).max(0.0);
+        let line = RacingLine::minimum_curvature(track, half_width);
+        Self::on_line(line, def, pace_g, half_width)
+    }
+
+    /// The same speed planning on the centreline (for comparison).
+    pub fn centreline(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
+        Self::on_line(RacingLine::centreline(track), def, pace_g, 0.0)
+    }
+
+    fn on_line(line: RacingLine, def: &CarDefinition, pace_g: f64, half_width: f64) -> Self {
+        let p = &def.params;
+        let m = p.mass.mass;
+        let mu = pace_g * GRAVITY;
+        // Rear-drive traction: rear axle load with longitudinal transfer,
+        // a = mu g (1 - wf) / (1 - mu h / L).
+        let rear = 1.0 - p.mass.weight_front;
+        let transfer = (pace_g * p.mass.cg_height / p.geometry.wheelbase).min(0.5);
+        let traction = mu * rear / (1.0 - transfer);
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed: 60.0 };
+        // Peak engine power on the full-throttle curve, less ~10 % for the
+        // driveline and the time spent shifting.
+        let curve = &p.engine.torque_curve;
+        let (lo, hi) = (curve[0][0], curve[curve.len() - 1][0]);
+        let peak_power = (0..=200)
+            .map(|k| {
+                let rpm = lo + (hi - lo) * f64::from(k) / 200.0;
+                torque_at(curve, rpm) * rpm * std::f64::consts::TAU / 60.0
+            })
+            .fold(0.0, f64::max);
+        let power = move |v: f64| 0.9 * peak_power / (m * v.max(5.0));
+        let drag_area = p.aero.drag_area;
+        let drag = move |v: f64| 0.5 * AIR_DENSITY * drag_area * v * v / m + 0.015 * GRAVITY;
+        let profile = line.speed_profile(&grip, power, drag);
+        let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
+        let brake_full = p.brakes.max_torque / (r * m);
+        Self { line, profile, grip, half_width, brake_full }
+    }
+
+    /// Flying-lap time the profile predicts [s].
+    pub fn predicted_lap(&self) -> f64 {
+        self.profile.lap_time(&self.line)
+    }
+}
+
+/// Full-throttle torque, linear between curve points.
+fn torque_at(curve: &[[f64; 2]], rpm: f64) -> f64 {
+    for w in curve.windows(2) {
+        if rpm <= w[1][0] {
+            let a = ((rpm - w[0][0]) / (w[1][0] - w[0][0])).clamp(0.0, 1.0);
+            return w[0][1] + a * (w[1][1] - w[0][1]);
+        }
+    }
+    curve[curve.len() - 1][1]
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Autopilot {
@@ -18,22 +109,59 @@ pub struct Autopilot {
     pub corner_accel: f64,
     pub max_speed: f64,
     /// Follow a line this far left of the centreline [m] (negative: right).
+    /// Centreline mode only.
     pub offset: f64,
+    /// Racing-line mode: the line and speeds to follow.
+    plan: Option<Arc<Plan>>,
+    /// Racing-line mode: integrated lateral error [m].
+    integral: f64,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0 }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0 }
+    }
+
+    /// Default pace of the racing-line robot [g].
+    pub const RACING_PACE: f64 = 1.1;
+
+    /// A robot on a minimum-curvature racing line, cornering and braking
+    /// at `pace_g` g.
+    pub fn racing(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
+        Self::with_plan(Arc::new(Plan::new(track, def, pace_g, RACING_MARGIN)))
+    }
+
+    /// A robot following a prepared plan.
+    pub fn with_plan(plan: Arc<Plan>) -> Self {
+        let corner_accel = plan.grip.lateral;
+        Self { corner_accel, max_speed: plan.grip.top_speed, plan: Some(plan), ..Self::new() }
+    }
+
+    pub fn plan(&self) -> Option<&Arc<Plan>> {
+        self.plan.as_ref()
+    }
+
+    /// Lateral distance of the car from the line this robot follows [m]
+    /// (left positive), given where the car is on the track.
+    pub fn line_error(&self, track: &Track, loc: apex_track::Location) -> f64 {
+        match &self.plan {
+            Some(plan) => loc.offset - interp(&plan.line.offsets, loc.s / (track.length() / track.stations().len() as f64)),
+            None => loc.offset - self.offset,
+        }
     }
 
     pub fn reset(&mut self) {
         self.hint = None;
         self.steer = 0.0;
+        self.integral = 0.0;
     }
 
     /// Controls for the next step of length `dt` [s]. Starter and shifts
     /// go to the car through `inputs` (a plain `Car`, or a recording one).
     pub fn controls(&mut self, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+        if let Some(plan) = self.plan.clone() {
+            return self.racing_controls(&plan, track, inputs, last, dt);
+        }
         let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
         let loc = track.locate(car.position, self.hint);
@@ -74,17 +202,132 @@ impl Autopilot {
         let throttle = (0.4 * err).clamp(0.0, 1.0);
         let brake = (-0.25 * err).clamp(0.0, 1.0);
 
-        let dt = &last.drivetrain;
-        // A stalled robot presses the starter (whether or not auto-start is
-        // on).
-        inputs.set_starter(dt.stalled);
-        if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
-            inputs.shift_up();
-        } else if dt.gear > 1 && dt.rpm < 3000.0 {
-            inputs.shift_down();
-        }
+        shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
+
+    /// Racing-line mode. Steering: the line's curvature a little ahead
+    /// (feedforward, with the car's understeer gradient) plus feedback on
+    /// the lateral (proportional and integral), heading and yaw-rate error,
+    /// a damped path follower over a preview distance that grows with
+    /// speed. Gains tuned on `drive lap`: tighter ones spin the car at the
+    /// hairpin on cold tires. Pedals: the
+    /// profile's speed a little ahead, with its deceleration fed forward
+    /// to the brake.
+    fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+        let car = inputs.car();
+        let speed = car.body_velocity().x.max(0.0);
+        let loc = track.locate(car.position, self.hint);
+        self.hint = Some(loc.index);
+        let n = track.stations().len();
+        let ds = track.length() / n as f64;
+        let u = loc.s / ds;
+        let line = &plan.line;
+
+        // Errors against the line at the car's station: lateral (car left
+        // of the line positive) and heading of the velocity against the
+        // line (left positive).
+        let e = loc.offset - interp(&line.offsets, u);
+        let t = line.tangents[(u.round() as usize) % n];
+        let course = if speed > 3.0 {
+            Vec3::new(car.velocity.x, car.velocity.y, 0.0)
+        } else {
+            car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0))
+        };
+        let heading = (t.x * course.y - t.y * course.x).atan2(t.x * course.x + t.y * course.y);
+
+        let p = &car.definition().params;
+        // Curvature from a little ahead: the hand's low-pass and the tires'
+        // relaxation make the car answer late.
+        let k_ff = interp(&line.curvature, u + LEAD * speed / ds);
+        let preview = PREVIEW_BASE + PREVIEW_TIME * speed;
+        // Integral of the lateral error over distance, as metres of
+        // standing error (understeer the feedforward misses, banking);
+        // clamped, and only while moving.
+        self.integral = (self.integral + e * speed * dt / INTEGRAL_DISTANCE).clamp(-1.5, 1.5);
+        let e = e + self.integral;
+        // Yaw-rate damping: a car rotating faster than the line asks for
+        // (oversteer) gets less lock, or opposite lock, at once, before the
+        // course has swung round.
+        let yaw_excess = (car.angular_velocity.z - speed * k_ff) / speed.max(5.0);
+        let k_cmd = k_ff - e / (preview * preview) - HEADING_GAIN * heading / preview - YAW_DAMPING * yaw_excess;
+        // Understeer gradient ~0.36 deg/g at the road wheels (chassis-rig).
+        const UNDERSTEER: f64 = 0.36 * std::f64::consts::PI / 180.0 / GRAVITY;
+        let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + UNDERSTEER * speed * speed * k_cmd;
+        self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / HAND).exp());
+        let steering_wheel_angle = self.steer;
+
+        // Pedals.
+        let ahead = u + PEDAL_LEAD * speed / ds;
+        let target = interp(&plan.profile.speed, ahead);
+        let a_ff = interp(&plan.profile.accel, ahead);
+        let err = target - speed;
+        let (mut throttle, mut brake) = if a_ff < -0.5 || err < -1.0 {
+            let ff = (-a_ff).max(0.0) / plan.brake_full;
+            (0.0, (ff + 0.15 * (-err)).clamp(0.0, 1.0))
+        } else {
+            ((0.6 * err + 0.3).clamp(0.0, 1.0), 0.0)
+        };
+        // The robot's own feet, from last step's tires: ease the brake when
+        // a wheel starts to lock, and both pedals when the rear slides more
+        // than the front (it is stepping out).
+        let c = &last.corners;
+        let lock = c.iter().map(|c| c.wheel.slip_ratio).fold(0.0, f64::min);
+        if lock < -0.12 {
+            brake *= 0.6;
+        }
+        let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
+        let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
+        if rear > front + 0.02 && speed > 5.0 {
+            brake *= 0.5;
+            throttle *= 0.5;
+        }
+        shift(inputs, last, throttle);
+        Controls { steering_wheel_angle, throttle, brake, clutch: None }
+    }
+}
+
+/// Racing mode: the planned line keeps the outer tires' centres this far
+/// inside the track edge [m]; tracking error (up to ~0.6 m) eats into it.
+const RACING_MARGIN: f64 = 0.45;
+/// Racing mode: preview distance for the path feedback, base [m] and
+/// growth with speed [s].
+const PREVIEW_BASE: f64 = 4.0;
+const PREVIEW_TIME: f64 = 0.25;
+/// Racing mode: distance over which the integral removes a standing error [m].
+const INTEGRAL_DISTANCE: f64 = 60.0;
+/// Racing mode: heading-error gain over the preview distance [-].
+const HEADING_GAIN: f64 = 2.2;
+/// Racing mode: yaw-rate feedback gain [-].
+const YAW_DAMPING: f64 = 1.0;
+/// Racing mode: steering feedforward looks this far ahead [s].
+const LEAD: f64 = 0.12;
+/// Racing mode: the hand's low-pass time constant [s].
+const HAND: f64 = 0.03;
+/// Racing mode: pedals look this far ahead on the profile [s].
+const PEDAL_LEAD: f64 = 0.15;
+
+/// Starter when stalled; shifts by rpm.
+fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64) {
+    let dt = &last.drivetrain;
+    // A stalled robot presses the starter (whether or not auto-start is on).
+    inputs.set_starter(dt.stalled);
+    if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
+        inputs.shift_up();
+    } else if dt.gear > 1 && dt.rpm < 3000.0 {
+        inputs.shift_down();
+    }
+}
+
+/// Linear interpolation in a closed per-station sequence at fractional
+/// station `u`.
+fn interp(v: &[f64], u: f64) -> f64 {
+    let n = v.len();
+    let u = u.rem_euclid(n as f64);
+    let i = u.floor();
+    let f = u - i;
+    let i = i as usize % n;
+    v[i] * (1.0 - f) + v[(i + 1) % n] * f
 }
 
 #[cfg(test)]
@@ -339,3 +582,114 @@ mod limit_tests {
     }
 }
 
+#[cfg(test)]
+mod racing_tests {
+    use super::*;
+    use crate::laps::wheel_contacts;
+    use apex_track::LapTimer;
+    use apex_vehicle::Car;
+    use std::path::Path;
+
+    fn venue() -> (Arc<Track>, CarDefinition) {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+        (track, def)
+    }
+
+    /// The plan: the line stays inside the band that keeps the outer tires
+    /// `RACING_MARGIN` inside the edge, and on the same grip it predicts a
+    /// much faster lap than the same speed planning on the centreline.
+    #[test]
+    fn plan_is_inside_the_track_and_faster_than_the_centreline() {
+        let (track, def) = venue();
+        let plan = Plan::new(&track, &def, Autopilot::RACING_PACE, RACING_MARGIN);
+        let centre = Plan::centreline(&track, &def, Autopilot::RACING_PACE);
+        let half_car = 0.5 * def.params.geometry.track_front.max(def.params.geometry.track_rear);
+        assert!((plan.half_width - (track.edge_offset() - half_car - RACING_MARGIN)).abs() < 1e-12);
+        let widest = plan.line.offsets.iter().fold(0.0f64, |a, o| a.max(o.abs()));
+        assert!(widest <= plan.half_width + 1e-12, "line {widest:.3} m out, band {:.3}", plan.half_width);
+        let (t, tc) = (plan.predicted_lap(), centre.predicted_lap());
+        println!("predicted at {} g: racing line {t:.3} s, centreline {tc:.3} s", Autopilot::RACING_PACE);
+        assert!(t < tc - 4.0, "racing line {t:.2} s vs centreline {tc:.2} s");
+        // The profile never asks for more than the planned lateral grip.
+        for (v, k) in plan.profile.speed.iter().zip(&plan.line.curvature) {
+            assert!(v * v * k.abs() <= plan.grip.lateral * (1.0 + 1e-9));
+        }
+    }
+
+    struct LapRun {
+        laps: Vec<apex_track::Lap>,
+        /// Furthest any tire got past the edge (negative: all stayed on) [m].
+        outermost: f64,
+        /// Furthest from the robot's own line after lap 1 [m].
+        line_error: f64,
+    }
+
+    fn run(mut pilot: Autopilot, laps: usize) -> LapRun {
+        let (track, def) = venue();
+        let mut car = Car::new(def);
+        car.set_surface(track.clone());
+        let (x, y, yaw) = track.start_position();
+        car.place(x, y, yaw);
+        let mut timer = LapTimer::new();
+        let mut out = CarOutput::default();
+        let (dt, mut t) = (1e-3, 0.0);
+        let (mut outermost, mut line_error) = (f64::NEG_INFINITY, 0.0f64);
+        let mut hint = None;
+        while timer.laps.len() < laps && t < 100.0 * laps as f64 {
+            let c = pilot.controls(&track, &mut car, &out, dt);
+            out = car.step(&c, dt);
+            t += dt;
+            timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+            if timer.in_progress().is_some() {
+                outermost = timer.limits().beyond.iter().copied().fold(outermost, f64::max);
+            }
+            let loc = track.locate(car.position, hint);
+            hint = Some(loc.index);
+            if !timer.laps.is_empty() {
+                line_error = line_error.max(pilot.line_error(&track, loc).abs());
+            }
+        }
+        LapRun { laps: timer.laps, outermost, line_error }
+    }
+
+    /// The racing-line robot laps Apex Park much faster than the centreline
+    /// robot, with every tire on the track the whole time, close to its
+    /// line; lap 2 is a flying lap on warmer tires.
+    #[test]
+    fn racing_robot_is_faster_and_keeps_all_tires_on_track() {
+        let (track, def) = venue();
+        let new = run(Autopilot::racing(&track, &def, Autopilot::RACING_PACE), 2);
+        let old = run(Autopilot::new(), 1);
+        let times: Vec<f64> = new.laps.iter().map(|l| l.time).collect();
+        println!(
+            "racing line: laps {times:.3?} s, outermost tire {:.3} m past the edge, line error {:.3} m; centreline robot lap 1 {:.3} s",
+            new.outermost, new.line_error, old.laps[0].time
+        );
+        assert_eq!(new.laps.len(), 2, "racing robot did not finish two laps");
+        for lap in &new.laps {
+            assert!(lap.valid() && lap.excursions == 0, "{lap:?}");
+        }
+        assert!(new.outermost < 0.0, "a tire went {:.3} m past the edge", new.outermost);
+        assert!(new.line_error < 1.0, "{:.2} m off the line", new.line_error);
+        // Measured: 59.83 / 58.42 s against the centreline robot's 71.41 s.
+        assert!(new.laps[0].time < old.laps[0].time - 8.0, "{times:?} vs {}", old.laps[0].time);
+        assert!(new.laps[1].time < 60.0 && new.laps[1].time < new.laps[0].time, "{times:?}");
+    }
+
+    /// `line_error` is measured against the line the robot follows: the
+    /// centreline robot's own offset, the racing robot's line.
+    #[test]
+    fn line_error_is_against_the_robots_own_line() {
+        let (track, def) = venue();
+        let st = track.stations()[100];
+        let loc = apex_track::Location { s: st.s, offset: 1.0, index: 100 };
+        let mut centre = Autopilot::new();
+        centre.offset = 0.25;
+        assert!((centre.line_error(&track, loc) - 0.75).abs() < 1e-12);
+        let racing = Autopilot::racing(&track, &def, 1.0);
+        let off = racing.plan().unwrap().line.offsets[100];
+        assert!((racing.line_error(&track, loc) - (1.0 - off)).abs() < 1e-9);
+    }
+}

@@ -21,11 +21,15 @@
 //!   terrain.
 //! - **Centreline queries and lap timing** (`timing`): sectors, track
 //!   limits, lap invalidation.
+//! - **A racing line and speed profile** (`racing_line`): minimum-curvature
+//!   offsets within the track width, speeds from the car's grip.
 
+pub mod racing_line;
 mod spline;
 mod terrain;
 mod timing;
 
+pub use racing_line::{GripLimits, RacingLine, SpeedProfile};
 pub use terrain::Terrain;
 pub use timing::{
     InvalidReason, Invalidation, Lap, LapInProgress, LapTimer, LimitStatus, SECTORS, SectorSplit, TimingEvents, WheelContacts,

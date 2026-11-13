@@ -646,3 +646,34 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       the header; seek/pause/scrub and a free camera; tighter coding (the
       robot's 12 bytes/step is mostly mantissa noise of smoothly varying
       values: ~43 MB per hour)
+- [x] Robot driver on a racing line, first slice (N10,
+      `apex_track::racing_line`, `tools/drive/src/autopilot.rs`). Line:
+      minimum curvature (sum of squared second differences of the line
+      points) with each station's offset inside the track half width less
+      half the car's track and 0.45 m, solved by projected SOR coarse to
+      fine (32 m .. 1 m grids, 170 ms for Apex Park); no feasible nudge
+      lowers the objective (tested). On Apex Park: curvature energy -20 %,
+      the esses' tightest radius 47 -> 199 m, the hairpins barely open
+      (17.5 -> 17.2 m: the line trades a little there for the rest), 1839
+      vs 1871 m long. Speeds: friction-ellipse forward/backward passes from
+      the planned g (lateral and braking), rear-axle traction with load
+      transfer, peak engine power less 10 % and drag. Controller: line
+      curvature fed forward (0.12 s ahead, with the 0.36 deg/g understeer
+      gradient) plus lateral (P + I over 60 m), heading and yaw-rate
+      feedback over a 4 m + 0.25 s preview; pedals follow the profile
+      0.15 s ahead with its deceleration fed to the brake, and ease off on
+      a locking wheel or a rear sliding more than the front. Default pace
+      1.1 g (`--pace`); the old robot is `--centreline` (`Autopilot::new`,
+      unchanged: 1:11.427 / 1:10.346, the kerb/near-limit tests use it).
+      `drive lap 2`: 1:11.427 / 1:10.346 -> 0:59.830 / 0:58.426 (profile
+      predicts 56.1 s; the car accelerates slower than the power estimate),
+      all laps valid, every tire on the asphalt throughout (outermost 0.06 m
+      inside the edge), within 0.70 m of the line on flying laps. Clean at
+      0.65 g wet (1:12.03) and 0.8-1.15 g (1:05.81 .. 0:57.57); at 1.2 g it
+      spins at the hairpin on lap 1. `drive replay` of the racing lap is
+      bit-identical; `drive preview` drives it too
+- [ ] Robot, next: minimum-time line (the minimum-curvature line ignores
+      where the car is power-limited), grade and banking in the speed
+      profile, a measured power/traction model instead of the estimate,
+      learning the profile from lap to lap, recovering from a spin
+      (reverse, rejoin), opponents

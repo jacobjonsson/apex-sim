@@ -42,7 +42,12 @@
 //!                        (S key or the wheel's starter button); default:
 //!                        it cranks by itself once the clutch is pressed
 //!                        or the box is in neutral
-//!          --pace G      lap only: the robot plans corners at G (default 0.8)
+//!          --pace G      preview/lap: the robot plans corners (and, on
+//!                        the racing line, braking) at G (default 1.1 on
+//!                        the racing line, 0.8 on the centreline)
+//!          --centreline  preview/lap: the old robot, pure pursuit on the
+//!                        centreline (default: a minimum-curvature racing
+//!                        line with a speed profile from the car's grip)
 //!          --record FILE where the replay goes (default out/drive/
 //!                        session.replay, preview.replay or lap.replay)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
@@ -128,7 +133,7 @@ mod app {
     use apex_platform::console;
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
     use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, ForceFeedback, SimulatedAxis, SoftLock};
-    use crate::autopilot::Autopilot;
+    use crate::autopilot::{Autopilot, Plan};
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
@@ -430,6 +435,7 @@ mod app {
         let mut tires = TireStart::default();
         let mut auto_start = true;
         let mut pace = None;
+        let mut centreline = false;
         let mut wet = None;
         let mut record = None;
         let mut headless = false;
@@ -463,7 +469,14 @@ mod app {
                     wet = Some(w);
                 }
                 "--no-auto-start" => auto_start = false,
-                "--pace" => pace = Some(it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?),
+                "--pace" => {
+                    let g = it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?;
+                    if !(g > 0.0 && g.is_finite()) {
+                        return Err(format!("--pace must be a positive lateral g, got {g}").into());
+                    }
+                    pace = Some(g);
+                }
+                "--centreline" => centreline = true,
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
                 "--record" => record = Some(PathBuf::from(it.next().ok_or("--record needs a file")?)),
                 "--headless" => headless = true,
@@ -488,8 +501,8 @@ mod app {
             Some("calibrate") => calibrate(rest),
             Some("calibrate-buttons") => calibrate_buttons(),
             Some("calibrate-shifter") => calibrate_shifter(&venue()?),
-            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay")),
-            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, pace, &record_to("lap.replay")),
+            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay"), Robot { centreline, pace }),
+            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, Robot { centreline, pace }, &record_to("lap.replay")),
             Some("replay") => {
                 let file = positional.first().ok_or("drive replay needs a file, e.g. out/drive/session.replay")?;
                 if !(speed > 0.0 && speed.is_finite()) {
@@ -498,6 +511,31 @@ mod app {
                 play(Path::new(file), headless, speed, &display, stream_port)
             }
             _ => drive(&venue()?, &car_file, gain, &display, stream_port, &record_to("session.replay")),
+        }
+    }
+
+    /// Which robot drives `drive preview` / `drive lap`.
+    #[derive(Debug, Clone, Copy)]
+    struct Robot {
+        /// The old centreline robot instead of the racing line.
+        centreline: bool,
+        /// Planned lateral (and racing-line braking) acceleration [g].
+        pace: Option<f64>,
+    }
+
+    impl Robot {
+        fn pilot(self, venue: &Venue) -> Autopilot {
+            match (&venue.track, self.centreline) {
+                (Some(track), false) => Autopilot::racing(track, &venue.def, self.pace.unwrap_or(Autopilot::RACING_PACE)),
+                _ => {
+                    let mut pilot = Autopilot::new();
+                    if let Some(g) = self.pace {
+                        pilot.corner_accel = g * GRAVITY;
+                        pilot.max_speed = 60.0;
+                    }
+                    pilot
+                }
+            }
         }
     }
 
@@ -986,15 +1024,16 @@ mod app {
 
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
-    fn headless_laps(venue: &Venue, laps: usize, pace: Option<f64>, record: &Path) -> AnyResult<()> {
+    fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<()> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
         let mut tape = TapeWriter::new(&venue.replay_header("robot (drive lap)"));
-        let mut pilot = Autopilot::new();
-        if let Some(g) = pace {
-            pilot.corner_accel = g * GRAVITY;
-            pilot.max_speed = 60.0;
-        }
+        let planning = Instant::now();
+        let mut pilot = robot.pilot(venue);
+        let planning = planning.elapsed().as_secs_f64();
+        // Largest distance from the line the robot follows once the first
+        // lap is done (lap 1 includes joining the line from the grid) [m].
+        let mut worst_line: f64 = 0.0;
         let mut tires = TireLapStats::default();
         let mut timer = LapTimer::new();
         let dt = 1.0 / f64::from(PHYSICS_HZ);
@@ -1003,6 +1042,9 @@ mod app {
         // Closest the car came to all four tires off (most-inside tire's
         // distance past the edge; negative = inside), per lap and overall.
         let (mut lap_margin, mut margin) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        // Furthest any one tire went past the edge (inside of its tread;
+        // negative = every tire stayed on the track) [m].
+        let mut outermost = f64::NEG_INFINITY;
         let mut hint = None;
         let wall = Instant::now();
         let mut t = 0.0;
@@ -1018,6 +1060,17 @@ mod app {
             if venue.tires.thermal_grip { "" } else { " (grip not affected)" },
         );
         println!("  {}", surface_text(track));
+        match pilot.plan() {
+            Some(plan) => println!(
+                "  racing line: minimum curvature within {:.2} m of the centreline, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
+                plan.half_width,
+                plan.line.length,
+                format_lap(plan.predicted_lap()),
+                format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),
+                planning * 1e3
+            ),
+            None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
+        }
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
             let controls = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
@@ -1027,10 +1080,14 @@ mod app {
             let loc = track.locate(car.position, hint);
             hint = Some(loc.index);
             worst_offset = worst_offset.max(loc.offset.abs());
+            if !timer.laps.is_empty() {
+                worst_line = worst_line.max(pilot.line_error(track, loc).abs());
+            }
             tires.add(&car, &out);
             let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), t);
             if timer.in_progress().is_some() {
                 lap_margin = lap_margin.max(timer.limits().margin());
+                outermost = timer.limits().beyond.iter().copied().fold(outermost, f64::max);
             }
             if let Some(i) = ev.invalidated {
                 println!("  track limits at s = {:.0} m: lap {} invalid", i.s, timer.laps.len() + 1);
@@ -1051,22 +1108,25 @@ mod app {
             }
         }
         println!(
-            "{:.0} s simulated in {:.2} s ({:.0}x real time); furthest from the centreline {:.1} m",
+            "{:.0} s simulated in {:.2} s ({:.0}x real time); furthest from the centreline {:.1} m, from the robot's line {:.2} m (after lap 1)",
             t,
             wall.elapsed().as_secs_f64(),
             t / wall.elapsed().as_secs_f64(),
-            worst_offset
+            worst_offset,
+            worst_line
         );
         let valid = timer.laps.iter().filter(|l| l.valid()).count();
         let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
         println!(
-            "{valid}/{} laps valid; best sectors {} / {} / {}, ideal lap {}; closest to the track limits: {:.2} m inside",
+            "{valid}/{} laps valid; best sectors {} / {} / {}, ideal lap {}; closest to the track limits: {:.2} m inside; outermost tire {:.2} m {} the edge",
             timer.laps.len(),
             best[0],
             best[1],
             best[2],
             hud::lap_text(timer.ideal()),
-            -margin
+            -margin,
+            outermost.abs(),
+            if outermost > 0.0 { "past" } else { "inside" }
         );
         save_replay(tape, &car, record);
         Ok(())
@@ -1162,7 +1222,7 @@ mod app {
     /// Renderer check with no devices and no force feedback: a robot drives
     /// (round the track, or in circles on the proving ground) and the window
     /// closes after `seconds`. The second half is seen from the chase camera.
-    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path) -> AnyResult<()> {
+    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<()> {
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         // The FFB meter shows what the configured wheel would get (nothing
         // is sent to any device).
@@ -1187,7 +1247,7 @@ mod app {
                 let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE);
                 let mut car = venue.new_car();
                 let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));
-                let mut pilot = Autopilot::new();
+                let mut pilot = robot.pilot(&venue);
                 let mut timer = LapTimer::new();
                 let mut clip = ClipMeter::new();
                 let mut meter = None;
