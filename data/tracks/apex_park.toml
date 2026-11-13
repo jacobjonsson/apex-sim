@@ -16,6 +16,10 @@ verge_width = 14.0
 kerb_radius = 130.0
 roughness = 0.0015
 grid_offset = 15.0
+# Sector lines [m from the start/finish line], both on straights: S1 the
+# straight, turn 1 and the climb; S2 the sweeper, esses and hairpin; S3 the
+# double right, back straight and final left.
+sectors = [600.0, 1150.0]
 
 points = [
     [0, 0, 0],

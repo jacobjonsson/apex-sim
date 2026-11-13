@@ -24,6 +24,10 @@ pub struct Structure {
     /// Equivalent contact-patch radius for bore (twisting) friction [m]:
     /// the patch can resist at most (2/3) mu Fz r before it spins on the spot.
     pub patch_radius: f64,
+    /// Tread width [m], for track limits (is any of the tire still on the
+    /// track?). Optional: 0 treats the tire as a point at the patch centre.
+    #[serde(default)]
+    pub tread_width: f64,
 }
 
 /// How the tire envelops short road features, the optional `[enveloping]`
@@ -109,6 +113,7 @@ impl Tire {
             (s.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
             (s.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
             (s.patch_radius > 0.0, "structure.patch_radius must be > 0"),
+            (s.tread_width >= 0.0, "structure.tread_width must be >= 0"),
             (self.enveloping.length > 0.0, "enveloping.length must be > 0"),
             (self.enveloping.height > 0.0, "enveloping.height must be > 0"),
             (self.enveloping.order >= 1.0, "enveloping.order must be >= 1"),

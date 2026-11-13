@@ -494,7 +494,31 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       (one restart fewer). Render: terrain mesh (48 k vertices) drawn under
       the road; the ground plane still covers beyond it. `terrain = false`
       in the track file gives the old flat ground
-- [ ] Track limits and lap invalidation; sectors
+- [x] Track limits, lap invalidation and sectors (N7, `apex_track::timing`).
+      The track is the asphalt with its edge line (5.0 m either side on Apex
+      Park; kerbs are beyond it). A tire is off when none of its tread
+      touches it (tread widths 152/178 mm from the tire sizes, new optional
+      `tread_width` in `[structure]`); the car is off when all four are, and
+      that invalidates the lap (reason and where, each spell off counted;
+      crossing the line on the grass invalidates the new lap). Invalid laps
+      are timed and shown but count for neither the best lap nor the best
+      sectors. Three sectors, lines interpolated between steps like the
+      start/finish line (`sectors = [600, 1150]` in Apex Park, both on
+      straights; default thirds); reversing over a sector line takes it
+      back, a skipped one invalidates. HUD: sector strip under the lap panel
+      (this lap white/green for a personal best, last lap dimmed), INVALID
+      and the time in red; console and `drive lap` print splits, validity
+      and the ideal lap. Robot laps unchanged (1:11.427 / 1:10.346 /
+      1:10.342, all valid; sectors 18.195 / 22.172 / 29.975, most-inside
+      tire never nearer than 4.34 m to the edge); on the left-kerb line
+      (4.6 m) the outer tires go 1.14 m past the edge and the lap stays
+      valid (inner tire 0.39 m inside); started 6.5 m left on the grass it
+      is invalid from the line. Car physics untouched (the corner output
+      gained its contact point)
+- [ ] Track limits refinements: per-corner rules (e.g. exits only), a
+      warning/penalty count instead of a hard invalidation, the previous lap
+      invalidated when an excursion on the run to the line gains time,
+      tread edges from the tire's actual footprint (camber, steer)
 - [ ] Surface detail from data (bump maps, painted lines' grip, wet)
 - [ ] First track from public LiDAR data
 

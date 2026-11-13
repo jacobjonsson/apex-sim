@@ -10,7 +10,8 @@
 //!                              prints input-to-force (simulated wheel) and
 //!                              input-to-photon latency against the targets
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
-//!                              the CPU allows, and reports times
+//!                              the CPU allows, and reports lap and sector
+//!                              times and whether each lap is valid
 //!
 //! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
 //!          --track FILE  relative to data/, default tracks/apex_park.toml
@@ -96,6 +97,8 @@ fn main() -> std::process::ExitCode {
 mod autopilot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hud;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod laps;
 #[cfg(windows)]
 mod scene;
 
@@ -110,7 +113,8 @@ mod app {
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
     use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, ForceFeedback, SimulatedAxis, SoftLock};
     use crate::autopilot::Autopilot;
-    use crate::hud::{self, ClipMeter, FfbMeter, HudData, LapInfo};
+    use crate::hud::{self, ClipMeter, FfbMeter, HudData};
+    use crate::laps::{self, wheel_contacts};
     use crate::scene::{self, CarShape, Snapshot};
     use apex_track::{LapTimer, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
@@ -882,6 +886,9 @@ mod app {
         let dt = 1.0 / f64::from(PHYSICS_HZ);
         let mut out = CarOutput::default();
         let mut worst_offset: f64 = 0.0;
+        // Closest the car came to all four tires off (most-inside tire's
+        // distance past the edge; negative = inside), per lap and overall.
+        let (mut lap_margin, mut margin) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut hint = None;
         let wall = Instant::now();
         let mut t = 0.0;
@@ -905,8 +912,23 @@ mod app {
             hint = Some(loc.index);
             worst_offset = worst_offset.max(loc.offset.abs());
             tires.add(&car, &out);
-            if let Some(lap) = timer.update(track, car.position, t) {
-                println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap), tires.take());
+            let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), t);
+            if timer.in_progress().is_some() {
+                lap_margin = lap_margin.max(timer.limits().margin());
+            }
+            if let Some(i) = ev.invalidated {
+                println!("  track limits at s = {:.0} m: lap {} invalid", i.s, timer.laps.len() + 1);
+            }
+            if let Some(lap) = ev.lap {
+                println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap.time), tires.take());
+                println!(
+                    "         sectors {}  {}, most-inside tire {:.2} m inside the edge",
+                    laps::sectors_text(&lap.sectors),
+                    laps::validity_text(&lap),
+                    -lap_margin
+                );
+                margin = margin.max(lap_margin);
+                lap_margin = f64::NEG_INFINITY;
             }
             if t > 600.0 * laps as f64 {
                 return Err("robot stopped making progress".into());
@@ -918,6 +940,17 @@ mod app {
             wall.elapsed().as_secs_f64(),
             t / wall.elapsed().as_secs_f64(),
             worst_offset
+        );
+        let valid = timer.laps.iter().filter(|l| l.valid()).count();
+        let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
+        println!(
+            "{valid}/{} laps valid; best sectors {} / {} / {}, ideal lap {}; closest to the track limits: {:.2} m inside",
+            timer.laps.len(),
+            best[0],
+            best[1],
+            best[2],
+            hud::lap_text(timer.ideal()),
+            -margin
         );
         Ok(())
     }
@@ -1093,10 +1126,11 @@ mod app {
                             s.push(&row);
                             stream_time += t0.elapsed();
                         }
-                        if let Some(track) = &venue.track
-                            && let Some(lap) = timer.update(track, car.position, steps as f64 * dt)
-                        {
-                            println!("robot lap: {}", format_lap(lap));
+                        if let Some(track) = &venue.track {
+                            let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), steps as f64 * dt);
+                            for line in laps::event_lines(&ev, &timer) {
+                                println!("robot {line}");
+                            }
                         }
                     }
                     step_time.add(busy.elapsed());
@@ -1410,7 +1444,6 @@ mod app {
         timer: &LapTimer,
         sim_time: f64,
     ) -> HudData {
-        let current = timer.current(sim_time);
         HudData {
             speed_kmh: car.body_velocity().x * 3.6,
             gear: out.drivetrain.gear,
@@ -1425,12 +1458,7 @@ mod app {
             steering_deg: controls.steering_wheel_angle.to_degrees(),
             steering_lock_deg,
             ffb,
-            lap: LapInfo {
-                number: if current.is_some() { timer.laps.len() + 1 } else { 0 },
-                current,
-                last: timer.laps.last().copied(),
-                best: timer.best(),
-            },
+            lap: laps::lap_info(timer, sim_time),
         }
     }
 
@@ -1629,11 +1657,11 @@ mod app {
 
                 steps += 1;
                 let sim_time = steps as f64 * dt;
-                if let Some(track) = &venue.track
-                    && let Some(lap) = timer.update(track, car.position, sim_time)
-                {
-                    let best = timer.best().is_some_and(|b| b >= lap);
-                    println!("LAP {}: {}{}", timer.laps.len(), format_lap(lap), if best { "  (best)" } else { "" });
+                if let Some(track) = &venue.track {
+                    let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), sim_time);
+                    for line in laps::event_lines(&ev, &timer) {
+                        println!("{line}");
+                    }
                 }
                 // Every step to the live stream (1 kHz), every 10th to the log.
                 let log = steps.is_multiple_of(10);
@@ -1702,8 +1730,9 @@ mod app {
             (Instant::now() - start).as_secs_f64(),
             dropped.as_secs_f64() * 1e3
         );
-        if let Some(best) = timer.best() {
-            println!("laps: {}, best {}", timer.laps.len(), format_lap(best));
+        if !timer.laps.is_empty() {
+            let valid = timer.laps.iter().filter(|l| l.valid()).count();
+            println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
         }
         println!(
             "ffb: {} writes, max write {:.2} ms, {} late, {} stale, {} errors",

@@ -1,4 +1,4 @@
-//! Track statistics: length, corners (with radius and where), elevation,
+//! Track statistics: length, sectors and track limits, corners (with radius and where), elevation,
 //! terrain (its range and steepest slope, and the steepest verge against
 //! the old flat z = 0 ground), and a centreline CSV for plotting.
 //!
@@ -17,6 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}: {:.0} m, {} m wide, {} stations", track.name(), track.length(), def.width, st.len());
     let (lo, hi) = st.iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
     println!("elevation {lo:.1} .. {hi:.1} m");
+    let [_, s2, s3] = track.sector_starts();
+    println!(
+        "sectors: 0 .. {s2:.0} .. {s3:.0} .. {:.0} m; track limits {:.1} m either side of the centreline (edge line inside)",
+        track.length(),
+        track.edge_offset()
+    );
 
     // Terrain, and the verges against the old flat z = 0 ground.
     let mut flat_def = def.clone();

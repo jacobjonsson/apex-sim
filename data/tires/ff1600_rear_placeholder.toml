@@ -31,6 +31,7 @@ rolling_resistance = 0.012
 torsional_stiffness = 1500.0  # N m/rad, contact patch twist
 torsional_damping = 50.0      # N m s/rad
 patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
+tread_width = 0.178             # m [reg] 7.0/22.0-13: 7.0 in (track limits only)
 
 [enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
 # values, not fitted to this tire (needs a cleat or step test)

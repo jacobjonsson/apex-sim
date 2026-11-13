@@ -114,6 +114,9 @@ pub struct CornerOutput {
     /// Steering gear seen from this wheel: d(rotation about its steering
     /// axis)/d(steering-wheel angle). Fronts only.
     pub kingpin_gear: f64,
+    /// Contact point on the ground under the patch centre, world frame [m]
+    /// (where the tire force acts; for track limits).
+    pub contact: Vec3,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -559,6 +562,7 @@ impl Car {
                 camber,
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
+                contact: contact[i],
             };
         }
         self.prev_steer = Some(steer);

@@ -17,12 +17,17 @@
 //!   terrain (grass).
 //! - **A render mesh** with per-quad colours (kerb stripes, lines) plus the
 //!   terrain.
-//! - **Centreline queries and lap timing.**
+//! - **Centreline queries and lap timing** (`timing`): sectors, track
+//!   limits, lap invalidation.
 
 mod spline;
 mod terrain;
+mod timing;
 
 pub use terrain::Terrain;
+pub use timing::{
+    InvalidReason, Invalidation, Lap, LapInProgress, LapTimer, LimitStatus, SECTORS, SectorSplit, TimingEvents, WheelContacts,
+};
 
 use apex_core::math::Vec3;
 use apex_core::surface::{Surface, SurfaceContact, SurfaceProperties};
@@ -60,6 +65,10 @@ pub struct TrackDefinition {
     /// z = 0 ground, which leaves elevated sections on embankments.
     #[serde(default = "defaults::terrain")]
     pub terrain: bool,
+    /// Where sectors 2 and 3 start [m from the line]. Empty (the default):
+    /// thirds of the lap.
+    #[serde(default)]
+    pub sectors: Vec<f64>,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z] or [x, y, z, bank_deg] (bank: positive raises the left
     /// edge). The first point is the start/finish line.
@@ -232,6 +241,8 @@ pub struct Track {
     kerbs: Vec<[bool; 2]>,
     grid: Grid,
     terrain: Terrain,
+    /// Start of each sector [m]; the first is the start/finish line.
+    sector_starts: [f64; SECTORS],
 }
 
 /// Steepest verge (the strip from the end of the flat grass out to the
@@ -278,6 +289,11 @@ impl Track {
             }
         }
         let (samples, length) = spline::resample_closed(&knots, def.spacing);
+        let sector_starts = match def.sectors.as_slice() {
+            [] => [0.0, length / 3.0, 2.0 * length / 3.0],
+            &[a, b] if 0.0 < a && a < b && b < length => [0.0, a, b],
+            other => return invalid(format!("sectors {other:?}: expected two increasing distances inside the {length:.0} m lap")),
+        };
         let n = samples.len();
         let ds = length / n as f64;
         let at = |i: usize| {
@@ -462,7 +478,7 @@ impl Track {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
-        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain })
+        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts })
     }
 
     pub fn name(&self) -> &str {
@@ -472,6 +488,19 @@ impl Track {
     /// Lap length along the centreline [m].
     pub fn length(&self) -> f64 {
         self.length
+    }
+
+    /// Where each sector starts [m]: 0 (the start/finish line), then the
+    /// two sector lines.
+    pub fn sector_starts(&self) -> [f64; SECTORS] {
+        self.sector_starts
+    }
+
+    /// Track limits: the track edge's distance from the centreline [m]. The
+    /// painted edge line is inside it, so it counts as track; kerbs and
+    /// grass are beyond it.
+    pub fn edge_offset(&self) -> f64 {
+        0.5 * self.definition.width
     }
 
     pub fn stations(&self) -> &[Station] {
@@ -900,66 +929,6 @@ impl Grid {
     }
 }
 
-/// Lap timing at the start/finish line (s = 0).
-#[derive(Debug, Clone, Default)]
-pub struct LapTimer {
-    hint: Option<usize>,
-    last: Option<(f64, f64)>, // (s, time)
-    lap_start: Option<f64>,
-    pub laps: Vec<f64>,
-}
-
-impl LapTimer {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Time into the current lap, if one is being timed.
-    pub fn current(&self, time: f64) -> Option<f64> {
-        self.lap_start.map(|t| time - t)
-    }
-
-    pub fn best(&self) -> Option<f64> {
-        self.laps.iter().copied().reduce(f64::min)
-    }
-
-    /// Forget the lap in progress (after a reset); the next crossing starts
-    /// a new one.
-    pub fn abort(&mut self) {
-        self.lap_start = None;
-        self.last = None;
-        self.hint = None;
-    }
-
-    /// Feed the car's position; returns a lap time when a lap completes.
-    /// Crossing the line backwards voids the lap in progress.
-    pub fn update(&mut self, track: &Track, position: Vec3, time: f64) -> Option<f64> {
-        let loc = track.locate(position, self.hint);
-        self.hint = Some(loc.index);
-        let length = track.length();
-        let mut completed = None;
-        if let Some((s0, t0)) = self.last {
-            let forward = s0 > 0.75 * length && loc.s < 0.25 * length;
-            let backward = s0 < 0.25 * length && loc.s > 0.75 * length;
-            if forward {
-                // Interpolate the crossing instant.
-                let before = length - s0;
-                let frac = before / (before + loc.s).max(1e-9);
-                let crossing = t0 + frac * (time - t0);
-                if let Some(start) = self.lap_start {
-                    completed = Some(crossing - start);
-                    self.laps.push(crossing - start);
-                }
-                self.lap_start = Some(crossing);
-            } else if backward {
-                self.lap_start = None;
-            }
-        }
-        self.last = Some((loc.s, time));
-        completed
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,8 +1002,8 @@ mod tests {
         while time < 2.0 * lap {
             let s = (t.length() - 30.0 + speed * time).rem_euclid(t.length());
             let i = ((s / t.length()) * n as f64) as usize % n;
-            if let Some(l) = timer.update(&t, stations[i].centre, time) {
-                laps.push(l);
+            if let Some(l) = timer.update(&t, stations[i].centre, None, time).lap {
+                laps.push(l.time);
             }
             time += dt;
         }

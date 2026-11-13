@@ -118,9 +118,9 @@ mod tests {
             let loc = track.locate(car.position, hint);
             hint = Some(loc.index);
             worst = worst.max(loc.offset.abs());
-            timer.update(&track, car.position, t);
+            timer.update(&track, car.position, None, t);
         }
-        let lap = timer.laps.first().copied().expect("completed a lap");
+        let lap = timer.laps.first().expect("completed a lap").time;
         // ~1.9 km at a cautious 0.8 g: between 60 and 85 s.
         assert!((60.0..85.0).contains(&lap), "lap {lap:.2} s");
         assert!(worst < 3.0, "strayed {worst:.1} m from the centreline");
@@ -194,7 +194,7 @@ mod kerb_tests {
             let c = pilot.controls(&track, &mut car, &out, 1e-3);
             out = car.step(&c, 1e-3);
             t += 1e-3;
-            timer.update(&track, car.position, t);
+            timer.update(&track, car.position, None, t);
             let fz = out.corners[0].fz;
             sum += fz - recent[step % WINDOW];
             recent[step % WINDOW] = fz;
@@ -314,7 +314,7 @@ mod limit_tests {
             let c = pilot.controls(&track, &mut car, &out, 1e-3);
             out = car.step(&c, 1e-3);
             t += 1e-3;
-            timer.update(&track, car.position, t);
+            timer.update(&track, car.position, None, t);
             let fz = out.corners[FL].fz;
             if t > 1.0 {
                 sum += (out.steering_torque - prev_torque).powi(2);
@@ -328,7 +328,7 @@ mod limit_tests {
         }
         assert!(!timer.laps.is_empty(), "no lap");
         let rms = (sum / count).sqrt();
-        println!("near-limit lap {:.3} s, rumble {rms:.4} N m per step, {lift_offs} lift-offs", timer.laps[0]);
+        println!("near-limit lap {:.3} s, rumble {rms:.4} N m per step, {lift_offs} lift-offs", timer.laps[0].time);
         assert!(rms < 0.03, "column torque changes {rms:.3} N m per step (rumble)");
         assert_eq!(lift_offs, 0, "inside front bounced off the road");
     }

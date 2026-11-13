@@ -1,5 +1,5 @@
 //! On-screen HUD: speed, gear, rpm, driver inputs, force-feedback level and
-//! clipping, lap times. Laid out in pixels on the centre screen (laps top
+//! clipping, lap and sector times, lap validity. Laid out in pixels on the centre screen (laps top
 //! left, car and inputs bottom right), scaled with its height (designed at
 //! 1080 px).
 
@@ -51,6 +51,19 @@ pub struct LapInfo {
     pub current: Option<f64>,
     pub last: Option<f64>,
     pub best: Option<f64>,
+    /// The lap in progress is invalid (track limits).
+    pub invalid: bool,
+    pub sectors: [SectorInfo; 3],
+}
+
+/// One sector time on the lap panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SectorInfo {
+    pub time: Option<f64>,
+    /// From the lap in progress (else the last lap's, shown dimmed).
+    pub this_lap: bool,
+    /// Personal best (valid laps only).
+    pub best: bool,
 }
 
 /// Tracks force-feedback clipping for the HUD: a short clip is held on
@@ -96,6 +109,15 @@ pub fn lap_text(t: Option<f64>) -> String {
     }
 }
 
+/// Sector time as ss.mmm (m:ss.mmm from a minute), or dashes.
+pub fn sector_text(t: Option<f64>) -> String {
+    match t {
+        Some(t) if t < 59.9995 => format!("{t:.3}"),
+        Some(_) => lap_text(t),
+        None => "--.---".to_string(),
+    }
+}
+
 fn gear_text(gear: i32) -> String {
     match gear {
         0 => "N".into(),
@@ -121,15 +143,35 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
 
     // Lap panel, top left.
     let (lx, ly) = (x0 + 30.0 * k, 30.0 * k);
-    o.rect(lx, ly, 340.0 * k, 168.0 * k, PANEL);
+    let lw = 340.0 * k;
+    o.rect(lx, ly, lw, 168.0 * k, PANEL);
     let px = 4.0 * k;
     let row = |i: f32| ly + 16.0 * k + i * 38.0 * k;
     let lap = if d.lap.number == 0 { "LAP -".to_string() } else { format!("LAP {}", d.lap.number) };
     o.text(lx + 16.0 * k, row(0.0), px, &lap, WHITE);
+    if d.lap.invalid {
+        let tw = Overlay::text_width("INVALID", 3.0 * k);
+        o.text(lx + lw - 16.0 * k - tw, row(0.0) + 4.0 * k, 3.0 * k, "INVALID", RED);
+    }
     for (i, (label, t)) in [("TIME", d.lap.current), ("LAST", d.lap.last), ("BEST", d.lap.best)].into_iter().enumerate() {
         let y = row(i as f32 + 1.0);
         o.text(lx + 16.0 * k, y, px, label, DIM);
-        o.text(lx + 130.0 * k, y, px, &lap_text(t), WHITE);
+        o.text(lx + 130.0 * k, y, px, &lap_text(t), if i == 0 && d.lap.invalid { RED } else { WHITE });
+    }
+    // Sectors under it: this lap's so far (green when a personal best),
+    // the last lap's dimmed until replaced.
+    let (sy, sw) = (ly + 176.0 * k, lw / 3.0);
+    o.rect(lx, sy, lw, 50.0 * k, PANEL);
+    for (i, s) in d.lap.sectors.iter().enumerate() {
+        let x = lx + i as f32 * sw + 12.0 * k;
+        o.text(x, sy + 8.0 * k, 2.0 * k, &format!("S{}", i + 1), DIM);
+        let color = match (s.this_lap, s.best) {
+            (true, true) => GREEN,
+            (true, false) => WHITE,
+            (false, _) => DIM,
+        };
+        // 2.5 px per font pixel: six characters fit the column.
+        o.text(x, sy + 24.0 * k, 2.5 * k, &sector_text(s.time), color);
     }
 
     // Main panel, bottom right (clear of the car's own dash and nose).
@@ -225,7 +267,18 @@ mod tests {
             steering_deg: 30.0,
             steering_lock_deg: 270.0,
             ffb: Some(FfbMeter { level: 0.6, clipping: false, clip_share: 0.0 }),
-            lap: LapInfo { number: 2, current: Some(12.5), last: Some(70.333), best: Some(70.333) },
+            lap: LapInfo {
+                number: 2,
+                current: Some(12.5),
+                last: Some(70.333),
+                best: Some(70.333),
+                invalid: false,
+                sectors: [
+                    SectorInfo { time: Some(24.1), this_lap: true, best: false },
+                    SectorInfo { time: Some(23.2), this_lap: false, best: false },
+                    SectorInfo { time: Some(23.033), this_lap: false, best: false },
+                ],
+            },
             ..Default::default()
         }
     }
@@ -236,6 +289,9 @@ mod tests {
         assert_eq!(lap_text(Some(59.9996)), "1:00.000"); // rounds across the minute
         assert_eq!(lap_text(Some(5.0)), "0:05.000");
         assert_eq!(lap_text(None), "-:--.---");
+        assert_eq!(sector_text(Some(23.4567)), "23.457");
+        assert_eq!(sector_text(Some(61.5)), "1:01.500");
+        assert_eq!(sector_text(None), "--.---");
         assert_eq!(gear_text(-1), "R");
         assert_eq!(gear_text(0), "N");
         assert_eq!(gear_text(4), "4");
@@ -299,6 +355,31 @@ mod tests {
         d.ffb = Some(FfbMeter { level: 1.3, clipping: true, clip_share: 0.02 });
         // Bar, "FFB" label and "CLIP 2.0%" text all red.
         assert!(red_rects(&d) > 20, "{}", red_rects(&d));
+    }
+
+    /// An invalid lap shows INVALID and its time in red; a personal-best
+    /// sector is green, the last lap's sectors dim.
+    #[test]
+    fn lap_panel_shows_validity_and_sectors() {
+        let colours = |d: &HudData, color: [f32; 4]| {
+            let mut o = Overlay::new();
+            build(&mut o, d, 0.0, 1920.0, 1080.0);
+            // Lap panel text only (top left, small rects).
+            o.rects().iter().filter(|r| r.color == color && r.y < 260.0 && r.x < 400.0 && r.w < 10.0).count()
+        };
+        // A sector time fits its third of the 340 px panel.
+        assert!(12.0 + Overlay::text_width("88.888", 2.5) < 340.0 / 3.0);
+        let mut d = sample();
+        assert_eq!(colours(&d, RED), 0);
+        assert_eq!(colours(&d, GREEN), 0);
+        let dim = colours(&d, DIM);
+        d.lap.invalid = true;
+        assert!(colours(&d, RED) > 40, "INVALID and the time: {}", colours(&d, RED));
+        d.lap.invalid = false;
+        d.lap.sectors[0].best = true;
+        assert!(colours(&d, GREEN) > 10);
+        d.lap.sectors[1].this_lap = true;
+        assert!(colours(&d, DIM) < dim, "this lap's sector 2 is no longer dimmed");
     }
 
     #[test]
