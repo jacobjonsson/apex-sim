@@ -289,6 +289,7 @@ impl Thermal {
 
     /// Advance `state` by `dt`.
     pub fn step(&self, state: &mut ThermalState, heat: &HeatInput, ambient: &Ambient, dt: f64) {
+        apex_core::profile_scope!("tire thermal");
         let (h_surface, h_carcass) = self.convection(heat.speed);
         let road = self.road(heat.fz, heat.nominal_load);
         let (to_surface, to_carcass) = self.slip_heat(heat.slip_power);

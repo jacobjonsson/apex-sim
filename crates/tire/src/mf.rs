@@ -378,6 +378,7 @@ impl MagicFormula {
     /// and G_yk (longitudinal slip reduces Fy). Mz uses equivalent slip
     /// angles that fold kappa into alpha, plus the Fx moment arm s.
     pub fn forces(&self, input: &TireInput) -> TireForces {
+        apex_core::profile_scope!("tire mf forces");
         let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma, grip } = *input;
         if fz <= 0.0 {
             return TireForces::default();

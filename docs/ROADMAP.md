@@ -68,6 +68,45 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       still pass (input -> force 2.07/3.24 ms)
 - [ ] Profile a real session in the Tracy GUI on the rig (needs the 0.14
       profiler; not checked yet: no profiler on the dev machine)
+- [x] Tracy zones inside the tire and drivetrain models (N11): `tire mf
+      forces` (MF 5.2 combined slip), `tire thermal`, `tire contact` (carcass,
+      slip, forces per wheel), `tire envelope`, `wheel spin`, `drivetrain
+      step`, `drivetrain twist`; apex-tire now depends on apex-core for the
+      macros. Off (default) they are `()`: the default `drive.exe` still has
+      no "tracy" string, and chassis-rig (stdout + six CSVs), ffb-replay and
+      `drive lap 2` (0:59.830 / 0:58.426) are byte-identical. On, with no
+      profiler connected: `drive lap 2` steps in 2.52-2.53 s either way
+      (121 k steps; the tire zones run once per wheel per step), and
+      `drive preview` with the feature still
+      passes every latency target (input -> force 2.08 / 3.32 ms)
+- [x] FFB thread's final output on the live plot (N11): the stream gained
+      lanes (protocol version 2: the reserved header field is the lane;
+      version 1 still decodes as lane 0), each with its own channels, rate
+      and single-producer ring. `drive` and `drive preview` hand lane 1's
+      producer to the FFB thread (`FfbConfig::output_tap`), which pushes one
+      row per tick after the write: `ffb_final` (after soft lock and column
+      feel), its parts `ffb_physics` / `ffb_soft_lock` / `ffb_column`, wheel
+      position and speed, whether it wrote and how long the write took,
+      stale. Wait-free atomic stores; a full ring drops the row and counts
+      it; output, writes and timing are untouched (a test checks final =
+      parts, capped, and that flagged writes equal the thread's writes).
+      `telemetry-plot` plots channels from any lane (`telemetry-plot
+      ffb_output ffb_final ffb_soft_lock ffb_column`) and `--headless`
+      reports each lane and the FFB tick interval. `drive preview` 20 s:
+      19 845 FFB rows, 0 dropped, 0 lost; tick interval p50 1.03, p99 2.21
+      ms. Same build before/after, 3 runs each: input -> force p50 2.07-2.08
+      / p99 3.30-3.32 -> 2.08 / 3.28-3.32 ms, set -> write p50 1.53-1.55 ->
+      1.54-1.56 ms, late ticks 260-323 -> 273-334 of ~19 900, writes
+      15 095-15 184 -> 15 076-15 209 (all within run-to-run noise). Preview
+      runs the FFB thread without soft lock or column (as before), so there
+      `ffb_final` equals `ffb_physics`; on the rig they differ
+- [x] Per-session latency summary file (N11, `latency::write_summary_csv`):
+      `drive` writes out/drive/session_latency.csv next to session.csv,
+      `drive preview` preview_latency.csv: one row per chain (input -> force
+      write, set_torque -> write, input -> present, input -> vblank, present
+      -> vblank) with count, mean / p50 / p99 / max ms, the target and
+      PASS / FAIL / n/a. `drive` also prints FFB ticks now; preview prints
+      the FFB thread's stats (it did not before)
 
 ## Phase 1: Headless vehicle dynamics
 - [x] Magic Formula 5.2 tire baseline (pure + combined slip)

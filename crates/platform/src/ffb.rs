@@ -28,10 +28,19 @@
 //! write-returned and set to write-returned in histograms
 //! ([`ForceFeedback::latency`]). [`SimulatedWheel`] runs the same thread
 //! against no device, for device-free timing checks.
+//!
+//! Output tap (optional, [`FfbConfig::output_tap`]): once per tick, after
+//! the write, the thread pushes what it computed (the final output after
+//! the soft lock and column feel, and each part of it; see
+//! [`tap_channels`]) into a live-telemetry lane. The push is a handful of
+//! atomic stores into a fixed ring, never waits, and drops the row when the
+//! ring is full; it reads the tick's values and changes none of them.
 
 use crate::dinput::{self, Access, Device, DeviceInfo, DirectInput};
 use crate::timing::{PreciseSleeper, set_current_thread_time_critical};
 use apex_core::latency::{self, Histogram, NO_STAMP, Summary};
+use apex_core::telemetry::Channel;
+use apex_core::telemetry::stream::Producer;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,7 +59,7 @@ pub enum DeviceSelector {
     ProductNameContains(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FfbConfig {
     pub device: DeviceSelector,
     /// Safety cap on output, as a fraction of the base's maximum torque.
@@ -66,7 +75,30 @@ pub struct FfbConfig {
     /// Steering column friction and damping, rendered on this thread (see
     /// [`ColumnFeel`]).
     pub column: Option<ColumnFeel>,
+    /// Live-telemetry lane of [`tap_channels`] rows, one per tick (see the
+    /// module docs). None: no tap.
+    pub output_tap: Option<Producer>,
 }
+
+/// Channels of the output tap's rows ([`FfbConfig::output_tap`]), in order.
+/// Output values are fractions of the base's maximum torque, as written.
+pub fn tap_channels() -> Vec<Channel> {
+    vec![
+        Channel::new("ffb_time", "s"),
+        Channel::new("ffb_final", "-"),
+        Channel::new("ffb_physics", "-"),
+        Channel::new("ffb_soft_lock", "-"),
+        Channel::new("ffb_column", "-"),
+        Channel::new("ffb_wheel", "-"),
+        Channel::new("ffb_wheel_speed", "1/s"),
+        Channel::new("ffb_written", "-"),
+        Channel::new("ffb_write_ms", "ms"),
+        Channel::new("ffb_stale", "-"),
+    ]
+}
+
+/// Number of [`tap_channels`].
+pub const TAP_WIDTH: usize = 10;
 
 impl Default for FfbConfig {
     fn default() -> Self {
@@ -78,6 +110,7 @@ impl Default for FfbConfig {
             rate_hz: 1000,
             soft_lock: None,
             column: None,
+            output_tap: None,
         }
     }
 }
@@ -572,21 +605,27 @@ fn run<D: FfbDevice>(
         if stale {
             shared.stale.fetch_add(1, Ordering::Relaxed);
         }
+        // The parts are kept only for the output tap.
+        let physics_part = output;
+        let (mut soft_lock_part, mut column_part) = (0.0, 0.0);
         // The end stop is local and safe on its own, so it stays active even
         // when physics is stale; the output cap still applies.
         if let (Some(lock), Some((_, pos))) = (cfg.soft_lock, last_position) {
-            output += lock.force(pos, velocity) * ramp(start.elapsed(), &cfg);
+            soft_lock_part = lock.force(pos, velocity) * ramp(start.elapsed(), &cfg);
+            output += soft_lock_part;
             output = output.clamp(-cfg.max_output, cfg.max_output);
         }
         // Column losses: local and dissipative, so also on while stale. Only
         // on a fresh wheel speed: a speed frozen by a failed poll would hold
         // a constant push on the rim, which is no longer dissipative.
         if let (Some(column), true) = (cfg.column, polled) {
-            output += column.force(velocity) * ramp(start.elapsed(), &cfg);
+            column_part = column.force(velocity) * ramp(start.elapsed(), &cfg);
+            output += column_part;
             output = output.clamp(-cfg.max_output, cfg.max_output);
         }
 
         let q = dinput::quantize_force(output);
+        let mut written_ns = None;
         if last_sent != Some(q) {
             let t0 = Instant::now();
             let write = {
@@ -601,6 +640,7 @@ fn run<D: FfbDevice>(
                     shared.write_ns_total.fetch_add(ns, Ordering::Relaxed);
                     shared.write_ns_max.fetch_max(ns, Ordering::Relaxed);
                     last_sent = Some(q);
+                    written_ns = Some(ns);
                     // Latency of the physics torque this write carries (a
                     // stale target carries none).
                     // Only the first write carrying a given physics update counts:
@@ -629,6 +669,21 @@ fn run<D: FfbDevice>(
             shared.errors.fetch_add(1, Ordering::Relaxed);
         }
         shared.ticks.fetch_add(1, Ordering::Relaxed);
+        if let Some(tap) = &cfg.output_tap {
+            // Wait-free; a full ring drops the row.
+            tap.push(&[
+                start.elapsed().as_secs_f64(),
+                output,
+                physics_part,
+                soft_lock_part,
+                column_part,
+                last_position.map_or(f64::NAN, |(_, p)| p),
+                velocity,
+                if written_ns.is_some() { 1.0 } else { 0.0 },
+                written_ns.map_or(0.0, |ns| ns as f64 * 1e-6),
+                if stale { 1.0 } else { 0.0 },
+            ]);
+        }
 
         deadline += period;
         let now = Instant::now();
@@ -773,5 +828,87 @@ mod tests {
     fn non_finite_target_is_zero() {
         assert_eq!(policy(f64::NAN, Some(MS), 10 * 500 * MS, &cfg()).0, 0.0);
         assert_eq!(dinput::quantize_force(f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn tap_channels_match_the_row_width() {
+        assert_eq!(tap_channels().len(), TAP_WIDTH);
+    }
+
+    /// The output tap sees every tick (minus ring overflow, counted) and
+    /// carries exactly what the thread computed: the final output is the
+    /// physics part plus the soft lock and column parts, capped, and the
+    /// rows flagged as written are exactly the thread's writes.
+    #[test]
+    fn output_tap_streams_every_tick() {
+        use apex_core::telemetry::stream::{Lane, Message, Receiver, Streamer};
+        let mut rx = Receiver::bind(0).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let lanes = vec![
+            Lane { channels: vec![Channel::new("unused", "-")], rate_hz: 1000.0, capacity: 4 },
+            Lane { channels: tap_channels(), rate_hz: 1000.0, capacity: 4096 },
+        ];
+        let mut streamer = Streamer::start_lanes(lanes, ("127.0.0.1", port)).unwrap();
+        // The wheel sits past the soft lock, so the stop pushes back; the
+        // column has friction and damping but the wheel does not move.
+        let lock = SoftLock::new(200.0, 450.0, 10.0);
+        let axis = SimulatedAxis::default();
+        axis.set(205.0 / 450.0);
+        let config = FfbConfig {
+            ramp_in: Duration::ZERO,
+            max_output: 0.8,
+            soft_lock: Some(lock),
+            column: Some(ColumnFeel { friction: 0.02, damping: 0.05, friction_speed: 0.1 }),
+            output_tap: streamer.take_producer(1),
+            ..Default::default()
+        };
+        let mut ffb = ForceFeedback::start_simulated(config, axis.clone(), Duration::from_micros(200)).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            ffb.set_torque(0.3);
+            thread::sleep(MS);
+        }
+        // Join the thread before reading either counter, so no tick lands
+        // between the two reads.
+        ffb.shutdown().unwrap();
+        let stats = ffb.stats();
+        let lane = streamer.lane_stats(1).unwrap();
+        drop(ffb);
+        drop(streamer);
+        assert_eq!(lane.rows, stats.ticks, "one row per tick");
+        assert_eq!(lane.dropped, 0);
+
+        let mut rows: Vec<Vec<f64>> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (rows.len() as u64) < lane.rows && Instant::now() < deadline {
+            for m in rx.wait(Duration::from_millis(50)) {
+                if let Message::Rows { lane: 1, width, values, .. } = m {
+                    rows.extend(values.chunks(width).map(<[f64]>::to_vec));
+                }
+            }
+        }
+        assert_eq!(rows.len() as u64, lane.rows);
+        let col = |name: &str| tap_channels().iter().position(|c| c.name == name).unwrap();
+        let (t, fin, phys, sl, colm, wheel) =
+            (col("ffb_time"), col("ffb_final"), col("ffb_physics"), col("ffb_soft_lock"), col("ffb_column"), col("ffb_wheel"));
+        // Time runs forward, about one tick apart.
+        assert!(rows.windows(2).all(|w| w[1][t] > w[0][t]));
+        let span = rows.last().unwrap()[t] - rows[0][t];
+        assert!((span / (rows.len() - 1) as f64 - 1e-3).abs() < 0.5e-3, "mean tick {span}");
+        let fresh: Vec<_> = rows.iter().filter(|r| r[col("ffb_stale")] == 0.0).collect();
+        assert!(fresh.len() > 200, "{} fresh rows", fresh.len());
+        for r in &fresh {
+            assert!((r[phys] - 0.3 * 0.8).abs() < 1e-12, "{r:?}");
+            assert!((r[wheel] - 205.0 / 450.0).abs() < 1e-12);
+            assert!((r[sl] - lock.force(205.0 / 450.0, 0.0)).abs() < 1e-9, "{r:?}");
+            let sum = ((r[phys] + r[sl]).clamp(-0.8, 0.8) + r[colm]).clamp(-0.8, 0.8);
+            assert_eq!(r[fin], sum, "{r:?}");
+        }
+        // The stop wins: about -0.5 of soft lock against +0.24 of physics.
+        assert!(fresh[fresh.len() / 2][fin] < -0.2);
+        let last_written = rows.iter().rev().find(|r| r[col("ffb_written")] == 1.0).unwrap();
+        assert!(last_written[col("ffb_write_ms")] >= 0.199, "{last_written:?}");
+        let writes = rows.iter().filter(|r| r[col("ffb_written")] == 1.0).count() as u64;
+        assert_eq!(writes, stats.writes);
     }
 }

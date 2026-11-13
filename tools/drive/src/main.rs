@@ -91,6 +91,14 @@
 //! the full 1 kHz over UDP to localhost (`apex_core::telemetry::stream`);
 //! run `telemetry-plot` to see them. Pushing a row is a few atomic stores
 //! and never waits: a separate thread sends, and a full queue drops rows.
+//! A second lane carries the FFB thread's own output every tick (`ffb_final`
+//! after the soft lock and column feel, and its parts: see
+//! `apex_platform::ffb::tap_channels`), pushed the same wait-free way.
+//!
+//! Latency summary: `drive` writes out/drive/session_latency.csv next to
+//! session.csv (`drive preview`: preview_latency.csv): input -> force and
+//! set_torque -> write from the FFB thread, input -> present / vblank from
+//! the render thread, each with its target and PASS/FAIL.
 //!
 //! Profiling: build with `--features tracy` and connect the Tracy profiler
 //! (see `apex_core::profile`). Zones cover the physics, FFB and render
@@ -126,13 +134,13 @@ mod scene;
 #[cfg(windows)]
 mod app {
     use apex_core::clock::FixedStep;
-    use apex_core::latency::{self, Histogram, PresentLog, RefreshEstimate};
-    use apex_core::telemetry::stream::{self, Streamer};
+    use apex_core::latency::{self, Histogram, Measured, PresentLog, RefreshEstimate};
+    use apex_core::telemetry::stream::{self, Lane, Streamer};
     use apex_core::telemetry::{Channel, Recorder};
     use apex_core::{profile, profile_frame, profile_plot, profile_scope};
     use apex_platform::console;
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
-    use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, ForceFeedback, SimulatedAxis, SoftLock};
+    use apex_platform::ffb::{self, ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, FfbStats, ForceFeedback, SimulatedAxis, SoftLock};
     use crate::autopilot::{Autopilot, Plan};
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
@@ -333,6 +341,8 @@ mod app {
     /// Live telemetry stream: rows queued for the sender thread. Enough for
     /// half a second of 1 kHz rows before a stalled sender drops any.
     const STREAM_QUEUE_ROWS: usize = 512;
+    /// The stream lane carrying the FFB thread's output (lane 0: physics).
+    const FFB_LANE: usize = 1;
 
     impl DisplayArgs {
         fn apply(&self, mut d: DisplayConfig) -> DisplayConfig {
@@ -949,12 +959,19 @@ mod app {
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
-    /// fatal: driving matters more than plotting.
-    fn start_stream(port: Option<u16>) -> Option<Streamer> {
+    /// fatal: driving matters more than plotting. With `ffb_lane`, lane
+    /// [`FFB_LANE`] is for the FFB thread's output tap (take its producer
+    /// for [`FfbConfig::output_tap`]).
+    fn start_stream(port: Option<u16>, ffb_lane: bool) -> Option<Streamer> {
         let port = port?;
-        match Streamer::start(telemetry_channels(), f64::from(PHYSICS_HZ), ("127.0.0.1", port), STREAM_QUEUE_ROWS) {
+        let mut lanes = vec![Lane { channels: telemetry_channels(), rate_hz: f64::from(PHYSICS_HZ), capacity: STREAM_QUEUE_ROWS }];
+        if ffb_lane {
+            lanes.push(Lane { channels: ffb::tap_channels(), rate_hz: f64::from(FfbConfig::default().rate_hz), capacity: STREAM_QUEUE_ROWS });
+        }
+        match Streamer::start_lanes(lanes, ("127.0.0.1", port)) {
             Ok(s) => {
-                println!("telemetry: streaming {} channels at {PHYSICS_HZ} Hz to 127.0.0.1:{port} (telemetry-plot)", s.width());
+                let ffb = if ffb_lane { format!(" + FFB output ({} channels per tick)", ffb::TAP_WIDTH) } else { String::new() };
+                println!("telemetry: streaming {} channels at {PHYSICS_HZ} Hz{ffb} to 127.0.0.1:{port} (telemetry-plot)", s.width());
                 Some(s)
             }
             Err(e) => {
@@ -968,7 +985,39 @@ mod app {
         if let Some(s) = streamer {
             let st = s.stats();
             println!("telemetry stream: {} rows, {} dropped (queue full)", st.rows, st.dropped);
+            if let Some(st) = s.lane_stats(FFB_LANE) {
+                println!("telemetry stream, FFB output: {} rows, {} dropped (queue full)", st.rows, st.dropped);
+            }
         }
+    }
+
+    fn print_ffb_stats(stats: &FfbStats) {
+        println!(
+            "ffb: {} ticks, {} writes, max write {:.2} ms, {} late, {} stale, {} errors",
+            stats.ticks,
+            stats.writes,
+            stats.write_time_max.as_secs_f64() * 1e3,
+            stats.late_ticks,
+            stats.stale_ticks,
+            stats.errors
+        );
+    }
+
+    /// The FFB chain's latency, for the summary file.
+    fn ffb_measured(l: &FfbLatency) -> Vec<Measured> {
+        vec![Measured::targeted(latency::INPUT_TO_FORCE, l.input_to_write), Measured::targeted(latency::SET_TO_FORCE, l.set_to_write)]
+    }
+
+    /// Write a session's latency summary (`apex_core::latency::write_summary_csv`).
+    fn write_latency_summary(path: &Path, rows: &[Measured]) -> AnyResult<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut w = BufWriter::new(File::create(path)?);
+        latency::write_summary_csv(&mut w, rows)?;
+        w.flush()?;
+        println!("latency summary: {}", path.display());
+        Ok(())
     }
 
     /// Time the physics thread spends per loop iteration on car steps (and
@@ -1209,15 +1258,26 @@ mod app {
         let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[]);
         shared.stop.store(true, Ordering::SeqCst);
         let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
-        match render_result {
+        let photon = match render_result {
             Ok(report) => {
                 println!("render: {:.0} fps average", report.fps);
                 report.photon.print();
+                report.photon.measured()
             }
-            Err(e) => eprintln!("renderer: {e}"),
-        }
-        physics_result
+            Err(e) => {
+                eprintln!("renderer: {e}");
+                Vec::new()
+            }
+        };
+        let mut rows = physics_result?;
+        rows.extend(photon);
+        write_latency_summary(Path::new(SESSION_LATENCY_PATH), &rows)
     }
+
+    /// The session's latency summary, next to session.csv.
+    const SESSION_LATENCY_PATH: &str = "out/drive/session_latency.csv";
+    /// `drive preview`'s latency summary.
+    const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 
     /// Renderer check with no devices and no force feedback: a robot drives
     /// (round the track, or in circles on the proving ground) and the window
@@ -1235,7 +1295,11 @@ mod app {
         // the software part of input to force exactly as `drive` runs it.
         let half_rotation = (cfg.as_ref().map_or(900.0, |c| c.wheel_rotation_deg) / 2.0).to_radians();
         let wheel_axis = SimulatedAxis::default();
-        let ffb = Arc::new(ForceFeedback::start_simulated(FfbConfig::default(), wheel_axis.clone(), SIMULATED_WRITE_TIME)?);
+        // The stream starts first: its FFB lane's producer goes to the FFB
+        // thread, which pushes its output there every tick.
+        let mut streamer = start_stream(stream_port, true);
+        let output_tap = streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE));
+        let ffb = Arc::new(ForceFeedback::start_simulated(FfbConfig { output_tap, ..Default::default() }, wheel_axis.clone(), SIMULATED_WRITE_TIME)?);
         let physics_thread = {
             let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
             thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
@@ -1257,7 +1321,6 @@ mod app {
                 let mut steps = 0u64;
                 let mut out = CarOutput::default();
                 let mut toggled = false;
-                let streamer = start_stream(stream_port);
                 let mut row = Vec::with_capacity(telemetry_channels().len());
                 let mut track_hint = None;
                 let mut step_time = PhysicsStepTime::default();
@@ -1345,13 +1408,17 @@ mod app {
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let ffb_latency = ffb.latency();
+        let ffb_stats = ffb.stats();
         drop(ffb);
         let report = render_result?;
         println!("preview ok: {:.0} fps average", report.fps);
+        print_ffb_stats(&ffb_stats);
         println!("latency, input to force (simulated wheel, {} ms writes):", SIMULATED_WRITE_TIME.as_millis());
         print_ffb_latency(&ffb_latency);
         report.photon.print();
-        Ok(())
+        let mut rows = ffb_measured(&ffb_latency);
+        rows.extend(report.photon.measured());
+        write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)
     }
 
     /// A config for the render loop when no wheel is driven (preview,
@@ -1514,7 +1581,7 @@ mod app {
                 profile::thread_name("physics");
                 let sleeper = PreciseSleeper::new()?;
                 let mut pb = Playback::new(&tape, &venue);
-                let streamer = start_stream(stream_port);
+                let streamer = start_stream(stream_port, false);
                 let mut row = Vec::with_capacity(telemetry_channels().len());
                 let mut track_hint = None;
                 let mut lines = Vec::new();
@@ -1618,6 +1685,17 @@ mod app {
             }
         }
 
+        /// The summary file's rows (input -> vblank only once the refresh
+        /// period is known: its target depends on it).
+        fn measured(&self) -> Vec<Measured> {
+            let mut rows = vec![Measured::targeted(latency::INPUT_TO_PRESENT, self.input_to_present.summary())];
+            if let Some(refresh) = self.refresh.period() {
+                rows.push(Measured::targeted(latency::input_to_vblank(refresh), self.input_to_vblank.summary()));
+                rows.push(Measured::untargeted("present -> vblank", self.present_to_vblank.summary()));
+            }
+            rows
+        }
+
         fn print(&self) {
             println!("latency, input to photon ({} frames):", self.frames);
             println!("  {}", latency::INPUT_TO_PRESENT.report(&self.input_to_present.summary()));
@@ -1675,7 +1753,7 @@ mod app {
         cfg: &ControlsConfig,
         venue: &Venue,
         shared: &Shared,
-        physics_thread: &thread::JoinHandle<AnyResult<()>>,
+        physics_thread: &thread::JoinHandle<impl Send>,
         args: &DisplayArgs,
         shots: &[(f64, PathBuf)],
     ) -> AnyResult<RenderReport> {
@@ -1840,7 +1918,7 @@ mod app {
     }
 
     /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
-    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>, record: &Path) -> AnyResult<()> {
+    fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>, record: &Path) -> AnyResult<Vec<Measured>> {
         profile::thread_name("physics");
         let def = &venue.def;
         let di = DirectInput::new()?;
@@ -1853,6 +1931,9 @@ mod app {
         let steering = &def.params.steering;
         let half_rotation = (cfg.wheel_rotation_deg / 2.0).to_radians();
         let car_lock = steering.max_wheel_angle_deg.to_radians() * steering.ratio;
+        // The stream starts first: the FFB thread pushes its final output
+        // (after the soft lock and column feel) into the stream's FFB lane.
+        let mut streamer = start_stream(stream_port, true);
         let ffb = ForceFeedback::start(FfbConfig {
             device: DeviceSelector::ProductNameContains(cfg.wheel_device.clone()),
             max_output: cfg.ffb_max_output,
@@ -1861,6 +1942,7 @@ mod app {
             // (tires through the kingpins) comes from physics.
             soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
             column: Some(column_feel(&steering.column, cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
+            output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
             ..Default::default()
         })?;
         println!("car:    {car_file}");
@@ -1935,7 +2017,6 @@ mod app {
         let mut timer = LapTimer::new();
         let mut track_hint = None;
         let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
-        let streamer = start_stream(stream_port);
         let mut row = Vec::with_capacity(telemetry_channels().len());
 
         let start = Instant::now();
@@ -2118,20 +2199,13 @@ mod app {
             let valid = timer.laps.iter().filter(|l| l.valid()).count();
             println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
         }
-        println!(
-            "ffb: {} writes, max write {:.2} ms, {} late, {} stale, {} errors",
-            stats.writes,
-            stats.write_time_max.as_secs_f64() * 1e3,
-            stats.late_ticks,
-            stats.stale_ticks,
-            stats.errors
-        );
+        print_ffb_stats(&stats);
         println!("latency, input to force ({}):", ffb_device_name);
         print_ffb_latency(&ffb_latency);
         println!("telemetry: {path}");
         print_stream_stats(streamer.as_ref());
         ffb_result?;
-        result
+        result.map(|()| ffb_measured(&ffb_latency))
     }
 
     #[cfg(test)]

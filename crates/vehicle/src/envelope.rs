@@ -193,6 +193,7 @@ impl TireEnvelope {
     /// (found by asking `surface` at `query`), heading along the horizontal
     /// unit vector `heading`.
     pub fn contact(&self, surface: &dyn Surface, query: Vec3, centre: &SurfaceContact, heading: Vec3) -> SurfaceContact {
+        apex_core::profile_scope!("tire envelope");
         let (n, c) = (centre.normal, centre.point);
         if n.z <= 1e-6 {
             return *centre;

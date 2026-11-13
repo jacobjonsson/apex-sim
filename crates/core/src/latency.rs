@@ -214,6 +214,55 @@ impl Target {
 
 const MS: Duration = Duration::from_millis(1);
 
+/// One measured chain for a session's latency summary file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// Chain name (a [`Target`]'s name, or a free label for an untargeted one).
+    pub name: &'static str,
+    pub summary: Summary,
+    pub target: Option<Target>,
+}
+
+impl Measured {
+    pub fn targeted(target: Target, summary: Summary) -> Self {
+        Self { name: target.name, summary, target: Some(target) }
+    }
+
+    pub fn untargeted(name: &'static str, summary: Summary) -> Self {
+        Self { name, summary, target: None }
+    }
+}
+
+/// Column names of [`write_summary_csv`].
+pub const SUMMARY_CSV_HEADER: &str = "metric,count,mean_ms,p50_ms,p99_ms,max_ms,target_p50_ms,target_p99_ms,verdict";
+
+/// A session's latency summary as CSV: one row per chain, times in ms
+/// (microsecond resolution), the target's limits (empty without one) and a
+/// verdict: PASS, FAIL, `n/a` (no samples) or `-` (no target).
+pub fn write_summary_csv(w: &mut impl std::io::Write, rows: &[Measured]) -> std::io::Result<()> {
+    let ms = |d: Duration| format!("{:.3}", d.as_secs_f64() * 1e3);
+    writeln!(w, "{SUMMARY_CSV_HEADER}")?;
+    for m in rows {
+        let s = &m.summary;
+        let (t50, t99, verdict) = match &m.target {
+            Some(t) => (
+                ms(t.p50),
+                ms(t.p99),
+                match t.check(s) {
+                    Some(true) => "PASS",
+                    Some(false) => "FAIL",
+                    None => "n/a",
+                },
+            ),
+            None => (String::new(), String::new(), "-"),
+        };
+        // Names are ours, but keep the file well-formed whatever they hold.
+        let name = m.name.replace([',', '\n', '\r'], " ");
+        writeln!(w, "{name},{},{},{},{},{},{t50},{t99},{verdict}", s.count, ms(s.mean), ms(s.p50), ms(s.p99), ms(s.max))?;
+    }
+    Ok(())
+}
+
 /// Wheel or pedal sample to the FFB thread's force write returning (the
 /// command is then on the USB bus). Budget: wheel sample up to 1 ms old when
 /// physics reads it, a 0.5 ms physics loop, up to one 1 ms FFB tick until the
@@ -440,5 +489,27 @@ mod tests {
         assert_eq!(r.period(), None);
         r.update(7, 30_000_000 + 33_333_334);
         assert_eq!(r.period(), Some(Duration::from_nanos(16_666_667)));
+    }
+
+    #[test]
+    fn summary_csv_has_one_row_per_chain() {
+        let s = Summary { count: 14031, mean: 2_240 * US, p50: 2_080 * US, p99: 3_290 * US, max: 3_740 * US };
+        let rows = [
+            Measured::targeted(INPUT_TO_FORCE, s),
+            Measured::targeted(SET_TO_FORCE, s),
+            Measured::targeted(INPUT_TO_PRESENT, Summary::default()),
+            Measured::untargeted("present -> vblank, odd", s),
+        ];
+        let mut out = Vec::new();
+        write_summary_csv(&mut out, &rows).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], SUMMARY_CSV_HEADER);
+        assert_eq!(lines[1], "input -> force write,14031,2.240,2.080,3.290,3.740,3.000,5.000,PASS");
+        assert!(lines[2].ends_with(",2.000,3.000,FAIL"), "{}", lines[2]);
+        assert_eq!(lines[3], "input -> present,0,0.000,0.000,0.000,0.000,3.000,6.000,n/a");
+        assert_eq!(lines[4], "present -> vblank  odd,14031,2.240,2.080,3.290,3.740,,,-");
+        let width = SUMMARY_CSV_HEADER.split(',').count();
+        assert!(lines.iter().all(|l| l.split(',').count() == width));
     }
 }

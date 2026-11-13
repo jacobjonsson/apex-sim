@@ -88,6 +88,7 @@ dependencies = [
 name = "apex-tire"
 version = "0.1.0"
 dependencies = [
+ "apex-core",
  "serde",
  "toml",
 ]

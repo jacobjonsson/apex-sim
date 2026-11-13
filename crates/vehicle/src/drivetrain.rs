@@ -604,6 +604,7 @@ impl Drivetrain {
         wheel_inertia: f64,
         dt: f64,
     ) -> DrivetrainOutput {
+        apex_core::profile_scope!("drivetrain step");
         let mut grinding = false;
 
         // Gear selection.
@@ -806,6 +807,7 @@ impl Drivetrain {
     /// they have integrated this step (implicit: the gear node is already at
     /// its end-of-step speed).
     pub fn integrate_twist(&mut self, wheel_omegas: [f64; 2], dt: f64) {
+        apex_core::profile_scope!("drivetrain twist");
         let wm = 0.5 * (wheel_omegas[0] + wheel_omegas[1]);
         self.twist += (self.gear_node_omega - wm) * dt;
         // Differential mode: side gears held together by the LSD, or the

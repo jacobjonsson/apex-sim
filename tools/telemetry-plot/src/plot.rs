@@ -3,7 +3,7 @@
 //! the column's minimum to its maximum (joined to its neighbours), so a
 //! one-sample spike is never lost however many samples share a pixel.
 
-use crate::store::Store;
+use crate::store::{Store, Streams};
 use apex_render::Overlay;
 
 const BACKGROUND: [f32; 4] = [0.006, 0.007, 0.009, 1.0];
@@ -67,8 +67,9 @@ pub fn scale(range: Option<(f64, f64)>) -> (f64, f64) {
 }
 
 /// Draw the whole window: status line on top, then one strip per selected
-/// channel index.
-pub fn draw(o: &mut Overlay, store: &Store, selected: &[usize], status: Status, width: f32, height: f32) {
+/// (lane, channel). Each strip's time axis ends at its own lane's newest row.
+pub fn draw(o: &mut Overlay, streams: &Streams, selected: &[(usize, usize)], status: Status, width: f32, height: f32) {
+    let store = streams.primary();
     let px = (height / 540.0).clamp(1.0, 3.0).round();
     let line = 9.0 * px;
     let margin = 4.0 * px;
@@ -95,6 +96,10 @@ pub fn draw(o: &mut Overlay, store: &Store, selected: &[usize], status: Status, 
         }
     };
     x += o.text(x, margin, px, &header, TEXT);
+    for (lane, st) in streams.lanes().iter().enumerate().skip(1).filter(|(_, st)| st.session().is_some()) {
+        let lane_text = format!("  LANE {lane}: {} CH {:.0} HZ RECEIVED {} LOST {}", st.channels().len(), st.rate_hz(), st.received, st.lost);
+        x += o.text(x, margin, px, &lane_text, TEXT);
+    }
     if status.paused {
         o.text(x + 4.0 * margin, margin, px, "PAUSED (SPACE)", WARN);
     }
@@ -104,12 +109,13 @@ pub fn draw(o: &mut Overlay, store: &Store, selected: &[usize], status: Status, 
     let strip_h = ((height - top - margin) / n - margin).max(4.0 * line);
     let plot_x = margin;
     let plot_w = (width - 2.0 * margin).max(1.0);
-    for (k, &ch) in selected.iter().enumerate() {
+    for (k, &(lane, ch)) in selected.iter().enumerate() {
         let y = top + k as f32 * (strip_h + margin);
         if y + strip_h > height {
             break;
         }
-        draw_strip(o, store, ch, TRACES[k % TRACES.len()], plot_x, y, plot_w, strip_h, px);
+        let Some(st) = streams.lane(lane) else { continue };
+        draw_strip(o, st, ch, TRACES[k % TRACES.len()], plot_x, y, plot_w, strip_h, px);
     }
 }
 
@@ -205,11 +211,11 @@ mod tests {
     #[test]
     fn trace_spans_the_strip_and_keeps_the_spike() {
         let mut st = Store::new(1.0);
-        st.ingest(Message::Schema { session: 1, rate_hz: 1000.0, channels: vec![Channel::new("x", "N m")] });
+        st.ingest(Message::Schema { session: 1, lane: 0, rate_hz: 1000.0, channels: vec![Channel::new("x", "N m")] });
         // 1 s ramp from -1 to 1, with a spike to 3 at 0.5 s.
         let seqs: Vec<u64> = (0..=1000).collect();
         let values = seqs.iter().map(|&s| if s == 500 { 3.0 } else { s as f64 / 500.0 - 1.0 }).collect();
-        st.ingest(Message::Rows { session: 1, width: 1, seqs, values });
+        st.ingest(Message::Rows { session: 1, lane: 0, width: 1, seqs, values });
         let mut o = Overlay::new();
         let (x, y, w, h) = (0.0, 100.0, 500.0, 200.0);
         draw_strip(&mut o, &st, 0, TRACES[0], x, y, w, h, 1.0);
@@ -233,13 +239,19 @@ mod tests {
     fn full_window_fits_the_renderer_budget() {
         // 30 channels at 1 kHz, six strips on a 2560 x 1440 window.
         let names: Vec<Channel> = (0..30).map(|i| Channel::new(format!("ch_{i}"), "-")).collect();
-        let mut st = Store::new(10.0);
-        st.ingest(Message::Schema { session: 1, rate_hz: 1000.0, channels: names });
+        let mut st = Streams::new(10.0);
+        st.ingest(Message::Schema { session: 1, lane: 0, rate_hz: 1000.0, channels: names });
         let seqs: Vec<u64> = (0..10_000).collect();
         let values = seqs.iter().flat_map(|&s| (0..30).map(move |c| ((s + c) as f64 * 0.37).sin())).collect();
-        st.ingest(Message::Rows { session: 1, width: 30, seqs, values });
+        st.ingest(Message::Rows { session: 1, lane: 0, width: 30, seqs: seqs.clone(), values });
+        // Plus the FFB lane, two of whose channels are plotted.
+        let ffb: Vec<Channel> = (0..10).map(|i| Channel::new(format!("ffb_{i}"), "-")).collect();
+        st.ingest(Message::Schema { session: 1, lane: 1, rate_hz: 1000.0, channels: ffb });
+        let values = seqs.iter().flat_map(|&s| (0..10).map(move |c| ((s + c) as f64 * 0.11).cos())).collect();
+        st.ingest(Message::Rows { session: 1, lane: 1, width: 10, seqs, values });
         let mut o = Overlay::new();
-        draw(&mut o, &st, &[0, 1, 2, 3, 4, 5], Status { listening: "x", paused: false }, 2560.0, 1440.0);
+        let selected = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2)];
+        draw(&mut o, &st, &selected, Status { listening: "x", paused: false }, 2560.0, 1440.0);
         // apex-render draws at most 16384 overlay rectangles.
         assert!(o.rects().len() < 16_384, "{} rects", o.rects().len());
     }
