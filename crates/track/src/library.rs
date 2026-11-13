@@ -272,10 +272,21 @@ mod tests {
         let lib = TrackLibrary::load(&data()).expect("library");
         for t in &lib.tracks {
             let track = Track::load(&data(), &t.file).unwrap_or_else(|e| panic!("{}: does not load: {e}", t.id));
+            // Separate parts of the lap keep at least 1 m clear between their
+            // kerbs, using each part's own width there. Some circuits run two
+            // parts of the lap side by side with only a wall between (Cadwell
+            // Park's start straight and the run up to the Mountain: about 2 m
+            // between kerbs).
             let (_, wide) = track.edge_offset_range();
-            let reach = wide + track.definition.kerb_width;
-            let overlaps = track.close_approaches(2.0 * reach + 4.0);
-            assert!(overlaps.is_empty(), "{}: asphalt of separate parts overlaps at (s1, s2, distance) {overlaps:.0?}", t.id);
+            let kerb = track.definition.kerb_width;
+            let stations = track.stations();
+            let half = |s: f64| stations[(s / track.length() * stations.len() as f64).round() as usize % stations.len()].half_width;
+            let overlaps: Vec<_> = track
+                .close_approaches(2.0 * (wide + kerb) + 1.0)
+                .into_iter()
+                .filter(|&(s1, s2, d)| d < half(s1) + half(s2) + 2.0 * kerb + 1.0)
+                .collect();
+            assert!(overlaps.is_empty(), "{}: separate parts of the lap closer than 1 m between kerbs at (s1, s2, distance) {overlaps:.0?}", t.id);
             let paint = [Material::Asphalt.properties(), Material::Line.properties()];
             let mut lines = 0;
             for st in track.stations() {

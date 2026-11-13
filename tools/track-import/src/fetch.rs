@@ -46,7 +46,11 @@ pub struct Sources {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Terrain,
+    /// Overpass JSON that must hold ways (the raceway outline).
     Overpass,
+    /// Overpass JSON that may be empty (grass edges: some circuits map
+    /// none; the build then needs the recipe's `width`).
+    OverpassMaybeEmpty,
 }
 
 /// One file to download.
@@ -148,7 +152,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
         },
         Download {
             what: "edges (OSM landuse=grass, Overpass JSON)",
-            kind: Kind::Overpass,
+            kind: Kind::OverpassMaybeEmpty,
             path: src.edges.clone(),
             url: OVERPASS.into(),
             query: Some(edges_query(src.bbox)),
@@ -201,7 +205,7 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
             }
         },
-        Kind::Overpass => {
+        Kind::Overpass | Kind::OverpassMaybeEmpty => {
             let text = String::from_utf8_lossy(bytes);
             if let Ok(root) = Json::parse(&text)
                 && let Some(remark) = root.get("remark").and_then(Json::as_str)
@@ -210,7 +214,7 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 return Attempt::Retry(format!("Overpass: {remark}"));
             }
             match osm::parse(&text) {
-                Ok(ways) if ways.is_empty() => Attempt::Fail("Overpass found no ways in the bbox".into()),
+                Ok(ways) if ways.is_empty() && kind == Kind::Overpass => Attempt::Fail("Overpass found no ways in the bbox".into()),
                 Ok(_) => Attempt::Ok,
                 Err(e) if text.trim_start().starts_with('<') => Attempt::Retry(format!("Overpass answered with a page, not JSON ({e})")),
                 Err(e) => Attempt::Fail(e),
@@ -439,6 +443,8 @@ mod tests {
         assert!(matches!(check(Kind::Overpass, busy), Attempt::Retry(_)));
         assert!(matches!(check(Kind::Overpass, b"<html>Too Many Requests</html>"), Attempt::Retry(_)));
         assert!(matches!(check(Kind::Overpass, br#"{"elements": []}"#), Attempt::Fail(_)));
+        assert_eq!(check(Kind::OverpassMaybeEmpty, br#"{"elements": []}"#), Attempt::Ok);
+        assert!(matches!(check(Kind::OverpassMaybeEmpty, busy), Attempt::Retry(_)));
         let way = br#"{"elements": [{"type": "way", "id": 1, "nodes": [1, 2], "geometry": [{"lat": 51.0, "lon": 0.1}, {"lat": 51.1, "lon": 0.1}]}]}"#;
         assert_eq!(check(Kind::Overpass, way), Attempt::Ok);
         assert!(matches!(check(Kind::Terrain, b"<ows:ExceptionReport/>"), Attempt::Fail(_)));

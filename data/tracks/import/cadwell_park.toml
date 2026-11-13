@@ -1,0 +1,52 @@
+# Recipe for track-import: the Cadwell Park circuit from public data.
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/cadwell_park.toml
+#
+# writes data/tracks/cadwell_park.toml and .height. Download the inputs into the git-ignored
+# data/raw/cadwell_park/ first (it shows each file, URL and size and asks; --dry-run only
+# shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/cadwell_park.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes an overlay, plots and a checklist to out/track-import/ to check.)
+
+name = "Cadwell Park"
+output = "tracks/cadwell_park"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees.
+bbox = [53.3042, -0.0710, 53.3137, -0.0568]
+raw = "raw/cadwell_park"
+
+# The lap: OpenStreetMap has no raceway=start-finish node at Cadwell Park,
+# so the ways are listed in driving order (clockwise): start straight,
+# Coppice, Charlies, Park Straight, Park, Chris Curve, The Gooseneck,
+# Mansfield, (link), The Mountain, Hall Bends, The Hairpin, Barn.
+ways = [396423020, 396423009, 396423011, 396423007, 396423014, 396423015, 396423008, 396423016, 396423013, 396423019, 396423018, 396423012, 396423017, 396423006]
+# Start/finish line: on the start straight beside the middle of the pit
+# lane. Approximate: not from mapped data.
+start = [53.3103196, -0.0594175]
+
+kerb_width = 1.0
+# Narrower than usual: the start straight and the Mountain section run about
+# 11 m apart, and a wider verge from one would cover the other's asphalt.
+verge_width = 3.5
+grid_offset = 15.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Cadwell Park full circuit (3.5 km), built from public data for apex-sim.",
+    "",
+    "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
+    "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (from mapped grass edges), the kerbs (placed by",
+    "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
+    "smoothed; the track file adds synthetic fine roughness). The start/finish line is placed by hand beside the pit lane (OpenStreetMap does not map it).",
+    "Not an official or surveyed model.",
+]

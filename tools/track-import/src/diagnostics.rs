@@ -97,7 +97,9 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     let inside = b.stations.iter().filter(|s| i.grass.iter().any(|g| inside(g, (s[0], s[1])))).count();
     let nearest = b.stations.iter().map(|s| i.edges.iter().map(|&(a, c)| segment_distance((s[0], s[1]), a, c)).fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
     let near_limit = 0.25 * b.width;
-    let on = if inside > 0 {
+    let on = if i.edges.is_empty() {
+        (Warn, "centreline on asphalt: no mapped grass to check it against (width from the recipe)".to_string())
+    } else if inside > 0 {
         (Fail, format!("centreline on asphalt: {inside} of {} stations lie inside mapped grass", b.stations.len()))
     } else if nearest < near_limit {
         (Warn, format!("centreline on asphalt: outside mapped grass, but comes within {nearest:.1} m of a grass edge (under a quarter of the {:.1} m width)", b.width))

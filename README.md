@@ -84,13 +84,24 @@ A change that is meant to alter the robot's laps updates the windows.
   (Open Government Licence) and an OpenStreetMap outline (ODbL; the track
   file and its `.height` file are under the ODbL). Approximate, not a
   survey: see the notes at the top of the file.
+- `brands_hatch_gp`: the 3.9 km Brands Hatch Grand Prix circuit, from the
+  same sources and the same terrain tile.
+- `oulton_park_island`, `snetterton_300`, `cadwell_park`: Oulton Park
+  (Island, 3.6 km), Snetterton (300, 4.8 km) and Cadwell Park (full
+  circuit, 3.5 km), from the same kinds of sources. Their widths are
+  rougher: OpenStreetMap maps few grass edges at Oulton Park and none at
+  Snetterton, so those use one width from the recipe, and Cadwell Park's
+  start/finish line is placed by hand (none is mapped).
+
+All imported tracks have the same licences and the same caveat.
 
 ```bash
 cargo run --release -p apex-drive -- tracks
 cargo run --release -p apex-drive -- preview 60 --track brands_hatch_indy
 ```
 
-To rebuild it, fetch the inputs into the git-ignored `data/raw/brands_hatch/`
+To rebuild one (here Brands Hatch Indy; each has a recipe in
+`data/tracks/import/`), fetch the inputs into its git-ignored `data/raw/` folder
 (`fetch` builds the Environment Agency WCS and Overpass requests from the
 recipe's bbox, shows each file's name, URL and estimated size and asks
 before downloading; `--dry-run` only shows, `--force` fetches files already
@@ -110,7 +121,14 @@ until they close the lap, leaving out pit lanes and disused or unpaved
 ways; the hint picks the layout where loops branch (`via` / `avoid`: way
 names or ids; `pick = "shortest"` (default) or `"longest"`). It prints the
 ways it chained and the other loops it found. A recipe can still list the
-way ids itself (`ways`, with `start = [lat, lon]`).
+way ids itself (`ways`, with `start = [lat, lon]`). Where OpenStreetMap
+maps too few grass edges to measure the width (under 10 % of the lap with
+both sides mapped), the build needs `width` (metres) in the recipe and uses
+that one width; `verge_width` can be narrowed where two parts of a lap run
+close together, so one part's verge does not cover the other's asphalt.
+Where something other than the road (an earth bank, a pit lane at another
+height) falls under the surface fit, the importer refits that station on
+the dominant plane and says how many it refitted.
 
 Every build also writes diagnostics to `out/track-import/<track>/`: an
 overlay of the mapped edges, the outline and the built track on the LiDAR

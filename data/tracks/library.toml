@@ -50,3 +50,36 @@ country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
 robot_lap = [110.35, 111.35] # measured 1:50.846
+
+[[track]]
+id = "cadwell_park"
+file = "tracks/cadwell_park.toml"
+name = "Cadwell Park"
+layout = "Full circuit"
+length_m = 3487
+country = "GB"
+credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
+robot_lap = [104.33, 105.33] # measured 1:44.826
+
+[[track]]
+id = "oulton_park_island"
+file = "tracks/oulton_park_island.toml"
+name = "Oulton Park"
+layout = "Island"
+length_m = 3556
+country = "GB"
+credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; width estimated (too few grass edges mapped)."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
+robot_lap = [102.06, 103.06] # measured 1:42.557
+
+[[track]]
+id = "snetterton_300"
+file = "tracks/snetterton_300.toml"
+name = "Snetterton"
+layout = "300"
+length_m = 4787
+country = "GB"
+credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; width estimated (no grass edges mapped)."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
+robot_lap = [137.53, 138.53] # measured 2:18.033

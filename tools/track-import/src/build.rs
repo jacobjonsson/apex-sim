@@ -7,13 +7,17 @@
 //! 2. **Edges:** rays left and right from every station to the nearest
 //!    mapped grass edge 3-9 m away. Where both sides are found, the width
 //!    is their sum and the centre is shifted to their middle; where one is,
-//!    the centre is placed half the typical width from it. Both are
+//!    the centre is placed half the typical width from it. The typical
+//!    width is the median of the two-sided widths; with fewer than 10 % of
+//!    stations mapped on both sides it is the recipe's `width`. Both are
 //!    interpolated over the gaps, smoothed over 15 m and limited (shift
 //!    3 m), which also absorbs most of the few metres of datum-shift error.
 //! 3. **Surface:** at every station a plane is fitted to the LiDAR heights
 //!    across the asphalt (0.6 m in from each edge, 1 m either side along
 //!    the track, 0.5 m apart): its height on the centreline is the track
-//!    height, its cross slope the bank. Heights are smoothed with sigma
+//!    height, its cross slope the bank. Where the fit leaves more than
+//!    0.2 m RMS (an earth bank or a wall inside the fitted width), it is
+//!    redone on the samples on the dominant plane (`robust_line`). Heights are smoothed with sigma
 //!    3 m and banks with 8 m: the 1 m composite is accurate to ~0.15 m,
 //!    so shorter features are noise (the track file adds its own fine
 //!    roughness).
@@ -37,6 +41,9 @@ pub struct Settings {
     pub margin: f64,
     /// Ground grid spacing [m].
     pub cell: f64,
+    /// Typical asphalt width [m] to use when too few stations have grass
+    /// edges mapped on both sides to measure it.
+    pub width: Option<f64>,
 }
 
 /// Station spacing [m].
@@ -57,6 +64,9 @@ const WIDTH_ABOVE: f64 = 3.5;
 const CENTRE_SIGMA: f64 = 4.0;
 /// The surface fit stays this far inside the edges [m].
 const FIT_INSET: f64 = 0.6;
+/// A station whose surface fit leaves an RMS residual above this [m] is
+/// refitted robustly (see `robust_line`).
+const ROBUST_ABOVE: f64 = 0.2;
 /// Height and bank smoothing [m].
 const HEIGHT_SIGMA: f64 = 3.0;
 const BANK_SIGMA: f64 = 8.0;
@@ -130,15 +140,28 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
     let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
     both.sort_by(f64::total_cmp);
     let (left_only, right_only) = (hits.iter().filter(|h| h[0].is_some() && h[1].is_none()).count(), hits.iter().filter(|h| h[0].is_none() && h[1].is_some()).count());
-    let typical = if both.len() >= n / 10 { both[both.len() / 2] } else { return Err(format!("only {} of {n} stations have mapped edges on both sides", both.len())) };
-    report.push(format!(
-        "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %; width there {:.1} / {:.1} / {:.1} m (10/50/90 %)",
-        100.0 * both.len() as f64 / n as f64,
-        100.0 * (left_only + right_only) as f64 / n as f64,
-        both[both.len() / 10],
-        typical,
-        both[both.len() * 9 / 10]
-    ));
+    let measured = both.len() >= n / 10;
+    let typical = match (measured, settings.width) {
+        (true, _) => both[both.len() / 2],
+        (false, Some(w)) => w,
+        (false, None) => return Err(format!("only {} of {n} stations have mapped edges on both sides; set `width` in the recipe", both.len())),
+    };
+    if measured {
+        report.push(format!(
+            "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %; width there {:.1} / {:.1} / {:.1} m (10/50/90 %)",
+            100.0 * both.len() as f64 / n as f64,
+            100.0 * (left_only + right_only) as f64 / n as f64,
+            both[both.len() / 10],
+            typical,
+            both[both.len() * 9 / 10]
+        ));
+    } else {
+        report.push(format!(
+            "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %: too few to measure, so the recipe's width {typical:.1} m",
+            100.0 * both.len() as f64 / n as f64,
+            100.0 * (left_only + right_only) as f64 / n as f64
+        ));
+    }
     let width_raw: Vec<Option<f64>> = hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
     let shift_raw: Vec<Option<f64>> = hits
         .iter()
@@ -177,6 +200,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
     let mut height = Vec::with_capacity(m);
     let mut slope = Vec::with_capacity(m);
     let mut residual: f64 = 0.0;
+    let mut refitted = 0usize;
     for j in 0..m {
         let (p, l, half) = (centre[j], lefts[j], 0.5 * width[j] - FIT_INSET);
         let t = (l.1, -l.0); // forward
@@ -195,11 +219,23 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
                 samples.push((d, z));
             }
         }
-        let (z0, g) = (sum / count, sum_d / sum_dd.max(1e-9));
-        let rms = (samples.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / count).sqrt();
+        let (mut z0, mut g) = (sum / count, sum_d / sum_dd.max(1e-9));
+        let mut rms = (samples.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / count).sqrt();
+        if rms > ROBUST_ABOVE {
+            // Something other than the road is under the fit (an earth bank,
+            // a wall, a pit lane at another height): refit on the samples that
+            // lie on the dominant plane, keeping at least half of them.
+            if let Some((z, gr, r)) = robust_line(&samples) {
+                (z0, g, rms) = (z, gr, r);
+                refitted += 1;
+            }
+        }
         residual = residual.max(rms);
         height.push(z0);
         slope.push(g);
+    }
+    if refitted > 0 {
+        report.push(format!("surface fit: {refitted} stations refitted without outlying ground (residual over {:.0} mm)", 1e3 * ROBUST_ABOVE));
     }
     let height = smooth_closed(&height, HEIGHT_SIGMA / DS);
     let bank: Vec<f64> = smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect();
@@ -366,8 +402,84 @@ fn interp_closed(v: &[f64], u: f64) -> f64 {
     v[i] * (1.0 - f) + v[(i + 1) % n] * f
 }
 
+
+/// Least-squares line z = z0 + g d through the samples that agree with the
+/// dominant plane: from a least-median-of-squares start, keep the samples
+/// within 2.5 x the median absolute residual (at least 0.05 m) of the
+/// current fit and refit until the kept set settles. Returns the
+/// height at d = 0, the slope and the RMS residual of the kept samples, or
+/// None when fewer than half the samples would be kept.
+fn robust_line(samples: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let fit = |kept: &[(f64, f64)]| -> (f64, f64) {
+        let n = kept.len() as f64;
+        let (md, mz) = (kept.iter().map(|s| s.0).sum::<f64>() / n, kept.iter().map(|s| s.1).sum::<f64>() / n);
+        let var = kept.iter().map(|s| (s.0 - md).powi(2)).sum::<f64>();
+        let g = if var > 1e-9 { kept.iter().map(|s| (s.0 - md) * (s.1 - mz)).sum::<f64>() / var } else { 0.0 };
+        (mz - g * md, g)
+    };
+    // Start from the least-median-of-squares line through two samples, which
+    // stands up to almost half the samples being off the road.
+    let median_res = |z0: f64, g: f64| {
+        let mut r: Vec<f64> = samples.iter().map(|(d, z)| (z - z0 - g * d).abs()).collect();
+        r.sort_by(f64::total_cmp);
+        r[r.len() / 2]
+    };
+    let (mut z0, mut g, mut best) = (0.0, 0.0, f64::MAX);
+    for (i, a) in samples.iter().enumerate() {
+        for b in &samples[i + 1..] {
+            if (b.0 - a.0).abs() < 0.25 {
+                continue;
+            }
+            let gg = (b.1 - a.1) / (b.0 - a.0);
+            let zz = a.1 - gg * a.0;
+            let m = median_res(zz, gg);
+            if m < best {
+                (z0, g, best) = (zz, gg, m);
+            }
+        }
+    }
+    if best == f64::MAX {
+        return None;
+    }
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for _ in 0..8 {
+        let mut res: Vec<f64> = samples.iter().map(|(d, z)| (z - z0 - g * d).abs()).collect();
+        res.sort_by(f64::total_cmp);
+        let limit = (2.5 * res[res.len() / 2]).max(0.05);
+        let next: Vec<(f64, f64)> = samples.iter().copied().filter(|(d, z)| (z - z0 - g * d).abs() <= limit).collect();
+        if 2 * next.len() < samples.len() {
+            return None;
+        }
+        let done = next.len() == kept.len();
+        kept = next;
+        (z0, g) = fit(&kept);
+        if done {
+            break;
+        }
+    }
+    let rms = (kept.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / kept.len() as f64).sqrt();
+    Some((z0, g, rms))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn robust_line_ignores_a_bank_beside_the_road() {
+        // Flat road at 95.6 m from d = -1 to 3.5; an earth bank rising 1 m
+        // per metre on the right (d < -1).
+        let samples: Vec<(f64, f64)> = (-7..=7)
+            .flat_map(|k| {
+                let d = 0.5 * f64::from(k);
+                let z = if d < -1.0 { 95.6 + (-1.0 - d) } else { 95.6 + 0.01 * d };
+                [(d, z), (d, z + 0.02)]
+            })
+            .collect();
+        let (z0, g, rms) = robust_line(&samples).unwrap();
+        assert!((z0 - 95.61).abs() < 0.03, "z0 {z0}");
+        assert!(g.abs() < 0.02, "slope {g}");
+        assert!(rms < 0.02, "rms {rms}");
+    }
     use super::*;
     use std::f64::consts::TAU;
 
@@ -397,7 +509,7 @@ mod tests {
     fn centre_width_height_and_bank_from_synthetic_data() {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0 };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None };
         let b = build(&circle(101.0, 64), &edges, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,

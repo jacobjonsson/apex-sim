@@ -1,0 +1,56 @@
+# Recipe for track-import: the Oulton Park Island circuit from public data.
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/oulton_park_island.toml
+#
+# writes data/tracks/oulton_park_island.toml and .height. Download the inputs into the git-ignored
+# data/raw/oulton_park/ first (it shows each file, URL and size and asks; --dry-run only
+# shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/oulton_park_island.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes an overlay, plots and a checklist to out/track-import/ to check.)
+
+name = "Oulton Park Island"
+output = "tracks/oulton_park_island"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees.
+bbox = [53.1695, -2.6225, 53.1835, -2.6095]
+raw = "raw/oulton_park"
+
+# The lap: from the start/finish line (the OpenStreetMap node tagged
+# raceway=start-finish on the pit straight) round the connected raceway
+# ways. Island is the loop through Island Hairpin, which skips Island Bend,
+# Shell Oils and Brittens (the International layout goes via "Island Bend";
+# Foster's is the short circuit). Clockwise: Old Hall, The Avenue, Denton's,
+# Cascades, Lakeside, Island Hairpin, Hilltop, Hislop's, Knickerbrook, Clay
+# Hill, Water Tower, Druids, Warwick Bridge, Lodge, Deer Leap.
+start_node = 235311718
+layout = { via = ["Island Hairpin", "Hislop's"], avoid = ["Foster's"] }
+
+# Asphalt width where it cannot be measured: OpenStreetMap maps grass at only a few spots round Oulton Park,
+# so the width is one estimate for the whole lap, not measured (the LiDAR
+# cannot tell asphalt from level grass; APE-91 is to measure it).
+width = 9.5
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 15.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Oulton Park Island circuit (3.6 km), built from public data for apex-sim.",
+    "",
+    "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
+    "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (a single estimate: OpenStreetMap maps too few grass edges), the kerbs (placed by",
+    "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
+    "smoothed; the track file adds synthetic fine roughness). The start/finish line is OpenStreetMap's.",
+    "Not an official or surveyed model.",
+]

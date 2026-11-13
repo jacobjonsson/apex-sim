@@ -1,0 +1,56 @@
+# Recipe for track-import: the Snetterton 300 circuit from public data.
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/snetterton_300.toml
+#
+# writes data/tracks/snetterton_300.toml and .height. Download the inputs into the git-ignored
+# data/raw/snetterton/ first (it shows each file, URL and size and asks; --dry-run only
+# shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/snetterton_300.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes an overlay, plots and a checklist to out/track-import/ to check.)
+
+name = "Snetterton 300"
+output = "tracks/snetterton_300"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees.
+bbox = [52.4625, 0.9372, 52.4673, 0.9572]
+raw = "raw/snetterton"
+
+# The lap: from the start/finish line (the OpenStreetMap node tagged
+# raceway=start-finish on Senna Straight) round the connected raceway ways.
+# The 300 is the longest loop, through the Palmer, Agostini, Hamilton, Oggies
+# and Williams infield (the 200 cuts across from Montreal to Bentley).
+# Clockwise: Senna Straight, Riches, Montreal, Palmer, Agostini, Hamilton,
+# Oggies, Williams, Bentley Straight, Brundle, Nelson, Bomb Hole, Coram,
+# Murrays.
+start_node = 1717542072
+layout = { via = ["Palmer", "Agostini", "Bentley Straight"], pick = "longest" }
+
+# Asphalt width where it cannot be measured: OpenStreetMap maps no grass round Snetterton,
+# so the width is one estimate for the whole lap, not measured (the LiDAR
+# cannot tell asphalt from level grass; APE-91 is to measure it).
+width = 12.0
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 15.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Snetterton 300 circuit (4.8 km), built from public data for apex-sim.",
+    "",
+    "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
+    "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (a single estimate: OpenStreetMap maps too few grass edges), the kerbs (placed by",
+    "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
+    "smoothed; the track file adds synthetic fine roughness). The start/finish line is OpenStreetMap's.",
+    "Not an official or surveyed model.",
+]

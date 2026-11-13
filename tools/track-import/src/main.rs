@@ -69,6 +69,9 @@ struct Recipe {
     /// Start/finish line: the centreline point nearest this [lat, lon]
     /// (default: the start node).
     start: Option<[f64; 2]>,
+    /// Typical asphalt width [m] where OpenStreetMap maps too few grass
+    /// edges to measure it (approximate; set from published figures).
+    width: Option<f64>,
     /// Passed through to the track file.
     kerb_width: f64,
     verge_width: f64,
@@ -175,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grass_ways.iter().filter(|w| w.points.len() > 3 && w.points.first() == w.points.last()).map(|w| w.points.iter().map(to_grid).collect()).collect();
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
-    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell };
+    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
     let built = build::build(&outline, &edges, &dtm, &settings)?;
     for line in &built.report {
         println!("  {line}");
