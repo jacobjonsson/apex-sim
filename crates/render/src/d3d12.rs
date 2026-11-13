@@ -6,8 +6,8 @@
 //! multisampling, and the frame is presented.
 
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Mat4, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world, geometry, mesh_world,
-    views,
+    CUBE_INDICES, CUBE_VERTICES, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world,
+    geometry, instance_world, mesh_world, normal_scale, views,
 };
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -83,10 +83,41 @@ pub struct Screenshot {
 struct DrawConstants {
     view_proj: Mat4,
     world: Mat4,
-    color: [f32; 4],
+    /// Material: base colour, roughness.
+    base: [f32; 4],
+    /// Material: emissive colour, specular.
+    emissive: [f32; 4],
+    /// 1 / scale^2 per object axis, for normals.
+    normal_scale: [f32; 4],
     camera: [f32; 4],
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
+const _: () = assert!(ROOT_CONSTANT_COUNT <= 64, "root signatures hold at most 64 DWORDs");
+
+/// Per-draw object constants: world matrix, material and normal scale.
+#[derive(Clone, Copy)]
+struct ObjectConstants {
+    world: Mat4,
+    base: [f32; 4],
+    emissive: [f32; 4],
+    normal_scale: [f32; 4],
+}
+
+impl ObjectConstants {
+    fn new(world: Mat4, material: &Material, normal_scale: [f32; 4]) -> Self {
+        let (b, e) = (material.base_color, material.emissive);
+        Self {
+            world,
+            base: [b[0], b[1], b[2], material.roughness],
+            emissive: [e[0], e[1], e[2], material.specular],
+            normal_scale,
+        }
+    }
+
+    fn with(&self, view_proj: Mat4, camera: [f32; 4]) -> DrawConstants {
+        DrawConstants { view_proj, world: self.world, base: self.base, emissive: self.emissive, normal_scale: self.normal_scale, camera }
+    }
+}
 
 /// Overlay vertex: clip-space position and linear RGBA.
 #[repr(C)]
@@ -96,7 +127,7 @@ struct OverlayVertex {
     color: [f32; 4],
 }
 
-/// A static mesh in GPU memory.
+/// Mesh vertices and indices in GPU memory.
 #[derive(Debug)]
 struct GpuMesh {
     _vertices: ID3D12Resource,
@@ -104,7 +135,14 @@ struct GpuMesh {
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
     index_count: u32,
+}
+
+/// A static mesh: drawn every frame where it was put.
+#[derive(Debug)]
+struct GpuStaticMesh {
+    gpu: GpuMesh,
     origin: Vec3,
+    material: Material,
 }
 
 /// Targets for multisampled rendering (absent when MSAA is off).
@@ -145,7 +183,10 @@ pub struct Renderer {
     ground_pso: ID3D12PipelineState,
     colored_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
-    static_meshes: Vec<GpuMesh>,
+    static_meshes: Vec<GpuStaticMesh>,
+    /// Uploaded with `add_mesh`, indexed by `MeshId`; `None` for an empty
+    /// mesh (nothing to draw).
+    meshes: Vec<Option<GpuMesh>>,
     _vertex_buffer: ID3D12Resource,
     _index_buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
@@ -229,13 +270,14 @@ impl Renderer {
             let vs = compile(s!("vs_main"), s!("vs_5_1"))?;
             let layout = input_layout(false);
             let scene_pso = PsoKind::Scene { samples };
-            let mesh_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_mesh"), s!("ps_5_1"))?, &layout, scene_pso)?;
+            let ps_lit = compile(s!("ps_lit"), s!("ps_5_1"))?;
+            let mesh_pso = create_pso(&device, &root_signature, &vs, &ps_lit, &layout, scene_pso)?;
             let ground_pso = create_pso(&device, &root_signature, &vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
             let colored_pso = create_pso(
                 &device,
                 &root_signature,
                 &compile(s!("vs_colored"), s!("vs_5_1"))?,
-                &compile(s!("ps_colored"), s!("ps_5_1"))?,
+                &ps_lit,
                 &input_layout(true),
                 scene_pso,
             )?;
@@ -289,6 +331,7 @@ impl Renderer {
                 colored_pso,
                 overlay_pso,
                 static_meshes: Vec::new(),
+                meshes: Vec::new(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
                 vbv,
@@ -316,30 +359,49 @@ impl Renderer {
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
     pub fn add_static_mesh(&mut self, mesh: &StaticMesh) -> Result<()> {
-        if mesh.indices.is_empty() {
-            return Ok(());
+        if let Some(gpu) = self.upload_mesh(&mesh.vertices, &mesh.indices)? {
+            self.static_meshes.push(GpuStaticMesh { gpu, origin: mesh.origin, material: mesh.material });
         }
-        let vertices = self.upload_static(as_bytes(&mesh.vertices))?;
-        let indices = self.upload_static(as_bytes(&mesh.indices))?;
+        Ok(())
+    }
+
+    /// Upload a mesh to GPU memory once; draw it any number of times per
+    /// frame through `Scene::meshes`. Blocks until the copy is done (a load
+    /// time call).
+    pub fn add_mesh(&mut self, mesh: &Mesh) -> Result<MeshId> {
+        if mesh.indices.iter().any(|&i| i as usize >= mesh.vertices.len()) {
+            return Err(Error::new(HRESULT(-1), "mesh index out of range"));
+        }
+        let gpu = self.upload_mesh(&mesh.vertices, &mesh.indices)?;
+        self.meshes.push(gpu);
+        Ok(MeshId((self.meshes.len() - 1) as u32))
+    }
+
+    /// Vertex and index buffers in GPU memory; None if there is nothing to
+    /// draw.
+    fn upload_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32]) -> Result<Option<GpuMesh>> {
+        if indices.is_empty() || vertices.is_empty() {
+            return Ok(None);
+        }
+        let vb = self.upload_static(as_bytes(vertices))?;
+        let ib = self.upload_static(as_bytes(indices))?;
         // SAFETY: querying addresses of buffers we own.
-        let (vb, ib) = unsafe { (vertices.GetGPUVirtualAddress(), indices.GetGPUVirtualAddress()) };
-        self.static_meshes.push(GpuMesh {
+        let (vb_address, ib_address) = unsafe { (vb.GetGPUVirtualAddress(), ib.GetGPUVirtualAddress()) };
+        Ok(Some(GpuMesh {
             vbv: D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: vb,
-                SizeInBytes: std::mem::size_of_val(mesh.vertices.as_slice()) as u32,
+                BufferLocation: vb_address,
+                SizeInBytes: std::mem::size_of_val(vertices) as u32,
                 StrideInBytes: size_of::<MeshVertex>() as u32,
             },
             ibv: D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: ib,
-                SizeInBytes: std::mem::size_of_val(mesh.indices.as_slice()) as u32,
+                BufferLocation: ib_address,
+                SizeInBytes: std::mem::size_of_val(indices) as u32,
                 Format: DXGI_FORMAT_R32_UINT,
             },
-            index_count: mesh.indices.len() as u32,
-            origin: mesh.origin,
-            _vertices: vertices,
-            _indices: indices,
-        });
-        Ok(())
+            index_count: indices.len() as u32,
+            _vertices: vb,
+            _indices: ib,
+        }))
     }
 
     /// Copy `data` into a new default-heap (GPU-local) buffer, through a
@@ -660,8 +722,27 @@ impl Renderer {
             ground[10] = 1.0;
             ground[11] = (-cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
-            let box_worlds: Vec<(Mat4, [f32; 4])> =
-                scene.boxes.iter().map(|b| (box_world(b, cam.position), [b.color[0], b.color[1], b.color[2], 1.0])).collect();
+            let ground = ObjectConstants::new(ground, &Material::default(), [1.0; 4]);
+            // Per-object constants once per frame, shared by every view.
+            let boxes: Vec<ObjectConstants> = scene
+                .boxes
+                .iter()
+                .map(|b| ObjectConstants::new(box_world(b, cam.position), &Material::matte(b.color), normal_scale(b.size)))
+                .collect();
+            let statics: Vec<(&GpuMesh, ObjectConstants)> = self
+                .static_meshes
+                .iter()
+                .map(|m| (&m.gpu, ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4])))
+                .collect();
+            let instances: Vec<(&GpuMesh, ObjectConstants)> = scene
+                .meshes
+                .iter()
+                .filter_map(|i| {
+                    let gpu = self.meshes.get(i.mesh.0 as usize)?.as_ref()?;
+                    let world = instance_world(i.position, i.orientation, i.scale, cam.position);
+                    Some((gpu, ObjectConstants::new(world, &i.material, normal_scale(i.scale))))
+                })
+                .collect();
 
             for (x, w, view_proj) in views(scene, self.width, self.height) {
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -676,23 +757,27 @@ impl Renderer {
                 list.IASetIndexBuffer(Some(&self.ibv));
 
                 list.SetPipelineState(&self.ground_pso);
-                draw(&DrawConstants { view_proj, world: ground, color: [1.0; 4], camera }, QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
-
-                if !self.static_meshes.is_empty() {
-                    list.SetPipelineState(&self.colored_pso);
-                    for m in &self.static_meshes {
-                        list.IASetVertexBuffers(0, Some(&[m.vbv]));
-                        list.IASetIndexBuffer(Some(&m.ibv));
-                        let c = DrawConstants { view_proj, world: mesh_world(m.origin, cam.position), color: [1.0; 4], camera };
-                        draw(&c, m.index_count, 0, 0);
-                    }
-                    list.IASetVertexBuffers(0, Some(&[self.vbv]));
-                    list.IASetIndexBuffer(Some(&self.ibv));
-                }
+                draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
 
                 list.SetPipelineState(&self.mesh_pso);
-                for &(world, color) in &box_worlds {
-                    draw(&DrawConstants { view_proj, world, color, camera }, CUBE_INDICES, 0, 0);
+                for b in &boxes {
+                    draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
+                }
+
+                if !statics.is_empty() || !instances.is_empty() {
+                    list.SetPipelineState(&self.colored_pso);
+                    // Buffers are bound only when the mesh changes, so the
+                    // same mesh drawn many times in a row binds once.
+                    let mut bound: Option<*const GpuMesh> = None;
+                    for (m, c) in statics.iter().chain(&instances) {
+                        let id = *m as *const GpuMesh;
+                        if bound != Some(id) {
+                            list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                            list.IASetIndexBuffer(Some(&m.ibv));
+                            bound = Some(id);
+                        }
+                        draw(&c.with(view_proj, camera), m.index_count, 0, 0);
+                    }
                 }
             }
 

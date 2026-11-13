@@ -34,6 +34,10 @@
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (at 40 % of the run) and chase view (at 90 %)
+//!          --test-scene  the procedural mesh primitives on a plinth left
+//!                        of the start line (renderer check; with --shots
+//!                        the preview also shoots them from fixed cameras
+//!                        at 5 % and 8 % of the run)
 //!          --ambient C   air temperature [degC], default 20; the tires
 //!                        start at it (cold), pressures as set cold
 //!          --track-temp C   road temperature [degC], default air + 5
@@ -139,6 +143,8 @@ mod replay;
 mod scene;
 #[cfg(windows)]
 mod sound;
+#[cfg(windows)]
+mod test_scene;
 
 #[cfg(windows)]
 mod app {
@@ -156,6 +162,7 @@ mod app {
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
     use crate::scene::{self, CarShape, Snapshot};
     use crate::sound::{self, SoundTap};
+    use crate::test_scene;
     use apex_track::{LapTimer, Material, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
@@ -355,6 +362,16 @@ mod app {
         no_hud: bool,
         size: Option<(u32, u32)>,
         shots: Option<PathBuf>,
+        /// Mesh primitives by the start line (`test_scene.rs`).
+        test_scene: bool,
+    }
+
+    /// A preview screenshot: when, where to, and from which camera (None:
+    /// the live cockpit or chase camera).
+    struct Shot {
+        at: f64,
+        path: PathBuf,
+        camera: Option<apex_render::Camera>,
     }
 
     /// Live telemetry stream: rows queued for the sender thread. Enough for
@@ -486,6 +503,7 @@ mod app {
                 }
                 "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
+                "--test-scene" => display.test_scene = true,
                 "--size" => {
                     let v = it.next().ok_or("--size needs WxH")?;
                     let (w, h) = v.split_once('x').ok_or("--size needs WxH, e.g. 1920x1080")?;
@@ -1435,11 +1453,21 @@ mod app {
             })?
         };
         let cfg_for_render = render_only_config(cfg.as_ref());
-        // Screenshots: cockpit at 40 % of the run, chase (from 50 %) at 90 %.
-        let shots: Vec<(f64, PathBuf)> = match &display.shots {
+        // Screenshots: cockpit at 40 % of the run, chase (from 50 %) at 90 %;
+        // with the test scene, first that from its own cameras.
+        let shots: Vec<Shot> = match &display.shots {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
-                vec![(0.4 * seconds, dir.join("preview_cockpit.png")), (0.9 * seconds, dir.join("preview_chase.png"))]
+                let mut shots = Vec::new();
+                if display.test_scene {
+                    let anchor = test_scene::anchor(venue.track.as_deref());
+                    let [wide, close] = test_scene::cameras(&anchor, cfg_for_render.vertical_fov_deg.to_radians());
+                    shots.push(Shot { at: 0.05 * seconds, path: dir.join("preview_test_scene.png"), camera: Some(wide) });
+                    shots.push(Shot { at: 0.08 * seconds, path: dir.join("preview_test_scene_close.png"), camera: Some(close) });
+                }
+                shots.push(Shot { at: 0.4 * seconds, path: dir.join("preview_cockpit.png"), camera: None });
+                shots.push(Shot { at: 0.9 * seconds, path: dir.join("preview_chase.png"), camera: None });
+                shots
             }
             None => Vec::new(),
         };
@@ -1853,14 +1881,14 @@ mod app {
     }
 
     /// Main thread: window, renderer, keys. Returns the average frame rate.
-    /// `shots`: (seconds after start, file) for PNG screenshots.
+    /// `shots`: PNG screenshots to take.
     fn render_loop(
         cfg: &ControlsConfig,
         venue: &Venue,
         shared: &Shared,
         physics_thread: &thread::JoinHandle<impl Send>,
         args: &DisplayArgs,
-        shots: &[(f64, PathBuf)],
+        shots: &[Shot],
     ) -> AnyResult<RenderReport> {
         let display = args.apply(cfg.display.clone());
         let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
@@ -1891,13 +1919,18 @@ mod app {
             }
             None => scene::proving_ground(),
         };
+        let test_scene = if args.test_scene {
+            Some(test_scene::TestScene::new(&mut renderer, test_scene::anchor(venue.track.as_deref()))?)
+        } else {
+            None
+        };
         let shape = CarShape::new(&venue.def);
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let start = Instant::now();
         let mut overlay = Overlay::new();
         let mut next_shot = 0;
-        let mut pending_shot: Option<&PathBuf> = None;
+        let mut pending_shot: Option<&Shot> = None;
         let mut photon = PhotonMeter::default();
 
         profile::thread_name("render");
@@ -1941,7 +1974,8 @@ mod app {
             let mut boxes = scenery.clone();
             boxes.extend(shape.boxes(&snap));
             boxes.extend(shape.dash(&snap));
-            let camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
+            let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
+            let meshes = test_scene.as_ref().map(|t| t.instances(start.elapsed().as_secs_f64())).unwrap_or_default();
             let (w, h) = renderer.size();
             // Triple screens: each third of the window is one monitor.
             let screens = triple.map(|t| t.screens(f64::from(w) / 3.0 / f64::from(h)));
@@ -1951,34 +1985,39 @@ mod app {
                 hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
             }
             if pending_shot.is_none()
-                && let Some((at, path)) = shots.get(next_shot)
-                && start.elapsed().as_secs_f64() >= *at
+                && let Some(shot) = shots.get(next_shot)
+                && start.elapsed().as_secs_f64() >= shot.at
             {
                 renderer.request_screenshot();
-                pending_shot = Some(path);
+                pending_shot = Some(shot);
                 next_shot += 1;
+            }
+            // A shot from a fixed camera: this one frame is drawn from it.
+            if let Some(c) = pending_shot.and_then(|s| s.camera) {
+                camera = c;
             }
             profile_scope!("render submit");
             renderer.render(&Scene {
                 camera,
                 boxes: &boxes,
+                meshes: &meshes,
                 paved_ground: venue.track.is_none(),
                 screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
                 overlay: &overlay,
             })?;
             photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
-            if let Some(path) = pending_shot.take() {
+            if let Some(shot) = pending_shot.take() {
                 match renderer.take_screenshot()? {
                     Some(img) => {
-                        fs::write(path, encode_png(img.width, img.height, &img.rgba))?;
-                        println!("screenshot: {} ({}x{})", path.display(), img.width, img.height);
+                        fs::write(&shot.path, encode_png(img.width, img.height, &img.rgba))?;
+                        println!("screenshot: {} ({}x{})", shot.path.display(), img.width, img.height);
                     }
                     // Nothing was captured (take_screenshot waits for a
                     // capture in flight): ask again rather than wait for a
                     // frame that will never come and skip the later shots.
                     None => {
                         renderer.request_screenshot();
-                        pending_shot = Some(path);
+                        pending_shot = Some(shot);
                     }
                 }
             }

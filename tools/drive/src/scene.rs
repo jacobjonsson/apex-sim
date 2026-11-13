@@ -2,7 +2,7 @@
 //! bodywork, for the renderer.
 
 use apex_core::math::{Quat, Transform, Vec3};
-use apex_render::{BoxInstance, Camera, MeshVertex, StaticMesh};
+use apex_render::{BoxInstance, Camera, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
 use apex_vehicle::car::{FL, FR};
 use crate::hud::HudData;
@@ -133,6 +133,7 @@ pub fn track_mesh(track: &Track) -> StaticMesh {
             .map(|v| MeshVertex { position: f(v.position - origin), normal: f(v.normal), color: v.color })
             .collect(),
         indices,
+        material: Material::default(),
     }
 }
 

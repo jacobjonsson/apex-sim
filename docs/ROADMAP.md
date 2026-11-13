@@ -425,7 +425,28 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       at or below), resolved as sRGB (averaged in linear light) into a
       typeless texture and copied to the back buffer. 238 fps in
       `drive preview` with it, the same as before (vsync-bound)
-- [ ] Real meshes and materials
+- [x] Mesh pipeline and materials for moving objects (V1): meshes are
+      uploaded once (`Renderer::add_mesh`) and drawn any number of times
+      per frame as `MeshInstance`s, each with an f64 pose (made camera-
+      relative before f32, like everything else) and a per-axis scale whose
+      normals are corrected (inverse transpose). One `Material` for boxes,
+      the track and meshes: base colour, roughness, specular (F0) and
+      emissive. Diffuse is the old look exactly (specular 0); with specular
+      a glossy layer goes on top (normalised Blinn-Phong sun highlight,
+      sky/ground reflection blurred by roughness, Schlick Fresnel, metals
+      tint it). `apex_render::mesh` builds the primitives the car needs:
+      box, tube between two points, sphere, tire (sidewall bulge, shoulder,
+      tread, bead seat), lathe and loft (smooth area-weighted normals,
+      creases above 50 deg), with checks any assembled part can use
+      (watertight edges, signed volume, normals unit and outward). Found
+      in a screenshot: a roughness-1 highlight evaluated `pow(0, 0)` = NaN
+      on the GPU and blackened every box face turned from the sun; the GPU
+      smoke test (tests/meshes.rs) now looks at such a face. `drive preview
+      --test-scene` puts the primitives on a plinth by the start line and,
+      with `--shots`, photographs them from two fixed cameras. `drive
+      preview` 239 fps before and after (238 with the test scene), input
+      -> present p50 1.26 ms, input -> vblank 5.1 ms
+- [ ] Real meshes and materials for the car and cockpit (V2 onwards)
 - [x] Triple-screen projection (APE-11, `[display.triple_screen]`, off by
       default, or `--triple`): the window is split into three columns, each
       with an off-axis frustum through that monitor's lit area as measured

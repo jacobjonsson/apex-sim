@@ -13,6 +13,7 @@ fn scene(overlay: &Overlay) -> Scene<'_> {
     Scene {
         camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 1.0 },
         boxes: &[],
+        meshes: &[],
         paved_ground: true,
         screens: &[],
         overlay,

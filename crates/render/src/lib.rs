@@ -1,7 +1,8 @@
 //! Direct3D 12 renderer.
 //!
-//! First version: a lit-box mesh pipeline and a procedural ground grid, which
-//! is enough for a proving ground (cones, skidpad, the car's own bodywork).
+//! Lit boxes, a procedural ground grid, static meshes (the track) and
+//! dynamic meshes (uploaded once, drawn any number of times per frame, each
+//! with its own pose and [`Material`]). [`mesh`] builds meshes procedurally.
 //!
 //! Design choices that matter for a sim:
 //! - **Low latency:** flip-model swapchain with a frame-latency waitable
@@ -20,8 +21,10 @@
 mod d3d12;
 #[cfg(windows)]
 pub use d3d12::{PresentTiming, RenderOptions, Renderer, Screenshot};
+pub mod mesh;
 mod overlay;
 mod png;
+pub use mesh::Mesh;
 pub use overlay::{Overlay, OverlayRect};
 pub use png::encode_png;
 
@@ -48,7 +51,76 @@ pub struct BoxInstance {
     pub color: [f32; 3],
 }
 
-/// A vertex of a static mesh, relative to the mesh origin.
+/// How a surface reflects light; shared by boxes, static and dynamic
+/// meshes. Lambert diffuse with the sun and a sky ambient (as before), plus
+/// an optional glossy layer (sun highlight and a sky/ground reflection,
+/// Schlick Fresnel) and a self-lit term that ignores lighting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Material {
+    /// Linear RGB; multiplied by the vertex colour.
+    pub base_color: [f32; 3],
+    /// 0 (mirror) .. 1 (chalk): how wide the highlight and how blurred the
+    /// reflection.
+    pub roughness: f32,
+    /// Reflectance at normal incidence, 0 .. 1: 0 = no glossy layer at
+    /// all, 0.04 = paint or plastic, 0.5 .. 0.9 = metal.
+    pub specular: f32,
+    /// Linear RGB added regardless of light (shift lights, tail light).
+    pub emissive: [f32; 3],
+}
+
+impl Material {
+    /// Diffuse only: what boxes and the track always were.
+    pub const fn matte(base_color: [f32; 3]) -> Self {
+        Self { base_color, roughness: 1.0, specular: 0.0, emissive: [0.0; 3] }
+    }
+
+    /// Lacquered paint or plastic.
+    pub const fn glossy(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { base_color, roughness, specular: 0.04, emissive: [0.0; 3] }
+    }
+
+    /// Bare metal: tinted reflection, little diffuse.
+    pub const fn metal(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { base_color, roughness, specular: 0.7, emissive: [0.0; 3] }
+    }
+
+    /// Self-lit (a lamp): `color` is added on top of a dark matte body.
+    pub const fn emissive(color: [f32; 3]) -> Self {
+        Self { base_color: [0.02; 3], roughness: 0.4, specular: 0.04, emissive: color }
+    }
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self::matte([1.0; 3])
+    }
+}
+
+/// A mesh uploaded with [`Renderer::add_mesh`](crate::Renderer::add_mesh).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshId(pub(crate) u32);
+
+/// One draw of an uploaded mesh. The pose is f64 world space; the renderer
+/// subtracts the camera position in f64 and only then goes to f32.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshInstance {
+    pub mesh: MeshId,
+    pub position: Vec3,
+    pub orientation: Quat,
+    /// Per-axis stretch in the mesh's frame (positive); normals are
+    /// corrected for it.
+    pub scale: Vec3,
+    pub material: Material,
+}
+
+impl MeshInstance {
+    pub fn new(mesh: MeshId, position: Vec3, orientation: Quat, material: Material) -> Self {
+        Self { mesh, position, orientation, scale: Vec3::new(1.0, 1.0, 1.0), material }
+    }
+}
+
+/// A vertex of a static or dynamic mesh, relative to the mesh origin.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshVertex {
@@ -66,12 +138,16 @@ pub struct StaticMesh {
     pub origin: Vec3,
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
+    pub material: Material,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Scene<'a> {
     pub camera: Camera,
     pub boxes: &'a [BoxInstance],
+    /// Uploaded meshes to draw this frame (the same mesh any number of
+    /// times).
+    pub meshes: &'a [MeshInstance],
     /// Ground beyond any static mesh: grey paving (proving ground) or grass.
     pub paved_ground: bool,
     /// Physical screens the window is split into, left to right, in equal
@@ -219,9 +295,16 @@ const QUAD_INDICES: u32 = 6;
 
 /// Object-to-camera-relative-world matrix for a box.
 fn box_world(b: &BoxInstance, camera: Vec3) -> Mat4 {
-    let r = b.orientation.to_mat3();
-    let t = b.center - camera;
-    let s = [b.size.x, b.size.y, b.size.z];
+    instance_world(b.center, b.orientation, b.size, camera)
+}
+
+/// Object-to-camera-relative-world matrix: scale along the object axes,
+/// rotate, then translate by the position minus the camera, in f64 until
+/// the result is camera-relative.
+fn instance_world(position: Vec3, orientation: Quat, scale: Vec3, camera: Vec3) -> Mat4 {
+    let r = orientation.to_mat3();
+    let t = position - camera;
+    let s = [scale.x, scale.y, scale.z];
     let mut m = [0.0f32; 16];
     for (i, row) in r.rows.iter().enumerate() {
         let row = [row.x, row.y, row.z];
@@ -234,6 +317,14 @@ fn box_world(b: &BoxInstance, camera: Vec3) -> Mat4 {
     m[11] = t.z as f32;
     m[15] = 1.0;
     m
+}
+
+/// What the shaders multiply object-space normals by before the world
+/// matrix: world = R S, so R S (S^-2 n) = R S^-1 n, the inverse transpose,
+/// which keeps normals perpendicular under a non-uniform scale.
+fn normal_scale(scale: Vec3) -> [f32; 4] {
+    let inv = |s: f64| if s.abs() > 1e-12 { (1.0 / (s * s)) as f32 } else { 0.0 };
+    [inv(scale.x), inv(scale.y), inv(scale.z), 0.0]
 }
 
 /// Object-to-camera-relative-world matrix for a static mesh: a translation.
@@ -362,6 +453,28 @@ mod tests {
         // Local +x half-extent (1 m after scaling) rotates onto world +y.
         let p = apply(&m, [0.5, 0.0, 0.0]);
         assert!((p[0] - 0.0).abs() < 1e-6 && (p[1] - 6.0).abs() < 1e-6 && (p[2] - 1.0).abs() < 1e-6, "{p:?}");
+    }
+
+    /// A far-away instance seen from close by: f64 subtraction first keeps
+    /// it exact in f32, and normals survive a non-uniform scale.
+    #[test]
+    fn instance_world_is_camera_relative_and_keeps_normals_perpendicular() {
+        let far = Vec3::new(4_000_000.0, -3_000_000.0, 12.0);
+        let q = Quat::from_axis_angle(Vec3::X, 0.5);
+        let scale = Vec3::new(3.0, 1.0, 0.25);
+        let m = instance_world(far + Vec3::new(0.001, 0.0, 0.0), q, scale, far);
+        let p = apply(&m, [0.0, 0.0, 0.0]);
+        assert!((p[0] - 0.001).abs() < 1e-9 && p[1].abs() < 1e-9, "{p:?}: millimetres survive 4000 km out");
+        // Surface tangent t and normal n (perpendicular in object space)
+        // stay perpendicular after the shader's world * (normal_scale * n).
+        let ns = normal_scale(scale);
+        let (t, n) = ([1.0, -1.0, 0.0], [1.0, 1.0, 0.0]);
+        let tw = apply(&m, t);
+        let tw = [tw[0] - p[0], tw[1] - p[1], tw[2] - p[2]];
+        let nw = apply(&m, [n[0] * f64::from(ns[0]), n[1] * f64::from(ns[1]), n[2] * f64::from(ns[2])]);
+        let nw = [nw[0] - p[0], nw[1] - p[1], nw[2] - p[2]];
+        let dot: f64 = (0..3).map(|k| tw[k] * nw[k]).sum();
+        assert!(dot.abs() < 1e-6, "{dot}");
     }
 
     /// Back-face culling is only safe if every triangle facing the eye is
@@ -513,7 +626,7 @@ mod tests {
         let overlay = Overlay::default();
         let screens = rig().screens(1.0);
         let cam = Camera { position: Vec3::ZERO, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
-        let scene = Scene { camera: cam, boxes: &[], paved_ground: false, screens: &screens, overlay: &overlay };
+        let scene = Scene { camera: cam, boxes: &[], meshes: &[], paved_ground: false, screens: &screens, overlay: &overlay };
         let v = views(&scene, 5761, 1080);
         assert_eq!(v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(0, 1920), (1920, 1920), (3840, 1921)]);
         let single = Scene { screens: &[], ..scene };
