@@ -446,7 +446,37 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       with `--shots`, photographs them from two fixed cameras. `drive
       preview` 239 fps before and after (238 with the test scene), input
       -> present p50 1.26 ms, input -> vblank 5.1 ms
-- [ ] Real meshes and materials for the car and cockpit (V2 onwards)
+- [x] Procedural FF1600 car (V2, `tools/drive/src/car_model.rs`): the box
+      car is gone. Built from the car file: axle positions, tracks, tire
+      sizes (13 in rims), loaded radius, caster and the suspension linkage.
+      Lofted nose and tub with the cockpit opening, instrument cowl over the
+      dash, radiator sidepods, engine cover, roll hoop clearing the helmet
+      by 5 cm, bellhousing and gearbox, exhaust, rain light, mirrors, a
+      driver (suit, helmet with visor). Wishbones, uprights and ball joints
+      come from the front-view linkage (`CornerKinematics::linkage_points`,
+      read-only, physics untouched), so they move with the travel; front
+      pushrods turn rockers working inboard dampers, rear coil-overs are
+      outboard, plus track rods (the rack slides with the steer),
+      half-shafts and toe links. Wheels: tire with sidewall bulge and tread,
+      five-spoke rim, brake disc; each rides on its travel, leans by its
+      camber, spins, and the fronts steer about the steering axis (the hub
+      swings round it). The `Snapshot` carries per-wheel travel, camber
+      (static + kinematic, relative to the body), steer, spin angle and
+      rate; the angle integrates the wheel speed over simulated time. Livery:
+      one body colour, a white centre stripe, no numbers or logos. 40 k
+      triangles in ~120 instances. Tests: every part closed with unit
+      outward normals; tires and rims match the car file; the bodywork stays
+      out of every wheel at full lock and +-40 mm, above the ground, inside
+      the tracks and overhangs; the wheel pose follows steer, spin, travel
+      and camber; a stepped car keeps every tire on the ground (cruising,
+      cornering: rolled to the outside, braking: nose down); arms keep their
+      length, pushrods theirs, dampers shorten in bump; GPU smoke test (paint,
+      stripe, tire and helmet seen from above). `drive preview --shots` adds
+      front, side, rear, front-wheel, top and in-corner chase views, waiting
+      for the wheels to be steered, and prints the car's steer, pitch, roll
+      and travel with each. `drive preview` 239 fps before and after; input
+      -> present p50 1.24 -> 1.20 ms, input -> vblank 5.08 -> 5.04 ms
+- [ ] Real meshes and materials for the cockpit (V3 onwards)
 - [x] Triple-screen projection (APE-11, `[display.triple_screen]`, off by
       default, or `--triple`): the window is split into three columns, each
       with an off-axis frustum through that monitor's lit area as measured
@@ -474,7 +504,8 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       font (no textures). In `drive preview` the FFB bar shows what the
       configured wheel would get; nothing is sent to a device
 - [x] `drive preview --shots DIR`: PNG screenshots (cockpit at 40 %, chase
-      at 90 % of the run) read back from the presented frame
+      at 90 % of the run, more views of the car since V2) read back from
+      the presented frame
 - [x] Screenshots survive a resize (N12): `Renderer::resize` dropped a
       pending readback, so a resize (or F11) between rendering a shot and
       collecting it lost it. The preview collects right after rendering, so

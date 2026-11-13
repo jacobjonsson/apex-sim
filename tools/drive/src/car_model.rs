@@ -1,0 +1,1126 @@
+//! The car as the renderer draws it: a procedural Formula Ford 1600-class
+//! single-seater built from the car file. Original design and livery (one
+//! body colour and a contrasting centre stripe; no numbers or logos).
+//!
+//! Sizes come from the car definition: axle positions (wheelbase and CG),
+//! tracks, tire sizes (and the 13 in rims their sizes give), the loaded
+//! radius at static load (wheel centre height at ride height), the
+//! wishbones from the suspension linkage (`apex_vehicle::suspension`), the
+//! caster. The bodywork's own shape (nose, tub, sidepods, engine cover) is
+//! drawn to fit inside those.
+//!
+//! Everything is built once in a *ground frame*: body axes (x forward, y
+//! left, z up) with the origin on the ground under the CG at design ride
+//! height. Each frame [`CarMeshes::instances`] poses the parts from a
+//! [`Snapshot`]: the body with the car, each wheel from its travel, camber,
+//! steer and spin, and the suspension links between body pivots and the
+//! moving uprights, so they follow the travel. Rendering only: nothing here
+//! feeds back into physics.
+
+use crate::scene::{Snapshot, WheelState};
+use apex_core::math::{Quat, Transform, Vec3};
+use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube, z_to};
+use apex_render::{Material, Mesh, MeshId, MeshInstance, Renderer};
+use apex_vehicle::CarDefinition;
+use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// Bead seat radius of the class's 13 in rims (the tire files' sizes,
+/// 6.0/21.0-13 and 7.0/22.0-13) [m].
+pub const RIM_RADIUS: f64 = 0.5 * 13.0 * 0.0254;
+
+/// Section width over the tread width (the sidewalls bulge past it).
+const SECTION_OVER_TREAD: f64 = 1.09;
+
+/// Where the driver's helmet sits (ground frame) and its radius. The
+/// cockpit camera (`CarShape::cockpit_camera`, x -0.35, 0.85 m up) is
+/// inside it; its faces all turn away from the eye there and are culled.
+pub const HELMET: (Vec3, f64) = (Vec3::new(-0.40, 0.0, 0.84), 0.125);
+
+/// Top of the roll hoop (ground frame): 2.5 cm of tube above the helmet's
+/// top would fail scrutineering, so it clears it by more than 5 cm.
+const HOOP_TOP: f64 = 1.02;
+
+// ---------------------------------------------------------------- livery
+
+const PAINT: Material = Material::glossy([0.02, 0.11, 0.42], 0.22);
+const STRIPE: Material = Material::glossy([0.80, 0.80, 0.78], 0.25);
+const DARK: Material = Material { base_color: [0.025, 0.025, 0.028], roughness: 0.75, specular: 0.03, emissive: [0.0; 3] };
+const FRAME: Material = Material::metal([0.55, 0.56, 0.58], 0.35);
+const CASTING: Material = Material::metal([0.42, 0.42, 0.40], 0.55);
+const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
+const HELMET_PAINT: Material = Material::glossy([0.85, 0.62, 0.05], 0.2);
+const SUIT: Material = Material { base_color: [0.10, 0.10, 0.12], roughness: 0.8, specular: 0.02, emissive: [0.0; 3] };
+const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
+const GLASS: Material = Material::metal([0.25, 0.27, 0.30], 0.08);
+const RUBBER: Material = Material { base_color: [0.025, 0.025, 0.027], roughness: 0.7, specular: 0.03, emissive: [0.0; 3] };
+const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
+const ARM: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
+const SPRING: Material = Material::glossy([0.85, 0.55, 0.03], 0.3);
+const DAMPER: Material = Material::glossy([0.06, 0.06, 0.07], 0.35);
+const ROD: Material = Material::metal([0.85, 0.85, 0.88], 0.15);
+const DISC: Material = Material::metal([0.30, 0.30, 0.31], 0.5);
+
+// ------------------------------------------------------------- dimensions
+
+/// The car's dimensions and suspension, from its definition.
+#[derive(Debug, Clone)]
+pub struct CarModel {
+    /// Front and rear axle positions ahead of the CG [m] (rear negative).
+    pub axle_x: [f64; 2],
+    /// Front and rear track [m].
+    pub track: [f64; 2],
+    pub cg_height: f64,
+    /// Front and rear tires as drawn.
+    pub tires: [TireShape; 2],
+    /// Loaded radius at static load: wheel centre height at ride height [m].
+    pub radius: [f64; 2],
+    /// FL, FR, RL, RR.
+    kinematics: [CornerKinematics; 4],
+    /// Caster angle [rad] (top of the steering axis rearward).
+    caster: f64,
+}
+
+/// +1 on the left (FL, RL), -1 on the right.
+fn side(corner: usize) -> f64 {
+    if corner.is_multiple_of(2) { 1.0 } else { -1.0 }
+}
+
+impl CarModel {
+    pub fn new(def: &CarDefinition) -> Self {
+        let p = &def.params;
+        let wb = p.geometry.wheelbase;
+        let tire = |t: &apex_tire::Tire| {
+            let tread = if t.structure.tread_width > 0.0 { t.structure.tread_width } else { 0.16 };
+            TireShape { outer_radius: t.mf.unloaded_radius, rim_radius: RIM_RADIUS, width: SECTION_OVER_TREAD * tread }
+        };
+        let kin = |front: bool, left: bool| def.axle_geometry(front).corner(front, left);
+        Self {
+            axle_x: [wb * (1.0 - p.mass.weight_front), -wb * p.mass.weight_front],
+            track: [p.geometry.track_front, p.geometry.track_rear],
+            cg_height: p.mass.cg_height,
+            tires: [tire(&def.front_tire), tire(&def.rear_tire)],
+            radius: [
+                def.front_tire.loaded_radius(def.static_load(true)),
+                def.rear_tire.loaded_radius(def.static_load(false)),
+            ],
+            kinematics: [kin(true, true), kin(true, false), kin(false, true), kin(false, false)],
+            caster: p.steering.caster_deg.to_radians(),
+        }
+    }
+
+    /// Design contact patch of a corner, ground frame.
+    pub fn design_patch(&self, corner: usize) -> Vec3 {
+        let a = corner / 2;
+        Vec3::new(self.axle_x[a], side(corner) * 0.5 * self.track[a], 0.0)
+    }
+
+    /// The front-view linkage at `travel` (see [`LinkagePoints`]). The
+    /// linear model has no hardpoints: then a stand-in of the same shape
+    /// (arms that stretch a little) so the car still draws.
+    fn linkage(&self, corner: usize, travel: f64) -> LinkagePoints {
+        if let Some(p) = self.kinematics[corner].linkage_points(travel) {
+            return p;
+        }
+        let (s, r) = (side(corner), self.radius[corner / 2]);
+        LinkagePoints {
+            lower_pivot: (-s * 0.50, 0.11),
+            upper_pivot: (-s * 0.42, 0.33),
+            lower_ball_joint: (-s * 0.04, 0.11 + travel),
+            upper_ball_joint: (-s * 0.07, 0.35 + travel),
+            wheel_centre: (0.0, r + travel),
+        }
+    }
+
+    /// The wheel's pose in the ground frame: centred on its hub, the tire's
+    /// spin axis along its y. It rides on the travel (the contact patch
+    /// moves as the kinematics say), leans by the camber, turns by the steer
+    /// (fronts about the steering axis, so the patch scrubs round) and spins
+    /// by the spin angle. Right-hand wheels are turned half round so the
+    /// rim's face looks outboard.
+    pub fn wheel_pose(&self, corner: usize, w: &WheelState) -> Transform {
+        let (centre, upright) = self.hub(corner, w);
+        let flip = if side(corner) > 0.0 { Quat::IDENTITY } else { Quat::from_axis_angle(Vec3::Z, PI) };
+        Transform::new(centre, upright * Quat::from_axis_angle(Vec3::Y, w.spin) * flip)
+    }
+
+    /// Wheel centre and the upright's orientation (steered and cambered,
+    /// not spun), ground frame.
+    fn hub(&self, corner: usize, w: &WheelState) -> (Vec3, Quat) {
+        let r = self.radius[corner / 2];
+        let pose = self.kinematics[corner].pose(w.travel);
+        let patch = self.design_patch(corner) + pose.contact;
+        let centre = patch + Vec3::new(0.0, w.camber.sin(), w.camber.cos()) * r;
+        let steer = Quat::from_axis_angle(Vec3::Z, w.steer);
+        let pivot = if corner < 2 { self.kingpin_at(corner, w.travel, centre.z) } else { centre };
+        let centre = pivot + steer.rotate(centre - pivot);
+        (centre, steer * Quat::from_axis_angle(Vec3::X, -w.camber))
+    }
+
+    /// Lower and upper ball joints at `travel`, ground frame. The upper one
+    /// sits back by the caster at the front.
+    fn ball_joints(&self, corner: usize, travel: f64) -> (Vec3, Vec3) {
+        let lp = self.linkage(corner, travel);
+        let d = self.design_patch(corner);
+        let x = d.x + self.kinematics[corner].pose(travel).contact.x;
+        let lbj = Vec3::new(x, d.y + lp.lower_ball_joint.0, lp.lower_ball_joint.1);
+        let mut ubj = Vec3::new(x, d.y + lp.upper_ball_joint.0, lp.upper_ball_joint.1);
+        if corner < 2 {
+            ubj.x -= (ubj.z - lbj.z) * self.caster.tan();
+        }
+        (lbj, ubj)
+    }
+
+    /// The point at height `z` on the line through the ball joints (the
+    /// steering axis at the front).
+    fn kingpin_at(&self, corner: usize, travel: f64, z: f64) -> Vec3 {
+        let (l, u) = self.ball_joints(corner, travel);
+        l + (u - l) * ((z - l.z) / (u.z - l.z))
+    }
+
+    /// The suspension of one corner, ground frame: wishbones, upright, the
+    /// spring and damper (front: pushrod and rocker; rear: outboard
+    /// coil-over), the track rod or half-shaft. `wheels` are all four (the
+    /// rack moves with both fronts).
+    pub fn corner_parts(&self, corner: usize, wheels: &[WheelState; 4]) -> CornerParts {
+        let w = &wheels[corner];
+        let (a, s) = (corner / 2, side(corner));
+        let front = a == 0;
+        let ax = self.axle_x[a];
+        let d = self.design_patch(corner);
+        let lp = self.linkage(corner, w.travel);
+        let (lbj, ubj) = self.ball_joints(corner, w.travel);
+        let lower_in = Vec3::new(ax, d.y + lp.lower_pivot.0, lp.lower_pivot.1);
+        let upper_in = Vec3::new(ax, d.y + lp.upper_pivot.0, lp.upper_pivot.1);
+        let (spread_lower, spread_upper) = if front { (0.17, 0.13) } else { (0.20, 0.14) };
+        let mut links = Vec::with_capacity(20);
+        let mut joints = Vec::with_capacity(8);
+        let mut link = |a: Vec3, b: Vec3, radius: f64, part: Part| links.push(Link { a, b, radius, part });
+
+        // Wishbones: two legs each from the ball joint to pivots on the
+        // chassis, which brackets tie into the frame inside the bodywork.
+        for (bj, inner, spread) in [(lbj, lower_in, spread_lower), (ubj, upper_in, spread_upper)] {
+            for dx in [-spread, spread] {
+                let pivot = inner + Vec3::new(dx, 0.0, 0.0);
+                link(bj, pivot, 0.011, Part::Arm);
+                link(pivot, Vec3::new(pivot.x, s * 0.10, pivot.z), 0.014, Part::Frame);
+                joints.push((pivot, 0.018));
+            }
+            joints.push((bj, 0.026));
+        }
+        // Upright between the ball joints, hub out to the wheel centre.
+        let (centre, upright) = self.hub(corner, w);
+        let axis = self.kingpin_at(corner, w.travel, centre.z);
+        link(lbj, ubj, 0.022, Part::Upright);
+        link(axis, centre, 0.03, Part::Upright);
+        // Brake disc inboard of the hub (steers, does not need to spin).
+        let out = upright.rotate(Vec3::Y) * s;
+        let disc = centre - out * 0.06;
+        link(disc, disc + out * 0.014, 0.115, Part::Disc);
+
+        // Pushrod or coil-over lower end, on the lower wishbone just inboard
+        // of the ball joint: it rises and falls with the travel.
+        let mount = lbj + (lower_in - lbj) * 0.12 + Vec3::new(0.0, 0.0, 0.015);
+        let spring = if front {
+            // Rocker on the chassis top, turned by the pushrod (constant
+            // length); its other arm works a damper running back inside the
+            // nose.
+            let k = (s * 0.17, 0.36);
+            let (ra, rb) = (0.07, 0.06);
+            let rest = self.linkage(corner, 0.0);
+            let rest_mount = Vec3::new(ax, d.y + rest.lower_ball_joint.0, rest.lower_ball_joint.1);
+            let rest_mount = rest_mount + (lower_in - rest_mount) * 0.12 + Vec3::new(0.0, 0.0, 0.015);
+            let to_rest = unit2(sub2((rest_mount.y, rest_mount.z), k));
+            let a0 = add2(k, scale2(rot2(to_rest, s * FRAC_PI_2), ra));
+            let pushrod = len2(sub2(a0, (rest_mount.y, rest_mount.z)));
+            let arm = circles(k, ra, (mount.y, mount.z), pushrod)
+                .map(|[p, q]| if len2(sub2(p, a0)) <= len2(sub2(q, a0)) { p } else { q })
+                .unwrap_or(a0);
+            let b = add2(k, scale2(rot2(unit2(sub2(arm, k)), s * FRAC_PI_2), rb));
+            let (k3, a3, b3) = (Vec3::new(ax, k.0, k.1), Vec3::new(ax, arm.0, arm.1), Vec3::new(ax, b.0, b.1));
+            link(mount, a3, 0.009, Part::Rod);
+            link(k3, a3, 0.012, Part::Arm);
+            link(k3, b3, 0.012, Part::Arm);
+            joints.push((k3, 0.02));
+            // The damper stands in the nose along the way that arm moves
+            // at ride height (down and inboard), so the rocker works it.
+            let b_rest = add2(k, scale2(rot2(unit2(sub2(a0, k)), s * FRAC_PI_2), rb));
+            let along = rot2(unit2(sub2(b_rest, k)), s * FRAC_PI_2);
+            let along = if along.1 > 0.0 { scale2(along, -1.0) } else { along };
+            let foot = add2(b_rest, scale2(along, 0.20));
+            let top = Vec3::new(ax - 0.04, foot.0, foot.1);
+            link(b3, top, 0.006, Part::Rod);
+            link(b3 + (top - b3) * 0.45, top, 0.02, Part::Damper);
+
+            // Steering: arm ahead of the axis, track rod in to the rack,
+            // which slides with the mean steer of the two fronts.
+            let z = 0.19;
+            let arm_end = self.kingpin_at(corner, w.travel, z) + Quat::from_axis_angle(Vec3::Z, w.steer).rotate(Vec3::new(0.11, -s * 0.02, 0.0));
+            let shift = 0.11 * 0.5 * (wheels[0].steer.sin() + wheels[1].steer.sin());
+            link(self.kingpin_at(corner, w.travel, z), arm_end, 0.012, Part::Upright);
+            link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
+            (b3, top)
+        } else {
+            // Outboard coil-over between the wishbone legs to a frame
+            // cross-tube; half-shaft from the gearbox to the hub.
+            let top = Vec3::new(ax, s * 0.42, 0.47);
+            link(mount, top, 0.007, Part::Rod);
+            link(mount + (top - mount) * 0.45, top, 0.022, Part::Damper);
+            link(top, Vec3::new(ax, s * 0.12, 0.47), 0.016, Part::Frame);
+            joints.push((top, 0.02));
+            let inboard = Vec3::new(ax, s * 0.11, self.radius[a]);
+            link(inboard, centre, 0.016, Part::Shaft);
+            joints.push((inboard, 0.035));
+            joints.push((centre - out * 0.075, 0.035));
+            // Toe link behind the axle, upright to chassis.
+            link(lbj + Vec3::new(-0.10, 0.0, 0.04), lower_in + Vec3::new(-0.20, 0.0, 0.04), 0.009, Part::Arm);
+            (mount, top)
+        };
+        CornerParts { links, joints, spring }
+    }
+
+    /// Spring length at ride height (between the perches), front or rear.
+    fn spring_length(&self, axle: usize) -> f64 {
+        let (a, b) = self.corner_parts(2 * axle, &[WheelState::default(); 4]).spring;
+        SPRING_SPAN * (b - a).length()
+    }
+}
+
+/// The spring runs over this share of its damper's length, at the top.
+const SPRING_SPAN: f64 = 0.6;
+
+/// What a suspension link is, for its material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Arm,
+    Frame,
+    Upright,
+    Rod,
+    Damper,
+    Shaft,
+    Disc,
+}
+
+/// A round link from `a` to `b`, ground frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Link {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f64,
+    pub part: Part,
+}
+
+/// One corner's suspension, ground frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CornerParts {
+    pub links: Vec<Link>,
+    /// Ball joints, pivots and CV joints: centre and radius.
+    pub joints: Vec<(Vec3, f64)>,
+    /// The damper's ends (lower, upper); the spring sits on its top part.
+    pub spring: (Vec3, Vec3),
+}
+
+// --------------------------------------------------------------- 2D help
+type V2 = (f64, f64);
+fn add2(a: V2, b: V2) -> V2 {
+    (a.0 + b.0, a.1 + b.1)
+}
+fn sub2(a: V2, b: V2) -> V2 {
+    (a.0 - b.0, a.1 - b.1)
+}
+fn scale2(a: V2, k: f64) -> V2 {
+    (a.0 * k, a.1 * k)
+}
+fn len2(a: V2) -> f64 {
+    a.0.hypot(a.1)
+}
+fn unit2(a: V2) -> V2 {
+    scale2(a, 1.0 / len2(a).max(1e-12))
+}
+/// Rotated counter-clockwise (y towards z) by `angle`.
+fn rot2(a: V2, angle: f64) -> V2 {
+    let (s, c) = angle.sin_cos();
+    (a.0 * c - a.1 * s, a.0 * s + a.1 * c)
+}
+/// Where two circles cross; None if they do not.
+fn circles(c0: V2, r0: f64, c1: V2, r1: f64) -> Option<[V2; 2]> {
+    let d = sub2(c1, c0);
+    let dist = len2(d);
+    if dist < 1e-12 {
+        return None;
+    }
+    let a = (r0 * r0 - r1 * r1 + dist * dist) / (2.0 * dist);
+    let h2 = r0 * r0 - a * a;
+    if h2 < 0.0 {
+        return None;
+    }
+    let u = scale2(d, 1.0 / dist);
+    let mid = add2(c0, scale2(u, a));
+    let n = scale2(rot2(u, FRAC_PI_2), h2.sqrt());
+    Some([add2(mid, n), sub2(mid, n)])
+}
+
+// ----------------------------------------------------------------- meshes
+
+/// One loft section of the bodywork: at `x`, `half_width` across, from
+/// `bottom` to `top` above the ground, a superellipse of `exponent`.
+#[derive(Debug, Clone, Copy)]
+struct Section {
+    x: f64,
+    half_width: f64,
+    bottom: f64,
+    top: f64,
+    exponent: f64,
+}
+
+const fn sec(x: f64, half_width: f64, bottom: f64, top: f64, exponent: f64) -> Section {
+    Section { x, half_width, bottom, top, exponent }
+}
+
+/// Points round each section.
+const OUTLINE: usize = 40;
+
+fn body_loft(sections: &[Section], y: f64) -> Mesh {
+    let s: Vec<LoftSection> = sections
+        .iter()
+        .map(|s| LoftSection {
+            center: Vec3::new(s.x, y, 0.5 * (s.bottom + s.top)),
+            outline: superellipse(s.half_width, 0.5 * (s.top - s.bottom), s.exponent, OUTLINE),
+        })
+        .collect();
+    loft(&s, true)
+}
+
+/// A stripe `half_width` wide along the top of a [`body_loft`] on the
+/// centreline: its top follows the section's curve 4 mm proud of it, its
+/// rounded edges reach as far into it, so no gap shows.
+fn stripe_loft(sections: &[Section], half_width: f64) -> Mesh {
+    const ARC: usize = 12;
+    const END: usize = 5;
+    // Half the shell's thickness [m].
+    const H: f64 = 0.004;
+    let s: Vec<LoftSection> = sections
+        .iter()
+        .map(|s| {
+            let (a, b, e) = (s.half_width, 0.5 * (s.top - s.bottom), s.exponent);
+            let w = half_width.min(0.5 * a);
+            // The superellipse point at parameter t and its outward normal.
+            let at = |t: f64| {
+                let (sn, cs) = t.sin_cos();
+                (a * cs.signum() * cs.abs().powf(2.0 / e), b * sn.signum() * sn.abs().powf(2.0 / e))
+            };
+            let normal = |t: f64| {
+                let (u, v) = at(t);
+                unit2((u.signum() * (u.abs() / a).powf(e - 1.0) / a, v.signum() * (v.abs() / b).powf(e - 1.0) / b))
+            };
+            let off = |t: f64, k: f64| {
+                let (p, n) = (at(t), normal(t));
+                [p.0 + k * n.0, p.1 + k * n.1]
+            };
+            let t0 = (w / a).powf(0.5 * e).acos();
+            let ts: Vec<f64> = (0..ARC).map(|i| t0 + (PI - 2.0 * t0) * i as f64 / (ARC - 1) as f64).collect();
+            // Rounded end round the arc's end at `t`, from the +n side to
+            // the -n side, bulging along `away`.
+            let end = |t: f64, away: f64, out: &mut Vec<[f64; 2]>, outer_first: bool| {
+                let (p, n) = (at(t), normal(t));
+                let d = scale2(unit2(sub2(at(t + 1e-4 * away), at(t - 1e-4 * away))), 1.0);
+                for j in 1..END {
+                    let phi = PI * j as f64 / END as f64;
+                    let phi = if outer_first { phi } else { PI - phi };
+                    let (c, sn) = (phi.cos(), phi.sin());
+                    out.push([p.0 + H * (c * n.0 + sn * d.0), p.1 + H * (c * n.1 + sn * d.1)]);
+                }
+            };
+            // Outer arc, rounded end, straight back underneath (buried in
+            // the body; a chord keeps the outline convex, so the loft's end
+            // caps, fans from its centroid, cannot fold), rounded end.
+            let mut outline: Vec<[f64; 2]> = ts.iter().map(|&t| off(t, H)).collect();
+            end(ts[ARC - 1], 1.0, &mut outline, true);
+            outline.push(off(ts[ARC - 1], -H));
+            outline.push(off(ts[0], -H));
+            end(ts[0], -1.0, &mut outline, false);
+            LoftSection { center: Vec3::new(s.x, 0.0, 0.5 * (s.bottom + s.top)), outline }
+        })
+        .collect();
+    loft(&s, true)
+}
+
+/// Round solid along x from `x0` to `x1` (radius `r0` to `r1`) at (y, z).
+fn x_cylinder(x0: f64, x1: f64, r0: f64, r1: f64, y: f64, z: f64, segments: usize) -> Mesh {
+    let len = (x1 - x0).abs();
+    let dir = if x1 > x0 { Vec3::X } else { -Vec3::X };
+    lathe(&[[0.0, 0.0], [r0, 0.0], [r1, len], [0.0, len]], segments, false).transformed(z_to(dir), Vec3::new(x0, y, z))
+}
+
+/// A bent tube through `points`, balls at the bends.
+fn tube_path(points: &[Vec3], radius: f64) -> Mesh {
+    let mut m = Mesh::new();
+    for w in points.windows(2) {
+        m.append(&tube(w[0], w[1], radius, 14));
+    }
+    for &p in &points[1..points.len() - 1] {
+        m.append(&sphere(radius, 14).transformed(Quat::IDENTITY, p));
+    }
+    m
+}
+
+/// Nose cone and the tub ahead of the cockpit, back to the dash bulkhead.
+const NOSE: [Section; 10] = [
+    sec(0.22, 0.30, 0.035, 0.60, 3.2),
+    sec(0.45, 0.295, 0.035, 0.585, 3.2),
+    sec(0.75, 0.28, 0.04, 0.52, 3.0),
+    sec(1.05, 0.27, 0.045, 0.45, 2.9),
+    sec(1.35, 0.255, 0.05, 0.40, 2.8),
+    sec(1.60, 0.23, 0.06, 0.35, 2.7),
+    sec(1.80, 0.19, 0.07, 0.31, 2.6),
+    sec(1.95, 0.14, 0.085, 0.275, 2.5),
+    sec(2.05, 0.095, 0.10, 0.25, 2.4),
+    sec(2.12, 0.05, 0.12, 0.225, 2.2),
+];
+
+/// Behind the driver: the seat-back bulkhead, the hump over the engine and
+/// its carburettor, tapering down over the bellhousing.
+const ENGINE_COVER: [Section; 6] = [
+    sec(-1.25, 0.15, 0.17, 0.42, 2.6),
+    sec(-1.10, 0.20, 0.12, 0.52, 2.8),
+    sec(-0.90, 0.24, 0.08, 0.64, 3.0),
+    sec(-0.72, 0.27, 0.06, 0.70, 3.2),
+    sec(-0.62, 0.29, 0.05, 0.68, 3.4),
+    sec(-0.55, 0.30, 0.05, 0.64, 3.4),
+];
+
+/// Cockpit floor and lower sides, between the bulkheads.
+const TUB: [Section; 2] = [sec(-0.60, 0.31, 0.035, 0.33, 4.0), sec(0.25, 0.31, 0.035, 0.33, 4.0)];
+
+/// Instrument cowl over the dash (`CarShape::dash`, a panel at x 0.40),
+/// faired into the nose.
+const COWL: [Section; 3] = [sec(0.405, 0.15, 0.45, 0.745, 3.0), sec(0.55, 0.145, 0.45, 0.70, 3.0), sec(0.78, 0.11, 0.42, 0.53, 2.8)];
+
+/// The driver's torso and shoulders in the seat, below the helmet.
+const DRIVER: [Section; 4] = [
+    sec(-0.56, 0.17, 0.36, 0.66, 2.6),
+    sec(-0.48, 0.21, 0.36, 0.72, 3.0),
+    sec(-0.38, 0.20, 0.36, 0.70, 3.0),
+    sec(-0.28, 0.16, 0.36, 0.60, 2.6),
+];
+
+/// Cockpit side walls (one each side, at +-y).
+const COCKPIT_SIDE: [Section; 4] =
+    [sec(-0.60, 0.04, 0.28, 0.55, 3.0), sec(-0.40, 0.04, 0.28, 0.56, 3.0), sec(0.0, 0.04, 0.28, 0.57, 3.0), sec(0.25, 0.04, 0.28, 0.58, 3.0)];
+const COCKPIT_SIDE_Y: f64 = 0.275;
+
+/// Radiator sidepods (one each side): inlet at the front, tapering tail.
+const SIDEPOD: [Section; 5] = [
+    sec(-0.85, 0.07, 0.08, 0.26, 2.6),
+    sec(-0.60, 0.11, 0.05, 0.34, 3.0),
+    sec(-0.20, 0.12, 0.04, 0.37, 3.2),
+    sec(0.00, 0.115, 0.045, 0.35, 3.2),
+    sec(0.06, 0.10, 0.06, 0.31, 3.0),
+];
+const SIDEPOD_Y: f64 = 0.41;
+
+/// The car's meshes, built once.
+pub struct Parts {
+    /// Bodywork in the body colour.
+    pub paint: Mesh,
+    pub stripe: Mesh,
+    /// Seat, radiator inlets.
+    pub dark: Mesh,
+    /// Roll hoop and its stays.
+    pub frame: Mesh,
+    /// Bellhousing and gearbox.
+    pub casting: Mesh,
+    pub exhaust: Mesh,
+    pub helmet: Mesh,
+    /// The driver's race suit.
+    pub suit: Mesh,
+    pub lamp: Mesh,
+    pub glass: Mesh,
+    /// Front and rear: tire and rim, about the y axis, rim face to +y.
+    pub tires: [Mesh; 2],
+    pub rims: [Mesh; 2],
+    /// Unit tube (radius 1, 0 to +z) and unit ball for the links.
+    pub tube: Mesh,
+    pub ball: Mesh,
+    /// Front and rear springs: a helix up +z, its rest length long.
+    pub springs: [Mesh; 2],
+}
+
+impl Parts {
+    /// Every part, named, for checks.
+    #[cfg(test)]
+    pub fn all(&self) -> Vec<(&'static str, &Mesh)> {
+        vec![
+            ("paint", &self.paint),
+            ("stripe", &self.stripe),
+            ("dark", &self.dark),
+            ("frame", &self.frame),
+            ("casting", &self.casting),
+            ("exhaust", &self.exhaust),
+            ("helmet", &self.helmet),
+            ("suit", &self.suit),
+            ("lamp", &self.lamp),
+            ("glass", &self.glass),
+            ("front tire", &self.tires[0]),
+            ("rear tire", &self.tires[1]),
+            ("front rim", &self.rims[0]),
+            ("rear rim", &self.rims[1]),
+            ("tube", &self.tube),
+            ("ball", &self.ball),
+            ("front spring", &self.springs[0]),
+            ("rear spring", &self.springs[1]),
+        ]
+    }
+
+    /// The bodywork that rides with the body (not wheels or links).
+    pub fn body(&self) -> [&Mesh; 10] {
+        [&self.paint, &self.stripe, &self.dark, &self.frame, &self.casting, &self.exhaust, &self.helmet, &self.suit, &self.lamp, &self.glass]
+    }
+}
+
+/// A rim for `tire`: barrel at the bead seat, five spokes and a hub on the
+/// outer (+y) face, so its turning shows.
+fn rim(tire: &TireShape) -> Mesh {
+    let rb = tire.rim_radius - 0.002;
+    let hw = 0.5 * 0.84 * tire.width - 0.002;
+    let to_y = Quat::from_axis_angle(Vec3::X, -FRAC_PI_2);
+    let mut m = lathe(&[[rb - 0.012, -hw], [rb, -hw], [rb, hw], [rb - 0.012, hw]], 48, true).transformed(to_y, Vec3::ZERO);
+    let face = hw - 0.03;
+    m.append(&lathe(&[[0.0, face - 0.03], [0.055, face - 0.03], [0.055, face + 0.012], [0.03, face + 0.028], [0.0, face + 0.028]], 24, false).transformed(to_y, Vec3::ZERO));
+    let (r0, r1) = (0.045, rb - 0.008);
+    for k in 0..5 {
+        let turn = Quat::from_axis_angle(Vec3::Y, TAU * f64::from(k) / 5.0);
+        let spoke = cuboid(Vec3::new(0.038, 0.018, r1 - r0));
+        m.append(&spoke.transformed(turn, turn.rotate(Vec3::new(0.0, face, 0.5 * (r0 + r1)))));
+    }
+    m
+}
+
+/// A coil spring up +z, `length` long, round a damper.
+fn spring(length: f64) -> Mesh {
+    const TURNS: f64 = 6.0;
+    const PER_TURN: usize = 14;
+    let (coil, wire) = (0.036, 0.0055);
+    let n = (TURNS * PER_TURN as f64) as usize;
+    let sections: Vec<LoftSection> = (0..=n)
+        .map(|i| {
+            let t = i as f64 / n as f64;
+            let a = TAU * TURNS * t;
+            LoftSection {
+                center: Vec3::new(coil * a.cos(), coil * a.sin(), wire + (length - 2.0 * wire) * t),
+                outline: superellipse(wire, wire, 2.0, 8),
+            }
+        })
+        .collect();
+    loft(&sections, true)
+}
+
+/// Builds every part from the model's dimensions.
+pub fn parts(model: &CarModel) -> Parts {
+    let mut paint = body_loft(&NOSE, 0.0);
+    paint.append(&body_loft(&TUB, 0.0));
+    paint.append(&body_loft(&ENGINE_COVER, 0.0));
+    paint.append(&body_loft(&COWL, 0.0));
+    let mut dark = Mesh::new();
+    for y in [-1.0, 1.0] {
+        paint.append(&body_loft(&COCKPIT_SIDE, y * COCKPIT_SIDE_Y));
+        paint.append(&body_loft(&SIDEPOD, y * SIDEPOD_Y));
+        // Radiator inlet, just ahead of the pod's front face.
+        let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
+        dark.append(&body_loft(&inlet, y * SIDEPOD_Y));
+        // Mirror on a stalk from the cockpit side: a rounded pod.
+        let housing = Vec3::new(0.22, y * 0.45, 0.61);
+        paint.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), housing - Vec3::new(0.0, y * 0.03, 0.0), 0.008, 10));
+        let pod = [
+            sec(housing.x - 0.025, 0.045, housing.z - 0.026, housing.z + 0.026, 3.5),
+            sec(housing.x + 0.01, 0.05, housing.z - 0.03, housing.z + 0.03, 3.5),
+            sec(housing.x + 0.035, 0.03, housing.z - 0.018, housing.z + 0.018, 3.0),
+        ];
+        paint.append(&body_loft(&pod, housing.y));
+    }
+    let mut stripe = stripe_loft(&NOSE, 0.055);
+    stripe.append(&stripe_loft(&ENGINE_COVER, 0.055));
+
+    // Seat: base and a reclined back.
+    dark.append(&cuboid(Vec3::new(0.40, 0.44, 0.04)).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345)));
+    dark.append(&cuboid(Vec3::new(0.04, 0.44, 0.30)).transformed(Quat::from_axis_angle(Vec3::Y, -0.25), Vec3::new(-0.50, 0.0, 0.50)));
+
+    // Roll hoop with stays back to the engine bay frame.
+    let mut frame = Mesh::new();
+    let (xh, r) = (-0.63, 0.018);
+    let hoop = [
+        Vec3::new(xh + 0.01, -0.24, 0.50),
+        Vec3::new(xh, -0.20, HOOP_TOP - 0.07),
+        Vec3::new(xh - 0.005, -0.12, HOOP_TOP),
+        Vec3::new(xh - 0.005, 0.12, HOOP_TOP),
+        Vec3::new(xh, 0.20, HOOP_TOP - 0.07),
+        Vec3::new(xh + 0.01, 0.24, 0.50),
+    ];
+    frame.append(&tube_path(&hoop, r));
+    for y in [-1.0, 1.0] {
+        frame.append(&tube(Vec3::new(xh - 0.005, y * 0.12, HOOP_TOP), Vec3::new(-0.98, y * 0.15, 0.55), 0.014, 12));
+    }
+
+    // Bellhousing, gearbox (its axle line through the rear hubs' height)
+    // with the selector housing on top, rain light on a post.
+    let rear_x = model.axle_x[1];
+    let zg = model.radius[1] - 0.02;
+    let mut casting = x_cylinder(rear_x + 0.18, rear_x, 0.16, 0.115, 0.0, zg, 28);
+    casting.append(&x_cylinder(rear_x, rear_x - 0.47, 0.115, 0.10, 0.0, zg, 28));
+    casting.append(&cuboid(Vec3::new(0.25, 0.12, 0.08)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.27, 0.0, zg + 0.11)));
+    casting.append(&tube(Vec3::new(rear_x - 0.44, 0.0, zg + 0.07), Vec3::new(rear_x - 0.51, 0.0, zg + 0.16), 0.008, 8));
+    let lamp = cuboid(Vec3::new(0.03, 0.08, 0.05)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.525, 0.0, zg + 0.17));
+
+    // Exhaust out of the right side of the engine cover, back past the
+    // gearbox.
+    let mut exhaust = tube_path(
+        &[
+            Vec3::new(-0.70, -0.20, 0.33),
+            Vec3::new(-0.86, -0.255, 0.30),
+            Vec3::new(-1.10, -0.235, 0.28),
+            Vec3::new(rear_x - 0.45, -0.17, 0.30),
+        ],
+        0.03,
+    );
+    exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, 16));
+
+    // Helmet with a dark visor band across its front (vertex colours
+    // multiply the paint).
+    let (hc, hr) = HELMET;
+    let mut helmet = sphere(hr, 32).transformed(Quat::IDENTITY, hc);
+    for v in &mut helmet.vertices {
+        let [nx, ny, nz] = v.normal;
+        if nx > 0.45 && (-0.12..0.38).contains(&nz) && ny.abs() < 0.85 {
+            v.color = [0.04, 0.04, 0.05];
+        }
+    }
+    let suit = body_loft(&DRIVER, 0.0);
+    let mut glass = Mesh::new();
+    for y in [-1.0, 1.0] {
+        glass.append(&cuboid(Vec3::new(0.004, 0.084, 0.044)).transformed(Quat::IDENTITY, Vec3::new(0.1935, y * 0.45, 0.61)));
+    }
+
+    Parts {
+        paint,
+        stripe,
+        dark,
+        frame,
+        casting,
+        exhaust,
+        helmet,
+        suit,
+        lamp,
+        glass,
+        tires: [model.tires[0].mesh(64), model.tires[1].mesh(64)],
+        rims: [rim(&model.tires[0]), rim(&model.tires[1])],
+        tube: tube(Vec3::ZERO, Vec3::Z, 1.0, 14),
+        ball: sphere(1.0, 14),
+        springs: [spring(model.spring_length(0)), spring(model.spring_length(1))],
+    }
+}
+
+// ----------------------------------------------------------- on the GPU
+
+/// The car's meshes on the GPU.
+pub struct CarMeshes {
+    model: CarModel,
+    ids: Ids,
+    spring_length: [f64; 2],
+}
+
+struct Ids {
+    body: Vec<(MeshId, Material)>,
+    tires: [MeshId; 2],
+    rims: [MeshId; 2],
+    tube: MeshId,
+    ball: MeshId,
+    springs: [MeshId; 2],
+}
+
+impl CarMeshes {
+    pub fn new(renderer: &mut Renderer, model: CarModel) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let p = parts(&model);
+        let mut add = |m: &Mesh| renderer.add_mesh(m);
+        let materials = [PAINT, STRIPE, DARK, FRAME, CASTING, EXHAUST, HELMET_PAINT, SUIT, LAMP, GLASS];
+        let mut body = Vec::with_capacity(materials.len());
+        for (m, mat) in p.body().into_iter().zip(materials) {
+            body.push((add(m)?, mat));
+        }
+        let ids = Ids {
+            body,
+            tires: [add(&p.tires[0])?, add(&p.tires[1])?],
+            rims: [add(&p.rims[0])?, add(&p.rims[1])?],
+            tube: add(&p.tube)?,
+            ball: add(&p.ball)?,
+            springs: [add(&p.springs[0])?, add(&p.springs[1])?],
+        };
+        let spring_length = [model.spring_length(0), model.spring_length(1)];
+        Ok(Self { model, ids, spring_length })
+    }
+
+    /// The car posed from `s`, appended to `out`.
+    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+        let m = &self.model;
+        let ids = &self.ids;
+        let q = s.orientation;
+        // Ground frame -> world.
+        let pose = s.pose();
+        let lift = Vec3::new(0.0, 0.0, -m.cg_height);
+        let world = |p: Vec3| pose.transform_point(p + lift);
+        for &(id, mat) in &ids.body {
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, mat));
+        }
+        for (i, w) in s.wheels.iter().enumerate() {
+            let t = m.wheel_pose(i, w);
+            let (pos, rot) = (world(t.translation), q * t.rotation);
+            out.push(MeshInstance::new(ids.tires[i / 2], pos, rot, RUBBER));
+            out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, ALLOY));
+
+            let parts = m.corner_parts(i, &s.wheels);
+            for l in &parts.links {
+                let d = l.b - l.a;
+                let Some(dir) = d.try_normalize() else { continue };
+                let mut inst = MeshInstance::new(ids.tube, world(l.a), q * z_to(dir), material(l.part));
+                inst.scale = Vec3::new(l.radius, l.radius, d.length());
+                out.push(inst);
+            }
+            for &(p, r) in &parts.joints {
+                let mut inst = MeshInstance::new(ids.ball, world(p), q, ARM);
+                inst.scale = Vec3::new(r, r, r);
+                out.push(inst);
+            }
+            // Spring on the damper's top part, stretched to its length now.
+            let (lo, hi) = parts.spring;
+            if let Some(dir) = (hi - lo).try_normalize() {
+                let len = SPRING_SPAN * (hi - lo).length();
+                let mut inst = MeshInstance::new(ids.springs[i / 2], world(hi - dir * len), q * z_to(dir), SPRING);
+                inst.scale = Vec3::new(1.0, 1.0, len / self.spring_length[i / 2]);
+                out.push(inst);
+            }
+        }
+    }
+}
+
+fn material(part: Part) -> Material {
+    match part {
+        Part::Arm | Part::Upright => ARM,
+        Part::Frame => FRAME,
+        Part::Rod => ROD,
+        Part::Damper => DAMPER,
+        Part::Shaft => CASTING,
+        Part::Disc => DISC,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn def() -> CarDefinition {
+        CarDefinition::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"), "cars/ff1600_placeholder.toml").unwrap()
+    }
+
+    fn model() -> CarModel {
+        CarModel::new(&def())
+    }
+
+    fn wheel(travel: f64, camber: f64, steer: f64, spin: f64) -> WheelState {
+        WheelState { travel, camber, steer, spin, omega: 0.0 }
+    }
+
+    fn close(a: Vec3, b: Vec3, tol: f64) -> bool {
+        (a - b).length() < tol
+    }
+
+    #[test]
+    fn every_part_is_closed_with_unit_outward_normals() {
+        let p = parts(&model());
+        for (name, m) in p.all() {
+            assert!(m.triangle_count() > 0, "{name}: empty");
+            assert!(m.signed_volume() > 0.0, "{name} inside out");
+            assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
+            assert!(m.max_normal_length_error() < 1e-5, "{name}: normals not unit");
+            assert_eq!(m.degenerate_triangles(), 0, "{name}: degenerate triangles");
+            assert_eq!(m.open_edges(), 0, "{name}: not closed");
+            assert!(m.vertices.iter().all(|v| v.position.iter().chain(&v.normal).all(|c| c.is_finite())), "{name}: not finite");
+        }
+    }
+
+    /// The tires and rims are the car file's sizes, and the rim sits inside
+    /// the tire's bead.
+    #[test]
+    fn wheels_match_the_car_file() {
+        let (d, m) = (def(), model());
+        let p = parts(&m);
+        for (a, tire) in [(0, &d.front_tire), (1, &d.rear_tire)] {
+            let (lo, hi) = p.tires[a].bounds();
+            assert!((hi.z - tire.mf.unloaded_radius).abs() < 1e-3 && (lo.z + tire.mf.unloaded_radius).abs() < 1e-3);
+            let width = hi.y - lo.y;
+            assert!(width > tire.structure.tread_width && width < 1.2 * tire.structure.tread_width, "section width {width}");
+            let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
+            assert!(rim_r < RIM_RADIUS && rim_r > RIM_RADIUS - 0.01);
+            // The rim's spokes and hub are on its outer (+y) face.
+            let mean_y = p.rims[a].vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / p.rims[a].vertices.len() as f64;
+            assert!(mean_y > 0.01, "rim face at {mean_y}");
+        }
+        assert_eq!(m.axle_x[0] - m.axle_x[1], d.params.geometry.wheelbase);
+        assert_eq!(m.track, [d.params.geometry.track_front, d.params.geometry.track_rear]);
+    }
+
+    /// The bodywork stays inside the wheels (with the fronts at full lock),
+    /// above the ground, and spans the car sensibly around the axles.
+    #[test]
+    fn body_fits_between_the_wheels() {
+        let (d, m) = (def(), model());
+        let p = parts(&m);
+        let lock = d.params.steering.max_wheel_angle_deg.to_radians();
+        let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
+        for mesh in p.body() {
+            for v in &mesh.vertices {
+                let q = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+                lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
+                hi = Vec3::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
+                assert!(q.z > 0.02, "bodywork scrapes the ground at {q:?}");
+                // Clear of every wheel at rest, at full lock either way and
+                // 40 mm into bump or droop (the tire as a box round it).
+                for i in 0..4 {
+                    let a = i / 2;
+                    let steers: &[f64] = if a == 0 { &[0.0, lock, -lock] } else { &[0.0] };
+                    for &steer in steers {
+                        for travel in [-0.04, 0.0, 0.04] {
+                            let t = m.wheel_pose(i, &wheel(travel, 0.0, steer, 0.0));
+                            let local = t.inverse_transform_point(q);
+                            let (r, hw) = (m.tires[a].outer_radius + 0.01, 0.5 * m.tires[a].width + 0.01);
+                            let inside = local.x.hypot(local.z) < r && local.y.abs() < hw;
+                            assert!(!inside, "bodywork at {q:?} inside wheel {i} (steer {steer:.2}, travel {travel})");
+                        }
+                    }
+                }
+            }
+        }
+        let [xf, xr] = m.axle_x;
+        // Nose ahead of the front wheels, gearbox past the rears, but no
+        // more than a typical FF1600's overhangs.
+        assert!(hi.x > xf + m.tires[0].outer_radius && hi.x < xf + 0.8, "nose at {}", hi.x);
+        assert!(lo.x < xr - m.tires[1].outer_radius && lo.x > xr - 0.8, "tail at {}", lo.x);
+        // Narrower than the tracks less the tires; symmetric.
+        let inner = (0.5 * m.track[1] - 0.5 * m.tires[1].width).min(0.5 * m.track[0] - 0.5 * m.tires[0].width);
+        assert!(hi.y < inner && (hi.y + lo.y).abs() < 1e-3, "body half width {}", hi.y);
+        // Roll hoop over the helmet.
+        let (hc, hr) = HELMET;
+        assert!(hi.z > hc.z + hr + 0.05);
+    }
+
+    #[test]
+    fn wheel_pose_follows_steer_spin_travel_and_camber() {
+        let m = model();
+        for i in 0..4 {
+            let s = side(i);
+            let rest = m.wheel_pose(i, &wheel(0.0, 0.0, 0.0, 0.0));
+            // At rest: a radius above the design patch, upright.
+            assert!(close(rest.translation, m.design_patch(i) + Vec3::new(0.0, 0.0, m.radius[i / 2]), 1e-9), "corner {i}: {:?}", rest.translation);
+            // The rim's face (+y in the mesh) looks outboard.
+            assert!(rest.rotation.rotate(Vec3::Y).y * s > 0.99);
+
+            // Travel: the hub rises with the bump (the patch moves as the
+            // kinematics say, so not exactly).
+            let bump = m.wheel_pose(i, &wheel(0.03, 0.0, 0.0, 0.0));
+            assert!((bump.translation.z - rest.translation.z - 0.03).abs() < 1e-3);
+
+            // Camber: the top of the wheel leans to +y for positive ISO
+            // inclination.
+            let leaned = m.wheel_pose(i, &wheel(0.0, 0.05, 0.0, 0.0));
+            let top = leaned.rotation.rotate(Vec3::Z);
+            assert!((top.y - 0.05f64.sin()).abs() < 1e-9 && top.x.abs() < 1e-9);
+
+            // Spin: a quarter turn rolling forward takes the top forward.
+            let spun = m.wheel_pose(i, &wheel(0.0, 0.0, 0.0, FRAC_PI_2));
+            assert!(close(spun.rotation.rotate(Vec3::Z), Vec3::X, 1e-9), "corner {i}");
+            // Spin turns about the axle only: the axle stays put.
+            assert!(close(spun.rotation.rotate(Vec3::Y), rest.rotation.rotate(Vec3::Y), 1e-9));
+
+            // Steer: the wheel's heading turns by the steer angle.
+            let steered = m.wheel_pose(i, &wheel(0.0, 0.0, 0.3, 0.0));
+            let axle = steered.rotation.rotate(Vec3::Y) * s;
+            let heading = (-axle.x).atan2(axle.y);
+            assert!((heading - 0.3).abs() < 1e-9, "corner {i}: heading {heading}");
+            if i < 2 {
+                // Fronts turn about the steering axis, inboard of the hub:
+                // the hub swings round it (scrub), it does not turn in place.
+                let moved = steered.translation - rest.translation;
+                assert!(moved.length() > 0.005 && moved.length() < 0.05, "corner {i}: hub moved {moved:?}");
+                assert!(moved.x * s < 0.0, "left hub moves back on left steer");
+            }
+        }
+    }
+
+    /// A settled car: every tire meets the ground under it, whatever the
+    /// body's attitude; and on the brakes the car pitches nose down.
+    #[test]
+    fn wheels_stay_on_the_ground_as_the_body_moves() {
+        use apex_vehicle::{Car, Controls};
+        let m = model();
+        let mut car = Car::new(def());
+        car.set_speed(25.0);
+        let mut snap = Snapshot::default();
+        let dt = 1.0 / 1000.0;
+        let mut t = 0.0;
+        let check = |snap: &Snapshot, what: &str| {
+            let pose = snap.pose();
+            for (i, w) in snap.wheels.iter().enumerate() {
+                let wp = m.wheel_pose(i, w);
+                let centre = pose.transform_point(wp.translation - Vec3::new(0.0, 0.0, m.cg_height));
+                // Lowest point of the tire's tread circle in the world.
+                let axle = (snap.orientation * wp.rotation).rotate(Vec3::Y);
+                let down = (Vec3::new(0.0, 0.0, -1.0) - axle * -axle.z).try_normalize().unwrap();
+                let bottom = centre + down * m.tires[i / 2].outer_radius;
+                // Sunk by the tire's deflection (a few mm), not floating.
+                assert!(bottom.z < 0.002 && bottom.z > -0.03, "{what}: wheel {i} bottom at {:.4} m", bottom.z);
+            }
+        };
+        for (controls, steps, what) in [
+            (Controls { throttle: 0.3, ..Default::default() }, 1500, "cruising"),
+            (Controls { steering_wheel_angle: 0.3, throttle: 0.3, ..Default::default() }, 1200, "cornering"),
+            (Controls { brake: 0.8, ..Default::default() }, 300, "braking"),
+        ] {
+            for _ in 0..steps {
+                let out = car.step(&controls, dt);
+                t += dt;
+                snap = Snapshot::of(&car, &out, t, &snap);
+            }
+            check(&snap, what);
+            if what == "braking" {
+                let nose = snap.orientation.rotate(Vec3::X);
+                assert!(nose.z < -0.002, "nose down on the brakes: {nose:?}");
+                assert!(snap.wheels[0].travel > snap.wheels[2].travel, "fronts in bump, rears in droop");
+            }
+            if what == "cornering" {
+                // Turning left: rolls right (the left side rises), the
+                // right wheels go into bump.
+                assert!(snap.orientation.rotate(Vec3::Y).z > 0.0);
+                assert!(snap.wheels[1].travel > snap.wheels[0].travel);
+                assert!(snap.wheels[0].steer > 0.0 && snap.wheels[1].steer > 0.0);
+            }
+        }
+        // Spin: integrated from the wheel speed (25 m/s on ~0.27 m).
+        assert!(snap.wheels.iter().all(|w| (0.0..TAU).contains(&w.spin)));
+    }
+
+    #[test]
+    fn spin_angle_integrates_the_wheel_speed() {
+        use apex_vehicle::{Car, Controls};
+        let mut car = Car::new(def());
+        car.set_speed(20.0);
+        let out = car.step(&Controls::default(), 1e-3);
+        let a = Snapshot::of(&car, &out, 1.0, &Snapshot::default());
+        let omega = a.wheels[0].omega;
+        assert!(omega > 60.0, "rolling forward at 20 m/s: {omega}");
+        let mut b = Snapshot::of(&car, &out, 1.01, &a);
+        assert!((b.wheels[0].spin - (a.wheels[0].spin + omega * 0.01).rem_euclid(TAU)).abs() < 1e-9);
+        // A reset (time going back) holds the angle.
+        let held = b.wheels[0].spin;
+        b = Snapshot::of(&car, &out, 0.0, &b);
+        assert_eq!(b.wheels[0].spin, held);
+    }
+
+    #[test]
+    fn suspension_follows_the_travel() {
+        let m = model();
+        for i in 0..4 {
+            let at = |travel: f64| {
+                let mut w = [WheelState::default(); 4];
+                w[i].travel = travel;
+                m.corner_parts(i, &w)
+            };
+            let (rest, bump) = (at(0.0), at(0.04));
+            assert_eq!(rest.links.len(), bump.links.len());
+            // Wishbone legs: inner ends fixed, outer ends rise with the
+            // wheel, lengths kept within the side view's fore-aft motion
+            // of the upright (~1 mm; the front-view linkage is exact).
+            for (r, b) in rest.links.iter().zip(&bump.links).filter(|(l, _)| l.part == Part::Arm).take(4) {
+                assert!(close(r.b, b.b, 1e-12), "pivot moved");
+                assert!(b.a.z - r.a.z > 0.03, "ball joint rises");
+                let stretch = ((r.b - r.a).length() - (b.b - b.a).length()).abs();
+                assert!(stretch < 2e-3, "corner {i}: arm stretched {stretch}");
+            }
+            // The damper shortens in bump.
+            let len = |p: &CornerParts| (p.spring.1 - p.spring.0).length();
+            assert!(len(&bump) < len(&rest) - 0.005, "corner {i}: damper {} -> {}", len(&rest), len(&bump));
+            for p in [&rest, &bump] {
+                assert!(p.links.iter().all(|l| l.a.x.is_finite() && l.b.z.is_finite() && l.radius > 0.0));
+            }
+        }
+        // The pushrod keeps its length (in the front view, where the rocker
+        // turns) as the wheel moves.
+        let rod = |travel: f64| {
+            let mut w = [WheelState::default(); 4];
+            w[0].travel = travel;
+            let p = m.corner_parts(0, &w);
+            let l = p.links.iter().find(|l| l.part == Part::Rod).unwrap();
+            (l.b.y - l.a.y).hypot(l.b.z - l.a.z)
+        };
+        for travel in [0.04, -0.03] {
+            assert!((rod(travel) - rod(0.0)).abs() < 1e-9, "pushrod {} -> {}", rod(0.0), rod(travel));
+        }
+    }
+
+    /// GPU smoke test: the whole car drawn from a three-quarter view, far
+    /// from the origin: paint, tires and the stripe where they should be.
+    /// Needs a Direct3D 12 device and a desktop; without them it passes.
+    #[test]
+    fn car_renders_on_the_gpu() {
+        use apex_platform::window::Window;
+        use apex_render::{Camera, Overlay, RenderOptions, Scene};
+        let mut window = match Window::new("apex car model test", 320, 200) {
+            Ok(w) => w,
+            Err(e) => return eprintln!("skipped: no window ({e})"),
+        };
+        let mut renderer = match Renderer::new(window.hwnd(), 320, 200, &RenderOptions { msaa_samples: 4 }) {
+            Ok(r) => r,
+            Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
+        };
+        window.pump();
+        let model = model();
+        let car = CarMeshes::new(&mut renderer, model.clone()).unwrap();
+        let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, 30.0 + model.cg_height), ..Default::default() };
+        snap.wheels[0].steer = 0.3;
+        snap.wheels[1].steer = 0.25;
+        let mut meshes = Vec::new();
+        car.instances(&snap, &mut meshes);
+        // Looking straight down at the car from 4 m.
+        let height = 4.0;
+        let camera = Camera {
+            position: snap.position + Vec3::new(0.0, 0.0, height),
+            orientation: Quat::from_axis_angle(Vec3::Y, FRAC_PI_2),
+            vertical_fov: 0.9,
+        };
+        let overlay = Overlay::new();
+        renderer.request_screenshot();
+        renderer
+            .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay })
+            .unwrap();
+        let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
+        // A point (x, y, z) of the car (ground frame) in the picture: the
+        // image's up is the car's +x, its right is -y.
+        let px = |x: f64, y: f64, z: f64| {
+            let scale = 100.0 / (0.45f64.tan() * (height + model.cg_height - z));
+            let (u, v) = (160.0 - y * scale, 100.0 - x * scale);
+            let i = ((v.round() as u32 * shot.width + u.round() as u32) * 4) as usize;
+            [shot.rgba[i], shot.rgba[i + 1], shot.rgba[i + 2]]
+        };
+        // Nose top beside the stripe: blue paint.
+        let paint = px(1.2, 0.15, 0.42);
+        assert!(paint[2] > paint[0] + 20 && paint[2] > paint[1], "paint {paint:?}");
+        // The stripe on the nose centreline: light.
+        let stripe = px(1.2, 0.0, 0.43);
+        assert!(stripe.iter().all(|&c| c > 120), "stripe {stripe:?}");
+        // Rear tire tread from above: near black.
+        let tire = px(model.axle_x[1], 0.5 * model.track[1], 2.0 * model.radius[1]);
+        assert!(tire.iter().all(|&c| c < 70), "tire {tire:?}");
+        // Helmet in the cockpit.
+        let (hc, hr) = HELMET;
+        let helmet = px(hc.x, 0.0, hc.z + hr);
+        assert!(helmet[0] > 150 && helmet[2] < 80, "helmet {helmet:?}");
+    }
+}

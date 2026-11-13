@@ -1,21 +1,39 @@
-//! Scenery (proving ground, track mesh, horizon towers) and the car's
-//! bodywork, for the renderer.
+//! Scenery (proving ground, track mesh, horizon towers), the cameras and
+//! the dash, for the renderer. The car itself is `car_model.rs`.
 
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
-use apex_vehicle::car::{FL, FR};
 use crate::hud::HudData;
 use apex_vehicle::{Car, CarDefinition, CarOutput};
 use std::f64::consts::TAU;
+
+/// One wheel as the renderer draws it (read from physics, never fed back).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WheelState {
+    /// Suspension travel from design ride height [m], positive in bump.
+    pub travel: f64,
+    /// ISO inclination relative to the body [rad]: static camber plus the
+    /// kinematic change with travel (positive = top of the wheel to +y).
+    pub camber: f64,
+    /// Road-wheel steer angle [rad], ISO (positive = left); bump steer at
+    /// the rear.
+    pub steer: f64,
+    /// Rotation about the axle [rad], positive rolling forward, in [0, 2 pi).
+    pub spin: f64,
+    /// Spin rate [rad/s].
+    pub omega: f64,
+}
 
 /// What the render thread needs from physics each frame.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Snapshot {
     pub position: Vec3,
     pub orientation: Quat,
-    /// Road-wheel steer angles, front left and right [rad].
-    pub steer: [f64; 2],
+    /// FL, FR, RL, RR.
+    pub wheels: [WheelState; 4],
+    /// Simulated time of this state [s] (the spin angles integrate over it).
+    pub time: f64,
     pub rpm: f64,
     /// 0 = neutral / shifting.
     pub gear: i32,
@@ -28,11 +46,34 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn of(car: &Car, out: &CarOutput) -> Self {
+    /// The car's state at simulated time `time`; the wheels' spin angles
+    /// carry on from `prev` (the last snapshot), advanced by the mean spin
+    /// rate over the time between them. Rendering only: nothing here goes
+    /// back into physics.
+    pub fn of(car: &Car, out: &CarOutput, time: f64, prev: &Snapshot) -> Self {
+        let p = &car.definition().params;
+        // A reset or a replay seek can step time backwards or far ahead:
+        // the angle is only for show, so hold it then.
+        let dt = time - prev.time;
+        let dt = if (0.0..=0.1).contains(&dt) { dt } else { 0.0 };
+        let wheels = std::array::from_fn(|i| {
+            let c = &out.corners[i];
+            let (axle, side) = (if i < 2 { &p.front } else { &p.rear }, if i.is_multiple_of(2) { 1.0 } else { -1.0 });
+            let omega = car.wheel(i).omega();
+            let prev = &prev.wheels[i];
+            WheelState {
+                travel: c.travel,
+                camber: side * axle.static_camber_deg.to_radians() + car.corner_kinematics(i).pose(c.travel).camber,
+                steer: c.steer_angle,
+                spin: (prev.spin + 0.5 * (prev.omega + omega) * dt).rem_euclid(TAU),
+                omega,
+            }
+        });
         Self {
             position: car.position,
             orientation: car.orientation,
-            steer: [out.corners[FL].steer_angle, out.corners[FR].steer_angle],
+            wheels,
+            time,
             rpm: out.drivetrain.rpm,
             gear: out.drivetrain.gear,
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
@@ -50,9 +91,6 @@ impl Snapshot {
 const CONE: [f32; 3] = [0.9, 0.25, 0.02];
 const WHITE: [f32; 3] = [0.8, 0.8, 0.8];
 const TOWER: [f32; 3] = [0.25, 0.25, 0.28];
-const BODY: [f32; 3] = [0.02, 0.06, 0.25];
-const TIRE: [f32; 3] = [0.02, 0.02, 0.02];
-const HOOP: [f32; 3] = [0.3, 0.3, 0.3];
 
 fn cone(x: f64, y: f64) -> BoxInstance {
     BoxInstance {
@@ -137,57 +175,15 @@ pub fn track_mesh(track: &Track) -> StaticMesh {
     }
 }
 
-/// Body-frame geometry of the car, derived from its definition.
+/// Body-frame geometry of the car the cameras and dash need.
 #[derive(Debug, Clone, Copy)]
 pub struct CarShape {
-    front_axle: f64,
-    rear_axle: f64,
-    track_front: f64,
-    track_rear: f64,
     cg_height: f64,
-    wheel_radius: f64,
 }
 
 impl CarShape {
     pub fn new(def: &CarDefinition) -> Self {
-        let p = &def.params;
-        Self {
-            front_axle: p.geometry.wheelbase * (1.0 - p.mass.weight_front),
-            rear_axle: -p.geometry.wheelbase * p.mass.weight_front,
-            track_front: p.geometry.track_front,
-            track_rear: p.geometry.track_rear,
-            cg_height: p.mass.cg_height,
-            wheel_radius: def.front_tire.mf.unloaded_radius,
-        }
-    }
-
-    /// Bodywork and wheels as world-space boxes.
-    pub fn boxes(&self, s: &Snapshot) -> Vec<BoxInstance> {
-        let (q, pose) = (s.orientation, s.pose());
-        // `z` below is height above the ground at design ride height.
-        let at = |x: f64, y: f64, z: f64| pose.transform_point(Vec3::new(x, y, z - self.cg_height));
-        let body = |x: f64, z: f64, size: Vec3, color| BoxInstance { center: at(x, 0.0, z), orientation: q, size, color };
-        let mut b = vec![
-            body(-0.5, 0.30, Vec3::new(1.9, 0.70, 0.50), BODY), // cockpit + engine
-            body(1.2, 0.25, Vec3::new(1.5, 0.40, 0.34), BODY),  // nose
-            body(-0.75, 0.75, Vec3::new(0.08, 0.45, 0.45), HOOP), // roll hoop
-        ];
-        let r = self.wheel_radius;
-        let wheels = [
-            (self.front_axle, 0.5 * self.track_front, s.steer[0]),
-            (self.front_axle, -0.5 * self.track_front, s.steer[1]),
-            (self.rear_axle, 0.5 * self.track_rear, 0.0),
-            (self.rear_axle, -0.5 * self.track_rear, 0.0),
-        ];
-        for (x, y, steer) in wheels {
-            b.push(BoxInstance {
-                center: at(x, y, r),
-                orientation: q * Quat::from_axis_angle(Vec3::Z, steer),
-                size: Vec3::new(2.0 * r, 0.22, 2.0 * r),
-                color: TIRE,
-            });
-        }
-        b
+        Self { cg_height: def.params.mass.cg_height }
     }
 
     /// Driver's eye: just behind the CG, ~0.85 m above the ground.
@@ -208,6 +204,25 @@ impl CarShape {
         Camera {
             position: s.position - heading * 6.5 + Vec3::Z * 2.3,
             orientation: Quat::from_axis_angle(Vec3::Z, yaw) * Quat::from_axis_angle(Vec3::Y, 0.18),
+            vertical_fov,
+        }
+    }
+
+    /// A camera on a circle around the car, following its heading (not
+    /// its roll or pitch, so those show): `bearing` from straight ahead of
+    /// the car (0 = in front looking back, positive = towards its left),
+    /// `distance` from the CG, eye `height` above the CG, looking at
+    /// `target` (body frame).
+    pub fn orbit_camera(&self, s: &Snapshot, vertical_fov: f64, bearing: f64, distance: f64, height: f64, target: Vec3) -> Camera {
+        let fwd = s.orientation.rotate(Vec3::X);
+        let yaw = fwd.y.atan2(fwd.x) + bearing;
+        let position = s.position + Vec3::new(yaw.cos(), yaw.sin(), 0.0) * distance + Vec3::Z * height;
+        let look = s.pose().transform_point(target) - position;
+        let heading = look.y.atan2(look.x);
+        let pitch = -look.z.atan2(look.x.hypot(look.y));
+        Camera {
+            position,
+            orientation: Quat::from_axis_angle(Vec3::Z, heading) * Quat::from_axis_angle(Vec3::Y, pitch),
             vertical_fov,
         }
     }

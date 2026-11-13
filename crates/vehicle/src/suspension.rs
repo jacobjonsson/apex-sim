@@ -272,6 +272,23 @@ impl CornerKinematics {
         (p, rate)
     }
 
+    /// The front-view linkage at `travel`, for drawing the wishbones and
+    /// upright; None for the linear model. Read-only: the physics never
+    /// calls it.
+    pub fn linkage_points(&self, travel: f64) -> Option<LinkagePoints> {
+        let l = self.linkage.as_ref()?;
+        let st = l.solve(travel);
+        let s = self.side;
+        let body = |p: V2| (s * p.y, p.z);
+        Some(LinkagePoints {
+            lower_pivot: body(l.lower_pivot),
+            upper_pivot: body(l.upper_pivot),
+            lower_ball_joint: body(st.lbj),
+            upper_ball_joint: body(st.ubj),
+            wheel_centre: body(st.centre),
+        })
+    }
+
     /// Front-view instant centre at `travel`, body (y, z) relative to the
     /// design contact patch; None for the linear model or parallel arms.
     pub fn fv_instant_centre(&self, travel: f64) -> Option<(f64, f64)> {
@@ -279,6 +296,20 @@ impl CornerKinematics {
         let ic = l.solve(travel).ic?;
         Some((self.side * ic.y, ic.z))
     }
+}
+
+/// The front-view linkage at one travel (see
+/// [`CornerKinematics::linkage_points`]): body (y, z) relative to the design
+/// contact patch, so outboard is +y on the left and -y on the right. The
+/// chassis pivots are fixed; the ball joints and wheel centre move with the
+/// travel. The side view (fore-aft) is not included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkagePoints {
+    pub lower_pivot: (f64, f64),
+    pub upper_pivot: (f64, f64),
+    pub lower_ball_joint: (f64, f64),
+    pub upper_ball_joint: (f64, f64),
+    pub wheel_centre: (f64, f64),
 }
 
 /// Where an axle's two force lines cross in the front view, body (y, z)
@@ -464,6 +495,10 @@ struct FvState {
     camber_rate: f64,
     /// Instant centre of the upright (where the wishbone lines cross).
     ic: Option<V2>,
+    /// Ball joints and wheel centre (for drawing; physics does not use them).
+    lbj: V2,
+    ubj: V2,
+    centre: V2,
 }
 
 impl Linkage {
@@ -568,6 +603,9 @@ impl Linkage {
             contact_rate: v_c.y / v_c.z,
             camber_rate: -w / v_c.z,
             ic,
+            lbj,
+            ubj,
+            centre,
         })
     }
 
@@ -594,8 +632,13 @@ impl Linkage {
         let mut st = self.try_solve(q).expect("inside the linkage's range");
         let beyond = travel - q;
         if beyond != 0.0 {
-            st.contact = st.contact.add(V2::new(st.contact_rate, 1.0).scale(beyond));
+            let shift = V2::new(st.contact_rate, 1.0).scale(beyond);
+            st.contact = st.contact.add(shift);
             st.camber += st.camber_rate * beyond;
+            // Drawing only: the upright moves with the patch.
+            st.lbj = st.lbj.add(shift);
+            st.ubj = st.ubj.add(shift);
+            st.centre = st.centre.add(shift);
         }
         st
     }
@@ -786,6 +829,35 @@ mod tests {
             // top of the upright rearward.
             assert!(p.pitch * q < 0.0);
         }
+    }
+
+    /// The drawing accessor: rigid arms, the wheel centre a radius from the
+    /// patch, mirrored on the right, moving with the travel.
+    #[test]
+    fn linkage_points_keep_the_arm_lengths_and_follow_the_travel() {
+        let a = with_linkage();
+        let g = a.linkage.unwrap();
+        let d = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1);
+        for left in [true, false] {
+            let k = a.corner(true, left);
+            let side = if left { 1.0 } else { -1.0 };
+            let rest = k.linkage_points(0.0).unwrap();
+            for travel in [-0.07, -0.02, 0.0, 0.03, 0.07, 0.2] {
+                let p = k.linkage_points(travel).unwrap();
+                assert_eq!(p.lower_pivot, rest.lower_pivot, "chassis pivots are fixed");
+                if travel.abs() < 0.1 {
+                    assert!((d(p.lower_pivot, p.lower_ball_joint) - g.arm_lengths[0]).abs() < 1e-9);
+                    assert!((d(p.upper_pivot, p.upper_ball_joint) - g.arm_lengths[1]).abs() < 1e-9);
+                }
+                let pose = k.pose(travel);
+                assert!((d(p.wheel_centre, (pose.contact.y, pose.contact.z)) - g.wheel_radius).abs() < 1e-9);
+                // Pivots inboard of the ball joints; joints rise with bump.
+                assert!(side * (p.lower_ball_joint.0 - p.lower_pivot.0) > 0.3);
+                assert!((p.lower_ball_joint.1 - rest.lower_ball_joint.1 - travel).abs() < 0.02 + 0.1 * travel.abs());
+            }
+        }
+        assert!(a.corner(true, true).linkage_points(0.0).is_some());
+        assert!(axle().corner(true, true).linkage_points(0.0).is_none(), "linear model: no linkage");
     }
 
     #[test]

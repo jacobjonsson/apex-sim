@@ -272,8 +272,9 @@ pub fn lathe(profile: &[[f64; 2]], segments: usize, closed_loop: bool) -> Mesh {
     m
 }
 
-/// Rotation taking +z onto unit vector `dir`.
-fn z_to(dir: Vec3) -> Quat {
+/// Rotation taking +z onto unit vector `dir` (the shortest arc). Poses a
+/// unit tube (0 to +z) as a link between two points.
+pub fn z_to(dir: Vec3) -> Quat {
     let axis = Vec3::Z.cross(dir);
     let cos = Vec3::Z.dot(dir).clamp(-1.0, 1.0);
     match axis.try_normalize() {
