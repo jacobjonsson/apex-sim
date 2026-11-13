@@ -27,6 +27,10 @@ ways = [396423020, 396423009, 396423011, 396423007, 396423014, 396423015, 396423
 # lane. Approximate: not from mapped data.
 start = [53.3103196, -0.0594175]
 
+# Asphalt edges from the National LIDAR Programme intensity tiles (APE-91);
+# where none is found, the mapped grass edges.
+intensity = true
+
 kerb_width = 1.0
 verge_width = 8.0
 grid_offset = 15.0
@@ -39,11 +43,14 @@ notes = [
     "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
     "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
     "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
-    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m (surveyed 2019).",
+    "  (c) Environment Agency copyright and/or database right 2019. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline (and track edges where the intensity shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
     "",
-    "Approximate: the width (from mapped grass edges), the kerbs (placed by",
+    "Approximate: the width (asphalt edges in 1 m LiDAR intensity, ~0.5 m), the kerbs (placed by",
     "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
     "smoothed; the track file adds synthetic fine roughness). The start/finish line is placed by hand beside the pit lane (OpenStreetMap does not map it).",
     "Not an official or surveyed model.",

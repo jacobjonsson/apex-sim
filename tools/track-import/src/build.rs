@@ -4,8 +4,10 @@
 //! 1. **Outline:** the OpenStreetMap ways in driving order, projected to
 //!    the National Grid, resampled every metre and smoothed (Gaussian,
 //!    sigma 5 m) to take the corners off the mapped polyline.
-//! 2. **Edges:** rays left and right from every station to the nearest
-//!    mapped grass edge 3-9 m away. Where both sides are found, the width
+//! 2. **Edges:** left and right of every station, the asphalt edge in the
+//!    LiDAR intensity where the recipe has it (`intensity_edge`: asphalt
+//!    returns little of the laser, grass, paint and kerbs much more), else a
+//!    ray to the nearest mapped grass edge 3-9 m away. Where both sides are found, the width
 //!    is their sum and the centre is shifted to their middle; where one is,
 //!    the centre is placed half the typical width from it. The typical
 //!    width is the median of the two-sided widths; with fewer than 10 % of
@@ -53,6 +55,18 @@ const OUTLINE_SIGMA: f64 = 5.0;
 /// A grass edge counts between these distances from the outline [m].
 const EDGE_MIN: f64 = 3.0;
 const EDGE_MAX: f64 = 9.0;
+/// An intensity edge counts between these distances from the outline [m].
+const INTENSITY_MIN: f64 = 2.0;
+const INTENSITY_MAX: f64 = 9.0;
+/// LiDAR intensity edge detection (see `intensity_edge`): asphalt reads at
+/// most this, and grass is brighter by this factor or this much (whichever
+/// is more). Surveys differ in scale: asphalt ~40 and grass 150-500 in the
+/// 2018 Brands Hatch tile, asphalt ~15 and grass 40-130 in the 2021 ones;
+/// the factor does the work, the margin only guards a near-black asphalt
+/// level against noise.
+const ASPHALT_MAX: f64 = 120.0;
+const BRIGHTER_FACTOR: f64 = 2.5;
+const BRIGHTER_BY: f64 = 25.0;
 /// Width and centre-shift smoothing [m].
 const EDGE_SIGMA: f64 = 15.0;
 /// Largest centre shift [m].
@@ -86,6 +100,13 @@ pub struct Built {
     pub knots: Vec<[f64; 5]>,
     /// Typical asphalt width [m] (median where both edges are mapped).
     pub width: f64,
+    /// Fraction of stations with grass edges mapped on both sides (width
+    /// measured) and on one side only (centre placed, width filled in).
+    pub width_measured: (f64, f64),
+    /// The typical width is the recipe's, not measured.
+    pub width_from_recipe: bool,
+    /// Fraction of station sides whose edge came from LiDAR intensity.
+    pub edges_from_intensity: f64,
     /// Local frame origin: grid easting, northing and height [m].
     pub origin: (f64, f64, f64),
     pub heightmap: Heightmap,
@@ -121,7 +142,7 @@ impl Heightmap {
     }
 }
 
-pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings) -> Result<Built, String> {
+pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster, settings: &Settings) -> Result<Built, String> {
     let mut report = Vec::new();
     let raw_length: f64 = (0..outline.len()).map(|i| dist(outline[i], outline[(i + 1) % outline.len()])).sum();
 
@@ -130,53 +151,40 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
     let n = pts.len();
     let lefts = left_normals(&pts);
 
-    // 2. Edges.
-    let hits: Vec<[Option<f64>; 2]> = (0..n)
-        .map(|i| {
-            let (l, p) = (lefts[i], pts[i]);
-            [nearest_edge(p, l, edges), nearest_edge(p, (-l.0, -l.1), edges)]
-        })
-        .collect();
-    let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
-    both.sort_by(f64::total_cmp);
-    let (left_only, right_only) = (hits.iter().filter(|h| h[0].is_some() && h[1].is_none()).count(), hits.iter().filter(|h| h[0].is_none() && h[1].is_some()).count());
-    let measured = both.len() >= n / 10;
-    let typical = match (measured, settings.width) {
-        (true, _) => both[both.len() / 2],
-        (false, Some(w)) => w,
-        (false, None) => return Err(format!("only {} of {n} stations have mapped edges on both sides; set `width` in the recipe", both.len())),
+    // 2. Edges. With LiDAR intensity, measured twice: from the outline, then
+    // again from the centre moved onto the middle of the asphalt (where the
+    // mapped outline runs metres off-centre, the near edge is too close to
+    // find from it).
+    let first = edge_pass(&pts, &lefts, edges, intensity, settings.width, n)?;
+    let (pass, shift) = if intensity.is_empty() {
+        let shift = first.shift.clone();
+        (first, shift)
+    } else {
+        let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
+        let second = edge_pass(&base, &left_normals(&base), edges, intensity, settings.width, n)?;
+        let shift: Vec<f64> = (0..n).map(|i| (first.shift[i] + second.shift[i]).clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+        (second, shift)
     };
+    let EdgePass { width, typical, measured, both, one_side, from_intensity, width_10_90, .. } = pass;
+    if !intensity.is_empty() {
+        report.push(format!("edges from LiDAR intensity at {:.0} % of station sides, the rest from mapped grass", 100.0 * from_intensity));
+    }
     if measured {
         report.push(format!(
-            "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %; width there {:.1} / {:.1} / {:.1} m (10/50/90 %)",
-            100.0 * both.len() as f64 / n as f64,
-            100.0 * (left_only + right_only) as f64 / n as f64,
-            both[both.len() / 10],
-            typical,
-            both[both.len() * 9 / 10]
+            "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %; width there {:.1} / {typical:.1} / {:.1} m (10/50/90 %)",
+            100.0 * both,
+            100.0 * one_side,
+            width_10_90.0,
+            width_10_90.1
         ));
     } else {
         report.push(format!(
             "outline {raw_length:.0} m; edges mapped both sides at {:.0} % of stations, one side {:.0} %: too few to measure, so the recipe's width {typical:.1} m",
-            100.0 * both.len() as f64 / n as f64,
-            100.0 * (left_only + right_only) as f64 / n as f64
+            100.0 * both,
+            100.0 * one_side
         ));
     }
-    let width_raw: Vec<Option<f64>> = hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
-    let shift_raw: Vec<Option<f64>> = hits
-        .iter()
-        .map(|h| match *h {
-            [Some(l), Some(r)] => Some(0.5 * (l - r)),
-            [Some(l), None] => Some(l - 0.5 * typical),
-            [None, Some(r)] => Some(0.5 * typical - r),
-            [None, None] => None,
-        })
-        .collect();
-    let width: Vec<f64> = smooth_closed(&fill_gaps(&width_raw, typical), EDGE_SIGMA / DS)
-        .into_iter()
-        .map(|w| w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE))
-        .collect();
-    let shift: Vec<f64> = smooth_closed(&fill_gaps(&shift_raw, 0.0), EDGE_SIGMA / DS).into_iter().map(|c| c.clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+    let width_measured = (both, one_side);
     let (s_lo, s_hi) = min_max(&shift);
     report.push(format!("centre moved {s_lo:+.1} .. {s_hi:+.1} m (positive left) onto the middle of the asphalt"));
 
@@ -288,7 +296,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
-    Ok(Built { knots, width: typical, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
+    Ok(Built { knots, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
 }
 
 fn dist(a: P, b: P) -> f64 {
@@ -370,6 +378,119 @@ fn nearest_edge(p: P, dir: P, edges: &[(P, P)]) -> Option<f64> {
         }
     }
     (EDGE_MIN..=EDGE_MAX).contains(&best).then_some(best)
+}
+
+
+
+/// One measurement of the asphalt edges along `base` (normals `lefts`).
+struct EdgePass {
+    /// Smoothed width and centre shift (positive left) per station [m].
+    width: Vec<f64>,
+    shift: Vec<f64>,
+    /// Median width where both edges are found, or the recipe's.
+    typical: f64,
+    /// Enough stations have both edges for `typical` to be measured.
+    measured: bool,
+    /// Fractions of stations with both edges and with one, and of station
+    /// sides whose edge came from intensity.
+    both: f64,
+    one_side: f64,
+    from_intensity: f64,
+    /// 10th and 90th percentile of the measured widths [m].
+    width_10_90: (f64, f64),
+}
+
+/// Each side of each station: the LiDAR intensity edge where there is one,
+/// else the mapped grass edge. Width is the sum where both are found; the
+/// centre shift moves the station to their middle (or half the typical
+/// width from the one found); both are interpolated over gaps, smoothed
+/// and limited.
+fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &[Raster], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
+    let mut from_intensity = 0usize;
+    let hits: Vec<[Option<f64>; 2]> = (0..n)
+        .map(|i| {
+            let (l, p) = (lefts[i], base[i]);
+            [l, (-l.0, -l.1)].map(|d| {
+                if let Some(e) = intensity_edge(p, d, intensity) {
+                    from_intensity += 1;
+                    Some(e)
+                } else {
+                    nearest_edge(p, d, edges)
+                }
+            })
+        })
+        .collect();
+    let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
+    both.sort_by(f64::total_cmp);
+    let one_side = hits.iter().filter(|h| h[0].is_some() != h[1].is_some()).count();
+    let measured = both.len() >= n / 10;
+    let typical = match (measured, width_setting) {
+        (true, _) => both[both.len() / 2],
+        (false, Some(w)) => w,
+        (false, None) => return Err(format!("only {} of {n} stations have mapped edges on both sides; set `width` in the recipe", both.len())),
+    };
+    let width_10_90 = if both.is_empty() { (typical, typical) } else { (both[both.len() / 10], both[both.len() * 9 / 10]) };
+    let width_raw: Vec<Option<f64>> = hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
+    let shift_raw: Vec<Option<f64>> = hits
+        .iter()
+        .map(|h| match *h {
+            [Some(l), Some(r)] => Some(0.5 * (l - r)),
+            [Some(l), None] => Some(l - 0.5 * typical),
+            [None, Some(r)] => Some(0.5 * typical - r),
+            [None, None] => None,
+        })
+        .collect();
+    let width: Vec<f64> = smooth_closed(&fill_gaps(&width_raw, typical), EDGE_SIGMA / DS)
+        .into_iter()
+        .map(|w| w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE))
+        .collect();
+    let shift: Vec<f64> = smooth_closed(&fill_gaps(&shift_raw, 0.0), EDGE_SIGMA / DS).into_iter().map(|c| c.clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+    Ok(EdgePass {
+        width,
+        shift,
+        typical,
+        measured,
+        both: both.len() as f64 / n as f64,
+        one_side: one_side as f64 / n as f64,
+        from_intensity: 0.5 * from_intensity as f64 / n as f64,
+        width_10_90,
+    })
+}
+
+/// The asphalt edge along `dir` from `p` in LiDAR intensity [m], if clear.
+/// The asphalt level is the median over the first 2 m; the first point
+/// beyond 1.5 m that stays clearly brighter (BRIGHTER_FACTOR times the
+/// level, or BRIGHTER_BY more) for 1.25 m is the step to grass, paint or
+/// kerb; the grass level is the median 1.5-4 m beyond it; and the edge is
+/// where the profile crosses half-way between the two levels, searched back
+/// from the step (a blurred step's middle: the 1 m pixels smear it).
+fn intensity_edge(p: P, dir: P, rasters: &[Raster]) -> Option<f64> {
+    if rasters.is_empty() {
+        return None;
+    }
+    const STEP: f64 = 0.25;
+    let sample = |d: f64| rasters.iter().find_map(|r| r.sample(p.0 + dir.0 * d, p.1 + dir.1 * d));
+    let prof: Vec<f64> = (0..=72).map(|k| sample(k as f64 * STEP)).collect::<Option<_>>()?;
+    let median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let level = median(&prof[..9]);
+    if level > ASPHALT_MAX {
+        return None;
+    }
+    let bright = (BRIGHTER_FACTOR * level).max(level + BRIGHTER_BY);
+    let step = (6..prof.len() - 16).find(|&k| prof[k..k + 5].iter().all(|&v| v > bright))?;
+    let half = 0.5 * (level + median(&prof[step + 6..step + 16]));
+    let mut j = step;
+    while j > 1 && prof[j - 1] > half {
+        j -= 1;
+    }
+    let (a, b) = (prof[j - 1], prof[j]);
+    let f = if b > a { ((half - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+    let edge = (j as f64 - 1.0 + f) * STEP;
+    (INTENSITY_MIN..=INTENSITY_MAX).contains(&edge).then_some(edge)
 }
 
 /// Linear interpolation over the gaps of a closed sequence (all `default`
@@ -510,7 +631,7 @@ mod tests {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
         let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None };
-        let b = build(&circle(101.0, 64), &edges, &dtm, &settings).unwrap();
+        let b = build(&circle(101.0, 64), &edges, &[], &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,
         // on the west border of the heightmap.

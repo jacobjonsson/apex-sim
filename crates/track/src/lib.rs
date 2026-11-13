@@ -1635,7 +1635,8 @@ mod tests {
         let t = Track::load(&data(), "tracks/brands_hatch_indy.toml").expect("track loads");
         assert!((t.length() - 1944.0).abs() < 25.0, "{} m", t.length());
         let (narrow, wide) = t.edge_offset_range();
-        assert!(narrow > 4.5 && wide < 7.5, "{narrow} .. {wide}");
+        // Widths measured in LiDAR intensity (APE-91): 8.9 .. 13.2 m.
+        assert!(narrow > 4.0 && wide < 7.5, "{narrow} .. {wide}");
         let crossings = t.close_approaches(2.0 * (wide + t.definition.kerb_width) + 4.0);
         assert!(crossings.is_empty(), "track overlaps itself: {crossings:?}");
         // (Station 0 is the painted start/finish line.)

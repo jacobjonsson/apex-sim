@@ -89,8 +89,8 @@ A change that is meant to alter the robot's laps updates the windows.
 - `oulton_park_island`, `snetterton_300`, `cadwell_park`: Oulton Park
   (Island, 3.6 km), Snetterton (300, 4.8 km) and Cadwell Park (full
   circuit, 3.5 km), from the same kinds of sources. Their widths are
-  rougher: OpenStreetMap maps few grass edges at Oulton Park and none at
-  Snetterton, so those use one width from the recipe, and Cadwell Park's
+  measured in LiDAR intensity like the others (OpenStreetMap maps few
+  grass edges at Oulton Park and none at Snetterton), and Cadwell Park's
   start/finish line is placed by hand (none is mapped).
 
 All imported tracks have the same licences and the same caveat.
@@ -131,9 +131,21 @@ Where something other than the road (an earth bank, a pit lane at another
 height) falls under the surface fit, the importer refits that station on
 the dominant plane and says how many it refitted.
 
+With `intensity = true` (all imported tracks use it), the asphalt edges
+come from the Environment Agency's National LIDAR Programme intensity (1 m,
+OGL): asphalt returns little of the laser and grass, paint and kerbs much
+more, so the edge is the middle of that step across the track. `fetch` asks
+the Environment Agency's survey catalogue which 5 km tiles cover the bbox,
+downloads the latest survey of each (a ~40 MB zip) and unzips it to
+`intensity_<tile>.tif`. Where the intensity shows no clear edge, the mapped
+grass edge is used. Measured this way the imported tracks are 8-10 m wide
+(typical), about 1 m narrower than the grass edges made them: OpenStreetMap's
+grass starts beyond the kerb.
+
 Every build also writes diagnostics to `out/track-import/<track>/`: an
 overlay of the mapped edges, the outline and the built track on the LiDAR
-relief (`overlay.png`), elevation, bank and width along the lap
+relief (`overlay.png`), the same on the intensity when the recipe uses it
+(`intensity.png`), elevation, bank and width along the lap
 (`profile.svg`), and a checklist (`report.txt`: loads, no self-overlap,
 centreline on asphalt, length, heights, grade, bank, width, LiDAR
 coverage). A failed check makes the build exit with an error; look at the

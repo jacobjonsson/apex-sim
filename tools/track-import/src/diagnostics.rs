@@ -7,6 +7,9 @@
 //!   centreline (red) and the start/finish line (magenta). Edges that do
 //!   not follow the relief's verges, or a centreline off the asphalt, show
 //!   up here first;
+//! - `intensity.png` (when the recipe uses LiDAR intensity): the same
+//!   lines on the intensity (dark asphalt, bright grass, paint and kerbs),
+//!   to check the measured edges against the asphalt;
 //! - `profile.svg`: elevation, bank and width along the lap;
 //! - `report.txt`: the build's numbers and a checklist (loads, no
 //!   self-overlap, centreline on asphalt, start line, length, heights,
@@ -41,6 +44,8 @@ pub struct TrackFacts {
 pub struct Inputs<'a> {
     pub name: &'a str,
     pub dtm: &'a Raster,
+    /// LiDAR intensity tiles (empty when the recipe does not use them).
+    pub intensity: &'a [Raster],
     /// The raw OpenStreetMap lap, grid coordinates.
     pub outline: &'a [P],
     /// Mapped grass edge segments and closed grass areas, grid coordinates.
@@ -98,7 +103,7 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     let nearest = b.stations.iter().map(|s| i.edges.iter().map(|&(a, c)| segment_distance((s[0], s[1]), a, c)).fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
     let near_limit = 0.25 * b.width;
     let on = if i.edges.is_empty() {
-        (Warn, "centreline on asphalt: no mapped grass to check it against (width from the recipe)".to_string())
+        (Warn, "centreline on asphalt: no mapped grass to check it against".to_string())
     } else if inside > 0 {
         (Fail, format!("centreline on asphalt: {inside} of {} stations lie inside mapped grass", b.stations.len()))
     } else if nearest < near_limit {
@@ -121,6 +126,17 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     add(if bank_lo.abs().max(bank_hi.abs()) <= 12.0 { Ok } else { Warn }, format!("bank {bank_lo:+.1} .. {bank_hi:+.1} deg"));
     let (w_lo, w_hi) = min_max(&col(4));
     add(if (6.0..=25.0).contains(&w_lo) && w_hi <= 25.0 { Ok } else { Warn }, format!("width {w_lo:.1} .. {w_hi:.1} m (typical {:.1} m)", b.width));
+    let (both, one) = b.width_measured;
+    let source = if b.width_from_recipe { "the recipe's width" } else { "interpolated" };
+    let what = if b.edges_from_intensity > 0.0 {
+        format!("edges found (LiDAR intensity {:.0} % of sides, else mapped grass)", 100.0 * b.edges_from_intensity)
+    } else {
+        "mapped grass".to_string()
+    };
+    add(
+        if both >= 0.3 { Ok } else { Warn },
+        format!("width measured: {what} on both sides at {:.0} % of the lap, one side {:.0} %; elsewhere {source}", 100.0 * both, 100.0 * one),
+    );
     add(if b.fit_residual <= 0.3 { Ok } else { Warn }, format!("surface plane fit residual up to {:.0} mm", 1e3 * b.fit_residual));
     add(if b.missing_ground == 0 { Ok } else { Warn }, format!("LiDAR coverage: {} ground samples outside the tile", b.missing_ground));
     add(if i.outside_bbox == 0 { Ok } else { Warn }, format!("bbox: {} outline points outside it", i.outside_bbox));
@@ -132,7 +148,10 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
 pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Status, String)>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let save = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).map_err(|e| format!("{}: {e}", dir.join(name).display()));
-    save("overlay.png", &overlay(i))?;
+    save("overlay.png", &overlay(i, false))?;
+    if !i.intensity.is_empty() {
+        save("intensity.png", &overlay(i, true))?;
+    }
     save("profile.svg", profile(i.name, &i.built.stations).as_bytes())?;
     let checks = checklist(i);
     let mut t = String::new();
@@ -151,6 +170,9 @@ pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Sta
     }
     let _ = writeln!(t, "\noverlay.png: hillshade of the LiDAR; green mapped grass edges, yellow raw OpenStreetMap outline,");
     let _ = writeln!(t, "cyan built asphalt edges, red centreline, magenta start/finish line. North up.");
+    if !i.intensity.is_empty() {
+        let _ = writeln!(t, "intensity.png: the same lines on the LiDAR intensity (dark asphalt, bright grass, paint and kerbs).");
+    }
     save("report.txt", t.as_bytes())?;
     Ok(checks)
 }
@@ -242,10 +264,13 @@ impl Canvas {
 
 /// Largest overlay side [px]; bigger areas get more metres per pixel.
 const MAX_SIDE: f64 = 2400.0;
+/// Intensity drawn white at and above this (grass reads ~150-500, asphalt ~40).
+const INTENSITY_WHITE: f64 = 500.0;
 /// Relief around the track [m].
 const OVERLAY_MARGIN: f64 = 60.0;
 
-fn overlay(i: &Inputs) -> Vec<u8> {
+/// The lines on the LiDAR hillshade, or (`intensity`) on the intensity.
+fn overlay(i: &Inputs, intensity: bool) -> Vec<u8> {
     let st = &i.built.stations;
     let (x_lo, x_hi) = min_max(&st.iter().map(|s| s[0]).collect::<Vec<_>>());
     let (y_lo, y_hi) = min_max(&st.iter().map(|s| s[1]).collect::<Vec<_>>());
@@ -265,6 +290,17 @@ fn overlay(i: &Inputs) -> Vec<u8> {
     for py in 0..h {
         for px in 0..w {
             let (x, y) = (x0 + (px as f64 + 0.5) * scale, y1 - (py as f64 + 0.5) * scale);
+            if intensity {
+                let col = match i.intensity.iter().find_map(|r| r.sample(x, y)) {
+                    Some(v) => {
+                        let g = (255.0 * v / INTENSITY_WHITE).clamp(0.0, 255.0) as u8;
+                        [g, g, g]
+                    }
+                    None => [20, 30, 70],
+                };
+                c.dot(px as i64, py as i64, col);
+                continue;
+            }
             let shade = (|| {
                 let (e, wv, n, s) = (i.dtm.sample(x + d, y)?, i.dtm.sample(x - d, y)?, i.dtm.sample(x, y + d)?, i.dtm.sample(x, y - d)?);
                 let (gx, gy) = (2.0 * (e - wv) / (2.0 * d), 2.0 * (n - s) / (2.0 * d));
@@ -498,6 +534,9 @@ mod tests {
         let built = Built {
             knots: Vec::new(),
             width: 10.0,
+            width_measured: (1.0, 0.0),
+            width_from_recipe: false,
+            edges_from_intensity: 0.0,
             origin: (0.0, 0.0, 40.0),
             heightmap: Heightmap { origin: (0.0, 0.0), cell: 2.0, cols: 1, rows: 1, z: vec![0] },
             report: Vec::new(),
@@ -514,7 +553,8 @@ mod tests {
         let outline: Vec<P> = built.stations.iter().map(|s| (s[0], s[1])).collect();
         let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0 });
         let grass = vec![inner.clone()];
-        let mut i = Inputs { name: "square", dtm: &dtm, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts };
+        let mut i = Inputs { name: "square", dtm: &dtm,
+            intensity: &[], outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts };
         let checks = checklist(&i);
         assert!(checks.iter().all(|(s, _)| *s == Status::Ok), "{checks:?}");
 

@@ -56,8 +56,9 @@ We track the project in Linear, team **APE**
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It
-    writes `out/track-import/<track>/overlay.png`, `profile.svg` and
-    `report.txt` (checklist); look at the overlay (Read the PNG) before
+    writes `out/track-import/<track>/overlay.png`, `intensity.png` (when
+    the recipe measures edges in LiDAR intensity), `profile.svg` and
+    `report.txt` (checklist); look at the overlays (Read the PNGs) before
     trusting an import
   - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
     download (name, URL, size) without fetching. Run `fetch` without

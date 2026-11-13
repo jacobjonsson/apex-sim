@@ -6,7 +6,12 @@
 //!   is the bbox projected to the grid, grown by `dtm_margin` and rounded
 //!   out to whole 100 m;
 //! - the outline: an Overpass query for `highway=raceway` ways in the bbox;
-//! - the edges: an Overpass query for `landuse=grass` ways in the bbox.
+//! - the edges: an Overpass query for `landuse=grass` ways in the bbox;
+//! - with `intensity = true`: the Environment Agency's National LIDAR
+//!   Programme intensity tiles (5 x 5 km, 1 m, LZW GeoTIFF in a zip) that
+//!   cover the bbox, the latest survey of each, found through the survey
+//!   catalogue's search and unzipped with the system `tar` to
+//!   `intensity_<tile>.tif`.
 //!
 //! It prints each file's name, URL and estimated size and asks before
 //! downloading anything (`--dry-run` only prints). Files already on disk
@@ -25,6 +30,11 @@ use std::time::Duration;
 pub const WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs";
 pub const COVERAGE: &str = "13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m";
 pub const OVERPASS: &str = "https://overpass-api.de/api/interpreter";
+/// Environment Agency survey catalogue: which tiles of which products cover an area.
+pub const SURVEY_SEARCH: &str = "https://environment.data.gov.uk/backend/catalog/api/tiles/collections/survey/search";
+pub const INTENSITY_PRODUCT: &str = "national_lidar_programme_intensity";
+/// An intensity tile's zip is ~43 MB (Brands Hatch's TQ56se).
+const INTENSITY_ESTIMATE: u64 = 45_000_000;
 /// Deliberately generic: says what kind of client this is, nothing more.
 pub const USER_AGENT: &str = "track-import/0.1";
 /// Attempts per file, and the first wait between them (doubling after).
@@ -41,6 +51,8 @@ pub struct Sources {
     pub dtm: PathBuf,
     pub outline: PathBuf,
     pub edges: PathBuf,
+    /// Folder for the intensity tiles, when the recipe uses them.
+    pub intensity: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +63,8 @@ pub enum Kind {
     /// Overpass JSON that may be empty (grass edges: some circuits map
     /// none; the build then needs the recipe's `width`).
     OverpassMaybeEmpty,
+    /// A zip holding one GeoTIFF on the British National Grid (an intensity tile).
+    Zip,
 }
 
 /// One file to download.
@@ -162,6 +176,130 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     ]
 }
 
+/// The survey catalogue's search body: the bbox as a GeoJSON polygon.
+pub fn survey_aoi([s, w, n, e]: [f64; 4]) -> String {
+    format!(r#"{{"type":"Polygon","coordinates":[[[{w},{s}],[{e},{s}],[{e},{n}],[{w},{n}],[{w},{s}]]]}}"#)
+}
+
+/// One intensity tile from the catalogue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tile {
+    /// Grid square, e.g. TQ5560 (its south-west corner in km).
+    pub id: String,
+    /// Its name in the catalogue, e.g. TQ56se.
+    pub label: String,
+    pub year: String,
+    pub uri: String,
+}
+
+/// The intensity tiles in a catalogue answer: the latest survey of each
+/// grid square, sorted by square.
+pub fn intensity_tiles(answer: &str) -> Result<Vec<Tile>, String> {
+    let root = Json::parse(answer)?;
+    let results = root.get("results").and_then(Json::as_array).ok_or("survey catalogue: no results list")?;
+    let mut tiles: Vec<Tile> = Vec::new();
+    for r in results {
+        let text = |a: &str, b: &str| r.get(a).and_then(|v| v.get(b)).and_then(Json::as_str).map(str::to_string);
+        if text("product", "id").as_deref() != Some(INTENSITY_PRODUCT) {
+            continue;
+        }
+        let (Some(id), Some(label), Some(year), Some(uri)) =
+            (text("tile", "id"), text("tile", "label"), text("year", "id"), r.get("uri").and_then(Json::as_str))
+        else {
+            return Err("survey catalogue: an intensity result without tile, year or uri".into());
+        };
+        let tile = Tile { id, label, year, uri: uri.to_string() };
+        match tiles.iter_mut().find(|t| t.id == tile.id) {
+            Some(t) if t.year < tile.year => *t = tile,
+            Some(_) => {}
+            None => tiles.push(tile),
+        }
+    }
+    tiles.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(tiles)
+}
+
+/// Downloads for the intensity tiles into `dir`.
+pub fn intensity_downloads(tiles: &[Tile], dir: &Path) -> Vec<Download> {
+    tiles
+        .iter()
+        .map(|t| Download {
+            what: "intensity (EA National LIDAR Programme, 1 m, zip)",
+            kind: Kind::Zip,
+            path: dir.join(format!("intensity_{}.tif", t.id)),
+            url: t.uri.clone(),
+            query: None,
+            estimate: INTENSITY_ESTIMATE,
+            area: format!("OS tile {} (5 x 5 km), surveyed {}", t.label, t.year),
+        })
+        .collect()
+}
+
+/// Asks the survey catalogue which tiles cover the bbox (with backoff).
+fn survey_search(bbox: [f64; 4]) -> Result<String, String> {
+    let mut answer = String::new();
+    with_backoff(
+        ATTEMPTS,
+        FIRST_WAIT,
+        |_| {
+            let out = match std::process::Command::new("curl")
+                .args(["--silent", "--show-error", "--location", "--connect-timeout", "30", "--max-time", "120", "--user-agent", USER_AGENT])
+                .args(["--header", "Content-Type: application/geo+json", "--data", &survey_aoi(bbox), "--write-out", "\n%{http_code}", SURVEY_SEARCH])
+                .output()
+            {
+                Ok(o) => o,
+                Err(e) => return Attempt::Fail(format!("could not run curl: {e}")),
+            };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let (body, http) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+            match classify(out.status.code().unwrap_or(-1), http.trim().parse().unwrap_or(0)) {
+                Attempt::Ok => {
+                    answer = body.to_string();
+                    Attempt::Ok
+                }
+                other => other,
+            }
+        },
+        |wait, why| {
+            println!("  survey catalogue: {why}; trying again in {} s", wait.as_secs());
+            std::thread::sleep(wait);
+        },
+    )?;
+    Ok(answer)
+}
+
+/// Unzips `zip` with the system `tar` and moves its one GeoTIFF, checked, to `to`.
+fn unzip_tiff(zip: &Path, to: &Path) -> Result<(), String> {
+    let tmp = to.with_extension("unzip");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let result = (|| {
+        let out = std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(zip)
+            .arg("-C")
+            .arg(&tmp)
+            .output()
+            .map_err(|e| format!("could not run tar: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let tifs: Vec<PathBuf> = std::fs::read_dir(&tmp)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tif")))
+            .collect();
+        let [tif] = tifs.as_slice() else { return Err(format!("expected one .tif in the zip, found {}", tifs.len())) };
+        let r = geotiff::Raster::read(&std::fs::read(tif).map_err(|e| e.to_string())?)?;
+        if r.epsg != Some(27700) {
+            return Err(format!("not on the British National Grid (EPSG {:?})", r.epsg));
+        }
+        std::fs::rename(tif, to).map_err(|e| format!("{}: {e}", to.display()))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
 pub fn human_size(bytes: u64) -> String {
     match bytes {
         b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
@@ -205,6 +343,11 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
             }
         },
+        Kind::Zip if bytes.starts_with(b"PK\x03\x04") => Attempt::Ok,
+        Kind::Zip => {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
+            Attempt::Fail(format!("not a zip file; the server said: {head}"))
+        }
         Kind::Overpass | Kind::OverpassMaybeEmpty => {
             let text = String::from_utf8_lossy(bytes);
             if let Ok(root) = Json::parse(&text)
@@ -292,7 +435,14 @@ pub struct Options {
 /// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     check_bbox(src.bbox)?;
-    let all = plan(src);
+    let mut all = plan(src);
+    if let Some(dir) = &src.intensity {
+        let tiles = intensity_tiles(&survey_search(src.bbox)?)?;
+        if tiles.is_empty() {
+            return Err("the survey catalogue has no National LIDAR Programme intensity tiles here; drop `intensity` from the recipe".into());
+        }
+        all.extend(intensity_downloads(&tiles, dir));
+    }
     let todo: Vec<&Download> = all.iter().filter(|d| opts.force || !d.path.exists()).collect();
     for d in &all {
         let state = if todo.iter().any(|t| t.path == d.path) {
@@ -345,6 +495,12 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
             },
         );
         match result {
+            Ok(_) if d.kind == Kind::Zip => {
+                let unzipped = unzip_tiff(&part, &d.path);
+                let _ = std::fs::remove_file(&part);
+                unzipped.map_err(|e| format!("{}: {e}", d.path.display()))?;
+                println!("  {} ({})", d.path.display(), human_size(std::fs::metadata(&d.path)?.len()));
+            }
             Ok(_) => {
                 std::fs::rename(&part, &d.path)?;
                 println!("  {} ({})", d.path.display(), human_size(std::fs::metadata(&d.path)?.len()));
@@ -365,7 +521,7 @@ mod tests {
     const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
 
     fn sources() -> Sources {
-        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into() }
+        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), intensity: None }
     }
 
     #[test]
@@ -474,4 +630,22 @@ mod tests {
         );
         assert_eq!((r, calls), (Err("404".into()), 1));
     }
+
+    #[test]
+    fn picks_the_latest_intensity_tile_per_square() {
+        let answer = r#"{"count":4,"results":[
+            {"product":{"id":"lidar_composite_dtm"},"year":{"id":"2022"},"tile":{"id":"TM0080","label":"TM08nw"},"uri":"https://x/dtm"},
+            {"product":{"id":"national_lidar_programme_intensity"},"year":{"id":"2017"},"tile":{"id":"TM0080","label":"TM08nw"},"uri":"https://x/i2017"},
+            {"product":{"id":"national_lidar_programme_intensity"},"year":{"id":"2021"},"tile":{"id":"TM0080","label":"TM08nw"},"uri":"https://x/i2021"},
+            {"product":{"id":"national_lidar_programme_intensity"},"year":{"id":"2018"},"tile":{"id":"TL9585","label":"TL98ne"},"uri":"https://x/tl"}]}"#;
+        let tiles = intensity_tiles(answer).unwrap();
+        assert_eq!(tiles.iter().map(|t| (t.id.as_str(), t.year.as_str())).collect::<Vec<_>>(), [("TL9585", "2018"), ("TM0080", "2021")]);
+        let d = intensity_downloads(&tiles, Path::new("raw/snetterton"));
+        assert_eq!(d[1].path, Path::new("raw/snetterton").join("intensity_TM0080.tif"));
+        assert_eq!((d[1].url.as_str(), d[1].kind), ("https://x/i2021", Kind::Zip));
+        assert_eq!(check(Kind::Zip, b"PK\x03\x04rest"), Attempt::Ok);
+        assert!(matches!(check(Kind::Zip, b"<html>"), Attempt::Fail(_)));
+        assert!(survey_aoi(BRANDS).starts_with(r#"{"type":"Polygon","coordinates":[[[0.255,51.356],"#));
+    }
+
 }

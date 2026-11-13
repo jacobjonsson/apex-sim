@@ -34,52 +34,52 @@ id = "brands_hatch_indy"
 file = "tracks/brands_hatch_indy.toml"
 name = "Brands Hatch"
 layout = "Indy"
-length_m = 1932
+length_m = 1931
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
-robot_lap = [56.60, 57.60] # measured 0:57.103
+robot_lap = [56.87, 57.87] # measured 0:57.373 (APE-91 widths)
 
 [[track]]
 id = "brands_hatch_gp"
 file = "tracks/brands_hatch_gp.toml"
 name = "Brands Hatch"
 layout = "Grand Prix"
-length_m = 3905
+length_m = 3903
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
-robot_lap = [110.35, 111.35] # measured 1:50.846
+robot_lap = [111.00, 112.00] # measured 1:51.503 (APE-91 widths)
 
 [[track]]
 id = "cadwell_park"
 file = "tracks/cadwell_park.toml"
 name = "Cadwell Park"
 layout = "Full circuit"
-length_m = 3487
+length_m = 3493
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
-robot_lap = [104.33, 105.33] # measured 1:44.826
+robot_lap = [104.56, 105.56] # measured 1:45.065 (APE-91 widths)
 
 [[track]]
 id = "oulton_park_island"
 file = "tracks/oulton_park_island.toml"
 name = "Oulton Park"
 layout = "Island"
-length_m = 3556
+length_m = 3566
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; width estimated (too few grass edges mapped)."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
-robot_lap = [102.06, 103.06] # measured 1:42.557
+robot_lap = [102.05, 103.05] # measured 1:42.549 (APE-91 widths)
 
 [[track]]
 id = "snetterton_300"
 file = "tracks/snetterton_300.toml"
 name = "Snetterton"
 layout = "300"
-length_m = 4787
+length_m = 4783
 country = "GB"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; width estimated (no grass edges mapped)."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Open Government Licence v3.0."
-robot_lap = [137.53, 138.53] # measured 2:18.033
+robot_lap = [137.33, 138.33] # measured 2:17.830 (APE-91 widths)

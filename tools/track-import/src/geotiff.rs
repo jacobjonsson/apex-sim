@@ -1,7 +1,8 @@
-//! A small GeoTIFF reader: one band of uncompressed 32-bit floats, in tiles
-//! or strips, either byte order, georeferenced by a model transformation or
-//! a tie point and pixel scale. That is what the Environment Agency's WCS
-//! returns for its LIDAR composites.
+//! A small GeoTIFF reader: one band of 32-bit floats, uncompressed or LZW
+//! (no predictor), in tiles or strips, either byte order, georeferenced by a
+//! model transformation or a tie point and pixel scale. That is what the
+//! Environment Agency's WCS returns for its LIDAR composites (uncompressed)
+//! and what its National LIDAR Programme tiles hold (LZW, e.g. intensity).
 
 /// A north-up raster in a projected CRS.
 #[derive(Debug, Clone)]
@@ -31,11 +32,13 @@ const TAG_TILE_WIDTH: u16 = 322;
 const TAG_TILE_HEIGHT: u16 = 323;
 const TAG_TILE_OFFSETS: u16 = 324;
 const TAG_TILE_BYTES: u16 = 325;
+const TAG_PREDICTOR: u16 = 317;
 const TAG_SAMPLE_FORMAT: u16 = 339;
 const TAG_PIXEL_SCALE: u16 = 33550;
 const TAG_TIEPOINT: u16 = 33922;
 const TAG_TRANSFORMATION: u16 = 34264;
 const TAG_GEOKEYS: u16 = 34735;
+const TAG_GEO_ASCII: u16 = 34737;
 const TAG_NODATA: u16 = 42113;
 const GEOKEY_RASTER_TYPE: f64 = 1025.0;
 const GEOKEY_PROJECTED_CRS: f64 = 3072.0;
@@ -124,10 +127,11 @@ impl Raster {
         let ifd = r.u32(4)? as usize;
         let count = r.u16(ifd)? as usize;
         let mut numbers: Vec<(u16, Vec<f64>)> = Vec::new();
-        let mut nodata_text = None;
+        let (mut nodata_text, mut geo_ascii) = (None, String::new());
         for k in 0..count {
             match r.entry(ifd + 2 + 12 * k)? {
                 (TAG_NODATA, Value::Text(t)) => nodata_text = Some(t),
+                (TAG_GEO_ASCII, Value::Text(t)) => geo_ascii = t,
                 (tag, Value::Numbers(v)) => numbers.push((tag, v)),
                 (_, Value::Text(_)) => {}
             }
@@ -138,11 +142,13 @@ impl Raster {
         let rows = one(TAG_HEIGHT, None)? as usize;
         let (bits, compression, samples, format) =
             (one(TAG_BITS, Some(1.0))?, one(TAG_COMPRESSION, Some(1.0))?, one(TAG_SAMPLES, Some(1.0))?, one(TAG_SAMPLE_FORMAT, Some(1.0))?);
-        if (bits, compression, samples, format) != (32.0, 1.0, 1.0, 3.0) {
+        let predictor = one(TAG_PREDICTOR, Some(1.0))?;
+        if (bits, samples, format) != (32.0, 1.0, 3.0) || !(compression == 1.0 || compression == 5.0) || predictor != 1.0 {
             return Err(format!(
-                "TIFF: need one band of uncompressed 32-bit floats, got {bits} bits, compression {compression}, {samples} samples, format {format}"
+                "TIFF: need one band of 32-bit floats, uncompressed or LZW without a predictor; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
             ));
         }
+        let lzw = compression == 5.0;
 
         // Blocks: tiles, or strips as full-width tiles.
         let (bw, bh, offsets, lengths) = match (get(TAG_TILE_OFFSETS), get(TAG_TILE_BYTES)) {
@@ -162,14 +168,23 @@ impl Raster {
         for (k, (&off, &len)) in offsets.iter().zip(lengths).enumerate() {
             let (r0, c0) = ((k / across) * bh, (k % across) * bw);
             let (off, len) = (off as usize, len as usize);
+            let stored = bytes.get(off..off + len).ok_or_else(|| format!("TIFF: block {k} past the end"))?;
+            let decoded;
+            let block = if lzw {
+                decoded = lzw_decode(stored).map_err(|e| format!("TIFF: block {k}: {e}"))?;
+                &decoded[..]
+            } else {
+                stored
+            };
             // A strip may stop at the last image row; a tile is always whole.
             let block_rows = if bw == cols { bh.min(rows - r0) } else { bh };
-            if len < 4 * bw * block_rows {
-                return Err(format!("TIFF: block {k} is {len} bytes, too short"));
+            if block.len() < 4 * bw * block_rows {
+                return Err(format!("TIFF: block {k} is {} bytes, too short", block.len()));
             }
+            let br = Reader { b: block, big };
             for row in 0..block_rows.min(rows - r0) {
                 for c in 0..bw.min(cols - c0) {
-                    data[(r0 + row) * cols + c0 + c] = r.f32(off + 4 * (row * bw + c))?;
+                    data[(r0 + row) * cols + c0 + c] = br.f32(4 * (row * bw + c))?;
                 }
             }
         }
@@ -192,7 +207,9 @@ impl Raster {
         if geokey(GEOKEY_RASTER_TYPE) == Some(2.0) {
             return Err("TIFF: PixelIsPoint rasters are not supported".into());
         }
-        let epsg = geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32);
+        // A user-defined CRS (32767) named as the British National Grid (the
+        // National LIDAR Programme tiles) is EPSG:27700.
+        let epsg = geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32).map(|e| if e == 32767 && geo_ascii.contains("British_National_Grid") { 27700 } else { e });
         let nodata = nodata_text.and_then(|t| t.trim().parse::<f64>().ok()).map(|v| v as f32);
         Ok(Self { cols, rows, origin, pixel, data, nodata, epsg })
     }
@@ -222,9 +239,66 @@ impl Raster {
     }
 }
 
+
+/// TIFF LZW: codes MSB first, 9 to 12 bits wide, Clear 256, End 257, the
+/// width growing one code early (as libtiff writes it). Every string is a
+/// range of the output: a new entry is the previous string plus the next
+/// byte, and the two lie side by side in the output.
+fn lzw_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    const FIRST: usize = 258;
+    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 3);
+    let mut table: Vec<(usize, usize)> = Vec::with_capacity(4096 - FIRST);
+    let (mut bit, mut width) = (0usize, 9usize);
+    let mut prev: Option<(usize, usize)> = None;
+    while bit + width <= input.len() * 8 {
+        let mut code = 0usize;
+        for k in bit..bit + width {
+            code = (code << 1) | usize::from((input[k / 8] >> (7 - k % 8)) & 1);
+        }
+        bit += width;
+        if code == END {
+            break;
+        }
+        if code == CLEAR {
+            table.clear();
+            width = 9;
+            prev = None;
+            continue;
+        }
+        let start = out.len();
+        let len = if code < 256 {
+            out.push(code as u8);
+            1
+        } else if let Some(&(s, l)) = table.get(code - FIRST) {
+            out.extend_from_within(s..s + l);
+            l
+        } else if code - FIRST == table.len() {
+            // The code about to be defined: the previous string and its first byte.
+            let (s, l) = prev.ok_or("LZW: undefined code after a clear")?;
+            out.extend_from_within(s..s + l);
+            out.push(out[s]);
+            l + 1
+        } else {
+            return Err(format!("LZW: code {code} beyond the table ({} entries)", FIRST + table.len()));
+        };
+        if let Some((s, l)) = prev
+            && FIRST + table.len() < 4096
+        {
+            table.push((s, l + 1));
+        }
+        prev = Some((start, len));
+        if FIRST + table.len() + 1 >= 1 << width && width < 12 {
+            width += 1;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Raster;
+    use super::{Raster, lzw_decode};
 
     /// A little-endian, stripped, tie-point GeoTIFF and a big-endian tiled
     /// one with a model transformation, both 3 x 2.
@@ -328,13 +402,96 @@ mod tests {
         }
     }
 
+    /// TIFF LZW the way libtiff writes it: a Clear first, the width growing
+    /// as the next code reaches 2^width, a Clear when the table fills.
+    fn lzw_encode(data: &[u8]) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let mut put = |code: usize, width: usize| bits.extend((0..width).rev().map(|k| (code >> k) & 1 == 1));
+        let mut dict: std::collections::HashMap<(usize, u8), usize> = std::collections::HashMap::new();
+        let (mut next, mut width) = (258usize, 9usize);
+        put(256, width);
+        let mut w: Option<usize> = None;
+        for &c in data {
+            match w {
+                None => w = Some(usize::from(c)),
+                Some(p) => {
+                    if let Some(&code) = dict.get(&(p, c)) {
+                        w = Some(code);
+                    } else {
+                        put(p, width);
+                        dict.insert((p, c), next);
+                        next += 1;
+                        if next >= 1 << width && width < 12 {
+                            width += 1;
+                        }
+                        if next >= 4094 {
+                            put(256, width);
+                            dict.clear();
+                            next = 258;
+                            width = 9;
+                        }
+                        w = Some(usize::from(c));
+                    }
+                }
+            }
+        }
+        if let Some(p) = w {
+            put(p, width);
+            next += 1;
+            if next >= 1 << width && width < 12 {
+                width += 1;
+            }
+        }
+        put(257, width);
+        bits.chunks(8).map(|b| b.iter().enumerate().fold(0u8, |acc, (k, &v)| acc | (u8::from(v) << (7 - k)))).collect()
+    }
+
+    #[test]
+    fn lzw_round_trips() {
+        // Repetitive and varied data, long enough to grow the codes to 12
+        // bits and fill the table (a Clear mid-stream).
+        let mut data: Vec<u8> = Vec::new();
+        let mut x = 12345u32;
+        for k in 0..60_000u32 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            data.push(if k % 7 < 4 { (k % 13) as u8 } else { (x >> 24) as u8 });
+        }
+        for case in [&b""[..], b"a", b"abababababab", b"TOBEORNOTTOBEORTOBEORNOT", &data[..]] {
+            assert_eq!(lzw_decode(&lzw_encode(case)).unwrap(), case, "{} bytes", case.len());
+        }
+    }
+
+    #[test]
+    fn reads_an_lzw_strip() {
+        // The stripped fixture with its pixel bytes LZW-compressed.
+        let mut t = tiff(false, false);
+        let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
+        let at = |k: usize| ifd + 2 + 12 * k;
+        let packed = lzw_encode(&t[8..32]);
+        // Append the compressed strip; point the strip offset and size at it.
+        let off = t.len() as u32;
+        t.extend(&packed);
+        let entries = u16::from_le_bytes(t[ifd..ifd + 2].try_into().unwrap()) as usize;
+        for k in 0..entries {
+            let e = at(k);
+            match u16::from_le_bytes(t[e..e + 2].try_into().unwrap()) {
+                259 => t[e + 8] = 5,
+                273 => t[e + 8..e + 12].copy_from_slice(&off.to_le_bytes()),
+                279 => t[e + 8..e + 12].copy_from_slice(&(packed.len() as u32).to_le_bytes()),
+                _ => {}
+            }
+        }
+        let r = Raster::read(&t).unwrap();
+        assert_eq!(r.data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
     #[test]
     fn rejects_other_files() {
         assert!(Raster::read(b"GIF89a").is_err());
         let mut t = tiff(false, false);
-        // Compression tag (4th entry) value -> 5 (LZW).
+        // Compression tag (4th entry) value -> 8 (Deflate): not supported.
         let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
-        t[ifd + 2 + 12 * 3 + 8] = 5;
-        assert!(Raster::read(&t).unwrap_err().contains("uncompressed"));
+        t[ifd + 2 + 12 * 3 + 8] = 8;
+        assert!(Raster::read(&t).unwrap_err().contains("uncompressed or LZW"));
     }
 }

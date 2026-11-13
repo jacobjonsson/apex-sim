@@ -28,10 +28,9 @@ raw = "raw/snetterton"
 start_node = 1717542072
 layout = { via = ["Palmer", "Agostini", "Bentley Straight"], pick = "longest" }
 
-# Asphalt width where it cannot be measured: OpenStreetMap maps no grass round Snetterton,
-# so the width is one estimate for the whole lap, not measured (the LiDAR
-# cannot tell asphalt from level grass; APE-91 is to measure it).
-width = 12.0
+# Asphalt edges from the National LIDAR Programme intensity tiles (APE-91);
+# where none is found, the mapped grass edges.
+intensity = true
 
 kerb_width = 1.0
 verge_width = 8.0
@@ -45,11 +44,14 @@ notes = [
     "Ground and track heights: Environment Agency LIDAR Composite DTM 2022, 1 m.",
     "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
     "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
-    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m (surveyed 2018 and 2021).",
+    "  (c) Environment Agency copyright and/or database right 2018-2021. All rights reserved.",
+    "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "Centreline (and track edges where the intensity shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
     "",
-    "Approximate: the width (a single estimate: OpenStreetMap maps too few grass edges), the kerbs (placed by",
+    "Approximate: the width (asphalt edges in 1 m LiDAR intensity, ~0.5 m), the kerbs (placed by",
     "curvature, not surveyed), and detail shorter than ~10 m (the LiDAR is",
     "smoothed; the track file adds synthetic fine roughness). The start/finish line is OpenStreetMap's.",
     "Not an official or surveyed model.",

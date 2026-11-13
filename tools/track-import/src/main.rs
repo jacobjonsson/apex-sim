@@ -69,6 +69,10 @@ struct Recipe {
     /// Start/finish line: the centreline point nearest this [lat, lon]
     /// (default: the start node).
     start: Option<[f64; 2]>,
+    /// Measure the asphalt edges in the Environment Agency's National LIDAR
+    /// Programme intensity tiles (`intensity_*.tif` in `raw`, from `fetch`).
+    #[serde(default)]
+    intensity: bool,
     /// Typical asphalt width [m] where OpenStreetMap maps too few grass
     /// edges to measure it (approximate; set from published figures).
     width: Option<f64>,
@@ -96,6 +100,30 @@ fn default_edges() -> String {
 }
 
 const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] RECIPE | track-import [RECIPE]";
+
+
+/// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
+/// British National Grid.
+fn read_intensity(raw: &Path, recipe_path: &str) -> Result<Vec<geotiff::Raster>, Box<dyn std::error::Error>> {
+    let mut names: Vec<_> = std::fs::read_dir(raw)?
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("intensity_") && n.ends_with(".tif"))
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("{}: no intensity_*.tif tiles (fetch them with: track-import fetch {recipe_path})", raw.display()).into());
+    }
+    let mut tiles = Vec::new();
+    for name in &names {
+        let r = geotiff::Raster::read(&std::fs::read(raw.join(name))?).map_err(|e| format!("{name}: {e}"))?;
+        if r.epsg.is_some_and(|e| e != 27700) {
+            return Err(format!("{name}: expected British National Grid (EPSG:27700), found {:?}", r.epsg).into());
+        }
+        println!("intensity: {name}, {} x {} at {} m", r.cols, r.rows, r.pixel.0);
+        tiles.push(r);
+    }
+    Ok(tiles)
+}
 
 fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
@@ -126,6 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dtm: raw.join(&recipe.dtm),
             outline: raw.join(&recipe.outline),
             edges: raw.join(&recipe.edges),
+            intensity: recipe.intensity.then(|| raw.clone()),
         };
         return fetch::run(&sources, data, opts);
     }
@@ -178,8 +207,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grass_ways.iter().filter(|w| w.points.len() > 3 && w.points.first() == w.points.last()).map(|w| w.points.iter().map(to_grid).collect()).collect();
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
+    let intensity = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { Vec::new() };
     let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
-    let built = build::build(&outline, &edges, &dtm, &settings)?;
+    let built = build::build(&outline, &edges, &intensity, &dtm, &settings)?;
     for line in &built.report {
         println!("  {line}");
     }
@@ -224,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let dir = Path::new("out").join("track-import").join(&stem);
-    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
+    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, intensity: &intensity, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
     println!("checks (diagnostics in {}):", dir.display());
     for (status, line) in &checks {
