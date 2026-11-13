@@ -52,7 +52,10 @@ We track the project in Linear, team **APE**
     library (`data/tracks/library.toml`) and exits; touches no devices
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
-    `data/raw/` (downloading new source data needs the user's OK)
+    `data/raw/` (downloading new source data needs the user's OK). It
+    writes `out/track-import/<track>/overlay.png`, `profile.svg` and
+    `report.txt` (checklist); look at the overlay (Read the PNG) before
+    trusting an import
   - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
     download (name, URL, size) without fetching. Run `fetch` without
     `--dry-run` only after the user has OKed those downloads in chat

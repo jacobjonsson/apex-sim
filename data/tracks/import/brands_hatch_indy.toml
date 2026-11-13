@@ -8,8 +8,8 @@
 #
 #   cargo run --release -p apex-track-import -- fetch data/tracks/import/brands_hatch_indy.toml
 #
-# (OpenStreetMap data changes; a later download may need the way ids below
-# updated.)
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes an overlay, plots and a checklist to out/track-import/ to check.)
 
 name = "Brands Hatch Indy"
 output = "tracks/brands_hatch_indy"
@@ -25,14 +25,16 @@ dtm = "brands_dtm_1m.tif"
 outline = "brands_indy_osm.json"
 edges = "brands_osm_grass_barriers.json"
 
-# Brabham Straight, Paddock Hill, Hailwoods Hill, Druids Bend, (link),
-# Graham Hill Bend, Cooper Straight, Surtees, McLaren, Clearways, Clark
-# Curve, (link back onto Brabham Straight). Clockwise.
-ways = [25805012, 25804653, 171570161, 25804669, 171570167, 25804846, 25804824, 25804875, 4928103, 820329315, 25804641, 171570166]
-
-# Start/finish line: the OpenStreetMap node tagged raceway=start-finish on
-# Brabham Straight (node 1825805766).
-start = [51.3602384, 0.260075]
+# The lap: from the start/finish line (the OpenStreetMap node tagged
+# raceway=start-finish on Brabham Straight) the importer follows the
+# connected raceway ways round to it again. Indy is the loop through
+# McLaren (the GP leaves at Surtees for Pilgrims Drop: via = ["Pilgrims
+# Drop"], or pick = "longest"). It finds, clockwise: Brabham Straight,
+# Paddock Hill, Hailwoods Hill, Druids Bend, (link), Graham Hill Bend,
+# Cooper Straight, Surtees, McLaren, Clearways, Clark Curve, (link back
+# onto Brabham Straight).
+start_node = 1825805766
+layout = { via = ["McLaren"] }
 
 kerb_width = 1.0
 verge_width = 8.0

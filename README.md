@@ -93,8 +93,22 @@ cargo run --release -p apex-track-import -- data/tracks/import/brands_hatch_indy
 ```
 
 A new recipe needs a `bbox` ([south, west, north, east]), a `raw` folder,
-the lap's OpenStreetMap way ids, the start point and options; see the
-Brands Hatch recipe.
+the OpenStreetMap node of the start/finish line (`start_node`, the node
+tagged `raceway=start-finish`), a layout hint and options; see the Brands
+Hatch recipe. The importer walks the connected raceway ways from that node
+until they close the lap, leaving out pit lanes and disused or unpaved
+ways; the hint picks the layout where loops branch (`via` / `avoid`: way
+names or ids; `pick = "shortest"` (default) or `"longest"`). It prints the
+ways it chained and the other loops it found. A recipe can still list the
+way ids itself (`ways`, with `start = [lat, lon]`).
+
+Every build also writes diagnostics to `out/track-import/<track>/`: an
+overlay of the mapped edges, the outline and the built track on the LiDAR
+relief (`overlay.png`), elevation, bank and width along the lap
+(`profile.svg`), and a checklist (`report.txt`: loads, no self-overlap,
+centreline on asphalt, length, heights, grade, bank, width, LiDAR
+coverage). A failed check makes the build exit with an error; look at the
+overlay before trusting a new import.
 
 Live telemetry: start the plotter, then the sim (either order works).
 

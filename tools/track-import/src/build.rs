@@ -80,6 +80,18 @@ pub struct Built {
     pub origin: (f64, f64, f64),
     pub heightmap: Heightmap,
     pub report: Vec<String>,
+    /// Every station (1 m apart) from the start/finish line, for the
+    /// diagnostics: grid easting, northing, height above Ordnance Datum
+    /// [m], bank [deg] and width [m].
+    pub stations: Vec<[f64; 5]>,
+    /// Start/finish line's distance from the requested point [m].
+    pub start_miss: f64,
+    /// Steepest grade along the lap (rise over run).
+    pub max_grade: f64,
+    /// Largest RMS residual of the surface plane fit [m].
+    pub fit_residual: f64,
+    /// Ground samples outside the LiDAR tile.
+    pub missing_ground: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +166,8 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
 
     // Start/finish line.
     let start = (0..m).min_by(|&a, &b| dist(centre[a], settings.start).total_cmp(&dist(centre[b], settings.start))).unwrap_or(0);
-    report.push(format!("start/finish line {:.1} m from the requested point", dist(centre[start], settings.start)));
+    let start_miss = dist(centre[start], settings.start);
+    report.push(format!("start/finish line {start_miss:.1} m from the requested point"));
     let rot = |v: &[f64]| -> Vec<f64> { (0..m).map(|j| v[(j + start) % m]).collect() };
     let centre: Vec<P> = (0..m).map(|j| centre[(j + start) % m]).collect();
     let lefts: Vec<P> = (0..m).map(|j| lefts[(j + start) % m]).collect();
@@ -238,7 +251,8 @@ pub fn build(outline: &[P], edges: &[(P, P)], dtm: &Raster, settings: &Settings)
     }
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
-    Ok(Built { knots, width: typical, origin, heightmap, report })
+    let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
+    Ok(Built { knots, width: typical, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
 }
 
 fn dist(a: P, b: P) -> f64 {

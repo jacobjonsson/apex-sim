@@ -6,11 +6,16 @@
 //!
 //! The recipe gives the area (`bbox`, WGS84 south, west, north, east), the
 //! folder for its raw inputs (`raw`, relative to `data/`, normally under
-//! the git-ignored `data/raw/`), the OpenStreetMap ways of the lap in
-//! driving order, where the start/finish line is, and options. `fetch`
-//! downloads the inputs into `raw` after asking (see `fetch`). The build
-//! writes `data/<output>.toml` and `data/<output>.height` and then loads
-//! the result with `apex_track` to check it. How each step works: `build`.
+//! the git-ignored `data/raw/`), the lap, and options. The lap is found
+//! from the OpenStreetMap start/finish node (`start_node`) and a `[layout]`
+//! hint by walking the connected raceway ways (see `lap`); a recipe can
+//! instead list the way ids in driving order (`ways`) and the start point
+//! (`start`). `fetch` downloads the inputs into `raw` after asking (see
+//! `fetch`). The build writes `data/<output>.toml` and
+//! `data/<output>.height`, loads the result with `apex_track` to check it,
+//! and writes diagnostics (overlay image, profile plots, checklist) to
+//! `out/track-import/<output name>/` (see `diagnostics`); it fails if a
+//! check fails. How each build step works: `build`.
 //!
 //! Inputs it understands:
 //! - terrain: a GeoTIFF of one band of uncompressed 32-bit floats on the
@@ -20,13 +25,15 @@
 //!   Edges are the `landuse=grass` ways (the asphalt's mapped border).
 
 mod build;
+mod diagnostics;
 mod fetch;
 mod geotiff;
 mod json;
+mod lap;
 mod osgb;
 mod osm;
 
-use apex_track::Track;
+use apex_track::{Material, Track};
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -51,10 +58,17 @@ struct Recipe {
     edges: String,
     /// Terrain fetched beyond the bbox on each side [m]; default 2 x margin.
     dtm_margin: Option<f64>,
-    /// OpenStreetMap way ids of the lap, in driving order.
-    ways: Vec<u64>,
-    /// Start/finish line: the centreline point nearest this [lat, lon].
-    start: [f64; 2],
+    /// The OpenStreetMap node of the start/finish line (tagged
+    /// `raceway=start-finish`): the lap is found from it and `layout`.
+    start_node: Option<u64>,
+    /// Which loop from the start node is the lap.
+    #[serde(default)]
+    layout: lap::Hint,
+    /// Instead: the lap's way ids in driving order.
+    ways: Option<Vec<u64>>,
+    /// Start/finish line: the centreline point nearest this [lat, lon]
+    /// (default: the start node).
+    start: Option<[f64; 2]>,
     /// Passed through to the track file.
     kerb_width: f64,
     verge_width: f64,
@@ -138,7 +152,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let to_grid = |&(lat, lon): &(f64, f64)| osgb::wgs84_to_grid(lat, lon);
     let ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.outline)?))?;
-    let lap = osm::chain(&ways, &recipe.ways)?;
+    let FoundLap { points: lap, lines: lap_lines, start } = find_lap(&recipe, &ways)?;
+    for l in &lap_lines {
+        println!("{l}");
+    }
     let [s, w, n, e] = recipe.bbox;
     let outside = lap.iter().filter(|&&(lat, lon)| !(s..=n).contains(&lat) || !(w..=e).contains(&lon)).count();
     if outside > 0 {
@@ -146,17 +163,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let outline: Vec<(f64, f64)> = lap.iter().map(to_grid).collect();
     let edge_ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.edges)?))?;
-    let edges: Vec<_> = edge_ways
+    let grass_ways: Vec<&osm::Way> = edge_ways.iter().filter(|w| w.tag("landuse") == Some("grass")).collect();
+    let edges: Vec<_> = grass_ways
         .iter()
-        .filter(|w| w.tag("landuse") == Some("grass"))
         .flat_map(|w| {
             let g: Vec<(f64, f64)> = w.points.iter().map(to_grid).collect();
             (1..g.len()).map(move |i| (g[i - 1], g[i]))
         })
         .collect();
-    println!("outline: {} ways, {} points; edges: {} segments of mapped grass", recipe.ways.len(), outline.len(), edges.len());
+    let grass: Vec<Vec<(f64, f64)>> =
+        grass_ways.iter().filter(|w| w.points.len() > 3 && w.points.first() == w.points.last()).map(|w| w.points.iter().map(to_grid).collect()).collect();
+    println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
-    let settings = build::Settings { start: to_grid(&(recipe.start[0], recipe.start[1])), margin: recipe.margin, cell: recipe.cell };
+    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell };
     let built = build::build(&outline, &edges, &dtm, &settings)?;
     for line in &built.report {
         println!("  {line}");
@@ -175,19 +194,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Check: load it as the sim will.
     let rel = toml_path.strip_prefix(data)?.to_string_lossy().replace('\\', "/");
-    let track = Track::load(data, &rel)?;
-    let (lo, hi) = track.edge_offset_range();
-    let reach = hi + recipe.kerb_width;
-    let crossings = track.close_approaches(2.0 * reach);
-    println!(
-        "loaded: {:.0} m lap, {} stations, asphalt {:.1} .. {:.1} m wide{}",
-        track.length(),
-        track.stations().len(),
-        2.0 * lo,
-        2.0 * hi,
-        if crossings.is_empty() { String::new() } else { format!("; kerbs of separate parts overlap at {crossings:.0?}") }
-    );
+    let facts = Track::load(data, &rel).map_err(|e| e.to_string()).map(|track| {
+        let (lo, hi) = track.edge_offset_range();
+        let reach = hi + recipe.kerb_width;
+        let asphalt_overlaps = track.close_approaches(2.0 * hi);
+        let kerb_overlaps = if asphalt_overlaps.is_empty() { track.close_approaches(2.0 * reach) } else { Vec::new() };
+        let centre_off_mesh = track
+            .stations()
+            .iter()
+            .filter(|st| {
+                let mut p = st.centre;
+                p.z += 0.5;
+                !matches!(track.material_at(p), Material::Asphalt | Material::Line)
+            })
+            .count();
+        let z_min = track.stations().iter().map(|st| st.centre.z - st.half_width * st.bank.sin().abs()).fold(f64::MAX, f64::min);
+        println!(
+            "loaded: {:.0} m lap, {} stations, asphalt {:.1} .. {:.1} m wide{}",
+            track.length(),
+            track.stations().len(),
+            2.0 * lo,
+            2.0 * hi,
+            if kerb_overlaps.is_empty() { String::new() } else { format!("; kerbs of separate parts overlap at {kerb_overlaps:.0?}") }
+        );
+        diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min }
+    });
+
+    let dir = Path::new("out").join("track-import").join(&stem);
+    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
+    let checks = diagnostics::write(&dir, &inputs, &built.report)?;
+    println!("checks (diagnostics in {}):", dir.display());
+    for (status, line) in &checks {
+        println!("  {} {line}", diagnostics::tag(*status));
+    }
+    let failed = checks.iter().filter(|(s, _)| *s == diagnostics::Status::Fail).count();
+    if failed > 0 {
+        return Err(format!("{failed} check(s) failed; see {}", dir.join("report.txt").display()).into());
+    }
     Ok(())
+}
+
+/// The lap's outline (lat, lon), a description of its ways and the start
+/// point (lat, lon).
+#[derive(Debug)]
+struct FoundLap {
+    points: Vec<(f64, f64)>,
+    lines: Vec<String>,
+    start: (f64, f64),
+}
+
+/// The lap: from `ways` if the recipe lists them, else found from the
+/// start node and the layout hint.
+fn find_lap(recipe: &Recipe, ways: &[osm::Way]) -> Result<FoundLap, String> {
+    let node_position = |id: u64| {
+        ways.iter().find_map(|w| w.nodes.iter().position(|&n| n == id).map(|k| w.points[k])).ok_or(format!("start node {id} is on none of the outline's ways"))
+    };
+    let start = match (recipe.start, recipe.start_node) {
+        (Some([lat, lon]), _) => (lat, lon),
+        (None, Some(id)) => node_position(id)?,
+        (None, None) => return Err("the recipe needs start_node (or start)".into()),
+    };
+    let name = |id: u64| ways.iter().find(|w| w.id == id).and_then(|w| w.tag("name")).unwrap_or("unnamed").to_string();
+    if let Some(ids) = &recipe.ways {
+        let points = osm::chain(ways, ids)?;
+        let mut lines = vec![format!("lap: {} ways listed in the recipe", ids.len())];
+        lines.extend(ids.iter().map(|&id| format!("  way {id} {}", name(id))));
+        return Ok(FoundLap { points, lines, start });
+    }
+    let node = recipe.start_node.ok_or("the recipe needs start_node (or ways)")?;
+    let lap = lap::find(ways, node, &recipe.layout)?;
+    let mut lines = vec![format!("lap: {} ways from start node {node}, {:.0} m (OpenStreetMap)", lap.legs.len(), lap.length)];
+    lines.extend(lap.legs.iter().map(|l| format!("  way {} {}{}", l.id, l.name, if l.reversed { " (driven backwards)" } else { "" })));
+    lines.push(format!("  ids: [{}]", lap.legs.iter().map(|l| l.id.to_string()).collect::<Vec<_>>().join(", ")));
+    if lap.candidates.len() > 1 {
+        lines.push(format!("  picked the {:?} of the {} loops the layout hint allows:", recipe.layout.pick, lap.candidates.len()));
+        lines.extend(lap.candidates.iter().map(|(len, names)| format!("    {len:.0} m: {names}")));
+    }
+    Ok(FoundLap { points: lap.points, lines, start })
 }
 
 fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str) -> String {
@@ -223,4 +306,20 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
     let _ = writeln!(t, "rows = {}", h.rows);
     let _ = writeln!(t, "scale = {}", build::HEIGHT_SCALE);
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Brands Hatch recipe finds its lap from the start node, with no
+    /// hand-listed ways.
+    #[test]
+    fn brands_recipe_uses_the_start_node() {
+        let r = load_recipe("../../data/tracks/import/brands_hatch_indy.toml").unwrap();
+        assert_eq!(r.start_node, Some(1_825_805_766));
+        assert!(r.ways.is_none() && r.start.is_none());
+        assert_eq!(r.layout.via, ["McLaren"]);
+        assert_eq!(r.layout.pick, lap::Pick::Shortest);
+    }
 }
