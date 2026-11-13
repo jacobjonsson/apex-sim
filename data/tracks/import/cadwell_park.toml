@@ -28,9 +28,7 @@ ways = [396423020, 396423009, 396423011, 396423007, 396423014, 396423015, 396423
 start = [53.3103196, -0.0594175]
 
 kerb_width = 1.0
-# Narrower than usual: the start straight and the Mountain section run about
-# 11 m apart, and a wider verge from one would cover the other's asphalt.
-verge_width = 3.5
+verge_width = 8.0
 grid_offset = 15.0
 margin = 300.0
 cell = 2.0

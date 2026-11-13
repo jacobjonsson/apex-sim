@@ -124,8 +124,9 @@ ways it chained and the other loops it found. A recipe can still list the
 way ids itself (`ways`, with `start = [lat, lon]`). Where OpenStreetMap
 maps too few grass edges to measure the width (under 10 % of the lap with
 both sides mapped), the build needs `width` (metres) in the recipe and uses
-that one width; `verge_width` can be narrowed where two parts of a lap run
-close together, so one part's verge does not cover the other's asphalt.
+that one width. Where two parts of a lap run side by side (Cadwell Park's
+start straight and the run up to the Mountain, 13 m apart), each part's
+verge stops halfway across the grass between their kerbs.
 Where something other than the road (an earth bank, a pit lane at another
 height) falls under the surface fit, the importer refits that station on
 the dominant plane and says how many it refitted.

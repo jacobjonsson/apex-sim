@@ -19,7 +19,7 @@
 name = "Cadwell Park"
 width = 6.82
 kerb_width = 1.0
-verge_width = 3.5
+verge_width = 8.0
 grid_offset = 15.0
 
 points = [

@@ -5,7 +5,8 @@
 //!
 //! - **Surface geometry:** cross-sections every metre (asphalt with painted
 //!   edge lines, kerbs on the bends, a grass verge that slopes down to the
-//!   surrounding terrain), triangulated and indexed in a uniform grid so a
+//!   surrounding terrain, stopping short where another part of the lap
+//!   passes beside), triangulated and indexed in a uniform grid so a
 //!   wheel's ground query costs a handful of triangle tests.
 //! - **Materials:** grip and rolling resistance per surface (asphalt, the
 //!   painted lines on it, kerbs, grass), scaled for a wet track by
@@ -620,6 +621,14 @@ impl Track {
             }
         }
 
+        // Neighbour limit: where another part of the lap passes beside a
+        // station (not just the next stretch round a bend), the verge on
+        // that side stops halfway across the grass between the two parts'
+        // kerbs. Otherwise one part's verge lies over the other's asphalt,
+        // and where it is a little higher the surface lookup (highest
+        // surface wins) reads grass on the other part's racing line.
+        let neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, widest + def.kerb_width + def.verge_width);
+
         // Cross-section nodes.
         let mut nodes = Vec::with_capacity((n + 1) * RING);
         for i in 0..=n {
@@ -632,7 +641,16 @@ impl Track {
             let raise = kerb_height[i % n];
             let mut ring = [Vec3::ZERO; RING];
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
+                // The verge ends where a neighbouring part's begins, keeping
+                // a short slope to the terrain (at least 0.1 m beyond the
+                // kerb, 0.5 m of it the slope).
+                let near = neighbour_limit[i % n][side].max(kerb_end + 0.1);
                 for (j, &d0) in offsets.iter().enumerate() {
+                    let d0 = match j {
+                        4 => d0.min((near - 0.5).max(kerb_end)),
+                        5 => d0.min(near),
+                        _ => d0,
+                    };
                     let d = d0.min(inner_limit[i % n][side]);
                     let mut p = st.centre + banked_left * (sign * d);
                     match j {
@@ -875,8 +893,9 @@ impl Track {
 
     /// Non-adjacent parts of the track whose verges overlap: (s1, s2,
     /// horizontal distance) for each offending pair, coarsely sampled.
-    /// Overlapping verges still work (the higher surface wins), but asphalt
-    /// that overlaps means the layout is broken.
+    /// Verges are clipped where parts of the lap pass side by side (each
+    /// stops halfway across the grass between the kerbs), but asphalt that
+    /// overlaps means the layout is broken.
     pub fn close_approaches(&self, min_distance: f64) -> Vec<(f64, f64, f64)> {
         let n = self.stations.len();
         let step = (5.0 / (self.length / n as f64)).ceil().max(1.0) as usize;
@@ -1215,6 +1234,62 @@ impl Grid {
     }
 }
 
+
+/// Per station and side ([right, left]), how far the cross-section may
+/// reach before it meets the grass of another part of the lap passing
+/// beside it [m]: the edge of its own kerb plus half the free grass
+/// between the two parts' kerbs. Infinity where no other part is within
+/// `reach_both` (one cross-section's full reach) on that side. Parts count
+/// as other when they are more than twice that far apart along the lap,
+/// as in [`Track::close_approaches`]; nearer ones are the same stretch of
+/// track round a bend, which the inner limit handles.
+fn neighbour_limits(stations: &[Station], ds: f64, kerb_width: f64, reach: f64) -> Vec<[f64; 2]> {
+    let n = stations.len();
+    let length = ds * n as f64;
+    let span = 2.0 * reach;
+    let mut limits = vec![[f64::INFINITY; 2]; n];
+    if 2.0 * span >= length {
+        return limits;
+    }
+    // Stations bucketed on a grid of `span` cells: neighbours are in the 3 x 3 block.
+    let key = |p: Vec3| ((p.x / span).floor() as i64, (p.y / span).floor() as i64);
+    let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for (j, st) in stations.iter().enumerate() {
+        buckets.entry(key(st.centre)).or_default().push(j);
+    }
+    for (i, a) in stations.iter().enumerate() {
+        let (kx, ky) = key(a.centre);
+        let forward = Vec3::new(a.tangent.x, a.tangent.y, 0.0).try_normalize().unwrap_or(Vec3::X);
+        for bx in kx - 1..=kx + 1 {
+            for by in ky - 1..=ky + 1 {
+                let Some(js) = buckets.get(&(bx, by)) else { continue };
+                for &j in js {
+                    let b = &stations[j];
+                    let along_lap = (b.s - a.s).abs().min(length - (b.s - a.s).abs());
+                    if along_lap < 2.0 * span {
+                        continue;
+                    }
+                    let d = Vec3::new(b.centre.x - a.centre.x, b.centre.y - a.centre.y, 0.0);
+                    // Only the station straight across: every part passing
+                    // within reach has one within a station spacing of the line.
+                    if d.dot(forward).abs() > ds {
+                        continue;
+                    }
+                    let lateral = d.dot(a.left);
+                    if lateral.abs() > span {
+                        continue;
+                    }
+                    let (own, other) = (a.half_width + kerb_width, b.half_width + kerb_width);
+                    let free = (lateral.abs() - own - other).max(0.0);
+                    let side = usize::from(lateral > 0.0);
+                    limits[i][side] = limits[i][side].min(own + 0.5 * free);
+                }
+            }
+        }
+    }
+    limits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,6 +1417,40 @@ mod tests {
         assert_eq!(side(exit.0, exit.1, -1.0), Material::Kerb, "exit kerb outside");
         assert_eq!(side(100.0, 0.0, 1.0), Material::Grass);
         assert_eq!(side(100.0, 0.0, -1.0), Material::Grass);
+    }
+
+    /// Two parts of the lap side by side (the waist of a figure-of-eight
+    /// that does not cross: the straights 12 m apart, the upper one 0.4 m
+    /// higher), as at Cadwell Park. Each part's verge stops halfway across
+    /// the grass between the kerbs, so neither covers the other's asphalt.
+    #[test]
+    fn verges_stop_between_parts_side_by_side() {
+        let t = Track::from_toml_str(
+            r#"
+            name = "waist"
+            width = 8.0
+            roughness = 0.0
+            points = [[0, 0, 0], [100, 0, 0], [200, 0, 0], [290, -50, 0], [370, 6, 0.2], [290, 62, 0.4],
+                      [200, 12, 0.4], [100, 12, 0.4], [0, 12, 0.4], [-90, 62, 0.4], [-170, 6, 0.2], [-90, -50, 0]]
+            "#,
+        )
+        .unwrap();
+        let mut checked = 0;
+        for st in t.stations().iter().filter(|st| (50.0..150.0).contains(&st.centre.x)) {
+            let c = t.contact(st.centre + Vec3::Z * 0.3);
+            assert_eq!(c.properties, Material::Asphalt.properties(), "s = {:.0}: {:?}", st.s, c);
+            assert!((c.point.z - st.centre.z).abs() < 0.02, "s = {:.0}", st.s);
+            checked += 1;
+        }
+        assert!(checked > 150, "{checked}");
+        // Between the kerbs (at 5 and 7 m from the lower centreline) the grass
+        // belongs to the nearer part: low below the midline, high above it.
+        let low = t.contact(Vec3::new(100.0, 5.6, 1.0)).point.z;
+        let high = t.contact(Vec3::new(100.0, 6.4, 1.0)).point.z;
+        assert!(low < 0.1 && high > 0.25, "grass {low:.3} / {high:.3} m either side of the midline");
+        // Parts far apart are untouched: the oval is the same as before.
+        let oval = Track::from_toml_str(OVAL).unwrap();
+        assert!(neighbour_limits(oval.stations(), oval.length() / oval.stations().len() as f64, 1.0, 20.0).iter().all(|l| l[0].is_infinite() && l[1].is_infinite()));
     }
 
     #[test]
