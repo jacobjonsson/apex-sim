@@ -5,7 +5,10 @@
 //! with its own pose and PBR [`Material`]), lit by a sun that casts shadows
 //! ([`shadow`]) and by the sky ([`sky`]: image-based lighting), rendered
 //! in HDR with screen-space ambient occlusion and tone mapped before the
-//! HUD goes on top. [`mesh`] builds meshes procedurally.
+//! HUD goes on top. [`mesh`] builds meshes procedurally. Track surfaces
+//! get procedural detail ([`texture`], picked by [`Material::detail`]), the
+//! rubber a track map lays along them ([`TrackMap`]), the shape of the
+//! ground from a ground map ([`GroundMap`]) and skid marks ([`Decal`]).
 //!
 //! Design choices that matter for a sim:
 //! - **Low latency:** flip-model swapchain with a frame-latency waitable
@@ -23,12 +26,13 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{GpuTimes, PresentTiming, RenderOptions, Renderer, Screenshot};
+pub use d3d12::{GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Screenshot};
 pub mod mesh;
 mod overlay;
 pub mod shadow;
 pub mod sky;
 mod png;
+pub mod texture;
 pub use mesh::Mesh;
 pub use overlay::{Overlay, OverlayRect};
 pub use png::encode_png;
@@ -76,6 +80,34 @@ pub struct Material {
     /// Emitted radiance, linear RGB (1 = as bright as a sunlit white
     /// card), added regardless of light: shift lights, tail light.
     pub emissive: [f32; 3],
+    /// Procedural surface detail, mapped from above in world space.
+    pub detail: Detail,
+}
+
+/// Procedural detail a surface is shaded with ([`texture`]): albedo,
+/// roughness and normals from the surface textures, mapped from above in
+/// world coordinates. Where the albedo comes from the vertex colour, the
+/// texture varies it about that colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Detail {
+    /// Plain: the material and vertex colour as they are.
+    #[default]
+    None,
+    /// Asphalt aggregate about the vertex colour, darkened by the track
+    /// map's rubber.
+    Asphalt,
+    /// A painted line: the vertex colour is the paint, worn through to the
+    /// asphalt under it.
+    Line,
+    /// A painted kerb: the vertex colour is the paint, chipped and scuffed
+    /// through to its concrete.
+    Kerb,
+    /// Grass about the vertex colour, varied over tens of metres.
+    Grass,
+    /// The ground around the track: grass about the vertex colour, bare
+    /// soil on steep banks, lit with the ground map's normals and sky
+    /// visibility (see [`GroundMap`]).
+    Terrain,
 }
 
 impl Material {
@@ -86,7 +118,12 @@ impl Material {
 
     /// A dielectric of the given roughness: plastic, rubber, satin paint.
     pub const fn glossy(base_color: [f32; 3], roughness: f32) -> Self {
-        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3] }
+        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3], detail: Detail::None }
+    }
+
+    /// The same with procedural surface detail.
+    pub const fn with_detail(self, detail: Detail) -> Self {
+        Self { detail, ..self }
     }
 
     /// Lacquered car paint: a coloured base under a smooth clearcoat.
@@ -142,6 +179,59 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     /// Linear RGB.
     pub color: [f32; 3],
+    /// Texture coordinates. Track surfaces carry their track coordinates
+    /// here: lateral offset from the centreline [m] (positive left) and
+    /// distance from the start line [m], which the [`TrackMap`] is looked
+    /// up by.
+    pub uv: [f32; 2],
+}
+
+/// What has been laid along a track, in track coordinates: the rubber of
+/// the racing line. Surfaces with [`Detail::Asphalt`], [`Detail::Line`] or
+/// [`Detail::Kerb`] look it up by their vertex uv (offset, distance).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackMap {
+    /// Lap length [m]: the map wraps round it.
+    pub length: f64,
+    /// The map covers lateral offsets -half_width .. half_width [m].
+    pub half_width: f64,
+    /// Texels along the lap (columns) and across it (rows).
+    pub columns: usize,
+    pub rows: usize,
+    /// Rubber laid down, 0 (clean) .. 255 (fully rubbered in), row by row
+    /// from offset -half_width; column k covers distance
+    /// `k * length / columns` onwards.
+    pub rubber: Vec<u8>,
+}
+
+/// The shape of the ground around a track, finer than its mesh (measured
+/// at the heightmap's resolution), for [`Detail::Terrain`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundMap {
+    /// World x, y of the corner of texel (0, 0) [m].
+    pub origin: [f64; 2],
+    /// Texel size [m].
+    pub cell: f64,
+    pub columns: usize,
+    pub rows: usize,
+    /// Row by row from `origin` (x east, then y north): the ground's unit
+    /// normal x and y (as `0.5 + 0.5 v`), how exposed it is (0 in a hollow,
+    /// 0.5 level, 1 on a crest) and how much of the sky it sees (1: all).
+    pub texels: Vec<[u8; 4]>,
+}
+
+/// A mark on a surface (a skid mark): a quad laid on it, drawn over it
+/// blended by its opacity, shaded as rubber. Corners in world space, the
+/// first two across the start (left, right), the last two across the end
+/// (right, left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decal {
+    pub corners: [Vec3; 4],
+    /// Opacity at the start and at the end, 0 .. 1.
+    pub opacity: [f32; 2],
+    /// Distance along the mark at the start and at the end [m] (the
+    /// streaks along it vary with it).
+    pub distance: [f32; 2],
 }
 
 /// Geometry that never moves (a track), uploaded once to GPU memory.

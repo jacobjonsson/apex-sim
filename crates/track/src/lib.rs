@@ -327,6 +327,12 @@ pub struct RenderVertex {
     /// The surface it belongs to (the terrain is grass), for the renderer
     /// to pick a material (roughness: paint is smoother than asphalt).
     pub material: Material,
+    /// Track coordinates: lateral offset from the centreline [m] (positive
+    /// left) and distance from the start/finish line [m], running to the
+    /// lap length on the last cross-section (so they interpolate across
+    /// it). Zero on the terrain.
+    pub offset: f64,
+    pub s: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -934,21 +940,25 @@ impl Track {
         out
     }
 
-    /// Geometry for the renderer: one quad per strip per cross-section
-    /// interval, flat-shaded with its material's colour, then the terrain.
+    /// Geometry for the renderer: [`Self::track_render_mesh`], then
+    /// [`Self::terrain_render_mesh`].
     pub fn render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
         let (mut vertices, mut indices) = self.track_render_mesh();
-        self.append_terrain_mesh(&mut vertices, &mut indices);
+        let (terrain, terrain_indices) = self.terrain_render_mesh();
+        let base = vertices.len() as u32;
+        vertices.extend(terrain);
+        indices.extend(terrain_indices.iter().map(|i| i + base));
         (vertices, indices)
     }
 
     /// The terrain grid cells that are not flat (the renderer's ground plane
     /// covers the rest), smooth-shaded. Vertices under the track mesh are
     /// pushed below it so the terrain never shows through the road.
-    fn append_terrain_mesh(&self, vertices: &mut Vec<RenderVertex>, indices: &mut Vec<u32>) {
+    pub fn terrain_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
         let (cols, rows, origin, cell) = self.terrain.grid();
         if cols < 2 || rows < 2 {
-            return;
+            return (vertices, indices);
         }
         // A fine (measured) grid is drawn at every k-th sample, ~4 m apart.
         let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
@@ -971,7 +981,14 @@ impl Track {
                             z = z.min(road) - TERRAIN_UNDER_TRACK;
                         }
                         let normal = self.terrain.normal(px, py);
-                        vertices.push(RenderVertex { position: Vec3::new(px, py, z), normal, color: TERRAIN_COLOR, material: Material::Grass });
+                        vertices.push(RenderVertex {
+                            position: Vec3::new(px, py, z),
+                            normal,
+                            color: TERRAIN_COLOR,
+                            material: Material::Grass,
+                            offset: 0.0,
+                            s: 0.0,
+                        });
                     }
                     index[k]
                 });
@@ -979,9 +996,12 @@ impl Track {
                 indices.extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
             }
         }
+        (vertices, indices)
     }
 
-    fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
+    /// The track surface: one quad per strip per cross-section interval,
+    /// flat-shaded with its material's colour.
+    pub fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
         let n = self.stations.len();
         let mut vertices = Vec::with_capacity(n * (RING - 1) * 4);
         let mut indices = Vec::with_capacity(n * (RING - 1) * 6);
@@ -990,14 +1010,19 @@ impl Track {
             for j in 0..RING - 1 {
                 let material = strip_material(j, self.kerbs[i], i == 0);
                 let color = strip_color(j, material, s);
-                let q = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j]
-                    .map(|k| self.nodes[k].position);
+                let k = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j];
+                let q = k.map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
                 // Wind every triangle counter-clockwise seen from above (the
                 // side its normal points to): the renderer culls the others.
                 let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
                 let base = vertices.len() as u32;
-                vertices.extend(q.iter().map(|&position| RenderVertex { position, normal, color, material }));
+                vertices.extend((0..4).map(|c| {
+                    let station = &self.stations[(i + usize::from(c >= 2)) % n];
+                    let d = q[c] - station.centre;
+                    let offset = d.x * station.left.x + d.y * station.left.y;
+                    RenderVertex { position: q[c], normal, color, material, offset, s: self.nodes[k[c]].s }
+                }));
                 indices.extend(order.map(|k| base + k));
             }
         }
@@ -1047,6 +1072,15 @@ impl Track {
             catmull_rom(z(-1), z(0), z(1), z(2), v)
         };
         (1.0 - u) * along(j) + u * along(j + 1)
+    }
+
+    /// Where the rendered track surface is under (x, y): the height of its
+    /// flat facet there (the render mesh, without the smoothing and fine
+    /// roughness the tires feel) and its material, picked as a wheel's
+    /// contact is (the highest surface not far above `p`). None off the
+    /// track mesh.
+    pub fn render_surface(&self, p: Vec3) -> Option<(f64, Material)> {
+        self.triangle_at(p).map(|(tri, _, z)| (z, tri.material))
     }
 
     fn triangle_at(&self, p: Vec3) -> Option<(&Triangle, [f64; 3], f64)> {
@@ -1539,6 +1573,43 @@ mod tests {
             }
             assert!(checked > 1000, "{checked}");
         }
+    }
+
+    /// Render vertices carry their track coordinates: the distance along
+    /// matches the nearest station's, running up to the lap length on the
+    /// last cross-section, and the offset puts the asphalt edges at the
+    /// half width.
+    #[test]
+    fn render_vertices_carry_track_coordinates() {
+        let t = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        let (v, _) = t.track_render_mesh();
+        for w in v.iter().step_by(7) {
+            let loc = t.locate(w.position, None);
+            let ds = (w.s - loc.s).abs().min((w.s - loc.s - t.length()).abs()).min((w.s - loc.s + t.length()).abs());
+            assert!(ds < 0.6, "s {} vs {}", w.s, loc.s);
+            assert!((w.offset - loc.offset).abs() < 0.3, "offset {} vs {} at s {}", w.offset, loc.offset, w.s);
+            assert!((-1e-9..=t.length() + 1e-9).contains(&w.s));
+        }
+        assert!(v.iter().any(|w| (w.s - t.length()).abs() < 1e-9), "the last cross-section runs to the lap length");
+        // The asphalt strip's edges sit at the half width either side.
+        let half = t.stations()[0].half_width;
+        let asphalt: Vec<_> = v.iter().filter(|w| w.material == Material::Line && w.s < 1e-9).collect();
+        assert!(asphalt.iter().any(|w| (w.offset - half).abs() < 0.2) && asphalt.iter().any(|w| (w.offset + half).abs() < 0.2), "{half}");
+    }
+
+    /// The rendered surface's height is the flat facet's, within the
+    /// roughness of what the tires feel.
+    #[test]
+    fn render_surface_follows_the_render_mesh() {
+        let t = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        for st in t.stations().iter().step_by(37) {
+            let p = st.centre + st.left * 1.3;
+            let (z, material) = t.render_surface(p + Vec3::new(0.0, 0.0, 1.0)).expect("on the track");
+            assert_eq!(material, Material::Asphalt);
+            let contact = t.contact(p + Vec3::new(0.0, 0.0, 1.0));
+            assert!((contact.point.z - z).abs() < 0.03, "{} vs {z}", contact.point.z);
+        }
+        assert!(t.render_surface(Vec3::new(1e5, 1e5, 0.0)).is_none());
     }
 
     #[test]

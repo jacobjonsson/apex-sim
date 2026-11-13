@@ -50,6 +50,11 @@ impl Plan {
         Self::on_line(line, def, pace_g, inset)
     }
 
+    /// The racing robot's plan ([`Autopilot::racing`] at its default pace).
+    pub fn racing(track: &Track, def: &CarDefinition) -> Self {
+        Self::new(track, def, Autopilot::RACING_PACE, RACING_MARGIN)
+    }
+
     /// The same speed planning on the centreline (for comparison).
     pub fn centreline(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
         let inset = track.edge_offset_range().1;

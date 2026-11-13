@@ -48,7 +48,10 @@
 //!                        steered; the cockpit with the steering wheel
 //!                        turned left and right, and posed at +-90 and
 //!                        180 deg (20-24 %); the car from the sun's side
-//!                        with its shadow beyond it (45 %)
+//!                        with its shadow beyond it (45 %). Replay: the
+//!                        car from behind and above just after each of the
+//!                        session's hardest slides (up to 6, with their
+//!                        skid marks in front of the camera)
 //!          --test-scene  the procedural mesh primitives on a plinth left
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
@@ -163,6 +166,8 @@ mod cockpit;
 #[cfg(windows)]
 mod scene;
 #[cfg(windows)]
+mod surface;
+#[cfg(windows)]
 mod sound;
 #[cfg(windows)]
 mod test_scene;
@@ -185,6 +190,7 @@ mod app {
     use crate::car_model::{CarMeshes, CarModel};
     use crate::cockpit::CockpitMeshes;
     use crate::scene::{self, CarShape, Snapshot};
+    use crate::surface;
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
@@ -1845,6 +1851,32 @@ mod app {
         Ok(())
     }
 
+    /// The `count` hardest slides of a session, at least `gap` s apart: (time
+    /// [s], peak tire friction power [W]), in time order. Plays the tape
+    /// through once, headless.
+    fn hardest_slides(tape: &Tape, venue: &Venue, count: usize, gap: f64) -> Vec<(f64, f64)> {
+        let mut pb = Playback::new(tape, venue);
+        let mut lines = Vec::new();
+        let mut power = Vec::new();
+        while pb.step(&mut lines) {
+            lines.clear();
+            power.push((pb.time(), pb.out.corners.iter().map(|c| c.wheel.slip_power).fold(0.0, f64::max)));
+        }
+        let mut order: Vec<usize> = (0..power.len()).collect();
+        order.sort_by(|&a, &b| power[b].1.total_cmp(&power[a].1));
+        let mut picked: Vec<(f64, f64)> = Vec::new();
+        for i in order {
+            if picked.len() == count || power[i].1 <= 0.0 {
+                break;
+            }
+            if picked.iter().all(|p| (p.0 - power[i].0).abs() >= gap) {
+                picked.push(power[i]);
+            }
+        }
+        picked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        picked
+    }
+
     /// `drive replay FILE`: a recorded session played into a fresh car,
     /// shown like the preview (or `headless`). No devices, no force
     /// feedback.
@@ -1852,6 +1884,7 @@ mod app {
         let tape = Tape::read(path)?;
         let h = &tape.header;
         let venue = Venue::from_replay(h, Path::new("data"))?;
+        let duration = tape.steps() as f64 * h.dt / speed.max(1e-3);
         println!(
             "replay {}: {} steps ({:.1} s) by {}, {} bytes",
             path.display(),
@@ -1893,6 +1926,25 @@ mod app {
             return Ok(());
         }
 
+        // Screenshots: the car from behind and above just after each of
+        // the hardest slides (at least 3 s apart), looking over its marks.
+        let shots: Vec<Shot> = match &display.shots {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                hardest_slides(&tape, &venue, 6, 3.0)
+                    .into_iter()
+                    .filter(|&(t, _)| t + 0.6 < duration * speed)
+                    .enumerate()
+                    .map(|(k, (t, power))| {
+                        let at = (t + 0.6) / speed.max(1e-3);
+                        println!("  shot {}: slide of {:.0} kW at {t:.1} s", k + 1, power / 1e3);
+                        let view = ShotView::Orbit { bearing: PI, distance: 9.0, height: 7.0, target: Vec3::ZERO };
+                        Shot { at, until: at, min_steer: 0.0, path: dir.join(format!("replay_slide_{}.png", k + 1)), view, wheel_left: false }
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
         let shared = Arc::new(Shared::default());
@@ -1948,7 +2000,7 @@ mod app {
                 Ok(())
             })?
         };
-        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &[]);
+        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let report = render_result?;
@@ -2106,15 +2158,30 @@ mod app {
                 None => format!("single screen, {:.0} deg vertical FOV", cfg.vertical_fov_deg),
             }
         );
+        let mut skid_marks = None;
+        let mut track_maps = None;
         let scenery = match &venue.track {
             Some(track) => {
                 for mesh in scene::track_meshes(track) {
                     renderer.add_static_mesh(&mesh)?;
                 }
+                // The ground and rubber maps take a while on a long track
+                // (the racing line): built alongside, laid when ready.
+                let (shared_track, def) = (Arc::clone(track), venue.def.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                thread::Builder::new().name("track maps".into()).spawn(move || {
+                    let built = Instant::now();
+                    let maps = surface::track_maps(&shared_track, &def);
+                    let _ = tx.send((maps, built.elapsed()));
+                })?;
+                track_maps = Some(rx);
+                let (front, rear) = (venue.def.front_tire.structure.tread_width, venue.def.rear_tire.structure.tread_width);
+                skid_marks = Some(surface::SkidMarks::new([front, front, rear, rear]));
                 scene::track_scenery(track)
             }
             None => scene::proving_ground(),
         };
+        let mut new_marks = Vec::new();
         let test_scene = if args.test_scene {
             Some(test_scene::TestScene::new(&mut renderer, test_scene::anchor(venue.track.as_deref()))?)
         } else {
@@ -2136,7 +2203,15 @@ mod app {
         'frames: loop {
             profile_frame!();
             profile_scope!("render frame");
-            if !window.pump() || console::stop_requested() || physics_thread.is_finished() {
+            if !window.pump() || console::stop_requested() {
+                break;
+            }
+            // When the run is over, any shot still waiting (its corner never
+            // came, or its deadline fell after the end: the render clock
+            // starts after the physics one) is taken before leaving.
+            let finished = physics_thread.is_finished();
+            let elapsed = start.elapsed().as_secs_f64();
+            if finished && pending_shot.is_none() && !(0..shots.len()).any(|i| !taken[i] && elapsed >= shots[i].at) {
                 break;
             }
             for key in window.take_keys() {
@@ -2169,7 +2244,20 @@ mod app {
                 profile_scope!("wait for swapchain");
                 renderer.wait_for_frame();
             }
+            if let Some(Ok(((ground, rubber), took))) = track_maps.as_ref().map(|rx: &std::sync::mpsc::Receiver<_>| rx.try_recv()) {
+                if let Some(map) = &ground {
+                    renderer.set_ground_map(map)?;
+                }
+                renderer.set_track_map(&rubber)?;
+                track_maps = None;
+                println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
+            }
             let snap = *shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")?;
+            if let (Some(marks), Some(track)) = (&mut skid_marks, &venue.track) {
+                new_marks.clear();
+                marks.update(track, &snap.wheels, &mut new_marks);
+                renderer.add_decals(&new_marks);
+            }
             let boxes = &scenery;
             let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
             meshes.clear();
@@ -2187,11 +2275,10 @@ mod app {
                 let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
                 hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
             }
-            let elapsed = start.elapsed().as_secs_f64();
             if pending_shot.is_none()
                 && let Some(i) = (0..shots.len()).find(|&i| {
                     let s = &shots[i];
-                    !taken[i] && elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until)
+                    !taken[i] && elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until || finished)
                 })
             {
                 renderer.request_screenshot();
@@ -2263,6 +2350,9 @@ mod app {
                 "gpu: {:.3} ms per frame: shadows {:.3}, scene {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
                 g.frame_ms, g.shadow_ms, g.scene_ms, g.ao_ms, g.post_ms, g.frames
             );
+        }
+        if renderer.decal_count() > 0 {
+            println!("skid marks: {} pieces", renderer.decal_count());
         }
         Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })
     }

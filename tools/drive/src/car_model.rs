@@ -840,7 +840,7 @@ mod tests {
     }
 
     fn wheel(travel: f64, camber: f64, steer: f64, spin: f64) -> WheelState {
-        WheelState { travel, camber, steer, spin, omega: 0.0 }
+        WheelState { travel, camber, steer, spin, ..WheelState::default() }
     }
 
     fn close(a: Vec3, b: Vec3, tol: f64) -> bool {

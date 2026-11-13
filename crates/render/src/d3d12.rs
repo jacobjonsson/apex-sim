@@ -3,7 +3,8 @@
 //! Frame:
 //! 1. the sun's shadow map: one depth-only pass per cascade (`shadow.rs`);
 //! 2. the 3D views (one, or one per physical screen), lit in HDR into a
-//!    multisampled RGBA16F target (alpha: each sample's share of sky light),
+//!    multisampled RGBA16F target (alpha: each sample's share of sky light):
+//!    the opaque geometry, then the decals (skid marks) blended over it,
 //!    then the sky behind them;
 //! 3. screen-space ambient occlusion from the depth buffer, per view;
 //! 4. composite into the back buffer: AO, exposure and tone mapping per
@@ -12,9 +13,10 @@
 
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
 use crate::sky::{ENV_MIPS, ENV_SIZE, EnvMap, SUN_ANGULAR_RADIUS, Sky, f16_bits};
+use crate::texture::{Layer, MACRO_TILE, SurfaceTextures, TextureArray};
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh, Vertex, box_world,
-    geometry, instance_world, invert, mesh_world, normal_scale, views,
+    CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    TrackMap, Vertex, box_world, geometry, instance_world, invert, mesh_world, normal_scale, views,
 };
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -46,6 +48,19 @@ const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 /// The sky's prefiltered cubemap.
 const ENV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+/// Surface textures: sRGB albedo (roughness in alpha), and the linear
+/// detail (normal xy, paint, cavity).
+const ALBEDO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+const DETAIL_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+/// The track map's rubber.
+const TRACK_MAP_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
+/// The ground map: normal xy, exposure, sky visibility.
+const GROUND_MAP_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+/// Largest 2D texture side Direct3D 12 guarantees.
+const MAX_TEXTURE_SIZE: usize = 16_384;
+/// Decals (skid marks) kept: the oldest are replaced beyond this. 4
+/// vertices each, so u16 indices reach them all.
+pub const MAX_DECALS: usize = 16_384;
 /// The scene's depth is typeless so the AO pass can read it as a float.
 const DEPTH_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
 const DEPTH_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
@@ -66,13 +81,17 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// exposure.
 const EXPOSURE: f32 = 1.8;
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
-/// AO (t0 .. t4).
-const SRV_COUNT: u32 = 5;
+/// AO, surface albedo and detail, track map, ground map (t0 .. t8).
+const SRV_COUNT: u32 = 9;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
 const SRV_DEPTH: usize = 3;
 const SRV_AO: usize = 4;
+const SRV_ALBEDO: usize = 5;
+const SRV_DETAIL: usize = 6;
+const SRV_TRACK_MAP: usize = 7;
+const SRV_GROUND_MAP: usize = 8;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
@@ -151,6 +170,8 @@ struct DrawConstants {
     /// 1 / scale^2 per object axis, for normals; w: clearcoat.
     normal_scale: [f32; 4],
     camera: [f32; 4],
+    /// x: the material's `Detail`.
+    surface: [f32; 4],
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
 // Root constants, a root CBV (2 DWORDs) and a descriptor table (1 DWORD).
@@ -166,6 +187,24 @@ struct FrameConstants {
     /// Shadows on, AO on, the environment's last mip, exposure.
     flags: [f32; 4],
     lighting: Lighting,
+    surfaces: SurfaceConstants,
+}
+
+/// What the shaders need to shade surface detail (`cbuffer Frame` from
+/// `tiles` on).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SurfaceConstants {
+    /// 1 / tile size per layer [1/m].
+    tiles: [f32; 4],
+    /// 1 / macro tile [1/m], ground map present, track map present.
+    detail_params: [f32; 4],
+    /// Mean linear albedo and roughness per layer.
+    layer_mean: [[f32; 4]; 4],
+    /// 1 / lap length, 1 / map width, map half width.
+    track_params: [f32; 4],
+    /// Camera xy minus the ground map's origin, 1 / its extent (per frame).
+    ground_params: [f32; 4],
 }
 
 /// The sun and sky as the shaders see them (fixed while the sky is).
@@ -203,6 +242,19 @@ struct ObjectConstants {
     base: [f32; 4],
     emissive: [f32; 4],
     normal_scale: [f32; 4],
+    surface: [f32; 4],
+}
+
+/// The shaders' number for a detail kind (`DETAIL_*` in shaders.hlsl).
+fn detail_id(detail: Detail) -> f32 {
+    match detail {
+        Detail::None => 0.0,
+        Detail::Asphalt => 1.0,
+        Detail::Line => 2.0,
+        Detail::Kerb => 3.0,
+        Detail::Grass => 4.0,
+        Detail::Terrain => 5.0,
+    }
 }
 
 impl ObjectConstants {
@@ -213,11 +265,115 @@ impl ObjectConstants {
             base: [b[0], b[1], b[2], material.roughness],
             emissive: [e[0], e[1], e[2], material.metallic],
             normal_scale: [n[0], n[1], n[2], material.clearcoat],
+            surface: [detail_id(material.detail), 0.0, 0.0, 0.0],
         }
     }
 
     fn with(&self, view_proj: Mat4, camera: [f32; 4]) -> DrawConstants {
-        DrawConstants { view_proj, world: self.world, base: self.base, emissive: self.emissive, normal_scale: self.normal_scale, camera }
+        DrawConstants {
+            view_proj,
+            world: self.world,
+            base: self.base,
+            emissive: self.emissive,
+            normal_scale: self.normal_scale,
+            camera,
+            surface: self.surface,
+        }
+    }
+}
+
+/// A decal vertex: position relative to the decals' origin, across (0..1)
+/// and along [m], opacity. Layout matches `VSDecalIn`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DecalVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    opacity: f32,
+}
+
+/// Decals (skid marks): a ring of quads on the CPU, copied into each frame
+/// slot's upload buffer as far as that slot has not seen them yet (so a
+/// frame in flight never has its vertices changed under it).
+#[derive(Debug)]
+struct Decals {
+    /// World position the vertices are relative to: the first decal's,
+    /// since the last clear.
+    origin: Option<Vec3>,
+    /// Up to `MAX_DECALS` quads; decal k lives at `k % MAX_DECALS`.
+    ring: Vec<[DecalVertex; 4]>,
+    /// Decals added since the last clear.
+    written: u64,
+    /// Per frame slot: how many of them its buffer holds.
+    synced: [u64; FRAME_COUNT],
+    buffers: Vec<ID3D12Resource>,
+    _indices: ID3D12Resource,
+    ibv: D3D12_INDEX_BUFFER_VIEW,
+    pso: ID3D12PipelineState,
+}
+
+impl Decals {
+    fn push(&mut self, decal: &Decal) {
+        let origin = *self.origin.get_or_insert(decal.corners[0]);
+        let p = |k: usize| {
+            let r = decal.corners[k] - origin;
+            [r.x as f32, r.y as f32, r.z as f32]
+        };
+        let (o, d) = (decal.opacity, decal.distance);
+        let quad = [
+            DecalVertex { pos: p(0), uv: [0.0, d[0]], opacity: o[0] },
+            DecalVertex { pos: p(1), uv: [1.0, d[0]], opacity: o[0] },
+            DecalVertex { pos: p(2), uv: [1.0, d[1]], opacity: o[1] },
+            DecalVertex { pos: p(3), uv: [0.0, d[1]], opacity: o[1] },
+        ];
+        let slot = (self.written % MAX_DECALS as u64) as usize;
+        if slot < self.ring.len() {
+            self.ring[slot] = quad;
+        } else {
+            self.ring.push(quad);
+        }
+        self.written += 1;
+    }
+
+    /// Decals there are to draw.
+    fn count(&self) -> u32 {
+        self.ring.len() as u32
+    }
+
+    /// Bring frame slot `idx`'s buffer up to date (its frame is done).
+    fn sync(&mut self, idx: usize) -> Result<()> {
+        let total = self.written;
+        let from = self.synced[idx].max(total.saturating_sub(MAX_DECALS as u64));
+        if from < total {
+            // SAFETY: the buffer holds MAX_DECALS quads and every slot
+            // written is below that; the GPU finished with this frame
+            // slot's buffer (its fence was waited on before this call).
+            unsafe {
+                let buffer = &self.buffers[idx];
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
+                if ptr.is_null() {
+                    return Err(Error::new(HRESULT(-1), "Map returned null"));
+                }
+                let quads = ptr as *mut [DecalVertex; 4];
+                for k in from..total {
+                    let slot = (k % MAX_DECALS as u64) as usize;
+                    *quads.add(slot) = self.ring[slot];
+                }
+                buffer.Unmap(0, None);
+            }
+        }
+        self.synced[idx] = total;
+        Ok(())
+    }
+
+    fn vbv(&self, idx: usize) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW {
+            // SAFETY: querying the address of a buffer we own.
+            BufferLocation: unsafe { self.buffers[idx].GetGPUVirtualAddress() },
+            SizeInBytes: (MAX_DECALS * 4 * size_of::<DecalVertex>()) as u32,
+            StrideInBytes: size_of::<DecalVertex>() as u32,
+        }
     }
 }
 
@@ -333,6 +489,15 @@ pub struct Renderer {
     /// constants that go with it.
     _env: Option<ID3D12Resource>,
     lighting: Lighting,
+    /// Surface textures (albedo and detail arrays), the track map and the
+    /// ground map (1-texel stand-ins until they are set).
+    _surface_textures: Vec<ID3D12Resource>,
+    _track_map: Option<ID3D12Resource>,
+    _ground_map: Option<ID3D12Resource>,
+    surfaces: SurfaceConstants,
+    /// The ground map's origin and extent [m], for its per-frame constants.
+    ground_map: Option<([f64; 2], [f64; 2])>,
+    decals: Decals,
     /// Per-frame constants, one 256-byte slot per frame in flight.
     frame_constants: ID3D12Resource,
     timer: Option<GpuTimer>,
@@ -424,7 +589,7 @@ impl Renderer {
             let compile = |entry, target| compile(entry, target, samples);
             let vs = compile(s!("vs_main"), s!("vs_5_1"))?;
             let layout = input_layout(false);
-            let scene_pso = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: false, cull: true };
+            let scene_pso = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: Blend::Opaque, cull: true };
             let ps_lit = compile(s!("ps_lit"), s!("ps_5_1"))?;
             let pso = |vs: &ID3DBlob, ps: &ID3DBlob, layout: &[D3D12_INPUT_ELEMENT_DESC], kind: Pso| {
                 create_pso(&device, &root_signature, vs, ps, layout, kind)
@@ -432,8 +597,14 @@ impl Renderer {
             let mesh_pso = pso(&vs, &ps_lit, &layout, scene_pso)?;
             let ground_pso = pso(&vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
             let colored_pso = pso(&compile(s!("vs_colored"), s!("vs_5_1"))?, &ps_lit, &input_layout(true), scene_pso)?;
+            let decal_pso = pso(
+                &compile(s!("vs_decal"), s!("vs_5_1"))?,
+                &compile(s!("ps_decal"), s!("ps_5_1"))?,
+                &decal_layout(),
+                Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..scene_pso },
+            )?;
             let fullscreen = compile(s!("vs_fullscreen"), s!("vs_5_1"))?;
-            let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: false, cull: false };
+            let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: Blend::Opaque, cull: false };
             let sky_pso = pso(&fullscreen, &compile(s!("ps_sky"), s!("ps_5_1"))?, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?;
             let ao_pso = pso(&fullscreen, &compile(s!("ps_ao"), s!("ps_5_1"))?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
             let composite_pso =
@@ -442,7 +613,7 @@ impl Renderer {
                 &compile(s!("vs_overlay"), s!("vs_5_1"))?,
                 &compile(s!("ps_overlay"), s!("ps_5_1"))?,
                 &overlay_layout(),
-                Pso { blend: true, ..full(RTV_FORMAT, 1, DepthMode::None) },
+                Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
             )?;
 
             let (vertices, indices) = geometry();
@@ -461,6 +632,25 @@ impl Renderer {
             let overlay_bytes = vec![0u8; MAX_OVERLAY_RECTS * 6 * size_of::<OverlayVertex>()];
             let overlay_buffers =
                 (0..FRAME_COUNT).map(|_| upload_buffer(&device, &overlay_bytes)).collect::<Result<Vec<_>>>()?;
+            let decal_bytes = vec![0u8; MAX_DECALS * 4 * size_of::<DecalVertex>()];
+            let decal_buffers = (0..FRAME_COUNT).map(|_| upload_buffer(&device, &decal_bytes)).collect::<Result<Vec<_>>>()?;
+            let decal_indices: Vec<u16> =
+                (0..MAX_DECALS as u16).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k)).collect();
+            let decal_index_buffer = upload_buffer(&device, as_bytes(&decal_indices))?;
+            let decals = Decals {
+                origin: None,
+                ring: Vec::new(),
+                written: 0,
+                synced: [0; FRAME_COUNT],
+                buffers: decal_buffers,
+                ibv: D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: decal_index_buffer.GetGPUVirtualAddress(),
+                    SizeInBytes: (decal_indices.len() * size_of::<u16>()) as u32,
+                    Format: DXGI_FORMAT_R16_UINT,
+                },
+                _indices: decal_index_buffer,
+                pso: decal_pso,
+            };
 
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let fence_event = CreateEventW(None, false, false, None)?;
@@ -512,6 +702,13 @@ impl Renderer {
             let timer = create_timer(&device, &queue).ok();
             let sky = Sky::default();
             let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
+            let textures = SurfaceTextures::shared();
+            let surfaces = SurfaceConstants {
+                tiles: Layer::ALL.map(|l| (1.0 / l.tile()) as f32),
+                detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, 0.0],
+                layer_mean: textures.means,
+                ..Default::default()
+            };
 
             let mut r = Self {
                 device,
@@ -542,6 +739,12 @@ impl Renderer {
                 _shadow_stand_in: shadow_stand_in,
                 _env: None,
                 lighting: Lighting::new(&sky, &env),
+                _surface_textures: Vec::new(),
+                _track_map: None,
+                _ground_map: None,
+                surfaces,
+                ground_map: None,
+                decals,
                 frame_constants,
                 timer,
                 static_meshes: Vec::new(),
@@ -562,6 +765,11 @@ impl Renderer {
                 frames: 0,
             };
             r.upload_environment(&env)?;
+            r.upload_surface_textures(textures)?;
+            // Until a track map and a ground map are set: no rubber, level
+            // open ground.
+            r._track_map = Some(r.upload_map(TRACK_MAP_FORMAT, 1, 1, &[0], SRV_TRACK_MAP)?);
+            r._ground_map = Some(r.upload_map(GROUND_MAP_FORMAT, 1, 1, &[128, 128, 128, 255], SRV_GROUND_MAP)?);
             r.create_size_dependent()?;
             Ok(r)
         }
@@ -608,44 +816,28 @@ impl Renderer {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * self.srv_size }
     }
 
-    /// Upload the prefiltered sky as a half-float cubemap with its mips and
-    /// point descriptor `SRV_ENV` at it. Blocks until the copy is done (a
-    /// load time call).
-    fn upload_environment(&mut self, env: &EnvMap) -> Result<()> {
-        let subresources = 6 * env.mips;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(env.size),
-            Height: env.size,
-            DepthOrArraySize: 6,
-            MipLevels: env.mips as u16,
-            Format: ENV_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources as usize];
+    /// A texture in GPU memory, readable by pixel shaders, filled from
+    /// tightly packed subresources (in Direct3D's order: every mip of the
+    /// first array slice, then the next slice's) of `texel_bytes` per texel.
+    /// Blocks until the copy is done (a load time call).
+    fn upload_texture(&mut self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
+        let count = subresources.len() as u32;
+        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
         let mut total = 0u64;
-        // SAFETY: the layout array holds `subresources` entries.
+        // SAFETY: the layout array holds `count` entries.
         unsafe {
-            self.device.GetCopyableFootprints(&desc, 0, subresources, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total));
+            self.device.GetCopyableFootprints(desc, 0, count, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total));
         }
         let mut bytes = vec![0u8; total as usize];
-        for (i, layout) in layouts.iter().enumerate() {
-            let texels = &env.texels[i];
+        for (layout, data) in layouts.iter().zip(subresources) {
             let fp = layout.Footprint;
-            let (w, h) = (fp.Width as usize, fp.Height as usize);
-            if texels.len() != w * h {
-                return Err(Error::new(HRESULT(-1), "environment mip has the wrong size"));
+            let row = fp.Width as usize * texel_bytes;
+            if data.len() != row * fp.Height as usize {
+                return Err(Error::new(HRESULT(-1), "texture subresource has the wrong size"));
             }
-            for y in 0..h {
-                let row = layout.Offset as usize + y * fp.RowPitch as usize;
-                for x in 0..w {
-                    let c = texels[y * w + x];
-                    let half = [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)];
-                    for (k, v) in half.iter().enumerate() {
-                        bytes[row + x * 8 + k * 2..][..2].copy_from_slice(&v.to_le_bytes());
-                    }
-                }
+            for (y, src) in data.chunks_exact(row).enumerate() {
+                let at = layout.Offset as usize + y * fp.RowPitch as usize;
+                bytes[at..at + row].copy_from_slice(src);
             }
         }
         let staging = upload_buffer(&self.device, &bytes)?;
@@ -656,7 +848,7 @@ impl Renderer {
         unsafe {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let mut texture: Option<ID3D12Resource> = None;
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)?;
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)?;
             let texture = texture.ok_or_else(Error::empty)?;
             let alloc = &self.allocators[0];
             alloc.Reset()?;
@@ -678,18 +870,168 @@ impl Renderer {
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.wait_idle()?;
+            Ok(texture)
+        }
+    }
+
+    /// Upload the prefiltered sky as a half-float cubemap with its mips and
+    /// point descriptor `SRV_ENV` at it.
+    fn upload_environment(&mut self, env: &EnvMap) -> Result<()> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(env.size),
+            Height: env.size,
+            DepthOrArraySize: 6,
+            MipLevels: env.mips as u16,
+            Format: ENV_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let packed: Vec<Vec<u8>> = env
+            .texels
+            .iter()
+            .map(|texels| {
+                texels
+                    .iter()
+                    .flat_map(|c| [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)])
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            })
+            .collect();
+        let subresources: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
+        let texture = self.upload_texture(&desc, &subresources, 8)?;
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: ENV_FORMAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: env.mips, ResourceMinLODClamp: 0.0 },
+            },
+        };
+        // SAFETY: a descriptor write into a heap we own (no frame in flight
+        // reads it: `upload_texture` waited for the GPU).
+        unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_ENV)) };
+        self._env = Some(texture);
+        Ok(())
+    }
+
+    /// Upload the surface textures (`texture.rs`) as two texture arrays with
+    /// their mips: albedo (`SRV_ALBEDO`) and detail (`SRV_DETAIL`).
+    fn upload_surface_textures(&mut self, textures: &SurfaceTextures) -> Result<()> {
+        for (array, format, slot) in [(&textures.albedo, ALBEDO_FORMAT, SRV_ALBEDO), (&textures.detail, DETAIL_FORMAT, SRV_DETAIL)] {
+            let texture = self.upload_array(array, format)?;
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: ENV_FORMAT,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: env.mips, ResourceMinLODClamp: 0.0 },
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MipLevels: array.mips() as u32,
+                        ArraySize: array.layers.len() as u32,
+                        ..Default::default()
+                    },
                 },
             };
-            self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_ENV));
-            self._env = Some(texture);
+            // SAFETY: as in `upload_environment`.
+            unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(slot)) };
+            self._surface_textures.push(texture);
         }
         Ok(())
+    }
+
+    fn upload_array(&mut self, array: &TextureArray, format: DXGI_FORMAT) -> Result<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: array.size as u64,
+            Height: array.size as u32,
+            DepthOrArraySize: array.layers.len() as u16,
+            MipLevels: array.mips() as u16,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let subresources: Vec<&[u8]> = array.layers.iter().flatten().map(|mip| as_bytes(mip)).collect();
+        self.upload_texture(&desc, &subresources, 4)
+    }
+
+    /// A single-mip 2D texture (`columns` x `rows`, row by row) behind
+    /// shader-visible descriptor `slot`.
+    fn upload_map(&mut self, format: DXGI_FORMAT, columns: usize, rows: usize, bytes: &[u8], slot: usize) -> Result<ID3D12Resource> {
+        if columns == 0 || rows == 0 || columns > MAX_TEXTURE_SIZE || rows > MAX_TEXTURE_SIZE {
+            return Err(Error::new(HRESULT(-1), format!("map of {columns} x {rows} texels: each side must be 1 .. {MAX_TEXTURE_SIZE}")));
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: columns as u64,
+            Height: rows as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let texel_bytes = bytes.len() / (columns * rows);
+        if texel_bytes == 0 || bytes.len() != texel_bytes * columns * rows {
+            return Err(Error::new(HRESULT(-1), "map data does not match its size"));
+        }
+        let texture = self.upload_texture(&desc, &[bytes], texel_bytes)?;
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: as in `upload_environment`.
+        unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(slot)) };
+        Ok(texture)
+    }
+
+    /// Lay a track map along the track: surfaces with asphalt, line or kerb
+    /// detail show its rubber at their track coordinates (vertex uv).
+    /// Replaces any earlier one. Blocks until the upload is done.
+    pub fn set_track_map(&mut self, map: &TrackMap) -> Result<()> {
+        if map.rubber.len() != map.columns * map.rows || map.length <= 0.0 || map.half_width <= 0.0 {
+            return Err(Error::new(HRESULT(-1), "track map: rubber must hold columns x rows texels over a positive length and width"));
+        }
+        let texture = self.upload_map(TRACK_MAP_FORMAT, map.columns, map.rows, &map.rubber, SRV_TRACK_MAP)?;
+        self._track_map = Some(texture);
+        self.surfaces.detail_params[2] = 1.0;
+        self.surfaces.track_params = [(1.0 / map.length) as f32, (0.5 / map.half_width) as f32, map.half_width as f32, 0.0];
+        Ok(())
+    }
+
+    /// Set the ground map the terrain (`Detail::Terrain`) is shaded with.
+    /// Replaces any earlier one. Blocks until the upload is done.
+    pub fn set_ground_map(&mut self, map: &GroundMap) -> Result<()> {
+        if map.texels.len() != map.columns * map.rows || map.cell <= 0.0 {
+            return Err(Error::new(HRESULT(-1), "ground map: texels must hold columns x rows, cell > 0"));
+        }
+        let texture = self.upload_map(GROUND_MAP_FORMAT, map.columns, map.rows, as_bytes(&map.texels), SRV_GROUND_MAP)?;
+        self._ground_map = Some(texture);
+        self.surfaces.detail_params[1] = 1.0;
+        self.ground_map = Some((map.origin, [map.columns as f64 * map.cell, map.rows as f64 * map.cell]));
+        Ok(())
+    }
+
+    /// Add decals (skid marks); they are drawn every frame from the next
+    /// one on. Beyond [`MAX_DECALS`] the oldest give way.
+    pub fn add_decals(&mut self, decals: &[Decal]) {
+        for d in decals {
+            self.decals.push(d);
+        }
+    }
+
+    /// Remove every decal (a new session).
+    pub fn clear_decals(&mut self) {
+        self.decals.ring.clear();
+        self.decals.written = 0;
+        self.decals.synced = [0; FRAME_COUNT];
+        self.decals.origin = None;
+    }
+
+    /// Decals drawn each frame.
+    pub fn decal_count(&self) -> usize {
+        self.decals.ring.len()
     }
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
@@ -856,14 +1198,21 @@ impl Renderer {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * size }
     }
 
-    /// This frame slot's constants: the shadow cascades, the sun and sky.
-    fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES]) -> Result<()> {
+    /// This frame slot's constants: the shadow cascades, the sun and sky,
+    /// the surface detail (the ground map relative to the camera).
+    fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES], camera: Vec3) -> Result<()> {
         let on = |b: bool| if b { 1.0 } else { 0.0 };
+        let mut surfaces = self.surfaces;
+        if let Some((origin, extent)) = self.ground_map {
+            surfaces.ground_params =
+                [(camera.x - origin[0]) as f32, (camera.y - origin[1]) as f32, (1.0 / extent[0]) as f32, (1.0 / extent[1]) as f32];
+        }
         let c = FrameConstants {
             shadow_proj: cascades.map(|c| c.view_proj),
             shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / SHADOW_MAP_SIZE as f32, 0.0]),
             flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, EXPOSURE],
             lighting: self.lighting,
+            surfaces,
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
@@ -1121,7 +1470,8 @@ impl Renderer {
             self.collect_gpu_times(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
             let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position);
-            self.write_frame_constants(idx, &cascades)?;
+            self.write_frame_constants(idx, &cascades, scene.camera.position)?;
+            self.decals.sync(idx)?;
 
             let alloc = &self.allocators[idx];
             alloc.Reset()?;
@@ -1150,7 +1500,10 @@ impl Renderer {
 
             let cam = scene.camera;
             let paved = if scene.paved_ground { 1.0 } else { 0.0 };
-            let camera = [cam.position.x.rem_euclid(100.0) as f32, cam.position.y.rem_euclid(100.0) as f32, cam.position.z as f32, paved];
+            // Modulo 1000 m: every pattern the shaders draw from world
+            // coordinates repeats over a divisor of 200 m, so nothing
+            // jumps when this wraps.
+            let camera = [cam.position.x.rem_euclid(1000.0) as f32, cam.position.y.rem_euclid(1000.0) as f32, cam.position.z as f32, paved];
             let draw = |c: &DrawConstants, index_count: u32, first_index: u32, base_vertex: i32| {
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, c as *const DrawConstants as *const c_void, 0);
                 list.DrawIndexedInstanced(index_count, 1, first_index, base_vertex, 0);
@@ -1184,6 +1537,12 @@ impl Renderer {
                     (&m.gpu, c, m.origin + m.gpu.center, m.gpu.radius)
                 })
                 .collect();
+            let decal_count = self.decals.count();
+            let decal_constants = self
+                .decals
+                .origin
+                .map(|o| ObjectConstants::new(mesh_world(o, cam.position), &Material::default(), [1.0; 4]));
+            let decal_vbv = self.decals.vbv(idx);
             let instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = scene
                 .meshes
                 .iter()
@@ -1259,6 +1618,7 @@ impl Renderer {
                     emissive: [0.0; 4],
                     normal_scale: [0.0; 4],
                     camera,
+                    surface: [0.0; 4],
                 };
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &c as *const DrawConstants as *const c_void, 0);
                 list.DrawInstanced(3, 1, 0, 0);
@@ -1268,9 +1628,9 @@ impl Renderer {
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
 
-                list.SetPipelineState(&self.ground_pso);
-                draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
-
+                // Near to far, so the depth test spares the shading of what
+                // is hidden: the car, the scenery, the track and terrain,
+                // then the ground under it all.
                 list.SetPipelineState(&self.mesh_pso);
                 for (b, _, _) in &boxes {
                     draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
@@ -1281,7 +1641,7 @@ impl Renderer {
                     // Buffers are bound only when the mesh changes, so the
                     // same mesh drawn many times in a row binds once.
                     let mut bound: Option<*const GpuMesh> = None;
-                    for (m, c, _, _) in statics.iter().chain(&instances) {
+                    for (m, c, _, _) in instances.iter().chain(&statics) {
                         let id = *m as *const GpuMesh;
                         if bound != Some(id) {
                             list.IASetVertexBuffers(0, Some(&[m.vbv]));
@@ -1290,6 +1650,22 @@ impl Renderer {
                         }
                         draw(&c.with(view_proj, camera), m.index_count, 0, 0);
                     }
+                }
+
+                list.SetPipelineState(&self.ground_pso);
+                list.IASetVertexBuffers(0, Some(&[self.vbv]));
+                list.IASetIndexBuffer(Some(&self.ibv));
+                draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
+
+                // Skid marks over the surfaces (tested against their
+                // depth, not written).
+                if let Some(c) = &decal_constants
+                    && decal_count > 0
+                {
+                    list.SetPipelineState(&self.decals.pso);
+                    list.IASetVertexBuffers(0, Some(&[decal_vbv]));
+                    list.IASetIndexBuffer(Some(&self.decals.ibv));
+                    draw(&c.with(view_proj, camera), decal_count * 6, 0, 0);
                 }
 
                 // The sky last, only where nothing was drawn (depth test).
@@ -1342,6 +1718,7 @@ impl Renderer {
                 emissive: [0.0; 4],
                 normal_scale: [0.0; 4],
                 camera,
+                surface: [0.0; 4],
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
@@ -1630,9 +2007,11 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 }
 
 /// Root signature: per-draw constants (b0), the per-frame constant buffer
-/// (b1), a table of textures (t0 .. t4: shadow map, environment, HDR
-/// target, depth, AO), the shadow map's comparison sampler (s0) and a
-/// trilinear clamp sampler for the environment (s1).
+/// (b1), a table of textures (t0 .. t8: shadow map, environment, HDR
+/// target, depth, AO, surface albedo and detail, track map, ground map),
+/// the shadow map's comparison sampler (s0), a trilinear clamp sampler for
+/// the environment and the ground map (s1) and a 16x anisotropic wrapping
+/// one for the surface textures and the track map (s2).
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -1683,7 +2062,16 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ShaderRegister: 1,
         ..shadow_sampler
     };
-    let samplers = [shadow_sampler, linear];
+    let aniso = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_ANISOTROPIC,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        MaxAnisotropy: 16,
+        ShaderRegister: 2,
+        ..linear
+    };
+    let samplers = [shadow_sampler, linear, aniso];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
@@ -1753,14 +2141,25 @@ fn element(name: PCSTR, format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT
     }
 }
 
-/// Vertex layout: position and normal, plus a colour for static meshes.
+/// Vertex layout: position and normal, plus a colour and texture
+/// coordinates for meshes (`MeshVertex`).
 fn input_layout(colored: bool) -> Vec<D3D12_INPUT_ELEMENT_DESC> {
     let f3 = DXGI_FORMAT_R32G32B32_FLOAT;
     let mut layout = vec![element(s!("POSITION"), f3, 0), element(s!("NORMAL"), f3, 12)];
     if colored {
         layout.push(element(s!("COLOR"), f3, 24));
+        layout.push(element(s!("TEXCOORD"), DXGI_FORMAT_R32G32_FLOAT, 36));
     }
     layout
+}
+
+/// Decal vertex layout (`DecalVertex`).
+fn decal_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
+    vec![
+        element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0),
+        element(s!("TEXCOORD"), DXGI_FORMAT_R32G32_FLOAT, 12),
+        element(s!("OPACITY"), DXGI_FORMAT_R32_FLOAT, 20),
+    ]
 }
 
 /// Overlay vertex layout: clip-space xy and RGBA.
@@ -1781,6 +2180,20 @@ enum DepthMode {
     /// Drawn at depth 0 (infinitely far) only where nothing else was: the
     /// sky. Tested, not written.
     Behind,
+    /// Tested, not written: decals on the surfaces drawn before them.
+    Test,
+}
+
+/// How a pipeline writes its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blend {
+    /// The output replaces what was there.
+    Opaque,
+    /// Alpha blended, alpha too (the overlay).
+    Overlay,
+    /// Alpha blended colour; the target's alpha (the scene's sky-light
+    /// share) kept as it is.
+    Decal,
 }
 
 /// What differs between the pipelines.
@@ -1789,8 +2202,7 @@ struct Pso {
     rtv: DXGI_FORMAT,
     samples: u32,
     depth: DepthMode,
-    /// Alpha blending (the overlay); otherwise the output replaces.
-    blend: bool,
+    blend: Blend,
     /// Back faces culled (the 3D geometry).
     cull: bool,
 }
@@ -1803,19 +2215,23 @@ fn create_pso(
     layout: &[D3D12_INPUT_ELEMENT_DESC],
     kind: Pso,
 ) -> Result<ID3D12PipelineState> {
-    let overlay = kind.blend;
+    let blended = kind.blend != Blend::Opaque;
     let mut blend = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
     blend[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: overlay.into(),
+        BlendEnable: blended.into(),
         LogicOpEnable: false.into(),
-        SrcBlend: if overlay { D3D12_BLEND_SRC_ALPHA } else { D3D12_BLEND_ONE },
-        DestBlend: if overlay { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
+        SrcBlend: if blended { D3D12_BLEND_SRC_ALPHA } else { D3D12_BLEND_ONE },
+        DestBlend: if blended { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
         BlendOp: D3D12_BLEND_OP_ADD,
         SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: if overlay { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
+        DestBlendAlpha: if blended { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO },
         BlendOpAlpha: D3D12_BLEND_OP_ADD,
         LogicOp: D3D12_LOGIC_OP_NOOP,
-        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        RenderTargetWriteMask: if kind.blend == Blend::Decal {
+            (D3D12_COLOR_WRITE_ENABLE_RED.0 | D3D12_COLOR_WRITE_ENABLE_GREEN.0 | D3D12_COLOR_WRITE_ENABLE_BLUE.0) as u8
+        } else {
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8
+        },
     };
     // SAFETY: bytecode blobs and the layout array outlive the call. The root
     // signature is copied without AddRef into a ManuallyDrop: balanced.
@@ -1843,8 +2259,13 @@ fn create_pso(
                 DepthEnable: (kind.depth != DepthMode::None).into(),
                 DepthWriteMask: if kind.depth == DepthMode::Write { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
                 // Reverse-Z: nearer is greater; the sky at 0 passes only
-                // where the clear value (0) is left.
-                DepthFunc: if kind.depth == DepthMode::Behind { D3D12_COMPARISON_FUNC_GREATER_EQUAL } else { D3D12_COMPARISON_FUNC_GREATER },
+                // where the clear value (0) is left; decals lie on (just
+                // above) what they mark.
+                DepthFunc: if matches!(kind.depth, DepthMode::Behind | DepthMode::Test) {
+                    D3D12_COMPARISON_FUNC_GREATER_EQUAL
+                } else {
+                    D3D12_COMPARISON_FUNC_GREATER
+                },
                 ..Default::default()
             },
             InputLayout: D3D12_INPUT_LAYOUT_DESC {

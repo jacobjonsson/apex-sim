@@ -10,6 +10,13 @@
 // screen-space AO from the depth buffer, and a composite pass that applies
 // it, tone maps every sample and averages them into the back buffer. The
 // HUD is drawn after that, untouched by exposure or tone mapping.
+//
+// Track surfaces get procedural detail (texture.rs): texture arrays mapped
+// from above in world coordinates (camera.xy is the camera's position
+// modulo 1000 m, and every tile divides 200 m, so the patterns stay put as
+// it wraps), the rubber of the track map (looked up by the vertex's track
+// coordinates) and, for the terrain, the ground map. Skid marks are decals
+// blended over the surface after the opaque geometry.
 
 #ifndef MSAA_SAMPLES
 #define MSAA_SAMPLES 1
@@ -22,7 +29,8 @@ cbuffer Draw : register(b0)
     float4 base;                  // material: albedo (linear RGB), w: roughness; full-screen passes: viewport x, y, width, height [px]
     float4 emissive;              // material: emitted radiance (linear RGB), w: metallic
     float4 normal_scale;          // xyz: 1 / scale^2 (normals: inverse transpose), w: clearcoat
-    float4 camera;                // xy: camera world xy mod 100 m, z: camera height, w: 1 = paved ground
+    float4 camera;                // xy: camera world xy mod 1000 m, z: camera height, w: 1 = paved ground
+    float4 surface;               // x: the material's detail (`Detail` in lib.rs)
 };
 
 // Per frame, shared by every draw and view: the sun, its shadow map
@@ -36,6 +44,11 @@ cbuffer Frame : register(b1)
     float4 sun_light;                  // rgb: the sun's irradiance at normal incidence
     float4 sun_disc;                   // rgb: radiance of the disc, w: cos of its angular radius
     float4 sh[9];                      // sky irradiance / pi, order-2 spherical harmonics (rgb)
+    float4 tiles;                      // 1 / tile size [1/m]: asphalt, concrete, grass, soil
+    float4 detail_params;              // x: 1 / macro noise tile [1/m], y: 1 = ground map, z: 1 = track map
+    float4 layer_mean[4];              // per layer: mean linear albedo (rgb), roughness (a)
+    float4 track_params;               // x: 1 / lap length, y: 1 / map width, z: map half width [m]
+    float4 ground_params;              // xy: camera xy minus the ground map's origin [m], zw: 1 / its extent [1/m]
 };
 
 Texture2DArray<float> shadow_map : register(t0);
@@ -52,8 +65,13 @@ Texture2D<float> depth_tex : register(t3);
 #define LOAD_DEPTH(p) depth_tex.Load(int3(p, 0))
 #endif
 Texture2D<float2> ao_tex : register(t4); // x: ambient occlusion, y: view depth [m]
+Texture2DArray<float4> albedo_tex : register(t5); // per layer: sRGB albedo, roughness
+Texture2DArray<float4> detail_tex : register(t6); // per layer: normal xy, paint, cavity; layer 4: macro noise
+Texture2D<float> track_tex : register(t7);        // rubber: x along the lap, y across
+Texture2D<float4> ground_tex : register(t8);      // normal xy, exposure, sky visibility
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
+SamplerState aniso_wrap : register(s2);
 
 static const float PI = 3.14159265;
 // Car paint's lacquer: a smooth dielectric layer over the base.
@@ -64,6 +82,20 @@ static const float FOG_DISTANCE = 1500.0;
 // Largest shaded value: GGX at roughness 0.03 lit by the sun peaks past
 // half-float range, which would store infinity and tone map to NaN.
 static const float MAX_RADIANCE = 60000.0;
+
+// Detail kinds (`Detail` in lib.rs).
+static const uint DETAIL_NONE = 0;
+static const uint DETAIL_ASPHALT = 1;
+static const uint DETAIL_LINE = 2;
+static const uint DETAIL_KERB = 3;
+static const uint DETAIL_GRASS = 4;
+static const uint DETAIL_TERRAIN = 5;
+// Texture array layers (`Layer` in texture.rs).
+static const uint LAYER_ASPHALT = 0;
+static const uint LAYER_CONCRETE = 1;
+static const uint LAYER_GRASS = 2;
+static const uint LAYER_SOIL = 3;
+static const uint LAYER_MACRO = 4;
 
 struct VSIn
 {
@@ -77,6 +109,7 @@ struct PSIn
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float3 col : TEXCOORD2;
+    float2 uv : TEXCOORD3;
 };
 
 // Boxes and the ground quad: no vertex colour.
@@ -88,16 +121,19 @@ PSIn vs_main(VSIn i)
     o.pos = mul(view_proj, w);
     o.nrm = mul((float3x3)world, i.nrm * normal_scale.xyz);
     o.col = float3(1.0, 1.0, 1.0);
+    o.uv = float2(0.0, 0.0);
     return o;
 }
 
 // Static and dynamic meshes carry a colour per vertex (white unless set),
-// which multiplies the material's.
+// which multiplies the material's, and texture coordinates (track
+// surfaces: their track coordinates).
 struct VSColoredIn
 {
     float3 pos : POSITION;
     float3 nrm : NORMAL;
     float3 col : COLOR;
+    float2 uv : TEXCOORD;
 };
 
 PSIn vs_colored(VSColoredIn i)
@@ -108,6 +144,7 @@ PSIn vs_colored(VSColoredIn i)
     o.pos = mul(view_proj, w);
     o.nrm = mul((float3x3)world, i.nrm * normal_scale.xyz);
     o.col = i.col;
+    o.uv = i.uv;
     return o;
 }
 
@@ -236,19 +273,23 @@ float3 fresnel(float3 f0, float c)
 // Schlick Fresnel; Lambert diffuse taking what the specular does not
 // reflect) and by the sky (irradiance harmonics for diffuse, the
 // prefiltered environment for specular), with an optional clearcoat. Then
-// the haze. Returns the radiance and, in w, the share of it that is sky
-// light (for ambient occlusion).
-float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 nrm)
+// the haze. `ng` is the geometry's normal (shadows, horizon), `ns` the
+// shading normal (detail normals; the same without), `occlusion` how much
+// of the sky light reaches the point (cavities, hollows). Returns the
+// radiance and, in w, the share of it that is sky light (for ambient
+// occlusion).
+float4 shade_detailed(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 ng, float3 ns, float occlusion)
 {
-    float3 ng = normalize(nrm);
     float distance = length(wpos);
     float3 v = -wpos / max(distance, 1e-6);
     float3 l = sun_dir.xyz;
-    // The shadow scales only the sun's light.
-    float sun = dot(ng, l) > 0.0 ? sun_visibility(wpos, ng) : 1.0;
+    // The shadow scales only the sun's light; a detail normal cannot light
+    // a face the geometry turns from the sun.
+    float facing = dot(ng, l) > 0.0 ? 1.0 : 0.0;
+    float sun = facing > 0.0 ? sun_visibility(wpos, ng) : 1.0;
     // A smooth normal turned away from the eye (along a silhouette) is
     // bent back to face it for the specular, or the reflection flips.
-    float3 n = normalize(ng + v * (saturate(-dot(ng, v)) + 1e-3));
+    float3 n = normalize(ns + v * (saturate(-dot(ns, v)) + 1e-3));
     float ndv = max(dot(n, v), 1e-4);
     roughness = clamp(roughness, 0.03, 1.0);
     float a = roughness * roughness;
@@ -261,7 +302,7 @@ float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, fl
     float ndh = saturate(dot(n, h));
     float vdh = saturate(dot(v, h));
     float3 f = fresnel(f0, vdh);
-    float3 brdf = diffuse / PI * (1.0 - f) * saturate(dot(ng, l)) + ggx_d(ndh, a) * smith_v(ndv, ndl, a) * f * ndl;
+    float3 brdf = (diffuse / PI * (1.0 - f) * saturate(dot(ns, l)) + ggx_d(ndh, a) * smith_v(ndv, ndl, a) * f * ndl) * facing;
     float3 direct = brdf * sun_light.rgb * sun;
 
     // Sky. Reflections that point into the surface (bent normals, detail
@@ -272,13 +313,13 @@ float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, fl
     horizon *= horizon;
     float2 ab = env_brdf(roughness, ndv);
     float3 spec = f0 * ab.x + ab.y;
-    float3 ambient = diffuse * sky_diffuse(ng) * (1.0 - spec) + sky_specular(r, roughness) * spec * horizon;
+    float3 ambient = (diffuse * sky_diffuse(ns) * (1.0 - spec) + sky_specular(r, roughness) * spec * horizon) * occlusion;
 
     if (clearcoat > 0.0)
     {
         float ac = CLEARCOAT_ROUGHNESS * CLEARCOAT_ROUGHNESS;
         float fc = clearcoat * fresnel(float3(0.04, 0.04, 0.04), vdh).x;
-        float coat = ggx_d(ndh, ac) * smith_v(ndv, ndl, ac) * fc * ndl;
+        float coat = ggx_d(ndh, ac) * smith_v(ndv, ndl, ac) * fc * ndl * facing;
         direct = direct * (1.0 - fc) + coat * sun_light.rgb * sun;
         float fca = clearcoat * fresnel(float3(0.04, 0.04, 0.04), ndv).x;
         ambient = ambient * (1.0 - fca) + sky_specular(r, CLEARCOAT_ROUGHNESS) * fca * horizon;
@@ -290,8 +331,248 @@ float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, fl
     return float4(c, share);
 }
 
+float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    return shade_detailed(albedo, roughness, metallic, clearcoat, emitted, wpos, ng, ng, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Procedural surface detail (texture.rs).
+
+// One layer's texel: linear albedo, roughness, the detail normal's x and y
+// (world x/y, z up), paint coverage, cavity.
+struct Texel
+{
+    float3 albedo;
+    float roughness;
+    float2 nxy;
+    float paint;
+    float cavity;
+};
+
+// Explicit gradients, so a layer can be fetched inside a branch (only
+// where it is needed).
+Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
+{
+    float4 a = albedo_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
+    float4 d = detail_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
+    Texel t;
+    t.albedo = a.rgb;
+    t.roughness = a.a;
+    t.nxy = d.xy * 2.0 - 1.0;
+    t.paint = d.z;
+    t.cavity = d.w;
+    return t;
+}
+
+Texel mix_texel(Texel a, Texel b, float w)
+{
+    Texel t;
+    t.albedo = lerp(a.albedo, b.albedo, w);
+    t.roughness = lerp(a.roughness, b.roughness, w);
+    t.nxy = lerp(a.nxy, b.nxy, w);
+    t.paint = lerp(a.paint, b.paint, w);
+    t.cavity = lerp(a.cavity, b.cavity, w);
+    return t;
+}
+
+// World xy [m] of a camera-relative point (modulo 1000 m).
+float2 world_xy(float3 wpos)
+{
+    return wpos.xy + camera.xy;
+}
+
+// Rotation by the 3-4-5 triangle's angle (cos 0.8, sin 0.6): a shift of
+// 1000 m in x or y moves the rotated coordinates by whole multiples of
+// 200 m, so rotated patterns survive the wrap too.
+float2 rotate345(float2 p)
+{
+    return float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y);
+}
+
+float2 unrotate345(float2 p)
+{
+    return float2(0.8 * p.x + 0.6 * p.y, -0.6 * p.x + 0.8 * p.y);
+}
+
+// The four macro noises at world point p, 0..1.
+float4 macro_noise(float2 p)
+{
+    return detail_tex.Sample(aniso_wrap, float3(p * detail_params.x, LAYER_MACRO));
+}
+
+// World point and its screen-space gradients.
+struct Footprint
+{
+    float2 p;
+    float2 dx;
+    float2 dy;
+};
+
+// A layer at world point f.p without visible repetition: the tile as it
+// is, or turned (3-4-5) and shifted, chosen between by a large-scale noise
+// (`select`, 0..1) with a soft seam where both are fetched. `tile_scale`
+// < 1 stretches the tile.
+Texel layer_at(uint layer, Footprint f, float select, float tile_scale)
+{
+    float inv = tiles[layer] * tile_scale;
+    float w = smoothstep(0.42, 0.58, select);
+    Texel t = (Texel)0;
+    [branch] if (w < 0.999)
+        t = fetch_layer(layer, f.p * inv, f.dx * inv, f.dy * inv);
+    [branch] if (w > 0.001)
+    {
+        Texel b = fetch_layer(layer, rotate345(f.p) * inv + float2(0.37, 0.71), rotate345(f.dx) * inv, rotate345(f.dy) * inv);
+        b.nxy = unrotate345(b.nxy);
+        if (w < 0.999)
+            t = mix_texel(t, b, w);
+        else
+            t = b;
+    }
+    return t;
+}
+
+// The detail normal (x, y in world x/y, z up) on a surface with normal ng:
+// tilted into the surface's frame, scaled by `strength`.
+float3 detail_normal(float3 ng, float2 nxy, float strength)
+{
+    nxy *= strength;
+    float3 t = normalize(float3(1.0, 0.0, 0.0) - ng * ng.x);
+    float3 b = cross(ng, t);
+    float z = sqrt(saturate(1.0 - dot(nxy, nxy)));
+    return normalize(t * nxy.x + b * nxy.y + ng * z);
+}
+
+// Rubber laid at track coordinates (offset, distance), 0..1.
+float rubber_at(float2 track)
+{
+    if (detail_params.z < 0.5)
+        return 0.0;
+    float2 uv = float2(track.y * track_params.x, (track.x + track_params.z) * track_params.y);
+    return track_tex.Sample(aniso_wrap, uv);
+}
+
+// Asphalt about colour `tone` with roughness about `roughness`: the
+// aggregate, patches of older and newer surface, and the rubber.
+Texel asphalt(Footprint f, float2 track, float3 tone, float roughness, float4 m)
+{
+    Texel t = layer_at(LAYER_ASPHALT, f, m.x, 1.0);
+    float4 mean = layer_mean[LAYER_ASPHALT];
+    t.albedo = tone * t.albedo / mean.rgb * lerp(0.85, 1.15, m.y);
+    t.roughness = roughness * t.roughness / mean.a;
+    // The racing line: rubber darkens the surface and fills its texture a
+    // little, so it is smoother.
+    float r = rubber_at(track);
+    t.albedo *= lerp(1.0, 0.62, r);
+    t.roughness *= lerp(1.0, 0.82, r);
+    t.nxy *= lerp(1.0, 0.6, r);
+    return t;
+}
+
+// Shade a surface with procedural detail `kind`. `col` is the vertex
+// colour times the material's, `track` the vertex's track coordinates.
+float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    Footprint f;
+    f.p = world_xy(wpos);
+    f.dx = ddx(f.p);
+    f.dy = ddy(f.p);
+    float4 m = macro_noise(f.p);
+    float distance = length(wpos);
+    Texel t;
+    float3 ns = ng;
+    float occlusion = 1.0;
+    if (kind == DETAIL_ASPHALT)
+    {
+        t = asphalt(f, track, col, roughness, m);
+        ns = detail_normal(ng, t.nxy, 1.0);
+        occlusion = lerp(1.0, t.cavity, 0.6);
+    }
+    else if (kind == DETAIL_LINE)
+    {
+        // Paint over the asphalt (the asphalt strip's tone under it), worn
+        // through on the stone tops and thinner in places.
+        Texel a = asphalt(f, track, float3(0.045, 0.045, 0.05), 0.8, m);
+        float paint = saturate(a.paint * lerp(0.75, 1.1, m.z));
+        float r = rubber_at(track);
+        t = a;
+        t.albedo = lerp(a.albedo, col * lerp(1.0, 0.55, r) * (0.92 + 0.08 * a.cavity), paint);
+        t.roughness = lerp(a.roughness, roughness, paint);
+        ns = detail_normal(ng, a.nxy, 1.0 - 0.7 * paint);
+        occlusion = lerp(lerp(1.0, a.cavity, 0.6), 1.0, paint);
+    }
+    else if (kind == DETAIL_KERB)
+    {
+        // Paint over concrete, chipped and scuffed; rubber where the line
+        // runs over it, and a little dirt.
+        t = layer_at(LAYER_CONCRETE, f, m.x, 1.0);
+        float paint = saturate(t.paint * lerp(0.85, 1.05, m.z));
+        float3 paint_col = col * (0.9 + 0.1 * t.cavity);
+        t.albedo = lerp(t.albedo, paint_col, paint) * lerp(0.8, 1.0, m.w);
+        t.albedo *= lerp(1.0, 0.6, rubber_at(track));
+        t.roughness = lerp(t.roughness, roughness, paint);
+        ns = detail_normal(ng, t.nxy, 1.0 - 0.6 * paint);
+        occlusion = lerp(1.0, t.cavity, 0.5);
+    }
+    else
+    {
+        // Grass (and the terrain's): the near tile, and further away a
+        // five times larger one blended in, so the distance shows clumps
+        // and patches rather than an even, repeating carpet; the macro
+        // noise tints it over tens of metres.
+        Texel g = layer_at(LAYER_GRASS, f, m.x, 1.0);
+        float far_weight = 0.6 * smoothstep(12.0, 60.0, distance);
+        [branch] if (far_weight > 0.0)
+        {
+            Footprint turned = f;
+            turned.p = rotate345(f.p);
+            turned.dx = rotate345(f.dx);
+            turned.dy = rotate345(f.dy);
+            g = mix_texel(g, layer_at(LAYER_GRASS, turned, m.y, 0.2), far_weight);
+        }
+        float4 mean = layer_mean[LAYER_GRASS];
+        float3 tint = lerp(float3(1.12, 1.0, 0.8), float3(0.85, 1.05, 1.1), m.z) * lerp(0.82, 1.12, m.w);
+        g.albedo = col * g.albedo / mean.rgb * tint;
+        g.roughness = roughness * g.roughness / mean.a;
+        t = g;
+        float3 base_n = ng;
+        float sky = 1.0;
+        if (kind == DETAIL_TERRAIN && detail_params.y > 0.5)
+        {
+            // The ground map: the measured ground's normal (finer than the
+            // mesh, so no facets), how exposed it is, how much sky it sees.
+            float4 gm = ground_tex.Sample(linear_clamp, (wpos.xy + ground_params.xy) * ground_params.zw);
+            float2 gxy = gm.xy * 2.0 - 1.0;
+            base_n = normalize(float3(gxy, sqrt(saturate(1.0 - dot(gxy, gxy)))));
+            sky = gm.w;
+            // Crests and banks dry out yellower; hollows stay lush.
+            float exposure = gm.z * 2.0 - 1.0;
+            float3 dry = exposure > 0.0 ? float3(1.25, 1.08, 0.7) : float3(0.85, 1.0, 0.95);
+            t.albedo *= lerp(float3(1.0, 1.0, 1.0), dry, abs(exposure));
+            // Bare soil on steep banks (from ~25 deg), broken up by the
+            // macro noise.
+            float slope = 1.0 - base_n.z;
+            float soil = smoothstep(0.08, 0.2, slope + 0.08 * (m.y - 0.5) + 0.05 * max(exposure, 0.0));
+            [branch] if (soil > 0.0)
+            {
+                Texel s = layer_at(LAYER_SOIL, f, m.z, 1.0);
+                s.albedo *= lerp(0.8, 1.1, m.w);
+                t = mix_texel(t, s, soil);
+            }
+        }
+        ns = detail_normal(base_n, t.nxy, 0.8);
+        occlusion = lerp(1.0, t.cavity, 0.5) * sky;
+    }
+    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
+}
+
 float4 ps_lit(PSIn i) : SV_Target
 {
+    uint kind = (uint)(surface.x + 0.5);
+    if (kind != DETAIL_NONE)
+        return shade_surface(kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
     return shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);
 }
 
@@ -307,19 +588,85 @@ float grid_lines(float2 p, float spacing, float width)
     return max(l.x * fade.x, l.y * fade.y);
 }
 
-// The ground beyond the track: mown grass (or concrete paving on the
-// proving ground), with a faint survey grid for judging speed.
+// The ground beyond the track: mown grass, or on the proving ground
+// asphalt paving with a survey grid for judging speed.
 float4 ps_ground(PSIn i) : SV_Target
 {
-    float2 p = i.wpos.xy + camera.xy;
+    float3 up = float3(0.0, 0.0, 1.0);
+    if (camera.w < 0.5)
+        return shade_surface(DETAIL_GRASS, float3(0.04, 0.097, 0.023), 0.95, float2(0.0, 0.0), i.wpos, up);
+    Footprint f;
+    f.p = world_xy(i.wpos);
+    f.dx = ddx(f.p);
+    f.dy = ddy(f.p);
     float distance = length(i.wpos);
-    float fine = grid_lines(p, 1.0, 0.03) * saturate(1.0 - distance / 80.0);
-    float coarse = grid_lines(p, 10.0, 0.12);
-    float paved = camera.w;
-    float3 albedo = lerp(float3(0.04, 0.097, 0.023), float3(0.08, 0.08, 0.085), paved);
-    albedo = lerp(albedo, albedo * 1.6, fine);
-    albedo = lerp(albedo, lerp(albedo * 2.5, float3(0.62, 0.62, 0.62), paved), coarse);
-    return shade(albedo, lerp(0.95, 0.8, paved), 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, float3(0.0, 0.0, 1.0));
+    float fine = grid_lines(f.p, 1.0, 0.03) * saturate(1.0 - distance / 80.0);
+    float coarse = grid_lines(f.p, 10.0, 0.12);
+    float3 tone = float3(0.08, 0.08, 0.085);
+    tone = lerp(tone, tone * 1.6, fine);
+    tone = lerp(tone, float3(0.62, 0.62, 0.62), coarse);
+    Texel t = asphalt(f, float2(0.0, 0.0), tone, 0.8, macro_noise(f.p));
+    float3 ns = detail_normal(up, t.nxy, 1.0 - coarse);
+    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, up, ns, lerp(1.0, t.cavity, 0.6));
+}
+
+// Skid marks: rubber blended over the surface, in streaks along the mark
+// (the tread), fading at its edges and with its opacity, and lit like the
+// surface it lies on (the quad's own normal, from its derivatives).
+struct VSDecalIn
+{
+    float3 pos : POSITION;
+    float2 uv : TEXCOORD; // x: across, 0 (left) .. 1; y: distance along [m]
+    float opacity : OPACITY;
+};
+
+struct PSDecalIn
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    float opacity : TEXCOORD2;
+};
+
+PSDecalIn vs_decal(VSDecalIn i)
+{
+    PSDecalIn o;
+    float4 w = mul(world, float4(i.pos, 1.0));
+    o.wpos = w.xyz;
+    o.pos = mul(view_proj, w);
+    o.uv = i.uv;
+    o.opacity = i.opacity;
+    return o;
+}
+
+float hash1(float x)
+{
+    return frac(sin(x * 127.1 + 311.7) * 43758.5453);
+}
+
+// Smooth 1D value noise, 0..1.
+float noise1(float x)
+{
+    float i = floor(x);
+    float f = x - i;
+    f = f * f * (3.0 - 2.0 * f);
+    return lerp(hash1(i), hash1(i + 1.0), f);
+}
+
+// Rubber from a skid mark (the alpha blends it over the surface; the
+// surface's sky-light share in alpha is left as it is).
+float4 ps_decal(PSDecalIn i) : SV_Target
+{
+    float3 n = normalize(cross(ddx(i.wpos), ddy(i.wpos)));
+    if (n.z < 0.0)
+        n = -n;
+    float across = i.uv.x;
+    float streaks = 0.75 + 0.25 * noise1(across * 13.0) * (0.7 + 0.3 * noise1(across * 41.0 + 7.0));
+    float edges = smoothstep(0.0, 0.1, across) * smoothstep(1.0, 0.9, across);
+    float along = 0.85 + 0.15 * noise1(i.uv.y * 0.9 + across * 3.0);
+    float alpha = saturate(i.opacity * streaks * edges * along);
+    float4 c = shade(float3(0.012, 0.012, 0.013), 0.55, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, n);
+    return float4(c.rgb, alpha);
 }
 
 // ---------------------------------------------------------------------------

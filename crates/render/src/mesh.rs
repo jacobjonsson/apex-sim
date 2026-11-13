@@ -47,7 +47,7 @@ impl Mesh {
     }
 
     fn push(&mut self, p: Vec3, n: Vec3) -> u32 {
-        self.vertices.push(MeshVertex { position: f32x3(p), normal: f32x3(n), color: WHITE });
+        self.vertices.push(MeshVertex { position: f32x3(p), normal: f32x3(n), color: WHITE, uv: [0.0; 2] });
         (self.vertices.len() - 1) as u32
     }
 

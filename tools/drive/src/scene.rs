@@ -3,7 +3,7 @@
 //! (steering wheel and dash) `cockpit.rs`.
 
 use apex_core::math::{Quat, Transform, Vec3};
-use apex_render::{BoxInstance, Camera, Material, MeshVertex, StaticMesh};
+use apex_render::{BoxInstance, Camera, Detail, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
 use crate::hud::HudData;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
@@ -24,6 +24,13 @@ pub struct WheelState {
     pub spin: f64,
     /// Spin rate [rad/s].
     pub omega: f64,
+    /// Contact point on the ground, world frame [m].
+    pub contact: Vec3,
+    /// Friction power in the contact patch over the patch's speed over the
+    /// ground [N = J/m]: the energy a sliding tire leaves on each metre of
+    /// road, which its skid mark follows (a locked wheel marks as hard
+    /// slowly as quickly).
+    pub skid: f64,
 }
 
 /// What the render thread needs from physics each frame.
@@ -61,8 +68,10 @@ impl Snapshot {
         // the angle is only for show, so hold it then.
         let dt = time - prev.time;
         let dt = if (0.0..=0.1).contains(&dt) { dt } else { 0.0 };
+        let spin = car.orientation.rotate(car.angular_velocity);
         let wheels = std::array::from_fn(|i| {
             let c = &out.corners[i];
+            let v = car.velocity + spin.cross(c.contact - car.position);
             let (axle, side) = (if i < 2 { &p.front } else { &p.rear }, if i.is_multiple_of(2) { 1.0 } else { -1.0 });
             let omega = car.wheel(i).omega();
             let prev = &prev.wheels[i];
@@ -72,6 +81,8 @@ impl Snapshot {
                 steer: c.steer_angle,
                 spin: (prev.spin + 0.5 * (prev.omega + omega) * dt).rem_euclid(TAU),
                 omega,
+                contact: c.contact,
+                skid: c.wheel.slip_power / v.x.hypot(v.y).max(1.0),
             }
         });
         Self {
@@ -166,24 +177,36 @@ pub fn track_scenery(track: &Track) -> Vec<BoxInstance> {
 }
 
 /// How each track surface reflects light; the colour comes from the
-/// vertices. Asphalt is rough with a faint sheen at grazing angles, the
-/// painted kerbs and lines smoother, grass rough.
+/// vertices, the detail from the procedural surface textures. Asphalt is
+/// rough with a faint sheen at grazing angles, the painted kerbs and lines
+/// smoother, grass rough. The verges are lit like the terrain they lead
+/// into (the ground map's normals, sky and dryness), or the two would meet
+/// in a visible seam.
 pub fn surface_material(surface: apex_track::Material) -> Material {
     use apex_track::Material as Surface;
     match surface {
-        Surface::Asphalt => Material::glossy([1.0; 3], 0.8),
-        Surface::Line | Surface::Kerb => Material::glossy([1.0; 3], 0.55),
-        Surface::Grass => Material::glossy([1.0; 3], 0.95),
+        Surface::Asphalt => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Asphalt),
+        Surface::Line => Material::glossy([1.0; 3], 0.55).with_detail(Detail::Line),
+        Surface::Kerb => Material::glossy([1.0; 3], 0.55).with_detail(Detail::Kerb),
+        Surface::Grass => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Terrain),
     }
 }
 
 /// The track surface and terrain as static meshes, one per surface (each
-/// with its [`surface_material`]). Every triangle's vertices share a
-/// surface, so the split keeps the triangles whole.
+/// with its [`surface_material`]; the terrain is grass). Every triangle's
+/// vertices share a surface, so the split keeps the triangles whole. Track
+/// vertices carry their track coordinates (offset, distance) as uv, for the
+/// rubber.
 pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
     let (vertices, indices) = track.render_mesh();
     let origin = track.stations()[0].centre;
     let f = |v: Vec3| [v.x as f32, v.y as f32, v.z as f32];
+    let vertex = |v: &apex_track::RenderVertex| MeshVertex {
+        position: f(v.position - origin),
+        normal: f(v.normal),
+        color: v.color,
+        uv: [v.offset as f32, v.s as f32],
+    };
     apex_track::Material::ALL
         .iter()
         .map(|&surface| {
@@ -197,8 +220,7 @@ pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
                     let i = i as usize;
                     if remap[i] == u32::MAX {
                         remap[i] = mesh.vertices.len() as u32;
-                        let v = &vertices[i];
-                        mesh.vertices.push(MeshVertex { position: f(v.position - origin), normal: f(v.normal), color: v.color });
+                        mesh.vertices.push(vertex(&vertices[i]));
                     }
                     mesh.indices.push(remap[i]);
                 }

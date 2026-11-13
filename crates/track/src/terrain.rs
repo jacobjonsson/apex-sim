@@ -152,12 +152,14 @@ impl Terrain {
         Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z)
     }
 
-    /// Grid layout for rendering: (columns, rows, origin, spacing).
-    pub(crate) fn grid(&self) -> (usize, usize, (f64, f64), f64) {
+    /// Grid layout: (columns, rows, origin of node (0, 0), spacing [m]).
+    /// (0, 0, (0, 0), 0) for flat ground.
+    pub fn grid(&self) -> (usize, usize, (f64, f64), f64) {
         (self.dims.0, self.dims.1, self.origin, self.cell)
     }
 
-    pub(crate) fn node_height(&self, ix: usize, iy: usize) -> f64 {
+    /// Height of grid node (ix, iy) [m].
+    pub fn node_height(&self, ix: usize, iy: usize) -> f64 {
         self.z[iy * self.dims.0 + ix]
     }
 
