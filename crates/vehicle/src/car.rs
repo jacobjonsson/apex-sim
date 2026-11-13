@@ -321,8 +321,8 @@ impl Car {
 
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
-    /// settles any slope within a second). Engine back to idle in first.
-    /// The tires keep their temperatures, ambient and thermal-grip setting.
+    /// settles any slope within a second). Engine back to idle in first
+    /// (auto-start setting kept). The tires keep their temperatures, ambient and thermal-grip setting.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -332,7 +332,9 @@ impl Car {
             *old = new;
         }
         self.corners = fresh.corners;
+        let auto_start = self.drivetrain.auto_start();
         self.drivetrain = fresh.drivetrain;
+        self.drivetrain.set_auto_start(auto_start);
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
         self.velocity = Vec3::ZERO;
@@ -389,6 +391,19 @@ impl Car {
     /// [`Drivetrain::set_lever`].
     pub fn set_lever(&mut self, lever: Option<i32>) {
         self.drivetrain.set_lever(lever);
+    }
+
+    /// Starter button, held (set every step). See
+    /// [`Drivetrain::set_starter`].
+    pub fn set_starter(&mut self, pressed: bool) {
+        self.drivetrain.set_starter(pressed);
+    }
+
+    /// Auto-start (default on): a stalled engine restarts on the starter by
+    /// itself once the clutch is pressed or the box is in neutral. Kept by
+    /// [`Self::place`]. See [`Drivetrain::set_auto_start`].
+    pub fn set_auto_start(&mut self, on: bool) {
+        self.drivetrain.set_auto_start(on);
     }
 
     /// Put the car in straight-line motion at `speed` along its heading, with

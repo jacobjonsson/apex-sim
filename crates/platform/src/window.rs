@@ -25,6 +25,7 @@ pub mod keys {
     pub const F11: u32 = 0x7A;
     pub const C: u32 = 0x43;
     pub const R: u32 = 0x52;
+    pub const S: u32 = 0x53;
     pub const UP: u32 = 0x26;
     pub const DOWN: u32 = 0x28;
     pub const SPACE: u32 = 0x20;

@@ -15,6 +15,8 @@ pub struct HudData {
     pub rpm: f64,
     pub rev_limit: f64,
     pub stalled: bool,
+    /// The starter motor is cranking.
+    pub cranking: bool,
     pub grinding: bool,
     /// Pedals, 0 released .. 1 pressed. No clutch = automatic clutch.
     pub throttle: f64,
@@ -157,7 +159,9 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     let speed = format!("{:3.0}", d.speed_kmh.abs());
     o.text(x + 120.0 * k, y + 64.0 * k, 8.0 * k, &speed, WHITE);
     o.text(x + 120.0 * k, y + 130.0 * k, 3.0 * k, "KM/H", DIM);
-    if d.stalled || d.grinding {
+    if d.cranking {
+        o.text(x + 24.0 * k, y + 174.0 * k, 3.0 * k, "CRANK", YELLOW);
+    } else if d.stalled || d.grinding {
         o.text(x + 24.0 * k, y + 174.0 * k, 3.0 * k, if d.stalled { "STALL" } else { "GRIND" }, RED);
     }
 

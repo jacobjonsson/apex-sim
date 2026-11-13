@@ -818,7 +818,7 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);
         let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
         let g = p.overall_ratio(gear);
-        let held = (d.stiffness / (p.engine.inertia * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        let held = (d.stiffness / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
         println!(
             "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
             speed * 3.6,
@@ -911,5 +911,83 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         engine_power / 1e3,
         100.0 * out.drivetrain.loss_power / engine_power
     );
+    shifts_and_restart(def, dt);
     rec
+}
+
+/// Peak |shaft torque| [N m] and the most extreme rear slip ratio over
+/// `seconds` of steps from `step`.
+fn shock(car: &mut Car, seconds: f64, dt: f64, mut step: impl FnMut(&mut Car, f64) -> CarOutput) -> (f64, f64) {
+    let (mut peak, mut kappa): (f64, f64) = (0.0, 0.0);
+    let mut t = 0.0;
+    while t < seconds {
+        let out = step(car, t);
+        peak = peak.max(out.drivetrain.shaft_torque.abs());
+        let k = out.corners[RL].wheel.slip_ratio;
+        if k.abs() > kappa.abs() {
+            kappa = k;
+        }
+        t += dt;
+    }
+    (peak, kappa)
+}
+
+/// Gear changes through the dogs (input-shaft inertia) and a stall restart.
+fn shifts_and_restart(def: &CarDefinition, dt: f64) {
+    // Sequential upshifts at full throttle from a standing start at 6300 rpm
+    // (the robot's shift point), auto clutch: shaft torque just before vs
+    // the 0.3 s after.
+    let mut car = Car::new(def.clone());
+    let mut before = 0.0;
+    for gear in [1, 2] {
+        while car.drivetrain().rpm() < 6300.0 || car.drivetrain().gear() != gear {
+            before = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt).drivetrain.shaft_torque;
+        }
+        car.shift_up();
+        let (peak, kappa) = shock(&mut car, 0.3, dt, |c, _| c.step(&Controls { throttle: 1.0, ..Default::default() }, dt));
+        println!(
+            "  upshift {gear}->{} at 6300 rpm, full throttle: shaft torque {before:.0} N m before, peak {peak:.0} N m after, rear slip ratio {kappa:+.3}",
+            gear + 1
+        );
+    }
+
+    // H-pattern 3 -> 2 at 90 km/h on the overrun, clutch floored, no blip,
+    // pedal back out over 0.3 s.
+    let mut car = Car::new(def.clone());
+    car.set_speed(25.0);
+    car.set_lever(Some(3));
+    for _ in 0..200 {
+        car.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt);
+    }
+    let rpm = car.drivetrain().rpm();
+    let (steady, _) = shock(&mut car, 0.1, dt, |c, _| c.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt));
+    for _ in 0..50 {
+        car.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt);
+    }
+    car.set_lever(Some(2));
+    // The dogs going in (clutch still floored), then the clutch taking up.
+    let (dogs, _) = shock(&mut car, 0.1, dt, |c, _| c.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt));
+    let (peak, kappa) = shock(&mut car, 0.5, dt, |c, t| {
+        let pedal = (1.0 - t / 0.3).clamp(0.0, 1.0);
+        c.step(&Controls { clutch: Some(pedal), ..Default::default() }, dt)
+    });
+    println!(
+        "  H-pattern 3->2 at 90 km/h ({rpm:.0} rpm), clutch floored, no blip: shaft torque {steady:.0} N m before, peak {dogs:.0} N m as the dogs go in, {peak:.0} N m as the clutch takes up, rear slip ratio {kappa:+.3}"
+    );
+
+    // Stall at rest in first (pedal let straight out), then the clutch
+    // pressed: time until the engine idles again (auto-start).
+    let mut car = Car::new(def.clone());
+    car.set_lever(Some(1));
+    for _ in 0..2000 {
+        car.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt);
+    }
+    let stalled = car.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt).drivetrain.stalled;
+    let idle = def.params.engine.idle_rpm;
+    let mut t = 0.0;
+    while t < 3.0 && (car.drivetrain().rpm() < 0.96 * idle) {
+        car.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt);
+        t += dt;
+    }
+    println!("  stalled in first ({stalled}), clutch pressed: idling ({:.0} rpm) after {:.2} s", car.drivetrain().rpm(), t);
 }

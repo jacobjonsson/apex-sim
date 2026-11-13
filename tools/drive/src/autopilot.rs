@@ -72,6 +72,9 @@ impl Autopilot {
         let brake = (-0.25 * err).clamp(0.0, 1.0);
 
         let dt = &last.drivetrain;
+        // A stalled robot presses the starter (whether or not auto-start is
+        // on).
+        car.set_starter(dt.stalled);
         if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
             car.shift_up();
         } else if dt.gear > 1 && dt.rpm < 3000.0 {

@@ -224,9 +224,47 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       at 1 kHz and 360 Hz. Status line shows STALL. Reverse on the
       H-pattern now has the same ~1.4 m/s lockout as sequential (dumping
       the clutch in R at 144 km/h gave a 3.4 kN m shaft spike)
-- [ ] Starter motor as a real model (cranking speed, key/button);
-      gearbox input-shaft inertia (dog engagement crunch, synchro-less
-      upshift timing)
+- [x] Starter motor, gearbox input-shaft inertia, per-side half-shafts
+      (N4, `apex-vehicle::drivetrain`, all [est]). Starter (`[engine.starter]`):
+      DC-motor torque at the crank, 60 N m stalled falling to 0 at 500 rpm
+      (overrunning clutch above), engine catches above 150 rpm and its
+      governor takes it to idle. Auto-start (default on, `Car::set_auto_start`,
+      `drive --no-auto-start`) cranks a dead engine once the clutch is free
+      or in neutral, so the old "press the clutch and it restarts" path now
+      goes through the starter: fires after 42 ms, idles after 0.31 s (was
+      an instant jump to idle). Drive tool: S key or optional `starter = N`
+      under `[buttons]` (by hand) cranks until it runs, at most 3 s; HUD and
+      status line show CRANK; the robot presses it when stalled. In gear
+      with the clutch in it turns the car on the starter (tested).
+      Input shaft (`gearbox.input_inertia` 0.006 kg m^2: driven plate moved
+      out of the engine, 0.12 -> 0.116, plus shaft and gears; `input_drag`
+      in neutral): its own speed in neutral, rides on the gear node in gear
+      (`Ig + G^2 Ii`), dogs judged on input-shaft vs gear-node speed, and
+      engaging is an exact momentum exchange (`dog_impulse`). With the
+      clutch floored a blip no longer helps the dogs and the input spins
+      down on its drag (exact exponential, tested). 3 -> 2 at 4500 rpm,
+      clutch floored, road-held rig: -1.25 N m s, 944 N m shaft spike (811
+      at 360 Hz, same impulse). chassis-rig H-pattern 3 -> 2 at 90 km/h no
+      blip: 2 -> 738 N m as the dogs go in, then 1559 -> 1493 N m as the
+      clutch takes up, rear slip -0.193 -> -0.179; sequential upshifts at
+      6300 rpm unchanged (peak 1684 -> 1669 / 1252 -> 1257 N m: the clutch
+      ramp dominates). Shunt 6.9 -> 6.8 Hz in 2nd, 9.2 -> 9.1 in 3rd;
+      0-100 km/h 5.21 -> 5.23 s, 100-0 33.94 -> 34.00 m.
+      Half-shafts: each side its own twist (k/2, c/2 each); the LSD now
+      holds the side gears together through the shafts' springs instead of
+      locking the wheels rigidly, so a locked LSD in a turn winds the shafts
+      up in opposite directions until it slips (at 0.167 s for 0.3 rad/s
+      and 150 N m, as predicted; twist difference = capacity / (k/2)). With
+      the FF1600's open diff the shafts stay equally wound, torques equal:
+      no change. Robot laps 1:11.417 / 1:10.341 / 1:10.339 ->
+      1:11.427 / 1:10.346 / 1:10.342; replay felt torque within 0.06 N m
+      in every speed band, hands-off unchanged
+- [ ] Driveline, next: unequal-length half-shafts and side/spider gear
+      inertia, compression pulses while cranking (cranking speed is set by
+      friction alone now), dog bounce-out at large mismatches, input rpm and
+      dog impulse in the telemetry, a starter prompt in
+      `drive calibrate-buttons`; hardware re-test of stall/restart and
+      H-pattern shifts on the rig
 - [x] FF1600 data from the class rules (APE-13, sources in
       docs/VALIDATION.md): 500 kg with driver, 13 x 5.5 in rims, Avon
       6.0/21.0-13 front and 7.0/22.0-13 rear (R0 0.2667 / 0.2794 m), open

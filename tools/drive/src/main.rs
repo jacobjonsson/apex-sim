@@ -28,6 +28,10 @@
 //!          --track-temp C   road temperature [degC], default air + 5
 //!          --warm-tires  start with the tires at their optimum instead
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
+//!          --no-auto-start   a stalled engine restarts only on the starter
+//!                        (S key or the wheel's starter button); default:
+//!                        it cranks by itself once the clutch is pressed
+//!                        or the box is in neutral
 //!          --pace G      lap only: the robot plans corners at G (default 0.8)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
 //!          --no-stream   no live telemetry
@@ -44,8 +48,17 @@
 //! Threads: render (main: window, D3D12, keys), physics (1 kHz: inputs, car,
 //! telemetry), force feedback (~1 kHz, apex_platform::ffb). Physics hands the
 //! renderer only the latest car pose. Keys: Up/Down arrows shift, R resets,
-//! C toggles cockpit/chase camera, F11 fullscreen, Esc or Ctrl+C quits.
-//! Wheel buttons for shifting and reset come from drive calibrate-buttons.
+//! S starter, C toggles cockpit/chase camera, F11 fullscreen, Esc or Ctrl+C
+//! quits. Wheel buttons for shifting and reset come from drive
+//! calibrate-buttons; a starter button is optional (`starter = N` under
+//! `[buttons]` in config/controls.toml, added by hand).
+//! Starter: a press (S or the button) cranks until the engine runs (past
+//! half idle) or for at most 3 s; holding the button keeps it cranking. In
+//! gear with the clutch engaged it turns the car on the starter. With
+//! auto-start (default) a stalled engine also cranks by itself as soon as
+//! the clutch is pressed or neutral is selected, so the starter is never
+//! needed; `--no-auto-start` makes it the only way (besides a bump start).
+//! The robot driver presses the starter whenever its engine is stalled.
 //! Sequential shifting (arrows/paddles) runs R, N, 1, 2, ...: down from 1st
 //! and from N only when nearly stopped. With an H-pattern shifter configured
 //! (drive calibrate-shifter) and found, the lever selects the gear instead;
@@ -313,12 +326,20 @@ mod app {
         upshift: Option<u32>,
         downshift: Option<u32>,
         reset: Option<u32>,
+        /// Starter (optional; the S key always works).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        starter: Option<u32>,
     }
 
     impl ButtonMap {
-        /// True if utton went from released to pressed.
+        /// True if the button went from released to pressed.
         fn pressed(button: Option<u32>, now: u128, before: u128) -> bool {
             button.is_some_and(|b| b < 128 && (now & !before) >> b & 1 == 1)
+        }
+
+        /// True while the button is held.
+        fn held(button: Option<u32>, now: u128) -> bool {
+            button.is_some_and(|b| b < 128 && now >> b & 1 == 1)
         }
     }
 
@@ -337,6 +358,39 @@ mod app {
         shift_down: AtomicU32,
         /// Switch cockpit/chase camera (set by the preview).
         toggle_camera: AtomicBool,
+        /// Starter key pressed (S), taken by the physics thread.
+        start: AtomicBool,
+    }
+
+    /// Longest a starter press cranks [s].
+    const STARTER_MAX_CRANK: f64 = 3.0;
+
+    /// Push-button starter: a press cranks until the engine runs (past half
+    /// idle) or for `STARTER_MAX_CRANK`; holding the button keeps cranking.
+    #[derive(Debug, Clone, Copy)]
+    struct StarterButton {
+        crank_until: f64,
+    }
+
+    impl Default for StarterButton {
+        fn default() -> Self {
+            Self { crank_until: f64::NEG_INFINITY }
+        }
+    }
+
+    impl StarterButton {
+        /// Whether the starter is engaged at `time` [s].
+        fn update(&mut self, car: &Car, pressed: bool, held: bool, time: f64) -> bool {
+            if pressed {
+                self.crank_until = time + STARTER_MAX_CRANK;
+            }
+            let d = car.drivetrain();
+            let running = !d.stalled() && d.rpm() >= 0.5 * d.params().engine.idle_rpm;
+            if running {
+                self.crank_until = f64::NEG_INFINITY;
+            }
+            !running && (held || time < self.crank_until)
+        }
     }
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
@@ -353,6 +407,7 @@ mod app {
         let mut air_c = 20.0;
         let mut road_c = None;
         let mut tires = TireStart::default();
+        let mut auto_start = true;
         let mut pace = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
@@ -375,6 +430,7 @@ mod app {
                 "--track-temp" => road_c = Some(it.next().ok_or("--track-temp needs degC")?.parse()?),
                 "--warm-tires" => tires.warm = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
+                "--no-auto-start" => auto_start = false,
                 "--pace" => pace = Some(it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?),
                 "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
                 other if !other.starts_with("--") => positional.push(other.to_string()),
@@ -386,7 +442,7 @@ mod app {
         let venue = || -> AnyResult<Venue> {
             let def = CarDefinition::load(Path::new("data"), &car_file)?;
             let track = track_file.as_deref().map(|f| Track::load(Path::new("data"), f)).transpose()?.map(Arc::new);
-            Ok(Venue { def, track, tires })
+            Ok(Venue { def, track, tires, auto_start })
         };
         match command {
             Some("calibrate") => calibrate(rest),
@@ -404,6 +460,8 @@ mod app {
         def: CarDefinition,
         track: Option<Arc<Track>>,
         tires: TireStart,
+        /// A stalled engine cranks by itself once the clutch is free.
+        auto_start: bool,
     }
 
     /// Weather and the tires' state at the start of a session.
@@ -434,6 +492,7 @@ mod app {
             }
             car.set_ambient(self.tires.ambient);
             car.set_thermal_grip(self.tires.thermal_grip);
+            car.set_auto_start(self.auto_start);
             if !self.tires.warm {
                 car.set_tire_temperatures(self.tires.ambient.air);
             }
@@ -1258,6 +1317,7 @@ mod app {
                     keys::F11 => window.toggle_fullscreen()?,
                     keys::C => chase = !chase,
                     keys::R => shared.reset.store(true, Ordering::SeqCst),
+                    keys::S => shared.start.store(true, Ordering::SeqCst),
                     keys::UP => {
                         shared.shift_up.fetch_add(1, Ordering::SeqCst);
                     }
@@ -1357,6 +1417,7 @@ mod app {
             rpm: out.drivetrain.rpm,
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
             stalled: out.drivetrain.stalled,
+            cranking: out.drivetrain.cranking,
             grinding: out.drivetrain.grinding,
             throttle: controls.throttle,
             brake: controls.brake,
@@ -1447,6 +1508,11 @@ mod app {
         let b = &cfg.buttons;
         let name = |x: Option<u32>| x.map_or("not set".to_string(), |i| format!("button {i}"));
         println!("Shift: Up/Down arrows, upshift {}, downshift {}. Reset: R, {}.", name(b.upshift), name(b.downshift), name(b.reset));
+        println!(
+            "Starter: S, {}. Auto-start {}.",
+            name(b.starter),
+            if venue.auto_start { "on (a stall restarts once the clutch is pressed or in neutral)" } else { "off (--no-auto-start)" }
+        );
         if b.upshift.is_none() {
             println!("(Run `drive calibrate-buttons` to use your paddles.)");
         }
@@ -1469,6 +1535,7 @@ mod app {
         let mut last = start;
         let mut next_print = 0.5;
         let mut prev_buttons = 0u128;
+        let mut starter = StarterButton::default();
         let mut out = CarOutput::default();
         let mut controls = Controls::default();
         let mut ffb_out = 0.0;
@@ -1526,6 +1593,9 @@ mod app {
             if ButtonMap::pressed(b.downshift, buttons, prev_buttons) || shared.shift_down.swap(0, Ordering::SeqCst) > 0 {
                 car.shift_down();
             }
+            let start_pressed = ButtonMap::pressed(b.starter, buttons, prev_buttons) || shared.start.swap(false, Ordering::SeqCst);
+            let cranking = starter.update(&car, start_pressed, ButtonMap::held(b.starter, buttons), steps as f64 * dt);
+            car.set_starter(cranking);
             prev_buttons = buttons;
             let mut shifter_lost = false;
             if let Some((map, input)) = &mut shifter {
@@ -1598,6 +1668,8 @@ mod app {
                     gear_label(out.drivetrain.gear),
                     if out.drivetrain.grinding {
                         " GRIND"
+                    } else if out.drivetrain.cranking {
+                        " CRANK"
                     } else if out.drivetrain.stalled {
                         " STALL"
                     } else {
@@ -1655,7 +1727,50 @@ mod app {
 
         fn venue(tires: TireStart) -> Venue {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-            Venue { def: CarDefinition::load(&data, DEFAULT_CAR).unwrap(), track: None, tires }
+            Venue { def: CarDefinition::load(&data, DEFAULT_CAR).unwrap(), track: None, tires, auto_start: true }
+        }
+
+        /// One press of the starter (no auto-start) cranks a stalled engine
+        /// until it runs, then lets go; the setting survives a reset.
+        #[test]
+        fn starter_press_cranks_until_the_engine_runs() {
+            let v = Venue { auto_start: false, ..venue(TireStart::default()) };
+            let mut car = v.new_car();
+            car.set_lever(Some(1));
+            for _ in 0..2000 {
+                car.step(&Controls { clutch: Some(0.0), ..Default::default() }, 1e-3);
+            }
+            assert!(car.drivetrain().stalled());
+            car = v.reset_car(&car);
+            assert!(!car.drivetrain().auto_start());
+            car.set_lever(Some(1));
+            for _ in 0..2000 {
+                car.step(&Controls { clutch: Some(0.0), ..Default::default() }, 1e-3);
+            }
+            // Clutch pressed: stays dead without the starter.
+            let mut starter = StarterButton::default();
+            let mut t = 0.0;
+            for _ in 0..500 {
+                car.set_starter(starter.update(&car, false, false, t));
+                car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+                t += 1e-3;
+            }
+            assert!(car.drivetrain().stalled());
+            let mut pressed = true;
+            let mut cranked = 0;
+            while starter.update(&car, pressed, false, t) {
+                pressed = false;
+                car.set_starter(true);
+                car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+                t += 1e-3;
+                cranked += 1;
+                assert!(cranked < 3000, "never ran");
+            }
+            car.set_starter(false);
+            assert!(!car.drivetrain().stalled() && car.drivetrain().rpm() > 500.0);
+            assert!((50..1000).contains(&cranked), "cranked {cranked} ms");
+            // A press while running does nothing.
+            assert!(!starter.update(&car, true, true, t));
         }
 
         /// The session starts the tires at ambient (cold), a reset keeps
