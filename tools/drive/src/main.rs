@@ -243,9 +243,16 @@ mod app {
         wheel_rotation_deg: f64,
         /// The base's peak torque [N m], used to convert to device units.
         base_max_torque_nm: f64,
-        /// Car steering torque to rim torque (1.0 = true N m at the rim).
+        /// Car steering torque to rim torque: the rack command is torque x
+        /// gain / `base_max_torque_nm` (full scale 1), and the column feel
+        /// uses the same gain. 1.0 is true N m at the rim for the rack only
+        /// with `ffb_max_output` 1.0, which scales the command.
         ffb_gain: f64,
-        /// Hard safety cap, fraction of the base's peak torque.
+        /// Output scale and hard cap, fraction of the base's peak torque:
+        /// the FFB thread multiplies the rack command (clamped to -1..=1)
+        /// by it, then caps the total with the soft lock and column at it.
+        /// Raising it makes the wheel stronger; it does not move the clip
+        /// point (a command of 1, see `ffb_gain`).
         ffb_max_output: f64,
         /// Old column-damping stand-in, now ignored: column friction and
         /// damping come from the car (`[steering.column]` in the car file).
@@ -869,7 +876,8 @@ mod app {
         let header = "# Written by `drive calibrate` / `drive calibrate-buttons` / `drive calibrate-shifter`.\n\
                       # Edit wheel_rotation_deg\n\
                       # to match the rotation set in SimPro Manager, and base_max_torque_nm to your\n\
-                      # base's peak torque.\n\n";
+                      # base's peak torque. ffb_max_output scales the rack force (a full\n\
+                      # command reaches that share of the base's peak) and caps the total.\n\n";
         fs::write(CONFIG_PATH, format!("{header}{}", toml::to_string(cfg)?))?;
         Ok(())
     }
@@ -1866,7 +1874,13 @@ mod app {
                         fs::write(path, encode_png(img.width, img.height, &img.rgba))?;
                         println!("screenshot: {} ({}x{})", path.display(), img.width, img.height);
                     }
-                    None => pending_shot = Some(path),
+                    // Nothing was captured (take_screenshot waits for a
+                    // capture in flight): ask again rather than wait for a
+                    // frame that will never come and skip the later shots.
+                    None => {
+                        renderer.request_screenshot();
+                        pending_shot = Some(path);
+                    }
                 }
             }
         }
@@ -1981,7 +1995,7 @@ mod app {
             println!("shifter: H-pattern on {:?} ({} gears{r}); paddles and arrows ignored", map.device, map.gears.len());
         }
         println!(
-            "ffb:    gain {} on a {} N m base, capped at {:.0}%; column friction {} N m, damping {} N m s/rad (car)",
+            "ffb:    gain {} on a {} N m base, scaled to {:.0}% (and capped there); column friction {} N m, damping {} N m s/rad (car)",
             cfg.ffb_gain,
             cfg.base_max_torque_nm,
             cfg.ffb_max_output * 100.0,
@@ -2292,6 +2306,8 @@ mod app {
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
             let channels = telemetry_channels();
+            // The count docs/ROADMAP.md quotes for the log and stream.
+            assert_eq!(channels.len(), 34);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);

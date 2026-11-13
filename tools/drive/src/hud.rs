@@ -30,7 +30,8 @@ pub struct HudData {
     pub lap: LapInfo,
 }
 
-/// Force-feedback output against the safety cap.
+/// Force-feedback command against the FFB thread's full scale (a command
+/// of 1, which the thread scales to `max_output`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FfbMeter {
     /// |rack torque command| as a fraction of the FFB thread's full scale:

@@ -72,6 +72,7 @@ name = "apex-render"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-platform",
  "windows",
 ]
 

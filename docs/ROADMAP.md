@@ -16,14 +16,15 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Telemetry channels and recorder, CSV export
 - [x] f64 vector math
 - [x] Live telemetry streaming (APE-14, `apex_core::telemetry::stream`):
-      `drive` and `drive preview` send every physics step (1 kHz, the 26
-      log channels) over UDP to localhost:47474 (`--no-stream`,
-      `--stream-port`). The physics thread only pushes into a 512-row
-      single-producer ring (atomic stores, no lock, allocation or system
-      call); a `telemetry` thread sends, and a full ring drops the row and
-      counts it. Rows carry sequence numbers, so overflow and UDP loss show
-      as gaps; the channel list is resent every second, so a plotter can
-      join late. `drive preview` 20 s: 19 999 rows sent, 0 dropped, 0 lost;
+      `drive` and `drive preview` send every physics step (1 kHz, the log
+      channels: 26 then, 34 since tire temperatures and pressures) over
+      UDP to localhost:47474 (`--no-stream`, `--stream-port`). The physics
+      thread only pushes into a 512-row single-producer ring (atomic
+      stores, no lock, allocation or system call); a `telemetry` thread
+      sends, and a full ring drops the row and counts it. Rows carry
+      sequence numbers, so overflow and UDP loss show as gaps; the channel
+      list is resent every second, so a plotter can join late.
+      `drive preview` 20 s: 19 999 rows sent, 0 dropped, 0 lost;
       row + push 1.1-1.2 us per step; physics busy per loop p50 5-7 us,
       p99 17-21 us with or without streaming (run-to-run noise is larger
       than the difference); input -> force write p50/p99 2.07/3.27 ms either
@@ -356,7 +357,18 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [x] Therefore: FFB gets its own thread (`apex_platform::ffb`), paced by the
       blocking USB write. Physics publishes the latest torque through an
       atomic and never waits on USB. Safety policy on the FFB thread: output
-      cap, ramp-in, zero force if physics stops updating for 50 ms.
+      scale and cap (`max_output`, see Phase 3's FFB bar), ramp-in, zero
+      force if physics stops updating for 50 ms.
+- [x] `ffb_max_output` documented as what it does (N12, docs only, FFB
+      thread unchanged): the docs, the config field and the `drive` banner
+      called it a cap, but the policy multiplies the rack command (clamped
+      to +-1) by it, and only the sum with the soft lock and column is
+      clamped to +-`max_output`. So 0.8 means a full command gives 80 % of
+      the base, a half command 40 %, and raising it strengthens the wheel
+      without moving the clip point (that is `ffb_gain`). New test: targets
+      0.25/0.5/0.9/1.0 come out as target x `max_output` (0.5/0.8/1.0)
+      within 1e-15, and 1.5 as exactly `max_output`. README and the header
+      `drive calibrate` writes into controls.toml say the same
 - [x] Verified on hardware (`ffb-spike thread --stall-at 5`): 15001 ticks in
       15 s, 0 late, 0 errors; force writes only when the value changes
       (mean 626 us, max 1.13 ms); stale cut-off engaged 50 ms into a 1 s
@@ -437,6 +449,18 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
       configured wheel would get; nothing is sent to a device
 - [x] `drive preview --shots DIR`: PNG screenshots (cockpit at 40 %, chase
       at 90 % of the run) read back from the presented frame
+- [x] Screenshots survive a resize (N12): `Renderer::resize` dropped a
+      pending readback, so a resize (or F11) between rendering a shot and
+      collecting it lost it. The preview collects right after rendering, so
+      it could not hit this yet, but had it, it would have waited for the
+      shot for the rest of the run and skipped every later `--shots`. The
+      readback is its own buffer and the resize already waits for the GPU,
+      so it is kept now, and the preview asks again if a shot ever comes
+      back empty instead of waiting. GPU test (`apex-render`
+      tests/screenshot.rs, real D3D12 device and window, skips without
+      one): shot requested at 320 x 200, resized to 400 x 240, collected:
+      320 x 200 (before the fix: lost); the next shot 400 x 240; a request
+      made before a resize to 360 x 220 comes back at 360 x 220
 - [x] Measure input-to-photon latency (APE-12): each physics snapshot
       carries its input stamp; the render thread logs it per present, and
       DXGI's frame statistics (present count, vblank QPC time) say at which

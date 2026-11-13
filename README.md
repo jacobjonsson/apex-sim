@@ -39,6 +39,19 @@ cargo run --release -p apex-tire-rig
 
 The rig prints peak forces and writes CSVs to `out/tire-rig/`.
 
+Wheel and pedals are set in `config/controls.toml` (`drive calibrate`
+writes it). Two keys set the steering force:
+
+- `ffb_gain`: the rack command is the car's steering torque x `ffb_gain`
+  / `base_max_torque_nm`, and it clips at 1 (full scale). The column
+  friction and damping go through the same gain.
+- `ffb_max_output`: scales the rack command, so a full command gives this
+  share of the base's peak (0.8: 80 %, a half command 40 %), and caps the
+  total with the soft lock and column feel at the same share. Raising it
+  makes the wheel stronger but does not move the clip point. The column
+  feel is not scaled by it, so `ffb_gain` 1.0 gives true N m at the rim
+  for the rack only with `ffb_max_output` 1.0.
+
 Live telemetry: start the plotter, then the sim (either order works).
 
 ```bash

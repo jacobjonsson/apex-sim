@@ -22,5 +22,9 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Only for a window to render into in the GPU test (tests/screenshot.rs).
+apex-platform.workspace = true
+
 [lints]
 workspace = true

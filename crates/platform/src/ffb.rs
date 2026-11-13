@@ -18,8 +18,12 @@
 //! thread and never leaves it (COM objects here are not `Send`).
 //!
 //! Safety policy, applied on the FFB thread so it holds even if physics
-//! hangs or crashes: output is capped at `max_output`, ramped in at start,
-//! and cut to zero if physics stops updating for `stale_timeout`.
+//! hangs or crashes: the physics target is clamped to -1..=1 and then
+//! *scaled* by `max_output` (so 1 maps to `max_output`, not to full scale),
+//! ramped in at start, and cut to zero if physics stops updating for
+//! `stale_timeout`. The soft lock and column feel are added unscaled on
+//! top, and the sum is clamped to +-`max_output`, so `max_output` is also
+//! a hard cap on what the wheel gets.
 //!
 //! Latency (APE-12): every wheel poll is stamped
 //! ([`ForceFeedback::wheel_position_stamped`]); physics hands the stamp of the
@@ -62,7 +66,12 @@ pub enum DeviceSelector {
 #[derive(Debug)]
 pub struct FfbConfig {
     pub device: DeviceSelector,
-    /// Safety cap on output, as a fraction of the base's maximum torque.
+    /// Output scale and hard cap, as a fraction of the base's maximum
+    /// torque. The physics target (`set_torque`, clamped to -1..=1) is
+    /// multiplied by it, so raising it makes the rack force stronger and a
+    /// target of 1 reaches it; the total after the soft lock and column
+    /// feel is clamped to +-`max_output`. Physics therefore clips at a
+    /// target of 1 whatever this is.
     pub max_output: f64,
     /// Output drops to zero if `set_torque` is not called for this long.
     pub stale_timeout: Duration,
@@ -495,8 +504,10 @@ impl Drop for ForceFeedback {
     }
 }
 
-/// The safety policy: what the wheel actually gets for a requested target.
-/// Returns the output and whether the target was stale.
+/// The safety policy: what the wheel actually gets for a requested target,
+/// before the soft lock and column feel: the target clamped to -1..=1,
+/// scaled by `max_output` and the ramp-in. Returns the output and whether
+/// the target was stale.
 fn policy(target: f64, target_age: Option<Duration>, running_for: Duration, cfg: &FfbConfig) -> (f64, bool) {
     let stale = target_age.is_none_or(|age| age > cfg.stale_timeout);
     if stale || !target.is_finite() {
@@ -714,6 +725,21 @@ mod tests {
     fn caps_output() {
         assert_eq!(policy(1.0, Some(MS), 10 * 500 * MS, &cfg()), (0.5, false));
         assert_eq!(policy(-3.0, Some(MS), 10 * 500 * MS, &cfg()), (-0.5, false));
+    }
+
+    /// `max_output` scales the physics target, it does not only cap it (as
+    /// the docs once said): with 0.5, a target of 0.5 gives 0.25, not 0.5,
+    /// and the output clips at a target of 1 whatever `max_output` is.
+    #[test]
+    fn max_output_scales_the_target() {
+        for max_output in [0.5, 0.8, 1.0] {
+            let cfg = FfbConfig { max_output, ..cfg() };
+            for target in [0.25, 0.5, 0.9, 1.0] {
+                let (out, _) = policy(target, Some(MS), 10 * 500 * MS, &cfg);
+                assert!((out - target * max_output).abs() < 1e-15, "{target} x {max_output} -> {out}");
+            }
+            assert_eq!(policy(1.5, Some(MS), 10 * 500 * MS, &cfg).0, max_output);
+        }
     }
 
     #[test]

@@ -421,7 +421,10 @@ impl Renderer {
         self.back_buffers.clear();
         self.depth = None;
         self.msaa_targets = None;
-        self.readback = None;
+        // A pending screenshot readback is kept: it is its own buffer, not
+        // tied to the swapchain, and `wait_idle` above finished its copy.
+        // Dropping it lost that shot and left the caller waiting for a
+        // frame that never came (`drive preview --shots` skipped the rest).
         // SAFETY: no outstanding references to the old buffers remain.
         unsafe {
             self.swap_chain.ResizeBuffers(FRAME_COUNT as u32, width, height, BACKBUFFER_FORMAT, SWAPCHAIN_FLAGS)?;
