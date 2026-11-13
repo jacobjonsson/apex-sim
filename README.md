@@ -25,7 +25,7 @@ and the handling targets it is checked against.
 | `tools/chassis-rig` | Headless handling tests: suspension kinematics and load-transfer checks, skidpad, step steer, steering ramp, braking, acceleration |
 | `tools/ffb-replay` | Replays a logged drive through the physics and splits steering torque by source; hands-off release rig |
 | `tools/track-info` | Track corners, elevation and a centreline CSV |
-| `tools/track-import` | Builds a track and its heightmap from LiDAR terrain and an OpenStreetMap outline |
+| `tools/track-import` | Fetches (after asking) and builds a track and its heightmap from LiDAR terrain and an OpenStreetMap outline |
 | `tools/telemetry-plot` | Live strip charts of the channels `drive` streams over localhost UDP |
 | `tools/ffb-spike` | Wheel/pedal readout and 1 kHz force-feedback loop with timing stats |
 | `data/` | Data-driven definitions: cars, tires, wheels, tracks |
@@ -80,13 +80,21 @@ cargo run --release -p apex-drive -- tracks
 cargo run --release -p apex-drive -- preview 60 --track brands_hatch_indy
 ```
 
-To rebuild it, fetch the inputs (the commands are in
-`data/tracks/import/brands_hatch_indy.toml`) into the git-ignored
-`data/raw/brands_hatch/`, then:
+To rebuild it, fetch the inputs into the git-ignored `data/raw/brands_hatch/`
+(`fetch` builds the Environment Agency WCS and Overpass requests from the
+recipe's bbox, shows each file's name, URL and estimated size and asks
+before downloading; `--dry-run` only shows, `--force` fetches files already
+on disk again), then build:
 
 ```bash
+cargo run --release -p apex-track-import -- fetch --dry-run data/tracks/import/brands_hatch_indy.toml
+cargo run --release -p apex-track-import -- fetch data/tracks/import/brands_hatch_indy.toml
 cargo run --release -p apex-track-import -- data/tracks/import/brands_hatch_indy.toml
 ```
+
+A new recipe needs a `bbox` ([south, west, north, east]), a `raw` folder,
+the lap's OpenStreetMap way ids, the start point and options; see the
+Brands Hatch recipe.
 
 Live telemetry: start the plotter, then the sim (either order works).
 

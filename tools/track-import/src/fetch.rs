@@ -1,0 +1,471 @@
+//! `track-import fetch RECIPE`: download the inputs a recipe describes.
+//!
+//! From the recipe's `bbox` (WGS84 south, west, north, east) it builds:
+//! - the terrain: the Environment Agency LIDAR Composite DTM 2022 (1 m)
+//!   from its WCS, as a GeoTIFF on the British National Grid. The grid box
+//!   is the bbox projected to the grid, grown by `dtm_margin` and rounded
+//!   out to whole 100 m;
+//! - the outline: an Overpass query for `highway=raceway` ways in the bbox;
+//! - the edges: an Overpass query for `landuse=grass` ways in the bbox.
+//!
+//! It prints each file's name, URL and estimated size and asks before
+//! downloading anything (`--dry-run` only prints). Files already on disk
+//! are kept unless `--force`. Downloads go through the system `curl` (part
+//! of Windows 10 and later) with a generic User-Agent; busy answers (HTTP
+//! 429/502/503/504, timeouts, an Overpass runtime-error remark) are retried
+//! with exponential backoff. Each answer is checked (a readable GeoTIFF on
+//! EPSG:27700, Overpass JSON with elements) before it replaces the file.
+
+use crate::{geotiff, json::Json, osgb, osm};
+use std::io::{BufRead, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Environment Agency WCS for the LIDAR Composite DTM 2022, 1 m.
+pub const WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs";
+pub const COVERAGE: &str = "13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m";
+pub const OVERPASS: &str = "https://overpass-api.de/api/interpreter";
+/// Deliberately generic: says what kind of client this is, nothing more.
+pub const USER_AGENT: &str = "track-import/0.1";
+/// Attempts per file, and the first wait between them (doubling after).
+pub const ATTEMPTS: u32 = 5;
+pub const FIRST_WAIT: Duration = Duration::from_secs(10);
+
+/// What a recipe says to fetch.
+#[derive(Debug, Clone)]
+pub struct Sources {
+    /// [south, west, north, east], WGS84 degrees.
+    pub bbox: [f64; 4],
+    /// Terrain beyond the bbox on each side [m].
+    pub dtm_margin: f64,
+    pub dtm: PathBuf,
+    pub outline: PathBuf,
+    pub edges: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Terrain,
+    Overpass,
+}
+
+/// One file to download.
+#[derive(Debug, Clone)]
+pub struct Download {
+    pub what: &'static str,
+    pub kind: Kind,
+    pub path: PathBuf,
+    pub url: String,
+    /// Overpass query, sent as the form field `data` (POST); None: GET.
+    pub query: Option<String>,
+    /// Rough size [bytes].
+    pub estimate: u64,
+    pub area: String,
+}
+
+/// Checks a bbox: finite, south < north, west < east, and inside Great
+/// Britain's grid, where the Environment Agency LiDAR lives.
+pub fn check_bbox([s, w, n, e]: [f64; 4]) -> Result<(), String> {
+    if ![s, w, n, e].iter().all(|v| v.is_finite()) || s >= n || w >= e {
+        return Err(format!("bbox must be [south, west, north, east] with south < north and west < east, got {:?}", [s, w, n, e]));
+    }
+    if !(49.0..=61.0).contains(&s) || !(49.0..=61.0).contains(&n) || !(-9.0..=2.5).contains(&w) || !(-9.0..=2.5).contains(&e) {
+        return Err(format!("bbox {:?} is outside Great Britain", [s, w, n, e]));
+    }
+    if (n - s) > 0.2 || (e - w) > 0.3 {
+        return Err(format!("bbox {:?} is larger than a circuit needs (> ~20 km)", [s, w, n, e]));
+    }
+    Ok(())
+}
+
+/// The National Grid box [e0, n0, e1, n1] holding the bbox (all four
+/// corners, as the grid is not aligned with lat/lon) plus `margin`,
+/// rounded out to 100 m.
+pub fn grid_box([s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
+    let corners = [(s, w), (s, e), (n, w), (n, e)].map(|(lat, lon)| osgb::wgs84_to_grid(lat, lon));
+    let lo = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
+    let hi = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+    let down = |v: f64| ((v - margin) / 100.0).floor() * 100.0;
+    let up = |v: f64| ((v + margin) / 100.0).ceil() * 100.0;
+    [down(lo(|c| c.0)), down(lo(|c| c.1)), up(hi(|c| c.0)), up(hi(|c| c.1))]
+}
+
+/// WCS 2.0.1 GetCoverage for the DTM over a grid box, as a GeoTIFF.
+pub fn dtm_url([e0, n0, e1, n1]: [f64; 4]) -> String {
+    format!(
+        "{WCS}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={COVERAGE}&format=image/tiff&subset=E({e0:.0},{e1:.0})&subset=N({n0:.0},{n1:.0})"
+    )
+}
+
+fn overpass_bbox([s, w, n, e]: [f64; 4]) -> String {
+    format!("({s},{w},{n},{e})")
+}
+
+/// The raceway ways (the outline's candidates) in the bbox.
+pub fn outline_query(bbox: [f64; 4]) -> String {
+    format!("[out:json][timeout:60];way[\"highway\"=\"raceway\"]{};out geom;", overpass_bbox(bbox))
+}
+
+/// The grass ways (the asphalt's mapped border) in the bbox.
+pub fn edges_query(bbox: [f64; 4]) -> String {
+    format!("[out:json][timeout:90];way[\"landuse\"=\"grass\"]{};out geom;", overpass_bbox(bbox))
+}
+
+/// Area of a bbox [km^2] (small-area approximation).
+fn area_km2([s, w, n, e]: [f64; 4]) -> f64 {
+    let lat = (0.5 * (s + n)).to_radians();
+    (n - s) * 111.2 * (e - w) * 111.2 * lat.cos()
+}
+
+/// The downloads for a recipe. Size estimates: the DTM is about 5 bytes a
+/// pixel as the WCS serves it (the 2100 x 2000 Brands Hatch tile is 21 MB);
+/// Overpass answers scale roughly with area (Brands Hatch: ~60 KB/km^2 of
+/// raceway, ~180 KB/km^2 of grass and barriers), so those are rough.
+pub fn plan(src: &Sources) -> Vec<Download> {
+    let g = grid_box(src.bbox, src.dtm_margin);
+    let (w, h) = (g[2] - g[0], g[3] - g[1]);
+    let km2 = area_km2(src.bbox);
+    let [s, we, n, e] = src.bbox;
+    let ll = format!("lat {s}..{n}, lon {we}..{e} ({km2:.2} km^2)");
+    vec![
+        Download {
+            what: "terrain (EA LIDAR DTM 1 m, GeoTIFF)",
+            kind: Kind::Terrain,
+            path: src.dtm.clone(),
+            url: dtm_url(g),
+            query: None,
+            estimate: (w * h * 5.0) as u64,
+            area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0),
+        },
+        Download {
+            what: "outline (OSM highway=raceway, Overpass JSON)",
+            kind: Kind::Overpass,
+            path: src.outline.clone(),
+            url: OVERPASS.into(),
+            query: Some(outline_query(src.bbox)),
+            estimate: ((km2 * 60e3) as u64).max(10_000),
+            area: ll.clone(),
+        },
+        Download {
+            what: "edges (OSM landuse=grass, Overpass JSON)",
+            kind: Kind::Overpass,
+            path: src.edges.clone(),
+            url: OVERPASS.into(),
+            query: Some(edges_query(src.bbox)),
+            estimate: ((km2 * 180e3) as u64).max(20_000),
+            area: ll,
+        },
+    ]
+}
+
+pub fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
+        b => format!("{:.0} KB", (b as f64 / 1e3).max(1.0)),
+    }
+}
+
+/// What one attempt came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attempt {
+    Ok,
+    /// Busy or a network hiccup: worth trying again later.
+    Retry(String),
+    /// Will not get better by waiting.
+    Fail(String),
+}
+
+/// Sorts a curl run: its exit code and the HTTP status it saw.
+pub fn classify(curl_exit: i32, http: u16) -> Attempt {
+    match (curl_exit, http) {
+        (0, 200..=299) => Attempt::Ok,
+        // couldn't resolve / connect, timed out, send/receive errors, empty reply
+        (5..=7 | 28 | 52 | 55 | 56, _) => Attempt::Retry(format!("network error (curl exit {curl_exit})")),
+        (_, 429 | 502..=504) => Attempt::Retry(format!("server busy (HTTP {http})")),
+        (0, _) => Attempt::Fail(format!("HTTP {http}")),
+        (_, 0) => Attempt::Fail(format!("curl exit {curl_exit}")),
+        _ => Attempt::Fail(format!("HTTP {http} (curl exit {curl_exit})")),
+    }
+}
+
+/// Checks a downloaded answer before it replaces the file. An Overpass
+/// runtime error (a timeout under load) comes back as HTTP 200 with a
+/// `remark`; that is retried.
+pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
+    match kind {
+        Kind::Terrain => match geotiff::Raster::read(bytes) {
+            Ok(r) if r.epsg == Some(27700) => Attempt::Ok,
+            Ok(r) => Attempt::Fail(format!("terrain is not on the British National Grid (EPSG {:?})", r.epsg)),
+            Err(e) => {
+                let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
+                Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
+            }
+        },
+        Kind::Overpass => {
+            let text = String::from_utf8_lossy(bytes);
+            if let Ok(root) = Json::parse(&text)
+                && let Some(remark) = root.get("remark").and_then(Json::as_str)
+                && remark.contains("error")
+            {
+                return Attempt::Retry(format!("Overpass: {remark}"));
+            }
+            match osm::parse(&text) {
+                Ok(ways) if ways.is_empty() => Attempt::Fail("Overpass found no ways in the bbox".into()),
+                Ok(_) => Attempt::Ok,
+                Err(e) if text.trim_start().starts_with('<') => Attempt::Retry(format!("Overpass answered with a page, not JSON ({e})")),
+                Err(e) => Attempt::Fail(e),
+            }
+        }
+    }
+}
+
+/// Runs `attempt` up to `attempts` times, waiting `first`, 2x, 4x, ...
+/// between busy answers. `wait` does the waiting (a no-op in tests).
+pub fn with_backoff(
+    attempts: u32,
+    first: Duration,
+    mut attempt: impl FnMut(u32) -> Attempt,
+    mut wait: impl FnMut(Duration, &str),
+) -> Result<u32, String> {
+    let mut delay = first;
+    for k in 1..=attempts {
+        match attempt(k) {
+            Attempt::Ok => return Ok(k),
+            Attempt::Fail(e) => return Err(e),
+            Attempt::Retry(e) if k == attempts => return Err(format!("{e}; gave up after {attempts} attempts")),
+            Attempt::Retry(e) => {
+                wait(delay, &e);
+                delay *= 2;
+            }
+        }
+    }
+    Err("no attempts".into())
+}
+
+/// The curl arguments for one download into `out`; curl prints the HTTP
+/// status on stdout.
+pub fn curl_args(d: &Download, out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["--silent", "--show-error", "--location", "--connect-timeout", "30", "--max-time", "900", "--user-agent", USER_AGENT]
+        .map(String::from)
+        .into();
+    a.extend(["--output".into(), out.display().to_string(), "--write-out".into(), "%{http_code}".into()]);
+    if let Some(q) = &d.query {
+        a.extend(["--data-urlencode".into(), format!("data={q}")]);
+    }
+    a.push(d.url.clone());
+    a
+}
+
+fn curl_once(d: &Download, part: &Path) -> Attempt {
+    let out = match std::process::Command::new("curl").args(curl_args(d, part)).output() {
+        Ok(o) => o,
+        Err(e) => return Attempt::Fail(format!("could not run curl: {e}")),
+    };
+    let http = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
+    let got = classify(out.status.code().unwrap_or(-1), http);
+    if got != Attempt::Ok {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return match got {
+            Attempt::Retry(e) => Attempt::Retry(format!("{e} {err}").trim().into()),
+            Attempt::Fail(e) => Attempt::Fail(format!("{e} {err}").trim().into()),
+            Attempt::Ok => unreachable!(),
+        };
+    }
+    match std::fs::read(part) {
+        Ok(bytes) => check(d.kind, &bytes),
+        Err(e) => Attempt::Fail(format!("{}: {e}", part.display())),
+    }
+}
+
+/// Command-line options of `fetch`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub dry_run: bool,
+    pub force: bool,
+}
+
+/// Prints the plan, asks, and downloads. `data` is the folder the paths
+/// are relative to, for display.
+pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
+    check_bbox(src.bbox)?;
+    let all = plan(src);
+    let todo: Vec<&Download> = all.iter().filter(|d| opts.force || !d.path.exists()).collect();
+    for d in &all {
+        let state = if todo.iter().any(|t| t.path == d.path) {
+            if d.path.exists() { "replace" } else { "download" }
+        } else {
+            "keep (already on disk; --force to fetch again)"
+        };
+        println!("{}: {}", d.what, d.path.strip_prefix(data).unwrap_or(&d.path).display().to_string().replace('\\', "/"));
+        println!("  area:   {}", d.area);
+        println!("  url:    {}", d.url);
+        if let Some(q) = &d.query {
+            println!("  query:  {q}");
+        }
+        println!("  size:   ~{} (estimate)", human_size(d.estimate));
+        println!("  action: {state}");
+    }
+    println!(
+        "Licences: Environment Agency LiDAR under the Open Government Licence v3.0; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0."
+    );
+    if todo.is_empty() {
+        println!("Nothing to download.");
+        return Ok(());
+    }
+    let total: u64 = todo.iter().map(|d| d.estimate).sum();
+    if opts.dry_run {
+        println!("Dry run: would download {} file(s), ~{} in all. Nothing downloaded.", todo.len(), human_size(total));
+        return Ok(());
+    }
+    print!("Download {} file(s), ~{} in all? [y/N] ", todo.len(), human_size(total));
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("Not downloading.");
+        return Ok(());
+    }
+    for d in todo {
+        if let Some(dir) = d.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let part = d.path.with_extension("part");
+        println!("fetching {} ...", d.path.display());
+        let result = with_backoff(
+            ATTEMPTS,
+            FIRST_WAIT,
+            |_| curl_once(d, &part),
+            |wait, why| {
+                println!("  {why}; trying again in {} s", wait.as_secs());
+                std::thread::sleep(wait);
+            },
+        );
+        match result {
+            Ok(_) => {
+                std::fs::rename(&part, &d.path)?;
+                println!("  {} ({})", d.path.display(), human_size(std::fs::metadata(&d.path)?.len()));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("{}: {e}", d.path.display()).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
+
+    fn sources() -> Sources {
+        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into() }
+    }
+
+    #[test]
+    fn grid_box_holds_the_bbox_and_margin() {
+        let g = grid_box(BRANDS, 600.0);
+        assert!(g.iter().all(|v| v % 100.0 == 0.0), "{g:?}");
+        for (lat, lon) in [(51.3560, 0.2550), (51.3615, 0.2660), (51.3560, 0.2660), (51.3615, 0.2550)] {
+            let (e, n) = osgb::wgs84_to_grid(lat, lon);
+            assert!(e - g[0] >= 600.0 && g[2] - e >= 600.0 && n - g[1] >= 600.0 && g[3] - n >= 600.0, "{g:?} {e} {n}");
+        }
+        // Close to the tile Brands Hatch was imported from by hand.
+        let hand = [556_400.0, 163_600.0, 558_500.0, 165_600.0];
+        assert!(g.iter().zip(hand).all(|(a, b)| (a - b).abs() <= 200.0), "{g:?}");
+    }
+
+    #[test]
+    fn urls_and_queries() {
+        let url = dtm_url([556_400.0, 163_600.0, 558_500.0, 165_600.0]);
+        assert_eq!(
+            url,
+            "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m&format=image/tiff&subset=E(556400,558500)&subset=N(163600,165600)"
+        );
+        assert_eq!(outline_query(BRANDS), "[out:json][timeout:60];way[\"highway\"=\"raceway\"](51.356,0.255,51.3615,0.266);out geom;");
+        assert!(edges_query(BRANDS).contains("way[\"landuse\"=\"grass\"](51.356,0.255,51.3615,0.266)"));
+    }
+
+    #[test]
+    fn plan_names_three_files_with_sizes() {
+        let p = plan(&sources());
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].kind, Kind::Terrain);
+        assert!(p[0].query.is_none() && p[0].url.starts_with(WCS));
+        // ~2.1 x 2 km at ~5 B/pixel: about 20 MB.
+        assert!((15_000_000..30_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
+        assert!(p[1].query.as_deref().unwrap().contains("raceway") && p[2].query.as_deref().unwrap().contains("grass"));
+        assert!(p[1..].iter().all(|d| d.url == OVERPASS && d.estimate < 1_000_000));
+        assert_eq!(human_size(20_972_099), "21.0 MB");
+        assert_eq!(human_size(26_074), "26 KB");
+    }
+
+    #[test]
+    fn bbox_checks() {
+        assert!(check_bbox(BRANDS).is_ok());
+        assert!(check_bbox([51.36, 0.26, 51.35, 0.27]).is_err());
+        assert!(check_bbox([48.0, 2.0, 48.1, 2.1]).is_err());
+        assert!(check_bbox([51.0, 0.0, 52.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn curl_gets_a_generic_agent_and_posts_the_query() {
+        let p = plan(&sources());
+        let a = curl_args(&p[1], Path::new("o.part"));
+        let i = a.iter().position(|s| s == "--user-agent").unwrap();
+        assert_eq!(a[i + 1], USER_AGENT);
+        assert!(a.contains(&format!("data={}", outline_query(BRANDS))));
+        assert_eq!(a.last().unwrap(), OVERPASS);
+        let t = curl_args(&p[0], Path::new("t.part"));
+        assert!(!t.iter().any(|s| s == "--data-urlencode"));
+    }
+
+    #[test]
+    fn classifies_busy_and_broken_answers() {
+        assert_eq!(classify(0, 200), Attempt::Ok);
+        assert!(matches!(classify(0, 429), Attempt::Retry(_)));
+        assert!(matches!(classify(22, 504), Attempt::Retry(_)));
+        assert!(matches!(classify(28, 0), Attempt::Retry(_)));
+        assert!(matches!(classify(0, 404), Attempt::Fail(_)));
+        assert!(matches!(classify(22, 400), Attempt::Fail(_)));
+        assert!(matches!(classify(3, 0), Attempt::Fail(_)));
+    }
+
+    #[test]
+    fn checks_answers() {
+        let busy = br#"{"elements": [], "remark": "runtime error: Query timed out in \"query\" at line 1 after 61 seconds."}"#;
+        assert!(matches!(check(Kind::Overpass, busy), Attempt::Retry(_)));
+        assert!(matches!(check(Kind::Overpass, b"<html>Too Many Requests</html>"), Attempt::Retry(_)));
+        assert!(matches!(check(Kind::Overpass, br#"{"elements": []}"#), Attempt::Fail(_)));
+        let way = br#"{"elements": [{"type": "way", "id": 1, "nodes": [1, 2], "geometry": [{"lat": 51.0, "lon": 0.1}, {"lat": 51.1, "lon": 0.1}]}]}"#;
+        assert_eq!(check(Kind::Overpass, way), Attempt::Ok);
+        assert!(matches!(check(Kind::Terrain, b"<ows:ExceptionReport/>"), Attempt::Fail(_)));
+    }
+
+    #[test]
+    fn backs_off_exponentially_then_gives_up() {
+        let mut waits = Vec::new();
+        let r = with_backoff(5, Duration::from_secs(10), |k| if k < 3 { Attempt::Retry("busy".into()) } else { Attempt::Ok }, |d, _| waits.push(d.as_secs()));
+        assert_eq!(r, Ok(3));
+        assert_eq!(waits, [10, 20]);
+
+        waits.clear();
+        let r = with_backoff(4, Duration::from_secs(10), |_| Attempt::Retry("busy".into()), |d, _| waits.push(d.as_secs()));
+        assert!(r.unwrap_err().contains("gave up after 4"));
+        assert_eq!(waits, [10, 20, 40]);
+
+        let mut calls = 0;
+        let r = with_backoff(
+            5,
+            Duration::from_secs(10),
+            |_| {
+                calls += 1;
+                Attempt::Fail("404".into())
+            },
+            |_, _| panic!("no wait after a hard failure"),
+        );
+        assert_eq!((r, calls), (Err("404".into()), 1));
+    }
+}

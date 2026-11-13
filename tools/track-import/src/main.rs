@@ -1,12 +1,16 @@
 //! track-import: a track file and heightmap from public data.
 //!
-//! Usage: track-import [RECIPE]   (default data/tracks/import/brands_hatch_indy.toml)
+//! Usage:
+//!   track-import fetch [--dry-run] [--force] RECIPE   download the inputs
+//!   track-import [RECIPE]   build (default data/tracks/import/brands_hatch_indy.toml)
 //!
-//! The recipe names the input files (relative to `data/`, normally under
+//! The recipe gives the area (`bbox`, WGS84 south, west, north, east), the
+//! folder for its raw inputs (`raw`, relative to `data/`, normally under
 //! the git-ignored `data/raw/`), the OpenStreetMap ways of the lap in
-//! driving order and where the start/finish line is. The importer writes
-//! `data/<output>.toml` and `data/<output>.height` and then loads the
-//! result with `apex_track` to check it. How each step works: `build`.
+//! driving order, where the start/finish line is, and options. `fetch`
+//! downloads the inputs into `raw` after asking (see `fetch`). The build
+//! writes `data/<output>.toml` and `data/<output>.height` and then loads
+//! the result with `apex_track` to check it. How each step works: `build`.
 //!
 //! Inputs it understands:
 //! - terrain: a GeoTIFF of one band of uncompressed 32-bit floats on the
@@ -16,6 +20,7 @@
 //!   Edges are the `landuse=grass` ways (the asphalt's mapped border).
 
 mod build;
+mod fetch;
 mod geotiff;
 mod json;
 mod osgb;
@@ -32,10 +37,20 @@ struct Recipe {
     name: String,
     /// Output path without extension, relative to `data/`.
     output: String,
-    /// Inputs, relative to `data/`.
+    /// Area to fetch: [south, west, north, east], WGS84 degrees.
+    bbox: [f64; 4],
+    /// Folder of the raw inputs, relative to `data/`.
+    raw: String,
+    /// Input file names inside `raw` (defaults: `dtm_1m.tif`,
+    /// `osm_raceway.json`, `osm_grass.json`).
+    #[serde(default = "default_dtm")]
     dtm: String,
+    #[serde(default = "default_outline")]
     outline: String,
+    #[serde(default = "default_edges")]
     edges: String,
+    /// Terrain fetched beyond the bbox on each side [m]; default 2 x margin.
+    dtm_margin: Option<f64>,
     /// OpenStreetMap way ids of the lap, in driving order.
     ways: Vec<u64>,
     /// Start/finish line: the centreline point nearest this [lat, lon].
@@ -51,15 +66,65 @@ struct Recipe {
     notes: Vec<String>,
 }
 
+fn default_dtm() -> String {
+    "dtm_1m.tif".into()
+}
+
+fn default_outline() -> String {
+    "osm_raceway.json".into()
+}
+
+fn default_edges() -> String {
+    "osm_grass.json".into()
+}
+
+const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] RECIPE | track-import [RECIPE]";
+
+fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
+    let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
+    fetch::check_bbox(recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
+    Ok(recipe)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let recipe_path = std::env::args().nth(1).unwrap_or_else(|| "data/tracks/import/brands_hatch_indy.toml".into());
-    let recipe: Recipe = toml::from_str(&std::fs::read_to_string(&recipe_path)?)?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let data = Path::new("data");
-    let read = |rel: &str| std::fs::read(data.join(rel)).map_err(|e| format!("{}: {e}", data.join(rel).display()));
+    if args.first().map(String::as_str) == Some("fetch") {
+        let mut opts = fetch::Options::default();
+        let mut recipe_path = None;
+        for a in &args[1..] {
+            match a.as_str() {
+                "--dry-run" => opts.dry_run = true,
+                "--force" => opts.force = true,
+                s if s.starts_with('-') || recipe_path.is_some() => return Err(format!("{s}: unexpected; {USAGE}").into()),
+                s => recipe_path = Some(s.to_string()),
+            }
+        }
+        let recipe_path = recipe_path.ok_or(USAGE)?;
+        let recipe = load_recipe(&recipe_path)?;
+        let raw = data.join(&recipe.raw);
+        let sources = fetch::Sources {
+            bbox: recipe.bbox,
+            dtm_margin: recipe.dtm_margin.unwrap_or(2.0 * recipe.margin),
+            dtm: raw.join(&recipe.dtm),
+            outline: raw.join(&recipe.outline),
+            edges: raw.join(&recipe.edges),
+        };
+        return fetch::run(&sources, data, opts);
+    }
+    if args.len() > 1 || args.first().is_some_and(|a| a.starts_with('-')) {
+        return Err(USAGE.into());
+    }
+    let recipe_path = args.first().cloned().unwrap_or_else(|| "data/tracks/import/brands_hatch_indy.toml".into());
+    let recipe = load_recipe(&recipe_path)?;
+    let raw = data.join(&recipe.raw);
+    let read = |name: &str| {
+        std::fs::read(raw.join(name)).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", raw.join(name).display()))
+    };
 
     let dtm = geotiff::Raster::read(&read(&recipe.dtm)?)?;
     if dtm.epsg != Some(27700) {
-        return Err(format!("{}: expected British National Grid (EPSG:27700), found {:?}", recipe.dtm, dtm.epsg).into());
+        return Err(format!("{}: expected British National Grid (EPSG:27700), found {:?}", raw.join(&recipe.dtm).display(), dtm.epsg).into());
     }
     println!(
         "terrain: {} x {} at {} m, grid ({:.0}, {:.0}) .. ({:.0}, {:.0})",
@@ -73,7 +138,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let to_grid = |&(lat, lon): &(f64, f64)| osgb::wgs84_to_grid(lat, lon);
     let ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.outline)?))?;
-    let outline: Vec<(f64, f64)> = osm::chain(&ways, &recipe.ways)?.iter().map(to_grid).collect();
+    let lap = osm::chain(&ways, &recipe.ways)?;
+    let [s, w, n, e] = recipe.bbox;
+    let outside = lap.iter().filter(|&&(lat, lon)| !(s..=n).contains(&lat) || !(w..=e).contains(&lon)).count();
+    if outside > 0 {
+        println!("warning: {outside} outline points lie outside the recipe's bbox; its edges and terrain may be cut off");
+    }
+    let outline: Vec<(f64, f64)> = lap.iter().map(to_grid).collect();
     let edge_ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.edges)?))?;
     let edges: Vec<_> = edge_ways
         .iter()

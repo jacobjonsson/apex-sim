@@ -3,20 +3,27 @@
 #   cargo run --release -p apex-track-import -- data/tracks/import/brands_hatch_indy.toml
 #
 # writes data/tracks/brands_hatch_indy.toml and .height. The inputs live in
-# the git-ignored data/raw/brands_hatch/; fetch them with:
+# the git-ignored data/raw/brands_hatch/; download them (it shows each file,
+# URL and size and asks first; --dry-run only shows) with:
 #
-#   curl -o data/raw/brands_hatch/brands_dtm_1m.tif "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m&format=image/tiff&subset=E(556400,558500)&subset=N(163600,165600)"
-#   curl -o data/raw/brands_hatch/brands_indy_osm.json --data-urlencode 'data=[out:json][timeout:25];way["highway"="raceway"](51.3560,0.2550,51.3615,0.2660);out geom;' https://overpass-api.de/api/interpreter
-#   curl -o data/raw/brands_hatch/brands_osm_grass_barriers.json --data-urlencode 'data=[out:json][timeout:60];(way["landuse"="grass"](51.3560,0.2550,51.3615,0.2660);way["barrier"](51.3560,0.2550,51.3615,0.2660););out geom;' https://overpass-api.de/api/interpreter
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/brands_hatch_indy.toml
 #
 # (OpenStreetMap data changes; a later download may need the way ids below
 # updated.)
 
 name = "Brands Hatch Indy"
 output = "tracks/brands_hatch_indy"
-dtm = "raw/brands_hatch/brands_dtm_1m.tif"
-outline = "raw/brands_hatch/brands_indy_osm.json"
-edges = "raw/brands_hatch/brands_osm_grass_barriers.json"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees. The terrain
+# tile reaches dtm_margin (default 2 x margin) beyond it.
+bbox = [51.3560, 0.2550, 51.3615, 0.2660]
+raw = "raw/brands_hatch"
+# The files this track was first imported from (new recipes can leave these
+# out and use the defaults). The edges file also holds barrier ways from the
+# first, hand-written query; the importer uses only the grass.
+dtm = "brands_dtm_1m.tif"
+outline = "brands_indy_osm.json"
+edges = "brands_osm_grass_barriers.json"
 
 # Brabham Straight, Paddock Hill, Hailwoods Hill, Druids Bend, (link),
 # Graham Hill Bend, Cooper Straight, Surtees, McLaren, Clearways, Clark

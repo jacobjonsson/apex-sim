@@ -53,6 +53,9 @@ We track the project in Linear, team **APE**
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK)
+  - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
+    download (name, URL, size) without fetching. Run `fetch` without
+    `--dry-run` only after the user has OKed those downloads in chat
 - **`unsafe` only in `crates/platform` and `crates/render`.** The workspace
   denies `unsafe_code`; only those two FFI crates opt back in. Keep their
   unsafe surface small. Put everything else in safe code.
