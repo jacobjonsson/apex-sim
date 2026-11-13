@@ -1,0 +1,592 @@
+//! Car sound synthesised from physics state.
+//!
+//! The physics thread fills an [`AudioFrame`] (engine, gearbox, tires,
+//! surface, speed) every step; the audio thread renders blocks of stereo
+//! samples with a [`Synth`], interpolating between the frames it sees. The
+//! sound is procedural, not sampled: every part follows the physics directly.
+//!
+//! - **Engine**: a four-cylinder four-stroke fires twice per revolution.
+//!   Each firing is a pressure pulse, strong under load and weak on the
+//!   overrun, that rings a fixed bank of exhaust resonances, so the pitch
+//!   follows rpm while the timbre stays put. Cylinders differ by a few
+//!   percent (the half-order rumble), the limiter cuts firings, the
+//!   overrun pops now and then, and the starter whines while cranking.
+//!   Intake roar rises with throttle and rpm.
+//! - **Gearbox**: straight-cut gear whine at the input shaft's mesh
+//!   frequency, louder under driveline torque; a clunk when a gear's dogs
+//!   go in, a rasp while they grind.
+//! - **Tires**: squeal from each tire's contact-patch friction power,
+//!   pitched up with slip; rolling noise with speed; kerb rumble at the
+//!   ridge-passing frequency; a swish on grass; a thump on sharp load
+//!   spikes. Left tires pan left, right tires right.
+//! - **Wind**: filtered noise, quadratic in speed (open cockpit).
+//!
+//! Everything is deterministic: the same frames give the same samples.
+//! Events shorter than an audio block (a gear going in, a load spike) reach
+//! the audio thread as running totals in the frame, so none is lost
+//! between blocks.
+
+mod dsp;
+pub mod wav;
+
+use dsp::{Bandpass, DcBlock, Decay, Noise, OnePole, Phase, pan, smoothstep};
+
+/// What the ground under a tire is, for its sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ground {
+    #[default]
+    Asphalt,
+    /// Painted line: asphalt for sound.
+    Line,
+    /// Rumble strip: ridges every [`Synth::KERB_RIDGE_LENGTH`].
+    Kerb,
+    Grass,
+}
+
+/// One tire's state, for sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TireFrame {
+    /// Contact-patch friction power [W].
+    pub slip_power: f64,
+    /// Vertical load [N].
+    pub load: f64,
+    pub ground: Ground,
+    /// Running total of load spikes (see [`TireFrame::add_bump`]) [-].
+    pub bumps: f64,
+}
+
+impl TireFrame {
+    /// Add a load spike of `size` (load change over static load, already
+    /// past any threshold) to the running total.
+    pub fn add_bump(&mut self, size: f64) {
+        self.bumps += size.max(0.0);
+    }
+}
+
+/// Everything the sound needs from one physics step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioFrame {
+    /// Engine speed [rpm].
+    pub rpm: f64,
+    /// Engine torque over its peak [-]: ~1 at full throttle, negative on
+    /// the overrun.
+    pub load: f64,
+    /// Throttle pedal 0..1.
+    pub throttle: f64,
+    /// Rev limiter cutting.
+    pub limiter: bool,
+    /// Starter engaged.
+    pub cranking: bool,
+    /// Engine dead (no combustion).
+    pub stalled: bool,
+    /// Gearbox input shaft speed [rpm].
+    pub input_rpm: f64,
+    /// Driveline torque over its full-throttle first-gear value [-].
+    pub shaft_load: f64,
+    /// Running total of |dog impulse| [N m s].
+    pub dog_impulses: f64,
+    /// Dogs grinding (H-pattern, gear refused).
+    pub grinding: bool,
+    /// Car speed [m/s].
+    pub speed: f64,
+    /// FL, FR, RL, RR.
+    pub tires: [TireFrame; 4],
+}
+
+impl AudioFrame {
+    fn lerp(&self, other: &Self, t: f64) -> Self {
+        let l = |a: f64, b: f64| a + (b - a) * t;
+        let mut f = *other;
+        f.rpm = l(self.rpm, other.rpm);
+        f.load = l(self.load, other.load);
+        f.throttle = l(self.throttle, other.throttle);
+        f.input_rpm = l(self.input_rpm, other.input_rpm);
+        f.shaft_load = l(self.shaft_load, other.shaft_load);
+        f.speed = l(self.speed, other.speed);
+        for (o, (a, b)) in f.tires.iter_mut().zip(self.tires.iter().zip(&other.tires)) {
+            o.slip_power = l(a.slip_power, b.slip_power);
+            o.load = l(a.load, b.load);
+        }
+        f
+    }
+}
+
+/// Mix levels, all linear gains (1 = as designed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mix {
+    pub master: f32,
+    pub engine: f32,
+    pub gearbox: f32,
+    pub tires: f32,
+    pub road: f32,
+    pub wind: f32,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Self { master: 0.7, engine: 1.0, gearbox: 1.0, tires: 1.0, road: 1.0, wind: 1.0 }
+    }
+}
+
+/// Firing strength by cylinder in firing order: small differences make the
+/// half-order rumble of a real four.
+const CYLINDER_TRIM: [f32; 4] = [1.0, 0.92, 1.07, 0.96];
+/// Exhaust resonances [Hz, Q, gain]: fixed, so the timbre does not slide
+/// with rpm.
+const EXHAUST_FORMANTS: [(f32, f32, f32); 4] = [(130.0, 1.6, 1.0), (390.0, 2.5, 0.75), (1050.0, 3.0, 0.32), (2500.0, 3.0, 0.12)];
+/// Gearbox mesh teeth on the input shaft (straight-cut).
+const MESH_TEETH: f32 = 23.0;
+/// Starter-to-crank gear ratio (pinion on the ring gear).
+const STARTER_RATIO: f32 = 11.0;
+/// Squeal starts / is full at this friction power per tire [W]. The robot
+/// at the limit (1.1 g) runs 3.4 kW at p99 of steps; a real slide runs
+/// 15-55 kW (`drive audio` prints the spread).
+const SQUEAL_START: f32 = 3_000.0;
+const SQUEAL_FULL: f32 = 15_000.0;
+
+#[derive(Debug, Clone)]
+struct TireVoice {
+    squeal: [Bandpass; 2],
+    road: OnePole,
+    grass: OnePole,
+    kerb_phase: Phase,
+    kerb_lp: OnePole,
+    thump: Decay,
+    thump_lp: OnePole,
+    bumps_seen: f64,
+    wobble: Phase,
+}
+
+impl TireVoice {
+    fn new(sr: f32) -> Self {
+        Self {
+            squeal: [Bandpass::new(1000.0, 14.0, sr), Bandpass::new(1600.0, 9.0, sr)],
+            road: OnePole::default(),
+            grass: OnePole::default(),
+            kerb_phase: Phase::default(),
+            kerb_lp: OnePole::default(),
+            thump: Decay::default(),
+            thump_lp: OnePole::default(),
+            bumps_seen: 0.0,
+            wobble: Phase::default(),
+        }
+    }
+}
+
+/// Renders car sound from [`AudioFrame`]s.
+#[derive(Debug, Clone)]
+pub struct Synth {
+    sample_rate: f32,
+    pub mix: Mix,
+    prev: AudioFrame,
+    first: bool,
+    noise: Noise,
+    // Engine.
+    firing: Phase,
+    cylinder: usize,
+    pulse: Decay,
+    formants: [Bandpass; 4],
+    thump_lp: OnePole,
+    pop: Decay,
+    cut: u32,
+    intake: Bandpass,
+    starter: Phase,
+    starter_lp: OnePole,
+    // Gearbox.
+    mesh: Phase,
+    clunk: Decay,
+    clunk_tone: Phase,
+    dogs_seen: f64,
+    grind: Bandpass,
+    grind_mod: Phase,
+    // Tires and wind.
+    tires: [TireVoice; 4],
+    wind: OnePole,
+    wind_hp: DcBlock,
+    dc: [DcBlock; 2],
+}
+
+impl Synth {
+    /// Rumble-strip ridge wavelength [m] (matches apex-track's kerbs).
+    pub const KERB_RIDGE_LENGTH: f64 = 0.5;
+
+    pub fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate;
+        Self {
+            sample_rate: sr,
+            mix: Mix::default(),
+            prev: AudioFrame::default(),
+            first: true,
+            noise: Noise::new(0x5EED),
+            firing: Phase::default(),
+            cylinder: 0,
+            pulse: Decay::default(),
+            formants: EXHAUST_FORMANTS.map(|(f, q, _)| Bandpass::new(f, q, sr)),
+            thump_lp: OnePole::default(),
+            pop: Decay::default(),
+            cut: 0,
+            intake: Bandpass::new(700.0, 1.5, sr),
+            starter: Phase::default(),
+            starter_lp: OnePole::default(),
+            mesh: Phase::default(),
+            clunk: Decay::default(),
+            clunk_tone: Phase::default(),
+            dogs_seen: 0.0,
+            grind: Bandpass::new(2200.0, 2.0, sr),
+            grind_mod: Phase::default(),
+            tires: std::array::from_fn(|_| TireVoice::new(sr)),
+            wind: OnePole::default(),
+            wind_hp: DcBlock::default(),
+            dc: [DcBlock::default(), DcBlock::default()],
+        }
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    /// Render `out.len() / 2` interleaved stereo frames, moving from the
+    /// previous frame's state to `frame` across the block.
+    pub fn render(&mut self, frame: &AudioFrame, out: &mut [f32]) {
+        if self.first {
+            self.prev = *frame;
+            self.dogs_seen = frame.dog_impulses;
+            for (v, t) in self.tires.iter_mut().zip(&frame.tires) {
+                v.bumps_seen = t.bumps;
+            }
+            self.first = false;
+        }
+        self.events(frame);
+        let n = out.len() / 2;
+        let prev = self.prev;
+        for (i, s) in out.chunks_exact_mut(2).enumerate() {
+            let f = prev.lerp(frame, (i + 1) as f64 / n as f64);
+            let (l, r) = self.sample(&f);
+            s[0] = l;
+            s[1] = r;
+        }
+        self.prev = *frame;
+    }
+
+    /// Discrete events since the last block (running totals in the frame).
+    fn events(&mut self, f: &AudioFrame) {
+        let sr = self.sample_rate;
+        let dogs = f.dog_impulses - self.dogs_seen;
+        self.dogs_seen = f.dog_impulses;
+        if dogs > 0.0 {
+            // ~2 N m s is a firm shift; clamp so a money shift is loud, not painful.
+            let level = (dogs / 2.0).sqrt().clamp(0.15, 1.0) as f32;
+            self.clunk.trigger(level, 0.035, sr);
+            self.clunk_tone.0 = 0.0;
+        }
+        for (v, t) in self.tires.iter_mut().zip(&f.tires) {
+            let b = t.bumps - v.bumps_seen;
+            v.bumps_seen = t.bumps;
+            if b > 0.0 {
+                v.thump.trigger((b * 2.0).min(1.0) as f32, 0.05, sr);
+            }
+        }
+    }
+
+    fn sample(&mut self, f: &AudioFrame) -> (f32, f32) {
+        let engine = self.engine(f) * self.mix.engine;
+        let gearbox = self.gearbox(f) * self.mix.gearbox;
+        let wind = self.wind(f) * self.mix.wind;
+        // The engine sits behind the driver: centred. Gearbox likewise.
+        let mut l = engine + gearbox + wind;
+        let mut r = l;
+        let speed = f.speed as f32;
+        for i in 0..4 {
+            let (tl, tr) = self.tire(i, f, speed);
+            l += tl;
+            r += tr;
+        }
+        let m = self.mix.master;
+        let l = self.dc[0].process(l * m);
+        let r = self.dc[1].process(r * m);
+        // Soft clip: never past full scale, gentle below it.
+        (l.tanh(), r.tanh())
+    }
+
+    fn engine(&mut self, f: &AudioFrame) -> f32 {
+        let sr = self.sample_rate;
+        let rpm = f.rpm.max(0.0) as f32;
+        let load = f.load as f32;
+        let running = !f.stalled;
+        // Four-stroke four: two firings per revolution.
+        let firing_rate = rpm / 60.0 * 2.0;
+        if rpm > 30.0 && self.firing.advance(firing_rate, sr) {
+            self.cylinder = (self.cylinder + 1) % 4;
+            let trim = CYLINDER_TRIM[self.cylinder];
+            let period = 1.0 / firing_rate.max(1.0);
+            let mut strength = if running {
+                if load >= 0.0 { 0.28 + 0.72 * load.min(1.2) } else { 0.16 }
+            } else {
+                // Compression only (cranking or dragged dead).
+                0.10
+            };
+            if running && f.limiter {
+                // Ignition cut in bursts (fire 4, cut 4): the limiter's stutter.
+                self.cut = self.cut.wrapping_add(1);
+                if (self.cut / 4) % 2 == 1 {
+                    strength = 0.04;
+                }
+            }
+            if running && load < -0.02 && rpm > 3500.0 && self.noise.unit() < 0.035 {
+                // Unburnt mixture lighting in the hot exhaust.
+                self.pop.trigger(0.9, 0.012, sr);
+            }
+            self.pulse.trigger(strength * trim, (0.22 * period).clamp(0.0012, 0.008), sr);
+        }
+        let env = self.pulse.next();
+        let excite = env * (0.65 + 0.35 * self.noise.sample());
+        let brightness = 0.55 + 0.6 * load.clamp(0.0, 1.0);
+        let mut y = 0.0;
+        for (k, (bp, &(_, _, g))) in self.formants.iter_mut().zip(&EXHAUST_FORMANTS).enumerate() {
+            let gain = if k >= 2 { g * brightness } else { g };
+            y += gain * bp.process(excite);
+        }
+        self.thump_lp.set_cutoff(260.0, sr);
+        y += 0.9 * self.thump_lp.process(excite);
+        let pop = self.pop.next();
+        y += pop * self.noise.sample() * 0.8;
+
+        // Intake roar with throttle.
+        self.intake.set(500.0 + rpm * 0.12, 1.4, sr);
+        let roar = self.intake.process(self.noise.sample()) * (f.throttle as f32) * (rpm / 7000.0).min(1.2) * 0.35;
+
+        // Starter whine while cranking.
+        let mut starter = 0.0;
+        if f.cranking {
+            self.starter.advance(rpm.max(150.0) / 60.0 * STARTER_RATIO, sr);
+            self.starter_lp.set_cutoff(900.0, sr);
+            starter = self.starter_lp.process(self.starter.saw()) * 0.25;
+        }
+        let level = 0.35 + 0.65 * (rpm / 6500.0).min(1.15);
+        (y * 2.2 + roar) * level + starter
+    }
+
+    fn gearbox(&mut self, f: &AudioFrame) -> f32 {
+        let sr = self.sample_rate;
+        let mesh_freq = f.input_rpm.abs() as f32 / 60.0 * MESH_TEETH;
+        self.mesh.advance(mesh_freq, sr);
+        let x = self.mesh.0 * std::f32::consts::TAU;
+        let whine_level = if mesh_freq > 40.0 { 0.012 + 0.035 * (f.shaft_load.abs() as f32).min(1.5) } else { 0.0 };
+        let whine = (x.sin() + 0.35 * (2.0 * x).sin()) * whine_level;
+
+        let c = self.clunk.next();
+        let mut clunk = 0.0;
+        if c > 0.0 {
+            self.clunk_tone.advance(75.0, sr);
+            clunk = c * (0.6 * self.clunk_tone.sin() + 0.4 * self.noise.sample() * (c * c));
+        }
+        let mut grind = 0.0;
+        if f.grinding {
+            self.grind_mod.advance(32.0, sr);
+            grind = self.grind.process(self.noise.sample()) * (0.5 + 0.5 * self.grind_mod.saw()) * 0.6;
+        }
+        whine + clunk * 0.7 + grind
+    }
+
+    fn tire(&mut self, i: usize, f: &AudioFrame, speed: f32) -> (f32, f32) {
+        let sr = self.sample_rate;
+        let t = &f.tires[i];
+        let n1 = self.noise.sample();
+        let n2 = self.noise.sample();
+        let v = &mut self.tires[i];
+        let rolling = smoothstep(0.3, 3.0, speed);
+        let mut squeal = 0.0;
+        let mut surface;
+        match t.ground {
+            Ground::Asphalt | Ground::Line | Ground::Kerb => {
+                let p = t.slip_power as f32;
+                let amount = smoothstep(SQUEAL_START, SQUEAL_FULL, p) * rolling;
+                if amount > 0.0 {
+                    // Pitch rises as the tire slides harder; a slow wobble keeps it alive.
+                    v.wobble.advance(5.5 + i as f32 * 0.7, sr);
+                    let pitch = 850.0 + 500.0 * smoothstep(SQUEAL_START, 3.0 * SQUEAL_FULL, p) + 25.0 * v.wobble.sin();
+                    v.squeal[0].set(pitch, 14.0, sr);
+                    v.squeal[1].set(pitch * 1.62, 9.0, sr);
+                    squeal = (v.squeal[0].process(n1) * 3.2 + v.squeal[1].process(n1) * 1.4) * amount * 0.22;
+                } else {
+                    v.squeal[0].process(0.0);
+                    v.squeal[1].process(0.0);
+                }
+                v.road.set_cutoff(120.0 + speed * 9.0, sr);
+                surface = v.road.process(n2) * (speed / 50.0).min(1.6).powf(1.2) * 0.08;
+                if t.ground == Ground::Kerb {
+                    let ridge = speed / Synth::KERB_RIDGE_LENGTH as f32;
+                    v.kerb_phase.advance(ridge, sr);
+                    let bump = (std::f32::consts::PI * v.kerb_phase.0).sin().powi(6);
+                    v.kerb_lp.set_cutoff(400.0, sr);
+                    surface += v.kerb_lp.process(bump + 0.15 * n2) * (speed / 20.0).min(1.0) * 0.45;
+                }
+            }
+            Ground::Grass => {
+                v.grass.set_cutoff(700.0 + speed * 10.0, sr);
+                surface = v.grass.process(n2) * (speed / 25.0).min(1.3) * 0.35;
+            }
+        }
+        let thump_env = v.thump.next();
+        v.thump_lp.set_cutoff(140.0, sr);
+        let thump = v.thump_lp.process(thump_env * (0.7 + 0.3 * n1)) * 1.2;
+        let mono = squeal * self.mix.tires + (surface + thump) * self.mix.road;
+        // Left tires (FL, RL) left, right tires right; not hard-panned.
+        let (gl, gr) = pan(if i.is_multiple_of(2) { -0.6 } else { 0.6 });
+        (mono * gl, mono * gr)
+    }
+
+    fn wind(&mut self, f: &AudioFrame) -> f32 {
+        let sr = self.sample_rate;
+        let speed = f.speed as f32;
+        if speed < 1.0 {
+            return 0.0;
+        }
+        self.wind.set_cutoff(250.0 + speed * 22.0, sr);
+        let w = self.wind_hp.process(self.wind.process(self.noise.sample()));
+        w * (speed / 60.0).powi(2).min(1.8) * 0.4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: f32 = 48_000.0;
+
+    fn idle() -> AudioFrame {
+        AudioFrame { rpm: 1000.0, load: 0.15, ..Default::default() }
+    }
+
+    fn render(frames: &[AudioFrame], block: usize) -> Vec<f32> {
+        let mut s = Synth::new(SR);
+        let mut out = Vec::new();
+        let mut buf = vec![0.0; block * 2];
+        for f in frames {
+            s.render(f, &mut buf);
+            out.extend_from_slice(&buf);
+        }
+        out
+    }
+
+    fn hold(f: AudioFrame, seconds: f32) -> Vec<f32> {
+        let blocks = (seconds * SR / 480.0) as usize;
+        render(&vec![f; blocks], 480)
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// Goertzel power of `freq` in the left channel.
+    fn tone(x: &[f32], freq: f32) -> f32 {
+        let w = std::f32::consts::TAU * freq / SR;
+        let c = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        let n = x.len() / 2;
+        for i in 0..n {
+            let s = x[2 * i] + c * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        (s1 * s1 + s2 * s2 - c * s1 * s2).sqrt() / n as f32
+    }
+
+    #[test]
+    fn deterministic_finite_and_bounded() {
+        let mut f = AudioFrame { rpm: 6500.0, load: 1.0, throttle: 1.0, speed: 40.0, ..Default::default() };
+        f.tires[0].slip_power = 40_000.0;
+        f.tires[1].ground = Ground::Kerb;
+        let a = hold(f, 0.5);
+        let b = hold(f, 0.5);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+    }
+
+    #[test]
+    fn silent_when_dead_and_still() {
+        let f = AudioFrame { stalled: true, ..Default::default() };
+        assert!(rms(&hold(f, 0.3)) < 1e-4);
+    }
+
+    #[test]
+    fn engine_pitch_follows_rpm() {
+        // At 3000 rpm a four fires at 100 Hz: that line stands well above
+        // its neighbours between harmonics.
+        let x = hold(AudioFrame { rpm: 3000.0, load: 0.8, throttle: 0.8, ..Default::default() }, 1.0);
+        let fire = tone(&x, 100.0);
+        assert!(fire > 3.0 * tone(&x, 75.0) && fire > 3.0 * tone(&x, 125.0), "{fire} vs {} {}", tone(&x, 75.0), tone(&x, 125.0));
+        let y = hold(AudioFrame { rpm: 6000.0, load: 0.8, throttle: 0.8, ..Default::default() }, 1.0);
+        assert!(tone(&y, 200.0) > 3.0 * tone(&y, 150.0));
+    }
+
+    #[test]
+    fn louder_under_load_and_with_revs() {
+        let quiet = rms(&hold(idle(), 0.5));
+        let part = rms(&hold(AudioFrame { rpm: 4000.0, load: 0.3, throttle: 0.3, ..Default::default() }, 0.5));
+        let full = rms(&hold(AudioFrame { rpm: 6500.0, load: 1.0, throttle: 1.0, ..Default::default() }, 0.5));
+        assert!(quiet < part && part < full, "{quiet} {part} {full}");
+        assert!(full > 0.08 && full < 0.6, "full-load level {full}");
+    }
+
+    #[test]
+    fn limiter_cuts_firings() {
+        let on = AudioFrame { rpm: 7000.0, load: 1.0, throttle: 1.0, ..Default::default() };
+        let cut = AudioFrame { limiter: true, ..on };
+        // The cut makes the level stutter: short-window loudness varies
+        // far more than with every cylinder firing.
+        let stutter = |x: &[f32]| {
+            let w: Vec<f32> = x.chunks(2 * 240).map(rms).collect();
+            let mean = w.iter().sum::<f32>() / w.len() as f32;
+            (w.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / w.len() as f32).sqrt() / mean
+        };
+        let (c, o) = (stutter(&hold(cut, 0.5)), stutter(&hold(on, 0.5)));
+        assert!(c > 2.0 * o, "cut {c} on {o}");
+    }
+
+    #[test]
+    fn squeal_only_past_the_threshold() {
+        let base = AudioFrame { stalled: true, speed: 25.0, ..Default::default() };
+        let mut gentle = base;
+        gentle.tires[0].slip_power = 1_500.0;
+        let mut sliding = base;
+        sliding.tires[0].slip_power = 30_000.0;
+        let (g, s) = (hold(gentle, 0.5), hold(sliding, 0.5));
+        let band = |x: &[f32]| (900..1400).step_by(50).map(|f| tone(x, f as f32)).sum::<f32>();
+        assert!(band(&s) > 5.0 * band(&g), "{} vs {}", band(&s), band(&g));
+        // Front left squeals left.
+        let l: f32 = s.chunks(2).map(|c| c[0] * c[0]).sum();
+        let r: f32 = s.chunks(2).map(|c| c[1] * c[1]).sum();
+        assert!(l > 1.5 * r);
+    }
+
+    #[test]
+    fn kerb_rumbles_at_the_ridge_frequency() {
+        let mut f = AudioFrame { stalled: true, speed: 25.0, ..Default::default() };
+        f.tires[0].ground = Ground::Kerb;
+        let x = hold(f, 1.0);
+        // 25 m/s over 0.5 m ridges: 50 Hz.
+        assert!(tone(&x, 50.0) > 3.0 * tone(&x, 35.0));
+    }
+
+    #[test]
+    fn gear_clunk_fires_once_per_event() {
+        let a = AudioFrame { stalled: true, ..Default::default() };
+        let b = AudioFrame { dog_impulses: 1.5, ..a };
+        // Event in the 3rd block, then nothing new.
+        let x = render(&[a, a, b, b, b, b, b, b, b, b], 480);
+        let block = |k: usize| rms(&x[k * 960..(k + 1) * 960]);
+        assert!(block(1) < 1e-4);
+        assert!(block(2) > 0.02, "{}", block(2));
+        assert!(block(9) < 0.2 * block(2));
+    }
+
+    #[test]
+    fn block_size_does_not_change_the_sound_much() {
+        // Same frames per second, different block sizes: same level.
+        let f = AudioFrame { rpm: 5000.0, load: 0.9, throttle: 0.9, speed: 30.0, ..Default::default() };
+        let a = rms(&render(&vec![f; 100], 480));
+        let b = rms(&render(&vec![f; 400], 120));
+        assert!((a / b - 1.0).abs() < 0.1, "{a} {b}");
+    }
+}

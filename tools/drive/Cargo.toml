@@ -16,6 +16,7 @@ path = "src/main.rs"
 tracy = ["apex-core/tracy"]
 
 [dependencies]
+apex-audio.workspace = true
 apex-core.workspace = true
 apex-platform.workspace = true
 apex-render.workspace = true

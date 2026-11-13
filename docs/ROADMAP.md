@@ -686,6 +686,30 @@ Target hardware: SIMAGIC Alpha EVO direct-drive wheelbase (DirectInput FFB,
 - [ ] Physical tire model (brush/ring), core, wear, rubbering, wet
 
 ## Phase 6: Audio
+- [x] Procedural car sound (`apex-audio`), driven by physics every step and
+      rendered on its own WASAPI thread (`apex_platform::audio`, shared
+      mode, 48 kHz float, ~23 ms buffer, MMCSS "Pro Audio"). Neither side
+      waits: physics publishes with `try_lock`, the audio thread keeps the
+      last frame if the lock is busy; events shorter than a block (gear
+      dogs, load spikes) travel as running totals. Engine: two firing
+      pulses per rev ringing fixed exhaust resonances (pitch follows rpm,
+      timbre stays), per-cylinder trim, limiter cuts in bursts of four,
+      overrun pops, intake roar, starter whine. Gearbox: straight-cut mesh
+      whine under load, dog clunk, grind rasp. Tires: squeal from contact-
+      patch friction power (3-15 kW per tire; the robot at 1.1 g reaches
+      3.4 kW at p99, a real slide 15-55 kW), rolling noise, kerb rumble at
+      speed / 0.5 m, grass swish, thumps on load spikes. Wind quadratic in
+      speed. Tests: firing line at rpm/30 Hz, louder with load and revs,
+      limiter stutter, squeal threshold and panning, kerb ridge frequency,
+      one clunk per shift, deterministic and bounded
+- [x] `drive audio [SECONDS]` / `drive audio FILE`: a robot run or a recorded
+      session to a WAV (156 s of session rendered in 1.3 s, peak 0.90);
+      `--no-sound`, `--volume`. `drive preview 8`: 0 underruns, latency
+      targets unchanged (FFB late ticks within run-to-run noise)
+- [ ] Tune by ear on the rig: levels, squeal onset, engine timbre against
+      recordings of a Kent-engined FF1600
+- [ ] Sampled or physically modelled exhaust (waveguide), cockpit
+      reflections, Doppler for other cars
 ## Phase 7: Netcode, AI, replays, UI, content tools
 - [x] Deterministic input replays, first slice (N9, `tools/drive/src/
       replay.rs`, format documented there): the session's setup (car and

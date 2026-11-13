@@ -12,6 +12,10 @@
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
+//!   drive audio [SECONDS]      the robot drives SECONDS (default 70) headless
+//!                              and its sound goes to out/audio/robot.wav
+//!   drive audio FILE [SECONDS] a recorded session's sound to a WAV file
+//!                              (--record sets the WAV path for both)
 //!   drive replay FILE          plays a recorded session back, rendered like
 //!                              the preview: no devices, no force feedback.
 //!                              Checks that it ends bit-identical to the
@@ -52,6 +56,9 @@
 //!                        session.replay, preview.replay or lap.replay)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
 //!          --no-stream   no live telemetry
+//!          --no-sound    no sound (default: the car's sound on the
+//!                        default output device)
+//!          --volume V    master volume 0..1 (default 0.7)
 //!
 //! Display settings live in `[display]` in config/controls.toml (all
 //! optional): `msaa_samples` (4), `hud` (true), and `[display.triple_screen]`
@@ -130,6 +137,8 @@ mod laps;
 mod replay;
 #[cfg(windows)]
 mod scene;
+#[cfg(windows)]
+mod sound;
 
 #[cfg(windows)]
 mod app {
@@ -146,6 +155,7 @@ mod app {
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
     use crate::scene::{self, CarShape, Snapshot};
+    use crate::sound::{self, SoundTap};
     use apex_track::{LapTimer, Material, Track};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
@@ -338,6 +348,8 @@ mod app {
     /// Display options from the command line, applied over `[display]`.
     #[derive(Debug, Clone, Default)]
     struct DisplayArgs {
+        /// Sound is set up with the window (render loop), so it rides here.
+        sound: sound::SoundArgs,
         triple: bool,
         msaa: Option<u32>,
         no_hud: bool,
@@ -403,6 +415,8 @@ mod app {
         toggle_camera: AtomicBool,
         /// Starter key pressed (S), taken by the physics thread.
         start: AtomicBool,
+        /// Latest sound frame, physics to the audio thread.
+        sound: Arc<sound::SoundLink>,
     }
 
     /// Longest a starter press cranks [s].
@@ -438,7 +452,7 @@ mod app {
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay")) => (Some(c), &args[1..]),
+            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
             _ => (None, &args[..]),
         };
         let mut positional = Vec::new();
@@ -462,6 +476,14 @@ mod app {
             match a.as_str() {
                 "--triple" => display.triple = true,
                 "--no-hud" => display.no_hud = true,
+                "--no-sound" => display.sound.enabled = false,
+                "--volume" => {
+                    let v = it.next().ok_or("--volume needs a level 0..1")?.parse::<f32>()?;
+                    if !(0.0..=1.0).contains(&v) {
+                        return Err(format!("--volume {v}: expected 0 .. 1").into());
+                    }
+                    display.sound.volume = v;
+                }
                 "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--size" => {
@@ -526,6 +548,13 @@ mod app {
                     return Err(format!("--speed {speed}: expected a positive factor").into());
                 }
                 play(Path::new(file), headless, speed, &display, stream_port)
+            }
+            Some("audio") => {
+                let out = record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
+                match positional.first().filter(|p| p.parse::<f64>().is_err()) {
+                    Some(file) => render_replay_audio(Path::new(file), positional.get(1).map(|s| s.parse()).transpose()?, &out, display.sound.volume),
+                    None => render_robot_audio(&venue()?, number(70.0)?, Robot { centreline, pace }, &out, display.sound.volume),
+                }
             }
             _ => drive(&venue()?, &car_file, gain, &display, stream_port, &record_to("session.replay")),
         }
@@ -1318,6 +1347,7 @@ mod app {
                 let sleeper = PreciseSleeper::new()?;
                 let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE);
                 let mut car = venue.new_car();
+                let mut sound_tap = SoundTap::new(&car);
                 let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));
                 let mut pilot = robot.pilot(&venue);
                 let mut timer = LapTimer::new();
@@ -1364,6 +1394,7 @@ mod app {
                         };
                         tape.step(&c);
                         out = car.step(&c, dt);
+                        shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                         steps += 1;
                         wheel_axis.set(-c.steering_wheel_angle / half_rotation);
                         let device = -out.steering_torque * device_scale;
@@ -1534,6 +1565,70 @@ mod app {
         }
     }
 
+    /// `drive audio [SECONDS]`: the robot drives headless for SECONDS and its
+    /// sound goes to a WAV file.
+    fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_path: &Path, volume: f32) -> AnyResult<()> {
+        let track = venue.track.as_ref().ok_or("drive audio needs a track")?;
+        let mut car = venue.new_car();
+        let mut tape = TapeWriter::new(&venue.replay_header("robot (drive audio)"));
+        let mut pilot = robot.pilot(venue);
+        let mut tap = SoundTap::new(&car);
+        let dt = 1.0 / f64::from(PHYSICS_HZ);
+        let mut out = CarOutput::default();
+        let mut frames = Vec::with_capacity((seconds / dt) as usize);
+        let mut timer = LapTimer::new();
+        for step in 0..(seconds / dt) as u64 {
+            let c = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
+            tape.step(&c);
+            out = car.step(&c, dt);
+            frames.push(*tap.update(&car, &out, &c, Some(track), dt));
+            let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), (step + 1) as f64 * dt);
+            for line in laps::event_lines(&ev, &timer) {
+                println!("robot {line}");
+            }
+        }
+        write_audio(&frames, dt, volume, out_path)
+    }
+
+    /// `drive audio FILE [SECONDS]`: a recorded session's sound to a WAV file.
+    fn render_replay_audio(path: &Path, seconds: Option<f64>, out_path: &Path, volume: f32) -> AnyResult<()> {
+        let tape = Tape::read(path)?;
+        let venue = Venue::from_replay(&tape.header, Path::new("data"))?;
+        let mut pb = Playback::new(&tape, &venue);
+        let mut tap = SoundTap::new(&pb.car);
+        let limit = seconds.map_or(u64::MAX, |s| (s / pb.dt) as u64);
+        let mut frames = Vec::new();
+        let mut lines = Vec::new();
+        while pb.steps() < limit && pb.step(&mut lines) {
+            lines.clear();
+            frames.push(*tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
+        }
+        write_audio(&frames, pb.dt, volume, out_path)
+    }
+
+    fn write_audio(frames: &[apex_audio::AudioFrame], dt: f64, volume: f32, path: &Path) -> AnyResult<()> {
+        let wall = Instant::now();
+        let peak = sound::render_wav(frames, dt, volume, path)?;
+        let squeal = frames.iter().filter(|f| f.tires.iter().any(|t| t.slip_power > 3_000.0)).count();
+        let kerb = frames.iter().filter(|f| f.tires.iter().any(|t| t.ground == apex_audio::Ground::Kerb)).count();
+        let slip = {
+            let mut p: Vec<f64> = frames.iter().flat_map(|f| f.tires.iter().map(|t| t.slip_power)).collect();
+            p.sort_by(f64::total_cmp);
+            let q = |x: f64| p.get(((p.len() as f64 - 1.0) * x) as usize).copied().unwrap_or(0.0);
+            format!("p50 {:.0} / p90 {:.0} / p99 {:.0} / max {:.0} W", q(0.5), q(0.9), q(0.99), q(1.0))
+        };
+        println!(
+            "audio: {} ({:.1} s, peak {:.2}, rendered in {:.2} s); squeal on {:.0} % of steps, kerbs {:.0} %; tire friction power {slip}",
+            path.display(),
+            frames.len() as f64 * dt,
+            peak,
+            wall.elapsed().as_secs_f64(),
+            100.0 * squeal as f64 / frames.len().max(1) as f64,
+            100.0 * kerb as f64 / frames.len().max(1) as f64,
+        );
+        Ok(())
+    }
+
     /// `drive replay FILE`: a recorded session played into a fresh car,
     /// shown like the preview (or `headless`). No devices, no force
     /// feedback.
@@ -1589,6 +1684,7 @@ mod app {
                 profile::thread_name("physics");
                 let sleeper = PreciseSleeper::new()?;
                 let mut pb = Playback::new(&tape, &venue);
+                let mut sound_tap = SoundTap::new(&pb.car);
                 let streamer = start_stream(stream_port, false);
                 let mut row = Vec::with_capacity(telemetry_channels().len());
                 let mut track_hint = None;
@@ -1609,6 +1705,7 @@ mod app {
                                 ended = Some(now);
                                 break;
                             }
+                            shared.sound.publish(sound_tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
                             for line in lines.drain(..) {
                                 println!("replay {line}");
                             }
@@ -1772,6 +1869,8 @@ mod app {
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
         let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: display.msaa_samples.max(1) })?;
+        // Sound lives as long as the window; dropping it stops the stream.
+        let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
             "display: MSAA {}x, HUD {}, {}",
             renderer.msaa_samples(),
@@ -1884,6 +1983,7 @@ mod app {
                 }
             }
         }
+        sound::print_stats(audio.as_ref());
         Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })
     }
 
@@ -2026,6 +2126,7 @@ mod app {
         let mut clock = FixedStep::from_rate_hz(PHYSICS_HZ, 20);
         let dt = clock.dt();
         let mut car = venue.new_car();
+        let mut sound_tap = SoundTap::new(&car);
         // Every input that reaches the car, for `drive replay`.
         let mut tape = TapeWriter::new(&venue.replay_header("driver"));
         let mut timer = LapTimer::new();
@@ -2125,6 +2226,7 @@ mod app {
             for _ in 0..plan.steps {
                 tape.step(&controls);
                 out = car.step(&controls, dt);
+                shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
                 // Rack torque (ISO, + = turns wheel left) to device (+ = right).
                 // Column friction and damping are added on the FFB thread.
                 let device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;

@@ -15,10 +15,11 @@ and the handling targets it is checked against.
 | `crates/tire` | Tire models (Magic Formula baseline, slip relaxation, lumped temperatures and pressure) |
 | `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses |
 | `crates/track` | Tracks: centreline spline, surface geometry and materials, lap timing |
+| `crates/audio` | Car sound synthesised from physics state: engine firing pulses through exhaust resonances, gear whine and clunks, tire squeal, kerbs, wind; WAV writer |
 | `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): MSAA, back-face culling, triple-screen frusta, 2D overlay, screenshots |
-| `crates/platform` | OS layer (FFI, allowed `unsafe`): DirectInput, FFB thread, window, precise timing |
+| `crates/platform` | OS layer (FFI, allowed `unsafe`): DirectInput, FFB thread, WASAPI audio output, window, precise timing |
 | `tools/tire-rig` | Headless tire test rig that writes telemetry CSVs |
-| `tools/drive` | Drivable build: wheel + pedals + FFB + 3D view and HUD, on a track or the proving ground; records every session as a replay (`drive replay FILE`) |
+| `tools/drive` | Drivable build: wheel + pedals + FFB + 3D view and HUD, on a track or the proving ground; records every session as a replay (`drive replay FILE`); car sound live, or to a WAV with `drive audio` |
 | `tools/chassis-rig` | Headless handling tests: suspension kinematics and load-transfer checks, skidpad, step steer, steering ramp, braking, acceleration |
 | `tools/ffb-replay` | Replays a logged drive through the physics and splits steering torque by source; hands-off release rig |
 | `tools/track-info` | Track corners, elevation and a centreline CSV |

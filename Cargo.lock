@@ -12,6 +12,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-audio"
+version = "0.1.0"
+
+[[package]]
 name = "apex-chassis-rig"
 version = "0.1.0"
 dependencies = [
@@ -31,6 +35,7 @@ dependencies = [
 name = "apex-drive"
 version = "0.1.0"
 dependencies = [
+ "apex-audio",
  "apex-core",
  "apex-platform",
  "apex-render",

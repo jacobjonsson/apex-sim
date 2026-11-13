@@ -7,6 +7,8 @@
 #![allow(unsafe_code)]
 
 #[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
 pub mod console;
 #[cfg(windows)]
 pub mod dinput;
