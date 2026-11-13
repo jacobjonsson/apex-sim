@@ -394,6 +394,18 @@ pub struct VergeSlope {
 /// Nodes per cross-section, right outer edge to left outer edge.
 const RING: usize = 12;
 
+
+/// Feeds a track file's text to the digest with CRLF line endings as LF.
+fn digest_text(digest: &mut Fnv64, text: &str) {
+    let mut rest = text;
+    while let Some(i) = rest.find("\r\n") {
+        digest.bytes(&rest.as_bytes()[..i]);
+        digest.bytes(b"\n");
+        rest = &rest[i + 2..];
+    }
+    digest.bytes(rest.as_bytes());
+}
+
 impl Track {
     /// Load `file` (relative to `data_dir`) and its heightmap, if any.
     pub fn load(data_dir: &Path, file: &str) -> Result<Self, TrackError> {
@@ -401,7 +413,7 @@ impl Track {
         let text = std::fs::read_to_string(&path).map_err(TrackError::Io)?;
         let def: TrackDefinition = toml::from_str(&text).map_err(TrackError::Parse)?;
         let mut digest = Fnv64::new();
-        digest.bytes(text.as_bytes());
+        digest_text(&mut digest, &text);
         let terrain = match &def.heightmap {
             Some(h) => {
                 let dir = path.parent().unwrap_or(Path::new("."));
@@ -421,17 +433,19 @@ impl Track {
         let def: TrackDefinition = toml::from_str(text).map_err(TrackError::Parse)?;
         let mut track = Self::build(def)?;
         let mut digest = Fnv64::new();
-        digest.bytes(text.as_bytes());
+        digest_text(&mut digest, text);
         track.data_digest = digest.finish();
         Ok(track)
     }
 
     /// Digest (FNV-1a 64, `apex_core::digest`) of the data the track was
-    /// built from: the track file's bytes then its heightmap file's
+    /// built from: the track file's text then its heightmap file's bytes
     /// ([`Track::load`]), the TOML text ([`Track::from_toml_str`]), or the
     /// definition's `Debug` rendering ([`Track::build`]). Replays record
     /// it, so playback can tell a changed track from the recorded one.
-    /// Wetness set after loading (`set_wetness`) does not change it.
+    /// Line endings do not count (CRLF hashes as LF), so a Windows checkout
+    /// and a Unix one agree. Wetness set after loading (`set_wetness`) does
+    /// not change it.
     pub fn data_digest(&self) -> u64 {
         self.data_digest
     }

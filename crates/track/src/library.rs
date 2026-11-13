@@ -221,8 +221,9 @@ mod tests {
         assert!(TrackLibrary::select(&nowhere, Some("apex_park")).is_err());
     }
 
-    /// The data digest is stable across loads, differs between tracks, and
-    /// sees the heightmap and a one-byte change to the track file.
+    /// The data digest is stable across loads, differs between tracks, sees
+    /// the heightmap and a one-byte change to the track file, and ignores
+    /// line endings.
     #[test]
     fn data_digest_follows_the_data() {
         let a = Track::load(&data(), "tracks/apex_park.toml").unwrap();
@@ -231,6 +232,11 @@ mod tests {
         assert_ne!(a.data_digest(), b.data_digest());
         let text = std::fs::read_to_string(data().join("tracks/apex_park.toml")).unwrap();
         assert_eq!(Track::from_toml_str(&text).unwrap().data_digest(), a.data_digest());
+        // Line endings do not count: an LF and a CRLF checkout agree.
+        let lf = text.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(Track::from_toml_str(&lf).unwrap().data_digest(), a.data_digest());
+        assert_eq!(Track::from_toml_str(&crlf).unwrap().data_digest(), a.data_digest());
         let changed = text.replace("[200, 0, 0.2]", "[200, 0, 0.3]");
         assert_ne!(Track::from_toml_str(&changed).unwrap().data_digest(), a.data_digest());
         // Brands: more than the TOML text (the heightmap is in it).

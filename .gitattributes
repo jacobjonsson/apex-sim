@@ -1,2 +1,6 @@
 # Binary track data (heightmaps): never convert line endings.
 *.height binary
+
+# Track files and import recipes: always LF, as track-import writes them,
+# so a rebuild with unchanged content leaves git clean (APE-98).
+data/tracks/**/*.toml text eol=lf
