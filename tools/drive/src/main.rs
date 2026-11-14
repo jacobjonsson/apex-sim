@@ -3405,8 +3405,17 @@ mod app {
         let options = RenderOptions { count_scene_pixels: args.count_pixels, ..display.render_options() };
         let preset = display.preset();
         // Startup times [s]: the renderer, the track's surfaces uploaded,
-        // the scenery built and uploaded, the car and cockpit.
+        // the scenery built and uploaded, the car and cockpit, the wait for
+        // the texture sets.
         let startup = Instant::now();
+        // The photo-scanned texture sets (when there are any) are decoded
+        // and mipped on a thread while the renderer starts and the scenery
+        // is built: about 1.5 s for the four sets, which held up startup
+        // (APE-93).
+        let textures = (args.textures.as_deref() != Some("none")).then(|| {
+            let root = args.textures.clone();
+            thread::spawn(move || crate::textures::surface_textures(root.as_deref().map(Path::new)))
+        });
         // The track's sky is worked out and uploaded while the renderer
         // starts.
         let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
@@ -3415,11 +3424,6 @@ mod app {
         let renderer_new = startup.elapsed().as_secs_f64();
         println!("startup: Renderer::new: {}", renderer.startup_steps());
         let (mut track_upload, mut scenery_build, mut scenery_upload) = (0.0, 0.0, 0.0);
-        if args.textures.as_deref() != Some("none")
-            && let Some(t) = crate::textures::surface_textures(args.textures.as_deref().map(Path::new))
-        {
-            renderer.set_surface_textures(t)?;
-        }
         // The weather: the track's water (the physics' wetness; the proving
         // ground's from --wet) and the rain.
         let wetness = venue.track.as_ref().map_or(venue.wet.unwrap_or(0.0), |t| t.conditions().wetness);
@@ -3556,13 +3560,22 @@ mod app {
         // Rain lights on in the wet.
         car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
+        let car_done = car_started.elapsed().as_secs_f64();
+        // The texture sets, decoded meanwhile: the time still waited for them.
+        let textures_started = Instant::now();
+        if let Some(job) = textures
+            && let Some(t) = job.join().map_err(|_| "loading the texture sets panicked")?
+        {
+            renderer.set_surface_textures(t)?;
+        }
         println!(
-            "startup: Renderer::new {:.0} ms, track surfaces uploaded in {:.0} ms, scenery built in {:.0} ms and uploaded in {:.0} ms, car and cockpit {:.0} ms; {:.0} ms in all",
+            "startup: Renderer::new {:.0} ms, track surfaces uploaded in {:.0} ms, scenery built in {:.0} ms and uploaded in {:.0} ms, car and cockpit {:.0} ms, texture sets waited for {:.0} ms; {:.0} ms in all",
             renderer_new * 1e3,
             track_upload * 1e3,
             scenery_build * 1e3,
             scenery_upload * 1e3,
-            car_started.elapsed().as_secs_f64() * 1e3,
+            car_done * 1e3,
+            textures_started.elapsed().as_secs_f64() * 1e3,
             startup.elapsed().as_secs_f64() * 1e3
         );
         let mut meshes = Vec::new();

@@ -24,9 +24,13 @@
 # name are one download: Poly Haven's packed `arm` JPEG holds AO (red),
 # roughness (green) and metalness (blue), so the ao and roughness maps both
 # name it and say their `channel` (r, g or b; APE-136). Channel layout per
-# Poly Haven's texture standards (https://docs.polyhaven.com/en/technical-standards/textures)
-# and common usage; not yet checked on the files themselves: do that on
-# the first fetch (AO is near white, roughness mid grey, metalness black).
+# Poly Haven's texture standards (https://docs.polyhaven.com/en/technical-standards/textures),
+# checked on the fetched files (APE-93): red is AO (means 0.93 asphalt,
+# 0.81 concrete, 0.59 the cracked mud), green roughness (0.83, 0.53,
+# 0.53), blue metalness (below 0.01 everywhere). The `arm` files are
+# 4:2:0 (AO and roughness share their finest detail through the luma),
+# which does not show: their variation is small (asphalt roughness sd
+# 0.007, AO 0.018; concrete 0.04).
 #
 # Formats (APE-120): albedo, roughness, AO and height as JPEG (a third to a
 # seventh of the 16-bit PNGs; the renderer keeps 8 bits a channel anyway, and
@@ -36,6 +40,13 @@
 # seen up close would lose half their relief detail. ambientCG serves a
 # set only as one zip per format: the lawn comes all JPEG (its normals are
 # read at a third of their resolution anyway, `ground_gradient_scale`).
+# Checked on the fetched files (APE-93): Poly Haven's JPEGs here are 4:2:0
+# (the `arm` files at quality 85 or 100), and the normal PNGs re-encoded so
+# (4:2:0, quality 90-98) come back tilted by 2.7-3.6 deg on average, 10-12
+# deg at the 99th percentile, on asphalt (8-bit rounding: 0.2 deg), 11 deg
+# on average on the mud; low-sun shading of the asphalt off by 13-24 % rms
+# at full resolution, 5-10 % one mip down; the stones' relief smears
+# sideways. So the normals stay PNG.
 # Sizes and MD5s from https://api.polyhaven.com/files/<id> and
 # https://ambientcg.com/api/v2/full_json?id=<id>&include=downloadData
 # (read 2026-11-13; the JPEG files 2026-11-14). Licences: Poly Haven,
@@ -60,6 +71,7 @@ name = "asphalt_track_diff_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_diff_1k.jpg"
 bytes = 858925
 md5 = "92e0682878c39430e521cce235ac1f75"
+sha256 = "05c4e79cd99160075969d37bfc6ef72be262153a410bb45510b2c23f7303894c"
 
 [[set.file]]
 map = "normal"
@@ -67,6 +79,7 @@ name = "asphalt_track_nor_gl_1k.png"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_nor_gl_1k.png"
 bytes = 5576836
 md5 = "af77c53cabdcccd619d85322f7af1535"
+sha256 = "1cd72b1a2ee50417d3e9cf3fff1e9873af978107b1c1bc9cbbef509b6a39604a"
 
 [[set.file]]
 map = "roughness"
@@ -75,6 +88,7 @@ name = "asphalt_track_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_arm_1k.jpg"
 bytes = 529896
 md5 = "f38c5981fb7f8e8c9a8a42726d7fe5a5"
+sha256 = "1ad38c055c97547802912facec609ee6deda2dc9bc2f048f36ea484e5f5ccb6e"
 
 [[set.file]]
 map = "ao"
@@ -83,6 +97,7 @@ name = "asphalt_track_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_arm_1k.jpg"
 bytes = 529896
 md5 = "f38c5981fb7f8e8c9a8a42726d7fe5a5"
+sha256 = "1ad38c055c97547802912facec609ee6deda2dc9bc2f048f36ea484e5f5ccb6e"
 
 [[set.file]]
 map = "height"
@@ -90,6 +105,7 @@ name = "asphalt_track_disp_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_disp_1k.jpg"
 bytes = 280742
 md5 = "b28970fde2a5c20efa71a8e377ed426f"
+sha256 = "08f2b7352fdc6491c751405c09ff9171c80f40ad3dc6dc0b798b9cc7c5d302e5"
 
 [[set]]
 name = "concrete_floor_01"
@@ -109,6 +125,7 @@ name = "concrete_floor_01_diff_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_diff_1k.jpg"
 bytes = 755740
 md5 = "187065cfc20a35eb421eac6d4f38c58f"
+sha256 = "db7c800f1464359b5f359fc743e82ac51b34e014fdfd53844f4af34bb1949229"
 
 [[set.file]]
 map = "normal"
@@ -116,6 +133,7 @@ name = "concrete_floor_01_nor_gl_1k.png"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_nor_gl_1k.png"
 bytes = 2014994
 md5 = "f884232031ac4c33bb4159ae00e54341"
+sha256 = "09fa589bbac227f3d16fbbfe561df3536d19411e2765df287470c2afb299b71f"
 
 [[set.file]]
 map = "roughness"
@@ -124,6 +142,7 @@ name = "concrete_floor_01_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_arm_1k.jpg"
 bytes = 177301
 md5 = "146fe392b094a93768ba67216ea025d1"
+sha256 = "44e3a0d18db295998c8af56ecc80095821e719e134974609aa92e5436709dabd"
 
 [[set.file]]
 map = "ao"
@@ -132,6 +151,7 @@ name = "concrete_floor_01_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_arm_1k.jpg"
 bytes = 177301
 md5 = "146fe392b094a93768ba67216ea025d1"
+sha256 = "44e3a0d18db295998c8af56ecc80095821e719e134974609aa92e5436709dabd"
 
 [[set.file]]
 map = "height"
@@ -139,6 +159,7 @@ name = "concrete_floor_01_disp_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_disp_1k.jpg"
 bytes = 334299
 md5 = "73834804736c950a488d159cd2bf6bc9"
+sha256 = "6af0b602e20f766db96365647c8b0a7d3c66fb6674754da61cb5db0d83a9d40d"
 
 # Mown lawn: Poly Haven has none; ambientCG's comes as one zip per
 # resolution and format. The member names follow ambientCG's
@@ -160,6 +181,7 @@ normal = "opengl"
 name = "Grass004_1K-JPG.zip"
 url = "https://ambientcg.com/get?file=Grass004_1K-JPG.zip"
 bytes = 11003149
+sha256 = "4b63495f459db8481f4d5144e4e9069345c81cf898cc71f2216f5dd3bb344469"
 
 [[set.file]]
 map = "albedo"
@@ -204,6 +226,7 @@ name = "brown_mud_dry_diff_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_diff_1k.jpg"
 bytes = 920456
 md5 = "0c0ad82fec60f091690c69c23657cb74"
+sha256 = "a56281b644de614787340f3db45e28d2f72ec32fc19a442f99002bae0ab11398"
 
 [[set.file]]
 map = "normal"
@@ -211,6 +234,7 @@ name = "brown_mud_dry_nor_gl_1k.png"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_nor_gl_1k.png"
 bytes = 2602244
 md5 = "9db228ea7ef6cd633a848250aab38676"
+sha256 = "725f8a314d112c0581bdd88d2ef990f6e0821cc072860bd207ff7fa2879411c8"
 
 [[set.file]]
 map = "roughness"
@@ -219,6 +243,7 @@ name = "brown_mud_dry_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_arm_1k.jpg"
 bytes = 242778
 md5 = "937b4aa85665324b811deb7a2b787ffd"
+sha256 = "4521708cf2976046be3c8f968c5e64e32aa269f5fb9d04b2360269f9f49b9861"
 
 [[set.file]]
 map = "ao"
@@ -227,6 +252,7 @@ name = "brown_mud_dry_arm_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_arm_1k.jpg"
 bytes = 242778
 md5 = "937b4aa85665324b811deb7a2b787ffd"
+sha256 = "4521708cf2976046be3c8f968c5e64e32aa269f5fb9d04b2360269f9f49b9861"
 
 [[set.file]]
 map = "height"
@@ -234,6 +260,7 @@ name = "brown_mud_dry_disp_1k.jpg"
 url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_disp_1k.jpg"
 bytes = 244249
 md5 = "df23614707acdfece0d89aa7299e1fa3"
+sha256 = "b903d2b713606b6b5cb5c21628f40399f2be58b4a63ee7b87896138c7a486465"
 
 # For gravel traps: no track surface is gravel yet, so nothing shows it.
 [[set]]

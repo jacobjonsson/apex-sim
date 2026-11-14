@@ -189,7 +189,7 @@ impl Manifest {
                 // Maps sharing a file (a packed one) are one download: they
                 // must agree on it and each take another channel.
                 if let Some(o) = s.files[..j].iter().find(|o| o.name == f.name) {
-                    let same = (&o.url, &o.bytes, &o.md5, &o.from) == (&f.url, &f.bytes, &f.md5, &f.from);
+                    let same = (&o.url, &o.bytes, &o.md5, &o.sha256, &o.from) == (&f.url, &f.bytes, &f.md5, &f.sha256, &f.from);
                     if !same || o.channel.is_none() || f.channel.is_none() || o.channel == f.channel {
                         return Err(format!("{n}: {} and {} share {} but not as two channels of one download", o.map, f.map, f.name));
                     }
@@ -763,6 +763,13 @@ mod tests {
         let total = |opts: &FetchOptions| -> u64 { chosen_sets(&m, opts).iter().flat_map(|s| s.downloads()).map(|d| d.bytes).sum() };
         assert_eq!(total(&FetchOptions::default()), 25_541_609);
         assert_eq!(total(&FetchOptions { optional: true, ..Default::default() }), 34_382_766);
+        // Every default download was fetched once and has its SHA-256 on
+        // record (APE-93), so a later fetch is checked against it.
+        for s in chosen_sets(&m, &FetchOptions::default()) {
+            for d in s.downloads() {
+                assert!(d.sha256.as_deref().is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())), "{} {}: no sha256", s.name, d.name);
+            }
+        }
         // Poly Haven's arm: AO in red, roughness in green.
         let asphalt = m.sets.iter().find(|s| s.layer == "asphalt").unwrap();
         let (ao, rough) = (asphalt.file("ao").unwrap(), asphalt.file("roughness").unwrap());
@@ -822,6 +829,11 @@ mod tests {
         assert!(parse(&text.replace("channel = \"g\"", "channel = \"x\"")).unwrap_err().contains("expected r, g or b"));
         assert!(parse(&text.replace("bytes = 7\n        \"#", "bytes = 8\n        \"#").replacen("bytes = 7", "bytes = 8", 1)).unwrap_err().contains("two channels"));
         assert!(parse(&text.replace("channel = \"g\"\n", "")).unwrap_err().contains("two channels"));
+        // Their recorded SHA-256s must agree too.
+        let hashed = text.replacen("bytes = 7", "bytes = 7\n            sha256 = \"ab\"", 1);
+        assert!(parse(&hashed).unwrap_err().contains("two channels"));
+        // (The text ends inside the roughness map's table.)
+        assert!(parse(&format!("{hashed}sha256 = \"ab\"\n")).is_ok());
     }
 
     /// The packed stand-in file holds AO in red and roughness in green, and
