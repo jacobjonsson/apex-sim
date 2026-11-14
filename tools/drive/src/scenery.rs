@@ -2009,8 +2009,10 @@ mod tests {
     }
 
     /// The far land comes with the scenery: its ground and hedgerows cast
-    /// no shadow, lie on or above z = 0, and the trees in the heightmap's
-    /// faded rim stand on it (not buried under it).
+    /// no shadow, lie on or above the plane beyond (Brands Hatch's is
+    /// measured and reaches 84 m under its datum, APE-130; its patches'
+    /// skirts hang a little under), and the trees in the heightmap's faded
+    /// rim stand on it (not buried under it).
     #[test]
     fn far_land_comes_with_the_scenery() {
         let file = "tracks/brands_hatch_gp.toml";
@@ -2019,10 +2021,12 @@ mod tests {
         let land: Vec<&StaticMesh> = built.statics.iter().filter(|m| m.material.detail == Detail::Grass).collect();
         assert!(land.len() > 50, "{} land meshes", land.len());
         let mut lifted = 0;
+        let lowest = (built.horizon.plane_level() - crate::horizon::SKIRT - 0.6) as f32;
+        assert!(built.horizon.plane_level() < -80.0);
         for m in &land {
             assert!(!m.cast_shadows);
             for v in &m.vertices {
-                assert!(v.position[2] > -0.6 && v.normal[2] > 0.2, "ground on or above z = 0, facing up: {v:?}");
+                assert!(v.position[2] > lowest && v.normal[2] > 0.2, "ground on or above the plane, facing up: {v:?}");
             }
         }
         let h = &built.horizon;

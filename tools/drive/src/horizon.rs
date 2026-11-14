@@ -340,7 +340,7 @@ const MEASURED_PATCH: usize = 48;
 const MEASURED_COARSE: usize = 4;
 /// Each patch's edge hangs a skirt this far down [m]: where a near patch
 /// meets a far one, their edges differ between the far one's vertices.
-const SKIRT: f64 = 8.0;
+pub(crate) const SKIRT: f64 = 8.0;
 /// A wood's edge drops this far under the ground [m].
 const CANOPY_EDGE: f64 = 0.5;
 /// Near, a wood's column rises straight to this share of its height, then
