@@ -1464,22 +1464,13 @@ float4 shade_crown(float3 col, float roughness, float3 wpos, float3 ng, float3 p
 }
 
 // The pixel's samples a surface covering `cover` (0..1) of it fills: that
-// share of them, rounded with a dither and turned from pixel to pixel, so a
-// half-covered edge is a fine even screen rather than a pattern. Alpha to
-// coverage by hand: the target's alpha holds the sky light's share.
-uint coverage_mask(float cover, float2 pixel)
-{
-    float dither = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
-    uint n = (uint)min(floor(cover * MSAA_SAMPLES + dither), (float)MSAA_SAMPLES);
-    uint all_samples = (1u << MSAA_SAMPLES) - 1u;
-    uint mask = (1u << n) - 1u;
-    uint turn = (uint)(frac(dither * 7.0) * MSAA_SAMPLES) % MSAA_SAMPLES;
-    return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
-}
-
-// `coverage_mask` with the dither and the turn taken from the hash `h`
-// instead of the pixel (`haze_mask`, `card_mask`): bits 8.. the dither, the
-// low byte the turn.
+// share of them, rounded with a dither and turned, both from the hash `h`
+// (bits 8.. the dither, the low byte the turn). Alpha to coverage by hand:
+// the target's alpha holds the sky light's share. The hash is of where the
+// pixel lands on the surface (`haze_mask`, `card_mask`). The dither was
+// once the pixel's own, the same for every surface (as `ps_leaves_shadow`'s
+// still is): it showed as a fine regular stipple round crowns and cards, and
+// surfaces behind each other filled the same samples.
 uint hashed_mask(float cover, uint h)
 {
     float dither = (h >> 8) * (1.0 / 16777216.0);
@@ -1495,7 +1486,7 @@ uint hashed_mask(float cover, uint h)
 // `seed`: a card turns to face the eye as the eye moves, so cells of the
 // world would swim across its leaves, while cells of the card stay on them.
 // The cells are under half a pixel wide (and from 1/4096 m, a pixel's width
-// right up against a card). With `coverage_mask`, the pixel's own dither,
+// right up against a card). With the pixel's own dither,
 // the cards showed the haze's old fine regular stipple round their twigs and
 // leaves, and cards behind each other filled the same samples, so layered
 // twigs added no density. Only where the cover is fractional does the hash
@@ -1576,8 +1567,8 @@ float leaf_mean_cover(float2 uv, float s, float seed)
 // The shadow map: the leaves kept by a dither on their cover (the 3x3
 // filter of the lookup turns that into partial shade); a card far up the
 // sun, its mean cover over the share of the cards drawn
-// (`vs_leaves_shadow`). The dither is the texel's own, as `coverage_mask`'s
-// is the pixel's, but shifted by the card's seed (APE-157): unshifted, cards
+// (`vs_leaves_shadow`). The dither is the texel's own (interleaved gradient
+// noise), but shifted by the card's seed (APE-157): unshifted, cards
 // behind each other up the sun kept the same texels, so layered cards cast
 // no denser a shadow than the densest of them. It stays the texel's, not
 // hashed as `card_mask` is: the map is only ever seen through the 3x3 filter,
@@ -1654,19 +1645,21 @@ float haze_cover(float3 ng, float3 v, float3 p, float footprint, float kind, flo
 }
 
 // The samples of the pixel a haze's `cover` fills (APE-152): that share of
-// them, rounded with a dither and turned, as `coverage_mask`, but the
-// dither hashed from where the pixel lands on the crown, in cells of the
+// them, rounded with a dither and turned (`hashed_mask`), the dither
+// hashed from where the pixel lands on the crown, in cells of the
 // world under a pixel wide (a power of two metres, so a crown's cells only
-// change where its distance doubles). `coverage_mask`'s dither is the
-// pixel's own, the same for every crown: it showed as a fine regular
+// change where its distance doubles). The pixel's own dither, as before, is
+// the same for every crown: it showed as a fine regular
 // stipple round each one, and where crowns stood behind each other they
 // filled the same samples, so a wood was no denser than its densest crown.
 // Hashed in the world, the twigs read as grain, and crowns behind each
 // other fill the gaps the ones in front leave. `footprint`: the pixel's
 // width [m]. The cells repeat every 1000 m, as the camera's modulo does.
+// They are from 1/4096 m, half a pixel's width a metre from a crown up close
+// (`ps_crown`); a haze, from 160 m out, never has pixels under 1/128 m.
 uint haze_mask(float cover, float3 p, float footprint)
 {
-    float level = floor(log2(max(0.5 * footprint, 1.0 / 256.0)));
+    float level = floor(log2(max(0.5 * footprint, 1.0 / 4096.0)));
     float cell = exp2(level);
     float wrap = 1000.0 / cell;
     float3 c = floor(p / cell);
@@ -1745,17 +1738,30 @@ float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
 // edge (a band wandering with the clumps), the gaps between the leaves are
 // cut away as the cards' are, and the leaves thinned towards the edge, so
 // the outline against the sky is leaves rather than a smooth curve
-// (APE-129).
+// (APE-129). Which samples the rim's leaves fill is hashed in the world
+// (`haze_mask`, APE-159): the masses stand still in it, as the hazes do.
+// With the pixel's own dither, as before, the rim showed the old fine
+// regular checker round the cut leaves, and filled the same samples as the
+// cards in front of it. Where a leaf is whole, or cut away, the hash does
+// not matter: its edge stays as sharp as `shade_crown` cuts it.
 float4 ps_crown(PSIn i, out uint coverage : SV_Coverage) : SV_Target
 {
     float3 ng = normalize(i.nrm);
     float3 cut;
-    float4 c = shade_crown(base.rgb * i.col, base.w, i.wpos, ng, i.wpos + float3(camera.xy, camera.z), i.uv, cut);
+    float3 p = i.wpos + float3(camera.xy, camera.z);
+    float4 c = shade_crown(base.rgb * i.col, base.w, i.wpos, ng, p, i.uv, cut);
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
     float edge = 1.0 - abs(dot(ng, v)) + 0.3 * (cut.y - 0.5);
     float rim = smoothstep(0.3, 0.4, edge);
     float thin = 0.7 * smoothstep(0.4, 0.7, edge);
-    coverage = coverage_mask(max(cut.x * step(thin, cut.z), 1.0 - rim), i.pos.xy);
+    float cover = max(cut.x * step(thin, cut.z), 1.0 - rim);
+    // The pixel's width from the camera-relative position: the world one's
+    // rounding (to 1/16 mm a thousand metres out) is felt up close.
+    float footprint = length(fwidth(i.wpos));
+    // Most of a mass is whole: no hash.
+    coverage = (1u << MSAA_SAMPLES) - 1u;
+    [branch] if (cover < 1.0)
+        coverage = haze_mask(cover, p, footprint);
     if (coverage == 0)
         discard;
     return c;
