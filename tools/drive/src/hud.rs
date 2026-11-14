@@ -1,11 +1,14 @@
 //! On-screen HUD: speed, gear, rpm, driver inputs, force-feedback level and
-//! clipping, lap and sector times, lap validity. Laid out in pixels on the centre screen (laps top
-//! left, car and inputs bottom right), scaled with its height (designed at
-//! 1080 px).
+//! clipping, lap and sector times, lap validity. Laid out in pixels on the
+//! centre screen (laps top left, car and inputs bottom right; `Layout`),
+//! scaled with its height (designed at 1080 px). Drawn like the front end
+//! (`menu::draw`): the vector font (`apex_render::font`), dark glass panels
+//! with soft corners, the menus' greys and accent.
 
+use crate::menu::draw::{ACCENT, INK, PANEL, PANEL_EDGE, RULE, SOFT};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
-
+use apex_render::font::{self, TextStyle};
 /// What the HUD shows, filled by the physics thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HudData {
@@ -127,63 +130,114 @@ fn gear_text(gear: i32) -> String {
     }
 }
 
-pub const WHITE: [f32; 4] = [0.85, 0.85, 0.85, 1.0];
-const DIM: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
-const PANEL: [f32; 4] = [0.0, 0.0, 0.0, 0.7];
-const TRACK: [f32; 4] = [0.08, 0.08, 0.08, 0.9];
+/// Personal best (sector), the rev bar below the shift lights, throttle.
 pub const GREEN: [f32; 4] = [0.05, 0.65, 0.08, 1.0];
+/// The rev bar from the fourth shift light.
 pub const YELLOW: [f32; 4] = [0.9, 0.6, 0.0, 1.0];
+/// Invalid lap, stall, the rev bar at the limiter, brake, clipping.
 pub const RED: [f32; 4] = [0.85, 0.03, 0.02, 1.0];
 const BLUE: [f32; 4] = [0.08, 0.25, 0.9, 1.0];
+/// The force-feedback meter: kept apart from the red it turns when
+/// clipping.
 const AMBER: [f32; 4] = [0.8, 0.45, 0.03, 1.0];
+/// The empty part of a bar.
+const TRACK: [f32; 4] = [1.0, 1.0, 1.0, 0.10];
+
+/// A box in window pixels: x, y, width, height.
+pub type Rect = [f32; 4];
+
+/// Where the HUD's parts go on its screen [px]: laps top left, the car
+/// and the inputs bottom right. Worked out on a 1080 px tall screen and
+/// scaled with the height (`k`), so it is the same on one screen and on
+/// the centre of three.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    /// Pixels per reference pixel.
+    pub k: f32,
+    /// The lap panel (lap, time, last, best, then the sectors).
+    pub lap: Rect,
+    /// The car panel.
+    pub car: Rect,
+    /// The rev bar's track.
+    pub rev: Rect,
+    /// The steering bar's track.
+    pub steering: Rect,
+    /// The pedal bars' tracks (clutch, brake, throttle) and the force
+    /// feedback meter's.
+    pub bars: [Rect; 4],
+    /// Where the gear and the speed are drawn (the box their capitals fill).
+    pub gear: Rect,
+    pub speed: Rect,
+}
+
+impl Layout {
+    /// The HUD on the screen region starting at pixel column `x0`, `width`
+    /// x `height` pixels.
+    pub fn new(x0: f32, width: f32, height: f32) -> Self {
+        let k = (height / 1080.0).max(0.4);
+        let at = |o: [f32; 2], r: Rect| -> Rect { [o[0] + r[0] * k, o[1] + r[1] * k, r[2] * k, r[3] * k] };
+        let lap = [x0 + 30.0 * k, 30.0 * k, 340.0 * k, 240.0 * k];
+        let [cw, ch] = [520.0 * k, 200.0 * k];
+        let car = [x0 + width - cw - 30.0 * k, height - ch - 30.0 * k, cw, ch];
+        let o = [car[0], car[1]];
+        let bar = |x: f32, w: f32| at(o, [x, 62.0, w, 104.0]);
+        Self {
+            k,
+            lap,
+            car,
+            rev: at(o, [20.0, 18.0, 480.0, 12.0]),
+            steering: at(o, [130.0, 174.0, 170.0, 8.0]),
+            bars: [bar(330.0, 26.0), bar(370.0, 26.0), bar(410.0, 26.0), bar(460.0, 40.0)],
+            gear: at(o, [24.0, 76.0, 84.0, GEAR_SIZE]),
+            speed: at(o, [130.0, 76.0, 170.0, SPEED_SIZE]),
+        }
+    }
+}
+
+/// Capital heights of the gear and the speed [reference px].
+const GEAR_SIZE: f32 = 84.0;
+const SPEED_SIZE: f32 = 52.0;
+
+/// Text styles at scale `k`: small spaced capitals for labels (the
+/// menus' kicker), and numbers.
+fn label(k: f32) -> TextStyle {
+    TextStyle::new(11.5 * k).weight(0.13).spaced(0.32)
+}
+
+fn number(size: f32, k: f32) -> TextStyle {
+    TextStyle::new(size * k).weight(0.12)
+}
+
+/// A bar filled `v` (0..1) of its track from the bottom up.
+fn vbar(o: &mut Overlay, [x, y, w, h]: Rect, v: f64, color: [f32; 4]) {
+    let r = 0.25 * w;
+    o.round_rect(x, y, w, h, r, TRACK);
+    let f = v.clamp(0.0, 1.0) as f32 * h;
+    o.round_rect(x, y + h - f, w, f, r, color);
+}
+
+/// A panel as the menus draw them: dark glass, soft corners, a faint edge.
+fn panel(o: &mut Overlay, [x, y, w, h]: Rect, k: f32) {
+    o.round_rect(x, y, w, h, 14.0 * k, PANEL);
+    o.round_rect_outline(x, y, w, h, 14.0 * k, k.max(1.0), PANEL_EDGE);
+}
 
 /// Draw the HUD into the screen region starting at pixel column `x0`,
-/// `width` x `height` pixels (the centre screen on a triple setup).
+/// `width` x `height` pixels (the centre screen on a triple setup), in the
+/// front end's vector font and panels.
 pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
-    let k = (height / 1080.0).max(0.4);
+    let l = Layout::new(x0, width, height);
+    let k = l.k;
+    lap_panel(o, d, &l);
 
-    // Lap panel, top left.
-    let (lx, ly) = (x0 + 30.0 * k, 30.0 * k);
-    let lw = 340.0 * k;
-    o.rect(lx, ly, lw, 168.0 * k, PANEL);
-    let px = 4.0 * k;
-    let row = |i: f32| ly + 16.0 * k + i * 38.0 * k;
-    let lap = if d.lap.number == 0 { "LAP -".to_string() } else { format!("LAP {}", d.lap.number) };
-    o.text(lx + 16.0 * k, row(0.0), px, &lap, WHITE);
-    if d.lap.invalid {
-        let tw = Overlay::text_width("INVALID", 3.0 * k);
-        o.text(lx + lw - 16.0 * k - tw, row(0.0) + 4.0 * k, 3.0 * k, "INVALID", RED);
-    }
-    for (i, (label, t)) in [("TIME", d.lap.current), ("LAST", d.lap.last), ("BEST", d.lap.best)].into_iter().enumerate() {
-        let y = row(i as f32 + 1.0);
-        o.text(lx + 16.0 * k, y, px, label, DIM);
-        o.text(lx + 130.0 * k, y, px, &lap_text(t), if i == 0 && d.lap.invalid { RED } else { WHITE });
-    }
-    // Sectors under it: this lap's so far (green when a personal best),
-    // the last lap's dimmed until replaced.
-    let (sy, sw) = (ly + 176.0 * k, lw / 3.0);
-    o.rect(lx, sy, lw, 50.0 * k, PANEL);
-    for (i, s) in d.lap.sectors.iter().enumerate() {
-        let x = lx + i as f32 * sw + 12.0 * k;
-        o.text(x, sy + 8.0 * k, 2.0 * k, &format!("S{}", i + 1), DIM);
-        let color = match (s.this_lap, s.best) {
-            (true, true) => GREEN,
-            (true, false) => WHITE,
-            (false, _) => DIM,
-        };
-        // 2.5 px per font pixel: six characters fit the column.
-        o.text(x, sy + 24.0 * k, 2.5 * k, &sector_text(s.time), color);
-    }
-
-    // Main panel, bottom right (clear of the car's own dash and nose).
-    let (pw, ph) = (520.0 * k, 200.0 * k);
-    let (x, y) = (x0 + width - pw - 30.0 * k, height - ph - 30.0 * k);
-    o.rect(x, y, pw, ph, PANEL);
+    // The car panel, bottom right (clear of the car's own dash and nose).
+    panel(o, l.car, k);
+    let [x, y, w, _] = l.car;
 
     // Rev bar across the top: green, yellow near the shift point, red at
     // the limiter (the same bands as the dash lights).
-    let (bx, bw) = (x + 16.0 * k, pw - 32.0 * k);
-    o.rect(bx, y + 14.0 * k, bw, 16.0 * k, TRACK);
+    let [bx, by, bw, bh] = l.rev;
+    o.round_rect(bx, by, bw, bh, 0.5 * bh, TRACK);
     let limit = d.rev_limit.max(1.0);
     let fill = (d.rpm / limit).clamp(0.0, 1.0) as f32;
     let rev_color = if d.rpm >= shift_light_rpm(limit, 7) {
@@ -193,68 +247,109 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     } else {
         GREEN
     };
-    o.rect(bx, y + 14.0 * k, bw * fill, 16.0 * k, rev_color);
-    o.text(bx, y + 38.0 * k, 3.0 * k, &format!("{:.0} RPM", d.rpm), WHITE);
+    o.round_rect(bx, by, bw * fill, bh, 0.5 * bh, rev_color);
+    let rpm_style = number(15.0, k);
+    let tw = font::draw_text(o, bx, y + 38.0 * k, rpm_style, &format!("{:.0}", d.rpm), INK);
+    font::draw_text(o, bx + tw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "RPM", SOFT);
 
     // Gear (large) and speed.
-    let gear_color = if d.stalled || d.grinding { RED } else { WHITE };
-    o.text(x + 24.0 * k, y + 64.0 * k, 14.0 * k, &gear_text(d.gear), gear_color);
-    let speed = format!("{:3.0}", d.speed_kmh.abs());
-    o.text(x + 120.0 * k, y + 64.0 * k, 8.0 * k, &speed, WHITE);
-    o.text(x + 120.0 * k, y + 130.0 * k, 3.0 * k, "KM/H", DIM);
-    if d.cranking {
-        o.text(x + 24.0 * k, y + 174.0 * k, 3.0 * k, "CRANK", YELLOW);
+    let gear_color = if d.stalled || d.grinding { RED } else { INK };
+    let [gx, gy, gw, _] = l.gear;
+    font::draw_text_centred(o, gx + 0.5 * gw, gy, TextStyle::new(GEAR_SIZE * k).weight(0.16), &gear_text(d.gear), gear_color);
+    let [sx, sy, sw, sh] = l.speed;
+    let speed = format!("{:.0}", d.speed_kmh.abs());
+    font::draw_text_right(o, sx + sw, sy, TextStyle::new(SPEED_SIZE * k).weight(0.13), &speed, INK);
+    font::draw_text_right(o, sx + sw, sy + sh + 14.0 * k, label(k), "KM/H", SOFT);
+    let status = if d.cranking {
+        Some(("CRANK", YELLOW))
     } else if d.stalled || d.grinding {
-        o.text(x + 24.0 * k, y + 174.0 * k, 3.0 * k, if d.stalled { "STALL" } else { "GRIND" }, RED);
+        Some((if d.stalled { "STALL" } else { "GRIND" }, RED))
+    } else {
+        None
+    };
+    if let Some((text, color)) = status {
+        font::draw_text_centred(o, gx + 0.5 * gw, y + 176.0 * k, label(k), text, color);
     }
 
     // Steering: a bar from the centre towards the side the wheel is turned,
-    // full at the car's lock.
-    let (sx, sw, sy, sh) = (x + 120.0 * k, 170.0 * k, y + 172.0 * k, 10.0 * k);
-    o.rect(sx, sy, sw, sh, TRACK);
+    // full at the car's lock, and the centre marked in the accent.
+    let [tx, ty, tw, th] = l.steering;
+    o.round_rect(tx, ty, tw, th, 0.5 * th, TRACK);
     let lock = d.steering_lock_deg.max(1.0);
-    let s = (d.steering_deg / lock).clamp(-1.0, 1.0) as f32 * 0.5 * sw;
-    let centre = sx + 0.5 * sw;
+    let s = (d.steering_deg / lock).clamp(-1.0, 1.0) as f32 * 0.5 * tw;
+    let centre = tx + 0.5 * tw;
     // + is left: the bar grows to the left of centre.
-    if s > 0.0 {
-        o.rect(centre - s, sy, s, sh, WHITE);
-    } else {
-        o.rect(centre, sy, -s, sh, WHITE);
-    }
-    o.rect(centre - 1.0 * k, sy - 4.0 * k, 2.0 * k, sh + 8.0 * k, AMBER);
+    let (from, len) = if s > 0.0 { (centre - s, s) } else { (centre, -s) };
+    o.round_rect(from, ty, len, th, 0.5 * th, INK);
+    o.round_rect(centre - 1.5 * k, ty - 4.0 * k, 3.0 * k, th + 8.0 * k, 1.5 * k, ACCENT);
 
-    // Pedal bars: clutch, brake, throttle, then force feedback.
-    let (top, bar_h) = (y + 56.0 * k, 110.0 * k);
-    let vbar = |o: &mut Overlay, bx: f32, w: f32, v: f64, color: [f32; 4], label: &str, label_color: [f32; 4]| {
-        o.rect(bx, top, w, bar_h, TRACK);
-        let f = v.clamp(0.0, 1.0) as f32 * bar_h;
-        o.rect(bx, top + bar_h - f, w, f, color);
-        let lw = Overlay::text_width(label, 3.0 * k);
-        o.text(bx + 0.5 * (w - lw), y + 174.0 * k, 3.0 * k, label, label_color);
+    // Pedal bars: clutch (A: automatic), brake, throttle, then force
+    // feedback, each labelled under it.
+    let label_y = y + 176.0 * k;
+    let bar = |o: &mut Overlay, r: Rect, v: f64, color: [f32; 4], text: &str, text_color: [f32; 4]| {
+        vbar(o, r, v, color);
+        font::draw_text_centred(o, r[0] + 0.5 * r[2], label_y, label(k), text, text_color);
     };
-    match d.clutch {
-        Some(c) => vbar(o, x + 330.0 * k, 26.0 * k, c, BLUE, "C", DIM),
-        None => vbar(o, x + 330.0 * k, 26.0 * k, 0.0, BLUE, "A", DIM),
-    }
-    vbar(o, x + 370.0 * k, 26.0 * k, d.brake, RED, "B", DIM);
-    vbar(o, x + 410.0 * k, 26.0 * k, d.throttle, GREEN, "T", DIM);
+    let (clutch, c) = match d.clutch {
+        Some(c) => (c, "C"),
+        None => (0.0, "A"),
+    };
+    bar(o, l.bars[0], clutch, BLUE, c, SOFT);
+    bar(o, l.bars[1], d.brake, RED, "B", SOFT);
+    bar(o, l.bars[2], d.throttle, GREEN, "T", SOFT);
     match d.ffb {
         Some(f) => {
-            let (color, label) = if f.clipping { (RED, RED) } else { (AMBER, DIM) };
-            vbar(o, x + 462.0 * k, 34.0 * k, f.level, color, "FFB", label);
+            let (color, text) = if f.clipping { (RED, RED) } else { (AMBER, SOFT) };
+            bar(o, l.bars[3], f.level, color, "FFB", text);
             if f.clip_share >= 0.0005 || f.clipping {
                 let text = format!("CLIP {:.1}%", f.clip_share * 100.0);
-                let tw = Overlay::text_width(&text, 3.0 * k);
-                o.text(x + pw - 16.0 * k - tw, y + 38.0 * k, 3.0 * k, &text, if f.clipping { RED } else { DIM });
+                font::draw_text_right(o, x + w - 20.0 * k, y + 38.0 * k + 3.5 * k, label(k), &text, if f.clipping { RED } else { SOFT });
             }
         }
-        None => vbar(o, x + 462.0 * k, 34.0 * k, 0.0, AMBER, "FFB", DIM),
+        None => bar(o, l.bars[3], 0.0, AMBER, "FFB", SOFT),
     }
 }
+
+/// Lap, its time, the last and best laps, then the sectors: this lap's so
+/// far (green when a personal best), the last lap's dimmed until replaced.
+fn lap_panel(o: &mut Overlay, d: &HudData, l: &Layout) {
+    let k = l.k;
+    panel(o, l.lap, k);
+    let [x, y, w, _] = l.lap;
+    let (left, right) = (x + 22.0 * k, x + w - 22.0 * k);
+    let lap = if d.lap.number == 0 { "LAP -".to_string() } else { format!("LAP {}", d.lap.number) };
+    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), &lap, ACCENT);
+    if d.lap.invalid {
+        font::draw_text_right(o, right, y + 22.0 * k, label(k).weight(0.15), "INVALID", RED);
+    }
+    let value = number(24.0, k);
+    for (i, (name, t)) in [("TIME", d.lap.current), ("LAST", d.lap.last), ("BEST", d.lap.best)].into_iter().enumerate() {
+        let ry = y + (50.0 + 38.0 * i as f32) * k;
+        font::draw_text(o, left, ry + 6.5 * k, label(k), name, SOFT);
+        let color = if i == 0 && d.lap.invalid { RED } else { INK };
+        font::draw_text_right(o, right, ry, value, &lap_text(t), color);
+    }
+    o.rect(left, y + 172.0 * k, right - left, k.max(1.0), RULE);
+    let col = (right - left) / 3.0;
+    for (i, s) in d.lap.sectors.iter().enumerate() {
+        let sx = left + i as f32 * col;
+        font::draw_text(o, sx, y + 188.0 * k, label(k), &format!("S{}", i + 1), SOFT);
+        let color = match (s.this_lap, s.best) {
+            (true, true) => GREEN,
+            (true, false) => INK,
+            (false, _) => SOFT,
+        };
+        font::draw_text(o, sx, y + 208.0 * k, number(SECTOR_SIZE, k), &sector_text(s.time), color);
+    }
+}
+
+/// Capital height of the sector times [reference px].
+const SECTOR_SIZE: f32 = 16.0;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_render::{OverlayQuad, ShapeKind};
 
     fn sample() -> HudData {
         HudData {
@@ -284,6 +379,37 @@ mod tests {
         }
     }
 
+    /// The HUD on one 1920 x 1080 screen.
+    fn drawn(d: &HudData) -> (Overlay, Layout) {
+        let mut o = Overlay::new();
+        build(&mut o, d, 0.0, 1920.0, 1080.0);
+        (o, Layout::new(0.0, 1920.0, 1080.0))
+    }
+
+    fn centre(q: &OverlayQuad) -> [f32; 2] {
+        let c = q.corners;
+        [0.25 * (c[0][0] + c[1][0] + c[2][0] + c[3][0]), 0.25 * (c[0][1] + c[1][1] + c[2][1] + c[3][1])]
+    }
+
+    fn within(p: [f32; 2], [x, y, w, h]: Rect) -> bool {
+        p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h
+    }
+
+    /// Quads of `color` centred in `r`.
+    fn quads_in(o: &Overlay, color: [f32; 4], r: Rect) -> Vec<OverlayQuad> {
+        o.quads().iter().filter(|q| q.colors[0] == color && within(centre(q), r)).copied().collect()
+    }
+
+    /// A rounded box's height [px].
+    fn box_height(q: &OverlayQuad) -> f32 {
+        assert_eq!(q.kind, ShapeKind::RoundBox);
+        2.0 * q.params[1]
+    }
+
+    fn disjoint(a: Rect, b: Rect) -> bool {
+        a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
+    }
+
     #[test]
     fn lap_times_format_as_minutes_seconds_millis() {
         assert_eq!(lap_text(Some(70.333)), "1:10.333");
@@ -298,89 +424,167 @@ mod tests {
         assert_eq!(gear_text(4), "4");
     }
 
+    /// On the centre of three 1920 x 1080 screens, one 1600 x 900 screen
+    /// and a small window: everything inside its screen and in one of the
+    /// two panels, the same layout scaled, and few primitives.
     #[test]
-    fn hud_stays_inside_its_screen() {
-        // Centre screen of a 3 x 1920 x 1080 window, and a small window.
-        for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 800.0, 450.0)] {
+    fn hud_stays_inside_its_screen_and_its_panels() {
+        let mut d = sample();
+        d.lap.invalid = true;
+        d.ffb = Some(FfbMeter { level: 1.3, clipping: true, clip_share: 0.02 });
+        d.stalled = true;
+        for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 1600.0, 900.0), (0.0, 800.0, 450.0)] {
             let mut o = Overlay::new();
-            build(&mut o, &sample(), x0, w, h);
-            assert!(o.rects().len() > 100);
+            build(&mut o, &d, x0, w, h);
+            let l = Layout::new(x0, w, h);
+            assert!(disjoint(l.lap, l.car));
+            assert!(o.primitives() < 1000, "{} primitives", o.primitives());
+            for q in o.quads() {
+                for c in q.corners {
+                    assert!(c[0] >= x0 - 1.5 && c[0] <= x0 + w + 1.5 && c[1] >= -1.5 && c[1] <= h + 1.5, "{q:?} outside {x0} {w} {h}");
+                }
+                let p = centre(q);
+                assert!(within(p, l.lap) || within(p, l.car), "{p:?} in neither panel");
+            }
             for r in o.rects() {
-                assert!(r.x >= x0 && r.x + r.w <= x0 + w && r.y >= 0.0 && r.y + r.h <= h, "{r:?} outside {x0} {w} {h}");
+                assert!(within([r.x, r.y], l.lap) && within([r.x + r.w, r.y + r.h], l.lap), "{r:?}");
+            }
+            // The same layout at every size, scaled with the height.
+            let one = Layout::new(0.0, 1920.0, 1080.0);
+            let s = h / 1080.0;
+            assert!((l.car[2] - one.car[2] * s).abs() < 1e-3 && (l.lap[0] - x0 - one.lap[0] * s).abs() < 1e-3);
+            assert!((x0 + w - (l.car[0] + l.car[2]) - 30.0 * s).abs() < 1e-3, "car panel 30 px from the right");
+        }
+    }
+
+    /// The text fits its place at its widest: lap times past ten minutes,
+    /// sector times, the gear, three-figure speeds, the rpm against the clip
+    /// share; and the car panel's parts do not overlap.
+    #[test]
+    fn text_fits_its_place() {
+        let l = Layout::new(0.0, 1920.0, 1080.0);
+        let k = l.k;
+        let inner = l.lap[2] - 44.0;
+        assert!(font::text_width("TIME", label(k)) + 16.0 + font::text_width("88:88.888", number(24.0, k)) < inner);
+        assert!(font::text_width("88.888", number(SECTOR_SIZE, k)) + 8.0 < inner / 3.0);
+        assert!(font::text_width("LAP 88", label(k)) + 16.0 + font::text_width("INVALID", label(k)) < inner);
+        for g in ["8", "N", "R"] {
+            assert!(font::text_width(g, TextStyle::new(GEAR_SIZE).weight(0.16)) <= l.gear[2], "{g}");
+        }
+        assert!(font::text_width("388", TextStyle::new(SPEED_SIZE).weight(0.13)) <= l.speed[2]);
+        let rpm = font::text_width("18000", number(15.0, k)) + 8.0 + font::text_width("RPM", label(k));
+        let clip = font::text_width("CLIP 100.0%", label(k));
+        assert!(rpm + clip + 24.0 < l.rev[2], "rpm and clip share apart");
+        let parts = [l.gear, l.speed, l.steering, l.bars[0], l.bars[1], l.bars[2], l.bars[3]];
+        for (i, a) in parts.iter().enumerate() {
+            assert!(within([a[0], a[1]], l.car) && within([a[0] + a[2], a[1] + a[3]], l.car), "{i}");
+            for b in &parts[i + 1..] {
+                assert!(disjoint(*a, *b), "{a:?} {b:?}");
             }
         }
+        // The pedal labels under the bars, clear of the panel's edge.
+        assert!(l.bars[0][1] + l.bars[0][3] + 6.0 < l.car[1] + 176.0 * k);
+        assert!(l.car[1] + (176.0 + 11.5) * k < l.car[1] + l.car[3] - 6.0);
     }
 
     #[test]
     fn bars_follow_the_inputs() {
-        let filled = |d: &HudData, color: [f32; 4]| -> f32 {
-            let mut o = Overlay::new();
-            build(&mut o, d, 0.0, 1920.0, 1080.0);
-            o.rects().iter().filter(|r| r.color == color && r.w < 40.0 && r.h > 20.0).map(|r| r.h).sum()
+        let fill = |d: &HudData, i: usize, color: [f32; 4]| -> f32 {
+            let (o, l) = drawn(d);
+            quads_in(&o, color, l.bars[i]).iter().map(box_height).sum()
         };
+        let l = Layout::new(0.0, 1920.0, 1080.0);
+        let full = l.bars[2][3];
         let mut d = sample();
         d.throttle = 0.5;
-        assert!((filled(&d, GREEN) - 55.0).abs() < 1e-3, "half of the 110 px bar");
+        assert!((fill(&d, 2, GREEN) - 0.5 * full).abs() < 1e-3, "half the bar");
         d.throttle = 1.0;
-        assert!((filled(&d, GREEN) - 110.0).abs() < 1e-3);
+        assert!((fill(&d, 2, GREEN) - full).abs() < 1e-3);
         d.brake = 0.25;
-        assert!((filled(&d, RED) - 27.5).abs() < 1e-3);
+        assert!((fill(&d, 1, RED) - 0.25 * full).abs() < 1e-3);
+        d.clutch = Some(0.75);
+        assert!((fill(&d, 0, BLUE) - 0.75 * full).abs() < 1e-3);
+        // The fill sits at the bottom of its track.
+        let (o, l) = drawn(&d);
+        let q = quads_in(&o, RED, l.bars[1])[0];
+        assert!((centre(&q)[1] + 0.5 * box_height(&q) - (l.bars[1][1] + l.bars[1][3])).abs() < 1e-3);
+        // Steering: turned left (+), the bar grows left of the centre.
+        let steer = |deg: f64| {
+            let (o, l) = drawn(&HudData { steering_deg: deg, ..sample() });
+            let q = quads_in(&o, INK, l.steering)[0];
+            (centre(&q)[0] - (l.steering[0] + 0.5 * l.steering[2]), 2.0 * q.params[0])
+        };
+        let (dx, w) = steer(135.0);
+        assert!(dx < 0.0 && (w - 0.25 * l.steering[2]).abs() < 1e-3, "{dx} {w}");
+        let (dx, w) = steer(-1000.0);
+        assert!(dx > 0.0 && (w - 0.5 * l.steering[2]).abs() < 1e-3, "full lock at most: {dx} {w}");
     }
 
     #[test]
     fn rev_bar_changes_colour_with_the_dash_lights() {
         let colour = |rpm: f64| {
-            let mut o = Overlay::new();
-            let d = HudData { rpm, ..sample() };
-            build(&mut o, &d, 0.0, 1920.0, 1080.0);
-            // The rev bar's fill: 16 px tall, after its dark track.
-            o.rects().iter().filter(|r| r.h == 16.0).nth(1).map(|r| r.color)
+            let (o, l) = drawn(&HudData { rpm, ..sample() });
+            let fill: Vec<_> = o.quads().iter().filter(|q| q.colors[0] != TRACK && within(centre(q), l.rev)).collect();
+            assert_eq!(fill.len(), 1);
+            (fill[0].colors[0], 2.0 * fill[0].params[0] / l.rev[2])
         };
         let limit = sample().rev_limit;
         for (i, below, at) in [(4, GREEN, YELLOW), (7, YELLOW, RED)] {
             let rpm = shift_light_rpm(limit, i);
-            assert_eq!(colour(rpm - 1.0), Some(below), "light {i}");
-            assert_eq!(colour(rpm), Some(at), "light {i}");
+            assert_eq!(colour(rpm - 1.0).0, below, "light {i}");
+            assert_eq!(colour(rpm).0, at, "light {i}");
         }
+        assert!((colour(0.5 * limit).1 - 0.5).abs() < 1e-4, "filled to the rpm");
     }
 
     #[test]
     fn clipping_turns_the_ffb_meter_red_and_shows_the_share() {
-        let red_rects = |d: &HudData| {
-            let mut o = Overlay::new();
-            build(&mut o, d, 0.0, 1920.0, 1080.0);
-            o.rects().iter().filter(|r| r.color == RED).count()
+        let red = |d: &HudData| {
+            let (o, l) = drawn(d);
+            (quads_in(&o, RED, l.bars[3]).len(), quads_in(&o, RED, l.car).len())
         };
         let mut d = sample();
-        assert_eq!(red_rects(&d), 0);
+        assert_eq!(red(&d), (0, 0));
         d.ffb = Some(FfbMeter { level: 1.3, clipping: true, clip_share: 0.02 });
-        // Bar, "FFB" label and "CLIP 2.0%" text all red.
-        assert!(red_rects(&d) > 20, "{}", red_rects(&d));
+        let (bar, panel) = red(&d);
+        assert_eq!(bar, 1, "the meter, full");
+        // The bar, its "FFB" label and "CLIP 2.0%" all red.
+        let text = |s: &str| {
+            let mut o = Overlay::new();
+            font::draw_text(&mut o, 0.0, 0.0, label(1.0), s, RED);
+            o.quads().len()
+        };
+        assert!(panel >= 1 + text("FFB") + text("CLIP 2.0%"), "{panel}");
+        // Not clipping now, but earlier: the share stays, grey.
+        d.ffb = Some(FfbMeter { level: 0.5, clipping: false, clip_share: 0.02 });
+        assert_eq!(red(&d), (0, 0));
+        let (o, l) = drawn(&d);
+        assert!(quads_in(&o, SOFT, [l.car[0] + 0.5 * l.car[2], l.car[1], 0.5 * l.car[2], 62.0]).len() >= text("CLIP 2.0%"));
     }
 
     /// An invalid lap shows INVALID and its time in red; a personal-best
-    /// sector is green, the last lap's sectors dim.
+    /// sector is green, the last lap's sectors grey.
     #[test]
     fn lap_panel_shows_validity_and_sectors() {
-        let colours = |d: &HudData, color: [f32; 4]| {
-            let mut o = Overlay::new();
-            build(&mut o, d, 0.0, 1920.0, 1080.0);
-            // Lap panel text only (top left, small rects).
-            o.rects().iter().filter(|r| r.color == color && r.y < 260.0 && r.x < 400.0 && r.w < 10.0).count()
+        let count = |d: &HudData, color: [f32; 4]| {
+            let (o, l) = drawn(d);
+            quads_in(&o, color, l.lap).len()
         };
-        // A sector time fits its third of the 340 px panel.
-        assert!(12.0 + Overlay::text_width("88.888", 2.5) < 340.0 / 3.0);
         let mut d = sample();
-        assert_eq!(colours(&d, RED), 0);
-        assert_eq!(colours(&d, GREEN), 0);
-        let dim = colours(&d, DIM);
+        assert_eq!(count(&d, RED), 0);
+        assert_eq!(count(&d, GREEN), 0);
+        let soft = count(&d, SOFT);
         d.lap.invalid = true;
-        assert!(colours(&d, RED) > 40, "INVALID and the time: {}", colours(&d, RED));
+        let mut o = Overlay::new();
+        let words = font::draw_text(&mut o, 0.0, 0.0, label(1.0), "INVALID", RED);
+        assert!(words > 0.0);
+        let invalid = o.quads().len();
+        assert!(count(&d, RED) > invalid, "INVALID and the time: {}", count(&d, RED));
         d.lap.invalid = false;
         d.lap.sectors[0].best = true;
-        assert!(colours(&d, GREEN) > 10);
+        assert!(count(&d, GREEN) > 10);
         d.lap.sectors[1].this_lap = true;
-        assert!(colours(&d, DIM) < dim, "this lap's sector 2 is no longer dimmed");
+        assert!(count(&d, SOFT) < soft, "this lap's sector 2 is no longer grey");
     }
 
     #[test]

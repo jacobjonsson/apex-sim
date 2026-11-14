@@ -21,10 +21,10 @@ pub const INK: Color = [0.86, 0.87, 0.88, 1.0];
 pub const SOFT: Color = [0.40, 0.42, 0.45, 1.0];
 const FAINT: Color = [0.13, 0.135, 0.145, 1.0];
 pub const ACCENT: Color = [1.0, 0.17, 0.014, 1.0];
-const PANEL: Color = [0.006, 0.007, 0.009, 0.80];
-const PANEL_EDGE: Color = [1.0, 1.0, 1.0, 0.07];
+pub const PANEL: Color = [0.006, 0.007, 0.009, 0.80];
+pub const PANEL_EDGE: Color = [1.0, 1.0, 1.0, 0.07];
 const HILITE: Color = [1.0, 1.0, 1.0, 0.08];
-const RULE: Color = [1.0, 1.0, 1.0, 0.10];
+pub const RULE: Color = [1.0, 1.0, 1.0, 0.10];
 
 /// Where the front end is drawn: the window's width, and the screen the
 /// menus are on (the centre one of three).
