@@ -124,7 +124,7 @@ pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
         Screen::Car => car_screen(&mut ui, menu),
         Screen::Settings => settings_screen(&mut ui, menu),
     }
-    footer(&mut ui, menu.screen);
+    footer(&mut ui, menu);
     if let Some((text, alpha)) = &extras.toast {
         toast(&mut ui, text, *alpha);
     }
@@ -528,14 +528,23 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
     }
 }
 
-/// Key hints along the bottom: a key cap and what it does.
-fn footer(ui: &mut Ui, screen: Screen) {
-    let hints: &[(&str, &str)] = match screen {
-        Screen::Main => &[("\u{2191}\u{2193}", "Select"), ("Enter", "Choose"), ("Esc", "Quit")],
-        Screen::Track => &[("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Laps"), ("Enter", "Done"), ("Esc", "Back")],
-        Screen::Car => &[("\u{2191}\u{2193}", "Select"), ("Enter", "Done"), ("Esc", "Back")],
-        Screen::Settings => &[("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Esc", "Save and back")],
+/// Key hints along the bottom: a key cap and what it does (the page keys
+/// where a list is longer than it shows).
+fn footer(ui: &mut Ui, m: &Menu) {
+    let mut hints: Vec<(&str, &str)> = match m.screen {
+        Screen::Main => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Choose"), ("Esc", "Quit")],
+        Screen::Track => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Laps"), ("Enter", "Done"), ("Esc", "Back")],
+        Screen::Car => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Done"), ("Esc", "Back")],
+        Screen::Settings => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Esc", "Save and back")],
     };
+    let long = match m.screen {
+        Screen::Track => m.tracks.len() > TRACK_ROWS_SHOWN,
+        Screen::Car => m.cars.len() > CAR_ROWS_SHOWN,
+        _ => false,
+    };
+    if long {
+        hints.insert(1, ("PgUp PgDn", "Page"));
+    }
     let key = ui.style(12.0, 0.13);
     let label = ui.style(13.0, 0.11);
     let mut x = 120.0;

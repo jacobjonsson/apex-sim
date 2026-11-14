@@ -1,4 +1,4 @@
-//! The front end's six inputs, from the keyboard and from the wheel.
+//! The front end's inputs, from the keyboard and from the wheel.
 //!
 //! Keys come from the window as virtual-key codes. The wheel is read as a
 //! button mask and a hat (the D-pad on many rims): `WheelNav` turns each
@@ -7,10 +7,11 @@
 //! feed it a rim's presses without a device.
 //!
 //! Which wheel buttons do what: `[menu_buttons]` in config/controls.toml
-//! (`up`, `down`, `left`, `right`, `select`, `back`: 0-based button
-//! numbers, as `drive calibrate-menu` writes them). Without it, the hat
-//! steers and the shift paddles step values (downshift left, upshift
-//! right); select and back then need the keyboard.
+//! (`up`, `down`, `left`, `right`, `select`, `back`, and `page_up`,
+//! `page_down` for long lists: 0-based button numbers, as `drive
+//! calibrate-menu` writes them). Without it, the hat steers and the shift
+//! paddles step values (downshift left, upshift right); select and back
+//! then need the keyboard. Home and End are the keyboard's only.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,14 +24,31 @@ pub enum Input {
     Right,
     Select,
     Back,
+    /// A list's page up and down (a page: the rows it shows, less one),
+    /// and its first and last row.
+    PageUp,
+    PageDown,
+    Home,
+    End,
 }
 
 impl Input {
-    pub const ALL: [Input; 6] = [Input::Up, Input::Down, Input::Left, Input::Right, Input::Select, Input::Back];
+    pub const ALL: [Input; 10] = [
+        Input::Up,
+        Input::Down,
+        Input::Left,
+        Input::Right,
+        Input::Select,
+        Input::Back,
+        Input::PageUp,
+        Input::PageDown,
+        Input::Home,
+        Input::End,
+    ];
 
-    /// Directions repeat while held; select and back do not.
+    /// Directions and pages repeat while held; the rest do not.
     fn repeats(self) -> bool {
-        !matches!(self, Input::Select | Input::Back)
+        matches!(self, Input::Up | Input::Down | Input::Left | Input::Right | Input::PageUp | Input::PageDown)
     }
 }
 
@@ -40,6 +58,10 @@ pub mod vk {
     pub const ENTER: u32 = 0x0D;
     pub const ESCAPE: u32 = 0x1B;
     pub const SPACE: u32 = 0x20;
+    pub const PAGE_UP: u32 = 0x21;
+    pub const PAGE_DOWN: u32 = 0x22;
+    pub const END: u32 = 0x23;
+    pub const HOME: u32 = 0x24;
     pub const LEFT: u32 = 0x25;
     pub const UP: u32 = 0x26;
     pub const RIGHT: u32 = 0x27;
@@ -55,6 +77,10 @@ pub fn from_key(key: u32) -> Option<Input> {
         vk::RIGHT => Input::Right,
         vk::ENTER | vk::SPACE => Input::Select,
         vk::ESCAPE | vk::BACKSPACE => Input::Back,
+        vk::PAGE_UP => Input::PageUp,
+        vk::PAGE_DOWN => Input::PageDown,
+        vk::HOME => Input::Home,
+        vk::END => Input::End,
         _ => return None,
     })
 }
@@ -69,6 +95,8 @@ pub struct MenuButtons {
     pub right: Option<u32>,
     pub select: Option<u32>,
     pub back: Option<u32>,
+    pub page_up: Option<u32>,
+    pub page_down: Option<u32>,
 }
 
 impl MenuButtons {
@@ -86,6 +114,9 @@ impl MenuButtons {
             Input::Right => self.right,
             Input::Select => self.select,
             Input::Back => self.back,
+            Input::PageUp => self.page_up,
+            Input::PageDown => self.page_down,
+            Input::Home | Input::End => None,
         }
     }
 }
@@ -117,12 +148,12 @@ const REPEAT_EVERY: f64 = 0.11;
 pub struct WheelNav {
     buttons: MenuButtons,
     /// When each input was pressed or last repeated [s], while held.
-    held: [Option<f64>; 6],
+    held: [Option<f64>; Input::ALL.len()],
 }
 
 impl WheelNav {
     pub fn new(buttons: MenuButtons) -> Self {
-        Self { buttons, held: [None; 6] }
+        Self { buttons, held: [None; Input::ALL.len()] }
     }
 
     /// One poll at `time` [s]: the button mask and the hat. Returns the
@@ -159,6 +190,8 @@ mod tests {
         assert_eq!(from_key(vk::UP), Some(Input::Up));
         assert_eq!(from_key(vk::ENTER), Some(Input::Select));
         assert_eq!(from_key(vk::ESCAPE), Some(Input::Back));
+        assert_eq!(from_key(vk::PAGE_DOWN), Some(Input::PageDown));
+        assert_eq!(from_key(vk::HOME), Some(Input::Home));
         assert_eq!(from_key(0x43), None);
     }
 
@@ -208,6 +241,11 @@ mod tests {
         assert_eq!(held.len(), 6, "{held:?}");
         // Back and a button the menu does not use.
         assert_eq!(poll(&mut nav, 1 << 7 | 1 << 40, Some(0xFFFF), 0.05), [Input::Back]);
+        // A page-down button held: a page at once, then repeats.
+        let mut paged = WheelNav::new(MenuButtons { page_down: Some(5), ..MenuButtons::default() });
+        assert_eq!(paged.update(1 << 5, None, 0.0), [Input::PageDown]);
+        assert!(paged.update(1 << 5, None, 0.2).is_empty());
+        assert_eq!(paged.update(1 << 5, None, 0.5), [Input::PageDown]);
         // Without buttons configured the hat still works.
         let mut bare = WheelNav::new(MenuButtons::default());
         assert_eq!(bare.update(u128::MAX, Some(27_000), 0.0), [Input::Left]);

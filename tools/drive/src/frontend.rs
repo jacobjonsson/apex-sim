@@ -62,6 +62,9 @@ pub struct FrontEnd {
     pub shot_prefix: String,
     /// The wheel's buttons and hat, if the menu may read them.
     pub wheel: Option<(WheelPoll, MenuButtons)>,
+    /// Long lists made from the library (`test_library`), for
+    /// `menu-preview` to page through and change car on.
+    pub test_library: bool,
 }
 
 impl std::fmt::Debug for FrontEnd {
@@ -78,23 +81,32 @@ enum Step {
     Wait(f64),
     /// Wait for the backdrop to be built and its exposure to settle.
     Settle,
-    /// Photograph the frame as `<prefix><name>.png`.
+    /// Photograph the frame as `<prefix><name>.png`, `{track}` in the
+    /// name standing for the chosen track's id.
     Shot(&'static str),
 }
 
 /// Every screen, and the moves between them: the main menu, the track
 /// screen on three tracks and with laps set, the main menu on the new
 /// track, the car, the settings before and after a change (saved on the
-/// way out), then Drive.
-fn walk() -> Vec<Step> {
+/// way out), then Drive. With the test library (`long`), the track list
+/// paged through and to its end, and the car changed twice.
+fn walk(long: bool) -> Vec<Step> {
     use Input::*;
     use Step::*;
     let mut s = vec![Settle, Shot("01_main"), Press(Down), Wait(0.6), Shot("02_main_track_item"), Press(Select), Wait(0.8), Shot("03_track")];
-    s.extend([Press(Down), Press(Down), Settle, Shot("04_track_brands_hatch_gp")]);
-    s.extend([Press(Down), Press(Down), Press(Down), Press(Down)]);
+    s.extend([Press(Down), Press(Down), Settle, Shot("04_track_{track}")]);
+    if long {
+        s.extend([Press(PageDown), Press(PageDown), Settle, Shot("04b_track_paged_{track}")]);
+    }
+    s.extend([Press(End), Press(Down), Press(Down), Press(Down), Press(Down)]);
     s.extend([Press(Right), Press(Right), Press(Right), Press(Right), Press(Right), Wait(0.3), Shot("05_track_laps")]);
-    s.extend([Press(Up), Settle, Shot("06_track_snetterton"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
-    s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car"), Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
+    s.extend([Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
+    s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car")]);
+    if long {
+        s.extend([Press(Down), Settle, Shot("08b_car_second"), Press(End), Settle, Shot("08c_car_last")]);
+    }
+    s.extend([Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
     s.extend([Press(Select), Wait(1.0), Shot("10_settings")]);
     s.extend([Press(Down), Press(Down), Press(Down), Press(Down), Press(Right), Press(Right), Wait(0.3), Shot("11_settings_ffb_gain")]);
     s.extend([Press(Back), Wait(0.5), Shot("12_main_saved"), Press(Up), Press(Up), Press(Up), Wait(1.0), Shot("13_main_drive"), Press(Select)]);
@@ -289,8 +301,11 @@ impl Backdrop {
 /// Run the front end until Drive (the selection), Quit or the window
 /// closes (None).
 pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
-    let tracks = crate::menu::TrackInfo::library(&fe.data)?;
-    let cars = crate::menu::CarInfo::all(&fe.data)?;
+    let mut tracks = crate::menu::TrackInfo::library(&fe.data)?;
+    let mut cars = crate::menu::CarInfo::all(&fe.data)?;
+    if fe.test_library {
+        test_library(&mut tracks, &mut cars);
+    }
     let config_text = std::fs::read_to_string(&fe.config).ok();
     let mut menu = Menu::new(tracks, cars, config_text.as_deref(), fe.track_id.as_deref())?;
     // The default car first.
@@ -323,7 +338,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
         Some((poll, buttons)) => (Some(poll), Some(WheelNav::new(buttons))),
         None => (None, None),
     };
-    let script = fe.shots.as_ref().map(|_| walk());
+    let script = fe.shots.as_ref().map(|_| walk(fe.test_library));
     let mut step = 0;
     let mut step_from = Instant::now();
     if let Some(dir) = &fe.shots {
@@ -336,13 +351,16 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     let start = Instant::now();
     let mut last = Instant::now();
     let mut pending_shot: Option<PathBuf> = None;
+    let mut hitch = Hitch::default();
     loop {
         if !window.pump() {
             return Ok(None);
         }
         let now = Instant::now();
-        let dt = (now - last).as_secs_f64().min(0.1);
+        let frame = now - last;
+        let dt = frame.as_secs_f64().min(0.1);
         last = now;
+        hitch.frame(frame);
         let t = start.elapsed().as_secs_f64();
 
         // Inputs: keys, the wheel, or the script.
@@ -373,6 +391,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 Step::Settle => backdrop.as_ref().is_some_and(|b| b.settled() && b.key == (menu.track, menu.car)),
                 Step::Shot(name) => {
                     let dir = fe.shots.as_ref().expect("a script has a directory");
+                    let name = name.replace("{track}", &menu.tracks[menu.track].id);
                     pending_shot = Some(dir.join(format!("{}{name}.png", fe.shot_prefix)));
                     true
                 }
@@ -433,7 +452,9 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
             if build.key == want {
                 let switched = Instant::now();
                 let (took, new_track) = (build.took, build.track.is_some());
+                let new_car = backdrop.as_ref().is_none_or(|b| b.key.1 != build.key.1);
                 backdrop = Some(Backdrop::apply(&mut renderer, backdrop.take(), build)?);
+                hitch.switched(if new_track { "track" } else if new_car { "car" } else { "nothing" }, switched.elapsed());
                 let held = renderer.resources();
                 println!(
                     "menu: backdrop {} with {} built in {:.0} ms off the render thread, switched to in {:.0} ms; {} static meshes ({:.0} MB), {} meshes, {} MB video memory",
@@ -515,6 +536,74 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 None => pending_shot = Some(path),
             }
         }
+    }
+}
+
+/// The render thread's hitch when the backdrop switches: the time the
+/// switch itself takes (`Backdrop::apply`), and the longest frame from it
+/// to a few frames on (uploads the GPU still works through show there),
+/// against the median frame before it.
+#[derive(Default)]
+struct Hitch {
+    /// The last frames' lengths [s].
+    recent: std::collections::VecDeque<f64>,
+    /// A switch being watched: what switched, how long it took, the
+    /// median frame before it, the longest since, frames left to watch.
+    watch: Option<(&'static str, Duration, f64, f64, u32)>,
+}
+
+impl Hitch {
+    /// Frames watched after a switch.
+    const FRAMES: u32 = 8;
+
+    fn frame(&mut self, length: Duration) {
+        let s = length.as_secs_f64();
+        if let Some((what, apply, typical, worst, left)) = &mut self.watch {
+            *worst = worst.max(s);
+            *left -= 1;
+            if *left == 0 {
+                println!(
+                    "menu: hitch on the {what} switch: {:.1} ms in the switch, longest frame {:.1} ms (median before {:.1} ms)",
+                    apply.as_secs_f64() * 1e3,
+                    *worst * 1e3,
+                    *typical * 1e3
+                );
+                self.watch = None;
+            }
+            return;
+        }
+        if self.recent.len() == 60 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(s);
+    }
+
+    fn switched(&mut self, what: &'static str, apply: Duration) {
+        let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let typical = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        self.watch = Some((what, apply, typical, 0.0, Self::FRAMES));
+    }
+}
+
+/// Tracks and cars in a test library (`--test-library`).
+const TEST_TRACKS: usize = 20;
+const TEST_CARS: usize = 8;
+
+/// The library made long: its tracks repeated to `TEST_TRACKS`, its cars
+/// to `TEST_CARS`, each repeat marked with its copy's number. A repeat is
+/// the same track or car (same id or file), so it builds as it would.
+fn test_library(tracks: &mut Vec<crate::menu::TrackInfo>, cars: &mut Vec<crate::menu::CarInfo>) {
+    let (t, c) = (tracks.len(), cars.len());
+    for i in t..TEST_TRACKS {
+        let mut copy = tracks[i % t].clone();
+        copy.layout = format!("{} (copy {})", copy.layout, i / t + 1);
+        tracks.push(copy);
+    }
+    for i in c..TEST_CARS {
+        let mut copy = cars[i % c].clone();
+        copy.name = format!("{} (copy {})", copy.name, i / c + 1);
+        cars.push(copy);
     }
 }
 

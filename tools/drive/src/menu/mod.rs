@@ -101,6 +101,22 @@ pub fn scroll_to(first: usize, cursor: usize, len: usize, shown: usize) -> usize
     first.min(len - shown)
 }
 
+/// Where a page key, Home or End moves the highlight from `row` in a list
+/// of `len` rows shown `shown` at a time: a page is the rows shown less
+/// one (the last row of the old page stays in view as the first of the
+/// new). None for any other input.
+pub fn page(row: usize, len: usize, shown: usize, input: Input) -> Option<usize> {
+    let last = len.saturating_sub(1);
+    let page = shown.saturating_sub(1).max(1);
+    Some(match input {
+        Input::PageUp => row.min(last).saturating_sub(page),
+        Input::PageDown => (row + page).min(last),
+        Input::Home => 0,
+        Input::End => last,
+        _ => return None,
+    })
+}
+
 /// What Drive hands to the driving mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -444,6 +460,7 @@ impl Menu {
                     Input::Back if MainItem::ALL[self.main_row] == MainItem::Quit => return Outcome::Quit,
                     Input::Back => self.main_row = n - 1,
                     Input::Left | Input::Right => {}
+                    Input::PageUp | Input::PageDown | Input::Home | Input::End => self.main_row = page(self.main_row, n, n, input).unwrap_or(self.main_row),
                 }
             }
             Screen::Track => match input {
@@ -464,10 +481,21 @@ impl Menu {
                 }
                 Input::Select | Input::Back => self.screen = Screen::Main,
                 Input::Left | Input::Right => {}
+                // A page through the tracks; down a page or to the end
+                // from the options stays put.
+                Input::PageDown | Input::End if self.track_row >= self.tracks.len() => {}
+                Input::PageUp | Input::PageDown | Input::Home | Input::End => {
+                    self.track_row = page(self.track_row, self.tracks.len(), TRACK_ROWS_SHOWN, input).unwrap_or(self.track_row);
+                    self.track = self.track_row;
+                }
             },
             Screen::Car => match input {
                 Input::Up | Input::Down => {
                     self.car_row = step(self.car_row, self.cars.len(), if input == Input::Up { -1 } else { 1 });
+                    self.car = self.car_row;
+                }
+                Input::PageUp | Input::PageDown | Input::Home | Input::End => {
+                    self.car_row = page(self.car_row, self.cars.len(), CAR_ROWS_SHOWN, input).unwrap_or(self.car_row);
                     self.car = self.car_row;
                 }
                 Input::Select | Input::Back => self.screen = Screen::Main,
@@ -477,6 +505,9 @@ impl Menu {
                 let field = Field::ALL[self.settings_row];
                 match input {
                     Input::Up | Input::Down => self.settings_row = step(self.settings_row, Field::ALL.len(), if input == Input::Up { -1 } else { 1 }),
+                    Input::PageUp | Input::PageDown | Input::Home | Input::End => {
+                        self.settings_row = page(self.settings_row, Field::ALL.len(), Field::ALL.len(), input).unwrap_or(self.settings_row);
+                    }
                     Input::Left => self.settings.change(field, -1),
                     Input::Right => self.settings.change(field, 1),
                     Input::Select if field.is_toggle() => self.settings.change(field, 1),
@@ -700,6 +731,54 @@ mod tests {
         assert_eq!((m.car, m.car_scroll), (9, 6), "stays at the end");
         press(&mut m, &[Up, Up, Up]);
         assert_eq!((m.car, m.car_scroll), (6, 5));
+    }
+
+    #[test]
+    fn page_keys_jump_through_long_lists() {
+        assert_eq!(page(0, 20, 6, PageDown), Some(5));
+        assert_eq!(page(17, 20, 6, PageDown), Some(19));
+        assert_eq!(page(7, 20, 6, PageUp), Some(2));
+        assert_eq!(page(3, 20, 6, PageUp), Some(0));
+        assert_eq!((page(9, 20, 6, Home), page(9, 20, 6, End)), (Some(0), Some(19)));
+        assert_eq!(page(4, 20, 6, Down), None);
+        assert_eq!(page(0, 1, 1, PageDown), Some(0), "a page is at least a row");
+
+        let mut m = long_menu();
+        press(&mut m, &[Down, Select, PageDown]);
+        assert_eq!((m.track_row, m.track), (5, 5));
+        assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&5));
+        press(&mut m, &[PageDown, PageDown, PageDown]);
+        assert_eq!(m.track, 19, "stops at the last track");
+        assert_eq!(m.track_scroll, 20 - TRACK_ROWS_SHOWN);
+        press(&mut m, &[Home]);
+        assert_eq!((m.track, m.track_scroll), (0, 0));
+        press(&mut m, &[End, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        press(&mut m, &[PageDown, End]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps), "down a page from the options stays");
+        press(&mut m, &[PageUp]);
+        assert_eq!((m.track_row, m.track), (14, 14), "up a page from the options: from the last track");
+        press(&mut m, &[Back]);
+
+        // The car list, 4 at a time: 3 rows a page.
+        press(&mut m, &[Down, Select, PageDown]);
+        assert_eq!((m.car_row, m.car), (3, 3));
+        press(&mut m, &[End]);
+        assert_eq!((m.car, m.car_scroll), (9, 10 - CAR_ROWS_SHOWN));
+        press(&mut m, &[PageUp]);
+        assert_eq!(m.car, 6);
+        press(&mut m, &[Back]);
+        // The main menu and the settings: Home and End to the first and
+        // last row.
+        press(&mut m, &[End]);
+        assert_eq!(MainItem::ALL[m.main_row], MainItem::Quit);
+        press(&mut m, &[Home]);
+        assert_eq!(MainItem::ALL[m.main_row], MainItem::Drive);
+        m.main_row = 3;
+        press(&mut m, &[Select, End]);
+        assert_eq!(Field::ALL[m.settings_row], Field::Volume);
+        press(&mut m, &[PageUp]);
+        assert_eq!(m.settings_row, 0);
     }
 
     #[test]

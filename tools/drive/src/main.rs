@@ -47,7 +47,9 @@
 //!                              controls.toml. `--shots DIR`: walks through
 //!                              every screen by itself, photographs each,
 //!                              then again on triple screens (`--triple`:
-//!                              only that)
+//!                              only that). `--test-library`: 20 tracks
+//!                              and 8 cars (the library's, repeated), for
+//!                              lists that scroll and a car change
 //!   drive calibrate-menu       detect wheel buttons for the menus
 //!                              (`[menu_buttons]`; a hat works without)
 //!   drive replay FILE          plays a recorded session back, rendered like
@@ -768,6 +770,8 @@ mod app {
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
         test_scene: bool,
+        /// menu-preview: long lists made from the library (`--test-library`).
+        test_library: bool,
         /// Cars on the track, the robot's included (`field.rs`).
         field: Option<usize>,
         /// The GPU's budget per frame [ms] instead of the default.
@@ -1113,6 +1117,7 @@ mod app {
                 }
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
+                "--test-library" => display.test_library = true,
                 "--textures" => display.textures = Some(it.next().ok_or("--textures needs a directory or none")?.clone()),
                 "--size" => {
                     let v = it.next().ok_or("--size needs WxH")?;
@@ -1219,6 +1224,7 @@ mod app {
             shots: None,
             shot_prefix: String::new(),
             wheel: None,
+            test_library: false,
         })
     }
 
@@ -1291,6 +1297,7 @@ mod app {
             }
             fe.shots = display.shots.clone();
             fe.shot_prefix = prefix.to_string();
+            fe.test_library = display.test_library;
             match frontend::run(fe)? {
                 Some(sel) => println!("menu-preview: Drive would start {} with {}, {}", sel.track_id, sel.car_file, sel.laps.map_or("practice".into(), |n| format!("{n} laps"))),
                 None => println!("menu-preview: closed"),
@@ -1340,6 +1347,8 @@ mod app {
             right: detect("RIGHT (the upshift paddle if skipped)")?,
             select: detect("SELECT")?,
             back: detect("BACK")?,
+            page_up: detect("PAGE UP in long lists (optional)")?,
+            page_down: detect("PAGE DOWN in long lists (optional)")?,
         };
         cfg.menu_buttons = Some(buttons);
         save_config(&cfg)?;
@@ -2957,7 +2966,12 @@ mod app {
         let (w, h) = window.client_size();
         let options = display.render_options();
         let preset = display.preset();
+        // Startup times [s]: the renderer, the track's surfaces uploaded,
+        // the scenery built and uploaded, the car and cockpit.
+        let startup = Instant::now();
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
+        let renderer_new = startup.elapsed().as_secs_f64();
+        let (mut track_upload, mut scenery_build, mut scenery_upload) = (0.0, 0.0, 0.0);
         if args.textures.as_deref() != Some("none")
             && let Some(t) = crate::textures::surface_textures(args.textures.as_deref().map(Path::new))
         {
@@ -3013,9 +3027,12 @@ mod app {
         let mut track_maps = None;
         let boxes = match &venue.track {
             Some(track) => {
-                for mesh in scene::track_meshes(track) {
-                    renderer.add_static_mesh(&mesh)?;
+                let meshes = scene::track_meshes(track);
+                let uploading = Instant::now();
+                for mesh in &meshes {
+                    renderer.add_static_mesh(mesh)?;
                 }
+                track_upload = uploading.elapsed().as_secs_f64();
                 // The ground and rubber maps take a while on a long track
                 // (the racing line): built alongside, laid when ready.
                 let (shared_track, def) = (Arc::clone(track), venue.def.clone());
@@ -3046,7 +3063,10 @@ mod app {
                 let season = DateTime::parse(&display.sky.date, &display.sky.time, DEFAULT_YEAR)
                     .map_or_else(|_| Season::default(), |t| Season::new(t.month, t.day, place.location[0]));
                 let meshes = SceneryMeshes::build(track, apex_track::Scenery::build(track, &file), season);
+                scenery_build = built.elapsed().as_secs_f64();
+                let uploading = Instant::now();
                 renderer.add_static_meshes(&meshes.statics)?;
+                scenery_upload = uploading.elapsed().as_secs_f64();
                 let sc = &meshes.scenery;
                 println!(
                     "scenery: {} trees ({}), {} buildings, {} grandstands, {} barriers ({:.1} km), {} marshal posts, {} braking boards{}{}: {} static meshes, {:.2} M triangles over all levels of detail, built in {:.0} ms",
@@ -3091,12 +3111,22 @@ mod app {
             None
         };
         let shape = CarShape::new(&venue.def);
+        let car_started = Instant::now();
         let model = CarModel::new(&venue.def);
         let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]]);
         let mut car = CarMeshes::new(&mut renderer, model)?;
         // Rain lights on in the wet.
         car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
+        println!(
+            "startup: Renderer::new {:.0} ms, track surfaces uploaded in {:.0} ms, scenery built in {:.0} ms and uploaded in {:.0} ms, car and cockpit {:.0} ms; {:.0} ms in all",
+            renderer_new * 1e3,
+            track_upload * 1e3,
+            scenery_build * 1e3,
+            scenery_upload * 1e3,
+            car_started.elapsed().as_secs_f64() * 1e3,
+            startup.elapsed().as_secs_f64() * 1e3
+        );
         let mut meshes = Vec::new();
         // The field round the robot (preview and bench, on a track).
         let field_cars = match (&venue.track, args.field) {
