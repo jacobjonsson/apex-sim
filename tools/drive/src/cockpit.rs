@@ -620,12 +620,17 @@ mod tests {
             let r = RIM_RADIUS * px;
             let (u, v) = (120.0 - r * angle.sin(), 120.0 - r * angle.cos());
             let marker = at(u, v);
-            assert!(marker[0] > 120 && marker[1] > 80 && marker[2] < 60, "angle {angle}: marker {marker:?} at ({u:.0}, {v:.0})");
+            // Yellow, by its hue rather than a set brightness (the lighting
+            // has moved on since this was written, APE-113): red and green
+            // well above blue, and brighter than the dark rim can be.
+            let yellow = i32::from(marker[0].min(marker[1])) - i32::from(marker[2]);
+            assert!(yellow > 60 && marker[0] >= 90, "angle {angle}: marker {marker:?} at ({u:.0}, {v:.0})");
             // The opposite way round there is no marker (dark rim).
             let (u2, v2) = (120.0 + r * angle.sin(), 120.0 - r * angle.cos());
             if angle != 0.0 {
                 let other = at(u2, v2);
                 assert!(other.iter().all(|&c| c < 90), "angle {angle}: rim {other:?} at ({u2:.0}, {v2:.0})");
+                assert!(marker[0] > other[0] + 40, "angle {angle}: marker {marker:?} no brighter than the rim {other:?}");
             }
         }
     }
