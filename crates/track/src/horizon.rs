@@ -19,10 +19,15 @@
 //!   without a step; over the grid's last [`MEASURED_TAPER`] it sinks to the
 //!   flat world beyond, which lies under all of it
 //!   ([`Horizon::plane_level`]; the renderer puts its ground plane there).
-//! - **Woods, fields and towns** are the samples' land use and canopy, drawn
-//!   by the renderer.
-//! - **Hedgerows** are the mapped hedges outside `core`, with the trees the
-//!   LiDAR canopy shows standing in them.
+//! - **Fields and towns** are the samples' land use, drawn by the renderer.
+//! - **Woods** ([`Measured::woods`]) are the canopy where it stands in a
+//!   mass: in a mapped wood, or among [`WOOD_NEIGHBOURS`] or more treed
+//!   samples round it.
+//! - **Hedgerows** are the mapped hedges outside `core`.
+//! - **Trees** ([`Horizon::trees`], APE-153): the trees the LiDAR canopy
+//!   shows standing in the mapped hedges, and the canopy outside the woods
+//!   and the mapped hedges, standing alone or in a line: each such sample a
+//!   tree, and a line of them an unmapped hedgerow from sample to sample.
 //!
 //! **Made up**, elsewhere, continuing what was measured:
 //!
@@ -42,8 +47,9 @@
 //! Everything is in the track's frame and deterministic (hashed from the
 //! grid), so it is the same every run.
 
-use crate::far::FarLand;
-use crate::scenery::{Scenery, hash2, unit, value_noise};
+use crate::far::{FarLand, LandUse};
+use crate::scenery::{Scenery, Tree, hash2, unit, value_noise};
+use apex_core::math::Vec3;
 use std::sync::Arc;
 use crate::{HEIGHTMAP_FADE, Track};
 
@@ -114,6 +120,10 @@ pub struct Horizon {
     pub centre: [f64; 2],
     pub fields: Vec<Field>,
     pub hedgerows: Vec<Hedgerow>,
+    /// Trees standing on their own in the measured far land (APE-153): in
+    /// hedges, mapped or not, and alone in the fields; none in the
+    /// procedural far land (its trees are in its hedgerows).
+    pub trees: Vec<Tree>,
     /// Heights along `inner`'s edge, every [`EDGE_STEP`] counter-clockwise
     /// from its (x0, y0) corner, smoothed a little and a lot.
     edge: [Vec<f64>; 2],
@@ -135,11 +145,57 @@ pub const MEASURED_TAPER: f64 = 1000.0;
 const SEAM: f64 = 300.0;
 /// A hedge tree joins the hedge within this of it [m].
 const HEDGE_TREE_REACH: f64 = 6.0;
+/// A treed sample with this many treed samples or more of the eight round
+/// it stands in a wood, mapped or not (APE-153); with fewer, outside a
+/// mapped wood, it is a tree on its own or in a line.
+pub const WOOD_NEIGHBOURS: usize = 4;
+/// Treed samples within this of a mapped hedge are its trees [m].
+const HEDGE_SAMPLE_REACH: f64 = 12.0;
+/// A sample's canopy is the mean of its tall 10 m cells, under the tree's
+/// top: a tree on its own is this much taller.
+const TREE_PEAK: f64 = 1.25;
+/// A sample in a line of them is a tree when its canopy is this tall, else
+/// only hedge [m]; a sample alone is always a tree.
+const LINE_TREE_MIN: f64 = 4.5;
+/// The canopy of a sample within this of a building is its roof (APE-154
+/// mapped them; the canopy is the surface over the ground, roofs and all,
+/// away from built-up land) [m]: its trees and woods are left out.
+const ROOF_REACH: f64 = 4.0;
+
+/// The far land's samples whose canopy is a roof: within half a sample and
+/// [`ROOF_REACH`] of a building's footprint.
+fn roofed(l: &FarLand) -> Vec<bool> {
+    let mut out = vec![false; l.cols * l.rows];
+    let reach = 0.5 * l.cell + ROOF_REACH;
+    for b in &l.buildings {
+        let (sn, cs) = b.angle.sin_cos();
+        let r = b.half[0].hypot(b.half[1]) + reach;
+        let cell = |v: f64, o: f64, n: usize| ((((v - o) / l.cell).floor().max(0.0)) as usize).min(n - 1);
+        let (i0, i1) = (cell(b.centre[0] - r, l.origin[0], l.cols), cell(b.centre[0] + r, l.origin[0], l.cols) + 1);
+        let (j0, j1) = (cell(b.centre[1] - r, l.origin[1], l.rows), cell(b.centre[1] + r, l.origin[1], l.rows) + 1);
+        for j in j0..=j1.min(l.rows - 1) {
+            for i in i0..=i1.min(l.cols - 1) {
+                let [x, y] = l.position(i, j);
+                let (dx, dy) = (x - b.centre[0], y - b.centre[1]);
+                // Out of the footprint along its length and across it.
+                let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
+                if u.max(0.0).hypot(v.max(0.0)) < reach {
+                    out[l.index(i, j)] = true;
+                }
+            }
+        }
+    }
+    out
+}
 
 /// The measured far land as drawn (APE-130).
 #[derive(Clone)]
 pub struct Measured {
     pub land: Arc<FarLand>,
+    /// The canopy drawn as woods, per sample [m]: zero where no trees
+    /// stand, inside `core` (the track's own trees stand there) and where
+    /// they are [`Horizon::trees`] (APE-153).
+    pub woods: Vec<f32>,
     /// The ground at each sample [m]: as measured, pulled onto the
     /// track's ground at `inner`'s edge, sunk to `level` at the grid's
     /// edge.
@@ -217,11 +273,12 @@ impl Horizon {
         let (lo, hi) = edge[1].iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
         let relief = (0.8 * (hi - lo)).clamp(6.0, 45.0);
         let centre = [0.5 * (core[0] + core[2]), 0.5 * (core[1] + core[3])];
-        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), edge, mean, relief, measured: None };
+        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), trees: Vec::new(), edge, mean, relief, measured: None };
         match &scenery.far {
             Some(far) => {
                 h.measured = Some(h.measure(far.clone(), &raw));
                 h.place_hedges();
+                h.place_trees();
             }
             None => h.place_fields(),
         }
@@ -234,7 +291,7 @@ impl Horizon {
         let n = raw.len();
         let r = self.inner;
         let p = perimeter(&r);
-        let mut m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), land, level: 0.0 };
+        let mut m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), woods: Vec::new(), land, level: 0.0 };
         // The pull at the edge: the track's ground less the far land's,
         // smoothed as the edge is.
         let diff: Vec<f64> = (0..n)
@@ -278,11 +335,19 @@ impl Horizon {
     }
 
     /// The measured far land's hedges as hedgerows, segment by segment,
-    /// with the trees mapped in them; none inside `core` (the track's own
-    /// scenery stands there).
+    /// and the trees mapped in them, on the hedge's line; none inside
+    /// `core` (the track's own scenery stands there). The trees stand on
+    /// their own ([`Horizon::trees`], APE-153: a swelling of the hedge's
+    /// bank, they were solid lumps, brown in winter).
     fn place_hedges(&mut self) {
         let Some(m) = &self.measured else { return };
         let land = m.land.clone();
+        let roofs = roofed(&land);
+        // Whether the sample nearest (x, y) is a roof's.
+        let on_roof = |x: f64, y: f64| {
+            let (i, j) = (((x - land.origin[0]) / land.cell).round(), ((y - land.origin[1]) / land.cell).round());
+            i >= 0.0 && j >= 0.0 && (i as usize) < land.cols && (j as usize) < land.rows && roofs[land.index(i as usize, j as usize)]
+        };
         // Trees bucketed on a 100 m grid.
         let key = |x: f64, y: f64| ((x / 100.0).floor() as i64, (y / 100.0).floor() as i64);
         let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
@@ -309,16 +374,134 @@ impl Horizon {
                             let t = land.hedge_trees[k];
                             let along = ((t[0] - p[0]) * (q[0] - p[0]) + (t[1] - p[1]) * (q[1] - p[1])) / (len * len);
                             let off = ((t[0] - p[0]) * (q[1] - p[1]) - (t[1] - p[1]) * (q[0] - p[0])).abs() / len;
-                            if !taken[k] && (0.0..1.0).contains(&along) && off < HEDGE_TREE_REACH && t[2] > height {
+                            let (x, y) = (p[0] + (q[0] - p[0]) * along, p[1] + (q[1] - p[1]) * along);
+                            if !taken[k] && (0.0..1.0).contains(&along) && off < HEDGE_TREE_REACH && t[2] > height && self.covers(x, y) && !on_roof(x, y) {
                                 taken[k] = true;
-                                trees.push((along, t[2], 0.35 * t[2]));
+                                let seed = hash2(k as u64, 0x7EE5) as u32;
+                                trees.push(Tree { base: Vec3::new(x, y, 0.0), height: t[2], crown: 0.35 * t[2], conifer: false, seed });
                             }
                         }
                     }
                 }
-                trees.sort_by(|x, y| x.0.total_cmp(&y.0));
-                self.hedgerows.push(Hedgerow { from: p, to: q, height, trees, seed: h as u32 });
+                self.trees.extend(trees);
+                self.hedgerows.push(Hedgerow { from: p, to: q, height, trees: Vec::new(), seed: h as u32 });
             }
+        }
+    }
+
+    /// The measured canopy split into woods and trees (APE-153; before, all
+    /// of it was woods, a lone tree a column 20 m square, and only the
+    /// mapped hedges had trees). Outside `core`, a treed sample is wood in a
+    /// mapped wood or among [`WOOD_NEIGHBOURS`] treed samples; else, within
+    /// [`HEDGE_SAMPLE_REACH`] of a mapped hedge, it is that hedge's (its
+    /// trees are mapped with it); else it stands in the fields: a tree
+    /// [`TREE_PEAK`] times its canopy tall, jittered off the sample, and
+    /// next to another such sample a hedge between them, a tree only where
+    /// its canopy reaches [`LINE_TREE_MIN`]. Every tree stands on the far
+    /// land's ground. The canopy next to a building outside a mapped wood
+    /// is its roof ([`roofed`]): neither.
+    fn place_trees(&mut self) {
+        let Some(m) = &self.measured else { return };
+        let l = m.land.clone();
+        let (cols, rows) = (l.cols, l.rows);
+        let c = self.core;
+        let in_core = |p: [f64; 2]| p[0] > c[0] && p[0] < c[2] && p[1] > c[1] && p[1] < c[3];
+        let roofs = roofed(&l);
+        let canopy = |i: usize, j: usize| {
+            let k = l.index(i, j);
+            if roofs[k] && l.land_use(i, j).0 != LandUse::Wood { 0.0 } else { f64::from(l.canopy[k]) }
+        };
+        // The samples near a mapped hedge.
+        let mut hedged = vec![false; cols * rows];
+        for g in &self.hedgerows {
+            let (p, q) = (g.from, g.to);
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let len2 = (dx * dx + dy * dy).max(1e-9);
+            let r = HEDGE_SAMPLE_REACH;
+            let cell = |v: f64, o: f64, n: usize| (((v - o) / l.cell).floor().max(0.0) as usize).min(n - 1);
+            let (i0, i1) = (cell(p[0].min(q[0]) - r, l.origin[0], cols), cell(p[0].max(q[0]) + r, l.origin[0], cols) + 1);
+            let (j0, j1) = (cell(p[1].min(q[1]) - r, l.origin[1], rows), cell(p[1].max(q[1]) + r, l.origin[1], rows) + 1);
+            for j in j0..=j1.min(rows - 1) {
+                for i in i0..=i1.min(cols - 1) {
+                    let [x, y] = l.position(i, j);
+                    let t = (((x - p[0]) * dx + (y - p[1]) * dy) / len2).clamp(0.0, 1.0);
+                    if (x - p[0] - t * dx).hypot(y - p[1] - t * dy) < r {
+                        hedged[l.index(i, j)] = true;
+                    }
+                }
+            }
+        }
+        let mut woods = vec![0.0f32; cols * rows];
+        let mut field = vec![false; cols * rows];
+        for j in 0..rows {
+            for i in 0..cols {
+                let k = l.index(i, j);
+                let h = canopy(i, j);
+                if h <= 0.0 || in_core(l.position(i, j)) {
+                    continue;
+                }
+                let around = (j.saturating_sub(1)..=(j + 1).min(rows - 1))
+                    .flat_map(|y| (i.saturating_sub(1)..=(i + 1).min(cols - 1)).map(move |x| (x, y)))
+                    .filter(|&(x, y)| (x, y) != (i, j) && canopy(x, y) > 0.0)
+                    .count();
+                if l.land_use(i, j).0 == LandUse::Wood || around >= WOOD_NEIGHBOURS {
+                    woods[k] = h as f32;
+                } else if !hedged[k] {
+                    field[k] = true;
+                }
+            }
+        }
+        let is_field = |i: isize, j: isize| i >= 0 && j >= 0 && (i as usize) < cols && (j as usize) < rows && field[l.index(i as usize, j as usize)];
+        for j in 0..rows {
+            for i in 0..cols {
+                if !field[l.index(i, j)] {
+                    continue;
+                }
+                let (ii, jj) = (i as isize, j as isize);
+                let h = canopy(i, j);
+                let seed = hash2(hash2(i as u64, j as u64), 0x00F1_E7D5);
+                let p = l.position(i, j);
+                // Hedges to the field samples next to this one: across and
+                // up, and on the diagonals with no sample at the corner
+                // between (a line, not a square).
+                let mut links = 0;
+                for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+                    if !is_field(ii + dx, jj + dy) || (dx != 0 && dy != 0 && (is_field(ii + dx, jj) || is_field(ii, jj + dy))) {
+                        continue;
+                    }
+                    links += 1;
+                    // Each once, from the sample further south-west.
+                    if (dy, dx) > (0, 0) {
+                        let (x, y) = ((ii + dx) as usize, (jj + dy) as usize);
+                        let q = l.position(x, y);
+                        let s = hash2(seed, (dx + 2 + 4 * (dy + 2)) as u64);
+                        let height = (h.min(canopy(x, y)) * (0.4 + 0.15 * unit(s >> 20))).clamp(2.0, 4.0);
+                        if self.covers(0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])) {
+                            self.hedgerows.push(Hedgerow { from: p, to: q, height, trees: Vec::new(), seed: s as u32 });
+                        }
+                    }
+                }
+                if links > 0 && h < LINE_TREE_MIN {
+                    continue;
+                }
+                // Off the sample: alone anywhere in its cell, in a line a
+                // little either side of it.
+                let reach = if links == 0 { 0.3 } else { 0.12 } * l.cell;
+                let (x, y) = (p[0] + reach * (2.0 * unit(seed) - 1.0), p[1] + reach * (2.0 * unit(seed >> 21) - 1.0));
+                let height = (TREE_PEAK * h).clamp(4.0, 30.0);
+                let crown = (0.3 + 0.12 * unit(seed >> 42)) * height;
+                if !self.covers(x, y) {
+                    continue;
+                }
+                self.trees.push(Tree { base: Vec3::new(x, y, 0.0), height, crown, conifer: false, seed: seed as u32 });
+            }
+        }
+        let ground: Vec<f64> = self.trees.iter().map(|t| self.height(t.base.x, t.base.y)).collect();
+        for (t, z) in self.trees.iter_mut().zip(ground) {
+            t.base.z = z;
+        }
+        if let Some(m) = &mut self.measured {
+            m.woods = woods;
         }
     }
 
@@ -806,14 +989,34 @@ mod tests {
             // Out across the edge of `inner`: no step.
             seamless(file, &track, &h);
             let c = h.core;
+            let in_core = |x: f64, y: f64| x > c[0] && x < c[2] && y > c[1] && y < c[3];
             assert!(h.hedgerows.len() > 1000, "{}", h.hedgerows.len());
-            let trees: usize = h.hedgerows.iter().map(|g| g.trees.len()).sum();
-            assert!(trees > 300, "{trees} hedgerow trees");
             for g in &h.hedgerows {
                 let mid = [(g.from[0] + g.to[0]) * 0.5, (g.from[1] + g.to[1]) * 0.5];
-                assert!(h.covers(mid[0], mid[1]) && !(mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]), "{file}: {g:?}");
-                assert!(g.trees.iter().all(|t| (0.0..1.0).contains(&t.0) && t.1 > g.height));
+                assert!(h.covers(mid[0], mid[1]) && !in_core(mid[0], mid[1]), "{file}: {g:?}");
+                assert!(g.trees.is_empty() && (2.0..=4.5).contains(&g.height), "{file}: {g:?}");
             }
+            // The trees (APE-153): the mapped hedges' and those in the
+            // fields, about as many as the made-up far land had (8,223);
+            // outside the core, on the ground.
+            assert!((6000..20_000).contains(&h.trees.len()), "{file}: {} trees", h.trees.len());
+            for t in &h.trees {
+                assert!(h.covers(t.base.x, t.base.y) && !in_core(t.base.x, t.base.y), "{file}: {t:?}");
+                assert!((t.base.z - h.height(t.base.x, t.base.y)).abs() < 1e-9 && (4.0..=40.0).contains(&t.height) && t.crown > 1.0, "{file}: {t:?}");
+            }
+            // The woods: the canopy in masses, none in the core; most of the
+            // canopy, never more than it.
+            let woods = m.woods.iter().filter(|&&w| w > 0.0).count();
+            let treed = l.canopy.iter().filter(|&&w| w > 0.0).count();
+            for j in 0..l.rows {
+                for i in 0..l.cols {
+                    let (w, k) = (m.woods[l.index(i, j)], l.canopy[l.index(i, j)]);
+                    let [x, y] = l.position(i, j);
+                    assert!(w == 0.0 || (w == k && !in_core(x, y)), "{file}: woods {w} over canopy {k} at ({x:.0}, {y:.0})");
+                }
+            }
+            assert!(woods > treed * 3 / 4, "{file}: {woods} of {treed} treed samples woods");
+            eprintln!("{file}: {} hedgerows, {} trees, {woods} of {treed} treed samples woods", h.hedgerows.len(), h.trees.len());
         }
     }
 
@@ -823,6 +1026,33 @@ mod tests {
     /// step (at most 1.5 m between 1 m samples out across the heightmap's
     /// edge), the plane beyond under all of it, the hedgerows outside the
     /// track's own scenery, and its villages and roads (APE-154) on it.
+    /// Every measured far land's canopy is split into woods and trees
+    /// (APE-153): thousands of trees, outside the core, none on a building
+    /// (APE-154: the canopy is the roofs there too), most of the canopy
+    /// woods.
+    #[test]
+    fn every_measured_far_land_has_its_trees() {
+        for file in MEASURED {
+            let (track, scenery) = load(file);
+            let h = Horizon::build(&track, &scenery);
+            let m = h.measured.as_ref().unwrap();
+            let c = h.core;
+            for t in &h.trees {
+                assert!(!(t.base.x > c[0] && t.base.x < c[2] && t.base.y > c[1] && t.base.y < c[3]), "{file}: {t:?} in the core");
+                for b in &m.land.buildings {
+                    let (sn, cs) = b.angle.sin_cos();
+                    let (dx, dy) = (t.base.x - b.centre[0], t.base.y - b.centre[1]);
+                    let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
+                    assert!(u.max(0.0).hypot(v.max(0.0)) > ROOF_REACH, "{file}: {t:?} on {b:?}");
+                }
+            }
+            let woods = m.woods.iter().filter(|&&w| w > 0.0).count();
+            let treed = m.land.canopy.iter().filter(|&&w| w > 0.0).count();
+            eprintln!("{file}: {} trees, {} hedgerows, {woods} of {treed} treed samples woods", h.trees.len(), h.hedgerows.len());
+            assert!(h.trees.len() > 2000 && woods > treed / 2, "{file}: {} trees, {woods} of {treed} woods", h.trees.len());
+        }
+    }
+
     #[test]
     fn every_measured_far_land_meets_its_track() {
         for file in MEASURED {

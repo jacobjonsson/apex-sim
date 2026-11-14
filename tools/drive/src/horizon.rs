@@ -26,13 +26,18 @@
 //!   patch over the cracks where the two levels meet. Cells inside the
 //!   track's own measured ground are left out, and the vertices of those
 //!   that reach into it move onto its edge.
-//! - Woods: the measured canopy as a blanket over the ground, its edge
-//!   dropping to the ground, outside the track's own scenery.
-//! - Hedgerows: the mapped hedges, as above, with their measured trees.
+//! - Woods: the measured canopy where it stands in masses
+//!   (`Measured::woods`), a hazy crown over each sample (APE-153), outside
+//!   the track's own scenery.
+//! - Hedgerows: the mapped hedges and the lines of trees the canopy shows
+//!   outside them, as above, without trees, a haze.
+//! - Trees (`Horizon::trees`, APE-153): those in the hedges, mapped or not,
+//!   and those alone in the fields, each as a circuit tree from mid range
+//!   out (`scenery::add_far_tree`).
 //! - Villages and roads: the mapped buildings and major roads
 //!   ([`crate::villages`], APE-154).
 
-use crate::scenery::{Batches, Look, Range, Season, Species, foliage_tone, push, rand};
+use crate::scenery::{BARE, Batches, Look, Range, Season, Species, add_far_tree, f32x3, foliage_tone, in_leaf, lump, needles, push, rand};
 use apex_core::math::Vec3;
 use apex_render::mesh::Mesh;
 use apex_render::StaticMesh;
@@ -63,8 +68,8 @@ pub fn far_land(horizon: &Horizon, season: Season) -> Vec<StaticMesh> {
         field(&mut b, horizon, f, season);
     }
     for g in &horizon.hedgerows {
-        hedgerow(&mut b, horizon, g, season, true);
-        hedgerow(&mut b, horizon, g, season, false);
+        hedgerow(&mut b, horizon, g, season, true, false);
+        hedgerow(&mut b, horizon, g, season, false, false);
     }
     b.into_static()
 }
@@ -241,7 +246,10 @@ fn rim(b: &mut Batches, h: &Horizon, season: Season) {
 /// A hedgerow: a rounded bank of leaves along its edge, swelling into the
 /// crown of each tree standing in it. `fine`: sampled every few metres
 /// with a five-point section; else coarse, three points, at the trees.
-fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bool) {
+/// `hazy` (the measured far land's, APE-153): drawn as a haze
+/// (`Look::Haze`), dense leaves in leaf, dense twigs bare, its top ragged
+/// (solid, a bare hedge was a brown plank).
+fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bool, hazy: bool) {
     let d = Vec3::new(g.to[0] - g.from[0], g.to[1] - g.from[1], 0.0);
     let len = d.length();
     if len < 1.0 {
@@ -320,7 +328,14 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
         }
     }
     let mid = Vec3::new(0.5 * (g.from[0] + g.to[0]), 0.5 * (g.from[1] + g.to[1]), 0.0);
-    b.add(Look::Canopy, if fine { Range::LandNear } else { Range::LandFar }, mid, &m);
+    let range = if fine { Range::LandNear } else { Range::LandFar };
+    if hazy {
+        // Twigs as dense as needles: a hedge is thick with them.
+        let m = if season.leaf() < BARE { needles(m) } else { in_leaf(m) };
+        b.add(Look::Haze, range, mid, &m);
+    } else {
+        b.add(Look::Canopy, range, mid, &m);
+    }
 }
 
 fn vertex(m: &Mesh, i: u32) -> Vec3 {
@@ -343,12 +358,17 @@ pub(crate) const MEASURED_COARSE: usize = 4;
 /// Each patch's edge hangs a skirt this far down [m]: where a near patch
 /// meets a far one, their edges differ between the far one's vertices.
 pub(crate) const SKIRT: f64 = 8.0;
-/// A wood's edge drops this far under the ground [m].
-const CANOPY_EDGE: f64 = 0.5;
-/// Near, a wood's column rises straight to this share of its height, then
-/// slopes in to a top this share of its width.
-const SHOULDER: f64 = 0.7;
-const CROWN_TOP: f64 = 0.45;
+/// A wood's crowns: their tops this many times the canopy's height (a
+/// sample's canopy is the mean over its trees, under their tops), each
+/// this many times as wide as the samples it stands for (overlapping its
+/// neighbours') when they are `WOOD_FULL` [m] tall or more (lower, down
+/// to 0.6 times as wide), this many sides round; and the share of the
+/// woods in stands of conifers.
+const WOOD_TOP: f64 = 1.1;
+const WOOD_CROWN: f64 = 0.65;
+const WOOD_FULL: f64 = 14.0;
+const WOOD_SEGMENTS: usize = 6;
+const WOOD_CONIFERS: f64 = 0.08;
 
 /// The ground's colour on measured land.
 fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
@@ -357,7 +377,9 @@ fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
     match use_ {
         LandUse::Pasture | LandUse::Unmapped => land_color(Land::Pasture, seed, season),
         LandUse::Arable => land_color(Land::Arable, seed, season),
-        LandUse::Wood => land_color(Land::Wood, seed, season),
+        // Bare, the floor of a wood is last year's leaves (APE-153: seen
+        // through the twigs).
+        LandUse::Wood => mix(land_color(Land::Wood, seed, season), [0.05, 0.04, 0.028], 1.0 - season.leaf()),
         LandUse::Orchard => mix(land_color(Land::Pasture, seed, season), land_color(Land::Wood, seed, season), 0.5),
         // Roofs, roads and gardens.
         LandUse::Built => mix([0.065, 0.062, 0.058], pasture(seed, season), 0.35).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
@@ -390,8 +412,11 @@ fn measured_land(h: &Horizon, m: &Measured, season: Season) -> Vec<StaticMesh> {
         }
     }
     for g in &h.hedgerows {
-        hedgerow(&mut b, h, g, season, true);
-        hedgerow(&mut b, h, g, season, false);
+        hedgerow(&mut b, h, g, season, true, true);
+        hedgerow(&mut b, h, g, season, false, true);
+    }
+    for t in &h.trees {
+        add_far_tree(&mut b, t, season, Range::LandNear, Range::LandFar);
     }
     // Its villages and roads (APE-154).
     crate::villages::villages(&mut b, h, m);
@@ -483,33 +508,33 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
     }
     b.add(Look::Land, range, centre, &g);
 
-    // The woods: the measured canopy as columns of trees, one per lattice
-    // vertex under trees, as wide as the samples it stands for, its top
-    // the canopy's height over the ground, its sides straight down to the
-    // ground or to a lower neighbour (a wood's edge from afar; a blanket
-    // sloping to the ground over a cell read as a hill). Near, each
-    // column's top is a crown: its sides rise to [`SHOULDER`] of the height
-    // and slope in from there to a smaller top, so a wood's top is lumpy,
-    // not stepped. None inside `core`
-    // (the track's own trees stand there). A patch draws the columns of its
-    // vertices but the last row and column (the next patch's first), save
-    // at the grid's edge.
+    // The woods (APE-153): a hazy crown over each lattice vertex under
+    // trees, as wide as the samples it stands for and a little more (the
+    // crowns run into each other), jittered off the lattice, its top
+    // [`WOOD_TOP`] times the canopy's height over the ground and its foot
+    // near the ground, so a wood's edge is leaves (or twigs) down to the
+    // ground. Hazes as the far trees of the circuit are (`Look::Haze`): in
+    // leaf dense, ragged at their rims, so a wood's top is a rough line of
+    // crowns; bare, a see-through cloud of twigs, denser where the eye
+    // passes through more crowns. (They were columns 20 m square, blocky
+    // from 300 m out, solid brown in winter.) A stand of conifers here and
+    // there, needles. A patch draws the crowns of its vertices but the last
+    // row and column (the next patch's first), save at the grid's edge.
     let (cols, rows) = (l.cols as isize, l.rows as isize);
-    let in_core = |i: isize, j: isize| inside(&h.core, [l.origin[0] + i as f64 * l.cell, l.origin[1] + j as f64 * l.cell]);
-    // The canopy over the samples a vertex at sample (i, j) stands for: as
+    // The woods over the samples a vertex at sample (i, j) stands for: as
     // measured, or far out the mean of the trees in its block where they
     // cover a quarter of it.
     let tall = |i: isize, j: isize| -> f64 {
-        if i < 0 || j < 0 || i >= cols || j >= rows || in_core(i, j) {
+        if i < 0 || j < 0 || i >= cols || j >= rows {
             return 0.0;
         }
         if step == 1 {
-            return f64::from(l.canopy[l.index(i as usize, j as usize)]);
+            return f64::from(m.woods[l.index(i as usize, j as usize)]);
         }
         let (mut n, mut under, mut sum) = (0usize, 0usize, 0.0f64);
         for x in (i - half).max(0)..=(i + half).min(cols - 1) {
             for y in (j - half).max(0)..=(j + half).min(rows - 1) {
-                let c = f64::from(l.canopy[l.index(x as usize, y as usize)]);
+                let c = f64::from(m.woods[l.index(x as usize, y as usize)]);
                 n += 1;
                 if c > 0.0 {
                     under += 1;
@@ -521,85 +546,78 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
     };
     let last_x = is[nx - 1] as isize == cols - 1;
     let last_y = js[ny - 1] as isize == rows - 1;
-    let hw = 0.5 * step as f64 * l.cell;
-    let foot_drop = if step == 1 { CANOPY_EDGE } else { 4.0 * CANOPY_EDGE };
+    let span = step as f64 * l.cell;
+    let bare = season.leaf() < BARE;
     let mut k = Mesh::new();
     for (c, &jj) in js.iter().enumerate() {
         for (a, &ii) in is.iter().enumerate() {
             if (a + 1 == nx && !last_x) || (c + 1 == ny && !last_y) {
                 continue;
             }
-            let (i, j) = (ii as isize, jj as isize);
-            let t = tall(i, j);
+            let t = tall(ii as isize, jj as isize);
             if t <= 0.0 {
                 continue;
             }
-            let [x, y] = l.position(i as usize, j as usize);
-            let (u, tone) = l.land_use(i as usize, j as usize);
+            let [x, y] = l.position(ii, jj);
+            let (u, tone) = l.land_use(ii, jj);
             let seed = (u32::from(tone) + 1).wrapping_mul(0x2545_F491) ^ (u as u32);
-            let tree = Tree { base: Vec3::ZERO, height: 15.0, crown: 5.0, conifer: false, seed };
-            let (tone_rgb, _) = foliage_tone(&tree, if rand(seed, 9) < 0.5 { Species::Oak } else { Species::Beech }, season);
-            // Crowns in light and shade: each column a little different.
-            let vary = (0.62 + 0.4 * rand(seed ^ ((i as u32) << 12) ^ j as u32, 11)) as f32;
-            let color = tone_rgb.map(|v| v * vary);
-            // Corners counter-clockwise from the south-west.
-            let corner = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(dx, dy)| {
-                let (px, py) = (x + dx * hw, y + dy * hw);
-                Vec3::new(px, py, h.height(px, py))
-            });
-            let (shoulder, inset) = if step == 1 { (SHOULDER, CROWN_TOP) } else { (1.0, 1.0) };
-            // The outer ring at the shoulder; the top above it.
-            let tops = corner.map(|p| p + Vec3::Z * (shoulder * t));
-            let crown = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(dx, dy)| {
-                let (px, py) = (x + dx * inset * hw, y + dy * inset * hw);
-                Vec3::new(px, py, h.height(px, py) + t)
-            });
-            let mut face = |q: [Vec3; 4], color: [f32; 3]| {
-                let n = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
-                let base = k.vertices.len() as u32;
-                for p in q {
-                    push(&mut k, p, if n.z < 0.0 { -n } else { n }, color);
-                }
-                if n.z >= 0.0 {
-                    k.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-                } else {
-                    k.indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
-                }
+            let own = seed ^ ((ii as u32) << 12) ^ jj as u32;
+            let r = |salt: u32| rand(own, salt);
+            // Stands of conifers, about 80 m across.
+            let conifer = rand(((ii / 4) as u32).wrapping_mul(0x9E37_79B9) ^ (jj / 4) as u32, 13) < WOOD_CONIFERS;
+            let tree = Tree { base: Vec3::ZERO, height: 15.0, crown: 5.0, conifer, seed };
+            let species = if conifer {
+                Species::Pine
+            } else if rand(seed, 9) < 0.5 {
+                Species::Oak
+            } else {
+                Species::Beech
             };
-            face(crown, color);
-            if inset < 1.0 {
-                for e in 0..4 {
-                    let f = (e + 1) % 4;
-                    face([tops[e], tops[f], crown[f], crown[e]], color);
-                }
-            }
-            // The sides, down to a lower neighbour or the ground.
-            let s = step as isize;
-            for (e, (dx, dy)) in [(0, (0, -1)), (1, (1, 0)), (2, (0, 1)), (3, (-1, 0))] {
-                let other = tall(i + dx * s, j + dy * s);
-                if other >= t {
-                    continue;
-                }
-                let (p, q) = (e, (e + 1) % 4);
-                let down = |v: usize| if other > 0.0 { corner[v] + Vec3::Z * (shoulder * other) } else { corner[v] - Vec3::Z * foot_drop };
-                let out = Vec3::new(dx as f64, dy as f64, 0.0);
-                let normal = (out + Vec3::Z * 0.3).try_normalize().unwrap_or(Vec3::Z);
-                let w = k.vertices.len() as u32;
-                for v in [tops[p], tops[q], down(q), down(p)] {
-                    push(&mut k, v, normal, color.map(|v| v * 0.8));
-                }
-                // Wound to face out of the wood.
-                if (tops[q] - tops[p]).cross(down(q) - tops[p]).dot(out) >= 0.0 {
-                    k.indices.extend([w, w + 1, w + 2, w, w + 2, w + 3]);
-                } else {
-                    k.indices.extend([w, w + 2, w + 1, w, w + 3, w + 2]);
-                }
-            }
+            let (tone_rgb, _) = foliage_tone(&tree, species, season);
+            // Crowns in light and shade: each a little different.
+            let vary = (0.7 + 0.35 * r(11)) as f32;
+            let color = tone_rgb.map(|v| v * vary);
+            let at = Vec3::new(x + 0.5 * span * (r(14) - 0.5), y + 0.5 * span * (r(15) - 0.5), 0.0);
+            let top = WOOD_TOP * t * (0.92 + 0.16 * r(16));
+            // Low woods (scrub, thick hedges) narrower: as wide, they were
+            // flat lozenges.
+            let across = span * WOOD_CROWN * (top / WOOD_FULL).clamp(0.6, 1.0) * (0.88 + 0.24 * r(17));
+            // Its top over the ground at its middle, its foot near the
+            // lowest ground under it (on a slope a crown the height of the
+            // canopy over its middle left a gap under its downhill side).
+            let ground = h.height(at.x, at.y);
+            let low = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter().fold(ground, |lo, &(dx, dy)| lo.min(h.height(at.x + 0.8 * across * dx, at.y + 0.8 * across * dy)));
+            let (crest, foot) = (ground + top, low + 0.04 * top);
+            let rz = 0.5 * (crest - foot);
+            let centre = at + Vec3::Z * (0.5 * (crest + foot));
+            let radii = Vec3::new(across, across * (0.85 + 0.3 * r(18)), rz);
+            let crown = wood_crown(centre, radii, own, if conifer || bare { color } else { color.map(|c| c * 0.85) });
+            k.append(&if conifer {
+                needles(crown)
+            } else if bare {
+                crown
+            } else {
+                in_leaf(crown)
+            });
         }
     }
     if !k.indices.is_empty() {
-        b.add(Look::Canopy, range, centre, &k);
+        b.add(Look::Haze, range, centre, &k);
     }
+}
+
+/// A crown of a wood (`Look::Haze`): a lump `radii` about `centre`, a
+/// little uneven, its normals the unit sphere's it is stretched from, so
+/// the haze's chord through it (n.v) is the ellipsoid's own looked at level
+/// or from above (its true normals, tilted up on a flattened crown, made
+/// its sides thin).
+fn wood_crown(centre: Vec3, radii: Vec3, seed: u32, color: [f32; 3]) -> Mesh {
+    let mut m = lump(WOOD_SEGMENTS, centre, radii, 0.15, seed, (centre, 0.0), color);
+    for v in &mut m.vertices {
+        let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])) - centre;
+        v.normal = f32x3(Vec3::new(p.x / radii.x, p.y / radii.y, p.z / radii.z).try_normalize().unwrap_or(Vec3::Z));
+    }
+    m
 }
 
 /// A lattice vertex's index (column, row) in a patch `nx` wide.
@@ -636,8 +654,9 @@ mod tests {
     /// Brands Hatch's measured far land (APE-130): the ground lies on the
     /// far land's surface (its skirts `SKIRT` under it; its roads, APE-154,
     /// lifted over the ground of their level), near and far levels both
-    /// there, the canopy over the ground and no taller than the LiDAR's
-    /// tallest trees; and the shadow caster stays under it.
+    /// there, the hedgerows and the hazy crowns of its woods and trees
+    /// (APE-153) on the ground, no taller than the LiDAR's tallest trees;
+    /// none of it casts a shadow.
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -648,10 +667,11 @@ mod tests {
         let measured = h.measured.as_ref().expect("measured far land");
         let season = Season { day: 172.0 };
         let meshes = far_land(&h, season);
-        let (land, canopy) = (Look::Land.material(season), Look::Canopy.material(season));
-        let (mut near, mut far, mut trees, mut triangles) = (0, 0, 0, 0);
+        let (land, haze) = (Look::Land.material(season), Look::Haze.material(season));
+        let (mut near, mut far, mut hazes, mut triangles) = (0, 0, 0, 0);
         for m in &meshes {
             triangles += m.indices.len() / 3;
+            assert!(!m.cast_shadows);
             let at = |v: &apex_render::MeshVertex| (m.origin.x + f64::from(v.position[0]), m.origin.y + f64::from(v.position[1]), f64::from(v.position[2]));
             if m.material == land {
                 let level = m.draw_range[0] > 0.0;
@@ -665,20 +685,24 @@ mod tests {
                         "ground vertex at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}"
                     );
                 }
-            } else if m.material == canopy && m.draw_range == [0.0, LAND_NEAR] {
+            } else if m.material == haze && m.draw_range == [0.0, LAND_NEAR] {
                 for v in &m.vertices {
+                    // Hedgerows and crowns: a hedge bank's foot or a wood's
+                    // crown under the ground on a slope's uphill side at
+                    // most (they reach the ground on the downhill side),
+                    // their tops under the tallest trees.
                     let (x, y, z) = at(v);
                     let g = h.height(x, y);
-                    // Hedgerows and the canopy: from just under the ground
-                    // up to the tallest trees (a hedge bank's foot lies under
-                    // the ground beside it on a slope).
-                    assert!(z >= g - 5.0 && z <= g + 45.0, "canopy at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}");
-                    trees += 1;
+                    assert!(z >= g - 25.0 && z <= g + 50.0, "haze at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}");
+                    hazes += 1;
                 }
+            } else if m.material != haze {
+                // Nothing else but the trees' trunks and the villages.
+                assert!(m.material == Look::FarBark.material(season) || m.material == Look::Village.material(season), "{:?}", m.material);
             }
         }
-        eprintln!("{} meshes, {near} near and {far} far ground patches, {trees} near canopy vertices, {triangles} triangles", meshes.len());
-        assert!(near > 100 && far > 100 && trees > 10_000);
+        eprintln!("{} meshes, {near} near and {far} far ground patches, {hazes} near haze vertices, {triangles} triangles", meshes.len());
+        assert!(near > 100 && far > 100 && hazes > 100_000);
     }
 
     /// Without measured far land (APE-130), the procedural far land's

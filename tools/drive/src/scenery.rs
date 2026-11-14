@@ -44,7 +44,7 @@ const NEEDLE: f32 = 0.16;
 /// A twig's length on a bare broadleaf's cards [m], and how few leaves
 /// ([`Season::leaf`]) leave a broadleaf bare: its crown its limbs and twigs.
 const TWIG: f32 = 0.2;
-const BARE: f64 = 0.3;
+pub(crate) const BARE: f64 = 0.3;
 /// Tyre walls as stacks up to this far, a plain band beyond [m].
 const TYRE_NEAR: f64 = 260.0;
 
@@ -71,6 +71,9 @@ pub(crate) enum Look {
     /// The solid stand-in that casts a hazy crown's shadow (the lump the
     /// haze replaced), never seen.
     CrownShadow,
+    /// A far tree's trunk and boughs (APE-153): as [`Look::Foliage`], but
+    /// casting no shadow, as nothing in the far land does.
+    FarBark,
     /// Leaf cards round the crowns (see-through between the leaves).
     Leaves,
     /// The conifers' cards: needles.
@@ -97,7 +100,7 @@ impl Look {
             Look::Foliage => Material { detail_params: [0.0, 0.0, LEAF], ..Look::Canopy.material(season) },
             Look::Crown => Material { detail_params: [1.0, 0.0, LEAF], ..Look::Canopy.material(season) },
             Look::Haze => Material { detail_params: [2.0, 0.0, LEAF], ..Look::Canopy.material(season) },
-            Look::CrownShadow => Look::Foliage.material(season),
+            Look::CrownShadow | Look::FarBark => Look::Foliage.material(season),
             // Bare in winter: twigs, joined up (APE-129); thinning leaves
             // either side of it.
             Look::Leaves if season.leaf() < BARE => Material::twigs(1.0, TWIG),
@@ -112,7 +115,7 @@ impl Look {
     }
 
     fn casts_shadows(self) -> bool {
-        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze | Look::Village)
+        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze | Look::Village | Look::FarBark)
     }
 
     fn shadow_only(self) -> bool {
@@ -1001,7 +1004,7 @@ fn add_brake_board(b: &mut Batches, board: &BrakeBoard) {
 /// and out by up to `wobble` (direction-based, so seams stay shut), its
 /// normals bent by `bend` towards pointing out from the crown's centre
 /// (soft, rounded light).
-fn lump(segments: usize, centre: Vec3, radii: Vec3, wobble: f64, seed: u32, (crown_centre, bend): (Vec3, f64), color: [f32; 3]) -> Mesh {
+pub(crate) fn lump(segments: usize, centre: Vec3, radii: Vec3, wobble: f64, seed: u32, (crown_centre, bend): (Vec3, f64), color: [f32; 3]) -> Mesh {
     let mut m = sphere(1.0, segments);
     let lobes = lobes(seed);
     for v in &mut m.vertices {
@@ -1482,6 +1485,33 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Haze, Range::Far, base, &haze(6));
 }
 
+/// A tree of the measured far land (APE-153) as a circuit tree is from mid
+/// range out ([`add_tree`]): over `near` its crown a haze of twigs, needles
+/// or leaves on eight sides, and its trunk (bare, its trunk and boughs);
+/// over `far` the haze on six. None of it casts a shadow, as nothing in the
+/// far land does.
+pub(crate) fn add_far_tree(b: &mut Batches, t: &Tree, season: Season, near: Range, far: Range) {
+    let crown = Crown::of(t);
+    let species = crown.species;
+    let (color, _) = foliage_tone(t, species, season);
+    let base = t.base;
+    let hull = crown.hull;
+    let bare = !species.conifer() && season.leaf() < BARE;
+    let haze = |segments: usize| {
+        if species.conifer() {
+            needles(haze_lump(segments, base, &crown, t.seed, color))
+        } else if bare {
+            haze_lump(segments, base, &crown, t.seed, color)
+        } else {
+            in_leaf(haze_lump(segments, base, &crown, t.seed, color.map(|c| c * 0.85)))
+        }
+    };
+    b.add(Look::Haze, near, base, &haze(8));
+    let trunk = if bare { limbs(&crown, base, t.seed, false) } else { bark(tube(base - Vec3::Z * 0.3, base + Vec3::Z * (hull.centre.z - 0.4 * hull.radii.z), crown.trunk_radius, 4)) };
+    b.add(Look::FarBark, near, base, &trunk);
+    b.add(Look::Haze, far, base, &haze(6));
+}
+
 /// The lump a hazy crown is drawn on (`Look::Haze`), `segments` round: the
 /// crown's hull, a little smaller (its rim is all but clear, and every
 /// pixel of it is shaded) and a little uneven, its normals the hull's own
@@ -1667,7 +1697,7 @@ fn front_first(m: Mesh, toward: Vec3) -> Mesh {
 
 /// A conifer's crown: its uv marks it needles for the foliage it is
 /// batched with (`Detail::Foliage` maps needles on it, not leaves).
-fn needles(mut m: Mesh) -> Mesh {
+pub(crate) fn needles(mut m: Mesh) -> Mesh {
     for v in &mut m.vertices {
         v.uv = [0.0, 1.0];
     }
@@ -1678,7 +1708,7 @@ fn needles(mut m: Mesh) -> Mesh {
 /// foliage it is batched with (`Detail::Foliage` shades it plain).
 /// A broadleaf's crown in leaf as a haze (`Look::Haze`), its uv.y 2: dense
 /// leaves, not twigs (APE-151).
-fn in_leaf(mut m: Mesh) -> Mesh {
+pub(crate) fn in_leaf(mut m: Mesh) -> Mesh {
     for v in &mut m.vertices {
         v.uv = [0.0, 2.0];
     }

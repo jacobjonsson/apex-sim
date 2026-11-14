@@ -3740,7 +3740,7 @@ tools/drive/src/main.rs for all of them.";
                     built.elapsed().as_secs_f64() * 1e3
                 );
                 let far = &meshes.horizon;
-                let hedges = format!("{} hedgerows ({} trees)", far.hedgerows.len(), far.hedgerows.iter().map(|g| g.trees.len()).sum::<usize>());
+                let hedges = format!("{} hedgerows, {} trees", far.hedgerows.len(), far.hedgerows.iter().map(|g| g.trees.len()).sum::<usize>() + far.trees.len());
                 let land = match &far.measured {
                     Some(m) => {
                         let e = m.extent();
