@@ -56,7 +56,7 @@ cbuffer Draw : register(b0)
 cbuffer Frame : register(b1)
 {
     row_major float4x4 shadow_proj[3]; // camera-relative world -> shadow clip (reverse-Z)
-    float4 shadow_params[3];           // x: texel [m], y: depth per metre, z: 1 / map size
+    float4 shadow_params[3];           // x: texel [m], y: depth per metre, z: 1 / map size, w: casters' reach up the sun [m] (the car's cascade)
     float4 flags;                      // x: 1 = shadows on, y: 1 = AO on, z: environment's last mip, w: exposure
     float4 sun_dir;                    // xyz: unit vector towards the sun
     float4 sun_light;                  // rgb: the sun's irradiance at normal incidence
@@ -221,7 +221,9 @@ float4 vs_shadow(float3 pos : POSITION) : SV_Position
 // normal by 1.5 texels and towards the sun by a texel's depth, which (with the
 // pass drawing back faces, see `create_shadow_pso`) keeps acne off smooth
 // surfaces near the terminator without lifting contact shadows.
-float cascade_visibility(uint k, float3 wpos, float3 n, out bool inside)
+// Only casters at least `beyond` [m] nearer the sun than the point count
+// (APE-141: the car's receivers looking in the track's cascade).
+float cascade_visibility(uint k, float3 wpos, float3 n, float beyond, out bool inside)
 {
     float texel = shadow_params[k].x;
     float3 p = wpos + n * (1.5 * texel);
@@ -232,7 +234,7 @@ float cascade_visibility(uint k, float3 wpos, float3 n, out bool inside)
     inside = all(uv > edge) && all(uv < 1.0 - edge) && c.z > 0.0 && c.z < 1.0;
     if (!inside)
         return 1.0;
-    float ref = c.z + shadow_params[k].y * texel;
+    float ref = c.z + shadow_params[k].y * (texel + beyond);
     // Texel units, texel centres at whole numbers.
     float inv_size = shadow_params[k].z;
     float2 t = uv / inv_size - 0.5;
@@ -249,12 +251,12 @@ float cascade_visibility(uint k, float3 wpos, float3 n, out bool inside)
     return s / 9.0;
 }
 
-// How far into the last 20 % of cascade k a point is: 0 inside it, 1 at
-// the edge.
+// How far into the last 20 % of cascade k a point is, across the sun or
+// along it: 0 inside it, 1 at the edge.
 float cascade_fade(uint k, float3 wpos)
 {
     float4 c = mul(shadow_proj[k], float4(wpos, 1.0));
-    return saturate((max(abs(c.x), abs(c.y)) - 0.8) / 0.2);
+    return saturate((max(max(abs(c.x), abs(c.y)), abs(2.0 * c.z - 1.0)) - 0.8) / 0.2);
 }
 
 // Sun visibility at a camera-relative point with (unit) normal n: the
@@ -265,22 +267,29 @@ float sun_visibility(float3 wpos, float3 n)
     if (flags.x < 0.5)
         return 1.0;
     bool inside;
-    float v = cascade_visibility(0, wpos, n, inside);
+    float v = cascade_visibility(0, wpos, n, 0.0, inside);
     if (inside)
-        return v;
-    v = cascade_visibility(1, wpos, n, inside);
+    {
+        // The car's cascade holds what is near it up the sun; anything
+        // further (a tree on the line to a low sun) is in the track's
+        // alone (APE-141), filtered the same.
+        bool track;
+        float far_v = cascade_visibility(1, wpos, n, shadow_params[0].w, track);
+        return min(v, track ? far_v : 1.0);
+    }
+    v = cascade_visibility(1, wpos, n, 0.0, inside);
     if (inside)
     {
         float fade = cascade_fade(1, wpos);
         [branch] if (fade > 0.0)
         {
             bool outer;
-            float far_v = cascade_visibility(2, wpos, n, outer);
+            float far_v = cascade_visibility(2, wpos, n, 0.0, outer);
             v = lerp(v, outer ? far_v : 1.0, fade);
         }
         return v;
     }
-    v = cascade_visibility(2, wpos, n, inside);
+    v = cascade_visibility(2, wpos, n, 0.0, inside);
     if (!inside)
         return 1.0;
     return lerp(v, 1.0, cascade_fade(2, wpos));
@@ -1112,11 +1121,33 @@ PSLeafIn vs_leaves(VSColoredIn i)
 // size further from it than its centre: the card as the eye sees it (turned
 // another way, through the same centre) is then never shadowed by itself,
 // only by the leaves and the crown nearer the sun.
+//
+// Which cards a cascade draws (APE-141; a patch's cards are one draw,
+// culled on the CPU only as a whole), by how far up the sun of its near
+// plane a card is (`beyond` [m]; the receivers are all deeper): none below
+// its far plane (deeper than any receiver), none beyond its casters' reach
+// (`camera.w` [m], `shadow.rs`), none whose shadow meets the ground before
+// it reaches the receivers (the lowest is `camera.y`, camera-relative
+// height). Beyond `camera.x` [m] the sun's width blurs the leaves' shadows
+// together: a card draws its mean cover (`nrm.x` 1), and of those further
+// still only a share (`nrm.y`, by the card's seed), each the darker, the
+// same shade in all from fewer texels. A card not drawn has its four
+// corners at one point off the map.
 PSLeafIn vs_leaves_shadow(VSColoredIn i)
 {
     float3 c = mul(world, float4(i.pos, 1.0)).xyz;
     float s = length(i.uv) * 0.70710678;
-    return leaf_vertex(i, c - sun_dir.xyz * (1.5 * s), sun_dir.xyz);
+    PSLeafIn o = leaf_vertex(i, c - sun_dir.xyz * (1.5 * s), sun_dir.xyz);
+    float beyond = (o.pos.z - 1.0) / length(view_proj[2].xyz);
+    float fall = (c.z + s - camera.y) / max(sun_dir.z, 0.03);
+    bool blurred = beyond > camera.x;
+    // The share kept, never under the mean cover (twigs 0.35, leaves 0.8:
+    // `leaf_mean_cover`), so the rest can still make up the shade.
+    float keep = blurred ? max(camera.x / beyond, surface.z > 1.5 ? 0.35 : 0.8) : 1.0;
+    o.nrm = float3(blurred ? 1.0 : 0.0, keep, 0.0);
+    if (o.pos.z < 0.0 || beyond > camera.w || beyond > fall || o.card.y >= keep)
+        o.pos = float4(2.0, 2.0, 0.5, 1.0);
+    return o;
 }
 
 // Smooth 2D value noise, 0..1, and its gradient.
@@ -1347,12 +1378,23 @@ float4 ps_leaves(PSLeafIn i, out uint coverage : SV_Coverage) : SV_Target
     return c;
 }
 
+// A card's mean cover, as `leaf_cover` takes it once a leaf is under a
+// pixel.
+float leaf_mean_cover(float2 uv, float s, float seed)
+{
+    float2 grad;
+    float fill = leaf_fill(uv / s, seed, surface.y, grad);
+    return saturate(saturate(fill) * (surface.z > 1.5 ? 0.35 : 0.8));
+}
+
 // The shadow map: the leaves kept by a dither on their cover (the 3x3
-// filter of the lookup turns that into partial shade).
+// filter of the lookup turns that into partial shade); a card far up the
+// sun, its mean cover over the share of the cards drawn
+// (`vs_leaves_shadow`).
 void ps_leaves_shadow(PSLeafIn i)
 {
     float2 leaf;
-    float cover = leaf_cover(i.uv, i.card.x, i.card.y, leaf);
+    float cover = i.nrm.x > 0.5 ? leaf_mean_cover(i.uv, i.card.x, i.card.y) / i.nrm.y : leaf_cover(i.uv, i.card.x, i.card.y, leaf);
     float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
     clip(cover - dither - 1e-3);
 }

@@ -13,6 +13,29 @@
 //! The sun is the sky's ([`crate::sky::SkySettings`]); [`SUN`] is where it
 //! is by default.
 //!
+//! A low sun (APE-141, January at Brands Hatch: 13.6 deg up) stretches
+//! each cascade's square into a strip along the ground, 1 / sin(elevation)
+//! times as long, and everything standing in the strip was drawn into it.
+//! Three things now keep that in hand:
+//!
+//! - Depth follows the sun. The car's cascade is only as deep as the car
+//!   and the ground within its radius (a point beyond uses the track's
+//!   cascade, as at its sides); the others as deep as their strip reaches
+//!   along the ground (at most [`CASCADE_HALF_DEPTHS`], as before), so what
+//!   they shade is as it was. Casters deeper than every receiver are
+//!   culled, and those further up the sun than the tallest caster could
+//!   throw a shadow onto a receiver ([`TALLEST`]).
+//! - The car's cascade draws only what is within [`CAR_REACH`] up the sun
+//!   of its receivers; they find the shadows of anything further in the
+//!   track's (`sun_visibility` in the shaders). A tree 40 m away that the
+//!   low sun put on the line to the car drew its leaf cards into the car's
+//!   3.4 mm texels, a million texels a card, where the sun's own width
+//!   (0.53 deg) blurs a shadow over 0.4 m anyway: 0.5 ms a frame there.
+//! - Leaf cards are culled one by one in the vertex shader: below the far
+//!   plane, beyond the reach, or with a shadow that meets the ground before
+//!   it reaches the cascade's receivers; far up the sun they draw their
+//!   mean cover, fewer of them ([`SHARP_LEAVES`]).
+//!
 //! Depth is reverse-Z like the main view: 1 nearest the sun, 0 farthest,
 //! cleared to 0, depth test GREATER, and a receiver is lit when its depth is
 //! at least the stored one. The centre of each cascade is snapped to whole
@@ -40,10 +63,50 @@ pub const SHADOW_MAP_SIZE: u32 = 2048;
 /// circuit around it (0.39 m texels: a tree's or a stand's shadow).
 pub const CASCADE_RADII: [f64; CASCADES] = [3.5, 40.0, 400.0];
 
-/// Half depths of the cascades along the sun [m]: casters this far towards
-/// the sun from the focus still land in the map (and anything beyond is
-/// clamped onto the near plane, not lost: the pass does not depth-clip).
+/// Largest half depths of the cascades along the sun [m]: casters this far
+/// towards the sun from the focus still land in the map (and anything
+/// beyond is clamped onto the near plane, not lost: the pass does not
+/// depth-clip).
 pub const CASCADE_HALF_DEPTHS: [f64; CASCADES] = [30.0, 150.0, 1500.0];
+
+/// How tall the receivers each cascade must hold are, above or below the
+/// focus [m]: the car (and the kerb under it); the barriers, stands and
+/// trees by the track; the circuit's buildings and woods on its hills.
+pub const CASCADE_HEIGHTS: [f64; CASCADES] = [3.0, 30.0, 80.0];
+
+/// Cascades that shade only the ground within their radius of the focus
+/// along the sun too (the car's); the others shade as far along the ground
+/// as their square reaches.
+const TIGHT: [bool; CASCADES] = [true, false, false];
+
+/// How far above its receivers the tallest caster stands [m]: a 35 m tree
+/// on a hill 45 m above the ground it shadows. Its shadow is at most this
+/// over the sine of the sun's elevation long.
+pub const TALLEST: f64 = 80.0;
+
+/// The car's cascade draws casters within this far up the sun of its
+/// receivers [m]; their receivers find the shadows of anything further in
+/// the track's cascade. The car and anything beside it (a barrier, the
+/// next car) stay in its fine texels.
+pub const CAR_REACH: f64 = 6.0;
+
+/// Leaf cards further up the sun than this beyond a cascade's near plane
+/// [m] draw their mean cover into it, not each leaf: at 20 m the sun's
+/// width (0.53 deg) blurs a shadow over 0.19 m, a leaf's length, and the
+/// leaves' shadows run together. Further still, only a share of the cards
+/// (this over the distance), each the darker: the same shade from fewer
+/// texels. In January's low sun the cards of the bare trees 70 m and more
+/// up the sun from the car were 0.15 ms of the track cascade's 0.27 ms.
+pub const SHARP_LEAVES: f64 = 20.0;
+
+/// How far below the focus the ground within the cascades holding leaf
+/// cards may lie [m]: a card whose shadow would meet ground this low
+/// before it reached a cascade's receivers is not drawn into it.
+pub const GROUND_BELOW: f64 = 15.0;
+
+/// The sun's elevation is taken as at least this (its sine) for the
+/// cascades' depths: a sun on the horizon throws shadows without end.
+const LOWEST_SUN: f64 = 0.03;
 
 pub const CASCADES: usize = 3;
 
@@ -63,6 +126,11 @@ pub struct Cascade {
     pub right: Vec3,
     pub up: Vec3,
     pub radius: f64,
+    /// Unit vector towards the sun, the half depth along it and how far
+    /// beyond its near plane casters are still drawn [m].
+    pub sun: Vec3,
+    pub half_depth: f64,
+    pub reach: f64,
 }
 
 impl Cascade {
@@ -92,13 +160,32 @@ impl Cascade {
             r2[0], r2[1], r2[2], r2[3],
             0.0, 0.0, 0.0, 1.0,
         ];
-        Self { view_proj, texel, depth_per_metre: sz, center, right, up, radius }
+        Self { view_proj, texel, depth_per_metre: sz, center, right, up, radius, sun: d, half_depth, reach: f64::INFINITY }
+    }
+
+    /// The half depth cascade `k` needs for unit `sun` [m]: the ground out
+    /// to its radius along the sun (a tight cascade) or as far as its square
+    /// reaches along the ground (radius / tan(elevation)), and what stands
+    /// `CASCADE_HEIGHTS[k]` above or below it; at most
+    /// `CASCADE_HALF_DEPTHS[k]`.
+    pub fn half_depth(k: usize, sun: Vec3) -> f64 {
+        let sin = sun.z.clamp(LOWEST_SUN, 1.0);
+        let cos = (1.0 - sin * sin).sqrt();
+        let along = if TIGHT[k] { cos } else { cos / sin };
+        (CASCADE_RADII[k] * along + CASCADE_HEIGHTS[k] * sin).min(CASCADE_HALF_DEPTHS[k])
+    }
+
+    /// How far beyond its near plane cascade `k` draws casters for unit
+    /// `sun` [m]: [`CAR_REACH`] for the car's, as far as the tallest
+    /// caster's shadow reaches for the others.
+    pub fn reach(k: usize, sun: Vec3) -> f64 {
+        if k == 0 { CAR_REACH } else { TALLEST / sun.z.clamp(LOWEST_SUN, 1.0) }
     }
 
     /// The cascades for a frame: fitted around `focus`, seen from `camera`,
     /// for the sun along unit `sun`, in a map `size` texels square.
     pub fn fit(focus: Vec3, camera: Vec3, sun: Vec3, size: u32) -> [Self; CASCADES] {
-        std::array::from_fn(|k| Self::new(focus, CASCADE_RADII[k], CASCADE_HALF_DEPTHS[k], camera, size, sun))
+        std::array::from_fn(|k| Self { reach: Self::reach(k, sun), ..Self::new(focus, CASCADE_RADII[k], Self::half_depth(k, sun), camera, size, sun) })
     }
 
     /// Whether a caster of `radius` [m] is worth drawing into this cascade:
@@ -109,10 +196,16 @@ impl Cascade {
     }
 
     /// Whether a sphere (world centre, radius) can throw a shadow into this
-    /// cascade: it overlaps the cascade's square seen from the sun.
+    /// cascade: it overlaps the cascade's square seen from the sun, is not
+    /// deeper than its far plane (below every receiver) nor further up the
+    /// sun than its reach beyond the near plane.
     pub fn may_cast(&self, center: Vec3, radius: f64) -> bool {
         let p = center - self.center;
-        p.dot(self.right).abs() <= self.radius + radius && p.dot(self.up).abs() <= self.radius + radius
+        let depth = p.dot(self.sun);
+        p.dot(self.right).abs() <= self.radius + radius
+            && p.dot(self.up).abs() <= self.radius + radius
+            && depth + radius >= -self.half_depth
+            && depth - radius <= self.half_depth + self.reach
     }
 }
 
@@ -242,6 +335,43 @@ mod tests {
         // Half the map size, twice the texel.
         let half = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction(), 1024);
         assert!((half[2].texel - 2.0 * fit[2].texel).abs() < 1e-12);
+    }
+
+    /// A low sun (APE-141): each cascade is only as deep as the ground
+    /// within its radius needs, casters below every receiver or further up
+    /// the sun than any shadow reaches are culled, and the car's keeps
+    /// only what is near it up the sun.
+    #[test]
+    fn a_low_sun_culls_casters_by_depth() {
+        let e = 13.6f64.to_radians();
+        let sun = Vec3::new(0.0, e.cos(), e.sin());
+        let ground = |y: f64, z: f64| Vec3::new(0.0, y, z);
+        let fit = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun, SHADOW_MAP_SIZE);
+        // The car's: the ground out to about its radius along the sun, not
+        // the 14 m its square stretches to; the others as deep as before.
+        assert!((fit[0].half_depth - (3.5 * e.cos() + 3.0 * e.sin())).abs() < 1e-9 && fit[0].half_depth < 5.0);
+        assert!(fit[1].half_depth == 150.0 && fit[2].half_depth == 1500.0, "{:?}", fit.map(|c| c.half_depth));
+        // A high sun: as deep as the square reaches along the ground, never
+        // deeper than before.
+        let high = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction(), SHADOW_MAP_SIZE);
+        assert!(high[1].half_depth < 60.0 && high[2].half_depth < 400.0, "{:?}", high.map(|c| c.half_depth));
+        for (k, c) in Cascade::fit(Vec3::ZERO, Vec3::ZERO, Vec3::Z, SHADOW_MAP_SIZE).iter().enumerate() {
+            assert!(c.half_depth <= CASCADE_HALF_DEPTHS[k]);
+        }
+        // A tree 2 km down the sun from the car, on the line through it
+        // (its shadow falls further away still): culled from all.
+        let down = ground(-2000.0, -2000.0 * e.tan());
+        assert!(fit.iter().all(|c| !c.may_cast(down, 10.0)));
+        // A 20 m tree 60 m up the sun whose crown is on the line to the
+        // car: its shadow reaches the car, so the track's cascade draws it,
+        // but not the car's own (a crown 0.4 m out of focus).
+        let crown = sun * (60.0 / e.cos());
+        assert!(!fit[0].may_cast(crown, 4.0) && fit[1].may_cast(crown, 4.0) && fit[2].may_cast(crown, 4.0));
+        // A barrier 3 m up the sun: in the car's.
+        assert!(fit[0].may_cast(ground(3.0, 0.5), 0.6));
+        // Up the sun further than an 80 m caster's shadow: no cascade.
+        let beyond = sun * (fit[2].half_depth + 80.0 / e.sin() + 50.0);
+        assert!(!fit[2].may_cast(beyond, 20.0) && fit[2].may_cast(sun * (fit[2].half_depth + 60.0 / e.sin()), 20.0));
     }
 
     #[test]

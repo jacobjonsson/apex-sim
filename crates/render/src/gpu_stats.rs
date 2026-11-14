@@ -12,6 +12,8 @@
 //! 1.30 ms for the rest, and leaving them out too moved the p99 by
 //! 0.001 ms.
 
+use crate::shadow::CASCADES;
+
 /// The timed spans of a frame, in the order they run: shadows, mirrors,
 /// scene, effects, depth, AO, reflections, post.
 pub(crate) const SPANS: usize = 8;
@@ -34,6 +36,8 @@ pub struct GpuTimes {
     pub frame_max_ms: f64,
     /// The shadow pass alone (all cascades) [ms].
     pub shadow_ms: f64,
+    /// Of which each cascade's, finest first [ms].
+    pub cascade_ms: [f64; CASCADES],
     /// The mirrors' images [ms].
     pub mirror_ms: f64,
     /// The views: ground, boxes, meshes and sky, lit [ms].
@@ -65,6 +69,9 @@ pub(crate) struct FrameStats {
     shadow_frames: u64,
     /// Seconds summed: the whole frame, then each span.
     sums: [f64; SPANS + 1],
+    /// Each shadow cascade's time summed [s], over `cascade_frames`.
+    cascade_sums: [f64; CASCADES],
+    cascade_frames: u64,
     /// Each shown frame's whole time [ms], for its percentiles (the first
     /// `MAX_TIMED_FRAMES`).
     frame_ms: Vec<f32>,
@@ -76,8 +83,9 @@ pub(crate) struct FrameStats {
 
 impl FrameStats {
     /// One frame's spans [s]: a screenshot frame's or one shown. The
-    /// shadow span counts only when the pass was drawn.
-    pub(crate) fn add(&mut self, screenshot: bool, spans: [f64; SPANS], with_shadows: bool) {
+    /// shadow span counts only when the pass was drawn, and its split by
+    /// cascade [s] when it was timed.
+    pub(crate) fn add(&mut self, screenshot: bool, spans: [f64; SPANS], with_shadows: bool, cascades: Option<[f64; CASCADES]>) {
         let whole: f64 = spans.iter().sum();
         if screenshot {
             self.screenshot_frames += 1;
@@ -93,6 +101,12 @@ impl FrameStats {
         if with_shadows {
             self.shadow_frames += 1;
             self.sums[1] += spans[0];
+            if let Some(c) = cascades {
+                self.cascade_frames += 1;
+                for (sum, t) in self.cascade_sums.iter_mut().zip(c) {
+                    *sum += t;
+                }
+            }
         }
         for (sum, span) in self.sums[2..].iter_mut().zip(&spans[1..]) {
             *sum += span;
@@ -115,6 +129,7 @@ impl FrameStats {
             frame_p99_ms: percentile(&sorted, 0.99),
             frame_max_ms: percentile(&sorted, 1.0),
             shadow_ms: if self.shadow_frames > 0 { self.sums[1] * 1e3 / self.shadow_frames as f64 } else { 0.0 },
+            cascade_ms: self.cascade_sums.map(|s| if self.cascade_frames > 0 { s * 1e3 / self.cascade_frames as f64 } else { 0.0 }),
             mirror_ms: mean(self.sums[2]),
             scene_ms: mean(self.sums[3]),
             effects_ms: mean(self.sums[4]),
@@ -219,7 +234,7 @@ mod tests {
         let shot = |i: usize| i % 51 == 50;
         let mut stats = FrameStats::default();
         for i in 0..1020 {
-            stats.add(shot(i), frame(if shot(i) { 3.0 } else { 1.5 }), true);
+            stats.add(shot(i), frame(if shot(i) { 3.0 } else { 1.5 }), true, None);
         }
         let t = stats.times().unwrap();
         assert_eq!((t.frames, t.screenshot_frames), (1000, 20));
@@ -230,7 +245,7 @@ mod tests {
         // The same frames all shown: the slow ones are the p99.
         let mut all = FrameStats::default();
         for i in 0..1020 {
-            all.add(false, frame(if shot(i) { 3.0 } else { 1.5 }), true);
+            all.add(false, frame(if shot(i) { 3.0 } else { 1.5 }), true, None);
         }
         let t = all.times().unwrap();
         assert!((t.frame_p99_ms - 3.0).abs() < 1e-6, "{t:?}");
@@ -260,14 +275,16 @@ mod tests {
         let mut stats = FrameStats::default();
         assert_eq!(stats.times(), None);
         // Only a screenshot frame back: nothing shown to report.
-        stats.add(true, frame(2.0), true);
+        stats.add(true, frame(2.0), true, None);
         assert_eq!(stats.times(), None);
-        stats.add(false, [0.1, 0.05, 0.6, 0.02, 0.04, 0.1, 0.0, 0.1].map(|ms| ms * 1e-3), true);
-        stats.add(false, [0.0, 0.05, 0.6, 0.02, 0.04, 0.1, 0.0, 0.1].map(|ms| ms * 1e-3), false);
+        stats.add(false, [0.1, 0.05, 0.6, 0.02, 0.04, 0.1, 0.0, 0.1].map(|ms| ms * 1e-3), true, Some([0.02e-3, 0.03e-3, 0.05e-3]));
+        stats.add(false, [0.0, 0.05, 0.6, 0.02, 0.04, 0.1, 0.0, 0.1].map(|ms| ms * 1e-3), false, None);
         let t = stats.times().unwrap();
         assert_eq!(t.frames, 2);
         // The shadow pass's mean is over the frame that drew it.
         assert!((t.shadow_ms - 0.1).abs() < 1e-9 && (t.depth_ms - 0.04).abs() < 1e-9 && (t.ao_ms - 0.1).abs() < 1e-9, "{t:?}");
+        // Its cascades' too.
+        assert!((t.cascade_ms[0] - 0.02).abs() < 1e-9 && (t.cascade_ms[2] - 0.05).abs() < 1e-9, "{t:?}");
         assert!((t.frame_ms - 0.96).abs() < 1e-9, "{t:?}");
         let parts = 0.5 * t.shadow_ms + t.mirror_ms + t.scene_ms + t.effects_ms + t.depth_ms + t.ao_ms + t.ssr_ms + t.post_ms;
         assert!((parts - t.frame_ms).abs() < 1e-9, "{t:?}");

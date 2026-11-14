@@ -28,7 +28,7 @@ use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRR
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
 use crate::gpu_stats::{FrameStats, GpuTimes, SCENE_GROUPS, SPANS, SceneProfile, SceneStats};
 use crate::particles::MAX_PARTICLES;
-use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE};
+use crate::shadow::{CASCADES, Cascade, GROUND_BELOW, SHADOW_MAP_SIZE, SHARP_LEAVES};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
 use crate::sky::{
     CLOUD_ALTITUDE, CLOUD_DETAIL, CLOUD_DETAIL_AMOUNT, CLOUD_FADE, CLOUD_MAP_SIZE, CLOUD_MAX_SLANT, CLOUD_PERIOD, CLOUD_SOFTNESS,
@@ -115,8 +115,9 @@ const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// Timestamps per frame: start, after the shadow pass, after the mirrors,
 /// after the views' opaque scene, after the effects over it, after the
 /// half-resolution depth, after the AO, after the reflections, end: one
-/// more than the spans.
-const TIMESTAMPS: u32 = SPANS as u32 + 1;
+/// more than the spans; then after each shadow cascade but the last (the
+/// pass split by cascade).
+const TIMESTAMPS: u32 = SPANS as u32 + CASCADES as u32;
 /// Constant buffers are placed at 256-byte boundaries.
 const FRAME_CONSTANTS_STRIDE: u64 = 1024;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -251,6 +252,9 @@ pub struct DrawStats {
     /// Triangles submitted per frame (indexed draws), all passes.
     pub triangles: f64,
     pub shadow_triangles: f64,
+    /// Into each shadow cascade, finest first.
+    pub cascade_draws: [f64; CASCADES],
+    pub cascade_triangles: [f64; CASCADES],
 }
 
 /// When the most recently displayed frame reached the screen, from DXGI's
@@ -1036,6 +1040,8 @@ struct DrawCounts {
     shadow_draws: u64,
     triangles: u64,
     shadow_triangles: u64,
+    cascade_draws: [u64; CASCADES],
+    cascade_triangles: [u64; CASCADES],
 }
 
 #[derive(Debug)]
@@ -1672,6 +1678,8 @@ impl Renderer {
             shadow_draws: per(c.shadow_draws),
             triangles: per(c.triangles),
             shadow_triangles: per(c.shadow_triangles),
+            cascade_draws: c.cascade_draws.map(per),
+            cascade_triangles: c.cascade_triangles.map(per),
         }
     }
 
@@ -2378,7 +2386,9 @@ impl Renderer {
         }
         let c = FrameConstants {
             shadow_proj: cascades.map(|c| c.view_proj),
-            shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / self.shadow_size as f32, 0.0]),
+            // w: the car's cascade's reach up the sun (beyond it its receivers
+            // look in the next).
+            shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / self.shadow_size as f32, if c.reach.is_finite() { c.reach as f32 } else { 0.0 }]),
             flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, self.exposure() as f32],
             lighting: self.lighting,
             surfaces,
@@ -2424,9 +2434,20 @@ impl Renderer {
             t.readback.Unmap(0, Some(&D3D12_RANGE::default()));
         }
         let f = t.frequency as f64;
-        if f > 0.0 && ticks.windows(2).all(|w| w[0] <= w[1]) {
+        // The shadow pass's cascades: from the start, through the ticks
+        // after each but the last, to the end of the pass.
+        let mut cascade_ticks = [0u64; CASCADES + 1];
+        cascade_ticks[0] = ticks[0];
+        cascade_ticks[1..CASCADES].copy_from_slice(&ticks[SPANS + 1..]);
+        cascade_ticks[CASCADES] = ticks[1];
+        if f > 0.0 && ticks[..=SPANS].windows(2).all(|w| w[0] <= w[1]) {
             let spans: [f64; SPANS] = std::array::from_fn(|k| (ticks[k + 1] - ticks[k]) as f64 / f);
-            t.stats.add(t.screenshot[idx], spans, t.with_shadows[idx]);
+            let cascades = if t.with_shadows[idx] && cascade_ticks.windows(2).all(|w| w[0] <= w[1]) {
+                Some(std::array::from_fn(|k| (cascade_ticks[k + 1] - cascade_ticks[k]) as f64 / f))
+            } else {
+                None
+            };
+            t.stats.add(t.screenshot[idx], spans, t.with_shadows[idx], cascades);
         }
         let p = &mut t.scene;
         if !t.screenshot[idx] && f > 0.0 {
@@ -2805,7 +2826,8 @@ impl Renderer {
             let overlay_vertices = self.write_overlay(idx, scene)?;
             let particle_count = self.write_particles(idx, scene)?;
             let visor = self.write_visor_drops(idx, scene)?;
-            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun, self.shadow_size);
+            let focus = scene.shadow_focus.unwrap_or(scene.camera.position);
+            let cascades = Cascade::fit(focus, scene.camera.position, self.sky.sun, self.shadow_size);
             self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects, visor)?;
             self.decals.sync(idx)?;
 
@@ -2923,6 +2945,7 @@ impl Renderer {
 
             // Shadow pass: each cascade's depth seen from the sun, with only
             // the casters that can reach it.
+            let mut cascade_counts = [(0u64, 0u64); CASCADES];
             if let Some(sm) = &self.shadow {
                 apex_core::profile_scope!("shadow pass");
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
@@ -2931,6 +2954,7 @@ impl Renderer {
                 list.RSSetViewports(&[D3D12_VIEWPORT { Width: size as f32, Height: size as f32, MaxDepth: 1.0, ..Default::default() }]);
                 list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
                 for (k, cascade) in cascades.iter().enumerate() {
+                    let before = (draws.get(), triangles.get());
                     let shadow_dsv = self.dsv(1 + k);
                     list.OMSetRenderTargets(0, None, false, Some(&shadow_dsv));
                     list.ClearDepthStencilView(shadow_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
@@ -2942,7 +2966,7 @@ impl Renderer {
                         }
                     }
                     let mut bound: Option<*const GpuMesh> = None;
-                    let mut cast = |m: &GpuMesh, c: &ObjectConstants, center: Vec3, radius: f64| {
+                    let mut cast = |m: &GpuMesh, c: &ObjectConstants, center: Vec3, radius: f64, camera: [f32; 4]| {
                         // Off this cascade, or too small for its texels.
                         if !cascade.may_cast(center, radius) || !cascade.resolves(radius) {
                             return;
@@ -2957,22 +2981,38 @@ impl Renderer {
                     };
                     let solid = statics.iter().filter(|s| s.4 && s.5 != Detail::Leaves).map(|s| (s.0, s.1, s.2, s.3));
                     for (m, c, center, radius) in solid.chain(instances.iter().copied()) {
-                        cast(m, &c, center, radius);
+                        cast(m, &c, center, radius, camera);
                     }
                     // Leaf cards, cut to their leaves, into the inner
                     // cascades: the outer one's texels (~0.4 m) only make
                     // noise of leaves, and the crowns' cores cast there.
+                    // Each card is culled and thinned by its depth in the
+                    // vertex shader (`vs_leaves_shadow`), from `camera`:
+                    // where leaves blur [m], the lowest receiver
+                    // (camera-relative height), -, the casters' reach [m].
                     if k < LEAF_CASCADES {
                         list.SetPipelineState(&sm.leaves_pso);
+                        let lowest = focus.z - cam.position.z - GROUND_BELOW;
+                        let card_camera = [SHARP_LEAVES as f32, lowest as f32, 0.0, cascade.reach.min(1e6) as f32];
                         for s in statics.iter().filter(|s| s.4 && s.5 == Detail::Leaves) {
-                            cast(s.0, &s.1, s.2, s.3);
+                            cast(s.0, &s.1, s.2, s.3, card_camera);
                         }
                         list.SetPipelineState(&sm.pso);
+                    }
+                    cascade_counts[k] = (draws.get() - before.0, triangles.get() - before.1);
+                    if k + 1 < CASCADES {
+                        timestamp(SPANS as u32 + 1 + k as u32);
                     }
                 }
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
             }
             timestamp(1);
+            if self.shadow.is_none() {
+                // Every query resolved is written, used or not.
+                for k in 1..CASCADES as u32 {
+                    timestamp(SPANS as u32 + k);
+                }
+            }
             let shadow_counts = (draws.get(), triangles.get());
 
             // A viewport (and its scissor) at x, y, w x h pixels.
@@ -3457,6 +3497,10 @@ impl Renderer {
             counts.triangles += triangles.get();
             counts.shadow_draws += shadow_counts.0;
             counts.shadow_triangles += shadow_counts.1;
+            for (k, (d, t)) in cascade_counts.iter().enumerate() {
+                counts.cascade_draws[k] += d;
+                counts.cascade_triangles[k] += t;
+            }
             if let Some(t) = &mut self.timer {
                 t.pending[idx] = true;
                 t.with_shadows[idx] = with_shadows;
