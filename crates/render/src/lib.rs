@@ -30,7 +30,7 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{DrawStats, GpuTimes, MAX_DECALS, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
+pub use d3d12::{DrawStats, MAX_DECALS, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 #[cfg(windows)]
 pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES};
 pub mod effects;
@@ -40,6 +40,8 @@ pub mod particles;
 mod overlay;
 pub mod atmosphere;
 pub mod exposure;
+mod gpu_stats;
+pub use gpu_stats::GpuTimes;
 pub mod shadow;
 pub mod sun;
 pub mod sky;

@@ -98,6 +98,10 @@ fn render_with(window: &mut Window, options: RenderOptions) -> Option<Screenshot
         assert!(t.frame_ms > 0.0 && t.shadow_ms >= 0.0 && t.shadow_ms <= t.frame_ms, "{t:?}");
         assert_eq!(t.shadow_ms > 0.0, shadows, "{t:?}");
         assert!(t.frame_p50_ms > 0.0 && t.frame_p50_ms <= t.frame_p99_ms && t.frame_p99_ms <= t.frame_max_ms, "{t:?}");
+        // The first frame was the screenshot's (its slot was read by the
+        // next frame, which reused it): counted apart.
+        assert_eq!(t.screenshot_frames, 1, "{t:?}");
+        assert!(t.screenshot_frame_ms > 0.0, "{t:?}");
     }
     // The cube and the ground in each view; the cube once per cascade (it
     // is big enough for the circuit's 0.39 m texels too).

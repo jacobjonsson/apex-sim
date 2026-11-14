@@ -13,7 +13,9 @@
 //! starts late or a busier view still makes the vblank, and the image is
 //! never more than one refresh behind the physics. Each pass has its share
 //! of that ([`PASS_SHARES`]), checked on its mean, so a pass that grows
-//! shows by name before the whole frame runs over.
+//! shows by name before the whole frame runs over. Both are over the frames
+//! shown: `--shots`' screenshot frames (drawn from their own camera, copied
+//! out, never presented) are reported apart (APE-132).
 
 use serde::{Deserialize, Serialize};
 
@@ -108,11 +110,17 @@ pub const TARGET_HZ: f64 = 240.0;
 /// Share of a refresh the GPU may take, at the 99th percentile.
 pub const GPU_SHARE: f64 = 0.5;
 /// Each pass's share of the frame budget, checked on its mean: shadows,
-/// mirrors, scene, effects, AO, screen-space reflections, post (they add
-/// up to 1). The reflections' share came out of the mirrors' and the
-/// AO's, which used about a third and three quarters of theirs (APE-110).
-pub const PASS_SHARES: [(&str, f64); 7] =
-    [("shadows", 0.15), ("mirrors", 0.06), ("scene", 0.45), ("effects", 0.09), ("ao", 0.08), ("ssr", 0.05), ("post", 0.12)];
+/// mirrors, scene, effects, depth, AO, screen-space reflections, post
+/// (they add up to 1). The reflections' share came out of the mirrors' and
+/// the AO's, which used about a third and three quarters of theirs
+/// (APE-110). The depth (the half-resolution copy the AO and the
+/// reflections read, and the 4x MSAA scene made readable) was timed with
+/// the AO until APE-132: 0.040 of its 0.138 ms on high at 5760x1080, 83 %
+/// of the 0.167 ms share. The AO keeps 0.06 (0.125 ms, 0.098 used) and the
+/// depth gets 0.03 (0.063 ms): 0.02 from the AO's and 0.01 from the
+/// shadows', which used two thirds of theirs (0.199 of 0.312 ms on high).
+pub const PASS_SHARES: [(&str, f64); 8] =
+    [("shadows", 0.14), ("mirrors", 0.06), ("scene", 0.45), ("effects", 0.09), ("depth", 0.03), ("ao", 0.06), ("ssr", 0.05), ("post", 0.12)];
 
 /// One line of the budget: what was measured against what is allowed [ms].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,7 +166,7 @@ impl Default for Budget {
 impl Budget {
     /// The whole frame's 99th percentile and the passes' means [ms] (in
     /// [`PASS_SHARES`]' order) against the budget.
-    pub fn check(&self, frame_p99: f64, pass_means: [f64; 7]) -> Vec<Check> {
+    pub fn check(&self, frame_p99: f64, pass_means: [f64; PASS_SHARES.len()]) -> Vec<Check> {
         let mut out = vec![Check { name: "frame", statistic: "p99", measured: frame_p99, limit: self.frame_ms }];
         for ((name, share), measured) in PASS_SHARES.into_iter().zip(pass_means) {
             out.push(Check { name, statistic: "mean", measured, limit: share * self.frame_ms });
@@ -195,10 +203,10 @@ mod tests {
         let shares: f64 = PASS_SHARES.iter().map(|p| p.1).sum();
         assert!((shares - 1.0).abs() < 1e-12);
         // G5's triple-screen frame (Brands GP, 4x MSAA) is inside it.
-        let checks = b.check(1.30, [0.124, 0.073, 0.604, 0.017, 0.149, 0.0, 0.108]);
+        let checks = b.check(1.30, [0.124, 0.073, 0.604, 0.017, 0.035, 0.1, 0.0, 0.108]);
         assert!(checks.iter().all(Check::pass), "{checks:?}");
         // A scene pass at 1 ms fails by name, though the frame is in.
-        let checks = b.check(1.9, [0.1, 0.07, 1.0, 0.02, 0.15, 0.05, 0.1]);
+        let checks = b.check(1.9, [0.1, 0.07, 1.0, 0.02, 0.03, 0.1, 0.05, 0.1]);
         let failed: Vec<_> = checks.iter().filter(|c| !c.pass()).map(|c| c.name).collect();
         assert_eq!(failed, ["scene"]);
         assert!(checks[3].line().starts_with("  FAIL gpu scene"), "{}", checks[3].line());

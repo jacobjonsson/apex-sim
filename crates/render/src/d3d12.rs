@@ -23,6 +23,7 @@
 
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
+use crate::gpu_stats::{FrameStats, GpuTimes, SPANS};
 use crate::particles::MAX_PARTICLES;
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
@@ -106,9 +107,10 @@ const DEPTH_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 const SHADOW_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
 const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// Timestamps per frame: start, after the shadow pass, after the mirrors,
-/// after the views' opaque scene, after the effects over it, after the AO
-/// pass, after the reflections, end.
-const TIMESTAMPS: u32 = 8;
+/// after the views' opaque scene, after the effects over it, after the
+/// half-resolution depth, after the AO, after the reflections, end: one
+/// more than the spans.
+const TIMESTAMPS: u32 = SPANS as u32 + 1;
 /// Constant buffers are placed at 256-byte boundaries.
 const FRAME_CONSTANTS_STRIDE: u64 = 1024;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -210,35 +212,6 @@ impl Default for RenderOptions {
 
 /// Bounds of [`RenderOptions::shadow_map_size`].
 const SHADOW_MAP_SIZES: (u32, u32) = (256, 4096);
-
-/// Mean GPU time per frame since the renderer was made, from timestamps,
-/// and how the whole frame's time is spread.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct GpuTimes {
-    pub frames: u64,
-    /// Whole frame (all of the below) [ms].
-    pub frame_ms: f64,
-    /// The whole frame's median, 99th percentile and longest [ms].
-    pub frame_p50_ms: f64,
-    pub frame_p99_ms: f64,
-    pub frame_max_ms: f64,
-    /// The shadow pass alone (all cascades) [ms].
-    pub shadow_ms: f64,
-    /// The mirrors' images [ms].
-    pub mirror_ms: f64,
-    /// The views: ground, boxes, meshes and sky, lit [ms].
-    pub scene_ms: f64,
-    /// The see-through effects over the views: fences, spoke blur,
-    /// particles, rain [ms].
-    pub effects_ms: f64,
-    /// Ambient occlusion [ms].
-    pub ao_ms: f64,
-    /// Screen-space reflections (0 while dry) [ms].
-    pub ssr_ms: f64,
-    /// Composite (AO, tone mapping, resolve), overlay and any screenshot
-    /// copy [ms].
-    pub post_ms: f64,
-}
 
 /// What the CPU asked the GPU to draw, per frame on average since the
 /// renderer was made: what levels of detail and culling save.
@@ -782,18 +755,13 @@ struct GpuTimer {
     pending: [bool; FRAME_COUNT],
     /// Shadow pass included in slot i (else its time is not counted).
     with_shadows: [bool; FRAME_COUNT],
-    frames: u64,
-    shadow_frames: u64,
-    /// Seconds summed: frame, shadow, mirrors, scene, effects, AO,
-    /// reflections, post.
-    sums: [f64; 8],
-    /// Each frame's whole time [ms], for its percentiles (the first
-    /// `MAX_TIMED_FRAMES`).
-    frame_ms: Vec<f32>,
+    /// Slot i's frame was a screenshot's (counted apart). A slot's results
+    /// are read when it comes round again, frames later, so its tags are
+    /// kept with it: a screenshot frame is not presented, and the next
+    /// frame reuses its slot (and reads its timestamps) straight away.
+    screenshot: [bool; FRAME_COUNT],
+    stats: FrameStats,
 }
-
-/// Frames whose GPU time is kept for percentiles: 18 minutes at 240 Hz.
-const MAX_TIMED_FRAMES: usize = 1 << 18;
 
 /// Draws and triangles counted while recording, summed over frames.
 #[derive(Debug, Default)]
@@ -1300,32 +1268,11 @@ impl Renderer {
         self.shadow.is_some()
     }
 
-    /// Mean GPU time per frame so far; None without timestamp support or
-    /// before the first frame has come back.
+    /// Mean GPU time per frame so far over the frames shown, screenshot
+    /// frames apart; None without timestamp support or before the first
+    /// frame shown has come back.
     pub fn gpu_times(&self) -> Option<GpuTimes> {
-        let t = self.timer.as_ref()?;
-        if t.frames == 0 {
-            return None;
-        }
-        let mean = |s: f64| s * 1e3 / t.frames as f64;
-        let shadow_ms = if t.shadow_frames > 0 { t.sums[1] * 1e3 / t.shadow_frames as f64 } else { 0.0 };
-        let mut sorted = t.frame_ms.clone();
-        sorted.sort_by(f32::total_cmp);
-        let pct = |q: f64| sorted.get(((sorted.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
-        Some(GpuTimes {
-            frames: t.frames,
-            frame_ms: mean(t.sums[0]),
-            frame_p50_ms: pct(0.5),
-            frame_p99_ms: pct(0.99),
-            frame_max_ms: pct(1.0),
-            shadow_ms,
-            mirror_ms: mean(t.sums[2]),
-            scene_ms: mean(t.sums[3]),
-            effects_ms: mean(t.sums[4]),
-            ao_ms: mean(t.sums[5]),
-            ssr_ms: mean(t.sums[6]),
-            post_ms: mean(t.sums[7]),
-        })
+        self.timer.as_ref()?.stats.times()
     }
 
     /// Draw calls and triangles per frame so far.
@@ -2137,20 +2084,8 @@ impl Renderer {
         }
         let f = t.frequency as f64;
         if f > 0.0 && ticks.windows(2).all(|w| w[0] <= w[1]) {
-            let s = |a: usize, b: usize| (ticks[b] - ticks[a]) as f64 / f;
-            t.frames += 1;
-            let last = TIMESTAMPS as usize - 1;
-            t.sums[0] += s(0, last);
-            if t.frame_ms.len() < MAX_TIMED_FRAMES {
-                t.frame_ms.push((s(0, last) * 1e3) as f32);
-            }
-            if t.with_shadows[idx] {
-                t.shadow_frames += 1;
-                t.sums[1] += s(0, 1);
-            }
-            for k in 2..=last {
-                t.sums[k] += s(k - 1, k);
-            }
+            let spans: [f64; SPANS] = std::array::from_fn(|k| (ticks[k + 1] - ticks[k]) as f64 / f);
+            t.stats.add(t.screenshot[idx], spans, t.with_shadows[idx]);
         }
         Ok(())
     }
@@ -2858,8 +2793,14 @@ impl Renderer {
                     full_screen(x, 0, w, self.height, view_proj);
                 }
             };
+            // The scene made readable and the depth copy are timed on their
+            // own ("depth"): the composite needs the one and the
+            // reflections the other, AO or not (APE-132).
             if self.ambient_occlusion || reflections {
                 half_views(&self.ao_depth_pso, AO_DEPTH_RTV);
+            }
+            timestamp(5);
+            if self.ambient_occlusion || reflections {
                 // The mips, for the AO's far taps: each straight from the
                 // depth buffer (its blocks' top-left pixels), so one draw
                 // over the whole mip, whatever the views.
@@ -2881,14 +2822,14 @@ impl Renderer {
             if self.ambient_occlusion {
                 half_views(&self.ao_pso, AO_RTV);
             }
-            timestamp(5);
+            timestamp(6);
             if reflections {
                 half_views(&self.ssr_pso, SSR_RTV);
             }
             if self.ambient_occlusion || reflections {
                 list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
             }
-            timestamp(6);
+            timestamp(7);
 
             // Composite into the back buffer: AO, reflections, exposure,
             // tone curve and the MSAA resolve, then the overlay on top.
@@ -3010,7 +2951,7 @@ impl Renderer {
                 list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
 
-            timestamp(7);
+            timestamp(8);
             if let Some(t) = &self.timer {
                 let first = idx as u32 * TIMESTAMPS;
                 list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
@@ -3025,6 +2966,7 @@ impl Renderer {
             if let Some(t) = &mut self.timer {
                 t.pending[idx] = true;
                 t.with_shadows[idx] = with_shadows;
+                t.screenshot[idx] = readback.is_some();
             }
 
             list.Close()?;
@@ -3123,10 +3065,8 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
             frequency,
             pending: [false; FRAME_COUNT],
             with_shadows: [false; FRAME_COUNT],
-            frames: 0,
-            shadow_frames: 0,
-            sums: [0.0; 8],
-            frame_ms: Vec::new(),
+            screenshot: [false; FRAME_COUNT],
+            stats: FrameStats::default(),
         })
     }
 }
