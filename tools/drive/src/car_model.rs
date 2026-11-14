@@ -25,8 +25,9 @@
 //!
 //! Materials (`apex_render::Material`, physically based): lacquered paint
 //! over the bodywork and helmet, a carbon-fibre seat (woven, under a
-//! clearcoat), painted steel for the roll hoop and frame, cast and bare
-//! metals for the gearbox, uprights and wishbones, chromed damper rods,
+//! clearcoat), painted steel for the roll hoop and frame, cast metal for
+//! the gearbox, steel brushed along each link for the uprights and
+//! wishbones (`apex_render::Detail::Brushed`), chromed damper rods,
 //! rubber tires with a scrubbed tread, alloy rims, a smoked visor and
 //! silvered mirror glass. The driver's arms and gloves hold the steering
 //! wheel (`arms.rs`).
@@ -108,7 +109,11 @@ const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
 /// vertex colour over [`RUBBER`]).
 const TREAD: [f32; 3] = [1.35, 1.35, 1.32];
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
-const ARM: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
+/// Wishbones, rockers and uprights: steel, brushed along each link (the
+/// unit tube's z).
+const ARM: Material = Material::brushed([0.60, 0.60, 0.62], 0.3);
+/// Their ball joints and pivots.
+const JOINT: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
 const SPRING: Material = Material::glossy([0.85, 0.55, 0.03], 0.3);
 const DAMPER: Material = Material::glossy([0.06, 0.06, 0.07], 0.35);
 const ROD: Material = Material::metal([0.85, 0.85, 0.88], 0.15);
@@ -1139,7 +1144,7 @@ fn suspension_at_rest(model: &CarModel, seg: Segments) -> Mesh {
             }
         }
         for &(p, r) in parts.joints.iter().filter(|_| seg.joints) {
-            m.append(&tinted(&sphere(r, seg.ball).transformed(Quat::IDENTITY, p), &ARM));
+            m.append(&tinted(&sphere(r, seg.ball).transformed(Quat::IDENTITY, p), &JOINT));
         }
     }
     m
@@ -1160,10 +1165,11 @@ fn wheel_piece(tire: &TireShape, seg: Segments) -> Mesh {
 /// colours, in its own frame (`cockpit::wheel_pose`): what the other cars'
 /// drivers hold (the driver's own is `cockpit.rs`, in its materials).
 fn steering_wheel_piece(segments: usize, around: usize) -> Mesh {
-    use crate::cockpit::{ANODISED, MARKER, SUEDE};
+    use crate::cockpit::{ANODISED, BOSS, MARKER, SUEDE};
     let (rim, spokes, marker) = crate::cockpit::wheel_parts(segments, around);
     let mut m = tinted(&rim, &SUEDE);
     m.append(&tinted(&spokes, &ANODISED));
+    m.append(&tinted(&crate::cockpit::boss().transformed(crate::cockpit::column_turn(), Vec3::ZERO), &BOSS));
     m.append(&tinted(&marker, &MARKER));
     m
 }
@@ -1377,7 +1383,7 @@ impl CarMeshes {
                 out.push(inst);
             }
             for &(p, r) in &parts.joints {
-                let mut inst = MeshInstance::new(ids.ball, world(p), q, ARM);
+                let mut inst = MeshInstance::new(ids.ball, world(p), q, JOINT);
                 inst.scale = Vec3::new(r, r, r);
                 out.push(inst);
             }
@@ -1790,22 +1796,25 @@ mod tests {
 
     /// Every material is physically sane (albedo and roughness in range,
     /// metals metallic, only lamps lit) and each part is made of what it
-    /// should be: a woven carbon seat with its weave mapped over it, a
-    /// smoked visor standing proud of the helmet's front only (round the
-    /// eye, so the cockpit view looks out through it), a tread scrubbed
-    /// lighter than the sidewalls, a rain light dark until it is lit red.
+    /// should be: a woven carbon seat with its weave mapped over it, brushed
+    /// steel links, a smoked visor standing proud of the helmet's front only
+    /// (round the eye, so the cockpit view looks out through it), a tread
+    /// scrubbed lighter than the sidewalls, a rain light dark until it is
+    /// lit red.
     #[test]
     fn materials_suit_the_parts() {
         use apex_render::Detail;
-        let all = BODY_MATERIALS.iter().chain(&[RUBBER, ALLOY, ARM, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS, MID_PAINT, MID_REST, MID_WHEEL, FAR_CAR]);
+        let all = BODY_MATERIALS.iter().chain(&[RUBBER, ALLOY, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS, MID_PAINT, MID_REST, MID_WHEEL, FAR_CAR]);
         for m in all {
             assert!(m.base_color.iter().all(|c| (0.0..=1.0).contains(c)) && (0.0..=1.0).contains(&m.roughness), "{m:?}");
             assert!(m.metallic == 0.0 || m.metallic == 1.0, "{m:?}");
             assert_eq!(m.emissive, [0.0; 3], "{m:?}");
         }
-        for metal in [FRAME, CASTING, EXHAUST, ALLOY, ARM, ROD, DISC] {
+        for metal in [FRAME, CASTING, EXHAUST, ALLOY, ARM, JOINT, ROD, DISC] {
             assert_eq!(metal.metallic, 1.0);
         }
+        // The links brushed along their length (the unit tube's z).
+        assert!(material(Part::Arm).detail == Detail::Brushed && material(Part::Upright) == ARM);
         const { assert!(PAINT.clearcoat == 1.0 && STRIPE.clearcoat == 1.0 && HELMET_PAINT.clearcoat == 1.0) };
         assert!(SEAT.detail == Detail::Carbon && SEAT.clearcoat == 1.0 && SEAT.base_color[0] < 0.1);
         const { assert!(VISOR.roughness < 0.1 && VISOR.base_color[0] < 0.03 && VISOR.metallic == 0.0) };

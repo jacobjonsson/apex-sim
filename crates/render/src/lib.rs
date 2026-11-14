@@ -152,6 +152,15 @@ pub enum Detail {
     /// Fresnel gives (4 % square on), blended over what is behind it after
     /// the opaque scene; it casts no shadow. Dynamic meshes only.
     Glass,
+    /// Brushed metal: a fine grain along the mesh's own z axis (a drawn
+    /// tube, a plate brushed one way), its highlight drawn out across the
+    /// grain (anisotropic GGX, `detail_params[0]` the anisotropy, 0..1),
+    /// and the grain itself faded out where it is under a pixel.
+    Brushed,
+    /// Turned metal: like [`Detail::Brushed`] with the grain in circles
+    /// round the mesh's z axis through its origin, as a lathe leaves it (a
+    /// boss, a hub: rings on its faces, a highlight across them).
+    Turned,
 }
 
 impl Material {
@@ -202,11 +211,28 @@ impl Material {
         Self { detail: Detail::Glass, ..Self::glossy([1.0; 3], roughness) }
     }
 
+    /// Brushed metal of `base_color` and `roughness`, the grain along the
+    /// mesh's z (see [`Detail::Brushed`]).
+    pub const fn brushed(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { detail: Detail::Brushed, detail_params: [BRUSHED_ANISOTROPY, 0.0, 0.0], ..Self::metal(base_color, roughness) }
+    }
+
+    /// Turned metal of `base_color` and `roughness`, the grain in circles
+    /// round the mesh's z (see [`Detail::Turned`]).
+    pub const fn turned(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { detail: Detail::Turned, ..Self::brushed(base_color, roughness) }
+    }
+
     /// Glass showing mirror image `index` (see [`Detail::Mirror`]).
     pub const fn mirror(index: u32) -> Self {
         Self { detail: Detail::Mirror, detail_params: [index as f32, 0.0, 0.0], ..Self::glossy([1.0; 3], 0.05) }
     }
 }
+
+/// How much brushing draws a highlight out across the grain: the
+/// roughness along the grain is `1 - k` of the material's, across it
+/// `1 + k`.
+pub const BRUSHED_ANISOTROPY: f32 = 0.7;
 
 impl Default for Material {
     fn default() -> Self {

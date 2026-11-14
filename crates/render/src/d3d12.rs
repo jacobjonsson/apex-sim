@@ -455,6 +455,8 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Mirror => 9.0,
         Detail::Carbon => 10.0,
         Detail::Glass => 11.0,
+        Detail::Brushed => 12.0,
+        Detail::Turned => 13.0,
     }
 }
 

@@ -109,3 +109,100 @@ fn carbon_shows_its_weave_and_glass_shows_through() {
     assert!(a > 60.0, "panel lit: {a:.1}");
     assert!(b > 0.95 * a && b < a + 25.0, "glass: {a:.1} -> {b:.1}");
 }
+
+/// Luminance (sRGB values, Rec. 709 weights) of pixel (x, y).
+fn lum(shot: &Screenshot, x: u32, y: u32) -> f64 {
+    let i = ((y * shot.width + x) * 4) as usize;
+    let c = &shot.rgba[i..i + 3];
+    0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
+}
+
+/// The sun's highlight round the middle of the view: its width and
+/// height [px] where it is over half way from the plate's darkest to its
+/// brightest, through its brightest pixel.
+fn highlight(shot: &Screenshot) -> (u32, u32) {
+    let (cx, cy, r) = (shot.width / 2, shot.height / 2, 70);
+    let mut peak = (0.0, cx, cy);
+    let mut low = f64::MAX;
+    for y in cy - r..cy + r {
+        for x in cx - r..cx + r {
+            let l = lum(shot, x, y);
+            low = low.min(l);
+            if l > peak.0 {
+                peak = (l, x, y);
+            }
+        }
+    }
+    let (top, px, py) = peak;
+    let half = 0.5 * (top + low);
+    let run = |dx: i32, dy: i32| {
+        let (mut x, mut y, mut n) = (px as i32, py as i32, 0);
+        while x > 0 && y > 0 && (x as u32) < shot.width - 1 && (y as u32) < shot.height - 1 && lum(shot, x as u32, y as u32) > half {
+            x += dx;
+            y += dy;
+            n += 1;
+        }
+        n
+    };
+    (run(1, 0) + run(-1, 0), run(0, 1) + run(0, -1))
+}
+
+/// Brushed metal draws the sun's highlight out across its grain, which
+/// runs along the mesh's z; turned metal's grain runs round the mesh's z
+/// (here along the plate's y, the axis 0.6 m behind it), so its highlight
+/// is drawn out the other way. Plain metal of the same roughness lies
+/// between. (APE-118)
+#[test]
+fn brushed_metal_draws_the_highlight_out_across_its_grain() {
+    let mut window = match Window::new("apex-render brushed metal test", W, H) {
+        Ok(w) => w,
+        Err(e) => return eprintln!("skipped: no window ({e})"),
+    };
+    let options = RenderOptions { msaa_samples: 4, auto_exposure: false, ambient_occlusion: false, ..RenderOptions::default() };
+    let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
+        Ok(r) => r,
+        Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
+    };
+    window.pump();
+    renderer.set_sky(&apex_render::sky::SkySettings { cloud_cover: 0.0, ..Default::default() }).unwrap();
+    // A plate 3 m square in its y and z, its face 0.6 m along its x.
+    let plate = renderer.add_mesh(&cuboid(Vec3::new(0.004, 3.0, 3.0)).transformed(Quat::IDENTITY, Vec3::new(0.6, 0.0, 0.0))).unwrap();
+    let origin = Vec3::new(-1200.0, 900.0, 25.0);
+    // Looking away from the sun, level; the plate 2 m ahead, turned to
+    // mirror the sun at the middle of the view: its x on the half vector,
+    // its y level (across the image), its z up the image.
+    let sun = renderer.sun();
+    let ahead = Vec3::new(-sun.x, -sun.y, 0.0).try_normalize().unwrap();
+    let look = Quat::from_axis_angle(Vec3::Z, ahead.y.atan2(ahead.x));
+    let x = (sun - ahead).try_normalize().unwrap();
+    let y = Vec3::Z.cross(x).try_normalize().unwrap();
+    let z = x.cross(y);
+    let turn = Quat::from_mat3(&apex_core::math::Mat3::from_rows(x, y, z).transpose());
+    let centre = origin + ahead * 2.0;
+    let overlay = Overlay::new();
+    let mut shoot = |material: Material| {
+        let meshes = [MeshInstance::new(plate, centre - turn.rotate(Vec3::new(0.6, 0.0, 0.0)), turn, material)];
+        let scene = Scene {
+            camera: Camera { position: origin, orientation: look, vertical_fov: 1.0 },
+            boxes: &[],
+            meshes: &meshes,
+            paved_ground: true,
+            screens: &[],
+            overlay: &overlay,
+            shadow_focus: None,
+            effects: Default::default(),
+        };
+        renderer.request_screenshot();
+        renderer.render(&scene).unwrap();
+        highlight(&renderer.take_screenshot().unwrap().expect("no screenshot"))
+    };
+    let (colour, roughness) = ([0.8, 0.8, 0.82], 0.3);
+    let plain = shoot(Material::metal(colour, roughness));
+    let brushed = shoot(Material::brushed(colour, roughness));
+    let turned = shoot(Material::turned(colour, roughness));
+    eprintln!("highlight (width, height) px: plain {plain:?}, brushed {brushed:?}, turned {turned:?}");
+    let aspect = |(w, h): (u32, u32)| f64::from(w.max(1)) / f64::from(h.max(1));
+    assert!(plain.0 > 4 && plain.1 > 4, "no highlight: {plain:?}");
+    assert!(aspect(brushed) > 1.5 * aspect(plain), "brushed: {brushed:?} vs plain {plain:?}");
+    assert!(aspect(turned) < aspect(plain) / 1.5, "turned: {turned:?} vs plain {plain:?}");
+}

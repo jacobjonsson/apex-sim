@@ -3,8 +3,9 @@
 //! a gear digit and two warning lamps) on the back of the instrument cowl.
 //! Original, generic design for a Formula Ford 1600-class car; procedural,
 //! like the rest of the car (`car_model.rs`). The dash panel is carbon
-//! fibre, the rev counter behind glass; the driver's hands on the rim are
-//! `arms.rs`.
+//! fibre, the rev counter behind glass, the steering column brushed steel
+//! and the quick-release boss turned aluminium; the driver's hands on the
+//! rim are `arms.rs`.
 //!
 //! Built in the car's *ground frame* (body axes, origin on the ground under
 //! the CG at ride height) and posed from a [`Snapshot`] each frame.
@@ -12,7 +13,7 @@
 
 use crate::scene::{Snapshot, shift_light_rpm};
 use apex_core::math::{Quat, Transform, Vec3};
-use apex_render::mesh::{LoftSection, cuboid, lathe, loft, superellipse, tube, z_to};
+use apex_render::mesh::{LoftSection, cuboid, lathe, loft, superellipse, z_to};
 use apex_render::{Material, Mesh, MeshId, MeshInstance, Renderer};
 use std::f64::consts::PI;
 
@@ -207,6 +208,11 @@ const GAUGE_GLASS: Material = Material::glass(0.03);
 /// The dial's face and markings carry their colours as vertex colours.
 const DIAL: Material = Material::glossy([1.0, 1.0, 1.0], 0.5);
 const TRIM: Material = Material::metal([0.60, 0.61, 0.63], 0.25);
+/// The steering column: steel tube, brushed along its length.
+const COLUMN: Material = Material::brushed([0.58, 0.59, 0.61], 0.3);
+/// The quick-release boss: aluminium, turned on a lathe (rings round the
+/// column).
+pub const BOSS: Material = Material::turned([0.86, 0.86, 0.87], 0.22);
 const NEEDLE: Material = Material::emissive([1.0, 0.32, 0.04]);
 const LENS_OFF: Material = Material::glossy([0.035, 0.035, 0.04], 0.15);
 const SEGMENT_ON: Material = Material::emissive([1.0, 0.92, 0.75]);
@@ -217,8 +223,12 @@ const WARNING_COLORS: [[f32; 3]; 2] = [[1.0, 0.05, 0.03], [1.0, 0.45, 0.0]];
 pub struct Parts {
     /// Steering wheel, in its own frame (see [`wheel_pose`]).
     pub rim: Mesh,
-    /// Spokes, hub and quick-release boss.
+    /// Spokes and hub.
     pub spokes: Mesh,
+    /// The quick-release boss, in the column's frame (see
+    /// [`column_frame`]): turned, so it looks the same however the wheel
+    /// is turned.
+    pub boss: Mesh,
     /// Centre marker on the rim's top.
     pub marker: Mesh,
     /// Dash panel, uv over its face [m] for the carbon's weave (ground
@@ -229,8 +239,11 @@ pub struct Parts {
     pub dial: Mesh,
     /// The rev counter's glass, in front of the needle (ground frame).
     pub glass: Mesh,
-    /// Bezel and the steering column (ground frame).
+    /// The rev counter's bezel (ground frame).
     pub trim: Mesh,
+    /// The steering column from the boss to the dash, in the column's
+    /// frame.
+    pub column: Mesh,
     /// Rev counter needle: pivot at the origin, pointing +z, face to -x.
     pub needle: Mesh,
     /// A lamp lens: centred on its base at the origin, bulging to -x.
@@ -246,11 +259,13 @@ impl Parts {
         vec![
             ("rim", &self.rim),
             ("spokes", &self.spokes),
+            ("boss", &self.boss),
             ("marker", &self.marker),
             ("panel", &self.panel),
             ("dial", &self.dial),
             ("glass", &self.glass),
             ("trim", &self.trim),
+            ("column", &self.column),
             ("needle", &self.needle),
             ("lens", &self.lens),
             ("segment", &self.segment),
@@ -276,9 +291,30 @@ fn ring(radius: f64, tube_r: f64, segments: usize, around: usize) -> Mesh {
     lathe(&profile, segments, true).transformed(z_to(Vec3::X), Vec3::ZERO)
 }
 
+/// The column's frame in the steering wheel's (straight ahead): z along
+/// the column away from the driver (what brushed and turned metal take
+/// their grain from), x down the rim's plane; the origin at the wheel's
+/// centre.
+pub fn column_turn() -> Quat {
+    Quat::from_axis_angle(Vec3::Y, 0.5 * PI)
+}
+
+/// The column's frame in the ground frame (see [`column_turn`]).
+pub fn column_frame() -> Quat {
+    wheel_mount() * column_turn()
+}
+
+/// The quick-release boss in the column's frame: a turned cylinder ahead
+/// of the hub.
+pub fn boss() -> Mesh {
+    let (z0, z1, r) = (DISH + 0.015, DISH + 0.055, 0.022);
+    lathe(&[[0.0, z0], [r - 0.002, z0], [r, z0 + 0.002], [r, z1], [0.0, z1]], 32, false)
+}
+
 /// The steering wheel in its own frame (x along the column, away from the
 /// driver; see [`wheel_pose`]): the rim, `segments` round and `around`
-/// round its grip; the spokes, hub and boss; the centre marker.
+/// round its grip; the spokes and hub; the centre marker. The boss is
+/// [`boss`].
 pub fn wheel_parts(segments: usize, around: usize) -> (Mesh, Mesh, Mesh) {
     let rim = ring(RIM_RADIUS, GRIP_RADIUS, segments, around);
     let mut spokes = Mesh::new();
@@ -292,9 +328,8 @@ pub fn wheel_parts(segments: usize, around: usize) -> (Mesh, Mesh, Mesh) {
         let bar = cuboid(Vec3::new(0.006, 0.026, d.length())).transformed(tilt, (a + b) * 0.5);
         spokes.append(&bar.transformed(Quat::from_axis_angle(Vec3::X, -theta), Vec3::ZERO));
     }
-    // Hub (through the spokes' inner ends) and the quick-release boss.
+    // Hub (through the spokes' inner ends).
     spokes.append(&disc(0.04, 0.035, 32).transformed(Quat::IDENTITY, Vec3::new(DISH + 0.018, 0.0, 0.0)));
-    spokes.append(&disc(0.022, 0.04, 24).transformed(Quat::IDENTITY, Vec3::new(DISH + 0.055, 0.0, 0.0)));
     let marker = cuboid(Vec3::new(2.0 * GRIP_RADIUS + 0.004, 0.016, 2.0 * GRIP_RADIUS + 0.004)).transformed(Quat::IDENTITY, Vec3::new(0.0, 0.0, RIM_RADIUS));
     (rim, spokes, marker)
 }
@@ -353,12 +388,13 @@ pub fn parts(rev_limit: f64) -> Parts {
     // The cover glass, a millimetre thick, just clear of the needle's cap
     // and over the bezel.
     let glass = disc(tr + 0.003, 0.001, 48).transformed(Quat::IDENTITY, centre + Vec3::new(-0.0105, 0.0, 0.0));
-    // Bezel round the dial; the steering column from the boss to the dash.
-    let mut trim = ring(tr + 0.003, 0.0035, 48, 10).transformed(Quat::IDENTITY, centre + Vec3::new(-face_t, 0.0, 0.0));
+    // Bezel round the dial; the steering column from the boss to the dash
+    // (its frame's z along it from the wheel's centre).
+    let trim = ring(tr + 0.003, 0.0035, 48, 10).transformed(Quat::IDENTITY, centre + Vec3::new(-face_t, 0.0, 0.0));
     let axis = wheel_mount().rotate(Vec3::X);
-    let column_start = WHEEL_CENTRE + axis * (DISH + 0.05);
-    let column_end = column_start + axis * ((DASH_FACE + 0.006 - column_start.x) / axis.x);
-    trim.append(&tube(column_start, column_end, 0.016, 20));
+    let column_start = DISH + 0.05;
+    let column_end = (DASH_FACE + 0.006 - WHEEL_CENTRE.x) / axis.x;
+    let column = lathe(&[[0.0, column_start], [0.016, column_start], [0.016, column_end], [0.0, column_end]], 24, false);
 
     // Needle with a pivot cap.
     let (tail, tip) = (-0.006, tr - 0.007);
@@ -369,7 +405,7 @@ pub fn parts(rev_limit: f64) -> Parts {
     let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false)
         .transformed(z_to(-Vec3::X), Vec3::ZERO);
 
-    Parts { rim, spokes, marker, panel, dial, glass, trim, needle, lens, segment: cuboid(Vec3::new(1.0, 1.0, 1.0)) }
+    Parts { rim, spokes, boss: boss(), marker, panel, dial, glass, trim, column, needle, lens, segment: cuboid(Vec3::new(1.0, 1.0, 1.0)) }
 }
 
 // ----------------------------------------------------------- on the GPU
@@ -378,11 +414,13 @@ pub fn parts(rev_limit: f64) -> Parts {
 pub struct CockpitMeshes {
     rim: MeshId,
     spokes: MeshId,
+    boss: MeshId,
     marker: MeshId,
     panel: MeshId,
     dial: MeshId,
     glass: MeshId,
     trim: MeshId,
+    column: MeshId,
     needle: MeshId,
     lens: MeshId,
     segment: MeshId,
@@ -395,11 +433,13 @@ impl CockpitMeshes {
         Ok(Self {
             rim: renderer.add_mesh(&p.rim)?,
             spokes: renderer.add_mesh(&p.spokes)?,
+            boss: renderer.add_mesh(&p.boss)?,
             marker: renderer.add_mesh(&p.marker)?,
             panel: renderer.add_mesh(&p.panel)?,
             dial: renderer.add_mesh(&p.dial)?,
             glass: renderer.add_mesh(&p.glass)?,
             trim: renderer.add_mesh(&p.trim)?,
+            column: renderer.add_mesh(&p.column)?,
             needle: renderer.add_mesh(&p.needle)?,
             lens: renderer.add_mesh(&p.lens)?,
             segment: renderer.add_mesh(&p.segment)?,
@@ -420,6 +460,8 @@ impl CockpitMeshes {
 
         let wheel = wheel_pose(s.steering_wheel_angle);
         let (at, rot) = (world(wheel.translation), q * wheel.rotation);
+        out.push(MeshInstance::new(self.column, at, q * column_frame(), COLUMN));
+        out.push(MeshInstance::new(self.boss, at, q * column_frame(), BOSS));
         out.push(MeshInstance::new(self.rim, at, rot, SUEDE));
         out.push(MeshInstance::new(self.spokes, at, rot, ANODISED));
         out.push(MeshInstance::new(self.marker, at, rot, MARKER));
@@ -542,9 +584,14 @@ mod tests {
         let (hc, hr) = HELMET;
         assert!(lo.x > hc.x + hr + 0.25, "wheel {} m from the helmet's front", lo.x - (hc.x + hr));
         assert!(hi.x < DASH_FACE - 0.1);
-        // The column reaches the dash.
-        let (_, trim_hi) = p.trim.bounds();
-        assert!(trim_hi.x > DASH_FACE && trim_hi.x < 0.41);
+        // The column runs from the boss, which is ahead of the hub, to the
+        // dash.
+        let in_ground = |m: &Mesh| m.clone().transformed(column_frame(), WHEEL_CENTRE).bounds();
+        let (_, column_hi) = in_ground(&p.column);
+        assert!(column_hi.x > DASH_FACE && column_hi.x < 0.41, "column to {column_hi:?}");
+        let ((boss_lo, boss_hi), (hub_lo, _)) = (in_ground(&p.boss), p.spokes.clone().transformed(wheel_mount(), WHEEL_CENTRE).bounds());
+        assert!(boss_lo.x > WHEEL_CENTRE.x && boss_hi.x < 0.25 && boss_hi.y < 0.03 && boss_lo.y > -0.03, "boss {boss_lo:?} .. {boss_hi:?}");
+        assert!(hub_lo.x < boss_lo.x);
 
         // Sight lines from the eye: the line to `target` misses the rim
         // (its distance from the rim's centre circle stays over the grip).

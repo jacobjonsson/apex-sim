@@ -135,6 +135,8 @@ static const uint DETAIL_SPOKES = 8;
 static const uint DETAIL_MIRROR = 9;
 static const uint DETAIL_CARBON = 10;
 static const uint DETAIL_GLASS = 11;
+static const uint DETAIL_BRUSHED = 12;
+static const uint DETAIL_TURNED = 13;
 // Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
 static const float MAX_MIRRORS = 3.0;
 static const float MIRROR_REFLECTANCE = 0.85;
@@ -1056,6 +1058,111 @@ float4 shade_carbon(float3 col, float roughness, float clearcoat, float2 uv, flo
     return shade_detailed(albedo, roughness, 0.0, clearcoat, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
 }
 
+// Brushed and turned metal (APE-118). The grain runs along the mesh's own z
+// axis (brushed) or in circles round it through the mesh's origin
+// (turned), both read from the draw's `world` matrix, so no tangents in
+// the vertices. The grain's lines (BRUSH_GRAIN apart, and coarser streaks)
+// vary the roughness and colour a little, faded out under a pixel; the
+// highlight is anisotropic GGX, narrow along the grain and wide across it,
+// and the sky's reflection is bent the same way (a normal turned towards
+// the eye about the grain, as on a fine cylinder).
+static const float BRUSH_GRAIN = 0.0003;
+
+float brush_hash(float2 c)
+{
+    float2 p = frac(c * float2(0.1031, 0.1030) + 0.37);
+    p += dot(p, p.yx + 33.33);
+    return frac((p.x + p.y) * p.x);
+}
+
+// Value noise over the grain's cross coordinates, in -0.5..0.5, faded to 0
+// where its cells are under a pixel.
+float brush_noise(float2 q)
+{
+    float2 i = floor(q);
+    float2 f = q - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float a = lerp(brush_hash(i), brush_hash(i + float2(1, 0)), f.x);
+    float b = lerp(brush_hash(i + float2(0, 1)), brush_hash(i + float2(1, 1)), f.x);
+    float2 fw = fwidth(q);
+    return (lerp(a, b, f.y) - 0.5) * (1.0 - smoothstep(0.3, 0.9, max(fw.x, fw.y)));
+}
+
+// The GGX distribution with roughness `at` along the tangent and `ab`
+// along the bitangent (h in the tangent frame: tdh, bdh, ndh).
+float ggx_aniso_d(float tdh, float bdh, float ndh, float at, float ab)
+{
+    float3 v = float3(ab * tdh, at * bdh, at * ab * ndh);
+    float w = at * ab / dot(v, v);
+    return at * ab * w * w / PI;
+}
+
+// Height-correlated Smith visibility for the same.
+float smith_aniso_v(float at, float ab, float3 tbn_v, float3 tbn_l)
+{
+    float gv = tbn_l.z * length(float3(at * tbn_v.x, ab * tbn_v.y, tbn_v.z));
+    float gl = tbn_v.z * length(float3(at * tbn_l.x, ab * tbn_l.y, tbn_l.z));
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, float anisotropy, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    // The mesh's axes and origin, camera-relative (`world` scales each
+    // axis; the directions are its columns).
+    float3 ax = normalize(float3(world._m00, world._m10, world._m20));
+    float3 ay = normalize(float3(world._m01, world._m11, world._m21));
+    float3 az = normalize(float3(world._m02, world._m12, world._m22));
+    float3 p = wpos - float3(world._m03, world._m13, world._m23);
+    // The grain's direction and the coordinates across it [m].
+    float3 radial = p - az * dot(p, az);
+    float r = length(radial);
+    float3 grain = turned ? cross(az, radial) / max(r, 1e-6) : az;
+    float2 across = turned ? float2(r, dot(p, az)) : float2(dot(p, ax), dot(p, ay));
+    float g = 0.65 * brush_noise(across / BRUSH_GRAIN) + 0.35 * brush_noise(across / (12.0 * BRUSH_GRAIN));
+    float3 albedo = col * (1.0 + 0.25 * g);
+    roughness = clamp(roughness * (1.0 + 0.6 * g), 0.03, 1.0);
+
+    float distance = length(wpos);
+    float3 v = -wpos / max(distance, 1e-6);
+    float3 l = sun_dir.xyz;
+    float facing = dot(ng, l) > 0.0 ? 1.0 : 0.0;
+    float sun = (facing > 0.0 ? sun_visibility(wpos, ng) : 1.0) * cloud_shadow(wpos);
+    float3 n = normalize(ng + v * (saturate(-dot(ng, v)) + 1e-3));
+    // The grain in the surface; isotropic where it runs into the surface
+    // (a tube's end) or round a point (a turned face's centre).
+    float3 t = grain - n * dot(n, grain);
+    float lt = length(t);
+    float k = anisotropy * saturate(4.0 * lt) * (turned ? saturate(r / 0.002) : 1.0);
+    t = lt > 1e-4 ? t / lt : normalize(cross(n, abs(n.z) < 0.9 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0)));
+    float3 b = cross(n, t);
+    float a = roughness * roughness;
+    float at = max(a * (1.0 - k), 1e-3);
+    float ab = max(a * (1.0 + k), 1e-3);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float3 diffuse = albedo * (1.0 - metallic);
+
+    // Sun.
+    float3 h = normalize(l + v);
+    float3 tv = float3(dot(t, v), dot(b, v), max(dot(n, v), 1e-4));
+    float3 tl = float3(dot(t, l), dot(b, l), saturate(dot(n, l)));
+    float3 f = fresnel(f0, saturate(dot(v, h)));
+    float spec = ggx_aniso_d(dot(t, h), dot(b, h), saturate(dot(n, h)), at, ab) * smith_aniso_v(at, ab, tv, tl);
+    float3 direct = (diffuse / PI * (1.0 - f) + spec * f) * tl.z * facing * sun_light.rgb * sun;
+
+    // Sky, reflected about a normal bent towards the eye round the grain.
+    float3 bent = normalize(lerp(n, normalize(v - t * dot(v, t) + n * 1e-3), k * saturate(3.0 * roughness)));
+    float3 refl = reflect(-v, bent);
+    float horizon = saturate(1.0 + 1.2 * dot(refl, ng));
+    float2 env = env_brdf(roughness, tv.z);
+    float3 sp = f0 * env.x + env.y;
+    float3 ambient = diffuse * sky_diffuse(ng) * (1.0 - sp) + sky_specular(refl, roughness) * sp * horizon * horizon;
+
+    float3 tr;
+    float3 c = min(aerial(direct + ambient, wpos, tr), MAX_RADIANCE);
+    return float4(c, saturate(luminance(ambient * tr) / max(luminance(c), 1e-6)));
+}
+
 float4 ps_lit(PSIn i) : SV_Target
 {
     uint kind = (uint)(surface.x + 0.5);
@@ -1063,6 +1170,8 @@ float4 ps_lit(PSIn i) : SV_Target
         return shade_mirror(i.uv);
     if (kind == DETAIL_CARBON)
         return shade_carbon(base.rgb * i.col, base.w, normal_scale.w, i.uv, i.wpos, i.nrm);
+    if (kind == DETAIL_BRUSHED || kind == DETAIL_TURNED)
+        return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, i.wpos, i.nrm);
     if (kind == DETAIL_FOLIAGE)
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
     if (kind != DETAIL_NONE)
