@@ -84,6 +84,7 @@ fn shoot(renderer: &mut Renderer) -> Screenshot {
         screens: &[],
         overlay: &overlay,
         shadow_focus: None,
+        effects: Default::default(),
     };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();

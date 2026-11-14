@@ -16,11 +16,17 @@
 //! steer and spin, and the suspension links between body pivots and the
 //! moving uprights, so they follow the travel. Rendering only: nothing here
 //! feeds back into physics.
+//!
+//! A wheel turning fast enough for its spokes to strobe (more than
+//! [`BLUR_FROM`] in a frame) draws them as a blur instead: a disc in their
+//! plane, as opaque as the spokes cover it over the frame
+//! (`apex_render::Detail::Spokes`). The mirrors' glass shows what the
+//! renderer draws from the camera's reflection in it ([`CarMeshes::mirrors`]).
 
 use crate::scene::{Snapshot, WheelState};
-use apex_core::math::{Quat, Transform, Vec3};
+use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube, z_to};
-use apex_render::{Material, Mesh, MeshId, MeshInstance, Renderer};
+use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshVertex, Mirror, Renderer};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -28,6 +34,22 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 /// Bead seat radius of the class's 13 in rims (the tire files' sizes,
 /// 6.0/21.0-13 and 7.0/22.0-13) [m].
 pub const RIM_RADIUS: f64 = 0.5 * 13.0 * 0.0254;
+/// The rim's spokes: how many, half their width [m], from the hub's
+/// radius out [m].
+const SPOKES: u32 = 5;
+const SPOKE_HALF_WIDTH: f64 = 0.019;
+const SPOKE_FROM: f64 = 0.045;
+/// Angle a wheel turns in a frame [rad] beyond which its spokes are drawn
+/// as a blur: at 240 Hz about 8 m/s (they no longer look still, and soon
+/// strobe).
+pub const BLUR_FROM: f64 = 0.12;
+/// Each mirror's glass: the centre of its face (the left one; the right
+/// mirrors it in y), ground frame [m], and half its silvered area [m].
+const MIRROR_FACE: Vec3 = Vec3::new(0.1915, 0.45, 0.61);
+const MIRROR_HALF: (f64, f64) = (0.039, 0.019);
+/// Where each mirror is aimed: back along the car, a little out and down,
+/// as a driver sets them (the left one; ground frame).
+const MIRROR_AIM: Vec3 = Vec3::new(-1.0, 0.06, -0.02);
 
 /// Section width over the tread width (the sidewalls bulge past it).
 const SECTION_OVER_TREAD: f64 = 1.09;
@@ -52,7 +74,7 @@ const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
 const HELMET_PAINT: Material = Material::paint([0.85, 0.62, 0.05], 0.3);
 const SUIT: Material = Material::glossy([0.10, 0.10, 0.12], 0.85);
 const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
-const GLASS: Material = Material::metal([0.25, 0.27, 0.30], 0.08);
+const GLASS: Material = Material::metal([0.10, 0.10, 0.11], 0.3);
 const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
 const ARM: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
@@ -553,6 +575,12 @@ pub struct Parts {
     /// Front and rear: tire and rim, about the y axis, rim face to +y.
     pub tires: [Mesh; 2],
     pub rims: [Mesh; 2],
+    /// Front and rear: the rim's spokes, and their blur (a flat ring, not
+    /// closed).
+    pub spokes: [Mesh; 2],
+    pub spoke_discs: [Mesh; 2],
+    /// The mirrors' silvered faces, left and right (flat, not closed).
+    pub mirrors: [Mesh; 2],
     /// Unit tube (radius 1, 0 to +z) and unit ball for the links.
     pub tube: Mesh,
     pub ball: Mesh,
@@ -579,6 +607,8 @@ impl Parts {
             ("rear tire", &self.tires[1]),
             ("front rim", &self.rims[0]),
             ("rear rim", &self.rims[1]),
+            ("front spokes", &self.spokes[0]),
+            ("rear spokes", &self.spokes[1]),
             ("tube", &self.tube),
             ("ball", &self.ball),
             ("front spring", &self.springs[0]),
@@ -592,21 +622,104 @@ impl Parts {
     }
 }
 
-/// A rim for `tire`: barrel at the bead seat, five spokes and a hub on the
-/// outer (+y) face, so its turning shows.
-fn rim(tire: &TireShape) -> Mesh {
+/// The rim's barrel radius and the y of its spokes' plane for `tire`.
+fn rim_size(tire: &TireShape) -> (f64, f64) {
     let rb = tire.rim_radius - 0.002;
     let hw = 0.5 * 0.84 * tire.width - 0.002;
+    (rb, hw - 0.03)
+}
+
+/// A rim for `tire`: barrel at the bead seat and a hub on the outer (+y)
+/// face; its spokes are [`spokes`].
+fn rim(tire: &TireShape) -> Mesh {
+    let (rb, face) = rim_size(tire);
+    let hw = face + 0.03;
     let to_y = Quat::from_axis_angle(Vec3::X, -FRAC_PI_2);
     let mut m = lathe(&[[rb - 0.012, -hw], [rb, -hw], [rb, hw], [rb - 0.012, hw]], 48, true).transformed(to_y, Vec3::ZERO);
-    let face = hw - 0.03;
     m.append(&lathe(&[[0.0, face - 0.03], [0.055, face - 0.03], [0.055, face + 0.012], [0.03, face + 0.028], [0.0, face + 0.028]], 24, false).transformed(to_y, Vec3::ZERO));
-    let (r0, r1) = (0.045, rb - 0.008);
-    for k in 0..5 {
-        let turn = Quat::from_axis_angle(Vec3::Y, TAU * f64::from(k) / 5.0);
-        let spoke = cuboid(Vec3::new(0.038, 0.018, r1 - r0));
+    m
+}
+
+/// The rim's five spokes, from the hub to the barrel, so its turning shows:
+/// spoke k points at angle 2 pi k / 5 from +z towards +x.
+fn spokes(tire: &TireShape) -> Mesh {
+    let (rb, face) = rim_size(tire);
+    let (r0, r1) = (SPOKE_FROM, rb - 0.008);
+    let mut m = Mesh::new();
+    for k in 0..SPOKES {
+        let turn = Quat::from_axis_angle(Vec3::Y, TAU * f64::from(k) / f64::from(SPOKES));
+        let spoke = cuboid(Vec3::new(2.0 * SPOKE_HALF_WIDTH, 0.018, r1 - r0));
         m.append(&spoke.transformed(turn, turn.rotate(Vec3::new(0.0, face, 0.5 * (r0 + r1)))));
     }
+    m
+}
+
+/// The spokes' blur: a flat ring on their outer face, facing +y, from the
+/// hub to the barrel; its uv are its own x and z [m] (the angle round it
+/// is the spokes' angle).
+fn spoke_disc(tire: &TireShape) -> Mesh {
+    const SEGMENTS: u32 = 48;
+    let (rb, face) = rim_size(tire);
+    let (r0, r1, y) = (SPOKE_FROM, rb - 0.008, face + 0.0095);
+    let mut m = Mesh::new();
+    for k in 0..SEGMENTS {
+        let a = TAU * f64::from(k) / f64::from(SEGMENTS);
+        for r in [r0, r1] {
+            let (x, z) = (r * a.sin(), r * a.cos());
+            m.vertices.push(MeshVertex { position: [x as f32, y as f32, z as f32], normal: [0.0, 1.0, 0.0], color: [1.0; 3], uv: [x as f32, z as f32] });
+        }
+        let (i, j) = (2 * k, 2 * ((k + 1) % SEGMENTS));
+        // Counter-clockwise seen from +y.
+        m.indices.extend([i, i + 1, j + 1, i, j + 1, j]);
+    }
+    m
+}
+
+/// Whether a wheel turning at `omega` [rad/s] has its spokes drawn
+/// blurred, a frame being seen for `shutter` [s].
+pub fn spokes_blurred(omega: f64, shutter: f64) -> bool {
+    (omega * shutter).abs() > BLUR_FROM
+}
+
+/// Mirror `side` (+1 left, -1 right) in the ground frame: its glass's face
+/// centre, and its right and up as seen from in front. It is turned so the
+/// driver's eye sees along [`MIRROR_AIM`] in it: its normal halves the
+/// angle between the way to the eye and that aim.
+pub fn mirror_frame(side: f64) -> (Vec3, Vec3, Vec3) {
+    let face = Vec3::new(MIRROR_FACE.x, side * MIRROR_FACE.y, MIRROR_FACE.z);
+    let aim = Vec3::new(MIRROR_AIM.x, side * MIRROR_AIM.y, MIRROR_AIM.z).try_normalize().unwrap_or(-Vec3::X);
+    let to_eye = (crate::cockpit::EYE - face).try_normalize().unwrap_or(-Vec3::X);
+    let n = (to_eye + aim).try_normalize().unwrap_or(-Vec3::X);
+    let right = Vec3::Z.cross(n).try_normalize().unwrap_or(Vec3::Y);
+    (face, right, n.cross(right))
+}
+
+/// The rotation taking a part built along +x (into the housing, away from
+/// the driver), y and z up onto mirror `side`'s frame.
+fn mirror_rotation(side: f64) -> Quat {
+    let (_, right, up) = mirror_frame(side);
+    let n = right.cross(up);
+    // Columns: local x, y, z in the ground frame.
+    Quat::from_mat3(&Mat3::from_rows(-n, n.cross(up), up).transpose())
+}
+
+/// The silvered face of mirror `side`, half a millimetre proud of the
+/// glass: uv 0..1 left to right and bottom to top as seen from in front.
+fn mirror_face(side: f64) -> Mesh {
+    let (face, right, up) = mirror_frame(side);
+    let n = right.cross(up);
+    let (hw, hh) = MIRROR_HALF;
+    let mut m = Mesh::new();
+    for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        let p = face + n * 0.0005 + right * ((2.0 * u - 1.0) * hw) + up * ((2.0 * v - 1.0) * hh);
+        m.vertices.push(MeshVertex {
+            position: [p.x as f32, p.y as f32, p.z as f32],
+            normal: [n.x as f32, n.y as f32, n.z as f32],
+            color: [1.0; 3],
+            uv: [u as f32, v as f32],
+        });
+    }
+    m.indices.extend([0, 1, 2, 0, 2, 3]);
     m
 }
 
@@ -642,15 +755,13 @@ pub fn parts(model: &CarModel) -> Parts {
         // Radiator inlet, just ahead of the pod's front face.
         let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
         dark.append(&body_loft(&inlet, y * SIDEPOD_Y));
-        // Mirror on a stalk from the cockpit side: a rounded pod.
-        let housing = Vec3::new(0.22, y * 0.45, 0.61);
-        paint.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), housing - Vec3::new(0.0, y * 0.03, 0.0), 0.008, 10));
-        let pod = [
-            sec(housing.x - 0.025, 0.045, housing.z - 0.026, housing.z + 0.026, 3.5),
-            sec(housing.x + 0.01, 0.05, housing.z - 0.03, housing.z + 0.03, 3.5),
-            sec(housing.x + 0.035, 0.03, housing.z - 0.018, housing.z + 0.018, 3.0),
-        ];
-        paint.append(&body_loft(&pod, housing.y));
+        // Mirror on a stalk from the cockpit side: a rounded pod behind
+        // the glass, turned with it (see `mirror_frame`).
+        let (face, ..) = mirror_frame(y);
+        let turn = mirror_rotation(y);
+        paint.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, 10));
+        let pod = [sec(0.003, 0.045, -0.026, 0.026, 3.5), sec(0.038, 0.05, -0.03, 0.03, 3.5), sec(0.063, 0.03, -0.018, 0.018, 3.0)];
+        paint.append(&body_loft(&pod, 0.0).transformed(turn, face));
     }
     let mut stripe = stripe_loft(&NOSE, 0.055);
     stripe.append(&stripe_loft(&ENGINE_COVER, 0.055));
@@ -709,9 +820,13 @@ pub fn parts(model: &CarModel) -> Parts {
         }
     }
     let suit = body_loft(&DRIVER, 0.0);
+    // The mirrors' glass: a thin dark slab in each pod's back, its face on
+    // `mirror_frame`'s plane (the silvered face is `mirror_face`).
     let mut glass = Mesh::new();
     for y in [-1.0, 1.0] {
-        glass.append(&cuboid(Vec3::new(0.004, 0.084, 0.044)).transformed(Quat::IDENTITY, Vec3::new(0.1935, y * 0.45, 0.61)));
+        let (face, ..) = mirror_frame(y);
+        let turn = mirror_rotation(y);
+        glass.append(&cuboid(Vec3::new(0.004, 0.084, 0.044)).transformed(turn, face + turn.rotate(Vec3::new(0.002, 0.0, 0.0))));
     }
 
     Parts {
@@ -727,6 +842,9 @@ pub fn parts(model: &CarModel) -> Parts {
         glass,
         tires: [model.tires[0].mesh(64), model.tires[1].mesh(64)],
         rims: [rim(&model.tires[0]), rim(&model.tires[1])],
+        spokes: [spokes(&model.tires[0]), spokes(&model.tires[1])],
+        spoke_discs: [spoke_disc(&model.tires[0]), spoke_disc(&model.tires[1])],
+        mirrors: [mirror_face(1.0), mirror_face(-1.0)],
         tube: tube(Vec3::ZERO, Vec3::Z, 1.0, 14),
         ball: sphere(1.0, 14),
         springs: [spring(model.spring_length(0)), spring(model.spring_length(1))],
@@ -746,6 +864,9 @@ struct Ids {
     body: Vec<(MeshId, Material)>,
     tires: [MeshId; 2],
     rims: [MeshId; 2],
+    spokes: [MeshId; 2],
+    spoke_discs: [MeshId; 2],
+    mirrors: [MeshId; 2],
     tube: MeshId,
     ball: MeshId,
     springs: [MeshId; 2],
@@ -764,6 +885,9 @@ impl CarMeshes {
             body,
             tires: [add(&p.tires[0])?, add(&p.tires[1])?],
             rims: [add(&p.rims[0])?, add(&p.rims[1])?],
+            spokes: [add(&p.spokes[0])?, add(&p.spokes[1])?],
+            spoke_discs: [add(&p.spoke_discs[0])?, add(&p.spoke_discs[1])?],
+            mirrors: [add(&p.mirrors[0])?, add(&p.mirrors[1])?],
             tube: add(&p.tube)?,
             ball: add(&p.ball)?,
             springs: [add(&p.springs[0])?, add(&p.springs[1])?],
@@ -772,8 +896,29 @@ impl CarMeshes {
         Ok(Self { model, ids, spring_length })
     }
 
-    /// The car posed from `s`, appended to `out`.
-    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+    /// The mirrors' glass in the world, left then right, for the renderer
+    /// to draw their images (the faces `instances` draws show them as
+    /// mirror 0 and 1).
+    pub fn mirrors(&self, s: &Snapshot) -> [Mirror; 2] {
+        let pose = s.pose();
+        let lift = Vec3::new(0.0, 0.0, -self.model.cg_height);
+        let (hw, hh) = MIRROR_HALF;
+        [1.0, -1.0].map(|side| {
+            let (face, right, up) = mirror_frame(side);
+            Mirror {
+                center: pose.transform_point(face + lift),
+                right: s.orientation.rotate(right),
+                up: s.orientation.rotate(up),
+                half_width: hw,
+                half_height: hh,
+            }
+        })
+    }
+
+    /// The car posed from `s`, appended to `out`. `shutter` [s] is how long
+    /// a frame is seen: spokes that turn more than [`BLUR_FROM`] in it are
+    /// drawn blurred.
+    pub fn instances(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
         let q = s.orientation;
@@ -784,11 +929,20 @@ impl CarMeshes {
         for &(id, mat) in &ids.body {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, mat));
         }
+        for (k, &id) in ids.mirrors.iter().enumerate() {
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
+        }
         for (i, w) in s.wheels.iter().enumerate() {
             let t = m.wheel_pose(i, w);
             let (pos, rot) = (world(t.translation), q * t.rotation);
             out.push(MeshInstance::new(ids.tires[i / 2], pos, rot, RUBBER));
             out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, ALLOY));
+            if spokes_blurred(w.omega, shutter) {
+                let blur = ALLOY.spokes((w.omega * shutter) as f32, SPOKES, SPOKE_HALF_WIDTH as f32);
+                out.push(MeshInstance::new(ids.spoke_discs[i / 2], pos, rot, blur));
+            } else {
+                out.push(MeshInstance::new(ids.spokes[i / 2], pos, rot, ALLOY));
+            }
 
             let parts = m.corner_parts(i, &s.wheels);
             for l in &parts.links {
@@ -874,9 +1028,15 @@ mod tests {
             assert!(width > tire.structure.tread_width && width < 1.2 * tire.structure.tread_width, "section width {width}");
             let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
             assert!(rim_r < RIM_RADIUS && rim_r > RIM_RADIUS - 0.01);
-            // The rim's spokes and hub are on its outer (+y) face.
-            let mean_y = p.rims[a].vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / p.rims[a].vertices.len() as f64;
-            assert!(mean_y > 0.01, "rim face at {mean_y}");
+            // The rim's hub and spokes are on its outer (+y) face, the
+            // spokes' blur on their outer face, as far out as they reach.
+            let mean_y = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / m.vertices.len() as f64;
+            assert!(mean_y(&p.rims[a]) > 0.01, "rim face at {}", mean_y(&p.rims[a]));
+            let spoke_out = p.spokes[a].vertices.iter().map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
+            let disc_y = mean_y(&p.spoke_discs[a]);
+            assert!(disc_y > spoke_out && disc_y < spoke_out + 0.001, "disc at {disc_y}, spokes to {spoke_out}");
+            let reach = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
+            assert!((reach(&p.spoke_discs[a]) - reach(&p.spokes[a])).abs() < 0.002);
         }
         assert_eq!(m.axle_x[0] - m.axle_x[1], d.params.geometry.wheelbase);
         assert_eq!(m.track, [d.params.geometry.track_front, d.params.geometry.track_rear]);
@@ -924,6 +1084,56 @@ mod tests {
         // Roll hoop over the helmet.
         let (hc, hr) = HELMET;
         assert!(hi.z > hc.z + hr + 0.05);
+    }
+
+    /// The spoke blur covers where the spokes are: across the disc, the
+    /// share it shows unblurred is the spokes' (the renderer's coverage of
+    /// a ring at no sweep), and the spokes lie where coverage says.
+    #[test]
+    fn the_spoke_blur_matches_the_spokes() {
+        let m = model();
+        let p = parts(&m);
+        let (rb, _) = rim_size(&m.tires[0]);
+        for k in 0..SPOKES {
+            let a = TAU * f64::from(k) / f64::from(SPOKES);
+            let r = 0.5 * (SPOKE_FROM + rb);
+            assert_eq!(apex_render::effects::spoke_coverage(a, r, SPOKES, SPOKE_HALF_WIDTH, 0.0), 1.0);
+            // A spoke's centre line is where the coverage says.
+            let near = p.spokes[0].vertices.iter().any(|v| {
+                let (x, z) = (f64::from(v.position[0]), f64::from(v.position[2]));
+                (x.atan2(z).rem_euclid(TAU) - a).abs() < 0.3 && x.hypot(z) > r
+            });
+            assert!(near, "spoke {k}");
+        }
+        // Blurred once a frame sweeps past the threshold, either way: at
+        // 240 Hz from about 29 rad/s (8 m/s on these wheels).
+        let shutter = 1.0 / 240.0;
+        assert!(!spokes_blurred(20.0, shutter) && spokes_blurred(40.0, shutter) && spokes_blurred(-40.0, shutter));
+    }
+
+    /// Each mirror shows the driver what is behind the car on its side,
+    /// level: the line of sight from the eye to the glass's centre,
+    /// reflected, runs back along the car; the glass sits in its pod's
+    /// back and faces the eye.
+    #[test]
+    fn the_mirrors_look_back_along_the_car() {
+        let eye = crate::cockpit::EYE;
+        for side in [1.0, -1.0] {
+            let (face, right, up) = mirror_frame(side);
+            let n = right.cross(up);
+            assert!((n.length() - 1.0).abs() < 1e-12 && right.dot(up).abs() < 1e-12);
+            assert!(up.z > 0.95 && right.z.abs() < 1e-12, "upright, level");
+            let d = (face - eye).try_normalize().unwrap();
+            let seen = d - n * (2.0 * d.dot(n));
+            assert!(seen.x < -0.99 && seen.y * side > 0.0 && seen.z.abs() < 0.05, "side {side}: sees along {seen:?}");
+            assert!((eye - face).dot(n) > 0.0, "faces the eye");
+            // The pod and glass are built along +x into the housing.
+            let rot = mirror_rotation(side);
+            assert!((rot.rotate(Vec3::X) + n).length() < 1e-9 && (rot.rotate(Vec3::Z) - up).length() < 1e-9);
+        }
+        // The left and right mirrors mirror each other.
+        let ((l, ..), (r, ..)) = (mirror_frame(1.0), mirror_frame(-1.0));
+        assert!((l.y + r.y).abs() < 1e-12 && l.x == r.x && l.z == r.z);
     }
 
     #[test]
@@ -1101,7 +1311,7 @@ mod tests {
         snap.wheels[0].steer = 0.3;
         snap.wheels[1].steer = 0.25;
         let mut meshes = Vec::new();
-        car.instances(&snap, &mut meshes);
+        car.instances(&snap, 1.0 / 240.0, &mut meshes);
         // Looking straight down at the car from 4 m.
         let height = 4.0;
         let camera = Camera {
@@ -1112,7 +1322,7 @@ mod tests {
         let overlay = Overlay::new();
         renderer.request_screenshot();
         renderer
-            .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })
+            .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
             .unwrap();
         let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
         // A point (x, y, z) of the car (ground frame) in the picture: the

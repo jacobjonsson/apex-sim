@@ -74,6 +74,7 @@ fn render(window: &mut Window, shadows: bool) -> Option<Screenshot> {
         screens: &[],
         overlay: &overlay,
         shadow_focus: Some(cube.center),
+        effects: Default::default(),
     };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();

@@ -70,6 +70,7 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
         screens: &[],
         overlay: &overlay,
         shadow_focus: None,
+        effects: Default::default(),
     };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();

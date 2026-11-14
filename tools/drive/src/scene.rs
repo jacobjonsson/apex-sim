@@ -26,6 +26,10 @@ pub struct WheelState {
     pub omega: f64,
     /// Contact point on the ground, world frame [m].
     pub contact: Vec3,
+    /// Velocity of the contact patch over the ground, world frame [m/s]
+    /// (the wheel's centre's, near enough: spray and dust are thrown from
+    /// it).
+    pub velocity: Vec3,
     /// Friction power in the contact patch over the patch's speed over the
     /// ground [N = J/m]: the energy a sliding tire leaves on each metre of
     /// road, which its skid mark follows (a locked wheel marks as hard
@@ -38,6 +42,8 @@ pub struct WheelState {
 pub struct Snapshot {
     pub position: Vec3,
     pub orientation: Quat,
+    /// The CG's velocity, world frame [m/s].
+    pub velocity: Vec3,
     /// FL, FR, RL, RR.
     pub wheels: [WheelState; 4],
     /// Simulated time of this state [s] (the spin angles integrate over it).
@@ -82,12 +88,14 @@ impl Snapshot {
                 spin: (prev.spin + 0.5 * (prev.omega + omega) * dt).rem_euclid(TAU),
                 omega,
                 contact: c.contact,
+                velocity: v,
                 skid: c.wheel.slip_power / v.x.hypot(v.y).max(1.0),
             }
         });
         Self {
             position: car.position,
             orientation: car.orientation,
+            velocity: car.velocity,
             wheels,
             time,
             steering_wheel_angle: controls.steering_wheel_angle,
@@ -230,6 +238,11 @@ pub struct CarShape {
 impl CarShape {
     pub fn new(def: &CarDefinition) -> Self {
         Self { cg_height: def.params.mass.cg_height }
+    }
+
+    /// Height of the CG above the ground at design ride height [m].
+    pub fn cg_height(&self) -> f64 {
+        self.cg_height
     }
 
     /// Driver's eye (`cockpit::EYE`): just behind the CG, 0.85 m above the

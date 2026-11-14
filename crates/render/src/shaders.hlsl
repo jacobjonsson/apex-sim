@@ -24,6 +24,14 @@
 // it wraps), the rubber of the track map (looked up by the vertex's track
 // coordinates) and, for the terrain, the ground map. Skid marks are decals
 // blended over the surface after the opaque geometry.
+//
+// Effects (effects.rs, particles.rs): water on the ground (darker, glossier,
+// puddles with rain rings in them), then, after every view's opaque scene
+// and sky, see-through things over it with the depth read-only: fence
+// fabric, spoke blur discs, particles (lit per particle, softened where
+// they meet the scene's depth) and rain streaks. Mirror glass shows the
+// mirrors' images, drawn before the views from the camera's reflection.
+// The composite adds the drops on the visor.
 
 #ifndef MSAA_SAMPLES
 #define MSAA_SAMPLES 1
@@ -67,6 +75,10 @@ cbuffer Frame : register(b1)
     float4 cloud_where;                // xy: camera world xy from the map's corner, modulo its period [m], z: camera world z [m], w: distance where they start to fade [m]
     float4 cloud_sun;                  // rgb: the sun's irradiance at the layer, w: distance where they are gone [m]
     float4 cloud_ambient;              // rgb: the clear sky's irradiance / pi at the layer, w: how far towards the sun a cloud looks for shade [m]
+    // The weather and the camera's motion (effects.rs).
+    float4 weather;                    // x: wetness, y: rain, z: time [s] (mod 1000), w: 1 = looking through a visor
+    float4 motion;                     // xyz: the camera's velocity [m/s], w: its speed [m/s]
+    float4 rain_box;                   // xyz: the rain's offset in its box [m], w: the box's side [m]
 };
 
 Texture2DArray<float> shadow_map : register(t0);
@@ -90,6 +102,7 @@ Texture2D<float4> ground_tex : register(t8);      // normal xy, exposure, sky vi
 Texture2D<float4> sky_view_tex : register(t9);    // clear sky radiance: x azimuth from the sun, y sqrt(elevation / 90 deg)
 Texture3D<float4> aerial_tex : register(t10);     // haze light: azimuth from the sun, elevation, sqrt(distance / range)
 Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repeating
+Texture2D<float4> mirror_tex : register(t12);     // the mirrors' images, one above the other
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -112,6 +125,11 @@ static const uint DETAIL_GRASS = 4;
 static const uint DETAIL_TERRAIN = 5;
 static const uint DETAIL_FOLIAGE = 6;
 static const uint DETAIL_FENCE = 7;
+static const uint DETAIL_SPOKES = 8;
+static const uint DETAIL_MIRROR = 9;
+// Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
+static const float MAX_MIRRORS = 3.0;
+static const float MIRROR_REFLECTANCE = 0.85;
 // Texture array layers (`Layer` in texture.rs).
 static const uint LAYER_ASPHALT = 0;
 static const uint LAYER_CONCRETE = 1;
@@ -241,6 +259,21 @@ float sun_visibility(float3 wpos, float3 n)
 float luminance(float3 c)
 {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Two independent uniform numbers in 0 .. 1 for p (PCG hashes).
+uint pcg(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float2 hash2(uint2 p)
+{
+    uint a = pcg(p.x + pcg(p.y));
+    uint b = pcg(a ^ 0x9e3779b9u);
+    return float2(a >> 8, b >> 8) * (1.0 / 16777216.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +647,93 @@ Texel asphalt(Footprint f, float2 track, float3 tone, float roughness, float4 m)
     return t;
 }
 
+// ---------------------------------------------------------------------------
+// Water on the ground (effects.rs `Weather`).
+
+// How wet the ground is at a point, 0 .. 1 (x), and how much water stands
+// there (y): `low` says how low the spot lies, 0 (crest) .. 1 (hollow),
+// `rubber` how rubbered in it is. Surfaces darken early (damp at half
+// wetness looks most of the way wet); water stands in the low spots, from
+// about half wetness, in a quarter of the surface when fully wet. Drying
+// (wet, no rain), the rubbered line dries first.
+float2 water_at(float low, float rubber)
+{
+    float w = weather.x;
+    if (w <= 0.0)
+        return float2(0.0, 0.0);
+    float dry_line = rubber * saturate(2.0 * (1.0 - w)) * (1.0 - weather.y);
+    float wet = saturate(1.6 * w) * (1.0 - 0.75 * dry_line);
+    float t = 0.95 - 0.35 * w;
+    float puddle = smoothstep(t, t + 0.08, low) * (1.0 - dry_line);
+    return float2(wet, puddle);
+}
+
+// Rings spreading in standing water from rain drops landing on it, as a
+// tilt of the water's normal (x, y): two layers of cells (12 and 17 cm),
+// each with a drop landing at a random point about once a second; a ring
+// (one wave) grows to under half a cell as it fades. `footprint` is the
+// pixel's size on the ground [m]: the rings fade out before they are too
+// fine to draw (they shimmered as dashed loops further away).
+float2 ripples(float2 p, float footprint)
+{
+    float fade = 1.0 - smoothstep(0.004, 0.015, footprint);
+    if (fade <= 0.0)
+        return float2(0.0, 0.0);
+    float2 n = float2(0.0, 0.0);
+    [unroll] for (int layer = 0; layer < 2; ++layer)
+    {
+        float scale = layer == 0 ? 8.3 : 5.9;
+        float2 q = p * scale + (layer == 0 ? float2(0.0, 0.0) : float2(17.3, 5.1));
+        float2 base_cell = floor(q - 0.5);
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float2 cell = base_cell + float2(k & 1, k >> 1);
+            uint2 ci = uint2(int2(cell) + 65536);
+            float2 h = hash2(ci + uint2(layer * 7919, 0));
+            float t = weather.z * (0.8 + 0.4 * h.y) + h.x * 7.0;
+            float age = frac(t);
+            float2 hc = hash2(ci + uint2((uint)floor(t) * 31u, layer * 104729));
+            float2 d = q - (cell + 0.3 + 0.4 * hc);
+            float r = length(d);
+            float ring = (r - 0.45 * age) / 0.1;
+            float wave = abs(ring) < 1.0 ? sin(ring * PI) : 0.0;
+            n += d / max(r, 1e-3) * wave * (1.0 - age) * (1.0 - age);
+        }
+    }
+    return n * 0.25 * weather.y * fade;
+}
+
+// Water on a ground surface's texel: `porous` how much water darkens it
+// (soaked into its pores: asphalt, soil), its `wet_roughness` once wet, and
+// standing water (`water.y`) flattening and smoothing it into a mirror,
+// rippled by the rain. `ng` is the geometry's normal; `ns` the shading
+// normal, flattened under water; `occlusion` the sky light the texture's
+// cavities hide, less once water fills them. `p` world xy [m].
+void wet_surface(inout Texel t, inout float3 ns, inout float occlusion, float3 ng, float2 water, float porous, float wet_roughness, float2 p)
+{
+    float wet = water.x;
+    float puddle = water.y;
+    // Light that enters a soaked surface is less likely to scatter back
+    // out (Lekner and Dorf 1988): darker, by up to `porous`. The film of
+    // water smooths it: glossier, its grain shallower.
+    t.albedo *= lerp(1.0, 1.0 - porous, wet);
+    t.roughness = lerp(t.roughness, min(t.roughness, wet_roughness), wet);
+    ns = normalize(lerp(ns, ng, 0.6 * wet));
+    occlusion = lerp(occlusion, 1.0, 0.6 * wet);
+    [branch] if (puddle > 0.0)
+    {
+        t.albedo *= lerp(1.0, 0.55, puddle);
+        t.roughness = lerp(t.roughness, 0.03, puddle);
+        float3 flat_n = ng;
+        [branch] if (weather.y > 0.0)
+        {
+            float2 r = ripples(p, max(length(ddx(p)), length(ddy(p))));
+            flat_n = normalize(ng + float3(r, 0.0));
+        }
+        ns = normalize(lerp(ns, flat_n, puddle));
+    }
+}
+
 // Shade a surface with procedural detail `kind`. `col` is the vertex
 // colour times the material's, `track` the vertex's track coordinates.
 float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float3 wpos, float3 nrm)
@@ -633,6 +753,8 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         t = asphalt(f, track, col, roughness, m);
         ns = detail_normal(ng, t.nxy, 1.0);
         occlusion = lerp(1.0, t.cavity, 0.6);
+        [branch] if (weather.x > 0.0)
+            wet_surface(t, ns, occlusion, ng, water_at(m.w + 0.25 * (1.0 - t.cavity), rubber_at(track)), 0.55, 0.22, f.p);
     }
     else if (kind == DETAIL_LINE)
     {
@@ -646,6 +768,10 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         t.roughness = lerp(a.roughness, roughness, paint);
         ns = detail_normal(ng, a.nxy, 1.0 - 0.7 * paint);
         occlusion = lerp(lerp(1.0, a.cavity, 0.6), 1.0, paint);
+        // Paint takes no water in: it barely darkens, but its film is
+        // smooth (and slippery).
+        [branch] if (weather.x > 0.0)
+            wet_surface(t, ns, occlusion, ng, water_at(m.w + 0.25 * (1.0 - a.cavity), rubber_at(track)), lerp(0.55, 0.15, paint), lerp(0.22, 0.08, paint), f.p);
     }
     else if (kind == DETAIL_KERB)
     {
@@ -659,6 +785,12 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         t.roughness = lerp(t.roughness, roughness, paint);
         ns = detail_normal(ng, t.nxy, 1.0 - 0.6 * paint);
         occlusion = lerp(1.0, t.cavity, 0.5);
+        // Raised and cambered: kerbs drain, so little stands on them.
+        [branch] if (weather.x > 0.0)
+        {
+            float2 water = water_at(m.w, rubber_at(track));
+            wet_surface(t, ns, occlusion, ng, float2(water.x, 0.3 * water.y), lerp(0.4, 0.15, paint), lerp(0.25, 0.08, paint), f.p);
+        }
     }
     else
     {
@@ -683,6 +815,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         t = g;
         float3 base_n = ng;
         float sky = 1.0;
+        float low = m.w;
         if (kind == DETAIL_TERRAIN && detail_params.y > 0.5)
         {
             // The ground map: the measured ground's normal (finer than the
@@ -693,6 +826,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
             sky = gm.w;
             // Crests and banks dry out yellower; hollows stay lush.
             float exposure = gm.z * 2.0 - 1.0;
+            low = lerp(m.w, 0.5 - 0.5 * exposure, 0.6);
             float3 dry = exposure > 0.0 ? float3(1.25, 1.08, 0.7) : float3(0.85, 1.0, 0.95);
             t.albedo *= lerp(float3(1.0, 1.0, 1.0), dry, abs(exposure));
             // Bare soil on steep banks (from ~25 deg), broken up by the
@@ -708,6 +842,13 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         }
         ns = detail_normal(base_n, t.nxy, 0.8);
         occlusion = lerp(1.0, t.cavity, 0.5) * sky;
+        // Wet grass: darker, with a sheen; water stands in the hollows,
+        // half as much as on asphalt (the soil soaks it up).
+        [branch] if (weather.x > 0.0)
+        {
+            float2 water = water_at(low, 0.0);
+            wet_surface(t, ns, occlusion, base_n, float2(water.x, 0.5 * water.y), 0.3, 0.5, f.p);
+        }
     }
     return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
 }
@@ -795,9 +936,26 @@ float4 ps_fence(PSIn i) : SV_Target
     return float4(c.rgb, saturate(alpha));
 }
 
+// Mirror glass: the mirror's image (drawn from the camera's reflection, so
+// already lit and hazed), mirrored left to right, as much as the silvering
+// reflects. Image k is rows k / MAX_MIRRORS .. (k + 1) / MAX_MIRRORS.
+float4 shade_mirror(float2 uv)
+{
+    uint w, h;
+    mirror_tex.GetDimensions(w, h);
+    float k = floor(surface.y + 0.5);
+    float slot = h / MAX_MIRRORS;
+    float v = clamp(1.0 - uv.y, 0.5 / slot, 1.0 - 0.5 / slot);
+    float2 st = float2(1.0 - uv.x, (k + v) / MAX_MIRRORS);
+    float3 c = mirror_tex.SampleLevel(linear_clamp, st, 0).rgb * MIRROR_REFLECTANCE;
+    return float4(min(c, MAX_RADIANCE), 0.0);
+}
+
 float4 ps_lit(PSIn i) : SV_Target
 {
     uint kind = (uint)(surface.x + 0.5);
+    if (kind == DETAIL_MIRROR)
+        return shade_mirror(i.uv);
     if (kind == DETAIL_FOLIAGE)
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
     if (kind != DETAIL_NONE)
@@ -834,9 +992,13 @@ float4 ps_ground(PSIn i) : SV_Target
     float3 tone = float3(0.08, 0.08, 0.085);
     tone = lerp(tone, tone * 1.6, fine);
     tone = lerp(tone, float3(0.62, 0.62, 0.62), coarse);
-    Texel t = asphalt(f, float2(0.0, 0.0), tone, 0.8, macro_noise(f.p));
+    float4 m = macro_noise(f.p);
+    Texel t = asphalt(f, float2(0.0, 0.0), tone, 0.8, m);
     float3 ns = detail_normal(up, t.nxy, 1.0 - coarse);
-    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, up, ns, lerp(1.0, t.cavity, 0.6));
+    float occlusion = lerp(1.0, t.cavity, 0.6);
+    [branch] if (weather.x > 0.0)
+        wet_surface(t, ns, occlusion, up, water_at(m.w + 0.25 * (1.0 - t.cavity), 0.0), 0.55, 0.22, f.p);
+    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, up, ns, occlusion);
 }
 
 // Skid marks: rubber blended over the surface, in streaks along the mark
@@ -1025,6 +1187,222 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     return float2(saturate(1.0 - AO_STRENGTH * occlusion / AO_SAMPLES), depth);
 }
 
+// ---------------------------------------------------------------------------
+// See-through effects, drawn after every view's opaque scene and sky with the
+// depth buffer read-only (and readable: `depth_tex`).
+
+// Share of a turning wheel's spoke ring covered at `angle` (0 on a spoke)
+// and `radius`, averaged over the angle swept in a frame: `effects.rs`
+// `spoke_coverage`, the same formula.
+float spoke_coverage(float angle, float radius, float count, float half_width, float swept)
+{
+    float pitch = 2.0 * PI / max(count, 1.0);
+    float a = min(asin(saturate(half_width / max(radius, 1e-6))), 0.5 * pitch);
+    float w = max(abs(swept), 1e-5);
+    float lo = angle - 0.5 * w + a;
+    float hi = angle + 0.5 * w + a;
+    float c_lo = floor(lo / pitch) * 2.0 * a + min(lo - pitch * floor(lo / pitch), 2.0 * a);
+    float c_hi = floor(hi / pitch) * 2.0 * a + min(hi - pitch * floor(hi / pitch), 2.0 * a);
+    return saturate((c_hi - c_lo) / w);
+}
+
+// The blur of a turning wheel's spokes: a disc in their plane (uv: its own
+// coordinates [m]) shaded like the rim, as opaque as the spokes cover each
+// point over the frame. The sweep is at least the angle a pixel spans, so
+// slow spokes stay anti-aliased.
+float4 ps_spokes(PSIn i) : SV_Target
+{
+    float radius = length(i.uv);
+    float angle = atan2(i.uv.x, i.uv.y);
+    float footprint = radius > 1e-4 ? length(fwidth(i.uv)) / radius : 0.0;
+    float swept = max(abs(surface.y), footprint);
+    float cover = spoke_coverage(angle, radius, surface.z, surface.w, swept);
+    float4 c = shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);
+    return float4(c.rgb, cover);
+}
+
+// Particles (particles.rs): one camera-facing quad each, lit once at its
+// centre in the vertex shader (sun through the shadow map and the clouds,
+// scattered forward by the cloud of droplets, dust or smoke; the sky's
+// light), seen through the haze; the pixel shader gives it a soft, puffy
+// shape and fades it where it meets the scene behind and near the eye.
+static const uint PARTICLE_SPRAY = 0;
+static const uint PARTICLE_MIST = 1;
+static const uint PARTICLE_DUST = 2;
+static const uint PARTICLE_GRASS = 3;
+static const uint PARTICLE_SMOKE = 4;
+
+struct VSParticleIn
+{
+    float4 pos_radius : POSITION; // camera-relative centre [m], radius [m]
+    float4 params : PARAMS;       // opacity, kind, seed, unused
+    uint corner : SV_VertexID;
+};
+
+struct PSParticleIn
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;      // -1 .. 1 across the quad, turned by the seed
+    float4 color : TEXCOORD1;   // radiance, opacity
+    float depth : TEXCOORD2;    // view depth [m] (the clip w)
+    nointerpolation float3 info : TEXCOORD3; // kind, seed, radius
+};
+
+// Henyey-Greenstein phase function.
+float phase_hg(float cos_theta, float g)
+{
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5));
+}
+
+PSParticleIn vs_particle(VSParticleIn i)
+{
+    PSParticleIn o;
+    float3 c = i.pos_radius.xyz;
+    float radius = i.pos_radius.w;
+    uint kind = (uint)(i.params.y + 0.5);
+    float seed = i.params.z;
+    // Two triangles: corners (-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1).
+    const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+    float2 k = corners[i.corner % 6];
+    float3 f = c / max(length(c), 1e-4);
+    float3 side = cross(f, float3(0.0, 0.0, 1.0));
+    side = dot(side, side) > 1e-6 ? normalize(side) : float3(1.0, 0.0, 0.0);
+    float3 up = cross(side, f);
+    // Grass bits are small, longer than wide; the clouds round.
+    float2 shape = kind == PARTICLE_GRASS ? float2(1.0, 0.45) : float2(1.0, 1.0);
+    float turn = seed * 2.0 * PI;
+    float2 ks = k * shape;
+    float2 kr = float2(ks.x * cos(turn) - ks.y * sin(turn), ks.x * sin(turn) + ks.y * cos(turn));
+    float3 w = c + (side * kr.x + up * kr.y) * radius;
+    o.pos = mul(view_proj, float4(w, 1.0));
+    o.uv = k;
+    o.depth = o.pos.w;
+    o.info = float3(kind, seed, radius);
+
+    // Light at the centre: the sun (shadowed by the map and the clouds)
+    // scattered towards the eye, and the sky's light from all round.
+    float3 v = -f;
+    float sun = sun_visibility(c, sun_dir.xyz) * cloud_shadow(c);
+    float cos_t = dot(-v, sun_dir.xyz);
+    float3 albedo;
+    float3 scatter;
+    if (kind == PARTICLE_GRASS)
+    {
+        // Solid bits: lit like a small leaf, a random side to the sun.
+        albedo = seed > 0.7 ? float3(0.16, 0.12, 0.06) : float3(0.07, 0.15, 0.035) * (0.7 + 0.6 * frac(seed * 13.7));
+        float facing = 0.25 + 0.5 * frac(seed * 7.3);
+        scatter = sun_light.rgb * sun * facing / PI + sky_diffuse(float3(0.0, 0.0, 1.0));
+    }
+    else
+    {
+        float g = kind == PARTICLE_SMOKE ? 0.35 : (kind == PARTICLE_DUST ? 0.45 : 0.65);
+        albedo = kind == PARTICLE_DUST ? float3(0.42, 0.34, 0.25) : (kind == PARTICLE_SMOKE ? float3(0.78, 0.78, 0.8) : float3(0.95, 0.96, 0.98));
+        // A cloud scatters most of the light it takes: single scattering
+        // by the phase function, plus a share multiply scattered (even).
+        float p = phase_hg(cos_t, g) * 4.0 * PI;
+        scatter = sun_light.rgb * sun * (0.6 * p + 0.4) / (4.0 * PI) * 2.0 + sky_diffuse(float3(0.0, 0.0, 1.0)) * 0.9 + sky_diffuse(float3(0.0, 0.0, -1.0)) * 0.3;
+    }
+    float3 t;
+    float3 col = aerial(albedo * scatter, c, t);
+    o.color = float4(min(col, MAX_RADIANCE), i.params.x);
+    return o;
+}
+
+float4 ps_particle(PSParticleIn i) : SV_Target
+{
+    uint kind = (uint)(i.info.x + 0.5);
+    float seed = i.info.y;
+    float radius = i.info.z;
+    float d = length(i.uv);
+    float alpha;
+    if (kind == PARTICLE_GRASS)
+    {
+        // A clipping: a hard-edged blade across the quad.
+        float edge = max(fwidth(d), 1e-3);
+        alpha = saturate((0.85 - d) / edge);
+    }
+    else
+    {
+        // A soft puff, lumpy by a noise that turns with the seed.
+        float3 q = float3(i.uv * 1.7, seed * 37.0);
+        float n = noise3(q * 1.3) * 0.6 + noise3(q * 3.1 + 11.0) * 0.4;
+        float density = exp(-2.5 * d * d) * saturate(1.0 - d);
+        alpha = density * lerp(0.45, 1.35, n);
+        // Soft where it meets the scene: a cloud does not end in a hard
+        // line on the road.
+        float scene = LOAD_DEPTH(int2(i.pos.xy));
+        float scene_depth = scene > 0.0 ? NEAR / scene : 1e6;
+        alpha *= saturate((scene_depth - i.depth) / (0.6 * radius + 0.05));
+    }
+    // Fade out what passes the eye.
+    alpha *= saturate((i.depth - 0.25) / 0.75);
+    return float4(i.color.rgb, saturate(alpha * i.color.a));
+}
+
+// Rain (effects.rs): streaks of the drops in a box round the camera, each
+// drawn from where it was a shutter time ago to where it is, through the
+// air rushing past (the camera's velocity): falling straight at a
+// standstill, flying at the eye at speed. A drop is thinner than a pixel:
+// it is widened to one, its opacity scaled down by as much. Lit by the
+// sky (water refracts what is round it), a glint of sun.
+static const float RAIN_FALL = 6.5;
+static const float RAIN_SHUTTER = 1.0 / 60.0;
+static const float RAIN_DROP_WIDTH = 0.002;
+
+struct PSRainIn
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;     // x: across, -1 .. 1; y: tail 0 .. head 1
+    float alpha : TEXCOORD1;
+    float3 color : TEXCOORD2;
+};
+
+float3 hash3(uint i)
+{
+    uint a = pcg(i);
+    uint b = pcg(a ^ 0x68bc21ebu);
+    uint c = pcg(b ^ 0x02e5be93u);
+    return float3(a >> 8, b >> 8, c >> 8) * (1.0 / 16777216.0);
+}
+
+PSRainIn vs_rain(uint corner : SV_VertexID, uint drop : SV_InstanceID)
+{
+    PSRainIn o;
+    const float2 corners[6] = { float2(-1, 0), float2(1, 0), float2(1, 1), float2(-1, 0), float2(1, 1), float2(-1, 1) };
+    float2 k = corners[corner % 6];
+    float box = rain_box.w;
+    float3 h = hash3(drop);
+    float3 head = (frac(h + rain_box.xyz / box + 0.5) - 0.5) * box;
+    float3 v_rel = float3(0.0, 0.0, -RAIN_FALL) - motion.xyz;
+    float3 tail = head - v_rel * RAIN_SHUTTER;
+    float3 mid = 0.5 * (head + tail);
+    float dist = max(length(mid), 1e-3);
+    float3 along = head - tail;
+    float3 across = cross(along, mid / dist);
+    across = dot(across, across) > 1e-10 ? normalize(across) : float3(1.0, 0.0, 0.0);
+    // One pixel at this distance [m]: the view's vertical scale.
+    float pixel = 2.0 * dist / (base.w * length(view_proj[1].xyz));
+    float width = max(RAIN_DROP_WIDTH, pixel);
+    float3 p = lerp(tail, head, k.y) + across * (k.x * 0.5 * width);
+    o.pos = mul(view_proj, float4(p, 1.0));
+    o.uv = k;
+    // Faint (a drop is a lens, not a wall), fading at the box's edges and
+    // close to the eye.
+    float edge = 1.0 - smoothstep(0.35 * box, 0.5 * box, max(abs(head.x), max(abs(head.y), abs(head.z))));
+    float near_fade = saturate((dist - 0.3) / 0.7);
+    o.alpha = 0.3 * RAIN_DROP_WIDTH / width * edge * near_fade;
+    float glint = pow(saturate(dot(normalize(mid), sun_dir.xyz)), 8.0) * cloud_shadow(mid);
+    o.color = sky_diffuse(float3(0.0, 0.0, 1.0)) * 1.3 + sun_light.rgb * glint * 0.02;
+    return o;
+}
+
+float4 ps_rain(PSRainIn i) : SV_Target
+{
+    float profile = 1.0 - abs(i.uv.x);
+    return float4(i.color, saturate(i.alpha * profile * 2.0));
+}
+
 // Auto exposure (exposure.rs): one cell of a 64 x 64 grid over the window
 // (`base.zw`: its size): the mean log2 luminance of 4 x 4 samples in it
 // (sample 0 of each pixel, before exposure) and how much it counts, most
@@ -1044,21 +1422,6 @@ float2 ps_luminance(float4 pos : SV_Position) : SV_Target
     return float2(sum / 16.0, exp(-0.5 * dot(d, d)));
 }
 
-// Two independent uniform numbers in 0 .. 1 for pixel p (PCG hashes).
-uint pcg(uint v)
-{
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float2 hash2(uint2 p)
-{
-    uint a = pcg(p.x + pcg(p.y));
-    uint b = pcg(a ^ 0x9e3779b9u);
-    return float2(a >> 8, b >> 8) * (1.0 / 16777216.0);
-}
-
 // ACES filmic tone curve (Stephen Hill's fit of the RRT and sRGB ODT).
 float3 tonemap(float3 c)
 {
@@ -1073,6 +1436,68 @@ float3 tonemap(float3 c)
 float3 linear_to_srgb(float3 c)
 {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+// Drops of rain on the helmet's visor (effects.rs): a few centimetres from
+// the eye they are far out of focus, so each is a blurred lens over the
+// scene, showing it upside down and smaller, darker at its rim. Screen
+// cells of 1/18 of the window's height each hold a drop now and then (a
+// pixel looks for one in its cell and the eight round it): more in heavier
+// rain; standing still they sit for seconds, at speed the air blows them
+// up and out across the visor, stretched, and they come and go quickly.
+// `c` is the tone-mapped colour here.
+float3 visor_drops(float2 px, float3 c)
+{
+    const float CELLS = 18.0;
+    float h = base.w;
+    float blow = saturate(motion.w / 30.0);
+    float rate = lerp(0.25, 2.5, blow);
+    float cover = saturate(weather.y * 1.4) * lerp(0.55, 0.3, blow);
+    // At speed the drops run up and out from the middle.
+    float2 run = normalize((px - 0.5 * base.zw) / h + float2(0.0, -0.6));
+    float2 q = px / h * CELLS;
+    float2 home = floor(q);
+    [loop] for (int n = 0; n < 9; ++n)
+    {
+        float2 cell = home + float2(n % 3 - 1, n / 3 - 1);
+        uint2 ci = uint2(int2(cell) + 4096);
+        float2 h0 = hash2(ci);
+        float t = weather.z * rate * (0.7 + 0.6 * h0.y) + h0.x * 13.0;
+        float gen = floor(t);
+        float age = t - gen;
+        float2 h1 = hash2(ci + uint2((uint)gen * 7919u, 17u));
+        if (h1.x > cover)
+            continue;
+        float2 h2 = hash2(ci + uint2((uint)gen * 104729u, 29u));
+        float r = lerp(0.12, 0.3, h1.y * h1.y);
+        float2 d = q - (cell + 0.3 + 0.4 * h2 - run * (blow * age * 0.3));
+        // Blown drops stretch along their run.
+        float2 e = float2(dot(d, run) / (1.0 + 1.5 * blow), dot(d, float2(-run.y, run.x))) / r;
+        float dd = dot(e, e);
+        if (dd >= 1.0)
+            continue;
+        // Life: in fast, out slowly (evaporating or blown away).
+        float life = saturate(age / 0.08) * saturate((1.0 - age) / 0.4);
+        // The lens: what is behind, upside down and smaller, blurred (out
+        // of focus) by four taps round that point; a little darker towards
+        // its rim, a soft glint of the sky above in its top, and a soft
+        // edge (out of focus too).
+        float r_px = r * h / CELLS;
+        float2 seen = px - e * (0.8 * r_px);
+        float3 lens = 0.0;
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float a = (k + 0.5) * 0.5 * PI + h2.x;
+            float2 tap = clamp(seen + float2(cos(a), sin(a)) * (0.5 * r_px), float2(0.5, 0.5), base.zw - 0.5);
+            lens += tonemap(LOAD_HDR(int2(tap), 0).rgb * flags.w);
+        }
+        float rd = sqrt(dd);
+        lens *= 0.25 * lerp(1.0, 0.8, smoothstep(0.6, 1.0, rd));
+        lens += 0.06 * (1.0 - smoothstep(0.0, 0.45, length(e - float2(-0.3, -0.4))));
+        float edge = 1.0 - smoothstep(0.65, 1.0, rd);
+        return lerp(c, lens, life * edge * 0.85);
+    }
+    return c;
 }
 
 // Composite: ambient occlusion (upsampled with a 4x4 blur of the
@@ -1112,7 +1537,10 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
         float4 h = LOAD_HDR(p, s);
         c += tonemap(h.rgb * (1.0 - h.a * (1.0 - ao)) * flags.w);
     }
-    c = linear_to_srgb(c / MSAA_SAMPLES);
+    c /= MSAA_SAMPLES;
+    [branch] if (weather.w > 0.5 && weather.y > 0.0)
+        c = visor_drops(pos.xy, c);
+    c = linear_to_srgb(c);
     // Dither: triangular noise of +-1 step (two uniform numbers summed).
     // Uniform noise of +-half a step left values on a whole step clean and
     // the rest noisy, and a slow gradient (the glow round the sun) showed

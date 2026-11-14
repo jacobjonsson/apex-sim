@@ -51,6 +51,11 @@
 //!                        overrides [display.sky]; default 0.25
 //!          --visibility KM   how far the haze lets you see [km],
 //!                        overrides [display.sky]; default 30
+//!          --rain R      rain falling, 0 (none) .. 1 (heavy), overrides
+//!                        [display.sky]; default 0. Drawn only (streaks,
+//!                        rings in the puddles, drops on the visor in the
+//!                        cockpit): grip comes from --wet. It brings cloud
+//!                        (at least 85 %) and shortens the visibility
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (from 40 % of the run) and chase view (at 90 %),
@@ -61,7 +66,8 @@
 //!                        steered; the cockpit with the steering wheel
 //!                        turned left and right, and posed at +-90 and
 //!                        180 deg (20-24 %); the car from the sun's side
-//!                        with its shadow beyond it (45 %); on a track,
+//!                        with its shadow beyond it (45 %); the left
+//!                        mirror from the driver's eye (35 %); on a track,
 //!                        the scenery from its own cameras: the start
 //!                        lights from the grid (4.4 s in, four columns
 //!                        lit), the pits, a tight bend's barriers and the
@@ -80,7 +86,9 @@
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
 //!          --wet W       track wetness, 0 dry .. 1 fully wet (overrides
 //!                        `[surface] wetness` in the track file, default 0):
-//!                        grip falls by material, see apex_track::wet_blend
+//!                        grip falls by material, see apex_track::wet_blend;
+//!                        drawn darker and glossier, with puddles, spray and
+//!                        mist off the wheels
 //!          --no-auto-start   a stalled engine restarts only on the starter
 //!                        (S key or the wheel's starter button); default:
 //!                        it cranks by itself once the clutch is pressed
@@ -191,6 +199,8 @@ mod car_model;
 #[cfg(windows)]
 mod cockpit;
 #[cfg(windows)]
+mod effects;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod scenery;
@@ -219,6 +229,7 @@ mod app {
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
     use crate::car_model::{CarMeshes, CarModel};
     use crate::cockpit::CockpitMeshes;
+    use crate::effects::WheelEffects;
     use crate::scene::{self, CarShape, Snapshot};
     use crate::scenery::{SceneryMeshes, StartLights};
     use crate::surface;
@@ -227,7 +238,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
+    use apex_render::{Effects, Overlay, RenderOptions, Renderer, Scene, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -425,6 +436,9 @@ mod app {
         cloud_cover: f64,
         /// Meteorological visibility at the ground [km].
         visibility_km: f64,
+        /// Rain falling, 0 (none) .. 1 (heavy, ~15 mm/h): drawn only (the
+        /// track's grip follows its wetness). It brings cloud and haze.
+        rain: f64,
     }
 
     /// The year a `MM-DD` date is in (the sun's path barely changes from
@@ -442,6 +456,7 @@ mod app {
                 sun_bearing_deg: None,
                 cloud_cover: s.cloud_cover,
                 visibility_km: s.visibility / 1000.0,
+                rain: 0.0,
             }
         }
     }
@@ -480,6 +495,9 @@ mod app {
             if !(0.5..=500.0).contains(&self.visibility_km) {
                 return Err(format!("[display.sky] visibility_km {}: expected 0.5 .. 500", self.visibility_km).into());
             }
+            if !(0.0..=1.0).contains(&self.rain) {
+                return Err(format!("[display.sky] rain {}: expected 0 .. 1", self.rain).into());
+            }
             let (elevation, bearing, from) = match (self.sun_elevation_deg, self.sun_bearing_deg) {
                 (Some(e), Some(b)) => {
                     if !(-10.0..=90.0).contains(&e) {
@@ -508,13 +526,21 @@ mod app {
                 }
                 _ => return Err("[display.sky] set both sun_elevation_deg and sun_bearing_deg, or neither".into()),
             };
+            // Rain falls from a sky at least 85 % clouded (overcast in
+            // heavy rain), and it shortens the visibility: ~9 km in light
+            // rain, 3 km in heavy.
+            let (cloud_cover, visibility_km) = if self.rain > 0.0 {
+                (self.cloud_cover.max(0.85 + 0.15 * self.rain), self.visibility_km.min(40.0 / (1.0 + 12.0 * self.rain)))
+            } else {
+                (self.cloud_cover, self.visibility_km)
+            };
             let settings = SkySettings {
                 sun_elevation: elevation,
                 // The track's frame: true bearings turned by where true
                 // north is in it.
                 sun_bearing: bearing + place.true_north_deg.to_radians(),
-                cloud_cover: self.cloud_cover,
-                visibility: self.visibility_km * 1000.0,
+                cloud_cover,
+                visibility: visibility_km * 1000.0,
             };
             Ok((settings, from))
         }
@@ -583,6 +609,7 @@ mod app {
         sun: Option<(f64, f64)>,
         clouds: Option<f64>,
         visibility: Option<f64>,
+        rain: Option<f64>,
         size: Option<(u32, u32)>,
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
@@ -640,6 +667,9 @@ mod app {
         /// One of the scenery's cameras (`SceneryMeshes::cameras`), by
         /// file name; skipped on a track without that view.
         Scenery(&'static str),
+        /// The driver's eye looking at the left mirror, zoomed in to this
+        /// vertical field of view [rad].
+        Mirror(f64),
     }
 
     impl ShotView {
@@ -657,7 +687,27 @@ mod app {
                 }
                 // Resolved by the render loop, which has the scenery.
                 ShotView::Scenery(_) => None,
+                ShotView::Mirror(zoom) => {
+                    let eye = shape.cockpit_camera(s, fov).position;
+                    let (face, ..) = crate::car_model::mirror_frame(1.0);
+                    let look = s.pose().transform_point(face - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
+                    let heading = look.y.atan2(look.x);
+                    let pitch = -look.z.atan2(look.x.hypot(look.y));
+                    let orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading) * apex_core::math::Quat::from_axis_angle(Vec3::Y, pitch);
+                    Some(apex_render::Camera { position: eye, orientation, vertical_fov: zoom })
+                }
             }
+        }
+
+        /// Whether this view looks through the driver's visor.
+        fn visor(&self) -> bool {
+            matches!(self, ShotView::Cockpit | ShotView::CockpitPosed(_) | ShotView::Mirror(_))
+        }
+
+        /// Whether the camera rides with the car (rain streaks past it at
+        /// the car's speed).
+        fn moves_with_the_car(&self) -> bool {
+            !matches!(self, ShotView::Fixed(_) | ShotView::Scenery(_))
         }
     }
 
@@ -695,6 +745,9 @@ mod app {
             }
             if let Some(v) = self.visibility {
                 d.sky.visibility_km = v;
+            }
+            if let Some(r) = self.rain {
+                d.sky.rain = r;
             }
             if let Some(m) = self.msaa {
                 d.msaa_samples = m;
@@ -827,6 +880,7 @@ mod app {
                 "--time" => display.time = Some(it.next().ok_or("--time needs HH:MM")?.clone()),
                 "--clouds" => display.clouds = Some(it.next().ok_or("--clouds needs a cover 0..1")?.parse()?),
                 "--visibility" => display.visibility = Some(it.next().ok_or("--visibility needs km")?.parse()?),
+                "--rain" => display.rain = Some(it.next().ok_or("--rain needs an intensity 0..1")?.parse()?),
                 "--no-sound" => display.sound.enabled = false,
                 "--no-dash" => no_dash = true,
                 "--volume" => {
@@ -1872,6 +1926,9 @@ mod app {
                     // From the sun's side, a little round: the car's shadow
                     // on the track beyond it, and on itself.
                     (0.45, 0.50, 0.0, "preview_shadow.png", ShotView::SunOrbit { bearing: 0.5, distance: 5.0, height: 2.2, target: Vec3::new(-0.3, 0.0, -0.3) }),
+                    // The left mirror from the driver's eye, zoomed in: what
+                    // is behind the car, mirrored.
+                    (0.35, 0.35, 0.0, "preview_mirror.png", ShotView::Mirror(0.25)),
                 ];
                 for (at, until, min_steer, name, view) in views {
                     shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
@@ -2398,13 +2455,19 @@ mod app {
         if sky != renderer.sky().settings {
             renderer.set_sky(&sky)?;
         }
+        // The weather: the track's water (the physics' wetness; the proving
+        // ground's from --wet) and the rain.
+        let wetness = venue.track.as_ref().map_or(venue.wet.unwrap_or(0.0), |t| t.conditions().wetness);
+        let weather = Weather { wetness: wetness as f32, rain: display.sky.rain as f32 };
         println!(
-            "sky: sun {:.1} deg up at bearing {:.0} deg ({from}), {:.0} % cloud, {:.0} km visibility{}",
+            "sky: sun {:.1} deg up at bearing {:.0} deg ({from}), {:.0} % cloud, {:.0} km visibility{}; track {}, rain {:.2}",
             sky.sun_elevation.to_degrees(),
             (sky.sun_bearing.to_degrees() - place.true_north_deg).rem_euclid(360.0),
             100.0 * sky.cloud_cover,
             sky.visibility / 1000.0,
-            if sky.sun_elevation < 0.0 { "; the sun is down (night is not modelled: the sky goes dark)" } else { "" }
+            if sky.sun_elevation < 0.0 { "; the sun is down (night is not modelled: the sky goes dark)" } else { "" },
+            if wetness > 0.0 { format!("wetness {wetness:.2}") } else { "dry".into() },
+            display.sky.rain
         );
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
@@ -2491,7 +2554,9 @@ mod app {
             None
         };
         let shape = CarShape::new(&venue.def);
-        let car = CarMeshes::new(&mut renderer, CarModel::new(&venue.def))?;
+        let model = CarModel::new(&venue.def);
+        let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]]);
+        let car = CarMeshes::new(&mut renderer, model)?;
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
         let mut meshes = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
@@ -2501,6 +2566,10 @@ mod app {
         let mut taken = vec![false; shots.len()];
         let mut pending_shot: Option<&Shot> = None;
         let mut photon = PhotonMeter::default();
+        // How long a frame is seen [s], for the spokes' blur: the time
+        // between frames, smoothed.
+        let mut shutter = 1.0 / 240.0;
+        let mut last_frame: Option<Instant> = None;
 
         profile::thread_name("render");
         'frames: loop {
@@ -2561,6 +2630,11 @@ mod app {
                 marks.update(track, &snap.wheels, &mut new_marks);
                 renderer.add_decals(&new_marks);
             }
+            wheel_effects.update(venue.track.as_deref(), wetness, &snap);
+            let now = Instant::now();
+            if let Some(t) = last_frame.replace(now) {
+                shutter += 0.1 * ((now - t).as_secs_f64().clamp(1.0 / 480.0, 1.0 / 30.0) - shutter);
+            }
             let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
             meshes.clear();
             if let Some(t) = &test_scene {
@@ -2571,7 +2645,8 @@ mod app {
                 let lights = if demo_lights { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
                 sc.light_instances(*lamp, lights, &mut meshes);
             }
-            car.instances(&snap, &mut meshes);
+            car.instances(&snap, shutter, &mut meshes);
+            let mirrors = car.mirrors(&snap);
             let cockpit_from = meshes.len();
             cockpit.instances(&snap, &mut meshes);
             let (w, h) = renderer.size();
@@ -2615,6 +2690,11 @@ mod app {
                 meshes.truncate(cockpit_from);
                 cockpit.instances(&Snapshot { steering_wheel_angle: angle, ..snap }, &mut meshes);
             }
+            // The view: through the visor in the cockpit, riding with the car
+            // unless a fixed camera took over.
+            let view = pending_shot.map(|s| s.view);
+            let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));
+            let moving = view.is_none_or(|v| v.moves_with_the_car());
             profile_scope!("render submit");
             renderer.render(&Scene {
                 camera,
@@ -2625,6 +2705,14 @@ mod app {
                 overlay: &overlay,
                 // The finest shadow cascade follows the car.
                 shadow_focus: Some(snap.position),
+                effects: Effects {
+                    weather,
+                    time: snap.time,
+                    camera_velocity: if moving { snap.velocity } else { Vec3::ZERO },
+                    visor,
+                    particles: wheel_effects.particles(),
+                    mirrors: &mirrors,
+                },
             })?;
             // A screenshot frame is copied, not shown (APE-95): no photon.
             if pending_shot.is_none() {
@@ -2667,9 +2755,12 @@ mod app {
         sound::print_stats(audio.as_ref());
         if let Some(g) = renderer.gpu_times() {
             println!(
-                "gpu: {:.3} ms per frame: shadows {:.3}, scene {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
-                g.frame_ms, g.shadow_ms, g.scene_ms, g.ao_ms, g.post_ms, g.frames
+                "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
+                g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, g.frames
             );
+        }
+        if wheel_effects.peak() > 0 {
+            println!("particles: at most {} alive at once", wheel_effects.peak());
         }
         match renderer.auto_exposure() {
             Some(a) => match (a.mean_key(), a.range()) {
@@ -3149,6 +3240,16 @@ mod app {
             assert_eq!((timed.sky.time.as_str(), timed.sky.sun_elevation_deg), ("09:30", None));
             let placed = DisplayArgs { sun: Some((10.0, 250.0)), ..DisplayArgs::default() }.apply(DisplayConfig::default());
             assert_eq!((placed.sky.sun_elevation_deg, placed.sky.sun_bearing_deg), (Some(10.0), Some(250.0)));
+            // Rain clouds the sky over and shortens the view; dry, the
+            // config's sky stands.
+            let rainy = DisplayArgs { rain: Some(1.0), ..DisplayArgs::default() }.apply(DisplayConfig::default());
+            let (wet, _) = rainy.sky.settings(&brands).unwrap();
+            assert!(wet.cloud_cover >= 0.999 && wet.visibility <= 3500.0, "{wet:?}");
+            let light = SkyConfig { rain: 0.2, ..SkyConfig::default() }.settings(&brands).unwrap().0;
+            assert!(light.cloud_cover >= 0.88 && light.visibility < 12_000.0 && light.visibility > 8_000.0, "{light:?}");
+            let dry = SkyConfig::default().settings(&brands).unwrap().0;
+            assert_eq!((dry.cloud_cover, dry.visibility), (0.25, 30_000.0));
+            assert!(SkyConfig { rain: 1.5, ..SkyConfig::default() }.settings(&brands).is_err());
         }
 
         fn venue(tires: TireStart) -> Venue {

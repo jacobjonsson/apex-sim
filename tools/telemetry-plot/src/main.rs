@@ -257,12 +257,12 @@ fn windowed(args: &Args) -> AnyResult<()> {
             w as f32,
             h as f32,
         );
-        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
+        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })?;
     }
     if let Some(path) = &args.shot {
         // One more frame, read back.
         renderer.request_screenshot();
-        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
+        renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })?;
         let mut tries = 0;
         let img = loop {
             if let Some(img) = renderer.take_screenshot()? {
@@ -272,7 +272,7 @@ fn windowed(args: &Args) -> AnyResult<()> {
             if tries > 10 {
                 return Err("screenshot did not arrive".into());
             }
-            renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None })?;
+            renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })?;
         };
         std::fs::write(path, encode_png(img.width, img.height, &img.rgba))?;
         println!("screenshot: {} ({}x{})", path.display(), img.width, img.height);

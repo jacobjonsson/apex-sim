@@ -10,6 +10,9 @@
 //! get procedural detail ([`texture`], picked by [`Material::detail`]), the
 //! rubber a track map lays along them ([`TrackMap`]), the shape of the
 //! ground from a ground map ([`GroundMap`]) and skid marks ([`Decal`]).
+//! [`effects`] adds the weather (a wet track, rain, drops on the visor),
+//! [`particles`] (spray, mist, dust, grass, tire smoke), rear-view mirrors
+//! and the blur of turning spokes.
 //!
 //! Design choices that matter for a sim:
 //! - **Low latency:** flip-model swapchain with a frame-latency waitable
@@ -28,7 +31,9 @@
 mod d3d12;
 #[cfg(windows)]
 pub use d3d12::{GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Screenshot};
+pub mod effects;
 pub mod mesh;
+pub mod particles;
 mod overlay;
 pub mod atmosphere;
 pub mod exposure;
@@ -37,7 +42,9 @@ pub mod sun;
 pub mod sky;
 mod png;
 pub mod texture;
+pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;
+pub use particles::{Particle, ParticleKind, ParticleSystem};
 pub use overlay::{Overlay, OverlayRect};
 pub use png::encode_png;
 
@@ -86,6 +93,8 @@ pub struct Material {
     pub emissive: [f32; 3],
     /// Procedural surface detail, mapped from above in world space.
     pub detail: Detail,
+    /// What some kinds of detail need (see each [`Detail`]); zero else.
+    pub detail_params: [f32; 3],
 }
 
 /// Procedural detail a surface is shaded with ([`texture`]): albedo,
@@ -121,6 +130,18 @@ pub enum Detail {
     /// coverage filtered to the pixel, denser at a grazing angle). Static
     /// meshes only; they cast no shadow.
     Fence,
+    /// A turning wheel's spokes as a blur: a disc in the spokes' plane
+    /// whose vertex uv are its own coordinates [m] (x, z of the wheel,
+    /// turning with it), covered as much as the spokes cover each point
+    /// while they turn through `detail_params` = [the angle swept in a
+    /// frame (rad), spoke count, spoke half width (m)]
+    /// ([`effects::spoke_coverage`]); blended after the opaque scene,
+    /// casting no shadow. Dynamic meshes only.
+    Spokes,
+    /// Mirror glass: shows the image of [`Effects::mirrors`] entry
+    /// `detail_params[0]`, by the vertex uv (0..1 left to right and bottom
+    /// to top as the driver sees the glass).
+    Mirror,
 }
 
 impl Material {
@@ -131,7 +152,7 @@ impl Material {
 
     /// A dielectric of the given roughness: plastic, rubber, satin paint.
     pub const fn glossy(base_color: [f32; 3], roughness: f32) -> Self {
-        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3], detail: Detail::None }
+        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3], detail: Detail::None, detail_params: [0.0; 3] }
     }
 
     /// The same with procedural surface detail.
@@ -152,6 +173,17 @@ impl Material {
     /// Self-lit (a lamp): `color` is emitted from a dark glossy body.
     pub const fn emissive(color: [f32; 3]) -> Self {
         Self { emissive: color, ..Self::glossy([0.02; 3], 0.4) }
+    }
+
+    /// This material's spokes blurred over `swept` [rad] (see
+    /// [`Detail::Spokes`]).
+    pub const fn spokes(self, swept: f32, count: u32, half_width: f32) -> Self {
+        Self { detail: Detail::Spokes, detail_params: [swept, count as f32, half_width], ..self }
+    }
+
+    /// Glass showing mirror image `index` (see [`Detail::Mirror`]).
+    pub const fn mirror(index: u32) -> Self {
+        Self { detail: Detail::Mirror, detail_params: [index as f32, 0.0, 0.0], ..Self::glossy([1.0; 3], 0.05) }
     }
 }
 
@@ -298,6 +330,8 @@ pub struct Scene<'a> {
     /// cascade covers [`shadow::CASCADE_RADII`]`[0]` around it. None: the
     /// camera position.
     pub shadow_focus: Option<Vec3>,
+    /// Weather, particles, mirrors ([`Effects::default`]: none).
+    pub effects: Effects<'a>,
 }
 
 /// The lit area of a physical screen, in the camera frame (x forward, y
@@ -515,6 +549,12 @@ fn view_projection(cam: &Camera, aspect: f64) -> Mat4 {
 /// area, reverse-Z with an infinite far plane. Depth is measured along the
 /// screen's normal, so each screen's near plane is parallel to it.
 fn screen_projection(cam: &Camera, screen: &ScreenRect) -> Mat4 {
+    screen_projection_near(cam, screen, NEAR)
+}
+
+/// The same with the near plane `near` [m] from the eye along the
+/// screen's normal (a mirror's image starts at its glass).
+pub(crate) fn screen_projection_near(cam: &Camera, screen: &ScreenRect, near: f64) -> Mat4 {
     let q = cam.orientation;
     let d = screen.eye_distance();
     let (cr, cu) = (screen.right.dot(screen.center), screen.up.dot(screen.center));
@@ -526,9 +566,20 @@ fn screen_projection(cam: &Camera, screen: &ScreenRect) -> Mat4 {
     [
         x.x as f32, x.y as f32, x.z as f32, 0.0,
         y.x as f32, y.y as f32, y.z as f32, 0.0,
-        0.0, 0.0, 0.0, NEAR as f32,
+        0.0, 0.0, 0.0, near as f32,
         f.x as f32, f.y as f32, f.z as f32, 0.0,
     ]
+}
+
+/// `m` times the point `p` (w = 1).
+#[cfg(test)]
+pub(crate) fn apply_matrix(m: &Mat4, p: [f64; 3]) -> [f64; 4] {
+    let v = [p[0], p[1], p[2], 1.0];
+    let mut o = [0.0; 4];
+    for (i, oi) in o.iter_mut().enumerate() {
+        *oi = (0..4).map(|j| f64::from(m[i * 4 + j]) * v[j]).sum();
+    }
+    o
 }
 
 /// Inverse of a matrix (Gauss-Jordan in f64); the identity if it is
@@ -924,7 +975,16 @@ mod tests {
         let overlay = Overlay::default();
         let screens = rig().screens(1.0);
         let cam = Camera { position: Vec3::ZERO, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
-        let scene = Scene { camera: cam, boxes: &[], meshes: &[], paved_ground: false, screens: &screens, overlay: &overlay, shadow_focus: None };
+        let scene = Scene {
+            camera: cam,
+            boxes: &[],
+            meshes: &[],
+            paved_ground: false,
+            screens: &screens,
+            overlay: &overlay,
+            shadow_focus: None,
+            effects: Effects::default(),
+        };
         let v = views(&scene, 5761, 1080);
         assert_eq!(v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(0, 1920), (1920, 1920), (3840, 1921)]);
         let single = Scene { screens: &[], ..scene };

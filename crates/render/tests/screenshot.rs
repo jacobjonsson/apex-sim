@@ -18,6 +18,7 @@ fn scene(overlay: &Overlay) -> Scene<'_> {
         screens: &[],
         overlay,
         shadow_focus: None,
+        effects: Default::default(),
     }
 }
 
