@@ -1353,6 +1353,7 @@ mod app {
             shot_prefix: String::new(),
             wheel: None,
             test_library: false,
+            textures: display.textures.clone(),
         })
     }
 

@@ -17,6 +17,12 @@
 //! (`Renderer::clear_track`), adds the packed meshes and points the maps
 //! and the sky at their textures (uploaded on the worker too: no upload
 //! and no wait on the render thread, APE-137).
+//!
+//! The ground is shaded with the photo-scanned texture sets when they are
+//! there, as driving does (`textures.rs`, `--textures DIR|none`): decoded
+//! on a thread while the renderer starts and the first backdrop is built,
+//! and set before the first frame; without them, the procedural textures
+//! (APE-150).
 
 use crate::car_model::{CarMeshes, CarModel, PreparedCar};
 use crate::menu::draw::{self, Extras, Region};
@@ -70,6 +76,9 @@ pub struct FrontEnd {
     /// Long lists made from the library (`test_library`), for
     /// `menu-preview` to page through and change car on.
     pub test_library: bool,
+    /// Where the photo-scanned texture sets are (`textures.rs`; None:
+    /// `data/raw/textures`); "none": the procedural textures.
+    pub textures: Option<String>,
 }
 
 impl std::fmt::Debug for FrontEnd {
@@ -334,6 +343,18 @@ impl Backdrop {
 /// Run the front end until Drive (the selection), Quit or the window
 /// closes (None).
 pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
+    let startup = Startup::new();
+    // The photo-scanned texture sets (when there are any), decoded and
+    // mipped on a thread while the window and the renderer start and the
+    // first backdrop is built, as driving does (APE-93); loaded once per
+    // process, so driving afterwards takes them as they are (APE-150).
+    let mut textures = match fe.textures.as_deref() {
+        Some("none") => None,
+        root => {
+            let root = root.map(PathBuf::from);
+            Some(std::thread::Builder::new().name("texture sets".into()).spawn(move || crate::textures::surface_textures(root.as_deref()))?)
+        }
+    };
     let mut tracks = crate::menu::TrackInfo::library(&fe.data)?;
     let mut cars = crate::menu::CarInfo::all(&fe.data)?;
     if fe.test_library {
@@ -361,9 +382,14 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     // while it starts.
     let (w, h) = window.client_size();
     let mut renderer = Renderer::new(window.hwnd(), w, h, &fe.options)?;
+    let mut startup = Some(startup.renderer_made());
     let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
     let mut backdrop: Option<Backdrop> = None;
     let mut job: Option<Job> = None;
+    // The first backdrop, built, while the texture sets are still being
+    // decoded: it waits for them, so the ground never shows procedural
+    // first and then changes.
+    let mut waiting: Option<Build> = None;
     // The choice the backdrop is to follow, and since when.
     let mut chosen = (menu.track, menu.car);
     let mut chosen_at = Instant::now();
@@ -462,7 +488,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
             chosen_at = Instant::now();
         }
         let shown = backdrop.as_ref().map(|b| b.key);
-        if job.is_none() && shown != Some(want) && (shown.is_none() || chosen_at.elapsed().as_secs_f64() >= SETTLE_CHOICE) {
+        if job.is_none() && waiting.is_none() && shown != Some(want) && (shown.is_none() || chosen_at.elapsed().as_secs_f64() >= SETTLE_CHOICE) {
             let b = backdrop.as_ref();
             job = Some(Build::spawn(Request {
                 data: fe.data.clone(),
@@ -475,13 +501,44 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 packer: renderer.packer(),
             })?);
         }
-        let finished = match job.as_ref().map(|j| j.rx.try_recv()) {
+        let mut finished = match job.as_ref().map(|j| j.rx.try_recv()) {
             Some(Ok(result)) => Some(result?),
             Some(Err(TryRecvError::Disconnected)) => return Err("the backdrop's worker stopped".into()),
             Some(Err(TryRecvError::Empty)) | None => None,
         };
-        if let Some(build) = finished {
+        if finished.is_some() {
             job = None;
+        }
+        // The texture sets, once decoded, go in before the first backdrop
+        // shows: no frame has been drawn yet, so none waits for the
+        // upload, and track switches never touch them. The backdrop goes
+        // in on the next pass round the loop, not in the one with the
+        // upload.
+        let mut textures_set = false;
+        if textures.as_ref().is_some_and(|t| t.is_finished())
+            && let Some(t) = textures.take()
+        {
+            textures_set = true;
+            let set = Instant::now();
+            let scanned = t.join().map_err(|_| "loading the texture sets panicked")?;
+            if let Some(t) = scanned {
+                renderer.set_surface_textures(t)?;
+            }
+            if let Some(s) = startup.as_mut() {
+                s.textures_in(scanned.is_some(), set.elapsed());
+            }
+        }
+        if textures.is_some() || textures_set {
+            if let Some(b) = finished.take() {
+                if let Some(s) = startup.as_mut() {
+                    s.backdrop_built();
+                }
+                waiting = Some(b);
+            }
+        } else if finished.is_none() {
+            finished = waiting.take();
+        }
+        if let Some(build) = finished {
             // Chosen since it started: dropped, the newer choice is next.
             if build.key == want {
                 let switched = Instant::now();
@@ -489,6 +546,9 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 let new_car = backdrop.as_ref().is_none_or(|b| b.key.1 != build.key.1);
                 let (shown, steps) = Backdrop::apply(&mut renderer, backdrop.take(), build)?;
                 backdrop = Some(shown);
+                if let Some(s) = startup.as_mut() {
+                    s.backdrop_in(took);
+                }
                 hitch.switched(if new_track { "track" } else if new_car { "car" } else { "nothing" }, switched.elapsed());
                 let held = renderer.resources();
                 println!(
@@ -562,6 +622,9 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 mirrors: &mirrors,
             },
         })?;
+        if let Some(s) = startup.take() {
+            s.first_frame();
+        }
         if let Some(path) = pending_shot.take() {
             match renderer.take_screenshot()? {
                 Some(img) => {
@@ -571,6 +634,65 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 None => pending_shot = Some(path),
             }
         }
+    }
+}
+
+/// The front end's startup, timed to its first frame [s from `run`]: the
+/// window and renderer made, the texture sets in, the first backdrop in.
+struct Startup {
+    started: Instant,
+    renderer: f64,
+    /// When the first backdrop was built, if it then waited for the
+    /// texture sets.
+    built: Option<f64>,
+    /// When the texture sets were in (false: none, the procedural
+    /// textures), and how long setting them took.
+    textures: Option<(bool, f64, f64)>,
+    /// When the first backdrop was in, and how long its build took.
+    backdrop: Option<(f64, f64)>,
+}
+
+impl Startup {
+    fn new() -> Self {
+        Self { started: Instant::now(), renderer: 0.0, built: None, textures: None, backdrop: None }
+    }
+
+    fn at(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn renderer_made(mut self) -> Self {
+        self.renderer = self.at();
+        self
+    }
+
+    fn backdrop_built(&mut self) {
+        self.built.get_or_insert(self.at());
+    }
+
+    fn textures_in(&mut self, scanned: bool, set: Duration) {
+        self.textures = Some((scanned, self.at(), set.as_secs_f64()));
+    }
+
+    fn backdrop_in(&mut self, took: Duration) {
+        self.backdrop.get_or_insert((self.at(), took.as_secs_f64()));
+    }
+
+    fn first_frame(&self) {
+        let (at, took) = self.backdrop.unwrap_or_default();
+        let waited = |t: f64| self.built.map_or(0.0, |b| (t - b).max(0.0)) * 1e3;
+        let textures = match self.textures {
+            Some((true, t, set)) => format!(", texture sets in at {:.0} ms (set in {:.0} ms; the backdrop waited {:.0} ms for them)", t * 1e3, set * 1e3, waited(t)),
+            Some((false, t, _)) => format!(", no texture sets (procedural) by {:.0} ms (the backdrop waited {:.0} ms)", t * 1e3, waited(t)),
+            None => String::new(),
+        };
+        println!(
+            "menu: startup: window and renderer {:.0} ms{textures}, first backdrop in at {:.0} ms (built in {:.0} ms), first frame at {:.0} ms",
+            self.renderer * 1e3,
+            at * 1e3,
+            took * 1e3,
+            self.at() * 1e3
+        );
     }
 }
 
