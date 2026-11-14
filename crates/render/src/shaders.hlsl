@@ -1542,17 +1542,28 @@ void ps_leaves_shadow(PSLeafIn i)
 // clump would hardly show (towards the rim) the noise is skipped.
 // `footprint`: the pixel's width [m], to fade out clumps under a pixel;
 // `clumps`: how dense they are there, 0..1.
+// Looked down on (APE-152), the eye sees a crown's top: the twigs spread
+// out and up there, a shell of them seen across rather than end on, and
+// the crown's rim is its widest, flattest reaches. So the cloud is denser
+// the steeper the eye looks down (1 + `HAZE_DOWN` times as dense from 24
+// degrees down) and thins out less towards the rim. Looked at level or
+// from below, as from the track, it keeps its density: against the sky
+// the rim must stay thin. From above, a wood of them reads as a mat of
+// twigs, not trunks with wisps round them. Needles are dense enough as
+// they are: thickened, a pine's rim showed the lump's facets.
 // The optical depth straight through the middle of a bare crown and of a
 // pine's.
 static const float HAZE_TWIGS = 1.0;
 static const float HAZE_NEEDLES = 5.0;
+static const float HAZE_DOWN = 3.0;
 
 float haze_cover(float3 ng, float3 v, float3 p, float footprint, bool needles, float coarse, out float clumps)
 {
     float chord = saturate(dot(ng, v));
-    float thin = chord * sqrt(chord) * smoothstep(0.0, 0.3, chord);
+    float down = needles ? 0.0 : saturate(2.5 * v.z);
+    float thin = pow(max(chord, 1e-4), lerp(1.5, 1.0, down)) * smoothstep(0.0, lerp(0.3, 0.15, down), chord);
     // The optical depth through the densest clump.
-    float most = (needles ? HAZE_NEEDLES : HAZE_TWIGS) * thin * 2.0;
+    float most = (needles ? HAZE_NEEDLES : HAZE_TWIGS) * thin * 2.0 * (1.0 + HAZE_DOWN * down);
     clumps = 0.5;
     float depth = 0.0;
     [branch] if (most > 0.03)
@@ -1566,6 +1577,34 @@ float haze_cover(float3 ng, float3 v, float3 p, float footprint, bool needles, f
         depth = most * clumps;
     }
     return 1.0 - exp(-depth);
+}
+
+// The samples of the pixel a haze's `cover` fills (APE-152): that share of
+// them, rounded with a dither and turned, as `coverage_mask`, but the
+// dither hashed from where the pixel lands on the crown, in cells of the
+// world under a pixel wide (a power of two metres, so a crown's cells only
+// change where its distance doubles). `coverage_mask`'s dither is the
+// pixel's own, the same for every crown: it showed as a fine regular
+// stipple round each one, and where crowns stood behind each other they
+// filled the same samples, so a wood was no denser than its densest crown.
+// Hashed in the world, the twigs read as grain, and crowns behind each
+// other fill the gaps the ones in front leave. `footprint`: the pixel's
+// width [m]. The cells repeat every 1000 m, as the camera's modulo does.
+uint haze_mask(float cover, float3 p, float footprint)
+{
+    float level = floor(log2(max(0.5 * footprint, 1.0 / 256.0)));
+    float cell = exp2(level);
+    float wrap = 1000.0 / cell;
+    float3 c = floor(p / cell);
+    c.xy -= wrap * floor(c.xy / wrap);
+    uint3 u = (uint3)(int3)c;
+    uint h = pcg(u.x + pcg(u.y + pcg(u.z + pcg((uint)(int)level + 64u))));
+    float dither = (h >> 8) * (1.0 / 16777216.0);
+    uint n = (uint)min(floor(cover * MSAA_SAMPLES + dither), (float)MSAA_SAMPLES);
+    uint all_samples = (1u << MSAA_SAMPLES) - 1u;
+    uint mask = (1u << n) - 1u;
+    uint turn = (h & 0xffu) % MSAA_SAMPLES;
+    return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
 }
 
 struct PSHazeIn
@@ -1620,7 +1659,7 @@ float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
     float clumps;
     float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y > 0.5, i.coarse, clumps);
-    coverage = coverage_mask(cover, i.pos.xy);
+    coverage = haze_mask(cover, p, footprint);
     if (coverage == 0)
         discard;
     // Denser clumps, more twigs in each other's shade.
