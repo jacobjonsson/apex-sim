@@ -35,6 +35,7 @@ use crate::sky::{
     CLOUD_SUN_PROBE, CLOUD_TAU, CloudMap, ENV_MIPS, ENV_SIZE, EnvMap, Rgb, SUN_ANGULAR_RADIUS, Sky, SkySettings, f16_bits,
 };
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
+use crate::pipeline_cache::{self, Pipelines};
 use crate::shader_cache;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part};
 use crate::{
@@ -1217,14 +1218,36 @@ impl Steps {
 }
 
 impl Renderer {
+    /// A renderer drawing into `hwnd`, lit by the default sky.
     pub fn new(hwnd: HWND, width: u32, height: u32, options: &RenderOptions) -> Result<Self> {
+        Self::with_sky(hwnd, width, height, options, &SkySettings::default())
+    }
+
+    /// `new`, lit by `sky` from the first frame: it is worked out and
+    /// uploaded while the renderer starts, instead of the default sky that
+    /// `set_sky` would replace at once.
+    pub fn with_sky(hwnd: HWND, width: u32, height: u32, options: &RenderOptions, sky: &SkySettings) -> Result<Self> {
         let (width, height) = (width.max(1), height.max(1));
         let mut steps = Steps::default();
-        // The CPU's share, alongside the device and the shaders: the default
-        // sky (its tables and the prefiltered environment, ~0.2 s) and the
-        // procedural surface textures and cloud map (~0.2 s).
+        // The CPU's share, alongside the device and the shaders: the sky
+        // (its tables and the prefiltered environment, ~0.2 s, then its
+        // textures uploaded as soon as there is a device to take them, ~20
+        // ms) and the procedural surface textures and cloud map (~0.2 s).
         let spawn_error = |e: std::io::Error| Error::new(HRESULT(-1), format!("no thread: {e}"));
-        let sky_thread = std::thread::Builder::new().name("sky".into()).spawn(|| PreparedSky::new(&SkySettings::default())).map_err(spawn_error)?;
+        let (packer_to_sky, packer_rx) = std::sync::mpsc::channel::<MeshPacker>();
+        let settings = *sky;
+        let sky_thread = std::thread::Builder::new()
+            .name("sky".into())
+            .spawn(move || {
+                let mut sky = PreparedSky::new(&settings);
+                // Without a packer (`new` failed first) or if the upload
+                // fails, `set_prepared_sky` uploads it.
+                if let Ok(packer) = packer_rx.recv() {
+                    let _ = sky.upload(&packer);
+                }
+                sky
+            })
+            .map_err(spawn_error)?;
         let textures_thread = std::thread::Builder::new()
             .name("surface textures".into())
             .spawn(|| {
@@ -1295,74 +1318,112 @@ impl Renderer {
             list.Close()?;
 
             let samples = supported_samples(&device, options.msaa_samples);
-            let root_signature = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
+            let (root_signature, root_bytes) = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
+            // The sky's textures go up on its own thread, through this.
+            let packer = MeshPacker::new(&device)?;
+            let _ = packer_to_sky.send(packer.clone());
             steps.step("root signature");
-            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, options.shader_cache.map(std::path::Path::new))?;
+            let cache = options.shader_cache.map(std::path::Path::new);
+            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, cache)?;
             steps.step(how);
             let shader = |name: &str| -> Result<&[u8]> {
                 shaders.get(name).map(Vec::as_slice).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled")))
             };
-            let vs = shader("vs_main")?;
-            let ps_lit = shader("ps_lit")?;
-            let pso = |vs: &[u8], ps: &[u8], layout: &[D3D12_INPUT_ELEMENT_DESC], kind: Pso| {
-                create_pso(&device, &root_signature, vs, ps, layout, kind)
-            };
-            let ps_ground = shader("ps_ground")?;
-            let vs_colored = shader("vs_colored")?;
-            let ps_fence = shader("ps_fence")?;
-            let (vs_decal, ps_decal) = (shader("vs_decal")?, shader("ps_decal")?);
-            let fullscreen = shader("vs_fullscreen")?;
-            let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: Blend::Opaque, cull: false };
-            let ps_sky = shader("ps_sky")?;
-            // The scene's pipelines at a sample count: the views' and the
-            // mirrors' (one sample; the shaders are the same).
-            let scene_psos = |samples: u32| -> Result<ScenePipelines> {
-                let opaque = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: Blend::Opaque, cull: true };
-                let blended = Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..opaque };
+            let pipeline_key = pipeline_cache::adapter_id(&adapter).map(|id| pipeline_cache::key(&id, &root_bytes, samples));
+            let pipelines = Pipelines::open(&device, cache.zip(pipeline_key).map(|(dir, _)| dir), pipeline_key.unwrap_or_default());
+            // Every pipeline, made side by side (APE-143): a driver that
+            // has not seen them compiles each (tens of ms apiece), unless
+            // `pipelines` has its blob from an earlier run.
+            let mut jobs: Vec<PipelineJob> = Vec::new();
+            {
+                let (pipelines, root) = (&pipelines, &root_signature);
+                let mut pso = |label: String, vs: &str, ps: &str, layout: fn() -> Vec<D3D12_INPUT_ELEMENT_DESC>, kind: Pso| -> Result<()> {
+                    let (vs, ps) = (shader(vs)?, shader(ps)?);
+                    jobs.push((label.clone(), Box::new(move || create_pso(pipelines, &label, root, vs, ps, &layout(), kind))));
+                    Ok(())
+                };
+                let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: Blend::Opaque, cull: false };
+                // The scene's pipelines at a sample count: the views' and the
+                // mirrors' (one sample; the shaders are the same).
+                for (set, samples) in [("view", samples), ("mirror", 1)] {
+                    let opaque = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: Blend::Opaque, cull: true };
+                    let blended = Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..opaque };
+                    let label = |name: &str| format!("{set} {name}");
+                    pso(label("boxes"), "vs_main", "ps_lit", || input_layout(false), opaque)?;
+                    pso(label("ground"), "vs_main", "ps_ground", || input_layout(false), opaque)?;
+                    pso(label("meshes"), "vs_colored", "ps_lit", || input_layout(true), opaque)?;
+                    pso(label("leaves"), "vs_leaves", "ps_leaves", || input_layout(true), Pso { cull: false, ..opaque })?;
+                    pso(label("crowns"), "vs_colored", "ps_crown", || input_layout(true), opaque)?;
+                    pso(label("fence"), "vs_colored", "ps_fence", || input_layout(true), blended)?;
+                    pso(label("sky"), "vs_fullscreen", "ps_sky", Vec::new, full(HDR_FORMAT, samples, DepthMode::Behind))?;
+                    pso(label("decals"), "vs_decal", "ps_decal", decal_layout, blended)?;
+                }
+                let effect = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Test, blend: Blend::Decal, cull: false };
+                pso("spokes".into(), "vs_colored", "ps_spokes", || input_layout(true), effect)?;
+                pso("particles".into(), "vs_particle", "ps_particle", particle_layout, effect)?;
+                pso("rain".into(), "vs_rain", "ps_rain", Vec::new, effect)?;
+                for (label, ps, format) in [
+                    ("ao", "ps_ao", AO_FORMAT),
+                    ("ao depth", "ps_ao_depth", AO_DEPTH_FORMAT),
+                    ("ao depth mip", "ps_ao_depth_mip", AO_DEPTH_FORMAT),
+                    ("ssr", "ps_ssr", SSR_FORMAT),
+                    ("ssr streak", "ps_ssr_streak", SSR_FORMAT),
+                    ("luminance", "ps_luminance", LUMINANCE_FORMAT),
+                    ("composite", "ps_composite", OUTPUT_FORMAT),
+                ] {
+                    pso(label.into(), "vs_fullscreen", ps, Vec::new, full(format, 1, DepthMode::None))?;
+                }
+                let overlay = Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) };
+                pso("overlay".into(), "vs_overlay", "ps_overlay", overlay_layout, overlay)?;
+                // Into the back buffer's sRGB view: each drop blends with the
+                // image behind it in linear light, as the composite's lerp did.
+                pso("visor".into(), "vs_visor_drop", "ps_visor_drop", Vec::new, overlay)?;
+                if options.shadows {
+                    let vs = shader("vs_shadow")?;
+                    jobs.push((
+                        "shadow".into(),
+                        Box::new(move || {
+                            let layout = [element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0)];
+                            create_shadow_pso(pipelines, "shadow", root, vs, None, &layout)
+                        }),
+                    ));
+                    let (vs, ps) = (shader("vs_leaves_shadow")?, shader("ps_leaves_shadow")?);
+                    jobs.push((
+                        "leaves shadow".into(),
+                        Box::new(move || create_shadow_pso(pipelines, "leaves shadow", root, vs, Some(ps), &input_layout(true))),
+                    ));
+                }
+            }
+            let mut made = make_pipelines(jobs)?;
+            let mut take = |label: &str| made.remove(label).ok_or_else(|| Error::new(HRESULT(-1), format!("pipeline {label} not made")));
+            let mut scene_psos = |set: &str| -> Result<ScenePipelines> {
+                let mut take = |name: &str| take(&format!("{set} {name}"));
                 Ok(ScenePipelines {
-                    boxes: pso(vs, ps_lit, &input_layout(false), opaque)?,
-                    ground: pso(vs, ps_ground, &input_layout(false), opaque)?,
-                    meshes: pso(vs_colored, ps_lit, &input_layout(true), opaque)?,
-                    leaves: pso(shader("vs_leaves")?, shader("ps_leaves")?, &input_layout(true), Pso { cull: false, ..opaque })?,
-                    crowns: pso(vs_colored, shader("ps_crown")?, &input_layout(true), opaque)?,
-                    fence: pso(vs_colored, ps_fence, &input_layout(true), blended)?,
-                    sky: pso(fullscreen, ps_sky, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?,
-                    decals: pso(vs_decal, ps_decal, &decal_layout(), blended)?,
+                    boxes: take("boxes")?,
+                    ground: take("ground")?,
+                    meshes: take("meshes")?,
+                    leaves: take("leaves")?,
+                    crowns: take("crowns")?,
+                    fence: take("fence")?,
+                    sky: take("sky")?,
+                    decals: take("decals")?,
                 })
             };
-            // The two sets side by side: a driver that has not seen these
-            // shaders yet compiles each pipeline (tens of ms apiece).
-            let (view_psos, mirror_psos) = std::thread::scope(|s| {
-                let mirror = s.spawn(|| scene_psos(1));
-                (scene_psos(samples), mirror.join())
-            });
-            let (view_psos, mirror_psos) = (view_psos?, mirror_psos.map_err(|_| Error::new(HRESULT(-1), "a pipeline thread panicked"))??);
-            let effect = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Test, blend: Blend::Decal, cull: false };
-            let spokes_pso = pso(vs_colored, shader("ps_spokes")?, &input_layout(true), effect)?;
-            let particle_pso = pso(shader("vs_particle")?, shader("ps_particle")?, &particle_layout(), effect)?;
-            let rain_pso = pso(shader("vs_rain")?, shader("ps_rain")?, &[], effect)?;
-            let ao_pso = pso(fullscreen, shader("ps_ao")?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
-            let ao_depth_pso = pso(fullscreen, shader("ps_ao_depth")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
-            let ao_depth_mip_pso = pso(fullscreen, shader("ps_ao_depth_mip")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
-            let ssr_pso = pso(fullscreen, shader("ps_ssr")?, &[], full(SSR_FORMAT, 1, DepthMode::None))?;
-            let ssr_streak_pso = pso(fullscreen, shader("ps_ssr_streak")?, &[], full(SSR_FORMAT, 1, DepthMode::None))?;
-            let luminance_pso = pso(fullscreen, shader("ps_luminance")?, &[], full(LUMINANCE_FORMAT, 1, DepthMode::None))?;
-            let composite_pso = pso(fullscreen, shader("ps_composite")?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
-            let overlay_pso = pso(
-                shader("vs_overlay")?,
-                shader("ps_overlay")?,
-                &overlay_layout(),
-                Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
-            )?;
-            // Into the back buffer's sRGB view: each drop blends with the
-            // image behind it in linear light, as the composite's lerp did.
-            let visor_pso = pso(
-                shader("vs_visor_drop")?,
-                shader("ps_visor_drop")?,
-                &[],
-                Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
-            )?;
-            steps.step("pipelines");
+            let (view_psos, mirror_psos) = (scene_psos("view")?, scene_psos("mirror")?);
+            let spokes_pso = take("spokes")?;
+            let particle_pso = take("particles")?;
+            let rain_pso = take("rain")?;
+            let ao_pso = take("ao")?;
+            let ao_depth_pso = take("ao depth")?;
+            let ao_depth_mip_pso = take("ao depth mip")?;
+            let ssr_pso = take("ssr")?;
+            let ssr_streak_pso = take("ssr streak")?;
+            let luminance_pso = take("luminance")?;
+            let composite_pso = take("composite")?;
+            let overlay_pso = take("overlay")?;
+            let visor_pso = take("visor")?;
+            let shadow_psos = if options.shadows { Some((take("shadow")?, take("leaves shadow")?)) } else { None };
+            steps.step(&pipelines.finish());
 
             let (vertices, indices) = geometry();
             let vertex_buffer = upload_buffer(&device, as_bytes(&vertices))?;
@@ -1503,11 +1564,7 @@ impl Renderer {
                 device.CreateShaderResourceView(&image, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_start.ptr + SRV_MIRROR * srv_size });
                 MirrorTargets { image, _depth: depth }
             };
-            let (shadow, shadow_stand_in) = if options.shadows {
-                let layout = [element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0)];
-                let pso = create_shadow_pso(&device, &root_signature, shader("vs_shadow")?, None, &layout)?;
-                let leaves_pso =
-                    create_shadow_pso(&device, &root_signature, shader("vs_leaves_shadow")?, Some(shader("ps_leaves_shadow")?), &input_layout(true))?;
+            let (shadow, shadow_stand_in) = if let Some((pso, leaves_pso)) = shadow_psos {
                 (Some(ShadowMap { texture: shadow_texture, pso, leaves_pso }), None)
             } else {
                 (None, Some(shadow_texture))
@@ -1515,7 +1572,7 @@ impl Renderer {
             let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
             let timer = create_timer(&device, &queue, options.count_scene_pixels).ok();
             steps.step("shadow, mirrors");
-            let PreparedSky { sky, env, .. } = sky_thread.join().map_err(|_| joined("sky"))?;
+            let prepared_sky = sky_thread.join().map_err(|_| joined("sky"))?;
             steps.step("sky (wait)");
             let textures = textures_thread.join().map_err(|_| joined("surface textures"))?;
             steps.step("surface textures (wait)");
@@ -1526,7 +1583,6 @@ impl Renderer {
                 ..Default::default()
             };
 
-            let packer = MeshPacker::new(&device)?;
             let stand_in_maps = [
                 packer.upload_texture(&map_desc(TRACK_MAP_FORMAT, 1, 1), &[&[0]], 1)?,
                 packer.upload_texture(&map_desc(GROUND_MAP_FORMAT, 1, 1), &[&[128, 128, 128, 255]], 4)?,
@@ -1568,8 +1624,8 @@ impl Renderer {
                 detail_distance: if options.detail_distance > 0.0 { options.detail_distance } else { 1.0 },
                 draw_counts: DrawCounts::default(),
                 metering: None,
-                atmosphere: AtmosphereConstants::new(&sky),
-                sky: sky.clone(),
+                atmosphere: AtmosphereConstants::new(&prepared_sky.sky),
+                sky: prepared_sky.sky.clone(),
                 _sky_view: None,
                 _aerial: None,
                 _clouds: None,
@@ -1621,8 +1677,9 @@ impl Renderer {
                 startup: String::new(),
             };
             steps.step("packer");
-            r.upload_sky(sky, &env)?;
-            steps.step("sky upload");
+            // Uploaded on the sky's thread already, unless that failed.
+            r.set_prepared_sky(prepared_sky)?;
+            steps.step("sky");
             r.upload_clouds()?;
             steps.step("clouds upload");
             if options.auto_exposure {
@@ -1877,14 +1934,6 @@ impl Renderer {
     /// Unit vector towards the sun (world, z up).
     pub fn sun(&self) -> Vec3 {
         self.sky.sun
-    }
-
-    /// Upload what the shaders need of `sky` (`SkyTextures`) and light
-    /// everything with it.
-    fn upload_sky(&mut self, sky: Sky, env: &EnvMap) -> Result<()> {
-        let gpu = SkyTextures::upload(&self.packer, &sky, env)?;
-        self.set_sky_textures(sky, env, gpu);
-        Ok(())
     }
 
     /// Point the descriptors at the sky's textures (the old ones kept until
@@ -3699,7 +3748,8 @@ fn create_scene_profiler(device: &ID3D12Device, count_pixels: bool) -> Result<Sc
 /// The shadow pass's pipeline: depth only (`ps` None), drawing back faces;
 /// or, with a pixel shader that cuts it (leaf cards), both faces.
 fn create_shadow_pso(
-    device: &ID3D12Device,
+    pipelines: &Pipelines,
+    label: &str,
     root: &ID3D12RootSignature,
     vs: &[u8],
     ps: Option<&[u8]>,
@@ -3739,7 +3789,7 @@ fn create_shadow_pso(
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        device.CreateGraphicsPipelineState(&desc)
+        pipelines.graphics(label, &desc)
     }
 }
 
@@ -3853,7 +3903,9 @@ fn draw_order(detail: Detail) -> u8 {
 /// (`anisotropy`x, trilinear at 1) wrapping one for the track's surface
 /// textures, the track map and the clouds (s2), and the same at most
 /// [`GROUND_ANISOTROPY`]x for the grass, soil and macro noise (s3).
-fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D12RootSignature> {
+/// Also returns the root signature as serialised (for the pipeline
+/// library's key).
+fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D12RootSignature, Vec<u8>)> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         NumDescriptors: SRV_COUNT,
@@ -3944,7 +3996,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
             return Err(Error::new(e.code(), errors.map(|b| blob_text(&b)).unwrap_or_default()));
         }
         let blob = blob.ok_or_else(Error::empty)?;
-        device.CreateRootSignature(0, blob_bytes(&blob))
+        Ok((device.CreateRootSignature(0, blob_bytes(&blob))?, blob_bytes(&blob).to_vec()))
     }
 }
 
@@ -4029,6 +4081,24 @@ fn load_or_compile(
     // A cache that cannot be written only costs the next start the compile.
     let how = if shader_cache::store(dir, key, &set).is_ok() { "shaders (compiled, cached)" } else { "shaders (compiled, cache not written)" };
     Ok((shaders, how))
+}
+
+/// A pipeline to make: its label, and what makes it.
+type PipelineJob<'a> = (String, Box<dyn FnOnce() -> Result<ID3D12PipelineState> + Send + 'a>);
+
+/// Make every pipeline of `jobs` at once, a thread each: a driver whose
+/// own cache misses takes tens of ms over each. By label.
+fn make_pipelines(jobs: Vec<PipelineJob>) -> Result<HashMap<String, ID3D12PipelineState>> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = jobs.into_iter().map(|(label, job)| (label, scope.spawn(job))).collect();
+        threads
+            .into_iter()
+            .map(|(label, thread)| {
+                let pso = thread.join().map_err(|_| Error::new(HRESULT(-1), "a pipeline thread panicked"))??;
+                Ok((label, pso))
+            })
+            .collect()
+    })
 }
 
 /// Compile `entries` at once, a thread each: the compiler parses the whole
@@ -4177,8 +4247,10 @@ struct Pso {
     cull: bool,
 }
 
+/// A pipeline (`label`: its own name in the pipeline library).
 fn create_pso(
-    device: &ID3D12Device,
+    pipelines: &Pipelines,
+    label: &str,
     root: &ID3D12RootSignature,
     vs: &[u8],
     ps: &[u8],
@@ -4249,7 +4321,7 @@ fn create_pso(
             ..Default::default()
         };
         desc.RTVFormats[0] = kind.rtv;
-        device.CreateGraphicsPipelineState(&desc)
+        pipelines.graphics(label, &desc)
     }
 }
 

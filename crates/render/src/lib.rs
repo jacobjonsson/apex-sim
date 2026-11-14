@@ -52,6 +52,8 @@ mod jpeg;
 mod upload;
 #[cfg(windows)]
 mod shader_cache;
+#[cfg(windows)]
+mod pipeline_cache;
 pub mod texture;
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;

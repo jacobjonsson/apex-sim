@@ -336,7 +336,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, PreparedSky, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
+    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -3302,11 +3302,11 @@ mod app {
         // Startup times [s]: the renderer, the track's surfaces uploaded,
         // the scenery built and uploaded, the car and cockpit.
         let startup = Instant::now();
-        // The track's sky is worked out while the renderer starts.
+        // The track's sky is worked out and uploaded while the renderer
+        // starts.
         let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
         let (sky, from) = display.sky.settings(&place)?;
-        let prepared_sky = (sky != SkySettings::default()).then(|| thread::spawn(move || PreparedSky::new(&sky)));
-        let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
+        let mut renderer = Renderer::with_sky(window.hwnd(), w, h, &options, &sky)?;
         let renderer_new = startup.elapsed().as_secs_f64();
         println!("startup: Renderer::new: {}", renderer.startup_steps());
         let (mut track_upload, mut scenery_build, mut scenery_upload) = (0.0, 0.0, 0.0);
@@ -3314,9 +3314,6 @@ mod app {
             && let Some(t) = crate::textures::surface_textures(args.textures.as_deref().map(Path::new))
         {
             renderer.set_surface_textures(t)?;
-        }
-        if let Some(prepared) = prepared_sky {
-            renderer.set_prepared_sky(prepared.join().map_err(|_| "the sky's thread panicked")?)?;
         }
         // The weather: the track's water (the physics' wetness; the proving
         // ground's from --wet) and the rain.
