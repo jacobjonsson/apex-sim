@@ -1426,7 +1426,10 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Foliage, Range::Mid, base, &mid);
     let whole = Crown { lobes: vec![Lobe { centre: hull.centre, radii: hull.radii * 0.9 }], ..crown.clone() };
     let cards = if bare {
-        Cards { count: 6, half: (0.4 * hull.radii.x).clamp(0.8, 2.5), out: 0.6, upper: false }
+        // No bigger than the crown's haze needs (APE-142: at 0.4 of the
+        // hull they reached a third past it, and the mid range's twig cards
+        // were two thirds of a January scene's leaf pixels).
+        Cards { count: 6, half: (0.32 * hull.radii.x).clamp(0.8, 2.0), out: 0.6, upper: false }
     } else {
         Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true }
     };
