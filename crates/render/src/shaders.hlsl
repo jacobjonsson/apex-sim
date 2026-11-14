@@ -888,7 +888,14 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
             turned.p = rotate345(f.p);
             turned.dx = rotate345(f.dx);
             turned.dy = rotate345(f.dy);
-            g = mix_texel(g, layer_at(LAYER_GRASS, turned, m.y, 0.2), far_weight);
+            // Its colour and roughness only: the near tile's normals and
+            // cavities stand for its own, which from 12 m out the pixel
+            // filters down to little, and the detail fetch they took (one
+            // or two more per pixel) was 0.024 ms of the terrain's 0.205
+            // on triple screens (APE-135). The compiler drops the fetch.
+            Texel wide = layer_at(LAYER_GRASS, turned, m.y, 0.2);
+            g.albedo = lerp(g.albedo, wide.albedo, far_weight);
+            g.roughness = lerp(g.roughness, wide.roughness, far_weight);
         }
         float4 mean = layer_mean[LAYER_GRASS];
         float3 tint = lerp(float3(1.12, 1.0, 0.8), float3(0.85, 1.05, 1.1), m.z) * lerp(0.82, 1.12, m.w);
