@@ -1452,6 +1452,40 @@ uint coverage_mask(float cover, float2 pixel)
     return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
 }
 
+// `coverage_mask` with the dither and the turn taken from the hash `h`
+// instead of the pixel (`haze_mask`, `card_mask`): bits 8.. the dither, the
+// low byte the turn.
+uint hashed_mask(float cover, uint h)
+{
+    float dither = (h >> 8) * (1.0 / 16777216.0);
+    uint n = (uint)min(floor(cover * MSAA_SAMPLES + dither), (float)MSAA_SAMPLES);
+    uint all_samples = (1u << MSAA_SAMPLES) - 1u;
+    uint mask = (1u << n) - 1u;
+    uint turn = (h & 0xffu) % MSAA_SAMPLES;
+    return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
+}
+
+// The samples of the pixel a leaf card's `cover` fills (APE-157), as
+// `haze_mask`, but hashed in the card's own plane (`uv` [m]) and by its
+// `seed`: a card turns to face the eye as the eye moves, so cells of the
+// world would swim across its leaves, while cells of the card stay on them.
+// The cells are under half a pixel wide (and from 1/4096 m, a pixel's width
+// right up against a card). With `coverage_mask`, the pixel's own dither,
+// the cards showed the haze's old fine regular stipple round their twigs and
+// leaves, and cards behind each other filled the same samples, so layered
+// twigs added no density. Only where the cover is fractional does the hash
+// matter: a leaf's edge is as sharp as `leaf_cover` cuts it.
+uint card_mask(float cover, float2 uv, float seed)
+{
+    float level = floor(log2(max(0.5 * length(fwidth(uv)), 1.0 / 4096.0)));
+    int2 c = (int2)floor(uv / exp2(level));
+    uint2 u = (uint2)c;
+    // The seed is a whole number over 2^24 (`leaf_vertex`), the same at the
+    // card's four corners.
+    uint card = (uint)(seed * 16777216.0 + 0.5);
+    return hashed_mask(cover, pcg(u.x + pcg(u.y + pcg(card + pcg((uint)(int)level + 64u)))));
+}
+
 // `shade_detailed` for bare twigs (a rough dielectric), with what it looks
 // up per pixel (the sun's shadow, the clouds, the haze, the sky's
 // reflection) taken from the card's centre (`vs_leaves`).
@@ -1486,7 +1520,7 @@ float4 ps_leaves(PSLeafIn i, out uint coverage : SV_Coverage) : SV_Target
 {
     float2 leaf;
     float cover = leaf_cover(i.uv, i.card.x, i.card.y, leaf);
-    coverage = coverage_mask(cover, i.pos.xy);
+    coverage = card_mask(cover, i.uv, i.card.y);
     if (coverage == 0)
         discard;
     float3 ng = normalize(i.nrm);
@@ -1517,12 +1551,20 @@ float leaf_mean_cover(float2 uv, float s, float seed)
 // The shadow map: the leaves kept by a dither on their cover (the 3x3
 // filter of the lookup turns that into partial shade); a card far up the
 // sun, its mean cover over the share of the cards drawn
-// (`vs_leaves_shadow`).
+// (`vs_leaves_shadow`). The dither is the texel's own, as `coverage_mask`'s
+// is the pixel's, but shifted by the card's seed (APE-157): unshifted, cards
+// behind each other up the sun kept the same texels, so layered cards cast
+// no denser a shadow than the densest of them. It stays the texel's, not
+// hashed as `card_mask` is: the map is only ever seen through the 3x3 filter,
+// and any 3x3 block of this dither holds an even spread of thresholds, so
+// the filtered shade is smooth, where a hash's would be grainy. A kept
+// card's seed is under the share kept (`nrm.y`), so the shift is the seed
+// over that share, 0..1.
 void ps_leaves_shadow(PSLeafIn i)
 {
     float2 leaf;
     float cover = i.nrm.x > 0.5 ? leaf_mean_cover(i.uv, i.card.x, i.card.y) / i.nrm.y : leaf_cover(i.uv, i.card.x, i.card.y, leaf);
-    float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
+    float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))) + i.card.y / i.nrm.y);
     clip(cover - dither - 1e-3);
 }
 
@@ -1605,13 +1647,7 @@ uint haze_mask(float cover, float3 p, float footprint)
     float3 c = floor(p / cell);
     c.xy -= wrap * floor(c.xy / wrap);
     uint3 u = (uint3)(int3)c;
-    uint h = pcg(u.x + pcg(u.y + pcg(u.z + pcg((uint)(int)level + 64u))));
-    float dither = (h >> 8) * (1.0 / 16777216.0);
-    uint n = (uint)min(floor(cover * MSAA_SAMPLES + dither), (float)MSAA_SAMPLES);
-    uint all_samples = (1u << MSAA_SAMPLES) - 1u;
-    uint mask = (1u << n) - 1u;
-    uint turn = (h & 0xffu) % MSAA_SAMPLES;
-    return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
+    return hashed_mask(cover, pcg(u.x + pcg(u.y + pcg(u.z + pcg((uint)(int)level + 64u)))));
 }
 
 struct PSHazeIn
