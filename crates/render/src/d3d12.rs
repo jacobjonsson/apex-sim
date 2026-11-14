@@ -1154,6 +1154,8 @@ pub struct Renderer {
     surfaces: SurfaceConstants,
     /// The ground map's origin and extent [m], for its per-frame constants.
     ground_map: Option<([f64; 2], [f64; 2])>,
+    /// Height of the ground plane beyond every mesh [m] (`set_ground_level`).
+    ground_level: f64,
     decals: Decals,
     /// Per-frame constants, one 256-byte slot per frame in flight.
     frame_constants: ID3D12Resource,
@@ -1657,6 +1659,7 @@ impl Renderer {
                 _ground_map: None,
                 surfaces,
                 ground_map: None,
+                ground_level: 0.0,
                 decals,
                 frame_constants,
                 timer,
@@ -2313,8 +2316,17 @@ impl Renderer {
         self.surfaces.detail_params[1] = 0.0;
         self.surfaces.detail_params[2] = 0.0;
         self.ground_map = None;
+        self.ground_level = 0.0;
         self.release_retired();
         Ok(())
+    }
+
+    /// Puts the ground plane beyond every mesh (grass to the haze) at `z`
+    /// [m] instead of z = 0: under a track's measured far land, whose
+    /// valleys lie below the track's own frame (APE-130). `clear_track`
+    /// puts it back.
+    pub fn set_ground_level(&mut self, z: f64) {
+        self.ground_level = z;
     }
 
     /// What the renderer holds for the scene, to check that replacing a
@@ -2959,14 +2971,15 @@ impl Renderer {
                 triangles.set(triangles.get() + u64::from(index_count / 3));
             };
             // Ground: an 80 km quad under the camera (out to where the haze
-            // has all but hidden it), just below the z = 0 plane so
-            // terrain-level track geometry draws over it cleanly.
+            // has all but hidden it), just below the z = 0 plane (or the
+            // level set for the far land) so terrain-level track geometry
+            // draws over it cleanly.
             let half = 40_000.0f32;
             let mut ground = [0.0f32; 16];
             ground[0] = half;
             ground[5] = half;
             ground[10] = 1.0;
-            ground[11] = (-cam.position.z - 0.05) as f32;
+            ground[11] = (self.ground_level - cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
             let ground = ObjectConstants::new(ground, &Material::default(), [1.0; 4]);
             // Per-object constants once per frame, shared by every view and

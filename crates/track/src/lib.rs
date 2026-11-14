@@ -29,6 +29,7 @@
 //! (`data/tracks/library.toml`, [`TrackLibrary`]; [`Track::open`]).
 
 pub mod caster;
+pub mod far;
 mod library;
 pub mod horizon;
 pub mod racing_line;

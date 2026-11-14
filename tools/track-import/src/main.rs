@@ -1,7 +1,8 @@
 //! track-import: a track file and heightmap from public data.
 //!
 //! Usage:
-//!   track-import fetch [--dry-run] [--force] RECIPE   download the inputs
+//!   track-import fetch [--dry-run] [--force] [--far] RECIPE   download the inputs
+//!     (--far: only the far land's)
 //!   track-import [RECIPE]   build (default data/tracks/import/brands_hatch_indy.toml)
 //!
 //! A build whose recipe has a `[library]` table also adds or refreshes the
@@ -29,6 +30,7 @@
 
 mod build;
 mod diagnostics;
+mod far;
 mod fetch;
 mod geotiff;
 mod json;
@@ -99,6 +101,9 @@ struct Recipe {
     /// The track's entry in the track library (`data/tracks/library.toml`),
     /// written by the build: venue name, layout, country, a credits note.
     library: Option<library::Info>,
+    /// The far land kilometres round the circuit (APE-130), from coarse
+    /// LiDAR and OpenStreetMap land use; layouts of one venue share it.
+    far: Option<far::Recipe>,
 }
 
 fn default_dtm() -> String {
@@ -121,7 +126,7 @@ fn default_features() -> String {
     "osm_features.json".into()
 }
 
-const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] RECIPE | track-import [RECIPE]";
+const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] [--far] RECIPE | track-import [RECIPE]";
 
 
 /// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
@@ -168,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match a.as_str() {
                 "--dry-run" => opts.dry_run = true,
                 "--force" => opts.force = true,
+                "--far" => opts.far_only = true,
                 s if s.starts_with('-') || recipe_path.is_some() => return Err(format!("{s}: unexpected; {USAGE}").into()),
                 s => recipe_path = Some(s.to_string()),
             }
@@ -184,6 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dsm: raw.join(&recipe.dsm),
             features: raw.join(&recipe.features),
             intensity: recipe.intensity.then(|| raw.clone()),
+            far: recipe.far.as_ref().map(|f| fetch::FarSources { grid: f.grid, cell: f.cell, dtm: raw.join(&f.dtm), dsm: raw.join(&f.dsm), landuse: raw.join(&f.landuse) }),
         };
         return fetch::run(&sources, data, opts);
     }
@@ -285,6 +292,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dir = Path::new("out").join("track-import").join(&stem);
 
+    // The far land (APE-130): built when its inputs are here; named in the
+    // scenery file when its file is there (built now or before).
+    let far_ref = match &recipe.far {
+        Some(f) => {
+            let far_out = data.join(&f.output);
+            let far_name = format!("{}.far", far_out.file_name().and_then(|s| s.to_str()).ok_or("bad far output name")?);
+            if far_out.parent() != out.parent() {
+                return Err(format!("[far] output {} must be beside the track file {}", f.output, recipe.output).into());
+            }
+            match (std::fs::read(raw.join(&f.dtm)), std::fs::read(raw.join(&f.dsm)), std::fs::read(raw.join(&f.landuse))) {
+                (Ok(fdtm), Ok(fdsm), Ok(landuse)) => {
+                    let fdtm = geotiff::Raster::read(&fdtm).map_err(|e| format!("{}: {e}", f.dtm))?;
+                    let fdsm = geotiff::Raster::read(&fdsm).map_err(|e| format!("{}: {e}", f.dsm))?;
+                    if fdtm.epsg != Some(27700) || fdsm.epsg != Some(27700) {
+                        return Err(format!("{} and {}: expected British National Grid (EPSG:27700)", f.dtm, f.dsm).into());
+                    }
+                    let text = String::from_utf8_lossy(&landuse);
+                    let (ways, relations) = (osm::parse(&text)?, osm::parse_relations(&text)?);
+                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, grid: f.grid, to_grid: &to_grid, outline: &outline };
+                    let fb = far::build(&inputs)?;
+                    for line in &fb.report {
+                        println!("  {line}");
+                    }
+                    let header = [
+                        format!("The far land round {}, built from public data for apex-sim (APE-130).", recipe.library.as_ref().map_or(recipe.name.as_str(), |l| l.name.as_str())),
+                        String::new(),
+                        "Ground and canopy: Environment Agency LIDAR Composite DTM 2022 and First Return DSM, scaled to 10 m.".into(),
+                        "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.".into(),
+                        "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/".into(),
+                        "Land use, woods and hedges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
+                        "  This file and its samples are derived from OpenStreetMap data and are available".into(),
+                        "  under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/".into(),
+                        String::new(),
+                        "Generated by track-import from the [far] table of the recipes in data/tracks/import/ that name it; edit those, not this file.".into(),
+                        "Frame: the British National Grid (x east, y north) and heights above Ordnance Datum;".into(),
+                        "each track's scenery file says where its own frame is ([far] frame).".into(),
+                    ];
+                    std::fs::write(far_out.with_file_name(&far_name), far::bytes(&fb))?;
+                    std::fs::write(far_out.with_file_name(format!("{far_name}.toml")), far::file_text(&fb, &header, &far_name))?;
+                    std::fs::create_dir_all(&dir)?;
+                    let (w, hh, rgb) = &fb.image;
+                    std::fs::write(dir.join("far.png"), diagnostics::png(*w, *hh, rgb))?;
+                    std::fs::write(dir.join("far.txt"), fb.report.join("\n") + "\n")?;
+                    println!("wrote {far_name}.toml and {far_name} (far.png and far.txt in {})", dir.display());
+                }
+                _ => println!("far land: not built, its inputs are missing (fetch with: track-import fetch --far {recipe_path})"),
+            }
+            far_out.with_file_name(format!("{far_name}.toml")).exists().then(|| format!("{far_name}.toml"))
+        }
+        None => None,
+    };
+
     // The scenery: trees and building heights from the LiDAR surface,
     // barriers and footprints from OpenStreetMap.
     let scenery_name = format!("{stem}.scenery.toml");
@@ -316,7 +375,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ];
             header.push(format!("Generated by track-import from {recipe_path}; edit the recipe, not this file."));
             header.push("Frame: the track file's (x east, y north from the start/finish line).".into());
-            std::fs::write(out.with_file_name(&scenery_name), scenery::file_text(&sc, &header))?;
+            let mut text = scenery::file_text(&sc, &header);
+            if let Some(file) = &far_ref {
+                let _ = writeln!(text, "\n# The far land round the track (APE-130), and where this track's frame is on it:");
+                let _ = writeln!(text, "# National Grid easting and northing, and height above Ordnance Datum [m].");
+                let _ = writeln!(text, "[far]\nfile = {file:?}\nframe = [{:.3}, {:.3}, {:.3}]", built.origin.0, built.origin.1, built.origin.2);
+            }
+            std::fs::write(out.with_file_name(&scenery_name), text)?;
             std::fs::create_dir_all(&dir)?;
             let (w, hh, rgb) = &sc.image;
             std::fs::write(dir.join("scenery.png"), diagnostics::png(*w, *hh, rgb))?;

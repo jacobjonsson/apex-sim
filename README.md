@@ -16,7 +16,7 @@ and the handling targets it is checked against.
 | `crates/core` | Fixed-step clock, vector math, telemetry recorder and live stream, latency histograms, Tracy profiling hooks (`tracy` feature) |
 | `crates/tire` | Tire models (Magic Formula baseline, slip relaxation, lumped temperatures and pressure) |
 | `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses |
-| `crates/track` | Tracks: centreline spline (with banking and a width per point), surface geometry and materials, terrain (generated or a measured heightmap), lap timing, scenery (`scenery`: barriers, buildings, grandstands and trees from the track's scenery file, plus guard rails, tyre walls, pit wall and lane, start gantry, marshal posts and braking boards placed from the track itself; `horizon`: the far land beyond the track's ground, fields, hedgerows and woods on made-up hills out to 6 km) |
+| `crates/track` | Tracks: centreline spline (with banking and a width per point), surface geometry and materials, terrain (generated or a measured heightmap), lap timing, scenery (`scenery`: barriers, buildings, grandstands and trees from the track's scenery file, plus guard rails, tyre walls, pit wall and lane, start gantry, marshal posts and braking boards placed from the track itself; `horizon`: the far land beyond the track's ground, measured where the scenery file names a far file (`far`: coarse LiDAR ground and canopy, OpenStreetMap land use and hedges, kilometres out), else fields, hedgerows and woods on made-up hills out to 6 km) |
 | `crates/audio` | Car sound synthesised from physics state: engine firing pulses through exhaust resonances, gear whine and clunks, tire squeal, kerbs, wind; WAV writer |
 | `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): metallic-roughness PBR (GGX, clearcoat; woven carbon fibre and clear glass), a physically based sky (`atmosphere`: Rayleigh, Mie and ozone scattering with multiple scattering; `sky`: sun position, haze and a cumulus layer that casts shadows) lighting and reflecting on everything (prefiltered cubemap and SH irradiance, built on the CPU) and seen through aerial perspective, HDR with auto exposure (metered on the GPU, adapting over seconds) and ACES tone mapping, half-resolution SSAO, screen-space reflections on wet ground, MSAA, back-face culling, triple-screen frusta, sun shadows (three cascades out to 400 m, PCF), 2D overlay (rectangles, and antialiased rounded boxes, lines, arcs and gradients) with a vector font (`font`), screenshots, per-pass GPU timestamps, one track swapped for the next in place (`clear_track`, `remove_meshes`; `resources` and `video_memory` show what is held); instanced meshes with materials and a procedural mesh toolkit (`mesh`: box, tube, sphere, tire, lathe, loft, `z_to`); procedural surface textures (`texture`: asphalt, kerb concrete, grass, soil; mipmapped, anisotropic, no visible tiling; the albedo block-compressed to BC3 at load, `bc`), or photo-scanned CC0 sets in their place (albedo, normal, roughness, AO, height; read by PNG and JPEG decoders, `png` and `jpeg`), with per-surface detail, a track map (rubber), a ground map (terrain normals and sky visibility) and decals (skid marks); foliage shading, leaf cards (faced to the eye, cut to leaves per MSAA sample, the sky showing between them; in the shadow map too) and see-through chain-link fence fabric; per-view frustum culling and per-mesh distance ranges (levels of detail) for static scenery; effects (`effects`, `particles`): a wet track (darker, glossier, puddles with rain rings, the rubbered line drying first), rain streaks, drops on the visor, particles (spray, mist, dust, grass clippings, tire smoke) lit per particle and softened against the scene, rear-view mirrors drawn from the camera's reflection, the blur of turning spokes; quality options (`RenderOptions`: shadow map size, anisotropy, how far the scenery keeps its detail), GPU time per pass with the frame's percentiles, draw and triangle counts |
 | `crates/platform` | OS layer (FFI, allowed `unsafe`): DirectInput, FFB thread, WASAPI audio output, window, precise timing |
@@ -176,6 +176,22 @@ tyre walls, the pit wall and lane, start gantry, marshal posts, braking
 boards; procedural woods for a track without a scenery file, such as Apex
 Park); `cargo test` checks every library track's scenery keeps off the
 track.
+
+A recipe's `[far]` table (Brands Hatch has one) adds the far land kilometres
+round the circuit (`grid`: a National Grid box; `cell`: 10 m; `output`: the
+far file, shared by layouts of one venue). `fetch` asks the Environment
+Agency WCS for the same DTM and first-return DSM scaled down to `cell` on the
+server (`SCALESIZE`; each download stops at 3x its estimate, should the
+server send the 1 m grid instead) and Overpass for the land use, woods and
+hedges over the box; `fetch --far` fetches only these. For Brands Hatch's
+12 x 12 km that is ~9.4 MB each for the DTM and DSM and ~5.6 MB of land use.
+The build writes `data/tracks/<output>.far.toml` and its samples
+`<output>.far` (20 m: the ground, the canopy, the land use; the hedges and
+their trees from the canopy; on the National Grid, same licences), names it
+in the track's scenery file with the track's frame, and draws `far.png`
+(land use on the hills, canopy darker, hedges black, their trees red, the
+circuit white) and `far.txt` in the diagnostics. The far land is drawn only:
+it is not in the track's data digest.
 
 Live telemetry: start the plotter, then the sim (either order works).
 

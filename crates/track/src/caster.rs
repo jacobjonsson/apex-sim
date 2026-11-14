@@ -66,8 +66,9 @@ impl Ground<'_> {
     fn at(&self, x: f64, y: f64, track_node: Option<usize>) -> f64 {
         let own = match (&self.track, track_node) {
             (Some(l), Some(k)) => l.z[k],
-            // The ground plane, just below z = 0.
-            _ => -0.05,
+            // The ground plane, just below z = 0 (or below the measured far
+            // land, APE-130).
+            _ => self.horizon.plane_level() - 0.05,
         };
         if self.horizon.covers(x, y) { own.max(self.horizon.height(x, y) - FAR_DROP) } else { own }
     }
@@ -240,6 +241,36 @@ mod tests {
         assert!(far, "no tile over the far land");
         let triangles: usize = tiles.iter().map(|t| t.indices.len() / 3).sum();
         eprintln!("{} tiles, {triangles} triangles, {checked} points {mean:.3} m under the ground", tiles.len());
+    }
+
+    /// At Brands Hatch the caster follows the measured far land (APE-130):
+    /// under it everywhere it reaches beyond the track's own ground (the
+    /// far land is drawn as its samples' triangles, which `height` follows),
+    /// within a few metres, and on its real hills it keeps triangles that
+    /// cast.
+    #[test]
+    fn the_caster_follows_the_measured_far_land() {
+        let (track, horizon) = library_track("brands_hatch_gp");
+        assert!(horizon.measured.is_some());
+        let tiles = ground_caster(&track, &horizon);
+        let c = horizon.core;
+        let (mut checked, mut gap, mut worst) = (0usize, 0.0f64, 0.0f64);
+        for k in 0..20_000u64 {
+            let (u, v) = (crate::scenery::unit(crate::scenery::hash2(k, 1)), crate::scenery::unit(crate::scenery::hash2(k, 2)));
+            let (x, y) = (c[0] - BEYOND + u * (c[2] - c[0] + 2.0 * BEYOND), c[1] - BEYOND + v * (c[3] - c[1] + 2.0 * BEYOND));
+            if x > c[0] && x < c[2] && y > c[1] && y < c[3] {
+                continue;
+            }
+            let Some(z) = caster_height(&tiles, x, y) else { continue };
+            let ground = horizon.height(x, y);
+            assert!(z <= ground - MARGIN + 1e-3, "caster {z:.3} above the far land {ground:.3} at ({x:.0}, {y:.0})");
+            checked += 1;
+            gap += ground - z;
+            worst = worst.max(ground - z);
+        }
+        let mean = gap / checked.max(1) as f64;
+        eprintln!("{checked} points, the caster {mean:.2} m under the far land on average, {worst:.2} m at most");
+        assert!(checked > 1000 && mean < 2.0, "{checked} points, {mean:.2} m under on average");
     }
 
     /// Every triangle kept faces up and is steep enough to cast for some

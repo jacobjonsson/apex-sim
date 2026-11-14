@@ -7,9 +7,24 @@
 //! down to it over its outer [`HEIGHTMAP_FADE`]. Imported tracks sit on
 //! hillsides tens of metres above that plane (Brands Hatch's rim averages
 //! 41 m), so from the track the land seemed to end in a cliff of grass, with
-//! nothing on it. No elevation data reaches further (the LiDAR tiles stop
-//! with the heightmap), so the far land is made up, continuing what was
-//! measured:
+//! nothing on it.
+//!
+//! **Measured** (APE-130), where the track's scenery file names a far file
+//! ([`crate::far`], kilometres of coarse LiDAR and OpenStreetMap land use):
+//!
+//! - **The ground** is its samples' (20 m), drawn as their triangles, which
+//!   [`Horizon::height`] follows exactly. Within [`SEAM`] of `inner`'s
+//!   edge it is pulled onto the track's own ground there (the difference,
+//!   smoothed along the edge, fading out), so it runs on from the rim
+//!   without a step; over the grid's last [`MEASURED_TAPER`] it sinks to the
+//!   flat world beyond, which lies under all of it
+//!   ([`Horizon::plane_level`]; the renderer puts its ground plane there).
+//! - **Woods, fields and towns** are the samples' land use and canopy, drawn
+//!   by the renderer.
+//! - **Hedgerows** are the mapped hedges outside `core`, with the trees the
+//!   LiDAR canopy shows standing in them.
+//!
+//! **Made up**, elsewhere, continuing what was measured:
 //!
 //! - **The ground** ([`Horizon::height`]): at the inner edge of the
 //!   heightmap's rim, the measured height there (smoothed along the edge);
@@ -27,7 +42,9 @@
 //! Everything is in the track's frame and deterministic (hashed from the
 //! grid), so it is the same every run.
 
+use crate::far::FarLand;
 use crate::scenery::{Scenery, hash2, unit, value_noise};
+use std::sync::Arc;
 use crate::{HEIGHTMAP_FADE, Track};
 
 /// How far the far land reaches from the middle of the track's ground [m].
@@ -103,6 +120,63 @@ pub struct Horizon {
     /// The edge's mean height, and the hills' height either way [m].
     mean: f64,
     relief: f64,
+    /// The measured far land, when the track has one (APE-130): then the
+    /// ground is its, the hedgerows its mapped hedges, and there are no
+    /// made-up fields (the drawn land is in its samples).
+    pub measured: Option<Measured>,
+}
+
+/// Measured far land sinks to the level beyond over this much of its
+/// grid's edge [m].
+pub const MEASURED_TAPER: f64 = 1000.0;
+/// Measured far land is pulled onto the track's own ground at the
+/// heightmap's edge (the two are sampled differently), the pull fading out
+/// over this far [m].
+const SEAM: f64 = 300.0;
+/// A hedge tree joins the hedge within this of it [m].
+const HEDGE_TREE_REACH: f64 = 6.0;
+
+/// The measured far land as drawn (APE-130).
+#[derive(Clone)]
+pub struct Measured {
+    pub land: Arc<FarLand>,
+    /// The ground at each sample [m]: as measured, pulled onto the
+    /// track's ground at `inner`'s edge, sunk to `level` at the grid's
+    /// edge.
+    pub z: Vec<f64>,
+    /// The flat world beyond [m]: below all of the measured ground.
+    pub level: f64,
+}
+
+impl std::fmt::Debug for Measured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Measured {{ {:?}, level {} }}", self.land, self.level)
+    }
+}
+
+impl Measured {
+    /// The ground at (x, y), between the samples as the drawn grid's
+    /// triangles have it (each cell split from its (0, 0) to its (1, 1)
+    /// corner); `level` outside the grid.
+    pub fn height(&self, x: f64, y: f64) -> f64 {
+        let l = &self.land;
+        let fx = (x - l.origin[0]) / l.cell;
+        let fy = (y - l.origin[1]) / l.cell;
+        let (mx, my) = ((l.cols - 1) as f64, (l.rows - 1) as f64);
+        if !(0.0..=mx).contains(&fx) || !(0.0..=my).contains(&fy) {
+            return self.level;
+        }
+        let (i, j) = ((fx.floor() as usize).min(l.cols - 2), (fy.floor() as usize).min(l.rows - 2));
+        let (u, v) = (fx - i as f64, fy - j as f64);
+        let z = |a: usize, b: usize| self.z[l.index(a, b)];
+        let (z00, z10, z11, z01) = (z(i, j), z(i + 1, j), z(i + 1, j + 1), z(i, j + 1));
+        if u >= v { z00 + (z10 - z00) * u + (z11 - z10) * v } else { z00 + (z11 - z01) * u + (z01 - z00) * v }
+    }
+
+    /// Where the drawn land reaches: the samples' extent.
+    pub fn extent(&self) -> Rect {
+        self.land.extent()
+    }
 }
 
 impl Horizon {
@@ -143,14 +217,120 @@ impl Horizon {
         let (lo, hi) = edge[1].iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
         let relief = (0.8 * (hi - lo)).clamp(6.0, 45.0);
         let centre = [0.5 * (core[0] + core[2]), 0.5 * (core[1] + core[3])];
-        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), edge, mean, relief };
-        h.place_fields();
+        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), edge, mean, relief, measured: None };
+        match &scenery.far {
+            Some(far) => {
+                h.measured = Some(h.measure(far.clone(), &raw));
+                h.place_hedges();
+            }
+            None => h.place_fields(),
+        }
         h
+    }
+
+    /// The measured far land's ground (see [`Measured::z`]); `raw`: the
+    /// track's ground every [`EDGE_STEP`] round `inner`'s edge.
+    fn measure(&self, land: Arc<FarLand>, raw: &[f64]) -> Measured {
+        let n = raw.len();
+        let r = self.inner;
+        let p = perimeter(&r);
+        let mut m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), land, level: 0.0 };
+        // The pull at the edge: the track's ground less the far land's,
+        // smoothed as the edge is.
+        let diff: Vec<f64> = (0..n)
+            .map(|k| {
+                let [x, y] = perimeter_point(&r, k as f64 * p / n as f64);
+                raw[k] - m.height(x, y)
+            })
+            .collect();
+        let reach = (EDGE_SMOOTH[0] / EDGE_STEP).round() as isize;
+        let pull: Vec<f64> = (0..n as isize).map(|k| (-reach..=reach).map(|j| diff[(k + j).rem_euclid(n as isize) as usize]).sum::<f64>() / (2 * reach + 1) as f64).collect();
+        let pull_at = |q: [f64; 2]| {
+            let t = perimeter_param(&r, q) * n as f64 / p;
+            let (k, f) = (t.floor(), t - t.floor());
+            let a = pull[(k as isize).rem_euclid(n as isize) as usize];
+            let b = pull[(k as isize + 1).rem_euclid(n as isize) as usize];
+            a + (b - a) * f
+        };
+        let l = m.land.clone();
+        let mut z = m.z.clone();
+        for j in 0..l.rows {
+            for i in 0..l.cols {
+                let [x, y] = l.position(i, j);
+                let (q, d) = nearest_edge(&r, x, y);
+                z[l.index(i, j)] += pull_at(q) * (1.0 - smooth(0.0, SEAM, d));
+            }
+        }
+        // The world beyond: below every sample.
+        let lowest = z.iter().copied().fold(f64::INFINITY, f64::min);
+        m.level = (lowest - 2.0).min(0.0);
+        let e = l.extent();
+        for j in 0..l.rows {
+            for i in 0..l.cols {
+                let [x, y] = l.position(i, j);
+                let inside = (x - e[0]).min(e[2] - x).min(y - e[1]).min(e[3] - y);
+                let k = l.index(i, j);
+                z[k] = m.level + (z[k] - m.level) * smooth(0.0, MEASURED_TAPER, inside);
+            }
+        }
+        m.z = z;
+        m
+    }
+
+    /// The measured far land's hedges as hedgerows, segment by segment,
+    /// with the trees mapped in them; none inside `core` (the track's own
+    /// scenery stands there).
+    fn place_hedges(&mut self) {
+        let Some(m) = &self.measured else { return };
+        let land = m.land.clone();
+        // Trees bucketed on a 100 m grid.
+        let key = |x: f64, y: f64| ((x / 100.0).floor() as i64, (y / 100.0).floor() as i64);
+        let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (k, t) in land.hedge_trees.iter().enumerate() {
+            buckets.entry(key(t[0], t[1])).or_default().push(k);
+        }
+        let mut taken = vec![false; land.hedge_trees.len()];
+        let c = self.core;
+        for (a, line) in land.hedges.iter().enumerate() {
+            for (b, s) in line.windows(2).enumerate() {
+                let (p, q) = (s[0], s[1]);
+                let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+                let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+                if len < 1.0 || !self.covers(mid[0], mid[1]) || (mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]) {
+                    continue;
+                }
+                let h = hash2(hash2(a as u64, b as u64), 0x4ED6E);
+                let height = 2.5 + 2.0 * unit(h >> 40);
+                let mut trees = Vec::new();
+                let (lo, hi) = (key(p[0].min(q[0]) - HEDGE_TREE_REACH, p[1].min(q[1]) - HEDGE_TREE_REACH), key(p[0].max(q[0]) + HEDGE_TREE_REACH, p[1].max(q[1]) + HEDGE_TREE_REACH));
+                for bx in lo.0..=hi.0 {
+                    for by in lo.1..=hi.1 {
+                        for &k in buckets.get(&(bx, by)).map_or(&[][..], Vec::as_slice) {
+                            let t = land.hedge_trees[k];
+                            let along = ((t[0] - p[0]) * (q[0] - p[0]) + (t[1] - p[1]) * (q[1] - p[1])) / (len * len);
+                            let off = ((t[0] - p[0]) * (q[1] - p[1]) - (t[1] - p[1]) * (q[0] - p[0])).abs() / len;
+                            if !taken[k] && (0.0..1.0).contains(&along) && off < HEDGE_TREE_REACH && t[2] > height {
+                                taken[k] = true;
+                                trees.push((along, t[2], 0.35 * t[2]));
+                            }
+                        }
+                    }
+                }
+                trees.sort_by(|x, y| x.0.total_cmp(&y.0));
+                self.hedgerows.push(Hedgerow { from: p, to: q, height, trees, seed: h as u32 });
+            }
+        }
     }
 
     /// The far land's ground at (x, y) [m] (anywhere; it is drawn outside
     /// `inner`).
     pub fn height(&self, x: f64, y: f64) -> f64 {
+        if let Some(m) = &self.measured {
+            // Inside `inner`: as at the nearest point of its edge.
+            let (q, d) = nearest_edge(&self.inner, x, y);
+            let p = if d == 0.0 { q } else { [x, y] };
+            return m.height(p[0], p[1]);
+        }
         let r = &self.inner;
         let mut q = [x.clamp(r[0], r[2]), y.clamp(r[1], r[3])];
         let d = (x - q[0]).hypot(y - q[1]);
@@ -180,7 +360,21 @@ impl Horizon {
     /// [`RADIUS`].
     pub fn covers(&self, x: f64, y: f64) -> bool {
         let r = &self.inner;
-        !(x > r[0] && x < r[2] && y > r[1] && y < r[3]) && (x - self.centre[0]).hypot(y - self.centre[1]) < RADIUS
+        let outside = !(x > r[0] && x < r[2] && y > r[1] && y < r[3]);
+        match &self.measured {
+            Some(m) => {
+                let e = m.extent();
+                outside && x > e[0] && x < e[2] && y > e[1] && y < e[3]
+            }
+            None => outside && (x - self.centre[0]).hypot(y - self.centre[1]) < RADIUS,
+        }
+    }
+
+    /// The flat world's height beyond the far land [m]: 0, or below the
+    /// lowest of the measured far land (the renderer's ground plane goes
+    /// there).
+    pub fn plane_level(&self) -> f64 {
+        self.measured.as_ref().map_or(0.0, |m| m.level)
     }
 
     /// The ground as drawn at (x, y): the track's (`ground`), or where the
@@ -325,6 +519,25 @@ impl Horizon {
     }
 }
 
+/// The point of `r`'s edge nearest (x, y), and how far outside `r` (x, y)
+/// is (0 inside).
+pub fn nearest_edge(r: &Rect, x: f64, y: f64) -> ([f64; 2], f64) {
+    let q = [x.clamp(r[0], r[2]), y.clamp(r[1], r[3])];
+    let d = (x - q[0]).hypot(y - q[1]);
+    if d > 0.0 {
+        return (q, d);
+    }
+    let to = [x - r[0], r[2] - x, y - r[1], r[3] - y];
+    let k = (0..4).min_by(|&a, &b| to[a].total_cmp(&to[b])).unwrap_or(0);
+    let q = match k {
+        0 => [r[0], y],
+        1 => [r[2], y],
+        2 => [x, r[1]],
+        _ => [x, r[3]],
+    };
+    (q, 0.0)
+}
+
 /// 0 at `a`, 1 at `b`, smooth between.
 fn smooth(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -401,7 +614,7 @@ mod tests {
     /// arable all present, and hedgerows only between open fields.
     #[test]
     fn fields_tile_the_land_outside_the_core() {
-        let (track, scenery) = load("tracks/brands_hatch_gp.toml");
+        let (track, scenery) = load("tracks/cadwell_park.toml");
         let h = Horizon::build(&track, &scenery);
         assert!(h.fields.len() > 1000, "{} fields", h.fields.len());
         let core = h.core;
@@ -438,8 +651,9 @@ mod tests {
     }
 
     /// The far land meets the measured ground at the inner edge of the
-    /// heightmap's rim (within the smoothing), stays at or above z = 0,
-    /// rises and falls into hills, and sinks to z = 0 at its edge; the rim
+    /// heightmap's rim (within the smoothing), stays at or above the plane
+    /// beyond (z = 0, or below the measured far land), rises and falls
+    /// into hills, and sinks to that plane at its edge; the rim
     /// it covers is clear of the track (nothing on the asphalt is lifted).
     #[test]
     fn the_far_land_continues_the_measured_ground() {
@@ -466,13 +680,108 @@ mod tests {
                     hi = hi.max(z);
                 }
             }
-            assert!(lo >= 0.0 && hi - lo > 4.0, "{file}: hills {lo:.1} .. {hi:.1} m");
-            assert_eq!(h.height(h.centre[0] + RADIUS + 10.0, h.centre[1]), 0.0);
+            assert!(lo >= h.plane_level() && hi - lo > 4.0, "{file}: hills {lo:.1} .. {hi:.1} m");
+            assert_eq!(h.height(h.centre[0] + 3.0 * RADIUS, h.centre[1]), h.plane_level());
             for s in track.stations() {
                 for side in [-1.0, 1.0] {
                     let p = s.centre + s.left * (side * (s.half_width + 30.0));
                     assert!(!h.covers(p.x, p.y), "{file}: the far land over the track at {p:?}");
                 }
+            }
+        }
+    }
+
+    /// A digest of the procedural far land: its rectangles, fields,
+    /// hedgerows and the ground on a grid out past its edge.
+    fn procedural_digest(h: &Horizon) -> u64 {
+        use std::fmt::Write as _;
+        let mut d = apex_core::digest::Fnv64::new();
+        let _ = write!(d, "{:?}{:?}{:?}{:?}{:?}", h.core, h.inner, h.centre, h.fields, h.hedgerows);
+        for j in -40..=40 {
+            for i in -40..=40 {
+                let (x, y) = (h.centre[0] + f64::from(i) * 170.0, h.centre[1] + f64::from(j) * 170.0);
+                d.bytes(&h.height(x, y).to_bits().to_le_bytes());
+                d.bytes(&[u8::from(h.covers(x, y))]);
+            }
+        }
+        d.finish()
+    }
+
+    /// Tracks without measured far land keep the procedural one exactly as
+    /// it was before APE-130 (digests taken from that build).
+    #[test]
+    fn procedural_far_land_is_unchanged() {
+        for (file, want) in [
+            ("tracks/apex_park.toml", 0x495e_d876_3356_2550u64),
+            ("tracks/cadwell_park.toml", 0x6729_947a_cb76_1f47),
+            ("tracks/oulton_park_island.toml", 0x9a87_4b71_5a3a_14a8),
+            ("tracks/snetterton_300.toml", 0xbc77_fda2_352b_f705),
+        ] {
+            let (track, scenery) = load(file);
+            let h = Horizon::build(&track, &scenery);
+            let got = procedural_digest(&h);
+
+            assert_eq!(got, want, "{file}: the procedural far land changed");
+        }
+    }
+
+    /// Brands Hatch's far land is measured (APE-130), and both layouts
+    /// share it: away from the heightmap's edge and the grid's edge it is
+    /// the LiDAR ground as stored; the hills are real (the Darent valley
+    /// lies 80 m under the circuit, the North Downs 130 m over); it runs on
+    /// from the measured rim without a step; the plane beyond lies under
+    /// all of it; the hedgerows stand outside the track's own scenery, with
+    /// trees from the canopy.
+    #[test]
+    fn brands_hatch_far_land_is_measured() {
+        for file in ["tracks/brands_hatch_gp.toml", "tracks/brands_hatch_indy.toml"] {
+            let (track, scenery) = load(file);
+            let h = Horizon::build(&track, &scenery);
+            let m = h.measured.as_ref().unwrap_or_else(|| panic!("{file}: no measured far land"));
+            let l = &m.land;
+            assert_eq!((l.cols, l.rows, l.cell), (605, 600, 20.0));
+            // As stored, 3 km out (past the seam, short of the taper).
+            let mut checked = 0;
+            for j in (0..l.rows).step_by(7) {
+                for i in (0..l.cols).step_by(7) {
+                    let [x, y] = l.position(i, j);
+                    let (_, d) = nearest_edge(&h.inner, x, y);
+                    let e = l.extent();
+                    let inside = (x - e[0]).min(e[2] - x).min(y - e[1]).min(e[3] - y);
+                    if d > SEAM && inside > MEASURED_TAPER {
+                        assert!((h.height(x, y) - f64::from(l.ground[l.index(i, j)])).abs() < 1e-6, "{file}: ({x:.0}, {y:.0})");
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked > 3000, "{checked}");
+            let (lo, hi) = m.z.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
+            assert!(lo < -60.0 && hi > 100.0 && m.level < lo + 1e-9, "{file}: {lo:.0} .. {hi:.0}, level {}", m.level);
+            // Out across the edge of `inner` every 1 m: no step (the 20 m
+            // grid meets the 2 m one within its sampling, as the made-up
+            // land did).
+            let r = h.inner;
+            for k in 0..64 {
+                let q = perimeter_point(&r, perimeter(&r) * f64::from(k) / 64.0);
+                let c = [0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])];
+                let (dx, dy) = (q[0] - c[0], q[1] - c[1]);
+                let n = dx.hypot(dy);
+                let mut last = track.terrain().height(q[0] - 30.0 * dx / n, q[1] - 30.0 * dy / n);
+                for s in -29..400 {
+                    let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
+                    let z = if h.covers(x, y) { h.height(x, y) } else { track.terrain().height(x, y) };
+                    assert!((z - last).abs() < 1.5, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
+                    last = z;
+                }
+            }
+            let c = h.core;
+            assert!(h.hedgerows.len() > 1000, "{}", h.hedgerows.len());
+            let trees: usize = h.hedgerows.iter().map(|g| g.trees.len()).sum();
+            assert!(trees > 300, "{trees} hedgerow trees");
+            for g in &h.hedgerows {
+                let mid = [(g.from[0] + g.to[0]) * 0.5, (g.from[1] + g.to[1]) * 0.5];
+                assert!(h.covers(mid[0], mid[1]) && !(mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]), "{file}: {g:?}");
+                assert!(g.trees.iter().all(|t| (0.0..1.0).contains(&t.0) && t.1 > g.height));
             }
         }
     }
@@ -485,7 +794,10 @@ mod tests {
         for t in &lib.tracks {
             let (track, scenery) = load(&t.file);
             let h = Horizon::build(&track, &scenery);
-            assert!(h.fields.len() > 500 && !h.hedgerows.is_empty(), "{}: {} fields", t.id, h.fields.len());
+            match &h.measured {
+                Some(_) => assert!(h.fields.is_empty() && h.hedgerows.len() > 100, "{}: {} hedgerows", t.id, h.hedgerows.len()),
+                None => assert!(h.fields.len() > 500 && !h.hedgerows.is_empty(), "{}: {} fields", t.id, h.fields.len()),
+            }
             assert!(scenery.trees.iter().all(|tr| tr.base.x >= h.core[0] && tr.base.x <= h.core[2] && tr.base.y >= h.core[1] && tr.base.y <= h.core[3]), "{}", t.id);
         }
     }

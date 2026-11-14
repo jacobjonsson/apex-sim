@@ -3505,10 +3505,15 @@ mod app {
                 // it does not parse; the sky has said why already).
                 let season = DateTime::parse(&display.sky.date, &display.sky.time, DEFAULT_YEAR)
                     .map_or_else(|_| Season::default(), |t| Season::new(t.month, t.day, place.location[0]));
-                let meshes = SceneryMeshes::build(track, apex_track::Scenery::build(track, &file), season);
+                let mut placed = apex_track::Scenery::build(track, &file);
+                if let Some(f) = &venue.track_file {
+                    placed = placed.with_far(Path::new("data"), f, &file)?;
+                }
+                let meshes = SceneryMeshes::build(track, placed, season);
                 scenery_build = built.elapsed().as_secs_f64();
                 let uploading = Instant::now();
                 renderer.add_static_meshes(&meshes.statics)?;
+                renderer.set_ground_level(meshes.horizon.plane_level());
                 scenery_upload = uploading.elapsed().as_secs_f64();
                 let sc = &meshes.scenery;
                 println!(
@@ -3528,16 +3533,26 @@ mod app {
                     built.elapsed().as_secs_f64() * 1e3
                 );
                 let far = &meshes.horizon;
-                let woods = far.fields.iter().filter(|f| f.land == apex_track::horizon::Land::Wood).count();
-                println!(
-                    "far land: {} fields ({woods} woods), {} hedgerows ({} trees) out to {:.0} km; the season: day {:.0}, leaves {:.0} %",
-                    far.fields.len(),
-                    far.hedgerows.len(),
-                    far.hedgerows.iter().map(|g| g.trees.len()).sum::<usize>(),
-                    apex_track::horizon::RADIUS / 1e3,
-                    season.day,
-                    100.0 * season.leaf()
-                );
+                let hedges = format!("{} hedgerows ({} trees)", far.hedgerows.len(), far.hedgerows.iter().map(|g| g.trees.len()).sum::<usize>());
+                let land = match &far.measured {
+                    Some(m) => {
+                        let e = m.extent();
+                        let treed = m.land.canopy.iter().filter(|&&c| c > 0.0).count() as f64 / m.land.canopy.len() as f64;
+                        format!(
+                            "measured, {:.1} x {:.1} km at {} m ({:.0} % under trees), {hedges}, the plane beyond at {:.0} m",
+                            (e[2] - e[0]) / 1e3,
+                            (e[3] - e[1]) / 1e3,
+                            m.land.cell,
+                            100.0 * treed,
+                            m.level
+                        )
+                    }
+                    None => {
+                        let woods = far.fields.iter().filter(|f| f.land == apex_track::horizon::Land::Wood).count();
+                        format!("{} fields ({woods} woods), {hedges} out to {:.0} km", far.fields.len(), apex_track::horizon::RADIUS / 1e3)
+                    }
+                };
+                println!("far land: {land}; the season: day {:.0}, leaves {:.0} %", season.day, 100.0 * season.leaf());
                 let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
                 Some((meshes, lamp))
             }

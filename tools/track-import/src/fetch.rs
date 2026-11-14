@@ -16,7 +16,15 @@
 //!   Programme intensity tiles (5 x 5 km, 1 m, LZW GeoTIFF in a zip) that
 //!   cover the bbox, the latest survey of each, found through the survey
 //!   catalogue's search and unzipped with the system `tar` to
-//!   `intensity_<tile>_<year>.tif` (the year goes into the credits).
+//!   `intensity_<tile>_<year>.tif` (the year goes into the credits);
+//! - with a `[far]` table (APE-130): the far land, a grid box kilometres
+//!   round the circuit, as the same DTM and DSM scaled down on the server
+//!   (the WCS scaling extension's `SCALESIZE`) to the table's cell, and an
+//!   Overpass query for the land use (`landuse=*`, `natural=wood`, ways
+//!   and multipolygons) and `barrier=hedge` ways over it. These answers
+//!   are capped at [`FAR_CAP`] x their estimate, so a server that ignored
+//!   the scaling (and sent the full 1 m grid) is cut off. `--far` fetches
+//!   only these.
 //!
 //! It prints each file's name, URL and estimated size and asks before
 //! downloading anything (`--dry-run` only prints). Files already on disk
@@ -45,6 +53,8 @@ pub const INTENSITY_PRODUCT: &str = "national_lidar_programme_intensity";
 const INTENSITY_ESTIMATE: u64 = 45_000_000;
 /// Deliberately generic: says what kind of client this is, nothing more.
 pub const USER_AGENT: &str = "track-import/0.1";
+/// A far-land download stops at this many times its estimate.
+pub const FAR_CAP: u64 = 3;
 /// Attempts per file, and the first wait between them (doubling after).
 pub const ATTEMPTS: u32 = 5;
 pub const FIRST_WAIT: Duration = Duration::from_secs(10);
@@ -65,6 +75,20 @@ pub struct Sources {
     pub features: PathBuf,
     /// Folder for the intensity tiles, when the recipe uses them.
     pub intensity: Option<PathBuf>,
+    /// The far land's inputs, when the recipe has a `[far]` table.
+    pub far: Option<FarSources>,
+}
+
+/// The far land's inputs (APE-130).
+#[derive(Debug, Clone)]
+pub struct FarSources {
+    /// National Grid box [e0, n0, e1, n1] [m].
+    pub grid: [f64; 4],
+    /// Cell the WCS scales the 1 m grids down to [m].
+    pub cell: f64,
+    pub dtm: PathBuf,
+    pub dsm: PathBuf,
+    pub landuse: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +115,8 @@ pub struct Download {
     /// Rough size [bytes].
     pub estimate: u64,
     pub area: String,
+    /// Stop the transfer past this many bytes (curl `--max-filesize`).
+    pub cap: Option<u64>,
 }
 
 /// Checks a bbox: finite, south < north, west < east, and inside Great
@@ -132,6 +158,81 @@ pub fn dsm_url(g: [f64; 4]) -> String {
 
 fn coverage_url(wcs: &str, coverage: &str, [e0, n0, e1, n1]: [f64; 4]) -> String {
     format!("{wcs}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={coverage}&format=image/tiff&subset=E({e0:.0},{e1:.0})&subset=N({n0:.0},{n1:.0})")
+}
+
+/// The grid box's size in cells of `cell` [m].
+pub fn far_size(g: [f64; 4], cell: f64) -> (u64, u64) {
+    (((g[2] - g[0]) / cell).round() as u64, ((g[3] - g[1]) / cell).round() as u64)
+}
+
+/// A coverage over a grid box scaled down on the server to `cell` [m]
+/// (WCS 2.0 scaling extension; GeoServer names the grid axes i and j).
+pub fn scaled_url(wcs: &str, coverage: &str, g: [f64; 4], cell: f64) -> String {
+    let (w, h) = far_size(g, cell);
+    format!("{}&SCALESIZE=i({w}),j({h})", coverage_url(wcs, coverage, g))
+}
+
+/// The WGS84 bbox [south, west, north, east] holding a grid box (all four
+/// corners, rounded out to 1e-4 degrees).
+pub fn grid_to_bbox([e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
+    let c = [(e0, n0), (e1, n0), (e0, n1), (e1, n1)].map(|(e, n)| osgb::grid_to_wgs84(e, n));
+    let lo = |k: fn(&(f64, f64)) -> f64| (c.iter().map(k).fold(f64::INFINITY, f64::min) * 1e4).floor() / 1e4;
+    let hi = |k: fn(&(f64, f64)) -> f64| (c.iter().map(k).fold(f64::NEG_INFINITY, f64::max) * 1e4).ceil() / 1e4;
+    [lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1)]
+}
+
+/// The far land's use: land use and woods (ways and multipolygons) and
+/// hedges, in the bbox.
+pub fn landuse_query(bbox: [f64; 4]) -> String {
+    let b = overpass_bbox(bbox);
+    format!(
+        "[out:json][timeout:180];(way[\"landuse\"]{b};relation[\"landuse\"]{b};way[\"natural\"=\"wood\"]{b};relation[\"natural\"=\"wood\"]{b};way[\"barrier\"=\"hedge\"]{b};);out geom;"
+    )
+}
+
+/// The far land's downloads. The scaled grids come to about 6.5 bytes a
+/// cell (Brands Hatch's 1210 x 1200 were 9.4 MB each); Overpass land use
+/// runs ~25-40 KB/km^2 in Kent's farmland (5.6 MB over 154 km^2).
+pub fn far_plan(f: &FarSources) -> Vec<Download> {
+    let (w, h) = far_size(f.grid, f.cell);
+    let bbox = grid_to_bbox(f.grid);
+    let km2 = area_km2(bbox);
+    let [s, we, n, e] = bbox;
+    let grid = |what: &str| format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} at {} m ({w} x {h}){what}", f.grid[0], f.grid[2], f.grid[1], f.grid[3], f.cell);
+    let estimate = w * h * 13 / 2;
+    let landuse = (km2 * 35e3) as u64;
+    vec![
+        Download {
+            what: "far terrain (EA LIDAR DTM, scaled down, GeoTIFF)",
+            kind: Kind::Terrain,
+            path: f.dtm.clone(),
+            url: scaled_url(WCS, COVERAGE, f.grid, f.cell),
+            query: None,
+            estimate,
+            area: grid(""),
+            cap: Some(FAR_CAP * estimate),
+        },
+        Download {
+            what: "far surface (EA LIDAR first return DSM, scaled down, GeoTIFF)",
+            kind: Kind::Terrain,
+            path: f.dsm.clone(),
+            url: scaled_url(DSM_WCS, DSM_COVERAGE, f.grid, f.cell),
+            query: None,
+            estimate,
+            area: grid(", as the far terrain"),
+            cap: Some(FAR_CAP * estimate),
+        },
+        Download {
+            what: "far land use (OSM landuse, natural=wood, barrier=hedge, Overpass JSON)",
+            kind: Kind::OverpassMaybeEmpty,
+            path: f.landuse.clone(),
+            url: OVERPASS.into(),
+            query: Some(landuse_query(bbox)),
+            estimate: landuse,
+            area: format!("lat {s}..{n}, lon {we}..{e} ({km2:.0} km^2)"),
+            cap: Some(FAR_CAP * landuse),
+        },
+    ]
 }
 
 fn overpass_bbox([s, w, n, e]: [f64; 4]) -> String {
@@ -179,6 +280,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             query: None,
             estimate: (w * h * 5.0) as u64,
             area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0),
+            cap: None,
         },
         Download {
             what: "outline (OSM highway=raceway, Overpass JSON)",
@@ -188,6 +290,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             query: Some(outline_query(src.bbox)),
             estimate: ((km2 * 60e3) as u64).max(10_000),
             area: ll.clone(),
+            cap: None,
         },
         Download {
             what: "edges (OSM landuse=grass, Overpass JSON)",
@@ -197,6 +300,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             query: Some(edges_query(src.bbox)),
             estimate: ((km2 * 180e3) as u64).max(20_000),
             area: ll.clone(),
+            cap: None,
         },
         Download {
             what: "surface (EA LIDAR first return DSM 1 m, GeoTIFF)",
@@ -206,6 +310,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             query: None,
             estimate: (w * h * 5.0) as u64,
             area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} (as the terrain)", g[0], g[2], g[1], g[3]),
+            cap: None,
         },
         Download {
             what: "features (OSM barrier and building ways, Overpass JSON)",
@@ -215,6 +320,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             query: Some(features_query(src.bbox)),
             estimate: ((km2 * 300e3) as u64).max(20_000),
             area: ll,
+            cap: None,
         },
     ]
 }
@@ -274,6 +380,7 @@ pub fn intensity_downloads(tiles: &[Tile], dir: &Path) -> Vec<Download> {
             query: None,
             estimate: INTENSITY_ESTIMATE,
             area: format!("OS tile {} (5 x 5 km), surveyed {}", t.label, t.year),
+            cap: None,
         })
         .collect()
 }
@@ -367,6 +474,8 @@ pub fn classify(curl_exit: i32, http: u16) -> Attempt {
         // couldn't resolve / connect, timed out, send/receive errors, empty reply
         (5..=7 | 28 | 52 | 55 | 56, _) => Attempt::Retry(format!("network error (curl exit {curl_exit})")),
         (_, 429 | 502..=504) => Attempt::Retry(format!("server busy (HTTP {http})")),
+        // --max-filesize: far more than expected (a far grid not scaled down)
+        (63, _) => Attempt::Fail("larger than expected, stopped (curl --max-filesize)".into()),
         (0, _) => Attempt::Fail(format!("HTTP {http}")),
         (_, 0) => Attempt::Fail(format!("curl exit {curl_exit}")),
         _ => Attempt::Fail(format!("HTTP {http} (curl exit {curl_exit})")),
@@ -442,6 +551,9 @@ pub fn curl_args(d: &Download, out: &Path) -> Vec<String> {
     if let Some(q) = &d.query {
         a.extend(["--data-urlencode".into(), format!("data={q}")]);
     }
+    if let Some(cap) = d.cap {
+        a.extend(["--max-filesize".into(), cap.to_string()]);
+    }
     a.push(d.url.clone());
     a
 }
@@ -472,14 +584,24 @@ fn curl_once(d: &Download, part: &Path) -> Attempt {
 pub struct Options {
     pub dry_run: bool,
     pub force: bool,
+    /// Only the far land's files (`--far`).
+    pub far_only: bool,
 }
 
 /// Prints the plan, asks, and downloads. `data` is the folder the paths
 /// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     check_bbox(src.bbox)?;
-    let mut all = plan(src);
-    if let Some(dir) = &src.intensity {
+    let mut all = if opts.far_only { Vec::new() } else { plan(src) };
+    match &src.far {
+        Some(f) => {
+            check_bbox(grid_to_bbox(f.grid))?;
+            all.extend(far_plan(f));
+        }
+        None if opts.far_only => return Err("--far: the recipe has no [far] table".into()),
+        None => {}
+    }
+    if let Some(dir) = src.intensity.as_ref().filter(|_| !opts.far_only) {
         let tiles = intensity_tiles(&survey_search(src.bbox)?)?;
         if tiles.is_empty() {
             return Err("the survey catalogue has no National LIDAR Programme intensity tiles here; drop `intensity` from the recipe".into());
@@ -499,7 +621,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         if let Some(q) = &d.query {
             println!("  query:  {q}");
         }
-        println!("  size:   ~{} (estimate)", human_size(d.estimate));
+        println!("  size:   ~{} (estimate){}", human_size(d.estimate), d.cap.map_or(String::new(), |c| format!("; stops past {}", human_size(c))));
         println!("  action: {state}");
     }
     println!(
@@ -564,7 +686,7 @@ mod tests {
     const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
 
     fn sources() -> Sources {
-        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None }
+        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None, far: None }
     }
 
     #[test]
@@ -676,6 +798,40 @@ mod tests {
             |_, _| panic!("no wait after a hard failure"),
         );
         assert_eq!((r, calls), (Err("404".into()), 1));
+    }
+
+    /// The far land (APE-130): the Brands Hatch box at 10 m, two scaled
+    /// coverages of ~9.4 MB each, capped, and one Overpass query over the
+    /// box's lat/lon bounds.
+    #[test]
+    fn far_plan_scales_down_and_caps() {
+        let f = FarSources { grid: [551_400.0, 158_600.0, 563_500.0, 170_600.0], cell: 10.0, dtm: "d/a.tif".into(), dsm: "d/b.tif".into(), landuse: "d/c.json".into() };
+        let p = far_plan(&f);
+        assert_eq!(p.len(), 3);
+        assert_eq!(
+            p[0].url,
+            format!("{WCS}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={COVERAGE}&format=image/tiff&subset=E(551400,563500)&subset=N(158600,170600)&SCALESIZE=i(1210),j(1200)")
+        );
+        assert!(p[1].url.starts_with(DSM_WCS) && p[1].url.contains(DSM_COVERAGE) && p[1].url.ends_with("&SCALESIZE=i(1210),j(1200)"));
+        assert_eq!(p[0].estimate, 1210 * 1200 * 13 / 2);
+        let total: u64 = p.iter().map(|d| d.estimate).sum();
+        assert!(total < 25_000_000, "{total}");
+        assert!(p.iter().all(|d| d.cap.is_some_and(|c| c == FAR_CAP * d.estimate)));
+        let a = curl_args(&p[0], Path::new("x.part"));
+        assert!(a.windows(2).any(|w| w[0] == "--max-filesize" && w[1] == (FAR_CAP * p[0].estimate).to_string()));
+        assert!(!curl_args(&plan(&sources())[0], Path::new("x.part")).iter().any(|s| s == "--max-filesize"));
+        // The lat/lon bounds hold every corner of the box.
+        let b = grid_to_bbox(f.grid);
+        for (e, n) in [(551_400.0, 158_600.0), (563_500.0, 158_600.0), (551_400.0, 170_600.0), (563_500.0, 170_600.0)] {
+            let (lat, lon) = osgb::grid_to_wgs84(e, n);
+            assert!(lat >= b[0] && lat <= b[2] && lon >= b[1] && lon <= b[3], "{b:?} {lat} {lon}");
+        }
+        assert!(check_bbox(b).is_ok());
+        let q = p[2].query.as_deref().unwrap();
+        for part in ["way[\"landuse\"]", "relation[\"landuse\"]", "way[\"natural\"=\"wood\"]", "relation[\"natural\"=\"wood\"]", "way[\"barrier\"=\"hedge\"]", "out geom;"] {
+            assert!(q.contains(part), "{part}: {q}");
+        }
+        assert!(matches!(classify(63, 200), Attempt::Fail(_)));
     }
 
     #[test]

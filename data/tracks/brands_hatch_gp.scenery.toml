@@ -9946,3 +9946,9 @@ footprint = [[321.5, 348.3], [334.3, 367.5], [329.9, 370.4], [317.2, 351.2]]
 kind = "block"
 height = 2.8
 footprint = [[30.5, 355.5], [38.0, 363.0], [28.0, 373.0], [20.5, 365.5]]
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# National Grid easting and northing, and height above Ordnance Datum [m].
+[far]
+file = "brands_hatch.far.toml"
+frame = [557450.448, 164775.613, 98.905]

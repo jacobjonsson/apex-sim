@@ -85,7 +85,7 @@ pub(crate) enum Look {
 }
 
 impl Look {
-    fn material(self, season: Season) -> Material {
+    pub(crate) fn material(self, season: Season) -> Material {
         match self {
             Look::Matte => Material::glossy([1.0; 3], 0.85),
             Look::Steel => Material::metal([0.56, 0.57, 0.58], 0.45),

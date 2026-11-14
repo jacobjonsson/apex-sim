@@ -185,6 +185,8 @@ impl Build {
                 let lib = apex_track::TrackLibrary::load(&r.data)?;
                 let file = &lib.get(&r.track_id).ok_or_else(|| format!("no track {} in the library", r.track_id))?.file;
                 let layout = apex_track::Scenery::load_file(&r.data, file)?;
+                // The measured far land it names (APE-130), if any.
+                let far = apex_track::Scenery::default().with_far(&r.data, file, &layout)?.far;
                 // A late-afternoon sun from over the camera's shoulder:
                 // the car's near side lit, its shadow beside it.
                 let (_, _, yaw) = track.start_position();
@@ -196,7 +198,9 @@ impl Build {
                     let mut statics = scene::track_meshes(&track);
                     // The sun is placed by hand, not by a date: the
                     // trees as at midsummer.
-                    let mut scenery = SceneryMeshes::build(&track, apex_track::Scenery::build(&track, &layout), Season::default());
+                    let mut placed = apex_track::Scenery::build(&track, &layout);
+                    placed.far = far;
+                    let mut scenery = SceneryMeshes::build(&track, placed, Season::default());
                     statics.append(&mut scenery.statics);
                     (maps.join(), sky.join(), statics, scenery)
                 });
@@ -269,6 +273,7 @@ impl Backdrop {
         let (track, scenery, overview, old_car) = match (b.track, old) {
             (Some(p), old) => {
                 renderer.clear_track()?;
+                renderer.set_ground_level(p.scenery.horizon.plane_level());
                 step("clear");
                 renderer.add_packed_statics(p.statics);
                 step("meshes");

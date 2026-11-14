@@ -119,6 +119,10 @@ pub struct SceneryFile {
     pub barrier: Vec<BarrierDef>,
     #[serde(default)]
     pub building: Vec<BuildingDef>,
+    /// The measured far land round the track (APE-130), drawn beyond its
+    /// ground in place of the made-up one.
+    #[serde(default)]
+    pub far: Option<crate::far::FarRef>,
 }
 
 /// How the placed scenery is laid out.
@@ -291,6 +295,8 @@ pub struct Scenery {
     pub brake_boards: Vec<BrakeBoard>,
     /// Where the trees came from: measured (the scenery file) or placed.
     pub measured_trees: bool,
+    /// The measured far land, if the scenery file names one ([`Scenery::load`]).
+    pub far: Option<std::sync::Arc<crate::far::FarLand>>,
 }
 
 /// Placed barriers are sampled this often along the lap [m].
@@ -345,7 +351,19 @@ impl Scenery {
 
     /// Load a track's scenery file and place everything around `track`.
     pub fn load(data_dir: &Path, track_file: &str, track: &Track) -> Result<Self, TrackError> {
-        Ok(Self::build(track, &Self::load_file(data_dir, track_file)?))
+        let file = Self::load_file(data_dir, track_file)?;
+        Self::build(track, &file).with_far(data_dir, track_file, &file)
+    }
+
+    /// With the measured far land `file` (the track file's scenery file,
+    /// loaded) names, if any (APE-130).
+    pub fn with_far(mut self, data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Self, TrackError> {
+        if let Some(far) = &file.far {
+            let path = data_dir.join(scenery_path(track_file));
+            let dir = path.parent().unwrap_or(data_dir);
+            self.far = Some(std::sync::Arc::new(crate::far::FarLand::load(dir, far)?));
+        }
+        Ok(self)
     }
 
     /// Place the scenery around `track` from `file` (see the module docs).
@@ -1404,6 +1422,7 @@ mod tests {
                 BuildingDef { kind: BuildingKind::Grandstand, height: 9.0, footprint: stand.to_vec() },
             ],
             trackside: TracksideSettings::default(),
+            far: None,
         };
         let sc = Scenery::build(&track, &file);
         check_clear_of_track(&track, &sc);
