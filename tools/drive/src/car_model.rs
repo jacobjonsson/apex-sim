@@ -281,7 +281,7 @@ impl CarModel {
         // Brake disc inboard of the hub (steers, does not need to spin).
         let out = upright.rotate(Vec3::Y) * s;
         let disc = centre - out * 0.06;
-        link(disc, disc + out * 0.014, 0.115, Part::Disc);
+        link(disc, disc + out * DISC_THICKNESS, DISC_RADIUS, Part::Disc);
 
         // Pushrod or coil-over lower end, on the lower wishbone just inboard
         // of the ball joint: it rises and falls with the travel.
@@ -456,6 +456,7 @@ struct Segments {
     hub: usize,
     ball: usize,
     tube: usize,
+    disc: usize,
     cylinder: usize,
     helmet: usize,
     profile: usize,
@@ -464,6 +465,16 @@ struct Segments {
     joints: bool,
     suspension: bool,
     spokes: bool,
+}
+
+/// The brake disc: radius and thickness [m]. It has its own round mesh
+/// ([`disc_mesh`]), not the shared tube's few sides scaled up to it.
+const DISC_RADIUS: f64 = 0.115;
+const DISC_THICKNESS: f64 = 0.014;
+
+/// A brake disc along +z from the origin, `segments` round.
+fn disc_mesh(segments: usize) -> Mesh {
+    tube(Vec3::ZERO, Vec3::new(0.0, 0.0, DISC_THICKNESS), DISC_RADIUS, segments)
 }
 
 /// The car up close, and its coarser levels of detail ([`Lod`]).
@@ -475,6 +486,8 @@ const FULL: Segments = Segments {
     hub: 32,
     ball: 14,
     tube: 14,
+    // Seen side-on through the blurred spokes, a coarse disc is a polygon.
+    disc: 48,
     cylinder: 28,
     helmet: 32,
     profile: 1,
@@ -491,6 +504,7 @@ const MID: Segments = Segments {
     hub: 8,
     ball: 6,
     tube: 4,
+    disc: 16,
     cylinder: 10,
     helmet: 12,
     profile: 2,
@@ -507,6 +521,7 @@ const FAR: Segments = Segments {
     hub: 6,
     ball: 4,
     tube: 4,
+    disc: 8,
     cylinder: 6,
     helmet: 6,
     profile: 4,
@@ -1167,7 +1182,9 @@ fn suspension_at_rest(model: &CarModel, seg: Segments) -> Mesh {
     for corner in 0..4 {
         let parts = model.corner_parts(corner, &wheels);
         for l in &parts.links {
-            if (l.b - l.a).length() > 1e-6 {
+            if l.part == Part::Disc {
+                m.append(&tinted(&disc_mesh(seg.disc).transformed(z_to((l.b - l.a).try_normalize().unwrap_or(Vec3::Z)), l.a), &material(l.part)));
+            } else if (l.b - l.a).length() > 1e-6 {
                 m.append(&tinted(&tube(l.a, l.b, l.radius, seg.tube), &material(l.part)));
             }
         }
@@ -1263,6 +1280,7 @@ struct Ids {
     spoke_discs: [MeshId; 2],
     mirrors: [MeshId; 2],
     tube: MeshId,
+    disc: MeshId,
     ball: MeshId,
     springs: [MeshId; 2],
 }
@@ -1289,6 +1307,7 @@ impl CarMeshes {
             spoke_discs: [add(&p.spoke_discs[0])?, add(&p.spoke_discs[1])?],
             mirrors: [add(&p.mirrors[0])?, add(&p.mirrors[1])?],
             tube: add(&p.tube)?,
+            disc: add(&disc_mesh(FULL.disc))?,
             ball: add(&p.ball)?,
             springs: [add(&p.springs[0])?, add(&p.springs[1])?],
         };
@@ -1308,7 +1327,7 @@ impl CarMeshes {
     pub fn mesh_ids(&self) -> Vec<MeshId> {
         let (i, l) = (&self.ids, &self.lod);
         let mut ids: Vec<MeshId> = i.body.iter().map(|b| b.0).collect();
-        ids.extend([i.upper_arm, i.steering_wheel, i.lamp, i.tube, i.ball, l.mid_paint, l.mid_rest, l.far]);
+        ids.extend([i.upper_arm, i.steering_wheel, i.lamp, i.tube, i.disc, i.ball, l.mid_paint, l.mid_rest, l.far]);
         for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs, l.mid_wheels] {
             ids.extend(pair);
         }
@@ -1418,6 +1437,10 @@ impl CarMeshes {
             for l in &parts.links {
                 let d = l.b - l.a;
                 let Some(dir) = d.try_normalize() else { continue };
+                if l.part == Part::Disc {
+                    out.push(MeshInstance::new(ids.disc, world(l.a), q * z_to(dir), material(l.part)));
+                    continue;
+                }
                 let mut inst = MeshInstance::new(ids.tube, world(l.a), q * z_to(dir), material(l.part));
                 inst.scale = Vec3::new(l.radius, l.radius, d.length());
                 out.push(inst);
