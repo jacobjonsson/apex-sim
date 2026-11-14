@@ -11,6 +11,13 @@
 // it, tone maps every sample and averages them into the back buffer. The
 // HUD is drawn after that, untouched by exposure or tone mapping.
 //
+// The sky (sky.rs, atmosphere.rs): the clear sky is a table of radiance over
+// the hemisphere, by azimuth from the sun and elevation; clouds are a noise
+// map on a layer 1.5 km up, shaded per pixel by the same model as the CPU's
+// (`Clouds`), which also casts their shadows; between the eye and every
+// surface the haze dims it (the atmosphere's transmittance, worked out
+// here) and adds its own light (a table by direction and distance).
+//
 // Track surfaces get procedural detail (texture.rs): texture arrays mapped
 // from above in world coordinates (camera.xy is the camera's position
 // modulo 1000 m, and every tile divides 200 m, so the patterns stay put as
@@ -37,8 +44,8 @@ cbuffer Draw : register(b0)
 // cascades (`shadow.rs`) and the sky's light (`sky.rs`).
 cbuffer Frame : register(b1)
 {
-    row_major float4x4 shadow_proj[2]; // camera-relative world -> shadow clip (reverse-Z)
-    float4 shadow_params[2];           // x: texel [m], y: depth per metre, z: 1 / map size
+    row_major float4x4 shadow_proj[3]; // camera-relative world -> shadow clip (reverse-Z)
+    float4 shadow_params[3];           // x: texel [m], y: depth per metre, z: 1 / map size
     float4 flags;                      // x: 1 = shadows on, y: 1 = AO on, z: environment's last mip, w: exposure
     float4 sun_dir;                    // xyz: unit vector towards the sun
     float4 sun_light;                  // rgb: the sun's irradiance at normal incidence
@@ -49,6 +56,17 @@ cbuffer Frame : register(b1)
     float4 layer_mean[4];              // per layer: mean linear albedo (rgb), roughness (a)
     float4 track_params;               // x: 1 / lap length, y: 1 / map width, z: map half width [m]
     float4 ground_params;              // xy: camera xy minus the ground map's origin [m], zw: 1 / its extent [1/m]
+    // The atmosphere (`Atmosphere::optical_depth`) and its tables.
+    float4 ap_rayleigh;                // rgb: air's extinction at the eye [1/m], w: 1 / its scale height [1/m]
+    float4 ap_mie;                     // rgb: the haze's extinction at the eye [1/m], w: 1 / its scale height [1/m]
+    float4 sun_flat;                   // xy: the sun's horizontal direction (unit), z: 1 = clouds, w: the aerial table's range [m]
+    float4 lut_sizes;                  // xy: the sky table's size, z: the aerial table's (each side) [texels], w: the cloud map's
+    // The clouds (`Clouds`).
+    float4 cloud_params;               // x: altitude [m], y: 1 / the map's period [1/m], z: threshold, w: softness
+    float4 cloud_shape;                // x: optical depth of a full cloud, y: steepest slant, z: detail scale, w: detail amount
+    float4 cloud_where;                // xy: camera world xy from the map's corner, modulo its period [m], z: camera world z [m], w: distance where they start to fade [m]
+    float4 cloud_sun;                  // rgb: the sun's irradiance at the layer, w: distance where they are gone [m]
+    float4 cloud_ambient;              // rgb: the clear sky's irradiance / pi at the layer, w: how far towards the sun a cloud looks for shade [m]
 };
 
 Texture2DArray<float> shadow_map : register(t0);
@@ -69,6 +87,9 @@ Texture2DArray<float4> albedo_tex : register(t5); // per layer: sRGB albedo, rou
 Texture2DArray<float4> detail_tex : register(t6); // per layer: normal xy, paint, cavity; layer 4: macro noise
 Texture2D<float> track_tex : register(t7);        // rubber: x along the lap, y across
 Texture2D<float4> ground_tex : register(t8);      // normal xy, exposure, sky visibility
+Texture2D<float4> sky_view_tex : register(t9);    // clear sky radiance: x azimuth from the sun, y sqrt(elevation / 90 deg)
+Texture3D<float4> aerial_tex : register(t10);     // haze light: azimuth from the sun, elevation, sqrt(distance / range)
+Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repeating
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -76,9 +97,8 @@ SamplerState aniso_wrap : register(s2);
 static const float PI = 3.14159265;
 // Car paint's lacquer: a smooth dielectric layer over the base.
 static const float CLEARCOAT_ROUGHNESS = 0.08;
-// Haze: light from 1.5 km away is down to 1/e (aerial perspective proper is
-// APE-54).
-static const float FOG_DISTANCE = 1500.0;
+// Radius of the ground [m] (atmosphere.rs).
+static const float EARTH_RADIUS = 6360000.0;
 // Largest shaded value: GGX at roughness 0.03 lit by the sun peaks past
 // half-float range, which would store infinity and tone map to NaN.
 static const float MAX_RADIANCE = 60000.0;
@@ -181,9 +201,17 @@ float cascade_visibility(uint k, float3 wpos, float3 n, out bool inside)
     return s / 9.0;
 }
 
+// How far into the last 20 % of cascade k a point is: 0 inside it, 1 at
+// the edge.
+float cascade_fade(uint k, float3 wpos)
+{
+    float4 c = mul(shadow_proj[k], float4(wpos, 1.0));
+    return saturate((max(abs(c.x), abs(c.y)) - 0.8) / 0.2);
+}
+
 // Sun visibility at a camera-relative point with (unit) normal n: the
-// finest cascade that holds it; faded out over the last 20 % of the outer
-// one, lit beyond.
+// finest cascade that holds it, blended into the next over its last 20 %;
+// the outer one fades out to lit.
 float sun_visibility(float3 wpos, float3 n)
 {
     if (flags.x < 0.5)
@@ -193,11 +221,21 @@ float sun_visibility(float3 wpos, float3 n)
     if (inside)
         return v;
     v = cascade_visibility(1, wpos, n, inside);
+    if (inside)
+    {
+        float fade = cascade_fade(1, wpos);
+        [branch] if (fade > 0.0)
+        {
+            bool outer;
+            float far_v = cascade_visibility(2, wpos, n, outer);
+            v = lerp(v, outer ? far_v : 1.0, fade);
+        }
+        return v;
+    }
+    v = cascade_visibility(2, wpos, n, inside);
     if (!inside)
         return 1.0;
-    float4 c = mul(shadow_proj[1], float4(wpos, 1.0));
-    float fade = saturate((max(abs(c.x), abs(c.y)) - 0.8) / 0.2);
-    return lerp(v, 1.0, fade);
+    return lerp(v, 1.0, cascade_fade(2, wpos));
 }
 
 float luminance(float3 c)
@@ -230,12 +268,116 @@ float3 sky_specular(float3 dir, float roughness)
     return env_map.SampleLevel(linear_clamp, dir, roughness * flags.z).rgb;
 }
 
-// The haze colour along a view ray: the sky at the horizon below it.
-float3 haze(float3 view_dir)
+// ---------------------------------------------------------------------------
+// The atmosphere and the clouds (atmosphere.rs, sky.rs: the same formulas).
+
+// Optical depth of a straight path `distance` [m] long that rises `rise` [m]
+// from the eye, through air and haze thinning exponentially with height.
+float3 optical_depth(float distance, float rise)
 {
-    float2 h = view_dir.xy;
-    float3 d = normalize(float3(h / max(length(h), 1e-4), 0.02));
-    return sky_specular(d, 0.4);
+    float2 x = rise * float2(ap_rayleigh.w, ap_mie.w);
+    float2 f = abs(x) < 1e-4 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+    return distance * (ap_rayleigh.rgb * f.x + ap_mie.rgb * f.y);
+}
+
+// Angle between the horizontal parts of `d` and the sun, over pi.
+float sun_azimuth(float3 d)
+{
+    float l = length(d.xy);
+    return l > 1e-6 ? acos(clamp(dot(d.xy / l, sun_flat.xy), -1.0, 1.0)) / PI : 0.0;
+}
+
+// The clear sky's radiance along unit `d` (below the horizon: at it).
+float3 clear_sky(float3 d)
+{
+    float2 uv = float2(sun_azimuth(d), sqrt(asin(saturate(d.z)) / (0.5 * PI)));
+    uv = (uv * (lut_sizes.xy - 1.0) + 0.5) / lut_sizes.xy;
+    return sky_view_tex.SampleLevel(linear_clamp, uv, 0).rgb;
+}
+
+// Light the haze scatters towards the eye from a point `distance` along
+// unit `d`.
+float3 inscatter(float3 d, float distance)
+{
+    float s = clamp(d.z, -1.0, 1.0);
+    float3 uvw = float3(sun_azimuth(d), 0.5 + 0.5 * sign(s) * sqrt(abs(s)), sqrt(saturate(distance / sun_flat.w)));
+    uvw = (uvw * (lut_sizes.z - 1.0) + 0.5) / lut_sizes.z;
+    return aerial_tex.SampleLevel(linear_clamp, uvw, 0).rgb;
+}
+
+// A surface's radiance `c` as the eye sees it from camera-relative `wpos`:
+// dimmed by the air between and with the haze's light added.
+float3 aerial(float3 c, float3 wpos, out float3 transmittance)
+{
+    float distance = length(wpos);
+    transmittance = exp(-optical_depth(distance, wpos.z));
+    return c * transmittance + inscatter(wpos / max(distance, 1e-6), distance);
+}
+
+// Cloud density at `p` [m from the map's corner] on the layer, 0 .. 1, the
+// map filtered over the footprint p moves by per pixel (dx, dy).
+float cloud_density(float2 p, float2 dx, float2 dy)
+{
+    if (sun_flat.z < 0.5)
+        return 0.0;
+    float k = cloud_params.y;
+    float base = cloud_tex.SampleGrad(aniso_wrap, p * k, dx * k, dy * k);
+    float kd = k * cloud_shape.z;
+    float detail = cloud_tex.SampleGrad(aniso_wrap, p * kd + float2(0.37, 0.71), dx * kd, dy * kd);
+    return smoothstep(cloud_params.z, cloud_params.z + cloud_params.w, base + cloud_shape.w * (detail - 0.5));
+}
+
+// Share of the sun's direct light reaching camera-relative `wpos` through
+// the clouds.
+float cloud_shadow(float3 wpos)
+{
+    if (sun_flat.z < 0.5 || sun_dir.z <= 0.0)
+        return 1.0;
+    float k = (cloud_params.x - (wpos.z + cloud_where.z)) / max(sun_dir.z, 0.05);
+    float2 p = wpos.xy + cloud_where.xy + sun_dir.xy * k;
+    float slant = min(1.0 / max(sun_dir.z, 1e-3), cloud_shape.y);
+    return exp(-cloud_density(p, 0.0, 0.0) * cloud_shape.x * slant);
+}
+
+// Distance from the eye along zenith cosine `mu` to the cloud layer [m].
+float layer_distance(float mu)
+{
+    float c = cloud_params.x * (2.0 * EARTH_RADIUS + cloud_params.x);
+    float rm = EARTH_RADIUS * max(mu, 0.0);
+    return c / (rm + sqrt(rm * rm + c));
+}
+
+// Radiance of a cloud of optical depth `tau` seen along `dir` from below,
+// `shading` the density of cloud on its sun side (`Clouds::light`).
+float3 cloud_light(float tau, float shading, float3 dir)
+{
+    float cos_sun = dot(dir, sun_dir.xyz);
+    float base = 0.1 + 0.5 * exp(-0.15 * tau);
+    float side = 0.25 + 0.65 * (0.5 - 0.5 * cos_sun);
+    float low = (1.0 - dir.z) * (1.0 - dir.z);
+    float shade = 0.45 + 0.55 * exp(-1.5 * shading);
+    const float g = 0.7;
+    float forward = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_sun, 1e-6), 1.5);
+    float silver = 0.08 * forward * exp(-0.3 * tau);
+    float k = (base + (side - base) * low) * shade + silver;
+    return cloud_sun.rgb / PI * k + cloud_ambient.rgb * 0.7;
+}
+
+// The sky along unit `dir` (upwards) with the cloud in front of `clear`
+// (`Clouds::shade`); `p` is where the ray meets the layer and (dx, dy) its
+// change per pixel. `through`: the share of what is behind that gets
+// through (the sun's disc).
+float3 shade_clouds(float3 clear, float3 dir, float t, float2 p, float2 dx, float2 dy, out float through)
+{
+    through = 1.0;
+    if (sun_flat.z < 0.5 || dir.z <= 0.0)
+        return clear;
+    float tau = cloud_density(p, dx, dy) * cloud_shape.x;
+    float alpha = (1.0 - exp(-tau * min(1.0 / dir.z, cloud_shape.y))) * (1.0 - smoothstep(cloud_where.w, cloud_sun.w, t));
+    float shading = cloud_density(p + sun_flat.xy * cloud_ambient.w, dx, dy);
+    float3 tr = exp(-optical_depth(t, cloud_params.x));
+    through = 1.0 - alpha;
+    return clear * (1.0 - alpha * tr) + alpha * tr * cloud_light(tau, shading, dir);
 }
 
 // Directional albedo of a GGX surface lit by uniform light (scale and bias
@@ -288,7 +430,7 @@ float4 shade_detailed(float3 albedo, float roughness, float metallic, float clea
     // The shadow scales only the sun's light; a detail normal cannot light
     // a face the geometry turns from the sun.
     float facing = dot(ng, l) > 0.0 ? 1.0 : 0.0;
-    float sun = facing > 0.0 ? sun_visibility(wpos, ng) : 1.0;
+    float sun = (facing > 0.0 ? sun_visibility(wpos, ng) : 1.0) * cloud_shadow(wpos);
     // A smooth normal turned away from the eye (along a silhouette) is
     // bent back to face it for the specular, or the reflection flips.
     float3 n = normalize(ns + v * (saturate(-dot(ns, v)) + 1e-3));
@@ -327,8 +469,8 @@ float4 shade_detailed(float3 albedo, float roughness, float metallic, float clea
         ambient = ambient * (1.0 - fca) + sky_specular(r, CLEARCOAT_ROUGHNESS) * fca * horizon;
     }
 
-    float t = exp(-distance / FOG_DISTANCE);
-    float3 c = min((direct + ambient + emitted) * t + haze(-v) * (1.0 - t), MAX_RADIANCE);
+    float3 t;
+    float3 c = min(aerial(direct + ambient + emitted, wpos, t), MAX_RADIANCE);
     float share = saturate(luminance(ambient * t) / max(luminance(c), 1e-6));
     return float4(c, share);
 }
@@ -614,8 +756,8 @@ float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm)
     float4 c = shade_detailed(albedo, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, lerp(0.75, 1.0, clump));
     float3 l = sun_dir.xyz;
     float3 v = -wpos / max(length(wpos), 1e-6);
-    float through = saturate(-dot(ng, l)) * (0.35 + 0.65 * pow(saturate(dot(-v, l)), 3.0));
-    float t = exp(-length(wpos) / FOG_DISTANCE);
+    float through = saturate(-dot(ng, l)) * (0.35 + 0.65 * pow(saturate(dot(-v, l)), 3.0)) * cloud_shadow(wpos);
+    float3 t = exp(-optical_depth(length(wpos), wpos.z));
     c.rgb += albedo * sun_light.rgb * (0.12 / PI) * through * t;
     return c;
 }
@@ -785,16 +927,22 @@ float3 unproject(float2 ndc, float depth)
     return p.xyz / p.w;
 }
 
-// The sky behind everything: the environment's mirror mip and the sun's
-// disc (anti-aliased at its rim). Below the horizon, where the ground
-// quad ends, the horizon's haze.
+// The sky behind everything: the clear sky, the clouds in front of it and
+// the sun's disc (anti-aliased at its rim, hidden by cloud). Below the
+// horizon, where the ground quad ends, the sky at the horizon.
 float4 ps_sky(PSFull i) : SV_Target
 {
     float3 d = normalize(unproject(i.ndc, 1.0));
-    float3 c = sky_specular(normalize(float3(d.xy, max(d.z, 0.0))), 0.0);
+    float3 c = clear_sky(d);
+    // Where the ray meets the cloud layer, and how far that moves per
+    // pixel (worked out everywhere, for the gradients).
+    float t = layer_distance(max(d.z, 0.002));
+    float2 p = cloud_where.xy + d.xy * t;
+    float through;
+    c = shade_clouds(c, d, t, p, ddx(p), ddy(p), through);
     float cos_gamma = dot(d, sun_dir.xyz);
     float edge = max(fwidth(cos_gamma), 1e-7);
-    c += sun_disc.rgb * smoothstep(sun_disc.w - edge, sun_disc.w + edge, cos_gamma);
+    c += sun_disc.rgb * smoothstep(sun_disc.w - edge, sun_disc.w + edge, cos_gamma) * through;
     return float4(min(c, MAX_RADIANCE), 0.0);
 }
 

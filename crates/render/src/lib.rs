@@ -3,9 +3,10 @@
 //! Lit boxes, a procedural ground grid, static meshes (the track) and
 //! dynamic meshes (uploaded once, drawn any number of times per frame, each
 //! with its own pose and PBR [`Material`]), lit by a sun that casts shadows
-//! ([`shadow`]) and by the sky ([`sky`]: image-based lighting), rendered
-//! in HDR with screen-space ambient occlusion and tone mapped before the
-//! HUD goes on top. [`mesh`] builds meshes procedurally. Track surfaces
+//! ([`shadow`]) and by the sky ([`sky`]: a physically based atmosphere
+//! from [`atmosphere`] with a cloud layer, image-based lighting), seen
+//! through the haze (aerial perspective), rendered in HDR with screen-space
+//! ambient occlusion and tone mapped before the HUD goes on top. [`mesh`] builds meshes procedurally. Track surfaces
 //! get procedural detail ([`texture`], picked by [`Material::detail`]), the
 //! rubber a track map lays along them ([`TrackMap`]), the shape of the
 //! ground from a ground map ([`GroundMap`]) and skid marks ([`Decal`]).
@@ -29,6 +30,7 @@ mod d3d12;
 pub use d3d12::{GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Screenshot};
 pub mod mesh;
 mod overlay;
+pub mod atmosphere;
 pub mod shadow;
 pub mod sky;
 mod png;

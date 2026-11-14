@@ -38,6 +38,13 @@
 //!          --no-hud      hide the HUD
 //!          --no-shadows  no sun shadows, overrides [display]
 //!          --no-ao       no ambient occlusion, overrides [display]
+//!          --sun E,B     the sun E deg above the horizon at bearing B deg
+//!                        (clockwise from north), overrides [display.sky];
+//!                        default 56,37
+//!          --clouds C    share of the sky in cloud, 0 (clear) .. 1,
+//!                        overrides [display.sky]; default 0.25
+//!          --visibility KM   how far the haze lets you see [km],
+//!                        overrides [display.sky]; default 30
 //!          --size WxH    initial window size, default 1600x900
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (from 40 % of the run) and chase view (at 90 %),
@@ -216,6 +223,7 @@ mod app {
     use apex_platform::window::{Window, keys};
     use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
     use apex_render::PresentTiming;
+    use apex_render::sky::SkySettings;
     use apex_vehicle::car::{FL, FR, RL, RR};
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
@@ -372,11 +380,66 @@ mod app {
         /// Screen-space ambient occlusion (contact darkening).
         ambient_occlusion: bool,
         triple_screen: TripleScreenConfig,
+        sky: SkyConfig,
     }
 
     impl Default for DisplayConfig {
         fn default() -> Self {
-            Self { msaa_samples: 4, hud: true, shadows: true, ambient_occlusion: true, triple_screen: TripleScreenConfig::default() }
+            Self {
+                msaa_samples: 4,
+                hud: true,
+                shadows: true,
+                ambient_occlusion: true,
+                triple_screen: TripleScreenConfig::default(),
+                sky: SkyConfig::default(),
+            }
+        }
+    }
+
+    /// The sky (`[display.sky]`): where the sun is, how much cloud, how
+    /// hazy. Defaults: the renderer's (`SkySettings::default`).
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct SkyConfig {
+        /// The sun's elevation above the horizon [deg].
+        sun_elevation_deg: f64,
+        /// The sun's bearing, clockwise from north [deg].
+        sun_bearing_deg: f64,
+        /// Share of the sky in cloud, 0 (clear) .. 1 (overcast).
+        cloud_cover: f64,
+        /// Meteorological visibility at the ground [km].
+        visibility_km: f64,
+    }
+
+    impl Default for SkyConfig {
+        fn default() -> Self {
+            let s = SkySettings::default();
+            Self {
+                sun_elevation_deg: s.sun_elevation.to_degrees(),
+                sun_bearing_deg: s.sun_bearing.to_degrees(),
+                cloud_cover: s.cloud_cover,
+                visibility_km: s.visibility / 1000.0,
+            }
+        }
+    }
+
+    impl SkyConfig {
+        fn settings(&self) -> AnyResult<SkySettings> {
+            if !(-10.0..=90.0).contains(&self.sun_elevation_deg) {
+                return Err(format!("[display.sky] sun_elevation_deg {}: expected -10 .. 90", self.sun_elevation_deg).into());
+            }
+            if !(0.0..=1.0).contains(&self.cloud_cover) {
+                return Err(format!("[display.sky] cloud_cover {}: expected 0 .. 1", self.cloud_cover).into());
+            }
+            if !(0.5..=500.0).contains(&self.visibility_km) {
+                return Err(format!("[display.sky] visibility_km {}: expected 0.5 .. 500", self.visibility_km).into());
+            }
+            Ok(SkySettings {
+                sun_elevation: self.sun_elevation_deg.to_radians(),
+                sun_bearing: self.sun_bearing_deg.to_radians(),
+                cloud_cover: self.cloud_cover,
+                visibility: self.visibility_km * 1000.0,
+            })
         }
     }
 
@@ -435,6 +498,10 @@ mod app {
         no_hud: bool,
         no_shadows: bool,
         no_ao: bool,
+        /// Sun elevation and bearing [deg], cloud cover, visibility [km].
+        sun: Option<(f64, f64)>,
+        clouds: Option<f64>,
+        visibility: Option<f64>,
         size: Option<(u32, u32)>,
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
@@ -495,7 +562,8 @@ mod app {
     }
 
     impl ShotView {
-        fn camera(&self, shape: &CarShape, s: &Snapshot, fov: f64) -> Option<apex_render::Camera> {
+        /// `sun`: unit vector towards the sun.
+        fn camera(&self, shape: &CarShape, s: &Snapshot, fov: f64, sun: Vec3) -> Option<apex_render::Camera> {
             match *self {
                 ShotView::Live => None,
                 ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov)),
@@ -503,7 +571,6 @@ mod app {
                 ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
                 ShotView::SunOrbit { bearing, distance, height, target } => {
                     let fwd = s.orientation.rotate(Vec3::X);
-                    let sun = apex_render::shadow::SUN;
                     let from_sun = sun.y.atan2(sun.x) - fwd.y.atan2(fwd.x);
                     Some(shape.orbit_camera(s, fov, from_sun + bearing, distance, height, target))
                 }
@@ -525,6 +592,16 @@ mod app {
             d.hud &= !self.no_hud;
             d.shadows &= !self.no_shadows;
             d.ambient_occlusion &= !self.no_ao;
+            if let Some((elevation, bearing)) = self.sun {
+                d.sky.sun_elevation_deg = elevation;
+                d.sky.sun_bearing_deg = bearing;
+            }
+            if let Some(c) = self.clouds {
+                d.sky.cloud_cover = c;
+            }
+            if let Some(v) = self.visibility {
+                d.sky.visibility_km = v;
+            }
             if let Some(m) = self.msaa {
                 d.msaa_samples = m;
             }
@@ -646,6 +723,13 @@ mod app {
                 "--no-hud" => display.no_hud = true,
                 "--no-shadows" => display.no_shadows = true,
                 "--no-ao" => display.no_ao = true,
+                "--sun" => {
+                    let v = it.next().ok_or("--sun needs ELEVATION,BEARING in degrees")?;
+                    let (e, b) = v.split_once(',').ok_or("--sun needs ELEVATION,BEARING, e.g. 20,270")?;
+                    display.sun = Some((e.trim().parse()?, b.trim().parse()?));
+                }
+                "--clouds" => display.clouds = Some(it.next().ok_or("--clouds needs a cover 0..1")?.parse()?),
+                "--visibility" => display.visibility = Some(it.next().ok_or("--visibility needs km")?.parse()?),
                 "--no-sound" => display.sound.enabled = false,
                 "--no-dash" => no_dash = true,
                 "--volume" => {
@@ -2207,6 +2291,17 @@ mod app {
         let (w, h) = window.client_size();
         let options = RenderOptions { msaa_samples: display.msaa_samples.max(1), shadows: display.shadows, ambient_occlusion: display.ambient_occlusion };
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
+        let sky = display.sky.settings()?;
+        if sky != renderer.sky().settings {
+            renderer.set_sky(&sky)?;
+        }
+        println!(
+            "sky: sun {:.0} deg up at bearing {:.0} deg, {:.0} % cloud, {:.0} km visibility",
+            sky.sun_elevation.to_degrees(),
+            sky.sun_bearing.to_degrees(),
+            100.0 * sky.cloud_cover,
+            sky.visibility / 1000.0
+        );
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
@@ -2401,7 +2496,7 @@ mod app {
                 taken[i] = true;
             }
             // A shot from a fixed camera: this one frame is drawn from it.
-            if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov)) {
+            if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun())) {
                 camera = c;
             }
             if let Some(&Shot { view: ShotView::Scenery(name), .. }) = pending_shot

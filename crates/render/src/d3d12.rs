@@ -3,16 +3,21 @@
 //! Frame:
 //! 1. the sun's shadow map: one depth-only pass per cascade (`shadow.rs`);
 //! 2. the 3D views (one, or one per physical screen), lit in HDR into a
-//!    multisampled RGBA16F target (alpha: each sample's share of sky light):
-//!    the opaque geometry, then the decals (skid marks) blended over it,
-//!    then the sky behind them;
+//!    multisampled RGBA16F target (alpha: each sample's share of sky light)
+//!    and seen through the haze (aerial perspective): the opaque geometry,
+//!    then the decals (skid marks) blended over it, then the sky and its
+//!    clouds behind them;
 //! 3. screen-space ambient occlusion from the depth buffer, per view;
 //! 4. composite into the back buffer: AO, exposure and tone mapping per
 //!    sample, averaged (the MSAA resolve), sRGB encoded with dither;
 //! 5. the 2D overlay on top, and the frame is presented.
 
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
-use crate::sky::{ENV_MIPS, ENV_SIZE, EnvMap, SUN_ANGULAR_RADIUS, Sky, f16_bits};
+use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
+use crate::sky::{
+    CLOUD_ALTITUDE, CLOUD_DETAIL, CLOUD_DETAIL_AMOUNT, CLOUD_FADE, CLOUD_MAP_SIZE, CLOUD_MAX_SLANT, CLOUD_PERIOD, CLOUD_SOFTNESS,
+    CLOUD_SUN_PROBE, CLOUD_TAU, CloudMap, ENV_MIPS, ENV_SIZE, EnvMap, Rgb, SUN_ANGULAR_RADIUS, Sky, SkySettings, f16_bits,
+};
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures, TextureArray};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
@@ -45,8 +50,11 @@ const OUTPUT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const HDR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Ambient occlusion and view depth, at half resolution.
 const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
-/// The sky's prefiltered cubemap.
+/// The sky's prefiltered cubemap, and the atmosphere's tables (clear sky,
+/// aerial perspective).
 const ENV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+/// The cloud map's noise.
+const CLOUD_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_UNORM;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 /// Surface textures: sRGB albedo (roughness in alpha), and the linear
 /// detail (normal xy, paint, cavity).
@@ -71,7 +79,7 @@ const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// after the AO pass, end.
 const TIMESTAMPS: u32 = 5;
 /// Constant buffers are placed at 256-byte boundaries.
-const FRAME_CONSTANTS_STRIDE: u64 = 512;
+const FRAME_CONSTANTS_STRIDE: u64 = 768;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 /// What the scene's HDR target is cleared to (the sky pass covers it).
 const BLACK: [f32; 4] = [0.0; 4];
@@ -81,8 +89,9 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// exposure.
 const EXPOSURE: f32 = 1.8;
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
-/// AO, surface albedo and detail, track map, ground map (t0 .. t8).
-const SRV_COUNT: u32 = 9;
+/// AO, surface albedo and detail, track map, ground map, clear sky table,
+/// aerial perspective table, cloud map (t0 .. t11).
+const SRV_COUNT: u32 = 12;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -92,6 +101,9 @@ const SRV_ALBEDO: usize = 5;
 const SRV_DETAIL: usize = 6;
 const SRV_TRACK_MAP: usize = 7;
 const SRV_GROUND_MAP: usize = 8;
+const SRV_SKY_VIEW: usize = 9;
+const SRV_AERIAL: usize = 10;
+const SRV_CLOUDS: usize = 11;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
@@ -106,7 +118,7 @@ pub struct RenderOptions {
     /// MSAA samples per pixel (1 = off). The largest count the GPU supports
     /// at or below this is used.
     pub msaa_samples: u32,
-    /// Sun shadows (a shadow map with two cascades around
+    /// Sun shadows (a shadow map with three cascades around
     /// `Scene::shadow_focus`).
     pub shadows: bool,
     /// Screen-space ambient occlusion (contact darkening of sky light).
@@ -125,7 +137,7 @@ pub struct GpuTimes {
     pub frames: u64,
     /// Whole frame (all of the below) [ms].
     pub frame_ms: f64,
-    /// The shadow pass alone [ms].
+    /// The shadow pass alone (all cascades) [ms].
     pub shadow_ms: f64,
     /// The views: ground, boxes, meshes and sky, lit [ms].
     pub scene_ms: f64,
@@ -188,6 +200,65 @@ struct FrameConstants {
     flags: [f32; 4],
     lighting: Lighting,
     surfaces: SurfaceConstants,
+    atmosphere: AtmosphereConstants,
+}
+
+/// The atmosphere and the clouds as the shaders see them (`cbuffer Frame`
+/// from `ap_rayleigh` on); fixed while the sky is, but for where the camera
+/// is over the cloud map.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AtmosphereConstants {
+    /// Air's extinction at the eye, 1 / its scale height.
+    ap_rayleigh: [f32; 4],
+    /// The haze's extinction at the eye, 1 / its scale height.
+    ap_mie: [f32; 4],
+    /// The sun's horizontal direction, clouds on, the aerial table's range.
+    sun_flat: [f32; 4],
+    /// The tables' sizes and the cloud map's [texels].
+    lut_sizes: [f32; 4],
+    /// Altitude, 1 / period, threshold, softness.
+    cloud_params: [f32; 4],
+    /// Optical depth, steepest slant, detail scale, detail amount.
+    cloud_shape: [f32; 4],
+    /// Camera xy from the map's corner modulo its period, camera z (per
+    /// frame), distance where clouds start to fade.
+    cloud_where: [f32; 4],
+    /// Sun irradiance at the layer, distance where clouds are gone.
+    cloud_sun: [f32; 4],
+    /// Clear sky irradiance / pi at the layer, how far towards the sun a
+    /// cloud looks for shade.
+    cloud_ambient: [f32; 4],
+}
+const _: () = assert!(AERIAL_SIZE[0] == AERIAL_SIZE[1] && AERIAL_SIZE[1] == AERIAL_SIZE[2], "the shaders take one size");
+
+impl AtmosphereConstants {
+    fn new(sky: &Sky) -> Self {
+        let f = |c: Rgb, w: f64| [c[0] as f32, c[1] as f32, c[2] as f32, w as f32];
+        let (a, c) = (&sky.atmosphere, &sky.clouds);
+        let flat = Vec3::new(sky.sun.x, sky.sun.y, 0.0).try_normalize().unwrap_or(Vec3::X);
+        let on = if c.cover > 0.0 { 1.0 } else { 0.0 };
+        Self {
+            ap_rayleigh: f(a.rayleigh, 1.0 / a.rayleigh_height),
+            ap_mie: f([a.mie_extinction; 3], 1.0 / a.mie_height),
+            sun_flat: [flat.x as f32, flat.y as f32, on, AERIAL_RANGE as f32],
+            lut_sizes: [SKY_VIEW_SIZE[0] as f32, SKY_VIEW_SIZE[1] as f32, AERIAL_SIZE[0] as f32, CLOUD_MAP_SIZE as f32],
+            cloud_params: [CLOUD_ALTITUDE as f32, (1.0 / CLOUD_PERIOD) as f32, c.threshold as f32, CLOUD_SOFTNESS as f32],
+            cloud_shape: [CLOUD_TAU as f32, CLOUD_MAX_SLANT as f32, CLOUD_DETAIL as f32, CLOUD_DETAIL_AMOUNT as f32],
+            cloud_where: [0.0, 0.0, 0.0, CLOUD_FADE[0] as f32],
+            cloud_sun: f(c.sun_light, CLOUD_FADE[1]),
+            cloud_ambient: f(c.ambient, CLOUD_SUN_PROBE),
+        }
+    }
+
+    /// The same with the camera at world `camera` over cloud map whose
+    /// corner is at `offset` (world xy).
+    fn at(&self, camera: Vec3, offset: [f64; 2]) -> Self {
+        let w = self.cloud_where[3];
+        let x = (camera.x - offset[0]).rem_euclid(CLOUD_PERIOD) as f32;
+        let y = (camera.y - offset[1]).rem_euclid(CLOUD_PERIOD) as f32;
+        Self { cloud_where: [x, y, camera.z as f32, w], ..*self }
+    }
 }
 
 /// What the shaders need to shade surface detail (`cbuffer Frame` from
@@ -209,7 +280,7 @@ struct SurfaceConstants {
 
 /// The sun and sky as the shaders see them (fixed while the sky is).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Lighting {
     /// Unit vector towards the sun.
     sun_dir: [f32; 4],
@@ -485,6 +556,14 @@ pub struct Renderer {
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
     shadow: Option<ShadowMap>,
+    /// The sky (sun, atmosphere, clouds) everything is lit by.
+    sky: Sky,
+    atmosphere: AtmosphereConstants,
+    /// The clear sky's table, the aerial perspective table and the cloud
+    /// map.
+    _sky_view: Option<ID3D12Resource>,
+    _aerial: Option<ID3D12Resource>,
+    _clouds: Option<ID3D12Resource>,
     ambient_occlusion: bool,
     /// Shader-visible SRVs t0 .. t4 (`SRV_*`): the shadow map (a 1-texel
     /// stand-in when shadows are off, so the table is always valid), the
@@ -715,7 +794,6 @@ impl Renderer {
             let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
             let timer = create_timer(&device, &queue).ok();
             let sky = Sky::default();
-            let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
             let textures = SurfaceTextures::shared();
             let surfaces = SurfaceConstants {
                 tiles: Layer::ALL.map(|l| (1.0 / l.tile()) as f32),
@@ -748,12 +826,17 @@ impl Renderer {
                 composite_pso,
                 overlay_pso,
                 shadow,
+                atmosphere: AtmosphereConstants::new(&sky),
+                sky: sky.clone(),
+                _sky_view: None,
+                _aerial: None,
+                _clouds: None,
                 ambient_occlusion: options.ambient_occlusion,
                 srv_heap,
                 srv_size,
                 _shadow_stand_in: shadow_stand_in,
                 _env: None,
-                lighting: Lighting::new(&sky, &env),
+                lighting: Lighting::default(),
                 _surface_textures: Vec::new(),
                 _track_map: None,
                 _ground_map: None,
@@ -779,7 +862,8 @@ impl Renderer {
                 height,
                 frames: 0,
             };
-            r.upload_environment(&env)?;
+            r.upload_sky(sky)?;
+            r.upload_clouds()?;
             r.upload_surface_textures(textures)?;
             // Until a track map and a ground map are set: no rubber, level
             // open ground.
@@ -833,8 +917,9 @@ impl Renderer {
 
     /// A texture in GPU memory, readable by pixel shaders, filled from
     /// tightly packed subresources (in Direct3D's order: every mip of the
-    /// first array slice, then the next slice's) of `texel_bytes` per texel.
-    /// Blocks until the copy is done (a load time call).
+    /// first array slice, then the next slice's; a 3D texture's depth
+    /// slices one after another) of `texel_bytes` per texel. Blocks until
+    /// the copy is done (a load time call).
     fn upload_texture(&mut self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
         let count = subresources.len() as u32;
         let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
@@ -847,7 +932,8 @@ impl Renderer {
         for (layout, data) in layouts.iter().zip(subresources) {
             let fp = layout.Footprint;
             let row = fp.Width as usize * texel_bytes;
-            if data.len() != row * fp.Height as usize {
+            // A 3D texture's slices follow each other at RowPitch * Height.
+            if data.len() != row * fp.Height as usize * fp.Depth as usize {
                 return Err(Error::new(HRESULT(-1), "texture subresource has the wrong size"));
             }
             for (y, src) in data.chunks_exact(row).enumerate() {
@@ -927,6 +1013,115 @@ impl Renderer {
         // reads it: `upload_texture` waited for the GPU).
         unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_ENV)) };
         self._env = Some(texture);
+        Ok(())
+    }
+
+    /// Make the sky from `settings` and light everything with it from the
+    /// next frame: the environment, the atmosphere's tables and the
+    /// clouds, the sun's direction for the shadows. A few hundred ms (the
+    /// prefiltering and the tables run on the CPU), so a load time call;
+    /// it waits for the GPU.
+    pub fn set_sky(&mut self, settings: &SkySettings) -> Result<()> {
+        self.upload_sky(Sky::new(settings))
+    }
+
+    /// The sky everything is lit by.
+    pub fn sky(&self) -> &Sky {
+        &self.sky
+    }
+
+    /// Unit vector towards the sun (world, z up).
+    pub fn sun(&self) -> Vec3 {
+        self.sky.sun
+    }
+
+    /// Upload what the shaders need of `sky`: the prefiltered environment,
+    /// the clear sky's table and the aerial perspective table, and the
+    /// constants that go with them.
+    fn upload_sky(&mut self, sky: Sky) -> Result<()> {
+        let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
+        self.upload_environment(&env)?;
+        let pack = |texels: &[Rgb]| -> Vec<u8> {
+            texels
+                .iter()
+                .flat_map(|c| [f16_bits(c[0] as f32), f16_bits(c[1] as f32), f16_bits(c[2] as f32), f16_bits(1.0)])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let table = &sky.view.table;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: table.width as u64,
+            Height: table.height as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: ENV_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let view = self.upload_texture(&desc, &[&pack(&table.texels)], 8)?;
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: ENV_FORMAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: descriptor writes into a heap we own; `upload_texture`
+        // waited for the GPU, so no frame in flight reads them.
+        unsafe { self.device.CreateShaderResourceView(&view, Some(&srv), self.srv(SRV_SKY_VIEW)) };
+        let [nu, nv, nw] = sky.aerial.size;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: nu as u64,
+            Height: nv as u32,
+            DepthOrArraySize: nw as u16,
+            ..desc
+        };
+        let aerial = self.upload_texture(&desc, &[&pack(&sky.aerial.texels)], 8)?;
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+            ..srv
+        };
+        // SAFETY: as above.
+        unsafe { self.device.CreateShaderResourceView(&aerial, Some(&srv), self.srv(SRV_AERIAL)) };
+        self._sky_view = Some(view);
+        self._aerial = Some(aerial);
+        self.lighting = Lighting::new(&sky, &env);
+        self.atmosphere = AtmosphereConstants::new(&sky);
+        self.sky = sky;
+        Ok(())
+    }
+
+    /// Upload the cloud map (`sky.rs`) with its mips to `SRV_CLOUDS`: the
+    /// same noise whatever the sky.
+    fn upload_clouds(&mut self) -> Result<()> {
+        let map = CloudMap::shared();
+        let mips = map.mips();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: map.size as u64,
+            Height: map.size as u32,
+            DepthOrArraySize: 1,
+            MipLevels: mips.len() as u16,
+            Format: CLOUD_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let bytes: Vec<Vec<u8>> = mips.iter().map(|m| m.iter().flat_map(|v| v.to_le_bytes()).collect()).collect();
+        let subresources: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+        let texture = self.upload_texture(&desc, &subresources, 2)?;
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: CLOUD_FORMAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: mips.len() as u32, ..Default::default() },
+            },
+        };
+        // SAFETY: a descriptor write into a heap we own (the GPU is idle).
+        unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_CLOUDS)) };
+        self._clouds = Some(texture);
         Ok(())
     }
 
@@ -1292,6 +1487,7 @@ impl Renderer {
             flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, EXPOSURE],
             lighting: self.lighting,
             surfaces,
+            atmosphere: self.atmosphere.at(camera, self.sky.clouds.offset),
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
@@ -1548,7 +1744,7 @@ impl Renderer {
             apex_core::profile_scope!("record");
             self.collect_gpu_times(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
-            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position);
+            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun);
             self.write_frame_constants(idx, &cascades, scene.camera.position)?;
             self.decals.sync(idx)?;
 
@@ -1587,9 +1783,10 @@ impl Renderer {
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, c as *const DrawConstants as *const c_void, 0);
                 list.DrawIndexedInstanced(index_count, 1, first_index, base_vertex, 0);
             };
-            // Ground: a 20 km quad under the camera, just below the z = 0
-            // plane so terrain-level track geometry draws over it cleanly.
-            let half = 10_000.0f32;
+            // Ground: an 80 km quad under the camera (out to where the haze
+            // has all but hidden it), just below the z = 0 plane so
+            // terrain-level track geometry draws over it cleanly.
+            let half = 40_000.0f32;
             let mut ground = [0.0f32; 16];
             ground[0] = half;
             ground[5] = half;
@@ -2115,11 +2312,13 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 }
 
 /// Root signature: per-draw constants (b0), the per-frame constant buffer
-/// (b1), a table of textures (t0 .. t8: shadow map, environment, HDR
-/// target, depth, AO, surface albedo and detail, track map, ground map),
-/// the shadow map's comparison sampler (s0), a trilinear clamp sampler for
-/// the environment and the ground map (s1) and a 16x anisotropic wrapping
-/// one for the surface textures and the track map (s2).
+/// (b1), a table of textures (t0 .. t11: shadow map, environment, HDR
+/// target, depth, AO, surface albedo and detail, track map, ground map,
+/// clear sky table, aerial perspective table, cloud map), the shadow map's
+/// comparison sampler (s0), a trilinear clamp sampler for the environment,
+/// the ground map and the atmosphere's tables (s1) and a 16x anisotropic
+/// wrapping one for the surface textures, the track map and the clouds
+/// (s2).
 fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,

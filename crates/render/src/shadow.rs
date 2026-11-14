@@ -4,9 +4,14 @@
 //! The sun is a directional light, so each cascade is an orthographic view
 //! down the sun direction. Cascade 0 is fitted tightly around the focus (the
 //! car: ~3.5 mm per texel at 2048^2, enough for the wheels, suspension and
-//! cockpit to shadow themselves); cascade 1 covers the track around it. The
-//! pixel shader uses the finest cascade a point falls in; beyond the last,
-//! nothing is shadowed.
+//! cockpit to shadow themselves); cascade 1 covers the track around it, and
+//! cascade 2 the circuit within 400 m (buildings, trees, barriers, and the
+//! hills themselves once the sun is low). The pixel shader uses the finest
+//! cascade a point falls in, blending into the next over the last 20 % of
+//! each; past the last, nothing is shadowed.
+//!
+//! The sun is the sky's ([`crate::sky::SkySettings`]); [`SUN`] is where it
+//! is by default.
 //!
 //! Depth is reverse-Z like the main view: 1 nearest the sun, 0 farthest,
 //! cleared to 0, depth test GREATER, and a receiver is lit when its depth is
@@ -17,11 +22,11 @@
 use crate::Mat4;
 use apex_core::math::Vec3;
 
-/// Towards the sun (the shaders' `SUN`, from above-front-left), not
-/// normalised: the shaders light with exactly this vector.
+/// Towards the default sun (56 deg up, to the north-east), not
+/// normalised.
 pub const SUN: Vec3 = Vec3::new(0.33, 0.44, 0.83);
 
-/// Unit vector towards the sun.
+/// Unit vector towards the default sun.
 pub fn sun_direction() -> Vec3 {
     SUN.try_normalize().unwrap_or(Vec3::Z)
 }
@@ -30,15 +35,16 @@ pub fn sun_direction() -> Vec3 {
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 
 /// Half widths of the cascades [m]: the car with its shadow (the sun is
-/// 56 deg up, so a 1 m tall car throws 0.7 m), then the track near it.
-pub const CASCADE_RADII: [f64; CASCADES] = [3.5, 40.0];
+/// 56 deg up, so a 1 m tall car throws 0.7 m), the track near it, then the
+/// circuit around it (0.39 m texels: a tree's or a stand's shadow).
+pub const CASCADE_RADII: [f64; CASCADES] = [3.5, 40.0, 400.0];
 
 /// Half depths of the cascades along the sun [m]: casters this far towards
 /// the sun from the focus still land in the map (and anything beyond is
 /// clamped onto the near plane, not lost: the pass does not depth-clip).
-pub const CASCADE_HALF_DEPTHS: [f64; CASCADES] = [30.0, 150.0];
+pub const CASCADE_HALF_DEPTHS: [f64; CASCADES] = [30.0, 150.0, 1500.0];
 
-pub const CASCADES: usize = 2;
+pub const CASCADES: usize = 3;
 
 /// One cascade: an orthographic view along the sun.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,10 +66,11 @@ pub struct Cascade {
 
 impl Cascade {
     /// Fit a cascade of half width `radius` and half depth `half_depth`
-    /// around `focus` (world), for a camera at `camera` (world): the matrix
-    /// takes camera-relative positions, like every other in the renderer.
-    pub fn new(focus: Vec3, radius: f64, half_depth: f64, camera: Vec3, size: u32) -> Self {
-        let d = sun_direction();
+    /// around `focus` (world), for a camera at `camera` (world), looking
+    /// down unit `sun` (towards the sun): the matrix takes camera-relative
+    /// positions, like every other in the renderer.
+    pub fn new(focus: Vec3, radius: f64, half_depth: f64, camera: Vec3, size: u32, sun: Vec3) -> Self {
+        let d = sun;
         let helper = if d.z.abs() < 0.99 { Vec3::Z } else { Vec3::X };
         let right = helper.cross(d).try_normalize().unwrap_or(Vec3::X);
         let up = d.cross(right);
@@ -87,9 +94,10 @@ impl Cascade {
         Self { view_proj, texel, depth_per_metre: sz, center, right, up, radius }
     }
 
-    /// The cascades for a frame: fitted around `focus`, seen from `camera`.
-    pub fn fit(focus: Vec3, camera: Vec3) -> [Self; CASCADES] {
-        std::array::from_fn(|k| Self::new(focus, CASCADE_RADII[k], CASCADE_HALF_DEPTHS[k], camera, SHADOW_MAP_SIZE))
+    /// The cascades for a frame: fitted around `focus`, seen from `camera`,
+    /// for the sun along unit `sun`.
+    pub fn fit(focus: Vec3, camera: Vec3, sun: Vec3) -> [Self; CASCADES] {
+        std::array::from_fn(|k| Self::new(focus, CASCADE_RADII[k], CASCADE_HALF_DEPTHS[k], camera, SHADOW_MAP_SIZE, sun))
     }
 
     /// Whether a sphere (world centre, radius) can throw a shadow into this
@@ -134,7 +142,7 @@ mod tests {
     fn focus_maps_to_the_centre_at_half_depth() {
         let focus = Vec3::new(1234.5, -876.25, 12.0);
         let camera = focus + Vec3::new(-6.5, 0.3, 2.3);
-        let c = Cascade::new(focus, 3.5, 30.0, camera, 2048);
+        let c = Cascade::new(focus, 3.5, 30.0, camera, 2048, sun_direction());
         let p = apply(&c.view_proj, focus - camera);
         // Snapped by at most half a texel each way.
         assert!(p[0].abs() <= 0.5 * c.texel / 3.5 + 1e-5 && p[1].abs() <= 0.5 * c.texel / 3.5 + 1e-5, "{p:?}");
@@ -145,7 +153,7 @@ mod tests {
     #[test]
     fn nearer_the_sun_is_deeper_and_points_along_the_sun_share_a_texel() {
         let focus = Vec3::new(10.0, 20.0, 0.0);
-        let c = Cascade::new(focus, 3.5, 30.0, Vec3::ZERO, 2048);
+        let c = Cascade::new(focus, 3.5, 30.0, Vec3::ZERO, 2048, sun_direction());
         let d = sun_direction();
         let ground = apply(&c.view_proj, focus);
         let above = apply(&c.view_proj, focus + d * 1.0);
@@ -163,7 +171,7 @@ mod tests {
 
     #[test]
     fn the_sun_basis_is_orthonormal_and_shadows_fall_away_from_the_sun() {
-        let c = Cascade::new(Vec3::ZERO, 3.5, 30.0, Vec3::ZERO, 2048);
+        let c = Cascade::new(Vec3::ZERO, 3.5, 30.0, Vec3::ZERO, 2048, sun_direction());
         let d = sun_direction();
         for (a, b) in [(c.right, c.up), (c.right, d), (c.up, d)] {
             assert!(a.dot(b).abs() < 1e-12);
@@ -190,7 +198,7 @@ mod tests {
         let camera = Vec3::new(500.0, 500.0, 2.0);
         let fixed = Vec3::new(503.0, 498.0, 0.0);
         let at = |f: Vec3| {
-            let c = Cascade::new(f, 3.5, 30.0, camera, 2048);
+            let c = Cascade::new(f, 3.5, 30.0, camera, 2048, sun_direction());
             let p = apply(&c.view_proj, fixed - camera);
             (p[0] * 1024.0, p[1] * 1024.0, c.texel) // in texels
         };
@@ -208,14 +216,17 @@ mod tests {
 
     #[test]
     fn casters_are_culled_by_their_bounds() {
-        let c = Cascade::new(Vec3::ZERO, 3.5, 30.0, Vec3::ZERO, 2048);
+        let c = Cascade::new(Vec3::ZERO, 3.5, 30.0, Vec3::ZERO, 2048, sun_direction());
         assert!(c.may_cast(Vec3::new(0.5, 0.0, 0.3), 0.3));
         // Straight up the sun from the focus: same spot in the map.
         assert!(c.may_cast(sun_direction() * 20.0, 0.1));
         assert!(!c.may_cast(Vec3::new(10.0, 0.0, 0.0), 1.0));
         assert!(c.may_cast(Vec3::new(10.0, 0.0, 0.0), 8.0));
-        let fit = Cascade::fit(Vec3::ZERO, Vec3::ZERO);
+        let fit = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction());
         assert!(fit[1].may_cast(Vec3::new(10.0, 0.0, 0.0), 1.0), "the wider cascade takes it");
+        // A building 300 m away: only the circuit's cascade.
+        assert!(!fit[1].may_cast(Vec3::new(300.0, 0.0, 5.0), 10.0) && fit[2].may_cast(Vec3::new(300.0, 0.0, 5.0), 10.0));
+        assert!((fit[2].texel - 800.0 / 2048.0).abs() < 1e-12);
     }
 
     #[test]
