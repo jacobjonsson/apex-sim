@@ -1058,10 +1058,12 @@ float4 shade_carbon(float3 col, float roughness, float clearcoat, float2 uv, flo
     return shade_detailed(albedo, roughness, 0.0, clearcoat, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
 }
 
-// Brushed and turned metal (APE-118). The grain runs along the mesh's own z
-// axis (brushed) or in circles round it through the mesh's origin
-// (turned), both read from the draw's `world` matrix, so no tangents in
-// the vertices. The grain's lines (BRUSH_GRAIN apart, and coarser streaks)
+// Brushed and turned metal (APE-118). The grain runs along one of the
+// mesh's own axes (brushed) or in circles round it through the mesh's
+// origin (turned), both read from the draw's `world` matrix, so no
+// tangents in the vertices. The axis is z, or x or y for `axis` 1 or 2
+// (`GrainAxis` in lib.rs: steps round the cycle z -> x -> y, so the other
+// two stay a right-handed pair across it). The grain's lines (BRUSH_GRAIN apart, and coarser streaks)
 // vary the roughness and colour a little, faded out under a pixel; the
 // highlight is anisotropic GGX, narrow along the grain and wide across it,
 // and the sky's reflection is bent the same way (a normal turned towards
@@ -1105,14 +1107,24 @@ float smith_aniso_v(float at, float ab, float3 tbn_v, float3 tbn_l)
     return 0.5 / max(gv + gl, 1e-5);
 }
 
-float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, float anisotropy, float3 wpos, float3 nrm)
+float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, float anisotropy, float axis, float3 wpos, float3 nrm)
 {
     float3 ng = normalize(nrm);
     // The mesh's axes and origin, camera-relative (`world` scales each
-    // axis; the directions are its columns).
+    // axis; the directions are its columns), turned round so az is the
+    // grain's axis.
     float3 ax = normalize(float3(world._m00, world._m10, world._m20));
     float3 ay = normalize(float3(world._m01, world._m11, world._m21));
     float3 az = normalize(float3(world._m02, world._m12, world._m22));
+    if (axis > 0.5)
+    {
+        // About x: (y, z, x); about y: (z, x, y).
+        float3 x = ax, y = ay, z = az;
+        bool about_y = axis > 1.5;
+        ax = about_y ? z : y;
+        ay = about_y ? x : z;
+        az = about_y ? y : x;
+    }
     float3 p = wpos - float3(world._m03, world._m13, world._m23);
     // The grain's direction and the coordinates across it [m].
     float3 radial = p - az * dot(p, az);
@@ -1171,7 +1183,7 @@ float4 ps_lit(PSIn i) : SV_Target
     if (kind == DETAIL_CARBON)
         return shade_carbon(base.rgb * i.col, base.w, normal_scale.w, i.uv, i.wpos, i.nrm);
     if (kind == DETAIL_BRUSHED || kind == DETAIL_TURNED)
-        return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, i.wpos, i.nrm);
+        return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, i.wpos, i.nrm);
     if (kind == DETAIL_FOLIAGE)
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
     if (kind != DETAIL_NONE)

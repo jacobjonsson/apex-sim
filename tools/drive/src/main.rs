@@ -2342,8 +2342,10 @@ mod app {
                     shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
                 }
                 // The hands on the rim from above the nose: at a quarter to
-                // three, and shuffled round at a quarter and a half turn.
-                for (k, deg) in [0, 90, 180].into_iter().enumerate() {
+                // three, half way through the left hand's first regrip (40
+                // deg, sliding along the rim), and shuffled round at a
+                // quarter and a half turn.
+                for (k, deg) in [0, 40, 90, 180].into_iter().enumerate() {
                     let name = format!("preview_hands{deg:+}.png");
                     let view = ShotView::HandsPosed(f64::from(deg).to_radians());
                     let at = (0.27 + 0.02 * k as f64) * seconds;

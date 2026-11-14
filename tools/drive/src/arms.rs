@@ -10,12 +10,14 @@
 //!
 //! The hands shuffle (push-pull): each holds the rim while it stays in its
 //! own comfortable stretch of it, on its own side of the wheel, and past
-//! that end lets go and takes hold again further back ([`REGRIP_STEP`]
-//! round the rim), sliding there off the rim over a few degrees of the
-//! wheel's turn ([`REGRIP_BLEND`]). Where each hand is follows from the
-//! steering-wheel angle alone (no state), so a replay or a posed shot
-//! shows what the driving did; the two hands take hold again at different
-//! angles (`regrips`), so one always holds on, and the arms never cross.
+//! that end takes hold again further back ([`REGRIP_STEP`] round the rim),
+//! sliding there along the rim over a few degrees of the wheel's turn
+//! ([`REGRIP_BLEND`]). Where each hand is follows from the steering-wheel
+//! angle alone (no state), so a replay or a posed shot shows what the
+//! driving did; and since a sliding hand stays on the rim, a wheel held
+//! still at any angle (even mid-slide) has both hands on it. The two hands
+//! take hold again at different angles (`regrips`), so one always holds
+//! on, and the arms never cross.
 //!
 //! Built in the car's ground frame (body axes, origin on the ground under
 //! the CG at ride height) like the rest of the car. Each arm is two meshes,
@@ -57,12 +59,9 @@ pub const REGRIP_STEP: f64 = 100.0 * PI / 180.0;
 /// [`REGRIP_STEP`] less than this. A hand that has just taken hold is
 /// then at least 30 deg from the top, clear of the dash.
 pub const REACH_UP: f64 = 60.0 * PI / 180.0;
-/// Over how much of the wheel's turn a hand moves to its new hold [rad],
-/// centred on the angle where it lets go.
+/// Over how much of the wheel's turn a hand slides along the rim to its
+/// new hold [rad], centred on the angle where it lets go.
 pub const REGRIP_BLEND: f64 = 0.12;
-/// How far a hand comes off the rim, towards the driver, half way to its
-/// new hold [m].
-const LIFT: f64 = 0.02;
 
 /// The sleeve's largest radius on the upper arm (at the shoulder) and the
 /// forearm (just past the elbow) [m]; the cockpit and sight-line checks
@@ -84,8 +83,7 @@ pub const GLOVE_COLOR: [f32; 3] = [0.17, 0.028, 0.024];
 const GRIP_COLOR: [f32; 3] = [0.10, 0.02, 0.018];
 
 /// One arm posed: the shoulder (where it is reaching from), the elbow,
-/// the grip (on the rim's centreline, unless the hand is moving to a new
-/// hold) and the forearm's orientation (+z along it to the grip, +x along
+/// the grip (on the rim's centreline) and the forearm's orientation (+z along it to the grip, +x along
 /// the rim through the fist: up the rim for both hands at a quarter to
 /// three; +y in towards the wheel's centre for the left hand, out for the
 /// right, whose mesh is the left's mirror image).
@@ -104,21 +102,15 @@ impl ArmPose {
     }
 }
 
-/// Where a hand is on the rim: its angle round the rim as the driver sees
-/// it (from the top, counter-clockwise, i.e. towards the driver's left,
-/// positive) [rad], and how far through moving to a new hold (0 holding).
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Hand {
-    angle: f64,
-    moving: f64,
-}
-
-/// The hand on `side` (+1 left, -1 right) with the wheel at
-/// `steering_wheel_angle`. The left hand holds while it is between
+/// Where the hand on `side` (+1 left, -1 right) is on the rim with the
+/// wheel at `steering_wheel_angle`: its angle round the rim as the driver
+/// sees it (from the top, counter-clockwise, i.e. towards the driver's
+/// left, positive) [rad], and how far through sliding to a new hold it is
+/// (0 holding, 1 half way). The left hand holds while it is between
 /// [`REACH_UP`] above a quarter to three and `REGRIP_STEP - REACH_UP`
-/// below it, and takes hold again [`REGRIP_STEP`] back round the rim when
-/// the wheel turns it past either end; the right hand mirrors it.
-fn hand(side: f64, steering_wheel_angle: f64) -> Hand {
+/// below it, and slides [`REGRIP_STEP`] back round the rim when the wheel
+/// turns it past either end; the right hand mirrors it.
+fn hand(side: f64, steering_wheel_angle: f64) -> (f64, f64) {
     // The right hand at `a` is the left hand at `-a`, mirrored.
     let a = side * steering_wheel_angle;
     // Holds counted from straight ahead: the hand has moved back `k` steps.
@@ -132,13 +124,12 @@ fn hand(side: f64, steering_wheel_angle: f64) -> Hand {
     } else {
         (x.floor(), 0.0)
     };
-    Hand { angle: side * (FRAC_PI_2 + a - REGRIP_STEP * k), moving }
+    (side * (FRAC_PI_2 + a - REGRIP_STEP * k), moving)
 }
 
-/// The steering-wheel angles [rad] at which the hand on `side` lets go
-/// and takes hold again, within `lock` either way: it moves over
-/// [`REGRIP_BLEND`] centred on each. Elsewhere it holds the rim and turns
-/// with it.
+/// The steering-wheel angles [rad] at which the hand on `side` takes hold
+/// again, within `lock` either way: it slides over [`REGRIP_BLEND`]
+/// centred on each. Elsewhere it holds the rim and turns with it.
 #[cfg(test)]
 pub fn regrips(side: f64, lock: f64) -> Vec<f64> {
     let n = (lock / REGRIP_STEP).ceil() as i32 + 1;
@@ -146,19 +137,17 @@ pub fn regrips(side: f64, lock: f64) -> Vec<f64> {
 }
 
 /// Where the hand on `side` holds the rim with the wheel at
-/// `steering_wheel_angle` (ground frame), the rim's direction there (up
-/// the rim at a quarter to three, for either hand) and how far through
-/// moving to a new hold the hand is (0 holding).
-fn grip(side: f64, steering_wheel_angle: f64) -> (Vec3, Vec3, f64) {
+/// `steering_wheel_angle` (ground frame, on the rim's centreline) and the
+/// rim's direction there (up the rim at a quarter to three, for either
+/// hand).
+fn grip(side: f64, steering_wheel_angle: f64) -> (Vec3, Vec3) {
     let mount = wheel_pose(0.0).rotation;
-    let h = hand(side, steering_wheel_angle);
-    let (s, c) = h.angle.sin_cos();
+    let (s, c) = hand(side, steering_wheel_angle).0.sin_cos();
     // The wheel's mounting frame: x along the column away from the
     // driver, y left, z up the rim's plane.
-    let on_rim = WHEEL_CENTRE + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
-    let at = on_rim - mount.rotate(Vec3::X) * (LIFT * h.moving);
+    let at = WHEEL_CENTRE + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
-    (at, along, h.moving)
+    (at, along)
 }
 
 /// Both arms, left then right, with the wheel at `steering_wheel_angle`
@@ -168,7 +157,7 @@ pub fn pose(steering_wheel_angle: f64) -> [ArmPose; 2] {
 }
 
 fn arm(side: f64, steering_wheel_angle: f64) -> ArmPose {
-    let (grip, along, _) = grip(side, steering_wheel_angle);
+    let (grip, along) = grip(side, steering_wheel_angle);
     let mut shoulder = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
     let reach = MAX_REACH * (UPPER_ARM + FOREARM);
     let to_grip = grip - shoulder;
@@ -427,9 +416,9 @@ mod tests {
         const { assert!(FIST.x > GRIP_RADIUS && FIST.y > GRIP_RADIUS) };
     }
 
-    /// The bones keep their lengths, the hands stay on the rim (but while
-    /// moving to a new hold) and the shoulders stay on the driver (forward
-    /// by at most a few cm) at every angle; the elbows point out and down.
+    /// The bones keep their lengths, the hands stay on the rim (sliding to
+    /// a new hold too) and the shoulders stay on the driver (forward by at
+    /// most a few cm) at every angle; the elbows point out and down.
     #[test]
     fn hands_stay_on_the_rim_with_arms_of_constant_length() {
         for a in angles() {
@@ -437,15 +426,9 @@ mod tests {
             for (arm, side) in pose_of(a) {
                 assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "upper arm at {a}");
                 assert!(((arm.grip - arm.elbow).length() - FOREARM).abs() < 1e-9, "forearm at {a}");
+                // On the rim's centreline circle, holding or sliding.
                 let local = pose.inverse_transform_point(arm.grip);
-                let moving = hand(side, a).moving;
-                if moving == 0.0 {
-                    // On the rim's centreline circle.
-                    assert!(local.x.abs() < 1e-9 && (local.y.hypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip off the rim at {a}");
-                } else {
-                    // Lifted towards the driver, over the rim.
-                    assert!(local.x < 0.0 && local.x > -LIFT - 1e-9 && (local.y.hypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip at {local:?} at {a}");
-                }
+                assert!(local.x.abs() < 1e-9 && (local.y.hypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip off the rim at {local:?} at {a}");
                 let home = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
                 let moved = arm.shoulder - home;
                 assert!(moved.length() < 0.06 && moved.x >= -1e-12, "shoulder moved {moved:?} at {a}");
@@ -488,8 +471,9 @@ mod tests {
     }
 
     /// Hand over hand: each hand holds the rim (turning with it) except
-    /// over [`REGRIP_BLEND`] round each of its regrip angles, where it moves
-    /// back [`REGRIP_STEP`] along it, smoothly; never both hands at once.
+    /// over [`REGRIP_BLEND`] round each of its regrip angles, where it
+    /// slides back [`REGRIP_STEP`] along it, smoothly; never both hands at
+    /// once.
     /// Each stays on its own side of the wheel, so the arms never cross,
     /// and the right hand mirrors the left.
     #[test]
@@ -507,17 +491,17 @@ mod tests {
         for k in -7000..=7000 {
             let a = f64::from(k) * step;
             let (l, r) = (hand(1.0, a), hand(-1.0, a));
-            assert!(l.moving == 0.0 || r.moving == 0.0, "both hands off the rim at {a}");
-            for (side, now) in [(1.0, l), (-1.0, r)] {
-                assert_eq!(now.moving > 0.0, near(side, a), "side {side} at {a}: moving {}", now.moving);
+            assert!(l.1 == 0.0 || r.1 == 0.0, "both hands sliding at {a}");
+            for (side, (angle, moving)) in [(1.0, l), (-1.0, r)] {
+                assert_eq!(moving > 0.0, near(side, a), "side {side} at {a}: moving {moving}");
                 // Its own side of the wheel, short of the top and bottom.
-                let from_top = side * now.angle;
-                assert!(from_top > 20f64.to_radians() && from_top < 160f64.to_radians(), "side {side} at {a}: {:.1} deg", now.angle.to_degrees());
-                // Continuous: holding, it turns with the rim; moving, it
-                // slides back along it, fast but without a jump.
+                let from_top = side * angle;
+                assert!(from_top > 20f64.to_radians() && from_top < 160f64.to_radians(), "side {side} at {a}: {:.1} deg", angle.to_degrees());
+                // Continuous: holding, it turns with the rim; sliding, it
+                // goes back along it, fast but without a jump.
                 let next = hand(side, a + step);
-                let d = next.angle - now.angle;
-                if now.moving == 0.0 && next.moving == 0.0 {
+                let d = next.0 - angle;
+                if moving == 0.0 && next.1 == 0.0 {
                     assert!((d - step).abs() < 1e-9, "side {side} slipped at {a}: {d}");
                 } else {
                     assert!(d.abs() < 2.0 * REGRIP_STEP * step / REGRIP_BLEND, "side {side} jumped at {a}: {d}");
@@ -525,12 +509,12 @@ mod tests {
             }
             // The right hand is the left one mirrored.
             let m = hand(1.0, -a);
-            assert!((r.angle + m.angle).abs() < 1e-12 && r.moving == m.moving);
+            assert!((r.0 + m.0).abs() < 1e-12 && r.1 == m.1);
         }
         // Each hand comes back to where it was: a full step later it holds
         // the same spot on the screen.
         for a in [0.0, 0.3, -0.5] {
-            assert!((hand(1.0, a).angle - hand(1.0, a + REGRIP_STEP).angle).abs() < 1e-9);
+            assert!((hand(1.0, a).0 - hand(1.0, a + REGRIP_STEP).0).abs() < 1e-9);
         }
     }
 

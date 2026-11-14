@@ -152,15 +152,28 @@ pub enum Detail {
     /// Fresnel gives (4 % square on), blended over what is behind it after
     /// the opaque scene; it casts no shadow. Dynamic meshes only.
     Glass,
-    /// Brushed metal: a fine grain along the mesh's own z axis (a drawn
+    /// Brushed metal: a fine grain along one of the mesh's own axes, z
+    /// unless `detail_params[1]` says otherwise ([`GrainAxis`]) (a drawn
     /// tube, a plate brushed one way), its highlight drawn out across the
     /// grain (anisotropic GGX, `detail_params[0]` the anisotropy, 0..1),
     /// and the grain itself faded out where it is under a pixel.
     Brushed,
     /// Turned metal: like [`Detail::Brushed`] with the grain in circles
-    /// round the mesh's z axis through its origin, as a lathe leaves it (a
-    /// boss, a hub: rings on its faces, a highlight across them).
+    /// round that axis through the mesh's origin, as a lathe leaves it (a
+    /// boss, a hub, a wheel's rim: rings on its faces, a highlight across
+    /// them).
     Turned,
+}
+
+/// Which of the mesh's own axes brushed metal's grain runs along, or
+/// turned metal's circles go round ([`Material::grain_about`]); stored in
+/// `detail_params[1]` as the number of steps from z round the cycle
+/// z -> x -> y, so z (0) is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrainAxis {
+    Z = 0,
+    X = 1,
+    Y = 2,
 }
 
 impl Material {
@@ -221,6 +234,12 @@ impl Material {
     /// round the mesh's z (see [`Detail::Turned`]).
     pub const fn turned(base_color: [f32; 3], roughness: f32) -> Self {
         Self { detail: Detail::Turned, ..Self::brushed(base_color, roughness) }
+    }
+
+    /// This brushed or turned metal with its grain along, or round, the
+    /// mesh's `axis` instead of its z (a wheel turning about its y).
+    pub const fn grain_about(self, axis: GrainAxis) -> Self {
+        Self { detail_params: [self.detail_params[0], axis as u8 as f32, self.detail_params[2]], ..self }
     }
 
     /// Glass showing mirror image `index` (see [`Detail::Mirror`]).

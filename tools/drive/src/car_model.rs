@@ -28,8 +28,9 @@
 //! clearcoat), painted steel for the roll hoop and frame, cast metal for
 //! the gearbox, steel brushed along each link for the uprights and
 //! wishbones (`apex_render::Detail::Brushed`), chromed damper rods,
-//! rubber tires with a scrubbed tread, alloy rims, a smoked visor and
-//! silvered mirror glass. The driver's arms and gloves hold the steering
+//! rubber tires with a scrubbed tread, alloy rims and iron brake discs
+//! turned round the axle (`apex_render::Detail::Turned`), a smoked visor
+//! and silvered mirror glass. The driver's arms and gloves hold the steering
 //! wheel (`arms.rs`).
 //!
 //! Further away the car is drawn in fewer, coarser pieces ([`Lod`]): from
@@ -43,7 +44,7 @@
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube, z_to};
-use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshVertex, Mirror, Renderer};
+use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshVertex, Mirror, Renderer};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -109,6 +110,10 @@ const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
 /// vertex colour over [`RUBBER`]).
 const TREAD: [f32; 3] = [1.35, 1.35, 1.32];
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
+/// The rim's barrel and hub: the same alloy turned on a lathe, in rings
+/// round the wheel's axis (its y). The spokes stay plain: their blur is
+/// [`ALLOY`] too, so they do not change as they start to blur.
+const RIM: Material = Material::turned([0.62, 0.63, 0.66], 0.3).grain_about(GrainAxis::Y);
 /// Wishbones, rockers and uprights: steel, brushed along each link (the
 /// unit tube's z).
 const ARM: Material = Material::brushed([0.60, 0.60, 0.62], 0.3);
@@ -117,7 +122,9 @@ const JOINT: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
 const SPRING: Material = Material::glossy([0.85, 0.55, 0.03], 0.3);
 const DAMPER: Material = Material::glossy([0.06, 0.06, 0.07], 0.35);
 const ROD: Material = Material::metal([0.85, 0.85, 0.88], 0.15);
-const DISC: Material = Material::metal([0.30, 0.30, 0.31], 0.5);
+/// Cast iron, its faces ground in rings round the axle (the disc's link,
+/// a unit tube along it, turns round its z).
+const DISC: Material = Material::turned([0.30, 0.30, 0.31], 0.5);
 
 // ------------------------------------------------------------- dimensions
 
@@ -1366,7 +1373,7 @@ impl CarMeshes {
             let t = m.wheel_pose(i, w);
             let (pos, rot) = (world(t.translation), q * t.rotation);
             out.push(MeshInstance::new(ids.tires[i / 2], pos, rot, RUBBER));
-            out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, ALLOY));
+            out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, RIM));
             if spokes_blurred(w.omega, shutter) {
                 let blur = ALLOY.spokes((w.omega * shutter) as f32, SPOKES, SPOKE_HALF_WIDTH as f32);
                 out.push(MeshInstance::new(ids.spoke_discs[i / 2], pos, rot, blur));
@@ -1804,17 +1811,21 @@ mod tests {
     #[test]
     fn materials_suit_the_parts() {
         use apex_render::Detail;
-        let all = BODY_MATERIALS.iter().chain(&[RUBBER, ALLOY, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS, MID_PAINT, MID_REST, MID_WHEEL, FAR_CAR]);
+        let all = BODY_MATERIALS.iter().chain(&[RUBBER, ALLOY, RIM, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS, MID_PAINT, MID_REST, MID_WHEEL, FAR_CAR]);
         for m in all {
             assert!(m.base_color.iter().all(|c| (0.0..=1.0).contains(c)) && (0.0..=1.0).contains(&m.roughness), "{m:?}");
             assert!(m.metallic == 0.0 || m.metallic == 1.0, "{m:?}");
             assert_eq!(m.emissive, [0.0; 3], "{m:?}");
         }
-        for metal in [FRAME, CASTING, EXHAUST, ALLOY, ARM, JOINT, ROD, DISC] {
+        for metal in [FRAME, CASTING, EXHAUST, ALLOY, RIM, ARM, JOINT, ROD, DISC] {
             assert_eq!(metal.metallic, 1.0);
         }
         // The links brushed along their length (the unit tube's z).
         assert!(material(Part::Arm).detail == Detail::Brushed && material(Part::Upright) == ARM);
+        // The rim turned round the wheel's axis (its y), the disc round
+        // its link's (z).
+        assert!(RIM.detail == Detail::Turned && RIM.detail_params[1] == GrainAxis::Y as u8 as f32);
+        assert!(material(Part::Disc).detail == Detail::Turned && DISC.detail_params[1] == 0.0);
         const { assert!(PAINT.clearcoat == 1.0 && STRIPE.clearcoat == 1.0 && HELMET_PAINT.clearcoat == 1.0) };
         assert!(SEAT.detail == Detail::Carbon && SEAT.clearcoat == 1.0 && SEAT.base_color[0] < 0.1);
         const { assert!(VISOR.roughness < 0.1 && VISOR.base_color[0] < 0.03 && VISOR.metallic == 0.0) };

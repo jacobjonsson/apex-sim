@@ -10,7 +10,7 @@
 use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
 use apex_render::mesh::cuboid;
-use apex_render::{Camera, Material, Mesh, MeshInstance, Overlay, RenderOptions, Renderer, Scene, Screenshot};
+use apex_render::{Camera, GrainAxis, Material, Mesh, MeshInstance, Overlay, RenderOptions, Renderer, Scene, Screenshot};
 
 const W: u32 = 320;
 const H: u32 = 200;
@@ -151,7 +151,9 @@ fn highlight(shot: &Screenshot) -> (u32, u32) {
 /// runs along the mesh's z; turned metal's grain runs round the mesh's z
 /// (here along the plate's y, the axis 0.6 m behind it), so its highlight
 /// is drawn out the other way. Plain metal of the same roughness lies
-/// between. (APE-118)
+/// between. (APE-118) Turned round the mesh's y instead (a wheel's axis),
+/// the grain runs up the plate, so its highlight is drawn out as
+/// brushed metal's is; brushed along y, as turned metal's. (APE-126)
 #[test]
 fn brushed_metal_draws_the_highlight_out_across_its_grain() {
     let mut window = match Window::new("apex-render brushed metal test", W, H) {
@@ -200,9 +202,13 @@ fn brushed_metal_draws_the_highlight_out_across_its_grain() {
     let plain = shoot(Material::metal(colour, roughness));
     let brushed = shoot(Material::brushed(colour, roughness));
     let turned = shoot(Material::turned(colour, roughness));
-    eprintln!("highlight (width, height) px: plain {plain:?}, brushed {brushed:?}, turned {turned:?}");
+    let turned_y = shoot(Material::turned(colour, roughness).grain_about(GrainAxis::Y));
+    let brushed_y = shoot(Material::brushed(colour, roughness).grain_about(GrainAxis::Y));
+    eprintln!("highlight (width, height) px: plain {plain:?}, brushed {brushed:?}, turned {turned:?}, about y: turned {turned_y:?}, brushed {brushed_y:?}");
     let aspect = |(w, h): (u32, u32)| f64::from(w.max(1)) / f64::from(h.max(1));
     assert!(plain.0 > 4 && plain.1 > 4, "no highlight: {plain:?}");
     assert!(aspect(brushed) > 1.5 * aspect(plain), "brushed: {brushed:?} vs plain {plain:?}");
     assert!(aspect(turned) < aspect(plain) / 1.5, "turned: {turned:?} vs plain {plain:?}");
+    assert!(aspect(turned_y) > 1.5 * aspect(plain), "turned about y: {turned_y:?} vs plain {plain:?}");
+    assert!(aspect(brushed_y) < aspect(plain) / 1.5, "brushed along y: {brushed_y:?} vs plain {plain:?}");
 }
