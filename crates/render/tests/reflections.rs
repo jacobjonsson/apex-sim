@@ -85,12 +85,23 @@ fn renderer(window: &mut Window, reflections: bool) -> Option<Renderer> {
 }
 
 fn shoot(r: &mut Renderer, wetness: f32) -> Screenshot {
+    shoot_after(r, wetness, 0, 0.0)
+}
+
+/// The shot after `frames` frames, the camera coming towards `camera()`
+/// by `step` [m] a frame: the reflections blend each frame with the last
+/// (APE-140).
+fn shoot_after(r: &mut Renderer, wetness: f32, frames: usize, step: f64) -> Screenshot {
     // A 1.5 m red lamp standing on the square 12 m ahead of the camera.
     let lamp = r.add_mesh(&cuboid(Vec3::new(1.5, 1.5, 1.5))).unwrap();
     let meshes = [MeshInstance::new(lamp, origin() + Vec3::new(-8.0, 0.0, 0.75), Quat::IDENTITY, Material::emissive([3.0, 0.05, 0.05]))];
     let overlay = Overlay::new();
     let effects = Effects { weather: Weather { wetness, rain: 0.0 }, time: 12.3, ..Effects::default() };
     let scene = Scene { camera: camera(), boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects };
+    for k in 0..frames {
+        let back = Vec3::new(step * (frames - k) as f64, 0.0, 0.0);
+        r.render(&Scene { camera: Camera { position: camera().position - back, ..camera() }, ..scene }).unwrap();
+    }
     r.request_screenshot();
     r.render(&scene).unwrap();
     r.take_screenshot().unwrap().expect("no screenshot")
@@ -124,6 +135,16 @@ fn a_lamp_stands_reflected_in_wet_ground_and_not_in_dry() {
     assert!(d < 5.0, "dry: no image of the lamp, {d:.1}");
     assert!(w > d + 15.0, "wet: the lamp's image, {w:.1} vs dry {d:.1}");
     assert!(beside(&wet) < 0.5 * w, "the image is under the lamp, not beside it");
+    // Blended over frames, it stays (the last frames' reflections are of
+    // the same surface, and kept to this frame's range).
+    let settled = shoot_after(&mut r, 1.0, 6, 0.0);
+    let s = image(&settled);
+    println!("redness below the lamp after 6 frames: {s:.1}");
+    assert!((s - w).abs() < 0.25 * w, "settled {s:.1} vs first frame {w:.1}");
+    // And driving towards it, the surface found where it was each frame.
+    let driven = image(&shoot_after(&mut r, 1.0, 12, 0.15));
+    println!("redness below the lamp, driving up to it: {driven:.1}");
+    assert!((driven - w).abs() < 0.25 * w, "driven {driven:.1} vs first frame {w:.1}");
 
     // Without the reflections the wet surface shows the sky alone.
     drop(r);

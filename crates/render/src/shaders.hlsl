@@ -109,8 +109,9 @@ Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repe
 Texture2D<float4> mirror_tex : register(t12);     // the mirrors' images, one above the other
 Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (each 2x2 block's top left), for the AO and the reflections
 Texture2D<float4> ssr_tex : register(t14);        // screen-space reflections, half resolution's columns and half its rows: what they change (rgb), view depth (a; < 0: none)
-Texture2D<float4> ssr_raw_tex : register(t15);    // the same as marched, before the streaks (`ps_ssr_streak`)
-StructuredBuffer<float4> visor_cells : register(t16); // the visor's drops this frame (`effects::visor_drops`): centre [cells], radius [cells], age
+Texture2D<float4> ssr_raw_tex : register(t15);    // the same as marched, before the streaks and the last frame's (`ps_ssr_streak`)
+Texture2D<float4> ssr_b_tex : register(t16);      // as `ssr_tex`: the frames take turns writing the one and reading the other (`ssr_frame`)
+StructuredBuffer<float4> visor_cells : register(t17); // the visor's drops this frame (`effects::visor_drops`): centre [cells], radius [cells], age
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -1884,6 +1885,25 @@ static const int SSR_REFINE = 4;
 static const float SSR_MAX_DISTANCE = 80.0;
 static const float SSR_START = 3.0;          // pixels
 static const int SSR_BATCH = 4;              // steps fetched together
+// The spread of the rain rings' tilt (`ripples`) where they are finer than
+// a pixel: uniform over +-half this per axis has their RMS slope, 0.025 per
+// axis in full rain.
+static const float RIPPLE_SPREAD = 0.088;
+
+// The reflection passes' constants (`surface`, APE-140): x the frame's
+// number (mod 64: the rays' jitter changes from frame to frame), y which
+// of each texel's two half-resolution rows is marched this frame, z 1 =
+// the last frame's reflections can be blended in (`view_proj` then holds
+// the last frame's, moved by the camera's move), w 1 = this frame's go to
+// `ssr_b_tex` and the last frame's are in `ssr_tex` (0: the other way
+// round). The composite reads `surface.z` for w.
+uint ssr_frame() { return (uint)surface.x; }
+
+// The half-resolution texel a reflection texel marches this frame.
+int2 marched_texel(int2 texel)
+{
+    return texel * int2(1, 2) + int2(0, (int)surface.y);
+}
 
 // The depth (NEAR / view depth) the march sees at full-resolution pixel
 // `s` in mip `mip` of the AO depth, kept to texels whose pixel is in the
@@ -1915,9 +1935,10 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
 {
     const float4 none = float4(0.0, 0.0, 0.0, -1.0);
     // A marched texel: a half-resolution column, every other row of it
-    // (`ssr_size` in d3d12.rs).
+    // (`ssr_size` in d3d12.rs), the one row this frame and the other the
+    // next (`ps_ssr_streak` blends the frames).
     int2 texel = int2(half_pos.xy);
-    int2 half_texel = texel * int2(1, 2);
+    int2 half_texel = marched_texel(texel);
     float2 px = float2(half_texel) * 2.0 + 0.5;
     float d = ao_depth_tex.Load(int3(half_texel, 0));
     if (d <= 0.0)
@@ -1939,7 +1960,29 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
     if (dot(n, v) < 0.0)
         n = -n;
     float ndv = max(dot(n, v), 1e-4);
-    float3 r = reflect(-v, n);
+    // Rain rings in a puddle (APE-140) tilt its normal as the shading does
+    // (`wet_surface`): the rings it draws (`ripples`, fading out as they
+    // grow finer than a pixel) tilt the sky it was shaded with and the
+    // ray; those it cannot draw tilt the ray alone, at random by their
+    // slopes' spread, which the blur and the frames average into a rippled
+    // smear. A puddle is the smoothest wet ground (`wet_surface`: 0.03,
+    // level 14); a wet line is level 12, plain wet asphalt about 7.
+    uint frame = ssr_frame();
+    float3 n_sky = n, n_ray = n;
+    float puddle = saturate((level - 11.5) / 2.5);
+    [branch] if (weather.y > 0.0 && puddle > 0.0)
+    {
+        // The pixel's footprint on the ground [m], as `ddy` of the
+        // shading's world xy.
+        float footprint = length(position_at(px + float2(0.0, 1.0), d) - c) / max(ndv, 0.05);
+        float2 seen = ripples(world_xy(c), footprint);
+        float unseen = smoothstep(0.004, 0.015, footprint);
+        float2 g = hash2(uint2(texel) + uint2(7919u, 4096u * frame + 1031u)) - 0.5;
+        n_sky = normalize(n + float3(seen * puddle, 0.0));
+        n_ray = normalize(n + float3((seen + g * (RIPPLE_SPREAD * weather.y * unseen)) * puddle, 0.0));
+    }
+    float3 r = reflect(-v, n_sky);
+    float3 r_ray = reflect(-v, n_ray);
     // How much of the sky the surface reflects along r, as shaded: GGX's
     // directional albedo for water's F0, dimmed by the haze to the eye.
     float2 ab = env_brdf(roughness, ndv);
@@ -1948,14 +1991,15 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
     // times as far up and down (`t2`, in the plane of incidence) as
     // sideways (`t1`): seen at a glancing angle a rough surface's lobe is
     // drawn out towards the eye, which is what streaks a wet road's
-    // reflections (`ps_ssr_streak` averages the tilts into the streaks).
-    float2 h = hash2(uint2(texel));
-    float3 t1 = normalize(cross(r, n) + 1e-6);
-    float3 t2 = cross(r, t1);
+    // reflections (`ps_ssr_streak` averages the tilts into the streaks,
+    // and the frames' different tilts together).
+    float2 h = hash2(uint2(texel) + uint2(0u, 4096u * frame));
+    float3 t1 = normalize(cross(r_ray, n) + 1e-6);
+    float3 t2 = cross(r_ray, t1);
     float lobe = 1.5 * roughness * roughness;
-    float3 ray = normalize(r + (t1 * ((h.x - 0.5) * 0.7) + t2 * ((h.y - 0.5) * 2.0)) * (2.0 * lobe));
+    float3 ray = normalize(r_ray + (t1 * ((h.x - 0.5) * 0.7) + t2 * ((h.y - 0.5) * 2.0)) * (2.0 * lobe));
     if (dot(ray, n) < 0.02)
-        ray = r;
+        ray = dot(r_ray, n) < 0.02 ? reflect(-v, n) : r_ray;
 
     // The ray in clip space, its far end kept in front of the near plane;
     // then in pixels and 1 / view depth, cut where it leaves the view.
@@ -1986,9 +2030,11 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
     // most a quarter of the step (`ao_depth_tex`'s mips, APE-117), so the
     // long far steps stay in cache; a hit found on a mip is checked on the
     // finest before it counts (a mip's texel is one pixel of its block).
-    // `prev` is the last step still in front of the scene.
+    // `prev` is the last step still in front of the scene. The steps'
+    // jitter: a 4x4 pattern, shifted along each frame (by the golden
+    // ratio: the frames blended fill in between).
     uint2 q = texel & 3;
-    float jitter = (BAYER[q.y * 4 + q.x] + 0.5) / 16.0;
+    float jitter = frac((BAYER[q.y * 4 + q.x] + 0.5) / 16.0 + 0.618034 * frame);
     float prev = t_min, z_prev = 1.0 / lerp(k0, k1, t_min);
     float t_hit = -1.0;
     uint mips, ignore_w, ignore_h;
@@ -2081,8 +2127,73 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
 // column, so each tap's depth is checked against this texel's continued at
 // its rate (from the flatter side). A column stays in its view, whatever
 // the triple screens. Same size and layout as the march (`ssr_size`).
+//
+// Then the last frame's reflections are blended in (APE-140): the march
+// takes the one row of each texel and then the other, and new tilts and
+// steps each frame, so the frames together fill in what one leaves
+// patchy (a texel's 2x4 pixels showed as a column texture up close, a
+// rough road's few hits as noise). The surface the texel shows is found
+// where it was in the last frame (`view_proj`: the last frame's, moved by
+// the camera's move, camera-relative as everything here), or the texel
+// itself (below), and the last frame's texels round there count as far as
+// they are of the same surface
+// (their depth against this one's plane, as the streaks check theirs);
+// what they give is kept to the range of this frame's texels round this
+// one (as marched: a car that drove off, a reflection that moved across
+// the water are not dragged along), then SSR_HISTORY of it is kept.
+// Writes the depth at the texel's top-left pixel (as `ssr_size` lays the
+// texels out for the composite), whichever row was marched.
 static const float SSR_STREAK = 12.0;
 static const int SSR_STREAK_TAPS = 5;
+static const float SSR_HISTORY = 0.8;
+
+// Whether a texel of depth `w` [m] lies on the plane of depth `expected`.
+float same_surface(float w, float expected)
+{
+    return saturate(1.0 - abs(w - expected) / (0.05 * expected + 0.02));
+}
+
+// The last frame's reflections in `tex` at full-resolution pixel `s` of
+// this view (a point of reverse-Z depth `rz`, changing by `grad` per
+// pixel then as now), bilinear over the texels of the same surface; its
+// weight (0: none of them).
+float4 ssr_history(Texture2D<float4> tex, float2 s, float rz, float2 grad, int2 lo, int2 hi)
+{
+    // A texel's value is its column's, between its two marched rows.
+    float2 uv = (s - float2(0.5, 1.5)) / float2(2.0, 4.0);
+    int2 t0 = int2(floor(uv));
+    float2 f = uv - t0;
+    float3 sum = 0.0;
+    float weight = 0.0;
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        int2 o = int2(k & 1, k >> 1);
+        int2 t = t0 + o;
+        if (any(t < lo) || any(t > hi))
+            continue;
+        float4 h = tex.Load(int3(t, 0));
+        if (h.w < 0.0)
+            continue;
+        // Its depth is its top-left pixel's (as written below).
+        float expected = NEAR / max(rz + dot(grad, float2(t * int2(2, 4)) + 0.5 - s), 1e-12);
+        float b = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y);
+        float k_w = b * same_surface(h.w, expected);
+        sum += h.rgb * k_w;
+        weight += k_w;
+    }
+    return float4(sum / max(weight, 1e-6), weight);
+}
+
+// `ssr_history` from the last frame's target (`ssr_frame`).
+float4 last_ssr(float2 s, float rz, float2 grad, int2 lo, int2 hi)
+{
+    float4 h;
+    [branch] if (surface.w > 0.5)
+        h = ssr_history(ssr_tex, s, rz, grad, lo, hi);
+    else
+        h = ssr_history(ssr_b_tex, s, rz, grad, lo, hi);
+    return h;
+}
 
 float4 ps_ssr_streak(float4 pos : SV_Position) : SV_Target
 {
@@ -2090,39 +2201,85 @@ float4 ps_ssr_streak(float4 pos : SV_Position) : SV_Target
     float4 c = ssr_raw_tex.Load(int3(texel, 0));
     if (c.w < 0.0)
         return c;
-    int2 half_texel = texel * int2(1, 2);
+    int2 half_texel = marched_texel(texel);
     float level = decode_alpha(LOAD_HDR(half_texel * 2, 0).a).x;
     float roughness = (1.0 - level / SSR_LEVELS) * SSR_ROUGHNESS;
     float reach = SSR_STREAK * (roughness / SSR_ROUGHNESS) * base.w / 1080.0;
     int taps = min((int)round(reach), SSR_STREAK_TAPS);
-    if (taps < 1)
-        return c;
-    float stride = reach / taps;
-    // The view's rows here, and the depth's rate down them (per row here,
-    // two of the half resolution's).
-    int y_lo = ((int)base.y + 3) >> 2, y_hi = ((int)(base.y + base.w) >> 2) - 1;
+    // The view's texels, and the depth's rate down its rows (per row here,
+    // two of the half resolution's) and across its columns (per column,
+    // one of the half resolution's).
+    int2 lo = int2(((int)base.x + 1) >> 1, ((int)base.y + 3) >> 2);
+    int2 hi = int2(((int)(base.x + base.z) >> 1) - 1, ((int)(base.y + base.w) >> 2) - 1);
     int half_hi = ((int)(base.y + base.w) >> 1) - 1;
     float d = ao_depth_tex.Load(int3(half_texel, 0));
     float du = ao_depth_tex.Load(int3(half_texel.x, max(half_texel.y - 2, 0), 0));
     float db = ao_depth_tex.Load(int3(half_texel.x, min(half_texel.y + 2, half_hi), 0));
     float rate = abs(db - d) < abs(d - du) ? db - d : d - du;
-    float3 sum = c.rgb;
-    float weight = 1.0;
-    [loop] for (int j = 1; j <= taps; ++j)
+    float3 now = c.rgb;
+    [branch] if (taps >= 1)
     {
-        float w = 1.0 - j / (taps + 1.0);
-        int o = (int)round(j * stride);
-        [unroll] for (int side = -1; side <= 1; side += 2)
+        float stride = reach / taps;
+        float3 sum = c.rgb;
+        float weight = 1.0;
+        [loop] for (int j = 1; j <= taps; ++j)
         {
-            int y = clamp(texel.y + side * o, y_lo, y_hi);
-            float4 s = ssr_raw_tex.Load(int3(texel.x, y, 0));
-            float expected = NEAR / max(d + rate * (y - texel.y), 1e-12);
-            float k = w * saturate(1.0 - abs(s.w - expected) / (0.05 * expected + 0.02));
-            sum += s.rgb * k;
-            weight += k;
+            float w = 1.0 - j / (taps + 1.0);
+            int o = (int)round(j * stride);
+            [unroll] for (int side = -1; side <= 1; side += 2)
+            {
+                int y = clamp(texel.y + side * o, lo.y, hi.y);
+                float4 s = ssr_raw_tex.Load(int3(texel.x, y, 0));
+                float k = w * same_surface(s.w, NEAR / max(d + rate * (y - texel.y), 1e-12));
+                sum += s.rgb * k;
+                weight += k;
+            }
         }
+        now = sum / weight;
     }
-    return float4(sum / weight, c.w);
+    float d_top = ao_depth_tex.Load(int3(texel.x, 2 * texel.y, 0));
+    float depth = d_top > 0.0 ? NEAR / d_top : c.w;
+    [branch] if (surface.z > 0.5)
+    {
+        float dl = ao_depth_tex.Load(int3(max(half_texel.x - 1, lo.x), half_texel.y, 0));
+        float dr = ao_depth_tex.Load(int3(min(half_texel.x + 1, hi.x), half_texel.y, 0));
+        float rate_x = abs(dr - d) < abs(d - dl) ? dr - d : d - dl;
+        // This frame's range round the texel: itself, streaked and as
+        // marched, and its four neighbours as marched, of its surface.
+        float3 low = min(now, c.rgb), high = max(now, c.rgb);
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            int2 o = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
+            int2 t = clamp(texel + o, lo, hi);
+            float4 s = ssr_raw_tex.Load(int3(t, 0));
+            if (s.w >= 0.0 && same_surface(s.w, NEAR / max(d + rate_x * (t.x - texel.x) + rate * (t.y - texel.y), 1e-12)) > 0.5)
+            {
+                low = min(low, s.rgb);
+                high = max(high, s.rgb);
+            }
+        }
+        // The last frame's reflections from two places: where the surface
+        // was (the marched pixel unprojected now, projected then), and
+        // where this texel was. What a reflection shows moves between the
+        // two: a still thing's image lies beyond the surface, so it moves
+        // less than the surface does, and a car's alongside moves with the
+        // eye (from the surface alone, a car's image under it smeared out
+        // with the road it left behind). Whichever is nearer this frame's
+        // counts.
+        float2 px = float2(half_texel) * 2.0 + 0.5;
+        float2 grad = float2(rate_x * 0.5, rate * 0.25);
+        float4 then = mul(view_proj, float4(position_at(px, d), 1.0));
+        float4 moved = last_ssr(clip_to_px(then), NEAR / max(then.w, NEAR), grad, lo, hi);
+        if (then.w <= NEAR)
+            moved.w = 0.0;
+        float4 still = last_ssr(px, d, grad, lo, hi);
+        float off_moved = moved.w > 0.25 ? length(clamp(moved.rgb, low, high) - now) : 1e9;
+        float off_still = still.w > 0.25 ? length(clamp(still.rgb, low, high) - now) : 1e9;
+        float4 h = off_moved <= off_still ? moved : still;
+        float keep = SSR_HISTORY * saturate(2.0 * h.w - 0.5);
+        now = lerp(now, clamp(h.rgb, low, high), keep);
+    }
+    return float4(now, depth);
 }
 
 // ---------------------------------------------------------------------------
@@ -2552,15 +2709,19 @@ float4 ps_visor_drop(PSVisorIn i) : SV_Target
     return float4(lens, i.info.z * edge * 0.85);
 }
 
-// The reflections' change at pixel p: the texels round it (`ssr_size`: a
-// texel is 2 pixels wide and 4 tall), 3x3 tent weighted (blurring a rough
-// surface's scattered rays together), only those of reflecting ground at
-// about the depth the pixel's surface has there (on a plane the reverse-Z
-// depth is linear in the pixel, so the pixel's continued at `rate`, its
-// change per pixel; or the pixel's own, where that is lost on an edge),
-// and only those of its own view (`surface.y` views side by side, split as
-// lib.rs `views` does: each is its own frustum).
-float3 reflection_at(int2 p, float d, float2 rate)
+// The reflections' change at pixel p, from `tex` (this frame's: `ssr_tex`
+// or `ssr_b_tex`): the texels round it (`ssr_size`: a texel is 2 pixels
+// wide and 4 tall, its value its column's between its two marched rows),
+// tent weighted by how near each one's centre is to the pixel (each
+// pixel of a texel weighted alike drew the texels as 2x4 blocks, APE-140:
+// so the weights fall to nothing as a texel leaves the 3x3 round the
+// pixel, linear across, a little wider down), only those of reflecting
+// ground at about the depth the pixel's surface has there (on a plane the
+// reverse-Z depth is linear in the pixel, so the pixel's continued at
+// `rate`, its change per pixel; or the pixel's own, where that is lost on
+// an edge), and only those of its own view (`surface.y` views side by
+// side, split as lib.rs `views` does: each is its own frustum).
+float3 reflection_at(Texture2D<float4> tex, int2 p, float d, float2 rate)
 {
     if (d <= 0.0)
         return 0.0;
@@ -2570,7 +2731,7 @@ float3 reflection_at(int2 p, float d, float2 rate)
     uint view = min((uint)p.x * views / width, views - 1);
     int x0 = (int)(width * view / views), x1 = (int)(width * (view + 1) / views);
     uint w, h;
-    ssr_tex.GetDimensions(w, h);
+    tex.GetDimensions(w, h);
     int2 lo = int2((x0 + 1) >> 1, 0), hi = int2((x1 >> 1) - 1, h - 1);
     int2 a = int2(p.x >> 1, p.y >> 2);
     float3 sum = 0.0;
@@ -2579,11 +2740,14 @@ float3 reflection_at(int2 p, float d, float2 rate)
         [unroll] for (int x = -1; x <= 1; ++x)
         {
             int2 t = clamp(a + int2(x, y), lo, hi);
-            float4 s = ssr_tex.Load(int3(t, 0));
-            float expected = NEAR / max(d + dot(rate, float2(t * int2(2, 4) - p)), 1e-12);
+            float4 s = tex.Load(int3(t, 0));
+            int2 at = t * int2(2, 4);
+            float2 f = float2(p - at - int2(0, 1)) / float2(2.0, 4.0);
+            float tent = max(1.0 - abs(f.x), 0.0) * max(1.25 - abs(f.y), 0.0);
+            float expected = NEAR / max(d + dot(rate, float2(at - p)), 1e-12);
             float near_plane = saturate(1.0 - abs(s.w - expected) / (0.05 * expected + 0.02));
             float near_pixel = saturate(1.0 - abs(s.w - depth) / (0.05 * depth + 0.02));
-            float k = (2 - abs(x)) * (2 - abs(y)) * max(near_plane, near_pixel);
+            float k = tent * max(near_plane, near_pixel);
             sum += s.rgb * k;
             weight += k;
         }
@@ -2628,8 +2792,14 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
     }
     // Reflections (`surface.x`: drawn this frame), on the wet samples.
     float3 reflection = 0.0;
+    // `surface.z`: this frame's are in `ssr_b_tex`.
     [branch] if (surface.x > 0.5 && LOAD_HDR(p, 0).a >= 2.0)
-        reflection = reflection_at(p, d0, rate);
+    {
+        [branch] if (surface.z > 0.5)
+            reflection = reflection_at(ssr_b_tex, p, d0, rate);
+        else
+            reflection = reflection_at(ssr_tex, p, d0, rate);
+    }
     float3 c = 0.0;
     [unroll] for (int s = 0; s < MSAA_SAMPLES; ++s)
     {

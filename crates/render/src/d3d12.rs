@@ -15,7 +15,8 @@
 //! 6. on a wet track, screen-space reflections on the wet ground, per view
 //!    (`ps_ssr`, APE-110), at half the half resolution's height, then
 //!    drawn out into vertical streaks as far as the surface is rough
-//!    (`ps_ssr_streak`, APE-122);
+//!    (`ps_ssr_streak`, APE-122) and blended with the last frame's
+//!    (APE-140: each frame marches the other of a texel's two rows);
 //! 7. composite into the back buffer: AO, reflections, exposure and tone
 //!    mapping per sample, averaged (the MSAA resolve), sRGB encoded with
 //!    dither, then the drops on the visor over it, a quad each (worked out
@@ -36,7 +37,7 @@ use crate::sky::{
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part};
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
@@ -75,7 +76,8 @@ const AO_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// see `ao_depth_mips`, and a tap in a missing one reads as sky).
 const AO_DEPTH_MIPS: u16 = 4;
 /// The reflections (`ssr_size`): the change they make (signed) and the view
-/// depth; as marched, then streaked (`ps_ssr_streak`).
+/// depth; as marched, then streaked and blended with the last frame's
+/// (`ps_ssr_streak`).
 const SSR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// The auto exposure's grid: log2 luminance and weight per cell.
 const LUMINANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
@@ -125,8 +127,9 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
 /// aerial perspective table, cloud map, mirror images, the AO's depth,
-/// the reflections, the reflections as marched (t0 .. t15).
-const SRV_COUNT: u32 = 16;
+/// the reflections, the reflections as marched, the other frames'
+/// reflections (t0 .. t16).
+const SRV_COUNT: u32 = 17;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -143,6 +146,7 @@ const SRV_MIRROR: usize = 12;
 const SRV_AO_DEPTH: usize = 13;
 const SRV_SSR: usize = 14;
 const SRV_SSR_RAW: usize = 15;
+const SRV_SSR_B: usize = 16;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
@@ -153,7 +157,8 @@ const SSR_RTV: usize = 2 * FRAME_COUNT + 5;
 /// The AO depth's mips 1 .. (mip 0 is `AO_DEPTH_RTV`).
 const AO_DEPTH_MIP_RTV: usize = 2 * FRAME_COUNT + 6;
 const SSR_RAW_RTV: usize = 2 * FRAME_COUNT + 5 + AO_DEPTH_MIPS as usize;
-const RTV_COUNT: usize = SSR_RAW_RTV + 1;
+const SSR_B_RTV: usize = SSR_RAW_RTV + 1;
+const RTV_COUNT: usize = SSR_B_RTV + 1;
 /// DSV heap slots: the scene's depth (0), the shadow cascades (1 ..), the
 /// mirrors' depth, the scene's depth read-only (tested and read at once by
 /// the effects).
@@ -712,10 +717,76 @@ struct Targets {
     /// the reflections' rays. Its mips hold each 4x4, 8x8 and 16x16
     /// block's top-left pixel's, for the AO's far taps (APE-117).
     ao_depth: ID3D12Resource,
-    /// The reflections (`SSR_FORMAT`, `ssr_size`), streaked.
+    /// The reflections (`SSR_FORMAT`, `ssr_size`), streaked and blended
+    /// with the last frame's: the frames take turns writing the one and
+    /// reading the other (`SsrHistory`).
     ssr: ID3D12Resource,
+    ssr_b: ID3D12Resource,
     /// The reflections as marched, before the streaks.
     ssr_raw: ID3D12Resource,
+}
+
+impl Targets {
+    /// The reflections `ssr` or `ssr_b`.
+    fn ssr(&self, b: bool) -> &ID3D12Resource {
+        if b { &self.ssr_b } else { &self.ssr }
+    }
+}
+
+/// What the reflections need of the last frame to blend it in (APE-140).
+#[derive(Debug, Default)]
+struct SsrHistory {
+    /// The last frame drew reflections into `Targets::ssr(in_b)`, from
+    /// `camera` through `views`, and they can be used (none after a
+    /// resize, a frame without reflections, or at first).
+    valid: bool,
+    in_b: bool,
+    camera: Option<Camera>,
+    views: Vec<(u32, u32, Mat4)>,
+    /// Frames drawn with reflections, for the march's jitter.
+    frames: u32,
+}
+
+impl SsrHistory {
+    /// Whether the last frame's reflections can be blended into one drawn
+    /// from `camera` through `views`: not across a cut (another camera,
+    /// such as a screenshot's or the chase view after the cockpit, or
+    /// other views, such as one screen after three), which moves the
+    /// camera further or turns it more than a frame of driving does. A
+    /// cut these miss is mostly caught by the depths, which then disagree
+    /// (`ps_ssr_streak`).
+    fn continues(&self, camera: &Camera, views: &[(u32, u32, Mat4)]) -> bool {
+        let Some(last) = &self.camera else { return false };
+        let turned = |axis: Vec3| camera.orientation.rotate(axis).dot(last.orientation.rotate(axis)) < SSR_CUT_ANGLE.cos();
+        self.valid
+            && self.views.len() == views.len()
+            && self.views.iter().zip(views).all(|(a, b)| (a.0, a.1) == (b.0, b.1))
+            && (camera.position - last.position).length() < SSR_CUT_DISTANCE
+            && !turned(Vec3::X)
+            && !turned(Vec3::Z)
+            && (camera.vertical_fov - last.vertical_fov).abs() < 1e-6
+    }
+}
+
+/// A camera that moves further than this [m] or turns more than this
+/// [rad] in a frame has cut to another view (`SsrHistory::continues`): 90
+/// m/s at 40 frames a second moves 2.25 m, a car spinning at 3 rad/s
+/// turns 0.05 rad a frame at 60; the chase camera is 6.5 m behind the car.
+const SSR_CUT_DISTANCE: f64 = 2.5;
+const SSR_CUT_ANGLE: f64 = 0.15;
+
+/// `m` (camera-relative world -> clip, for a camera at `from`) for points
+/// relative to a camera at `to`: a point `p` relative to `to` is
+/// `p + (to - from)` relative to `from` (the move in f64, then f32, as
+/// docs/CONVENTIONS.md has it).
+fn moved_by(m: &Mat4, from: Vec3, to: Vec3) -> Mat4 {
+    let d = to - from;
+    let mut o = *m;
+    for i in 0..4 {
+        let r = |j: usize| f64::from(m[i * 4 + j]);
+        o[i * 4 + 3] = (r(3) + r(0) * d.x + r(1) * d.y + r(2) * d.z) as f32;
+    }
+    o
 }
 
 /// Readback of one frame for a screenshot.
@@ -810,7 +881,7 @@ pub struct Renderer {
     particle_buffers: Vec<ID3D12Resource>,
     /// Drops on the visor, blended over the composited image.
     visor_pso: ID3D12PipelineState,
-    /// Per-frame upload buffers for the visor's drops (root SRV t16), and
+    /// Per-frame upload buffers for the visor's drops (root SRV t17), and
     /// the CPU's copy as it works them out.
     visor_buffers: Vec<ID3D12Resource>,
     visor_drops: Vec<[f32; 4]>,
@@ -840,6 +911,7 @@ pub struct Renderer {
     _clouds: Option<ID3D12Resource>,
     ambient_occlusion: bool,
     reflections: bool,
+    ssr_history: SsrHistory,
     /// Shader-visible SRVs t0 .. t4 (`SRV_*`): the shadow map (a 1-texel
     /// stand-in when shadows are off, so the table is always valid), the
     /// environment, and the window-sized targets.
@@ -1217,6 +1289,7 @@ impl Renderer {
                 _clouds: None,
                 ambient_occlusion: options.ambient_occlusion,
                 reflections: options.reflections,
+                ssr_history: SsrHistory::default(),
                 srv_heap,
                 srv_size,
                 _shadow_stand_in: shadow_stand_in,
@@ -2179,6 +2252,7 @@ impl Renderer {
             let mips = ao_depth_mips(self.width, self.height);
             let ao_depth = half_target(AO_DEPTH_FORMAT, mips)?;
             let ssr = target(SSR_FORMAT, 1, ssr_size(self.width, self.height))?;
+            let ssr_b = target(SSR_FORMAT, 1, ssr_size(self.width, self.height))?;
             let ssr_raw = target(SSR_FORMAT, 1, ssr_size(self.width, self.height))?;
             let hdr_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: HDR_FORMAT,
@@ -2197,6 +2271,7 @@ impl Renderer {
             }
             self.device.CreateRenderTargetView(&ssr, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_RTV));
             self.device.CreateRenderTargetView(&ssr_raw, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_RAW_RTV));
+            self.device.CreateRenderTargetView(&ssr_b, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_B_RTV));
 
             let srv_mips = |format, ms: bool, mips: u16| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
@@ -2211,7 +2286,10 @@ impl Renderer {
             self.device.CreateShaderResourceView(&ao_depth, Some(&srv_mips(AO_DEPTH_FORMAT, false, mips)), self.srv(SRV_AO_DEPTH));
             self.device.CreateShaderResourceView(&ssr, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR));
             self.device.CreateShaderResourceView(&ssr_raw, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR_RAW));
-            self.targets = Some(Targets { hdr, depth, ao, ao_depth, ssr, ssr_raw });
+            self.device.CreateShaderResourceView(&ssr_b, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR_B));
+            self.targets = Some(Targets { hdr, depth, ao, ao_depth, ssr, ssr_b, ssr_raw });
+            // New targets hold no last frame.
+            self.ssr_history.valid = false;
         }
         Ok(())
     }
@@ -2793,6 +2871,12 @@ impl Renderer {
             // they show): only while the track is wet.
             let (rt, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             let reflections = self.reflections && scene.effects.weather.wetness > 0.0;
+            // The last frame's reflections are blended in unless the camera
+            // cut (APE-140); this frame's go to the other target.
+            let history = reflections && self.ssr_history.continues(&cam, &views);
+            let ssr_now_in_b = !self.ssr_history.in_b;
+            let ssr_frame = self.ssr_history.frames;
+            let last_ssr = (self.ssr_history.camera.map_or(cam.position, |c| c.position), &self.ssr_history.views);
             list.ResourceBarrier(&[transition(&targets.hdr, rt, read)]);
             let (_, half) = ao_size(self.width, self.height);
             // Half resolution (`rows` rows): the view's columns, halved.
@@ -2807,6 +2891,28 @@ impl Renderer {
                 }
             };
             let half_views = |pso: &ID3D12PipelineState, rtv: usize| views_at(pso, rtv, half);
+            // The reflection passes (`ssr_size`): their constants say the
+            // frame and which targets hold what (shaders.hlsl
+            // `ssr_frame`); `blend`: the pass that blends in the last
+            // frame, which reprojects with each view's last `view_proj`.
+            let ssr_views = |pso: &ID3D12PipelineState, rtv: usize, blend: bool| {
+                let target = self.rtv(rtv);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.SetPipelineState(pso);
+                let rows = ssr_size(self.width, self.height).1;
+                for (k, &(x, w, view_proj)) in views.iter().enumerate() {
+                    let (x0, x1) = (x / 2, (x + w).div_ceil(2));
+                    set_rect(x0, 0, x1 - x0, rows);
+                    let mut c = view_constants(x, 0, w, self.height, view_proj);
+                    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+                    c.surface = [(ssr_frame % 64) as f32, (ssr_frame % 2) as f32, flag(history), flag(ssr_now_in_b)];
+                    if blend && history {
+                        c.view_proj = moved_by(&last_ssr.1[k].2, last_ssr.0, cam.position);
+                    }
+                    list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &c as *const DrawConstants as *const c_void, 0);
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
+            };
             // The scene made readable and the depth copy are timed on their
             // own ("depth"): the composite needs the one and the
             // reflections the other, AO or not (APE-132).
@@ -2838,12 +2944,13 @@ impl Renderer {
             timestamp(6);
             if reflections {
                 // Marched, then streaked (a vertical blur as long as the
-                // surface is rough, in each view's own columns).
-                let rows = ssr_size(self.width, self.height).1;
-                views_at(&self.ssr_pso, SSR_RAW_RTV, rows);
-                list.ResourceBarrier(&[transition(&targets.ssr_raw, rt, read)]);
-                views_at(&self.ssr_streak_pso, SSR_RTV, rows);
-                list.ResourceBarrier(&[transition(&targets.ssr_raw, read, rt)]);
+                // surface is rough, in each view's own columns) and blended
+                // with the last frame's.
+                ssr_views(&self.ssr_pso, SSR_RAW_RTV, false);
+                let last = targets.ssr(!ssr_now_in_b);
+                list.ResourceBarrier(&[transition(&targets.ssr_raw, rt, read), transition(last, rt, read)]);
+                ssr_views(&self.ssr_streak_pso, if ssr_now_in_b { SSR_B_RTV } else { SSR_RTV }, true);
+                list.ResourceBarrier(&[transition(&targets.ssr_raw, read, rt), transition(last, read, rt)]);
             }
             if self.ambient_occlusion || reflections {
                 list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
@@ -2854,7 +2961,7 @@ impl Renderer {
             // tone curve and the MSAA resolve, then the overlay on top.
             list.ResourceBarrier(&[
                 transition(&targets.ao, rt, read),
-                transition(&targets.ssr, rt, read),
+                transition(targets.ssr(ssr_now_in_b), rt, read),
                 transition(back, D3D12_RESOURCE_STATE_PRESENT, rt),
             ]);
             let output_rtv = self.rtv(FRAME_COUNT + idx);
@@ -2869,8 +2976,8 @@ impl Renderer {
                 normal_scale: [0.0; 4],
                 camera,
                 // x: reflections drawn, y: views side by side (their blur
-                // keeps to each one's columns).
-                surface: [if reflections { 1.0 } else { 0.0 }, views.len() as f32, 0.0, 0.0],
+                // keeps to each one's columns), z: in `ssr_b`.
+                surface: [if reflections { 1.0 } else { 0.0 }, views.len() as f32, if ssr_now_in_b { 1.0 } else { 0.0 }, 0.0],
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
@@ -2914,7 +3021,7 @@ impl Renderer {
             // Back to their resting states for the next frame.
             list.ResourceBarrier(&[
                 transition(&targets.ao, read, rt),
-                transition(&targets.ssr, read, rt),
+                transition(targets.ssr(ssr_now_in_b), read, rt),
                 transition(&targets.hdr, read, rt),
                 transition(&targets.depth, DEPTH_READ_STATE, depth_write),
             ]);
@@ -2987,6 +3094,16 @@ impl Renderer {
                 t.pending[idx] = true;
                 t.with_shadows[idx] = with_shadows;
                 t.screenshot[idx] = readback.is_some();
+            }
+            // This frame's reflections are the next one's last frame,
+            // unless it was a screenshot's: often from another camera, and
+            // the frames after it go on from the one before (they write
+            // over its reflections).
+            if !reflections {
+                self.ssr_history.valid = false;
+            } else if readback.is_none() {
+                self.ssr_history =
+                    SsrHistory { valid: true, in_b: ssr_now_in_b, camera: Some(cam), views: views.clone(), frames: ssr_frame.wrapping_add(1) };
             }
 
             list.Close()?;
@@ -3291,7 +3408,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        // The visor's drops this frame (t16).
+        // The visor's drops this frame (t17).
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: SRV_COUNT, RegisterSpace: 0 } },
@@ -3667,5 +3784,57 @@ fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
         buffer.Unmap(0, None);
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_core::math::Quat;
+
+    fn apply(m: &Mat4, p: Vec3) -> [f64; 4] {
+        let v = [p.x, p.y, p.z, 1.0];
+        std::array::from_fn(|i| (0..4).map(|j| f64::from(m[i * 4 + j]) * v[j]).sum())
+    }
+
+    fn camera() -> Camera {
+        Camera { position: Vec3::new(1234.5, -987.25, 31.0), orientation: Quat::from_axis_angle(Vec3::Z, 0.3), vertical_fov: 1.0 }
+    }
+
+    #[test]
+    fn the_last_view_moved_by_the_camera_projects_a_point_as_it_did() {
+        let last = camera();
+        let now = last.position + Vec3::new(0.75, 0.75, 0.1);
+        let m = crate::view_projection(&last, 16.0 / 9.0);
+        let world = Vec3::new(1250.0, -980.0, 30.0);
+        let a = apply(&moved_by(&m, last.position, now), world - now);
+        let b = apply(&m, world - last.position);
+        for k in 0..4 {
+            assert!((a[k] - b[k]).abs() < 1e-4 * b[3].abs(), "{a:?} vs {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_reflections_start_over_after_a_cut() {
+        let cam = camera();
+        let m = crate::view_projection(&cam, 16.0 / 9.0);
+        let views = vec![(0, 1920, m)];
+        let history = SsrHistory { valid: true, in_b: false, camera: Some(cam), views: views.clone(), frames: 7 };
+        // A frame of driving at speed, turning.
+        let step = Camera { position: cam.position + Vec3::new(1.4, 0.3, 0.0), orientation: cam.orientation * Quat::from_axis_angle(Vec3::Z, 0.04), ..cam };
+        assert!(history.continues(&step, &views));
+        // The chase camera, from the cockpit.
+        let chase = Camera { position: cam.position - Vec3::new(6.0, 2.0, -1.3), ..cam };
+        assert!(!history.continues(&chase, &views));
+        // Looking another way, or through another lens.
+        let turned = Camera { orientation: cam.orientation * Quat::from_axis_angle(Vec3::Y, 0.2), ..cam };
+        assert!(!history.continues(&turned, &views));
+        assert!(!history.continues(&Camera { vertical_fov: 0.8, ..cam }, &views));
+        // Three screens after one.
+        assert!(!history.continues(&cam, &[(0, 640, m), (640, 640, m), (1280, 640, m)]));
+        // Nothing to go on.
+        let views_left = views.clone();
+        assert!(!SsrHistory { valid: false, views: views_left, camera: Some(cam), ..SsrHistory::default() }.continues(&cam, &views));
+        assert!(!SsrHistory::default().continues(&cam, &views));
     }
 }
