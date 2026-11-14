@@ -104,7 +104,9 @@
 //!                        the 90 % one wait a little for the wheels to be
 //!                        steered; the cockpit with the steering wheel
 //!                        turned left and right, and posed at +-90 and
-//!                        180 deg (20-24 %); the car from the sun's side
+//!                        180 deg (20-24 %); the hands on the rim from
+//!                        above the nose, posed at 0, 90 and 180 deg
+//!                        (27-31 %); the car from the sun's side
 //!                        with its shadow beyond it (45 %); the left
 //!                        mirror from the driver's eye (35 %); on a track,
 //!                        the scenery from its own cameras: the start
@@ -813,6 +815,9 @@ mod app {
         /// The driver's eye with the steering wheel drawn at this angle
         /// [rad] for the one frame (a rim check; the car is not steered).
         CockpitPosed(f64),
+        /// The steering wheel and the driver's hands on it, from above the
+        /// nose, the wheel drawn at this angle [rad] for the one frame.
+        HandsPosed(f64),
         Fixed(apex_render::Camera),
         /// Around the car (see `CarShape::orbit_camera`): bearing from dead
         /// ahead [rad], distance and height from the CG [m], looking at a
@@ -836,6 +841,7 @@ mod app {
             match *self {
                 ShotView::Live => None,
                 ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov, head)),
+                ShotView::HandsPosed(_) => Some(shape.orbit_camera(s, fov, 0.5, 0.8, 0.75, Vec3::new(0.10, 0.0, 0.58 - shape.cg_height()))),
                 ShotView::Fixed(c) => Some(c),
                 ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
                 ShotView::SunOrbit { bearing, distance, height, target } => {
@@ -854,6 +860,14 @@ mod app {
                     let orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading) * apex_core::math::Quat::from_axis_angle(Vec3::Y, pitch);
                     Some(apex_render::Camera { position: eye, orientation, vertical_fov: zoom })
                 }
+            }
+        }
+
+        /// The steering-wheel angle a posed view draws [rad].
+        fn posed(&self) -> Option<f64> {
+            match *self {
+                ShotView::CockpitPosed(a) | ShotView::HandsPosed(a) => Some(a),
+                _ => None,
             }
         }
 
@@ -2327,6 +2341,14 @@ mod app {
                     let at = (0.20 + 0.02 * k as f64) * seconds;
                     shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
                 }
+                // The hands on the rim from above the nose: at a quarter to
+                // three, and shuffled round at a quarter and a half turn.
+                for (k, deg) in [0, 90, 180].into_iter().enumerate() {
+                    let name = format!("preview_hands{deg:+}.png");
+                    let view = ShotView::HandsPosed(f64::from(deg).to_radians());
+                    let at = (0.27 + 0.02 * k as f64) * seconds;
+                    shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
+                }
                 shots
             }
             None => Vec::new(),
@@ -3204,7 +3226,7 @@ mod app {
             // A posed cockpit shot: this one frame's steering wheel (and the
             // driver's hands on it) is set to the shot's angle (the rest of
             // the car as it is).
-            if let Some(&Shot { view: ShotView::CockpitPosed(angle), .. }) = pending_shot {
+            if let Some(angle) = pending_shot.and_then(|s| s.view.posed()) {
                 meshes.truncate(car_from);
                 let posed = Snapshot { steering_wheel_angle: angle, ..snap };
                 car.instances(&posed, shutter, &mut meshes);

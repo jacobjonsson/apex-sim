@@ -1214,10 +1214,11 @@ struct LodIds {
 
 struct Ids {
     body: Vec<(MeshId, Material)>,
-    /// The driver's upper arm and forearm with its glove (`arms.rs`); the
-    /// steering wheel the other cars' drivers hold.
+    /// The driver's upper arm and the forearms with their gloves, left
+    /// and right (`arms.rs`); the steering wheel the other cars' drivers
+    /// hold.
     upper_arm: MeshId,
-    forearm: MeshId,
+    forearms: [MeshId; 2],
     steering_wheel: MeshId,
     /// The rain light a little larger than it is, for the coarser levels
     /// (drawn over the merged body's dark one).
@@ -1246,7 +1247,7 @@ impl CarMeshes {
             body,
             lamp,
             upper_arm: add(&crate::arms::upper_arm(crate::arms::FULL))?,
-            forearm: add(&crate::arms::forearm(crate::arms::FULL))?,
+            forearms: [add(&crate::arms::forearm(crate::arms::FULL))?, add(&crate::arms::forearm_right(crate::arms::FULL))?],
             steering_wheel: add(&steering_wheel_piece(48, 8))?,
             tires: [add(&p.tires[0])?, add(&p.tires[1])?],
             rims: [add(&p.rims[0])?, add(&p.rims[1])?],
@@ -1347,9 +1348,9 @@ impl CarMeshes {
         }
         // The driver's arms on the wheel; the other cars' drivers' wheels
         // (the driver's own is the cockpit's).
-        for arm in crate::arms::pose(s.steering_wheel_angle) {
+        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder), q * arm.upper_arm(), SUIT));
-            out.push(MeshInstance::new(ids.forearm, world(arm.elbow), q * arm.forearm, SLEEVE_AND_GLOVE));
+            out.push(MeshInstance::new(forearm, world(arm.elbow), q * arm.forearm, SLEEVE_AND_GLOVE));
         }
         if !own {
             let wheel = crate::cockpit::wheel_pose(s.steering_wheel_angle);
