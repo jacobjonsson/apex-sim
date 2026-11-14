@@ -13,7 +13,9 @@
 //!    every view: fence fabric, spoke blur, particles, rain;
 //! 5. screen-space ambient occlusion from the depth buffer, per view;
 //! 6. on a wet track, screen-space reflections on the wet ground, per view
-//!    (`ps_ssr`, APE-110);
+//!    (`ps_ssr`, APE-110), at half the half resolution's height, then
+//!    drawn out into vertical streaks as far as the surface is rough
+//!    (`ps_ssr_streak`, APE-122);
 //! 7. composite into the back buffer: AO, reflections, exposure and tone
 //!    mapping per sample, averaged (the MSAA resolve), sRGB encoded with
 //!    dither, then the drops on the visor over it, a quad each (worked out
@@ -72,8 +74,8 @@ const AO_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// AO's far taps (`AO_DEPTH_MIPS` in shaders.hlsl; a tiny window has fewer,
 /// see `ao_depth_mips`, and a tap in a missing one reads as sky).
 const AO_DEPTH_MIPS: u16 = 4;
-/// The reflections at half resolution: the change they make (signed) and
-/// the view depth.
+/// The reflections (`ssr_size`): the change they make (signed) and the view
+/// depth; as marched, then streaked (`ps_ssr_streak`).
 const SSR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// The auto exposure's grid: log2 luminance and weight per cell.
 const LUMINANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
@@ -123,8 +125,8 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
 /// aerial perspective table, cloud map, mirror images, the AO's depth,
-/// the reflections (t0 .. t14).
-const SRV_COUNT: u32 = 15;
+/// the reflections, the reflections as marched (t0 .. t15).
+const SRV_COUNT: u32 = 16;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -140,6 +142,7 @@ const SRV_CLOUDS: usize = 11;
 const SRV_MIRROR: usize = 12;
 const SRV_AO_DEPTH: usize = 13;
 const SRV_SSR: usize = 14;
+const SRV_SSR_RAW: usize = 15;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
@@ -149,7 +152,8 @@ const AO_DEPTH_RTV: usize = 2 * FRAME_COUNT + 4;
 const SSR_RTV: usize = 2 * FRAME_COUNT + 5;
 /// The AO depth's mips 1 .. (mip 0 is `AO_DEPTH_RTV`).
 const AO_DEPTH_MIP_RTV: usize = 2 * FRAME_COUNT + 6;
-const RTV_COUNT: usize = 2 * FRAME_COUNT + 5 + AO_DEPTH_MIPS as usize;
+const SSR_RAW_RTV: usize = 2 * FRAME_COUNT + 5 + AO_DEPTH_MIPS as usize;
+const RTV_COUNT: usize = SSR_RAW_RTV + 1;
 /// DSV heap slots: the scene's depth (0), the shadow cascades (1 ..), the
 /// mirrors' depth, the scene's depth read-only (tested and read at once by
 /// the effects).
@@ -708,8 +712,10 @@ struct Targets {
     /// the reflections' rays. Its mips hold each 4x4, 8x8 and 16x16
     /// block's top-left pixel's, for the AO's far taps (APE-117).
     ao_depth: ID3D12Resource,
-    /// The reflections at half resolution (`SSR_FORMAT`).
+    /// The reflections (`SSR_FORMAT`, `ssr_size`), streaked.
     ssr: ID3D12Resource,
+    /// The reflections as marched, before the streaks.
+    ssr_raw: ID3D12Resource,
 }
 
 /// Readback of one frame for a screenshot.
@@ -804,7 +810,7 @@ pub struct Renderer {
     particle_buffers: Vec<ID3D12Resource>,
     /// Drops on the visor, blended over the composited image.
     visor_pso: ID3D12PipelineState,
-    /// Per-frame upload buffers for the visor's drops (root SRV t15), and
+    /// Per-frame upload buffers for the visor's drops (root SRV t16), and
     /// the CPU's copy as it works them out.
     visor_buffers: Vec<ID3D12Resource>,
     visor_drops: Vec<[f32; 4]>,
@@ -812,6 +818,7 @@ pub struct Renderer {
     ao_depth_pso: ID3D12PipelineState,
     ao_depth_mip_pso: ID3D12PipelineState,
     ssr_pso: ID3D12PipelineState,
+    ssr_streak_pso: ID3D12PipelineState,
     composite_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
@@ -994,6 +1001,7 @@ impl Renderer {
             let ao_depth_pso = pso(fullscreen, shader("ps_ao_depth")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
             let ao_depth_mip_pso = pso(fullscreen, shader("ps_ao_depth_mip")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
             let ssr_pso = pso(fullscreen, shader("ps_ssr")?, &[], full(SSR_FORMAT, 1, DepthMode::None))?;
+            let ssr_streak_pso = pso(fullscreen, shader("ps_ssr_streak")?, &[], full(SSR_FORMAT, 1, DepthMode::None))?;
             let luminance_pso = pso(fullscreen, shader("ps_luminance")?, &[], full(LUMINANCE_FORMAT, 1, DepthMode::None))?;
             let composite_pso = pso(fullscreen, shader("ps_composite")?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
             let overlay_pso = pso(
@@ -1194,6 +1202,7 @@ impl Renderer {
                 ao_depth_pso,
                 ao_depth_mip_pso,
                 ssr_pso,
+                ssr_streak_pso,
                 composite_pso,
                 overlay_pso,
                 shadow,
@@ -2145,10 +2154,9 @@ impl Renderer {
             let clear = |format| D3D12_CLEAR_VALUE { Format: format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: BLACK } };
             let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let hdr = texture(HDR_FORMAT, self.samples, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear(HDR_FORMAT))?;
-            // Half-resolution render targets (the AO, its depth, the
-            // reflections).
-            let half_target = |format: DXGI_FORMAT, mips: u16| -> Result<ID3D12Resource> {
-                let (w, h) = ao_size(self.width, self.height);
+            // The smaller render targets: the AO and its depth at half
+            // resolution, the reflections (`ssr_size`).
+            let target = |format: DXGI_FORMAT, mips: u16, (w, h): (u32, u32)| -> Result<ID3D12Resource> {
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -2165,10 +2173,13 @@ impl Renderer {
                 self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, Some(&clear(format)), &mut r)?;
                 r.ok_or_else(Error::empty)
             };
+            let half = ao_size(self.width, self.height);
+            let half_target = |format: DXGI_FORMAT, mips: u16| target(format, mips, half);
             let ao = half_target(AO_FORMAT, 1)?;
             let mips = ao_depth_mips(self.width, self.height);
             let ao_depth = half_target(AO_DEPTH_FORMAT, mips)?;
-            let ssr = half_target(SSR_FORMAT, 1)?;
+            let ssr = target(SSR_FORMAT, 1, ssr_size(self.width, self.height))?;
+            let ssr_raw = target(SSR_FORMAT, 1, ssr_size(self.width, self.height))?;
             let hdr_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: HDR_FORMAT,
                 ViewDimension: if ms { D3D12_RTV_DIMENSION_TEXTURE2DMS } else { D3D12_RTV_DIMENSION_TEXTURE2D },
@@ -2185,6 +2196,7 @@ impl Renderer {
                 self.device.CreateRenderTargetView(&ao_depth, Some(&desc), self.rtv(AO_DEPTH_MIP_RTV + mip as usize - 1));
             }
             self.device.CreateRenderTargetView(&ssr, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_RTV));
+            self.device.CreateRenderTargetView(&ssr_raw, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_RAW_RTV));
 
             let srv_mips = |format, ms: bool, mips: u16| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
@@ -2198,7 +2210,8 @@ impl Renderer {
             self.device.CreateShaderResourceView(&ao, Some(&srv(AO_FORMAT, false)), self.srv(SRV_AO));
             self.device.CreateShaderResourceView(&ao_depth, Some(&srv_mips(AO_DEPTH_FORMAT, false, mips)), self.srv(SRV_AO_DEPTH));
             self.device.CreateShaderResourceView(&ssr, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR));
-            self.targets = Some(Targets { hdr, depth, ao, ao_depth, ssr });
+            self.device.CreateShaderResourceView(&ssr_raw, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR_RAW));
+            self.targets = Some(Targets { hdr, depth, ao, ao_depth, ssr, ssr_raw });
         }
         Ok(())
     }
@@ -2781,18 +2794,19 @@ impl Renderer {
             let (rt, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             let reflections = self.reflections && scene.effects.weather.wetness > 0.0;
             list.ResourceBarrier(&[transition(&targets.hdr, rt, read)]);
-            let half = self.height.div_ceil(2);
-            // Half resolution: the view's columns, halved.
-            let half_views = |pso: &ID3D12PipelineState, rtv: usize| {
+            let (_, half) = ao_size(self.width, self.height);
+            // Half resolution (`rows` rows): the view's columns, halved.
+            let views_at = |pso: &ID3D12PipelineState, rtv: usize, rows: u32| {
                 let target = self.rtv(rtv);
                 list.OMSetRenderTargets(1, Some(&target), false, None);
                 list.SetPipelineState(pso);
                 for &(x, w, view_proj) in &views {
                     let (x0, x1) = (x / 2, (x + w).div_ceil(2));
-                    set_rect(x0, 0, x1 - x0, half);
+                    set_rect(x0, 0, x1 - x0, rows);
                     full_screen(x, 0, w, self.height, view_proj);
                 }
             };
+            let half_views = |pso: &ID3D12PipelineState, rtv: usize| views_at(pso, rtv, half);
             // The scene made readable and the depth copy are timed on their
             // own ("depth"): the composite needs the one and the
             // reflections the other, AO or not (APE-132).
@@ -2801,21 +2815,20 @@ impl Renderer {
             }
             timestamp(5);
             if self.ambient_occlusion || reflections {
-                // The mips, for the AO's far taps: each straight from the
-                // depth buffer (its blocks' top-left pixels), so one draw
-                // over the whole mip, whatever the views.
-                if self.ambient_occlusion {
-                    list.SetPipelineState(&self.ao_depth_mip_pso);
-                    let (half_w, half_h) = ao_size(self.width, self.height);
-                    for mip in 1..u32::from(ao_depth_mips(self.width, self.height)) {
-                        let target = self.rtv(AO_DEPTH_MIP_RTV + mip as usize - 1);
-                        list.OMSetRenderTargets(1, Some(&target), false, None);
-                        set_rect(0, 0, (half_w >> mip).max(1), (half_h >> mip).max(1));
-                        // `surface.x`: full-resolution pixels per texel.
-                        let c = DrawConstants { surface: [(2u32 << mip) as f32, 0.0, 0.0, 0.0], ..view_constants(0, 0, self.width, self.height, views[0].2) };
-                        list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &c as *const DrawConstants as *const c_void, 0);
-                        list.DrawInstanced(3, 1, 0, 0);
-                    }
+                // The mips, for the AO's far taps and the reflections' far
+                // steps: each straight from the depth buffer (its blocks'
+                // top-left pixels), so one draw over the whole mip,
+                // whatever the views.
+                list.SetPipelineState(&self.ao_depth_mip_pso);
+                let (half_w, half_h) = ao_size(self.width, self.height);
+                for mip in 1..u32::from(ao_depth_mips(self.width, self.height)) {
+                    let target = self.rtv(AO_DEPTH_MIP_RTV + mip as usize - 1);
+                    list.OMSetRenderTargets(1, Some(&target), false, None);
+                    set_rect(0, 0, (half_w >> mip).max(1), (half_h >> mip).max(1));
+                    // `surface.x`: full-resolution pixels per texel.
+                    let c = DrawConstants { surface: [(2u32 << mip) as f32, 0.0, 0.0, 0.0], ..view_constants(0, 0, self.width, self.height, views[0].2) };
+                    list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &c as *const DrawConstants as *const c_void, 0);
+                    list.DrawInstanced(3, 1, 0, 0);
                 }
                 list.ResourceBarrier(&[transition(&targets.ao_depth, rt, read)]);
             }
@@ -2824,7 +2837,13 @@ impl Renderer {
             }
             timestamp(6);
             if reflections {
-                half_views(&self.ssr_pso, SSR_RTV);
+                // Marched, then streaked (a vertical blur as long as the
+                // surface is rough, in each view's own columns).
+                let rows = ssr_size(self.width, self.height).1;
+                views_at(&self.ssr_pso, SSR_RAW_RTV, rows);
+                list.ResourceBarrier(&[transition(&targets.ssr_raw, rt, read)]);
+                views_at(&self.ssr_streak_pso, SSR_RTV, rows);
+                list.ResourceBarrier(&[transition(&targets.ssr_raw, read, rt)]);
             }
             if self.ambient_occlusion || reflections {
                 list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
@@ -2849,8 +2868,9 @@ impl Renderer {
                 emissive: [0.0; 4],
                 normal_scale: [0.0; 4],
                 camera,
-                // x: reflections drawn.
-                surface: [if reflections { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                // x: reflections drawn, y: views side by side (their blur
+                // keeps to each one's columns).
+                surface: [if reflections { 1.0 } else { 0.0 }, views.len() as f32, 0.0, 0.0],
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
@@ -3136,6 +3156,15 @@ fn ao_size(width: u32, height: u32) -> (u32, u32) {
     (width.div_ceil(2).max(1), height.div_ceil(2).max(1))
 }
 
+/// The reflections' size (`ps_ssr`, `ps_ssr_streak`): the half
+/// resolution's columns and half its rows. A wet road's reflections are
+/// streaked up and down, so the rows they skip are not missed. On triple
+/// screens the march and the streaks took 0.12 ms at half resolution (the
+/// streaks' taps most of it), 0.068 ms at this size (APE-122).
+fn ssr_size(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(2).max(1), height.div_ceil(4).max(1))
+}
+
 /// Mips of the AO's depth: `AO_DEPTH_MIPS`, or as many as its size has.
 fn ao_depth_mips(width: u32, height: u32) -> u16 {
     let (w, h) = ao_size(width, height);
@@ -3262,7 +3291,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        // The visor's drops this frame (t15).
+        // The visor's drops this frame (t16).
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: SRV_COUNT, RegisterSpace: 0 } },
@@ -3328,7 +3357,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 30] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 31] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -3355,6 +3384,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 30] = [
     (c"ps_ao_depth", c"ps_5_1"),
     (c"ps_ao_depth_mip", c"ps_5_1"),
     (c"ps_ssr", c"ps_5_1"),
+    (c"ps_ssr_streak", c"ps_5_1"),
     (c"ps_luminance", c"ps_5_1"),
     (c"ps_composite", c"ps_5_1"),
     (c"ps_overlay", c"ps_5_1"),
