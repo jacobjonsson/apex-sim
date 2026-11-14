@@ -1088,6 +1088,13 @@ struct PSLeafIn
     float3 col : TEXCOORD2;
     float2 uv : TEXCOORD3;   // on the card [m], 0 at its centre
     float2 card : TEXCOORD4; // x: the card's half size [m], y: its seed, 0..1
+    // Twigs' light, once per card (`vs_leaves`); 0 for leaves and the
+    // shadow map. The haze's transmittance, the sun's share reaching the
+    // card (its shadow, the clouds, 0 facing away); the haze's light; the
+    // sky's reflection.
+    nointerpolation float4 light : TEXCOORD5;
+    nointerpolation float3 haze : TEXCOORD6;
+    nointerpolation float3 sky : TEXCOORD7;
 };
 
 // A card's vertex: its camera-relative `centre`, the corner `uv` laid in the
@@ -1108,13 +1115,33 @@ PSLeafIn leaf_vertex(VSColoredIn i, float3 centre, float3 toward)
     // the centre, which the four share.
     uint3 p = asuint(i.pos);
     o.card = float2(length(i.uv) * 0.70710678, (pcg(p.x ^ pcg(p.y ^ pcg(p.z))) >> 8) * (1.0 / 16777216.0));
+    o.light = 0.0;
+    o.haze = 0.0;
+    o.sky = 0.0;
     return o;
 }
 
+// Bare twigs are lit once per card, at its centre (APE-142): the sun's
+// shadow and the clouds', the haze and the sky's reflection were most of
+// what their pixels cost, and across a card of thin dark twigs they hardly
+// change (`shade_twigs`). Leaves stay lit pixel by pixel.
 PSLeafIn vs_leaves(VSColoredIn i)
 {
     float3 c = mul(world, float4(i.pos, 1.0)).xyz;
-    return leaf_vertex(i, c, -c / max(length(c), 1e-3));
+    float d = max(length(c), 1e-3);
+    PSLeafIn o = leaf_vertex(i, c, -c / d);
+    [branch] if (surface.z > 1.5)
+    {
+        float3 ng = normalize(o.nrm);
+        float3 v = -c / d;
+        float sun = dot(ng, sun_dir.xyz) > 0.0 ? sun_visibility(c, ng) * cloud_shadow(c) : 0.0;
+        o.light = float4(exp(-optical_depth(d, c.z)), sun);
+        o.haze = inscatter(-v, d);
+        // The twigs' normals lean towards the eye (`ps_leaves`).
+        float3 n = normalize(ng + v * 0.6);
+        o.sky = sky_specular(reflect(-v, n), clamp(base.w, 0.03, 1.0));
+    }
+    return o;
 }
 
 // In the sun's shadow map a card faces the sun and lies 1.5 times its half
@@ -1368,6 +1395,33 @@ uint coverage_mask(float cover, float2 pixel)
     return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
 }
 
+// `shade_detailed` for bare twigs (a rough dielectric), with what it looks
+// up per pixel (the sun's shadow, the clouds, the haze, the sky's
+// reflection) taken from the card's centre (`vs_leaves`).
+float4 shade_twigs(PSLeafIn i, float3 albedo, float roughness, float3 ng, float3 ns)
+{
+    float3 v = -i.wpos / max(length(i.wpos), 1e-6);
+    float3 l = sun_dir.xyz;
+    float3 n = normalize(ns + v * (saturate(-dot(ns, v)) + 1e-3));
+    float ndv = max(dot(n, v), 1e-4);
+    roughness = clamp(roughness, 0.03, 1.0);
+    float a = roughness * roughness;
+    float3 f0 = float3(0.04, 0.04, 0.04);
+    float3 h = normalize(l + v);
+    float ndl = saturate(dot(n, l));
+    float3 f = fresnel(f0, saturate(dot(v, h)));
+    float3 brdf = albedo / PI * (1.0 - f) * saturate(dot(ns, l)) + ggx_d(saturate(dot(n, h)), a) * smith_v(ndv, ndl, a) * f * ndl;
+    float3 direct = brdf * sun_light.rgb * i.light.w;
+    float3 r = reflect(-v, n);
+    float horizon = saturate(1.0 + 1.2 * dot(r, ng));
+    horizon *= horizon;
+    float2 ab = env_brdf(roughness, ndv);
+    float3 spec = f0 * ab.x + ab.y;
+    float3 ambient = albedo * sky_diffuse(ns) * (1.0 - spec) + i.sky * spec * horizon;
+    float3 c = min((direct + ambient) * i.light.xyz + i.haze, MAX_RADIANCE);
+    return float4(c, saturate(luminance(ambient * i.light.xyz) / max(luminance(c), 1e-6)));
+}
+
 // Leaves: each its own shade, its normal tilted its own way (some catch the
 // sun, some do not), lit like the crown they belong to (the vertex normal),
 // with the sun through them on its far side.
@@ -1386,6 +1440,9 @@ float4 ps_leaves(PSLeafIn i, out uint coverage : SV_Coverage) : SV_Target
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
     float3 ns = normalize(ng + tilt * 0.9 + v * 0.6);
     float3 albedo = base.rgb * i.col * lerp(0.75, 1.2, frac(leaf.x * 3.7 + leaf.y * 1.3));
+    // Twigs are wood: no sun comes through them.
+    [branch] if (surface.z > 1.5)
+        return shade_twigs(i, albedo, base.w, ng, ns);
     float4 c = shade_detailed(albedo, base.w, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, ng, ns, 1.0);
     c.rgb += sun_through_leaves(albedo, i.wpos, ng);
     return c;
