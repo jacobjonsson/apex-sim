@@ -14,8 +14,9 @@
 //! through the renderer's copy queue (`MeshPacker`), while the old
 //! backdrop keeps moving behind the menus; then the render thread drops
 //! the old track from the one renderer the front end keeps
-//! (`Renderer::clear_track`), adds the packed meshes (no upload, no wait)
-//! and uploads the maps and the sky.
+//! (`Renderer::clear_track`), adds the packed meshes and points the maps
+//! and the sky at their textures (uploaded on the worker too: no upload
+//! and no wait on the render thread, APE-137).
 
 use crate::car_model::{CarMeshes, CarModel, PreparedCar};
 use crate::menu::draw::{self, Extras, Region};
@@ -28,7 +29,8 @@ use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
 use apex_render::sky::SkySettings;
 use apex_render::{
-    Camera, Effects, GroundMap, MeshPacker, Overlay, PackedStatics, PreparedSky, RenderOptions, Renderer, Scene, TrackMap, TripleScreen, Weather, encode_png,
+    Camera, Effects, MeshPacker, Overlay, PackedGroundMap, PackedStatics, PackedTrackMap, PreparedSky, RenderOptions, Renderer, Scene, TripleScreen, Weather,
+    encode_png,
 };
 use apex_track::Track;
 use apex_vehicle::{Car, CarDefinition, Controls};
@@ -122,8 +124,8 @@ const SETTLE_CHOICE: f64 = 0.3;
 
 /// The CPU half of a backdrop, made on a worker thread: the track and all
 /// that is drawn of it (when the track changes), the car settled on its
-/// grid, and the meshes of both packed into GPU memory. Only the maps' and
-/// the sky's uploads are left for the render thread (`Backdrop::apply`).
+/// grid, and the meshes, the maps and the sky in GPU memory: the render
+/// thread only adds them to the scene (`Backdrop::apply`).
 struct Build {
     /// (track index, car index) it shows.
     key: (usize, usize),
@@ -142,8 +144,9 @@ struct TrackPart {
     /// The scenery (its statics moved into `statics`).
     scenery: SceneryMeshes,
     overview: Option<Camera>,
+    /// The sky and the maps, uploaded.
     sky: PreparedSky,
-    maps: (Option<GroundMap>, TrackMap),
+    maps: (Option<PackedGroundMap>, PackedTrackMap),
 }
 
 /// What the worker needs to know.
@@ -188,7 +191,10 @@ impl Build {
                     statics.append(&mut scenery.statics);
                     (maps.join(), sky.join(), statics, scenery)
                 });
-                let (maps, sky) = (maps.map_err(|_| "track maps failed")?, sky.map_err(|_| "sky failed")?);
+                let (maps, mut sky) = (maps.map_err(|_| "track maps failed")?, sky.map_err(|_| "sky failed")?);
+                // Uploaded here, not on the render thread.
+                sky.upload(&r.packer)?;
+                let maps = (maps.0.as_ref().map(|m| r.packer.pack_ground_map(m)).transpose()?, r.packer.pack_track_map(&maps.1)?);
                 let overview = scenery.cameras(&track, r.fov).into_iter().find(|c| c.0 == "preview_scenery_overview.png").map(|c| c.1);
                 let statics = r.packer.pack_statics(&statics)?;
                 let part = TrackPart { track: Arc::clone(&track), statics, scenery, overview, sky, maps };
@@ -241,9 +247,9 @@ struct Backdrop {
 impl Backdrop {
     /// Show `b` in place of `old`: drop the old track's meshes and maps and
     /// add the new (or keep them, when only the car changed), and swap the
-    /// car's meshes if it changed. The render thread's part: the meshes are
-    /// in GPU memory already; the maps and the sky are uploaded. Also
-    /// returns how long each step took.
+    /// car's meshes if it changed. The render thread's part: the meshes,
+    /// the maps and the sky are in GPU memory already. Also returns how
+    /// long each step took.
     fn apply(renderer: &mut Renderer, old: Option<Backdrop>, b: Build) -> AnyResult<(Self, String)> {
         let mut steps = Vec::new();
         let mut at = Instant::now();
@@ -259,10 +265,12 @@ impl Backdrop {
                 step("meshes");
                 renderer.set_prepared_sky(p.sky)?;
                 step("sky");
-                if let Some(map) = &p.maps.0 {
-                    renderer.set_ground_map(map)?;
+                let (ground, track) = p.maps;
+                if let Some(map) = ground {
+                    renderer.set_packed_ground_map(map);
                 }
-                renderer.set_track_map(&p.maps.1)?;
+                renderer.set_packed_track_map(track);
+
                 step("maps");
                 (p.track, p.scenery, p.overview, old.map(|o| (o.key.1, o.car)))
             }

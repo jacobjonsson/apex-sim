@@ -19,6 +19,10 @@
 //! direct queue promotes it to the vertex and index buffer states when it
 //! first draws from it. The copy is complete before the buffer leaves the
 //! packer, so no frame reads it early.
+//!
+//! Textures go the same way (`MeshPacker::upload_texture`, APE-137): the
+//! sky's tables and the track's maps are uploaded on the worker that made
+//! them, and the render thread only points descriptors at them.
 
 use crate::d3d12::card_reach;
 use crate::shadow::bounding_sphere;
@@ -27,7 +31,9 @@ use apex_core::math::Vec3;
 use std::ffi::c_void;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_SAMPLE_DESC,
+};
 use windows::core::{Error, HRESULT, Interface, Result};
 
 /// The most a batch stages in the upload heap at a time [bytes]: a batch
@@ -198,6 +204,94 @@ impl MeshPacker {
         copy.finish()?;
         Ok(PackedMeshes { buffer: Some(buffer), parts })
     }
+}
+
+impl MeshPacker {
+    /// A texture in GPU memory filled from tightly packed subresources (in
+    /// Direct3D's order: every mip of the first array slice, then the next
+    /// slice's; a 3D texture's depth slices one after another) of
+    /// `texel_bytes` per texel (per 4 x 4 block, block-compressed), copied
+    /// on the copy queue. Waits for that copy (its own fence, never the
+    /// frames in flight), so the texture is ready to read when it returns
+    /// and the staging buffer is not freed while the copy reads it.
+    ///
+    /// The texture is made in the common state; the copy queue promotes it
+    /// to the copy destination implicitly and it decays back to common when
+    /// the copy completes. The renderer moves it from common to the pixel
+    /// shader resource state at the start of the first frame that draws
+    /// with it (`Renderer::fresh_textures`).
+    pub(crate) fn upload_texture(&self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
+        let count = subresources.len() as u32;
+        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
+        let mut total = 0u64;
+        // SAFETY: the layout array holds `count` entries.
+        unsafe { self.device.GetCopyableFootprints(desc, 0, count, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total)) };
+        // Rows of texels, or of 4 x 4 blocks.
+        let block = if block_compressed(desc.Format) { 4 } else { 1 };
+        for (layout, data) in layouts.iter().zip(subresources) {
+            let fp = layout.Footprint;
+            let row = (fp.Width as usize).div_ceil(block) * texel_bytes;
+            if data.len() != row * (fp.Height as usize).div_ceil(block) * fp.Depth as usize {
+                return Err(Error::new(HRESULT(-1), "texture subresource has the wrong size"));
+            }
+        }
+        let staging = create_buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, total.max(1), D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        // SAFETY: the staging buffer is `total` bytes, and every row written
+        // lies inside it (GetCopyableFootprints' offsets and pitches, sizes
+        // checked above). Objects are created on a device we hold; the
+        // copy is waited for before `staging` drops (a null event makes
+        // SetEventOnCompletion block). Copy locations borrow the resources
+        // without AddRef (transmute_copy into ManuallyDrop fields).
+        unsafe {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            staging.Map(0, None, Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            let base = ptr as *mut u8;
+            for (layout, data) in layouts.iter().zip(subresources) {
+                let fp = layout.Footprint;
+                let row = (fp.Width as usize).div_ceil(block) * texel_bytes;
+                for (y, src) in data.chunks_exact(row).enumerate() {
+                    let at = layout.Offset as usize + y * fp.RowPitch as usize;
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(at), row);
+                }
+            }
+            staging.Unmap(0, None);
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)?;
+            let texture = texture.ok_or_else(Error::empty)?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            for (i, layout) in layouts.iter().enumerate() {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&staging),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *layout },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            list.Close()?;
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.queue.Signal(&fence, 1)?;
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, HANDLE::default())?;
+            }
+            Ok(texture)
+        }
+    }
+}
+
+/// Whether `format` is stored in 4 x 4 blocks (BC1 .. BC7).
+fn block_compressed(format: DXGI_FORMAT) -> bool {
+    (DXGI_FORMAT_BC1_TYPELESS.0..=DXGI_FORMAT_BC5_SNORM.0).contains(&format.0) || (DXGI_FORMAT_BC6H_TYPELESS.0..=DXGI_FORMAT_BC7_UNORM_SRGB.0).contains(&format.0)
 }
 
 /// Streams bytes into a GPU buffer through a bounded staging buffer: a

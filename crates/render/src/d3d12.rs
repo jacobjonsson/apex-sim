@@ -35,6 +35,7 @@ use crate::sky::{
     CLOUD_SUN_PROBE, CLOUD_TAU, CloudMap, ENV_MIPS, ENV_SIZE, EnvMap, Rgb, SUN_ANGULAR_RADIUS, Sky, SkySettings, f16_bits,
 };
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
+use crate::shader_cache;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
@@ -55,7 +56,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx};
-use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s, w};
 
 const FRAME_COUNT: usize = 2;
 const BACKBUFFER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -130,6 +132,9 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// the reflections, the reflections as marched, the other frames'
 /// reflections (t0 .. t16).
 const SRV_COUNT: u32 = 17;
+/// Copies of the SRV table in the shader-visible heap (`publish_srvs`):
+/// one per frame in flight and one to write the next into.
+const SRV_VERSIONS: usize = FRAME_COUNT + 1;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -208,6 +213,10 @@ pub struct RenderOptions {
     /// (0.2 ms more in the scene pass on triple screens), so the groups'
     /// times are only fair without (they are timed either way).
     pub count_scene_pixels: bool,
+    /// A directory to keep compiled shaders in between runs
+    /// (`shader_cache.rs`): read when they are there, written when not.
+    /// None: compiled every time.
+    pub shader_cache: Option<&'static str>,
 }
 
 impl Default for RenderOptions {
@@ -222,6 +231,7 @@ impl Default for RenderOptions {
             anisotropy: 16,
             detail_distance: 1.0,
             count_scene_pixels: false,
+            shader_cache: None,
         }
     }
 }
@@ -266,19 +276,135 @@ pub struct Screenshot {
 
 /// A sky made ready for `Renderer::set_prepared_sky`: the atmosphere's
 /// tables and the prefiltered environment, a few hundred ms of CPU work
-/// that can run on any thread.
-#[derive(Debug, Clone)]
+/// that can run on any thread; and, once `upload` has run, its textures in
+/// GPU memory.
+#[derive(Debug)]
 pub struct PreparedSky {
     sky: Sky,
     env: EnvMap,
+    gpu: Option<SkyTextures>,
 }
 
 impl PreparedSky {
     pub fn new(settings: &SkySettings) -> Self {
         let sky = Sky::new(settings);
         let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
-        Self { sky, env }
+        Self { sky, env, gpu: None }
     }
+
+    /// Upload its textures through `packer` (half floats, ~10 ms), on this
+    /// thread: on a worker, that leaves `Renderer::set_prepared_sky` only
+    /// descriptors to write.
+    pub fn upload(&mut self, packer: &MeshPacker) -> Result<()> {
+        if self.gpu.is_none() {
+            self.gpu = Some(SkyTextures::upload(packer, &self.sky, &self.env)?);
+        }
+        Ok(())
+    }
+}
+
+/// What the shaders read of a sky: the prefiltered environment (a cubemap
+/// with its mips), the clear sky's table and the aerial perspective table,
+/// as half floats.
+#[derive(Debug)]
+struct SkyTextures {
+
+    env: ID3D12Resource,
+    view: ID3D12Resource,
+    aerial: ID3D12Resource,
+}
+
+impl SkyTextures {
+    fn upload(packer: &MeshPacker, sky: &Sky, env: &EnvMap) -> Result<Self> {
+        let half = |c: [f32; 3]| [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)];
+        let pack = |texels: &mut dyn Iterator<Item = [f32; 3]>| -> Vec<u8> { texels.flat_map(half).flat_map(u16::to_le_bytes).collect() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(env.size),
+            Height: env.size,
+            DepthOrArraySize: 6,
+            MipLevels: env.mips as u16,
+            Format: ENV_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let faces: Vec<Vec<u8>> = env.texels.iter().map(|t| pack(&mut t.iter().copied())).collect();
+        let env_texture = packer.upload_texture(&desc, &faces.iter().map(Vec::as_slice).collect::<Vec<_>>(), 8)?;
+        let table = &sky.view.table;
+        let desc = D3D12_RESOURCE_DESC { Width: table.width as u64, Height: table.height as u32, DepthOrArraySize: 1, MipLevels: 1, ..desc };
+        let rgb = |c: &Rgb| [c[0] as f32, c[1] as f32, c[2] as f32];
+        let view = packer.upload_texture(&desc, &[&pack(&mut table.texels.iter().map(rgb))], 8)?;
+        let [nu, nv, nw] = sky.aerial.size;
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: nu as u64, Height: nv as u32, DepthOrArraySize: nw as u16, ..desc };
+        let aerial = packer.upload_texture(&desc, &[&pack(&mut sky.aerial.texels.iter().map(rgb))], 8)?;
+        Ok(Self { env: env_texture, view, aerial })
+    }
+}
+
+/// A track map in GPU memory (`MeshPacker::pack_track_map`, on any
+/// thread), for `Renderer::set_packed_track_map`.
+#[derive(Debug)]
+pub struct PackedTrackMap {
+    texture: ID3D12Resource,
+    length: f64,
+    half_width: f64,
+}
+
+/// A ground map in GPU memory (`MeshPacker::pack_ground_map`), for
+/// `Renderer::set_packed_ground_map`.
+#[derive(Debug)]
+pub struct PackedGroundMap {
+    texture: ID3D12Resource,
+    origin: [f64; 2],
+    /// Its size [m].
+    extent: [f64; 2],
+}
+
+impl MeshPacker {
+    /// Upload a track map (see `Renderer::set_track_map`).
+    pub fn pack_track_map(&self, map: &TrackMap) -> Result<PackedTrackMap> {
+        if map.rubber.len() != map.columns * map.rows || map.length <= 0.0 || map.half_width <= 0.0 {
+            return Err(Error::new(HRESULT(-1), "track map: rubber must hold columns x rows texels over a positive length and width"));
+        }
+        let texture = upload_map(self, TRACK_MAP_FORMAT, map.columns, map.rows, &map.rubber)?;
+        Ok(PackedTrackMap { texture, length: map.length, half_width: map.half_width })
+    }
+
+    /// Upload a ground map (see `Renderer::set_ground_map`).
+    pub fn pack_ground_map(&self, map: &GroundMap) -> Result<PackedGroundMap> {
+        if map.texels.len() != map.columns * map.rows || map.cell <= 0.0 {
+            return Err(Error::new(HRESULT(-1), "ground map: texels must hold columns x rows, cell > 0"));
+        }
+        let texture = upload_map(self, GROUND_MAP_FORMAT, map.columns, map.rows, as_bytes(&map.texels))?;
+        Ok(PackedGroundMap { texture, origin: map.origin, extent: [map.columns as f64 * map.cell, map.rows as f64 * map.cell] })
+    }
+}
+
+/// A single-mip 2D texture's description.
+fn map_desc(format: DXGI_FORMAT, columns: usize, rows: usize) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: columns as u64,
+        Height: rows as u32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    }
+}
+
+/// A map: a single-mip 2D texture of `columns` x `rows` texels, row by
+/// row, uploaded through `packer`.
+fn upload_map(packer: &MeshPacker, format: DXGI_FORMAT, columns: usize, rows: usize, bytes: &[u8]) -> Result<ID3D12Resource> {
+    if columns == 0 || rows == 0 || columns > MAX_TEXTURE_SIZE || rows > MAX_TEXTURE_SIZE {
+        return Err(Error::new(HRESULT(-1), format!("map of {columns} x {rows} texels: each side must be 1 .. {MAX_TEXTURE_SIZE}")));
+    }
+    let texel_bytes = bytes.len() / (columns * rows);
+    if texel_bytes == 0 || bytes.len() != texel_bytes * columns * rows {
+        return Err(Error::new(HRESULT(-1), "map data does not match its size"));
+    }
+    packer.upload_texture(&map_desc(format, columns, rows), &[bytes], texel_bytes)
 }
 
 /// What the renderer holds for the scene (`Renderer::resources`).
@@ -974,11 +1100,32 @@ pub struct Renderer {
     ambient_occlusion: bool,
     reflections: bool,
     ssr_history: SsrHistory,
-    /// Shader-visible SRVs t0 .. t4 (`SRV_*`): the shadow map (a 1-texel
-    /// stand-in when shadows are off, so the table is always valid), the
-    /// environment, and the window-sized targets.
+    /// The SRV table (`SRV_*`): the shadow map (a 1-texel stand-in when
+    /// shadows are off, so the table is always valid), the environment,
+    /// the window-sized targets and the rest. Written here, in a heap the
+    /// shaders do not see (`srv`), and copied into one of
+    /// `SRV_VERSIONS` copies of the table in `srv_heap` before the next
+    /// frame (`publish_srvs`): a frame in flight keeps reading its own
+    /// copy, so changing a texture (a new track's maps, the sky) waits for
+    /// no frame (APE-137).
+    srv_cpu_heap: ID3D12DescriptorHeap,
+    /// Shader-visible: `SRV_VERSIONS` copies of the table, one after
+    /// another.
     srv_heap: ID3D12DescriptorHeap,
     srv_size: usize,
+    /// The copy of the table frames are drawn with, whether `srv_cpu_heap`
+    /// has changed since it was copied, and the fence value of the last
+    /// frame to use each copy.
+    srv_version: usize,
+    srvs_changed: Cell<bool>,
+    srv_version_fence: [u64; SRV_VERSIONS],
+    /// The track's and the ground's 1-texel maps (no rubber, level open
+    /// ground), in place until a track sets its own.
+    stand_in_maps: [ID3D12Resource; 2],
+    /// Textures from the copy queue (in the common state) not yet drawn
+    /// with: the next frame moves them to the pixel shader resource state
+    /// first, where they stay (`MeshPacker::upload_texture`).
+    fresh_textures: Vec<ID3D12Resource>,
     _shadow_stand_in: Option<ID3D12Resource>,
     /// The sky's prefiltered cubemap (`sky.rs`), and the sun and sky
     /// constants that go with it.
@@ -1008,6 +1155,8 @@ pub struct Renderer {
     /// be in flight, with the fence value after those frames: freed once
     /// the fence passes it (`release_retired`), instead of waiting.
     retired: Vec<(u64, GpuMesh)>,
+    /// Textures replaced (the sky's, a track's maps) the same way.
+    retired_textures: Vec<(u64, ID3D12Resource)>,
     /// For the video memory in use (`video_memory`); None before DXGI 1.4.
     adapter: Option<IDXGIAdapter3>,
     _vertex_buffer: ID3D12Resource,
@@ -1018,6 +1167,9 @@ pub struct Renderer {
     overlay_buffers: Vec<ID3D12Resource>,
     screenshot_requested: bool,
     readback: Option<Readback>,
+    /// The readback buffer of the last screenshot taken, for the next one
+    /// (25 MB on triple screens: not made again for every shot).
+    spare_readback: Option<ID3D12Resource>,
     fence: ID3D12Fence,
     fence_event: HANDLE,
     fence_value: u64,
@@ -1025,11 +1177,54 @@ pub struct Renderer {
     width: u32,
     height: u32,
     frames: u64,
+    /// Where `new` spent its time (`startup_steps`).
+    startup: String,
+}
+
+/// Times the steps of `Renderer::new`.
+#[derive(Debug)]
+struct Steps {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    done: Vec<String>,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        let now = std::time::Instant::now();
+        Self { start: now, last: now, done: Vec::new() }
+    }
+}
+
+impl Steps {
+    fn step(&mut self, name: &str) {
+        let now = std::time::Instant::now();
+        self.done.push(format!("{name} {:.0}", (now - self.last).as_secs_f64() * 1e3));
+        self.last = now;
+    }
+
+    fn done(self) -> String {
+        format!("{} ms ({:.0} ms in all)", self.done.join(", "), self.start.elapsed().as_secs_f64() * 1e3)
+    }
 }
 
 impl Renderer {
     pub fn new(hwnd: HWND, width: u32, height: u32, options: &RenderOptions) -> Result<Self> {
         let (width, height) = (width.max(1), height.max(1));
+        let mut steps = Steps::default();
+        // The CPU's share, alongside the device and the shaders: the default
+        // sky (its tables and the prefiltered environment, ~0.2 s) and the
+        // procedural surface textures and cloud map (~0.2 s).
+        let spawn_error = |e: std::io::Error| Error::new(HRESULT(-1), format!("no thread: {e}"));
+        let sky_thread = std::thread::Builder::new().name("sky".into()).spawn(|| PreparedSky::new(&SkySettings::default())).map_err(spawn_error)?;
+        let textures_thread = std::thread::Builder::new()
+            .name("surface textures".into())
+            .spawn(|| {
+                CloudMap::shared();
+                SurfaceTextures::shared()
+            })
+            .map_err(spawn_error)?;
+        let joined = |what: &str| Error::new(HRESULT(-1), format!("the {what} thread panicked"));
         // SAFETY: standard D3D12 initialisation. Every pointer passed below
         // references a local that outlives the call.
         unsafe {
@@ -1068,6 +1263,7 @@ impl Renderer {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             swap_chain.SetMaximumFrameLatency(1)?;
             let latency_waitable = swap_chain.GetFrameLatencyWaitableObject();
+            steps.step("device");
 
             let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -1092,12 +1288,13 @@ impl Renderer {
 
             let samples = supported_samples(&device, options.msaa_samples);
             let root_signature = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
-            let shaders = compile_all(&ENTRY_POINTS, samples)?;
+            steps.step("root signature");
+            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, options.shader_cache.map(std::path::Path::new))?;
+            steps.step(how);
             let shader = |name: &str| -> Result<&[u8]> {
                 shaders.get(name).map(Vec::as_slice).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled")))
             };
             let vs = shader("vs_main")?;
-            let layout = input_layout(false);
             let ps_lit = shader("ps_lit")?;
             let pso = |vs: &[u8], ps: &[u8], layout: &[D3D12_INPUT_ELEMENT_DESC], kind: Pso| {
                 create_pso(&device, &root_signature, vs, ps, layout, kind)
@@ -1115,8 +1312,8 @@ impl Renderer {
                 let opaque = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: Blend::Opaque, cull: true };
                 let blended = Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..opaque };
                 Ok(ScenePipelines {
-                    boxes: pso(vs, ps_lit, &layout, opaque)?,
-                    ground: pso(vs, ps_ground, &layout, opaque)?,
+                    boxes: pso(vs, ps_lit, &input_layout(false), opaque)?,
+                    ground: pso(vs, ps_ground, &input_layout(false), opaque)?,
                     meshes: pso(vs_colored, ps_lit, &input_layout(true), opaque)?,
                     leaves: pso(shader("vs_leaves")?, shader("ps_leaves")?, &input_layout(true), Pso { cull: false, ..opaque })?,
                     crowns: pso(vs_colored, shader("ps_crown")?, &input_layout(true), opaque)?,
@@ -1125,8 +1322,13 @@ impl Renderer {
                     decals: pso(vs_decal, ps_decal, &decal_layout(), blended)?,
                 })
             };
-            let view_psos = scene_psos(samples)?;
-            let mirror_psos = scene_psos(1)?;
+            // The two sets side by side: a driver that has not seen these
+            // shaders yet compiles each pipeline (tens of ms apiece).
+            let (view_psos, mirror_psos) = std::thread::scope(|s| {
+                let mirror = s.spawn(|| scene_psos(1));
+                (scene_psos(samples), mirror.join())
+            });
+            let (view_psos, mirror_psos) = (view_psos?, mirror_psos.map_err(|_| Error::new(HRESULT(-1), "a pipeline thread panicked"))??);
             let effect = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Test, blend: Blend::Decal, cull: false };
             let spokes_pso = pso(vs_colored, shader("ps_spokes")?, &input_layout(true), effect)?;
             let particle_pso = pso(shader("vs_particle")?, shader("ps_particle")?, &particle_layout(), effect)?;
@@ -1152,6 +1354,7 @@ impl Renderer {
                 &[],
                 Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
             )?;
+            steps.step("pipelines");
 
             let (vertices, indices) = geometry();
             let vertex_buffer = upload_buffer(&device, as_bytes(&vertices))?;
@@ -1194,6 +1397,7 @@ impl Renderer {
 
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let fence_event = CreateEventW(None, false, false, None)?;
+            steps.step("buffers");
 
             // Shadow map (or a 1-texel stand-in), its DSVs and its SRV.
             let shadow_map_size = options.shadow_map_size.clamp(SHADOW_MAP_SIZES.0, SHADOW_MAP_SIZES.1);
@@ -1214,12 +1418,17 @@ impl Renderer {
             }
             let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: SRV_COUNT,
+                NumDescriptors: SRV_COUNT * SRV_VERSIONS as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             })?;
+            let srv_cpu_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SRV_COUNT,
+                ..Default::default()
+            })?;
             let srv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-            let srv_start = srv_heap.GetCPUDescriptorHandleForHeapStart();
+            let srv_start = srv_cpu_heap.GetCPUDescriptorHandleForHeapStart();
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: SHADOW_SRV_FORMAT,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -1297,8 +1506,11 @@ impl Renderer {
             };
             let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
             let timer = create_timer(&device, &queue, options.count_scene_pixels).ok();
-            let sky = Sky::default();
-            let textures = SurfaceTextures::shared();
+            steps.step("shadow, mirrors");
+            let PreparedSky { sky, env, .. } = sky_thread.join().map_err(|_| joined("sky"))?;
+            steps.step("sky (wait)");
+            let textures = textures_thread.join().map_err(|_| joined("surface textures"))?;
+            steps.step("surface textures (wait)");
             let surfaces = SurfaceConstants {
                 tiles: textures.tiles.map(|t| (1.0 / t) as f32),
                 detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, textures.ground_gradient_scale()],
@@ -1307,6 +1519,10 @@ impl Renderer {
             };
 
             let packer = MeshPacker::new(&device)?;
+            let stand_in_maps = [
+                packer.upload_texture(&map_desc(TRACK_MAP_FORMAT, 1, 1), &[&[0]], 1)?,
+                packer.upload_texture(&map_desc(GROUND_MAP_FORMAT, 1, 1), &[&[128, 128, 128, 255]], 4)?,
+            ];
             let mut r = Self {
                 device,
                 queue,
@@ -1352,8 +1568,15 @@ impl Renderer {
                 ambient_occlusion: options.ambient_occlusion,
                 reflections: options.reflections,
                 ssr_history: SsrHistory::default(),
+                srv_cpu_heap,
+
                 srv_heap,
                 srv_size,
+                srv_version: 0,
+                srvs_changed: Cell::new(true),
+                srv_version_fence: [0; SRV_VERSIONS],
+                fresh_textures: stand_in_maps.to_vec(),
+                stand_in_maps,
                 _shadow_stand_in: shadow_stand_in,
                 _env: None,
                 lighting: Lighting::default(),
@@ -1370,6 +1593,7 @@ impl Renderer {
                 free_meshes: Vec::new(),
                 packer,
                 retired: Vec::new(),
+                retired_textures: Vec::new(),
                 adapter: adapter.cast().ok(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
@@ -1378,6 +1602,7 @@ impl Renderer {
                 overlay_buffers,
                 screenshot_requested: false,
                 readback: None,
+                spare_readback: None,
                 fence,
                 fence_event,
                 fence_value: 0,
@@ -1385,21 +1610,32 @@ impl Renderer {
                 width,
                 height,
                 frames: 0,
+                startup: String::new(),
             };
-            let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
+            steps.step("packer");
             r.upload_sky(sky, &env)?;
+            steps.step("sky upload");
             r.upload_clouds()?;
+            steps.step("clouds upload");
             if options.auto_exposure {
                 r.metering = Some(r.create_metering(luminance_pso)?);
             }
             r.upload_surface_textures(textures)?;
+            steps.step("surface upload");
             // Until a track map and a ground map are set: no rubber, level
             // open ground.
-            r._track_map = Some(r.upload_map(TRACK_MAP_FORMAT, 1, 1, &[0], SRV_TRACK_MAP)?);
-            r._ground_map = Some(r.upload_map(GROUND_MAP_FORMAT, 1, 1, &[128, 128, 128, 255], SRV_GROUND_MAP)?);
+            r.stand_in_track_maps();
+
             r.create_size_dependent()?;
+            steps.step("targets");
+            r.startup = steps.done();
             Ok(r)
         }
+    }
+
+    /// Where `new` spent its time, step by step [ms].
+    pub fn startup_steps(&self) -> &str {
+        &self.startup
     }
 
     /// MSAA samples per pixel in use (1 = off).
@@ -1541,130 +1777,79 @@ impl Renderer {
         Ok(())
     }
 
-    /// CPU handle of shader-visible descriptor `slot` (`SRV_*`).
+    /// CPU handle of descriptor `slot` (`SRV_*`) in the table frames are
+    /// drawn with from the next one on (`publish_srvs` copies it there).
     fn srv(&self, slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.srvs_changed.set(true);
         // SAFETY: reading the start handle of a heap we own.
-        let start = unsafe { self.srv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let start = unsafe { self.srv_cpu_heap.GetCPUDescriptorHandleForHeapStart() };
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * self.srv_size }
     }
 
-    /// A texture in GPU memory, readable by pixel shaders, filled from
-    /// tightly packed subresources (in Direct3D's order: every mip of the
-    /// first array slice, then the next slice's; a 3D texture's depth
-    /// slices one after another) of `texel_bytes` per texel (per 4 x 4
-    /// block, block-compressed). Blocks until the copy is done (a load
-    /// time call).
-    fn upload_texture(&mut self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
-        let count = subresources.len() as u32;
-        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
-        let mut total = 0u64;
-        // SAFETY: the layout array holds `count` entries.
-        unsafe {
-            self.device.GetCopyableFootprints(desc, 0, count, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total));
+    /// If the table has changed, copy it into the next of its
+    /// shader-visible copies and draw with that from now on. That copy was
+    /// last used `SRV_VERSIONS - 1` changes ago, so its frames are done
+    /// unless the table changes every frame (then this waits for them).
+    fn publish_srvs(&mut self) -> Result<()> {
+        if !self.srvs_changed.get() {
+            return Ok(());
         }
-        let mut bytes = vec![0u8; total as usize];
-        for (layout, data) in layouts.iter().zip(subresources) {
-            let fp = layout.Footprint;
-            // Rows of texels, or of 4 x 4 blocks (the albedo's BC3).
-            let block = if desc.Format == ALBEDO_FORMAT { 4 } else { 1 };
-            let row = (fp.Width as usize).div_ceil(block) * texel_bytes;
-            // A 3D texture's slices follow each other at RowPitch * Height.
-            if data.len() != row * (fp.Height as usize).div_ceil(block) * fp.Depth as usize {
-                return Err(Error::new(HRESULT(-1), "texture subresource has the wrong size"));
-            }
-            for (y, src) in data.chunks_exact(row).enumerate() {
-                let at = layout.Offset as usize + y * fp.RowPitch as usize;
-                bytes[at..at + row].copy_from_slice(src);
-            }
-        }
-        let staging = upload_buffer(&self.device, &bytes)?;
-        self.wait_idle()?;
-        // SAFETY: resources created and used on our own queue; we wait for
-        // the copy to finish before the staging buffer drops. Copy
-        // locations borrow the resources without AddRef (ManuallyDrop).
+        let next = (self.srv_version + 1) % SRV_VERSIONS;
+        self.wait_for(self.srv_version_fence[next])?;
+        // SAFETY: a copy between heaps we own, from the CPU-only one into a
+        // part of the shader-visible one no frame in flight reads (fence
+        // above); both ranges hold SRV_COUNT descriptors.
         unsafe {
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let mut texture: Option<ID3D12Resource> = None;
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)?;
-            let texture = texture.ok_or_else(Error::empty)?;
-            let alloc = &self.allocators[0];
-            alloc.Reset()?;
-            self.list.Reset(alloc, None)?;
-            for (i, layout) in layouts.iter().enumerate() {
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: transmute_copy(&texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
-                };
-                let src = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: transmute_copy(&staging),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *layout },
-                };
-                self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-            }
-            self.list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.wait_idle()?;
-            Ok(texture)
+            let start = self.srv_heap.GetCPUDescriptorHandleForHeapStart();
+            let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + next * SRV_COUNT as usize * self.srv_size };
+            self.device.CopyDescriptorsSimple(SRV_COUNT, dst, self.srv_cpu_heap.GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        self.srv_version = next;
+        self.srvs_changed.set(false);
+        Ok(())
+    }
+
+    /// The shader-visible table frames are drawn with.
+    fn srv_table(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        // SAFETY: reading the start handle of a heap we own.
+        let start = unsafe { self.srv_heap.GetGPUDescriptorHandleForHeapStart() };
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (self.srv_version * SRV_COUNT as usize * self.srv_size) as u64 }
+    }
+
+    /// Keep `texture` (replaced) until the frames submitted so far are done
+    /// with it.
+    fn retire_texture(&mut self, texture: Option<ID3D12Resource>) {
+        if let Some(t) = texture {
+            self.retired_textures.push((self.fence_value, t));
         }
     }
 
-    /// Upload the prefiltered sky as a half-float cubemap with its mips and
-    /// point descriptor `SRV_ENV` at it.
-    fn upload_environment(&mut self, env: &EnvMap) -> Result<()> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(env.size),
-            Height: env.size,
-            DepthOrArraySize: 6,
-            MipLevels: env.mips as u16,
-            Format: ENV_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let packed: Vec<Vec<u8>> = env
-            .texels
-            .iter()
-            .map(|texels| {
-                texels
-                    .iter()
-                    .flat_map(|c| [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)])
-                    .flat_map(u16::to_le_bytes)
-                    .collect()
-            })
-            .collect();
-        let subresources: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
-        let texture = self.upload_texture(&desc, &subresources, 8)?;
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: ENV_FORMAT,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: env.mips, ResourceMinLODClamp: 0.0 },
-            },
-        };
-        // SAFETY: a descriptor write into a heap we own (no frame in flight
-        // reads it: `upload_texture` waited for the GPU).
-        unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_ENV)) };
-        self._env = Some(texture);
-        Ok(())
+    /// A texture in GPU memory, through the copy queue
+    /// (`MeshPacker::upload_texture`): waits for its copy, not for the
+    /// frames in flight.
+    fn upload_texture(&self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
+        self.packer.upload_texture(desc, subresources, texel_bytes)
     }
 
     /// Make the sky from `settings` and light everything with it from the
     /// next frame: the environment, the atmosphere's tables and the
     /// clouds, the sun's direction for the shadows. A few hundred ms (the
-    /// prefiltering and the tables run on the CPU), so a load time call;
-    /// it waits for the GPU.
+    /// prefiltering and the tables run on the CPU), so a load time call.
     pub fn set_sky(&mut self, settings: &SkySettings) -> Result<()> {
         self.set_prepared_sky(PreparedSky::new(settings))
     }
 
     /// `set_sky` with the CPU work done beforehand (`PreparedSky::new`, on
-    /// another thread): only the upload is left.
+    /// another thread): only the upload is left, and not even that if it
+    /// was uploaded there too (`PreparedSky::upload`). Waits for no frame:
+    /// the frames in flight finish with the old sky.
     pub fn set_prepared_sky(&mut self, sky: PreparedSky) -> Result<()> {
-        self.upload_sky(sky.sky, &sky.env)
+        let gpu = match sky.gpu {
+            Some(gpu) => gpu,
+            None => SkyTextures::upload(&self.packer, &sky.sky, &sky.env)?,
+        };
+        self.set_sky_textures(sky.sky, &sky.env, gpu);
+        Ok(())
     }
 
     /// The sky everything is lit by.
@@ -1677,61 +1862,51 @@ impl Renderer {
         self.sky.sun
     }
 
-    /// Upload what the shaders need of `sky`: the prefiltered environment,
-    /// the clear sky's table and the aerial perspective table, and the
-    /// constants that go with them.
+    /// Upload what the shaders need of `sky` (`SkyTextures`) and light
+    /// everything with it.
     fn upload_sky(&mut self, sky: Sky, env: &EnvMap) -> Result<()> {
-        self.upload_environment(env)?;
-        let pack = |texels: &[Rgb]| -> Vec<u8> {
-            texels
-                .iter()
-                .flat_map(|c| [f16_bits(c[0] as f32), f16_bits(c[1] as f32), f16_bits(c[2] as f32), f16_bits(1.0)])
-                .flat_map(u16::to_le_bytes)
-                .collect()
-        };
-        let table = &sky.view.table;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: table.width as u64,
-            Height: table.height as u32,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: ENV_FORMAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let view = self.upload_texture(&desc, &[&pack(&table.texels)], 8)?;
+        let gpu = SkyTextures::upload(&self.packer, &sky, env)?;
+        self.set_sky_textures(sky, env, gpu);
+        Ok(())
+    }
+
+    /// Point the descriptors at the sky's textures (the old ones kept until
+    /// the frames in flight are done) and set the constants that go with
+    /// them.
+    fn set_sky_textures(&mut self, sky: Sky, env: &EnvMap, gpu: SkyTextures) {
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: ENV_FORMAT,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: env.mips, ResourceMinLODClamp: 0.0 },
+            },
+        };
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            ..srv
         };
-        // SAFETY: descriptor writes into a heap we own; `upload_texture`
-        // waited for the GPU, so no frame in flight reads them.
-        unsafe { self.device.CreateShaderResourceView(&view, Some(&srv), self.srv(SRV_SKY_VIEW)) };
-        let [nu, nv, nw] = sky.aerial.size;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-            Width: nu as u64,
-            Height: nv as u32,
-            DepthOrArraySize: nw as u16,
-            ..desc
-        };
-        let aerial = self.upload_texture(&desc, &[&pack(&sky.aerial.texels)], 8)?;
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        let aerial = D3D12_SHADER_RESOURCE_VIEW_DESC {
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
             ..srv
         };
-        // SAFETY: as above.
-        unsafe { self.device.CreateShaderResourceView(&aerial, Some(&srv), self.srv(SRV_AERIAL)) };
-        self._sky_view = Some(view);
-        self._aerial = Some(aerial);
+        // SAFETY: descriptor writes into the CPU-only table (`srv`), which
+        // no frame reads; textures we hold.
+        unsafe {
+            self.device.CreateShaderResourceView(&gpu.env, Some(&srv), self.srv(SRV_ENV));
+            self.device.CreateShaderResourceView(&gpu.view, Some(&view), self.srv(SRV_SKY_VIEW));
+            self.device.CreateShaderResourceView(&gpu.aerial, Some(&aerial), self.srv(SRV_AERIAL));
+        }
+        self.fresh_textures.extend([gpu.env.clone(), gpu.view.clone(), gpu.aerial.clone()]);
+        let old = [self._env.replace(gpu.env), self._sky_view.replace(gpu.view), self._aerial.replace(gpu.aerial)];
+        for t in old {
+            self.retire_texture(t);
+        }
         self.lighting = Lighting::new(&sky, env);
         self.atmosphere = AtmosphereConstants::new(&sky);
         self.sky = sky;
-        Ok(())
     }
 
     /// Upload the cloud map (`sky.rs`) with its mips to `SRV_CLOUDS`: the
@@ -1760,8 +1935,9 @@ impl Renderer {
                 Texture2D: D3D12_TEX2D_SRV { MipLevels: mips.len() as u32, ..Default::default() },
             },
         };
-        // SAFETY: a descriptor write into a heap we own (the GPU is idle).
+        // SAFETY: a descriptor write into the CPU-only table (`srv`).
         unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(SRV_CLOUDS)) };
+        self.fresh_textures.push(texture.clone());
         self._clouds = Some(texture);
         Ok(())
     }
@@ -1788,8 +1964,9 @@ impl Renderer {
                     },
                 },
             };
-            // SAFETY: as in `upload_environment`.
+            // SAFETY: a descriptor write into the CPU-only table (`srv`).
             unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(slot)) };
+            self.fresh_textures.push(texture.clone());
             self._surface_textures.push(texture);
         }
         Ok(())
@@ -1811,36 +1988,32 @@ impl Renderer {
         self.upload_texture(&desc, subresources, texel_bytes)
     }
 
-    /// A single-mip 2D texture (`columns` x `rows`, row by row) behind
-    /// shader-visible descriptor `slot`.
-    fn upload_map(&mut self, format: DXGI_FORMAT, columns: usize, rows: usize, bytes: &[u8], slot: usize) -> Result<ID3D12Resource> {
-        if columns == 0 || rows == 0 || columns > MAX_TEXTURE_SIZE || rows > MAX_TEXTURE_SIZE {
-            return Err(Error::new(HRESULT(-1), format!("map of {columns} x {rows} texels: each side must be 1 .. {MAX_TEXTURE_SIZE}")));
+    /// Point descriptor `slot` at a single-mip 2D texture (a map).
+    fn map_srv(&self, texture: &ID3D12Resource, slot: usize) {
+        // SAFETY: reading the description of a texture we hold, and a
+        // descriptor write into the CPU-only table (`srv`).
+        unsafe {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: texture.GetDesc().Format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            self.device.CreateShaderResourceView(texture, Some(&srv), self.srv(slot));
         }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: columns as u64,
-            Height: rows as u32,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let texel_bytes = bytes.len() / (columns * rows);
-        if texel_bytes == 0 || bytes.len() != texel_bytes * columns * rows {
-            return Err(Error::new(HRESULT(-1), "map data does not match its size"));
+    }
+
+    /// Back to the 1-texel track and ground maps: no rubber, level open
+    /// ground. Nothing to upload; the maps replaced are kept until the
+    /// frames in flight are done with them.
+    fn stand_in_track_maps(&mut self) {
+        let [track, ground] = self.stand_in_maps.clone();
+        self.map_srv(&track, SRV_TRACK_MAP);
+        self.map_srv(&ground, SRV_GROUND_MAP);
+        let old = [self._track_map.replace(track), self._ground_map.replace(ground)];
+        for t in old {
+            self.retire_texture(t);
         }
-        let texture = self.upload_texture(&desc, &[bytes], texel_bytes)?;
-        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: format,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-        };
-        // SAFETY: as in `upload_environment`.
-        unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(slot)) };
-        Ok(texture)
     }
 
     /// Shade the track's surfaces and the ground with `textures` instead
@@ -1862,29 +2035,42 @@ impl Renderer {
 
     /// Lay a track map along the track: surfaces with asphalt, line or kerb
     /// detail show its rubber at their track coordinates (vertex uv).
-    /// Replaces any earlier one. Blocks until the upload is done.
+    /// Replaces any earlier one. Uploads it here (through the copy queue,
+    /// waiting for that copy only); `MeshPacker::pack_track_map` does it on
+    /// another thread for `set_packed_track_map`.
     pub fn set_track_map(&mut self, map: &TrackMap) -> Result<()> {
-        if map.rubber.len() != map.columns * map.rows || map.length <= 0.0 || map.half_width <= 0.0 {
-            return Err(Error::new(HRESULT(-1), "track map: rubber must hold columns x rows texels over a positive length and width"));
-        }
-        let texture = self.upload_map(TRACK_MAP_FORMAT, map.columns, map.rows, &map.rubber, SRV_TRACK_MAP)?;
-        self._track_map = Some(texture);
-        self.surfaces.detail_params[2] = 1.0;
-        self.surfaces.track_params = [(1.0 / map.length) as f32, (0.5 / map.half_width) as f32, map.half_width as f32, 0.0];
+        let packed = self.packer.pack_track_map(map)?;
+        self.set_packed_track_map(packed);
         Ok(())
     }
 
+    /// Lay a track map uploaded already: no upload and no wait.
+    pub fn set_packed_track_map(&mut self, map: PackedTrackMap) {
+        self.map_srv(&map.texture, SRV_TRACK_MAP);
+        self.fresh_textures.push(map.texture.clone());
+        let old = self._track_map.replace(map.texture);
+        self.retire_texture(old);
+        self.surfaces.detail_params[2] = 1.0;
+        self.surfaces.track_params = [(1.0 / map.length) as f32, (0.5 / map.half_width) as f32, map.half_width as f32, 0.0];
+    }
+
     /// Set the ground map the terrain (`Detail::Terrain`) is shaded with.
-    /// Replaces any earlier one. Blocks until the upload is done.
+    /// Replaces any earlier one. Uploads it here, as `set_track_map`.
     pub fn set_ground_map(&mut self, map: &GroundMap) -> Result<()> {
-        if map.texels.len() != map.columns * map.rows || map.cell <= 0.0 {
-            return Err(Error::new(HRESULT(-1), "ground map: texels must hold columns x rows, cell > 0"));
-        }
-        let texture = self.upload_map(GROUND_MAP_FORMAT, map.columns, map.rows, as_bytes(&map.texels), SRV_GROUND_MAP)?;
-        self._ground_map = Some(texture);
-        self.surfaces.detail_params[1] = 1.0;
-        self.ground_map = Some((map.origin, [map.columns as f64 * map.cell, map.rows as f64 * map.cell]));
+        let packed = self.packer.pack_ground_map(map)?;
+        self.set_packed_ground_map(packed);
         Ok(())
+    }
+
+    /// Set a ground map uploaded already (`MeshPacker::pack_ground_map`):
+    /// no upload and no wait.
+    pub fn set_packed_ground_map(&mut self, map: PackedGroundMap) {
+        self.map_srv(&map.texture, SRV_GROUND_MAP);
+        self.fresh_textures.push(map.texture.clone());
+        let old = self._ground_map.replace(map.texture);
+        self.retire_texture(old);
+        self.surfaces.detail_params[1] = 1.0;
+        self.ground_map = Some((map.origin, map.extent));
     }
 
     /// Add decals (skid marks); they are drawn every frame from the next
@@ -2012,29 +2198,31 @@ impl Renderer {
         self.retired.push((self.fence_value, gpu));
     }
 
-    /// Free the retired meshes no frame in flight draws any more.
+    /// Free the retired meshes and textures no frame in flight uses any
+    /// more.
     fn release_retired(&mut self) {
-        if self.retired.is_empty() {
+        if self.retired.is_empty() && self.retired_textures.is_empty() {
             return;
         }
         // SAFETY: reading our own fence.
         let done = unsafe { self.fence.GetCompletedValue() };
         self.retired.retain(|(after, _)| *after > done);
+        self.retired_textures.retain(|(after, _)| *after > done);
     }
 
     /// Drop everything that belongs to a track, for the next one: the
     /// static meshes, the decals, and the track and ground maps (back to
     /// their stand-ins: no rubber, level open ground). The sky, the surface
-    /// textures and the meshes from `add_mesh` stay. The meshes' GPU memory
-    /// is freed once the frames in flight are done with it; the maps wait
-    /// for them (their descriptors are rewritten).
+    /// textures and the meshes from `add_mesh` stay. Waits for nothing:
+    /// the meshes' and the maps' GPU memory is freed once the frames in
+    /// flight are done with it, and those frames keep their own copy of the
+    /// descriptors (`publish_srvs`).
     pub fn clear_track(&mut self) -> Result<()> {
         for m in std::mem::take(&mut self.static_meshes) {
             self.retire(m.gpu);
         }
         self.clear_decals();
-        self._track_map = Some(self.upload_map(TRACK_MAP_FORMAT, 1, 1, &[0], SRV_TRACK_MAP)?);
-        self._ground_map = Some(self.upload_map(GROUND_MAP_FORMAT, 1, 1, &[128, 128, 128, 255], SRV_GROUND_MAP)?);
+        self.stand_in_track_maps();
         self.surfaces.detail_params[1] = 0.0;
         self.surfaces.detail_params[2] = 0.0;
         self.ground_map = None;
@@ -2131,6 +2319,8 @@ impl Renderer {
             }
             rb.buffer.Unmap(0, None);
         }
+        // Read: the next shot copies into it.
+        self.spare_readback = Some(rb.buffer);
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 255;
         }
@@ -2607,6 +2797,9 @@ impl Renderer {
             }
             apex_core::profile_scope!("record");
             self.release_retired();
+            // The SRV table as changed since the last frame (a new sky, a
+            // track's maps), into a copy no frame in flight reads.
+            self.publish_srvs()?;
             self.collect_gpu_times(idx)?;
             self.collect_luminance(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
@@ -2616,15 +2809,23 @@ impl Renderer {
             self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects, visor)?;
             self.decals.sync(idx)?;
 
+            let fresh = std::mem::take(&mut self.fresh_textures);
             let alloc = &self.allocators[idx];
             alloc.Reset()?;
             let list = &self.list;
             list.Reset(alloc, &self.view_psos.boxes)?;
+            // New textures, out of the common state they were copied in
+            // (once: they rest in this state from now on).
+            if !fresh.is_empty() {
+                let barriers: Vec<_> =
+                    fresh.iter().map(|t| transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)).collect();
+                list.ResourceBarrier(&barriers);
+            }
             list.SetGraphicsRootSignature(&self.root_signature);
             list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
             let frame_slot = self.frame_constants.GetGPUVirtualAddress() + idx as u64 * FRAME_CONSTANTS_STRIDE;
             list.SetGraphicsRootConstantBufferView(1, frame_slot);
-            list.SetGraphicsRootDescriptorTable(2, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetGraphicsRootDescriptorTable(2, self.srv_table());
             list.SetGraphicsRootShaderResourceView(3, self.visor_buffers[idx].GetGPUVirtualAddress());
             let timestamp = |k: u32| {
                 if let Some(t) = &self.timer {
@@ -3195,17 +3396,24 @@ impl Renderer {
                 let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
                 let mut total = 0u64;
                 self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut layout), None, None, Some(&mut total));
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-                let mut buffer: Option<ID3D12Resource> = None;
-                self.device.CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc(total),
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    None,
-                    &mut buffer,
-                )?;
-                let buffer = buffer.ok_or_else(Error::empty)?;
+                // The last shot's buffer if it is big enough (it is until
+                // the window grows): made once, not 25 MB a shot.
+                let buffer = match self.spare_readback.take().filter(|b| b.GetDesc().Width >= total) {
+                    Some(b) => b,
+                    None => {
+                        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                        let mut buffer: Option<ID3D12Resource> = None;
+                        self.device.CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &buffer_desc(total),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut buffer,
+                        )?;
+                        buffer.ok_or_else(Error::empty)?
+                    }
+                };
                 list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let dst = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: transmute_copy(&buffer),
@@ -3283,6 +3491,12 @@ impl Renderer {
             self.fence_value += 1;
             self.queue.Signal(&self.fence, self.fence_value)?;
             self.frame_fence[idx] = self.fence_value;
+            self.srv_version_fence[self.srv_version] = self.fence_value;
+            // Held until this frame's barriers are done with them (one may
+            // have been replaced already).
+            for t in fresh {
+                self.retired_textures.push((self.fence_value, t));
+            }
             if let Some((buffer, layout)) = readback {
                 self.readback = Some(Readback { buffer, layout, fence: self.fence_value });
             }
@@ -3702,6 +3916,54 @@ const ENTRY_POINTS: [(&CStr, &CStr); 31] = [
     (c"ps_visor_drop", c"ps_5_1"),
 ];
 
+/// The flags the shaders are compiled with.
+fn compile_flags() -> u32 {
+    if cfg!(debug_assertions) { D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION } else { D3DCOMPILE_OPTIMIZATION_LEVEL3 }
+}
+
+/// What identifies the shader compiler in use, for the cache's key: the
+/// d3dcompiler DLL's path, size and modification time. None if it cannot
+/// be told (then nothing is cached).
+fn compiler_id() -> Option<String> {
+    let mut path = [0u16; 1024];
+    // SAFETY: a module handle looked up by name (no reference taken) and
+    // its file name written into a local buffer of the length passed.
+    let n = unsafe {
+        let module = GetModuleHandleW(w!("d3dcompiler_47.dll")).ok()?;
+        GetModuleFileNameW(Some(module), &mut path)
+    } as usize;
+    if n == 0 || n >= path.len() {
+        return None;
+    }
+    let path = String::from_utf16(&path[..n]).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{path} {} {}", meta.len(), modified.as_nanos()))
+}
+
+/// The shaders' bytecode by name: from the disk cache in `cache` when it
+/// holds this set (`shader_cache.rs`), else compiled (and cached). Also
+/// says which it was.
+fn load_or_compile(
+    entries: &[(&'static CStr, &'static CStr)],
+    samples: u32,
+    cache: Option<&std::path::Path>,
+) -> Result<(HashMap<&'static str, Vec<u8>>, &'static str)> {
+    let names: Vec<&'static str> = entries.iter().map(|(e, _)| e.to_str().unwrap_or_default()).collect();
+    let key = cache.zip(compiler_id()).map(|(dir, id)| (dir, shader_cache::key(SHADERS, &id, compile_flags(), samples, entries)));
+    if let Some((dir, key)) = key
+        && let Some(codes) = shader_cache::load(dir, key, &names)
+    {
+        return Ok((names.into_iter().zip(codes).collect(), "shaders (cached)"));
+    }
+    let shaders = compile_all(entries, samples)?;
+    let Some((dir, key)) = key else { return Ok((shaders, "shaders (compiled)")) };
+    let set: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, shaders[n].as_slice())).collect();
+    // A cache that cannot be written only costs the next start the compile.
+    let how = if shader_cache::store(dir, key, &set).is_ok() { "shaders (compiled, cached)" } else { "shaders (compiled, cache not written)" };
+    Ok((shaders, how))
+}
+
 /// Compile `entries` at once, a thread each: the compiler parses the whole
 /// file for every entry point (about 0.1 s apiece, 2 s one after another).
 /// Returns each one's bytecode by name.
@@ -3725,11 +3987,7 @@ fn compile_all(entries: &[(&'static CStr, &'static CStr)], samples: u32) -> Resu
 /// parts, which cross threads).
 fn compile(entry: &CStr, target: &CStr, samples: u32) -> std::result::Result<Vec<u8>, (HRESULT, String)> {
     let (entry, target) = (PCSTR(entry.as_ptr().cast()), PCSTR(target.as_ptr().cast()));
-    let flags = if cfg!(debug_assertions) {
-        D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
-    } else {
-        D3DCOMPILE_OPTIMIZATION_LEVEL3
-    };
+    let flags = compile_flags();
     let value = format!("{samples}\0");
     let macros = [
         D3D_SHADER_MACRO { Name: s!("MSAA_SAMPLES"), Definition: PCSTR(value.as_ptr()) },

@@ -30,7 +30,7 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{DrawStats, MAX_DECALS, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
+pub use d3d12::{DrawStats, MAX_DECALS, PackedGroundMap, PackedTrackMap, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 #[cfg(windows)]
 pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES};
 pub mod effects;
@@ -50,6 +50,8 @@ pub mod bc;
 mod jpeg;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod shader_cache;
 pub mod texture;
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;

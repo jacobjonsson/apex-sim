@@ -322,7 +322,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
+    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, PreparedSky, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -345,6 +345,8 @@ mod app {
     type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
     const CONFIG_PATH: &str = "config/controls.toml";
+    /// Compiled shaders kept between runs (`RenderOptions::shader_cache`).
+    const SHADER_CACHE: &str = "out/shader-cache";
     const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
     const PHYSICS_HZ: u32 = 1000;
     /// Air temperature without `--ambient` [degC].
@@ -561,6 +563,7 @@ mod app {
                 anisotropy: p.anisotropy,
                 detail_distance: p.scenery_detail,
                 count_scene_pixels: false,
+                shader_cache: Some(SHADER_CACHE),
             }
         }
     }
@@ -3044,18 +3047,21 @@ mod app {
         // Startup times [s]: the renderer, the track's surfaces uploaded,
         // the scenery built and uploaded, the car and cockpit.
         let startup = Instant::now();
+        // The track's sky is worked out while the renderer starts.
+        let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
+        let (sky, from) = display.sky.settings(&place)?;
+        let prepared_sky = (sky != SkySettings::default()).then(|| thread::spawn(move || PreparedSky::new(&sky)));
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
         let renderer_new = startup.elapsed().as_secs_f64();
+        println!("startup: Renderer::new: {}", renderer.startup_steps());
         let (mut track_upload, mut scenery_build, mut scenery_upload) = (0.0, 0.0, 0.0);
         if args.textures.as_deref() != Some("none")
             && let Some(t) = crate::textures::surface_textures(args.textures.as_deref().map(Path::new))
         {
             renderer.set_surface_textures(t)?;
         }
-        let place =Place::of(Path::new("data"), venue.track_id.as_deref())?;
-        let (sky, from) = display.sky.settings(&place)?;
-        if sky != renderer.sky().settings {
-            renderer.set_sky(&sky)?;
+        if let Some(prepared) = prepared_sky {
+            renderer.set_prepared_sky(prepared.join().map_err(|_| "the sky's thread panicked")?)?;
         }
         // The weather: the track's water (the physics' wetness; the proving
         // ground's from --wet) and the rain.
@@ -3107,13 +3113,15 @@ mod app {
                 renderer.add_static_meshes(&meshes)?;
                 track_upload = uploading.elapsed().as_secs_f64();
                 // The ground and rubber maps take a while on a long track
-                // (the racing line): built alongside, laid when ready.
-                let (shared_track, def) = (Arc::clone(track), venue.def.clone());
+                // (the racing line): built alongside and uploaded there,
+                // laid when ready.
+                let (shared_track, def, packer) = (Arc::clone(track), venue.def.clone(), renderer.packer());
                 let (tx, rx) = std::sync::mpsc::channel();
                 thread::Builder::new().name("track maps".into()).spawn(move || {
                     let built = Instant::now();
-                    let maps = surface::track_maps(&shared_track, &def);
-                    let _ = tx.send((maps, built.elapsed()));
+                    let (ground, rubber) = surface::track_maps(&shared_track, &def);
+                    let packed = ground.as_ref().map(|m| packer.pack_ground_map(m)).transpose().and_then(|g| Ok((g, packer.pack_track_map(&rubber)?)));
+                    let _ = tx.send((packed, built.elapsed()));
                 })?;
                 track_maps = Some(rx);
                 let (front, rear) = (venue.def.front_tire.structure.tread_width, venue.def.rear_tire.structure.tread_width);
@@ -3216,6 +3224,7 @@ mod app {
         let (mut ghosts, mut field_hint) = (Vec::new(), None);
         let mut lod_counts = [0u64; 3];
         let mut cpu_ms: Vec<f32> = Vec::new();
+        let mut shot_cpu_ms: Vec<f32> = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let mut chase_from = preview_seconds.map(|s| 0.5 * s);
@@ -3279,11 +3288,12 @@ mod app {
                 renderer.wait_for_frame();
             }
             let cpu_start = Instant::now();
-            if let Some(Ok(((ground, rubber), took))) = track_maps.as_ref().map(|rx: &std::sync::mpsc::Receiver<_>| rx.try_recv()) {
-                if let Some(map) = &ground {
-                    renderer.set_ground_map(map)?;
+            if let Some(Ok((packed, took))) = track_maps.as_ref().map(|rx: &std::sync::mpsc::Receiver<_>| rx.try_recv()) {
+                let (ground, rubber) = packed?;
+                if let Some(map) = ground {
+                    renderer.set_packed_ground_map(map);
                 }
-                renderer.set_track_map(&rubber)?;
+                renderer.set_packed_track_map(rubber);
                 track_maps = None;
                 println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
             }
@@ -3399,8 +3409,13 @@ mod app {
                     mirrors: &mirrors,
                 },
             })?;
-            if cpu_ms.len() < 1 << 20 {
-                cpu_ms.push((cpu_start.elapsed().as_secs_f64() * 1e3) as f32);
+            // A screenshot frame (its own camera, the copy to the CPU) is
+            // counted apart, as the GPU's times are (APE-137).
+            let cpu = (cpu_start.elapsed().as_secs_f64() * 1e3) as f32;
+            match pending_shot {
+                None if cpu_ms.len() < 1 << 20 => cpu_ms.push(cpu),
+                Some(_) => shot_cpu_ms.push(cpu),
+                None => {}
             }
             // A screenshot frame is copied, not shown (APE-95): no photon.
             if pending_shot.is_none() {
@@ -3471,7 +3486,16 @@ mod app {
         let pct = |q: f64| cpu_ms.get(((cpu_ms.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
         let cpu = (pct(0.5), pct(0.99));
         println!("cpu: render thread p50 {:.3} ms, p99 {:.3} ms per frame (scene, instances, recording, submit)", cpu.0, cpu.1);
-        let frames_drawn = cpu_ms.len().max(1) as f64;
+        if !shot_cpu_ms.is_empty() {
+            println!(
+                "cpu: {} screenshot frames left out: {:.3} ms mean, {:.3} max",
+                shot_cpu_ms.len(),
+                shot_cpu_ms.iter().map(|&v| f64::from(v)).sum::<f64>() / shot_cpu_ms.len() as f64,
+                shot_cpu_ms.iter().fold(0.0f32, |a, &b| a.max(b))
+            );
+        }
+
+        let frames_drawn = (cpu_ms.len() + shot_cpu_ms.len()).max(1) as f64;
         let field_lods = lod_counts.map(|c| c as f64 / frames_drawn);
         if field_cars > 1 {
             println!(
