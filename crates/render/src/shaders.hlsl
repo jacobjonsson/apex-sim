@@ -740,18 +740,22 @@ float2 water_at(float low, float rubber)
 // (one wave) grows to under half a cell as it fades. `footprint` is the
 // pixel's size on the ground [m]: the rings fade out before they are too
 // fine to draw (they shimmered as dashed loops further away).
+// Loops, not unrolled: the shader compiler unrolled the eight cells into
+// each of the four wet surfaces of `shade_surface`, 0.2 s of `ps_lit`'s
+// compile and 0.15 s of `ps_ground`'s; the scene pass takes no longer
+// (APE-146).
 float2 ripples(float2 p, float footprint)
 {
     float fade = 1.0 - smoothstep(0.004, 0.015, footprint);
     if (fade <= 0.0)
         return float2(0.0, 0.0);
     float2 n = float2(0.0, 0.0);
-    [unroll] for (int layer = 0; layer < 2; ++layer)
+    [loop] for (int layer = 0; layer < 2; ++layer)
     {
         float scale = layer == 0 ? 8.3 : 5.9;
         float2 q = p * scale + (layer == 0 ? float2(0.0, 0.0) : float2(17.3, 5.1));
         float2 base_cell = floor(q - 0.5);
-        [unroll] for (int k = 0; k < 4; ++k)
+        [loop] for (int k = 0; k < 4; ++k)
         {
             float2 cell = base_cell + float2(k & 1, k >> 1);
             uint2 ci = uint2(int2(cell) + 65536);
@@ -1045,10 +1049,23 @@ float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm, float
     float3 ns = ng;
     [branch] if (fade > 0.0)
     {
-        clump = noise3(p * 2.0);
-        float leaf = noise3(p * 8.0 + 31.0);
+        // The clumps, the leaves and the bump's three axes, in a loop that
+        // shifts each noise into `four`: one copy of `noise3` for the
+        // compiler rather than five (APE-146: 0.1 s of `ps_lit`'s compile,
+        // and the scene pass takes no longer).
+        float4 four = float4(0.0, 0.0, 0.0, 0.0);
+        float last = 0.0;
+        [loop] for (uint k = 0; k < 5; ++k)
+        {
+            four = float4(four.yzw, last);
+            float scale = k == 0 ? 2.0 : (k == 1 ? 8.0 : 4.0);
+            float offset = k == 0 ? 0.0 : (k == 1 ? 31.0 : (k == 2 ? 7.0 : (k == 3 ? 19.0 : 43.0)));
+            last = noise3(p * scale + offset);
+        }
+        clump = four.x;
+        float leaf = four.y;
         n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
-        float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
+        float3 bump = float3(four.zw, last) - 0.5;
         ns = ng + bump * 0.9 * fade;
     }
     ns = normalize(ns + v * 0.6);
