@@ -128,6 +128,18 @@
 //!                        car from behind and above just after each of the
 //!                        session's hardest slides (up to 6, with their
 //!                        skid marks in front of the camera)
+//!          --repeatable  preview: the same frames every run, for pixel
+//!                        diffs of --shots between builds (APE-148): the
+//!                        physics steps in lockstep with the frames (4 ms
+//!                        of simulated time each, 250 a simulated second)
+//!                        instead of keeping up with the clock, so every
+//!                        shot is taken at a fixed simulated time; the
+//!                        exposure adapts by that step per frame, the
+//!                        spokes' blur takes it as the shutter, and the
+//!                        first frame waits for the track's ground and
+//!                        rubber maps. The run takes as long as its frames
+//!                        do (about real time at 240 Hz); its latency
+//!                        figures mean nothing
 //!          --textures DIR   photo-scanned texture sets from DIR (default
 //!                        data/raw/textures, where `drive textures fetch`
 //!                        puts them; out/textures/standin for the
@@ -352,7 +364,7 @@ mod app {
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -812,6 +824,9 @@ mod app {
         /// Where the photo-scanned texture sets are (`textures.rs`);
         /// "none": procedural only.
         textures: Option<String>,
+        /// preview: physics in lockstep with the frames, each frame a
+        /// fixed step of simulated time (`--repeatable`, APE-148).
+        repeatable: bool,
     }
 
     /// A preview screenshot: when, where to, and from which camera.
@@ -1039,8 +1054,80 @@ mod app {
         /// waits for it, so the robot's run and the screenshots share one
         /// clock (APE-139).
         rendering: AtomicBool,
+        /// `preview --repeatable`: the physics steps the render loop has
+        /// asked for and those done; `lockstep_moved` wakes either side.
+        lockstep: Mutex<Lockstep>,
+        lockstep_moved: Condvar,
         /// Latest sound frame, physics to the audio thread.
         sound: Arc<sound::SoundLink>,
+    }
+
+    /// `drive preview --repeatable` (APE-148): instead of keeping up with
+    /// the clock, the preview's physics steps to where the render loop asks
+    /// for each frame, [`REPEATABLE_FRAME_STEPS`] at a time, so frame k
+    /// always shows the car at k of them, and every shot is taken at the
+    /// same simulated time whatever the frame rate.
+    #[derive(Debug, Default)]
+    struct Lockstep {
+        /// Physics steps the next frame is to show.
+        wanted: u64,
+        /// Physics steps done, their state in the snapshot.
+        done: u64,
+    }
+
+    /// `--repeatable`: physics steps per frame (1 ms each): 250 frames a
+    /// simulated second, near the rig's 240 Hz, so the spray, the spokes'
+    /// blur and the exposure's adapting look as in a normal run.
+    const REPEATABLE_FRAME_STEPS: u64 = 4;
+
+    /// `--repeatable`: the physics steps in a run of `seconds`.
+    fn repeatable_steps(seconds: f64) -> u64 {
+        (seconds * f64::from(PHYSICS_HZ)).round().max(0.0) as u64
+    }
+
+    impl Shared {
+        /// The preview's physics under `--repeatable`: wait until the render
+        /// loop wants more than `steps` steps done and say how many; None
+        /// once the run is stopped.
+        fn wanted_steps(&self, steps: u64) -> Option<u64> {
+            let mut l = self.lockstep.lock().ok()?;
+            loop {
+                if self.stop.load(Ordering::SeqCst) {
+                    return None;
+                }
+                if l.wanted > steps {
+                    return Some(l.wanted);
+                }
+                l = self.lockstep_moved.wait_timeout(l, Duration::from_millis(20)).ok()?.0;
+            }
+        }
+
+        /// Physics under `--repeatable`: `steps` are done and published.
+        fn steps_done(&self, steps: u64) {
+            if let Ok(mut l) = self.lockstep.lock() {
+                l.done = steps;
+            }
+            self.lockstep_moved.notify_all();
+        }
+
+        /// The render loop under `--repeatable`: ask for `wanted` steps
+        /// done.
+        fn want_steps(&self, wanted: u64) {
+            if let Ok(mut l) = self.lockstep.lock() {
+                l.wanted = wanted;
+            }
+            self.lockstep_moved.notify_all();
+        }
+
+        /// The render loop under `--repeatable`: wait until the steps asked
+        /// for are done (or `gone` says physics has stopped).
+        fn wait_for_steps(&self, gone: impl Fn() -> bool) -> AnyResult<()> {
+            let mut l = self.lockstep.lock().map_err(|_| "lockstep lock poisoned")?;
+            while l.done < l.wanted && !gone() {
+                l = self.lockstep_moved.wait_timeout(l, Duration::from_millis(20)).map_err(|_| "lockstep lock poisoned")?.0;
+            }
+            Ok(())
+        }
     }
 
     /// Longest a starter press cranks [s].
@@ -1155,6 +1242,7 @@ mod app {
                 }
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
+                "--repeatable" => display.repeatable = true,
                 "--count-pixels" => display.count_pixels = true,
                 "--lap" => display.lap = true,
                 "--test-library" => display.test_library = true,
@@ -2235,6 +2323,7 @@ mod app {
         let mut streamer = start_stream(stream_port, true);
         let output_tap = streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE));
         let ffb = Arc::new(ForceFeedback::start_simulated(FfbConfig { output_tap, ..Default::default() }, wheel_axis.clone(), SIMULATED_WRITE_TIME)?);
+        let repeatable = display.repeatable;
         let physics_thread = {
             let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
             thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
@@ -2271,7 +2360,11 @@ mod app {
                 let mut track_hint = None;
                 let mut step_time = PhysicsStepTime::default();
                 let mut stream_time = Duration::ZERO;
-                while !shared.stop.load(Ordering::SeqCst) && start.elapsed().as_secs_f64() < seconds {
+                // `--repeatable`: the run is this many steps, each frame's
+                // asked for by the render loop (APE-148).
+                let total = repeatable_steps(seconds);
+                let running = |steps: u64| if repeatable { steps < total } else { start.elapsed().as_secs_f64() < seconds };
+                while !shared.stop.load(Ordering::SeqCst) && running(steps) {
                     profile_frame!("physics");
                     profile_scope!("physics tick");
                     let now = Instant::now();
@@ -2285,7 +2378,14 @@ mod app {
                         pilot.reset();
                         timer.abort();
                     }
-                    let target = (start.elapsed().as_secs_f64() / dt) as u64;
+                    let target = if repeatable {
+                        match shared.wanted_steps(steps) {
+                            Some(wanted) => wanted.min(total),
+                            None => break,
+                        }
+                    } else {
+                        (start.elapsed().as_secs_f64() / dt) as u64
+                    };
                     let busy = Instant::now();
                     while steps < target {
                         c = match &venue.track {
@@ -2324,9 +2424,14 @@ mod app {
                         s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
                         s.input_stamp = input_stamp;
                     }
-                    // Paced like `drive`'s physics loop.
-                    profile_scope!("physics sleep");
-                    sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
+                    if repeatable {
+                        // The frame waiting for these steps may go on.
+                        shared.steps_done(steps);
+                    } else {
+                        // Paced like `drive`'s physics loop.
+                        profile_scope!("physics sleep");
+                        sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
+                    }
                 }
                 step_time.print(streamer.is_some());
                 print_stream_stats(streamer.as_ref());
@@ -3496,6 +3601,22 @@ mod app {
         // between frames, smoothed.
         let mut shutter = 1.0 / 240.0;
         let mut last_frame: Option<Instant> = None;
+        // `preview --repeatable` (APE-148): the run's physics steps, frame
+        // k showing the car after k * REPEATABLE_FRAME_STEPS of them and
+        // this loop's clock simulated time, so the shots (timed on it) and
+        // everything that moves with time (the spokes' blur, the spray,
+        // rain, the exposure adapting) come out the same every run.
+        let lockstep = preview_seconds.filter(|_| args.repeatable).map(repeatable_steps);
+        let frame_time = REPEATABLE_FRAME_STEPS as f64 / f64::from(PHYSICS_HZ);
+        let mut frame = 0u64;
+        if lockstep.is_some() {
+            shutter = frame_time;
+            renderer.set_fixed_frame_time(Some(frame_time));
+            println!(
+                "repeatable: physics in lockstep with the frames, {:.0} frames per simulated second; shots on simulated time",
+                1.0 / frame_time
+            );
+        }
 
         profile::thread_name("render");
         'frames: loop {
@@ -3506,9 +3627,15 @@ mod app {
             }
             // When the run is over, any shot still waiting (its corner never
             // came, or its time had not come when physics stopped) is taken
-            // before leaving.
-            let finished = physics_thread.is_finished();
-            let elapsed = start.elapsed().as_secs_f64();
+            // before leaving. In lockstep, the run is over once a frame has
+            // asked for its last step.
+            let wanted = lockstep.map(|total| (frame * REPEATABLE_FRAME_STEPS).min(total));
+            let finished = physics_thread.is_finished() || lockstep.is_some_and(|total| frame * REPEATABLE_FRAME_STEPS >= total);
+            let elapsed = if lockstep.is_some() { frame as f64 * frame_time } else { start.elapsed().as_secs_f64() };
+            frame += 1;
+            if let Some(w) = wanted {
+                shared.want_steps(w);
+            }
             if finished && pending_shot.is_none() && taken.iter().all(|&t| t) {
                 break;
             }
@@ -3544,8 +3671,19 @@ mod app {
                 profile_scope!("wait for swapchain");
                 renderer.wait_for_frame();
             }
+            if lockstep.is_some() {
+                shared.wait_for_steps(|| physics_thread.is_finished())?;
+            }
             let cpu_start = Instant::now();
-            if let Some(Ok((packed, took))) = track_maps.as_ref().map(|rx: &std::sync::mpsc::Receiver<_>| rx.try_recv()) {
+            // In lockstep the first frame waits for the maps: laid a few
+            // frames in, by when they were ready, they lit those frames
+            // differently from run to run (the exposure carried it on).
+            let maps = match &track_maps {
+                Some(rx) if lockstep.is_some() => rx.recv().ok(),
+                Some(rx) => rx.try_recv().ok(),
+                None => None,
+            };
+            if let Some((packed, took)) = maps {
                 let (ground, rubber) = packed?;
                 if let Some(map) = ground {
                     renderer.set_packed_ground_map(map);
@@ -3560,15 +3698,18 @@ mod app {
                 marks.update(track, &snap.wheels, &mut new_marks);
                 renderer.add_decals(&new_marks);
             }
+            // In lockstep a frame is seen for its fixed step.
             let now = Instant::now();
-            if let Some(t) = last_frame.replace(now) {
+            if let Some(t) = last_frame.replace(now)
+                && lockstep.is_none()
+            {
                 shutter += 0.1 * ((now - t).as_secs_f64().clamp(1.0 / 480.0, 1.0 / 30.0) - shutter);
             }
             let head_pose = head.update(&snap);
             let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov, head_pose) };
             meshes.clear();
             if let Some(t) = &test_scene {
-                meshes.extend(t.instances(start.elapsed().as_secs_f64()));
+                meshes.extend(t.instances(if lockstep.is_some() { elapsed } else { start.elapsed().as_secs_f64() }));
             }
             if let Some((sc, lamp)) = &scenery {
                 // The preview runs the start sequence once, a second in.
@@ -4595,6 +4736,73 @@ msaa_samples = 4
             assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nmsaa = 4\n")).is_err());
             let flat_out = TripleScreenConfig { side_angle_deg: 95.0, ..TripleScreenConfig::default() };
             assert!(flat_out.geometry().is_err());
+        }
+
+        /// `preview --repeatable` (APE-148): frame k sees the car after k *
+        /// REPEATABLE_FRAME_STEPS physics steps, however the physics and
+        /// render threads happen to be timed, so two runs see the same
+        /// states, bit for bit (wheel spin and the smoothed acceleration
+        /// integrate from snapshot to snapshot, so the cadence counts too).
+        #[test]
+        fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
+            let venue = Venue::open(&data, DEFAULT_CAR, Some(None), tires, true, None).expect("venue");
+            let track = venue.track.clone().expect("track");
+            let robot = Robot { centreline: false, pace: None };
+            let dt = 1.0 / f64::from(PHYSICS_HZ);
+            let total = repeatable_steps(0.8);
+            assert_eq!(total, 800);
+            // Every `physics_pause`th publish and `render_pause`th frame
+            // sleeps a millisecond (0: never), to shuffle the timing.
+            let run = |physics_pause: u64, render_pause: u64| -> Vec<[u64; 7]> {
+                let shared = Shared::default();
+                thread::scope(|s| {
+                    let physics = s.spawn(|| {
+                        let (mut car, mut pilot) = (venue.new_car(), robot.pilot(&venue));
+                        let (mut out, mut c, mut steps, mut publishes) = (CarOutput::default(), Controls::default(), 0u64, 0u64);
+                        while steps < total {
+                            let Some(wanted) = shared.wanted_steps(steps) else { break };
+                            while steps < wanted.min(total) {
+                                c = pilot.controls(&track, &mut car, &out, dt);
+                                out = car.step(&c, dt);
+                                steps += 1;
+                            }
+                            if let Ok(mut snap) = shared.snapshot.lock() {
+                                *snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
+                            }
+                            publishes += 1;
+                            if physics_pause > 0 && publishes.is_multiple_of(physics_pause) {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            shared.steps_done(steps);
+                        }
+                    });
+                    let mut seen = Vec::new();
+                    // A few frames past the end, as the preview takes its
+                    // last shots.
+                    for frame in 0..total / REPEATABLE_FRAME_STEPS + 3 {
+                        shared.want_steps((frame * REPEATABLE_FRAME_STEPS).min(total));
+                        if render_pause > 0 && frame.is_multiple_of(render_pause) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        shared.wait_for_steps(|| physics.is_finished()).expect("lockstep");
+                        let s = *shared.snapshot.lock().expect("snapshot");
+                        let shown = (frame * REPEATABLE_FRAME_STEPS).min(total) as f64 * dt;
+                        assert!((s.time - shown).abs() < 1e-12, "frame {frame}: {} s, not {shown} s", s.time);
+                        let w = &s.wheels[0];
+                        seen.push([s.time, s.position.x, s.position.y, s.orientation.w, w.spin, s.acceleration.z, s.steering_wheel_angle].map(f64::to_bits));
+                    }
+                    shared.stop.store(true, Ordering::SeqCst);
+                    seen
+                })
+            };
+            let steady = run(0, 0);
+            // The robot is on its way and the wheels turning by the end.
+            let last = steady.last().map(|v| v.map(f64::from_bits)).expect("frames");
+            assert!(last[4] != 0.0 && steady.first() != steady.last());
+            assert!(steady == run(3, 0), "physics paused now and then");
+            assert!(steady == run(0, 5), "frames paused now and then");
         }
 
         /// On triple screens a shot with its own camera (a mirror zoom, an

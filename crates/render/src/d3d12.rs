@@ -949,6 +949,9 @@ struct Metering {
     exposure: AutoExposure,
     /// When the last grid was taken in.
     last: Option<std::time::Instant>,
+    /// Time between grids [s] by fiat instead of by the clock
+    /// (`Renderer::set_fixed_frame_time`).
+    frame_time: Option<f64>,
 }
 
 /// The sun's shadow map: one depth slice per cascade.
@@ -1774,6 +1777,17 @@ impl Renderer {
         self.metering.as_ref().map(|m| &m.exposure)
     }
 
+    /// Let the auto exposure adapt by `dt` [s] for each frame it meters
+    /// instead of by the time the clock says passed (None: the clock).
+    /// With it, the exposure is a function of the frames drawn alone, so
+    /// the same frames give the same pixels (`drive preview --repeatable`,
+    /// APE-148).
+    pub fn set_fixed_frame_time(&mut self, dt: Option<f64>) {
+        if let Some(m) = &mut self.metering {
+            m.frame_time = dt;
+        }
+    }
+
     /// The luminance grid's target and readback buffer, and its RTV.
     fn create_metering(&self, pso: ID3D12PipelineState) -> Result<Metering> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1817,6 +1831,7 @@ impl Renderer {
                 pending: [false; FRAME_COUNT],
                 exposure: AutoExposure::default(),
                 last: None,
+                frame_time: None,
             })
         }
     }
@@ -1845,7 +1860,7 @@ impl Renderer {
             m.readback.Unmap(0, Some(&D3D12_RANGE::default()));
         }
         let now = std::time::Instant::now();
-        let dt = m.last.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        let dt = m.frame_time.unwrap_or_else(|| m.last.map_or(0.0, |t| now.duration_since(t).as_secs_f64()));
         m.last = Some(now);
         m.exposure.update(&cells, dt);
         Ok(())
