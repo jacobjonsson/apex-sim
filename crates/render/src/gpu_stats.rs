@@ -158,9 +158,10 @@ impl FrameStats {
 /// The scene pass's draw groups in the order each view draws them, each
 /// timed on its own (APE-135): the boxes and
 /// cars; the tree crowns up close; the rest of the scenery (stands,
-/// barriers, buildings, trunks, far crowns); the track's surfaces; the
-/// terrain around it; the far land's fields; the hazy crowns of bare trees
-/// and pines from mid range out (APE-147); the leaf cards; the 80 km
+/// barriers, buildings, trunks, a spruce's far cones); the track's
+/// surfaces; the terrain around it; the far land's fields; the hazy crowns
+/// of broadleaves and pines from mid range out (APE-147, APE-151); the
+/// leaf cards; the 80 km
 /// ground quad under it all; the skid marks and the sky.
 pub const SCENE_GROUPS: [&str; 10] = ["cars", "crowns", "scenery", "track", "terrain", "far land", "hazes", "leaves", "ground", "sky"];
 

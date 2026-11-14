@@ -140,9 +140,11 @@ pub enum Detail {
     /// far side). A tree's crown sets `detail_params` = [1 to cut its rim
     /// to leaves (up close; drawn in a pipeline of its own), 2 to draw it
     /// as a see-through haze of twigs, or of needles where the vertex uv.y
-    /// is 1, thinning to nothing at its rim (a bare broadleaf's or a pine's
-    /// crown from mid range out, APE-147; lit per vertex in a pipeline of
-    /// its own, after the solid scene), else 0; 0; a leaf's length [m]]:
+    /// is 1, or of leaves (solid through the middle) where it is 2,
+    /// thinning to nothing at its rim (a bare broadleaf's or a pine's
+    /// crown from mid range out, APE-147, and a broadleaf's in leaf at mid
+    /// range, APE-151; lit per vertex in a pipeline of its own, after the
+    /// solid scene), else 0; 0; a leaf's length [m]]:
     /// shaded as leaves in the pattern of its
     /// [`Detail::Leaves`] cards instead (what shows through their gaps),
     /// as needles 0.8 as long where the vertex uv.y is 1 (a conifer),

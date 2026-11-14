@@ -13,9 +13,11 @@
 //! up close the trunk and branches, a solid core of the crown's masses and
 //! leaf cards round it ([`leaf_cards`], `Detail::Leaves`: cut to leaves in
 //! the shader, so the sky shows between them and the silhouette breaks up);
-//! further out one lump with a few cards on top, where the crown meets the
-//! sky; in the distance a coarse lump. A bare broadleaf in winter and a pine
-//! are a see-through haze from mid range out instead (APE-147). Each patch
+//! further out a haze the size of the crown, solid through the middle,
+//! ragged at the rim (APE-151: a lump showed six-sided against the sky),
+//! coarser in the distance. A bare broadleaf in winter and a pine are a
+//! see-through haze from mid range out (APE-147), a pine with a few cards
+//! on top, where the crown meets the sky. Each patch
 //! switches as a whole at its distance range (APE-102). Beyond the track's
 //! own ground, the far land ([`crate::horizon`]).
 
@@ -1406,10 +1408,11 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
         return;
     }
     // Broadleaves and pines: near, the trunk and branches, a solid core of
-    // the lobes shrunk inside cards of leaves; mid, one lump and a few big
-    // cards; far, the lump. Bare in winter (APE-129): no core, the limbs
-    // out into the crown and cards of twigs through it, the sky between;
-    // from mid range out a haze of twigs (APE-147), as a pine's needles.
+    // the lobes shrunk inside cards of leaves; from mid range out a haze of
+    // leaves the size of the crown (APE-151). Bare in winter (APE-129): no
+    // core, the limbs out into the crown and cards of twigs through it, the
+    // sky between; from mid range out a haze of twigs (APE-147), as a
+    // pine's needles.
     let hull = crown.hull;
     let bare = !species.conifer() && season.leaf() < BARE;
     let core = 0.55 + 0.17 * density;
@@ -1441,35 +1444,38 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     let mid_core = if bare { 0.45 } else { core + 0.05 };
     let mid_trunk = trunk(hull.centre.z - 0.4 * hull.radii.z, 4);
     let mid = leafy(lump(7, base + hull.centre, hull.radii * mid_core, 0.1, t.seed, (base + hull.centre, 0.3), core_color));
-    // A bare broadleaf and a pine: a haze of twigs or needles the size of
-    // the crown (APE-147), the lump it replaced casting its shadow (the
-    // shadow map has no see-through crowns). A bare crown's boughs show
-    // through its haze; drawn as the trunks are (lit per pixel, they are
-    // few pixels; in the haze's mesh, lit at its vertices, they were most
-    // of its vertices).
-    let hazy = bare || species == Species::Pine;
-    if hazy {
-        b.add(Look::Haze, Range::Mid, base, &leafy(haze_lump(8, base, &crown, t.seed, color)));
-        b.add(Look::CrownShadow, Range::Mid, base, &mid);
-        b.add(Look::Foliage, Range::Mid, base, &if bare { limbs(&crown, base, t.seed, false) } else { mid_trunk });
-    } else {
-        let mut mid = mid;
-        mid.append(&mid_trunk);
-        b.add(Look::Foliage, Range::Mid, base, &mid);
-    }
-    // A few big cards on top, where the crown meets the sky. Bare, none:
-    // the haze is the twigs (APE-147; its six twig cards were two thirds
-    // of a January scene's leaf pixels before APE-142 shrank them).
-    if !bare {
+    // A haze of twigs, needles or leaves the size of the crown (APE-147: a
+    // bare broadleaf and a pine; APE-151: a broadleaf in leaf too, its
+    // haze dense, solid in the middle and ragged at the rim, where the
+    // lump showed six-sided against the sky), the lump it replaced casting
+    // its shadow (the shadow map has no see-through crowns). A bare crown's boughs show through its haze; drawn as the
+    // trunks are (lit per pixel, they are few pixels; in the haze's mesh,
+    // lit at its vertices, they were most of its vertices). In leaf, the
+    // haze is the crown's leaves and its core further in together: between
+    // their colours.
+    let haze = |segments: usize| {
+        if bare || species.conifer() {
+            leafy(haze_lump(segments, base, &crown, t.seed, color))
+        } else {
+            in_leaf(haze_lump(segments, base, &crown, t.seed, color.map(|c| c * 0.85)))
+        }
+    };
+    b.add(Look::Haze, Range::Mid, base, &haze(8));
+    b.add(Look::CrownShadow, Range::Mid, base, &mid);
+    b.add(Look::Foliage, Range::Mid, base, &if bare { limbs(&crown, base, t.seed, false) } else { mid_trunk });
+    // A pine's few big cards on top, where the crown meets the sky. A
+    // broadleaf, none: its haze is the twigs (APE-147; its six twig cards
+    // were two thirds of a January scene's leaf pixels before APE-142
+    // shrank them) or the leaves, ragged at the rim (APE-151: its four
+    // cards stood out above it, paler, as puffs on the skyline).
+    if species.conifer() {
         let whole = Crown { lobes: vec![Lobe { centre: hull.centre, radii: hull.radii * 0.9 }], ..crown.clone() };
         let cards = Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true };
         b.add(leaves, Range::Mid, base, &leaf_cards(&whole, base, t.seed, cards, color));
     }
-    if hazy {
-        b.add(Look::Haze, Range::Far, base, &leafy(haze_lump(6, base, &crown, t.seed, color)));
-    } else {
-        b.add(Look::Foliage, Range::Far, base, &leafy(lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8))));
-    }
+    // Far off a coarser haze (APE-151: in leaf a solid five-sided lump,
+    // pointed diamonds in rows along the far woods).
+    b.add(Look::Haze, Range::Far, base, &haze(6));
 }
 
 /// The lump a hazy crown is drawn on (`Look::Haze`), `segments` round: the
@@ -1666,6 +1672,15 @@ fn needles(mut m: Mesh) -> Mesh {
 
 /// A tree's trunk or branch: bark coloured, its uv marking it bark for the
 /// foliage it is batched with (`Detail::Foliage` shades it plain).
+/// A broadleaf's crown in leaf as a haze (`Look::Haze`), its uv.y 2: dense
+/// leaves, not twigs (APE-151).
+fn in_leaf(mut m: Mesh) -> Mesh {
+    for v in &mut m.vertices {
+        v.uv = [0.0, 2.0];
+    }
+    m
+}
+
 fn bark(m: Mesh) -> Mesh {
     let mut m = m.with_color(BARK);
     for v in &mut m.vertices {
@@ -1950,12 +1965,13 @@ mod tests {
     /// hemisphere half a year on. A winter broadleaf is twigs (brown-grey,
     /// sparse), a winter conifer still green.
     #[test]
-    fn far_bare_crowns_and_pines_are_a_haze() {
+    fn far_crowns_are_a_haze() {
         // APE-147: from mid range out a bare broadleaf's crown and a
         // pine's are a see-through haze as big as the crown, never a solid
         // lump (dark six-sided lollipops on the skyline); the lump they
-        // replace still casts their shadow, never seen. A broadleaf in
-        // leaf keeps its lump.
+        // replace still casts their shadow, never seen. APE-151: a
+        // broadleaf in leaf too, a haze of leaves (uv.y 2); twigs' and
+        // needles' are 0 and 1.
         let meshes = |t: &Tree, season: Season| {
             let mut b = Batches::new(PATCH, season);
             add_tree(&mut b, t, season, Vec3::X);
@@ -1968,12 +1984,13 @@ mod tests {
         let hazy = |m: &&StaticMesh| m.material.detail_params[0] > 1.5;
         // Crown, not only trunk (bark's uv x is 1).
         let crown = |m: &&StaticMesh| m.vertices.iter().any(|v| v.uv[0] < 0.5);
-        for (t, season) in [(&oak, winter), (&pine, winter), (&pine, summer)] {
+        for (t, season, kind) in [(&oak, winter, 0.0), (&pine, winter, 1.0), (&pine, summer, 1.0), (&oak, summer, 2.0)] {
             let all = meshes(t, season);
             assert!(!all.iter().filter(far_off).any(|m| !hazy(&m) && crown(&m)), "a solid crown far off");
             let haze: Vec<&StaticMesh> = all.iter().filter(far_off).filter(hazy).collect();
             assert_eq!(haze.iter().map(|m| m.draw_range).collect::<Vec<_>>(), [Range::Mid.metres(), Range::Far.metres()]);
             assert!(haze.iter().all(|m| !m.cast_shadows));
+            assert!(haze.iter().all(|m| m.vertices.iter().all(|v| v.uv == [0.0, kind])), "twigs, needles or leaves");
             // As wide as the crown.
             let xs = haze[0].vertices.iter().map(|v| f64::from(v.position[0]));
             let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
@@ -1981,8 +1998,6 @@ mod tests {
             assert!(hi - lo > 1.7 * HAZE_SIZE * hull.radii.x, "{} across, the hull {:?}", hi - lo, hull.radii);
             assert!(all.iter().any(|m| m.shadow_only && m.cast_shadows && m.draw_range == Range::Mid.metres()), "its shadow");
         }
-        let leafy = meshes(&oak, summer);
-        assert!(leafy.iter().filter(far_off).any(|m| crown(&m)) && !leafy.iter().filter(far_off).any(|m| hazy(&m)));
     }
 
     #[test]

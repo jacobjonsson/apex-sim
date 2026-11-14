@@ -1526,8 +1526,9 @@ void ps_leaves_shadow(PSLeafIn i)
     clip(cover - dither - 1e-3);
 }
 
-// A crown far off seen as a haze (APE-147): a bare broadleaf's twigs, or a
-// pine's needles, round a lump the size of the crown (`surface.y` 2; it once
+// A crown far off seen as a haze (APE-147): a bare broadleaf's twigs, a
+// pine's needles or (APE-151) a broadleaf's leaves, round a lump the size of
+// the crown (`surface.y` 2; it once
 // drew as a solid, dark, six-sided lump on a stick). How much of the pixel
 // the twigs or needles cover: as much as a cloud of them would, looked
 // through along the eye's chord through the crown, which is longest through
@@ -1542,6 +1543,10 @@ void ps_leaves_shadow(PSLeafIn i)
 // clump would hardly show (towards the rim) the noise is skipped.
 // `footprint`: the pixel's width [m], to fade out clumps under a pixel;
 // `clumps`: how dense they are there, 0..1.
+// `kind`: the vertex uv.y, 0 twigs, 1 needles, 2 leaves (a broadleaf in
+// leaf, APE-151: solid through the middle, the clumps only thinning it;
+// towards the rim, over a wider band than the twigs' and needles', the
+// clumps break it up, so the lump's eight-sided outline does not show).
 // Looked down on (APE-152), the eye sees a crown's top: the twigs spread
 // out and up there, a shell of them seen across rather than end on, and
 // the crown's rim is its widest, flattest reaches. So the cloud is denser
@@ -1549,21 +1554,23 @@ void ps_leaves_shadow(PSLeafIn i)
 // degrees down) and thins out less towards the rim. Looked at level or
 // from below, as from the track, it keeps its density: against the sky
 // the rim must stay thin. From above, a wood of them reads as a mat of
-// twigs, not trunks with wisps round them. Needles are dense enough as
-// they are: thickened, a pine's rim showed the lump's facets.
-// The optical depth straight through the middle of a bare crown and of a
-// pine's.
+// twigs, not trunks with wisps round them. Needles and leaves are dense
+// enough as they are: thickened, their rims showed the lump's facets.
+// The optical depth straight through the middle of a bare crown, of a
+// pine's and of a broadleaf's in leaf.
 static const float HAZE_TWIGS = 1.0;
 static const float HAZE_NEEDLES = 5.0;
+static const float HAZE_LEAVES = 8.0;
 static const float HAZE_DOWN = 3.0;
 
-float haze_cover(float3 ng, float3 v, float3 p, float footprint, bool needles, float coarse, out float clumps)
+float haze_cover(float3 ng, float3 v, float3 p, float footprint, float kind, float coarse, out float clumps)
 {
     float chord = saturate(dot(ng, v));
-    float down = needles ? 0.0 : saturate(2.5 * v.z);
-    float thin = pow(max(chord, 1e-4), lerp(1.5, 1.0, down)) * smoothstep(0.0, lerp(0.3, 0.15, down), chord);
+    float down = kind > 0.5 ? 0.0 : saturate(2.5 * v.z);
+    bool leaves = kind > 1.5;
+    float thin = pow(max(chord, 1e-4), lerp(1.5, 1.0, down)) * smoothstep(0.0, leaves ? 0.5 : lerp(0.3, 0.15, down), chord);
     // The optical depth through the densest clump.
-    float most = (needles ? HAZE_NEEDLES : HAZE_TWIGS) * thin * 2.0 * (1.0 + HAZE_DOWN * down);
+    float most = (leaves ? HAZE_LEAVES : (kind > 0.5 ? HAZE_NEEDLES : HAZE_TWIGS)) * thin * 2.0 * (1.0 + HAZE_DOWN * down);
     clumps = 0.5;
     float depth = 0.0;
     [branch] if (most > 0.03)
@@ -1574,7 +1581,7 @@ float haze_cover(float3 ng, float3 v, float3 p, float footprint, bool needles, f
         // Value noise keeps near its middle: stretched, so clumps and holes
         // show.
         clumps = saturate(0.5 + 2.0 * (0.6 * coarse + 0.4 * fine - 0.5));
-        depth = most * clumps;
+        depth = most * (leaves ? lerp(clumps, 0.3 + 0.7 * clumps, smoothstep(0.35, 0.7, chord)) : clumps);
     }
     return 1.0 - exp(-depth);
 }
@@ -1627,8 +1634,9 @@ struct PSHazeIn
 // pixels (a whole crown's, layered through a wood) cost ten times the twig
 // cards they replace. Twigs and needles face every way: the normal leans
 // towards the eye, as the cards' do. Diffuse only: rough, dark wood or
-// needles hardly mirror the sky. A conifer's needles by the vertex uv.y.
-// Its boughs and trunk are drawn as the trunks are (`ps_lit`).
+// needles hardly mirror the sky. A conifer's needles by the vertex uv.y
+// (1), a broadleaf's leaves (2), which let the sun through as a crown's do
+// up close. Its boughs and trunk are drawn as the trunks are (`ps_lit`).
 PSHazeIn vs_haze(VSColoredIn i)
 {
     PSHazeIn o;
@@ -1647,6 +1655,8 @@ PSHazeIn vs_haze(VSColoredIn i)
     float3 direct = albedo / PI * saturate(dot(n, sun_dir.xyz)) * sun_light.rgb * sun;
     float3 ambient = albedo * sky_diffuse(n);
     o.lit = float4((direct + ambient) * t, luminance(ambient * t));
+    [branch] if (i.uv.y > 1.5)
+        o.lit.rgb += sun_through_leaves(albedo, w.xyz, ng);
     o.haze = inscatter(-v, d);
     o.coarse = noise3_coarse(w.xyz + float3(camera.xy, camera.z));
     return o;
@@ -1658,7 +1668,7 @@ float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
     float footprint = length(fwidth(p));
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
     float clumps;
-    float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y > 0.5, i.coarse, clumps);
+    float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y, i.coarse, clumps);
     coverage = haze_mask(cover, p, footprint);
     if (coverage == 0)
         discard;
