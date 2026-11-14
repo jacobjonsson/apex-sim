@@ -1663,6 +1663,13 @@ impl Renderer {
         self.timer.as_ref()?.stats.times()
     }
 
+    /// [`Self::gpu_times`] without the frame's percentiles (0): cheap
+    /// enough to take every frame. The means times the frames are running
+    /// sums, whose differences time a stretch of a run (`bench --lap`).
+    pub fn gpu_means(&self) -> Option<GpuTimes> {
+        self.timer.as_ref()?.stats.means()
+    }
+
     /// The scene pass per draw group so far, over the frames shown (the
     /// pixels only with `RenderOptions::count_scene_pixels`); None without
     /// timestamp support or before the first frame shown has come back.

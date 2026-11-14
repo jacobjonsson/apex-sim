@@ -22,7 +22,13 @@
 //!                              --date, --time or --sun: that sky alone):
 //!                              a table of fps, GPU per pass, draws and the
 //!                              budget, also in out/drive/bench.csv; fails
-//!                              if any preset is over budget
+//!                              if any preset is over budget. `--lap`: each
+//!                              run a whole lap instead (the robot's slowest
+//!                              in the library and the start), timed in 2 s
+//!                              stretches too: where on the lap each preset
+//!                              and sky is slowest, the high preset's
+//!                              stretches side by side, all in
+//!                              out/drive/bench_lap.csv
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
@@ -131,6 +137,7 @@
 //!                        list of june (06-20 14:00), january (01-15
 //!                        14:00) and evening (06-20 20:00), or all;
 //!                        default june,january
+//!          --lap         bench: each run a whole lap, timed by stretch
 //!          --field N     preview/bench: N cars on the track, the robot and
 //!                        N - 1 copies of its car round it, two abreast in
 //!                        rows 12 m apart ahead and behind (rendering
@@ -799,6 +806,9 @@ mod app {
         /// bench: the skies to run each preset under (`--skies`), names
         /// from [`BENCH_SKIES`] or `all`; None: the default ones.
         skies: Option<String>,
+        /// bench: each run a whole lap, timed in stretches (`--lap`,
+        /// APE-144).
+        lap: bool,
         /// Where the photo-scanned texture sets are (`textures.rs`);
         /// "none": procedural only.
         textures: Option<String>,
@@ -1146,6 +1156,7 @@ mod app {
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
                 "--count-pixels" => display.count_pixels = true,
+                "--lap" => display.lap = true,
                 "--test-library" => display.test_library = true,
                 "--textures" => display.textures = Some(it.next().ok_or("--textures needs a directory or none")?.clone()),
                 "--size" => {
@@ -2532,6 +2543,85 @@ mod app {
         }
     }
 
+    /// `bench --lap`: a run is the robot's slowest lap in the library and
+    /// this long for the standing start and the first stretch [s].
+    const LAP_START: f64 = 10.0;
+    /// Where `bench --lap` writes its stretches.
+    const BENCH_LAP_PATH: &str = "out/drive/bench_lap.csv";
+
+    /// How long `bench --lap` runs on `venue`'s track [s]: a whole lap.
+    fn lap_seconds(venue: &Venue) -> AnyResult<f64> {
+        let id = venue.track_id.as_deref().ok_or("bench --lap needs a track from the library (its robot_lap)")?;
+        let lib = apex_track::TrackLibrary::load(Path::new("data"))?;
+        let [_, slowest] = lib.get(id).and_then(|e| e.robot_lap).ok_or_else(|| format!("bench --lap: {id} has no robot_lap in the library"))?;
+        Ok(slowest + LAP_START)
+    }
+
+    /// `bench --lap`'s stretches: each run's slowest, the high preset's
+    /// side by side per sky, and all of them in [`BENCH_LAP_PATH`].
+    fn print_lap_stretches(runs: &[(&str, Quality, RenderReport, Vec<Check>)]) -> AnyResult<()> {
+        println!("\nwhole lap in {STRETCH:.0} s stretches (GPU ms per frame, mean over the stretch):");
+        println!("  slowest stretch per run:");
+        let mut csv = String::from("sky,quality,t_start_s,t_end_s,s_start_m,s_end_m,frames,gpu_frame_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,scene_ms\n");
+        for (sky, quality, r, _) in runs {
+            for x in &r.stretches {
+                csv += &format!(
+                    "{sky},{},{:.2},{:.2},{:.0},{:.0},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}\n",
+                    quality.name(),
+                    x.t[0],
+                    x.t[1],
+                    x.s[0],
+                    x.s[1],
+                    x.frames,
+                    x.frame_ms,
+                    x.shadow_ms,
+                    x.cascade_ms[0],
+                    x.cascade_ms[1],
+                    x.cascade_ms[2],
+                    x.scene_ms
+                );
+            }
+            let mean = r.gpu.map_or(0.0, |g| g.frame_ms);
+            if let Some(w) = r.stretches.iter().max_by(|a, b| a.frame_ms.total_cmp(&b.frame_ms)) {
+                println!(
+                    "    {sky:<8} {:<7} {:>4.0}-{:<4.0} s  {:>5.0}-{:<5.0} m  frame {:.3} (run {mean:.3})  shadows {:.3} (car {:.3} track {:.3} circuit {:.3})  scene {:.3}",
+                    quality.name(),
+                    w.t[0],
+                    w.t[1],
+                    w.s[0],
+                    w.s[1],
+                    w.frame_ms,
+                    w.shadow_ms,
+                    w.cascade_ms[0],
+                    w.cascade_ms[1],
+                    w.cascade_ms[2],
+                    w.scene_ms
+                );
+            }
+        }
+        let high: Vec<&(&str, Quality, RenderReport, Vec<Check>)> = runs.iter().filter(|r| r.1 == Quality::High).collect();
+        if let Some(first) = high.first() {
+            print!("  high, by stretch (frame / shadows / scene):\n    t [s]     s [m]     ");
+            for (sky, ..) in &high {
+                print!("  {sky:<20}");
+            }
+            println!();
+            for (k, x) in first.2.stretches.iter().enumerate() {
+                print!("    {:>3.0}-{:<4.0}  {:>5.0}-{:<5.0}", x.t[0], x.t[1], x.s[0], x.s[1]);
+                for (_, _, r, _) in &high {
+                    match r.stretches.get(k) {
+                        Some(y) => print!("  {:.3} {:.3} {:.3}  ", y.frame_ms, y.shadow_ms, y.scene_ms),
+                        None => print!("  {:<20}", "-"),
+                    }
+                }
+                println!();
+            }
+        }
+        fs::write(BENCH_LAP_PATH, csv)?;
+        println!("bench stretches: {BENCH_LAP_PATH}");
+        Ok(())
+    }
+
     /// The preview on triple screens with a full field, once per quality
     /// preset, low to high, under each of the bench's skies, and a table of
     /// what each measured.
@@ -2539,6 +2629,7 @@ mod app {
         if venue.track.is_none() {
             return Err("drive bench needs a track (the field drives on it)".into());
         }
+        let seconds = if display.lap { lap_seconds(venue)? } else { seconds };
         // (the sky's name, its display args): the command line's own sky
         // alone when it set one.
         let skies: Vec<(&str, DisplayArgs)> = match bench_skies(display)? {
@@ -2645,6 +2736,9 @@ mod app {
         fs::create_dir_all("out/drive")?;
         fs::write(BENCH_PATH, csv)?;
         println!("bench table: {BENCH_PATH}");
+        if display.lap {
+            print_lap_stretches(&runs)?;
+        }
         if runs.iter().any(|r| r.2.scene_profile.is_some()) {
             let counted = runs.iter().any(|r| r.2.scene_profile.is_some_and(|p| p.group_pixels_m.iter().any(|&m| m > 0.0)));
             println!("\nscene pass by group (GPU ms per frame, all views{}):", if counted { "; M pixels shaded" } else { "" });
@@ -3034,6 +3128,49 @@ mod app {
         size: (u32, u32),
         /// The sun's elevation [deg].
         sun_elevation_deg: f64,
+        /// The run in stretches of [`STRETCH`] (`bench --lap`; else none).
+        stretches: Vec<Stretch>,
+    }
+
+    /// `bench --lap` times its runs in stretches this long [s].
+    const STRETCH: f64 = 2.0;
+
+    /// A stretch of a run (`bench --lap`, APE-144): when, where on the
+    /// lap, and the GPU's mean time per frame over its frames shown.
+    #[derive(Debug, Clone, Copy)]
+    struct Stretch {
+        /// Seconds into the run at its start and end.
+        t: [f64; 2],
+        /// Distance along the lap at its start and end [m].
+        s: [f64; 2],
+        frames: u64,
+        frame_ms: f64,
+        shadow_ms: f64,
+        cascade_ms: [f64; 3],
+        scene_ms: f64,
+    }
+
+    impl Stretch {
+        /// From the renderer's running means at its start (`a`) and end
+        /// (`b`); None if no frame came back in between.
+        fn between(t: [f64; 2], s: [f64; 2], a: &GpuTimes, b: &GpuTimes) -> Option<Self> {
+            let frames = b.frames.checked_sub(a.frames).filter(|&n| n > 0)?;
+            let n = frames as f64;
+            // Means times frames are sums (the shadow pass's and its
+            // cascades' are over the frames that drew them: all of them,
+            // with shadows on).
+            let mean = |f: fn(&GpuTimes) -> f64| (f(b) * b.frames as f64 - f(a) * a.frames as f64) / n;
+            let cascade = |k: usize| (b.cascade_ms[k] * b.frames as f64 - a.cascade_ms[k] * a.frames as f64) / n;
+            Some(Self {
+                t,
+                s,
+                frames,
+                frame_ms: mean(|g| g.frame_ms),
+                shadow_ms: mean(|g| g.shadow_ms),
+                cascade_ms: [cascade(0), cascade(1), cascade(2)],
+                scene_ms: mean(|g| g.scene_ms),
+            })
+        }
     }
 
     /// Input to photon, measured on the render thread: each frame carries
@@ -3353,6 +3490,11 @@ mod app {
         let mut taken = vec![false; shots.len()];
         let mut pending_shot: Option<&Shot> = None;
         let mut photon = PhotonMeter::default();
+        // `bench --lap`: the run in stretches, and where the current one
+        // began (seconds in, lap distance, the GPU's running means).
+        let mut stretches = Vec::new();
+        let mut stretch_from: Option<(f64, f64, GpuTimes)> = None;
+        let mut lap_hint = None;
         // How long a frame is seen [s], for the spokes' blur: the time
         // between frames, smoothed.
         let mut shutter = 1.0 / 240.0;
@@ -3539,6 +3681,23 @@ mod app {
             if pending_shot.is_none() {
                 photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
             }
+            if args.lap
+                && let Some(g) = renderer.gpu_means()
+            {
+                let s = venue.track.as_ref().map_or(0.0, |t| {
+                    let at = t.locate(snap.position, lap_hint);
+                    lap_hint = Some(at.index);
+                    at.s
+                });
+                match &stretch_from {
+                    Some((t0, ..)) if elapsed - t0 < STRETCH => {}
+                    Some((t0, s0, g0)) => {
+                        stretches.extend(Stretch::between([*t0, elapsed], [*s0, s], g0, &g));
+                        stretch_from = Some((elapsed, s, g));
+                    }
+                    None => stretch_from = Some((elapsed, s, g)),
+                }
+            }
             if let Some(shot) = pending_shot.take() {
                 match renderer.take_screenshot()? {
                     Some(img) => {
@@ -3663,6 +3822,7 @@ mod app {
             field_lods,
             size: renderer.size(),
             sun_elevation_deg: sky.sun_elevation.to_degrees(),
+            stretches,
         })
     }
 

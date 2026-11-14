@@ -115,19 +115,30 @@ impl FrameStats {
 
     /// None before a shown frame has come back.
     pub(crate) fn times(&self) -> Option<GpuTimes> {
+        let means = self.means()?;
+        let mut sorted = self.frame_ms.clone();
+        sorted.sort_by(f32::total_cmp);
+        Some(GpuTimes {
+            frame_p50_ms: percentile(&sorted, 0.5),
+            frame_p99_ms: percentile(&sorted, 0.99),
+            frame_max_ms: percentile(&sorted, 1.0),
+            ..means
+        })
+    }
+
+    /// [`Self::times`] but for the percentiles (0).
+    pub(crate) fn means(&self) -> Option<GpuTimes> {
         if self.frames == 0 {
             return None;
         }
         let mean = |s: f64| s * 1e3 / self.frames as f64;
-        let mut sorted = self.frame_ms.clone();
-        sorted.sort_by(f32::total_cmp);
         let shots = self.screenshot_frames;
         Some(GpuTimes {
             frames: self.frames,
             frame_ms: mean(self.sums[0]),
-            frame_p50_ms: percentile(&sorted, 0.5),
-            frame_p99_ms: percentile(&sorted, 0.99),
-            frame_max_ms: percentile(&sorted, 1.0),
+            frame_p50_ms: 0.0,
+            frame_p99_ms: 0.0,
+            frame_max_ms: 0.0,
             shadow_ms: if self.shadow_frames > 0 { self.sums[1] * 1e3 / self.shadow_frames as f64 } else { 0.0 },
             cascade_ms: self.cascade_sums.map(|s| if self.cascade_frames > 0 { s * 1e3 / self.cascade_frames as f64 } else { 0.0 }),
             mirror_ms: mean(self.sums[2]),
