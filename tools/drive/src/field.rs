@@ -4,10 +4,11 @@
 //! track to a place in a two-abreast pack, rows ahead and behind it. Each
 //! keeps the robot's attitude to the track (pitch, roll, ride height,
 //! wheels), so it sits on the surface and leans into the bends as the
-//! robot does. Rendering only: they are not simulated and nothing
-//! collides.
+//! robot does, and its wheels' contacts and speeds go with it (what they
+//! throw in the wet, `effects.rs`). Rendering only: they are not simulated
+//! and nothing collides.
 
-use crate::scene::Snapshot;
+use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Quat, Vec3};
 use apex_track::Track;
 
@@ -84,13 +85,15 @@ pub fn place(track: &Track, robot: &Snapshot, n: usize, hint: &mut Option<usize>
     let (base, frame_r) = frame(track, loc.s, loc.offset);
     let attitude = frame_r.conjugate() * robot.orientation;
     let lift = frame_r.inverse_rotate(robot.position - base);
-    let velocity = frame_r.inverse_rotate(robot.velocity);
     for (row, side) in slots(n) {
         let s = loc.s + f64::from(row) * ROW_GAP - if side < 0.0 { STAGGER } else { 0.0 };
         let half = track.stations()[track.station_index(s)].half_width;
         let offset = side * ABREAST.min(half - 1.0).max(0.0);
         let (p, q) = frame(track, s, offset);
-        out.push(Snapshot { position: p + q.rotate(lift), orientation: q * attitude, velocity: q.rotate(velocity), ..*robot });
+        // Robot's track frame to this car's.
+        let moved = |v: Vec3| q.rotate(frame_r.inverse_rotate(v));
+        let wheels = robot.wheels.map(|w| WheelState { contact: p + moved(w.contact - base), velocity: moved(w.velocity), ..w });
+        out.push(Snapshot { position: p + q.rotate(lift), orientation: q * attitude, velocity: moved(robot.velocity), wheels, ..*robot });
     }
 }
 
@@ -151,7 +154,17 @@ mod tests {
     fn the_field_sits_round_the_robot() {
         let t = track("brands_hatch_gp");
         let (base, q) = frame(&t, 900.0, 0.7);
-        let robot = Snapshot { position: base + q.rotate(Vec3::new(0.0, 0.0, 0.31)), orientation: q * Quat::from_axis_angle(Vec3::Y, -0.01), ..Snapshot::default() };
+        let mut robot = Snapshot {
+            position: base + q.rotate(Vec3::new(0.0, 0.0, 0.31)),
+            orientation: q * Quat::from_axis_angle(Vec3::Y, -0.01),
+            velocity: q.rotate(Vec3::new(40.0, 0.5, 0.0)),
+            ..Snapshot::default()
+        };
+        for (i, w) in robot.wheels.iter_mut().enumerate() {
+            let corner = Vec3::new(if i < 2 { 1.2 } else { -1.3 }, if i % 2 == 0 { 0.7 } else { -0.7 }, -0.31);
+            w.contact = robot.position + robot.orientation.rotate(corner);
+            w.velocity = robot.velocity;
+        }
         let (mut hint, mut field) = (None, Vec::new());
         place(&t, &robot, 24, &mut hint, &mut field);
         assert_eq!(field.len(), 23);
@@ -168,6 +181,14 @@ mod tests {
             // The robot's slight nose-down attitude, relative to the track.
             let pitch = (tq.conjugate() * car.orientation).rotate(Vec3::X).z;
             assert!((pitch - 0.01f64.sin()).abs() < 1e-4, "car {i}: pitch {pitch}");
+            // Its wheels with it, under its corners, moving as it does.
+            for (k, w) in car.wheels.iter().enumerate() {
+                let local = car.orientation.inverse_rotate(w.contact - car.position);
+                let want = robot.orientation.inverse_rotate(robot.wheels[k].contact - robot.position);
+                assert!((local - want).length() < 0.05, "car {i} wheel {k}: {local:?}, not {want:?}");
+                assert!((w.velocity - car.velocity).length() < 1e-9 && (car.velocity.length() - robot.velocity.length()).abs() < 1e-9);
+            }
+            assert!(car.velocity.dot(tq.rotate(Vec3::X)) > 39.0, "car {i} not moving along the track");
             for (j, other) in all.iter().enumerate() {
                 if j != i {
                     assert!((car.position - other.position).length() > 3.0, "cars {i} and {j} overlap");

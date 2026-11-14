@@ -3111,7 +3111,7 @@ mod app {
         let shape = CarShape::new(&venue.def);
         let car_started = Instant::now();
         let model = CarModel::new(&venue.def);
-        let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]]);
+        let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
         let mut car = CarMeshes::new(&mut renderer, model)?;
         // Rain lights on in the wet.
         car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
@@ -3217,7 +3217,6 @@ mod app {
                 marks.update(track, &snap.wheels, &mut new_marks);
                 renderer.add_decals(&new_marks);
             }
-            wheel_effects.update(venue.track.as_deref(), wetness, &snap);
             let now = Instant::now();
             if let Some(t) = last_frame.replace(now) {
                 shutter += 0.1 * ((now - t).as_secs_f64().clamp(1.0 / 480.0, 1.0 / 30.0) - shutter);
@@ -3297,6 +3296,9 @@ mod app {
                     car.instances_at(g, shutter, lod, false, &mut meshes);
                 }
             }
+            // What every car's wheels throw, the budget split by distance
+            // from this frame's camera.
+            wheel_effects.update(venue.track.as_deref(), wetness, std::iter::once(&snap).chain(&ghosts), camera.position, camera.orientation.rotate(Vec3::X));
             // The view: through the visor in the cockpit, riding with the car
             // unless a fixed camera took over.
             let view = pending_shot.map(|s| s.view);
@@ -3402,7 +3404,7 @@ mod app {
             );
         }
         if wheel_effects.peak() > 0 {
-            println!("particles: at most {} alive at once", wheel_effects.peak());
+            println!("particles: at most {} alive at once ({} cars; budget {:.0}: the player's {:.0}, the others' {:.0})", wheel_effects.peak(), field_cars, wheel_effects.budget().total(), wheel_effects.budget().own, wheel_effects.budget().others);
         }
         match renderer.auto_exposure() {
             Some(a) => match (a.mean_key(), a.range()) {

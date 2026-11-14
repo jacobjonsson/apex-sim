@@ -103,7 +103,9 @@ pub struct Particle {
 /// What to emit: `count` particles of `kind` from `position` [m] (spread
 /// over `scatter` [m] each way), moving at `velocity` [m/s] give or take
 /// `spread` [m/s] each way, `radius` [m] across at birth, never below
-/// `ground` (world z [m]).
+/// `ground` (world z [m]), `opacity` times as dense as its kind, growing
+/// `grow` times as fast and living `life` times as long (1, 1, 1: as the
+/// kind is; a few particles can stand in for many).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Emission {
     pub kind: ParticleKind,
@@ -113,6 +115,9 @@ pub struct Emission {
     pub spread: Vec3,
     pub radius: f64,
     pub ground: f64,
+    pub opacity: f64,
+    pub grow: f64,
+    pub life: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +128,9 @@ struct Live {
     life: f64,
     radius: f64,
     ground: f64,
+    /// Times the kind's opacity and growth.
+    opacity: f64,
+    grow: f64,
     kind: ParticleKind,
     seed: f32,
 }
@@ -183,7 +191,7 @@ impl ParticleSystem {
             let mut position = e.position + jitter(self, e.scatter);
             position.z = position.z.max(e.ground);
             let velocity = e.velocity + Vec3::new(self.signed() * e.spread.x, self.signed() * e.spread.y, self.signed() * e.spread.z);
-            let life = b.life * (0.7 + 0.6 * self.uniform());
+            let life = b.life * e.life * (0.7 + 0.6 * self.uniform());
             let p = Live {
                 position,
                 velocity,
@@ -191,6 +199,8 @@ impl ParticleSystem {
                 life,
                 radius: e.radius * (0.75 + 0.5 * self.uniform()),
                 ground: e.ground,
+                opacity: e.opacity,
+                grow: e.grow,
                 kind: e.kind,
                 seed: self.uniform() as f32,
             };
@@ -219,7 +229,7 @@ impl ParticleSystem {
             let speed = p.velocity.length();
             p.velocity = p.velocity * (1.0 / (1.0 + speed * dt / b.drag_length));
             p.position += p.velocity * dt;
-            p.radius += b.growth * dt;
+            p.radius += b.growth * p.grow * dt;
             if p.position.z < p.ground {
                 p.position.z = p.ground;
                 if b.dies_on_ground {
@@ -242,7 +252,7 @@ impl ParticleSystem {
             Particle {
                 position: p.position,
                 radius: p.radius as f32,
-                opacity: (b.opacity * fade(p.age / p.life)) as f32,
+                opacity: (b.opacity * p.opacity * fade(p.age / p.life)).min(1.0) as f32,
                 kind: p.kind,
                 seed: p.seed,
             }
@@ -262,7 +272,7 @@ mod tests {
     use super::*;
 
     fn emission(kind: ParticleKind, velocity: Vec3) -> Emission {
-        Emission { kind, position: Vec3::new(100.0, -50.0, 1.0), scatter: 0.0, velocity, spread: Vec3::ZERO, radius: 0.1, ground: 0.0 }
+        Emission { kind, position: Vec3::new(100.0, -50.0, 1.0), scatter: 0.0, velocity, spread: Vec3::ZERO, radius: 0.1, ground: 0.0, opacity: 1.0, grow: 1.0, life: 1.0 }
     }
 
     fn run(sys: &mut ParticleSystem, seconds: f64) {
@@ -332,6 +342,30 @@ mod tests {
 
     /// Each lives about its kind's life (0.7 .. 1.3 of it), fading in and
     /// out; the opacity drawn follows.
+    #[test]
+    fn a_particle_standing_in_for_more_is_denser_and_grows_faster() {
+        let e = emission(ParticleKind::Spray, Vec3::ZERO);
+        let mut one = ParticleSystem::new();
+        one.emit(&e, 1);
+        let mut more = ParticleSystem::new();
+        more.emit(&Emission { opacity: 2.0, grow: 1.5, ..e }, 1);
+        one.step(0.3);
+        more.step(0.3);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        one.particles(&mut a);
+        more.particles(&mut b);
+        assert!((b[0].opacity / a[0].opacity - 2.0).abs() < 1e-5);
+        let grown = |p: &Particle| f64::from(p.radius);
+        // Same seed, same birth radius: the growth differs by half.
+        assert!(((grown(&b[0]) - grown(&a[0])) - 0.5 * 0.3 * ParticleKind::Spray.behaviour().growth).abs() < 1e-5);
+        // Never more than opaque.
+        let mut solid = ParticleSystem::new();
+        solid.emit(&Emission { opacity: 100.0, ..e }, 1);
+        solid.step(0.05);
+        solid.particles(&mut a);
+        assert!(a[0].opacity <= 1.0);
+    }
+
     #[test]
     fn particles_live_their_life_and_fade() {
         let mut sys = ParticleSystem::new();
