@@ -259,6 +259,25 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
             }
         }
     }
+    // Each end rounded off to a point a little beyond it, half the bank's
+    // height (open, the bank showed hollow end on: APE-129).
+    for (first, out) in [(0u32, -dir), ((at.len() - 1) as u32 * k as u32, dir)] {
+        let s = if first == 0 { 0.0 } else { len };
+        let p = Vec3::new(g.from[0], g.from[1], 0.0) + dir * s;
+        let (top, half) = shape(s);
+        let tip = p + out * (0.6 * half);
+        let (z, _) = ground(h, tip.x, tip.y);
+        let apex = m.vertices.len() as u32;
+        push(&mut m, tip + Vec3::Z * (z - 0.5 + 0.45 * (top + 0.5)), (out + Vec3::Z * 0.5).try_normalize().unwrap_or(Vec3::Z), tone.map(|c| c * 0.85));
+        for j in first..first + k as u32 - 1 {
+            let (pa, pb, pc) = (vertex(&m, j), vertex(&m, j + 1), vertex(&m, apex));
+            if (pb - pa).cross(pc - pa).dot(out) >= 0.0 {
+                m.indices.extend([j, j + 1, apex]);
+            } else {
+                m.indices.extend([j, apex, j + 1]);
+            }
+        }
+    }
     let mid = Vec3::new(0.5 * (g.from[0] + g.to[0]), 0.5 * (g.from[1] + g.to[1]), 0.0);
     b.add(Look::Canopy, if fine { Range::LandNear } else { Range::LandFar }, mid, &m);
 }

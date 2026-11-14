@@ -963,13 +963,25 @@ float3 sun_through_leaves(float3 albedo, float3 wpos, float3 ng)
     return albedo * sun_light.rgb * (0.12 / PI) * through * t;
 }
 
+float4 shade_crown(float3 col, float roughness, float3 wpos, float3 ng, float3 p, float2 uv, out float3 cut);
+
 // Leaves: the colour varied in clumps (half a metre) and leaf by leaf, the
 // normal roughened by the same noise, and the sun shining through the
-// crown's far side (strongest looking towards the sun).
-float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm)
+// crown's far side (strongest looking towards the sun). The normal leans
+// towards the eye: the leaves at a crown's rim face every way, not the
+// grazing way its surface does (which mirrored the bright sky, white). A
+// tree's crown (a leaf length in `surface.w`) is leaves in its cards'
+// pattern instead (`shade_crown`).
+float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm, float2 uv)
 {
     float3 ng = normalize(nrm);
     float3 p = wpos + float3(camera.xy, camera.z);
+    [branch] if (surface.w > 0.0)
+    {
+        float3 cut;
+        return shade_crown(col, roughness, wpos, ng, p, uv, cut);
+    }
+    float3 v = -wpos / max(length(wpos), 1e-6);
     float fade = saturate(1.0 - length(wpos) / 400.0);
     // Past 400 m the noise has faded out: the far trees, woods and
     // hedgerows skip it (APE-101).
@@ -982,8 +994,9 @@ float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm)
         float leaf = noise3(p * 8.0 + 31.0);
         n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
         float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
-        ns = normalize(ng + bump * 0.9 * fade);
+        ns = ng + bump * 0.9 * fade;
     }
+    ns = normalize(ns + v * 0.6);
     float3 albedo = col * lerp(0.6, 1.35, n);
     float4 c = shade_detailed(albedo, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, lerp(0.75, 1.0, clump));
     c.rgb += sun_through_leaves(albedo, wpos, ng);
@@ -1079,26 +1092,103 @@ PSLeafIn vs_leaves_shadow(VSColoredIn i)
     return leaf_vertex(i, c - sun_dir.xyz * (1.5 * s), sun_dir.xyz);
 }
 
-// Smooth 2D value noise, 0..1.
-float noise2(float2 p)
+// Smooth 2D value noise, 0..1, and its gradient.
+float noise2(float2 p, out float2 grad)
 {
     float2 i = floor(p);
     float2 f = p - i;
-    f = f * f * (3.0 - 2.0 * f);
+    float2 u = f * f * (3.0 - 2.0 * f);
     uint2 c = uint2(int2(i) + 32768);
     float a = hash2(c).x;
     float b = hash2(c + uint2(1, 0)).x;
     float d = hash2(c + uint2(0, 1)).x;
     float e = hash2(c + uint2(1, 1)).x;
-    return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+    float k = a - b - d + e;
+    grad = 6.0 * f * (1.0 - f) * float2(b - a + k * u.y, d - a + k * u.x);
+    return a + (b - a) * u.x + (d - a) * u.y + k * u.x * u.y;
 }
 
 // How much of a card the leaves fill at `q` (card coordinates over its half
-// size, -1.4 .. 1.4), 0..1: dense in the middle, thinning to nothing past
-// its edge, broken into clumps by noise (the card's outline is never seen).
-float leaf_fill(float2 q, float seed, float density)
+// size, -1.4 .. 1.4), before clamping to 0..1, and its gradient: dense in
+// the middle, thinning to nothing past its edge, broken into clumps by
+// noise (the card's outline is never seen).
+float leaf_fill(float2 q, float seed, float density, out float2 grad)
 {
-    return saturate(density * (1.4 - 0.85 * dot(q, q)) + 0.9 * (noise2(q * 1.8 + seed * 61.0) - 0.5));
+    float2 gn;
+    float n = noise2(q * 1.8 + seed * 61.0, gn);
+    grad = -1.7 * density * q + 1.62 * gn;
+    return density * (1.4 - 0.85 * dot(q, q)) + 0.9 * (n - 0.5);
+}
+
+// The nearest leaf to `p` (in cells of a grid a leaf's length apart, one
+// leaf per cell, jittered and turned): its signed distance from the leaf's
+// edge [cells] (< 0 on it), and in `leaf` its hash (its shade and tilt). A
+// leaf is there as the card's clump is dense at its centre (`fill` at p
+// with gradient `grad` [1/cell], carried on to the centre: one look-up of
+// the noise rather than one per leaf), or always (`all`).
+float nearest_leaf(float2 p, bool needles, bool all, float fill, float2 grad, inout float2 leaf)
+{
+    float2 radii_base = needles ? float2(0.66, 0.2) : float2(0.62, 0.36);
+    float2 first = floor(p - 0.5);
+    float d = 1e3;
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        float2 cell = first + float2(k & 1, k >> 1);
+        uint2 ci = uint2(int2(cell) + 65536);
+        float2 h = hash2(ci);
+        float2 g = hash2(ci ^ 0x5bd1e995u);
+        float2 centre = cell + 0.25 + 0.5 * h;
+        if (!all && g.x > fill + dot(grad, centre - p))
+            continue;
+        // Needles hang either way of level; leaves face every way.
+        float a = needles ? (g.y - 0.5) * 1.4 + (h.x > 0.5 ? 0.0 : PI) : g.y * 2.0 * PI;
+        float2 r = p - centre;
+        float ca = cos(a);
+        float sa = sin(a);
+        r = float2(ca * r.x + sa * r.y, -sa * r.x + ca * r.y);
+        float2 radii = radii_base * (0.8 + 0.4 * h.x);
+        // A pointed ellipse: narrower towards its tips.
+        radii.y *= 1.0 - 0.5 * saturate(abs(r.x) / radii.x);
+        float e = (length(r / radii) - 1.0) * radii.y;
+        if (e < d)
+        {
+            d = e;
+            leaf = g;
+        }
+    }
+    return d;
+}
+
+// The nearest twig to `p` (in cells of a grid a twig's length apart), as
+// `nearest_leaf`: each cell's twig runs from a point jittered in it to the
+// point of one of the three cells above, so they join into a network
+// branching up the card, thinning towards its tip (a bare broadleaf in
+// winter, APE-129).
+float nearest_twig(float2 p, float fill, float2 grad, inout float2 leaf)
+{
+    float2 c0 = floor(p);
+    float d = 1e3;
+    // A twig crossing this cell starts in it, beside it or in the row below.
+    [unroll] for (int k = 0; k < 6; ++k)
+    {
+        float2 cell = c0 + float2(k % 3 - 1, k / 3 - 1);
+        uint2 ci = uint2(int2(cell) + 65536);
+        float2 h = hash2(ci);
+        float2 g = hash2(ci ^ 0x5bd1e995u);
+        float2 a = cell + 0.2 + 0.6 * h;
+        if (g.x > fill + dot(grad, a - p))
+            continue;
+        float2 up = cell + float2(floor(g.y * 3.0) - 1.0, 1.0);
+        float2 ab = up + 0.2 + 0.6 * hash2(uint2(int2(up) + 65536)) - a;
+        float t = saturate(dot(p - a, ab) / dot(ab, ab));
+        float e = length(p - a - ab * t) - lerp(0.05, 0.02, t);
+        if (e < d)
+        {
+            d = e;
+            leaf = g;
+        }
+    }
+    return d;
 }
 
 // The leaves on a card at `uv` [m] (half size `s` [m], `seed` 0..1): how
@@ -1107,55 +1197,90 @@ float leaf_fill(float2 q, float seed, float density)
 // apart, jittered and turned, there or not as the clump is dense at its
 // centre. Up close each leaf is cut with an anti-aliased edge; once a leaf
 // is under a pixel or so, the clump's mean cover takes over (leaves too
-// fine to draw would only sparkle).
+// fine to draw would only sparkle). Where the clump has thinned to nothing
+// within reach of any leaf (the card's corners) the search is skipped.
+// `surface.z`: 0 broad leaves, 1 needles, 2 bare twigs.
 float leaf_cover(float2 uv, float s, float seed, out float2 leaf)
 {
     float density = surface.y;
-    bool needles = surface.z > 0.5;
+    bool needles = surface.z > 0.5 && surface.z < 1.5;
+    bool twigs = surface.z > 1.5;
     float size = max(surface.w, 0.02);
-    float2 shift = seed * 131.0;
-    float2 p = uv / size + shift;
+    float2 p = uv / size + seed * 131.0;
     float fw = max(length(fwidth(p)), 1e-4);
     float far_weight = smoothstep(0.5, 1.6, fw);
-    float fill = leaf_fill(uv / s, seed, density);
+    float2 grad;
+    float fill = leaf_fill(uv / s, seed, density, grad);
+    // Per cell rather than per half size.
+    grad *= size / s;
     leaf = hash2(uint2(int2(floor(p)) + 65536));
     // The mean: a present leaf covers about half its cell, and leaves
-    // overlap in depth more than this card shows.
-    float mean = saturate(fill * 0.8);
+    // overlap in depth more than this card shows; twigs less.
+    float mean = saturate(saturate(fill) * (twigs ? 0.35 : 0.8));
     float sharp = 0.0;
-    [branch] if (far_weight < 1.0)
+    [branch] if (far_weight < 1.0 && fill + (twigs ? 2.4 : 1.8) * length(grad) > 0.0)
     {
-        float2 radii_base = needles ? float2(0.66, 0.2) : float2(0.62, 0.36);
-        float2 first = floor(p - 0.5);
-        float d = 1e3;
-        [unroll] for (int k = 0; k < 4; ++k)
-        {
-            float2 cell = first + float2(k & 1, k >> 1);
-            uint2 ci = uint2(int2(cell) + 65536);
-            float2 h = hash2(ci);
-            float2 g = hash2(ci ^ 0x5bd1e995u);
-            float2 centre = cell + 0.25 + 0.5 * h;
-            if (g.x > leaf_fill((centre - shift) * size / s, seed, density))
-                continue;
-            // Needles hang either way of level; leaves face every way.
-            float a = needles ? (g.y - 0.5) * 1.4 + (h.x > 0.5 ? 0.0 : PI) : g.y * 2.0 * PI;
-            float2 r = p - centre;
-            float ca = cos(a);
-            float sa = sin(a);
-            r = float2(ca * r.x + sa * r.y, -sa * r.x + ca * r.y);
-            float2 radii = radii_base * (0.8 + 0.4 * h.x);
-            // A pointed ellipse: narrower towards its tips.
-            radii.y *= 1.0 - 0.5 * saturate(abs(r.x) / radii.x);
-            float e = (length(r / radii) - 1.0) * radii.y;
-            if (e < d)
-            {
-                d = e;
-                leaf = g;
-            }
-        }
+        float d;
+        [branch] if (twigs)
+            d = nearest_twig(p, fill, grad, leaf);
+        else
+            d = nearest_leaf(p, needles, false, fill, grad, leaf);
         sharp = saturate(0.5 - d / fw);
     }
     return lerp(sharp, mean, far_weight);
+}
+
+// A tree's crown, its solid masses inside the leaf cards (`Detail::Foliage`
+// with `surface` = [rim cut 0 or 1, -, a leaf's length [m]]): leaves in the
+// cards' pattern, mapped on along the world axis the surface faces most
+// (where that changes, the seam wanders with the clumps rather than cutting
+// leaves in a line), each its own shade and tilt; between them the crown
+// further in, darker and in more shade. Seen through the gaps in the cards
+// it reads as more leaves, not a smooth mass (APE-129). Past ~100 m a leaf
+// is under a pixel: the mean, as the far lumps were. By vertex `uv`: x 1
+// the trunk and branches, plain; y 1 a conifer's, needles 0.8 of the
+// length. `cut`: how much of the pixel is leaf (1 for bark), and the
+// clumps' noise (`ps_crown` cuts the rest at the rim).
+float4 shade_crown(float3 col, float roughness, float3 wpos, float3 ng, float3 p, float2 uv, out float3 cut)
+{
+    bool bark = uv.x > 0.5;
+    bool needles = uv.y > 0.5;
+    float size = max(surface.w * (needles ? 0.8 : 1.0), 0.02);
+    float clump = noise3(p * 2.0);
+    // The facet's own normal: the vertex normals are bent towards the
+    // crown's centre, and mapped by them the leaves smeared down the
+    // lumps' steep sides.
+    float3 a = abs(cross(ddx(wpos), ddy(wpos)));
+    float ragged = (clump - 0.5) * 0.5 * max(a.x, max(a.y, a.z));
+    bool top = a.z + ragged > max(a.x, a.y);
+    bool side_x = a.x + ragged > a.y;
+    // Each axis's grid shifted, so where two meet their leaves do not line
+    // up.
+    float2 q = (top ? p.xy : (side_x ? p.yz + 17.0 * size : p.xz + 41.0 * size)) / size;
+    float fw = max(length(fwidth(q)), 1e-4);
+    float cover = 1.0;
+    cut = float3(cover, clump, 1.0);
+    [branch] if (bark)
+        return shade(col, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng);
+    float far_weight = smoothstep(0.5, 1.6, fw);
+    float2 leaf = float2(0.5, 0.5);
+    [branch] if (far_weight < 1.0)
+    {
+        float d = nearest_leaf(q, needles, true, 1.0, 0.0, leaf);
+        cover = lerp(saturate(0.5 - d / fw), 1.0, far_weight);
+        cut = float3(cover, clump, lerp(leaf.x, 1.0, far_weight));
+        leaf = lerp(leaf, float2(0.5, 0.5), far_weight);
+    }
+    float3 v = -wpos / max(length(wpos), 1e-6);
+    float3 tilt = float3(leaf.x, leaf.y, frac(leaf.x * 7.31 + leaf.y * 3.17)) - 0.5;
+    float3 ns = normalize(ng + tilt * (0.9 * cover) + v * 0.6);
+    float3 albedo = col * lerp(0.75, 1.2, frac(leaf.x * 3.7 + leaf.y * 1.3)) * lerp(0.85, 1.15, clump);
+    // The gaps: leaves further in, in the shade of those in front.
+    float gap = 1.0 - cover;
+    albedo *= 1.0 - 0.55 * gap;
+    float4 c = shade_detailed(albedo, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, (1.0 - 0.6 * gap) * lerp(0.75, 1.0, clump));
+    c.rgb += sun_through_leaves(albedo, wpos, ng);
+    return c;
 }
 
 // The pixel's samples a surface covering `cover` (0..1) of it fills: that
@@ -1203,6 +1328,27 @@ void ps_leaves_shadow(PSLeafIn i)
     float cover = leaf_cover(i.uv, i.card.x, i.card.y, leaf);
     float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
     clip(cover - dither - 1e-3);
+}
+
+// A crown's solid masses up close (`shade_crown`, rim cut set), drawn in
+// their own pipeline: towards their rim, where the eye looks past a mass's
+// edge (a band wandering with the clumps), the gaps between the leaves are
+// cut away as the cards' are, and the leaves thinned towards the edge, so
+// the outline against the sky is leaves rather than a smooth curve
+// (APE-129).
+float4 ps_crown(PSIn i, out uint coverage : SV_Coverage) : SV_Target
+{
+    float3 ng = normalize(i.nrm);
+    float3 cut;
+    float4 c = shade_crown(base.rgb * i.col, base.w, i.wpos, ng, i.wpos + float3(camera.xy, camera.z), i.uv, cut);
+    float3 v = -i.wpos / max(length(i.wpos), 1e-6);
+    float edge = 1.0 - abs(dot(ng, v)) + 0.3 * (cut.y - 0.5);
+    float rim = smoothstep(0.3, 0.4, edge);
+    float thin = 0.7 * smoothstep(0.4, 0.7, edge);
+    coverage = coverage_mask(max(cut.x * step(thin, cut.z), 1.0 - rim), i.pos.xy);
+    if (coverage == 0)
+        discard;
+    return c;
 }
 
 // Mirror glass: the mirror's image (drawn from the camera's reflection, so
@@ -1389,7 +1535,7 @@ float4 ps_lit(PSIn i) : SV_Target
     if (kind == DETAIL_BRUSHED || kind == DETAIL_TURNED)
         return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, i.wpos, i.nrm);
     if (kind == DETAIL_FOLIAGE)
-        return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
+        return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm, i.uv);
     if (kind != DETAIL_NONE)
         return shade_surface(kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
     return shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);

@@ -124,7 +124,12 @@ pub enum Detail {
     Terrain,
     /// Leaves: the vertex colour varied leaf by leaf (3D noise in world
     /// space), lit through as well as on (the sun shines through a crown's
-    /// far side).
+    /// far side). A tree's crown sets `detail_params` = [1 to cut its rim
+    /// to leaves (up close; drawn in a pipeline of its own), else 0; 0; a
+    /// leaf's length [m]]: shaded as leaves in the pattern of its
+    /// [`Detail::Leaves`] cards instead (what shows through their gaps),
+    /// as needles 0.8 as long where the vertex uv.y is 1 (a conifer),
+    /// plain where uv.x is 1 (trunk, branches).
     Foliage,
     /// Chain-link fence fabric: a diamond mesh of wire in the vertex uv
     /// (along, up [m]), drawn see-through after the opaque scene (its
@@ -171,8 +176,9 @@ pub enum Detail {
     /// map) and cut to a pattern of leaves in clumps, each sample of the
     /// pixel covered or not (the sky shows between the leaves; with MSAA
     /// the edges are smooth). `detail_params` = [how densely the leaves
-    /// fill the card, 0..1; the pattern, 0 broad leaves or 1 needles; a
-    /// leaf's length [m]]. Static meshes only.
+    /// fill the card, 0..1; the pattern, 0 broad leaves, 1 needles or 2
+    /// bare twigs (joined into a network up the card); a leaf's length
+    /// [m]]. Static meshes only.
     Leaves,
 }
 
@@ -262,6 +268,12 @@ impl Material {
     /// card, needles or broad leaves, each `leaf` [m] long.
     pub const fn leaves(density: f32, needles: bool, leaf: f32) -> Self {
         Self { detail: Detail::Leaves, detail_params: [density, if needles { 1.0 } else { 0.0 }, leaf], ..Self::glossy([1.0; 3], 0.9) }
+    }
+
+    /// Cards of bare twigs (see [`Detail::Leaves`]) filling `density` of a
+    /// card, each `twig` [m] long.
+    pub const fn twigs(density: f32, twig: f32) -> Self {
+        Self { detail: Detail::Leaves, detail_params: [density, 2.0, twig], ..Self::glossy([1.0; 3], 0.9) }
     }
 }
 

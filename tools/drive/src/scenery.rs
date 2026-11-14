@@ -38,6 +38,10 @@ const TREE_FAR: f64 = 700.0;
 /// A leaf's and a needle cluster's length on the cards [m].
 const LEAF: f32 = 0.2;
 const NEEDLE: f32 = 0.16;
+/// A twig's length on a bare broadleaf's cards [m], and how few leaves
+/// ([`Season::leaf`]) leave a broadleaf bare: its crown its limbs and twigs.
+const TWIG: f32 = 0.2;
+const BARE: f64 = 0.3;
 /// Tyre walls as stacks up to this far, a plain band beyond [m].
 const TYRE_NEAR: f64 = 260.0;
 
@@ -49,8 +53,13 @@ pub(crate) enum Look {
     Matte,
     /// Galvanised steel: guard rails, posts, the gantry's frame.
     Steel,
-    /// Leaves: the solid cores of the crowns, and the far trees.
+    /// The trees: the solid masses of the crowns (inside the cards, up
+    /// close), shaded as leaves in the cards' pattern (APE-129), the
+    /// conifers' as needles, and the trunks and branches (each marked by
+    /// its uv: [`needles`], [`bark`]). Up close (`Crown`) their rims are
+    /// cut to leaves.
     Foliage,
+    Crown,
     /// Leaf cards round the crowns (see-through between the leaves).
     Leaves,
     /// The conifers' cards: needles.
@@ -71,8 +80,11 @@ impl Look {
         match self {
             Look::Matte => Material::glossy([1.0; 3], 0.85),
             Look::Steel => Material::metal([0.56, 0.57, 0.58], 0.45),
-            Look::Foliage => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
-            // Bare in winter: the twigs fill a card thinly.
+            Look::Foliage => Material { detail_params: [0.0, 0.0, LEAF], ..Look::Canopy.material(season) },
+            Look::Crown => Material { detail_params: [1.0, 0.0, LEAF], ..Look::Canopy.material(season) },
+            // Bare in winter: twigs, joined up (APE-129); thinning leaves
+            // either side of it.
+            Look::Leaves if season.leaf() < BARE => Material::twigs(1.0, TWIG),
             Look::Leaves => Material::leaves((0.45 + 0.5 * season.leaf()) as f32, false, LEAF),
             Look::Needles => Material::leaves(0.95, true, NEEDLE),
             Look::Fence => Material::metal([0.5, 0.52, 0.54], 0.45).with_detail(Detail::Fence),
@@ -263,8 +275,23 @@ impl SceneryMeshes {
         for board in &scenery.brake_boards {
             add_brake_board(&mut b, board);
         }
-        for tree in &scenery.trees {
-            add_tree(&mut b, tree, season);
+        // The trees nearest the track first, each one's cards on its track
+        // side first: the eye is on the track, so a patch's cards are
+        // drawn roughly front to back and the depth test spares many of
+        // those behind (APE-129).
+        let st = track.stations();
+        let mut trees: Vec<(&Tree, f64, Vec3)> = scenery
+            .trees
+            .iter()
+            .map(|t| {
+                let to = st[track.locate(t.base, None).index].centre - t.base;
+                let flat = Vec3::new(to.x, to.y, 0.0);
+                (t, flat.length(), flat.try_normalize().unwrap_or(Vec3::X))
+            })
+            .collect();
+        trees.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (tree, _, toward) in trees {
+            add_tree(&mut b, tree, season, toward);
         }
         let mut statics = b.into_static();
         statics.extend(crate::horizon::far_land(&horizon, season));
@@ -1263,61 +1290,146 @@ pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f6
 const TWIGS: [f32; 3] = [0.05, 0.043, 0.036];
 const BARK: [f32; 3] = [0.05, 0.042, 0.035];
 
-fn add_tree(b: &mut Batches, t: &Tree, season: Season) {
+fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     let crown = Crown::of(t);
     let species = crown.species;
     let (color, density) = foliage_tone(t, species, season);
     let base = t.base;
     let leaves = if species.conifer() { Look::Needles } else { Look::Leaves };
-    let trunk = |top: f64, segments: usize| tube(base - Vec3::Z * 0.3, base + Vec3::Z * top, crown.trunk_radius, segments).with_color(BARK);
+    let leafy = |m: Mesh| if species.conifer() { needles(m) } else { m };
+    let trunk = |top: f64, segments: usize| bark(tube(base - Vec3::Z * 0.3, base + Vec3::Z * top, crown.trunk_radius, segments));
     // The core is leaves too, seen deeper in: a little darker.
     let core_color = color.map(|c| c * 0.8);
     if species == Species::Spruce {
-        // Near: the trunk, the cones a little inside the needles, cards on
-        // them; mid: one cone and a few big cards; far: a coarse cone.
+        // Near: the trunk, the cones well inside the needles (APE-129: at
+        // 0.78 of the cards' radius they filled the shell, a smooth cone
+        // under a thin coat), cards on them; mid: one cone and a few big
+        // cards; far: a coarse cone.
         let lobe = crown.lobes[0];
         let mut near = trunk(crown.trunk_top, 6);
         for l in &crown.lobes {
-            let cone = lathe(&[[0.0, 0.0], [l.radii.x * 0.78, 0.0], [0.0, l.radii.z * 0.97]], 8, false);
-            near.append(&cone.with_color(core_color).transformed(Quat::from_axis_angle(Vec3::Z, rand(t.seed, 5) * TAU), base + l.centre));
+            let cone = lathe(&[[0.0, 0.0], [l.radii.x * 0.6, 0.0], [0.0, l.radii.z * 0.92]], 8, false);
+            near.append(&leafy(cone.with_color(core_color).transformed(Quat::from_axis_angle(Vec3::Z, rand(t.seed, 5) * TAU), base + l.centre)));
         }
-        b.add(Look::Foliage, Range::Near, base, &near);
+        b.add(Look::Crown, Range::Near, base, &near);
         let n = (2.2 * lobe.radii.z).clamp(16.0, 48.0) as usize;
-        b.add(leaves, Range::Near, base, &leaf_cards(&crown, base, t.seed, Cards { count: n, half: (0.32 * lobe.radii.x).clamp(0.45, 1.3), out: 1.0, upper: false }, color));
-        let one = lathe(&[[0.0, 0.0], [lobe.radii.x * 0.8, 0.0], [0.0, lobe.radii.z]], 6, false).with_color(core_color).transformed(Quat::IDENTITY, base + lobe.centre);
+        b.add(leaves, Range::Near, base, &front_first(leaf_cards(&crown, base, t.seed, Cards { count: n, half: (0.32 * lobe.radii.x).clamp(0.45, 1.3), out: 1.0, upper: false }, color), toward));
+        let one = leafy(lathe(&[[0.0, 0.0], [lobe.radii.x * 0.8, 0.0], [0.0, lobe.radii.z]], 6, false).with_color(core_color).transformed(Quat::IDENTITY, base + lobe.centre));
         b.add(Look::Foliage, Range::Mid, base, &one);
         b.add(leaves, Range::Mid, base, &leaf_cards(&crown, base, t.seed ^ 0x55, Cards { count: 4, half: (0.35 * lobe.radii.x).clamp(0.6, 1.8), out: 1.0, upper: false }, color));
-        let far = lathe(&[[0.0, 0.0], [lobe.radii.x * 0.9, 0.0], [0.0, lobe.radii.z]], 4, false).with_color(color.map(|c| c * 0.8)).transformed(Quat::IDENTITY, base + lobe.centre);
+        let far = leafy(lathe(&[[0.0, 0.0], [lobe.radii.x * 0.9, 0.0], [0.0, lobe.radii.z]], 4, false).with_color(color.map(|c| c * 0.8)).transformed(Quat::IDENTITY, base + lobe.centre));
         b.add(Look::Foliage, Range::Far, base, &far);
         return;
     }
     // Broadleaves and pines: near, the trunk and branches, a solid core of
-    // the lobes shrunk inside cards of leaves (bare in winter: a thin core
-    // of twigs, few cards); mid, one lump and a few big cards; far, the
-    // lump.
+    // the lobes shrunk inside cards of leaves; mid, one lump and a few big
+    // cards; far, the lump. Bare in winter (APE-129): no core, the limbs
+    // out into the crown and cards of twigs through it, the sky between.
     let hull = crown.hull;
+    let bare = !species.conifer() && season.leaf() < BARE;
     let core = 0.55 + 0.17 * density;
     let mut near = trunk(crown.trunk_top, 7);
-    for (k, l) in crown.lobes.iter().enumerate().take(4) {
-        let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * k as f64 / 4.0);
-        let to = base + l.centre;
-        if (to - from).length() > 1.0 {
-            near.append(&tube(from, to, crown.trunk_radius * 0.45, 5).with_color(BARK));
+    if bare {
+        near.append(&limbs(&crown, base, t.seed));
+    } else {
+        for (k, l) in crown.lobes.iter().enumerate().take(4) {
+            let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * k as f64 / 4.0);
+            let to = base + l.centre;
+            if (to - from).length() > 1.0 {
+                near.append(&bark(tube(from, to, crown.trunk_radius * 0.45, 5)));
+            }
+        }
+        for (k, l) in crown.lobes.iter().enumerate() {
+            near.append(&leafy(lump(8, base + l.centre, l.radii * core, 0.12, t.seed.wrapping_add(k as u32), (base + hull.centre, 0.15), core_color)));
         }
     }
-    for (k, l) in crown.lobes.iter().enumerate() {
-        near.append(&lump(8, base + l.centre, l.radii * core, 0.12, t.seed.wrapping_add(k as u32), (base + hull.centre, 0.5), core_color));
-    }
-    b.add(Look::Foliage, Range::Near, base, &near);
+    b.add(Look::Crown, Range::Near, base, &near);
     let mean_lobe = crown.lobes.iter().map(|l| 0.5 * (l.radii.x + l.radii.z)).sum::<f64>() / crown.lobes.len() as f64;
-    let n = (8.0 * crown.lobes.len() as f64 * density).clamp(14.0, 48.0) as usize;
-    b.add(leaves, Range::Near, base, &leaf_cards(&crown, base, t.seed, Cards { count: n, half: (0.4 * mean_lobe).clamp(0.5, 1.6), out: 0.8, upper: false }, color));
-    let mut mid = lump(7, base + hull.centre, hull.radii * (core + 0.05), 0.1, t.seed, (base + hull.centre, 0.3), core_color);
+    let cards = if bare {
+        // Through the crown, not on it: nothing solid fills it.
+        Cards { count: (5.0 * crown.lobes.len() as f64).clamp(14.0, 36.0) as usize, half: (0.5 * mean_lobe).clamp(0.6, 2.0), out: 0.55, upper: false }
+    } else {
+        Cards { count: (8.0 * crown.lobes.len() as f64 * density).clamp(14.0, 48.0) as usize, half: (0.4 * mean_lobe).clamp(0.5, 1.6), out: 0.8, upper: false }
+    };
+    b.add(leaves, Range::Near, base, &front_first(leaf_cards(&crown, base, t.seed, cards, color), toward));
+    // Bare, a small lump (the limbs together) in a haze of twig cards.
+    let mid_core = if bare { 0.45 } else { core + 0.05 };
+    let mut mid = leafy(lump(7, base + hull.centre, hull.radii * mid_core, 0.1, t.seed, (base + hull.centre, 0.3), core_color));
     mid.append(&trunk(hull.centre.z - 0.4 * hull.radii.z, 4));
     b.add(Look::Foliage, Range::Mid, base, &mid);
     let whole = Crown { lobes: vec![Lobe { centre: hull.centre, radii: hull.radii * 0.9 }], ..crown.clone() };
-    b.add(leaves, Range::Mid, base, &leaf_cards(&whole, base, t.seed, Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true }, color));
-    b.add(Look::Foliage, Range::Far, base, &lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8)));
+    let cards = if bare {
+        Cards { count: 6, half: (0.4 * hull.radii.x).clamp(0.8, 2.5), out: 0.6, upper: false }
+    } else {
+        Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true }
+    };
+    b.add(leaves, Range::Mid, base, &leaf_cards(&whole, base, t.seed, cards, color));
+    b.add(Look::Foliage, Range::Far, base, &leafy(lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8))));
+}
+
+/// A bare crown's limbs (from the trunk's top): a bough out to each lobe,
+/// and from its end a few branches on towards the lobe's surface, more up
+/// than down, each thinner.
+fn limbs(crown: &Crown, base: Vec3, seed: u32) -> Mesh {
+    let mut m = Mesh::new();
+    let hull = crown.hull;
+    let r0 = crown.trunk_radius;
+    for (k, l) in crown.lobes.iter().enumerate() {
+        let k = k as u32;
+        let r = |salt: u32| rand(seed, 400 + 16 * k + salt);
+        let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * r(0));
+        // The bough ends part way out into its lobe.
+        let to = base + l.centre + Vec3::new(r(1) - 0.5, r(2) - 0.5, 0.3) * l.radii.x * 0.5;
+        if (to - from).length() > 0.5 {
+            m.append(&bark(tube(from, to, r0 * 0.35, 5)));
+        }
+        for j in 0..4u32 {
+            let a = TAU * (f64::from(j) / 4.0 + 0.25 * r(3 + j));
+            let up = 0.2 + 0.7 * r(7 + j);
+            let d = Vec3::new(a.cos() * (1.0 - up * up).sqrt(), a.sin() * (1.0 - up * up).sqrt(), up);
+            let tip = base + l.centre + Vec3::new(d.x * l.radii.x, d.y * l.radii.y, d.z * l.radii.z) * (0.8 + 0.15 * r(11 + j));
+            m.append(&bark(tube(to, tip, r0 * 0.12, 4)));
+        }
+    }
+    m
+}
+
+/// Leaf cards (four vertices, two triangles each) reordered so those
+/// furthest `toward` (horizontal, unit) come first.
+fn front_first(m: Mesh, toward: Vec3) -> Mesh {
+    let quads = m.vertices.len() / 4;
+    let ahead = |q: usize| {
+        let p = m.vertices[4 * q].position;
+        -(f64::from(p[0]) * toward.x + f64::from(p[1]) * toward.y)
+    };
+    let mut order: Vec<usize> = (0..quads).collect();
+    order.sort_by(|&a, &b| ahead(a).total_cmp(&ahead(b)));
+    let mut out = Mesh::new();
+    for q in order {
+        let first = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&m.vertices[4 * q..4 * q + 4]);
+        out.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+    }
+    out
+}
+
+/// A conifer's crown: its uv marks it needles for the foliage it is
+/// batched with (`Detail::Foliage` maps needles on it, not leaves).
+fn needles(mut m: Mesh) -> Mesh {
+    for v in &mut m.vertices {
+        v.uv = [0.0, 1.0];
+    }
+    m
+}
+
+/// A tree's trunk or branch: bark coloured, its uv marking it bark for the
+/// foliage it is batched with (`Detail::Foliage` shades it plain).
+fn bark(m: Mesh) -> Mesh {
+    let mut m = m.with_color(BARK);
+    for v in &mut m.vertices {
+        v.uv = [1.0, 0.0];
+    }
+    m
 }
 
 #[cfg(test)]
@@ -1361,7 +1473,13 @@ mod tests {
         let mut patches: HashMap<(u64, u64, String), Vec<[f64; 2]>> = HashMap::new();
         // Meshes drawn at every distance are not levels of anything.
         for m in built.statics.iter().filter(|m| m.draw_range != [0.0, f64::INFINITY]) {
-            let key = (m.origin.x.to_bits(), m.origin.y.to_bits(), format!("{:?}", m.material));
+            // A crown up close is the same foliage as further out, only
+            // its rim cut to leaves.
+            let mut material = m.material;
+            if material.detail == Detail::Foliage {
+                material.detail_params[0] = 0.0;
+            }
+            let key = (m.origin.x.to_bits(), m.origin.y.to_bits(), format!("{material:?}"));
             patches.entry(key).or_default().push(m.draw_range);
         }
         let mut layered = 0;

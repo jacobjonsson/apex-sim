@@ -646,6 +646,8 @@ struct ScenePipelines {
     meshes: ID3D12PipelineState,
     /// Leaf cards, after the meshes (whose depth hides most of them).
     leaves: ID3D12PipelineState,
+    /// The crowns' solid masses up close, their rims cut to leaves.
+    crowns: ID3D12PipelineState,
     /// See-through fence fabric, after the opaque scene.
     fence: ID3D12PipelineState,
     sky: ID3D12PipelineState,
@@ -980,6 +982,7 @@ impl Renderer {
                     ground: pso(vs, ps_ground, &layout, opaque)?,
                     meshes: pso(vs_colored, ps_lit, &input_layout(true), opaque)?,
                     leaves: pso(shader("vs_leaves")?, shader("ps_leaves")?, &input_layout(true), Pso { cull: false, ..opaque })?,
+                    crowns: pso(vs_colored, shader("ps_crown")?, &input_layout(true), opaque)?,
                     fence: pso(vs_colored, ps_fence, &input_layout(true), blended)?,
                     sky: pso(fullscreen, ps_sky, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?,
                     decals: pso(vs_decal, ps_decal, &decal_layout(), blended)?,
@@ -2705,12 +2708,18 @@ impl Renderer {
                 // own).
                 let planes = frustum_planes(&view_proj);
                 let seen = |centre: Vec3, radius: f64| sphere_in_frustum(&planes, centre - cam.position, radius);
-                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves)).map(|s| (s.0, s.1, s.2, s.3));
-                let visible: Vec<(&GpuMesh, ObjectConstants)> =
-                    instances.iter().copied().chain(opaque).filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
-                if !visible.is_empty() {
-                    list.SetPipelineState(&psos.meshes);
-                    draw_meshes(&visible, view_proj);
+                // The cars; the crowns up close, their rims cut to leaves
+                // in their own pipeline (APE-129); the rest of the scenery.
+                let crown = |s: &&(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)| s.5 == Detail::Foliage && s.1.surface[1] > 0.5;
+                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves) && !crown(s)).map(|s| (s.0, s.1, s.2, s.3));
+                let crowns: Vec<(&GpuMesh, ObjectConstants)> = statics.iter().filter(|s| crown(s) && seen(s.2, s.3)).map(|s| (s.0, s.1)).collect();
+                let cars: Vec<(&GpuMesh, ObjectConstants)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
+                let rest: Vec<(&GpuMesh, ObjectConstants)> = opaque.filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
+                for (meshes, pso) in [(&cars, &psos.meshes), (&crowns, &psos.crowns), (&rest, &psos.meshes)] {
+                    if !meshes.is_empty() {
+                        list.SetPipelineState(pso);
+                        draw_meshes(meshes, view_proj);
+                    }
                 }
                 // Leaf cards after what is solid (the crowns' cores hide
                 // most of them), nearest first, so the depth test spares
@@ -3393,7 +3402,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 29] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 30] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -3407,6 +3416,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 29] = [
     (c"ps_leaves", c"ps_5_1"),
     (c"ps_leaves_shadow", c"ps_5_1"),
     (c"vs_visor_drop", c"vs_5_1"),
+    (c"ps_crown", c"ps_5_1"),
     (c"ps_lit", c"ps_5_1"),
     (c"ps_ground", c"ps_5_1"),
     (c"ps_fence", c"ps_5_1"),
