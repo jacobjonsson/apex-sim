@@ -618,18 +618,18 @@ const TEST_TRACKS: usize = 20;
 const TEST_CARS: usize = 8;
 
 /// The library made long: its tracks repeated to `TEST_TRACKS`, its cars
-/// to `TEST_CARS`, each repeat numbered ("(2)", "(3)" ...). A repeat is
+/// to `TEST_CARS`, each repeat numbered (#2, #3 ...). A repeat is
 /// the same track or car (same id or file), so it builds as it would.
 fn test_library(tracks: &mut Vec<crate::menu::TrackInfo>, cars: &mut Vec<crate::menu::CarInfo>) {
     let (t, c) = (tracks.len(), cars.len());
     for i in t..TEST_TRACKS {
         let mut copy = tracks[i % t].clone();
-        copy.layout = format!("{} ({})", copy.layout, i / t + 1);
+        copy.layout = format!("{} #{}", copy.layout, i / t + 1);
         tracks.push(copy);
     }
     for i in c..TEST_CARS {
         let mut copy = cars[i % c].clone();
-        copy.name = format!("{} ({})", copy.name, i / c + 1);
+        copy.name = format!("{} #{}", copy.name, i / c + 1);
         cars.push(copy);
     }
 }

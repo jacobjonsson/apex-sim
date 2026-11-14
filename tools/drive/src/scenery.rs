@@ -403,7 +403,10 @@ impl SceneryMeshes {
         }
         // A conifer up close (APE-134): a spruce if there is one, else a
         // pine, nearest and tallest with nothing in the way, its crown's
-        // upper part filling the frame (the cone, the needles on it).
+        // upper part filling the frame (the cone, the needles on it). Of
+        // those, the one with the most of its frame clear (APE-138): lines
+        // through the frame's edges and corners to a little beyond the
+        // tree, so no neighbour's crown stands at the sides.
         let conifer = self.scenery.trees.iter().enumerate().filter_map(|(k, t)| {
             if !t.conifer || t.height < 8.0 {
                 return None;
@@ -413,14 +416,28 @@ impl SceneryMeshes {
             let from = s.centre + Vec3::Z * 1.2;
             let d = (t.base - s.centre).length();
             let at = t.base + Vec3::Z * (0.72 * t.height);
-            let spruce = Species::of(t) == Species::Spruce;
-            ((12.0..40.0).contains(&d) && self.clear_view(from, at, k)).then_some((t, from, at, (t.height / d) + if spruce { 10.0 } else { 0.0 }))
-        });
-        if let Some((t, from, at, _)) = conifer.max_by(|a, b| a.3.total_cmp(&b.3)) {
+            if !(12.0..40.0).contains(&d) || !self.clear_view(from, at, k) {
+                return None;
+            }
             let mut c = look(from, at);
             // From 0.4 of the height to over the top.
             let angle = |z: f64| (z - from.z).atan2((t.base.x - from.x).hypot(t.base.y - from.y));
             c.vertical_fov = (1.15 * (angle(t.base.z + 1.05 * t.height) - angle(t.base.z + 0.4 * t.height))).clamp(0.2 * fov, 0.8 * fov);
+            let (ahead, left, up) = (c.orientation.rotate(Vec3::X), c.orientation.rotate(Vec3::Y), c.orientation.rotate(Vec3::Z));
+            let tv = (0.5 * c.vertical_fov).tan();
+            let th = tv * 16.0 / 9.0;
+            let reach = 1.25 * (at - from).length();
+            let clear = [-0.9, -0.45, 0.45, 0.9]
+                .iter()
+                .flat_map(|&x| [-0.8, 0.0, 0.8].map(move |y| (x, y)))
+                .chain([(0.0, -0.8), (0.0, 0.8)])
+                .filter(|&(x, y)| self.clear_view(from, from + (ahead + left * (x * th) + up * (y * tv)) * reach, k))
+                .count();
+            let spruce = Species::of(t) == Species::Spruce;
+            Some((c, (spruce, clear, t.height / d)))
+        });
+        let best = conifer.max_by(|a, b| (a.1.0, a.1.1).cmp(&(b.1.0, b.1.1)).then(a.1.2.total_cmp(&b.1.2)));
+        if let Some((c, _)) = best {
             out.push(("preview_scenery_conifer.png", c));
         }
         // Out over the far land from the part of the lap nearest the edge of
@@ -1353,15 +1370,13 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     // The core is leaves too, seen deeper in: a little darker.
     let core_color = color.map(|c| c * 0.8);
     if species == Species::Spruce {
-        // Near: the trunk, the cones well inside the needles (APE-129: at
-        // 0.78 of the cards' radius they filled the shell, a smooth cone
-        // under a thin coat), cards on them; mid: one cone and a few big
-        // cards; far: a coarse cone.
+        // Near: the trunk, the tiered cores inside the needles, cards on
+        // them; mid: one cone and a few big cards; far: a coarse cone.
         let lobe = crown.lobes[0];
         let mut near = trunk(crown.trunk_top, 6);
         for l in &crown.lobes {
-            let cone = lathe(&[[0.0, 0.0], [l.radii.x * 0.6, 0.0], [0.0, l.radii.z * 0.92]], 8, false);
-            near.append(&leafy(cone.with_color(core_color).transformed(Quat::from_axis_angle(Vec3::Z, rand(t.seed, 5) * TAU), base + l.centre)));
+            let core = spruce_core(l.radii.x, l.radii.z).with_color(core_color);
+            near.append(&leafy(core.transformed(Quat::from_axis_angle(Vec3::Z, rand(t.seed, 5) * TAU), base + l.centre)));
         }
         b.add(Look::Crown, Range::Near, base, &near);
         let n = (2.2 * lobe.radii.z).clamp(16.0, 48.0) as usize;
@@ -1417,14 +1432,42 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Foliage, Range::Far, base, &leafy(lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8))));
 }
 
+/// A spruce's solid core up close (APE-138), inside a cone of needle cards
+/// `radius` wide at its foot and `height` tall: a cone out to 0.75 of the
+/// cards' radius all the way up (APE-129 had 0.6 at the foot, less higher
+/// up, and it hardly showed), its underside a shallow cone (no flat disc
+/// under an upper tier). Its sides lit as facing out and a little down,
+/// as the needles hang on a spruce's drooping branches, not up the cone's
+/// slope: the crown's shading cuts a mass to needles where it faces away
+/// from the eye (its rim, `ps_crown`), and from under the crown, looking
+/// up it from the track, a slope facing up was all rim and the core all
+/// but vanished. Open at the tip (a ring, not a point whose normal, up,
+/// would turn the whole side's). 10 sides, 30 triangles.
+fn spruce_core(radius: f64, height: f64) -> Mesh {
+    const REACH: f64 = 0.75;
+    const DOWN: f64 = 0.25;
+    let at = |z: f64| [REACH * radius * (1.0 - z), z * height];
+    let mut m = lathe(&[[0.0, 0.0], at(0.1), at(0.92)], 10, false);
+    for v in &mut m.vertices {
+        let out = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), 0.0);
+        if v.normal[2] > 0.0 && out.length() > 1e-6 {
+            v.normal = f32x3(out * (DOWN.cos() / out.length()) - Vec3::Z * DOWN.sin());
+        }
+    }
+    m
+}
+
 /// A bare crown's limbs (APE-134), three levels of them, each tapering to
 /// a point and bent: from the trunk's top a bough out through each lobe
 /// (rising, then arching), from along it branches out to the lobe's
-/// surface, more up than down, and from along each of those a couple of
-/// twigs on out of it. The trunk with them, tapering on up into the crown
-/// instead of stopping blunt where the boughs leave it: beeches and ashes
-/// carry it up near the top, an oak a short way. About as many triangles
-/// as the straight, blunt tubes they replace (APE-129).
+/// surface, more up than down, and from along each of those three twigs
+/// on out of it, either side by turns, about half the branch's length
+/// (APE-138: two of a third, they hardly showed; the branches three
+/// sided to pay for the third). The trunk with them,
+/// tapering on up into the crown instead of stopping blunt where the
+/// boughs leave it: beeches and ashes carry it up near the top, an oak a
+/// short way. About as many triangles as the straight, blunt tubes they
+/// replace (APE-129).
 fn limbs(crown: &Crown, base: Vec3, seed: u32) -> Mesh {
     let mut m = Mesh::new();
     let hull = crown.hull;
@@ -1470,20 +1513,20 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32) -> Mesh {
             }
             // Sagging under their weight, the tips turned up again.
             let kink = root + span * 0.5 - Vec3::Z * (sl * 0.1 * r(18 + j)) + Vec3::Z.cross(span).try_normalize().unwrap_or(Vec3::X) * (sl * 0.15 * (r(21 + j) - 0.5));
-            let rr = rb * (1.0 - 0.85 * t) * 0.7;
-            m.append(&limb(&[root, kink, tip], rr, 0.85, 4));
-            for i in 0..2u32 {
+            let rr = rb * (1.0 - 0.85 * t) * 0.85;
+            m.append(&limb(&[root, kink, tip], rr, 0.85, 3));
+            for i in 0..3u32 {
                 // Twigs off the branch, splaying out of it and up.
-                let along = 0.35 + 0.3 * f64::from(i) + 0.1 * r(24 + i);
+                let along = 0.3 + 0.2 * f64::from(i) + 0.08 * r(24 + i);
                 let (p, dir) = if along < 0.5 {
                     (root + (kink - root) * (2.0 * along), kink - root)
                 } else {
                     (kink + (tip - kink) * (2.0 * along - 1.0), tip - kink)
                 };
                 let dir = dir.try_normalize().unwrap_or(Vec3::Z);
-                let out = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X) * if i == 0 { 1.0 } else { -1.0 };
-                let twig = (dir + out * 0.8 + Vec3::Z * 0.4).try_normalize().unwrap_or(Vec3::Z) * (sl * (0.3 + 0.15 * r(26 + i)));
-                m.append(&limb(&[p, p + twig], rr * (1.0 - 0.7 * along) * 0.7, 0.85, 3));
+                let out = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X) * if i % 2 == 0 { 1.0 } else { -1.0 };
+                let twig = (dir + out * 0.8 + Vec3::Z * 0.4).try_normalize().unwrap_or(Vec3::Z) * (sl * (0.45 + 0.2 * r(27 + i)));
+                m.append(&limb(&[p, p + twig], rr * (1.0 - 0.85 * along) * 0.9, 0.85, 3));
             }
         }
     }
@@ -1771,6 +1814,39 @@ mod tests {
                 assert!(Vec3::new(q.x / h.radii.x, q.y / h.radii.y, q.z / h.radii.z).length() < 1.6, "{q:?} outside {h:?}");
             }
         }
+    }
+
+    /// A spruce's core (APE-138): 30 triangles, out to 0.75 of the cards'
+    /// cone and no further, and from under the crown (12 m out, a metre
+    /// below its foot, looking up at 0.4 .. 0.9 of its height) the side
+    /// facing the eye faces it well enough that the crown's shading keeps
+    /// it solid (its rim cut starts at 0.7), where a plain cone's did not.
+    #[test]
+    fn a_spruce_core_stays_solid_from_under_the_crown() {
+        let (radius, height) = (2.4, 16.0);
+        let m = spruce_core(radius, height);
+        assert_eq!(m.indices.len() / 3, 30);
+        for v in &m.vertices {
+            let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+            assert!(p.x.hypot(p.y) <= 0.75 * radius * (1.0 - p.z / height) + 1e-3 && p.z >= -1e-6 && p.z < height, "{p:?}");
+        }
+        let eye = Vec3::new(12.0, 0.0, -1.0);
+        let facing = |m: &Mesh| {
+            // The side's normal nearest the eye (the bottom's faces down),
+            // against the way to the eye from 0.4 .. 0.9 of the height.
+            let side = m.vertices.iter().filter(|v| v.position[0] > 0.0 && v.position[1].abs() < 1e-3).max_by(|a, b| a.normal[2].total_cmp(&b.normal[2])).unwrap();
+            let n = Vec3::new(f64::from(side.normal[0]), f64::from(side.normal[1]), f64::from(side.normal[2]));
+            (4..=9)
+                .map(|k| {
+                    let z = 0.1 * f64::from(k) * height;
+                    let p = Vec3::new(0.75 * radius * (1.0 - z / height), 0.0, z);
+                    n.dot((eye - p).try_normalize().unwrap())
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let plain = lathe(&[[0.0, 0.0], [0.75 * radius, 0.0], [0.0, 0.92 * height]], 10, false);
+        assert!(facing(&m) > 0.75, "core {:.2}", facing(&m));
+        assert!(facing(&plain) < 0.7, "plain cone {:.2}", facing(&plain));
     }
 
     /// Leaf cards: four vertices a card sharing its centre, their uv the

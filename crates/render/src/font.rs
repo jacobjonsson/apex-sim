@@ -186,6 +186,18 @@ const GLYPHS: &[(char, f32, &str)] = &[
     ('_', 7.0, "0,-1.6 7,-1.6"),
     ('<', 5.0, "5,8.4 0,4.4 5,0.4"),
     ('>', 5.0, "0,8.4 5,4.4 0,0.4"),
+    ('#', 7.5, "2.2,0 3.2,10; 5,0 6,10; 0,3.3 7.5,3.3; 0,6.7 7.5,6.7"),
+    ('$', 7.0, "7,8.6 0,8.6,2.2 0,5,2.2 7,5,2.2 7,1.4,2.2 0,1.4; 3.5,10.6 3.5,8.6; 3.5,1.4 3.5,-0.6"),
+    ('&', 8.0, "8,0 1.4,6.4,1 1.4,10,1.6 5.4,10,1.6 5.4,7.2,1.2 0,3.6,1.4 0,0,2 4.6,0,2 8,3.8"),
+    ('*', 5.0, "2.5,4.6 2.5,10; 0.2,6 4.8,8.6; 0.2,8.6 4.8,6"),
+    ('@', 10.0, "7,6.8 2.6,6.8,1.6 2.6,2.2,1.6 7,2.2; 7,6.8 7,2.2 10,2.2,1.4 10,10,3 0,10,3 0,-0.8,3 7.6,-0.8"),
+    ('\\', 5.0, "0,11 5,-1"),
+    ('^', 5.2, "0,6.6 2.6,10 5.2,6.6"),
+    ('`', 1.4, "0,10 1.4,8.2"),
+    ('{', 3.2, "3.2,11 1.6,11,1.4 1.6,6,0.8 0,5; 0,5 1.6,4,0.8 1.6,-1,1.4 3.2,-1"),
+    ('}', 3.2, "0,11 1.6,11,1.4 1.6,6,0.8 3.2,5; 3.2,5 1.6,4,0.8 1.6,-1,1.4 0,-1"),
+    ('|', 0.0, "0,11 0,-1"),
+    ('~', 5.6, "a 1.4,4.4,1.4,180,-180; a 4.2,4.4,1.4,180,180"),
     ('\u{b0}', 2.6, "z 0,7.4,1.2 0,10,1.2 2.6,10,1.2 2.6,7.4,1.2"),
     ('\u{b7}', 0.0, ".0,4.4"),
     ('\u{d7}', 5.0, "0,1.8 5,6.8; 0,6.8 5,1.8"),
@@ -489,6 +501,22 @@ mod tests {
         assert!(space.quads().is_empty());
     }
 
+    /// Every printable ASCII character has a glyph of its own (APE-138: a
+    /// `#` drew as a `?`), none the same strokes as another.
+    #[test]
+    fn every_printable_ascii_character_has_a_glyph() {
+        let missing: String = (' '..='~').filter(|&ch| !has_glyph(ch)).collect();
+        assert!(missing.is_empty(), "no glyph for {missing:?}");
+        let mut shapes: Vec<(char, &Glyph)> = Vec::new();
+        for ch in '!'..='~' {
+            let g = &glyphs()[&ch];
+            if let Some((other, _)) = shapes.iter().find(|(_, s)| *s == g) {
+                panic!("{ch:?} is drawn as {other:?}");
+            }
+            shapes.push((ch, g));
+        }
+    }
+
     #[test]
     fn wrapping_keeps_lines_inside_the_width() {
         let style = TextStyle::new(12.0);
@@ -502,3 +530,4 @@ mod tests {
         assert_eq!(wrap("Supercalifragilistic", style, 10.0), ["Supercalifragilistic"]);
     }
 }
+
