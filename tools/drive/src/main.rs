@@ -1002,6 +1002,10 @@ mod app {
         shift_down: AtomicU32,
         /// Starter key pressed (S), taken by the physics thread.
         start: AtomicBool,
+        /// Set by the render loop as it starts drawing. The preview's physics
+        /// waits for it, so the robot's run and the screenshots share one
+        /// clock (APE-139).
+        rendering: AtomicBool,
         /// Latest sound frame, physics to the audio thread.
         sound: Arc<sound::SoundLink>,
     }
@@ -2213,6 +2217,17 @@ mod app {
                 let mut meter = None;
                 let mut c = Controls::default();
                 let dt = 1.0 / f64::from(PHYSICS_HZ);
+                // The car where it stands, then wait for the render loop's
+                // first frame: the renderer takes seconds to start (shaders,
+                // sky, scenery), and a run timed from here ended that much
+                // before the shots due late in it, which were dropped
+                // (APE-139).
+                if let Ok(mut s) = shared.snapshot.lock() {
+                    *s = Snapshot::of(&car, &CarOutput::default(), &c, 0.0, &s);
+                }
+                while !shared.rendering.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 let start = Instant::now();
                 let mut steps = 0u64;
                 let mut out = CarOutput::default();
@@ -3146,6 +3161,7 @@ mod app {
         let mut chase_from = preview_seconds.map(|s| 0.5 * s);
         let mut head = Head::new(display.head_movement);
         let start = Instant::now();
+        shared.rendering.store(true, Ordering::SeqCst);
         let mut overlay = Overlay::new();
         let mut taken = vec![false; shots.len()];
         let mut pending_shot: Option<&Shot> = None;
@@ -3163,11 +3179,11 @@ mod app {
                 break;
             }
             // When the run is over, any shot still waiting (its corner never
-            // came, or its deadline fell after the end: the render clock
-            // starts after the physics one) is taken before leaving.
+            // came, or its time had not come when physics stopped) is taken
+            // before leaving.
             let finished = physics_thread.is_finished();
             let elapsed = start.elapsed().as_secs_f64();
-            if finished && pending_shot.is_none() && !(0..shots.len()).any(|i| !taken[i] && elapsed >= shots[i].at) {
+            if finished && pending_shot.is_none() && taken.iter().all(|&t| t) {
                 break;
             }
             for key in window.take_keys() {
@@ -3253,7 +3269,7 @@ mod app {
             if pending_shot.is_none()
                 && let Some(i) = (0..shots.len()).find(|&i| {
                     let s = &shots[i];
-                    !taken[i] && elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until || finished)
+                    !taken[i] && (finished || (elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until)))
                 })
             {
                 renderer.request_screenshot();
