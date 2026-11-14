@@ -16,10 +16,13 @@
 //!   drive bench [SECONDS]      the preview (default 20 s) on triple
 //!                              screens (5760x1080 unless --size) with a
 //!                              24-car field (unless --field), once per
-//!                              quality preset, low to high: a table of
-//!                              fps, GPU per pass, draws and the budget,
-//!                              also in out/drive/bench.csv; fails if any
-//!                              preset is over budget
+//!                              quality preset, low to high, under a June
+//!                              afternoon's sun and January's low one
+//!                              (`--skies all` adds a summer evening's;
+//!                              --date, --time or --sun: that sky alone):
+//!                              a table of fps, GPU per pass, draws and the
+//!                              budget, also in out/drive/bench.csv; fails
+//!                              if any preset is over budget
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
@@ -124,6 +127,10 @@
 //!                        puts them; out/textures/standin for the
 //!                        stand-ins); `none`: the procedural textures.
 //!                        Layers without a set stay procedural
+//!          --skies S     bench: the skies to run each preset under, a
+//!                        list of june (06-20 14:00), january (01-15
+//!                        14:00) and evening (06-20 20:00), or all;
+//!                        default june,january
 //!          --field N     preview/bench: N cars on the track, the robot and
 //!                        N - 1 copies of its car round it, two abreast in
 //!                        rows 12 m apart ahead and behind (rendering
@@ -789,6 +796,9 @@ mod app {
         /// preview/bench: the pixels each of the scene pass's draw groups
         /// shades counted (`--count-pixels`, APE-135).
         count_pixels: bool,
+        /// bench: the skies to run each preset under (`--skies`), names
+        /// from [`BENCH_SKIES`] or `all`; None: the default ones.
+        skies: Option<String>,
         /// Where the photo-scanned texture sets are (`textures.rs`);
         /// "none": procedural only.
         textures: Option<String>,
@@ -1102,6 +1112,7 @@ mod app {
                     display.sun = Some((e.trim().parse()?, b.trim().parse()?));
                 }
                 "--date" => display.date = Some(it.next().ok_or("--date needs MM-DD or YYYY-MM-DD")?.clone()),
+                "--skies" => display.skies = Some(it.next().ok_or("--skies needs a list, e.g. june,january, or all")?.clone()),
                 "--time" => display.time = Some(it.next().ok_or("--time needs HH:MM")?.clone()),
                 "--clouds" => display.clouds = Some(it.next().ok_or("--clouds needs a cover 0..1")?.parse()?),
                 "--visibility" => display.visibility = Some(it.next().ok_or("--visibility needs km")?.parse()?),
@@ -2478,75 +2489,180 @@ mod app {
     /// Where the bench writes the scene pass by group.
     const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
 
+    /// A sky the bench runs every preset under: its name, date and local
+    /// time.
+    struct BenchSky {
+        name: &'static str,
+        date: &'static str,
+        time: &'static str,
+    }
+
+    /// The bench's skies (APE-141): the default June afternoon; January's
+    /// low sun (13.6 deg up at Brands Hatch: long shadows through every
+    /// cascade, bare trees), which the June bench never saw; a summer
+    /// evening's (about 9 deg up, from the west-north-west). The first
+    /// [`BENCH_DEFAULT_SKIES`] run unless `--skies` names others; `--date`,
+    /// `--time` or `--sun` run that sky alone.
+    const BENCH_SKIES: [BenchSky; 3] = [
+        BenchSky { name: "june", date: "06-20", time: "14:00" },
+        BenchSky { name: "january", date: "01-15", time: "14:00" },
+        BenchSky { name: "evening", date: "06-20", time: "20:00" },
+    ];
+    const BENCH_DEFAULT_SKIES: usize = 2;
+
+    /// The skies `--skies` names (a comma list or `all`), the default ones
+    /// without it, or none (the command line's own sky) when it set the
+    /// date, time or sun.
+    fn bench_skies(display: &DisplayArgs) -> AnyResult<Vec<&'static BenchSky>> {
+        let by_hand = display.date.is_some() || display.time.is_some() || display.sun.is_some();
+        match display.skies.as_deref() {
+            None if by_hand => Ok(Vec::new()),
+            Some(_) if by_hand => Err("bench: --skies or --date/--time/--sun, not both".into()),
+            None => Ok(BENCH_SKIES[..BENCH_DEFAULT_SKIES].iter().collect()),
+            Some("all") => Ok(BENCH_SKIES.iter().collect()),
+            Some(list) => list
+                .split(',')
+                .map(|n| {
+                    BENCH_SKIES.iter().find(|s| s.name == n.trim()).ok_or_else(|| {
+                        let names: Vec<&str> = BENCH_SKIES.iter().map(|s| s.name).collect();
+                        format!("bench: no sky {n:?} (--skies takes {} or all)", names.join(", ")).into()
+                    })
+                })
+                .collect(),
+        }
+    }
+
     /// The preview on triple screens with a full field, once per quality
-    /// preset, low to high, and a table of what each measured.
+    /// preset, low to high, under each of the bench's skies, and a table of
+    /// what each measured.
     fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot) -> AnyResult<()> {
         if venue.track.is_none() {
             return Err("drive bench needs a track (the field drives on it)".into());
         }
+        // (the sky's name, its display args): the command line's own sky
+        // alone when it set one.
+        let skies: Vec<(&str, DisplayArgs)> = match bench_skies(display)? {
+            v if v.is_empty() => vec![("custom", display.clone())],
+            v => v.iter().map(|s| (s.name, DisplayArgs { date: Some(s.date.into()), time: Some(s.time.into()), ..display.clone() })).collect(),
+        };
         let mut runs = Vec::new();
-        for quality in Quality::ALL {
-            let args = DisplayArgs {
-                quality: Some(quality),
-                triple: true,
-                size: Some(display.size.unwrap_or(BENCH_SIZE)),
-                field: Some(display.field.unwrap_or(BENCH_FIELD)),
-                shots: None,
-                sound: sound::SoundArgs { enabled: false, ..display.sound },
-                ..display.clone()
-            };
-            println!("\n=== bench: {} quality ===", quality.name());
-            let (report, checks) = preview(venue, seconds, &args, None, record, robot)?;
-            runs.push((quality, report, checks));
+        for (sky, sky_args) in &skies {
+            for quality in Quality::ALL {
+                let args = DisplayArgs {
+                    quality: Some(quality),
+                    triple: true,
+                    size: Some(display.size.unwrap_or(BENCH_SIZE)),
+                    field: Some(display.field.unwrap_or(BENCH_FIELD)),
+                    shots: None,
+                    sound: sound::SoundArgs { enabled: false, ..display.sound },
+                    ..sky_args.clone()
+                };
+                println!("\n=== bench: {} quality, {sky} sky ===", quality.name());
+                let (report, checks) = preview(venue, seconds, &args, None, record, robot)?;
+                runs.push((*sky, quality, report, checks));
+            }
         }
-        let (w, h) = runs[0].1.size;
-        println!("\nbench: {}, triple screens {w}x{h}, {} cars, {seconds:.0} s per preset (GPU ms per frame, mean unless marked):", venue.track_id.as_deref().unwrap_or("track"), runs[0].1.field);
-        println!("  quality  fps   frame  p99    max   shadows mirrors scene  effects depth  AO     SSR    post   draws  M tris  cpu p99  budget");
-        let mut csv = String::from("quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget
-");
+        let (w, h) = runs[0].2.size;
+        println!(
+            "\nbench: {}, triple screens {w}x{h}, {} cars, {seconds:.0} s per preset and sky (GPU ms per frame, mean unless marked; shadows split by cascade):",
+            venue.track_id.as_deref().unwrap_or("track"),
+            runs[0].2.field
+        );
+        println!("  sky      sun   quality  fps   frame  p99    max    shadows car   track circuit mirrors scene  effects depth  AO     SSR    post   draws  M tris  cpu p99  budget");
+        let mut csv = String::from(
+            "sky,sun_elevation_deg,quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget\n",
+        );
         let mut failed = Vec::new();
-        for (quality, r, checks) in &runs {
+        for (sky, quality, r, checks) in &runs {
             let verdict = if checks.is_empty() {
                 "n/a"
             } else if checks.iter().all(Check::pass) {
                 "PASS"
             } else {
-                failed.push(quality.name());
+                failed.push(format!("{} ({sky})", quality.name()));
                 "FAIL"
             };
             let g = r.gpu.unwrap_or_default();
+            let c = g.cascade_ms;
             let d = r.draws;
             println!(
-                "  {:<7} {:>4.0}  {:.3}  {:.3}  {:.3}  {:.3}   {:.3}   {:.3}  {:.3}   {:.3}  {:.3}  {:.3}  {:.3}  {:>5.0}  {:>6.2}  {:.2}     {verdict}",
-                quality.name(), r.fps, g.frame_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.depth_ms, g.ao_ms, g.ssr_ms, g.post_ms, d.draws, d.triangles / 1e6, r.cpu_ms.1
+                "  {:<8} {:>4.1}  {:<7} {:>4.0}  {:.3}  {:.3}  {:.3}  {:.3}   {:.3} {:.3} {:.3}   {:.3}   {:.3}  {:.3}   {:.3}  {:.3}  {:.3}  {:.3}  {:>5.0}  {:>6.2}  {:.2}     {verdict}",
+                sky,
+                r.sun_elevation_deg,
+                quality.name(),
+                r.fps,
+                g.frame_ms,
+                g.frame_p99_ms,
+                g.frame_max_ms,
+                g.shadow_ms,
+                c[0],
+                c[1],
+                c[2],
+                g.mirror_ms,
+                g.scene_ms,
+                g.effects_ms,
+                g.depth_ms,
+                g.ao_ms,
+                g.ssr_ms,
+                g.post_ms,
+                d.draws,
+                d.triangles / 1e6,
+                r.cpu_ms.1
             );
             csv += &format!(
-                "{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
-                quality.name(), r.size.0, r.size.1, r.field, r.fps, g.frame_ms, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.depth_ms, g.ao_ms, g.ssr_ms, g.post_ms,
-                d.draws, d.shadow_draws, d.triangles, r.cpu_ms.0, r.cpu_ms.1, r.field_lods[0], r.field_lods[1], r.field_lods[2]
+                "{sky},{:.1},{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
+                r.sun_elevation_deg,
+                quality.name(),
+                r.size.0,
+                r.size.1,
+                r.field,
+                r.fps,
+                g.frame_ms,
+                g.frame_p50_ms,
+                g.frame_p99_ms,
+                g.frame_max_ms,
+                g.shadow_ms,
+                c[0],
+                c[1],
+                c[2],
+                g.mirror_ms,
+                g.scene_ms,
+                g.effects_ms,
+                g.depth_ms,
+                g.ao_ms,
+                g.ssr_ms,
+                g.post_ms,
+                d.draws,
+                d.shadow_draws,
+                d.triangles,
+                r.cpu_ms.0,
+                r.cpu_ms.1,
+                r.field_lods[0],
+                r.field_lods[1],
+                r.field_lods[2]
             );
         }
         fs::create_dir_all("out/drive")?;
         fs::write(BENCH_PATH, csv)?;
         println!("bench table: {BENCH_PATH}");
-        if runs.iter().any(|r| r.1.scene_profile.is_some()) {
-            let counted = runs.iter().any(|r| r.1.scene_profile.is_some_and(|p| p.group_pixels_m.iter().any(|&m| m > 0.0)));
+        if runs.iter().any(|r| r.2.scene_profile.is_some()) {
+            let counted = runs.iter().any(|r| r.2.scene_profile.is_some_and(|p| p.group_pixels_m.iter().any(|&m| m > 0.0)));
             println!("\nscene pass by group (GPU ms per frame, all views{}):", if counted { "; M pixels shaded" } else { "" });
-            print!("  quality ");
+            print!("  sky      quality ");
             for name in SCENE_GROUPS {
                 print!(" {name:>9}");
             }
             println!();
-            let mut csv = String::from("quality,group,ms,pixels_m\n");
-            for (quality, r, _) in &runs {
+            let mut csv = String::from("sky,quality,group,ms,pixels_m\n");
+            for (sky, quality, r, _) in &runs {
                 let Some(p) = r.scene_profile else { continue };
-                print!("  {:<7} ", quality.name());
+                print!("  {sky:<8} {:<7} ", quality.name());
                 for (k, name) in SCENE_GROUPS.iter().enumerate() {
                     print!(" {:>9.3}", p.group_ms[k]);
-                    csv += &format!("{},{name},{:.4},{:.3}\n", quality.name(), p.group_ms[k], p.group_pixels_m[k]);
+                    csv += &format!("{sky},{},{name},{:.4},{:.3}\n", quality.name(), p.group_ms[k], p.group_pixels_m[k]);
                 }
                 if counted {
-                    print!("\n  {:<7} ", "");
+                    print!("\n  {:<16} ", "");
                     for m in p.group_pixels_m {
                         print!(" {:>8.2}M", m);
                     }
@@ -2916,6 +3032,8 @@ mod app {
         field_lods: [f64; 3],
         /// The window's size [px].
         size: (u32, u32),
+        /// The sun's elevation [deg].
+        sun_elevation_deg: f64,
     }
 
     /// Input to photon, measured on the render thread: each frame carries
@@ -3482,6 +3600,13 @@ mod app {
             draws.triangles / 1e6,
             draws.shadow_triangles / 1e6
         );
+        if draws.shadow_draws > 0.0 {
+            let ms = gpu.map_or([0.0; 3], |g| g.cascade_ms);
+            let line: Vec<String> = (0..3)
+                .map(|k| format!("{:.3} ms, {:.0} draws, {:.2} M tris", ms[k], draws.cascade_draws[k], draws.cascade_triangles[k] / 1e6))
+                .collect();
+            println!("shadow cascades (car, track, circuit): {}", line.join("; "));
+        }
         cpu_ms.sort_by(f32::total_cmp);
         let pct = |q: f64| cpu_ms.get(((cpu_ms.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
         let cpu = (pct(0.5), pct(0.99));
@@ -3537,6 +3662,7 @@ mod app {
             field: field_cars,
             field_lods,
             size: renderer.size(),
+            sun_elevation_deg: sky.sun_elevation.to_degrees(),
         })
     }
 
