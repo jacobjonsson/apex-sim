@@ -1221,7 +1221,21 @@ float nearest_leaf(float2 p, bool needles, bool all, float fill, float2 grad, in
 // `nearest_leaf`: each cell's twig runs from a point jittered in it to the
 // point of one of the three cells above, so they join into a network
 // branching up the card, thinning towards its tip (a bare broadleaf in
-// winter, APE-129).
+// winter, APE-129). A cell's twig is one hash (APE-142: the search runs on
+// most of a winter crown's pixels, and one hash2 per number was most of its
+// cost): its bytes the start's jitter across and up, whether it is there
+// (against the fill), and which cell above it runs to and its shade.
+uint twig_hash(float2 cell)
+{
+    uint2 ci = uint2(int2(cell) + 65536);
+    return pcg(ci.x + ci.y * 0x9e3779b1u);
+}
+
+float2 twig_start(float2 cell, uint h)
+{
+    return cell + 0.2 + (0.6 / 256.0) * float2(h & 0xffu, (h >> 8) & 0xffu);
+}
+
 float nearest_twig(float2 p, float fill, float2 grad, inout float2 leaf)
 {
     float2 c0 = floor(p);
@@ -1230,14 +1244,13 @@ float nearest_twig(float2 p, float fill, float2 grad, inout float2 leaf)
     [unroll] for (int k = 0; k < 6; ++k)
     {
         float2 cell = c0 + float2(k % 3 - 1, k / 3 - 1);
-        uint2 ci = uint2(int2(cell) + 65536);
-        float2 h = hash2(ci);
-        float2 g = hash2(ci ^ 0x5bd1e995u);
-        float2 a = cell + 0.2 + 0.6 * h;
+        uint h = twig_hash(cell);
+        float2 a = twig_start(cell, h);
+        float2 g = float2((h >> 16) & 0xffu, h >> 24) * (1.0 / 256.0);
         if (g.x > fill + dot(grad, a - p))
             continue;
         float2 up = cell + float2(floor(g.y * 3.0) - 1.0, 1.0);
-        float2 ab = up + 0.2 + 0.6 * hash2(uint2(int2(up) + 65536)) - a;
+        float2 ab = twig_start(up, twig_hash(up)) - a;
         float t = saturate(dot(p - a, ab) / dot(ab, ab));
         float e = length(p - a - ab * t) - lerp(0.05, 0.02, t);
         if (e < d)
