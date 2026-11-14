@@ -27,6 +27,18 @@ pub struct TrackEntry {
     pub length_m: f64,
     /// ISO 3166-1 alpha-2 code, or `--` for an invented track.
     pub country: String,
+    /// Latitude and longitude of the start/finish line [deg, WGS84; east
+    /// positive]: where the sun is seen from. An invented track gets a
+    /// made-up place.
+    #[serde(default)]
+    pub location: Option<[f64; 2]>,
+    /// Bearing of true north in the track's frame, clockwise from its +y
+    /// [deg] (the National Grid's north is not quite true north).
+    #[serde(default)]
+    pub true_north_deg: f64,
+    /// The local clocks' time zone (IANA name, e.g. `Europe/London`).
+    #[serde(default)]
+    pub time_zone: Option<String>,
     /// Where the data comes from.
     pub credits: String,
     /// Licence of the track file and its data files.

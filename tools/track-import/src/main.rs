@@ -354,7 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(info), Ok(f)) => {
             let path = data.join(apex_track::TrackLibrary::FILE);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { intensity_years });
+            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { intensity_years }, (built.origin.0, built.origin.1));
             let (new_text, change) = library::upsert(&text, &entry)?;
             if change != library::Change::Unchanged {
                 std::fs::write(&path, new_text)?;

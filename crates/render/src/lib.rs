@@ -33,6 +33,7 @@ mod overlay;
 pub mod atmosphere;
 pub mod exposure;
 pub mod shadow;
+pub mod sun;
 pub mod sky;
 mod png;
 pub mod texture;

@@ -10,6 +10,13 @@
 #   length_m  lap length of the track as built [m] (checked against the
 #             centreline by a test in crates/track)
 #   country   ISO 3166-1 alpha-2 code, or "--" for an invented track
+#   location  latitude and longitude of the start/finish line [deg, WGS84,
+#             east positive]: where the sun is seen from. track-import
+#             works it out from the National Grid; Apex Park, invented, is
+#             put in the English Midlands
+#   true_north_deg  bearing of true north in the track's frame, clockwise
+#             from its +y [deg] (the National Grid's north leans off it)
+#   time_zone the local clocks (IANA name; Europe/London and UTC are known)
 #   credits   where the data comes from
 #   licence   the licence of the track file and its data files
 #   robot_lap where the robot's flying lap must land, [fastest, slowest] [s]:
@@ -25,6 +32,9 @@ name = "Apex Park"
 layout = "Club circuit"
 length_m = 1871
 country = "--"
+location = [52.40000, -1.50000]
+true_north_deg = 0.00
+time_zone = "Europe/London"
 credits = "Original layout for apex-sim"
 licence = "Original apex-sim data, no third-party sources (the same terms as the rest of the repository)"
 robot_lap = [57.71, 58.71] # measured 0:58.210
@@ -36,6 +46,9 @@ name = "Brands Hatch"
 layout = "Indy"
 length_m = 1931
 country = "GB"
+location = [51.36023, 0.26009]
+true_north_deg = -1.77
+time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 (c) Environment Agency copyright and/or database right 2018. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [56.87, 57.87] # measured 0:57.373 (APE-91 widths)
@@ -47,6 +60,9 @@ name = "Brands Hatch"
 layout = "Grand Prix"
 length_m = 3903
 country = "GB"
+location = [51.36023, 0.26009]
+true_north_deg = -1.77
+time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 (c) Environment Agency copyright and/or database right 2018. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [111.00, 112.00] # measured 1:51.503 (APE-91 widths)
@@ -58,6 +74,9 @@ name = "Cadwell Park"
 layout = "Full circuit"
 length_m = 3493
 country = "GB"
+location = [53.31032, -0.05941]
+true_north_deg = -1.56
+time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2019 (c) Environment Agency copyright and/or database right 2019. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [104.56, 105.56] # measured 1:45.065 (APE-91 widths)
@@ -69,6 +88,9 @@ name = "Oulton Park"
 layout = "Island"
 length_m = 3566
 country = "GB"
+location = [53.18002, -2.61280]
+true_north_deg = 0.49
+time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2021 (c) Environment Agency copyright and/or database right 2021. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [102.05, 103.05] # measured 1:42.549 (APE-91 widths)
@@ -80,6 +102,9 @@ name = "Snetterton"
 layout = "300"
 length_m = 4783
 country = "GB"
+location = [52.46339, 0.94483]
+true_north_deg = -2.34
+time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [137.33, 138.33] # measured 2:17.830 (APE-91 widths)

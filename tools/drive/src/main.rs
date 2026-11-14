@@ -40,9 +40,13 @@
 //!          --no-ao       no ambient occlusion, overrides [display]
 //!          --no-auto-exposure   the fixed midday exposure instead of one
 //!                        that follows the light, overrides [display]
+//!          --date D      the day, MM-DD or YYYY-MM-DD, and
+//!          --time HH:MM  the local time at the track: the sun is where it
+//!                        is then, seen from the track's place in the
+//!                        library (Apex Park's for the proving ground);
+//!                        override [display.sky]; default 06-20 14:00
 //!          --sun E,B     the sun E deg above the horizon at bearing B deg
-//!                        (clockwise from north), overrides [display.sky];
-//!                        default 56,37
+//!                        (clockwise from true north) instead
 //!          --clouds C    share of the sky in cloud, 0 (clear) .. 1,
 //!                        overrides [display.sky]; default 0.25
 //!          --visibility KM   how far the haze lets you see [km],
@@ -226,6 +230,7 @@ mod app {
     use apex_render::{Overlay, RenderOptions, Renderer, Scene, TripleScreen, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
+    use apex_render::sun::{DateTime, TimeZone, sun_position};
     use apex_vehicle::car::{FL, FR, RL, RR};
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
@@ -401,50 +406,117 @@ mod app {
         }
     }
 
-    /// The sky (`[display.sky]`): where the sun is, how much cloud, how
-    /// hazy. Defaults: the renderer's (`SkySettings::default`).
-    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    /// The sky (`[display.sky]`): when it is (the sun is where it is then,
+    /// seen from the track), how much cloud, how hazy. Setting both
+    /// `sun_elevation_deg` and `sun_bearing_deg` places the sun by hand
+    /// instead of by the clock.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields, default)]
     struct SkyConfig {
-        /// The sun's elevation above the horizon [deg].
-        sun_elevation_deg: f64,
-        /// The sun's bearing, clockwise from north [deg].
-        sun_bearing_deg: f64,
+        /// The day: `MM-DD` (in [`DEFAULT_YEAR`]) or `YYYY-MM-DD`.
+        date: String,
+        /// Local time at the track, `HH:MM`.
+        time: String,
+        /// The sun's elevation above the horizon [deg], by hand.
+        sun_elevation_deg: Option<f64>,
+        /// The sun's bearing, clockwise from true north [deg], by hand.
+        sun_bearing_deg: Option<f64>,
         /// Share of the sky in cloud, 0 (clear) .. 1 (overcast).
         cloud_cover: f64,
         /// Meteorological visibility at the ground [km].
         visibility_km: f64,
     }
 
+    /// The year a `MM-DD` date is in (the sun's path barely changes from
+    /// year to year).
+    const DEFAULT_YEAR: i32 = 2026;
+
     impl Default for SkyConfig {
+        /// A summer afternoon: 20 June, 14:00.
         fn default() -> Self {
             let s = SkySettings::default();
             Self {
-                sun_elevation_deg: s.sun_elevation.to_degrees(),
-                sun_bearing_deg: s.sun_bearing.to_degrees(),
+                date: "06-20".into(),
+                time: "14:00".into(),
+                sun_elevation_deg: None,
+                sun_bearing_deg: None,
                 cloud_cover: s.cloud_cover,
                 visibility_km: s.visibility / 1000.0,
             }
         }
     }
 
+    /// Where the sun is seen from: a track's place in the library.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Place {
+        /// The track's id, for the report.
+        id: String,
+        /// Latitude, longitude [deg].
+        location: [f64; 2],
+        /// Bearing of true north in the track's frame [deg].
+        true_north_deg: f64,
+        time_zone: TimeZone,
+    }
+
+    impl Place {
+        /// The library entry `track_id` names; the library's first track's
+        /// for the proving ground or a track file the library does not list.
+        fn of(data: &Path, track_id: Option<&str>) -> AnyResult<Self> {
+            let lib = TrackLibrary::load(data)?;
+            let entry = track_id.and_then(|id| lib.tracks.iter().find(|t| t.id == id)).unwrap_or(&lib.tracks[0]);
+            let location = entry.location.ok_or_else(|| format!("track library: {} has no location (where the sun is seen from)", entry.id))?;
+            let time_zone = TimeZone::from_name(entry.time_zone.as_deref().unwrap_or("UTC")).map_err(|e| format!("track library: {}: {e}", entry.id))?;
+            Ok(Self { id: entry.id.clone(), location, true_north_deg: entry.true_north_deg, time_zone })
+        }
+    }
+
     impl SkyConfig {
-        fn settings(&self) -> AnyResult<SkySettings> {
-            if !(-10.0..=90.0).contains(&self.sun_elevation_deg) {
-                return Err(format!("[display.sky] sun_elevation_deg {}: expected -10 .. 90", self.sun_elevation_deg).into());
-            }
+        /// The sky's settings at `place`, with what the sun's position came
+        /// from (for the report).
+        fn settings(&self, place: &Place) -> AnyResult<(SkySettings, String)> {
             if !(0.0..=1.0).contains(&self.cloud_cover) {
                 return Err(format!("[display.sky] cloud_cover {}: expected 0 .. 1", self.cloud_cover).into());
             }
             if !(0.5..=500.0).contains(&self.visibility_km) {
                 return Err(format!("[display.sky] visibility_km {}: expected 0.5 .. 500", self.visibility_km).into());
             }
-            Ok(SkySettings {
-                sun_elevation: self.sun_elevation_deg.to_radians(),
-                sun_bearing: self.sun_bearing_deg.to_radians(),
+            let (elevation, bearing, from) = match (self.sun_elevation_deg, self.sun_bearing_deg) {
+                (Some(e), Some(b)) => {
+                    if !(-10.0..=90.0).contains(&e) {
+                        return Err(format!("[display.sky] sun_elevation_deg {e}: expected -10 .. 90").into());
+                    }
+                    (e.to_radians(), b.to_radians(), "placed by hand".to_string())
+                }
+                (None, None) => {
+                    let t = DateTime::parse(&self.date, &self.time, DEFAULT_YEAR).map_err(|e| format!("[display.sky] {e}"))?;
+                    let [lat, lon] = place.location;
+                    let (e, b) = sun_position(&t, place.time_zone, lat, lon);
+                    let from = format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02} local at {} ({:.2} {}, {:.2} {})",
+                        t.year,
+                        t.month,
+                        t.day,
+                        t.minute / 60,
+                        t.minute % 60,
+                        place.id,
+                        lat.abs(),
+                        if lat >= 0.0 { "N" } else { "S" },
+                        lon.abs(),
+                        if lon >= 0.0 { "E" } else { "W" }
+                    );
+                    (e, b, from)
+                }
+                _ => return Err("[display.sky] set both sun_elevation_deg and sun_bearing_deg, or neither".into()),
+            };
+            let settings = SkySettings {
+                sun_elevation: elevation,
+                // The track's frame: true bearings turned by where true
+                // north is in it.
+                sun_bearing: bearing + place.true_north_deg.to_radians(),
                 cloud_cover: self.cloud_cover,
                 visibility: self.visibility_km * 1000.0,
-            })
+            };
+            Ok((settings, from))
         }
     }
 
@@ -504,7 +576,10 @@ mod app {
         no_shadows: bool,
         no_ao: bool,
         no_auto_exposure: bool,
-        /// Sun elevation and bearing [deg], cloud cover, visibility [km].
+        /// Date and local time, or the sun's elevation and bearing [deg]
+        /// by hand; cloud cover, visibility [km].
+        date: Option<String>,
+        time: Option<String>,
         sun: Option<(f64, f64)>,
         clouds: Option<f64>,
         visibility: Option<f64>,
@@ -599,9 +674,21 @@ mod app {
             d.shadows &= !self.no_shadows;
             d.ambient_occlusion &= !self.no_ao;
             d.auto_exposure &= !self.no_auto_exposure;
+            if let Some(date) = &self.date {
+                d.sky.date = date.clone();
+            }
+            if let Some(time) = &self.time {
+                d.sky.time = time.clone();
+            }
+            // A date or time on the command line puts the sun by the clock
+            // even if the config places it by hand; --sun places it by hand.
+            if self.date.is_some() || self.time.is_some() {
+                d.sky.sun_elevation_deg = None;
+                d.sky.sun_bearing_deg = None;
+            }
             if let Some((elevation, bearing)) = self.sun {
-                d.sky.sun_elevation_deg = elevation;
-                d.sky.sun_bearing_deg = bearing;
+                d.sky.sun_elevation_deg = Some(elevation);
+                d.sky.sun_bearing_deg = Some(bearing);
             }
             if let Some(c) = self.clouds {
                 d.sky.cloud_cover = c;
@@ -736,6 +823,8 @@ mod app {
                     let (e, b) = v.split_once(',').ok_or("--sun needs ELEVATION,BEARING, e.g. 20,270")?;
                     display.sun = Some((e.trim().parse()?, b.trim().parse()?));
                 }
+                "--date" => display.date = Some(it.next().ok_or("--date needs MM-DD or YYYY-MM-DD")?.clone()),
+                "--time" => display.time = Some(it.next().ok_or("--time needs HH:MM")?.clone()),
                 "--clouds" => display.clouds = Some(it.next().ok_or("--clouds needs a cover 0..1")?.parse()?),
                 "--visibility" => display.visibility = Some(it.next().ok_or("--visibility needs km")?.parse()?),
                 "--no-sound" => display.sound.enabled = false,
@@ -2304,16 +2393,18 @@ mod app {
             auto_exposure: display.auto_exposure,
         };
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
-        let sky = display.sky.settings()?;
+        let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
+        let (sky, from) = display.sky.settings(&place)?;
         if sky != renderer.sky().settings {
             renderer.set_sky(&sky)?;
         }
         println!(
-            "sky: sun {:.0} deg up at bearing {:.0} deg, {:.0} % cloud, {:.0} km visibility",
+            "sky: sun {:.1} deg up at bearing {:.0} deg ({from}), {:.0} % cloud, {:.0} km visibility{}",
             sky.sun_elevation.to_degrees(),
-            sky.sun_bearing.to_degrees(),
+            (sky.sun_bearing.to_degrees() - place.true_north_deg).rem_euclid(360.0),
             100.0 * sky.cloud_cover,
-            sky.visibility / 1000.0
+            sky.visibility / 1000.0,
+            if sky.sun_elevation < 0.0 { "; the sun is down (night is not modelled: the sky goes dark)" } else { "" }
         );
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
@@ -3016,6 +3107,49 @@ mod app {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Every library track says where it is, so the sun can be put
+        /// where it is there; the default is a summer afternoon.
+        #[test]
+        fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let library = TrackLibrary::load(&data).unwrap();
+            for t in &library.tracks {
+                let place = Place::of(&data, Some(&t.id)).unwrap_or_else(|e| panic!("{}: {e}", t.id));
+                let [lat, lon] = place.location;
+                assert!((49.5..61.0).contains(&lat) && (-8.0..2.0).contains(&lon), "{}: {lat} {lon}", t.id);
+                assert!(place.true_north_deg.abs() < 5.0, "{}", t.id);
+            }
+            // The proving ground and unlisted files: the default track's.
+            assert_eq!(Place::of(&data, None).unwrap().id, library.tracks[0].id);
+            assert_eq!(Place::of(&data, Some("no_such_track")).unwrap().id, library.tracks[0].id);
+
+            // 20 June, 14:00 BST at Brands Hatch: an hour past the sun's
+            // highest (about 62 deg, due south at 13:00 BST), so a little
+            // lower and west of south.
+            let brands = Place::of(&data, Some("brands_hatch_gp")).unwrap();
+            let (sky, from) = SkyConfig::default().settings(&brands).unwrap();
+            let (e, b) = (sky.sun_elevation.to_degrees(), (sky.sun_bearing.to_degrees() - brands.true_north_deg).rem_euclid(360.0));
+            assert!((56.0..61.0).contains(&e) && (200.0..225.0).contains(&b), "{e} up at {b}");
+            assert!(from.starts_with("2026-06-20 14:00 local at brands_hatch_gp (51.36 N, 0.26 E)"), "{from}");
+            // In the track's frame the bearing is turned by true north's.
+            assert!((sky.sun_bearing.to_degrees() - (b + brands.true_north_deg)).abs() < 1e-9);
+            // The evening is lower and to the west; by hand overrides it.
+            let evening = SkyConfig { time: "20:00".into(), ..SkyConfig::default() }.settings(&brands).unwrap().0;
+            assert!(evening.sun_elevation.to_degrees() < 15.0 && evening.sun_bearing.to_degrees().rem_euclid(360.0) > 280.0);
+            let by_hand = SkyConfig { sun_elevation_deg: Some(30.0), sun_bearing_deg: Some(90.0), ..SkyConfig::default() };
+            let (sky, from) = by_hand.settings(&brands).unwrap();
+            assert!((sky.sun_elevation.to_degrees() - 30.0).abs() < 1e-9 && from == "placed by hand");
+            assert!(SkyConfig { sun_elevation_deg: Some(30.0), ..SkyConfig::default() }.settings(&brands).is_err());
+            assert!(SkyConfig { time: "25:00".into(), ..SkyConfig::default() }.settings(&brands).is_err());
+            // The command line: --time puts the sun by the clock over a
+            // config that placed it by hand; --sun places it by hand.
+            let config = DisplayConfig { sky: by_hand.clone(), ..DisplayConfig::default() };
+            let timed = DisplayArgs { time: Some("09:30".into()), ..DisplayArgs::default() }.apply(config.clone());
+            assert_eq!((timed.sky.time.as_str(), timed.sky.sun_elevation_deg), ("09:30", None));
+            let placed = DisplayArgs { sun: Some((10.0, 250.0)), ..DisplayArgs::default() }.apply(DisplayConfig::default());
+            assert_eq!((placed.sky.sun_elevation_deg, placed.sky.sun_bearing_deg), (Some(10.0), Some(250.0)));
+        }
 
         fn venue(tires: TireStart) -> Venue {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");

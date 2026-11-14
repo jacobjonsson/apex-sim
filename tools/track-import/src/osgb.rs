@@ -88,9 +88,53 @@ pub fn wgs84_to_grid(lat: f64, lon: f64) -> (f64, f64) {
     osgb36_to_grid(lat, lon)
 }
 
+/// National Grid (easting, northing) [m] to WGS84 latitude/longitude
+/// [deg]: `wgs84_to_grid` inverted by Newton's method (to well under a
+/// millimetre).
+pub fn grid_to_wgs84(e: f64, n: f64) -> (f64, f64) {
+    // Start from the grid's true origin (49 N, 2 W) shifted roughly.
+    let (mut lat, mut lon) = (49.0 + (n + 100_000.0) / 111_200.0, -2.0 + (e - 400_000.0) / 72_000.0);
+    for _ in 0..10 {
+        let (e0, n0) = wgs84_to_grid(lat, lon);
+        let h = 1e-6;
+        let (e_lat, n_lat) = wgs84_to_grid(lat + h, lon);
+        let (e_lon, n_lon) = wgs84_to_grid(lat, lon + h);
+        let j = [[(e_lat - e0) / h, (e_lon - e0) / h], [(n_lat - n0) / h, (n_lon - n0) / h]];
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        let (de, dn) = (e - e0, n - n0);
+        lat += (j[1][1] * de - j[0][1] * dn) / det;
+        lon += (j[0][0] * dn - j[1][0] * de) / det;
+    }
+    (lat, lon)
+}
+
+/// Where a track whose frame starts at grid point (e, n) is: latitude and
+/// longitude [deg], and the bearing of true north in the grid (clockwise
+/// from grid north, the track's +y) [deg].
+pub fn place(e: f64, n: f64) -> ([f64; 2], f64) {
+    let (lat, lon) = grid_to_wgs84(e, n);
+    let (e1, n1) = wgs84_to_grid(lat + 0.01, lon);
+    ([lat, lon], (e1 - e).atan2(n1 - n).to_degrees())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_to_wgs84_inverts_and_true_north_leans_west_east_of_2_w() {
+        for (lat, lon) in [(51.3567, 0.2625), (53.1797, -2.6143), (52.4, -1.5), (50.1, -5.5)] {
+            let (e, n) = wgs84_to_grid(lat, lon);
+            let (lat2, lon2) = grid_to_wgs84(e, n);
+            assert!((lat - lat2).abs() < 1e-8 && (lon - lon2).abs() < 1e-8, "{lat} {lon} -> {lat2} {lon2}");
+        }
+        // Convergence: about (lon + 2) sin(lat) deg, true north west of
+        // grid north east of the central meridian and east of it to the west.
+        let (_, kent) = place(557_450.4, 164_775.6);
+        assert!((kent + 2.26 * 51.36f64.to_radians().sin()).abs() < 0.05, "{kent}");
+        let (_, cornwall) = place(150_000.0, 30_000.0);
+        assert!(cornwall > 2.0, "{cornwall}");
+    }
 
     /// The OS guide's worked example (C.1): 52deg 39' 27.2531" N,
     /// 1deg 43' 4.5177" E on OSGB36 is E 651409.903, N 313177.270.

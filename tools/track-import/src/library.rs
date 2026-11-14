@@ -48,13 +48,23 @@ pub struct Entry {
     pub country: String,
     pub credits: String,
     pub licence: String,
+    /// Latitude and longitude of the start/finish line [deg].
+    pub location: [f64; 2],
+    /// Bearing of true north in the track's frame [deg].
+    pub true_north_deg: f64,
 }
+
+/// Every imported track is in Great Britain.
+const TIME_ZONE: &str = "Europe/London";
 
 /// Year of the Environment Agency LIDAR Composite DTM the WCS serves.
 pub const DTM_YEAR: &str = "2022";
 
 impl Entry {
-    pub fn new(id: &str, file: &str, info: &Info, length_m: f64, sources: &Sources) -> Self {
+    /// `origin`: the track frame's origin (the start/finish line) on the
+    /// National Grid [m].
+    pub fn new(id: &str, file: &str, info: &Info, length_m: f64, sources: &Sources, origin: (f64, f64)) -> Self {
+        let (location, true_north_deg) = crate::osgb::place(origin.0, origin.1);
         let mut credits = format!(
             "Terrain: Environment Agency LIDAR Composite DTM {DTM_YEAR}, 1 m (c) Environment Agency copyright and/or database right {DTM_YEAR}."
         );
@@ -82,19 +92,25 @@ impl Entry {
             country: info.country.clone(),
             credits,
             licence: format!("Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). {data}: Open Government Licence v3.0."),
+            location,
+            true_north_deg,
         }
     }
 
     /// The `[[track]]` block, with `extra` lines (a kept `robot_lap`) last.
     fn block(&self, extra: &[&str]) -> String {
         let mut b = format!(
-            "[[track]]\nid = {}\nfile = {}\nname = {}\nlayout = {}\nlength_m = {}\ncountry = {}\ncredits = {}\nlicence = {}\n",
+            "[[track]]\nid = {}\nfile = {}\nname = {}\nlayout = {}\nlength_m = {}\ncountry = {}\nlocation = [{:.5}, {:.5}]\ntrue_north_deg = {:.2}\ntime_zone = {}\ncredits = {}\nlicence = {}\n",
             quote(&self.id),
             quote(&self.file),
             quote(&self.name),
             quote(&self.layout),
             self.length_m,
             quote(&self.country),
+            self.location[0],
+            self.location[1],
+            self.true_north_deg,
+            quote(TIME_ZONE),
             quote(&self.credits),
             quote(&self.licence)
         );
@@ -187,26 +203,33 @@ mod tests {
 
     const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"apex_park\"\nfile = \"tracks/apex_park.toml\"\nname = \"Apex Park\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\nrobot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"brands_hatch_indy\"\nfile = \"tracks/brands_hatch_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\nrobot_lap = [56.87, 57.87] # measured 0:57.373\n";
 
+    /// Brands Hatch's start/finish line on the National Grid.
+    const BRANDS: (f64, f64) = (557_450.4, 164_775.6);
+
     fn info(note: Option<&str>) -> Info {
         Info { name: "Brands Hatch".into(), layout: "Indy".into(), country: "GB".into(), note: note.map(str::to_string) }
     }
 
     #[test]
     fn credits_follow_the_sources() {
-        let plain = Entry::new("x", "tracks/x.toml", &info(None), 1930.6, &Sources::default());
+        let plain = Entry::new("x", "tracks/x.toml", &info(None), 1930.6, &Sources::default(), BRANDS);
         assert_eq!(plain.length_m, 1931);
         assert!(plain.credits.starts_with("Terrain: Environment Agency LIDAR Composite DTM 2022"));
         assert!(!plain.credits.contains("intensity") && plain.licence.contains("Terrain data: Open Government Licence"));
         let sources = Sources { intensity_years: vec!["2021".into(), "2018".into(), "2021".into()] };
-        let both = Entry::new("x", "tracks/x.toml", &info(Some("start/finish line placed by hand")), 1930.0, &sources);
+        let both = Entry::new("x", "tracks/x.toml", &info(Some("start/finish line placed by hand")), 1930.0, &sources, BRANDS);
         assert!(both.credits.contains("intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021."), "{}", both.credits);
         assert!(both.credits.ends_with("not a survey; start/finish line placed by hand."), "{}", both.credits);
         assert!(both.licence.contains("Terrain and intensity data"));
+        // Where it is: Brands Hatch, true north 1.8 deg west of grid north.
+        assert!((both.location[0] - 51.357).abs() < 0.01 && (both.location[1] - 0.262).abs() < 0.01, "{:?}", both.location);
+        assert!((both.true_north_deg + 1.77).abs() < 0.05, "{}", both.true_north_deg);
+        assert!(both.block(&[]).contains("\nlocation = [51.36023, 0.26009]\ntrue_north_deg = -1.77\ntime_zone = \"Europe/London\"\n"), "{}", both.block(&[]));
     }
 
     #[test]
     fn upsert_replaces_one_block_and_keeps_the_rest() {
-        let e = Entry::new("brands_hatch_indy", "tracks/brands_hatch_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()] });
+        let e = Entry::new("brands_hatch_indy", "tracks/brands_hatch_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()] }, BRANDS);
         let (out, change) = upsert(LIB, &e).unwrap();
         assert_eq!(change, Change::Updated);
         // Header and the other entry untouched; robot_lap and its comment kept.
@@ -218,7 +241,7 @@ mod tests {
         let (again, change) = upsert(&out, &e).unwrap();
         assert_eq!((again.as_str(), change), (out.as_str(), Change::Unchanged));
         // A new id is appended, without a robot_lap.
-        let new = Entry::new("brands_hatch_gp", "tracks/brands_hatch_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default());
+        let new = Entry::new("brands_hatch_gp", "tracks/brands_hatch_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default(), BRANDS);
         let (added, change) = upsert(&out, &new).unwrap();
         assert_eq!(change, Change::Added);
         assert!(added.starts_with(&out) && added.ends_with("Terrain data: Open Government Licence v3.0.\"\n"), "{added}");
@@ -228,7 +251,7 @@ mod tests {
     #[test]
     fn upsert_refuses_a_broken_result() {
         // The same file as another id: the library parser rejects it.
-        let clash = Entry::new("other", "tracks/apex_park.toml", &info(None), 100.0, &Sources::default());
+        let clash = Entry::new("other", "tracks/apex_park.toml", &info(None), 100.0, &Sources::default(), BRANDS);
         assert!(upsert(LIB, &clash).unwrap_err().contains("would not load"));
         assert_eq!(quote("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\"");
     }
