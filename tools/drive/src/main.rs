@@ -38,6 +38,8 @@
 //!          --no-hud      hide the HUD
 //!          --no-shadows  no sun shadows, overrides [display]
 //!          --no-ao       no ambient occlusion, overrides [display]
+//!          --no-auto-exposure   the fixed midday exposure instead of one
+//!                        that follows the light, overrides [display]
 //!          --sun E,B     the sun E deg above the horizon at bearing B deg
 //!                        (clockwise from north), overrides [display.sky];
 //!                        default 56,37
@@ -379,6 +381,8 @@ mod app {
         shadows: bool,
         /// Screen-space ambient occlusion (contact darkening).
         ambient_occlusion: bool,
+        /// Exposure follows the light (low sun, cloud shadows); off: fixed.
+        auto_exposure: bool,
         triple_screen: TripleScreenConfig,
         sky: SkyConfig,
     }
@@ -390,6 +394,7 @@ mod app {
                 hud: true,
                 shadows: true,
                 ambient_occlusion: true,
+                auto_exposure: true,
                 triple_screen: TripleScreenConfig::default(),
                 sky: SkyConfig::default(),
             }
@@ -498,6 +503,7 @@ mod app {
         no_hud: bool,
         no_shadows: bool,
         no_ao: bool,
+        no_auto_exposure: bool,
         /// Sun elevation and bearing [deg], cloud cover, visibility [km].
         sun: Option<(f64, f64)>,
         clouds: Option<f64>,
@@ -592,6 +598,7 @@ mod app {
             d.hud &= !self.no_hud;
             d.shadows &= !self.no_shadows;
             d.ambient_occlusion &= !self.no_ao;
+            d.auto_exposure &= !self.no_auto_exposure;
             if let Some((elevation, bearing)) = self.sun {
                 d.sky.sun_elevation_deg = elevation;
                 d.sky.sun_bearing_deg = bearing;
@@ -723,6 +730,7 @@ mod app {
                 "--no-hud" => display.no_hud = true,
                 "--no-shadows" => display.no_shadows = true,
                 "--no-ao" => display.no_ao = true,
+                "--no-auto-exposure" => display.no_auto_exposure = true,
                 "--sun" => {
                     let v = it.next().ok_or("--sun needs ELEVATION,BEARING in degrees")?;
                     let (e, b) = v.split_once(',').ok_or("--sun needs ELEVATION,BEARING, e.g. 20,270")?;
@@ -2289,7 +2297,12 @@ mod app {
         let mut window = Window::new("apex-sim", ww, wh)?;
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let options = RenderOptions { msaa_samples: display.msaa_samples.max(1), shadows: display.shadows, ambient_occlusion: display.ambient_occlusion };
+        let options = RenderOptions {
+            msaa_samples: display.msaa_samples.max(1),
+            shadows: display.shadows,
+            ambient_occlusion: display.ambient_occlusion,
+            auto_exposure: display.auto_exposure,
+        };
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
         let sky = display.sky.settings()?;
         if sky != renderer.sky().settings {
@@ -2305,11 +2318,12 @@ mod app {
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
-            "display: MSAA {}x, HUD {}, shadows {}, AO {}, {}",
+            "display: MSAA {}x, HUD {}, shadows {}, AO {}, auto exposure {}, {}",
             renderer.msaa_samples(),
             if display.hud { "on" } else { "off" },
             if renderer.shadows() { "on" } else { "off" },
             if renderer.ambient_occlusion() { "on" } else { "off" },
+            if renderer.auto_exposure().is_some() { "on" } else { "off" },
             match &triple {
                 Some(t) => format!(
                     "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9)",
@@ -2565,6 +2579,21 @@ mod app {
                 "gpu: {:.3} ms per frame: shadows {:.3}, scene {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
                 g.frame_ms, g.shadow_ms, g.scene_ms, g.ao_ms, g.post_ms, g.frames
             );
+        }
+        match renderer.auto_exposure() {
+            Some(a) => match (a.mean_key(), a.range()) {
+                (Some(key), Some((lo, hi))) => println!(
+                    "exposure: {:.2} at the end ({:+.1} stops from midday), {:.2} .. {:.2} over the run; scene key {:.2} mean (log2 luminance; midday {:.2})",
+                    a.exposure(),
+                    (a.exposure() / apex_render::exposure::BASE_EXPOSURE).log2(),
+                    lo,
+                    hi,
+                    key,
+                    apex_render::exposure::REFERENCE_KEY
+                ),
+                _ => println!("exposure: auto, not measured yet ({:.2})", a.exposure()),
+            },
+            None => println!("exposure: fixed {:.2}", renderer.exposure()),
         }
         if renderer.decal_count() > 0 {
             println!("skid marks: {} pieces", renderer.decal_count());

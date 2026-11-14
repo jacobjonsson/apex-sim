@@ -583,7 +583,7 @@ mod tests {
             Ok(w) => w,
             Err(e) => return eprintln!("skipped: no window ({e})"),
         };
-        let mut renderer = match Renderer::new(window.hwnd(), 240, 240, &RenderOptions { msaa_samples: 4, ..RenderOptions::default() }) {
+        let mut renderer = match Renderer::new(window.hwnd(), 240, 240, &RenderOptions { msaa_samples: 4, auto_exposure: false, ..RenderOptions::default() }) {
             Ok(r) => r,
             Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
         };

@@ -1025,6 +1025,25 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     return float2(saturate(1.0 - AO_STRENGTH * occlusion / AO_SAMPLES), depth);
 }
 
+// Auto exposure (exposure.rs): one cell of a 64 x 64 grid over the window
+// (`base.zw`: its size): the mean log2 luminance of 4 x 4 samples in it
+// (sample 0 of each pixel, before exposure) and how much it counts, most
+// in the middle of the view a little below centre, where the road is.
+float2 ps_luminance(float4 pos : SV_Position) : SV_Target
+{
+    float2 cell = floor(pos.xy);
+    float2 size = base.zw / 64.0;
+    float sum = 0.0;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x)
+        {
+            int2 p = int2((cell + (float2(x, y) + 0.5) / 4.0) * size);
+            sum += log2(max(luminance(LOAD_HDR(p, 0).rgb), 1e-5));
+        }
+    float2 d = ((cell + 0.5) / 64.0 - float2(0.5, 0.6)) / float2(0.35, 0.3);
+    return float2(sum / 16.0, exp(-0.5 * dot(d, d)));
+}
+
 // ACES filmic tone curve (Stephen Hill's fit of the RRT and sRGB ODT).
 float3 tonemap(float3 c)
 {

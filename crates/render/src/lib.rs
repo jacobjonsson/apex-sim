@@ -31,6 +31,7 @@ pub use d3d12::{GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Sc
 pub mod mesh;
 mod overlay;
 pub mod atmosphere;
+pub mod exposure;
 pub mod shadow;
 pub mod sky;
 mod png;

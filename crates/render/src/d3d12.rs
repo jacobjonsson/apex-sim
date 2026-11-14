@@ -9,9 +9,12 @@
 //!    clouds behind them;
 //! 3. screen-space ambient occlusion from the depth buffer, per view;
 //! 4. composite into the back buffer: AO, exposure and tone mapping per
-//!    sample, averaged (the MSAA resolve), sRGB encoded with dither;
+//!    sample, averaged (the MSAA resolve), sRGB encoded with dither; and
+//!    the scene's luminance on a small grid, read back a frame or two
+//!    later for the auto exposure (`exposure.rs`);
 //! 5. the 2D overlay on top, and the frame is presented.
 
+use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
 use crate::sky::{
@@ -50,6 +53,11 @@ const OUTPUT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const HDR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Ambient occlusion and view depth, at half resolution.
 const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+/// The auto exposure's grid: log2 luminance and weight per cell.
+const LUMINANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
+/// Bytes of one frame slot's luminance readback (rows of 512 bytes, a
+/// multiple of the 512-byte placement alignment).
+const LUMINANCE_BYTES: u64 = (GRID * GRID * 8) as u64;
 /// The sky's prefiltered cubemap, and the atmosphere's tables (clear sky,
 /// aerial perspective).
 const ENV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -83,11 +91,10 @@ const FRAME_CONSTANTS_STRIDE: u64 = 768;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 /// What the scene's HDR target is cleared to (the sky pass covers it).
 const BLACK: [f32; 4] = [0.0; 4];
-/// Fixed exposure: scene radiance is multiplied by this before the tone
-/// curve. Sunlit white (radiance ~1) lands near the top of the curve's
-/// straight part, mid grey in its middle; a clear day needs no auto
-/// exposure.
-const EXPOSURE: f32 = 1.8;
+/// Fixed exposure (auto exposure off, and until the first measurement):
+/// scene radiance is multiplied by this before the tone curve. Sunlit
+/// white (radiance ~1) lands near the top of the curve's straight part,
+/// mid grey in its middle.
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
 /// aerial perspective table, cloud map (t0 .. t11).
@@ -107,6 +114,7 @@ const SRV_CLOUDS: usize = 11;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
+const LUMINANCE_RTV: usize = 2 * FRAME_COUNT + 2;
 /// Overlay rectangles drawn per frame; any beyond are dropped.
 const MAX_OVERLAY_RECTS: usize = 16_384;
 
@@ -123,11 +131,14 @@ pub struct RenderOptions {
     pub shadows: bool,
     /// Screen-space ambient occlusion (contact darkening of sky light).
     pub ambient_occlusion: bool,
+    /// Exposure follows the scene's light (`exposure.rs`); off: the fixed
+    /// midday exposure.
+    pub auto_exposure: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { msaa_samples: 4, shadows: true, ambient_occlusion: true }
+        Self { msaa_samples: 4, shadows: true, ambient_occlusion: true, auto_exposure: true }
     }
 }
 
@@ -501,6 +512,20 @@ struct Readback {
     fence: u64,
 }
 
+/// The auto exposure's measurement: the luminance grid, copied to a
+/// readback buffer per frame slot.
+#[derive(Debug)]
+struct Metering {
+    target: ID3D12Resource,
+    pso: ID3D12PipelineState,
+    readback: ID3D12Resource,
+    /// Whether slot i has a grid waiting.
+    pending: [bool; FRAME_COUNT],
+    exposure: AutoExposure,
+    /// When the last grid was taken in.
+    last: Option<std::time::Instant>,
+}
+
 /// The sun's shadow map: one depth slice per cascade.
 #[derive(Debug)]
 struct ShadowMap {
@@ -556,6 +581,8 @@ pub struct Renderer {
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
     shadow: Option<ShadowMap>,
+    /// None: auto exposure off.
+    metering: Option<Metering>,
     /// The sky (sun, atmosphere, clouds) everything is lit by.
     sky: Sky,
     atmosphere: AtmosphereConstants,
@@ -652,7 +679,7 @@ impl Renderer {
 
             let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: 2 * FRAME_COUNT as u32 + 2,
+                NumDescriptors: 2 * FRAME_COUNT as u32 + 3,
                 ..Default::default()
             })?;
             let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
@@ -700,6 +727,7 @@ impl Renderer {
             let full = |rtv, samples, depth| Pso { rtv, samples, depth, blend: Blend::Opaque, cull: false };
             let sky_pso = pso(&fullscreen, &compile(s!("ps_sky"), s!("ps_5_1"))?, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?;
             let ao_pso = pso(&fullscreen, &compile(s!("ps_ao"), s!("ps_5_1"))?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
+            let luminance_pso = pso(&fullscreen, &compile(s!("ps_luminance"), s!("ps_5_1"))?, &[], full(LUMINANCE_FORMAT, 1, DepthMode::None))?;
             let composite_pso =
                 pso(&fullscreen, &compile(s!("ps_composite"), s!("ps_5_1"))?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
             let overlay_pso = pso(
@@ -826,6 +854,7 @@ impl Renderer {
                 composite_pso,
                 overlay_pso,
                 shadow,
+                metering: None,
                 atmosphere: AtmosphereConstants::new(&sky),
                 sky: sky.clone(),
                 _sky_view: None,
@@ -864,6 +893,9 @@ impl Renderer {
             };
             r.upload_sky(sky)?;
             r.upload_clouds()?;
+            if options.auto_exposure {
+                r.metering = Some(r.create_metering(luminance_pso)?);
+            }
             r.upload_surface_textures(textures)?;
             // Until a track map and a ground map are set: no rubber, level
             // open ground.
@@ -906,6 +938,93 @@ impl Renderer {
     /// Whether screen-space ambient occlusion is drawn.
     pub fn ambient_occlusion(&self) -> bool {
         self.ambient_occlusion
+    }
+
+    /// The exposure scene radiance is drawn with now.
+    pub fn exposure(&self) -> f64 {
+        self.metering.as_ref().map_or(BASE_EXPOSURE, |m| m.exposure.exposure())
+    }
+
+    /// The auto exposure's state (None: off).
+    pub fn auto_exposure(&self) -> Option<&AutoExposure> {
+        self.metering.as_ref().map(|m| &m.exposure)
+    }
+
+    /// The luminance grid's target and readback buffer, and its RTV.
+    fn create_metering(&self, pso: ID3D12PipelineState) -> Result<Metering> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: GRID as u64,
+            Height: GRID as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: LUMINANCE_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        // SAFETY: descriptors are locals that outlive the calls; the RTV
+        // goes into a heap we own.
+        unsafe {
+            let mut target: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target)?;
+            let target = target.ok_or_else(Error::empty)?;
+            let rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: LUMINANCE_FORMAT,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            self.device.CreateRenderTargetView(&target, Some(&rtv), self.rtv(LUMINANCE_RTV));
+            let mut readback: Option<ID3D12Resource> = None;
+            self.device.CreateCommittedResource(
+                &readback_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc(LUMINANCE_BYTES * FRAME_COUNT as u64),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?;
+            Ok(Metering {
+                target,
+                pso,
+                readback: readback.ok_or_else(Error::empty)?,
+                pending: [false; FRAME_COUNT],
+                exposure: AutoExposure::default(),
+                last: None,
+            })
+        }
+    }
+
+    /// Feed the auto exposure the grid this frame slot's previous frame
+    /// measured (its fence has been waited on).
+    fn collect_luminance(&mut self, idx: usize) -> Result<()> {
+        let Some(m) = &mut self.metering else { return Ok(()) };
+        if !std::mem::take(&mut m.pending[idx]) {
+            return Ok(());
+        }
+        let first = idx * LUMINANCE_BYTES as usize;
+        let range = D3D12_RANGE { Begin: first, End: first + LUMINANCE_BYTES as usize };
+        let mut cells = vec![[0.0f32; 2]; GRID * GRID];
+        // SAFETY: the readback buffer holds FRAME_COUNT grids of
+        // LUMINANCE_BYTES, tightly packed (rows of 512 bytes are already
+        // aligned); this slot's was copied by a frame whose fence has
+        // completed.
+        unsafe {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            m.readback.Map(0, Some(&range), Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            std::ptr::copy_nonoverlapping((ptr as *const u8).add(first), cells.as_mut_ptr() as *mut u8, LUMINANCE_BYTES as usize);
+            m.readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+        let now = std::time::Instant::now();
+        let dt = m.last.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        m.last = Some(now);
+        m.exposure.update(&cells, dt);
+        Ok(())
     }
 
     /// CPU handle of shader-visible descriptor `slot` (`SRV_*`).
@@ -1484,7 +1603,7 @@ impl Renderer {
         let c = FrameConstants {
             shadow_proj: cascades.map(|c| c.view_proj),
             shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / SHADOW_MAP_SIZE as f32, 0.0]),
-            flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, EXPOSURE],
+            flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, self.exposure() as f32],
             lighting: self.lighting,
             surfaces,
             atmosphere: self.atmosphere.at(camera, self.sky.clouds.offset),
@@ -1743,6 +1862,7 @@ impl Renderer {
             }
             apex_core::profile_scope!("record");
             self.collect_gpu_times(idx)?;
+            self.collect_luminance(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
             let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun);
             self.write_frame_constants(idx, &cascades, scene.camera.position)?;
@@ -2027,6 +2147,36 @@ impl Renderer {
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
+            // The scene's luminance for the auto exposure, copied out for
+            // the CPU to read when this slot comes round again.
+            if let Some(m) = &mut self.metering {
+                let lum_rtv = self.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                let lum_rtv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: lum_rtv.ptr + LUMINANCE_RTV * self.rtv_size };
+                list.OMSetRenderTargets(1, Some(&lum_rtv), false, None);
+                let n = GRID as u32;
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: n as f32, Height: n as f32, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: n as i32, bottom: n as i32 }]);
+                list.SetPipelineState(&m.pso);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[transition(&m.target, rt, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: idx as u64 * LUMINANCE_BYTES,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: LUMINANCE_FORMAT, Width: n, Height: n, Depth: 1, RowPitch: n * 8 },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&m.readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: transmute_copy(&m.target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.ResourceBarrier(&[transition(&m.target, D3D12_RESOURCE_STATE_COPY_SOURCE, rt)]);
+                m.pending[idx] = true;
+            }
             // Back to their resting states for the next frame.
             list.ResourceBarrier(&[
                 transition(&targets.ao, read, rt),

@@ -91,7 +91,7 @@ fn shoot(renderer: &mut Renderer) -> Screenshot {
 }
 
 fn renderer(window: &mut Window) -> Option<Renderer> {
-    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false };
+    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: false };
     match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => {
             window.pump();

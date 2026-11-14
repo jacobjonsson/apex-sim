@@ -17,8 +17,8 @@ use apex_render::{BoxInstance, Camera, Overlay, RenderOptions, Renderer, Scene, 
 const W: u32 = 320;
 const H: u32 = 200;
 const FOV: f64 = 0.6;
-/// The renderer's fixed exposure (d3d12.rs `EXPOSURE`).
-const EXPOSURE: f64 = 1.8;
+/// The fixed exposure (auto exposure off): `exposure::BASE_EXPOSURE`.
+const EXPOSURE: f64 = apex_render::exposure::BASE_EXPOSURE;
 
 /// ACES (Hill's fit), as the composite pass applies it.
 fn tonemap(c: Rgb) -> Rgb {
@@ -131,7 +131,7 @@ fn the_shaders_draw_the_cpus_sky_clouds_and_haze() {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
     };
-    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false };
+    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: false };
     let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
