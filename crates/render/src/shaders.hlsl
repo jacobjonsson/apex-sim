@@ -7,11 +7,12 @@
 // Frame: the scene is lit in HDR (radiance, see sky.rs for the units) into
 // a multisampled RGBA16F target whose alpha holds the share of each sample's
 // colour that is sky light (what ambient occlusion may take away), or on a
-// lamp minus the share that is lamp light (tone mapped with its hue held).
-// Then screen-space AO from the depth buffer, and a composite pass that
-// applies it, tone maps every sample and averages them into the back
-// buffer. The HUD is drawn after that, untouched by exposure or tone
-// mapping.
+// lamp minus the share that is lamp light (tone mapped with its hue held),
+// and on wet ground how smooth it is as well (`scene_alpha`). Then
+// screen-space AO from the depth buffer, screen-space reflections on the
+// wet ground, and a composite pass that applies them, tone maps every
+// sample and averages them into the back buffer. The HUD is drawn after
+// that, untouched by exposure or tone mapping.
 //
 // The sky (sky.rs, atmosphere.rs): the clear sky is a table of radiance over
 // the hemisphere, by azimuth from the sun and elevation; clouds are a noise
@@ -105,7 +106,8 @@ Texture2D<float4> sky_view_tex : register(t9);    // clear sky radiance: x azimu
 Texture3D<float4> aerial_tex : register(t10);     // haze light: azimuth from the sun, elevation, sqrt(distance / range)
 Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repeating
 Texture2D<float4> mirror_tex : register(t12);     // the mirrors' images, one above the other
-Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (each 2x2 block's top left), for the AO
+Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (each 2x2 block's top left), for the AO and the reflections
+Texture2D<float4> ssr_tex : register(t14);        // screen-space reflections at half resolution: what they change (rgb), view depth (a; < 0: none)
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -764,6 +766,34 @@ void wet_surface(inout Texel t, inout float3 ns, inout float occlusion, float3 n
     }
 }
 
+// Screen-space reflections (APE-110): the prefiltered sky alone made a
+// puddle under trees or a stand shine with sky and showed no car in the
+// road. Wet ground tells the reflection pass how smooth it is through the
+// scene's alpha: the sky-light share (0 .. 1) plus twice a level 1 ..
+// SSR_LEVELS of smoothness (0: none, too rough to show more than the sky),
+// so 2 and over; below 0 stays a lamp's mark, 0 .. 1 the plain share.
+// Half floats keep the share to 1/64 below 32. Nothing else blends alpha
+// (the see-through passes keep it), so it survives to the composite.
+static const float SSR_ROUGHNESS = 0.4; // rougher than this: the sky alone
+static const float SSR_LEVELS = 15.0;
+
+float scene_alpha(float share, float roughness)
+{
+    if (share < 0.0)
+        return share; // a lamp
+    float level = round(saturate(1.0 - roughness / SSR_ROUGHNESS) * SSR_LEVELS);
+    return min(share, 0.995) + 2.0 * level;
+}
+
+// The level of smoothness (x) and the rest of a scene alpha (y): the
+// sky-light share, or a lamp's mark (< 0, `shade_detailed`), as `tone`
+// takes it.
+float2 decode_alpha(float a)
+{
+    float level = a >= 2.0 ? floor(a * 0.5) : 0.0;
+    return float2(level, a - 2.0 * level);
+}
+
 // Shade a surface with procedural detail `kind`. `col` is the vertex
 // colour times the material's, `track` the vertex's track coordinates.
 float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float3 wpos, float3 nrm)
@@ -880,7 +910,10 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
             wet_surface(t, ns, occlusion, base_n, float2(water.x, 0.5 * water.y), 0.3, 0.5, f.p);
         }
     }
-    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
+    float4 c = shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
+    if (weather.x > 0.0)
+        c.a = scene_alpha(c.a, t.roughness);
+    return c;
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,7 +1105,10 @@ float4 ps_ground(PSIn i) : SV_Target
     float occlusion = lerp(1.0, t.cavity, 0.6);
     [branch] if (weather.x > 0.0)
         wet_surface(t, ns, occlusion, up, water_at(m.w + 0.25 * (1.0 - t.cavity), 0.0), 0.55, 0.22, f.p);
-    return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, up, ns, occlusion);
+    float4 c = shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, up, ns, occlusion);
+    if (weather.x > 0.0)
+        c.a = scene_alpha(c.a, t.roughness);
+    return c;
 }
 
 // Skid marks: rubber blended over the surface, in streaks along the mark
@@ -1276,6 +1312,163 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
         occlusion += saturate(cosine - 0.15) * saturate(1.0 - ww / r2);
     }
     return float2(saturate(1.0 - AO_STRENGTH * occlusion / AO_SAMPLES), depth);
+}
+
+// Screen-space reflections on wet ground (APE-110), at half resolution
+// like the AO and from the same depth copy: for a texel whose scene alpha
+// says it is wet and smooth enough (`scene_alpha`), the reflected ray is
+// marched through the depth in screen space, where the reverse-Z depth
+// (NEAR / view depth) runs linearly along it, first in SSR_STEPS steps
+// that grow with the square of the distance (fine near the surface, where
+// a tyre meets its reflection), then halved SSR_REFINE times about the
+// first step that went behind the scene. The ray stays in its own view's
+// rectangle (`base`): on the triple screens each column is its own
+// frustum. Where it hits, what the scene shows there replaces the sky the
+// surface was shaded with: the pass writes that change (hit minus sky,
+// times the specular reflectance, the haze's transmittance and how sure the
+// hit is), which the composite adds; where it misses, the sky stays. A
+// rough surface tilts each texel's ray at random by about its lobe's
+// width, and the composite's blur averages that into a blurred reflection.
+// Writes the change and the view depth (negative where there is none).
+static const int SSR_STEPS = 16;
+static const int SSR_REFINE = 4;
+// How far a ray goes [m]: beyond, its steps grow too coarse to find a thin
+// tree reliably (150 m left puddles checkered with hits and misses).
+static const float SSR_MAX_DISTANCE = 80.0;
+static const float SSR_START = 3.0;          // pixels
+
+// Full-resolution pixel of a clip-space point in the view `base`.
+float2 clip_to_px(float4 h)
+{
+    float2 ndc = h.xy / h.w;
+    return base.xy + float2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y) * base.zw;
+}
+
+float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
+{
+    const float4 none = float4(0.0, 0.0, 0.0, -1.0);
+    int2 texel = int2(half_pos.xy);
+    float2 px = floor(half_pos.xy) * 2.0 + 0.5;
+    float d = ao_depth_tex.Load(int3(texel, 0));
+    if (d <= 0.0)
+        return none; // sky
+    float level = decode_alpha(LOAD_HDR(int2(px), 0).a).x;
+    if (level < 0.5)
+        return none;
+    float roughness = (1.0 - level / SSR_LEVELS) * SSR_ROUGHNESS;
+    float3 c = position_at(px, d);
+    float depth = NEAR / d;
+    float distance = length(c);
+    float3 v = -c / distance;
+    // The surface's normal from the neighbouring texels (as the AO's).
+    float3 l = neighbour(px - float2(2.0, 0.0)), rt = neighbour(px + float2(2.0, 0.0));
+    float3 u = neighbour(px - float2(0.0, 2.0)), b = neighbour(px + float2(0.0, 2.0));
+    float3 dx = dot(rt - c, rt - c) < dot(c - l, c - l) ? rt - c : c - l;
+    float3 dy = dot(b - c, b - c) < dot(c - u, c - u) ? b - c : c - u;
+    float3 n = normalize(cross(dx, dy));
+    if (dot(n, v) < 0.0)
+        n = -n;
+    float ndv = max(dot(n, v), 1e-4);
+    float3 r = reflect(-v, n);
+    // How much of the sky the surface reflects along r, as shaded: GGX's
+    // directional albedo for water's F0, dimmed by the haze to the eye.
+    float2 ab = env_brdf(roughness, ndv);
+    float3 weight = (0.04 * ab.x + ab.y) * exp(-optical_depth(distance, c.z));
+    // Blur: the ray tilted at random by about the lobe's width.
+    float2 h = hash2(uint2(texel));
+    float3 t1 = normalize(cross(r, n) + 1e-6);
+    float3 t2 = cross(r, t1);
+    float lobe = 1.5 * roughness * roughness;
+    float3 ray = normalize(r + (t1 * (h.x - 0.5) + t2 * (h.y - 0.5)) * (2.0 * lobe));
+    if (dot(ray, n) < 0.02)
+        ray = r;
+
+    // The ray in clip space, its far end kept in front of the near plane;
+    // then in pixels and 1 / view depth, cut where it leaves the view.
+    float4 h0 = mul(view_proj, float4(c, 1.0));
+    float4 dh = mul(view_proj, float4(ray, 0.0));
+    // No further than a rough surface's blur lets anything show (below).
+    float len = min(SSR_MAX_DISTANCE, 2.5 / max(roughness * roughness, 1e-4));
+    if (dh.w < 0.0)
+        len = min(len, (h0.w - 2.0 * NEAR) / -dh.w);
+    float4 h1 = h0 + dh * len;
+    float2 s0 = clip_to_px(h0), s1 = clip_to_px(h1);
+    float k0 = 1.0 / h0.w, k1 = 1.0 / h1.w;
+    float2 lo = base.xy + 1.0, hi = base.xy + base.zw - 1.0;
+    float2 span = s1 - s0;
+    float2 leave = span > 0.0 ? (hi - s0) / max(span, 1e-6) : (span < 0.0 ? (lo - s0) / min(span, -1e-6) : 1.0);
+    float t_max = min(1.0, min(leave.x, leave.y));
+    // The march starts SSR_START pixels out: the depth is one sample per
+    // 2x2 block, and within the first one a ray leaving a surface at a
+    // grazing angle is already deeper than that sample, though still above
+    // the surface (it came out as the whole road reflecting itself).
+    float t_min = SSR_START / max(length(span), 1e-6);
+    if (t_max <= t_min * 1.5)
+        return float4(0.0, 0.0, 0.0, depth);
+
+    // March. `prev` is the last step still in front of the scene.
+    uint2 q = texel & 3;
+    float jitter = (BAYER[q.y * 4 + q.x] + 0.5) / 16.0;
+    float prev = t_min, z_prev = 1.0 / lerp(k0, k1, t_min);
+    float t_hit = -1.0;
+    [loop] for (int i = 0; i < SSR_STEPS; ++i)
+    {
+        float f = (i + jitter) / SSR_STEPS;
+        float t = t_min + (t_max - t_min) * f * f;
+        float2 s = lerp(s0, s1, t);
+        float k = lerp(k0, k1, t);
+        float scene = ao_depth_tex.Load(int3(int2(s) / 2, 0));
+        float z_ray = 1.0 / k;
+        // The scene in front of the ray, by no more than an object's
+        // thickness (or the step the ray just took): it went behind it.
+        float z_scene = NEAR / max(scene, 1e-12);
+        float thickness = max(0.5 + 0.04 * z_ray, 1.5 * abs(z_ray - z_prev));
+        if (z_scene < z_ray * 0.998)
+        {
+            if (z_ray - z_scene < thickness)
+            {
+                t_hit = t;
+                break;
+            }
+        }
+        else
+            prev = t;
+        z_prev = z_ray;
+    }
+    if (t_hit < 0.0)
+        return float4(0.0, 0.0, 0.0, depth);
+    [unroll] for (int j = 0; j < SSR_REFINE; ++j)
+    {
+        float t = 0.5 * (prev + t_hit);
+        float scene = ao_depth_tex.Load(int3(int2(lerp(s0, s1, t)) / 2, 0));
+        if (NEAR / max(scene, 1e-12) < 0.998 / lerp(k0, k1, t))
+            t_hit = t;
+        else
+            prev = t;
+    }
+    float2 s = lerp(s0, s1, t_hit);
+    float3 hit = LOAD_HDR(int2(s) / 2 * 2, 0).rgb;
+    // Where the ray really meets a surface, the halving brings it onto
+    // it; where it only passed behind one (a tree, a car seen from above),
+    // it is left well behind its front: a guess, half the rays of a patch
+    // finding it by their steps (came out as checkered blocks of dark).
+    float z_hit = 1.0 / lerp(k0, k1, t_hit);
+    float gap = z_hit - NEAR / max(ao_depth_tex.Load(int3(int2(s) / 2, 0)), 1e-12);
+    float near_enough = 0.3 + 0.02 * z_hit;
+    // Less sure towards the view's edges (what is beyond is unknown) and
+    // the ray's far end, and on rougher surfaces. A rough surface blurs
+    // what it reflects by about its lobe's width times the distance: far
+    // things in wet asphalt are a smear, not a picture, and a few rays
+    // finding them while their neighbours miss came out as speckles; they
+    // fade once that blur passes a metre or two (a puddle keeps them).
+    float along = len * t_hit * k1 / lerp(k0, k1, t_hit); // [m]
+    float2 edge = min(s - lo, hi - s) / (0.08 * base.zw);
+    float sure = saturate(min(edge.x, edge.y)) * (1.0 - smoothstep(0.5 * SSR_MAX_DISTANCE, SSR_MAX_DISTANCE, along))
+               * (1.0 - smoothstep(1.0, 2.5, roughness * roughness * along))
+               * (1.0 - smoothstep(near_enough, 2.0 * near_enough, gap))
+               * saturate((SSR_ROUGHNESS - roughness) / (SSR_ROUGHNESS - 0.1));
+    float3 sky = sky_specular(r, roughness);
+    return float4((min(hit, MAX_RADIANCE) - sky) * (weight * sure), depth);
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,10 +1830,37 @@ float3 visor_drops(float2 px, float3 c)
     return c;
 }
 
+// The reflections' change at pixel p: the half-resolution texels round it,
+// 3x3 tent weighted (blurring a rough surface's scattered rays together),
+// only those of reflecting ground at about the pixel's depth.
+float3 reflection_at(int2 p)
+{
+    float d = LOAD_DEPTH(p);
+    if (d <= 0.0)
+        return 0.0;
+    float depth = NEAR / d;
+    uint w, h;
+    ssr_tex.GetDimensions(w, h);
+    int2 hi = int2(w, h) - 1;
+    int2 a = p / 2;
+    float3 sum = 0.0;
+    float weight = 1e-4;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x)
+        {
+            float4 s = ssr_tex.Load(int3(clamp(a + int2(x, y), int2(0, 0), hi), 0));
+            float k = (2 - abs(x)) * (2 - abs(y)) * saturate(1.0 - abs(s.w - depth) / (0.05 * depth + 0.02));
+            sum += s.rgb * k;
+            weight += k;
+        }
+    return sum / weight;
+}
+
 // Composite: ambient occlusion (upsampled with a 4x4 blur of the
 // half-resolution texels round the pixel, weighted by how near each one's
 // depth is to the pixel's, so it does not bleed across edges) takes its
-// share of each sample's sky light; each
+// share of each sample's sky light; the reflections are added to the wet
+// samples; each
 // sample is exposed and tone mapped (`tone`), then they are averaged (resolving
 // after the tone curve keeps the edges of bright sky and dark car smooth).
 // The shader encodes sRGB itself, with a little dither against banding in
@@ -1668,9 +1888,19 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
             }
         ao = sum / weight;
     }
+    // Reflections (`surface.x`: drawn this frame), on the wet samples.
+    float3 reflection = 0.0;
+    [branch] if (surface.x > 0.5 && LOAD_HDR(p, 0).a >= 2.0)
+        reflection = reflection_at(p);
     float3 c = 0.0;
     [unroll] for (int s = 0; s < MSAA_SAMPLES; ++s)
-        c += tone(LOAD_HDR(p, s), ao);
+    {
+        float4 h = LOAD_HDR(p, s);
+        float2 wet = decode_alpha(h.a);
+        if (wet.x > 0.0)
+            h.rgb = max(h.rgb + reflection, 0.0);
+        c += tone(float4(h.rgb, wet.y), ao);
+    }
     c /= MSAA_SAMPLES;
     [branch] if (weather.w > 0.5 && weather.y > 0.0)
         c = visor_drops(pos.xy, c);

@@ -12,11 +12,13 @@
 //! 4. with the depth read-only from here on, the see-through effects over
 //!    every view: fence fabric, spoke blur, particles, rain;
 //! 5. screen-space ambient occlusion from the depth buffer, per view;
-//! 6. composite into the back buffer: AO, exposure and tone mapping per
-//!    sample, averaged (the MSAA resolve), drops on the visor, sRGB encoded
-//!    with dither; and the scene's luminance on a small grid, read back a
-//!    frame or two later for the auto exposure (`exposure.rs`);
-//! 7. the 2D overlay on top, and the frame is presented.
+//! 6. on a wet track, screen-space reflections on the wet ground, per view
+//!    (`ps_ssr`, APE-110);
+//! 7. composite into the back buffer: AO, reflections, exposure and tone
+//!    mapping per sample, averaged (the MSAA resolve), drops on the visor,
+//!    sRGB encoded with dither; and the scene's luminance on a small grid,
+//!    read back a frame or two later for the auto exposure (`exposure.rs`);
+//! 8. the 2D overlay on top, and the frame is presented.
 
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MIRROR_SIZE, RAIN_BOX, rain_offset};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
@@ -61,8 +63,11 @@ const OUTPUT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const HDR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Ambient occlusion and view depth, at half resolution.
 const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
-/// The half-resolution copy of the depth the AO samples.
+/// The half-resolution copy of the depth the AO and the reflections sample.
 const AO_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+/// The reflections at half resolution: the change they make (signed) and
+/// the view depth.
+const SSR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// The auto exposure's grid: log2 luminance and weight per cell.
 const LUMINANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 /// Bytes of one frame slot's luminance readback (rows of 512 bytes, a
@@ -95,8 +100,8 @@ const SHADOW_TYPELESS: DXGI_FORMAT = DXGI_FORMAT_R32_TYPELESS;
 const SHADOW_SRV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// Timestamps per frame: start, after the shadow pass, after the mirrors,
 /// after the views' opaque scene, after the effects over it, after the AO
-/// pass, end.
-const TIMESTAMPS: u32 = 7;
+/// pass, after the reflections, end.
+const TIMESTAMPS: u32 = 8;
 /// Constant buffers are placed at 256-byte boundaries.
 const FRAME_CONSTANTS_STRIDE: u64 = 1024;
 const SWAPCHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -108,8 +113,9 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// mid grey in its middle.
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
-/// aerial perspective table, cloud map, mirror images (t0 .. t12).
-const SRV_COUNT: u32 = 14;
+/// aerial perspective table, cloud map, mirror images, the AO's depth,
+/// the reflections (t0 .. t14).
+const SRV_COUNT: u32 = 15;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -124,13 +130,15 @@ const SRV_AERIAL: usize = 10;
 const SRV_CLOUDS: usize = 11;
 const SRV_MIRROR: usize = 12;
 const SRV_AO_DEPTH: usize = 13;
+const SRV_SSR: usize = 14;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
 const LUMINANCE_RTV: usize = 2 * FRAME_COUNT + 2;
 const MIRROR_RTV: usize = 2 * FRAME_COUNT + 3;
 const AO_DEPTH_RTV: usize = 2 * FRAME_COUNT + 4;
-const RTV_COUNT: usize = 2 * FRAME_COUNT + 5;
+const SSR_RTV: usize = 2 * FRAME_COUNT + 5;
+const RTV_COUNT: usize = 2 * FRAME_COUNT + 6;
 /// DSV heap slots: the scene's depth (0), the shadow cascades (1 ..), the
 /// mirrors' depth, the scene's depth read-only (tested and read at once by
 /// the effects).
@@ -156,6 +164,9 @@ pub struct RenderOptions {
     pub shadows: bool,
     /// Screen-space ambient occlusion (contact darkening of sky light).
     pub ambient_occlusion: bool,
+    /// Screen-space reflections on wet ground (what stands on it, not only
+    /// the sky); drawn only while the track is wet.
+    pub reflections: bool,
     /// Exposure follows the scene's light (`exposure.rs`); off: the fixed
     /// midday exposure.
     pub auto_exposure: bool,
@@ -178,6 +189,7 @@ impl Default for RenderOptions {
             msaa_samples: 4,
             shadows: true,
             ambient_occlusion: true,
+            reflections: true,
             auto_exposure: true,
             shadow_map_size: SHADOW_MAP_SIZE,
             anisotropy: 16,
@@ -191,7 +203,7 @@ const SHADOW_MAP_SIZES: (u32, u32) = (256, 4096);
 
 /// Mean GPU time per frame since the renderer was made, from timestamps,
 /// and how the whole frame's time is spread.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GpuTimes {
     pub frames: u64,
     /// Whole frame (all of the below) [ms].
@@ -211,6 +223,8 @@ pub struct GpuTimes {
     pub effects_ms: f64,
     /// Ambient occlusion [ms].
     pub ao_ms: f64,
+    /// Screen-space reflections (0 while dry) [ms].
+    pub ssr_ms: f64,
     /// Composite (AO, tone mapping, resolve), overlay and any screenshot
     /// copy [ms].
     pub post_ms: f64,
@@ -637,8 +651,11 @@ struct Targets {
     depth: ID3D12Resource,
     ao: ID3D12Resource,
     /// Each 2x2 block's depth (its top-left pixel's first sample) at half
-    /// resolution, single-sampled: what the AO's taps read (APE-111).
+    /// resolution, single-sampled: what the AO's taps read (APE-111), and
+    /// the reflections' rays.
     ao_depth: ID3D12Resource,
+    /// The reflections at half resolution (`SSR_FORMAT`).
+    ssr: ID3D12Resource,
 }
 
 /// Readback of one frame for a screenshot.
@@ -684,8 +701,9 @@ struct GpuTimer {
     with_shadows: [bool; FRAME_COUNT],
     frames: u64,
     shadow_frames: u64,
-    /// Seconds summed: frame, shadow, mirrors, scene, effects, AO, post.
-    sums: [f64; 7],
+    /// Seconds summed: frame, shadow, mirrors, scene, effects, AO,
+    /// reflections, post.
+    sums: [f64; 8],
     /// Each frame's whole time [ms], for its percentiles (the first
     /// `MAX_TIMED_FRAMES`).
     frame_ms: Vec<f32>,
@@ -735,6 +753,7 @@ pub struct Renderer {
     particle_buffers: Vec<ID3D12Resource>,
     ao_pso: ID3D12PipelineState,
     ao_depth_pso: ID3D12PipelineState,
+    ssr_pso: ID3D12PipelineState,
     composite_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
@@ -755,6 +774,7 @@ pub struct Renderer {
     _aerial: Option<ID3D12Resource>,
     _clouds: Option<ID3D12Resource>,
     ambient_occlusion: bool,
+    reflections: bool,
     /// Shader-visible SRVs t0 .. t4 (`SRV_*`): the shadow map (a 1-texel
     /// stand-in when shadows are off, so the table is always valid), the
     /// environment, and the window-sized targets.
@@ -902,6 +922,7 @@ impl Renderer {
             let rain_pso = pso(shader("vs_rain")?, shader("ps_rain")?, &[], effect)?;
             let ao_pso = pso(fullscreen, shader("ps_ao")?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
             let ao_depth_pso = pso(fullscreen, shader("ps_ao_depth")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
+            let ssr_pso = pso(fullscreen, shader("ps_ssr")?, &[], full(SSR_FORMAT, 1, DepthMode::None))?;
             let luminance_pso = pso(fullscreen, shader("ps_luminance")?, &[], full(LUMINANCE_FORMAT, 1, DepthMode::None))?;
             let composite_pso = pso(fullscreen, shader("ps_composite")?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
             let overlay_pso = pso(
@@ -1084,6 +1105,7 @@ impl Renderer {
                 particle_buffers,
                 ao_pso,
                 ao_depth_pso,
+                ssr_pso,
                 composite_pso,
                 overlay_pso,
                 shadow,
@@ -1097,6 +1119,7 @@ impl Renderer {
                 _aerial: None,
                 _clouds: None,
                 ambient_occlusion: options.ambient_occlusion,
+                reflections: options.reflections,
                 srv_heap,
                 srv_size,
                 _shadow_stand_in: shadow_stand_in,
@@ -1175,7 +1198,8 @@ impl Renderer {
             scene_ms: mean(t.sums[3]),
             effects_ms: mean(t.sums[4]),
             ao_ms: mean(t.sums[5]),
-            post_ms: mean(t.sums[6]),
+            ssr_ms: mean(t.sums[6]),
+            post_ms: mean(t.sums[7]),
         })
     }
 
@@ -1200,6 +1224,11 @@ impl Renderer {
     /// Whether screen-space ambient occlusion is drawn.
     pub fn ambient_occlusion(&self) -> bool {
         self.ambient_occlusion
+    }
+
+    /// Whether screen-space reflections are drawn (while the track is wet).
+    pub fn reflections(&self) -> bool {
+        self.reflections
     }
 
     /// The exposure scene radiance is drawn with now.
@@ -1940,15 +1969,16 @@ impl Renderer {
         if f > 0.0 && ticks.windows(2).all(|w| w[0] <= w[1]) {
             let s = |a: usize, b: usize| (ticks[b] - ticks[a]) as f64 / f;
             t.frames += 1;
-            t.sums[0] += s(0, 6);
+            let last = TIMESTAMPS as usize - 1;
+            t.sums[0] += s(0, last);
             if t.frame_ms.len() < MAX_TIMED_FRAMES {
-                t.frame_ms.push((s(0, 6) * 1e3) as f32);
+                t.frame_ms.push((s(0, last) * 1e3) as f32);
             }
             if t.with_shadows[idx] {
                 t.shadow_frames += 1;
                 t.sums[1] += s(0, 1);
             }
-            for k in 2..7 {
+            for k in 2..=last {
                 t.sums[k] += s(k - 1, k);
             }
         }
@@ -2010,7 +2040,8 @@ impl Renderer {
             let clear = |format| D3D12_CLEAR_VALUE { Format: format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: BLACK } };
             let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let hdr = texture(HDR_FORMAT, self.samples, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear(HDR_FORMAT))?;
-            // Half-resolution render targets (the AO and its depth).
+            // Half-resolution render targets (the AO, its depth, the
+            // reflections).
             let half_target = |format: DXGI_FORMAT| -> Result<ID3D12Resource> {
                 let (w, h) = ao_size(self.width, self.height);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -2031,6 +2062,7 @@ impl Renderer {
             };
             let ao = half_target(AO_FORMAT)?;
             let ao_depth = half_target(AO_DEPTH_FORMAT)?;
+            let ssr = half_target(SSR_FORMAT)?;
             let hdr_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: HDR_FORMAT,
                 ViewDimension: if ms { D3D12_RTV_DIMENSION_TEXTURE2DMS } else { D3D12_RTV_DIMENSION_TEXTURE2D },
@@ -2039,6 +2071,7 @@ impl Renderer {
             self.device.CreateRenderTargetView(&hdr, Some(&hdr_rtv), self.rtv(HDR_RTV));
             self.device.CreateRenderTargetView(&ao, Some(&rtv_desc(AO_FORMAT)), self.rtv(AO_RTV));
             self.device.CreateRenderTargetView(&ao_depth, Some(&rtv_desc(AO_DEPTH_FORMAT)), self.rtv(AO_DEPTH_RTV));
+            self.device.CreateRenderTargetView(&ssr, Some(&rtv_desc(SSR_FORMAT)), self.rtv(SSR_RTV));
 
             let srv = |format, ms: bool| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
@@ -2050,7 +2083,8 @@ impl Renderer {
             self.device.CreateShaderResourceView(&depth, Some(&srv(DEPTH_SRV_FORMAT, ms)), self.srv(SRV_DEPTH));
             self.device.CreateShaderResourceView(&ao, Some(&srv(AO_FORMAT, false)), self.srv(SRV_AO));
             self.device.CreateShaderResourceView(&ao_depth, Some(&srv(AO_DEPTH_FORMAT, false)), self.srv(SRV_AO_DEPTH));
-            self.targets = Some(Targets { hdr, depth, ao, ao_depth });
+            self.device.CreateShaderResourceView(&ssr, Some(&srv(SSR_FORMAT, false)), self.srv(SRV_SSR));
+            self.targets = Some(Targets { hdr, depth, ao, ao_depth, ssr });
         }
         Ok(())
     }
@@ -2546,32 +2580,45 @@ impl Renderer {
             // resolution, single-sampled, which its taps then read (from
             // the multisampled buffer they were scattered reads of a
             // texture eight times the size: 0.28 ms on triple screens).
+            // The reflections march through the same copy, and read the
+            // scene (its alpha says which ground is wet, its colour is what
+            // they show): only while the track is wet.
             let (rt, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            if self.ambient_occlusion {
-                let half = self.height.div_ceil(2);
-                // Half resolution: the view's columns, halved.
-                let half_views = |pso: &ID3D12PipelineState, rtv: usize| {
-                    let target = self.rtv(rtv);
-                    list.OMSetRenderTargets(1, Some(&target), false, None);
-                    list.SetPipelineState(pso);
-                    for &(x, w, view_proj) in &views {
-                        let (x0, x1) = (x / 2, (x + w).div_ceil(2));
-                        set_rect(x0, 0, x1 - x0, half);
-                        full_screen(x, 0, w, self.height, view_proj);
-                    }
-                };
+            let reflections = self.reflections && scene.effects.weather.wetness > 0.0;
+            list.ResourceBarrier(&[transition(&targets.hdr, rt, read)]);
+            let half = self.height.div_ceil(2);
+            // Half resolution: the view's columns, halved.
+            let half_views = |pso: &ID3D12PipelineState, rtv: usize| {
+                let target = self.rtv(rtv);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.SetPipelineState(pso);
+                for &(x, w, view_proj) in &views {
+                    let (x0, x1) = (x / 2, (x + w).div_ceil(2));
+                    set_rect(x0, 0, x1 - x0, half);
+                    full_screen(x, 0, w, self.height, view_proj);
+                }
+            };
+            if self.ambient_occlusion || reflections {
                 half_views(&self.ao_depth_pso, AO_DEPTH_RTV);
                 list.ResourceBarrier(&[transition(&targets.ao_depth, rt, read)]);
+            }
+            if self.ambient_occlusion {
                 half_views(&self.ao_pso, AO_RTV);
-                list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
             }
             timestamp(5);
+            if reflections {
+                half_views(&self.ssr_pso, SSR_RTV);
+            }
+            if self.ambient_occlusion || reflections {
+                list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
+            }
+            timestamp(6);
 
-            // Composite into the back buffer: AO, exposure, tone curve and
-            // the MSAA resolve, then the overlay on top.
+            // Composite into the back buffer: AO, reflections, exposure,
+            // tone curve and the MSAA resolve, then the overlay on top.
             list.ResourceBarrier(&[
                 transition(&targets.ao, rt, read),
-                transition(&targets.hdr, rt, read),
+                transition(&targets.ssr, rt, read),
                 transition(back, D3D12_RESOURCE_STATE_PRESENT, rt),
             ]);
             let output_rtv = self.rtv(FRAME_COUNT + idx);
@@ -2585,7 +2632,8 @@ impl Renderer {
                 emissive: [0.0; 4],
                 normal_scale: [0.0; 4],
                 camera,
-                surface: [0.0; 4],
+                // x: reflections drawn.
+                surface: [if reflections { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
@@ -2622,6 +2670,7 @@ impl Renderer {
             // Back to their resting states for the next frame.
             list.ResourceBarrier(&[
                 transition(&targets.ao, read, rt),
+                transition(&targets.ssr, read, rt),
                 transition(&targets.hdr, read, rt),
                 transition(&targets.depth, DEPTH_READ_STATE, depth_write),
             ]);
@@ -2678,7 +2727,7 @@ impl Renderer {
                 list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
 
-            timestamp(6);
+            timestamp(7);
             if let Some(t) = &self.timer {
                 let first = idx as u32 * TIMESTAMPS;
                 list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
@@ -2793,7 +2842,7 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
             with_shadows: [false; FRAME_COUNT],
             frames: 0,
             shadow_frames: 0,
-            sums: [0.0; 7],
+            sums: [0.0; 8],
             frame_ms: Vec::new(),
         })
     }
@@ -2926,9 +2975,10 @@ fn draw_order(detail: Detail) -> u8 {
 }
 
 /// Root signature: per-draw constants (b0), the per-frame constant buffer
-/// (b1), a table of textures (t0 .. t12: shadow map, environment, HDR
+/// (b1), a table of textures (t0 .. t14: shadow map, environment, HDR
 /// target, depth, AO, surface albedo and detail, track map, ground map,
-/// clear sky table, aerial perspective table, cloud map, mirror images), the shadow map's
+/// clear sky table, aerial perspective table, cloud map, mirror images,
+/// the AO's depth, the reflections), the shadow map's
 /// comparison sampler (s0), a trilinear clamp sampler for the environment,
 /// the ground map and the atmosphere's tables (s1), an anisotropic
 /// (`anisotropy`x, trilinear at 1) wrapping one for the track's surface
@@ -3024,7 +3074,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 21] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 22] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -3043,6 +3093,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 21] = [
     (c"ps_rain", c"ps_5_1"),
     (c"ps_ao", c"ps_5_1"),
     (c"ps_ao_depth", c"ps_5_1"),
+    (c"ps_ssr", c"ps_5_1"),
     (c"ps_luminance", c"ps_5_1"),
     (c"ps_composite", c"ps_5_1"),
     (c"ps_overlay", c"ps_5_1"),

@@ -2,8 +2,8 @@
 //! preview run is held to.
 //!
 //! The presets trade the renderer's costlier settings: MSAA, the shadow
-//! map's size, ambient occlusion, texture filtering and how far out the
-//! scenery and the other cars keep their detail. `high` is the full look
+//! map's size, ambient occlusion, reflections in the wet, texture filtering
+//! and how far out the scenery and the other cars keep their detail. `high` is the full look
 //! (and the default); `medium` and `low` are for a GPU that cannot hold the
 //! rig's refresh rate with it. `msaa_samples`, `shadows` and
 //! `ambient_occlusion` set in `[display]` override the preset's.
@@ -36,6 +36,9 @@ pub struct Preset {
     /// Each shadow cascade's size [texels].
     pub shadow_map_size: u32,
     pub ambient_occlusion: bool,
+    /// Screen-space reflections on wet ground (cars and scenery in the
+    /// puddles; without, the sky alone). Costs nothing while dry.
+    pub reflections: bool,
     /// Anisotropic filtering of the track's textures (the grass and soil's
     /// at most 8x: `apex_render` `GROUND_ANISOTROPY`).
     pub anisotropy: u32,
@@ -70,6 +73,7 @@ impl Quality {
                 shadows: true,
                 shadow_map_size: 2048,
                 ambient_occlusion: true,
+                reflections: true,
                 anisotropy: 16,
                 scenery_detail: 1.0,
                 car_detail: 1.0,
@@ -79,6 +83,7 @@ impl Quality {
                 shadows: true,
                 shadow_map_size: 1536,
                 ambient_occlusion: true,
+                reflections: true,
                 anisotropy: 8,
                 scenery_detail: 0.75,
                 car_detail: 0.75,
@@ -88,6 +93,7 @@ impl Quality {
                 shadows: true,
                 shadow_map_size: 1024,
                 ambient_occlusion: false,
+                reflections: false,
                 anisotropy: 4,
                 scenery_detail: 0.5,
                 car_detail: 0.5,
@@ -102,9 +108,11 @@ pub const TARGET_HZ: f64 = 240.0;
 /// Share of a refresh the GPU may take, at the 99th percentile.
 pub const GPU_SHARE: f64 = 0.5;
 /// Each pass's share of the frame budget, checked on its mean: shadows,
-/// mirrors, scene, effects, AO, post (they add up to 1).
-pub const PASS_SHARES: [(&str, f64); 6] =
-    [("shadows", 0.15), ("mirrors", 0.10), ("scene", 0.45), ("effects", 0.10), ("ao", 0.10), ("post", 0.10)];
+/// mirrors, scene, effects, AO, screen-space reflections, post (they add
+/// up to 1). The reflections' share came out of the mirrors' and the
+/// AO's, which used about a third and three quarters of theirs (APE-110).
+pub const PASS_SHARES: [(&str, f64); 7] =
+    [("shadows", 0.15), ("mirrors", 0.06), ("scene", 0.45), ("effects", 0.09), ("ao", 0.08), ("ssr", 0.05), ("post", 0.12)];
 
 /// One line of the budget: what was measured against what is allowed [ms].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,7 +158,7 @@ impl Default for Budget {
 impl Budget {
     /// The whole frame's 99th percentile and the passes' means [ms] (in
     /// [`PASS_SHARES`]' order) against the budget.
-    pub fn check(&self, frame_p99: f64, pass_means: [f64; 6]) -> Vec<Check> {
+    pub fn check(&self, frame_p99: f64, pass_means: [f64; 7]) -> Vec<Check> {
         let mut out = vec![Check { name: "frame", statistic: "p99", measured: frame_p99, limit: self.frame_ms }];
         for ((name, share), measured) in PASS_SHARES.into_iter().zip(pass_means) {
             out.push(Check { name, statistic: "mean", measured, limit: share * self.frame_ms });
@@ -171,6 +179,7 @@ mod tests {
             assert!(a.msaa_samples <= b.msaa_samples && a.shadow_map_size <= b.shadow_map_size && a.anisotropy <= b.anisotropy);
             assert!(a.scenery_detail <= b.scenery_detail && a.car_detail <= b.car_detail);
             assert!(!a.ambient_occlusion || b.ambient_occlusion);
+            assert!(!a.reflections || b.reflections);
         }
         assert!(Quality::ALL.iter().all(|q| q.preset().shadows && q.preset().msaa_samples >= 2));
         for q in Quality::ALL {
@@ -186,10 +195,10 @@ mod tests {
         let shares: f64 = PASS_SHARES.iter().map(|p| p.1).sum();
         assert!((shares - 1.0).abs() < 1e-12);
         // G5's triple-screen frame (Brands GP, 4x MSAA) is inside it.
-        let checks = b.check(1.30, [0.124, 0.073, 0.604, 0.017, 0.149, 0.108]);
+        let checks = b.check(1.30, [0.124, 0.073, 0.604, 0.017, 0.149, 0.0, 0.108]);
         assert!(checks.iter().all(Check::pass), "{checks:?}");
         // A scene pass at 1 ms fails by name, though the frame is in.
-        let checks = b.check(1.9, [0.1, 0.07, 1.0, 0.02, 0.15, 0.1]);
+        let checks = b.check(1.9, [0.1, 0.07, 1.0, 0.02, 0.15, 0.05, 0.1]);
         let failed: Vec<_> = checks.iter().filter(|c| !c.pass()).map(|c| c.name).collect();
         assert_eq!(failed, ["scene"]);
         assert!(checks[3].line().starts_with("  FAIL gpu scene"), "{}", checks[3].line());

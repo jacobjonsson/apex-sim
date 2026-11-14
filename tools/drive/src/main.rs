@@ -504,6 +504,7 @@ mod app {
                 msaa_samples: p.msaa_samples,
                 shadows: p.shadows,
                 ambient_occlusion: p.ambient_occlusion,
+                reflections: p.reflections,
                 auto_exposure: self.auto_exposure,
                 shadow_map_size: p.shadow_map_size,
                 anisotropy: p.anisotropy,
@@ -2127,7 +2128,7 @@ mod app {
         write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)?;
         let budget = display.gpu_budget.map_or_else(Budget::default, |frame_ms| Budget { frame_ms });
         let checks = match &report.gpu {
-            Some(g) => budget.check(g.frame_p99_ms, [g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms]),
+            Some(g) => budget.check(g.frame_p99_ms, [g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.ssr_ms, g.post_ms]),
             None => Vec::new(),
         };
         if checks.is_empty() {
@@ -2193,8 +2194,8 @@ mod app {
         }
         let (w, h) = runs[0].1.size;
         println!("\nbench: {}, triple screens {w}x{h}, {} cars, {seconds:.0} s per preset (GPU ms per frame, mean unless marked):", venue.track_id.as_deref().unwrap_or("track"), runs[0].1.field);
-        println!("  quality  fps   frame  p99    max   shadows mirrors scene  effects AO     post   draws  M tris  cpu p99  budget");
-        let mut csv = String::from("quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,mirrors_ms,scene_ms,effects_ms,ao_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget
+        println!("  quality  fps   frame  p99    max   shadows mirrors scene  effects AO     SSR    post   draws  M tris  cpu p99  budget");
+        let mut csv = String::from("quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,mirrors_ms,scene_ms,effects_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget
 ");
         let mut failed = Vec::new();
         for (quality, r, checks) in &runs {
@@ -2206,15 +2207,15 @@ mod app {
                 failed.push(quality.name());
                 "FAIL"
             };
-            let g = r.gpu.unwrap_or(GpuTimes { frames: 0, frame_ms: 0.0, frame_p50_ms: 0.0, frame_p99_ms: 0.0, frame_max_ms: 0.0, shadow_ms: 0.0, mirror_ms: 0.0, scene_ms: 0.0, effects_ms: 0.0, ao_ms: 0.0, post_ms: 0.0 });
+            let g = r.gpu.unwrap_or_default();
             let d = r.draws;
             println!(
-                "  {:<7} {:>4.0}  {:.3}  {:.3}  {:.3}  {:.3}   {:.3}   {:.3}  {:.3}   {:.3}  {:.3}  {:>5.0}  {:>6.2}  {:.2}     {verdict}",
-                quality.name(), r.fps, g.frame_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, d.draws, d.triangles / 1e6, r.cpu_ms.1
+                "  {:<7} {:>4.0}  {:.3}  {:.3}  {:.3}  {:.3}   {:.3}   {:.3}  {:.3}   {:.3}  {:.3}  {:.3}  {:>5.0}  {:>6.2}  {:.2}     {verdict}",
+                quality.name(), r.fps, g.frame_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.ssr_ms, g.post_ms, d.draws, d.triangles / 1e6, r.cpu_ms.1
             );
             csv += &format!(
-                "{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
-                quality.name(), r.size.0, r.size.1, r.field, r.fps, g.frame_ms, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms,
+                "{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
+                quality.name(), r.size.0, r.size.1, r.field, r.fps, g.frame_ms, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.ssr_ms, g.post_ms,
                 d.draws, d.shadow_draws, d.triangles, r.cpu_ms.0, r.cpu_ms.1, r.field_lods[0], r.field_lods[1], r.field_lods[2]
             );
         }
@@ -2733,11 +2734,12 @@ mod app {
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
-            "display: {} quality: MSAA {}x, shadows {}, AO {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
+            "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
             display.quality.name(),
             renderer.msaa_samples(),
             if renderer.shadows() { format!("on ({} texels)", renderer.shadow_map_size()) } else { "off".into() },
             if renderer.ambient_occlusion() { "on" } else { "off" },
+            if renderer.reflections() { "on" } else { "off" },
             options.anisotropy,
             options.detail_distance,
             preset.car_detail,
@@ -3067,8 +3069,8 @@ mod app {
         let gpu = renderer.gpu_times();
         if let Some(g) = gpu {
             println!(
-                "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps); frame p50 {:.3}, p99 {:.3}, max {:.3} ms",
-                g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, g.frames, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms
+                "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, AO {:.3}, SSR {:.3}, post {:.3} ms (mean of {} frames, timestamps); frame p50 {:.3}, p99 {:.3}, max {:.3} ms",
+                g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.ssr_ms, g.post_ms, g.frames, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms
             );
         }
         let draws = renderer.draw_stats();
