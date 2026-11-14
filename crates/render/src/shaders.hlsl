@@ -142,6 +142,20 @@ static const uint DETAIL_GLASS = 11;
 static const uint DETAIL_BRUSHED = 12;
 static const uint DETAIL_TURNED = 13;
 static const uint DETAIL_LEAVES = 14;
+// A set of detail kinds: a bit per kind.
+#define KIND(k) (1u << (k))
+// The kinds each lit entry point (`ps_lit_*`, one per draw group: `Lit`
+// in d3d12.rs) shades. FXC inlines every call, so one entry point for all
+// of them held a whole copy of the lighting per kind and took 1.75 s to
+// compile (APE-146); each of these holds only its own group's copies, as
+// specialised as before (APE-156). The grass's also takes the kinds with
+// no lit shading of their own, which the one entry point shaded as grass.
+static const uint LIT_PLAIN = KIND(DETAIL_NONE);
+static const uint LIT_CAR = KIND(DETAIL_NONE) | KIND(DETAIL_MIRROR) | KIND(DETAIL_CARBON) | KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED);
+static const uint LIT_SCENERY = KIND(DETAIL_NONE) | KIND(DETAIL_FOLIAGE);
+static const uint LIT_TRACK = KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE) | KIND(DETAIL_KERB);
+static const uint LIT_TERRAIN = KIND(DETAIL_TERRAIN);
+static const uint LIT_GRASS = KIND(DETAIL_GRASS) | KIND(DETAIL_FENCE) | KIND(DETAIL_SPOKES) | KIND(DETAIL_GLASS) | KIND(DETAIL_LEAVES);
 // Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
 static const float MAX_MIRRORS = 3.0;
 static const float MIRROR_REFLECTANCE = 0.85;
@@ -853,9 +867,20 @@ float2 decode_alpha(float a)
     return float2(level, a - 2.0 * level);
 }
 
-// Shade a surface with procedural detail `kind`. `col` is the vertex
-// colour times the material's, `track` the vertex's track coordinates.
-float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float3 wpos, float3 nrm)
+// Whether a draw's `kind` is one of `set`, in an entry point that may
+// still be drawing the kinds in `left` (both constants): false where none
+// of `set` is left, true where nothing else is, so FXC keeps only the
+// paths of the entry point's own kinds (`LIT_*`) and drops their tests
+// where they cannot fail.
+bool of_kinds(uint left, uint kind, uint set)
+{
+    return (left & set) != 0 && ((left & ~set) == 0 || (KIND(kind) & set) != 0);
+}
+
+// Shade a surface with procedural detail `kind`, one of `kinds` (a
+// constant: the entry point's). `col` is the vertex colour times the
+// material's, `track` the vertex's track coordinates.
+float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 track, float3 wpos, float3 nrm)
 {
     float3 ng = normalize(nrm);
     Footprint f;
@@ -867,7 +892,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
     Texel t;
     float3 ns = ng;
     float occlusion = 1.0;
-    if (kind == DETAIL_ASPHALT)
+    if (of_kinds(kinds, kind, KIND(DETAIL_ASPHALT)))
     {
         t = asphalt(f, track, col, roughness, m);
         ns = detail_normal(ng, t.nxy, 1.0);
@@ -875,7 +900,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         [branch] if (weather.x > 0.0)
             wet_surface(t, ns, occlusion, ng, water_at(m.w + 0.25 * (1.0 - t.cavity), rubber_at(track)), 0.55, 0.22, f.p);
     }
-    else if (kind == DETAIL_LINE)
+    else if (of_kinds(kinds & ~KIND(DETAIL_ASPHALT), kind, KIND(DETAIL_LINE)))
     {
         // Paint over the asphalt (the asphalt strip's tone under it), worn
         // through on the stone tops and thinner in places.
@@ -892,7 +917,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         [branch] if (weather.x > 0.0)
             wet_surface(t, ns, occlusion, ng, water_at(m.w + 0.25 * (1.0 - a.cavity), rubber_at(track)), lerp(0.55, 0.15, paint), lerp(0.22, 0.08, paint), f.p);
     }
-    else if (kind == DETAIL_KERB)
+    else if (of_kinds(kinds & ~(KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE)), kind, KIND(DETAIL_KERB)))
     {
         // Paint over concrete, chipped and scuffed; rubber where the line
         // runs over it, and a little dirt.
@@ -942,7 +967,7 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
         float3 base_n = ng;
         float sky = 1.0;
         float low = m.w;
-        if (kind == DETAIL_TERRAIN && detail_params.y > 0.5)
+        if (of_kinds(kinds, kind, KIND(DETAIL_TERRAIN)) && detail_params.y > 0.5)
         {
             // The ground map: the measured ground's normal (finer than the
             // mesh, so no facets), how exposed it is, how much sky it sees.
@@ -1672,7 +1697,8 @@ struct PSHazeIn
 // towards the eye, as the cards' do. Diffuse only: rough, dark wood or
 // needles hardly mirror the sky. A conifer's needles by the vertex uv.y
 // (1), a broadleaf's leaves (2), which let the sun through as a crown's do
-// up close. Its boughs and trunk are drawn as the trunks are (`ps_lit`).
+// up close. Its boughs and trunk are drawn as the trunks are
+// (`ps_lit_scenery`).
 PSHazeIn vs_haze(VSColoredIn i)
 {
     PSHazeIn o;
@@ -1909,21 +1935,36 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     return float4(c, saturate(luminance(ambient * tr) / max(luminance(c), 1e-6)));
 }
 
-float4 ps_lit(PSIn i) : SV_Target
+// A lit mesh or box of one of `kinds` (a constant: `LIT_*`), by its
+// material's detail kind.
+float4 shade_lit(PSIn i, uint kinds)
 {
     uint kind = (uint)(surface.x + 0.5);
-    if (kind == DETAIL_MIRROR)
+    uint left = kinds;
+    if (of_kinds(left, kind, KIND(DETAIL_MIRROR)))
         return shade_mirror(i.uv);
-    if (kind == DETAIL_CARBON)
+    left &= ~KIND(DETAIL_MIRROR);
+    if (of_kinds(left, kind, KIND(DETAIL_CARBON)))
         return shade_carbon(base.rgb * i.col, base.w, normal_scale.w, i.uv, i.wpos, i.nrm);
-    if (kind == DETAIL_BRUSHED || kind == DETAIL_TURNED)
+    left &= ~KIND(DETAIL_CARBON);
+    if (of_kinds(left, kind, KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED)))
         return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, i.wpos, i.nrm);
-    if (kind == DETAIL_FOLIAGE)
+    left &= ~(KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED));
+    if (of_kinds(left, kind, KIND(DETAIL_FOLIAGE)))
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm, i.uv);
-    if (kind != DETAIL_NONE)
-        return shade_surface(kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
+    left &= ~KIND(DETAIL_FOLIAGE);
+    if (of_kinds(left, kind, ~KIND(DETAIL_NONE)))
+        return shade_surface(left & ~KIND(DETAIL_NONE), kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
     return shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);
 }
+
+// The lit entry points, one per draw group (`LIT_*`).
+float4 ps_lit_plain(PSIn i) : SV_Target { return shade_lit(i, LIT_PLAIN); }
+float4 ps_lit_car(PSIn i) : SV_Target { return shade_lit(i, LIT_CAR); }
+float4 ps_lit_scenery(PSIn i) : SV_Target { return shade_lit(i, LIT_SCENERY); }
+float4 ps_lit_track(PSIn i) : SV_Target { return shade_lit(i, LIT_TRACK); }
+float4 ps_lit_terrain(PSIn i) : SV_Target { return shade_lit(i, LIT_TERRAIN); }
+float4 ps_lit_grass(PSIn i) : SV_Target { return shade_lit(i, LIT_GRASS); }
 
 // Anti-aliased grid lines: 1 where p is within width/2 of a multiple of spacing.
 // Lines fade out as they crowd together (several per pixel near the horizon),
@@ -1943,7 +1984,7 @@ float4 ps_ground(PSIn i) : SV_Target
 {
     float3 up = float3(0.0, 0.0, 1.0);
     if (camera.w < 0.5)
-        return shade_surface(DETAIL_GRASS, float3(0.04, 0.097, 0.023), 0.95, float2(0.0, 0.0), i.wpos, up);
+        return shade_surface(KIND(DETAIL_GRASS), DETAIL_GRASS, float3(0.04, 0.097, 0.023), 0.95, float2(0.0, 0.0), i.wpos, up);
     Footprint f;
     f.p = world_xy(i.wpos);
     f.dx = ddx(f.p);

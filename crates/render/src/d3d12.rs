@@ -757,6 +757,64 @@ struct ParticleInstance {
     params: [f32; 4],
 }
 
+/// The draw groups of lit meshes, each with an entry point of its own
+/// (`ps_lit_*`) that shades only the detail kinds the group draws
+/// (`LIT_*` in shaders.hlsl). FXC inlines every call, so one entry point
+/// for every kind held a copy of the lighting per kind and took 1.75 s to
+/// compile, most of a cold start (APE-146); split, the longest takes
+/// under one, and each stays as specialised as before (APE-156).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lit {
+    /// The cars: plain, mirror glass, carbon, brushed and turned metal.
+    Car,
+    /// The scenery: plain, and foliage (leaves, a crown's leaves and bark).
+    Scenery,
+    /// Asphalt, painted lines, kerbs.
+    Track,
+    /// The ground around the track.
+    Terrain,
+    /// Grass (the far land), and the kinds with no lit shading of their
+    /// own (shaded as grass, as the one entry point did).
+    Grass,
+}
+
+impl Lit {
+    const ALL: [Lit; 5] = [Lit::Car, Lit::Scenery, Lit::Track, Lit::Terrain, Lit::Grass];
+
+    /// Its entry point in shaders.hlsl.
+    fn entry(self) -> &'static str {
+        match self {
+            Lit::Car => "ps_lit_car",
+            Lit::Scenery => "ps_lit_scenery",
+            Lit::Track => "ps_lit_track",
+            Lit::Terrain => "ps_lit_terrain",
+            Lit::Grass => "ps_lit_grass",
+        }
+    }
+
+    /// The group whose entry point shades `detail` (plain: the cars').
+    fn of(detail: Detail) -> Lit {
+        match detail {
+            Detail::None | Detail::Mirror | Detail::Carbon | Detail::Brushed | Detail::Turned => Lit::Car,
+            Detail::Foliage => Lit::Scenery,
+            Detail::Asphalt | Detail::Line | Detail::Kerb => Lit::Track,
+            Detail::Terrain => Lit::Terrain,
+            Detail::Grass | Detail::Fence | Detail::Spokes | Detail::Glass | Detail::Leaves => Lit::Grass,
+        }
+    }
+
+    /// Whether its entry point shades `detail` (`LIT_*`).
+    fn shades(self, detail: Detail) -> bool {
+        Lit::of(detail) == self || (self == Lit::Scenery && detail == Detail::None)
+    }
+
+    /// The group whose pipeline draws a mesh of `detail` in this group:
+    /// this one, unless its entry point does not shade that kind.
+    fn for_detail(self, detail: Detail) -> Lit {
+        if self.shades(detail) { self } else { Lit::of(detail) }
+    }
+}
+
 /// The pipelines that draw a view's scene, for one sample count (the
 /// views', or the mirrors' single sample).
 #[derive(Debug)]
@@ -764,8 +822,8 @@ struct ScenePipelines {
     /// Boxes (the shared cube).
     boxes: ID3D12PipelineState,
     ground: ID3D12PipelineState,
-    /// Static and dynamic meshes.
-    meshes: ID3D12PipelineState,
+    /// Static and dynamic meshes, a pipeline per draw group (by `Lit`).
+    lit: [ID3D12PipelineState; Lit::ALL.len()],
     /// Leaf cards, after the meshes (whose depth hides most of them).
     leaves: ID3D12PipelineState,
     /// The crowns' solid masses up close, their rims cut to leaves.
@@ -777,6 +835,13 @@ struct ScenePipelines {
     fence: ID3D12PipelineState,
     sky: ID3D12PipelineState,
     decals: ID3D12PipelineState,
+}
+
+impl ScenePipelines {
+    /// The pipeline of lit draw group `group`.
+    fn lit_pso(&self, group: Lit) -> &ID3D12PipelineState {
+        &self.lit[group as usize]
+    }
 }
 
 /// The mirrors' images, one above the other, and their depth. Between
@@ -1332,12 +1397,13 @@ impl Renderer {
             let _ = packer_to_sky.send(packer.clone());
             steps.step("root signature");
             let cache = options.shader_cache.map(std::path::Path::new);
-            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, cache)?;
-            steps.step(how);
+            let flags = compile_flags();
+            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, flags, cache)?;
+            steps.step(&how);
             let shader = |name: &str| -> Result<&[u8]> {
                 shaders.get(name).map(Vec::as_slice).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled")))
             };
-            let pipeline_key = pipeline_cache::adapter_id(&adapter).map(|id| pipeline_cache::key(&id, &root_bytes, samples));
+            let pipeline_key = pipeline_cache::adapter_id(&adapter).map(|id| pipeline_cache::key(&id, &root_bytes, samples, flags));
             let pipelines = Pipelines::open(&device, cache.zip(pipeline_key).map(|(dir, _)| dir), pipeline_key.unwrap_or_default());
             // Every pipeline, made side by side (APE-143): a driver that
             // has not seen them compiles each (tens of ms apiece), unless
@@ -1357,9 +1423,11 @@ impl Renderer {
                     let opaque = Pso { rtv: HDR_FORMAT, samples, depth: DepthMode::Write, blend: Blend::Opaque, cull: true };
                     let blended = Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..opaque };
                     let label = |name: &str| format!("{set} {name}");
-                    pso(label("boxes"), "vs_main", "ps_lit", || input_layout(false), opaque)?;
+                    pso(label("boxes"), "vs_main", "ps_lit_plain", || input_layout(false), opaque)?;
                     pso(label("ground"), "vs_main", "ps_ground", || input_layout(false), opaque)?;
-                    pso(label("meshes"), "vs_colored", "ps_lit", || input_layout(true), opaque)?;
+                    for lit in Lit::ALL {
+                        pso(label(lit.entry()), "vs_colored", lit.entry(), || input_layout(true), opaque)?;
+                    }
                     pso(label("leaves"), "vs_leaves", "ps_leaves", || input_layout(true), Pso { cull: false, ..opaque })?;
                     pso(label("crowns"), "vs_colored", "ps_crown", || input_layout(true), opaque)?;
                     pso(label("hazes"), "vs_haze", "ps_haze", || input_layout(true), opaque)?;
@@ -1410,7 +1478,7 @@ impl Renderer {
                 Ok(ScenePipelines {
                     boxes: take("boxes")?,
                     ground: take("ground")?,
-                    meshes: take("meshes")?,
+                    lit: [take(Lit::Car.entry())?, take(Lit::Scenery.entry())?, take(Lit::Track.entry())?, take(Lit::Terrain.entry())?, take(Lit::Grass.entry())?],
                     leaves: take("leaves")?,
                     crowns: take("crowns")?,
                     hazes: take("hazes")?,
@@ -3023,9 +3091,9 @@ impl Renderer {
                 .map(|o| ObjectConstants::new(mesh_world(o, cam.position), &Material::default(), [1.0; 4]));
             let decal_vbv = self.decals.vbv(idx);
             // Dynamic meshes: (mesh, constants, world centre, radius), the
-            // opaque ones and the spoke blur discs and glass (drawn
-            // see-through).
-            let mut instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::with_capacity(scene.meshes.len());
+            // opaque ones (with their detail) and the spoke blur discs and
+            // glass (drawn see-through).
+            let mut instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, Detail)> = Vec::with_capacity(scene.meshes.len());
             let mut spokes: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::new();
             for i in scene.meshes {
                 let Some(gpu) = self.meshes.get(i.mesh.0 as usize).and_then(Option::as_ref) else { continue };
@@ -3037,7 +3105,7 @@ impl Renderer {
                 if matches!(i.material.detail, Detail::Spokes | Detail::Glass) {
                     spokes.push((gpu, c, center, radius));
                 } else {
-                    instances.push((gpu, c, center, radius));
+                    instances.push((gpu, c, center, radius, i.material.detail));
                 }
             }
 
@@ -3078,7 +3146,7 @@ impl Renderer {
                         draw(&c.with(cascade.view_proj, camera), m.index_count, 0, 0);
                     };
                     let solid = statics.iter().filter(|s| s.4 && s.5 != Detail::Leaves).map(|s| (s.0, s.1, s.2, s.3));
-                    for (m, c, center, radius) in solid.chain(instances.iter().copied()) {
+                    for (m, c, center, radius) in solid.chain(instances.iter().map(|i| (i.0, i.1, i.2, i.3))) {
                         cast(m, &c, center, radius, camera);
                     }
                     if GROUND_CASCADES.contains(&k) {
@@ -3162,6 +3230,27 @@ impl Renderer {
                     draw(&c.with(view_proj, camera), m.index_count, 0, 0);
                 }
             };
+            // Lit meshes of draw group `group`, each drawn with the pipeline
+            // whose entry point shades its detail: the group's own, unless
+            // it is of a kind the group does not otherwise draw.
+            let draw_lit = |psos: &ScenePipelines, group: Lit, meshes: &[(&GpuMesh, ObjectConstants, Detail)], view_proj: Mat4| {
+                let mut set: Option<Lit> = None;
+                let mut bound: Option<*const GpuMesh> = None;
+                for (m, c, detail) in meshes {
+                    let lit = group.for_detail(*detail);
+                    if set != Some(lit) {
+                        list.SetPipelineState(psos.lit_pso(lit));
+                        set = Some(lit);
+                    }
+                    let id = *m as *const GpuMesh;
+                    if bound != Some(id) {
+                        list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                        list.IASetIndexBuffer(Some(&m.ibv));
+                        bound = Some(id);
+                    }
+                    draw(&c.with(view_proj, camera), m.index_count, 0, 0);
+                }
+            };
             // The boundary before draw group k (`SCENE_GROUPS`) of profiled
             // view `view`.
             let scene_profiler = self.timer.as_ref().map(|t| &t.scene);
@@ -3204,27 +3293,24 @@ impl Renderer {
                 hazes.sort_by(|a, b| a.2.total_cmp(&b.2));
                 let hazes: Vec<(&GpuMesh, ObjectConstants)> = hazes.into_iter().map(|h| (h.0, h.1)).collect();
                 let crowns: Vec<(&GpuMesh, ObjectConstants)> = crowns.into_iter().map(|c| (c.0, c.1)).collect();
-                let cars: Vec<(&GpuMesh, ObjectConstants)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
-                let (rest, orders): (Vec<(&GpuMesh, ObjectConstants)>, Vec<u8>) =
-                    opaque.filter(|v| seen(v.2, v.3)).map(|v| ((v.0, v.1), draw_order(v.4))).unzip();
-                for (meshes, pso, k) in [(&cars, &psos.meshes, 1), (&crowns, &psos.crowns, 2)] {
-                    if !meshes.is_empty() {
-                        list.SetPipelineState(pso);
-                        draw_meshes(meshes, view_proj);
-                    }
-                    mark(profile, k);
+                let cars: Vec<(&GpuMesh, ObjectConstants, Detail)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1, v.4)).collect();
+                let (rest, orders): (Vec<(&GpuMesh, ObjectConstants, Detail)>, Vec<u8>) =
+                    opaque.filter(|v| seen(v.2, v.3)).map(|v| ((v.0, v.1, v.4), draw_order(v.4))).unzip();
+                draw_lit(psos, Lit::Car, &cars, view_proj);
+                mark(profile, 1);
+                if !crowns.is_empty() {
+                    list.SetPipelineState(&psos.crowns);
+                    draw_meshes(&crowns, view_proj);
                 }
+                mark(profile, 2);
                 // The rest in `draw_order` (scenery, track, terrain, far
                 // land), each a group of its own when profiled.
-                if !rest.is_empty() {
-                    list.SetPipelineState(&psos.meshes);
-                }
                 let mut start = 0;
-                for order in 0..4u8 {
-                    let end = start + orders[start..].partition_point(|&o| o <= order);
-                    draw_meshes(&rest[start..end], view_proj);
+                for (order, group) in [Lit::Scenery, Lit::Track, Lit::Terrain, Lit::Grass].into_iter().enumerate() {
+                    let end = start + orders[start..].partition_point(|&o| usize::from(o) <= order);
+                    draw_lit(psos, group, &rest[start..end], view_proj);
                     start = end;
-                    mark(profile, 3 + usize::from(order));
+                    mark(profile, 3 + order);
                 }
                 // The hazy crowns after what is solid: they hide little,
                 // and drawn before the scenery, the terrain and the hills
@@ -4051,7 +4137,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 33] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 38] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -4068,7 +4154,12 @@ const ENTRY_POINTS: [(&CStr, &CStr); 33] = [
     (c"ps_crown", c"ps_5_1"),
     (c"vs_haze", c"vs_5_1"),
     (c"ps_haze", c"ps_5_1"),
-    (c"ps_lit", c"ps_5_1"),
+    (c"ps_lit_plain", c"ps_5_1"),
+    (c"ps_lit_car", c"ps_5_1"),
+    (c"ps_lit_scenery", c"ps_5_1"),
+    (c"ps_lit_track", c"ps_5_1"),
+    (c"ps_lit_terrain", c"ps_5_1"),
+    (c"ps_lit_grass", c"ps_5_1"),
     (c"ps_ground", c"ps_5_1"),
     (c"ps_fence", c"ps_5_1"),
     (c"ps_decal", c"ps_5_1"),
@@ -4087,9 +4178,22 @@ const ENTRY_POINTS: [(&CStr, &CStr); 33] = [
     (c"ps_visor_drop", c"ps_5_1"),
 ];
 
+/// Set to 1, a release build compiles its shaders without FXC's
+/// optimiser (`/Od`), for fast iteration on them: every entry point in
+/// well under a second, but the pipelines run slower (APE-146: the scenery
+/// +0.003 ms), so never for measuring. Its shaders and pipelines are
+/// cached apart from the optimised ones (their flags are in both keys).
+const FAST_SHADERS_VAR: &str = "APEX_FAST_SHADERS";
+
 /// The flags the shaders are compiled with.
 fn compile_flags() -> u32 {
-    if cfg!(debug_assertions) { D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION } else { D3DCOMPILE_OPTIMIZATION_LEVEL3 }
+    if cfg!(debug_assertions) {
+        D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
+    } else if std::env::var_os(FAST_SHADERS_VAR).is_some_and(|v| v == "1") {
+        D3DCOMPILE_SKIP_OPTIMIZATION
+    } else {
+        D3DCOMPILE_OPTIMIZATION_LEVEL3
+    }
 }
 
 /// What identifies the shader compiler in use, for the cache's key: the
@@ -4118,21 +4222,23 @@ fn compiler_id() -> Option<String> {
 fn load_or_compile(
     entries: &[(&'static CStr, &'static CStr)],
     samples: u32,
+    flags: u32,
     cache: Option<&std::path::Path>,
-) -> Result<(HashMap<&'static str, Vec<u8>>, &'static str)> {
+) -> Result<(HashMap<&'static str, Vec<u8>>, String)> {
     let names: Vec<&'static str> = entries.iter().map(|(e, _)| e.to_str().unwrap_or_default()).collect();
-    let key = cache.zip(compiler_id()).map(|(dir, id)| (dir, shader_cache::key(SHADERS, &id, compile_flags(), samples, entries)));
+    let key = cache.zip(compiler_id()).map(|(dir, id)| (dir, shader_cache::key(SHADERS, &id, flags, samples, entries)));
+    let unoptimised = if !cfg!(debug_assertions) && flags & D3DCOMPILE_SKIP_OPTIMIZATION != 0 { " /Od" } else { "" };
     if let Some((dir, key)) = key
         && let Some(codes) = shader_cache::load(dir, key, &names)
     {
-        return Ok((names.into_iter().zip(codes).collect(), "shaders (cached)"));
+        return Ok((names.into_iter().zip(codes).collect(), format!("shaders{unoptimised} (cached)")));
     }
-    let shaders = compile_all(entries, samples)?;
-    let Some((dir, key)) = key else { return Ok((shaders, "shaders (compiled)")) };
+    let shaders = compile_all(entries, samples, flags)?;
+    let Some((dir, key)) = key else { return Ok((shaders, format!("shaders{unoptimised} (compiled)"))) };
     let set: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, shaders[n].as_slice())).collect();
     // A cache that cannot be written only costs the next start the compile.
-    let how = if shader_cache::store(dir, key, &set).is_ok() { "shaders (compiled, cached)" } else { "shaders (compiled, cache not written)" };
-    Ok((shaders, how))
+    let how = if shader_cache::store(dir, key, &set).is_ok() { "compiled, cached" } else { "compiled, cache not written" };
+    Ok((shaders, format!("shaders{unoptimised} ({how})")))
 }
 
 /// A pipeline to make: its label, and what makes it.
@@ -4156,9 +4262,9 @@ fn make_pipelines(jobs: Vec<PipelineJob>) -> Result<HashMap<String, ID3D12Pipeli
 /// Compile `entries` at once, a thread each: the compiler parses the whole
 /// file for every entry point (about 0.1 s apiece, 2 s one after another).
 /// Returns each one's bytecode by name.
-fn compile_all(entries: &[(&'static CStr, &'static CStr)], samples: u32) -> Result<HashMap<&'static str, Vec<u8>>> {
+fn compile_all(entries: &[(&'static CStr, &'static CStr)], samples: u32, flags: u32) -> Result<HashMap<&'static str, Vec<u8>>> {
     std::thread::scope(|scope| {
-        let threads: Vec<_> = entries.iter().map(|&(entry, target)| scope.spawn(move || compile(entry, target, samples))).collect();
+        let threads: Vec<_> = entries.iter().map(|&(entry, target)| scope.spawn(move || compile(entry, target, samples, flags))).collect();
         entries
             .iter()
             .zip(threads)
@@ -4171,12 +4277,11 @@ fn compile_all(entries: &[(&'static CStr, &'static CStr)], samples: u32) -> Resu
     })
 }
 
-/// Compile one entry point of the shaders, with `MSAA_SAMPLES` defined to
-/// the scene's sample count: its bytecode, or the compiler's error (as
-/// parts, which cross threads).
-fn compile(entry: &CStr, target: &CStr, samples: u32) -> std::result::Result<Vec<u8>, (HRESULT, String)> {
+/// Compile one entry point of the shaders with `flags`, `MSAA_SAMPLES`
+/// defined to the scene's sample count: its bytecode, or the compiler's
+/// error (as parts, which cross threads).
+fn compile(entry: &CStr, target: &CStr, samples: u32, flags: u32) -> std::result::Result<Vec<u8>, (HRESULT, String)> {
     let (entry, target) = (PCSTR(entry.as_ptr().cast()), PCSTR(target.as_ptr().cast()));
-    let flags = compile_flags();
     let value = format!("{samples}\0");
     let macros = [
         D3D_SHADER_MACRO { Name: s!("MSAA_SAMPLES"), Definition: PCSTR(value.as_ptr()) },
@@ -4479,5 +4584,55 @@ mod tests {
         let views_left = views.clone();
         assert!(!SsrHistory { valid: false, views: views_left, camera: Some(cam), ..SsrHistory::default() }.continues(&cam, &views));
         assert!(!SsrHistory::default().continues(&cam, &views));
+    }
+
+    /// The kinds of `LIT_<name>` in shaders.hlsl, as `detail_id`s.
+    fn hlsl_kinds(name: &str) -> Vec<u32> {
+        let ids: HashMap<&str, u32> = SHADERS
+            .lines()
+            .filter_map(|l| l.strip_prefix("static const uint DETAIL_")?.strip_suffix(';')?.split_once(" = "))
+            .map(|(k, v)| (k, v.parse().expect("a kind's number")))
+            .collect();
+        let line = SHADERS.lines().find_map(|l| l.strip_prefix(&format!("static const uint LIT_{name} = "))).expect("its kinds");
+        line.split("KIND(DETAIL_").skip(1).map(|k| ids[&k[..k.find(')').expect("KIND(...)")]]).collect()
+    }
+
+    #[test]
+    fn every_kind_is_shaded_by_the_pipeline_it_is_drawn_with() {
+        const ALL: [Detail; 15] = [
+            Detail::None,
+            Detail::Asphalt,
+            Detail::Line,
+            Detail::Kerb,
+            Detail::Grass,
+            Detail::Terrain,
+            Detail::Foliage,
+            Detail::Fence,
+            Detail::Spokes,
+            Detail::Mirror,
+            Detail::Carbon,
+            Detail::Glass,
+            Detail::Brushed,
+            Detail::Turned,
+            Detail::Leaves,
+        ];
+        assert_eq!(ALL.map(|d| detail_id(d) as u32), std::array::from_fn(|k| k as u32), "every kind, once");
+        for group in Lit::ALL {
+            let name = group.entry().strip_prefix("ps_lit_").expect("a lit entry point").to_uppercase();
+            let kinds = hlsl_kinds(&name);
+            for detail in ALL {
+                let id = detail_id(detail) as u32;
+                assert_eq!(group.shades(detail), kinds.contains(&id), "{detail:?} in LIT_{name}");
+                // Whatever group it turns up in, it is drawn with a
+                // pipeline that shades it.
+                assert!(group.for_detail(detail).shades(detail));
+            }
+            assert!(ENTRY_POINTS.iter().any(|(e, _)| e.to_str() == Ok(group.entry())), "{} compiled", group.entry());
+        }
+        assert_eq!(hlsl_kinds("PLAIN"), [0], "boxes are plain (`Material::matte`)");
+        // The ground's draw groups take no detour.
+        for (order, group) in [(1, Lit::Track), (2, Lit::Terrain), (3, Lit::Grass)] {
+            assert!(ALL.iter().filter(|d| draw_order(**d) == order).all(|d| group.shades(*d)), "{group:?}");
+        }
     }
 }

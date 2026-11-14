@@ -6,7 +6,8 @@
 //! compiler, its flags and the defines, so a set compiled once is written
 //! to a file named by a digest of all of those ([`key`]) and read back the
 //! next time. Any change to the HLSL, the compiler DLL (its path, size and
-//! date: a Windows update replaces it), the flags (debug or release), the
+//! date: a Windows update replaces it), the flags (debug, release, or
+//! release unoptimised: `APEX_FAST_SHADERS` in d3d12.rs), the
 //! `MSAA_SAMPLES` define or the entry points gives another name, so a stale
 //! set is never read. A file that is missing, short, of another format or
 //! whose own digest does not match is ignored and the shaders are compiled

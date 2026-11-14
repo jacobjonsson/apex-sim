@@ -178,7 +178,7 @@ impl Mirror {
     /// The glass as a screen seen from `eye`'s reflection, in world axes
     /// relative to it, and that reflection's distance to it. Seen from
     /// behind, its right is the eye's left: the image comes out mirrored,
-    /// and the glass shows it at u = 1 - u (`ps_lit`).
+    /// and the glass shows it at u = 1 - u (`shade_mirror`).
     pub fn screen(&self, eye: Vec3) -> (Vec3, ScreenRect, f64) {
         let eye = self.reflected_eye(eye);
         let screen = ScreenRect {

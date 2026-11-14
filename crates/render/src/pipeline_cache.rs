@@ -47,9 +47,11 @@ const VERSION: u32 = 1;
 
 /// What every pipeline in a file depends on besides its own description,
 /// digested: the adapter and its driver (`adapter`, from [`adapter_id`]),
-/// the root signature (`root_signature`: its serialised bytes) and the
-/// scene's sample count.
-pub(crate) fn key(adapter: &str, root_signature: &[u8], samples: u32) -> u64 {
+/// the root signature (`root_signature`: its serialised bytes), the
+/// scene's sample count and the shaders' compile flags (so the pipelines
+/// of an unoptimised set, `APEX_FAST_SHADERS`, are kept apart and switching
+/// does not drop the others).
+pub(crate) fn key(adapter: &str, root_signature: &[u8], samples: u32, shader_flags: u32) -> u64 {
     let mut h = Fnv64::new();
     let mut field = |bytes: &[u8]| {
         h.bytes(&(bytes.len() as u64).to_le_bytes());
@@ -59,6 +61,7 @@ pub(crate) fn key(adapter: &str, root_signature: &[u8], samples: u32) -> u64 {
     field(adapter.as_bytes());
     field(root_signature);
     field(&samples.to_le_bytes());
+    field(&shader_flags.to_le_bytes());
     h.finish()
 }
 
@@ -305,14 +308,15 @@ mod tests {
     }
 
     #[test]
-    fn the_key_changes_with_the_adapter_the_root_signature_and_the_samples() {
-        let base = key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 4);
-        assert_eq!(base, key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 4));
+    fn the_key_changes_with_the_adapter_the_root_signature_the_samples_and_the_flags() {
+        let base = key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 4, 0);
+        assert_eq!(base, key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 4, 0));
         for other in [
-            key("GPU 10de:2c05:00000000:a1 driver Some(2)", &[1, 2, 3], 4),
-            key("GPU 10de:2c06:00000000:a1 driver Some(1)", &[1, 2, 3], 4),
-            key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 4], 4),
-            key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 1),
+            key("GPU 10de:2c05:00000000:a1 driver Some(2)", &[1, 2, 3], 4, 0),
+            key("GPU 10de:2c06:00000000:a1 driver Some(1)", &[1, 2, 3], 4, 0),
+            key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 4], 4, 0),
+            key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 1, 0),
+            key("GPU 10de:2c05:00000000:a1 driver Some(1)", &[1, 2, 3], 4, 4),
         ] {
             assert_ne!(other, base);
         }
