@@ -56,6 +56,13 @@ writes it). Two keys set the steering force:
   feel is not scaled by it, so `ffb_gain` 1.0 gives true N m at the rim
   for the rack only with `ffb_max_output` 1.0.
 
+The wheel's dash and rev lights (Simagic FX PRO via SimPro Manager, or a
+SimHub dash) work while `drive` runs: it publishes its telemetry as
+Assetto Corsa's shared memory and starts a stand-in `out/dash/acs.exe`,
+which those programs look for. SimPro shows the session as Assetto Corsa.
+Turn it off with `[dash] enabled = false` in `config/controls.toml` or
+`--no-dash`.
+
 ## Tracks
 
 The track library, `data/tracks/library.toml`, lists every track with its

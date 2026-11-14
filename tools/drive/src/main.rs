@@ -85,6 +85,14 @@
 //!          --no-sound    no sound (default: the car's sound on the
 //!                        default output device)
 //!          --volume V    master volume 0..1 (default 0.7)
+//!          --no-dash     drive: no telemetry for the wheel's dash
+//!
+//! Wheel dash: `drive` publishes speed, rpm, gear, max rpm, lap times and
+//! tire data as Assetto Corsa's shared memory and runs a stand-in
+//! `out/dash/acs.exe`, so SimPro Manager and SimHub drive the rim's screen
+//! and rev lights (see `dash.rs`). `[dash] enabled = false` in
+//! config/controls.toml (or `--no-dash`) turns it off. Only `drive` does
+//! this, never the preview, lap or replay modes.
 //!
 //! Display settings live in `[display]` in config/controls.toml (all
 //! optional): `msaa_samples` (4), `hud` (true), `shadows` (true: sun
@@ -158,6 +166,8 @@ fn main() -> std::process::ExitCode {
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autopilot;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod dash;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod hud;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod laps;
@@ -190,6 +200,7 @@ mod app {
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
     use apex_platform::ffb::{self, ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, FfbStats, ForceFeedback, SimulatedAxis, SoftLock};
     use crate::autopilot::{Autopilot, Plan};
+    use crate::dash;
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
@@ -330,6 +341,23 @@ mod app {
         shifter: Option<ShifterMap>,
         #[serde(default)]
         display: DisplayConfig,
+        #[serde(default)]
+        dash: DashConfig,
+    }
+
+    /// The wheel's dash and rev lights (`[dash]`, see `dash.rs`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct DashConfig {
+        /// Publish telemetry for wheel dash software (SimPro Manager,
+        /// SimHub) while driving, as Assetto Corsa's shared memory.
+        enabled: bool,
+    }
+
+    impl Default for DashConfig {
+        fn default() -> Self {
+            Self { enabled: true }
+        }
     }
 
     /// Renderer settings (`[display]`).
@@ -585,6 +613,11 @@ mod app {
             Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
             // Lists the track library and returns: no devices, no FFB.
             Some("tracks") => return list_tracks(Path::new("data")),
+            // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
+            Some("dash-beacon") => {
+                dash::beacon();
+                return Ok(());
+            }
             _ => (None, &args[..]),
         };
         let mut positional = Vec::new();
@@ -605,6 +638,7 @@ mod app {
         let mut record = None;
         let mut headless = false;
         let mut speed = 1.0;
+        let mut no_dash = false;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -613,6 +647,7 @@ mod app {
                 "--no-shadows" => display.no_shadows = true,
                 "--no-ao" => display.no_ao = true,
                 "--no-sound" => display.sound.enabled = false,
+                "--no-dash" => no_dash = true,
                 "--volume" => {
                     let v = it.next().ok_or("--volume needs a level 0..1")?.parse::<f32>()?;
                     if !(0.0..=1.0).contains(&v) {
@@ -688,7 +723,7 @@ mod app {
                     None => render_robot_audio(&venue()?, number(70.0)?, Robot { centreline, pace }, &out, display.sound.volume),
                 }
             }
-            _ => drive(&venue()?, &car_file, gain, &display, stream_port, &record_to("session.replay")),
+            _ => drive(&venue()?, &car_file, gain, no_dash, &display, stream_port, &record_to("session.replay")),
         }
     }
 
@@ -976,6 +1011,7 @@ mod app {
                 buttons: ButtonMap::default(),
                 shifter: None,
                 display: DisplayConfig::default(),
+                dash: DashConfig::default(),
             })
         };
         save_config(&cfg)?;
@@ -1455,6 +1491,7 @@ mod app {
         venue: &Venue,
         car_file: &str,
         gain_override: Option<f64>,
+        no_dash: bool,
         display: &DisplayArgs,
         stream_port: Option<u16>,
         record: &Path,
@@ -1464,6 +1501,9 @@ mod app {
         let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
         if let Some(g) = gain_override {
             cfg.ffb_gain = g;
+        }
+        if no_dash {
+            cfg.dash.enabled = false;
         }
         console::install_ctrl_c_handler()?;
 
@@ -1722,6 +1762,7 @@ mod app {
             buttons: ButtonMap::default(),
             shifter: None,
             display: cfg.map(|c| c.display.clone()).unwrap_or_default(),
+            dash: DashConfig { enabled: false },
         }
     }
 
@@ -2480,6 +2521,57 @@ mod app {
         }
     }
 
+    /// Physics steps between dash updates (100 Hz).
+    const DASH_EVERY: u64 = 10;
+
+    /// The dash's session page: car, track, rev limit.
+    fn dash_session(venue: &Venue, car_file: &str) -> dash::Session {
+        let stem = |f: &str| Path::new(f).file_stem().map_or_else(|| f.to_string(), |s| s.to_string_lossy().into_owned());
+        let track = match (&venue.track_id, &venue.track) {
+            (Some(id), _) => id.clone(),
+            (None, Some(t)) => venue.track_file.as_deref().map_or_else(|| t.name().to_string(), stem),
+            (None, None) => "proving_ground".into(),
+        };
+        dash::Session {
+            car: stem(car_file),
+            track,
+            rev_limit_rpm: venue.def.params.engine.rev_limit_rpm,
+            track_length: venue.track.as_ref().map_or(0.0, |t| t.length()),
+        }
+    }
+
+    /// The dash's view of the car and the lap.
+    fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer, time: f64, distance: f64) -> dash::Frame {
+        let corners = [FL, FR, RL, RR];
+        let sectors = timer.in_progress().map(|l| l.sector_times()).unwrap_or_default();
+        let done = sectors.iter().take_while(|s| s.is_some()).count();
+        let last_sector = match done {
+            0 => timer.laps.last().map(|l| l.sectors[apex_track::SECTORS - 1]),
+            k => sectors[k - 1],
+        };
+        dash::Frame {
+            speed_kmh: car.body_velocity().x.abs() * 3.6,
+            rpm: out.drivetrain.rpm,
+            gear: out.drivetrain.gear,
+            throttle: controls.throttle,
+            brake: controls.brake,
+            wheel_load: out.corners.map(|c| c.fz),
+            suspension_travel: out.corners.map(|c| c.travel),
+            tyre_core_c: corners.map(|i| car.wheel(i).thermal().carcass - ZERO_CELSIUS),
+            tyre_surface_c: corners.map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS),
+            tyre_pressure_pa: corners.map(|i| car.wheel(i).pressure()),
+            laps: dash::LapFrame {
+                completed: timer.laps.len(),
+                current: timer.current(time),
+                last: timer.laps.last().map(|l| l.time),
+                best: timer.best(),
+                sector: done,
+                last_sector,
+                distance,
+            },
+        }
+    }
+
     /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
     fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Shared, stream_port: Option<u16>, record: &Path) -> AnyResult<Vec<Measured>> {
         profile::thread_name("physics");
@@ -2554,6 +2646,22 @@ mod app {
         if cfg.ffb_damping.is_some() {
             println!("        (ffb_damping in {CONFIG_PATH} is ignored now: the car's [steering.column] replaces it)");
         }
+        let mut dash_out = if cfg.dash.enabled {
+            match dash::Publisher::start(&dash_session(venue, car_file)) {
+                Ok((p, note)) => {
+                    println!("dash:   telemetry for SimPro Manager / SimHub (as Assetto Corsa){note}");
+                    Some(p)
+                }
+                Err(e) => {
+                    println!("dash:   off ({e})");
+                    None
+                }
+            }
+        } else {
+            println!("dash:   off");
+            None
+        };
+        let mut distance = 0.0;
         println!("\nHOLD THE WHEEL. Throttle to go.");
         let b = &cfg.buttons;
         let name = |x: Option<u32>| x.map_or("not set".to_string(), |i| format!("button {i}"));
@@ -2692,6 +2800,12 @@ mod app {
                         println!("{line}");
                     }
                 }
+                distance += car.body_velocity().x.abs() * dt;
+                if let Some(d) = &mut dash_out
+                    && steps.is_multiple_of(DASH_EVERY)
+                {
+                    d.publish(&dash_frame(&car, &out, &controls, &timer, sim_time, distance));
+                }
                 // Every step to the live stream (1 kHz), every 10th to the log.
                 let log = steps.is_multiple_of(10);
                 if log || streamer.is_some() {
@@ -2747,6 +2861,8 @@ mod app {
             sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
         };
 
+        // The dash goes back to idle and the beacon exits.
+        drop(dash_out);
         let stats = ffb.stats();
         let ffb_latency = ffb.latency();
         let ffb_device_name = ffb.device_name().to_string();
