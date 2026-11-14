@@ -41,7 +41,7 @@ mod overlay;
 pub mod atmosphere;
 pub mod exposure;
 mod gpu_stats;
-pub use gpu_stats::GpuTimes;
+pub use gpu_stats::{GpuTimes, SCENE_GROUPS, SceneProfile};
 pub mod shadow;
 pub mod sun;
 pub mod sky;

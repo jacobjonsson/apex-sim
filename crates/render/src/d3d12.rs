@@ -26,7 +26,7 @@
 
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
-use crate::gpu_stats::{FrameStats, GpuTimes, SPANS};
+use crate::gpu_stats::{FrameStats, GpuTimes, SCENE_GROUPS, SPANS, SceneProfile, SceneStats};
 use crate::particles::MAX_PARTICLES;
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
@@ -202,6 +202,12 @@ pub struct RenderOptions {
     /// simpler levels at half the distance. Every level's range scales
     /// alike, so they still tile.
     pub detail_distance: f64,
+    /// Count the pixels each of the scene pass's draw groups shades
+    /// ([`Renderer::scene_profile`], APE-135): pipeline statistics around
+    /// every group of every view. They stall the GPU between the groups
+    /// (0.2 ms more in the scene pass on triple screens), so the groups'
+    /// times are only fair without (they are timed either way).
+    pub count_scene_pixels: bool,
 }
 
 impl Default for RenderOptions {
@@ -215,6 +221,7 @@ impl Default for RenderOptions {
             shadow_map_size: SHADOW_MAP_SIZE,
             anisotropy: 16,
             detail_distance: 1.0,
+            count_scene_pixels: false,
         }
     }
 }
@@ -838,6 +845,61 @@ struct GpuTimer {
     /// frame reuses its slot (and reads its timestamps) straight away.
     screenshot: [bool; FRAME_COUNT],
     stats: FrameStats,
+    /// The scene pass per draw group.
+    scene: SceneProfiler,
+}
+
+/// Views of the scene pass profiled (the triple screens'; more go untimed).
+const PROFILED_VIEWS: usize = 3;
+/// Timestamps per profiled view: one before each group, one after the last.
+const GROUP_STAMPS: usize = SCENE_GROUPS.len() + 1;
+
+/// Timestamps around the scene pass's draw groups (`SCENE_GROUPS`) in each
+/// view, per frame slot: one between two groups costs nothing measurable
+/// (the scene pass's total was the same to 0.003 ms on triple screens).
+/// With `RenderOptions::count_scene_pixels`, pipeline statistics too.
+#[derive(Debug)]
+struct SceneProfiler {
+    stamps: ID3D12QueryHeap,
+    stamp_readback: ID3D12Resource,
+    /// The pipeline statistics' queries and their readback buffer.
+    statistics: Option<(ID3D12QueryHeap, ID3D12Resource)>,
+    /// Views profiled in slot i's frame.
+    views: [usize; FRAME_COUNT],
+    stats: SceneStats,
+}
+
+impl SceneProfiler {
+    /// Query indices of view `view`'s timestamps and statistics in frame slot `idx`.
+    fn stamp(idx: usize, view: usize, k: usize) -> u32 {
+        ((idx * PROFILED_VIEWS + view) * GROUP_STAMPS + k) as u32
+    }
+
+    fn statistic(idx: usize, view: usize, k: usize) -> u32 {
+        ((idx * PROFILED_VIEWS + view) * SCENE_GROUPS.len() + k) as u32
+    }
+
+    /// The boundary before group `k` of `view` (after the last group at
+    /// `SCENE_GROUPS.len()`): ends the last group's statistics, stamps the
+    /// time, starts the next group's.
+    fn mark(&self, list: &ID3D12GraphicsCommandList, idx: usize, view: usize, k: usize) {
+        // SAFETY: indices within the heaps (`create_scene_profiler`); a
+        // query is begun once and ended once per frame.
+        unsafe {
+            let statistics = self.statistics.as_ref().map(|s| &s.0);
+            if let Some(heap) = statistics
+                && k > 0
+            {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, Self::statistic(idx, view, k - 1));
+            }
+            list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, Self::stamp(idx, view, k));
+            if let Some(heap) = statistics
+                && k < SCENE_GROUPS.len()
+            {
+                list.BeginQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, Self::statistic(idx, view, k));
+            }
+        }
+    }
 }
 
 /// Draws and triangles counted while recording, summed over frames.
@@ -1234,7 +1296,7 @@ impl Renderer {
                 (None, Some(shadow_texture))
             };
             let frame_constants = upload_buffer(&device, &vec![0u8; FRAME_COUNT * FRAME_CONSTANTS_STRIDE as usize])?;
-            let timer = create_timer(&device, &queue).ok();
+            let timer = create_timer(&device, &queue, options.count_scene_pixels).ok();
             let sky = Sky::default();
             let textures = SurfaceTextures::shared();
             let surfaces = SurfaceConstants {
@@ -1355,6 +1417,13 @@ impl Renderer {
     /// frame shown has come back.
     pub fn gpu_times(&self) -> Option<GpuTimes> {
         self.timer.as_ref()?.stats.times()
+    }
+
+    /// The scene pass per draw group so far, over the frames shown (the
+    /// pixels only with `RenderOptions::count_scene_pixels`); None without
+    /// timestamp support or before the first frame shown has come back.
+    pub fn scene_profile(&self) -> Option<SceneProfile> {
+        self.timer.as_ref()?.scene.stats.profile()
     }
 
     /// Draw calls and triangles per frame so far.
@@ -2169,6 +2238,55 @@ impl Renderer {
             let spans: [f64; SPANS] = std::array::from_fn(|k| (ticks[k + 1] - ticks[k]) as f64 / f);
             t.stats.add(t.screenshot[idx], spans, t.with_shadows[idx]);
         }
+        let p = &mut t.scene;
+        if !t.screenshot[idx] && f > 0.0 {
+            let views = std::mem::take(&mut p.views[idx]);
+            let mut seconds = [0.0; SCENE_GROUPS.len()];
+            let mut pixels = [0u64; SCENE_GROUPS.len()];
+            let mut stamps = [0u64; PROFILED_VIEWS * GROUP_STAMPS];
+            let mut statistics = [D3D12_QUERY_DATA_PIPELINE_STATISTICS::default(); PROFILED_VIEWS * SCENE_GROUPS.len()];
+            let first_stamp = SceneProfiler::stamp(idx, 0, 0) as usize;
+            let first_statistic = SceneProfiler::statistic(idx, 0, 0) as usize;
+            // SAFETY: the readback buffers hold every slot's queries
+            // (`create_scene_profiler`); this slot's were resolved by a
+            // frame whose fence has completed.
+            unsafe {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                let range = D3D12_RANGE { Begin: first_stamp * 8, End: (first_stamp + stamps.len()) * 8 };
+                p.stamp_readback.Map(0, Some(&range), Some(&mut ptr))?;
+                if ptr.is_null() {
+                    return Err(Error::new(HRESULT(-1), "Map returned null"));
+                }
+                std::ptr::copy_nonoverlapping((ptr as *const u64).add(first_stamp), stamps.as_mut_ptr(), stamps.len());
+                p.stamp_readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                if let Some((_, readback)) = &p.statistics {
+                    let size = size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>();
+                    let range = D3D12_RANGE { Begin: first_statistic * size, End: (first_statistic + statistics.len()) * size };
+                    readback.Map(0, Some(&range), Some(&mut ptr))?;
+                    if ptr.is_null() {
+                        return Err(Error::new(HRESULT(-1), "Map returned null"));
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        (ptr as *const D3D12_QUERY_DATA_PIPELINE_STATISTICS).add(first_statistic),
+                        statistics.as_mut_ptr(),
+                        statistics.len(),
+                    );
+                    readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                }
+            }
+            let mut ok = views > 0;
+            for v in 0..views {
+                let s = &stamps[v * GROUP_STAMPS..(v + 1) * GROUP_STAMPS];
+                ok &= s.windows(2).all(|w| w[0] <= w[1]);
+                for k in 0..SCENE_GROUPS.len() {
+                    seconds[k] += s[k + 1].wrapping_sub(s[k]) as f64 / f;
+                    pixels[k] += statistics[v * SCENE_GROUPS.len() + k].PSInvocations;
+                }
+            }
+            if ok {
+                p.stats.add(seconds, pixels);
+            }
+        }
         Ok(())
     }
 
@@ -2700,17 +2818,27 @@ impl Renderer {
                     draw(&c.with(view_proj, camera), m.index_count, 0, 0);
                 }
             };
+            // The boundary before draw group k (`SCENE_GROUPS`) of profiled
+            // view `view`.
+            let scene_profiler = self.timer.as_ref().map(|t| &t.scene);
+            let mark = |view: Option<usize>, k: usize| {
+                if let (Some(v), Some(p)) = (view, scene_profiler) {
+                    p.mark(list, idx, v, k);
+                }
+            };
             // A view's opaque scene, its skid marks and its sky: `view_proj`
             // from camera-relative positions, `sky_proj` the same from the
             // view's own eye (it differs for a mirror), drawn with `psos`
-            // into the viewport (x, y, w, h).
-            let draw_scene = |psos: &ScenePipelines, view_proj: Mat4, sky_proj: Mat4, rect: (u32, u32, u32, u32)| {
+            // into the viewport (x, y, w, h); `profile`: the view's index
+            // among those profiled.
+            let draw_scene = |psos: &ScenePipelines, view_proj: Mat4, sky_proj: Mat4, rect: (u32, u32, u32, u32), profile: Option<usize>| {
                 let (x, y, w, h) = rect;
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
                 // Near to far, so the depth test spares the shading of what
                 // is hidden: the car, the scenery, the track and terrain,
                 // then the ground under it all.
+                mark(profile, 0);
                 list.SetPipelineState(&psos.boxes);
                 for (b, _, _) in &boxes {
                     draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
@@ -2723,15 +2851,29 @@ impl Renderer {
                 // The cars; the crowns up close, their rims cut to leaves
                 // in their own pipeline (APE-129); the rest of the scenery.
                 let crown = |s: &&(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)| s.5 == Detail::Foliage && s.1.surface[1] > 0.5;
-                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves) && !crown(s)).map(|s| (s.0, s.1, s.2, s.3));
+                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves) && !crown(s)).map(|s| (s.0, s.1, s.2, s.3, s.5));
                 let crowns: Vec<(&GpuMesh, ObjectConstants)> = statics.iter().filter(|s| crown(s) && seen(s.2, s.3)).map(|s| (s.0, s.1)).collect();
                 let cars: Vec<(&GpuMesh, ObjectConstants)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
-                let rest: Vec<(&GpuMesh, ObjectConstants)> = opaque.filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
-                for (meshes, pso) in [(&cars, &psos.meshes), (&crowns, &psos.crowns), (&rest, &psos.meshes)] {
+                let (rest, orders): (Vec<(&GpuMesh, ObjectConstants)>, Vec<u8>) =
+                    opaque.filter(|v| seen(v.2, v.3)).map(|v| ((v.0, v.1), draw_order(v.4))).unzip();
+                for (meshes, pso, k) in [(&cars, &psos.meshes, 1), (&crowns, &psos.crowns, 2)] {
                     if !meshes.is_empty() {
                         list.SetPipelineState(pso);
                         draw_meshes(meshes, view_proj);
                     }
+                    mark(profile, k);
+                }
+                // The rest in `draw_order` (scenery, track, terrain, far
+                // land), each a group of its own when profiled.
+                if !rest.is_empty() {
+                    list.SetPipelineState(&psos.meshes);
+                }
+                let mut start = 0;
+                for order in 0..4u8 {
+                    let end = start + orders[start..].partition_point(|&o| o <= order);
+                    draw_meshes(&rest[start..end], view_proj);
+                    start = end;
+                    mark(profile, 3 + usize::from(order));
                 }
                 // Leaf cards after what is solid (the crowns' cores hide
                 // most of them), nearest first, so the depth test spares
@@ -2747,10 +2889,12 @@ impl Renderer {
                     list.SetPipelineState(&psos.leaves);
                     draw_meshes(&leaves, view_proj);
                 }
+                mark(profile, 7);
                 list.SetPipelineState(&psos.ground);
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
                 draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
+                mark(profile, 8);
                 // Skid marks over the surfaces (tested against their
                 // depth, not written).
                 if let Some(c) = &decal_constants
@@ -2764,6 +2908,7 @@ impl Renderer {
                 // The sky last, only where nothing was drawn (depth test).
                 list.SetPipelineState(&psos.sky);
                 full_screen(x, y, w, h, sky_proj);
+                mark(profile, SCENE_GROUPS.len());
             };
             // Fence fabric this view sees, see-through over everything
             // opaque and the sky.
@@ -2805,7 +2950,7 @@ impl Renderer {
                     let [w, h] = MIRROR_SIZE;
                     for &(k, vp, sky) in &mirrors {
                         set_rect(0, k * h, w, h);
-                        draw_scene(&self.mirror_psos, vp, sky, (0, k * h, w, h));
+                        draw_scene(&self.mirror_psos, vp, sky, (0, k * h, w, h), None);
                         draw_fences(&self.mirror_psos.fence, vp);
                     }
                 }
@@ -2816,10 +2961,11 @@ impl Renderer {
             // The views: each one's opaque scene and sky.
             list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
             let views = views(scene, self.width, self.height);
-            for &(x, w, view_proj) in &views {
+            for (v, &(x, w, view_proj)) in views.iter().enumerate() {
                 set_view(x, w);
-                draw_scene(&self.view_psos, view_proj, view_proj, (x, 0, w, self.height));
+                draw_scene(&self.view_psos, view_proj, view_proj, (x, 0, w, self.height), (v < PROFILED_VIEWS).then_some(v));
             }
+            let profiled_views = if scene_profiler.is_some() { views.len().min(PROFILED_VIEWS) } else { 0 };
             timestamp(3);
 
             // See-through effects over every view, the depth now read-only
@@ -3082,6 +3228,19 @@ impl Renderer {
             if let Some(t) = &self.timer {
                 let first = idx as u32 * TIMESTAMPS;
                 list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
+                let p = &t.scene;
+                if profiled_views > 0 {
+                    // The profiled views' queries (they come first).
+                    let first = SceneProfiler::stamp(idx, 0, 0);
+                    let count = (profiled_views * GROUP_STAMPS) as u32;
+                    list.ResolveQueryData(&p.stamps, D3D12_QUERY_TYPE_TIMESTAMP, first, count, &p.stamp_readback, u64::from(first) * 8);
+                    if let Some((heap, readback)) = &p.statistics {
+                        let first = SceneProfiler::statistic(idx, 0, 0);
+                        let count = (profiled_views * SCENE_GROUPS.len()) as u32;
+                        let size = size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+                        list.ResolveQueryData(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, first, count, readback, u64::from(first) * size);
+                    }
+                }
             }
             let with_shadows = self.shadow.is_some();
             let counts = &mut self.draw_counts;
@@ -3094,6 +3253,7 @@ impl Renderer {
                 t.pending[idx] = true;
                 t.with_shadows[idx] = with_shadows;
                 t.screenshot[idx] = readback.is_some();
+                t.scene.views[idx] = profiled_views;
             }
             // This frame's reflections are the next one's last frame,
             // unless it was a screenshot's: often from another camera, and
@@ -3178,7 +3338,7 @@ fn create_shadow_texture(device: &ID3D12Device, size: u32) -> Result<ID3D12Resou
 
 /// Timestamp queries for every frame slot and a readback buffer they are
 /// resolved into. Fails on queues without timestamps.
-fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<GpuTimer> {
+fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue, count_scene_pixels: bool) -> Result<GpuTimer> {
     let count = FRAME_COUNT as u32 * TIMESTAMPS;
     let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
     let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -3204,6 +3364,40 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
             with_shadows: [false; FRAME_COUNT],
             screenshot: [false; FRAME_COUNT],
             stats: FrameStats::default(),
+            scene: create_scene_profiler(device, count_scene_pixels)?,
+        })
+    }
+}
+
+/// The scene pass's group timestamps (and with `count_pixels` pipeline
+/// statistics) for every frame slot, and their readback buffers.
+fn create_scene_profiler(device: &ID3D12Device, count_pixels: bool) -> Result<SceneProfiler> {
+    let stamps = (FRAME_COUNT * PROFILED_VIEWS * GROUP_STAMPS) as u32;
+    let statistics = (FRAME_COUNT * PROFILED_VIEWS * SCENE_GROUPS.len()) as u32;
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    // SAFETY: descriptors are locals that outlive the calls.
+    unsafe {
+        let heap = |kind, count| -> Result<ID3D12QueryHeap> {
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: kind, Count: count, NodeMask: 0 }, &mut heap)?;
+            heap.ok_or_else(Error::empty)
+        };
+        let readback = |bytes: u64| -> Result<ID3D12Resource> {
+            let mut r: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r)?;
+            r.ok_or_else(Error::empty)
+        };
+        Ok(SceneProfiler {
+            stamps: heap(D3D12_QUERY_HEAP_TYPE_TIMESTAMP, stamps)?,
+            stamp_readback: readback(u64::from(stamps) * 8)?,
+            statistics: if count_pixels {
+                let bytes = u64::from(statistics) * size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+                Some((heap(D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, statistics)?, readback(bytes)?))
+            } else {
+                None
+            },
+            views: [0; FRAME_COUNT],
+            stats: SceneStats::default(),
         })
     }
 }

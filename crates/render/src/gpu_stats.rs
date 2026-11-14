@@ -129,6 +129,62 @@ impl FrameStats {
     }
 }
 
+/// The scene pass's draw groups in the order each view draws them, each
+/// timed on its own (APE-135): the boxes and
+/// cars; the tree crowns up close; the rest of the scenery (stands,
+/// barriers, buildings, trunks, far crowns); the track's surfaces; the
+/// terrain around it; the far land's fields; the leaf cards; the 80 km
+/// ground quad under it all; the skid marks and the sky.
+pub const SCENE_GROUPS: [&str; 9] = ["cars", "crowns", "scenery", "track", "terrain", "far land", "leaves", "ground", "sky"];
+
+/// Where the scene pass's time goes, per draw group (`SCENE_GROUPS`),
+/// summed over the views, over the frames shown.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneProfile {
+    /// Frames shown (what the means are over).
+    pub frames: u64,
+    /// Each group's GPU time per frame (between timestamps around it) [ms].
+    pub group_ms: [f64; SCENE_GROUPS.len()],
+    /// Each group's pixel shader invocations per frame (a pixel shaded,
+    /// once per pixel whatever the MSAA, every time a draw covers it and
+    /// passes the early depth test) [millions]; 0 unless
+    /// `RenderOptions::count_scene_pixels`.
+    pub group_pixels_m: [f64; SCENE_GROUPS.len()],
+}
+
+/// Scene group times summed as they come back.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SceneStats {
+    frames: u64,
+    /// Seconds and invocations summed per group.
+    seconds: [f64; SCENE_GROUPS.len()],
+    pixels: [f64; SCENE_GROUPS.len()],
+}
+
+impl SceneStats {
+    /// One shown frame's groups: [s] and pixel shader invocations, each
+    /// summed over its views.
+    pub(crate) fn add(&mut self, seconds: [f64; SCENE_GROUPS.len()], pixels: [u64; SCENE_GROUPS.len()]) {
+        self.frames += 1;
+        for k in 0..SCENE_GROUPS.len() {
+            self.seconds[k] += seconds[k];
+            self.pixels[k] += pixels[k] as f64;
+        }
+    }
+
+    pub(crate) fn profile(&self) -> Option<SceneProfile> {
+        if self.frames == 0 {
+            return None;
+        }
+        let n = self.frames as f64;
+        Some(SceneProfile {
+            frames: self.frames,
+            group_ms: self.seconds.map(|s| s * 1e3 / n),
+            group_pixels_m: self.pixels.map(|p| p * 1e-6 / n),
+        })
+    }
+}
+
 /// The `q` quantile of sorted values, by the nearest rank (0 when empty).
 pub(crate) fn percentile(sorted: &[f32], q: f64) -> f64 {
     sorted.get(((sorted.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v))
@@ -179,6 +235,24 @@ mod tests {
         let t = all.times().unwrap();
         assert!((t.frame_p99_ms - 3.0).abs() < 1e-6, "{t:?}");
         assert_eq!((t.frames, t.screenshot_frames, t.screenshot_frame_ms), (1020, 0, 0.0));
+    }
+
+    #[test]
+    fn scene_groups_average_over_the_frames() {
+        let mut stats = SceneStats::default();
+        assert_eq!(stats.profile(), None);
+        let mut s = [0.0; SCENE_GROUPS.len()];
+        s[3] = 0.2e-3;
+        let mut p = [0u64; SCENE_GROUPS.len()];
+        p[3] = 3_000_000;
+        stats.add(s, p);
+        s[3] = 0.4e-3;
+        p[3] = 1_000_000;
+        stats.add(s, p);
+        let t = stats.profile().unwrap();
+        assert_eq!(t.frames, 2);
+        assert!((t.group_ms[3] - 0.3).abs() < 1e-12 && (t.group_pixels_m[3] - 2.0).abs() < 1e-12, "{t:?}");
+        assert_eq!(t.group_ms[0], 0.0);
     }
 
     #[test]

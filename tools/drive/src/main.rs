@@ -131,6 +131,12 @@
 //!          --gpu-budget MS   preview/bench: the GPU's budget per frame at
 //!                        the 99th percentile [ms] (default 2.083: half a
 //!                        240 Hz frame); each pass gets its share
+//!          --count-pixels   preview/bench: count the pixels each of the
+//!                        scene pass's draw groups shades (they are timed
+//!                        anyway: cars, crowns, scenery, track, terrain,
+//!                        far land, leaves, ground, sky); the counting
+//!                        stalls the GPU between groups, so their times
+//!                        and the scene pass's (~0.2 ms more) are not fair
 //!          --test-scene  the procedural mesh primitives on a plinth left
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
@@ -316,7 +322,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, Scene, TripleScreen, Weather, encode_png};
+    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -554,6 +560,7 @@ mod app {
                 shadow_map_size: p.shadow_map_size,
                 anisotropy: p.anisotropy,
                 detail_distance: p.scenery_detail,
+                count_scene_pixels: false,
             }
         }
     }
@@ -776,6 +783,9 @@ mod app {
         field: Option<usize>,
         /// The GPU's budget per frame [ms] instead of the default.
         gpu_budget: Option<f64>,
+        /// preview/bench: the pixels each of the scene pass's draw groups
+        /// shades counted (`--count-pixels`, APE-135).
+        count_pixels: bool,
         /// Where the photo-scanned texture sets are (`textures.rs`);
         /// "none": procedural only.
         textures: Option<String>,
@@ -1121,6 +1131,7 @@ mod app {
                 }
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
+                "--count-pixels" => display.count_pixels = true,
                 "--test-library" => display.test_library = true,
                 "--textures" => display.textures = Some(it.next().ok_or("--textures needs a directory or none")?.clone()),
                 "--size" => {
@@ -2444,6 +2455,26 @@ mod app {
         if over.is_empty() { Ok(()) } else { Err(format!("GPU over budget: {}", over.join(", ")).into()) }
     }
 
+    /// The scene pass per draw group: each group's GPU time per frame over
+    /// all views, and with `--count-pixels` the pixels it shades.
+    fn print_scene_profile(p: &SceneProfile, size: (u32, u32)) {
+        let screen = f64::from(size.0) * f64::from(size.1) * 1e-6;
+        let total: f64 = p.group_ms.iter().sum();
+        let counted = p.group_pixels_m.iter().any(|&m| m > 0.0);
+        println!("gpu scene by group ({} frames, {:.3} ms in all{}):", p.frames, total, if counted { "; pixels shaded per frame, per screen pixel" } else { "" });
+        for (k, name) in SCENE_GROUPS.iter().enumerate() {
+            let (ms, mpx) = (p.group_ms[k], p.group_pixels_m[k]);
+            print!("  {name:<9} {ms:.3} ms {:>4.1} %", 100.0 * ms / total.max(1e-9));
+            if counted {
+                print!("  {mpx:6.2} M px  {:.2} x screen", mpx / screen);
+            }
+            println!();
+        }
+    }
+
+    /// Where the bench writes the scene pass by group.
+    const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
+
     /// The preview on triple screens with a full field, once per quality
     /// preset, low to high, and a table of what each measured.
     fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot) -> AnyResult<()> {
@@ -2495,6 +2526,33 @@ mod app {
         fs::create_dir_all("out/drive")?;
         fs::write(BENCH_PATH, csv)?;
         println!("bench table: {BENCH_PATH}");
+        if runs.iter().any(|r| r.1.scene_profile.is_some()) {
+            let counted = runs.iter().any(|r| r.1.scene_profile.is_some_and(|p| p.group_pixels_m.iter().any(|&m| m > 0.0)));
+            println!("\nscene pass by group (GPU ms per frame, all views{}):", if counted { "; M pixels shaded" } else { "" });
+            print!("  quality ");
+            for name in SCENE_GROUPS {
+                print!(" {name:>9}");
+            }
+            println!();
+            let mut csv = String::from("quality,group,ms,pixels_m\n");
+            for (quality, r, _) in &runs {
+                let Some(p) = r.scene_profile else { continue };
+                print!("  {:<7} ", quality.name());
+                for (k, name) in SCENE_GROUPS.iter().enumerate() {
+                    print!(" {:>9.3}", p.group_ms[k]);
+                    csv += &format!("{},{name},{:.4},{:.3}\n", quality.name(), p.group_ms[k], p.group_pixels_m[k]);
+                }
+                if counted {
+                    print!("\n  {:<7} ", "");
+                    for m in p.group_pixels_m {
+                        print!(" {:>8.2}M", m);
+                    }
+                }
+                println!();
+            }
+            fs::write(BENCH_SCENE_PATH, csv)?;
+            println!("scene by group: {BENCH_SCENE_PATH}");
+        }
         if failed.is_empty() { Ok(()) } else { Err(format!("GPU over budget at {} quality", failed.join(", ")).into()) }
     }
 
@@ -2843,6 +2901,8 @@ mod app {
         photon: PhotonMeter,
         /// GPU time per frame and per pass (None without timestamps).
         gpu: Option<GpuTimes>,
+        /// The scene pass per draw group (None without timestamps).
+        scene_profile: Option<SceneProfile>,
         draws: DrawStats,
         /// The render thread's time per frame, from the swapchain's go to
         /// the frame submitted [ms]: median, 99th percentile.
@@ -2979,7 +3039,7 @@ mod app {
         let mut window = Window::new("apex-sim", ww, wh)?;
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let options = display.render_options();
+        let options = RenderOptions { count_scene_pixels: args.count_pixels, ..display.render_options() };
         let preset = display.preset();
         // Startup times [s]: the renderer, the track's surfaces uploaded,
         // the scenery built and uploaded, the car and cockpit.
@@ -3396,6 +3456,9 @@ mod app {
                 );
             }
         }
+        if let Some(p) = renderer.scene_profile() {
+            print_scene_profile(&p, renderer.size());
+        }
         let draws = renderer.draw_stats();
         println!(
             "draws: {:.0} per frame ({:.0} into the shadow map), {:.2} M triangles ({:.2} M shadow)",
@@ -3444,6 +3507,7 @@ mod app {
             fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(),
             photon,
             gpu,
+            scene_profile: renderer.scene_profile(),
             draws,
             cpu_ms: cpu,
             field: field_cars,
