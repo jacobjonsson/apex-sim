@@ -2341,7 +2341,7 @@ mod app {
                 if venue.track.is_some() {
                     let view = ShotView::Scenery("preview_scenery_gantry.png");
                     shots.push(Shot { at: 4.4, until: 4.4, min_steer: 0.0, path: dir.join("preview_scenery_gantry.png"), view, wheel_left: false });
-                    let names = ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png", "preview_scenery_trees.png", "preview_scenery_horizon.png"];
+                    let names = ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png", "preview_scenery_trees.png", "preview_scenery_horizon.png", "preview_scenery_conifer.png"];
                     for (k, name) in names.into_iter().enumerate() {
                         let at = (0.10 + 0.02 * k as f64) * seconds;
                         shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view: ShotView::Scenery(name), wheel_left: false });

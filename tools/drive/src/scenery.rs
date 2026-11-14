@@ -320,6 +320,36 @@ impl SceneryMeshes {
         }
     }
 
+    /// Whether the line from `from` to `to` passes clear of every tree but
+    /// tree `skip` (each a column as wide as its crown, a little more, up
+    /// to its top) and of the buildings.
+    fn clear_view(&self, from: Vec3, to: Vec3, skip: usize) -> bool {
+        let d = to - from;
+        let flat = d.x * d.x + d.y * d.y;
+        if flat < 1.0 {
+            return true;
+        }
+        // Where along the line (0 .. 1) a point comes closest, and how close.
+        let near = |p: Vec3| {
+            let s = (((p.x - from.x) * d.x + (p.y - from.y) * d.y) / flat).clamp(0.0, 1.0);
+            (s, (from.x + s * d.x - p.x).hypot(from.y + s * d.y - p.y))
+        };
+        let trees = self.scenery.trees.iter().enumerate().all(|(k, t)| {
+            if k == skip {
+                return true;
+            }
+            let (s, gap) = near(t.base);
+            !(0.02..0.98).contains(&s) || gap > t.crown + 0.5 || from.z + s * d.z > t.base.z + t.height
+        });
+        trees
+            && self.scenery.buildings.iter().all(|b| {
+                let c = b.footprint.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0], a[1] + p[1]]).map(|v| v / b.footprint.len().max(1) as f64);
+                let r = b.footprint.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).fold(0.0, f64::max);
+                let (s, gap) = near(Vec3::new(c[0], c[1], 0.0));
+                !(0.02..0.98).contains(&s) || gap > r || from.z + s * d.z > b.top
+            })
+    }
+
     /// Cameras for the preview's scenery shots: (name, camera).
     pub fn cameras(&self, track: &Track, fov: f64) -> Vec<(&'static str, Camera)> {
         let mut out = Vec::new();
@@ -370,6 +400,28 @@ impl SceneryMeshes {
             let mut c = look(s.centre + Vec3::Z * 1.2, t.base + Vec3::Z * (0.8 * t.height));
             c.vertical_fov = 0.6 * fov;
             out.push(("preview_scenery_trees.png", c));
+        }
+        // A conifer up close (APE-134): a spruce if there is one, else a
+        // pine, nearest and tallest with nothing in the way, its crown's
+        // upper part filling the frame (the cone, the needles on it).
+        let conifer = self.scenery.trees.iter().enumerate().filter_map(|(k, t)| {
+            if !t.conifer || t.height < 8.0 {
+                return None;
+            }
+            let loc = track.locate(t.base, None);
+            let s = st[loc.index];
+            let from = s.centre + Vec3::Z * 1.2;
+            let d = (t.base - s.centre).length();
+            let at = t.base + Vec3::Z * (0.72 * t.height);
+            let spruce = Species::of(t) == Species::Spruce;
+            ((12.0..40.0).contains(&d) && self.clear_view(from, at, k)).then_some((t, from, at, (t.height / d) + if spruce { 10.0 } else { 0.0 }))
+        });
+        if let Some((t, from, at, _)) = conifer.max_by(|a, b| a.3.total_cmp(&b.3)) {
+            let mut c = look(from, at);
+            // From 0.4 of the height to over the top.
+            let angle = |z: f64| (z - from.z).atan2((t.base.x - from.x).hypot(t.base.y - from.y));
+            c.vertical_fov = (1.15 * (angle(t.base.z + 1.05 * t.height) - angle(t.base.z + 0.4 * t.height))).clamp(0.2 * fov, 0.8 * fov);
+            out.push(("preview_scenery_conifer.png", c));
         }
         // Out over the far land from the part of the lap nearest the edge of
         // the track's own ground, from 40 m over the track (above the trees
@@ -1328,10 +1380,8 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     let hull = crown.hull;
     let bare = !species.conifer() && season.leaf() < BARE;
     let core = 0.55 + 0.17 * density;
-    let mut near = trunk(crown.trunk_top, 7);
-    if bare {
-        near.append(&limbs(&crown, base, t.seed));
-    } else {
+    let mut near = if bare { limbs(&crown, base, t.seed) } else { trunk(crown.trunk_top, 7) };
+    if !bare {
         for (k, l) in crown.lobes.iter().enumerate().take(4) {
             let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * k as f64 / 4.0);
             let to = base + l.centre;
@@ -1367,29 +1417,125 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Foliage, Range::Far, base, &leafy(lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8))));
 }
 
-/// A bare crown's limbs (from the trunk's top): a bough out to each lobe,
-/// and from its end a few branches on towards the lobe's surface, more up
-/// than down, each thinner.
+/// A bare crown's limbs (APE-134), three levels of them, each tapering to
+/// a point and bent: from the trunk's top a bough out through each lobe
+/// (rising, then arching), from along it branches out to the lobe's
+/// surface, more up than down, and from along each of those a couple of
+/// twigs on out of it. The trunk with them, tapering on up into the crown
+/// instead of stopping blunt where the boughs leave it: beeches and ashes
+/// carry it up near the top, an oak a short way. About as many triangles
+/// as the straight, blunt tubes they replace (APE-129).
 fn limbs(crown: &Crown, base: Vec3, seed: u32) -> Mesh {
     let mut m = Mesh::new();
     let hull = crown.hull;
     let r0 = crown.trunk_radius;
+    // A quadratic Bézier from `a` to `b` through `c`, and its point at `t`.
+    let bezier = |a: Vec3, c: Vec3, b: Vec3, t: f64| a * ((1.0 - t) * (1.0 - t)) + c * (2.0 * t * (1.0 - t)) + b * (t * t);
+    let top = base + Vec3::Z * crown.trunk_top;
+    let lead = if matches!(crown.species, Species::Beech | Species::Ash) { Vec3::new(0.0, 0.0, 1.4) } else { Vec3::new(0.0, 0.0, 0.5) };
+    let end = base + hull.centre + (lead + Vec3::new(rand(seed, 390) - 0.5, rand(seed, 391) - 0.5, 0.0)) * (0.6 * hull.radii.z);
+    let bend = 0.5 * (top + end) + Vec3::new(rand(seed, 392) - 0.5, rand(seed, 393) - 0.5, 0.0) * (0.3 * hull.radii.x);
+    let mut trunk = vec![base - Vec3::Z * 0.3, base + Vec3::Z * (0.5 * crown.trunk_top)];
+    trunk.extend([0.0, 0.5, 1.0].iter().map(|&t| bezier(top, bend, end, t)));
+    m.append(&limb(&trunk, 1.1 * r0, 0.7, 7));
     for (k, l) in crown.lobes.iter().enumerate() {
         let k = k as u32;
-        let r = |salt: u32| rand(seed, 400 + 16 * k + salt);
+        let r = |salt: u32| rand(seed, 400 + 32 * k + salt);
         let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * r(0));
-        // The bough ends part way out into its lobe.
-        let to = base + l.centre + Vec3::new(r(1) - 0.5, r(2) - 0.5, 0.3) * l.radii.x * 0.5;
-        if (to - from).length() > 0.5 {
-            m.append(&bark(tube(from, to, r0 * 0.35, 5)));
+        // The bough runs out into its lobe, rising off the trunk and
+        // arching over, a little to one side.
+        let to = base + l.centre + Vec3::new(r(1) - 0.5, r(2) - 0.5, 0.2) * l.radii.x * 0.6;
+        let reach = to - from;
+        let len = reach.length();
+        if len < 0.5 {
+            continue;
         }
-        for j in 0..4u32 {
-            let a = TAU * (f64::from(j) / 4.0 + 0.25 * r(3 + j));
-            let up = 0.2 + 0.7 * r(7 + j);
+        let side = Vec3::Z.cross(reach).try_normalize().unwrap_or(Vec3::X);
+        let bend = 0.5 * (from + to) + Vec3::Z * (len * (0.08 + 0.17 * r(3))) + side * (len * 0.25 * (r(4) - 0.5));
+        let bough: Vec<Vec3> = [0.0, 0.4, 0.75, 1.0].iter().map(|&t| bezier(from, bend, to, t)).collect();
+        let rb = r0 * (0.4 + 0.15 * r(5));
+        m.append(&limb(&bough, rb, 0.85, 5));
+        for j in 0..3u32 {
+            // From along the bough, out to the lobe's surface.
+            let t = 0.35 + 0.18 * f64::from(j) + 0.1 * r(6 + j);
+            let root = bezier(from, bend, to, t);
+            let a = TAU * (f64::from(j) / 3.0 + 0.3 * r(9 + j));
+            let up = 0.15 + 0.7 * r(12 + j);
             let d = Vec3::new(a.cos() * (1.0 - up * up).sqrt(), a.sin() * (1.0 - up * up).sqrt(), up);
-            let tip = base + l.centre + Vec3::new(d.x * l.radii.x, d.y * l.radii.y, d.z * l.radii.z) * (0.8 + 0.15 * r(11 + j));
-            m.append(&bark(tube(to, tip, r0 * 0.12, 4)));
+            let tip = base + l.centre + Vec3::new(d.x * l.radii.x, d.y * l.radii.y, d.z * l.radii.z) * (0.85 + 0.15 * r(15 + j));
+            let span = tip - root;
+            let sl = span.length();
+            if sl < 0.3 {
+                continue;
+            }
+            // Sagging under their weight, the tips turned up again.
+            let kink = root + span * 0.5 - Vec3::Z * (sl * 0.1 * r(18 + j)) + Vec3::Z.cross(span).try_normalize().unwrap_or(Vec3::X) * (sl * 0.15 * (r(21 + j) - 0.5));
+            let rr = rb * (1.0 - 0.85 * t) * 0.7;
+            m.append(&limb(&[root, kink, tip], rr, 0.85, 4));
+            for i in 0..2u32 {
+                // Twigs off the branch, splaying out of it and up.
+                let along = 0.35 + 0.3 * f64::from(i) + 0.1 * r(24 + i);
+                let (p, dir) = if along < 0.5 {
+                    (root + (kink - root) * (2.0 * along), kink - root)
+                } else {
+                    (kink + (tip - kink) * (2.0 * along - 1.0), tip - kink)
+                };
+                let dir = dir.try_normalize().unwrap_or(Vec3::Z);
+                let out = Vec3::Z.cross(dir).try_normalize().unwrap_or(Vec3::X) * if i == 0 { 1.0 } else { -1.0 };
+                let twig = (dir + out * 0.8 + Vec3::Z * 0.4).try_normalize().unwrap_or(Vec3::Z) * (sl * (0.3 + 0.15 * r(26 + i)));
+                m.append(&limb(&[p, p + twig], rr * (1.0 - 0.7 * along) * 0.7, 0.85, 3));
+            }
         }
+    }
+    bark(m)
+}
+
+/// A limb along `path`: round, `sides` about, `radius` at its root,
+/// tapering to a point at its tip. Open at the root (inside the limb it
+/// grows from); the rings turned along the path without twisting.
+fn limb(path: &[Vec3], radius: f64, taper: f64, sides: usize) -> Mesh {
+    let mut m = Mesh::new();
+    let n = path.len();
+    if n < 2 {
+        return m;
+    }
+    let tangent = |i: usize| (path[(i + 1).min(n - 1)] - path[i.saturating_sub(1)]).try_normalize().unwrap_or(Vec3::Z);
+    let total: f64 = path.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f64>().max(1e-9);
+    let mut t = tangent(0);
+    let mut u = (if t.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).cross(t).try_normalize().unwrap_or(Vec3::X);
+    let mut s = 0.0;
+    let mut rings: Vec<Vec<u32>> = Vec::new();
+    for i in 0..n - 1 {
+        if i > 0 {
+            s += (path[i] - path[i - 1]).length();
+            t = tangent(i);
+            u = (u - t * u.dot(t)).try_normalize().unwrap_or(u);
+        }
+        let v = t.cross(u);
+        let r = radius * (1.0 - taper * s / total);
+        rings.push(
+            (0..sides)
+                .map(|k| {
+                    let (sn, cs) = (TAU * k as f64 / sides as f64).sin_cos();
+                    let out = u * cs + v * sn;
+                    push(&mut m, path[i] + out * r, out, BARK);
+                    (m.vertices.len() - 1) as u32
+                })
+                .collect(),
+        );
+    }
+    for w in rings.windows(2) {
+        for j in 0..sides {
+            let k = (j + 1) % sides;
+            let (a, b, c, d) = (w[0][j], w[0][k], w[1][k], w[1][j]);
+            m.indices.extend([a, b, d, b, c, d]);
+        }
+    }
+    let tip = m.vertices.len() as u32;
+    push(&mut m, path[n - 1], tangent(n - 1), BARK);
+    let last = &rings[rings.len() - 1];
+    for j in 0..sides {
+        m.indices.extend([last[j], last[(j + 1) % sides], tip]);
     }
     m
 }
@@ -1447,18 +1593,20 @@ mod tests {
         assert!(m.min_normal_agreement() > 0.0, "normals outward");
     }
 
-    /// How long the scenery takes to place and build (run with
-    /// --ignored --nocapture).
+    /// How long the scenery takes to place and build, in summer and in
+    /// winter (bare limbs, APE-134) (run with --ignored --nocapture).
     #[test]
     #[ignore]
     fn build_timing() {
         for file in ["tracks/apex_park.toml", "tracks/brands_hatch_gp.toml"] {
-            let track = Track::load(&data(), file).unwrap();
-            let t0 = std::time::Instant::now();
-            let sc = Scenery::load(&data(), file, &track).unwrap();
-            let t1 = t0.elapsed();
-            let built = SceneryMeshes::build(&track, sc, Season::default());
-            println!("{file}: placed in {:.0} ms, meshes in {:.0} ms, {} meshes, {:.2} M triangles", t1.as_secs_f64() * 1e3, (t0.elapsed() - t1).as_secs_f64() * 1e3, built.statics.len(), built.triangles as f64 / 1e6);
+            for (name, season) in [("summer", Season::default()), ("winter", Season::new(1, 15, 51.0))] {
+                let track = Track::load(&data(), file).unwrap();
+                let t0 = std::time::Instant::now();
+                let sc = Scenery::load(&data(), file, &track).unwrap();
+                let t1 = t0.elapsed();
+                let built = SceneryMeshes::build(&track, sc, season);
+                println!("{file} ({name}): placed in {:.0} ms, meshes in {:.0} ms, {} meshes, {:.3} M triangles", t1.as_secs_f64() * 1e3, (t0.elapsed() - t1).as_secs_f64() * 1e3, built.statics.len(), built.triangles as f64 / 1e6);
+            }
         }
     }
 
@@ -1580,6 +1728,49 @@ mod tests {
             }
         }
         assert!(oaks_wide > 100, "{oaks_wide} wide oaks");
+    }
+
+    /// A bare broadleaf's limbs (APE-134): each tapers to a point (a limb
+    /// is thinnest at its tip), all of them inside the crown's reach, at
+    /// no more than ~100 triangles a lobe; a limb faces out.
+    #[test]
+    fn bare_limbs_taper_and_stay_cheap() {
+        let path = [Vec3::ZERO, Vec3::new(1.0, 0.2, 1.0), Vec3::new(3.0, 0.0, 1.5)];
+        let l = limb(&path, 0.2, 0.85, 5);
+        assert_eq!(l.indices.len() / 3, 2 * 5 + 5);
+        let tip = l.vertices.last().unwrap().position;
+        assert_eq!(tip, f32x3(path[2]), "a point at the tip");
+        for v in &l.vertices[..10] {
+            let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+            let n = Vec3::new(f64::from(v.normal[0]), f64::from(v.normal[1]), f64::from(v.normal[2]));
+            let axis = if v.position[0] < 0.5 { path[0] } else { path[1] };
+            assert!(n.dot(p - axis) > 0.0, "normals out");
+        }
+        let radius = |ring: usize| {
+            let v = l.vertices[5 * ring].position;
+            let c = path[ring];
+            Vec3::new(f64::from(v[0]) - c.x, f64::from(v[1]) - c.y, f64::from(v[2]) - c.z).length()
+        };
+        assert!((radius(0) - 0.2).abs() < 1e-6 && radius(1) < 0.15, "{} {}", radius(0), radius(1));
+        for seed in [7u32, 99, 31337, 424_242] {
+            let t = tree(seed, 16.0, 5.0, false);
+            let crown = Crown::of(&t);
+            let m = limbs(&crown, t.base, t.seed);
+            let tris = m.indices.len() / 3;
+            assert!(tris > 40 * crown.lobes.len() && tris <= 100 * crown.lobes.len(), "{tris} for {} lobes", crown.lobes.len());
+            let h = crown.hull;
+            for v in &m.vertices {
+                assert_eq!(v.uv, [1.0, 0.0], "bark");
+                let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])) - t.base;
+                // The trunk below the boughs aside.
+                if p.z < crown.trunk_top - 0.3 * h.radii.z - 0.01 {
+                    assert!(p.x.hypot(p.y) < 1.2 * crown.trunk_radius, "{p:?}");
+                    continue;
+                }
+                let q = p - h.centre;
+                assert!(Vec3::new(q.x / h.radii.x, q.y / h.radii.y, q.z / h.radii.z).length() < 1.6, "{q:?} outside {h:?}");
+            }
+        }
     }
 
     /// Leaf cards: four vertices a card sharing its centre, their uv the
