@@ -210,8 +210,14 @@ float4 vs_shadow(float3 pos : POSITION) : SV_Position
     return mul(view_proj, mul(world, float4(pos, 1.0)));
 }
 
-// Sun visibility of one cascade, 0 (shadowed) .. 1 (lit), 3x3 bilinear PCF
-// taps (a 4x4 texel footprint). The receiver is pushed out along its
+// Sun visibility of one cascade, 0 (shadowed) .. 1 (lit): the 3x3 bilinear
+// PCF taps one texel apart (a 4x4 texel footprint), in 4 taps. Per axis the
+// nine weigh the four texels from the one left of the point by 1 - f, 1, 1
+// and f (f the point's fraction between texel centres): a bilinear tap
+// between the first two at 1 / (2 - f) past the first, weighted 2 - f, and
+// one between the last two at f / (1 + f), weighted 1 + f, are the same
+// filter (APE-135: 0.035 ms less in the scene pass on triple screens; the
+// lookup is ~0.14 ms of it). The receiver is pushed out along its
 // normal by 1.5 texels and towards the sun by a texel's depth, which (with the
 // pass drawing back faces, see `create_shadow_pso`) keeps acne off smooth
 // surfaces near the terminator without lifting contact shadows.
@@ -227,10 +233,19 @@ float cascade_visibility(uint k, float3 wpos, float3 n, out bool inside)
     if (!inside)
         return 1.0;
     float ref = c.z + shadow_params[k].y * texel;
-    float s = 0.0;
-    [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-            s += shadow_map.SampleCmpLevelZero(shadow_sampler, float3(uv, k), ref, int2(x, y));
+    // Texel units, texel centres at whole numbers.
+    float inv_size = shadow_params[k].z;
+    float2 t = uv / inv_size - 0.5;
+    float2 b = floor(t);
+    float2 f = t - b;
+    float2 wa = 2.0 - f;
+    float2 wb = 1.0 + f;
+    float2 pa = (b - 0.5 + 1.0 / wa) * inv_size;
+    float2 pb = (b + 1.5 + f / wb) * inv_size;
+    float s = wa.x * wa.y * shadow_map.SampleCmpLevelZero(shadow_sampler, float3(pa.x, pa.y, k), ref)
+            + wb.x * wa.y * shadow_map.SampleCmpLevelZero(shadow_sampler, float3(pb.x, pa.y, k), ref)
+            + wa.x * wb.y * shadow_map.SampleCmpLevelZero(shadow_sampler, float3(pa.x, pb.y, k), ref)
+            + wb.x * wb.y * shadow_map.SampleCmpLevelZero(shadow_sampler, float3(pb.x, pb.y, k), ref);
     return s / 9.0;
 }
 
