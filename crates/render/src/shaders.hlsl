@@ -644,11 +644,14 @@ struct Footprint
 // A layer at world point f.p without visible repetition: the tile as it
 // is, or turned (3-4-5) and shifted, chosen between by a large-scale noise
 // (`select`, 0..1) with a soft seam where both are fetched. `tile_scale`
-// < 1 stretches the tile.
+// < 1 stretches the tile. The seam spans 0.46 .. 0.54 of the noise (on
+// half the ground it did): at 0.42 .. 0.58 twice the ground paid both
+// fetches, 0.012 ms of the track's and terrain's 0.30 on triple screens;
+// on noisy asphalt and grass the narrower blend shows no seam (APE-135).
 Texel layer_at(uint layer, Footprint f, float select, float tile_scale)
 {
     float inv = tiles[layer] * tile_scale;
-    float w = smoothstep(0.42, 0.58, select);
+    float w = smoothstep(0.46, 0.54, select);
     Texel t = (Texel)0;
     [branch] if (w < 0.999)
         t = fetch_layer(layer, f.p * inv, f.dx * inv, f.dy * inv);
