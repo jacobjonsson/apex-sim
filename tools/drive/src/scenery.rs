@@ -319,7 +319,7 @@ impl SceneryMeshes {
             add_tree(&mut b, tree, season, toward);
         }
         let mut statics = b.into_static();
-        statics.extend(crate::horizon::far_land(&horizon, season));
+        statics.extend(crate::horizon::far_land(&horizon, track.terrain(), season));
         let triangles = statics.iter().map(|m| m.indices.len() / 3).sum();
         statics.extend(crate::horizon::ground_caster(track, &horizon));
         Self { statics, lamps, scenery, horizon, triangles }

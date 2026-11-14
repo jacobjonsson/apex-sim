@@ -28,7 +28,10 @@
 //!   roof ([`ROOF_RANGE`]) a height guessed from its size.
 //! - **Roads** (APE-154): the mapped motorways, trunk, primary and
 //!   secondary roads and their links, not in tunnels, as lines with a
-//!   width from their class and lanes.
+//!   width from their class and lanes; on a bridge (APE-160), with its
+//!   deck's height from the LiDAR surface ([`deck`]).
+//! - **Unmapped land** (APE-160): split into fields and taken as crops or
+//!   grass ([`infer_unmapped`]) at the region's share (`[far] unmapped`).
 
 use crate::geotiff::Raster;
 use crate::osm::{Relation, Way};
@@ -57,6 +60,9 @@ pub struct Recipe {
     /// Buildings and major roads (APE-154).
     #[serde(default = "default_built")]
     pub built: String,
+    /// What the land OpenStreetMap leaves unmapped is (APE-160).
+    #[serde(default)]
+    pub unmapped: Unmapped,
 }
 
 fn default_dtm() -> String {
@@ -117,6 +123,8 @@ pub struct Inputs<'a> {
     pub to_grid: ToGrid<'a>,
     /// The circuit's outline on the grid, drawn on the overlay.
     pub outline: &'a [(f64, f64)],
+    /// What the unmapped land is taken to be (APE-160).
+    pub unmapped: Unmapped,
 }
 
 /// The result.
@@ -312,6 +320,9 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         })
         .collect();
 
+    // Unmapped land (APE-160).
+    let inferred = infer_unmapped(i, &mut cells, &chm, (west, north, fetched, cols10, rows10), &mut report);
+
     // The 20 m samples: sample (i, j) at the corner shared by cells
     // (2i, 2j) .. (2i + 1, 2j + 1), counted from the south-west.
     let (cols, rows) = (cols10 / 2, rows10 / 2);
@@ -433,7 +444,7 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
     let mut rgb = vec![0u8; cols10 * rows10 * 3];
     for r in 0..rows10 {
         for c in 0..cols10 {
-            let base: [f64; 3] = match LandUse::from_code(cells[r * cols10 + c]) {
+            let mut base: [f64; 3] = match LandUse::from_code(cells[r * cols10 + c]) {
                 LandUse::Unmapped => [150.0, 150.0, 150.0],
                 LandUse::Pasture => [120.0, 190.0, 90.0],
                 LandUse::Arable => [220.0, 200.0, 120.0],
@@ -443,6 +454,10 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
                 LandUse::Bare => [230.0, 230.0, 220.0],
                 LandUse::Water => [80.0, 130.0, 220.0],
             };
+            // Inferred land (APE-160) paler.
+            if inferred[r * cols10 + c] {
+                base = base.map(|v| 0.6 * v + 0.4 * 200.0);
+            }
             let z = |dc: isize, dr: isize| i.dtm.at(c as isize + dc, r as isize + dr).or(i.dtm.at(c as isize, r as isize)).unwrap_or(0.0);
             // Light from the north-west.
             let shade = (1.0 + 0.04 * ((z(-1, 0) - z(1, 0)) + (z(0, -1) - z(0, 1))) / 2.0).clamp(0.5, 1.4);
@@ -504,6 +519,213 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
     }
 
     Ok(Built { origin, cols, rows, ground, canopy, land, hedges, hedge_trees, buildings, roads, report, image: (cols10, rows10, rgb) })
+}
+
+/// What the land OpenStreetMap leaves unmapped is taken to be (APE-160):
+/// the recipe's `[far] unmapped`, from the region's farming.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unmapped {
+    /// The share of its fields under crops, the rest grass (Norfolk and
+    /// Lincolnshire mostly arable, Cheshire's dairy country mostly grass).
+    pub arable: f64,
+    /// Its fields are about this wide [m].
+    pub field: f64,
+}
+
+impl Default for Unmapped {
+    fn default() -> Self {
+        Self { arable: 0.5, field: 300.0 }
+    }
+}
+
+/// Canopy over this bounds a field (a hedge, scrub) [m]; a field with
+/// more than [`ROUGH_SHARE`] of its cells over [`ROUGH`] (tussocks, rushes,
+/// thorn: grazing, never a crop) is grass.
+const FIELD_WALL: f64 = 1.0;
+const ROUGH: f64 = 0.25;
+const ROUGH_SHARE: f64 = 0.1;
+/// Fields under this [10 m cells] are grass (verges, paddocks); within
+/// [`VILLAGE_REACH`] [cells] of built-up land, so are those under
+/// [`PADDOCK`] [cells].
+const SMALL_FIELD: usize = 50;
+const PADDOCK: usize = 300;
+const VILLAGE_REACH: usize = 6;
+/// Bounded runs of unmapped land bigger than this many fields are split
+/// into fields by a jittered grid.
+const FIELD_SPLIT: f64 = 2.5;
+
+/// The unmapped land's fields, and what they are (APE-160): the unmapped
+/// 10 m cells split into fields by what bounds fields (mapped hedges and
+/// tree rows, the major roads, and canopy over [`FIELD_WALL`]: the hedges
+/// the LiDAR shows) and by a jittered grid of fields about
+/// `unmapped.field` across (where the hedges are not mapped and too low
+/// for the 10 m LiDAR, the cells ran on for kilometres); each field grass
+/// when small, a paddock by a village, or rough in the LiDAR, else a crop
+/// or grass by a hash, so that the region's share of crops
+/// (`unmapped.arable`) holds over the unmapped land. Writes their land
+/// bytes into `cells` (the bounds stay unmapped: drawn as grass, verges
+/// and margins) and returns which cells were inferred.
+fn infer_unmapped(i: &Inputs, cells: &mut [u8], chm: &[f64], g: (f64, f64, f64, usize, usize), report: &mut Vec<String>) -> Vec<bool> {
+    let (west, north, cell, cols, rows) = g;
+    let unmapped = &i.unmapped;
+    let n_cells = cols * rows;
+    let mut wall = vec![false; n_cells];
+    let mut mark = |e: f64, n: f64| {
+        let (c, r) = (((e - west) / cell).floor(), ((north - n) / cell).floor());
+        if c >= 0.0 && r >= 0.0 && (c as usize) < cols && (r as usize) < rows {
+            wall[r as usize * cols + c as usize] = true;
+        }
+    };
+    let lines = i
+        .ways
+        .iter()
+        .filter(|w| w.tag("barrier") == Some("hedge") || w.tag("natural") == Some("tree_row"))
+        .chain(i.built.iter().filter(|w| road_width(|k| w.tag(k).map(str::to_string)).is_some()));
+    for w in lines {
+        let g: Vec<(f64, f64)> = w.points.iter().map(i.to_grid).collect();
+        for s in g.windows(2) {
+            let n = ((s[1].0 - s[0].0).hypot(s[1].1 - s[0].1) / (0.25 * cell)).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let t = k as f64 / n as f64;
+                mark(s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t);
+            }
+        }
+    }
+    for (w, &h) in wall.iter_mut().zip(chm) {
+        *w |= h > FIELD_WALL;
+    }
+    let open = |k: usize, wall: &[bool], cells: &[u8]| !wall[k] && LandUse::from_code(cells[k]) == LandUse::Unmapped;
+    // Near built-up land: within VILLAGE_REACH cells (a square).
+    let mut village = vec![false; n_cells];
+    for r in 0..rows {
+        for c in 0..cols {
+            if LandUse::from_code(cells[r * cols + c]) == LandUse::Built {
+                for y in r.saturating_sub(VILLAGE_REACH)..=(r + VILLAGE_REACH).min(rows - 1) {
+                    for x in c.saturating_sub(VILLAGE_REACH)..=(c + VILLAGE_REACH).min(cols - 1) {
+                        village[y * cols + x] = true;
+                    }
+                }
+            }
+        }
+    }
+    // The jittered grid: each cell's nearest seed, on the National Grid (so
+    // the layouts of a venue split alike).
+    let span = unmapped.field;
+    let seed_of = |e: f64, n: f64| -> u64 {
+        let (gx, gy) = ((e / span).floor() as i64, (n / span).floor() as i64);
+        let mut best = (f64::INFINITY, 0u64);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (x, y) = (gx + dx, gy + dy);
+                let h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+                let h = h ^ (h >> 29);
+                let (jx, jy) = (((h & 0xFFFF) as f64 / 65535.0 - 0.5) * 0.8, (((h >> 16) & 0xFFFF) as f64 / 65535.0 - 0.5) * 0.8);
+                let (sx, sy) = ((x as f64 + 0.5 + jx) * span, (y as f64 + 0.5 + jy) * span);
+                let d = (sx - e).hypot(sy - n);
+                if d < best.0 {
+                    best = (d, h);
+                }
+            }
+        }
+        best.1
+    };
+    // The fields: runs of open cells, those the bounds leave much bigger
+    // than a field split by the grid (the rest are fields as bounded):
+    // (cells, rough cells, by a village, key).
+    let flood = |key: &dyn Fn(usize) -> u64, label: &mut [u32], fields: &mut Vec<(usize, usize, bool, u64)>| {
+        let mut stack = Vec::new();
+        for start in 0..n_cells {
+            if label[start] != u32::MAX || !open(start, &wall, cells) {
+                continue;
+            }
+            let id = fields.len() as u32;
+            let mut f = (0usize, 0usize, false, key(start));
+            label[start] = id;
+            stack.push(start);
+            while let Some(k) = stack.pop() {
+                f.0 += 1;
+                f.1 += usize::from(chm[k] > ROUGH);
+                f.2 |= village[k];
+                let (c, r) = (k % cols, k / cols);
+                for (ok, j) in [(c > 0, k.wrapping_sub(1)), (c + 1 < cols, k + 1), (r > 0, k.wrapping_sub(cols)), (r + 1 < rows, k + cols)] {
+                    if ok && label[j] == u32::MAX && key(j) == f.3 && open(j, &wall, cells) {
+                        label[j] = id;
+                        stack.push(j);
+                    }
+                }
+            }
+            fields.push(f);
+        }
+    };
+    let (mut bounded, mut runs) = (vec![u32::MAX; n_cells], Vec::new());
+    flood(&|_| 0, &mut bounded, &mut runs);
+    let big = (FIELD_SPLIT * (span / cell).powi(2)) as usize;
+    let key = |k: usize| {
+        let b = bounded[k];
+        if b != u32::MAX && runs[b as usize].0 > big {
+            seed_of(west + ((k % cols) as f64 + 0.5) * cell, north - ((k / cols) as f64 + 0.5) * cell)
+        } else {
+            u64::from(b).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED
+        }
+    };
+    let keys: Vec<u64> = (0..n_cells).map(key).collect();
+    let (mut label, mut fields) = (vec![u32::MAX; n_cells], Vec::new());
+    flood(&|k| keys[k], &mut label, &mut fields);
+    let split = runs.iter().filter(|r| r.0 > big).count();
+    // Grass for certain (small, a paddock, rough), else a crop by a hash at
+    // the share that keeps the region's.
+    let (mut small, mut paddock, mut rough) = (0usize, 0usize, 0usize);
+    let sure: Vec<bool> = fields
+        .iter()
+        .map(|&(n, r, v, _)| {
+            let (s, p, ro) = (n < SMALL_FIELD, v && n < PADDOCK, r as f64 > ROUGH_SHARE * n as f64);
+            small += usize::from(s) * n;
+            paddock += usize::from(p && !s) * n;
+            rough += usize::from(ro && !p && !s) * n;
+            s || p || ro
+        })
+        .collect();
+    let total: usize = fields.iter().map(|f| f.0).sum();
+    let free = total - small - paddock - rough;
+    let p = (unmapped.arable * total as f64 / free.max(1) as f64).clamp(0.0, 1.0);
+    let uses: Vec<u8> = fields
+        .iter()
+        .zip(&sure)
+        .enumerate()
+        .map(|(k, (f, &grass))| {
+            let h = f.3.wrapping_add(k as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            let h = h ^ (h >> 32);
+            let land = if !grass && ((h & 0xFFFF_FFFF) as f64 / 4_294_967_296.0) < p { LandUse::Arable } else { LandUse::Pasture };
+            land as u8 | (((h >> 40) & 0x0F) as u8) << 4
+        })
+        .collect();
+    let mut inferred = vec![false; n_cells];
+    let mut arable = 0usize;
+    for k in 0..n_cells {
+        if label[k] != u32::MAX {
+            cells[k] = uses[label[k] as usize];
+            inferred[k] = true;
+            arable += usize::from(LandUse::from_code(cells[k]) == LandUse::Arable);
+        }
+    }
+    let unmapped_cells = cells.iter().zip(&inferred).filter(|&(&c, &f)| f || LandUse::from_code(c) == LandUse::Unmapped).count();
+    let pc = |n: usize| 100.0 * n as f64 / unmapped_cells.max(1) as f64;
+    report.push(format!(
+        "unmapped land: {:.0} % of the box; {} fields of it, {} runs bigger than {FIELD_SPLIT} fields split into fields about {:.0} m across: {:.0} % arable, {:.0} % grass ({:.0} small, {:.0} by a village, {:.0} rough in the LiDAR, the rest by the region's {:.0} % crops), {:.0} % their bounds (hedges, roads: grass)",
+        100.0 * unmapped_cells as f64 / n_cells as f64,
+        fields.len(),
+        split,
+        span,
+        pc(arable),
+        pc(total - arable),
+        pc(small),
+        pc(paddock),
+        pc(rough),
+        100.0 * unmapped.arable,
+        pc(unmapped_cells - total)
+    ));
+    inferred
 }
 
 /// The highway classes drawn as roads (and their `_link`s).
@@ -699,15 +921,30 @@ fn villages(i: &Inputs, origin: [f64; 2], chm: &dyn Fn(isize, isize) -> Option<f
 
     let mut roads = Vec::new();
     let mut length = [0.0; MAJOR_ROADS.len()];
+    let (mut bridges, mut span, mut over) = (0usize, 0.0, 0.0f64);
     for w in i.built {
         let Some(width) = road_width(|k| w.tag(k).map(str::to_string)) else { continue };
         let class = MAJOR_ROADS.iter().position(|c| w.tag("highway").is_some_and(|h| h.starts_with(c))).unwrap_or(0);
+        let bridge = w.tag("bridge").is_some_and(|b| b != "no");
         let g: Vec<[f64; 2]> = w.points.iter().map(to_grid).collect();
         for run in g.split(|p| !in_box(*p)).filter(|r| r.len() >= 2) {
             let line: Vec<[f64; 2]> = run.iter().map(|p| [p[0] - origin[0], p[1] - origin[1]]).collect();
-            length[class] += line.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).sum::<f64>();
-            let line: Vec<[f64; 2]> = simplify(&line, ROAD_TOLERANCE).into_iter().map(|q| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0]).collect();
-            roads.push(Road { width: (width * 10.0).round() / 10.0, line });
+            let len = line.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).sum::<f64>();
+            length[class] += len;
+            let round = |q: [f64; 2]| [(q[0] * 10.0).round() / 10.0, (q[1] * 10.0).round() / 10.0];
+            if bridge {
+                // A bridge (APE-160): its deck from the surface, every
+                // BRIDGE_STEP along it.
+                let line: Vec<[f64; 2]> = densify(&line, BRIDGE_STEP).into_iter().map(round).collect();
+                let (deck, clearance) = deck(i, origin, &line);
+                bridges += 1;
+                span += len;
+                over = over.max(clearance);
+                roads.push(Road { width: (width * 10.0).round() / 10.0, line, deck });
+            } else {
+                let line: Vec<[f64; 2]> = simplify(&line, ROAD_TOLERANCE).into_iter().map(round).collect();
+                roads.push(Road { width: (width * 10.0).round() / 10.0, line, deck: Vec::new() });
+            }
         }
     }
     report.push(format!(
@@ -718,7 +955,68 @@ fn villages(i: &Inputs, origin: [f64; 2], chm: &dyn Fn(isize, isize) -> Option<f
         length[2] / 1e3,
         length[3] / 1e3
     ));
+    report.push(format!("bridges: {bridges}, {span:.0} m in all, their decks from the LiDAR surface, up to {over:.1} m over the ground under them"));
     (buildings, roads)
+}
+
+/// A bridge's line has a point at least this often [m].
+const BRIDGE_STEP: f64 = 10.0;
+/// A bridge's deck: the surface over it (the DTM leaves bridges out: it is
+/// the ground under), within this far under and over the straight line
+/// between its ends [m] (where the 10 m surface misses a narrow deck, or
+/// trees overhang it).
+const DECK_RANGE: (f64, f64) = (-0.5, 3.0);
+/// Over that line, a deck rises at most this much per metre from its
+/// nearer end (and 0.2 m).
+const DECK_CAMBER: f64 = 0.05;
+
+/// A line with points at most `step` apart.
+fn densify(line: &[[f64; 2]], step: f64) -> Vec<[f64; 2]> {
+    let mut out = vec![line[0]];
+    for s in line.windows(2) {
+        let n = ((s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]) / step).ceil().max(1.0) as usize;
+        out.extend((1..=n).map(|k| {
+            let t = k as f64 / n as f64;
+            [s[0][0] + (s[1][0] - s[0][0]) * t, s[0][1] + (s[1][1] - s[0][1]) * t]
+        }));
+    }
+    out
+}
+
+/// A bridge's deck above OD at each point of its line ([m] from `origin`),
+/// and its greatest height over the ground under it [m]: its ends on the
+/// ground (the abutments), between them the surface (the median of three
+/// along it), within [`DECK_RANGE`] of the straight line between its ends
+/// and over it by [`DECK_CAMBER`] at most.
+fn deck(i: &Inputs, origin: [f64; 2], line: &[[f64; 2]]) -> (Vec<f64>, f64) {
+    let at = |r: &Raster, p: [f64; 2]| r.sample(p[0] + origin[0], p[1] + origin[1]);
+    let ground: Vec<f64> = line.iter().map(|&p| at(i.dtm, p).unwrap_or(0.0)).collect();
+    let surface: Vec<f64> = line.iter().zip(&ground).map(|(&p, &g)| at(i.dsm, p).unwrap_or(g)).collect();
+    let along: Vec<f64> = std::iter::once(0.0)
+        .chain(line.windows(2).scan(0.0, |s, w| {
+            *s += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            Some(*s)
+        }))
+        .collect();
+    let (n, len) = (line.len(), along[line.len() - 1].max(1e-9));
+    let (z0, z1) = (ground[0], ground[n - 1]);
+    let mut over: f64 = 0.0;
+    let deck = (0..n)
+        .map(|k| {
+            let straight = z0 + (z1 - z0) * along[k] / len;
+            if k == 0 || k + 1 == n {
+                return (straight * 100.0).round() / 100.0;
+            }
+            let mut three = [surface[k - 1], surface[k], surface[k + 1]];
+            three.sort_by(f64::total_cmp);
+            // A deck rises a little to its middle at most.
+            let rise = DECK_RANGE.1.min(DECK_CAMBER * along[k].min(len - along[k]) + 0.2);
+            let z = three[1].clamp(straight + DECK_RANGE.0, straight + rise);
+            over = over.max(z - ground[k]);
+            (z * 100.0).round() / 100.0
+        })
+        .collect();
+    (deck, over)
 }
 
 /// The far file's text (`file`: the samples' file name).
@@ -749,10 +1047,16 @@ pub fn file_text(b: &Built, header: &[String], file: &str) -> String {
         let _ = writeln!(t, "    [{:.1}, {:.1}, {:.1}],", tr[0], tr[1], tr[2]);
     }
     let _ = writeln!(t, "]");
-    let _ = writeln!(t, "\n# The major roads (APE-154): carriageway width [m], line [x, y] [m] from the origin.");
+    let _ = writeln!(t, "\n# The major roads (APE-154): carriageway width [m], line [x, y] [m] from the origin;");
+    let _ = writeln!(t, "# a bridge's deck (APE-160) at each point [m above OD].");
     let _ = writeln!(t, "roads = [");
     for r in &b.roads {
-        let _ = writeln!(t, "    {{ width = {:.1}, line = [{}] }},", r.width, r.line.iter().map(|p| format!("[{:.1}, {:.1}]", p[0], p[1])).collect::<Vec<_>>().join(", "));
+        let line = r.line.iter().map(|p| format!("[{:.1}, {:.1}]", p[0], p[1])).collect::<Vec<_>>().join(", ");
+        if r.deck.is_empty() {
+            let _ = writeln!(t, "    {{ width = {:.1}, line = [{line}] }},", r.width);
+        } else {
+            let _ = writeln!(t, "    {{ width = {:.1}, line = [{line}], deck = [{}] }},", r.width, r.deck.iter().map(|z| format!("{z:.2}")).collect::<Vec<_>>().join(", "));
+        }
     }
     let _ = writeln!(t, "]");
     t
@@ -846,5 +1150,84 @@ mod tests {
         let p = [[0.0, 0.0], [5.0, 0.2], [10.0, 0.0], [10.0, 10.0]];
         assert_eq!(simplify(&p, 1.0), vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]);
         assert_eq!(simplify(&p, 0.1).len(), 4);
+    }
+
+    /// A raster `cols` x `rows` of 10 m cells from (0, 0) north-east.
+    fn raster(cols: usize, rows: usize, f: impl Fn(f64, f64) -> f64) -> Raster {
+        let data = (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r))).map(|(c, r)| f((c as f64 + 0.5) * 10.0, (rows - r) as f64 * 10.0 - 5.0) as f32).collect();
+        Raster { cols, rows, origin: (0.0, rows as f64 * 10.0), pixel: (10.0, 10.0), data, nodata: None, epsg: Some(27700) }
+    }
+
+    fn inputs<'a>(dtm: &'a Raster, dsm: &'a Raster, to_grid: ToGrid<'a>, unmapped: Unmapped) -> Inputs<'a> {
+        Inputs { dtm, dsm, ways: &[], relations: &[], built: &[], grid: [0.0, 0.0, 10.0 * dtm.cols as f64, 10.0 * dtm.rows as f64], to_grid, outline: &[], unmapped }
+    }
+
+    /// A bridge's deck (APE-160): over a valley 10 m deep, at the surface
+    /// the LiDAR shows over it, its ends on the ground; where the surface
+    /// misses it, near the straight line between its ends, never in the
+    /// valley.
+    #[test]
+    fn bridges_take_their_deck_from_the_surface() {
+        let valley = |x: f64| if (60.0..140.0).contains(&x) { 40.0 } else { 50.0 };
+        let dtm = raster(20, 10, |x, _| valley(x));
+        let dsm = raster(20, 10, |_, _| 50.0);
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        let i = inputs(&dtm, &dsm, &to_grid, Unmapped::default());
+        let line = densify(&[[45.0, 50.0], [155.0, 50.0]], BRIDGE_STEP);
+        assert!(line.len() >= 12 && line.windows(2).all(|w| (w[1][0] - w[0][0]) <= BRIDGE_STEP + 1e-9));
+        let (deck, over) = deck(&i, [0.0, 0.0], &line);
+        assert!(deck.iter().all(|&z| (z - 50.0).abs() < 1e-6), "{deck:?}");
+        assert!((over - 10.0).abs() < 1e-6, "{over}");
+        // A deck the surface misses: the line between its ends, a little
+        // under at most.
+        let (deck, _) = deck_of_missed(&dtm, &line);
+        assert!(deck.iter().all(|&z| (49.5 - 1e-6..=50.0).contains(&z)), "{deck:?}");
+    }
+
+    fn deck_of_missed(dtm: &Raster, line: &[[f64; 2]]) -> (Vec<f64>, f64) {
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        deck(&inputs(dtm, dtm, &to_grid, Unmapped::default()), [0.0, 0.0], line)
+    }
+
+    /// Unmapped land (APE-160) split into fields along the hedges the
+    /// LiDAR shows and on a grid where none do, about the region's share of
+    /// them crops; the hedges themselves left unmapped (grass), a small
+    /// field by a village grass.
+    #[test]
+    fn unmapped_land_becomes_fields() {
+        let (cols, rows) = (300, 300);
+        let dtm = raster(cols, rows, |_, _| 20.0);
+        // A hedge down the middle, 2 m tall.
+        let dsm = raster(cols, rows, |x, _| if (1500.0..1510.0).contains(&x) { 22.0 } else { 20.0 });
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        let i = inputs(&dtm, &dsm, &to_grid, Unmapped { arable: 0.8, field: 300.0 });
+        let chm: Vec<f64> = (0..cols * rows).map(|k| f64::from(dsm.data[k] - dtm.data[k])).collect();
+        // A village in the north-west corner, a paddock beside it cut off
+        // by a hedge.
+        let mut cells = vec![0u8; cols * rows];
+        let mut chm = chm;
+        for r in 0..10 {
+            for c in 0..10 {
+                cells[r * cols + c] = LandUse::Built as u8;
+            }
+            chm[r * cols + 15] = 2.0;
+        }
+        for c in 10..=15 {
+            chm[10 * cols + c] = 2.0;
+        }
+        let mut report = Vec::new();
+        let inferred = infer_unmapped(&i, &mut cells, &chm, (0.0, 3000.0, 10.0, cols, rows), &mut report);
+        let at = |c: usize, r: usize| LandUse::from_code(cells[r * cols + c]);
+        assert_eq!(at(150, 100), LandUse::Unmapped, "the hedge");
+        assert!(!inferred[100 * cols + 150]);
+        assert_eq!(at(12, 5), LandUse::Pasture, "the paddock");
+        assert_eq!(at(5, 5), LandUse::Built);
+        let (arable, fields) = cells.iter().zip(&inferred).filter(|(_, f)| **f).fold((0, 0), |(a, n), (&c, _)| (a + usize::from(LandUse::from_code(c) == LandUse::Arable), n + 1));
+        let share = arable as f64 / fields as f64;
+        assert!((0.6..0.95).contains(&share), "{share:.2} arable: {report:?}");
+        // Split into fields about 300 m across, not two halves.
+        let tones: std::collections::HashSet<u8> = cells.iter().map(|c| c >> 4).collect();
+        assert!(tones.len() > 8, "{} tones", tones.len());
+        assert!(report[0].starts_with("unmapped land: 100 %"), "{report:?}");
     }
 }

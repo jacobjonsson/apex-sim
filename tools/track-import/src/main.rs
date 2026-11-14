@@ -318,7 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Vec::new()
                         }
                     };
-                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, built: &built_ways, grid: f.grid, to_grid: &to_grid, outline: &outline };
+                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, built: &built_ways, grid: f.grid, to_grid: &to_grid, outline: &outline, unmapped: f.unmapped.clone() };
                     let fb = far::build(&inputs)?;
                     for line in &fb.report {
                         println!("  {line}");

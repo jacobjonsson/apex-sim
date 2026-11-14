@@ -188,6 +188,96 @@ fn roofed(l: &FarLand) -> Vec<bool> {
     out
 }
 
+/// A far building stands at least this far from the track's own scenery
+/// [m], and this far off its asphalt's edge [m] (APE-160).
+const CLEAR: f64 = 2.0;
+const CLEAR_OF_TRACK: f64 = 15.0;
+
+/// Which of the far land's buildings are drawn (APE-160): all those clear
+/// of the circuit ([`CLEAR_OF_TRACK`] off its asphalt) and of its own
+/// scenery ([`CLEAR`] from its buildings, grandstands, garages, pit lane,
+/// gantry, posts, boards, barriers and trees). Inside the track's ground
+/// too: its scenery maps buildings only round the circuit (the recipe's
+/// box), so between those and the far land there were none; where it maps
+/// one, that one stands, not the far land's.
+pub fn clear_buildings(l: &FarLand, track: &Track, scenery: &Scenery) -> Vec<bool> {
+    // What stands there: points, each with its reach [m]; and outlines.
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    let mut outlines: Vec<Vec<[f64; 2]>> = Vec::new();
+    let line = |a: [f64; 2], b: [f64; 2], r: f64, points: &mut Vec<[f64; 3]>| {
+        let n = ((b[0] - a[0]).hypot(b[1] - a[1])).ceil().max(1.0) as usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, r]);
+        }
+    };
+    let blocks = scenery.grandstands.iter().chain(scenery.pits.as_ref().and_then(|p| p.garages.as_ref()));
+    for o in scenery.buildings.iter().map(|b| b.footprint.clone()).chain(blocks.map(|b| b.corners().map(|c| [c.x, c.y]).to_vec())) {
+        for k in 0..o.len() {
+            line(o[k], o[(k + 1) % o.len()], 0.0, &mut points);
+        }
+        outlines.push(o);
+    }
+    for b in &scenery.barriers {
+        for s in b.points.windows(2) {
+            line([s[0].x, s[0].y], [s[1].x, s[1].y], 0.5 - CLEAR, &mut points);
+        }
+    }
+    if let Some(p) = &scenery.pits {
+        for [a, b] in &p.lane {
+            line([a.x, a.y], [b.x, b.y], 1.0, &mut points);
+        }
+    }
+    if let Some(g) = &scenery.gantry {
+        points.push([g.centre.x, g.centre.y, g.half_span + 3.0]);
+    }
+    points.extend(scenery.marshal_posts.iter().chain(scenery.brake_boards.iter().map(|b| &b.at)).map(|p| [p.position.x, p.position.y, 2.0]));
+    points.extend(scenery.trees.iter().map(|t| [t.base.x, t.base.y, 0.5 - CLEAR]));
+    points.extend(track.stations().iter().map(|s| [s.centre.x, s.centre.y, s.half_width + CLEAR_OF_TRACK]));
+    let reach = points.iter().map(|p| p[2]).fold(0.0, f64::max) + CLEAR;
+    // On a grid of BUCKET squares.
+    const BUCKET: f64 = 25.0;
+    let key = |x: f64, y: f64| ((x / BUCKET).floor() as i64, (y / BUCKET).floor() as i64);
+    let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for (k, p) in points.iter().enumerate() {
+        buckets.entry(key(p[0], p[1])).or_default().push(k);
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    l.buildings
+        .iter()
+        .map(|b| {
+            let r = b.half[0].hypot(b.half[1]) + reach;
+            let c = b.centre;
+            if c[0] < lo[0] - r || c[0] > hi[0] + r || c[1] < lo[1] - r || c[1] > hi[1] + r {
+                return true;
+            }
+            let (sn, cs) = b.angle.sin_cos();
+            // How far (x, y) is outside the rectangle.
+            let out = |x: f64, y: f64| {
+                let (dx, dy) = (x - c[0], y - c[1]);
+                let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
+                u.max(0.0).hypot(v.max(0.0))
+            };
+            let (k0, k1) = (key(c[0] - r, c[1] - r), key(c[0] + r, c[1] + r));
+            for bx in k0.0..=k1.0 {
+                for by in k0.1..=k1.1 {
+                    for &k in buckets.get(&(bx, by)).map_or(&[][..], Vec::as_slice) {
+                        let p = points[k];
+                        if out(p[0], p[1]) < p[2] + CLEAR {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Wholly inside an outline (its edges are points, above).
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (0.0, 0.0)].map(|(s, t)| [c[0] + s * b.half[0] * cs - t * b.half[1] * sn, c[1] + s * b.half[0] * sn + t * b.half[1] * cs]);
+            !outlines.iter().any(|o| corners.iter().any(|q| crate::scenery::point_in_polygon(o, q[0], q[1])))
+        })
+        .collect()
+}
+
 /// The measured far land as drawn (APE-130).
 #[derive(Clone)]
 pub struct Measured {
@@ -202,6 +292,9 @@ pub struct Measured {
     pub z: Vec<f64>,
     /// The flat world beyond [m]: below all of the measured ground.
     pub level: f64,
+    /// Per building of the far land, whether it is drawn (APE-160): clear
+    /// of the track and its own scenery ([`clear_buildings`]).
+    pub clear: Vec<bool>,
 }
 
 impl std::fmt::Debug for Measured {
@@ -276,7 +369,9 @@ impl Horizon {
         let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), trees: Vec::new(), edge, mean, relief, measured: None };
         match &scenery.far {
             Some(far) => {
-                h.measured = Some(h.measure(far.clone(), &raw));
+                let mut m = h.measure(far.clone(), &raw);
+                m.clear = clear_buildings(&m.land, track, scenery);
+                h.measured = Some(m);
                 h.place_hedges();
                 h.place_trees();
             }
@@ -291,7 +386,7 @@ impl Horizon {
         let n = raw.len();
         let r = self.inner;
         let p = perimeter(&r);
-        let mut m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), woods: Vec::new(), land, level: 0.0 };
+        let mut m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), woods: Vec::new(), clear: Vec::new(), land, level: 0.0 };
         // The pull at the edge: the track's ground less the far land's,
         // smoothed as the edge is.
         let diff: Vec<f64> = (0..n)
@@ -1089,6 +1184,47 @@ mod tests {
                 l.buildings.len(),
                 l.roads.len()
             );
+        }
+    }
+
+    /// The far land's buildings are drawn up to the circuit (APE-160), but
+    /// none on the track's own buildings, on its trees or by its asphalt:
+    /// those the track's scenery maps stand instead.
+    #[test]
+    fn far_buildings_stand_clear_of_the_track_and_its_scenery() {
+        for file in MEASURED {
+            let (track, scenery) = load(file);
+            let h = Horizon::build(&track, &scenery);
+            let m = h.measured.as_ref().unwrap();
+            let l = &m.land;
+            assert_eq!(m.clear.len(), l.buildings.len());
+            let c = h.core;
+            let in_core = |p: [f64; 2]| p[0] > c[0] && p[0] < c[2] && p[1] > c[1] && p[1] < c[3];
+            let (mut near, mut kept) = (0, 0);
+            let all = m.clear.iter().filter(|&&c| c).count();
+            assert!(all + 200 > l.buildings.len(), "{file}: {all} of {} far buildings clear", l.buildings.len());
+            for (b, &clear) in l.buildings.iter().zip(&m.clear) {
+                if !in_core(b.centre) {
+                    continue;
+                }
+                near += 1;
+                if !clear {
+                    continue;
+                }
+                kept += 1;
+                for o in &scenery.buildings {
+                    assert!(!crate::scenery::point_in_polygon(&o.footprint, b.centre[0], b.centre[1]), "{file}: {b:?} in a building of the track's");
+                }
+                for t in &scenery.trees {
+                    let (sn, cs) = b.angle.sin_cos();
+                    let (dx, dy) = (t.base.x - b.centre[0], t.base.y - b.centre[1]);
+                    assert!((dx * cs + dy * sn).abs() > b.half[0] || (-dx * sn + dy * cs).abs() > b.half[1], "{file}: {b:?} on a tree {t:?}");
+                }
+                let s = track.stations().iter().min_by(|a, z| (a.centre.x - b.centre[0]).hypot(a.centre.y - b.centre[1]).total_cmp(&(z.centre.x - b.centre[0]).hypot(z.centre.y - b.centre[1]))).unwrap();
+                assert!((s.centre.x - b.centre[0]).hypot(s.centre.y - b.centre[1]) > s.half_width + CLEAR_OF_TRACK, "{file}: {b:?} by the track");
+            }
+            eprintln!("{file}: {kept} of the {near} far buildings round the track clear of it and its scenery");
+            assert!(kept > 0 && kept < near, "{file}: {kept} of {near}");
         }
     }
 

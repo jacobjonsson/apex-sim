@@ -71,3 +71,6 @@ country = "GB"
 grid = [594200.0, 283100.0, 606200.0, 295100.0]
 cell = 10.0
 output = "tracks/snetterton"
+# Land OpenStreetMap leaves unmapped (APE-160): south Norfolk's arable
+# land, mostly under crops (cereals, beet, rape), in big fields.
+unmapped = { arable = 0.85, field = 400.0 }

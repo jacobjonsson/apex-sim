@@ -71,3 +71,6 @@ country = "GB"
 grid = [353100.0, 358900.0, 365100.0, 370900.0]
 cell = 10.0
 output = "tracks/oulton_park"
+# Land OpenStreetMap leaves unmapped (APE-160): the Cheshire plain's dairy
+# country, mostly grass with some maize and cereals, in small fields.
+unmapped = { arable = 0.3, field = 200.0 }

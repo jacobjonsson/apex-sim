@@ -58,9 +58,9 @@ const RIM_DROP: f64 = 0.15;
 const RIM_OVERLAP: f64 = 15.0;
 
 /// The far land's meshes for `horizon`, as they look in `season`.
-pub fn far_land(horizon: &Horizon, season: Season) -> Vec<StaticMesh> {
+pub fn far_land(horizon: &Horizon, terrain: &apex_track::Terrain, season: Season) -> Vec<StaticMesh> {
     if let Some(m) = &horizon.measured {
-        return measured_land(horizon, m, season);
+        return measured_land(horizon, m, terrain, season);
     }
     let mut b = Batches::new(LAND_PATCH, season);
     rim(&mut b, horizon, season);
@@ -370,13 +370,60 @@ const WOOD_FULL: f64 = 14.0;
 const WOOD_SEGMENTS: usize = 6;
 const WOOD_CONIFERS: f64 = 0.08;
 
+/// A measured field's crop in `season` (APE-160): each field one of an
+/// English rotation's crops, a little ahead of or behind the next, through
+/// its year. Winter wheat (green from spring, gold from July, stubble after
+/// the harvest, drilled again in the autumn), winter barley (gold three
+/// weeks sooner), oilseed rape (yellow in flower in late April and May) or
+/// a spring crop (beet, potatoes, maize: ploughed soil until the rows close
+/// in early summer). So arable land reads as a patchwork in June too, not
+/// as grass (one crop curve for all of it was green as the pasture then).
+fn crop(seed: u32, season: Season) -> [f64; 3] {
+    use crate::scenery::smooth;
+    let d = season.day + 20.0 * (rand(seed, 2) - 0.5);
+    let mix = |a: [f64; 3], b: [f64; 3], t: f64| -> [f64; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t.clamp(0.0, 1.0)) };
+    let soil = [0.052, 0.047, 0.04];
+    let stubble = [0.12, 0.105, 0.065];
+    let gold = [0.17, 0.14, 0.065];
+    let kind = rand(seed, 5);
+    let color = if kind < 0.55 {
+        // Winter cereals: barley ripens and is cut sooner.
+        let early = if kind < 0.4 { 0.0 } else { 25.0 };
+        let leaf = [0.04, 0.1, 0.028];
+        let cover = 0.35 + 0.65 * smooth(60.0, 125.0, d) - 0.65 * smooth(205.0 - early, 215.0 - early, d);
+        let sown = smooth(270.0, 330.0, d);
+        let green = mix(soil, leaf, if d > 250.0 { 0.35 * sown } else { cover });
+        let ripe = smooth(185.0 - early, 212.0 - early, d);
+        let cut = smooth(218.0 - early, 226.0 - early, d) * (1.0 - smooth(255.0, 270.0, d));
+        mix(mix(green, gold, ripe * (1.0 - smooth(218.0 - early, 226.0 - early, d))), stubble, cut)
+    } else if kind < 0.7 {
+        // Oilseed rape: dark green over the winter, yellow in flower, its
+        // pods ripening brown, cut in July.
+        let leaf = [0.035, 0.09, 0.025];
+        let flower = smooth(100.0, 112.0, d) * (1.0 - smooth(132.0, 148.0, d));
+        let pods = smooth(150.0, 195.0, d);
+        let cut = smooth(198.0, 205.0, d) * (1.0 - smooth(235.0, 250.0, d));
+        let sown = if d > 205.0 { smooth(245.0, 300.0, d) } else { 1.0 };
+        let c = mix(mix(soil, leaf, 0.6 * sown + 0.4 * smooth(60.0, 110.0, d)), [0.32, 0.27, 0.02], flower);
+        mix(mix(c, [0.1, 0.09, 0.05], pods), stubble, cut)
+    } else {
+        // Spring crops: ploughed soil until their rows close in summer,
+        // lifted in the autumn.
+        let leaf = [0.035, 0.085, 0.02];
+        let cover = smooth(125.0, 190.0, d) * (1.0 - smooth(285.0, 305.0, d));
+        mix([0.06, 0.05, 0.04], leaf, cover)
+    };
+    let v = 0.85 + 0.3 * rand(seed, 3);
+    color.map(|c| c * v)
+}
+
 /// The ground's colour on measured land.
 fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
     let seed = (u32::from(tone) + 1).wrapping_mul(0x9E37_79B9) ^ (use_ as u32).wrapping_mul(0x85EB_CA6B);
     let mix = |a: [f64; 3], b: [f64; 3], t: f64| -> [f64; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) };
     match use_ {
         LandUse::Pasture | LandUse::Unmapped => land_color(Land::Pasture, seed, season),
-        LandUse::Arable => land_color(Land::Arable, seed, season),
+        LandUse::Arable => crop(seed, season),
         // Bare, the floor of a wood is last year's leaves (APE-153: seen
         // through the twigs).
         LandUse::Wood => mix(land_color(Land::Wood, seed, season), [0.05, 0.04, 0.028], 1.0 - season.leaf()),
@@ -398,7 +445,7 @@ fn lattice(lo: usize, hi: usize, step: usize) -> Vec<usize> {
 
 /// The measured far land's meshes: the ground in patches, each in two
 /// levels of detail, its woods' canopy, and the hedgerows.
-fn measured_land(h: &Horizon, m: &Measured, season: Season) -> Vec<StaticMesh> {
+fn measured_land(h: &Horizon, m: &Measured, terrain: &apex_track::Terrain, season: Season) -> Vec<StaticMesh> {
     let l = &m.land;
     let mut b = Batches::new(MEASURED_PATCH as f64 * l.cell, season);
     for pj in (0..l.rows - 1).step_by(MEASURED_PATCH) {
@@ -419,7 +466,7 @@ fn measured_land(h: &Horizon, m: &Measured, season: Season) -> Vec<StaticMesh> {
         add_far_tree(&mut b, t, season, Range::LandNear, Range::LandFar);
     }
     // Its villages and roads (APE-154).
-    crate::villages::villages(&mut b, h, m);
+    crate::villages::villages(&mut b, h, m, terrain);
     b.into_static()
 }
 
@@ -666,7 +713,7 @@ mod tests {
         let h = Horizon::build(&track, &scenery);
         let measured = h.measured.as_ref().expect("measured far land");
         let season = Season { day: 172.0 };
-        let meshes = far_land(&h, season);
+        let meshes = far_land(&h, track.terrain(), season);
         let (land, haze) = (Look::Land.material(season), Look::Haze.material(season));
         let (mut near, mut far, mut hazes, mut triangles) = (0, 0, 0, 0);
         for m in &meshes {
@@ -679,9 +726,11 @@ mod tests {
                 for v in &m.vertices {
                     let (x, y, z) = at(v);
                     let g = h.height(x, y);
-                    let road = crate::villages::drawn_ground(&h, measured, level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
+                    let road = crate::villages::drawn_ground(&h, measured, track.terrain(), level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
+                    // A bridge's road (APE-160) over it.
+                    let bridge = || measured.land.roads.iter().filter(|r| !r.deck.is_empty()).any(|r| r.line.iter().any(|p| (p[0] - x).hypot(p[1] - y) < r.width + 6.0)) && z > road - 0.02;
                     assert!(
-                        (z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02 || (z - road).abs() < 0.02,
+                        (z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02 || (z - road).abs() < 0.02 || bridge(),
                         "ground vertex at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}"
                     );
                 }
@@ -718,7 +767,7 @@ mod tests {
             // the procedural one.
             scenery.far = None;
             let h = Horizon::build(&track, &scenery);
-            let got = [digest(&far_land(&h, Season { day: 172.0 })), digest(&far_land(&h, Season { day: 15.0 })), digest(&ground_caster(&track, &h))];
+            let got = [digest(&far_land(&h, track.terrain(), Season { day: 172.0 })), digest(&far_land(&h, track.terrain(), Season { day: 15.0 })), digest(&ground_caster(&track, &h))];
 
             assert_eq!(got, want, "{file}: the procedural far land's meshes changed");
         }

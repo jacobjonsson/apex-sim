@@ -21,7 +21,7 @@
 //! records of [`BUILDING_BYTES`] each, one block per mapped footprint
 //! ([`FarBuilding`]: its oriented rectangle and roof height, little-endian
 //! u16 and u8 fields); the major roads are lines in the far file
-//! ([`Road`]).
+//! ([`Road`]), a bridge's with its deck's heights (APE-160).
 
 use crate::TrackError;
 use serde::Deserialize;
@@ -93,7 +93,8 @@ pub struct FarFile {
     pub roads: Vec<Road>,
 }
 
-/// A major road on the far land (APE-154): its line and width.
+/// A major road on the far land (APE-154): its line and width, and on a
+/// bridge (APE-160) its deck's height.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Road {
@@ -101,6 +102,11 @@ pub struct Road {
     pub width: f64,
     /// Its line, [x, y] [m].
     pub line: Vec<[f64; 2]>,
+    /// A bridge's deck at each point of its line [m]: above Ordnance Datum
+    /// in the far file, in the track's frame in [`FarLand`]; empty on the
+    /// ground (the road lies on it).
+    #[serde(default)]
+    pub deck: Vec<f64>,
 }
 
 /// A building on the far land (APE-154): a block over the rectangle that
@@ -280,7 +286,16 @@ impl FarLand {
                 FarBuilding { centre: shift(b.centre), ..b }
             })
             .collect();
-        land.roads = file.roads.iter().map(|r| Road { width: r.width, line: r.line.iter().map(|&p| shift(p)).collect() }).collect();
+        for r in &file.roads {
+            if !r.deck.is_empty() && r.deck.len() != r.line.len() {
+                return Err(format!("far land: a bridge with {} points and {} deck heights", r.line.len(), r.deck.len()));
+            }
+        }
+        land.roads = file
+            .roads
+            .iter()
+            .map(|r| Road { width: r.width, line: r.line.iter().map(|&p| shift(p)).collect(), deck: r.deck.iter().map(|&z| z - frame[2]).collect() })
+            .collect();
         Ok(land)
     }
 
@@ -324,7 +339,10 @@ mod tests {
             hedges: vec![vec![[10.0, 0.0], [30.0, 5.0]]],
             hedge_trees: vec![[20.0, 2.0, 11.0]],
             buildings: 0,
-            roads: vec![Road { width: 7.5, line: vec![[0.0, 0.0], [40.0, 20.0]] }],
+            roads: vec![
+                Road { width: 7.5, line: vec![[0.0, 0.0], [40.0, 20.0]], deck: Vec::new() },
+                Road { width: 9.0, line: vec![[0.0, 0.0], [40.0, 20.0]], deck: vec![101.0, 103.5] },
+            ],
         };
         let ground = [100.0, 101.05, 99.9, 120.0, 80.0, 100.0];
         let canopy = [0.0, 12.5, 0.0, 30.0, 0.0, 70.0];
@@ -341,7 +359,14 @@ mod tests {
         assert_eq!(f.land_use(2, 1), (LandUse::Water, 15));
         assert_eq!(f.hedges, vec![vec![[-90.0, 100.0], [-70.0, 105.0]]]);
         assert_eq!(f.hedge_trees, vec![[-80.0, 102.0, 11.0]]);
-        assert_eq!(f.roads, vec![Road { width: 7.5, line: vec![[-100.0, 100.0], [-60.0, 120.0]] }]);
+        assert_eq!(
+            f.roads,
+            vec![
+                Road { width: 7.5, line: vec![[-100.0, 100.0], [-60.0, 120.0]], deck: Vec::new() },
+                // A bridge (APE-160): its deck into the frame too.
+                Road { width: 9.0, line: vec![[-100.0, 100.0], [-60.0, 120.0]], deck: vec![11.0, 13.5] },
+            ]
+        );
         assert!(f.buildings.is_empty());
         assert!(FarLand::from_file(&file, &bytes[4..], [0.0; 3]).is_err());
 
@@ -361,6 +386,10 @@ mod tests {
         assert!((b.half[0] - 5.0).abs() < 0.03 && (b.half[1] - 3.5).abs() < 0.03 && (b.angle - 2.0).abs() < 1e-4, "{b:?}");
         assert!((b.height - 7.5).abs() < 1e-9 && b.measured, "{b:?}");
         assert!(!f.buildings[1].measured && (f.buildings[1].half[1] - 21.05).abs() < 0.03);
-        assert!(FarLand::from_file(&FarFile { buildings: 3, ..file }, &with, [0.0; 3]).is_err());
+        assert!(FarLand::from_file(&FarFile { buildings: 3, ..file.clone() }, &with, [0.0; 3]).is_err());
+        // A bridge's deck: a height per point.
+        let mut bad = file;
+        bad.roads[1].deck.pop();
+        assert!(FarLand::from_file(&bad, &bytes, [0.0; 3]).is_err());
     }
 }

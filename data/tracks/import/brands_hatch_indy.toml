@@ -79,3 +79,6 @@ country = "GB"
 grid = [551400.0, 158600.0, 563500.0, 170600.0]
 cell = 10.0
 output = "tracks/brands_hatch"
+# Land OpenStreetMap leaves unmapped (APE-160): West Kent's mixed farming
+# on the Downs, about half under crops, in middling fields.
+unmapped = { arable = 0.5, field = 250.0 }
