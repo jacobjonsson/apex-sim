@@ -152,6 +152,29 @@ fn the_shaders_draw_the_cpus_sky_clouds_and_haze() {
         assert_close(name, around(&shot, cx, cy), want, 3.0);
     }
 
+    // The dither is the same strength whatever the value (APE-108). A
+    // narrow view of nearly flat sky: where a 16 x 16 block's mean sits on
+    // a whole 8-bit step, a good share of its pixels must still be off it.
+    // Uniform noise of +-half a step left such blocks clean while the rest
+    // were noisy: bands, seen as rings round the sun.
+    let cam = Camera { vertical_fov: 0.15, ..camera(eye, Vec3::new(-sun.x, -sun.y, 2.0).try_normalize().unwrap()) };
+    let shot = shoot(&mut renderer, &mut window, cam, &[]);
+    let mut on_a_step = Vec::new();
+    for by in 0..H / 16 {
+        for bx in 0..W / 16 {
+            let values: Vec<f64> = (0..256).map(|i| pixel(&shot, bx * 16 + i % 16, by * 16 + i / 16)[1]).collect();
+            let mean = values.iter().sum::<f64>() / 256.0;
+            if (mean - mean.round()).abs() < 0.08 {
+                on_a_step.push(values.iter().filter(|&&v| v != mean.round()).count() as f64 / 256.0);
+            }
+        }
+    }
+    eprintln!("dither: {} blocks on a whole step, least dithered share {:.3} (triangular: about 0.25; uniform half-step: down to 0)", on_a_step.len(), on_a_step.iter().copied().fold(1.0, f64::min));
+    assert!(on_a_step.len() >= 3, "the view should have blocks sitting on a step");
+    for share in on_a_step {
+        assert!(share > 0.19, "a block on a whole step has only {share:.3} of its pixels dithered");
+    }
+
     // The haze: a grey box 6 km away beside the same box (scaled to look
     // the same size) 30 m away, both standing on the ground with a face
     // square to the eye. The far one is the near one's surface dimmed by

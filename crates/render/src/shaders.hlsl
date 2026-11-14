@@ -1044,6 +1044,21 @@ float2 ps_luminance(float4 pos : SV_Position) : SV_Target
     return float2(sum / 16.0, exp(-0.5 * dot(d, d)));
 }
 
+// Two independent uniform numbers in 0 .. 1 for pixel p (PCG hashes).
+uint pcg(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float2 hash2(uint2 p)
+{
+    uint a = pcg(p.x + pcg(p.y));
+    uint b = pcg(a ^ 0x9e3779b9u);
+    return float2(a >> 8, b >> 8) * (1.0 / 16777216.0);
+}
+
 // ACES filmic tone curve (Stephen Hill's fit of the RRT and sRGB ODT).
 float3 tonemap(float3 c)
 {
@@ -1098,9 +1113,13 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
         c += tonemap(h.rgb * (1.0 - h.a * (1.0 - ao)) * flags.w);
     }
     c = linear_to_srgb(c / MSAA_SAMPLES);
-    // Interleaved gradient noise, +-half a step.
-    float noise = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715))));
-    return float4(c + (noise - 0.5) / 255.0, 1.0);
+    // Dither: triangular noise of +-1 step (two uniform numbers summed).
+    // Uniform noise of +-half a step left values on a whole step clean and
+    // the rest noisy, and a slow gradient (the glow round the sun) showed
+    // those alternating bands as rings (APE-108); triangular noise is the
+    // same strength whatever the value.
+    float2 r = hash2(uint2(pos.xy));
+    return float4(c + (r.x + r.y - 1.0) / 255.0, 1.0);
 }
 
 // 2D overlay (HUD): clip-space rectangles with a linear RGBA colour, alpha
