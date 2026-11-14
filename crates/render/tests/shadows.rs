@@ -143,6 +143,10 @@ fn a_cube_casts_an_attached_shadow_and_does_not_shadow_its_lit_top() {
     // The low preset's map: twice the texel, the same shadow by the base.
     let low = render_with(&mut window, RenderOptions { shadow_map_size: 1024, anisotropy: 1, ..options() }).unwrap();
     let shadow_low = luma(&low, sx, sy);
-    assert!((luma(&low, lx, ly) - lit_on).abs() <= 2.0);
+    // The open ground the same but for its asphalt grain filtered at 1x
+    // anisotropy instead of 16x (2.0 apart with RGBA8 albedo, 2.3 with
+    // BC3).
+    let lit_low = luma(&low, lx, ly);
+    assert!((lit_low - lit_on).abs() <= 3.0, "open ground {lit_low} at 1x anisotropy vs {lit_on}");
     assert!((shadow_low - shadow_on).abs() <= 4.0, "1024 texels: {shadow_low} vs {shadow_on} at 2048");
 }

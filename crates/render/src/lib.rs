@@ -42,6 +42,7 @@ pub mod shadow;
 pub mod sun;
 pub mod sky;
 mod png;
+pub mod bc;
 pub mod texture;
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;

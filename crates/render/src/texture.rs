@@ -24,6 +24,15 @@
 //! far-away stone tops do not sparkle and the asphalt keeps its sheen
 //! instead of turning into a mirror.
 //!
+//! The GPU gets the albedo block-compressed ([`SurfaceTextures::albedo_bc`],
+//! `bc.rs`), encoded from the finished mips: BC3, sRGB colour with the
+//! roughness in its alpha block, a quarter of RGBA8's memory. The detail
+//! stays RGBA8: its four independent channels would take two BC5 arrays
+//! (normal xy; paint and cavity), and so a third texture fetch per layer,
+//! which cost the scene pass more than the bandwidth it saved (`drive
+//! bench`, high, procedural: scene 0.715 ms all RGBA8, 0.805 ms with the
+//! detail split into BC5, 0.705 ms with the albedo alone in BC3).
+//!
 //! Photo-scanned texture sets ([`ScannedSet`]: albedo, normal, roughness,
 //! ambient occlusion, height, decoded from their files) can take a layer's
 //! place ([`SurfaceTextures::with_sets`]): they go through the same mips,
@@ -32,6 +41,7 @@
 //! paint worn off the scanned stones' tops, the kerbs' chips and scuffs).
 //! Without sets the textures are exactly the procedural ones.
 
+use crate::bc::{self, BlockFormat};
 use crate::png::Image;
 use std::sync::OnceLock;
 
@@ -109,6 +119,49 @@ impl TextureArray {
     pub fn mips(&self) -> usize {
         self.layers.first().map_or(0, Vec::len)
     }
+
+    /// Bytes of every layer's mips.
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().flatten().map(|m| 4 * m.len()).sum()
+    }
+}
+
+/// A square texture array block-compressed: every layer with its full mip
+/// chain, each mip's 4 x 4 blocks row by row (a mip smaller than a block
+/// takes one).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockArray {
+    pub format: BlockFormat,
+    /// Texels along each side of mip 0.
+    pub size: usize,
+    /// Per layer, per mip (mip 0 first, down to 1 x 1): the blocks.
+    pub layers: Vec<Vec<Vec<u8>>>,
+}
+
+impl BlockArray {
+    pub fn mips(&self) -> usize {
+        self.layers.first().map_or(0, Vec::len)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().flatten().map(Vec::len).sum()
+    }
+}
+
+impl BlockArray {
+    /// The array's layers as BC3, every mip of a layer on a thread of its
+    /// own.
+    pub fn bc3(array: &TextureArray) -> Self {
+        let layers = std::thread::scope(|s| {
+            let jobs: Vec<_> = array
+                .layers
+                .iter()
+                .map(|mips| s.spawn(move || mips.iter().enumerate().map(|(k, m)| bc::encode_bc3(m, (array.size >> k).max(1))).collect::<Vec<_>>()))
+                .collect();
+            jobs.into_iter().map(|j| j.join().expect("texture compression panicked")).collect()
+        });
+        Self { format: BlockFormat::Bc3, size: array.size, layers }
+    }
 }
 
 /// The surface textures (see the module docs).
@@ -119,6 +172,8 @@ pub struct SurfaceTextures {
     /// Normal xy, paint coverage, cavity: one layer per [`Layer`], then
     /// the macro noise.
     pub detail: TextureArray,
+    /// The albedo as the GPU gets it: BC3.
+    pub albedo_bc: BlockArray,
     /// Mean linear albedo (rgb) and roughness (a) of each layer's mip 0.
     pub means: [[f32; 4]; 4],
     /// The ground each layer's tile covers [m]: [`Layer::tile`], or a
@@ -187,7 +242,9 @@ impl SurfaceTextures {
             detail.push(d);
         }
         detail.push(mip_chain(size, macro_noise, |c| c.map(unorm8)));
-        Self { albedo: TextureArray { size, layers: albedo }, detail: TextureArray { size, layers: detail }, means, tiles }
+        let (albedo, detail) = (TextureArray { size, layers: albedo }, TextureArray { size, layers: detail });
+        let albedo_bc = BlockArray::bc3(&albedo);
+        Self { albedo, detail, albedo_bc, means, tiles }
     }
 
     /// How much the shaders widen the grass and soil's gradients, so they
@@ -1174,6 +1231,37 @@ mod tests {
         // x 0.25 col 3 + 0.75 col 0, y 0.375 row 1 + 0.625 row 0.
         assert!((up[0][0] - 0.4375).abs() < 1e-6, "{}", up[0][0]);
         assert!(up.iter().all(|t| (0.0..=1.0).contains(&t[0])));
+    }
+
+    /// The compressed albedo: every layer and mip, decoding close to the
+    /// texels (colour within 6 of 255 rms: the asphalt's and the grass's
+    /// colour changes from texel to texel, more than a block's line of
+    /// four colours holds), a quarter of the memory.
+    #[test]
+    fn compressed_albedo_decodes_close_to_the_texels() {
+        let t = textures();
+        let c = &t.albedo_bc;
+        assert_eq!((c.format, c.layers.len(), c.mips()), (BlockFormat::Bc3, 4, 9));
+        // But for the 2 x 2 and 1 x 1 mips, a whole block each: 108 bytes
+        // more per layer than a quarter.
+        assert_eq!(4 * c.bytes(), t.albedo.bytes() + 4 * 108);
+        let rms = |pairs: &mut dyn Iterator<Item = (u8, u8)>| {
+            let (sum, n) = pairs.fold((0.0, 0.0), |(s, n), (a, b)| (s + (f64::from(a) - f64::from(b)).powi(2), n + 1.0));
+            (sum / n).sqrt()
+        };
+        for (k, layer) in t.albedo.layers.iter().enumerate() {
+            for (m, mip) in layer.iter().enumerate() {
+                let back = bc::decode_bc3(&c.layers[k][m], 256 >> m);
+                let colour = rms(&mut mip.iter().zip(&back).flat_map(|(a, b)| (0..3).map(move |i| (a[i], b[i]))));
+                let rough = rms(&mut mip.iter().zip(&back).map(|(a, b)| (a[3], b[3])));
+                assert!(colour < 6.0 && rough < 3.0, "albedo layer {k} mip {m}: colour rms {colour:.2}, roughness rms {rough:.2}");
+            }
+            // The tone the shaders divide by is kept: the mean colour
+            // through the compression.
+            let back = bc::decode_bc3(&c.layers[k][0], 256);
+            let mean = back.iter().map(|p| f64::from(srgb_to_linear(p[1]))).sum::<f64>() / back.len() as f64;
+            assert!((mean / f64::from(t.means[k][1]) - 1.0).abs() < 0.02, "layer {k}: {mean} vs {}", t.means[k][1]);
+        }
     }
 
     #[test]

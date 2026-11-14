@@ -30,7 +30,7 @@ use crate::sky::{
     CLOUD_ALTITUDE, CLOUD_DETAIL, CLOUD_DETAIL_AMOUNT, CLOUD_FADE, CLOUD_MAP_SIZE, CLOUD_MAX_SLANT, CLOUD_PERIOD, CLOUD_SOFTNESS,
     CLOUD_SUN_PROBE, CLOUD_TAU, CloudMap, ENV_MIPS, ENV_SIZE, EnvMap, Rgb, SUN_ANGULAR_RADIUS, Sky, SkySettings, f16_bits,
 };
-use crate::texture::{Layer, MACRO_TILE, SurfaceTextures, TextureArray};
+use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
@@ -84,9 +84,10 @@ const ENV_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// The cloud map's noise.
 const CLOUD_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_UNORM;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
-/// Surface textures: sRGB albedo (roughness in alpha), and the linear
-/// detail (normal xy, paint, cavity).
-const ALBEDO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+/// Surface textures: sRGB albedo (roughness in alpha) block-compressed
+/// (`SurfaceTextures::albedo_bc`), and the linear detail (normal xy,
+/// paint, cavity).
+const ALBEDO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_BC3_UNORM_SRGB;
 const DETAIL_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// The track map's rubber.
 const TRACK_MAP_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
@@ -1422,8 +1423,9 @@ impl Renderer {
     /// A texture in GPU memory, readable by pixel shaders, filled from
     /// tightly packed subresources (in Direct3D's order: every mip of the
     /// first array slice, then the next slice's; a 3D texture's depth
-    /// slices one after another) of `texel_bytes` per texel. Blocks until
-    /// the copy is done (a load time call).
+    /// slices one after another) of `texel_bytes` per texel (per 4 x 4
+    /// block, block-compressed). Blocks until the copy is done (a load
+    /// time call).
     fn upload_texture(&mut self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
         let count = subresources.len() as u32;
         let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
@@ -1435,9 +1437,11 @@ impl Renderer {
         let mut bytes = vec![0u8; total as usize];
         for (layout, data) in layouts.iter().zip(subresources) {
             let fp = layout.Footprint;
-            let row = fp.Width as usize * texel_bytes;
+            // Rows of texels, or of 4 x 4 blocks (the albedo's BC3).
+            let block = if desc.Format == ALBEDO_FORMAT { 4 } else { 1 };
+            let row = (fp.Width as usize).div_ceil(block) * texel_bytes;
             // A 3D texture's slices follow each other at RowPitch * Height.
-            if data.len() != row * fp.Height as usize * fp.Depth as usize {
+            if data.len() != row * (fp.Height as usize).div_ceil(block) * fp.Depth as usize {
                 return Err(Error::new(HRESULT(-1), "texture subresource has the wrong size"));
             }
             for (y, src) in data.chunks_exact(row).enumerate() {
@@ -1635,18 +1639,23 @@ impl Renderer {
     }
 
     /// Upload the surface textures (`texture.rs`) as two texture arrays with
-    /// their mips: albedo (`SRV_ALBEDO`) and detail (`SRV_DETAIL`).
+    /// their mips: albedo (`SRV_ALBEDO`, BC3) and detail (`SRV_DETAIL`).
     fn upload_surface_textures(&mut self, textures: &SurfaceTextures) -> Result<()> {
-        for (array, format, slot) in [(&textures.albedo, ALBEDO_FORMAT, SRV_ALBEDO), (&textures.detail, DETAIL_FORMAT, SRV_DETAIL)] {
-            let texture = self.upload_array(array, format)?;
+        let (albedo, detail) = (&textures.albedo_bc, &textures.detail);
+        let arrays = [
+            (albedo.size, albedo.layers.len(), albedo.mips(), albedo.layers.iter().flatten().map(Vec::as_slice).collect::<Vec<_>>(), 16, ALBEDO_FORMAT, SRV_ALBEDO),
+            (detail.size, detail.layers.len(), detail.mips(), detail.layers.iter().flatten().map(|mip| as_bytes(mip)).collect(), 4, DETAIL_FORMAT, SRV_DETAIL),
+        ];
+        for (size, layers, mips, subresources, texel_bytes, format, slot) in arrays {
+            let texture = self.upload_array(size, layers, mips, &subresources, texel_bytes, format)?;
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MipLevels: array.mips() as u32,
-                        ArraySize: array.layers.len() as u32,
+                        MipLevels: mips as u32,
+                        ArraySize: layers as u32,
                         ..Default::default()
                     },
                 },
@@ -1658,19 +1667,20 @@ impl Renderer {
         Ok(())
     }
 
-    fn upload_array(&mut self, array: &TextureArray, format: DXGI_FORMAT) -> Result<ID3D12Resource> {
+    /// A square texture array: `layers` of `mips` each, subresources of
+    /// `texel_bytes` a texel (a block, block-compressed).
+    fn upload_array(&mut self, size: usize, layers: usize, mips: usize, subresources: &[&[u8]], texel_bytes: usize, format: DXGI_FORMAT) -> Result<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: array.size as u64,
-            Height: array.size as u32,
-            DepthOrArraySize: array.layers.len() as u16,
-            MipLevels: array.mips() as u16,
+            Width: size as u64,
+            Height: size as u32,
+            DepthOrArraySize: layers as u16,
+            MipLevels: mips as u16,
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let subresources: Vec<&[u8]> = array.layers.iter().flatten().map(|mip| as_bytes(mip)).collect();
-        self.upload_texture(&desc, &subresources, 4)
+        self.upload_texture(&desc, subresources, texel_bytes)
     }
 
     /// A single-mip 2D texture (`columns` x `rows`, row by row) behind
@@ -1710,7 +1720,7 @@ impl Renderer {
     /// of some layers: [`SurfaceTextures::with_sets`]): their arrays, tile
     /// sizes and means. Blocks until the upload is done.
     pub fn set_surface_textures(&mut self, textures: &SurfaceTextures) -> Result<()> {
-        if textures.albedo.layers.len() != Layer::ALL.len() || textures.detail.layers.len() != Layer::ALL.len() + 1 {
+        if textures.albedo_bc.layers.len() != Layer::ALL.len() || textures.detail.layers.len() != Layer::ALL.len() + 1 {
             return Err(Error::new(HRESULT(-1), "surface textures: one albedo layer per surface, and the macro noise after the detail layers"));
         }
         self.wait_idle()?;

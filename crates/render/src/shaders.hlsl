@@ -99,7 +99,7 @@ Texture2D<float> depth_tex : register(t3);
 #define LOAD_DEPTH(p) depth_tex.Load(int3(p, 0))
 #endif
 Texture2D<float2> ao_tex : register(t4); // x: ambient occlusion, y: view depth [m]
-Texture2DArray<float4> albedo_tex : register(t5); // per layer: sRGB albedo, roughness
+Texture2DArray<float4> albedo_tex : register(t5); // per layer: sRGB albedo, roughness (BC3)
 Texture2DArray<float4> detail_tex : register(t6); // per layer: normal xy, paint, cavity; layer 4: macro noise
 Texture2D<float> track_tex : register(t7);        // rubber: x along the lap, y across
 Texture2D<float4> ground_tex : register(t8);      // normal xy, exposure, sky visibility
