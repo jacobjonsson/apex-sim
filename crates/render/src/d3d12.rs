@@ -16,7 +16,7 @@ use crate::sky::{ENV_MIPS, ENV_SIZE, EnvMap, SUN_ANGULAR_RADIUS, Sky, f16_bits};
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures, TextureArray};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
-    TrackMap, Vertex, box_world, geometry, instance_world, invert, mesh_world, normal_scale, views,
+    TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -254,6 +254,8 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Kerb => 3.0,
         Detail::Grass => 4.0,
         Detail::Terrain => 5.0,
+        Detail::Foliage => 6.0,
+        Detail::Fence => 7.0,
     }
 }
 
@@ -404,6 +406,9 @@ struct GpuStaticMesh {
     gpu: GpuMesh,
     origin: Vec3,
     material: Material,
+    /// Camera distance from the bounding sphere's centre it is drawn at [m].
+    draw_range: [f64; 2],
+    cast_shadows: bool,
 }
 
 /// The window-sized targets. Between frames (and while the views draw)
@@ -472,6 +477,8 @@ pub struct Renderer {
     mesh_pso: ID3D12PipelineState,
     ground_pso: ID3D12PipelineState,
     colored_pso: ID3D12PipelineState,
+    /// See-through fence fabric, after the opaque scene.
+    fence_pso: ID3D12PipelineState,
     sky_pso: ID3D12PipelineState,
     ao_pso: ID3D12PipelineState,
     composite_pso: ID3D12PipelineState,
@@ -596,7 +603,14 @@ impl Renderer {
             };
             let mesh_pso = pso(&vs, &ps_lit, &layout, scene_pso)?;
             let ground_pso = pso(&vs, &compile(s!("ps_ground"), s!("ps_5_1"))?, &layout, scene_pso)?;
-            let colored_pso = pso(&compile(s!("vs_colored"), s!("vs_5_1"))?, &ps_lit, &input_layout(true), scene_pso)?;
+            let vs_colored = compile(s!("vs_colored"), s!("vs_5_1"))?;
+            let colored_pso = pso(&vs_colored, &ps_lit, &input_layout(true), scene_pso)?;
+            let fence_pso = pso(
+                &vs_colored,
+                &compile(s!("ps_fence"), s!("ps_5_1"))?,
+                &input_layout(true),
+                Pso { depth: DepthMode::Test, blend: Blend::Decal, cull: false, ..scene_pso },
+            )?;
             let decal_pso = pso(
                 &compile(s!("vs_decal"), s!("vs_5_1"))?,
                 &compile(s!("ps_decal"), s!("ps_5_1"))?,
@@ -728,6 +742,7 @@ impl Renderer {
                 mesh_pso,
                 ground_pso,
                 colored_pso,
+                fence_pso,
                 sky_pso,
                 ao_pso,
                 composite_pso,
@@ -1037,7 +1052,71 @@ impl Renderer {
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
     pub fn add_static_mesh(&mut self, mesh: &StaticMesh) -> Result<()> {
         if let Some(gpu) = self.upload_mesh(&mesh.vertices, &mesh.indices)? {
-            self.static_meshes.push(GpuStaticMesh { gpu, origin: mesh.origin, material: mesh.material });
+            self.static_meshes.push(GpuStaticMesh {
+                gpu,
+                origin: mesh.origin,
+                material: mesh.material,
+                draw_range: mesh.draw_range,
+                cast_shadows: mesh.cast_shadows && mesh.material.detail != Detail::Fence,
+            });
+        }
+        Ok(())
+    }
+
+    /// Upload many static meshes at once: one buffer for all their
+    /// vertices and indices, one copy and one wait (scenery comes in
+    /// hundreds of meshes; a buffer and a round trip each took ~2 ms).
+    pub fn add_static_meshes(&mut self, meshes: &[StaticMesh]) -> Result<()> {
+        let meshes: Vec<&StaticMesh> = meshes.iter().filter(|m| !m.indices.is_empty() && !m.vertices.is_empty()).collect();
+        if meshes.is_empty() {
+            return Ok(());
+        }
+        if meshes.iter().any(|m| m.indices.iter().any(|&i| i as usize >= m.vertices.len())) {
+            return Err(Error::new(HRESULT(-1), "static mesh index out of range"));
+        }
+        // Everything in one blob: each mesh's vertices then indices, each
+        // part 256-byte aligned.
+        let align = |n: usize| n.div_ceil(256) * 256;
+        let mut blob: Vec<u8> = Vec::new();
+        let mut parts = Vec::with_capacity(meshes.len());
+        for m in &meshes {
+            let vo = blob.len();
+            blob.extend_from_slice(as_bytes(&m.vertices));
+            blob.resize(align(blob.len()), 0);
+            let io = blob.len();
+            blob.extend_from_slice(as_bytes(&m.indices));
+            blob.resize(align(blob.len()), 0);
+            parts.push((vo, io));
+        }
+        let buffer = self.upload_static(&blob)?;
+        // SAFETY: querying the address of a buffer we own.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        for (m, (vo, io)) in meshes.iter().zip(parts) {
+            let (center, radius) = bounding_sphere(m.vertices.iter().map(|v| v.position));
+            let gpu = GpuMesh {
+                vbv: D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: base + vo as u64,
+                    SizeInBytes: std::mem::size_of_val(m.vertices.as_slice()) as u32,
+                    StrideInBytes: size_of::<MeshVertex>() as u32,
+                },
+                ibv: D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: base + io as u64,
+                    SizeInBytes: std::mem::size_of_val(m.indices.as_slice()) as u32,
+                    Format: DXGI_FORMAT_R32_UINT,
+                },
+                index_count: m.indices.len() as u32,
+                center: Vec3::new(f64::from(center[0]), f64::from(center[1]), f64::from(center[2])),
+                radius: f64::from(radius),
+                _vertices: buffer.clone(),
+                _indices: buffer.clone(),
+            };
+            self.static_meshes.push(GpuStaticMesh {
+                gpu,
+                origin: m.origin,
+                material: m.material,
+                draw_range: m.draw_range,
+                cast_shadows: m.cast_shadows && m.material.detail != Detail::Fence,
+            });
         }
         Ok(())
     }
@@ -1529,12 +1608,19 @@ impl Renderer {
                     (c, b.center, 0.5 * b.size.length())
                 })
                 .collect();
-            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = self
+            // Static meshes in their distance range: (mesh, constants,
+            // world centre, radius, casts shadows, is fence fabric).
+            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, bool, bool)> = self
                 .static_meshes
                 .iter()
-                .map(|m| {
+                .filter_map(|m| {
+                    let centre = m.origin + m.gpu.center;
+                    let d = (centre - cam.position).length();
+                    if d < m.draw_range[0] || d >= m.draw_range[1] {
+                        return None;
+                    }
                     let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
-                    (&m.gpu, c, m.origin + m.gpu.center, m.gpu.radius)
+                    Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail == Detail::Fence))
                 })
                 .collect();
             let decal_count = self.decals.count();
@@ -1578,11 +1664,12 @@ impl Renderer {
                         }
                     }
                     let mut bound: Option<*const GpuMesh> = None;
-                    for (m, c, center, radius) in statics.iter().chain(&instances) {
-                        if !cascade.may_cast(*center, *radius) {
+                    let casters = statics.iter().filter(|s| s.4).map(|s| (s.0, s.1, s.2, s.3)).chain(instances.iter().copied());
+                    for (m, c, center, radius) in casters {
+                        if !cascade.may_cast(center, radius) {
                             continue;
                         }
-                        let id = *m as *const GpuMesh;
+                        let id = m as *const GpuMesh;
                         if bound != Some(id) {
                             list.IASetVertexBuffers(0, Some(&[m.vbv]));
                             list.IASetIndexBuffer(Some(&m.ibv));
@@ -1636,12 +1723,19 @@ impl Renderer {
                     draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
                 }
 
-                if !statics.is_empty() || !instances.is_empty() {
+                // What this view can see (bounding spheres against its
+                // frustum; the triple screens each cull their own).
+                let planes = frustum_planes(&view_proj);
+                let seen = |centre: Vec3, radius: f64| sphere_in_frustum(&planes, centre - cam.position, radius);
+                let opaque = statics.iter().filter(|s| !s.5).map(|s| (s.0, s.1, s.2, s.3));
+                let visible: Vec<(&GpuMesh, ObjectConstants)> =
+                    instances.iter().copied().chain(opaque).filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
+                if !visible.is_empty() {
                     list.SetPipelineState(&self.colored_pso);
                     // Buffers are bound only when the mesh changes, so the
                     // same mesh drawn many times in a row binds once.
                     let mut bound: Option<*const GpuMesh> = None;
-                    for (m, c, _, _) in instances.iter().chain(&statics) {
+                    for (m, c) in &visible {
                         let id = *m as *const GpuMesh;
                         if bound != Some(id) {
                             list.IASetVertexBuffers(0, Some(&[m.vbv]));
@@ -1671,6 +1765,19 @@ impl Renderer {
                 // The sky last, only where nothing was drawn (depth test).
                 list.SetPipelineState(&self.sky_pso);
                 full_screen(x, w, view_proj);
+
+                // Fence fabric, see-through, over everything opaque and the sky
+                // (it writes no depth, so the sky would cover it).
+                let fences: Vec<_> = statics.iter().filter(|s| s.5 && seen(s.2, s.3)).collect();
+                if !fences.is_empty() {
+                    list.SetPipelineState(&self.fence_pso);
+                    for (m, c, ..) in fences {
+                        list.IASetVertexBuffers(0, Some(&[m.vbv]));
+                        list.IASetIndexBuffer(Some(&m.ibv));
+                        draw(&c.with(view_proj, camera), m.index_count, 0, 0);
+                    }
+                }
+
             }
             timestamp(2);
 

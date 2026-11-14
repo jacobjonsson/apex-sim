@@ -90,6 +90,8 @@ static const uint DETAIL_LINE = 2;
 static const uint DETAIL_KERB = 3;
 static const uint DETAIL_GRASS = 4;
 static const uint DETAIL_TERRAIN = 5;
+static const uint DETAIL_FOLIAGE = 6;
+static const uint DETAIL_FENCE = 7;
 // Texture array layers (`Layer` in texture.rs).
 static const uint LAYER_ASPHALT = 0;
 static const uint LAYER_CONCRETE = 1;
@@ -568,9 +570,94 @@ float4 shade_surface(uint kind, float3 col, float roughness, float2 track, float
     return shade_detailed(t.albedo, t.roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
 }
 
+// ---------------------------------------------------------------------------
+// Scenery: leaves and fence fabric.
+
+// Hash of an integer lattice point that repeats every 2000 cells, so a
+// pattern at 2 cells per metre stays put as the camera's 1000 m modulo
+// wraps (see `camera`).
+float lattice_hash(float3 c)
+{
+    c = c - 2000.0 * floor(c / 2000.0);
+    float3 p = frac(c * 0.3183099 + 0.1) * 17.0;
+    return frac(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+// Smooth 3D value noise, 0..1, at `cells` lattice cells per metre (an
+// integer dividing 2: the pattern repeats over 1000 m).
+float noise3(float3 p)
+{
+    float3 i = floor(p);
+    float3 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float a = lerp(lattice_hash(i), lattice_hash(i + float3(1, 0, 0)), f.x);
+    float b = lerp(lattice_hash(i + float3(0, 1, 0)), lattice_hash(i + float3(1, 1, 0)), f.x);
+    float c = lerp(lattice_hash(i + float3(0, 0, 1)), lattice_hash(i + float3(1, 0, 1)), f.x);
+    float d = lerp(lattice_hash(i + float3(0, 1, 1)), lattice_hash(i + float3(1, 1, 1)), f.x);
+    return lerp(lerp(a, b, f.y), lerp(c, d, f.y), f.z);
+}
+
+// Leaves: the colour varied in clumps (half a metre) and leaf by leaf, the
+// normal roughened by the same noise, and the sun shining through the
+// crown's far side (strongest looking towards the sun).
+float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    float3 p = wpos + float3(camera.xy, camera.z);
+    float fade = saturate(1.0 - length(wpos) / 400.0);
+    float clump = noise3(p * 2.0);
+    float leaf = noise3(p * 8.0 + 31.0);
+    float n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
+    float3 albedo = col * lerp(0.6, 1.35, n);
+    float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
+    float3 ns = normalize(ng + bump * 0.9 * fade);
+    float4 c = shade_detailed(albedo, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, lerp(0.75, 1.0, clump));
+    float3 l = sun_dir.xyz;
+    float3 v = -wpos / max(length(wpos), 1e-6);
+    float through = saturate(-dot(ng, l)) * (0.35 + 0.65 * pow(saturate(dot(-v, l)), 3.0));
+    float t = exp(-length(wpos) / FOG_DISTANCE);
+    c.rgb += albedo * sun_light.rgb * (0.12 / PI) * through * t;
+    return c;
+}
+
+// Coverage of one family of parallel wires, `a` in cells (wires at the
+// integers), `w` the wire's width over the cells' spacing: sharp up close,
+// the average (w) once a pixel spans a cell.
+float wire_coverage(float a, float w)
+{
+    float fw = max(fwidth(a), 1e-4);
+    float dist = 0.5 - abs(frac(a) - 0.5);
+    float sharp = saturate((0.5 * w - dist) / fw + 0.5);
+    return lerp(sharp, w, smoothstep(0.3, 1.0, fw));
+}
+
+// Chain-link fabric: 60 mm diamonds of 4 mm galvanised wire in uv (along,
+// up [m]), blended over the scene by the wire's coverage, which a grazing
+// view thickens (the wires stand in front of each other).
+float4 ps_fence(PSIn i) : SV_Target
+{
+    const float pitch = 0.06;
+    const float wire = 0.004;
+    float2 uv = i.uv / pitch;
+    float w = wire * 1.41421 / pitch;
+    float c1 = wire_coverage(uv.x + uv.y, w);
+    float c2 = wire_coverage(uv.x - uv.y, w);
+    float alpha = 1.0 - (1.0 - c1) * (1.0 - c2);
+    float3 v = -i.wpos / max(length(i.wpos), 1e-6);
+    float3 n = normalize(i.nrm);
+    if (dot(n, v) < 0.0)
+        n = -n;
+    float ndv = saturate(dot(n, v));
+    alpha = 1.0 - pow(1.0 - saturate(alpha), 1.0 / max(ndv, 0.12));
+    float4 c = shade(base.rgb * i.col, base.w, emissive.w, 0.0, float3(0.0, 0.0, 0.0), i.wpos, n);
+    return float4(c.rgb, saturate(alpha));
+}
+
 float4 ps_lit(PSIn i) : SV_Target
 {
     uint kind = (uint)(surface.x + 0.5);
+    if (kind == DETAIL_FOLIAGE)
+        return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
     if (kind != DETAIL_NONE)
         return shade_surface(kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
     return shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);

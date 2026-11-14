@@ -7,6 +7,11 @@
 //!   out to whole 100 m;
 //! - the outline: an Overpass query for `highway=raceway` ways in the bbox;
 //! - the edges: an Overpass query for `landuse=grass` ways in the bbox;
+//! - the surface: the Environment Agency LIDAR Composite First Return DSM
+//!   (1 m; the tops of trees and roofs) over the same grid box as the
+//!   terrain, for the scenery (trees and building heights);
+//! - the features: an Overpass query for `barrier` and `building` ways in
+//!   the bbox (fences, guard rails, walls; building footprints);
 //! - with `intensity = true`: the Environment Agency's National LIDAR
 //!   Programme intensity tiles (5 x 5 km, 1 m, LZW GeoTIFF in a zip) that
 //!   cover the bbox, the latest survey of each, found through the survey
@@ -29,6 +34,9 @@ use std::time::Duration;
 /// Environment Agency WCS for the LIDAR Composite DTM 2022, 1 m.
 pub const WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs";
 pub const COVERAGE: &str = "13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m";
+/// Environment Agency WCS for the LIDAR Composite First Return DSM, 1 m.
+pub const DSM_WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-surface-model-first-return-dsm-1m/wcs";
+pub const DSM_COVERAGE: &str = "df4e3ec3-315e-48aa-aaaf-b5ae74d7b2bb__Lidar_Composite_Elevation_FZ_DSM_1m";
 pub const OVERPASS: &str = "https://overpass-api.de/api/interpreter";
 /// Environment Agency survey catalogue: which tiles of which products cover an area.
 pub const SURVEY_SEARCH: &str = "https://environment.data.gov.uk/backend/catalog/api/tiles/collections/survey/search";
@@ -51,6 +59,10 @@ pub struct Sources {
     pub dtm: PathBuf,
     pub outline: PathBuf,
     pub edges: PathBuf,
+    /// The surface model (scenery heights).
+    pub dsm: PathBuf,
+    /// Barriers and buildings (scenery).
+    pub features: PathBuf,
     /// Folder for the intensity tiles, when the recipe uses them.
     pub intensity: Option<PathBuf>,
 }
@@ -109,10 +121,17 @@ pub fn grid_box([s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
 }
 
 /// WCS 2.0.1 GetCoverage for the DTM over a grid box, as a GeoTIFF.
-pub fn dtm_url([e0, n0, e1, n1]: [f64; 4]) -> String {
-    format!(
-        "{WCS}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={COVERAGE}&format=image/tiff&subset=E({e0:.0},{e1:.0})&subset=N({n0:.0},{n1:.0})"
-    )
+pub fn dtm_url(g: [f64; 4]) -> String {
+    coverage_url(WCS, COVERAGE, g)
+}
+
+/// The same for the first-return surface model (DSM).
+pub fn dsm_url(g: [f64; 4]) -> String {
+    coverage_url(DSM_WCS, DSM_COVERAGE, g)
+}
+
+fn coverage_url(wcs: &str, coverage: &str, [e0, n0, e1, n1]: [f64; 4]) -> String {
+    format!("{wcs}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={coverage}&format=image/tiff&subset=E({e0:.0},{e1:.0})&subset=N({n0:.0},{n1:.0})")
 }
 
 fn overpass_bbox([s, w, n, e]: [f64; 4]) -> String {
@@ -127,6 +146,12 @@ pub fn outline_query(bbox: [f64; 4]) -> String {
 /// The grass ways (the asphalt's mapped border) in the bbox.
 pub fn edges_query(bbox: [f64; 4]) -> String {
     format!("[out:json][timeout:90];way[\"landuse\"=\"grass\"]{};out geom;", overpass_bbox(bbox))
+}
+
+/// Barriers and buildings in the bbox (the scenery).
+pub fn features_query(bbox: [f64; 4]) -> String {
+    let b = overpass_bbox(bbox);
+    format!("[out:json][timeout:120];(way[\"barrier\"]{b};way[\"building\"]{b};);out geom;")
 }
 
 /// Area of a bbox [km^2] (small-area approximation).
@@ -171,6 +196,24 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             url: OVERPASS.into(),
             query: Some(edges_query(src.bbox)),
             estimate: ((km2 * 180e3) as u64).max(20_000),
+            area: ll.clone(),
+        },
+        Download {
+            what: "surface (EA LIDAR first return DSM 1 m, GeoTIFF)",
+            kind: Kind::Terrain,
+            path: src.dsm.clone(),
+            url: dsm_url(g),
+            query: None,
+            estimate: (w * h * 5.0) as u64,
+            area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} (as the terrain)", g[0], g[2], g[1], g[3]),
+        },
+        Download {
+            what: "features (OSM barrier and building ways, Overpass JSON)",
+            kind: Kind::OverpassMaybeEmpty,
+            path: src.features.clone(),
+            url: OVERPASS.into(),
+            query: Some(features_query(src.bbox)),
+            estimate: ((km2 * 300e3) as u64).max(20_000),
             area: ll,
         },
     ]
@@ -521,7 +564,7 @@ mod tests {
     const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
 
     fn sources() -> Sources {
-        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), intensity: None }
+        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None }
     }
 
     #[test]
@@ -549,15 +592,19 @@ mod tests {
     }
 
     #[test]
-    fn plan_names_three_files_with_sizes() {
+    fn plan_names_five_files_with_sizes() {
         let p = plan(&sources());
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 5);
         assert_eq!(p[0].kind, Kind::Terrain);
         assert!(p[0].query.is_none() && p[0].url.starts_with(WCS));
         // ~2.1 x 2 km at ~5 B/pixel: about 20 MB.
         assert!((15_000_000..30_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
         assert!(p[1].query.as_deref().unwrap().contains("raceway") && p[2].query.as_deref().unwrap().contains("grass"));
-        assert!(p[1..].iter().all(|d| d.url == OVERPASS && d.estimate < 1_000_000));
+        assert!(p[1..3].iter().chain(&p[4..]).all(|d| d.url == OVERPASS && d.estimate < 2_000_000));
+        // The surface model over the same grid box as the terrain.
+        assert_eq!(p[3].kind, Kind::Terrain);
+        assert_eq!(p[3].url, p[0].url.replace(WCS, DSM_WCS).replace(COVERAGE, DSM_COVERAGE));
+        assert!(p[4].query.as_deref().unwrap().contains("barrier") && p[4].query.as_deref().unwrap().contains("building"));
         assert_eq!(human_size(20_972_099), "21.0 MB");
         assert_eq!(human_size(26_074), "26 KB");
     }

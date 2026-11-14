@@ -68,6 +68,7 @@ fn square(material: Material) -> StaticMesh {
             .collect(),
         indices: vec![0, 1, 2, 0, 2, 3],
         material,
+        ..StaticMesh::default()
     }
 }
 

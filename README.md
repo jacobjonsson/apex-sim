@@ -16,16 +16,16 @@ and the handling targets it is checked against.
 | `crates/core` | Fixed-step clock, vector math, telemetry recorder and live stream, latency histograms, Tracy profiling hooks (`tracy` feature) |
 | `crates/tire` | Tire models (Magic Formula baseline, slip relaxation, lumped temperatures and pressure) |
 | `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses |
-| `crates/track` | Tracks: centreline spline (with banking and a width per point), surface geometry and materials, terrain (generated or a measured heightmap), lap timing |
+| `crates/track` | Tracks: centreline spline (with banking and a width per point), surface geometry and materials, terrain (generated or a measured heightmap), lap timing, scenery (`scenery`: barriers, buildings, grandstands and trees from the track's scenery file, plus guard rails, tyre walls, pit wall and lane, start gantry, marshal posts and braking boards placed from the track itself) |
 | `crates/audio` | Car sound synthesised from physics state: engine firing pulses through exhaust resonances, gear whine and clunks, tire squeal, kerbs, wind; WAV writer |
-| `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): metallic-roughness PBR (GGX, clearcoat), sky lighting and reflections (`sky`: prefiltered cubemap and SH irradiance, built on the CPU), HDR with ACES tone mapping, half-resolution SSAO, MSAA, back-face culling, triple-screen frusta, sun shadows (cascaded shadow map, PCF), 2D overlay, screenshots, per-pass GPU timestamps; instanced meshes with materials and a procedural mesh toolkit (`mesh`: box, tube, sphere, tire, lathe, loft, `z_to`); procedural surface textures (`texture`: asphalt, kerb concrete, grass, soil; mipmapped, anisotropic, no visible tiling) with per-surface detail, a track map (rubber), a ground map (terrain normals and sky visibility) and decals (skid marks) |
+| `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): metallic-roughness PBR (GGX, clearcoat), sky lighting and reflections (`sky`: prefiltered cubemap and SH irradiance, built on the CPU), HDR with ACES tone mapping, half-resolution SSAO, MSAA, back-face culling, triple-screen frusta, sun shadows (cascaded shadow map, PCF), 2D overlay, screenshots, per-pass GPU timestamps; instanced meshes with materials and a procedural mesh toolkit (`mesh`: box, tube, sphere, tire, lathe, loft, `z_to`); procedural surface textures (`texture`: asphalt, kerb concrete, grass, soil; mipmapped, anisotropic, no visible tiling) with per-surface detail, a track map (rubber), a ground map (terrain normals and sky visibility) and decals (skid marks); foliage shading and see-through chain-link fence fabric; per-view frustum culling and per-mesh distance ranges (levels of detail) for static scenery |
 | `crates/platform` | OS layer (FFI, allowed `unsafe`): DirectInput, FFB thread, WASAPI audio output, window, precise timing |
 | `tools/tire-rig` | Headless tire test rig that writes telemetry CSVs |
-| `tools/drive` | Drivable build: wheel + pedals + FFB + 3D view (a procedural FF1600 with moving suspension and wheels, a cockpit with a turning steering wheel and a working dash) and HUD, on a track or the proving ground, with the rubbered-in racing line, LiDAR-shaded terrain and skid marks; records every session as a replay (`drive replay FILE`); car sound live, or to a WAV with `drive audio` |
+| `tools/drive` | Drivable build: wheel + pedals + FFB + 3D view (a procedural FF1600 with moving suspension and wheels, a cockpit with a turning steering wheel and a working dash) and HUD, on a track or the proving ground, with the rubbered-in racing line, LiDAR-shaded terrain and skid marks, and the circuit scenery (`scenery.rs`: barriers, buildings, grandstands, pits, a start gantry with working lights, marshal posts, braking boards, trees in three levels of detail); records every session as a replay (`drive replay FILE`); car sound live, or to a WAV with `drive audio` |
 | `tools/chassis-rig` | Headless handling tests: suspension kinematics and load-transfer checks, skidpad, step steer, steering ramp, braking, acceleration |
 | `tools/ffb-replay` | Replays a logged drive through the physics and splits steering torque by source; hands-off release rig |
 | `tools/track-info` | Track corners, elevation and a centreline CSV |
-| `tools/track-import` | Fetches (after asking) and builds a track and its heightmap from LiDAR terrain and an OpenStreetMap outline |
+| `tools/track-import` | Fetches (after asking) and builds a track, its heightmap and its scenery from LiDAR terrain and surface models and OpenStreetMap |
 | `tools/telemetry-plot` | Live strip charts of the channels `drive` streams over localhost UDP |
 | `tools/ffb-spike` | Wheel/pedal readout and 1 kHz force-feedback loop with timing stats |
 | `data/` | Data-driven definitions: cars, tires, wheels, tracks |
@@ -154,6 +154,21 @@ relief (`overlay.png`), the same on the intensity when the recipe uses it
 centreline on asphalt, length, heights, grade, bank, width, LiDAR
 coverage). A failed check makes the build exit with an error; look at the
 overlay before trusting a new import.
+
+The build also writes the track's scenery, `data/tracks/<track>.scenery.toml`
+(next to the track file; same licences), when the recipe's surface model and
+features are on disk (`fetch` downloads both: the Environment Agency LIDAR
+Composite First Return DSM, 1 m, over the terrain's box, and an Overpass
+query for `barrier` and `building` ways). Trees are the local maxima of the
+canopy height (surface minus ground), buildings the OpenStreetMap footprints
+at their LiDAR roof height (plus smooth raised patches the map lacks),
+barriers the mapped fences, guard rails and walls. `scenery.png` in the
+diagnostics shows them on the canopy height. The sim adds what it places
+from the track itself (guard rails along the verges where nothing is mapped,
+tyre walls, the pit wall and lane, start gantry, marshal posts, braking
+boards; procedural woods for a track without a scenery file, such as Apex
+Park); `cargo test` checks every library track's scenery keeps off the
+track.
 
 Live telemetry: start the plotter, then the sim (either order works).
 

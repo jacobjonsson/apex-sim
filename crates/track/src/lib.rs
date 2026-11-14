@@ -30,12 +30,14 @@
 
 mod library;
 pub mod racing_line;
+pub mod scenery;
 mod spline;
 mod terrain;
 mod timing;
 
 pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use racing_line::{GripLimits, RacingLine, SpeedProfile};
+pub use scenery::Scenery;
 pub use terrain::Terrain;
 pub use timing::{
     InvalidReason, Invalidation, Lap, LapInProgress, LapTimer, LimitStatus, SECTORS, SectorSplit, TimingEvents, WheelContacts,
@@ -825,6 +827,50 @@ impl Track {
     /// Kerb flags per station: [right, left].
     pub fn kerbs(&self) -> &[[bool; 2]] {
         &self.kerbs
+    }
+
+    /// How far the track mesh reaches from the centreline at station
+    /// `index`, horizontally, on each side [right, left] [m]: the outer
+    /// edge of the verge, where the terrain begins. Shorter than the
+    /// track's verge width where another part of the lap passes beside
+    /// (the verges meet halfway, see [`Self::verge_meets_neighbour`]) or
+    /// on the inside of a tight bend.
+    pub fn verge_outer(&self, index: usize) -> [f64; 2] {
+        let i = index % self.stations.len();
+        let c = self.stations[i].centre;
+        let d = |k: usize| {
+            let p = self.nodes[i * RING + k].position;
+            (p.x - c.x).hypot(p.y - c.y)
+        };
+        [d(0), d(RING - 1)]
+    }
+
+    /// Whether the verge at station `index` stops where another part of
+    /// the lap's verge begins [right, left] (rather than at its full width
+    /// or a bend's inner limit).
+    pub fn verge_meets_neighbour(&self, index: usize) -> [bool; 2] {
+        let i = index % self.stations.len();
+        let st = &self.stations[i];
+        let full = st.half_width + self.definition.kerb_width + self.definition.verge_width;
+        let outer = self.verge_outer(i);
+        std::array::from_fn(|side| {
+            // The bend's own limit: 0.8 of its radius on the inside.
+            let inside = (st.curvature > 0.0) == (side == 1) && st.curvature.abs() > 1e-6;
+            let bend = if inside { INNER_LIMIT / st.curvature.abs() } else { f64::INFINITY };
+            outer[side] < full - 0.01 && outer[side] < bend - 0.01
+        })
+    }
+
+    /// Whether (x, y) lies on the track mesh (asphalt, lines, kerbs or the
+    /// verge) of any part of the lap.
+    pub fn on_mesh(&self, x: f64, y: f64) -> bool {
+        self.triangle_at(Vec3::new(x, y, 1e6)).is_some()
+    }
+
+    /// The station nearest distance `s` along the lap.
+    pub fn station_index(&self, s: f64) -> usize {
+        let n = self.stations.len();
+        ((s.rem_euclid(self.length) / self.length * n as f64).round() as usize) % n
     }
 
     /// The ground off the track mesh.

@@ -1,6 +1,6 @@
-//! Scenery (proving ground, track mesh, horizon towers) and the cameras,
-//! for the renderer. The car itself is `car_model.rs`, its cockpit
-//! (steering wheel and dash) `cockpit.rs`.
+//! The proving ground, the track mesh and the cameras, for the renderer.
+//! The car itself is `car_model.rs`, its cockpit (steering wheel and dash)
+//! `cockpit.rs`; the scenery round a track `scenery.rs`.
 
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, Detail, Material, MeshVertex, StaticMesh};
@@ -149,7 +149,8 @@ pub fn proving_ground() -> Vec<BoxInstance> {
     b
 }
 
-/// Towers on a ring: something to judge yaw against at speed.
+/// Towers on a ring round the proving ground: something to judge yaw
+/// against at speed.
 pub fn towers(centre: Vec3, radius: f64) -> Vec<BoxInstance> {
     (0..24)
         .map(|i| {
@@ -163,17 +164,6 @@ pub fn towers(centre: Vec3, radius: f64) -> Vec<BoxInstance> {
             }
         })
         .collect()
-}
-
-/// Scenery around a track: towers on a ring well outside it.
-pub fn track_scenery(track: &Track) -> Vec<BoxInstance> {
-    let st = track.stations();
-    let (lo, hi) = st.iter().fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), s| {
-        ((lo.0.min(s.centre.x), lo.1.min(s.centre.y)), (hi.0.max(s.centre.x), hi.1.max(s.centre.y)))
-    });
-    let centre = Vec3::new(0.5 * (lo.0 + hi.0), 0.5 * (lo.1 + hi.1), 0.0);
-    let radius = 0.5 * ((hi.0 - lo.0).hypot(hi.1 - lo.1)) + 600.0;
-    towers(centre, radius)
 }
 
 /// How each track surface reflects light; the colour comes from the

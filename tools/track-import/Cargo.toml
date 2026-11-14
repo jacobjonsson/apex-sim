@@ -11,6 +11,7 @@ name = "track-import"
 path = "src/main.rs"
 
 [dependencies]
+apex-core.workspace = true
 apex-track.workspace = true
 serde.workspace = true
 toml.workspace = true

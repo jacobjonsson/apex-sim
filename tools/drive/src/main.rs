@@ -48,7 +48,11 @@
 //!                        steered; the cockpit with the steering wheel
 //!                        turned left and right, and posed at +-90 and
 //!                        180 deg (20-24 %); the car from the sun's side
-//!                        with its shadow beyond it (45 %). Replay: the
+//!                        with its shadow beyond it (45 %); on a track,
+//!                        the scenery from its own cameras: the start
+//!                        lights from the grid (4.4 s in, four columns
+//!                        lit), the pits, a tight bend's barriers and the
+//!                        circuit from above (10-14 %). Replay: the
 //!                        car from behind and above just after each of the
 //!                        session's hardest slides (up to 6, with their
 //!                        skid marks in front of the camera)
@@ -166,6 +170,8 @@ mod cockpit;
 #[cfg(windows)]
 mod scene;
 #[cfg(windows)]
+mod scenery;
+#[cfg(windows)]
 mod surface;
 #[cfg(windows)]
 mod sound;
@@ -190,6 +196,7 @@ mod app {
     use crate::car_model::{CarMeshes, CarModel};
     use crate::cockpit::CockpitMeshes;
     use crate::scene::{self, CarShape, Snapshot};
+    use crate::scenery::{SceneryMeshes, StartLights};
     use crate::surface;
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
@@ -454,6 +461,9 @@ mod app {
         /// Like `Orbit`, but the bearing is from the sun's side (0 = the
         /// sun behind the camera), so the car's shadow lies beyond it.
         SunOrbit { bearing: f64, distance: f64, height: f64, target: Vec3 },
+        /// One of the scenery's cameras (`SceneryMeshes::cameras`), by
+        /// file name; skipped on a track without that view.
+        Scenery(&'static str),
     }
 
     impl ShotView {
@@ -469,6 +479,8 @@ mod app {
                     let from_sun = sun.y.atan2(sun.x) - fwd.y.atan2(fwd.x);
                     Some(shape.orbit_camera(s, fov, from_sun + bearing, distance, height, target))
                 }
+                // Resolved by the render loop, which has the scenery.
+                ShotView::Scenery(_) => None,
             }
         }
     }
@@ -1465,7 +1477,7 @@ mod app {
 
         // Whatever happens on the render side, physics must be stopped and
         // joined: that is what zeroes the wheel's force on the way out.
-        let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[]);
+        let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[], false);
         shared.stop.store(true, Ordering::SeqCst);
         let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
         let photon = match render_result {
@@ -1650,6 +1662,18 @@ mod app {
                 for (at, until, min_steer, wheel_left, name) in cockpit {
                     shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view: ShotView::Cockpit, wheel_left });
                 }
+                // The scenery from its own cameras: the start lights from
+                // the grid as the fourth column lights (the sequence starts
+                // a second into the render), the pits, a tight bend's
+                // barriers, the circuit from above.
+                if venue.track.is_some() {
+                    let view = ShotView::Scenery("preview_scenery_gantry.png");
+                    shots.push(Shot { at: 4.4, until: 4.4, min_steer: 0.0, path: dir.join("preview_scenery_gantry.png"), view, wheel_left: false });
+                    for (k, name) in ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png"].into_iter().enumerate() {
+                        let at = (0.10 + 0.02 * k as f64) * seconds;
+                        shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view: ShotView::Scenery(name), wheel_left: false });
+                    }
+                }
                 // And posed: the rim drawn a quarter and a half turn either
                 // way, to check its sign and the spokes from the seat.
                 for (k, deg) in [90, -90, 180].into_iter().enumerate() {
@@ -1662,7 +1686,7 @@ mod app {
             }
             None => Vec::new(),
         };
-        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots);
+        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, true);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let ffb_latency = ffb.latency();
@@ -2000,7 +2024,7 @@ mod app {
                 Ok(())
             })?
         };
-        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots);
+        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots, false);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let report = render_result?;
@@ -2132,6 +2156,7 @@ mod app {
         physics_thread: &thread::JoinHandle<impl Send>,
         args: &DisplayArgs,
         shots: &[Shot],
+        demo_lights: bool,
     ) -> AnyResult<RenderReport> {
         let display = args.apply(cfg.display.clone());
         let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
@@ -2160,7 +2185,7 @@ mod app {
         );
         let mut skid_marks = None;
         let mut track_maps = None;
-        let scenery = match &venue.track {
+        let boxes = match &venue.track {
             Some(track) => {
                 for mesh in scene::track_meshes(track) {
                     renderer.add_static_mesh(&mesh)?;
@@ -2177,9 +2202,46 @@ mod app {
                 track_maps = Some(rx);
                 let (front, rear) = (venue.def.front_tire.structure.tread_width, venue.def.rear_tire.structure.tread_width);
                 skid_marks = Some(surface::SkidMarks::new([front, front, rear, rear]));
-                scene::track_scenery(track)
+                Vec::new()
             }
             None => scene::proving_ground(),
+        };
+        // The scenery round the track: placed and measured (see
+        // `apex_track::scenery`), baked into static meshes.
+        let scenery = match &venue.track {
+            Some(track) => {
+                let built = Instant::now();
+                let file = match &venue.track_file {
+                    Some(f) => apex_track::Scenery::load_file(Path::new("data"), f)?,
+                    None => apex_track::scenery::SceneryFile::default(),
+                };
+                let meshes = SceneryMeshes::build(track, apex_track::Scenery::build(track, &file));
+                renderer.add_static_meshes(&meshes.statics)?;
+                let sc = &meshes.scenery;
+                println!(
+                    "scenery: {} trees ({}), {} buildings, {} grandstands, {} barriers ({:.1} km), {} marshal posts, {} braking boards{}{}: {} static meshes, {:.2} M triangles over all levels of detail, built in {:.0} ms",
+                    sc.trees.len(),
+                    if sc.measured_trees { "LiDAR" } else { "placed" },
+                    sc.buildings.len(),
+                    sc.grandstands.len(),
+                    sc.barriers.len(),
+                    sc.barriers.iter().map(|b| b.points.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f64>()).sum::<f64>() / 1e3,
+                    sc.marshal_posts.len(),
+                    sc.brake_boards.len(),
+                    if sc.pits.is_some() { ", pits" } else { "" },
+                    if sc.gantry.is_some() { ", start gantry" } else { "" },
+                    meshes.statics.len(),
+                    meshes.triangles as f64 / 1e6,
+                    built.elapsed().as_secs_f64() * 1e3
+                );
+                let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
+                Some((meshes, lamp))
+            }
+            None => None,
+        };
+        let scenery_cameras = match (&scenery, &venue.track) {
+            (Some((m, _)), Some(track)) => m.cameras(track, cfg.vertical_fov_deg.to_radians()),
+            _ => Vec::new(),
         };
         let mut new_marks = Vec::new();
         let test_scene = if args.test_scene {
@@ -2258,11 +2320,15 @@ mod app {
                 marks.update(track, &snap.wheels, &mut new_marks);
                 renderer.add_decals(&new_marks);
             }
-            let boxes = &scenery;
             let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
             meshes.clear();
             if let Some(t) = &test_scene {
                 meshes.extend(t.instances(start.elapsed().as_secs_f64()));
+            }
+            if let Some((sc, lamp)) = &scenery {
+                // The preview runs the start sequence once, a second in.
+                let lights = if demo_lights { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
+                sc.light_instances(*lamp, lights, &mut meshes);
             }
             car.instances(&snap, &mut meshes);
             let cockpit_from = meshes.len();
@@ -2274,6 +2340,14 @@ mod app {
             if display.hud {
                 let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
                 hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
+            }
+            // A scenery view this track does not have is skipped.
+            for (i, s) in shots.iter().enumerate() {
+                if let ShotView::Scenery(name) = s.view
+                    && !scenery_cameras.iter().any(|c| c.0 == name)
+                {
+                    taken[i] = true;
+                }
             }
             if pending_shot.is_none()
                 && let Some(i) = (0..shots.len()).find(|&i| {
@@ -2289,6 +2363,11 @@ mod app {
             if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov)) {
                 camera = c;
             }
+            if let Some(&Shot { view: ShotView::Scenery(name), .. }) = pending_shot
+                && let Some((_, c)) = scenery_cameras.iter().find(|c| c.0 == name)
+            {
+                camera = *c;
+            }
             // A posed cockpit shot: this one frame's steering wheel is set
             // to the shot's angle (the rest of the car as it is).
             if let Some(&Shot { view: ShotView::CockpitPosed(angle), .. }) = pending_shot {
@@ -2298,7 +2377,7 @@ mod app {
             profile_scope!("render submit");
             renderer.render(&Scene {
                 camera,
-                boxes,
+                boxes: &boxes,
                 meshes: &meshes,
                 paved_ground: venue.track.is_none(),
                 screens: screens.as_ref().map_or(&[], |s| s.as_slice()),

@@ -57,9 +57,10 @@ We track the project in Linear, team **APE**
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It
     writes `out/track-import/<track>/overlay.png`, `intensity.png` (when
-    the recipe measures edges in LiDAR intensity), `profile.svg` and
+    the recipe measures edges in LiDAR intensity), `scenery.png` (trees,
+    buildings, barriers on the canopy height), `profile.svg` and
     `report.txt` (checklist); look at the overlays (Read the PNGs) before
-    trusting an import. It also adds or refreshes the track's entry in
+    trusting an import. It also writes `data/tracks/<track>.scenery.toml`. It also adds or refreshes the track's entry in
     `data/tracks/library.toml` (from the recipe's `[library]` table); a
     new entry still needs a `robot_lap` window from `drive lap 3`
   - `track-import fetch --dry-run RECIPE`: lists the files a recipe would

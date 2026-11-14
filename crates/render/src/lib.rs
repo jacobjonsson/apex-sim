@@ -108,6 +108,15 @@ pub enum Detail {
     /// soil on steep banks, lit with the ground map's normals and sky
     /// visibility (see [`GroundMap`]).
     Terrain,
+    /// Leaves: the vertex colour varied leaf by leaf (3D noise in world
+    /// space), lit through as well as on (the sun shines through a crown's
+    /// far side).
+    Foliage,
+    /// Chain-link fence fabric: a diamond mesh of wire in the vertex uv
+    /// (along, up [m]), drawn see-through after the opaque scene (its
+    /// coverage filtered to the pixel, denser at a grazing angle). Static
+    /// meshes only; they cast no shadow.
+    Fence,
 }
 
 impl Material {
@@ -234,15 +243,35 @@ pub struct Decal {
     pub distance: [f32; 2],
 }
 
-/// Geometry that never moves (a track), uploaded once to GPU memory.
-/// Positions are f32 relative to `origin`, which keeps millimetre precision
-/// across a few kilometres; the camera offset is applied in f64.
-#[derive(Debug, Clone, Default)]
+/// Geometry that never moves (a track, scenery), uploaded once to GPU
+/// memory. Positions are f32 relative to `origin`, which keeps millimetre
+/// precision across a few kilometres; the camera offset is applied in f64.
+#[derive(Debug, Clone)]
 pub struct StaticMesh {
     pub origin: Vec3,
     pub vertices: Vec<MeshVertex>,
     pub indices: Vec<u32>,
     pub material: Material,
+    /// Drawn while the camera is at least `draw_range[0]` and less than
+    /// `draw_range[1]` from the centre of its bounding sphere [m]: one
+    /// level of detail of a patch of scenery (the next takes over where
+    /// this one stops).
+    pub draw_range: [f64; 2],
+    /// Drawn into the sun's shadow map.
+    pub cast_shadows: bool,
+}
+
+impl Default for StaticMesh {
+    fn default() -> Self {
+        Self {
+            origin: Vec3::ZERO,
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            material: Material::default(),
+            draw_range: [0.0, f64::INFINITY],
+            cast_shadows: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -536,6 +565,27 @@ fn invert(m: &Mat4) -> Mat4 {
     out
 }
 
+/// A view frustum's side and near planes, from its (camera-relative)
+/// view-projection: each [a, b, c, d] with a unit normal, a point p inside
+/// where a p.x + b p.y + c p.z + d >= 0. Reverse-Z with the far plane at
+/// infinity: there is no far plane.
+fn frustum_planes(vp: &Mat4) -> [[f64; 4]; 5] {
+    let row = |i: usize| [0, 1, 2, 3].map(|j| f64::from(vp[i * 4 + j]));
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let comb = |a: [f64; 4], b: [f64; 4], s: f64| {
+        let p = [0, 1, 2, 3].map(|k| a[k] + s * b[k]);
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
+        p.map(|v| v / n)
+    };
+    // -w <= x <= w, -w <= y <= w, z <= w (reverse-Z: the near plane).
+    [comb(r3, r0, 1.0), comb(r3, r0, -1.0), comb(r3, r1, 1.0), comb(r3, r1, -1.0), comb(r3, r2, -1.0)]
+}
+
+/// Whether a sphere (camera-relative centre) can be seen in the frustum.
+fn sphere_in_frustum(planes: &[[f64; 4]; 5], c: Vec3, radius: f64) -> bool {
+    planes.iter().all(|p| p[0] * c.x + p[1] * c.y + p[2] * c.z + p[3] >= -radius)
+}
+
 /// The views of a scene in a `width` x `height` pixel window, left to right:
 /// (viewport x, viewport width, view-projection).
 fn views(scene: &Scene, width: u32, height: u32) -> Vec<(u32, u32, Mat4)> {
@@ -798,6 +848,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Culling keeps what any part of the view can show and drops what
+    /// is behind, beside or above it, for the symmetric and off-axis views.
+    #[test]
+    fn frustum_culling_keeps_what_is_in_view() {
+        let cam = Camera { position: Vec3::ZERO, orientation: Quat::from_axis_angle(Vec3::Z, 0.3), vertical_fov: 0.9 };
+        let fwd = cam.orientation.rotate(Vec3::X);
+        let left = cam.orientation.rotate(Vec3::Y);
+        let vp = view_projection(&cam, 16.0 / 9.0);
+        let planes = frustum_planes(&vp);
+        assert!(sphere_in_frustum(&planes, fwd * 50.0, 1.0), "ahead");
+        assert!(sphere_in_frustum(&planes, fwd * 5000.0, 1.0), "far ahead: no far plane");
+        assert!(!sphere_in_frustum(&planes, -fwd * 20.0, 5.0), "behind");
+        assert!(!sphere_in_frustum(&planes, fwd * 10.0 + left * 40.0, 2.0), "beside");
+        assert!(sphere_in_frustum(&planes, fwd * 10.0 + left * 40.0, 40.0), "a big one reaching in");
+        assert!(!sphere_in_frustum(&planes, fwd * 10.0 + Vec3::Z * 30.0, 2.0), "above");
+        // Every corner of the screen just inside; just outside each edge
+        // culled (a tiny sphere).
+        let inv = invert(&vp);
+        for (x, y) in [(-0.98, -0.98), (0.98, 0.97), (0.0, 0.98), (-0.98, 0.0)] {
+            let q = apply(&inv, [x, y, 0.001]);
+            let p = Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]);
+            assert!(sphere_in_frustum(&planes, p, 1e-3), "{x} {y}");
+            let q = apply(&inv, [x * 1.05, y * 1.05, 0.001]);
+            let p = Vec3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]);
+            assert!(!sphere_in_frustum(&planes, p, 1e-3), "{x} {y} outside");
+        }
+        let side = rig().screens(16.0 / 9.0)[2];
+        let sp = frustum_planes(&screen_projection(&cam, &side));
+        let right = -left;
+        assert!(sphere_in_frustum(&sp, right * 30.0 + fwd * 15.0, 1.0), "the right screen sees the right");
+        assert!(!sphere_in_frustum(&sp, left * 30.0, 1.0));
     }
 
     #[test]
