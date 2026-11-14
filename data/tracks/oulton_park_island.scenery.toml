@@ -6077,3 +6077,9 @@ footprint = [[-656.0, 166.0], [-643.5, 153.5], [-632.0, 165.0], [-644.5, 177.5]]
 kind = "block"
 height = 2.8
 footprint = [[-690.0, 348.0], [-681.0, 348.0], [-681.0, 356.0], [-690.0, 356.0]]
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# National Grid easting and northing, and height above Ordnance Datum [m].
+[far]
+file = "oulton_park.far.toml"
+frame = [359142.175, 364944.028, 48.585]

@@ -62,3 +62,12 @@ notes = [
 name = "Snetterton"
 layout = "300"
 country = "GB"
+
+# The far land round the circuit out to ~6 km (APE-155): the ground and
+# canopy from the same LiDAR composites scaled down to 10 m on the server,
+# the land use, woods, hedges, buildings and major roads from OpenStreetMap
+# (data/tracks/snetterton.far*).
+[far]
+grid = [594200.0, 283100.0, 606200.0, 295100.0]
+cell = 10.0
+output = "tracks/snetterton"

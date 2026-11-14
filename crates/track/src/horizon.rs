@@ -595,6 +595,64 @@ mod tests {
         (track, scenery)
     }
 
+    /// A track with the procedural far land: its scenery without the
+    /// measured one (APE-155 measured Cadwell Park's, Oulton Park's and
+    /// Snetterton's; the procedural land is still the fallback).
+    fn load_procedural(file: &str) -> (Track, Scenery) {
+        let (track, mut scenery) = load(file);
+        scenery.far = None;
+        (track, scenery)
+    }
+
+    /// The tracks with measured far land (APE-130, APE-155).
+    const MEASURED: [&str; 5] =
+        ["tracks/brands_hatch_gp.toml", "tracks/brands_hatch_indy.toml", "tracks/cadwell_park.toml", "tracks/oulton_park_island.toml", "tracks/snetterton_300.toml"];
+
+    /// The measured far land as stored, away from the heightmap's edge and
+    /// the grid's: how many samples were checked.
+    fn as_stored(file: &str, h: &Horizon) -> usize {
+        let m = h.measured.as_ref().unwrap_or_else(|| panic!("{file}: no measured far land"));
+        let l = &m.land;
+        let mut checked = 0;
+        for j in (0..l.rows).step_by(7) {
+            for i in (0..l.cols).step_by(7) {
+                let [x, y] = l.position(i, j);
+                let (_, d) = nearest_edge(&h.inner, x, y);
+                let e = l.extent();
+                let inside = (x - e[0]).min(e[2] - x).min(y - e[1]).min(e[3] - y);
+                if d > SEAM && inside > MEASURED_TAPER {
+                    assert!((h.height(x, y) - f64::from(l.ground[l.index(i, j)])).abs() < 1e-6, "{file}: ({x:.0}, {y:.0})");
+                    checked += 1;
+                }
+            }
+        }
+        checked
+    }
+
+    /// Out across the edge of `inner` every 1 m, 64 times round it: no
+    /// step over 1.5 m from the track's ground onto the far land's (the 20
+    /// m grid meets the 2 m one within its sampling, as the made-up land
+    /// did). The largest step [m].
+    fn seamless(file: &str, track: &Track, h: &Horizon) -> f64 {
+        let r = h.inner;
+        let mut worst: f64 = 0.0;
+        for k in 0..64 {
+            let q = perimeter_point(&r, perimeter(&r) * f64::from(k) / 64.0);
+            let c = [0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])];
+            let (dx, dy) = (q[0] - c[0], q[1] - c[1]);
+            let n = dx.hypot(dy);
+            let mut last = track.terrain().height(q[0] - 30.0 * dx / n, q[1] - 30.0 * dy / n);
+            for s in -29..400 {
+                let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
+                let z = if h.covers(x, y) { h.height(x, y) } else { track.terrain().height(x, y) };
+                assert!((z - last).abs() < 1.5, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
+                worst = worst.max((z - last).abs());
+                last = z;
+            }
+        }
+        worst
+    }
+
     fn area(c: &[[f64; 2]; 4]) -> f64 {
         crate::scenery::polygon_area(c)
     }
@@ -614,7 +672,7 @@ mod tests {
     /// arable all present, and hedgerows only between open fields.
     #[test]
     fn fields_tile_the_land_outside_the_core() {
-        let (track, scenery) = load("tracks/cadwell_park.toml");
+        let (track, scenery) = load_procedural("tracks/cadwell_park.toml");
         let h = Horizon::build(&track, &scenery);
         assert!(h.fields.len() > 1000, "{} fields", h.fields.len());
         let core = h.core;
@@ -717,7 +775,7 @@ mod tests {
             ("tracks/oulton_park_island.toml", 0x9a87_4b71_5a3a_14a8),
             ("tracks/snetterton_300.toml", 0xbc77_fda2_352b_f705),
         ] {
-            let (track, scenery) = load(file);
+            let (track, scenery) = load_procedural(file);
             let h = Horizon::build(&track, &scenery);
             let got = procedural_digest(&h);
 
@@ -741,39 +799,12 @@ mod tests {
             let l = &m.land;
             assert_eq!((l.cols, l.rows, l.cell), (605, 600, 20.0));
             // As stored, 3 km out (past the seam, short of the taper).
-            let mut checked = 0;
-            for j in (0..l.rows).step_by(7) {
-                for i in (0..l.cols).step_by(7) {
-                    let [x, y] = l.position(i, j);
-                    let (_, d) = nearest_edge(&h.inner, x, y);
-                    let e = l.extent();
-                    let inside = (x - e[0]).min(e[2] - x).min(y - e[1]).min(e[3] - y);
-                    if d > SEAM && inside > MEASURED_TAPER {
-                        assert!((h.height(x, y) - f64::from(l.ground[l.index(i, j)])).abs() < 1e-6, "{file}: ({x:.0}, {y:.0})");
-                        checked += 1;
-                    }
-                }
-            }
+            let checked = as_stored(file, &h);
             assert!(checked > 3000, "{checked}");
             let (lo, hi) = m.z.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
             assert!(lo < -60.0 && hi > 100.0 && m.level < lo + 1e-9, "{file}: {lo:.0} .. {hi:.0}, level {}", m.level);
-            // Out across the edge of `inner` every 1 m: no step (the 20 m
-            // grid meets the 2 m one within its sampling, as the made-up
-            // land did).
-            let r = h.inner;
-            for k in 0..64 {
-                let q = perimeter_point(&r, perimeter(&r) * f64::from(k) / 64.0);
-                let c = [0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])];
-                let (dx, dy) = (q[0] - c[0], q[1] - c[1]);
-                let n = dx.hypot(dy);
-                let mut last = track.terrain().height(q[0] - 30.0 * dx / n, q[1] - 30.0 * dy / n);
-                for s in -29..400 {
-                    let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
-                    let z = if h.covers(x, y) { h.height(x, y) } else { track.terrain().height(x, y) };
-                    assert!((z - last).abs() < 1.5, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
-                    last = z;
-                }
-            }
+            // Out across the edge of `inner`: no step.
+            seamless(file, &track, &h);
             let c = h.core;
             assert!(h.hedgerows.len() > 1000, "{}", h.hedgerows.len());
             let trees: usize = h.hedgerows.iter().map(|g| g.trees.len()).sum();
@@ -783,6 +814,51 @@ mod tests {
                 assert!(h.covers(mid[0], mid[1]) && !(mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]), "{file}: {g:?}");
                 assert!(g.trees.iter().all(|t| (0.0..1.0).contains(&t.0) && t.1 > g.height));
             }
+        }
+    }
+
+    /// Every measured far land (Brands Hatch, APE-130; Cadwell Park, Oulton
+    /// Park and Snetterton, APE-155), 12 km square at 20 m: as stored away
+    /// from the edges, the track's ground running on into it without a
+    /// step (at most 1.5 m between 1 m samples out across the heightmap's
+    /// edge), the plane beyond under all of it, the hedgerows outside the
+    /// track's own scenery, and its villages and roads (APE-154) on it.
+    #[test]
+    fn every_measured_far_land_meets_its_track() {
+        for file in MEASURED {
+            let (track, scenery) = load(file);
+            let h = Horizon::build(&track, &scenery);
+            let m = h.measured.as_ref().unwrap_or_else(|| panic!("{file}: no measured far land"));
+            let l = &m.land;
+            assert!(l.cols >= 600 && l.rows >= 600 && l.cell == 20.0, "{file}: {l:?}");
+            let checked = as_stored(file, &h);
+            let step = seamless(file, &track, &h);
+            let (lo, hi) = m.z.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
+            assert!(checked > 3000 && m.level < lo + 1e-9 && hi - lo > 20.0, "{file}: {checked} samples, {lo:.0} .. {hi:.0} m, level {}", m.level);
+            let c = h.core;
+            for g in &h.hedgerows {
+                let mid = [(g.from[0] + g.to[0]) * 0.5, (g.from[1] + g.to[1]) * 0.5];
+                assert!(h.covers(mid[0], mid[1]) && !(mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]), "{file}: {g:?}");
+            }
+            // Villages and roads on the grid.
+            let e = l.extent();
+            assert!(l.buildings.len() > 1000 && l.roads.len() > 50, "{file}: {l:?}");
+            for b in &l.buildings {
+                assert!(b.centre[0] > e[0] - 20.0 && b.centre[0] < e[2] + 20.0 && b.centre[1] > e[1] - 20.0 && b.centre[1] < e[3] + 20.0, "{file}: {b:?}");
+                assert!(b.half[0] >= b.half[1] && b.half[1] > 0.5 && b.height >= 0.25 && b.height <= 40.0, "{file}: {b:?}");
+            }
+            for r in &l.roads {
+                assert!(r.width > 3.0 && r.width < 30.0 && r.line.len() >= 2, "{file}: {r:?}");
+            }
+            eprintln!(
+                "{file}: {} x {}, {lo:.0} .. {hi:.0} m, level {:.0}; {checked} samples as stored; steps up to {step:.2} m at the edge; {} hedgerows, {} buildings, {} roads",
+                l.cols,
+                l.rows,
+                m.level,
+                h.hedgerows.len(),
+                l.buildings.len(),
+                l.roads.len()
+            );
         }
     }
 

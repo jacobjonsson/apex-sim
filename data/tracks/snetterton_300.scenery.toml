@@ -1052,3 +1052,9 @@ footprint = [[384.0, 608.0], [398.0, 608.0], [398.0, 621.0], [384.0, 621.0]]
 kind = "block"
 height = 7.5
 footprint = [[525.0, 622.0], [542.0, 622.0], [542.0, 651.0], [525.0, 651.0]]
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# National Grid easting and northing, and height above Ordnance Datum [m].
+[far]
+file = "snetterton.far.toml"
+frame = [600150.441, 289127.178, 27.888]

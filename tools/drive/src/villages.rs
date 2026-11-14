@@ -402,7 +402,7 @@ mod tests {
     /// middles).
     #[test]
     fn villages_and_roads_lie_on_the_far_land() {
-        for id in ["brands_hatch_gp"] {
+        for id in ["brands_hatch_gp", "cadwell_park", "oulton_park_island", "snetterton_300"] {
             let h = horizon(id);
             let m = h.measured.as_ref().unwrap_or_else(|| panic!("{id}: no measured far land"));
             let g = Ground { h: &h, m };

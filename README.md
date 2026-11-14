@@ -177,7 +177,7 @@ boards; procedural woods for a track without a scenery file, such as Apex
 Park); `cargo test` checks every library track's scenery keeps off the
 track.
 
-A recipe's `[far]` table (Brands Hatch has one: 12 x 12 km round
+A recipe's `[far]` table (every imported track has one: 12 x 12 km round
 its start line) adds the far land kilometres round the circuit (`grid`: a
 National Grid box; `cell`: 10 m; `output`: the far file, shared by layouts
 of one venue). `fetch` asks the Environment Agency WCS for the same DTM and

@@ -62,3 +62,12 @@ notes = [
 name = "Oulton Park"
 layout = "Island"
 country = "GB"
+
+# The far land round the circuit out to ~6 km (APE-155): the ground and
+# canopy from the same LiDAR composites scaled down to 10 m on the server,
+# the land use, woods, hedges, buildings and major roads from OpenStreetMap
+# (data/tracks/oulton_park.far*).
+[far]
+grid = [353100.0, 358900.0, 365100.0, 370900.0]
+cell = 10.0
+output = "tracks/oulton_park"

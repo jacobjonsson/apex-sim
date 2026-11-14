@@ -62,3 +62,12 @@ name = "Cadwell Park"
 layout = "Full circuit"
 country = "GB"
 note = "start/finish line placed by hand"
+
+# The far land round the circuit out to ~6 km (APE-155): the ground and
+# canopy from the same LiDAR composites scaled down to 10 m on the server,
+# the land use, woods, hedges, buildings and major roads from OpenStreetMap
+# (data/tracks/cadwell_park.far*).
+[far]
+grid = [523400.0, 375000.0, 535400.0, 387000.0]
+cell = 10.0
+output = "tracks/cadwell_park"

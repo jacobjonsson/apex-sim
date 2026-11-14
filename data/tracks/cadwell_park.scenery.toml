@@ -3804,3 +3804,9 @@ footprint = [[-161.4, 90.1], [-156.5, 97.7], [-160.1, 100.0], [-165.0, 92.3]]
 kind = "block"
 height = 4.3
 footprint = [[-89.8, 160.6], [-99.2, 167.7], [-105.7, 159.0], [-96.3, 152.0]]
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# National Grid easting and northing, and height above Ordnance Datum [m].
+[far]
+file = "cadwell_park.far.toml"
+frame = [529392.463, 381019.995, 86.498]

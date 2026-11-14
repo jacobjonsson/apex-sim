@@ -243,15 +243,21 @@ mod tests {
         eprintln!("{} tiles, {triangles} triangles, {checked} points {mean:.3} m under the ground", tiles.len());
     }
 
-    /// At Brands Hatch the caster follows the measured far land (APE-130):
-    /// under it everywhere it reaches beyond the track's own ground (the
-    /// far land is drawn as its samples' triangles, which `height` follows),
-    /// within a few metres, and on its real hills it keeps triangles that
-    /// cast.
+    /// Where the far land is measured (Brands Hatch, APE-130; Cadwell Park,
+    /// Oulton Park and Snetterton, APE-155) the caster follows it: under
+    /// it everywhere it reaches beyond the track's own ground (the far land
+    /// is drawn as its samples' triangles, which `height` follows), within
+    /// a few metres, and on its real hills it keeps triangles that cast.
     #[test]
     fn the_caster_follows_the_measured_far_land() {
-        let (track, horizon) = library_track("brands_hatch_gp");
-        assert!(horizon.measured.is_some());
+        for id in ["brands_hatch_gp", "cadwell_park", "oulton_park_island", "snetterton_300"] {
+            caster_follows_the_far_land(id);
+        }
+    }
+
+    fn caster_follows_the_far_land(id: &str) {
+        let (track, horizon) = library_track(id);
+        assert!(horizon.measured.is_some(), "{id}");
         let tiles = ground_caster(&track, &horizon);
         let c = horizon.core;
         let (mut checked, mut gap, mut worst) = (0usize, 0.0f64, 0.0f64);
@@ -263,14 +269,14 @@ mod tests {
             }
             let Some(z) = caster_height(&tiles, x, y) else { continue };
             let ground = horizon.height(x, y);
-            assert!(z <= ground - MARGIN + 1e-3, "caster {z:.3} above the far land {ground:.3} at ({x:.0}, {y:.0})");
+            assert!(z <= ground - MARGIN + 1e-3, "{id}: caster {z:.3} above the far land {ground:.3} at ({x:.0}, {y:.0})");
             checked += 1;
             gap += ground - z;
             worst = worst.max(ground - z);
         }
         let mean = gap / checked.max(1) as f64;
-        eprintln!("{checked} points, the caster {mean:.2} m under the far land on average, {worst:.2} m at most");
-        assert!(checked > 1000 && mean < 2.0, "{checked} points, {mean:.2} m under on average");
+        eprintln!("{id}: {checked} points, the caster {mean:.2} m under the far land on average, {worst:.2} m at most");
+        assert!(checked > 1000 && mean < 2.0, "{id}: {checked} points, {mean:.2} m under on average");
     }
 
     /// Every triangle kept faces up and is steep enough to cast for some
