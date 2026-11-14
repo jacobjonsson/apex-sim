@@ -437,6 +437,8 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Fence => 7.0,
         Detail::Spokes => 8.0,
         Detail::Mirror => 9.0,
+        Detail::Carbon => 10.0,
+        Detail::Glass => 11.0,
     }
 }
 
@@ -2277,7 +2279,8 @@ impl Renderer {
                 .map(|o| ObjectConstants::new(mesh_world(o, cam.position), &Material::default(), [1.0; 4]));
             let decal_vbv = self.decals.vbv(idx);
             // Dynamic meshes: (mesh, constants, world centre, radius), the
-            // opaque ones and the spoke blur discs (drawn see-through).
+            // opaque ones and the spoke blur discs and glass (drawn
+            // see-through).
             let mut instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::with_capacity(scene.meshes.len());
             let mut spokes: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::new();
             for i in scene.meshes {
@@ -2287,7 +2290,7 @@ impl Renderer {
                 let s = i.scale;
                 let center = i.position + i.orientation.rotate(Vec3::new(gpu.center.x * s.x, gpu.center.y * s.y, gpu.center.z * s.z));
                 let radius = gpu.radius * s.x.abs().max(s.y.abs()).max(s.z.abs());
-                if i.material.detail == Detail::Spokes {
+                if matches!(i.material.detail, Detail::Spokes | Detail::Glass) {
                     spokes.push((gpu, c, center, radius));
                 } else {
                     instances.push((gpu, c, center, radius));

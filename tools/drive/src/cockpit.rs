@@ -2,7 +2,9 @@
 //! steering-wheel angle, and a small dash (a rev counter, ten shift lights,
 //! a gear digit and two warning lamps) on the back of the instrument cowl.
 //! Original, generic design for a Formula Ford 1600-class car; procedural,
-//! like the rest of the car (`car_model.rs`).
+//! like the rest of the car (`car_model.rs`). The dash panel is carbon
+//! fibre, the rev counter behind glass; the driver's hands on the rim are
+//! `arms.rs`.
 //!
 //! Built in the car's *ground frame* (body axes, origin on the ground under
 //! the CG at ride height) and posed from a [`Snapshot`] each frame.
@@ -87,6 +89,25 @@ const DIGIT: (f64, f64, f64, f64) = (-0.080, 0.668, 0.0095, 0.017);
 const WARNINGS: [(f64, f64); 2] = [(0.075, 0.684), (0.075, 0.652)];
 /// Below this the engine counts as stopped (warning lamps on) [rpm].
 const STOPPED_RPM: f64 = 400.0;
+
+/// What the driver must see past the wheel and the hands on it (ground
+/// frame): the road over the cowl's top edge first, then each shift light,
+/// then the dash's lowest points (the rev counter's bezel, the digit's foot,
+/// the lower warning lamp).
+#[cfg(test)]
+pub fn sight_targets() -> Vec<Vec3> {
+    let (ty, tz, tr) = TACH;
+    let mut t = vec![Vec3::new(0.405, 0.0, 0.745)];
+    t.extend((0..10).map(|i| light_position(i) - Vec3::new(0.006, 0.0, 0.0)));
+    t.extend([
+        Vec3::new(DASH_FACE - 0.005, ty, tz - tr - 0.007),
+        Vec3::new(DASH_FACE - 0.005, ty + tr, tz),
+        Vec3::new(DASH_FACE - 0.005, ty - tr, tz),
+        Vec3::new(DASH_FACE - 0.005, DIGIT.0, DIGIT.1 - DIGIT.3),
+        Vec3::new(DASH_FACE - 0.005, WARNINGS[1].0, WARNINGS[1].1 - LENS_RADIUS),
+    ]);
+    t
+}
 
 /// Full scale of the rev counter: a round 1000 at least 500 rpm over the
 /// rev limit.
@@ -176,10 +197,13 @@ fn segment_boxes() -> [(Vec3, Vec3); 7] {
 
 // ---------------------------------------------------------------- meshes
 
-const SUEDE: Material = Material::glossy([0.035, 0.035, 0.04], 0.9);
-const ANODISED: Material = Material::metal([0.16, 0.16, 0.18], 0.35);
-const MARKER: Material = Material::glossy([0.95, 0.72, 0.04], 0.3);
-const PANEL: Material = Material::glossy([0.02, 0.02, 0.022], 0.6);
+pub const SUEDE: Material = Material::glossy([0.035, 0.035, 0.04], 0.9);
+pub const ANODISED: Material = Material::metal([0.16, 0.16, 0.18], 0.35);
+pub const MARKER: Material = Material::glossy([0.95, 0.72, 0.04], 0.3);
+/// Carbon fibre (its weave in the panel's uv), lacquered.
+const PANEL: Material = Material::carbon([0.045, 0.045, 0.05], 0.4);
+/// The rev counter's cover glass.
+const GAUGE_GLASS: Material = Material::glass(0.03);
 /// The dial's face and markings carry their colours as vertex colours.
 const DIAL: Material = Material::glossy([1.0, 1.0, 1.0], 0.5);
 const TRIM: Material = Material::metal([0.60, 0.61, 0.63], 0.25);
@@ -197,10 +221,14 @@ pub struct Parts {
     pub spokes: Mesh,
     /// Centre marker on the rim's top.
     pub marker: Mesh,
-    /// Dash panel and the gear digit's window (ground frame).
+    /// Dash panel, uv over its face [m] for the carbon's weave (ground
+    /// frame).
     pub panel: Mesh,
-    /// Rev counter face with its markings, vertex coloured (ground frame).
+    /// Rev counter face with its markings and the gear digit's window,
+    /// vertex coloured (ground frame).
     pub dial: Mesh,
+    /// The rev counter's glass, in front of the needle (ground frame).
+    pub glass: Mesh,
     /// Bezel and the steering column (ground frame).
     pub trim: Mesh,
     /// Rev counter needle: pivot at the origin, pointing +z, face to -x.
@@ -221,6 +249,7 @@ impl Parts {
             ("marker", &self.marker),
             ("panel", &self.panel),
             ("dial", &self.dial),
+            ("glass", &self.glass),
             ("trim", &self.trim),
             ("needle", &self.needle),
             ("lens", &self.lens),
@@ -247,10 +276,11 @@ fn ring(radius: f64, tube_r: f64, segments: usize, around: usize) -> Mesh {
     lathe(&profile, segments, true).transformed(z_to(Vec3::X), Vec3::ZERO)
 }
 
-/// Builds every part. `rev_limit` sets the dial's scale and its red line.
-pub fn parts(rev_limit: f64) -> Parts {
-    // Steering wheel (own frame: x along the column, away from the driver).
-    let rim = ring(RIM_RADIUS, GRIP_RADIUS, 64, 14);
+/// The steering wheel in its own frame (x along the column, away from the
+/// driver; see [`wheel_pose`]): the rim, `segments` round and `around`
+/// round its grip; the spokes, hub and boss; the centre marker.
+pub fn wheel_parts(segments: usize, around: usize) -> (Mesh, Mesh, Mesh) {
+    let rim = ring(RIM_RADIUS, GRIP_RADIUS, segments, around);
     let mut spokes = Mesh::new();
     let (r_in, r_out) = (0.03, RIM_RADIUS - 0.004);
     for &theta in &SPOKES {
@@ -266,16 +296,37 @@ pub fn parts(rev_limit: f64) -> Parts {
     spokes.append(&disc(0.04, 0.035, 32).transformed(Quat::IDENTITY, Vec3::new(DISH + 0.018, 0.0, 0.0)));
     spokes.append(&disc(0.022, 0.04, 24).transformed(Quat::IDENTITY, Vec3::new(DISH + 0.055, 0.0, 0.0)));
     let marker = cuboid(Vec3::new(2.0 * GRIP_RADIUS + 0.004, 0.016, 2.0 * GRIP_RADIUS + 0.004)).transformed(Quat::IDENTITY, Vec3::new(0.0, 0.0, RIM_RADIUS));
+    (rim, spokes, marker)
+}
+
+/// `mesh` with uv for a woven material: each vertex's position across the
+/// face it looks out of most (the two axes other than its normal's
+/// largest) [m].
+pub fn box_uv(mut mesh: Mesh) -> Mesh {
+    for v in &mut mesh.vertices {
+        let [x, y, z] = v.position;
+        let [nx, ny, nz] = v.normal.map(f32::abs);
+        v.uv = if nx >= ny && nx >= nz {
+            [y, z]
+        } else if ny >= nz {
+            [x, z]
+        } else {
+            [x, y]
+        };
+    }
+    mesh
+}
+
+/// Builds every part. `rev_limit` sets the dial's scale and its red line.
+pub fn parts(rev_limit: f64) -> Parts {
+    let (rim, spokes, marker) = wheel_parts(64, 14);
 
     // Dash panel: a thin superellipse plate on the cowl's rear face.
     let plate = |x0: f64, x1: f64, y: f64, z: f64, a: f64, b: f64, e: f64| {
         let s = |x| LoftSection { center: Vec3::new(x, y, z), outline: superellipse(a, b, e, 40) };
         loft(&[s(x0), s(x1)], true)
     };
-    let mut panel = plate(DASH_FACE, 0.404, 0.0, 0.67, 0.14, 0.075, 4.0);
-    // The digit's dark window, a little proud of the panel.
-    let (dy, dz, dw, dh) = DIGIT;
-    panel.append(&cuboid(Vec3::new(0.002, 2.0 * dw + 0.016, 2.0 * dh + 0.016)).transformed(Quat::IDENTITY, Vec3::new(DASH_FACE - 0.001, dy, dz)));
+    let panel = box_uv(plate(DASH_FACE, 0.404, 0.0, 0.67, 0.14, 0.075, 4.0));
 
     // Rev counter: face, markings every 1000 rpm (half-thousands short),
     // red from the rev limit.
@@ -295,6 +346,13 @@ pub fn parts(rev_limit: f64) -> Parts {
         let at = centre + Vec3::new(-face_t - 0.0005, 0.0, 0.0) + turn.rotate(Vec3::new(0.0, 0.0, tr - 0.003 - 0.5 * len));
         dial.append(&tick.transformed(turn, at));
     }
+    // The digit's dark window, a little proud of the panel.
+    let (dy, dz, dw, dh) = DIGIT;
+    let window = cuboid(Vec3::new(0.002, 2.0 * dw + 0.016, 2.0 * dh + 0.016)).with_color([0.02, 0.02, 0.022]);
+    dial.append(&window.transformed(Quat::IDENTITY, Vec3::new(DASH_FACE - 0.001, dy, dz)));
+    // The cover glass, a millimetre thick, just clear of the needle's cap
+    // and over the bezel.
+    let glass = disc(tr + 0.003, 0.001, 48).transformed(Quat::IDENTITY, centre + Vec3::new(-0.0105, 0.0, 0.0));
     // Bezel round the dial; the steering column from the boss to the dash.
     let mut trim = ring(tr + 0.003, 0.0035, 48, 10).transformed(Quat::IDENTITY, centre + Vec3::new(-face_t, 0.0, 0.0));
     let axis = wheel_mount().rotate(Vec3::X);
@@ -311,7 +369,7 @@ pub fn parts(rev_limit: f64) -> Parts {
     let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false)
         .transformed(z_to(-Vec3::X), Vec3::ZERO);
 
-    Parts { rim, spokes, marker, panel, dial, trim, needle, lens, segment: cuboid(Vec3::new(1.0, 1.0, 1.0)) }
+    Parts { rim, spokes, marker, panel, dial, glass, trim, needle, lens, segment: cuboid(Vec3::new(1.0, 1.0, 1.0)) }
 }
 
 // ----------------------------------------------------------- on the GPU
@@ -323,6 +381,7 @@ pub struct CockpitMeshes {
     marker: MeshId,
     panel: MeshId,
     dial: MeshId,
+    glass: MeshId,
     trim: MeshId,
     needle: MeshId,
     lens: MeshId,
@@ -339,6 +398,7 @@ impl CockpitMeshes {
             marker: renderer.add_mesh(&p.marker)?,
             panel: renderer.add_mesh(&p.panel)?,
             dial: renderer.add_mesh(&p.dial)?,
+            glass: renderer.add_mesh(&p.glass)?,
             trim: renderer.add_mesh(&p.trim)?,
             needle: renderer.add_mesh(&p.needle)?,
             lens: renderer.add_mesh(&p.lens)?,
@@ -382,6 +442,7 @@ impl CockpitMeshes {
             inst.scale = size;
             out.push(inst);
         }
+        out.push(fixed(self.glass, GAUGE_GLASS));
     }
 }
 

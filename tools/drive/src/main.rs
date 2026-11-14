@@ -55,6 +55,9 @@
 //!          --no-ao       no ambient occlusion, overrides [display]
 //!          --no-auto-exposure   the fixed midday exposure instead of one
 //!                        that follows the light, overrides [display]
+//!          --head-movement   the driver's eye moves and tilts a little with
+//!                        the g-forces (a damped neck, head.rs): [display]
+//!                        head_movement, off by default
 //!          --date D      the day, MM-DD or YYYY-MM-DD, and
 //!          --time HH:MM  the local time at the track: the sun is where it
 //!                        is then, seen from the track's place in the
@@ -219,11 +222,15 @@ mod laps;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod replay;
 #[cfg(windows)]
+mod arms;
+#[cfg(windows)]
 mod car_model;
 #[cfg(windows)]
 mod cockpit;
 #[cfg(windows)]
 mod effects;
+#[cfg(windows)]
+mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod field;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -259,6 +266,7 @@ mod app {
     use crate::field;
     use crate::quality::{Budget, Check, Preset, Quality};
     use crate::cockpit::CockpitMeshes;
+    use crate::head::{Head, HeadPose};
     use crate::effects::WheelEffects;
     use crate::scene::{self, CarShape, Snapshot};
     use crate::scenery::{SceneryMeshes, StartLights};
@@ -437,6 +445,9 @@ mod app {
         ambient_occlusion: Option<bool>,
         /// Exposure follows the light (low sun, cloud shadows); off: fixed.
         auto_exposure: bool,
+        /// The driver's head moves a little with the g-forces (`head.rs`):
+        /// off by default.
+        head_movement: bool,
         triple_screen: TripleScreenConfig,
         sky: SkyConfig,
     }
@@ -450,6 +461,7 @@ mod app {
                 shadows: None,
                 ambient_occlusion: None,
                 auto_exposure: true,
+                head_movement: false,
                 triple_screen: TripleScreenConfig::default(),
                 sky: SkyConfig::default(),
             }
@@ -626,6 +638,11 @@ mod app {
         bezel_mm: f64,
         distance_mm: f64,
         side_angle_deg: f64,
+        /// The eye's height above the screens' centres: monitors set lower
+        /// than the eye show the dash and the steering wheel's top on the
+        /// centre screen (at 0 the rev counter is half off its bottom and
+        /// the rim below it). Measure on the rig.
+        eye_height_mm: f64,
         span_all_monitors: bool,
     }
 
@@ -637,6 +654,7 @@ mod app {
                 bezel_mm: 18.0,
                 distance_mm: 650.0,
                 side_angle_deg: 60.0,
+                eye_height_mm: 80.0,
                 span_all_monitors: false,
             }
         }
@@ -647,15 +665,20 @@ mod app {
             let ok = self.screen_width_mm > 0.0
                 && self.bezel_mm >= 0.0
                 && self.distance_mm > 0.0
-                && (0.0..90.0).contains(&self.side_angle_deg);
+                && (0.0..90.0).contains(&self.side_angle_deg)
+                && self.eye_height_mm.abs() < self.distance_mm;
             if !ok {
-                return Err(format!("[display.triple_screen]: widths and distance must be positive, side_angle_deg in 0..90: {self:?}").into());
+                return Err(format!(
+                    "[display.triple_screen]: widths and distance must be positive, side_angle_deg in 0..90, eye_height_mm within the distance: {self:?}"
+                )
+                .into());
             }
             Ok(TripleScreen {
                 screen_width: self.screen_width_mm / 1000.0,
                 bezel: self.bezel_mm / 1000.0,
                 distance: self.distance_mm / 1000.0,
                 side_angle: self.side_angle_deg.to_radians(),
+                eye_height: self.eye_height_mm / 1000.0,
             })
         }
     }
@@ -672,6 +695,7 @@ mod app {
         no_shadows: bool,
         no_ao: bool,
         no_auto_exposure: bool,
+        head_movement: bool,
         /// Date and local time, or the sun's elevation and bearing [deg]
         /// by hand; cloud cover, visibility [km].
         date: Option<String>,
@@ -748,10 +772,11 @@ mod app {
 
     impl ShotView {
         /// `sun`: unit vector towards the sun.
-        fn camera(&self, shape: &CarShape, s: &Snapshot, fov: f64, sun: Vec3) -> Option<apex_render::Camera> {
+        /// `head`: the head's motion, for the driver's eye.
+        fn camera(&self, shape: &CarShape, s: &Snapshot, fov: f64, sun: Vec3, head: HeadPose) -> Option<apex_render::Camera> {
             match *self {
                 ShotView::Live => None,
-                ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov)),
+                ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov, head)),
                 ShotView::Fixed(c) => Some(c),
                 ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
                 ShotView::SunOrbit { bearing, distance, height, target } => {
@@ -762,7 +787,7 @@ mod app {
                 // Resolved by the render loop, which has the scenery.
                 ShotView::Scenery(_) => None,
                 ShotView::Mirror(zoom) => {
-                    let eye = shape.cockpit_camera(s, fov).position;
+                    let eye = shape.cockpit_camera(s, fov, head).position;
                     let (face, ..) = crate::car_model::mirror_frame(1.0);
                     let look = s.pose().transform_point(face - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
                     let heading = look.y.atan2(look.x);
@@ -810,6 +835,7 @@ mod app {
                 d.ambient_occlusion = Some(false);
             }
             d.auto_exposure &= !self.no_auto_exposure;
+            d.head_movement |= self.head_movement;
             if let Some(date) = &self.date {
                 d.sky.date = date.clone();
             }
@@ -955,6 +981,7 @@ mod app {
                 "--no-shadows" => display.no_shadows = true,
                 "--no-ao" => display.no_ao = true,
                 "--no-auto-exposure" => display.no_auto_exposure = true,
+                "--head-movement" => display.head_movement = true,
                 "--sun" => {
                     let v = it.next().ok_or("--sun needs ELEVATION,BEARING in degrees")?;
                     let (e, b) = v.split_once(',').ok_or("--sun needs ELEVATION,BEARING, e.g. 20,270")?;
@@ -2693,9 +2720,11 @@ mod app {
             if renderer.auto_exposure().is_some() { "on" } else { "off" },
             match &triple {
                 Some(t) => format!(
-                    "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9)",
+                    "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9, {:.0} deg up to {:.0} deg down)",
                     t.horizontal_fov(16.0 / 9.0).to_degrees(),
-                    2.0 * (0.5 * t.screen_width / (16.0 / 9.0) / t.distance).atan().to_degrees()
+                    2.0 * (0.5 * t.screen_width / (16.0 / 9.0) / t.distance).atan().to_degrees(),
+                    ((0.5 * t.screen_width / (16.0 / 9.0) - t.eye_height) / t.distance).atan().to_degrees(),
+                    ((0.5 * t.screen_width / (16.0 / 9.0) + t.eye_height) / t.distance).atan().to_degrees()
                 ),
                 None => format!("single screen, {:.0} deg vertical FOV", cfg.vertical_fov_deg),
             }
@@ -2769,7 +2798,9 @@ mod app {
         let shape = CarShape::new(&venue.def);
         let model = CarModel::new(&venue.def);
         let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]]);
-        let car = CarMeshes::new(&mut renderer, model)?;
+        let mut car = CarMeshes::new(&mut renderer, model)?;
+        // Rain lights on in the wet.
+        car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
         let mut meshes = Vec::new();
         // The field round the robot (preview and bench, on a track).
@@ -2790,6 +2821,7 @@ mod app {
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let mut chase_from = preview_seconds.map(|s| 0.5 * s);
+        let mut head = Head::new(display.head_movement);
         let start = Instant::now();
         let mut overlay = Overlay::new();
         let mut taken = vec![false; shots.len()];
@@ -2867,7 +2899,8 @@ mod app {
             if let Some(t) = last_frame.replace(now) {
                 shutter += 0.1 * ((now - t).as_secs_f64().clamp(1.0 / 480.0, 1.0 / 30.0) - shutter);
             }
-            let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov) };
+            let head_pose = head.update(&snap);
+            let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov, head_pose) };
             meshes.clear();
             if let Some(t) = &test_scene {
                 meshes.extend(t.instances(start.elapsed().as_secs_f64()));
@@ -2877,9 +2910,9 @@ mod app {
                 let lights = if preview_seconds.is_some() { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
                 sc.light_instances(*lamp, lights, &mut meshes);
             }
+            let car_from = meshes.len();
             car.instances(&snap, shutter, &mut meshes);
             let mirrors = car.mirrors(&snap);
-            let cockpit_from = meshes.len();
             cockpit.instances(&snap, &mut meshes);
             let (w, h) = renderer.size();
             // Triple screens: each third of the window is one monitor.
@@ -2908,7 +2941,7 @@ mod app {
                 taken[i] = true;
             }
             // A shot from a fixed camera: this one frame is drawn from it.
-            if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun())) {
+            if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun(), head_pose)) {
                 camera = c;
             }
             if let Some(&Shot { view: ShotView::Scenery(name), .. }) = pending_shot
@@ -2916,11 +2949,14 @@ mod app {
             {
                 camera = *c;
             }
-            // A posed cockpit shot: this one frame's steering wheel is set
-            // to the shot's angle (the rest of the car as it is).
+            // A posed cockpit shot: this one frame's steering wheel (and the
+            // driver's hands on it) is set to the shot's angle (the rest of
+            // the car as it is).
             if let Some(&Shot { view: ShotView::CockpitPosed(angle), .. }) = pending_shot {
-                meshes.truncate(cockpit_from);
-                cockpit.instances(&Snapshot { steering_wheel_angle: angle, ..snap }, &mut meshes);
+                meshes.truncate(car_from);
+                let posed = Snapshot { steering_wheel_angle: angle, ..snap };
+                car.instances(&posed, shutter, &mut meshes);
+                cockpit.instances(&posed, &mut meshes);
             }
             // The other cars, each at the level of detail its distance from
             // this frame's camera calls for (the view's pixels per radian:

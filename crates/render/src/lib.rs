@@ -142,6 +142,15 @@ pub enum Detail {
     /// `detail_params[0]`, by the vertex uv (0..1 left to right and bottom
     /// to top as the driver sees the glass).
     Mirror,
+    /// Carbon fibre: a 2x2 twill weave of tows in the vertex uv [m] (any
+    /// flat mapping of the surface), each tow's sheen turned across its
+    /// fibres, under the material's clearcoat; it fades to the weave's
+    /// average where a tow is under a couple of pixels.
+    Carbon,
+    /// Clear glass (a gauge's cover): only its reflection shows, as much as
+    /// Fresnel gives (4 % square on), blended over what is behind it after
+    /// the opaque scene; it casts no shadow. Dynamic meshes only.
+    Glass,
 }
 
 impl Material {
@@ -179,6 +188,17 @@ impl Material {
     /// [`Detail::Spokes`]).
     pub const fn spokes(self, swept: f32, count: u32, half_width: f32) -> Self {
         Self { detail: Detail::Spokes, detail_params: [swept, count as f32, half_width], ..self }
+    }
+
+    /// Carbon fibre of `base_color` (the resin-soaked fibres' albedo) and
+    /// `roughness` under a clearcoat (see [`Detail::Carbon`]).
+    pub const fn carbon(base_color: [f32; 3], roughness: f32) -> Self {
+        Self { clearcoat: 1.0, detail: Detail::Carbon, ..Self::glossy(base_color, roughness) }
+    }
+
+    /// Clear glass of `roughness` (see [`Detail::Glass`]).
+    pub const fn glass(roughness: f32) -> Self {
+        Self { detail: Detail::Glass, ..Self::glossy([1.0; 3], roughness) }
     }
 
     /// Glass showing mirror image `index` (see [`Detail::Mirror`]).
@@ -385,6 +405,10 @@ pub struct TripleScreen {
     /// Angle of each side screen to the centre screen's plane: 0 = flat
     /// (all three in one plane), larger = wrapped around the driver [rad].
     pub side_angle: f64,
+    /// Height of the eye above the screens' centres [m]. Monitors set lower
+    /// than the eye show more of what is below the line of sight (the
+    /// dash and the steering wheel) and less sky; 0 = centred on it.
+    pub eye_height: f64,
 }
 
 impl TripleScreen {
@@ -393,7 +417,7 @@ impl TripleScreen {
     pub fn screens(&self, aspect: f64) -> [ScreenRect; 3] {
         let hw = 0.5 * self.screen_width;
         let centre = ScreenRect {
-            center: Vec3::new(self.distance, 0.0, 0.0),
+            center: Vec3::new(self.distance, 0.0, -self.eye_height),
             right: -Vec3::Y,
             up: Vec3::Z,
             half_width: hw,
@@ -407,8 +431,8 @@ impl TripleScreen {
         let along = 0.5 * self.bezel + hw;
         let right_dir = Vec3::new(-s, -c, 0.0);
         let left_dir = Vec3::new(-s, c, 0.0);
-        let right = ScreenRect { center: Vec3::new(self.distance, -hinge, 0.0) + right_dir * along, right: right_dir, ..centre };
-        let left = ScreenRect { center: Vec3::new(self.distance, hinge, 0.0) + left_dir * along, right: -left_dir, ..centre };
+        let right = ScreenRect { center: Vec3::new(self.distance, -hinge, -self.eye_height) + right_dir * along, right: right_dir, ..centre };
+        let left = ScreenRect { center: Vec3::new(self.distance, hinge, -self.eye_height) + left_dir * along, right: -left_dir, ..centre };
         [left, centre, right]
     }
 
@@ -756,7 +780,7 @@ mod tests {
             size: Vec3::new(2.0, 1.0, 1.5),
             color: [1.0; 3],
         };
-        let side = TripleScreen { screen_width: 0.6, bezel: 0.02, distance: 0.7, side_angle: 1.0 }.screens(16.0 / 9.0)[2];
+        let side = TripleScreen { screen_width: 0.6, bezel: 0.02, distance: 0.7, side_angle: 1.0, eye_height: 0.0 }.screens(16.0 / 9.0)[2];
         let mut checked = (0, 0);
         for (eye, yaw, pitch) in [
             (Vec3::ZERO, -0.1, 0.0),
@@ -826,7 +850,28 @@ mod tests {
     fn rig() -> TripleScreen {
         // 27 in 16:9 monitors (0.598 m lit width), 18 mm gap, 0.65 m away,
         // side screens turned in 60 deg.
-        TripleScreen { screen_width: 0.598, bezel: 0.018, distance: 0.65, side_angle: 60f64.to_radians() }
+        TripleScreen { screen_width: 0.598, bezel: 0.018, distance: 0.65, side_angle: 60f64.to_radians(), eye_height: 0.0 }
+    }
+
+    /// Screens set below the eye: the line of sight meets them above their
+    /// centres, by the eye's height over the distance, and they show that
+    /// much further down; their width and wrap are unchanged.
+    #[test]
+    fn screens_below_the_eye_look_further_down() {
+        let aspect = 16.0 / 9.0;
+        let low = TripleScreen { eye_height: 0.08, ..rig() };
+        let [l0, c0, r0] = rig().screens(aspect);
+        let [l, c, r] = low.screens(aspect);
+        let ahead = Vec3::new(50.0, 0.0, 0.0);
+        let (_, y) = c.ndc(ahead).unwrap();
+        assert!((y - 0.08 / c.half_height).abs() < 1e-3, "{y}");
+        // The bottom edge of the centre screen, seen from the eye.
+        let down = |s: &ScreenRect| ((s.center.z - s.half_height) / s.center.x).atan().to_degrees();
+        assert!((down(&c0) + 14.5).abs() < 0.1 && (down(&c) + 20.9).abs() < 0.1, "{} {}", down(&c0), down(&c));
+        for (a, b) in [(l0, l), (r0, r)] {
+            assert!((a.center - b.center - Vec3::new(0.0, 0.0, 0.08)).length() < 1e-12 && a.right == b.right);
+        }
+        assert!((low.horizontal_fov(aspect) - rig().horizontal_fov(aspect)).abs() < 1e-12);
     }
 
     #[test]

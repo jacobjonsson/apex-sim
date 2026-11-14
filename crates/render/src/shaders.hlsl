@@ -131,6 +131,8 @@ static const uint DETAIL_FOLIAGE = 6;
 static const uint DETAIL_FENCE = 7;
 static const uint DETAIL_SPOKES = 8;
 static const uint DETAIL_MIRROR = 9;
+static const uint DETAIL_CARBON = 10;
+static const uint DETAIL_GLASS = 11;
 // Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
 static const float MAX_MIRRORS = 3.0;
 static const float MIRROR_REFLECTANCE = 0.85;
@@ -976,11 +978,53 @@ float4 shade_mirror(float2 uv)
     return float4(min(m.rgb * MIRROR_REFLECTANCE, MAX_RADIANCE), min(m.a, 0.0));
 }
 
+// Carbon fibre: a 2x2 twill of tows CARBON_TOW wide in the vertex uv [m],
+// each going over two and under two, a step further along each row. A tow
+// is rounded across its fibres, so its sheen turns across it (the shading
+// normal tilts that way, in the uv's frame on the surface) and the warp
+// and weft catch the light differently; where a tow dips under its
+// neighbours it is shaded a little. All of it under the clearcoat, and
+// faded to the weave's average once a tow is under a couple of pixels.
+static const float CARBON_TOW = 0.003;
+
+float4 shade_carbon(float3 col, float roughness, float clearcoat, float2 uv, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    float2 t = uv / CARBON_TOW;
+    float2 cell = floor(t);
+    float2 f = t - cell;
+    float k = cell.x + cell.y;
+    k -= 4.0 * floor(k / 4.0);
+    bool warp = k < 2.0;
+    float2 fw = fwidth(t);
+    float weave = 1.0 - smoothstep(0.25, 0.6, max(fw.x, fw.y));
+    float across = (warp ? f.y : f.x) * 2.0 - 1.0;
+    float along = warp ? f.x : f.y;
+    // The uv's directions on the surface (cotangent frame).
+    float3 dp1 = ddx(wpos);
+    float3 dp2 = ddy(wpos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, ng);
+    float3 dp1perp = cross(ng, dp1);
+    float3 tu = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 tv = dp2perp * duv1.y + dp1perp * duv2.y;
+    float s = rsqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-30));
+    float3 side = (warp ? tv : tu) * s;
+    float3 ns = normalize(ng + side * (0.5 * across * weave));
+    float dip = smoothstep(0.0, 0.2, along) * smoothstep(0.0, 0.2, 1.0 - along);
+    float3 albedo = col * lerp(1.0, (warp ? 1.2 : 0.8) * lerp(0.65, 1.0, dip), weave);
+    float occlusion = lerp(1.0, lerp(0.7, 1.0, dip), weave);
+    return shade_detailed(albedo, roughness, 0.0, clearcoat, float3(0.0, 0.0, 0.0), wpos, ng, ns, occlusion);
+}
+
 float4 ps_lit(PSIn i) : SV_Target
 {
     uint kind = (uint)(surface.x + 0.5);
     if (kind == DETAIL_MIRROR)
         return shade_mirror(i.uv);
+    if (kind == DETAIL_CARBON)
+        return shade_carbon(base.rgb * i.col, base.w, normal_scale.w, i.uv, i.wpos, i.nrm);
     if (kind == DETAIL_FOLIAGE)
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm);
     if (kind != DETAIL_NONE)
@@ -1252,8 +1296,33 @@ float spoke_coverage(float angle, float radius, float count, float half_width, f
 // coordinates [m]) shaded like the rim, as opaque as the spokes cover each
 // point over the frame. The sweep is at least the angle a pixel spans, so
 // slow spokes stay anti-aliased.
+// Clear glass: what it reflects of the sky and the sun, as much as Fresnel
+// says (4 % square on, all of it grazing), over what is behind it. Blended
+// as colour * alpha + behind * (1 - alpha), so alpha is the reflectance
+// and the sun's glint goes in over it.
+float4 shade_glass(float roughness, float3 wpos, float3 nrm)
+{
+    float3 v = -wpos / max(length(wpos), 1e-6);
+    float3 n = normalize(nrm);
+    if (dot(n, v) < 0.0)
+        n = -n;
+    float ndv = max(dot(n, v), 1e-4);
+    float f = fresnel(float3(0.04, 0.04, 0.04), ndv).x;
+    float3 sky = sky_specular(reflect(-v, n), roughness);
+    float3 l = sun_dir.xyz;
+    float3 h = normalize(l + v);
+    float ndl = saturate(dot(n, l));
+    float a = max(roughness, 0.03);
+    a *= a;
+    float glint = ggx_d(saturate(dot(n, h)), a) * smith_v(ndv, ndl, a) * fresnel(float3(0.04, 0.04, 0.04), saturate(dot(v, h))).x * ndl;
+    float3 sun = glint * sun_light.rgb * sun_visibility(wpos, n) * cloud_shadow(wpos);
+    return float4(min(sky + sun / f, MAX_RADIANCE), f);
+}
+
 float4 ps_spokes(PSIn i) : SV_Target
 {
+    if ((uint)(surface.x + 0.5) == DETAIL_GLASS)
+        return shade_glass(base.w, i.wpos, i.nrm);
     float radius = length(i.uv);
     float angle = atan2(i.uv.x, i.uv.y);
     float footprint = radius > 1e-4 ? length(fwidth(i.uv)) / radius : 0.0;

@@ -5,6 +5,7 @@
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, Detail, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
+use crate::head::HeadPose;
 use crate::hud::HudData;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
 use std::f64::consts::TAU;
@@ -44,6 +45,10 @@ pub struct Snapshot {
     pub orientation: Quat,
     /// The CG's velocity, world frame [m/s].
     pub velocity: Vec3,
+    /// Specific force the driver feels, body frame [m/s^2] (1 g up at
+    /// rest), smoothed over [`ACCELERATION_SMOOTHING`]: what moves the
+    /// head (`head.rs`).
+    pub acceleration: Vec3,
     /// FL, FR, RL, RR.
     pub wheels: [WheelState; 4],
     /// Simulated time of this state [s] (the spin angles integrate over it).
@@ -62,6 +67,9 @@ pub struct Snapshot {
     pub input_stamp: u64,
 }
 
+/// Time constant of [`Snapshot::acceleration`]'s smoothing [s].
+pub const ACCELERATION_SMOOTHING: f64 = 0.01;
+
 impl Snapshot {
     /// The car's state at simulated time `time`, steered by `controls`;
     /// the wheels' spin angles
@@ -75,6 +83,13 @@ impl Snapshot {
         let dt = time - prev.time;
         let dt = if (0.0..=0.1).contains(&dt) { dt } else { 0.0 };
         let spin = car.orientation.rotate(car.angular_velocity);
+        // The physics' specific force rings with the tires and springs from
+        // step to step; a short low-pass keeps the motion and drops that.
+        let acceleration = if dt > 0.0 && prev.acceleration != Vec3::ZERO {
+            prev.acceleration + (out.acceleration - prev.acceleration) * (1.0 - (-dt / ACCELERATION_SMOOTHING).exp())
+        } else {
+            out.acceleration
+        };
         let wheels = std::array::from_fn(|i| {
             let c = &out.corners[i];
             let v = car.velocity + spin.cross(c.contact - car.position);
@@ -96,6 +111,7 @@ impl Snapshot {
             position: car.position,
             orientation: car.orientation,
             velocity: car.velocity,
+            acceleration,
             wheels,
             time,
             steering_wheel_angle: controls.steering_wheel_angle,
@@ -246,11 +262,12 @@ impl CarShape {
     }
 
     /// Driver's eye (`cockpit::EYE`): just behind the CG, 0.85 m above the
-    /// ground, looking along the car.
-    pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
+    /// ground, looking along the car; moved and tilted by `head` (the
+    /// head's motion, `head.rs`; [`HeadPose::default`]: none).
+    pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64, head: HeadPose) -> Camera {
         Camera {
-            position: s.pose().transform_point(crate::cockpit::EYE - Vec3::new(0.0, 0.0, self.cg_height)),
-            orientation: s.orientation,
+            position: s.pose().transform_point(crate::cockpit::EYE + head.offset - Vec3::new(0.0, 0.0, self.cg_height)),
+            orientation: s.orientation * head.tilt,
             vertical_fov,
         }
     }
