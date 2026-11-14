@@ -86,8 +86,9 @@ const HEIGHT_SIGMA: f64 = 3.0;
 const BANK_SIGMA: f64 = 8.0;
 /// One knot every this many stations.
 const KNOT_EVERY: usize = 4;
-/// Ground fades to z = 0 over this distance inside its border [m].
-const FADE: f64 = 150.0;
+/// Ground fades to z = 0 over this distance inside its border [m]: the
+/// track crate's, whose far land (`apex_track::horizon`) covers that rim.
+const FADE: f64 = apex_track::HEIGHTMAP_FADE;
 /// Heightmap resolution [m per stored unit].
 pub const HEIGHT_SCALE: f64 = 0.01;
 

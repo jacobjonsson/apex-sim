@@ -163,6 +163,17 @@ pub enum Detail {
     /// boss, a hub, a wheel's rim: rings on its faces, a highlight across
     /// them).
     Turned,
+    /// Leaf cards round a tree's crown: each card is four vertices with
+    /// the same `position` (the card's centre), `uv` its corner in the
+    /// card's plane [m] (turned as the card should be), `normal` the
+    /// crown's outward normal there (how it is lit) and `color` the
+    /// leaves'. The card is turned to face the eye (the sun, in the shadow
+    /// map) and cut to a pattern of leaves in clumps, each sample of the
+    /// pixel covered or not (the sky shows between the leaves; with MSAA
+    /// the edges are smooth). `detail_params` = [how densely the leaves
+    /// fill the card, 0..1; the pattern, 0 broad leaves or 1 needles; a
+    /// leaf's length [m]]. Static meshes only.
+    Leaves,
 }
 
 /// Which of the mesh's own axes brushed metal's grain runs along, or
@@ -245,6 +256,12 @@ impl Material {
     /// Glass showing mirror image `index` (see [`Detail::Mirror`]).
     pub const fn mirror(index: u32) -> Self {
         Self { detail: Detail::Mirror, detail_params: [index as f32, 0.0, 0.0], ..Self::glossy([1.0; 3], 0.05) }
+    }
+
+    /// Leaf cards (see [`Detail::Leaves`]): leaves filling `density` of a
+    /// card, needles or broad leaves, each `leaf` [m] long.
+    pub const fn leaves(density: f32, needles: bool, leaf: f32) -> Self {
+        Self { detail: Detail::Leaves, detail_params: [density, if needles { 1.0 } else { 0.0 }, leaf], ..Self::glossy([1.0; 3], 0.9) }
     }
 }
 

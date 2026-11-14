@@ -137,6 +137,7 @@ static const uint DETAIL_CARBON = 10;
 static const uint DETAIL_GLASS = 11;
 static const uint DETAIL_BRUSHED = 12;
 static const uint DETAIL_TURNED = 13;
+static const uint DETAIL_LEAVES = 14;
 // Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
 static const float MAX_MIRRORS = 3.0;
 static const float MIRROR_REFLECTANCE = 0.85;
@@ -945,6 +946,21 @@ float noise3(float3 p)
     return lerp(lerp(a, b, f.y), lerp(c, d, f.y), f.z);
 }
 
+// The sun shining through leaves of `albedo` on a crown's far side (outward
+// normal ng), strongest looking towards the sun, as the eye sees it.
+float3 sun_through_leaves(float3 albedo, float3 wpos, float3 ng)
+{
+    float3 l = sun_dir.xyz;
+    float back = -dot(ng, l);
+    // The sunward half (none comes through) skips the cloud and the haze.
+    [branch] if (back <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float3 v = -wpos / max(length(wpos), 1e-6);
+    float through = back * (0.35 + 0.65 * pow(saturate(dot(-v, l)), 3.0)) * cloud_shadow(wpos);
+    float3 t = exp(-optical_depth(length(wpos), wpos.z));
+    return albedo * sun_light.rgb * (0.12 / PI) * through * t;
+}
+
 // Leaves: the colour varied in clumps (half a metre) and leaf by leaf, the
 // normal roughened by the same noise, and the sun shining through the
 // crown's far side (strongest looking towards the sun).
@@ -953,18 +969,22 @@ float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm)
     float3 ng = normalize(nrm);
     float3 p = wpos + float3(camera.xy, camera.z);
     float fade = saturate(1.0 - length(wpos) / 400.0);
-    float clump = noise3(p * 2.0);
-    float leaf = noise3(p * 8.0 + 31.0);
-    float n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
+    // Past 400 m the noise has faded out: the far trees, woods and
+    // hedgerows skip it (APE-101).
+    float clump = 0.5;
+    float n = 0.5;
+    float3 ns = ng;
+    [branch] if (fade > 0.0)
+    {
+        clump = noise3(p * 2.0);
+        float leaf = noise3(p * 8.0 + 31.0);
+        n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
+        float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
+        ns = normalize(ng + bump * 0.9 * fade);
+    }
     float3 albedo = col * lerp(0.6, 1.35, n);
-    float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
-    float3 ns = normalize(ng + bump * 0.9 * fade);
     float4 c = shade_detailed(albedo, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng, ns, lerp(0.75, 1.0, clump));
-    float3 l = sun_dir.xyz;
-    float3 v = -wpos / max(length(wpos), 1e-6);
-    float through = saturate(-dot(ng, l)) * (0.35 + 0.65 * pow(saturate(dot(-v, l)), 3.0)) * cloud_shadow(wpos);
-    float3 t = exp(-optical_depth(length(wpos), wpos.z));
-    c.rgb += albedo * sun_light.rgb * (0.12 / PI) * through * t;
+    c.rgb += sun_through_leaves(albedo, wpos, ng);
     return c;
 }
 
@@ -999,6 +1019,188 @@ float4 ps_fence(PSIn i) : SV_Target
     alpha = 1.0 - pow(1.0 - saturate(alpha), 1.0 / max(ndv, 0.12));
     float4 c = shade(base.rgb * i.col, base.w, emissive.w, 0.0, float3(0.0, 0.0, 0.0), i.wpos, n);
     return float4(c.rgb, saturate(alpha));
+}
+
+// ---------------------------------------------------------------------------
+// Leaf cards (`Detail::Leaves`, see lib.rs): a card's four vertices share
+// its centre, their uv its corners in its own plane [m]. The vertex shader
+// stands the card up facing the eye (the sun, for the shadow map); the pixel
+// shader cuts it to leaves in clumps and covers as many of the pixel's
+// samples as the leaves cover of the pixel, so the sky shows between them
+// and, with MSAA, their edges are smooth.
+
+struct PSLeafIn
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float3 nrm : TEXCOORD1;
+    float3 col : TEXCOORD2;
+    float2 uv : TEXCOORD3;   // on the card [m], 0 at its centre
+    float2 card : TEXCOORD4; // x: the card's half size [m], y: its seed, 0..1
+};
+
+// A card's vertex: its camera-relative `centre`, the corner `uv` laid in the
+// plane facing unit `toward`, kept upright (uv's y up the plane).
+PSLeafIn leaf_vertex(VSColoredIn i, float3 centre, float3 toward)
+{
+    float3 side = cross(float3(0.0, 0.0, 1.0), toward);
+    float l = length(side);
+    side = l > 1e-3 ? side / l : float3(1.0, 0.0, 0.0);
+    float3 up = cross(toward, side);
+    PSLeafIn o;
+    o.wpos = centre + side * i.uv.x + up * i.uv.y;
+    o.pos = mul(view_proj, float4(o.wpos, 1.0));
+    o.nrm = mul((float3x3)world, i.nrm);
+    o.col = i.col;
+    o.uv = i.uv;
+    // The corners are (+-s, +-s) turned, so |uv| = s sqrt 2; the seed from
+    // the centre, which the four share.
+    uint3 p = asuint(i.pos);
+    o.card = float2(length(i.uv) * 0.70710678, (pcg(p.x ^ pcg(p.y ^ pcg(p.z))) >> 8) * (1.0 / 16777216.0));
+    return o;
+}
+
+PSLeafIn vs_leaves(VSColoredIn i)
+{
+    float3 c = mul(world, float4(i.pos, 1.0)).xyz;
+    return leaf_vertex(i, c, -c / max(length(c), 1e-3));
+}
+
+// In the sun's shadow map a card faces the sun and lies 1.5 times its half
+// size further from it than its centre: the card as the eye sees it (turned
+// another way, through the same centre) is then never shadowed by itself,
+// only by the leaves and the crown nearer the sun.
+PSLeafIn vs_leaves_shadow(VSColoredIn i)
+{
+    float3 c = mul(world, float4(i.pos, 1.0)).xyz;
+    float s = length(i.uv) * 0.70710678;
+    return leaf_vertex(i, c - sun_dir.xyz * (1.5 * s), sun_dir.xyz);
+}
+
+// Smooth 2D value noise, 0..1.
+float noise2(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    uint2 c = uint2(int2(i) + 32768);
+    float a = hash2(c).x;
+    float b = hash2(c + uint2(1, 0)).x;
+    float d = hash2(c + uint2(0, 1)).x;
+    float e = hash2(c + uint2(1, 1)).x;
+    return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+}
+
+// How much of a card the leaves fill at `q` (card coordinates over its half
+// size, -1.4 .. 1.4), 0..1: dense in the middle, thinning to nothing past
+// its edge, broken into clumps by noise (the card's outline is never seen).
+float leaf_fill(float2 q, float seed, float density)
+{
+    return saturate(density * (1.4 - 0.85 * dot(q, q)) + 0.9 * (noise2(q * 1.8 + seed * 61.0) - 0.5));
+}
+
+// The leaves on a card at `uv` [m] (half size `s` [m], `seed` 0..1): how
+// much of the pixel they cover, 0..1, and in `leaf` the hash of the leaf
+// there (its shade and tilt). One leaf per cell of a grid a leaf's length
+// apart, jittered and turned, there or not as the clump is dense at its
+// centre. Up close each leaf is cut with an anti-aliased edge; once a leaf
+// is under a pixel or so, the clump's mean cover takes over (leaves too
+// fine to draw would only sparkle).
+float leaf_cover(float2 uv, float s, float seed, out float2 leaf)
+{
+    float density = surface.y;
+    bool needles = surface.z > 0.5;
+    float size = max(surface.w, 0.02);
+    float2 shift = seed * 131.0;
+    float2 p = uv / size + shift;
+    float fw = max(length(fwidth(p)), 1e-4);
+    float far_weight = smoothstep(0.5, 1.6, fw);
+    float fill = leaf_fill(uv / s, seed, density);
+    leaf = hash2(uint2(int2(floor(p)) + 65536));
+    // The mean: a present leaf covers about half its cell, and leaves
+    // overlap in depth more than this card shows.
+    float mean = saturate(fill * 0.8);
+    float sharp = 0.0;
+    [branch] if (far_weight < 1.0)
+    {
+        float2 radii_base = needles ? float2(0.66, 0.2) : float2(0.62, 0.36);
+        float2 first = floor(p - 0.5);
+        float d = 1e3;
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float2 cell = first + float2(k & 1, k >> 1);
+            uint2 ci = uint2(int2(cell) + 65536);
+            float2 h = hash2(ci);
+            float2 g = hash2(ci ^ 0x5bd1e995u);
+            float2 centre = cell + 0.25 + 0.5 * h;
+            if (g.x > leaf_fill((centre - shift) * size / s, seed, density))
+                continue;
+            // Needles hang either way of level; leaves face every way.
+            float a = needles ? (g.y - 0.5) * 1.4 + (h.x > 0.5 ? 0.0 : PI) : g.y * 2.0 * PI;
+            float2 r = p - centre;
+            float ca = cos(a);
+            float sa = sin(a);
+            r = float2(ca * r.x + sa * r.y, -sa * r.x + ca * r.y);
+            float2 radii = radii_base * (0.8 + 0.4 * h.x);
+            // A pointed ellipse: narrower towards its tips.
+            radii.y *= 1.0 - 0.5 * saturate(abs(r.x) / radii.x);
+            float e = (length(r / radii) - 1.0) * radii.y;
+            if (e < d)
+            {
+                d = e;
+                leaf = g;
+            }
+        }
+        sharp = saturate(0.5 - d / fw);
+    }
+    return lerp(sharp, mean, far_weight);
+}
+
+// The pixel's samples a surface covering `cover` (0..1) of it fills: that
+// share of them, rounded with a dither and turned from pixel to pixel, so a
+// half-covered edge is a fine even screen rather than a pattern. Alpha to
+// coverage by hand: the target's alpha holds the sky light's share.
+uint coverage_mask(float cover, float2 pixel)
+{
+    float dither = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    uint n = (uint)min(floor(cover * MSAA_SAMPLES + dither), (float)MSAA_SAMPLES);
+    uint all_samples = (1u << MSAA_SAMPLES) - 1u;
+    uint mask = (1u << n) - 1u;
+    uint turn = (uint)(frac(dither * 7.0) * MSAA_SAMPLES) % MSAA_SAMPLES;
+    return ((mask << turn) | (mask >> (MSAA_SAMPLES - turn))) & all_samples;
+}
+
+// Leaves: each its own shade, its normal tilted its own way (some catch the
+// sun, some do not), lit like the crown they belong to (the vertex normal),
+// with the sun through them on its far side.
+float4 ps_leaves(PSLeafIn i, out uint coverage : SV_Coverage) : SV_Target
+{
+    float2 leaf;
+    float cover = leaf_cover(i.uv, i.card.x, i.card.y, leaf);
+    coverage = coverage_mask(cover, i.pos.xy);
+    if (coverage == 0)
+        discard;
+    float3 ng = normalize(i.nrm);
+    float3 tilt = float3(leaf.x, leaf.y, frac(leaf.x * 7.31 + leaf.y * 3.17)) - 0.5;
+    // A card faces the eye: its leaves are seen more face on than the
+    // crown's surface there (at a crown's rim they mirrored the bright sky
+    // at a grazing angle, white).
+    float3 v = -i.wpos / max(length(i.wpos), 1e-6);
+    float3 ns = normalize(ng + tilt * 0.9 + v * 0.6);
+    float3 albedo = base.rgb * i.col * lerp(0.75, 1.2, frac(leaf.x * 3.7 + leaf.y * 1.3));
+    float4 c = shade_detailed(albedo, base.w, 0.0, 0.0, float3(0.0, 0.0, 0.0), i.wpos, ng, ns, 1.0);
+    c.rgb += sun_through_leaves(albedo, i.wpos, ng);
+    return c;
+}
+
+// The shadow map: the leaves kept by a dither on their cover (the 3x3
+// filter of the lookup turns that into partial shade).
+void ps_leaves_shadow(PSLeafIn i)
+{
+    float2 leaf;
+    float cover = leaf_cover(i.uv, i.card.x, i.card.y, leaf);
+    float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
+    clip(cover - dither - 1e-3);
 }
 
 // Mirror glass: the mirror's image (drawn from the camera's reflection, so

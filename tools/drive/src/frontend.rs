@@ -19,7 +19,7 @@ use crate::menu::draw::{self, Extras, Region};
 use crate::menu::input::{self, Input, MenuButtons, WheelNav};
 use crate::menu::{Menu, Outcome, Screen, Selection};
 use crate::scene::{self, CarShape, Snapshot};
-use crate::scenery::{SceneryMeshes, StartLights};
+use crate::scenery::{SceneryMeshes, Season, StartLights};
 use crate::surface;
 use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
@@ -165,7 +165,9 @@ impl Build {
                     let maps = s.spawn(|| surface::track_maps(&track, &def));
                     let sky = s.spawn(|| PreparedSky::new(&settings));
                     let mut statics = scene::track_meshes(&track);
-                    let mut scenery = SceneryMeshes::build(&track, apex_track::Scenery::build(&track, &layout));
+                    // The sun is placed by hand, not by a date: the
+                    // trees as at midsummer.
+                    let mut scenery = SceneryMeshes::build(&track, apex_track::Scenery::build(&track, &layout), Season::default());
                     statics.append(&mut scenery.statics);
                     (maps.join(), sky.join(), statics, scenery)
                 });

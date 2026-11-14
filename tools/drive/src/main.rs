@@ -261,6 +261,7 @@ mod effects;
 mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod field;
+mod horizon;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod quality;
 #[cfg(windows)]
@@ -303,7 +304,7 @@ mod app {
     use crate::head::{Head, HeadPose};
     use crate::effects::WheelEffects;
     use crate::scene::{self, CarShape, Snapshot};
-    use crate::scenery::{SceneryMeshes, StartLights};
+    use crate::scenery::{SceneryMeshes, Season, StartLights};
     use crate::surface;
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
@@ -2328,7 +2329,8 @@ mod app {
                 if venue.track.is_some() {
                     let view = ShotView::Scenery("preview_scenery_gantry.png");
                     shots.push(Shot { at: 4.4, until: 4.4, min_steer: 0.0, path: dir.join("preview_scenery_gantry.png"), view, wheel_left: false });
-                    for (k, name) in ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png"].into_iter().enumerate() {
+                    let names = ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png", "preview_scenery_trees.png", "preview_scenery_horizon.png"];
+                    for (k, name) in names.into_iter().enumerate() {
                         let at = (0.10 + 0.02 * k as f64) * seconds;
                         shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view: ShotView::Scenery(name), wheel_left: false });
                     }
@@ -3036,7 +3038,11 @@ mod app {
                     Some(f) => apex_track::Scenery::load_file(Path::new("data"), f)?,
                     None => apex_track::scenery::SceneryFile::default(),
                 };
-                let meshes = SceneryMeshes::build(track, apex_track::Scenery::build(track, &file));
+                // The trees as they are on the sky's date (midsummer if
+                // it does not parse; the sky has said why already).
+                let season = DateTime::parse(&display.sky.date, &display.sky.time, DEFAULT_YEAR)
+                    .map_or_else(|_| Season::default(), |t| Season::new(t.month, t.day, place.location[0]));
+                let meshes = SceneryMeshes::build(track, apex_track::Scenery::build(track, &file), season);
                 renderer.add_static_meshes(&meshes.statics)?;
                 let sc = &meshes.scenery;
                 println!(
@@ -3054,6 +3060,17 @@ mod app {
                     meshes.statics.len(),
                     meshes.triangles as f64 / 1e6,
                     built.elapsed().as_secs_f64() * 1e3
+                );
+                let far = &meshes.horizon;
+                let woods = far.fields.iter().filter(|f| f.land == apex_track::horizon::Land::Wood).count();
+                println!(
+                    "far land: {} fields ({woods} woods), {} hedgerows ({} trees) out to {:.0} km; the season: day {:.0}, leaves {:.0} %",
+                    far.fields.len(),
+                    far.hedgerows.len(),
+                    far.hedgerows.iter().map(|g| g.trees.len()).sum::<usize>(),
+                    apex_track::horizon::RADIUS / 1e3,
+                    season.day,
+                    100.0 * season.leaf()
                 );
                 let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
                 Some((meshes, lamp))

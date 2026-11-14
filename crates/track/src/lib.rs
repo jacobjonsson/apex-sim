@@ -29,6 +29,7 @@
 //! (`data/tracks/library.toml`, [`TrackLibrary`]; [`Track::open`]).
 
 mod library;
+pub mod horizon;
 pub mod racing_line;
 pub mod scenery;
 mod spline;
@@ -38,7 +39,7 @@ mod timing;
 pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use racing_line::{GripLimits, RacingLine, SpeedProfile};
 pub use scenery::Scenery;
-pub use terrain::Terrain;
+pub use terrain::{HEIGHTMAP_FADE, Terrain};
 pub use timing::{
     InvalidReason, Invalidation, Lap, LapInProgress, LapTimer, LimitStatus, SECTORS, SectorSplit, TimingEvents, WheelContacts,
 };

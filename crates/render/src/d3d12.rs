@@ -491,6 +491,7 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Glass => 11.0,
         Detail::Brushed => 12.0,
         Detail::Turned => 13.0,
+        Detail::Leaves => 14.0,
     }
 }
 
@@ -632,6 +633,8 @@ struct ScenePipelines {
     ground: ID3D12PipelineState,
     /// Static and dynamic meshes.
     meshes: ID3D12PipelineState,
+    /// Leaf cards, after the meshes (whose depth hides most of them).
+    leaves: ID3D12PipelineState,
     /// See-through fence fabric, after the opaque scene.
     fence: ID3D12PipelineState,
     sky: ID3D12PipelineState,
@@ -728,6 +731,8 @@ struct ShadowMap {
     texture: ID3D12Resource,
     /// Depth-only pass: back faces, slope-scaled bias, no depth clip.
     pso: ID3D12PipelineState,
+    /// Leaf cards facing the sun, cut to their leaves.
+    leaves_pso: ID3D12PipelineState,
 }
 
 /// GPU timestamps, resolved into a readback buffer per frame slot.
@@ -955,6 +960,7 @@ impl Renderer {
                     boxes: pso(vs, ps_lit, &layout, opaque)?,
                     ground: pso(vs, ps_ground, &layout, opaque)?,
                     meshes: pso(vs_colored, ps_lit, &input_layout(true), opaque)?,
+                    leaves: pso(shader("vs_leaves")?, shader("ps_leaves")?, &input_layout(true), Pso { cull: false, ..opaque })?,
                     fence: pso(vs_colored, ps_fence, &input_layout(true), blended)?,
                     sky: pso(fullscreen, ps_sky, &[], full(HDR_FORMAT, samples, DepthMode::Behind))?,
                     decals: pso(vs_decal, ps_decal, &decal_layout(), blended)?,
@@ -1111,8 +1117,10 @@ impl Renderer {
             };
             let (shadow, shadow_stand_in) = if options.shadows {
                 let layout = [element(s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0)];
-                let pso = create_shadow_pso(&device, &root_signature, shader("vs_shadow")?, &layout)?;
-                (Some(ShadowMap { texture: shadow_texture, pso }), None)
+                let pso = create_shadow_pso(&device, &root_signature, shader("vs_shadow")?, None, &layout)?;
+                let leaves_pso =
+                    create_shadow_pso(&device, &root_signature, shader("vs_leaves_shadow")?, Some(shader("ps_leaves_shadow")?), &input_layout(true))?;
+                (Some(ShadowMap { texture: shadow_texture, pso, leaves_pso }), None)
             } else {
                 (None, Some(shadow_texture))
             };
@@ -1727,7 +1735,8 @@ impl Renderer {
 
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
     pub fn add_static_mesh(&mut self, mesh: &StaticMesh) -> Result<()> {
-        if let Some(gpu) = self.upload_mesh(&mesh.vertices, &mesh.indices)? {
+        if let Some(mut gpu) = self.upload_mesh(&mesh.vertices, &mesh.indices)? {
+            gpu.radius += f64::from(card_reach(mesh));
             self.static_meshes.push(GpuStaticMesh {
                 gpu,
                 origin: mesh.origin,
@@ -1770,6 +1779,7 @@ impl Renderer {
         let base = unsafe { buffer.GetGPUVirtualAddress() };
         for (m, (vo, io)) in meshes.iter().zip(parts) {
             let (center, radius) = bounding_sphere(m.vertices.iter().map(|v| v.position));
+            let radius = radius + card_reach(m);
             let gpu = GpuMesh {
                 vbv: D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: base + vo as u64,
@@ -2461,8 +2471,8 @@ impl Renderer {
                 })
                 .collect();
             // Static meshes in their distance range: (mesh, constants,
-            // world centre, radius, casts shadows, is fence fabric).
-            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, bool, bool)> = self
+            // world centre, radius, casts shadows, its detail).
+            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)> = self
                 .static_meshes
                 .iter()
                 .filter_map(|m| {
@@ -2474,7 +2484,7 @@ impl Renderer {
                     }
                     let centre = m.origin + m.gpu.center;
                     let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
-                    Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail == Detail::Fence))
+                    Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail))
                 })
                 .collect();
             let decal_count = self.decals.count();
@@ -2523,11 +2533,10 @@ impl Renderer {
                         }
                     }
                     let mut bound: Option<*const GpuMesh> = None;
-                    let casters = statics.iter().filter(|s| s.4).map(|s| (s.0, s.1, s.2, s.3)).chain(instances.iter().copied());
-                    for (m, c, center, radius) in casters {
+                    let mut cast = |m: &GpuMesh, c: &ObjectConstants, center: Vec3, radius: f64| {
                         // Off this cascade, or too small for its texels.
                         if !cascade.may_cast(center, radius) || !cascade.resolves(radius) {
-                            continue;
+                            return;
                         }
                         let id = m as *const GpuMesh;
                         if bound != Some(id) {
@@ -2536,6 +2545,20 @@ impl Renderer {
                             bound = Some(id);
                         }
                         draw(&c.with(cascade.view_proj, camera), m.index_count, 0, 0);
+                    };
+                    let solid = statics.iter().filter(|s| s.4 && s.5 != Detail::Leaves).map(|s| (s.0, s.1, s.2, s.3));
+                    for (m, c, center, radius) in solid.chain(instances.iter().copied()) {
+                        cast(m, &c, center, radius);
+                    }
+                    // Leaf cards, cut to their leaves, into the inner
+                    // cascades: the outer one's texels (~0.4 m) only make
+                    // noise of leaves, and the crowns' cores cast there.
+                    if k < LEAF_CASCADES {
+                        list.SetPipelineState(&sm.leaves_pso);
+                        for s in statics.iter().filter(|s| s.4 && s.5 == Detail::Leaves) {
+                            cast(s.0, &s.1, s.2, s.3);
+                        }
+                        list.SetPipelineState(&sm.pso);
                     }
                 }
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
@@ -2607,12 +2630,26 @@ impl Renderer {
                 // own).
                 let planes = frustum_planes(&view_proj);
                 let seen = |centre: Vec3, radius: f64| sphere_in_frustum(&planes, centre - cam.position, radius);
-                let opaque = statics.iter().filter(|s| !s.5).map(|s| (s.0, s.1, s.2, s.3));
+                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves)).map(|s| (s.0, s.1, s.2, s.3));
                 let visible: Vec<(&GpuMesh, ObjectConstants)> =
                     instances.iter().copied().chain(opaque).filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
                 if !visible.is_empty() {
                     list.SetPipelineState(&psos.meshes);
                     draw_meshes(&visible, view_proj);
+                }
+                // Leaf cards after what is solid (the crowns' cores hide
+                // most of them), nearest first, so the depth test spares
+                // what lies behind the leaves in front.
+                let mut leaves: Vec<(&GpuMesh, ObjectConstants, f64)> = statics
+                    .iter()
+                    .filter(|s| s.5 == Detail::Leaves && seen(s.2, s.3))
+                    .map(|s| (s.0, s.1, (s.2 - cam.position).length() - s.3))
+                    .collect();
+                if !leaves.is_empty() {
+                    leaves.sort_by(|a, b| a.2.total_cmp(&b.2));
+                    let leaves: Vec<(&GpuMesh, ObjectConstants)> = leaves.into_iter().map(|l| (l.0, l.1)).collect();
+                    list.SetPipelineState(&psos.leaves);
+                    draw_meshes(&leaves, view_proj);
                 }
                 list.SetPipelineState(&psos.ground);
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
@@ -2638,7 +2675,7 @@ impl Renderer {
                 let planes = frustum_planes(&view_proj);
                 let fences: Vec<(&GpuMesh, ObjectConstants)> = statics
                     .iter()
-                    .filter(|s| s.5 && sphere_in_frustum(&planes, s.2 - cam.position, s.3))
+                    .filter(|s| s.5 == Detail::Fence && sphere_in_frustum(&planes, s.2 - cam.position, s.3))
                     .map(|s| (s.0, s.1))
                     .collect();
                 if !fences.is_empty() {
@@ -3014,10 +3051,13 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
 /// shadows but never cast them, as on level ground they could not. Depth
 /// clipping is off so casters nearer the sun than the cascade's near plane
 /// are clamped onto it instead of lost.
+/// The shadow pass's pipeline: depth only (`ps` None), drawing back faces;
+/// or, with a pixel shader that cuts it (leaf cards), both faces.
 fn create_shadow_pso(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     vs: &[u8],
+    ps: Option<&[u8]>,
     layout: &[D3D12_INPUT_ELEMENT_DESC],
 ) -> Result<ID3D12PipelineState> {
     // SAFETY: the bytecode blob and the layout array outlive the call. The
@@ -3026,11 +3066,12 @@ fn create_shadow_pso(
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: transmute_copy(root),
             VS: bytecode(vs),
+            PS: ps.map(bytecode).unwrap_or_default(),
             BlendState: D3D12_BLEND_DESC::default(),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_FRONT,
+                CullMode: if ps.is_some() { D3D12_CULL_MODE_NONE } else { D3D12_CULL_MODE_FRONT },
                 FrontCounterClockwise: true.into(),
                 // Reverse-Z: away from the sun is smaller depth, so the bias
                 // is negative.
@@ -3113,16 +3154,31 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 /// saved 0.1 ms of the scene pass on triple screens (APE-111).
 const GROUND_ANISOTROPY: u32 = 8;
 
+/// Leaf cards cast into this many of the sun's cascades, finest first.
+const LEAF_CASCADES: usize = 2;
+
+/// How far a static mesh's leaf cards reach past their centres (the
+/// vertex positions) [m]: their largest corner. 0 for other meshes.
+fn card_reach(mesh: &StaticMesh) -> f32 {
+    if mesh.material.detail != Detail::Leaves {
+        return 0.0;
+    }
+    mesh.vertices.iter().map(|v| v.uv[0].hypot(v.uv[1])).fold(0.0, f32::max)
+}
+
 /// Where a static mesh of this detail comes in the views' near-to-far
 /// order. The ground's surfaces are the costliest to shade (several
 /// anisotropic texture layers, the ground map) and cover most of a view,
 /// and what stands on them (trees, stands, barriers) hides much of them:
 /// drawn first, those let the depth test skip the hidden ground (APE-111).
-/// The track before the terrain, which it lies in.
+/// The track before the terrain, which it lies in. Plain grass (the far
+/// land's fields, kilometres off) last: much of it lies behind the
+/// terrain's hills, and shaded first it was shaded for nothing (APE-101).
 fn draw_order(detail: Detail) -> u8 {
     match detail {
-        Detail::Asphalt | Detail::Line | Detail::Kerb | Detail::Grass => 1,
+        Detail::Asphalt | Detail::Line | Detail::Kerb => 1,
         Detail::Terrain => 2,
+        Detail::Grass => 3,
         _ => 0,
     }
 }
@@ -3227,7 +3283,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 22] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 26] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -3236,6 +3292,10 @@ const ENTRY_POINTS: [(&CStr, &CStr); 22] = [
     (c"vs_particle", c"vs_5_1"),
     (c"vs_rain", c"vs_5_1"),
     (c"vs_overlay", c"vs_5_1"),
+    (c"vs_leaves", c"vs_5_1"),
+    (c"vs_leaves_shadow", c"vs_5_1"),
+    (c"ps_leaves", c"ps_5_1"),
+    (c"ps_leaves_shadow", c"ps_5_1"),
     (c"ps_lit", c"ps_5_1"),
     (c"ps_ground", c"ps_5_1"),
     (c"ps_fence", c"ps_5_1"),

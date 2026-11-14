@@ -1226,7 +1226,7 @@ fn place_woods(track: &Track, near: &NearTrack, blocked: &Blocked) -> Vec<Tree> 
     trees
 }
 
-fn hash2(a: u64, b: u64) -> u64 {
+pub(crate) fn hash2(a: u64, b: u64) -> u64 {
     let mut h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_add(0x6A09_E667_F3BC_C909).rotate_left(29);
     h ^= h >> 31;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1235,12 +1235,12 @@ fn hash2(a: u64, b: u64) -> u64 {
     h ^ (h >> 33)
 }
 
-fn unit(h: u64) -> f64 {
+pub(crate) fn unit(h: u64) -> f64 {
     (h & 0xFFFFF) as f64 / f64::from(0x100000)
 }
 
 /// Smooth value noise, 0..1.
-fn value_noise(x: f64, y: f64) -> f64 {
+pub(crate) fn value_noise(x: f64, y: f64) -> f64 {
     let (ix, iy) = (x.floor(), y.floor());
     let (fx, fy) = (x - ix, y - iy);
     let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));

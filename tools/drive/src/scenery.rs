@@ -6,63 +6,90 @@
 //! Everything that never moves is baked into static meshes, batched by
 //! material and by 120 m square patches, so the renderer culls a patch at
 //! a time (per view on triple screens) and draws each batch in one call.
-//! Trees come in three levels of detail per patch: several lumpy clumps
-//! with a trunk up close, one lump further out, a coarse one in the
-//! distance (each patch switches as a whole at its distance range; finer
-//! level-of-detail work is APE-59).
+//! Trees (APE-101) take their crown's shape from their kind ([`Species`]:
+//! oak, beech, ash, spruce, pine, three shapes each, [`Crown`]) and their
+//! colour from the season ([`Season`]: fresh in May, turned in October,
+//! bare twigs in winter). They come in three levels of detail per patch:
+//! up close the trunk and branches, a solid core of the crown's masses and
+//! leaf cards round it ([`leaf_cards`], `Detail::Leaves`: cut to leaves in
+//! the shader, so the sky shows between them and the silhouette breaks up);
+//! further out one lump with a few cards on top, where the crown meets the
+//! sky; in the distance a coarse lump. Each patch switches as a whole at its
+//! distance range (APE-102). Beyond the track's own ground, the far land
+//! ([`crate::horizon`]).
 
 use apex_core::math::{Quat, Vec3};
 use apex_render::mesh::{Mesh, cuboid, lathe, sphere, tube};
 use apex_render::{Camera, Detail, Material, MeshId, MeshInstance, MeshVertex, StaticMesh};
 use apex_track::Track;
+use apex_track::horizon::Horizon;
 use apex_track::scenery::{Barrier, BarrierKind, Block, BrakeBoard, Building, Gantry, Pits, Placement, Scenery, Tree};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
 /// Side of the square patches static scenery is batched in [m].
 const PATCH: f64 = 120.0;
-/// Trees: the detailed level up to this far from a patch's centre, the
-/// single lump up to the next, the coarse one beyond [m].
-const TREE_NEAR: f64 = 230.0;
+/// Trees: the detailed level (lobes and leaf cards) up to this far from a
+/// patch's centre, one lump with a few big cards up to the next, a coarse
+/// lump beyond [m]. Past ~150 m a leaf is under a pixel and the cards draw
+/// their mean cover, so the near level's detail no longer shows.
+const TREE_NEAR: f64 = 160.0;
 const TREE_FAR: f64 = 700.0;
+/// A leaf's and a needle cluster's length on the cards [m].
+const LEAF: f32 = 0.2;
+const NEEDLE: f32 = 0.16;
 /// Tyre walls as stacks up to this far, a plain band beyond [m].
 const TYRE_NEAR: f64 = 260.0;
 
 /// How a batch is shaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Look {
+pub(crate) enum Look {
     /// Vertex colours on a rough dielectric: concrete, buildings, tyres,
     /// boards, seats, bark.
     Matte,
     /// Galvanised steel: guard rails, posts, the gantry's frame.
     Steel,
-    /// Leaves.
+    /// Leaves: the solid cores of the crowns, and the far trees.
     Foliage,
+    /// Leaf cards round the crowns (see-through between the leaves).
+    Leaves,
+    /// The conifers' cards: needles.
+    Needles,
     /// Chain-link fabric (see-through, no shadow).
     Fence,
     /// The pit lane's asphalt.
     Asphalt,
+    /// The far land's ground: grass (and crops) by vertex colour, no
+    /// shadow (it lies beyond the shadow map).
+    Land,
+    /// The far land's hedgerows and woods: leaves, no shadow.
+    Canopy,
 }
 
 impl Look {
-    fn material(self) -> Material {
+    fn material(self, season: Season) -> Material {
         match self {
             Look::Matte => Material::glossy([1.0; 3], 0.85),
             Look::Steel => Material::metal([0.56, 0.57, 0.58], 0.45),
             Look::Foliage => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
+            // Bare in winter: the twigs fill a card thinly.
+            Look::Leaves => Material::leaves((0.45 + 0.5 * season.leaf()) as f32, false, LEAF),
+            Look::Needles => Material::leaves(0.95, true, NEEDLE),
             Look::Fence => Material::metal([0.5, 0.52, 0.54], 0.45).with_detail(Detail::Fence),
             Look::Asphalt => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Asphalt),
+            Look::Land => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Grass),
+            Look::Canopy => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
         }
     }
 
     fn casts_shadows(self) -> bool {
-        !matches!(self, Look::Fence | Look::Asphalt)
+        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy)
     }
 }
 
 /// A level of detail: drawn over this range of camera distance [m].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Range {
+pub(crate) enum Range {
     All,
     Near,
     Mid,
@@ -70,6 +97,9 @@ enum Range {
     /// Tyre walls: stacks near, a band far.
     TyreNear,
     TyreFar,
+    /// The far land's hedgerows: finely shaped near, coarse far.
+    LandNear,
+    LandFar,
 }
 
 impl Range {
@@ -81,27 +111,36 @@ impl Range {
             Range::Far => [TREE_FAR, f64::INFINITY],
             Range::TyreNear => [0.0, TYRE_NEAR],
             Range::TyreFar => [TYRE_NEAR, f64::INFINITY],
+            Range::LandNear => [0.0, crate::horizon::LAND_NEAR],
+            Range::LandFar => [crate::horizon::LAND_NEAR, f64::INFINITY],
         }
     }
 }
 
 /// Geometry gathered per (look, patch, range), in the track frame.
-#[derive(Default)]
-struct Batches {
+pub(crate) struct Batches {
     map: HashMap<(Look, i64, i64, Range), Mesh>,
+    /// The patches' side [m].
+    patch: f64,
+    season: Season,
 }
 
 impl Batches {
+    /// Batches in square patches `patch` [m] across, shaded for `season`.
+    pub(crate) fn new(patch: f64, season: Season) -> Self {
+        Self { map: HashMap::new(), patch, season }
+    }
+
     /// Adds `mesh` (track-frame coordinates) to the patch holding `at`.
-    fn add(&mut self, look: Look, range: Range, at: Vec3, mesh: &Mesh) {
-        let key = (look, (at.x / PATCH).floor() as i64, (at.y / PATCH).floor() as i64, range);
+    pub(crate) fn add(&mut self, look: Look, range: Range, at: Vec3, mesh: &Mesh) {
+        let key = (look, (at.x / self.patch).floor() as i64, (at.y / self.patch).floor() as i64, range);
         self.map.entry(key).or_default().append(mesh);
     }
 
-    fn into_static(self) -> Vec<StaticMesh> {
+    pub(crate) fn into_static(self) -> Vec<StaticMesh> {
         let mut keys: Vec<_> = self.map.keys().copied().collect();
         keys.sort_by_key(|k| (k.1, k.2, k.0 as u8, k.3 as u8));
-        let mut map = self.map;
+        let (mut map, season, patch) = (self.map, self.season, self.patch);
         keys.into_iter()
             .filter_map(|key| {
                 let mesh = map.remove(&key)?;
@@ -109,7 +148,7 @@ impl Batches {
                     return None;
                 }
                 let (look, px, py, range) = key;
-                let origin = Vec3::new((px as f64 + 0.5) * PATCH, (py as f64 + 0.5) * PATCH, 0.0);
+                let origin = Vec3::new((px as f64 + 0.5) * patch, (py as f64 + 0.5) * patch, 0.0);
                 let vertices = mesh
                     .vertices
                     .iter()
@@ -126,7 +165,7 @@ impl Batches {
                     origin,
                     vertices,
                     indices: mesh.indices,
-                    material: look.material(),
+                    material: look.material(season),
                     draw_range: range.metres(),
                     cast_shadows: look.casts_shadows(),
                 })
@@ -142,6 +181,8 @@ pub struct SceneryMeshes {
     /// The start lights: where each lamp is and which way it faces.
     pub lamps: Vec<Lamp>,
     pub scenery: Scenery,
+    /// The far land round it (its meshes are in `statics`).
+    pub horizon: Horizon,
     /// Triangles in the statics (all levels of detail).
     pub triangles: usize,
 }
@@ -185,9 +226,21 @@ impl StartLights {
 }
 
 impl SceneryMeshes {
-    /// Builds the meshes for `scenery` around `track`.
-    pub fn build(track: &Track, scenery: Scenery) -> Self {
-        let mut b = Batches::default();
+    /// Builds the meshes for `scenery` around `track`, the trees as they
+    /// are in `season`.
+    pub fn build(track: &Track, mut scenery: Scenery, season: Season) -> Self {
+        // The far land round it all, laid over the heightmap's faded rim:
+        // what stands in the rim is lifted onto it.
+        let horizon = Horizon::build(track, &scenery);
+        for t in &mut scenery.trees {
+            t.base.z = horizon.ground(t.base.z, t.base.x, t.base.y);
+        }
+        for building in &mut scenery.buildings {
+            let lift = building.footprint.iter().map(|&[x, y]| horizon.ground(building.base, x, y) - building.base).fold(0.0, f64::max);
+            building.base += lift;
+            building.top += lift;
+        }
+        let mut b = Batches::new(PATCH, season);
         for barrier in &scenery.barriers {
             add_barrier(&mut b, barrier);
         }
@@ -211,11 +264,12 @@ impl SceneryMeshes {
             add_brake_board(&mut b, board);
         }
         for tree in &scenery.trees {
-            add_tree(&mut b, tree);
+            add_tree(&mut b, tree, season);
         }
-        let statics = b.into_static();
+        let mut statics = b.into_static();
+        statics.extend(crate::horizon::far_land(&horizon, season));
         let triangles = statics.iter().map(|m| m.indices.len() / 3).sum();
-        Self { statics, lamps, scenery, triangles }
+        Self { statics, lamps, scenery, horizon, triangles }
     }
 
     /// The lamp mesh (a lens facing +x), for `Renderer::add_mesh`.
@@ -277,6 +331,33 @@ impl SceneryMeshes {
         let s0 = st[0];
         let from = s0.centre - s0.tangent * 120.0 + Vec3::Z * 70.0;
         out.push(("preview_scenery_overview.png", look(from, s0.centre + s0.tangent * 250.0)));
+        // A tall tree up close from the track, its crown against the sky
+        // (zoomed in: the leaves at the crown's edge, APE-101).
+        let tall = self.scenery.trees.iter().filter_map(|t| {
+            let loc = track.locate(t.base, None);
+            let s = st[loc.index];
+            let d = (t.base - s.centre).length();
+            ((14.0..45.0).contains(&d) && t.height > 10.0).then_some((t, s, t.height / d))
+        });
+        if let Some((t, s, _)) = tall.max_by(|a, b| a.2.total_cmp(&b.2)) {
+            let mut c = look(s.centre + Vec3::Z * 1.2, t.base + Vec3::Z * (0.8 * t.height));
+            c.vertical_fov = 0.6 * fov;
+            out.push(("preview_scenery_trees.png", c));
+        }
+        // Out over the far land from the part of the lap nearest the edge of
+        // the track's own ground, from 40 m over the track (above the trees
+        // at the ground's edge).
+        let core = self.horizon.core;
+        let margin = |s: &&apex_track::Station| (s.centre.x - core[0]).min(core[2] - s.centre.x).min(s.centre.y - core[1]).min(core[3] - s.centre.y);
+        if let Some(s) = st.iter().min_by(|a, b| margin(a).total_cmp(&margin(b))) {
+            let c = s.centre;
+            let out_dir = [(c.x - core[0], -Vec3::X), (core[2] - c.x, Vec3::X), (c.y - core[1], -Vec3::Y), (core[3] - c.y, Vec3::Y)]
+                .into_iter()
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(Vec3::X, |o| o.1);
+            let from = c + Vec3::Z * 40.0;
+            out.push(("preview_scenery_horizon.png", look(from, from + out_dir * 3000.0 - Vec3::Z * 60.0)));
+        }
         out
     }
 }
@@ -341,11 +422,11 @@ fn sweep(path: &[Vec3], profile: &[[f64; 2]], color: &dyn Fn(usize) -> [f32; 3])
     m
 }
 
-fn push(m: &mut Mesh, p: Vec3, n: Vec3, color: [f32; 3]) {
+pub(crate) fn push(m: &mut Mesh, p: Vec3, n: Vec3, color: [f32; 3]) {
     m.vertices.push(MeshVertex { position: f32x3(p), normal: f32x3(n), color, uv: [0.0; 2] });
 }
 
-fn f32x3(v: Vec3) -> [f32; 3] {
+pub(crate) fn f32x3(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }
 
@@ -401,7 +482,7 @@ fn yaw_of(v: Vec3) -> f64 {
 }
 
 /// Random 0..1 from a seed and a salt.
-fn rand(seed: u32, salt: u32) -> f64 {
+pub(crate) fn rand(seed: u32, salt: u32) -> f64 {
     let mut h = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(salt).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 29;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -832,56 +913,411 @@ fn lobes(seed: u32) -> [Vec3; 4] {
     })
 }
 
-fn add_tree(b: &mut Batches, t: &Tree) {
+/// The time of year as the trees and fields show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Season {
+    /// Days since 1 January as the northern hemisphere has it (south of
+    /// the equator, half a year on), 0 .. 365.
+    pub day: f64,
+}
+
+impl Default for Season {
+    /// Midsummer.
+    fn default() -> Self {
+        Self { day: 171.0 }
+    }
+}
+
+impl Season {
+    /// The season on `month`-`day` at `latitude_deg` (south: the other
+    /// half of the year).
+    pub fn new(month: u32, day: u32, latitude_deg: f64) -> Self {
+        const BEFORE: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+        let d = f64::from(BEFORE[(month.clamp(1, 12) - 1) as usize] + day.clamp(1, 31) - 1);
+        let d = if latitude_deg < 0.0 { (d + 182.5) % 365.0 } else { d };
+        Self { day: d }
+    }
+
+    /// Leaves on the broadleaves, 0 (bare) .. 1: out from mid April to
+    /// late May, falling from late October to the end of November (an
+    /// English year).
+    pub fn leaf(&self) -> f64 {
+        let d = self.day;
+        smooth(105.0, 145.0, d) * (1.0 - smooth(298.0, 332.0, d))
+    }
+
+    /// How fresh (light, yellow-green) the new leaves are, 0 .. 1: May.
+    pub fn fresh(&self) -> f64 {
+        let d = self.day;
+        smooth(110.0, 132.0, d) * (1.0 - smooth(140.0, 168.0, d))
+    }
+
+    /// How far the leaves have turned, 0 (green) .. 1 (brown): from late
+    /// September through October.
+    pub fn turn(&self) -> f64 {
+        smooth(262.0, 312.0, self.day)
+    }
+
+    /// What the arable fields show: how green their crop is, 0 (bare
+    /// soil, ploughed) .. 1, and how ripe, 0 .. 1 (gold in July and
+    /// August; stubble, then the plough, after the harvest).
+    pub fn crop(&self) -> (f64, f64) {
+        let d = self.day;
+        let green = smooth(60.0, 120.0, d) * (1.0 - smooth(185.0, 215.0, d)) + 0.35 * smooth(300.0, 345.0, d) + 0.35 * (1.0 - smooth(20.0, 60.0, d));
+        let ripe = smooth(170.0, 205.0, d) * (1.0 - smooth(250.0, 280.0, d));
+        (green.min(1.0), ripe)
+    }
+}
+
+/// 0 at `a`, 1 at `b`, smooth between.
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Kinds of tree, by the shape of their crown (APE-101).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Species {
+    /// Broad and spreading, the crown low and wide, in big flattish
+    /// masses: oak (and sweet chestnut, field maple).
+    Oak,
+    /// Dense, a smooth dome or egg: beech (lime, sycamore, hornbeam).
+    Beech,
+    /// Open and airy, branches sweeping up into loose clumps: ash
+    /// (birch, alder).
+    Ash,
+    /// A cone to the top: spruce, fir.
+    Spruce,
+    /// A tall bare trunk and an irregular flat-topped crown: Scots pine.
+    Pine,
+}
+
+impl Species {
+    /// The tree's kind: a conifer is a spruce or a pine; a broadleaf an oak
+    /// the likelier the wider its crown for its height, else a beech or an
+    /// ash.
+    pub fn of(t: &Tree) -> Self {
+        let r = rand(t.seed, 101);
+        if t.conifer {
+            return if r < 0.6 { Species::Spruce } else { Species::Pine };
+        }
+        let wide = smooth(0.22, 0.42, t.crown / t.height.max(1.0));
+        if r < 0.15 + 0.6 * wide {
+            Species::Oak
+        } else if rand(t.seed, 102) < 0.55 {
+            Species::Beech
+        } else {
+            Species::Ash
+        }
+    }
+
+    pub fn conifer(self) -> bool {
+        matches!(self, Species::Spruce | Species::Pine)
+    }
+}
+
+/// One mass of leaves in a crown: an ellipsoid [m], from the tree's base.
+/// A spruce's is a cone instead: from `centre` up `radii.z`, `radii.x`
+/// across at its foot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lobe {
+    pub centre: Vec3,
+    pub radii: Vec3,
+}
+
+impl Lobe {
+    /// How far into this ellipsoid `p` is: < 1 inside, 1 on its surface.
+    fn depth(&self, p: Vec3) -> f64 {
+        let d = p - self.centre;
+        Vec3::new(d.x / self.radii.x, d.y / self.radii.y, d.z / self.radii.z).length()
+    }
+}
+
+/// A tree's crown: its masses of leaves and how its trunk reaches them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crown {
+    pub species: Species,
+    /// Which of the species' shapes, 0 .. 3.
+    pub variant: u32,
+    pub lobes: Vec<Lobe>,
+    /// The trunk, up to [m] above the base, and its radius [m].
+    pub trunk_top: f64,
+    pub trunk_radius: f64,
+    /// The whole crown as one ellipsoid (from the base).
+    pub hull: Lobe,
+}
+
+impl Crown {
+    /// The crown of tree `t`: one of three shapes per species, picked by
+    /// its seed, sized to its measured height and crown radius.
+    pub fn of(t: &Tree) -> Self {
+        let species = Species::of(t);
+        let r = |salt: u32| rand(t.seed, salt);
+        let variant = (r(103) * 3.0) as u32 % 3;
+        let h = t.height.max(2.0);
+        let big = t.crown.max(0.8);
+        let trunk_radius = (0.03 * h).clamp(0.12, 0.45);
+        let mut lobes = Vec::new();
+        // `n` lobes round `c`, `out` of the crown's radius `rad` from its
+        // axis, each `size` of it across and `flat` as tall, up to `rise`
+        // of the crown's half height `rz` up or down, shifted by `lean`.
+        let ring = |lobes: &mut Vec<Lobe>, c: Vec3, (rad, rz): (f64, f64), n: u32, (out, size, flat, rise): (f64, f64, f64, f64), lean: Vec3| {
+            for k in 0..n {
+                let a = TAU * (f64::from(k) / f64::from(n) + 0.25 * r(110 + k));
+                let up = (r(130 + k) - 0.4) * rise * rz;
+                let s = size * (0.85 + 0.3 * r(150 + k));
+                let off = Vec3::new(a.cos() * out * rad, a.sin() * out * rad, up) + lean;
+                lobes.push(Lobe { centre: c + off, radii: Vec3::new(s * rad, s * rad, s * rad * flat) });
+            }
+        };
+        let (trunk_top, hull) = match species {
+            Species::Oak | Species::Beech | Species::Ash => {
+                let base_share = match species {
+                    Species::Oak => 0.22 + 0.1 * r(6),
+                    Species::Beech => 0.18 + 0.1 * r(6),
+                    _ => 0.32 + 0.1 * r(6),
+                };
+                // The crown no taller than 1.4 times its width (in a wood
+                // the trunks below it show), no flatter than 0.6.
+                let rz = (0.5 * h * (1.0 - base_share)).min(1.4 * big).max(0.6 * big);
+                let c = Vec3::Z * (h - rz);
+                let size = (big, rz);
+                let lean = Vec3::new(r(7) - 0.5, r(8) - 0.5, 0.0) * (0.25 * big);
+                match (species, variant) {
+                    // Oaks: a broad dome of flattish masses; lopsided, in
+                    // two big ones; open, the masses apart with sky
+                    // between.
+                    (Species::Oak, 0) => {
+                        lobes.push(Lobe { centre: c, radii: Vec3::new(0.7 * big, 0.7 * big, 0.75 * rz) });
+                        ring(&mut lobes, c, size, 6, (0.48, 0.5, 0.8, 0.7), Vec3::ZERO);
+                    }
+                    (Species::Oak, 1) => {
+                        lobes.push(Lobe { centre: c + lean, radii: Vec3::new(0.62 * big, 0.62 * big, 0.7 * rz) });
+                        ring(&mut lobes, c, size, 2, (0.4, 0.6, 0.8, 0.5), lean);
+                        ring(&mut lobes, c, size, 3, (0.55, 0.42, 0.75, 0.9), -lean);
+                    }
+                    (Species::Oak, _) => {
+                        lobes.push(Lobe { centre: c - Vec3::Z * (0.2 * rz), radii: Vec3::new(0.45 * big, 0.45 * big, 0.5 * rz) });
+                        ring(&mut lobes, c, size, 5, (0.6, 0.42, 0.8, 0.9), Vec3::ZERO);
+                    }
+                    // Beeches: an egg; a taller one, a dome on top.
+                    (Species::Beech, 0) => {
+                        lobes.push(Lobe { centre: c, radii: Vec3::new(0.82 * big, 0.82 * big, 0.85 * rz) });
+                        ring(&mut lobes, c, size, 4, (0.35, 0.52, 1.1, 0.6), Vec3::ZERO);
+                    }
+                    (Species::Beech, _) => {
+                        lobes.push(Lobe { centre: c - Vec3::Z * (0.15 * rz), radii: Vec3::new(0.8 * big, 0.8 * big, 0.75 * rz) });
+                        lobes.push(Lobe { centre: c + Vec3::Z * (0.45 * rz) + lean * 0.5, radii: Vec3::new(0.55 * big, 0.55 * big, 0.5 * rz) });
+                        ring(&mut lobes, c, size, 3, (0.4, 0.5, 1.1, 0.5), Vec3::ZERO);
+                    }
+                    // Ash: loose clumps on upswept branches, a vase.
+                    (_, v) => {
+                        lobes.push(Lobe { centre: c + Vec3::Z * (0.25 * rz), radii: Vec3::new(0.4 * big, 0.4 * big, 0.45 * rz) });
+                        ring(&mut lobes, c + Vec3::Z * (0.1 * rz), size, if v == 0 { 5 } else { 4 }, (0.6, 0.4, 1.1, 0.8), lean);
+                    }
+                }
+                (h - rz, Lobe { centre: c, radii: Vec3::new(0.95 * big, 0.95 * big, rz) })
+            }
+            Species::Spruce => {
+                // A cone from low on the trunk to the top: narrow, broad,
+                // or in two tiers.
+                let rad = big.min(0.35 * h);
+                let base = h * (0.08 + 0.1 * r(4));
+                let across = if variant == 0 { 0.75 } else { 1.0 };
+                lobes.push(Lobe { centre: Vec3::Z * base, radii: Vec3::new(rad * across, rad * across, h - base) });
+                if variant == 2 {
+                    let z = base + 0.35 * (h - base);
+                    lobes.push(Lobe { centre: Vec3::Z * z, radii: Vec3::new(0.8 * rad, 0.8 * rad, h - z) });
+                }
+                (base + 0.5, Lobe { centre: Vec3::Z * (0.5 * (base + h)), radii: Vec3::new(0.7 * rad * across, 0.7 * rad * across, 0.5 * (h - base)) })
+            }
+            Species::Pine => {
+                // Bare up to 0.55 .. 0.7 of the height, then a few flat
+                // masses, the top flattened.
+                let base = h * (0.55 + 0.15 * r(4));
+                let rz = 0.5 * (h - base);
+                let c = Vec3::Z * (base + rz);
+                let rad = big.min(0.35 * h);
+                lobes.push(Lobe { centre: c, radii: Vec3::new(0.55 * rad, 0.55 * rad, 0.7 * rz) });
+                ring(&mut lobes, c, (rad, rz), 3 + variant, (0.45, 0.5, 0.55, 0.6), Vec3::ZERO);
+                (c.z - 0.3 * rz, Lobe { centre: c, radii: Vec3::new(0.9 * rad, 0.9 * rad, rz) })
+            }
+        };
+        Self { species, variant, lobes, trunk_top, trunk_radius, hull }
+    }
+
+    /// Whether `p` (from the base) is deep inside a lobe other than
+    /// `skip`: a leaf card there would never be seen.
+    fn buried(&self, p: Vec3, skip: usize) -> bool {
+        self.species != Species::Spruce && self.lobes.iter().enumerate().any(|(k, l)| k != skip && l.depth(p) < 0.7)
+    }
+}
+
+/// How a crown's leaf cards are laid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cards {
+    /// About this many.
+    pub count: usize,
+    /// About this half size [m].
+    pub half: f64,
+    /// This share of the way from a lobe's centre to its surface (and up
+    /// to a quarter more).
+    pub out: f64,
+    /// Only on the upper half of the lobes: where a crown meets the sky.
+    pub upper: bool,
+}
+
+/// Leaf cards round a crown standing at `base`: spread over the lobes by
+/// their surface, each facing the eye in the shader (`Detail::Leaves`) and
+/// turned at random, lit by the crown's outward normal there (bent towards
+/// the lobe's own), darker deeper in the crown and lower down.
+pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f32; 3]) -> Mesh {
+    let Cards { count, half, out, upper } = cards;
+    let mut m = Mesh::new();
+    let cone = crown.species == Species::Spruce;
+    let areas: Vec<f64> = crown.lobes.iter().map(|l| (l.radii.x * l.radii.y + l.radii.x * l.radii.z + l.radii.y * l.radii.z) / 3.0).collect();
+    let total: f64 = areas.iter().sum::<f64>().max(1e-9);
+    let hull = crown.hull;
+    let mut salt = 1000u32;
+    for (k, lobe) in crown.lobes.iter().enumerate() {
+        let n = ((count as f64 * areas[k] / total).round() as usize).max(1);
+        for _ in 0..n {
+            salt += 7;
+            let r = |i: u32| rand(seed, salt + i);
+            let (p, normal) = if cone {
+                // On the cone: some way up it, the radius there.
+                let f = r(0).powf(0.8);
+                let a = TAU * r(1);
+                let rad = lobe.radii.x * (1.0 - f) * (out + 0.2 * r(2));
+                let p = lobe.centre + Vec3::new(a.cos() * rad, a.sin() * rad, f * lobe.radii.z * 0.95);
+                (p, Vec3::new(a.cos(), a.sin(), lobe.radii.x / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z))
+            } else {
+                // A direction on the sphere, more up than down (the
+                // underside is in shade and seen less).
+                let z = if upper { r(0).sqrt() } else { 2.0 * r(0).powf(0.85) - 1.0 };
+                let a = TAU * r(1);
+                let ring = (1.0 - z * z).max(0.0).sqrt();
+                let d = Vec3::new(ring * a.cos(), ring * a.sin(), z);
+                let p = lobe.centre + Vec3::new(d.x * lobe.radii.x, d.y * lobe.radii.y, d.z * lobe.radii.z) * (out + 0.25 * r(2));
+                let own = Vec3::new(d.x / lobe.radii.x, d.y / lobe.radii.y, d.z / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z);
+                let q = p - hull.centre;
+                let whole = Vec3::new(q.x / hull.radii.x, q.y / hull.radii.y, q.z / hull.radii.z).try_normalize().unwrap_or(Vec3::Z);
+                (p, (own * 0.4 + whole * 0.6).try_normalize().unwrap_or(Vec3::Z))
+            };
+            if crown.buried(p, k) {
+                continue;
+            }
+            let q = p - hull.centre;
+            let outward = Vec3::new(q.x / hull.radii.x, q.y / hull.radii.y, q.z / hull.radii.z).length().min(1.2);
+            let height = (q.z / hull.radii.z).clamp(-1.0, 1.0);
+            let shade = (0.62 + 0.3 * outward + 0.12 * height) * (0.88 + 0.24 * r(3));
+            let s = half * (0.75 + 0.5 * r(4));
+            let (sn, cs) = (TAU * r(5)).sin_cos();
+            let first = m.vertices.len() as u32;
+            for (cx, cy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let uv = [(s * (cs * cx - sn * cy)) as f32, (s * (sn * cx + cs * cy)) as f32];
+                m.vertices.push(MeshVertex { position: f32x3(base + p), normal: f32x3(normal), color: color.map(|c| c * shade as f32), uv });
+            }
+            m.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+    m
+}
+
+/// A tree's leaves in a season: their colour, and how fully they clothe
+/// the crown, 0 .. 1 (a broadleaf in winter is bare twigs: little).
+pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f64) {
     let r = |salt: u32| rand(t.seed, salt);
-    let h = t.height;
+    let mix = |c: &mut [f64; 3], to: [f64; 3], w: f64| {
+        for (a, b) in c.iter_mut().zip(to) {
+            *a += (b - *a) * w;
+        }
+    };
+    if species.conifer() {
+        let mut g = [0.024 + 0.008 * r(1), 0.052 + 0.012 * r(2), 0.026 + 0.006 * r(3)];
+        // A little duller and browner in winter.
+        mix(&mut g, [0.03, 0.04, 0.024], 0.5 * (1.0 - season.leaf()));
+        return (g.map(|c| c as f32), 1.0);
+    }
+    let mut c = match species {
+        Species::Oak => [0.045 + 0.02 * r(1), 0.08 + 0.03 * r(2), 0.022 + 0.01 * r(3)],
+        Species::Beech => [0.055 + 0.03 * r(1), 0.105 + 0.04 * r(2), 0.026 + 0.012 * r(3)],
+        _ => [0.06 + 0.03 * r(1), 0.11 + 0.04 * r(2), 0.03 + 0.015 * r(3)],
+    };
+    mix(&mut c, [0.1, 0.16, 0.035], 0.7 * season.fresh());
+    // Autumn: each tree at its own pace, each kind its own colour.
+    let turn = (season.turn() * (0.7 + 0.6 * r(4))).min(1.0);
+    let autumn = match species {
+        Species::Beech => [0.2, 0.075, 0.018],
+        Species::Oak => [0.13, 0.09, 0.025],
+        _ => [0.16, 0.14, 0.03],
+    };
+    mix(&mut c, autumn, turn);
+    let leaf = season.leaf();
+    mix(&mut c, TWIGS.map(f64::from), 1.0 - leaf);
+    let open = if species == Species::Ash { 0.85 } else { 1.0 };
+    (c.map(|c| c as f32), open * (0.3 + 0.7 * leaf))
+}
+
+/// Bare twigs and branches, seen together.
+const TWIGS: [f32; 3] = [0.05, 0.043, 0.036];
+const BARK: [f32; 3] = [0.05, 0.042, 0.035];
+
+fn add_tree(b: &mut Batches, t: &Tree, season: Season) {
+    let crown = Crown::of(t);
+    let species = crown.species;
+    let (color, density) = foliage_tone(t, species, season);
     let base = t.base;
-    // A green per tree: lighter and yellower for some, darker for conifers.
-    let tone = if t.conifer { [0.026, 0.058, 0.028] } else { [0.05 + 0.035 * r(1), 0.095 + 0.045 * r(2), 0.024 + 0.016 * r(3)] };
-    let color = tone.map(|c| c as f32);
-    let bark = [0.05f32, 0.042, 0.035];
-    if t.conifer {
-        let crown_base = h * (0.15 + 0.1 * r(4));
-        let rad = t.crown.min(0.35 * h);
-        // Three stacked cones near; one cone mid; a coarse one far.
-        let mut near = tube(base - Vec3::Z * 0.3, base + Vec3::Z * (crown_base + 0.5), (0.025 * h).clamp(0.1, 0.35), 6).with_color(bark);
-        for k in 0..3 {
-            let f = k as f64 / 3.0;
-            let z0 = crown_base + (h - crown_base) * f * 0.8;
-            let rr = rad * (1.0 - 0.55 * f);
-            let cone = lathe(&[[0.0, 0.0], [rr, 0.0], [0.0, (h - z0) * 0.55 + 0.6 * (1.0 - f)]], 9, false);
-            near.append(&cone.with_color(color.map(|c| c * (0.85 + 0.15 * f as f32))).transformed(Quat::from_axis_angle(Vec3::Z, r(5 + k) * TAU), base + Vec3::Z * z0));
+    let leaves = if species.conifer() { Look::Needles } else { Look::Leaves };
+    let trunk = |top: f64, segments: usize| tube(base - Vec3::Z * 0.3, base + Vec3::Z * top, crown.trunk_radius, segments).with_color(BARK);
+    // The core is leaves too, seen deeper in: a little darker.
+    let core_color = color.map(|c| c * 0.8);
+    if species == Species::Spruce {
+        // Near: the trunk, the cones a little inside the needles, cards on
+        // them; mid: one cone and a few big cards; far: a coarse cone.
+        let lobe = crown.lobes[0];
+        let mut near = trunk(crown.trunk_top, 6);
+        for l in &crown.lobes {
+            let cone = lathe(&[[0.0, 0.0], [l.radii.x * 0.78, 0.0], [0.0, l.radii.z * 0.97]], 8, false);
+            near.append(&cone.with_color(core_color).transformed(Quat::from_axis_angle(Vec3::Z, rand(t.seed, 5) * TAU), base + l.centre));
         }
         b.add(Look::Foliage, Range::Near, base, &near);
-        let one = lathe(&[[0.0, 0.0], [rad, 0.0], [0.0, h - crown_base]], 6, false).with_color(color).transformed(Quat::IDENTITY, base + Vec3::Z * crown_base);
+        let n = (2.2 * lobe.radii.z).clamp(16.0, 48.0) as usize;
+        b.add(leaves, Range::Near, base, &leaf_cards(&crown, base, t.seed, Cards { count: n, half: (0.32 * lobe.radii.x).clamp(0.45, 1.3), out: 1.0, upper: false }, color));
+        let one = lathe(&[[0.0, 0.0], [lobe.radii.x * 0.8, 0.0], [0.0, lobe.radii.z]], 6, false).with_color(core_color).transformed(Quat::IDENTITY, base + lobe.centre);
         b.add(Look::Foliage, Range::Mid, base, &one);
-        let far = lathe(&[[0.0, 0.0], [rad, 0.0], [0.0, h - crown_base]], 4, false).with_color(color).transformed(Quat::IDENTITY, base + Vec3::Z * crown_base);
+        b.add(leaves, Range::Mid, base, &leaf_cards(&crown, base, t.seed ^ 0x55, Cards { count: 4, half: (0.35 * lobe.radii.x).clamp(0.6, 1.8), out: 1.0, upper: false }, color));
+        let far = lathe(&[[0.0, 0.0], [lobe.radii.x * 0.9, 0.0], [0.0, lobe.radii.z]], 4, false).with_color(color.map(|c| c * 0.8)).transformed(Quat::IDENTITY, base + lobe.centre);
         b.add(Look::Foliage, Range::Far, base, &far);
         return;
     }
-    // Broadleaf: crown from a fifth or so of the height to the top.
-    // The crown no taller than 1.4 times its width (in a wood the trunks
-    // below it show).
-    let rz = (0.5 * h * (0.84 - 0.12 * r(6))).min(1.4 * t.crown).max(0.6 * t.crown);
-    let c = base + Vec3::Z * (h - rz);
-    let rad = t.crown;
-    let trunk_r = (0.03 * h).clamp(0.12, 0.45);
-    let mut near = tube(base - Vec3::Z * 0.3, c, trunk_r, 7).with_color(bark);
-    near.append(&lump(10, c, Vec3::new(0.78 * rad, 0.78 * rad, 0.82 * rz), 0.14, t.seed, (c, 0.5), color));
-    let clumps = 3 + (r(7) * 3.0) as u32;
-    for k in 0..clumps {
-        let a = TAU * (f64::from(k) / f64::from(clumps) + 0.2 * r(8 + k));
-        let up = (r(20 + k) - 0.35) * 0.9;
-        let off = Vec3::new(a.cos() * 0.45 * rad, a.sin() * 0.45 * rad, up * rz);
-        let s = 0.5 + 0.15 * r(30 + k);
-        let col = color.map(|x| x * (0.9 + 0.2 * r(40 + k) as f32));
-        near.append(&lump(8, c + off, Vec3::new(s * rad, s * rad, s * rz * 1.1), 0.18, t.seed.wrapping_add(k + 1), (c, 0.55), col));
+    // Broadleaves and pines: near, the trunk and branches, a solid core of
+    // the lobes shrunk inside cards of leaves (bare in winter: a thin core
+    // of twigs, few cards); mid, one lump and a few big cards; far, the
+    // lump.
+    let hull = crown.hull;
+    let core = 0.55 + 0.17 * density;
+    let mut near = trunk(crown.trunk_top, 7);
+    for (k, l) in crown.lobes.iter().enumerate().take(4) {
+        let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * k as f64 / 4.0);
+        let to = base + l.centre;
+        if (to - from).length() > 1.0 {
+            near.append(&tube(from, to, crown.trunk_radius * 0.45, 5).with_color(BARK));
+        }
+    }
+    for (k, l) in crown.lobes.iter().enumerate() {
+        near.append(&lump(8, base + l.centre, l.radii * core, 0.12, t.seed.wrapping_add(k as u32), (base + hull.centre, 0.5), core_color));
     }
     b.add(Look::Foliage, Range::Near, base, &near);
-    let mut mid = lump(7, c, Vec3::new(0.95 * rad, 0.95 * rad, rz), 0.12, t.seed, (c, 0.3), color);
-    mid.append(&tube(base - Vec3::Z * 0.3, c - Vec3::Z * (0.5 * rz), trunk_r, 4).with_color(bark));
+    let mean_lobe = crown.lobes.iter().map(|l| 0.5 * (l.radii.x + l.radii.z)).sum::<f64>() / crown.lobes.len() as f64;
+    let n = (8.0 * crown.lobes.len() as f64 * density).clamp(14.0, 48.0) as usize;
+    b.add(leaves, Range::Near, base, &leaf_cards(&crown, base, t.seed, Cards { count: n, half: (0.4 * mean_lobe).clamp(0.5, 1.6), out: 0.8, upper: false }, color));
+    let mut mid = lump(7, base + hull.centre, hull.radii * (core + 0.05), 0.1, t.seed, (base + hull.centre, 0.3), core_color);
+    mid.append(&trunk(hull.centre.z - 0.4 * hull.radii.z, 4));
     b.add(Look::Foliage, Range::Mid, base, &mid);
-    b.add(Look::Foliage, Range::Far, base, &lump(5, c, Vec3::new(0.95 * rad, 0.95 * rad, rz), 0.0, t.seed, (c, 0.0), color));
+    let whole = Crown { lobes: vec![Lobe { centre: hull.centre, radii: hull.radii * 0.9 }], ..crown.clone() };
+    b.add(leaves, Range::Mid, base, &leaf_cards(&whole, base, t.seed, Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true }, color));
+    b.add(Look::Foliage, Range::Far, base, &lump(5, base + hull.centre, hull.radii, 0.0, t.seed, (base + hull.centre, 0.0), color.map(|c| c * 0.8)));
 }
 
 #[cfg(test)]
@@ -909,7 +1345,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let sc = Scenery::load(&data(), file, &track).unwrap();
             let t1 = t0.elapsed();
-            let built = SceneryMeshes::build(&track, sc);
+            let built = SceneryMeshes::build(&track, sc, Season::default());
             println!("{file}: placed in {:.0} ms, meshes in {:.0} ms, {} meshes, {:.2} M triangles", t1.as_secs_f64() * 1e3, (t0.elapsed() - t1).as_secs_f64() * 1e3, built.statics.len(), built.triangles as f64 / 1e6);
         }
     }
@@ -921,7 +1357,7 @@ mod tests {
     fn levels_of_detail_tile_each_patch() {
         let file = "tracks/brands_hatch_gp.toml";
         let track = Track::load(&data(), file).unwrap();
-        let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap());
+        let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap(), Season::default());
         let mut patches: HashMap<(u64, u64, String), Vec<[f64; 2]>> = HashMap::new();
         // Meshes drawn at every distance are not levels of anything.
         for m in built.statics.iter().filter(|m| m.draw_range != [0.0, f64::INFINITY]) {
@@ -929,10 +1365,13 @@ mod tests {
             patches.entry(key).or_default().push(m.draw_range);
         }
         let mut layered = 0;
-        for ranges in patches.values_mut() {
+        for (key, ranges) in patches.iter_mut() {
             ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
             assert_eq!(ranges[0][0], 0.0, "{ranges:?}");
-            assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?}");
+            // Leaf cards stop where the far level's plain lump takes over.
+            if !key.2.contains("Leaves") {
+                assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?}");
+            }
             for w in ranges.windows(2) {
                 assert_eq!(w[0][1], w[1][0], "gap or overlap: {ranges:?}");
             }
@@ -962,12 +1401,14 @@ mod tests {
     fn scenery_meshes_for_apex_park() {
         let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
         let sc = Scenery::load(&data(), "tracks/apex_park.toml", &track).unwrap();
-        let built = SceneryMeshes::build(&track, sc);
+        let built = SceneryMeshes::build(&track, sc, Season::default());
         assert!(!built.statics.is_empty());
         assert_eq!(built.lamps.len(), 12);
         for m in &built.statics {
             assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
-            assert!(m.vertices.iter().all(|v| v.position.iter().all(|c| c.abs() < 2.0 * PATCH as f32 + 100.0)), "relative to the patch");
+            // The far land's patches are bigger.
+            let patch = if m.cast_shadows { PATCH } else { 1000.0 } as f32;
+            assert!(m.vertices.iter().all(|v| v.position[..2].iter().all(|c| c.abs() < 2.0 * patch + 100.0)), "relative to the patch");
         }
         assert!(built.triangles > 50_000, "{}", built.triangles);
         let lit: Vec<&Lamp> = built.lamps.iter().filter(|l| l.lit(StartLights { reds: 3, green: false })).collect();
@@ -982,5 +1423,134 @@ mod tests {
         assert_eq!(StartLights::sequence(0.5).reds, 1);
         assert_eq!(StartLights::sequence(4.2).reds, 5);
         assert_eq!(StartLights::sequence(6.0), StartLights::default());
+    }
+
+    fn tree(seed: u32, height: f64, crown: f64, conifer: bool) -> Tree {
+        Tree { base: Vec3::new(10.0, -20.0, 3.0), height, crown, conifer, seed }
+    }
+
+    /// Every species comes in all three shapes; each crown stays within
+    /// the measured tree (its top at the tree's height, as wide as the
+    /// measured crown, give or take its lobes' bulge), its lobes above the
+    /// ground and inside its hull's reach; wide trees are mostly oaks.
+    #[test]
+    fn crowns_come_in_a_few_shapes_per_species() {
+        let mut seen = HashMap::new();
+        let mut oaks_wide = 0;
+        for seed in 0..3000u32 {
+            let (h, r) = (8.0 + 20.0 * rand(seed, 900), 0.8 + 6.0 * rand(seed, 901));
+            let t = tree(seed.wrapping_mul(2_654_435_761), h, r.min(0.45 * h + 1.0), rand(seed, 902) < 0.15);
+            let c = Crown::of(&t);
+            *seen.entry((c.species, c.variant)).or_insert(0) += 1;
+            assert_eq!(c.species.conifer(), t.conifer);
+            assert!(!c.lobes.is_empty() && c.trunk_radius > 0.0 && c.trunk_top > 0.0 && c.trunk_top < h);
+            // An ellipsoid's top and a cone's tip alike.
+            let top = c.lobes.iter().map(|l| l.centre.z + l.radii.z).fold(0.0, f64::max);
+            assert!(top > 0.75 * h && top < 1.2 * h, "{c:?}: top {top:.1} of {h:.1}");
+            let wide = c.lobes.iter().map(|l| l.centre.x.hypot(l.centre.y) + l.radii.x).fold(0.0, f64::max);
+            assert!(wide > 0.5 * t.crown.min(0.35 * h) && wide < 1.6 * t.crown.max(0.8) + 0.5, "{c:?}: {wide:.1} wide for a {:.1} crown", t.crown);
+            assert!(c.lobes.iter().all(|l| l.centre.z - l.radii.z > -0.5 || c.species == Species::Spruce), "{c:?}");
+            if t.crown / h > 0.42 && !t.conifer {
+                oaks_wide += usize::from(c.species == Species::Oak);
+            }
+        }
+        for species in [Species::Oak, Species::Beech, Species::Ash, Species::Spruce, Species::Pine] {
+            for variant in 0..3 {
+                // Beeches have two shapes (an egg, a taller egg).
+                let expected = !(species == Species::Beech && variant == 2) || seen.contains_key(&(species, variant));
+                assert!(!expected || seen.get(&(species, variant)).is_some_and(|&n| n > 10), "{species:?} {variant}: {seen:?}");
+            }
+        }
+        assert!(oaks_wide > 100, "{oaks_wide} wide oaks");
+    }
+
+    /// Leaf cards: four vertices a card sharing its centre, their uv the
+    /// corners of a square about it (turned), about as many as asked for,
+    /// on the crown's surface (not buried in another lobe), lit from
+    /// outward, and darker deeper in.
+    #[test]
+    fn leaf_cards_wrap_the_crown() {
+        for (seed, conifer) in [(7u32, false), (99, false), (1234, true), (31337, false)] {
+            let t = tree(seed, 16.0, 5.0, conifer);
+            let crown = Crown::of(&t);
+            let cards = leaf_cards(&crown, t.base, seed, Cards { count: 48, half: 1.0, out: 0.8, upper: false }, [0.05, 0.1, 0.03]);
+            let n = cards.vertices.len() / 4;
+            assert_eq!(cards.vertices.len(), 4 * n);
+            assert_eq!(cards.indices.len(), 6 * n);
+            assert!((24..=60).contains(&n), "{:?}: {n} cards", crown.species);
+            for card in cards.vertices.chunks(4) {
+                assert!(card.iter().all(|v| v.position == card[0].position && v.normal == card[0].normal));
+                let s = (card[0].uv[0].hypot(card[0].uv[1])) / 2f32.sqrt();
+                assert!((0.7..=1.3).contains(&s), "half size {s}");
+                for k in 0..4 {
+                    let (a, b) = (card[k].uv, card[(k + 1) % 4].uv);
+                    assert!(((a[0] - b[0]).hypot(a[1] - b[1]) - 2.0 * s).abs() < 1e-4, "a square");
+                    assert!((a[0] + card[(k + 2) % 4].uv[0]).abs() < 1e-5, "about the centre");
+                }
+                let p = Vec3::new(f64::from(card[0].position[0]), f64::from(card[0].position[1]), f64::from(card[0].position[2])) - t.base;
+                let nrm = Vec3::new(f64::from(card[0].normal[0]), f64::from(card[0].normal[1]), f64::from(card[0].normal[2]));
+                assert!((nrm.length() - 1.0).abs() < 1e-4);
+                let out = p - crown.hull.centre;
+                assert!(nrm.dot(out.try_normalize().unwrap_or(Vec3::Z)) > -0.3, "{:?}: lit from inside at {p:?}", crown.species);
+                if crown.species != Species::Spruce {
+                    assert!(crown.lobes.iter().all(|l| l.depth(p) > 0.69) || crown.lobes.len() == 1, "buried card");
+                    assert!(crown.lobes.iter().any(|l| l.depth(p) < 1.15), "a card off the crown at {p:?}");
+                }
+            }
+        }
+    }
+
+    /// The year: bare broadleaves in winter, fresh leaves in May, full in
+    /// summer, turned in late October; ripe crops in August; the southern
+    /// hemisphere half a year on. A winter broadleaf is twigs (brown-grey,
+    /// sparse), a winter conifer still green.
+    #[test]
+    fn the_seasons_turn_the_leaves() {
+        let at = |m: u32, d: u32| Season::new(m, d, 51.4);
+        assert_eq!(Season::new(1, 1, 51.0).day, 0.0);
+        assert_eq!(Season::new(12, 31, 51.0).day, 364.0);
+        assert!(at(1, 15).leaf() < 0.01 && at(3, 1).leaf() < 0.01 && at(12, 20).leaf() < 0.01);
+        assert!(at(6, 20).leaf() > 0.99 && at(8, 10).leaf() > 0.99 && at(6, 20).fresh() < 0.1 && at(6, 20).turn() < 0.01);
+        assert!(at(5, 10).fresh() > 0.8 && at(5, 10).leaf() > 0.5);
+        assert!(at(10, 25).turn() > 0.6 && at(10, 25).leaf() > 0.5);
+        assert!(at(8, 10).crop().1 > 0.9 && at(5, 1).crop().0 > 0.9 && at(10, 15).crop().0 < 0.3);
+        assert!((Season::new(12, 20, -34.0).leaf() - at(6, 20).leaf()).abs() < 0.05, "south: summer at Christmas");
+        let oak = tree(5, 15.0, 6.0, false);
+        let pine = tree(5, 15.0, 4.0, true);
+        let (summer, full) = foliage_tone(&oak, Species::Oak, at(7, 1));
+        let (winter, bare) = foliage_tone(&oak, Species::Oak, at(1, 15));
+        assert!(summer[1] > 1.5 * summer[0] && full > 0.95 && bare < 0.35, "{summer:?} {full} {bare}");
+        assert!((winter[1] / winter[0]) < 1.0, "twigs are not green: {winter:?}");
+        let (fir, _) = foliage_tone(&pine, Species::Spruce, at(1, 15));
+        assert!(fir[1] > fir[0], "{fir:?}");
+        let (beech, _) = foliage_tone(&tree(9, 15.0, 6.0, false), Species::Beech, at(11, 1));
+        assert!(beech[0] > beech[1], "copper in autumn: {beech:?}");
+    }
+
+    /// The far land comes with the scenery: its ground and hedgerows cast
+    /// no shadow, lie on or above z = 0, and the trees in the heightmap's
+    /// faded rim stand on it (not buried under it).
+    #[test]
+    fn far_land_comes_with_the_scenery() {
+        let file = "tracks/brands_hatch_gp.toml";
+        let track = Track::load(&data(), file).unwrap();
+        let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap(), Season::default());
+        let land: Vec<&StaticMesh> = built.statics.iter().filter(|m| m.material.detail == Detail::Grass).collect();
+        assert!(land.len() > 50, "{} land meshes", land.len());
+        let mut lifted = 0;
+        for m in &land {
+            assert!(!m.cast_shadows);
+            for v in &m.vertices {
+                assert!(v.position[2] > -0.6 && v.normal[2] > 0.2, "ground on or above z = 0, facing up: {v:?}");
+            }
+        }
+        let h = &built.horizon;
+        for t in &built.scenery.trees {
+            if h.covers(t.base.x, t.base.y) {
+                assert!(t.base.z >= h.height(t.base.x, t.base.y) - 1e-9);
+                lifted += 1;
+            }
+        }
+        assert!(lifted > 100, "{lifted} trees in the rim");
     }
 }
