@@ -1,0 +1,3 @@
+# Test vectors for the PNG reader: bytes, never line endings.
+*.png binary
+*.zlib binary

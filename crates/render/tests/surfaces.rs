@@ -199,3 +199,46 @@ fn surface_detail_rubber_decals_and_ground_map() {
     eprintln!("ground tilted to the sun {towards:.1}, away {away:.1}");
     assert!(towards > 1.15 * away, "the ground map's normal lights the terrain");
 }
+
+/// Photo-scanned sets (`texture::ScannedSet`): handing the renderer the
+/// procedural textures again changes nothing, to the bit; a stand-in set
+/// for the asphalt (through PNG files, as a downloaded set would come)
+/// replaces its look and keeps its tone.
+#[test]
+fn scanned_sets_replace_a_layer() {
+    use apex_render::texture::{Layer, NormalY, ScannedSet, SurfaceTextures, scanned_size, stand_in};
+    let mut window = match Window::new("apex-render scanned set test", W, H) {
+        Ok(w) => w,
+        Err(e) => return eprintln!("skipped: no window ({e})"),
+    };
+    let Some(mut r) = renderer(&mut window) else { return };
+    r.add_static_mesh(&square(Material::glossy([1.0; 3], 0.8).with_detail(Detail::Asphalt))).unwrap();
+    let procedural = shoot(&mut r);
+    r.set_surface_textures(SurfaceTextures::shared()).unwrap();
+    assert_eq!(shoot(&mut r).rgba, procedural.rgba, "the procedural textures again: the same image");
+
+    let size = 256;
+    let s = stand_in(Layer::Asphalt, 2.0, size, NormalY::OpenGl);
+    let png = |rgba: &[u8]| apex_render::decode_png(&apex_render::encode_png(size as u32, size as u32, rgba)).unwrap();
+    let set = ScannedSet {
+        layer: Layer::Asphalt,
+        tile: 2.0,
+        albedo: png(&s.albedo),
+        normal: Some(png(&s.normal)),
+        normal_y: NormalY::OpenGl,
+        roughness: Some(png(&s.roughness)),
+        ao: Some(png(&s.ao)),
+        height: Some(png(&s.height)),
+        flatten: 0.5,
+    };
+    let sets = [set];
+    let textures = SurfaceTextures::with_sets(scanned_size(&sets), &sets).unwrap();
+    assert_eq!(textures.albedo.size, 512);
+    r.set_surface_textures(&textures).unwrap();
+    let scanned = shoot(&mut r);
+    assert_ne!(scanned.rgba, procedural.rgba, "the set shows");
+    let ((before, _), (after, sd)) = (patch(&procedural, 0.0, 2.5), patch(&scanned, 0.0, 2.5));
+    eprintln!("procedural {before:.1}, scanned stand-in {after:.1} +- {sd:.1}");
+    assert!(sd > 2.0, "its grain shows");
+    assert!((after / before - 1.0).abs() < 0.2, "about the same tone: the vertex colour sets it");
+}

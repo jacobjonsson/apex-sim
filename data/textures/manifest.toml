@@ -1,0 +1,263 @@
+# Photo-scanned texture sets for the track's surfaces and the ground (APE-93).
+#
+# Each set replaces one procedural layer (crates/render/src/texture.rs):
+# asphalt, concrete (the kerbs' base), grass, soil (bare banks); gravel is
+# kept for gravel traps, which no surface has yet. Lines, kerb paint, rubber
+# and skid marks stay procedural on top.
+#
+# The files are not in git: `drive textures fetch` downloads them (it lists
+# them and asks first; `--dry-run` only lists) into data/raw/textures/<set>/.
+# Without them the renderer keeps the procedural textures. `drive textures`
+# shows what is there; `drive textures standin` writes stand-ins made from
+# the procedural layers under the same names to out/textures/standin.
+#
+# Per set: `size_m` the ground the scan covers (as the source gives it),
+# `tile_m` that rounded to a divisor of 200 m (the shaders' wrap),
+# `flatten_m` the scale beyond which the albedo's variation is taken out
+# (a scan's blotches repeat with every tile; the macro noise varies the
+# ground instead), `normal` the normal map's convention (opengl: green up
+# the image). Per file: map (albedo, normal, roughness, ao, height), name,
+# url and bytes as the source lists them, the source's published md5, and
+# sha256 once fetched (`fetch` prints it; record it here). A file `from` an
+# archive comes out of that download of the set.
+#
+# Sizes and MD5s from https://api.polyhaven.com/files/<id> and
+# https://ambientcg.com/api/v2/full_json?id=<id>&include=downloadData
+# (read 2026-11-13). Licences: Poly Haven, https://polyhaven.com/license
+# ("all licensed as CC0"); ambientCG, https://docs.ambientcg.com/license/
+# (CC0 1.0 Universal). Attribution is not required; it is given here.
+
+[[set]]
+name = "asphalt_track"
+layer = "asphalt"
+title = "Asphalt Track"
+source = "Poly Haven"
+page = "https://polyhaven.com/a/asphalt_track"
+author = "Dimitrios Savva"
+licence = "CC0 1.0"
+size_m = 2.0
+tile_m = 2.0
+normal = "opengl"
+
+[[set.file]]
+map = "albedo"
+name = "asphalt_track_diff_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_diff_1k.png"
+bytes = 5694360
+md5 = "10ac8b303641094d451807d161bb724a"
+
+[[set.file]]
+map = "normal"
+name = "asphalt_track_nor_gl_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_nor_gl_1k.png"
+bytes = 5576836
+md5 = "af77c53cabdcccd619d85322f7af1535"
+
+[[set.file]]
+map = "roughness"
+name = "asphalt_track_rough_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_rough_1k.png"
+bytes = 1758717
+md5 = "c092a77d75b861a8b3be9f31e7ec5067"
+
+[[set.file]]
+map = "ao"
+name = "asphalt_track_ao_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_ao_1k.png"
+bytes = 1827130
+md5 = "ab027d04f509da36f2098c8fa53a1594"
+
+[[set.file]]
+map = "height"
+name = "asphalt_track_disp_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/asphalt_track/asphalt_track_disp_1k.png"
+bytes = 1611338
+md5 = "a70a3b47069f56629b076beb7fbf69d1"
+
+[[set]]
+name = "concrete_floor_01"
+layer = "concrete"
+title = "Concrete Floor 01"
+source = "Poly Haven"
+page = "https://polyhaven.com/a/concrete_floor_01"
+author = "Rob Tuytel"
+licence = "CC0 1.0"
+size_m = 2.0
+tile_m = 2.0
+normal = "opengl"
+
+[[set.file]]
+map = "albedo"
+name = "concrete_floor_01_diff_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_diff_1k.png"
+bytes = 2307584
+md5 = "88d01de11c9d5edd09988cc0af91b588"
+
+[[set.file]]
+map = "normal"
+name = "concrete_floor_01_nor_gl_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_nor_gl_1k.png"
+bytes = 2014994
+md5 = "f884232031ac4c33bb4159ae00e54341"
+
+[[set.file]]
+map = "roughness"
+name = "concrete_floor_01_rough_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_rough_1k.png"
+bytes = 1908924
+md5 = "568594c1d2384c19e258e09a24fdb841"
+
+[[set.file]]
+map = "ao"
+name = "concrete_floor_01_ao_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_ao_1k.png"
+bytes = 739764
+md5 = "49ded40dd6271afc27d204e8ead41957"
+
+[[set.file]]
+map = "height"
+name = "concrete_floor_01_disp_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/concrete_floor_01/concrete_floor_01_disp_1k.png"
+bytes = 2008160
+md5 = "6b114afecf4d10478db9483b197af8f9"
+
+# Mown lawn: Poly Haven has none; ambientCG's comes as one zip per
+# resolution and format. The member names follow ambientCG's
+# <id>_<res>-<format>_<Map>.png; `fetch` lists the zip's contents if
+# one is missing.
+[[set]]
+name = "grass004"
+layer = "grass"
+title = "Grass 004"
+source = "ambientCG"
+page = "https://ambientcg.com/a/Grass004"
+author = "Lennart Demes (ambientCG)"
+licence = "CC0 1.0"
+size_m = 1.4
+tile_m = 1.25
+normal = "opengl"
+
+[[set.archive]]
+name = "Grass004_1K-PNG.zip"
+url = "https://ambientcg.com/get?file=Grass004_1K-PNG.zip"
+bytes = 19597533
+
+[[set.file]]
+map = "albedo"
+name = "Grass004_1K-PNG_Color.png"
+from = "Grass004_1K-PNG.zip"
+
+[[set.file]]
+map = "normal"
+name = "Grass004_1K-PNG_NormalGL.png"
+from = "Grass004_1K-PNG.zip"
+
+[[set.file]]
+map = "roughness"
+name = "Grass004_1K-PNG_Roughness.png"
+from = "Grass004_1K-PNG.zip"
+
+[[set.file]]
+map = "ao"
+name = "Grass004_1K-PNG_AmbientOcclusion.png"
+from = "Grass004_1K-PNG.zip"
+
+[[set.file]]
+map = "height"
+name = "Grass004_1K-PNG_Displacement.png"
+from = "Grass004_1K-PNG.zip"
+
+[[set]]
+name = "brown_mud_dry"
+layer = "soil"
+title = "Brown Mud Dry"
+source = "Poly Haven"
+page = "https://polyhaven.com/a/brown_mud_dry"
+author = "Rob Tuytel"
+licence = "CC0 1.0"
+size_m = 1.3
+tile_m = 1.25
+normal = "opengl"
+
+[[set.file]]
+map = "albedo"
+name = "brown_mud_dry_diff_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_diff_1k.png"
+bytes = 2530538
+md5 = "285628a97ccbcaa4463c875cb5cda5f3"
+
+[[set.file]]
+map = "normal"
+name = "brown_mud_dry_nor_gl_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_nor_gl_1k.png"
+bytes = 2602244
+md5 = "9db228ea7ef6cd633a848250aab38676"
+
+[[set.file]]
+map = "roughness"
+name = "brown_mud_dry_rough_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_rough_1k.png"
+bytes = 1926111
+md5 = "5690709e1384ac5adf43597f2f43f73c"
+
+[[set.file]]
+map = "ao"
+name = "brown_mud_dry_ao_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_ao_1k.png"
+bytes = 936102
+md5 = "b7e154f16aed37412b70863f57c77130"
+
+[[set.file]]
+map = "height"
+name = "brown_mud_dry_disp_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/brown_mud_dry/brown_mud_dry_disp_1k.png"
+bytes = 2046817
+md5 = "f9d2c16e26632b87dc8d79408d5e25d8"
+
+# For gravel traps: no track surface is gravel yet, so nothing shows it.
+[[set]]
+name = "ganges_river_pebbles"
+layer = "gravel"
+title = "Ganges River Pebbles"
+source = "Poly Haven"
+page = "https://polyhaven.com/a/ganges_river_pebbles"
+author = "Amal Kumar"
+licence = "CC0 1.0"
+size_m = 2.16
+tile_m = 2.0
+normal = "opengl"
+
+[[set.file]]
+map = "albedo"
+name = "ganges_river_pebbles_diff_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/ganges_river_pebbles/ganges_river_pebbles_diff_1k.png"
+bytes = 6496530
+md5 = "6d440df5115aff43674c05ae2971bdae"
+
+[[set.file]]
+map = "normal"
+name = "ganges_river_pebbles_nor_gl_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/ganges_river_pebbles/ganges_river_pebbles_nor_gl_1k.png"
+bytes = 6758248
+md5 = "d934d8d2b84a72d01181e60b0a908b01"
+
+[[set.file]]
+map = "roughness"
+name = "ganges_river_pebbles_rough_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/ganges_river_pebbles/ganges_river_pebbles_rough_1k.png"
+bytes = 1769725
+md5 = "21fde12a7ad0144fe651a4d33fbf1e6e"
+
+[[set.file]]
+map = "ao"
+name = "ganges_river_pebbles_ao_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/ganges_river_pebbles/ganges_river_pebbles_ao_1k.png"
+bytes = 1830639
+md5 = "d259cd67a645806236471690f02fa3e6"
+
+[[set.file]]
+map = "height"
+name = "ganges_river_pebbles_disp_1k.png"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/ganges_river_pebbles/ganges_river_pebbles_disp_1k.png"
+bytes = 1700350
+md5 = "704703b5df92446055872fe8df9e2137"

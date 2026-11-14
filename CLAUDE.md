@@ -56,6 +56,13 @@ We track the project in Linear, team **APE**
     `cargo test` checks every library track (loads, no self-overlap,
     centreline on asphalt, 3 valid robot laps with the flying laps inside
     its `robot_lap` window); a new track needs a `robot_lap` entry
+  - `cargo run --release -p apex-drive -- textures`: lists the
+    photo-scanned texture sets (`data/textures/manifest.toml`) and
+    whether they are in `data/raw/textures`; `textures standin` writes
+    stand-ins to `out/textures/standin` (try them with `preview
+    --textures out/textures/standin`). `textures fetch --dry-run` lists
+    the downloads; run `fetch` without it only after the user has OKed
+    them in chat
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It

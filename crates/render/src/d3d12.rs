@@ -376,7 +376,8 @@ impl AtmosphereConstants {
 struct SurfaceConstants {
     /// 1 / tile size per layer [1/m].
     tiles: [f32; 4],
-    /// 1 / macro tile [1/m], ground map present, track map present.
+    /// 1 / macro tile [1/m], ground map present, track map present, the
+    /// ground layers' gradient scale.
     detail_params: [f32; 4],
     /// Mean linear albedo and roughness per layer.
     layer_mean: [[f32; 4]; 4],
@@ -1053,8 +1054,8 @@ impl Renderer {
             let sky = Sky::default();
             let textures = SurfaceTextures::shared();
             let surfaces = SurfaceConstants {
-                tiles: Layer::ALL.map(|l| (1.0 / l.tile()) as f32),
-                detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, 0.0],
+                tiles: textures.tiles.map(|t| (1.0 / t) as f32),
+                detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, textures.ground_gradient_scale()],
                 layer_mean: textures.means,
                 ..Default::default()
             };
@@ -1574,6 +1575,23 @@ impl Renderer {
         // SAFETY: as in `upload_environment`.
         unsafe { self.device.CreateShaderResourceView(&texture, Some(&srv), self.srv(slot)) };
         Ok(texture)
+    }
+
+    /// Shade the track's surfaces and the ground with `textures` instead
+    /// of the procedural ones it starts with (photo-scanned sets in place
+    /// of some layers: [`SurfaceTextures::with_sets`]): their arrays, tile
+    /// sizes and means. Blocks until the upload is done.
+    pub fn set_surface_textures(&mut self, textures: &SurfaceTextures) -> Result<()> {
+        if textures.albedo.layers.len() != Layer::ALL.len() || textures.detail.layers.len() != Layer::ALL.len() + 1 {
+            return Err(Error::new(HRESULT(-1), "surface textures: one albedo layer per surface, and the macro noise after the detail layers"));
+        }
+        self.wait_idle()?;
+        self._surface_textures.clear();
+        self.upload_surface_textures(textures)?;
+        self.surfaces.tiles = textures.tiles.map(|t| (1.0 / t) as f32);
+        self.surfaces.layer_mean = textures.means;
+        self.surfaces.detail_params[3] = textures.ground_gradient_scale();
+        Ok(())
     }
 
     /// Lay a track map along the track: surfaces with asphalt, line or kerb

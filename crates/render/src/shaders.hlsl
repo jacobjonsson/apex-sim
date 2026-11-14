@@ -62,7 +62,7 @@ cbuffer Frame : register(b1)
     float4 sun_disc;                   // rgb: radiance of the disc, w: cos of its angular radius
     float4 sh[9];                      // sky irradiance / pi, order-2 spherical harmonics (rgb)
     float4 tiles;                      // 1 / tile size [1/m]: asphalt, concrete, grass, soil
-    float4 detail_params;              // x: 1 / macro noise tile [1/m], y: 1 = ground map, z: 1 = track map
+    float4 detail_params;              // x: 1 / macro noise tile [1/m], y: 1 = ground map, z: 1 = track map, w: the ground layers' gradient scale
     float4 layer_mean[4];              // per layer: mean linear albedo (rgb), roughness (a)
     float4 track_params;               // x: 1 / lap length, y: 1 / map width, z: map half width [m]
     float4 ground_params;              // xy: camera xy minus the ground map's origin [m], zw: 1 / its extent [1/m]
@@ -551,6 +551,11 @@ Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
     float4 a, d;
     if (layer >= LAYER_GRASS)
     {
+        // A scanned ground set may be finer than the ground needs: its
+        // gradients are widened to the density the grass is sampled at
+        // (`SurfaceTextures::ground_gradient_scale`; 1 when procedural).
+        dx *= detail_params.w;
+        dy *= detail_params.w;
         a = albedo_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
         d = detail_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
     }

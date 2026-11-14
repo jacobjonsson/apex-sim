@@ -46,7 +46,7 @@ pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;
 pub use particles::{Particle, ParticleKind, ParticleSystem};
 pub use overlay::{Overlay, OverlayRect};
-pub use png::encode_png;
+pub use png::{Image, decode_png, encode_png};
 
 use apex_core::math::{Quat, Vec3};
 

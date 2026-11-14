@@ -29,7 +29,14 @@
 //!                              (--record sets the WAV path for both)
 //!   drive tracks               lists the track library (data/tracks/
 //!                              library.toml) and exits: no devices
-//!   drive replay FILE          plays a recorded session back, rendered like
+//!   drive textures             lists the photo-scanned texture sets
+//!                              (data/textures/manifest.toml) and whether
+//!                              they are fetched; `textures fetch
+//!                              [--dry-run] [SET...]` lists their downloads
+//!                              and asks before fetching them; `textures
+//!                              standin [DIR]` writes stand-ins made from
+//!                              the procedural textures (textures.rs)
+//!   drive replay FILE         plays a recorded session back, rendered like
 //!                              the preview: no devices, no force feedback.
 //!                              Checks that it ends bit-identical to the
 //!                              recording (`--headless`: no window, as fast
@@ -93,6 +100,11 @@
 //!                        car from behind and above just after each of the
 //!                        session's hardest slides (up to 6, with their
 //!                        skid marks in front of the camera)
+//!          --textures DIR   photo-scanned texture sets from DIR (default
+//!                        data/raw/textures, where `drive textures fetch`
+//!                        puts them; out/textures/standin for the
+//!                        stand-ins); `none`: the procedural textures.
+//!                        Layers without a set stay procedural
 //!          --field N     preview/bench: N cars on the track, the robot and
 //!                        N - 1 copies of its car round it, two abreast in
 //!                        rows 12 m apart ahead and behind (rendering
@@ -245,6 +257,8 @@ mod surface;
 mod sound;
 #[cfg(windows)]
 mod test_scene;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod textures;
 
 #[cfg(windows)]
 mod app {
@@ -712,6 +726,9 @@ mod app {
         field: Option<usize>,
         /// The GPU's budget per frame [ms] instead of the default.
         gpu_budget: Option<f64>,
+        /// Where the photo-scanned texture sets are (`textures.rs`);
+        /// "none": procedural only.
+        textures: Option<String>,
     }
 
     /// A preview screenshot: when, where to, and from which camera.
@@ -947,6 +964,8 @@ mod app {
             Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "bench" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
             // Lists the track library and returns: no devices, no FFB.
             Some("tracks") => return list_tracks(Path::new("data")),
+            // Texture sets: list, stand-ins, fetch (asks first). No devices.
+            Some("textures") => return Ok(crate::textures::command(&args[1..])?),
             // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
             Some("dash-beacon") => {
                 dash::beacon();
@@ -1019,6 +1038,7 @@ mod app {
                 }
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
+                "--textures" => display.textures = Some(it.next().ok_or("--textures needs a directory or none")?.clone()),
                 "--size" => {
                     let v = it.next().ok_or("--size needs WxH")?;
                     let (w, h) = v.split_once('x').ok_or("--size needs WxH, e.g. 1920x1080")?;
@@ -2686,7 +2706,12 @@ mod app {
         let options = display.render_options();
         let preset = display.preset();
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
-        let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
+        if args.textures.as_deref() != Some("none")
+            && let Some(t) = crate::textures::surface_textures(args.textures.as_deref().map(Path::new))
+        {
+            renderer.set_surface_textures(t)?;
+        }
+        let place =Place::of(Path::new("data"), venue.track_id.as_deref())?;
         let (sky, from) = display.sky.settings(&place)?;
         if sky != renderer.sky().settings {
             renderer.set_sky(&sky)?;
