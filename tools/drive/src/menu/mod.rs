@@ -78,6 +78,29 @@ impl TrackOption {
 /// Most laps the track screen offers.
 pub const MAX_LAPS: u32 = 50;
 
+/// Rows the track screen's list shows at once (the session's options go
+/// under it), and the car screen's (the engine chart under it).
+pub const TRACK_ROWS_SHOWN: usize = 6;
+pub const CAR_ROWS_SHOWN: usize = 4;
+
+/// The first row to show of a list of `len` rows, `shown` at a time, when
+/// it showed from `first` and `cursor` is highlighted: moved as little as
+/// keeps the cursor in view with a row beyond it either side (where there
+/// is one), so the list scrolls a step ahead of the highlight.
+pub fn scroll_to(first: usize, cursor: usize, len: usize, shown: usize) -> usize {
+    if len <= shown {
+        return 0;
+    }
+    let margin = usize::from(shown >= 3);
+    let mut first = first.min(len - shown);
+    if cursor < first + margin {
+        first = cursor.saturating_sub(margin);
+    } else if cursor + margin >= first + shown {
+        first = cursor + margin + 1 - shown;
+    }
+    first.min(len - shown)
+}
+
 /// What Drive hands to the driving mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -304,6 +327,10 @@ pub struct Menu {
     pub track_row: usize,
     pub car_row: usize,
     pub settings_row: usize,
+    /// The first row the track and car lists show (`TRACK_ROWS_SHOWN` and
+    /// `CAR_ROWS_SHOWN` at a time), moved to keep the highlight in view.
+    pub track_scroll: usize,
+    pub car_scroll: usize,
     /// The chosen track and car (indices), and laps (0: practice).
     pub track: usize,
     pub car: usize,
@@ -319,7 +346,7 @@ impl Menu {
         }
         let settings = config.map(Settings::from_toml).transpose()?.unwrap_or_default();
         let track = track_id.and_then(|id| tracks.iter().position(|t| t.id == id)).unwrap_or(0);
-        Ok(Self {
+        let mut menu = Self {
             screen: Screen::Main,
             controls: config.map(ControlsInfo::from_toml).unwrap_or_default(),
             has_config: config.is_some(),
@@ -331,10 +358,14 @@ impl Menu {
             track_row: track,
             car_row: 0,
             settings_row: 0,
+            track_scroll: 0,
+            car_scroll: 0,
             track,
             car: 0,
             laps: 0,
-        })
+        };
+        menu.follow();
+        Ok(menu)
     }
 
     pub fn selection(&self) -> Selection {
@@ -374,7 +405,21 @@ impl Menu {
         }
     }
 
+    /// Scroll the track and car lists to their highlighted rows (on the
+    /// track screen's options: to the end of the tracks).
+    fn follow(&mut self) {
+        let track = self.track_row.min(self.tracks.len() - 1);
+        self.track_scroll = scroll_to(self.track_scroll, track, self.tracks.len(), TRACK_ROWS_SHOWN);
+        self.car_scroll = scroll_to(self.car_scroll, self.car_row, self.cars.len(), CAR_ROWS_SHOWN);
+    }
+
     pub fn input(&mut self, input: Input) -> Outcome {
+        let outcome = self.step(input);
+        self.follow();
+        outcome
+    }
+
+    fn step(&mut self, input: Input) -> Outcome {
         let step = |row: usize, len: usize, dir: i32| (row as i32 + dir).clamp(0, len as i32 - 1) as usize;
         match self.screen {
             Screen::Main => {
@@ -454,7 +499,7 @@ mod tests {
     use super::*;
     use Input::*;
 
-    fn track(id: &str) -> TrackInfo {
+    pub(crate) fn track(id: &str) -> TrackInfo {
         TrackInfo {
             id: id.into(),
             name: id.into(),
@@ -468,7 +513,7 @@ mod tests {
         }
     }
 
-    fn car(file: &str) -> CarInfo {
+    pub(crate) fn car(file: &str) -> CarInfo {
         CarInfo { file: file.into(), name: file.into(), specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0 }
     }
 
@@ -566,6 +611,95 @@ mod tests {
             m.input(Down);
         }
         assert_eq!(Field::ALL[m.settings_row], Field::Volume);
+    }
+
+    /// A library of 20 tracks and 10 cars.
+    pub(crate) fn long_menu() -> Menu {
+        let tracks = (0..20).map(|i| track(&format!("t{i:02}"))).collect();
+        let cars = (0..10).map(|i| car(&format!("cars/c{i}.toml"))).collect();
+        Menu::new(tracks, cars, None, None).unwrap()
+    }
+
+    /// The rows a list shows.
+    fn shown(first: usize, n: usize) -> std::ops::Range<usize> {
+        first..first + n
+    }
+
+    #[test]
+    fn scrolling_keeps_the_highlight_in_view_a_row_ahead() {
+        // Down a list of 20, 6 shown: still until the highlight nears the
+        // bottom, then a row at a time, the next row always in view.
+        let mut first = 0;
+        for cursor in 0..20 {
+            let next = scroll_to(first, cursor, 20, 6);
+            assert!(next == first || next == first + 1, "one row at a time");
+            first = next;
+            assert!(shown(first, 6).contains(&cursor));
+            assert!(shown(first, 6).contains(&(cursor + 1).min(19)), "the row below in view at {cursor}");
+            assert_eq!(first, cursor.saturating_sub(4).min(14));
+        }
+        // And back up: still until the highlight nears the top.
+        for cursor in (0..20).rev() {
+            first = scroll_to(first, cursor, 20, 6);
+            assert!(shown(first, 6).contains(&cursor.saturating_sub(1)), "the row above in view at {cursor}");
+        }
+        assert_eq!(first, 0);
+        // A jump (the screen reopened on a chosen row) scrolls straight to it.
+        assert_eq!(scroll_to(0, 17, 20, 6), 13);
+        // A short list never scrolls; a stale scroll past the end is pulled
+        // back.
+        assert_eq!(scroll_to(3, 5, 6, 6), 0);
+        assert_eq!(scroll_to(40, 19, 20, 6), 14);
+        assert_eq!(scroll_to(0, 0, 1, 1), 0);
+    }
+
+    #[test]
+    fn long_track_and_car_lists_scroll_with_the_keys() {
+        let mut m = long_menu();
+        assert_eq!((m.track_scroll, m.car_scroll), (0, 0));
+        press(&mut m, &[Down, Select]);
+        assert_eq!(m.screen, Screen::Track);
+        // To the last track: the list follows, the track is picked.
+        for i in 1..20 {
+            m.input(Down);
+            assert_eq!(m.track, i);
+            assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&i));
+        }
+        assert_eq!(m.track_scroll, 20 - TRACK_ROWS_SHOWN);
+        // On to the laps: the list stays at its end.
+        m.input(Down);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        assert_eq!((m.track, m.track_scroll), (19, 14));
+        // Back up to the top.
+        for _ in 0..25 {
+            m.input(Up);
+        }
+        assert_eq!((m.track_row, m.track_scroll), (0, 0));
+        // Chosen far down, left and reopened: the list opens on it.
+        for _ in 0..12 {
+            m.input(Down);
+        }
+        let scroll = m.track_scroll;
+        press(&mut m, &[Back]);
+        m.track_scroll = 0;
+        press(&mut m, &[Select]);
+        assert_eq!((m.screen, m.track_row), (Screen::Track, 12));
+        assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&12) && m.track_scroll <= scroll);
+
+        // The car list: 4 at a time.
+        let mut m = long_menu();
+        press(&mut m, &[Down, Down, Select]);
+        assert_eq!(m.screen, Screen::Car);
+        for i in 1..10 {
+            m.input(Down);
+            assert_eq!(m.car, i);
+            assert!(shown(m.car_scroll, CAR_ROWS_SHOWN).contains(&i));
+        }
+        assert_eq!(m.car_scroll, 10 - CAR_ROWS_SHOWN);
+        m.input(Down);
+        assert_eq!((m.car, m.car_scroll), (9, 6), "stays at the end");
+        press(&mut m, &[Up, Up, Up]);
+        assert_eq!((m.car, m.car_scroll), (6, 5));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! the bottom.
 
 use super::settings::Field;
-use super::{CarInfo, MainItem, Menu, Screen, TrackInfo, TrackOption};
+use super::{CAR_ROWS_SHOWN, CarInfo, MainItem, Menu, Screen, TRACK_ROWS_SHOWN, TrackInfo, TrackOption};
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
 
@@ -128,10 +128,15 @@ pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
     if let Some((text, alpha)) = &extras.toast {
         toast(&mut ui, text, *alpha);
     }
+    // Top right, clear of the panels and the hints: the old backdrop stays
+    // up meanwhile.
     if let Some(text) = &extras.loading {
-        let style = ui.style(13.0, 0.12).spaced(0.25);
+        let style = ui.style(12.0, 0.13).spaced(0.25);
         let w = ui.width(style, text);
-        ui.text(1800.0 - w, 1000.0, style, text, SOFT);
+        ui.round(1800.0 - w - 60.0, 84.0, w + 60.0, 36.0, 18.0, PANEL);
+        let (cx, cy) = (ui.x(1800.0 - w - 38.0), ui.y(102.0));
+        ui.o.disc(cx, cy, 4.0 * ui.k, ACCENT);
+        ui.text(1800.0 - w - 18.0, 96.0, style, text, INK);
     }
 }
 
@@ -290,7 +295,8 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
     let name = ui.style(20.0, 0.13);
     let small = ui.style(13.0, 0.11);
     let mut y = ly + 20.0;
-    for (i, t) in m.tracks.iter().enumerate() {
+    scrollbar(ui, [lx + lw - 8.0, y + 6.0, 64.0 + 76.0 * (TRACK_ROWS_SHOWN - 1) as f32], m.track_scroll, TRACK_ROWS_SHOWN, m.tracks.len());
+    for (i, t) in m.tracks.iter().enumerate().skip(m.track_scroll).take(TRACK_ROWS_SHOWN) {
         let (cursor, chosen) = (m.track_row == i, m.track == i);
         if cursor {
             ui.highlight(lx + 12.0, y, lw - 24.0, 72.0);
@@ -365,7 +371,8 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     let name = ui.style(20.0, 0.13);
     let small = ui.style(13.0, 0.11);
     let mut y = ly + 20.0;
-    for (i, c) in m.cars.iter().enumerate() {
+    scrollbar(ui, [lx + lw - 8.0, y + 6.0, 64.0 + 76.0 * (CAR_ROWS_SHOWN - 1) as f32], m.car_scroll, CAR_ROWS_SHOWN, m.cars.len());
+    for (i, c) in m.cars.iter().enumerate().skip(m.car_scroll).take(CAR_ROWS_SHOWN) {
         let cursor = m.car_row == i;
         if cursor {
             ui.highlight(lx + 12.0, y, lw - 24.0, 72.0);
@@ -375,7 +382,7 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
         y += 76.0;
     }
     let car = &m.cars[m.car];
-    let top = ly + 70.0 + 76.0 * m.cars.len().min(4) as f32;
+    let top = ly + 70.0 + 76.0 * m.cars.len().min(CAR_ROWS_SHOWN) as f32;
     ui.rect(lx + 28.0, top - 30.0, lw - 56.0, 1.0, RULE);
     engine_chart(ui, car, [lx + 40.0, top, lw - 80.0, ly + lh - 40.0 - top]);
 
@@ -394,6 +401,18 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
             ui.text(sx, sy + 22.0 + j as f32 * 21.0, value, line, INK);
         }
     }
+}
+
+/// Where a list that scrolls is, beside it at `[x, y, height]`: a thin
+/// track and a thumb over the rows in view (`first`, `shown` of `len`).
+/// Nothing when it all fits.
+fn scrollbar(ui: &mut Ui, [x, y, h]: [f32; 3], first: usize, shown: usize, len: usize) {
+    if len <= shown {
+        return;
+    }
+    ui.round(x, y, 3.0, h, 1.5, RULE);
+    let (top, size) = (first as f32 / len as f32, shown as f32 / len as f32);
+    ui.round(x, y + top * h, 3.0, size * h, 1.5, SOFT);
 }
 
 /// Torque (white) and power (accent) against engine speed, up to the
@@ -603,5 +622,58 @@ mod tests {
         for f in Field::ALL {
             assert!(font::text_width(f.label(), label) + font::text_width("\u{2039} Medium \u{203a}", label) < 880.0 - 76.0, "{f:?}");
         }
+    }
+
+    /// With 20 tracks and 10 cars the lists scroll: only the rows in view
+    /// are drawn, inside their panel, the highlighted one among them, with
+    /// a scrollbar; the session options and the engine chart keep their
+    /// places.
+    #[test]
+    fn long_lists_draw_only_the_rows_in_view() {
+        let region = Region { window_width: 1920.0, x0: 0.0, width: 1920.0, height: 1080.0 };
+        // The list panel: x 96..696, y 200..968; rows from 220.
+        // (Below the title, above the key hints along the bottom.)
+        let in_list = |q: &apex_render::OverlayQuad| q.corners.iter().all(|c| c[0] > 97.0 && c[0] < 695.0 && c[1] > 180.0 && c[1] < 1000.0);
+        let draw = |m: &Menu| {
+            let mut o = Overlay::new();
+            build(&mut o, m, region, &Extras::default());
+            o
+        };
+        let mut m = crate::menu::tests::long_menu();
+        m.input(Input::Down);
+        m.input(Input::Select);
+        let short = Menu::new(m.tracks[..6].to_vec(), m.cars[..4].to_vec(), None, None).unwrap();
+        let mut short = short;
+        short.input(Input::Down);
+        short.input(Input::Select);
+        // The same rows drawn for 6 of 20 as for 6 of 6, but a scrollbar.
+        let (long, few) = (draw(&m), draw(&short));
+        let count = |o: &Overlay| o.quads().iter().filter(|q| in_list(q)).count();
+        assert_eq!(count(&long), count(&few) + 2, "the scrollbar's track and thumb");
+        for _ in 0..15 {
+            m.input(Input::Down);
+        }
+        assert_eq!((m.track, m.track_scroll), (15, 11));
+        let o = draw(&m);
+        for q in o.quads().iter().filter(|q| in_list(q)) {
+            for c in q.corners {
+                assert!(c[1] >= 199.0 && c[1] <= 969.0, "{c:?} outside the list's panel");
+            }
+        }
+        // The highlight's band sits on the highlighted track's row: the
+        // fifth shown.
+        let band = o.quads().iter().find(|q| q.colors[0] == HILITE).expect("a highlight");
+        let top = band.corners[0][1] + 1.0;
+        assert!((top - (220.0 + 76.0 * (15 - 11) as f32)).abs() < 1e-3, "{top}");
+        // The car screen: 10 cars, 4 in view, the chart where it was.
+        let mut m = crate::menu::tests::long_menu();
+        for i in [Input::Down, Input::Down, Input::Select, Input::Down, Input::Down, Input::Down, Input::Down, Input::Down] {
+            m.input(i);
+        }
+        assert_eq!((m.car, m.car_scroll), (5, 3));
+        let o = draw(&m);
+        let band = o.quads().iter().find(|q| q.colors[0] == HILITE).expect("a highlight");
+        assert!((band.corners[0][1] + 1.0 - (220.0 + 76.0 * 2.0)).abs() < 1e-3);
+        assert!(o.quads().iter().filter(|q| in_list(q)).all(|q| q.corners.iter().all(|c| c[1] >= 199.0 && c[1] <= 969.0)));
     }
 }

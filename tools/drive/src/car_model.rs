@@ -1282,6 +1282,18 @@ impl CarMeshes {
         Ok(Self { model, ids, lod, spring_length, rain_light: false })
     }
 
+    /// Every mesh this car uploaded, for `Renderer::remove_meshes` when
+    /// another car takes its place.
+    pub fn mesh_ids(&self) -> Vec<MeshId> {
+        let (i, l) = (&self.ids, &self.lod);
+        let mut ids: Vec<MeshId> = i.body.iter().map(|b| b.0).collect();
+        ids.extend([i.upper_arm, i.steering_wheel, i.lamp, i.tube, i.ball, l.mid_paint, l.mid_rest, l.far]);
+        for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs, l.mid_wheels] {
+            ids.extend(pair);
+        }
+        ids
+    }
+
     /// Turns the rain lights on or off: on when the track is wet or it
     /// rains, as the rules ask.
     pub fn set_rain_light(&mut self, on: bool) {
@@ -1964,7 +1976,16 @@ mod tests {
         };
         window.pump();
         let model = model();
+        // A car replaced by another leaves nothing behind (the front end
+        // swaps cars in one renderer).
+        let first = CarMeshes::new(&mut renderer, model.clone()).unwrap();
+        let ids = first.mesh_ids();
+        let held = renderer.resources();
+        assert_eq!(held.meshes, ids.len(), "mesh_ids lists every mesh the car uploaded");
+        renderer.remove_meshes(&ids).unwrap();
+        assert_eq!((renderer.resources().meshes, renderer.resources().mesh_bytes), (0, 0));
         let car = CarMeshes::new(&mut renderer, model.clone()).unwrap();
+        assert_eq!(renderer.resources(), held, "the same slots reused");
         let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, 30.0 + model.cg_height), ..Default::default() };
         snap.wheels[0].steer = 0.3;
         snap.wheels[1].steer = 0.25;

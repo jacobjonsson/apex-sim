@@ -266,6 +266,40 @@ pub struct Screenshot {
     pub rgba: Vec<u8>,
 }
 
+/// A sky made ready for `Renderer::set_prepared_sky`: the atmosphere's
+/// tables and the prefiltered environment, a few hundred ms of CPU work
+/// that can run on any thread.
+#[derive(Debug, Clone)]
+pub struct PreparedSky {
+    sky: Sky,
+    env: EnvMap,
+}
+
+impl PreparedSky {
+    pub fn new(settings: &SkySettings) -> Self {
+        let sky = Sky::new(settings);
+        let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
+        Self { sky, env }
+    }
+}
+
+/// What the renderer holds for the scene (`Renderer::resources`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub static_meshes: usize,
+    /// GPU buffers behind the static meshes, and their size [bytes].
+    pub static_buffers: usize,
+    pub static_bytes: u64,
+    /// Meshes from `add_mesh` still held, the slots for them (held and
+    /// free), and their buffers' size [bytes].
+    pub meshes: usize,
+    pub mesh_slots: usize,
+    pub mesh_bytes: u64,
+    /// Texels of the track map and the ground map.
+    pub map_texels: u64,
+    pub decals: usize,
+}
+
 /// Root constants; layout matches `cbuffer Draw` in the shaders.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -807,8 +841,12 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     static_meshes: Vec<GpuStaticMesh>,
     /// Uploaded with `add_mesh`, indexed by `MeshId`; `None` for an empty
-    /// mesh (nothing to draw).
+    /// mesh (nothing to draw) or a removed one.
     meshes: Vec<Option<GpuMesh>>,
+    /// Slots of `meshes` freed by `remove_meshes`, reused by `add_mesh`.
+    free_meshes: Vec<u32>,
+    /// For the video memory in use (`video_memory`); None before DXGI 1.4.
+    adapter: Option<IDXGIAdapter3>,
     _vertex_buffer: ID3D12Resource,
     _index_buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
@@ -1143,6 +1181,8 @@ impl Renderer {
                 timer,
                 static_meshes: Vec::new(),
                 meshes: Vec::new(),
+                free_meshes: Vec::new(),
+                adapter: adapter.cast().ok(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
                 vbv,
@@ -1158,7 +1198,8 @@ impl Renderer {
                 height,
                 frames: 0,
             };
-            r.upload_sky(sky)?;
+            let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
+            r.upload_sky(sky, &env)?;
             r.upload_clouds()?;
             if options.auto_exposure {
                 r.metering = Some(r.create_metering(luminance_pso)?);
@@ -1440,7 +1481,13 @@ impl Renderer {
     /// prefiltering and the tables run on the CPU), so a load time call;
     /// it waits for the GPU.
     pub fn set_sky(&mut self, settings: &SkySettings) -> Result<()> {
-        self.upload_sky(Sky::new(settings))
+        self.set_prepared_sky(PreparedSky::new(settings))
+    }
+
+    /// `set_sky` with the CPU work done beforehand (`PreparedSky::new`, on
+    /// another thread): only the upload is left.
+    pub fn set_prepared_sky(&mut self, sky: PreparedSky) -> Result<()> {
+        self.upload_sky(sky.sky, &sky.env)
     }
 
     /// The sky everything is lit by.
@@ -1456,9 +1503,8 @@ impl Renderer {
     /// Upload what the shaders need of `sky`: the prefiltered environment,
     /// the clear sky's table and the aerial perspective table, and the
     /// constants that go with them.
-    fn upload_sky(&mut self, sky: Sky) -> Result<()> {
-        let env = EnvMap::build(&sky, ENV_SIZE, ENV_MIPS);
-        self.upload_environment(&env)?;
+    fn upload_sky(&mut self, sky: Sky, env: &EnvMap) -> Result<()> {
+        self.upload_environment(env)?;
         let pack = |texels: &[Rgb]| -> Vec<u8> {
             texels
                 .iter()
@@ -1505,7 +1551,7 @@ impl Renderer {
         unsafe { self.device.CreateShaderResourceView(&aerial, Some(&srv), self.srv(SRV_AERIAL)) };
         self._sky_view = Some(view);
         self._aerial = Some(aerial);
-        self.lighting = Lighting::new(&sky, &env);
+        self.lighting = Lighting::new(&sky, env);
         self.atmosphere = AtmosphereConstants::new(&sky);
         self.sky = sky;
         Ok(())
@@ -1768,8 +1814,92 @@ impl Renderer {
             return Err(Error::new(HRESULT(-1), "mesh index out of range"));
         }
         let gpu = self.upload_mesh(&mesh.vertices, &mesh.indices)?;
+        if let Some(slot) = self.free_meshes.pop() {
+            self.meshes[slot as usize] = gpu;
+            return Ok(MeshId(slot));
+        }
         self.meshes.push(gpu);
         Ok(MeshId((self.meshes.len() - 1) as u32))
+    }
+
+    /// Release meshes uploaded with `add_mesh` (a car no longer shown):
+    /// their GPU memory is freed and `add_mesh` hands their ids out again,
+    /// so they must not be drawn any more. Waits for the frames in flight;
+    /// ids already removed are skipped.
+    pub fn remove_meshes(&mut self, ids: &[MeshId]) -> Result<()> {
+        self.wait_idle()?;
+        for id in ids {
+            if (id.0 as usize) < self.meshes.len() && !self.free_meshes.contains(&id.0) {
+                self.meshes[id.0 as usize] = None;
+                self.free_meshes.push(id.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop everything that belongs to a track, for the next one: the
+    /// static meshes, the decals, and the track and ground maps (back to
+    /// their stand-ins: no rubber, level open ground). The sky, the surface
+    /// textures and the meshes from `add_mesh` stay. Waits for the frames
+    /// in flight, so the GPU memory is released when it returns.
+    pub fn clear_track(&mut self) -> Result<()> {
+        self.wait_idle()?;
+        self.static_meshes.clear();
+        self.clear_decals();
+        self._track_map = Some(self.upload_map(TRACK_MAP_FORMAT, 1, 1, &[0], SRV_TRACK_MAP)?);
+        self._ground_map = Some(self.upload_map(GROUND_MAP_FORMAT, 1, 1, &[128, 128, 128, 255], SRV_GROUND_MAP)?);
+        self.surfaces.detail_params[1] = 0.0;
+        self.surfaces.detail_params[2] = 0.0;
+        self.ground_map = None;
+        Ok(())
+    }
+
+    /// What the renderer holds for the scene, to check that replacing a
+    /// track or a car leaves nothing behind.
+    pub fn resources(&self) -> Resources {
+        let mut seen = std::collections::HashSet::new();
+        // Each buffer once: a batch of static meshes shares one.
+        let mut bytes = |m: &GpuMesh| -> u64 {
+            [&m._vertices, &m._indices]
+                .into_iter()
+                .filter(|b| seen.insert(b.as_raw() as usize))
+                // SAFETY: reading the description of a buffer we own.
+                .map(|b| unsafe { b.GetDesc() }.Width)
+                .sum()
+        };
+        let static_bytes = self.static_meshes.iter().map(|m| bytes(&m.gpu)).sum();
+        let mesh_bytes = self.meshes.iter().flatten().map(&mut bytes).sum();
+        // Static and dynamic meshes never share a buffer.
+        let static_buffers = seen.len() - 2 * self.meshes.iter().flatten().count();
+        let map_texels = [&self._track_map, &self._ground_map]
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                // SAFETY: as above.
+                let d = unsafe { t.GetDesc() };
+                d.Width * u64::from(d.Height)
+            })
+            .sum();
+        Resources {
+            static_meshes: self.static_meshes.len(),
+            static_buffers,
+            static_bytes,
+            meshes: self.meshes.len() - self.free_meshes.len(),
+            mesh_slots: self.meshes.len(),
+            mesh_bytes,
+            map_texels,
+            decals: self.decals.ring.len(),
+        }
+    }
+
+    /// Video memory this process uses on the GPU's own (local) memory
+    /// [bytes], as the driver counts it; None where DXGI cannot tell.
+    pub fn video_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: an out-parameter on the stack.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        Some(info.CurrentUsage)
     }
 
     /// Vertex and index buffers in GPU memory; None if there is nothing to

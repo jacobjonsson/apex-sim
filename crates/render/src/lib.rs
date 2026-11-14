@@ -30,7 +30,7 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{DrawStats, GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Screenshot};
+pub use d3d12::{DrawStats, GpuTimes, MAX_DECALS, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 pub mod effects;
 pub mod font;
 pub mod mesh;

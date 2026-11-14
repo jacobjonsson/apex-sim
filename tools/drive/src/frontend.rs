@@ -7,8 +7,12 @@
 //! screen on its own and photographs each.
 //!
 //! The backdrop is the scene the driving mode draws (track, scenery, the
-//! car), built afresh (a new renderer) when the track or car changes and
-//! the track screen is left; while it builds, the last frame stays up.
+//! car), following the highlighted track and car live, on every screen:
+//! once a choice has stayed put for a moment (`SETTLE_CHOICE`), a worker
+//! thread builds the new track's meshes, scenery, surface maps and sky
+//! (`Build`), while the old backdrop keeps moving behind the menus; then
+//! the render thread drops the old track from the one renderer the front
+//! end keeps (`Renderer::clear_track`) and uploads the new.
 
 use crate::car_model::{CarMeshes, CarModel};
 use crate::menu::draw::{self, Extras, Region};
@@ -20,14 +24,16 @@ use crate::surface;
 use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
 use apex_render::sky::SkySettings;
-use apex_render::{Camera, Effects, MeshId, Overlay, RenderOptions, Renderer, Scene, TripleScreen, Weather, encode_png};
+use apex_render::{
+    Camera, Effects, GroundMap, Overlay, PreparedSky, RenderOptions, Renderer, Scene, StaticMesh, TrackMap, TripleScreen, Weather, encode_png,
+};
 use apex_track::Track;
 use apex_vehicle::{Car, CarDefinition, Controls};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -84,10 +90,10 @@ fn walk() -> Vec<Step> {
     use Input::*;
     use Step::*;
     let mut s = vec![Settle, Shot("01_main"), Press(Down), Wait(0.6), Shot("02_main_track_item"), Press(Select), Wait(0.8), Shot("03_track")];
-    s.extend([Press(Down), Press(Down), Wait(0.3), Shot("04_track_brands_hatch_gp")]);
+    s.extend([Press(Down), Press(Down), Settle, Shot("04_track_brands_hatch_gp")]);
     s.extend([Press(Down), Press(Down), Press(Down), Press(Down)]);
     s.extend([Press(Right), Press(Right), Press(Right), Press(Right), Press(Right), Wait(0.3), Shot("05_track_laps")]);
-    s.extend([Press(Up), Wait(0.3), Shot("06_track_snetterton"), Press(Back), Wait(0.3), Settle, Shot("07_main_new_track")]);
+    s.extend([Press(Up), Settle, Shot("06_track_snetterton"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
     s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car"), Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
     s.extend([Press(Select), Wait(1.0), Shot("10_settings")]);
     s.extend([Press(Down), Press(Down), Press(Down), Press(Down), Press(Right), Press(Right), Wait(0.3), Shot("11_settings_ffb_gain")]);
@@ -95,43 +101,80 @@ fn walk() -> Vec<Step> {
     s
 }
 
-/// The scene behind the menus.
-struct Backdrop {
-    renderer: Renderer,
+/// How long a track or car must stay chosen before its backdrop is built:
+/// scrolling through a list builds only where it stops.
+const SETTLE_CHOICE: f64 = 0.3;
+
+/// The CPU half of a backdrop, made on a worker thread: the track and all
+/// that is drawn of it, ready to upload (when the track changes), and the
+/// car settled on its grid. Only the uploads are left for the render
+/// thread (`Backdrop::apply`).
+struct Build {
     /// (track index, car index) it shows.
     key: (usize, usize),
-    track: Arc<Track>,
-    scenery: SceneryMeshes,
-    lamp: MeshId,
-    car: CarMeshes,
+    track: Option<TrackPart>,
+    def: CarDefinition,
+    /// The car's model, when the car changes.
+    model: Option<CarModel>,
     snap: Snapshot,
-    shape: CarShape,
-    overview: Option<Camera>,
-    maps: Option<Receiver<(Option<apex_render::GroundMap>, apex_render::TrackMap)>>,
-    built: Instant,
+    took: Duration,
 }
 
-impl Backdrop {
-    fn build(window: &Window, fe: &FrontEnd, track_id: &str, car_file: &str, key: (usize, usize)) -> AnyResult<Self> {
+struct TrackPart {
+    track: Arc<Track>,
+    /// The track's surfaces and its scenery's.
+    statics: Vec<StaticMesh>,
+    /// The scenery (its statics moved into `statics`).
+    scenery: SceneryMeshes,
+    overview: Option<Camera>,
+    sky: PreparedSky,
+    maps: (Option<GroundMap>, TrackMap),
+}
+
+/// What the worker needs to know.
+struct Request {
+    data: PathBuf,
+    key: (usize, usize),
+    track_id: String,
+    car_file: String,
+    /// The track being shown, when only the car changes.
+    same_track: Option<Arc<Track>>,
+    /// The car's model is wanted (the car changes).
+    new_car: bool,
+    fov: f64,
+}
+
+impl Build {
+    fn make(r: Request) -> AnyResult<Self> {
         let started = Instant::now();
-        let (w, h) = window.client_size();
-        let mut renderer = Renderer::new(window.hwnd(), w, h, &fe.options)?;
-        let (_, track) = Track::open(&fe.data, Some(track_id))?;
-        let track = Arc::new(track);
-        let def = CarDefinition::load(&fe.data, car_file)?;
-        for mesh in scene::track_meshes(&track) {
-            renderer.add_static_mesh(&mesh)?;
-        }
-        let (maps_track, maps_def) = (Arc::clone(&track), def.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("track maps".into()).spawn(move || {
-            let _ = tx.send(surface::track_maps(&maps_track, &maps_def));
-        })?;
-        let lib = apex_track::TrackLibrary::load(&fe.data)?;
-        let file = &lib.get(track_id).ok_or_else(|| format!("no track {track_id} in the library"))?.file;
-        let scenery = SceneryMeshes::build(&track, apex_track::Scenery::build(&track, &apex_track::Scenery::load_file(&fe.data, file)?));
-        renderer.add_static_meshes(&scenery.statics)?;
-        let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
+        let def = CarDefinition::load(&r.data, &r.car_file)?;
+        let (track, part) = match r.same_track {
+            Some(track) => (track, None),
+            None => {
+                let (_, track) = Track::open(&r.data, Some(&r.track_id))?;
+                let track = Arc::new(track);
+                let lib = apex_track::TrackLibrary::load(&r.data)?;
+                let file = &lib.get(&r.track_id).ok_or_else(|| format!("no track {} in the library", r.track_id))?.file;
+                let layout = apex_track::Scenery::load_file(&r.data, file)?;
+                // A late-afternoon sun from over the camera's shoulder:
+                // the car's near side lit, its shadow beside it.
+                let (_, _, yaw) = track.start_position();
+                let settings = SkySettings { sun_elevation: 21f64.to_radians(), sun_bearing: std::f64::consts::FRAC_PI_2 - (yaw + 0.25), cloud_cover: 0.3, visibility: 35_000.0 };
+                // The surface maps and the sky beside the meshes.
+                let (maps, sky, statics, scenery) = std::thread::scope(|s| {
+                    let maps = s.spawn(|| surface::track_maps(&track, &def));
+                    let sky = s.spawn(|| PreparedSky::new(&settings));
+                    let mut statics = scene::track_meshes(&track);
+                    let mut scenery = SceneryMeshes::build(&track, apex_track::Scenery::build(&track, &layout));
+                    statics.append(&mut scenery.statics);
+                    (maps.join(), sky.join(), statics, scenery)
+                });
+                let (maps, sky) = (maps.map_err(|_| "track maps failed")?, sky.map_err(|_| "sky failed")?);
+                let overview = scenery.cameras(&track, r.fov).into_iter().find(|c| c.0 == "preview_scenery_overview.png").map(|c| c.1);
+                let part = TrackPart { track: Arc::clone(&track), statics, scenery, overview, sky, maps };
+                (track, Some(part))
+            }
+        };
         // The car on the grid, settled on its springs, brakes on.
         let mut car = Car::new(def.clone());
         car.set_surface(track.clone());
@@ -143,21 +186,72 @@ impl Backdrop {
             out = car.step(&held, 1e-3);
         }
         let snap = Snapshot::of(&car, &out, &held, 0.0, &Snapshot::default());
-        let model = CarModel::new(&def);
-        let car_meshes = CarMeshes::new(&mut renderer, model)?;
-        // A late-afternoon sun from over the camera's shoulder: the car's
-        // near side lit, its shadow beside it.
-        renderer.set_sky(&SkySettings { sun_elevation: 21f64.to_radians(), sun_bearing: std::f64::consts::FRAC_PI_2 - (yaw + 0.25), cloud_cover: 0.3, visibility: 35_000.0 })?;
-        let fov = fe.vertical_fov_deg.to_radians();
-        let overview = scenery.cameras(&track, fov).into_iter().find(|c| c.0 == "preview_scenery_overview.png").map(|c| c.1);
-        println!("menu: backdrop {track_id} with {car_file} built in {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
-        Ok(Self { renderer, key, track, scenery, lamp, car: car_meshes, snap, shape: CarShape::new(&def), overview, maps: Some(rx), built: Instant::now() })
+        let model = r.new_car.then(|| CarModel::new(&def));
+        Ok(Self { key: r.key, track: part, def, model, snap, took: started.elapsed() })
     }
 
-    /// Ready to be photographed: the surface maps laid and the exposure
-    /// given time to settle.
+    /// Start making one on a worker thread.
+    fn spawn(r: Request) -> AnyResult<Job> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("menu backdrop".into()).spawn(move || {
+            let _ = tx.send(Build::make(r));
+        })?;
+        Ok(Job { rx })
+    }
+}
+
+/// A backdrop being made.
+struct Job {
+    rx: Receiver<AnyResult<Build>>,
+}
+
+/// The scene behind the menus, in the one renderer the front end keeps.
+struct Backdrop {
+    /// (track index, car index) it shows.
+    key: (usize, usize),
+    track: Arc<Track>,
+    scenery: SceneryMeshes,
+    car: CarMeshes,
+    snap: Snapshot,
+    shape: CarShape,
+    overview: Option<Camera>,
+    built: Instant,
+}
+
+impl Backdrop {
+    /// Show `b` in place of `old`: drop the old track's meshes and maps and
+    /// upload the new (or keep them, when only the car changed), and swap
+    /// the car's meshes if it changed. The render thread's part: uploads.
+    fn apply(renderer: &mut Renderer, old: Option<Backdrop>, b: Build) -> AnyResult<Self> {
+        let (track, scenery, overview, old_car) = match (b.track, old) {
+            (Some(p), old) => {
+                renderer.clear_track()?;
+                renderer.add_static_meshes(&p.statics)?;
+                renderer.set_prepared_sky(p.sky)?;
+                if let Some(map) = &p.maps.0 {
+                    renderer.set_ground_map(map)?;
+                }
+                renderer.set_track_map(&p.maps.1)?;
+                (p.track, p.scenery, p.overview, old.map(|o| (o.key.1, o.car)))
+            }
+            (None, Some(o)) => (o.track, o.scenery, o.overview, Some((o.key.1, o.car))),
+            (None, None) => return Err("a car without a track to show it on".into()),
+        };
+        let car = match (old_car, b.model) {
+            (Some((index, car)), None) if index == b.key.1 => car,
+            (old_car, model) => {
+                if let Some((_, car)) = old_car {
+                    renderer.remove_meshes(&car.mesh_ids())?;
+                }
+                CarMeshes::new(renderer, model.unwrap_or_else(|| CarModel::new(&b.def)))?
+            }
+        };
+        Ok(Self { key: b.key, track, scenery, car, snap: b.snap, shape: CarShape::new(&b.def), overview, built: Instant::now() })
+    }
+
+    /// Ready to be photographed: the exposure given time to settle.
     fn settled(&self) -> bool {
-        self.maps.is_none() && self.built.elapsed().as_secs_f64() > 3.0
+        self.built.elapsed().as_secs_f64() > 3.0
     }
 
     /// Where each screen looks from at `t` [s]: round the car, framed to
@@ -213,7 +307,16 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
         }
         None => fe.vertical_fov_deg.to_radians(),
     };
+    // One renderer for the whole front end; the first backdrop is built
+    // while it starts.
+    let (w, h) = window.client_size();
+    let mut renderer = Renderer::new(window.hwnd(), w, h, &fe.options)?;
+    let lamp = renderer.add_mesh(&SceneryMeshes::lamp_mesh())?;
     let mut backdrop: Option<Backdrop> = None;
+    let mut job: Option<Job> = None;
+    // The choice the backdrop is to follow, and since when.
+    let mut chosen = (menu.track, menu.car);
+    let mut chosen_at = Instant::now();
     let (mut wheel, mut nav) = match fe.wheel.take() {
         Some((poll, buttons)) => (Some(poll), Some(WheelNav::new(buttons))),
         None => (None, None),
@@ -227,7 +330,6 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     let mut overlay = Overlay::new();
     let mut meshes = Vec::new();
     let mut toast: Option<(String, Instant)> = None;
-    let mut loading_shown = false;
     let mut camera: Option<Camera> = None;
     let start = Instant::now();
     let mut last = Instant::now();
@@ -297,34 +399,62 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
             return Ok(Some(menu.selection()));
         }
 
-        // The backdrop follows the chosen track and car once the track
-        // screen is left; a frame saying so first, as building takes a
-        // moment.
+        // The backdrop follows the highlighted track and car: built on a
+        // worker once the choice has stayed put a moment, one build at a
+        // time, while the old one stays up.
         let want = (menu.track, menu.car);
-        if menu.screen != Screen::Track && backdrop.as_ref().is_none_or(|b| b.key != want) {
-            if loading_shown || backdrop.is_none() {
-                drop(backdrop.take());
-                let (id, car) = (menu.tracks[want.0].id.clone(), menu.cars[want.1].file.clone());
-                backdrop = Some(Backdrop::build(&window, &fe, &id, &car, want)?);
-                camera = None;
-                loading_shown = false;
-            } else {
-                loading_shown = true;
+        if want != chosen {
+            chosen = want;
+            chosen_at = Instant::now();
+        }
+        let shown = backdrop.as_ref().map(|b| b.key);
+        if job.is_none() && shown != Some(want) && (shown.is_none() || chosen_at.elapsed().as_secs_f64() >= SETTLE_CHOICE) {
+            let b = backdrop.as_ref();
+            job = Some(Build::spawn(Request {
+                data: fe.data.clone(),
+                key: want,
+                track_id: menu.tracks[want.0].id.clone(),
+                car_file: menu.cars[want.1].file.clone(),
+                same_track: b.filter(|b| b.key.0 == want.0).map(|b| Arc::clone(&b.track)),
+                new_car: b.is_none_or(|b| b.key.1 != want.1),
+                fov: fe.vertical_fov_deg.to_radians(),
+            })?);
+        }
+        let finished = match job.as_ref().map(|j| j.rx.try_recv()) {
+            Some(Ok(result)) => Some(result?),
+            Some(Err(TryRecvError::Disconnected)) => return Err("the backdrop's worker stopped".into()),
+            Some(Err(TryRecvError::Empty)) | None => None,
+        };
+        if let Some(build) = finished {
+            job = None;
+            // Chosen since it started: dropped, the newer choice is next.
+            if build.key == want {
+                let switched = Instant::now();
+                let (took, new_track) = (build.took, build.track.is_some());
+                backdrop = Some(Backdrop::apply(&mut renderer, backdrop.take(), build)?);
+                let held = renderer.resources();
+                println!(
+                    "menu: backdrop {} with {} built in {:.0} ms off the render thread, switched to in {:.0} ms; {} static meshes ({:.0} MB), {} meshes, {} MB video memory",
+                    menu.tracks[want.0].id,
+                    menu.cars[want.1].file,
+                    took.as_secs_f64() * 1e3,
+                    switched.elapsed().as_secs_f64() * 1e3,
+                    held.static_meshes,
+                    held.static_bytes as f64 / f64::from(1 << 20),
+                    held.meshes,
+                    renderer.video_memory().map_or("?".into(), |m| (m >> 20).to_string())
+                );
+                if new_track {
+                    camera = None;
+                }
             }
         }
         let Some(b) = backdrop.as_mut() else { continue };
         if let Some((w, h)) = window.take_resize() {
-            b.renderer.resize(w, h)?;
+            renderer.resize(w, h)?;
         }
-        b.renderer.wait_for_frame();
-        if let Some(Ok((ground, rubber))) = b.maps.as_ref().map(|rx| rx.try_recv()) {
-            if let Some(map) = &ground {
-                b.renderer.set_ground_map(map)?;
-            }
-            b.renderer.set_track_map(&rubber)?;
-            b.maps = None;
-        }
-        let (w, h) = b.renderer.size();
+        renderer.wait_for_frame();
+        let (w, h) = renderer.size();
         let screens = fe.triple.map(|tr| tr.screens(f64::from(w) / 3.0 / f64::from(h)));
         let (x0, rw) = if fe.triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
         // The camera eases to each screen's view.
@@ -338,7 +468,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
         };
         camera = Some(c);
         meshes.clear();
-        b.scenery.light_instances(b.lamp, StartLights::default(), &mut meshes);
+        b.scenery.light_instances(lamp, StartLights::default(), &mut meshes);
         b.car.instances(&b.snap, 1.0 / 240.0, &mut meshes);
         let mirrors = b.car.mirrors(&b.snap);
         overlay.clear();
@@ -347,13 +477,17 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 let age = at.elapsed().as_secs_f32();
                 (age < 3.5).then(|| (m.clone(), (3.5 - age).min(0.4) / 0.4))
             }),
-            loading: loading_shown.then(|| "LOADING TRACK".to_string()),
+            loading: match b.key {
+                k if k == want => None,
+                (track, _) if track != want.0 => Some("LOADING TRACK".to_string()),
+                _ => Some("LOADING CAR".to_string()),
+            },
         };
         draw::build(&mut overlay, &menu, Region { window_width: w as f32, x0, width: rw, height: h as f32 }, &extras);
         if pending_shot.is_some() {
-            b.renderer.request_screenshot();
+            renderer.request_screenshot();
         }
-        b.renderer.render(&Scene {
+        renderer.render(&Scene {
             camera: c,
             boxes: &[],
             meshes: &meshes,
@@ -371,7 +505,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
             },
         })?;
         if let Some(path) = pending_shot.take() {
-            match b.renderer.take_screenshot()? {
+            match renderer.take_screenshot()? {
                 Some(img) => {
                     std::fs::write(&path, encode_png(img.width, img.height, &img.rgba))?;
                     println!("screenshot: {} ({}x{}, {} overlay primitives)", path.display(), img.width, img.height, overlay.primitives());
