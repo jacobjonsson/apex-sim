@@ -103,9 +103,11 @@ Texture2D<float4> sky_view_tex : register(t9);    // clear sky radiance: x azimu
 Texture3D<float4> aerial_tex : register(t10);     // haze light: azimuth from the sun, elevation, sqrt(distance / range)
 Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repeating
 Texture2D<float4> mirror_tex : register(t12);     // the mirrors' images, one above the other
+Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (each 2x2 block's top left), for the AO
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
+SamplerState ground_wrap : register(s3); // anisotropic, at most 8x: grass, soil, macro noise
 
 static const float PI = 3.14159265;
 // Car paint's lacquer: a smooth dielectric layer over the base.
@@ -532,8 +534,20 @@ struct Texel
 // where it is needed).
 Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
 {
-    float4 a = albedo_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
-    float4 d = detail_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
+    // The track's surfaces at the full anisotropy, the ground's capped
+    // (`GROUND_ANISOTROPY`): `layer` is a constant at every call, so this
+    // folds away.
+    float4 a, d;
+    if (layer >= LAYER_GRASS)
+    {
+        a = albedo_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
+        d = detail_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
+    }
+    else
+    {
+        a = albedo_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
+        d = detail_tex.SampleGrad(aniso_wrap, float3(uv, layer), dx, dy);
+    }
     Texel t;
     t.albedo = a.rgb;
     t.roughness = a.a;
@@ -576,7 +590,7 @@ float2 unrotate345(float2 p)
 // The four macro noises at world point p, 0..1.
 float4 macro_noise(float2 p)
 {
-    return detail_tex.Sample(aniso_wrap, float3(p * detail_params.x, LAYER_MACRO));
+    return detail_tex.Sample(ground_wrap, float3(p * detail_params.x, LAYER_MACRO));
 }
 
 // World point and its screen-space gradients.
@@ -1109,8 +1123,10 @@ float4 ps_sky(PSFull i) : SV_Target
 }
 
 // Screen-space ambient occlusion: how much of the sky a point's
-// surroundings hide, from the depth buffer (sample 0 of each pixel), at
-// half resolution (one texel per 2x2 pixels; the composite upsamples). A
+// surroundings hide, from the depth buffer (sample 0 of each 2x2 block's
+// top-left pixel, copied to half resolution by `ps_ao_depth` first: small
+// and single-sampled, so the scattered taps stay in cache), at half
+// resolution (one texel per 2x2 pixels; the composite upsamples). A
 // disk of samples, 0.8 m in radius in the world (fewer pixels further away,
 // capped near the eye), each occluding by the cosine between the normal
 // and the direction to the surface it lands on, fading with distance. A
@@ -1132,12 +1148,28 @@ float3 position_at(float2 px, float depth)
     return unproject(ndc, depth);
 }
 
+// The half-resolution depth at full-resolution pixel `px` (clamped to the
+// view), and where that texel's pixel is.
+float half_depth(float2 px, out float3 at)
+{
+    px = clamp(px, base.xy + 0.5, base.xy + base.zw - 0.5);
+    int2 t = int2(px) / 2;
+    float d = ao_depth_tex.Load(int3(t, 0));
+    at = position_at(float2(t) * 2.0 + 0.5, d);
+    return d;
+}
+
 float3 neighbour(float2 px)
 {
-    float2 lo = base.xy + 0.5;
-    float2 hi = base.xy + base.zw - 0.5;
-    px = clamp(px, lo, hi);
-    return position_at(px, LOAD_DEPTH(int2(px)));
+    float3 at;
+    half_depth(px, at);
+    return at;
+}
+
+// The depth the AO reads: each 2x2 block's top-left pixel's, sample 0.
+float ps_ao_depth(float4 half_pos : SV_Position) : SV_Target
+{
+    return LOAD_DEPTH(int2(floor(half_pos.xy) * 2.0));
 }
 
 float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
@@ -1145,16 +1177,15 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     // The top-left pixel of this texel's 2x2 block, in full resolution
     // (`base` is the view's full-resolution viewport).
     float2 px = floor(half_pos.xy) * 2.0 + 0.5;
-    int2 p = int2(px);
-    float d = LOAD_DEPTH(p);
+    float d = ao_depth_tex.Load(int3(int2(half_pos.xy), 0));
     if (d <= 0.0)
         return float2(1.0, 1e6); // sky
     float3 c = position_at(px, d);
     float depth = NEAR / d;
-    // Normal from the neighbours on the flatter side of each axis, so it
-    // does not bend across an edge.
-    float3 l = neighbour(px - float2(1.0, 0.0)), r = neighbour(px + float2(1.0, 0.0));
-    float3 u = neighbour(px - float2(0.0, 1.0)), b = neighbour(px + float2(0.0, 1.0));
+    // Normal from the neighbouring texels on the flatter side of each axis,
+    // so it does not bend across an edge.
+    float3 l = neighbour(px - float2(2.0, 0.0)), r = neighbour(px + float2(2.0, 0.0));
+    float3 u = neighbour(px - float2(0.0, 2.0)), b = neighbour(px + float2(0.0, 2.0));
     float3 dx = dot(r - c, r - c) < dot(c - l, c - l) ? r - c : c - l;
     float3 dy = dot(b - c, b - c) < dot(c - u, c - u) ? b - c : c - u;
     float3 n = normalize(cross(dx, dy));
@@ -1175,11 +1206,11 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
         float t = (k + 0.5) / AO_SAMPLES;
         float a = angle + k * 2.39996; // golden angle
         float2 s = px + float2(cos(a), sin(a)) * (radius * t);
-        s = clamp(s, base.xy + 0.5, base.xy + base.zw - 0.5);
-        float sd = LOAD_DEPTH(int2(s));
+        float3 at;
+        float sd = half_depth(s, at);
         if (sd <= 0.0)
             continue;
-        float3 w = position_at(floor(s) + 0.5, sd) - c;
+        float3 w = at - c;
         float ww = dot(w, w);
         float cosine = dot(w, n) * rsqrt(ww + 1e-6);
         occlusion += saturate(cosine - 0.15) * saturate(1.0 - ww / r2);

@@ -61,6 +61,8 @@ const OUTPUT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const HDR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// Ambient occlusion and view depth, at half resolution.
 const AO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
+/// The half-resolution copy of the depth the AO samples.
+const AO_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 /// The auto exposure's grid: log2 luminance and weight per cell.
 const LUMINANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 /// Bytes of one frame slot's luminance readback (rows of 512 bytes, a
@@ -107,7 +109,7 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// Shader-visible descriptors: shadow map, environment, HDR target, depth,
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
 /// aerial perspective table, cloud map, mirror images (t0 .. t12).
-const SRV_COUNT: u32 = 13;
+const SRV_COUNT: u32 = 14;
 const SRV_SHADOW: usize = 0;
 const SRV_ENV: usize = 1;
 const SRV_HDR: usize = 2;
@@ -121,12 +123,14 @@ const SRV_SKY_VIEW: usize = 9;
 const SRV_AERIAL: usize = 10;
 const SRV_CLOUDS: usize = 11;
 const SRV_MIRROR: usize = 12;
+const SRV_AO_DEPTH: usize = 13;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
 const LUMINANCE_RTV: usize = 2 * FRAME_COUNT + 2;
 const MIRROR_RTV: usize = 2 * FRAME_COUNT + 3;
-const RTV_COUNT: usize = 2 * FRAME_COUNT + 4;
+const AO_DEPTH_RTV: usize = 2 * FRAME_COUNT + 4;
+const RTV_COUNT: usize = 2 * FRAME_COUNT + 5;
 /// DSV heap slots: the scene's depth (0), the shadow cascades (1 ..), the
 /// mirrors' depth, the scene's depth read-only (tested and read at once by
 /// the effects).
@@ -158,7 +162,8 @@ pub struct RenderOptions {
     /// Each shadow cascade's size [texels], 256 .. 4096 (a power of two
     /// is not needed). The car's own cascade has 3.4 mm texels at 2048.
     pub shadow_map_size: u32,
-    /// Anisotropic filtering of the surface textures, 1 (trilinear) .. 16.
+    /// Anisotropic filtering of the track's surface textures, 1
+    /// (trilinear) .. 16; the grass and soil's at most 8x.
     pub anisotropy: u32,
     /// Scales the distances static meshes switch level of detail at
     /// ([`crate::StaticMesh::draw_range`]): 0.5 swaps the trees for their
@@ -620,14 +625,17 @@ struct GpuStaticMesh {
 }
 
 /// The window-sized targets. Between frames (and while the views draw)
-/// `hdr` and `ao` are render targets and `depth` is depth-write; the AO
-/// and composite passes read them as shader resources.
+/// `hdr`, `ao` and `ao_depth` are render targets and `depth` is
+/// depth-write; the AO and composite passes read them as shader resources.
 #[derive(Debug)]
 struct Targets {
     /// Scene radiance, multisampled (unless MSAA is off).
     hdr: ID3D12Resource,
     depth: ID3D12Resource,
     ao: ID3D12Resource,
+    /// Each 2x2 block's depth (its top-left pixel's first sample) at half
+    /// resolution, single-sampled: what the AO's taps read (APE-111).
+    ao_depth: ID3D12Resource,
 }
 
 /// Readback of one frame for a screenshot.
@@ -723,6 +731,7 @@ pub struct Renderer {
     /// Per-frame upload buffers for the particles, sorted far to near.
     particle_buffers: Vec<ID3D12Resource>,
     ao_pso: ID3D12PipelineState,
+    ao_depth_pso: ID3D12PipelineState,
     composite_pso: ID3D12PipelineState,
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
@@ -889,6 +898,7 @@ impl Renderer {
             let particle_pso = pso(shader("vs_particle")?, shader("ps_particle")?, &particle_layout(), effect)?;
             let rain_pso = pso(shader("vs_rain")?, shader("ps_rain")?, &[], effect)?;
             let ao_pso = pso(fullscreen, shader("ps_ao")?, &[], full(AO_FORMAT, 1, DepthMode::None))?;
+            let ao_depth_pso = pso(fullscreen, shader("ps_ao_depth")?, &[], full(AO_DEPTH_FORMAT, 1, DepthMode::None))?;
             let luminance_pso = pso(fullscreen, shader("ps_luminance")?, &[], full(LUMINANCE_FORMAT, 1, DepthMode::None))?;
             let composite_pso = pso(fullscreen, shader("ps_composite")?, &[], full(OUTPUT_FORMAT, 1, DepthMode::None))?;
             let overlay_pso = pso(
@@ -1070,6 +1080,7 @@ impl Renderer {
                 mirrors,
                 particle_buffers,
                 ao_pso,
+                ao_depth_pso,
                 composite_pso,
                 overlay_pso,
                 shadow,
@@ -1621,6 +1632,7 @@ impl Renderer {
                 draw_range: mesh.draw_range,
                 cast_shadows: mesh.cast_shadows && mesh.material.detail != Detail::Fence,
             });
+            self.sort_static_meshes();
         }
         Ok(())
     }
@@ -1680,7 +1692,15 @@ impl Renderer {
                 cast_shadows: m.cast_shadows && m.material.detail != Detail::Fence,
             });
         }
+        self.sort_static_meshes();
         Ok(())
+    }
+
+    /// Static meshes in the order the views draw them: whatever stands on
+    /// the ground first, then the track's surfaces, then the terrain (see
+    /// [`draw_order`]). Stable, so meshes sharing a buffer stay together.
+    fn sort_static_meshes(&mut self) {
+        self.static_meshes.sort_by_key(|m| draw_order(m.material.detail));
     }
 
     /// Upload a mesh to GPU memory once; draw it any number of times per
@@ -1970,7 +1990,8 @@ impl Renderer {
             let clear = |format| D3D12_CLEAR_VALUE { Format: format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: BLACK } };
             let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             let hdr = texture(HDR_FORMAT, self.samples, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear(HDR_FORMAT))?;
-            let ao = {
+            // Half-resolution render targets (the AO and its depth).
+            let half_target = |format: DXGI_FORMAT| -> Result<ID3D12Resource> {
                 let (w, h) = ao_size(self.width, self.height);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
@@ -1979,15 +2000,17 @@ impl Renderer {
                     Height: h,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    Format: AO_FORMAT,
+                    Format: format,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Flags: rt,
                     ..Default::default()
                 };
                 let mut r: Option<ID3D12Resource> = None;
-                self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, Some(&clear(AO_FORMAT)), &mut r)?;
-                r.ok_or_else(Error::empty)?
+                self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, Some(&clear(format)), &mut r)?;
+                r.ok_or_else(Error::empty)
             };
+            let ao = half_target(AO_FORMAT)?;
+            let ao_depth = half_target(AO_DEPTH_FORMAT)?;
             let hdr_rtv = D3D12_RENDER_TARGET_VIEW_DESC {
                 Format: HDR_FORMAT,
                 ViewDimension: if ms { D3D12_RTV_DIMENSION_TEXTURE2DMS } else { D3D12_RTV_DIMENSION_TEXTURE2D },
@@ -1995,6 +2018,7 @@ impl Renderer {
             };
             self.device.CreateRenderTargetView(&hdr, Some(&hdr_rtv), self.rtv(HDR_RTV));
             self.device.CreateRenderTargetView(&ao, Some(&rtv_desc(AO_FORMAT)), self.rtv(AO_RTV));
+            self.device.CreateRenderTargetView(&ao_depth, Some(&rtv_desc(AO_DEPTH_FORMAT)), self.rtv(AO_DEPTH_RTV));
 
             let srv = |format, ms: bool| D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: format,
@@ -2005,7 +2029,8 @@ impl Renderer {
             self.device.CreateShaderResourceView(&hdr, Some(&srv(HDR_FORMAT, ms)), self.srv(SRV_HDR));
             self.device.CreateShaderResourceView(&depth, Some(&srv(DEPTH_SRV_FORMAT, ms)), self.srv(SRV_DEPTH));
             self.device.CreateShaderResourceView(&ao, Some(&srv(AO_FORMAT, false)), self.srv(SRV_AO));
-            self.targets = Some(Targets { hdr, depth, ao });
+            self.device.CreateShaderResourceView(&ao_depth, Some(&srv(AO_DEPTH_FORMAT, false)), self.srv(SRV_AO_DEPTH));
+            self.targets = Some(Targets { hdr, depth, ao, ao_depth });
         }
         Ok(())
     }
@@ -2496,19 +2521,28 @@ impl Renderer {
             timestamp(4);
 
             // Ambient occlusion from the depth buffer, view by view (each
-            // unprojects with its own frustum).
+            // unprojects with its own frustum): first the depth at half
+            // resolution, single-sampled, which its taps then read (from
+            // the multisampled buffer they were scattered reads of a
+            // texture eight times the size: 0.28 ms on triple screens).
             let (rt, read) = (D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             if self.ambient_occlusion {
-                let ao_rtv = self.rtv(AO_RTV);
-                list.OMSetRenderTargets(1, Some(&ao_rtv), false, None);
-                list.SetPipelineState(&self.ao_pso);
                 let half = self.height.div_ceil(2);
-                for &(x, w, view_proj) in &views {
-                    // Half resolution: the view's columns, halved.
-                    let (x0, x1) = (x / 2, (x + w).div_ceil(2));
-                    set_rect(x0, 0, x1 - x0, half);
-                    full_screen(x, 0, w, self.height, view_proj);
-                }
+                // Half resolution: the view's columns, halved.
+                let half_views = |pso: &ID3D12PipelineState, rtv: usize| {
+                    let target = self.rtv(rtv);
+                    list.OMSetRenderTargets(1, Some(&target), false, None);
+                    list.SetPipelineState(pso);
+                    for &(x, w, view_proj) in &views {
+                        let (x0, x1) = (x / 2, (x + w).div_ceil(2));
+                        set_rect(x0, 0, x1 - x0, half);
+                        full_screen(x, 0, w, self.height, view_proj);
+                    }
+                };
+                half_views(&self.ao_depth_pso, AO_DEPTH_RTV);
+                list.ResourceBarrier(&[transition(&targets.ao_depth, rt, read)]);
+                half_views(&self.ao_pso, AO_RTV);
+                list.ResourceBarrier(&[transition(&targets.ao_depth, read, rt)]);
             }
             timestamp(5);
 
@@ -2849,14 +2883,36 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
     }
 }
 
+/// The grass and soil's anisotropic filtering at most (`aniso` at 16x
+/// elsewhere): they cover most of a view and are fetched in up to three
+/// layers a pixel, and their noisy texture shows no loss at 8x; the
+/// asphalt ahead, where it does, keeps the full 16x. 16x to 8x on them
+/// saved 0.1 ms of the scene pass on triple screens (APE-111).
+const GROUND_ANISOTROPY: u32 = 8;
+
+/// Where a static mesh of this detail comes in the views' near-to-far
+/// order. The ground's surfaces are the costliest to shade (several
+/// anisotropic texture layers, the ground map) and cover most of a view,
+/// and what stands on them (trees, stands, barriers) hides much of them:
+/// drawn first, those let the depth test skip the hidden ground (APE-111).
+/// The track before the terrain, which it lies in.
+fn draw_order(detail: Detail) -> u8 {
+    match detail {
+        Detail::Asphalt | Detail::Line | Detail::Kerb | Detail::Grass => 1,
+        Detail::Terrain => 2,
+        _ => 0,
+    }
+}
+
 /// Root signature: per-draw constants (b0), the per-frame constant buffer
 /// (b1), a table of textures (t0 .. t12: shadow map, environment, HDR
 /// target, depth, AO, surface albedo and detail, track map, ground map,
 /// clear sky table, aerial perspective table, cloud map, mirror images), the shadow map's
 /// comparison sampler (s0), a trilinear clamp sampler for the environment,
-/// the ground map and the atmosphere's tables (s1) and an anisotropic
-/// (`anisotropy`x, trilinear at 1) wrapping one for the surface textures,
-/// the track map and the clouds (s2).
+/// the ground map and the atmosphere's tables (s1), an anisotropic
+/// (`anisotropy`x, trilinear at 1) wrapping one for the track's surface
+/// textures, the track map and the clouds (s2), and the same at most
+/// [`GROUND_ANISOTROPY`]x for the grass, soil and macro noise (s3).
 fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D12RootSignature> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -2918,7 +2974,14 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
         ShaderRegister: 2,
         ..linear
     };
-    let samplers = [shadow_sampler, linear, aniso];
+    let ground_anisotropy = anisotropy.min(GROUND_ANISOTROPY);
+    let ground = D3D12_STATIC_SAMPLER_DESC {
+        Filter: if ground_anisotropy > 1 { D3D12_FILTER_ANISOTROPIC } else { D3D12_FILTER_MIN_MAG_MIP_LINEAR },
+        MaxAnisotropy: ground_anisotropy,
+        ShaderRegister: 3,
+        ..aniso
+    };
+    let samplers = [shadow_sampler, linear, aniso, ground];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
@@ -2940,7 +3003,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 20] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 21] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -2958,6 +3021,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 20] = [
     (c"ps_particle", c"ps_5_1"),
     (c"ps_rain", c"ps_5_1"),
     (c"ps_ao", c"ps_5_1"),
+    (c"ps_ao_depth", c"ps_5_1"),
     (c"ps_luminance", c"ps_5_1"),
     (c"ps_composite", c"ps_5_1"),
     (c"ps_overlay", c"ps_5_1"),

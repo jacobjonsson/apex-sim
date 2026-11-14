@@ -36,7 +36,8 @@ pub struct Preset {
     /// Each shadow cascade's size [texels].
     pub shadow_map_size: u32,
     pub ambient_occlusion: bool,
-    /// Anisotropic filtering of the track and ground textures.
+    /// Anisotropic filtering of the track's textures (the grass and soil's
+    /// at most 8x: `apex_render` `GROUND_ANISOTROPY`).
     pub anisotropy: u32,
     /// Scales the scenery's level-of-detail distances (trees, tyre walls).
     pub scenery_detail: f64,
