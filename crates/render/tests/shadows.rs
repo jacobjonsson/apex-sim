@@ -4,7 +4,9 @@
 //! the cube's sunlit top is unchanged (no acne); with them off, that ground
 //! is as bright as anywhere else. A low quality preset's smaller map
 //! (1024 texels, trilinear filtering) still shadows the same ground, and the
-//! draw counts see the cube in every cascade.
+//! draw counts see the cube in every cascade. A shadow-only mesh (how the
+//! ground's coarse caster is drawn) shades the ground and is drawn into the
+//! outer cascades alone.
 //!
 //! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
 //! on; without either it prints why and passes.
@@ -12,7 +14,7 @@
 
 use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
-use apex_render::{BoxInstance, Camera, Overlay, RenderOptions, Renderer, Scene, Screenshot};
+use apex_render::{BoxInstance, Camera, Overlay, RenderOptions, Renderer, Scene, Screenshot, StaticMesh, mesh, shadow};
 use std::f64::consts::FRAC_PI_2;
 
 const W: u32 = 320;
@@ -153,4 +155,70 @@ fn a_cube_casts_an_attached_shadow_and_does_not_shadow_its_lit_top() {
     let lit_low = luma(&low, lx, ly);
     assert!((lit_low - lit_on).abs() <= 3.0, "open ground {lit_low} at 1x anisotropy vs {lit_on}");
     assert!((shadow_low - shadow_on).abs() <= 4.0, "1024 texels: {shadow_low} vs {shadow_on} at 2048");
+}
+
+/// A shadow-only static mesh (APE-144: how the ground's coarse caster is
+/// drawn): a slab 15 m up the sun from the ground under the eye shades it,
+/// found in the track's cascade (the car's receivers look there for
+/// casters past its reach), and it is drawn only into the outer cascades,
+/// never into the view.
+#[test]
+fn a_shadow_only_mesh_casts_but_is_never_drawn_in_the_view() {
+    let mut window = match Window::new("apex-render shadow-only test", W, H) {
+        Ok(w) => w,
+        Err(e) => return eprintln!("skipped: no window ({e})"),
+    };
+    let origin = Vec3::new(2500.0, -1800.0, 0.0);
+    let ground = origin + Vec3::new(0.0, 0.0, GROUND);
+    let slab = mesh::cuboid(Vec3::new(6.0, 6.0, 0.5));
+    let caster = StaticMesh {
+        origin: ground + shadow::sun_direction() * 15.0,
+        vertices: slab.vertices,
+        indices: slab.indices,
+        shadow_only: true,
+        ..StaticMesh::default()
+    };
+    let mut shoot = |with: bool| {
+        let mut renderer = match Renderer::new(window.hwnd(), W, H, &options()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipped: no Direct3D 12 device ({e})");
+                return None;
+            }
+        };
+        window.pump();
+        if with {
+            renderer.add_static_mesh(&caster).unwrap();
+        }
+        let overlay = Overlay::new();
+        let scene = Scene {
+            camera: Camera {
+                position: origin + Vec3::new(0.0, 0.0, GROUND + EYE),
+                orientation: Quat::from_axis_angle(Vec3::Y, FRAC_PI_2),
+                vertical_fov: FOV,
+            },
+            boxes: &[],
+            meshes: &[],
+            paved_ground: true,
+            screens: &[],
+            overlay: &overlay,
+            shadow_focus: Some(ground),
+            effects: Default::default(),
+        };
+        renderer.request_screenshot();
+        renderer.render(&scene).unwrap();
+        let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
+        Some((shot, renderer.draw_stats()))
+    };
+    let Some((without, d0)) = shoot(false) else { return };
+    let (with, d1) = shoot(true).unwrap();
+    let (x, y) = pixel(0.0, 0.0, GROUND);
+    let (lit, shaded) = (luma(&without, x, y), luma(&with, x, y));
+    assert!(shaded < 0.75 * lit, "no shadow from the shadow-only slab: {shaded} vs {lit}");
+    // Once into each of the track's and the circuit's cascades, never
+    // into the car's nor the view.
+    assert_eq!(d1.shadow_draws, d0.shadow_draws + 2.0, "{d0:?} {d1:?}");
+    assert_eq!(d1.cascade_draws, [d0.cascade_draws[0], d0.cascade_draws[1] + 1.0, d0.cascade_draws[2] + 1.0], "{d0:?} {d1:?}");
+    assert_eq!(d1.draws - d1.shadow_draws, d0.draws - d0.shadow_draws, "{d0:?} {d1:?}");
+    eprintln!("ground under the eye {shaded} with the slab, {lit} without");
 }

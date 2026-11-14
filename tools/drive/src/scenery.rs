@@ -180,6 +180,7 @@ impl Batches {
                     material: look.material(season),
                     draw_range: range.metres(),
                     cast_shadows: look.casts_shadows(),
+                    shadow_only: false,
                 })
             })
             .collect()
@@ -296,6 +297,7 @@ impl SceneryMeshes {
         let mut statics = b.into_static();
         statics.extend(crate::horizon::far_land(&horizon, season));
         let triangles = statics.iter().map(|m| m.indices.len() / 3).sum();
+        statics.extend(crate::horizon::ground_caster(track, &horizon));
         Self { statics, lamps, scenery, horizon, triangles }
     }
 

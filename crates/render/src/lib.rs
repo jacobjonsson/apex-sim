@@ -402,6 +402,10 @@ pub struct StaticMesh {
     pub draw_range: [f64; 2],
     /// Drawn into the sun's shadow map.
     pub cast_shadows: bool,
+    /// Drawn only into the sun's shadow map, never seen: a coarse stand-in
+    /// for the ground, in the cascades past the car's
+    /// ([`shadow::GROUND_CASCADES`]; APE-144).
+    pub shadow_only: bool,
 }
 
 impl Default for StaticMesh {
@@ -413,6 +417,7 @@ impl Default for StaticMesh {
             material: Material::default(),
             draw_range: [0.0, f64::INFINITY],
             cast_shadows: true,
+            shadow_only: false,
         }
     }
 }

@@ -13,8 +13,8 @@
 //! - Woods: a canopy over the whole field, its edge dropping to the
 //!   ground.
 //!
-//! Batched by look in [`LAND_PATCH`] squares; none of it casts shadows (it
-//! lies beyond the shadow map's reach).
+//! Batched by look in [`LAND_PATCH`] squares; none of it casts shadows:
+//! the ground's coarse caster ([`ground_caster`]) stands in for its hills.
 
 use crate::scenery::{Batches, Look, Range, Season, Species, foliage_tone, push, rand};
 use apex_core::math::Vec3;
@@ -47,6 +47,23 @@ pub fn far_land(horizon: &Horizon, season: Season) -> Vec<StaticMesh> {
         hedgerow(&mut b, horizon, g, season, false);
     }
     b.into_static()
+}
+
+/// The ground's shadow caster (`apex_track::caster`, APE-144): the
+/// track's terrain and the far land round it, a little under them, drawn
+/// only into the sun's outer cascades.
+pub fn ground_caster(track: &apex_track::Track, horizon: &Horizon) -> Vec<StaticMesh> {
+    use apex_render::MeshVertex;
+    apex_track::caster::ground_caster(track, horizon)
+        .into_iter()
+        .map(|t| StaticMesh {
+            origin: t.origin,
+            vertices: t.positions.iter().map(|&position| MeshVertex { position, normal: [0.0, 0.0, 1.0], color: [0.0; 3], uv: [0.0; 2] }).collect(),
+            indices: t.indices,
+            shadow_only: true,
+            ..StaticMesh::default()
+        })
+        .collect()
 }
 
 /// The far land's ground and its unit normal at (x, y).

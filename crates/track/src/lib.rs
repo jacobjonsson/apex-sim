@@ -28,6 +28,7 @@
 //! Tracks are picked by id from the track library
 //! (`data/tracks/library.toml`, [`TrackLibrary`]; [`Track::open`]).
 
+pub mod caster;
 mod library;
 pub mod horizon;
 pub mod racing_line;
@@ -318,6 +319,17 @@ pub struct Station {
     /// Half the asphalt width here [m]: the track edge (the limit) is this
     /// far either side of the centreline.
     pub half_width: f64,
+}
+
+/// Heights on a regular lattice: node (i, j) at origin + (i, j) * step,
+/// row by row ([`Track::terrain_render_lattice`]).
+#[derive(Debug, Clone)]
+pub struct Lattice {
+    pub origin: (f64, f64),
+    pub step: f64,
+    pub cols: usize,
+    pub rows: usize,
+    pub z: Vec<f64>,
 }
 
 /// A vertex of the render mesh.
@@ -1023,10 +1035,7 @@ impl Track {
                     if index[k] == u32::MAX {
                         index[k] = vertices.len() as u32;
                         let (px, py) = (origin.0 + x as f64 * cell, origin.1 + y as f64 * cell);
-                        let mut z = self.terrain.node_height(x, y);
-                        if let Some((_, _, road)) = self.triangle_at(Vec3::new(px, py, 1e6)) {
-                            z = z.min(road) - TERRAIN_UNDER_TRACK;
-                        }
+                        let z = self.render_node_height(x, y);
                         let normal = self.terrain.normal(px, py);
                         vertices.push(RenderVertex {
                             position: Vec3::new(px, py, z),
@@ -1044,6 +1053,33 @@ impl Track {
             }
         }
         (vertices, indices)
+    }
+
+    /// Height of terrain grid node (ix, iy) as the renderer draws it: pushed
+    /// under the track mesh where that lies over it.
+    fn render_node_height(&self, ix: usize, iy: usize) -> f64 {
+        let (_, _, origin, cell) = self.terrain.grid();
+        let (px, py) = (origin.0 + ix as f64 * cell, origin.1 + iy as f64 * cell);
+        let z = self.terrain.node_height(ix, iy);
+        match self.triangle_at(Vec3::new(px, py, 1e6)) {
+            Some((_, _, road)) => z.min(road) - TERRAIN_UNDER_TRACK,
+            None => z,
+        }
+    }
+
+    /// The terrain's vertices as [`Self::terrain_render_mesh`] draws them,
+    /// on its whole lattice (every k-th grid node, ~4 m apart, from the
+    /// grid's origin; flat nodes too, which it leaves to the ground plane
+    /// at their height). None for flat ground.
+    pub fn terrain_render_lattice(&self) -> Option<Lattice> {
+        let (cols, rows, origin, cell) = self.terrain.grid();
+        if cols < 2 || rows < 2 {
+            return None;
+        }
+        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
+        let (n, m) = ((cols - 1) / k + 1, (rows - 1) / k + 1);
+        let z = (0..m).flat_map(|j| (0..n).map(move |i| (i * k, j * k))).map(|(x, y)| self.render_node_height(x, y)).collect();
+        Some(Lattice { origin, step: k as f64 * cell, cols: n, rows: m, z })
     }
 
     /// The track surface: one quad per strip per cross-section interval,

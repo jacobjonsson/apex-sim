@@ -93,6 +93,7 @@ pub(crate) struct StaticInfo {
     pub material: Material,
     pub draw_range: [f64; 2],
     pub cast_shadows: bool,
+    pub shadow_only: bool,
     /// How far leaf cards reach past their vertices [m] (`card_reach`):
     /// added to the bounding sphere.
     pub reach: f32,
@@ -157,7 +158,7 @@ impl MeshPacker {
         let packed = self.pack(&geometry)?;
         let info = kept
             .iter()
-            .map(|m| StaticInfo { origin: m.origin, material: m.material, draw_range: m.draw_range, cast_shadows: m.cast_shadows, reach: card_reach(m) })
+            .map(|m| StaticInfo { origin: m.origin, material: m.material, draw_range: m.draw_range, cast_shadows: m.cast_shadows, shadow_only: m.shadow_only, reach: card_reach(m) })
             .collect();
         Ok(PackedStatics { meshes: packed, info })
     }

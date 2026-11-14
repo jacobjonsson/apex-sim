@@ -210,7 +210,8 @@ pub fn surface_material(surface: apex_track::Material) -> Material {
 /// with its [`surface_material`]; the terrain is grass). Every triangle's
 /// vertices share a surface, so the split keeps the triangles whole. Track
 /// vertices carry their track coordinates (offset, distance) as uv, for the
-/// rubber.
+/// rubber. The grass casts no shadow: the ground's coarse caster stands
+/// in for it in the cascades that need it (`horizon::ground_caster`).
 pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
     let (vertices, indices) = track.render_mesh();
     let origin = track.stations()[0].centre;
@@ -225,7 +226,8 @@ pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
         .iter()
         .map(|&surface| {
             let mut remap = vec![u32::MAX; vertices.len()];
-            let mut mesh = StaticMesh { origin, material: surface_material(surface), ..StaticMesh::default() };
+            let cast_shadows = surface != apex_track::Material::Grass;
+            let mut mesh = StaticMesh { origin, material: surface_material(surface), cast_shadows, ..StaticMesh::default() };
             for tri in indices.chunks_exact(3) {
                 if vertices[tri[0] as usize].material != surface {
                     continue;

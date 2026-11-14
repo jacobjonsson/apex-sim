@@ -67,6 +67,7 @@ fn the_sky_shows_between_the_leaves() {
         material: Material::leaves(density, false, 0.2),
         draw_range: [0.0, f64::INFINITY],
         cast_shadows: true,
+        shadow_only: false,
     };
     renderer.add_static_mesh(&card(1.0, eye + dir * 4.0)).unwrap();
     // A bare card off to the side, out of view: harmless.

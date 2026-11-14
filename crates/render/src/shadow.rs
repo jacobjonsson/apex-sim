@@ -36,6 +36,17 @@
 //!   it reaches the cascade's receivers; far up the sun they draw their
 //!   mean cover, fewer of them ([`SHARP_LEAVES`]).
 //!
+//! The ground (APE-144): the terrain and the far land as drawn cast
+//! nothing; a coarse copy a little under them (`apex_track::caster`, 8 m
+//! cells, its nearly level triangles left out) is drawn into the track's
+//! and the circuit's cascades ([`GROUND_CASCADES`]), before the leaf cards
+//! so that the depth test spares the cards behind a hill. Its back faces
+//! are the slopes steeper than the sun is high, turned from it: the slopes
+//! that shade what lies beyond them. Lying under the ground, it never
+//! shadows the ground itself. The terrain as drawn (4 m cells) used to
+//! cast its own back faces into all three cascades, and the far land not
+//! at all; the coarse copy is a tenth of the triangles.
+//!
 //! Depth is reverse-Z like the main view: 1 nearest the sun, 0 farthest,
 //! cleared to 0, depth test GREATER, and a receiver is lit when its depth is
 //! at least the stored one. The centre of each cascade is snapped to whole
@@ -73,6 +84,13 @@ pub const CASCADE_HALF_DEPTHS: [f64; CASCADES] = [30.0, 150.0, 1500.0];
 /// focus [m]: the car (and the kerb under it); the barriers, stands and
 /// trees by the track; the circuit's buildings and woods on its hills.
 pub const CASCADE_HEIGHTS: [f64; CASCADES] = [3.0, 30.0, 80.0];
+
+/// The cascades the ground's coarse shadow caster is drawn into
+/// (`StaticMesh::shadow_only`, APE-144): the track's and the circuit's.
+/// The track's draws whatever stands up to [`TALLEST`] / sin(elevation)
+/// up the sun (a tree on a hillside), so it needs the hill between it and
+/// the road too; the car's receivers find both there.
+pub const GROUND_CASCADES: std::ops::Range<usize> = 1..CASCADES;
 
 /// Cascades that shade only the ground within their radius of the focus
 /// along the sun too (the car's); the others shade as far along the ground

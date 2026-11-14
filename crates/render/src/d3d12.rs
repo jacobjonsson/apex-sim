@@ -28,7 +28,7 @@ use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRR
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
 use crate::gpu_stats::{FrameStats, GpuTimes, SCENE_GROUPS, SPANS, SceneProfile, SceneStats};
 use crate::particles::MAX_PARTICLES;
-use crate::shadow::{CASCADES, Cascade, GROUND_BELOW, SHADOW_MAP_SIZE, SHARP_LEAVES};
+use crate::shadow::{CASCADES, Cascade, GROUND_BELOW, GROUND_CASCADES, SHADOW_MAP_SIZE, SHARP_LEAVES};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
 use crate::sky::{
     CLOUD_ALTITUDE, CLOUD_DETAIL, CLOUD_DETAIL_AMOUNT, CLOUD_FADE, CLOUD_MAP_SIZE, CLOUD_MAX_SLANT, CLOUD_PERIOD, CLOUD_SOFTNESS,
@@ -838,6 +838,8 @@ struct GpuStaticMesh {
     /// Camera distance from `origin` it is drawn at [m].
     draw_range: [f64; 2],
     cast_shadows: bool,
+    /// Only into the shadow map's [`GROUND_CASCADES`], never seen.
+    shadow_only: bool,
 }
 
 /// The window-sized targets. Between frames (and while the views draw)
@@ -2140,6 +2142,7 @@ impl Renderer {
                 material: info.material,
                 draw_range: info.draw_range,
                 cast_shadows: info.cast_shadows && info.material.detail != Detail::Fence,
+                shadow_only: info.shadow_only,
             });
         }
         self.sort_static_meshes();
@@ -2902,7 +2905,9 @@ impl Renderer {
                 })
                 .collect();
             // Static meshes in their distance range: (mesh, constants,
-            // world centre, radius, casts shadows, its detail).
+            // world centre, radius, casts shadows, its detail); the ground's
+            // shadow casters apart (never seen).
+            let mut ground_casters: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::new();
             let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)> = self
                 .static_meshes
                 .iter()
@@ -2915,6 +2920,10 @@ impl Renderer {
                     }
                     let centre = m.origin + m.gpu.center;
                     let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
+                    if m.shadow_only {
+                        ground_casters.push((&m.gpu, c, centre, m.gpu.radius));
+                        return None;
+                    }
                     Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail))
                 })
                 .collect();
@@ -2982,6 +2991,11 @@ impl Renderer {
                     let solid = statics.iter().filter(|s| s.4 && s.5 != Detail::Leaves).map(|s| (s.0, s.1, s.2, s.3));
                     for (m, c, center, radius) in solid.chain(instances.iter().copied()) {
                         cast(m, &c, center, radius, camera);
+                    }
+                    if GROUND_CASCADES.contains(&k) {
+                        for (m, c, center, radius) in &ground_casters {
+                            cast(m, c, *center, *radius, camera);
+                        }
                     }
                     // Leaf cards, cut to their leaves, into the inner
                     // cascades: the outer one's texels (~0.4 m) only make
@@ -3669,10 +3683,12 @@ fn create_scene_profiler(device: &ID3D12Device, count_pixels: bool) -> Result<Sc
 /// (no peter-panning: contact shadows stay attached). Surfaces turned from
 /// the sun are dark from N.L anyway. The small slope-scaled bias and the
 /// shaders' normal offset cover smooth normals near the terminator. The
-/// ground and track face the sun, so they are culled here: they receive
-/// shadows but never cast them, as on level ground they could not. Depth
-/// clipping is off so casters nearer the sun than the cascade's near plane
-/// are clamped onto it instead of lost.
+/// track and the ground as drawn do not cast: the ground's coarse caster
+/// stands in for them (APE-144, `apex_track::caster`), a heightfield
+/// just under the ground whose back faces are its slopes turned from a
+/// sun lower than they are steep, the slopes that shade what lies beyond
+/// them. Depth clipping is off so casters nearer the sun than the
+/// cascade's near plane are clamped onto it instead of lost.
 /// The shadow pass's pipeline: depth only (`ps` None), drawing back faces;
 /// or, with a pixel shader that cuts it (leaf cards), both faces.
 fn create_shadow_pso(
