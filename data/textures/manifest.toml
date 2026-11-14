@@ -11,7 +11,8 @@
 # shows what is there; `drive textures standin` writes stand-ins made from
 # the procedural layers under the same names to out/textures/standin.
 #
-# Per set: `size_m` the ground the scan covers (as the source gives it),
+# Per set: `optional` (not in a default `fetch`; gravel, until gravel traps
+# exist, APE-19: `fetch --optional`, or name the set), `size_m` the ground the scan covers (as the source gives it),
 # `tile_m` that rounded to a divisor of 200 m (the shaders' wrap),
 # `flatten_m` the scale beyond which the albedo's variation is taken out
 # (a scan's blotches repeat with every tile; the macro noise varies the
@@ -19,7 +20,13 @@
 # the image). Per file: map (albedo, normal, roughness, ao, height), name,
 # url and bytes as the source lists them, the source's published md5, and
 # sha256 once fetched (`fetch` prints it; record it here). A file `from` an
-# archive comes out of that download of the set.
+# archive comes out of that download of the set. Files of a set with the same
+# name are one download: Poly Haven's packed `arm` JPEG holds AO (red),
+# roughness (green) and metalness (blue), so the ao and roughness maps both
+# name it and say their `channel` (r, g or b; APE-136). Channel layout per
+# Poly Haven's texture standards (https://docs.polyhaven.com/en/technical-standards/textures)
+# and common usage; not yet checked on the files themselves: do that on
+# the first fetch (AO is near white, roughness mid grey, metalness black).
 #
 # Formats (APE-120): albedo, roughness, AO and height as JPEG (a third to a
 # seventh of the 16-bit PNGs; the renderer keeps 8 bits a channel anyway, and
@@ -63,17 +70,19 @@ md5 = "af77c53cabdcccd619d85322f7af1535"
 
 [[set.file]]
 map = "roughness"
-name = "asphalt_track_rough_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_rough_1k.jpg"
-bytes = 459197
-md5 = "c57f7b3a42ebfaf58e44c0ccc83326c3"
+channel = "g"
+name = "asphalt_track_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_arm_1k.jpg"
+bytes = 529896
+md5 = "f38c5981fb7f8e8c9a8a42726d7fe5a5"
 
 [[set.file]]
 map = "ao"
-name = "asphalt_track_ao_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_ao_1k.jpg"
-bytes = 572610
-md5 = "c6e83474bcca7fd9307860934ca20918"
+channel = "r"
+name = "asphalt_track_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/asphalt_track/asphalt_track_arm_1k.jpg"
+bytes = 529896
+md5 = "f38c5981fb7f8e8c9a8a42726d7fe5a5"
 
 [[set.file]]
 map = "height"
@@ -110,17 +119,19 @@ md5 = "f884232031ac4c33bb4159ae00e54341"
 
 [[set.file]]
 map = "roughness"
-name = "concrete_floor_01_rough_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_rough_1k.jpg"
-bytes = 354529
-md5 = "3d374d86d7a43b93eed95d0d8957759c"
+channel = "g"
+name = "concrete_floor_01_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_arm_1k.jpg"
+bytes = 177301
+md5 = "146fe392b094a93768ba67216ea025d1"
 
 [[set.file]]
 map = "ao"
-name = "concrete_floor_01_ao_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_ao_1k.jpg"
-bytes = 405919
-md5 = "28d439502f3832c4fc22eef700da38e8"
+channel = "r"
+name = "concrete_floor_01_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_floor_01/concrete_floor_01_arm_1k.jpg"
+bytes = 177301
+md5 = "146fe392b094a93768ba67216ea025d1"
 
 [[set.file]]
 map = "height"
@@ -203,17 +214,19 @@ md5 = "9db228ea7ef6cd633a848250aab38676"
 
 [[set.file]]
 map = "roughness"
-name = "brown_mud_dry_rough_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_rough_1k.jpg"
-bytes = 390385
-md5 = "4e047a601af768eded6468faab4ec615"
+channel = "g"
+name = "brown_mud_dry_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_arm_1k.jpg"
+bytes = 242778
+md5 = "937b4aa85665324b811deb7a2b787ffd"
 
 [[set.file]]
 map = "ao"
-name = "brown_mud_dry_ao_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_ao_1k.jpg"
-bytes = 568420
-md5 = "15477b81d45844415e6484f1bfb7bea3"
+channel = "r"
+name = "brown_mud_dry_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/brown_mud_dry/brown_mud_dry_arm_1k.jpg"
+bytes = 242778
+md5 = "937b4aa85665324b811deb7a2b787ffd"
 
 [[set.file]]
 map = "height"
@@ -225,6 +238,7 @@ md5 = "df23614707acdfece0d89aa7299e1fa3"
 # For gravel traps: no track surface is gravel yet, so nothing shows it.
 [[set]]
 name = "ganges_river_pebbles"
+optional = true
 layer = "gravel"
 title = "Ganges River Pebbles"
 source = "Poly Haven"
@@ -251,17 +265,19 @@ md5 = "d934d8d2b84a72d01181e60b0a908b01"
 
 [[set.file]]
 map = "roughness"
-name = "ganges_river_pebbles_rough_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/ganges_river_pebbles/ganges_river_pebbles_rough_1k.jpg"
-bytes = 495688
-md5 = "3ce5d468c2e6094c7898c94958fe57ab"
+channel = "g"
+name = "ganges_river_pebbles_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/ganges_river_pebbles/ganges_river_pebbles_arm_1k.jpg"
+bytes = 802567
+md5 = "a4e824cfb2bb6ac6fc84e0f304b829a7"
 
 [[set.file]]
 map = "ao"
-name = "ganges_river_pebbles_ao_1k.jpg"
-url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/ganges_river_pebbles/ganges_river_pebbles_ao_1k.jpg"
-bytes = 783805
-md5 = "ef2460ac3d5ffa1cfbdf8e89b158e06f"
+channel = "r"
+name = "ganges_river_pebbles_arm_1k.jpg"
+url = "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/ganges_river_pebbles/ganges_river_pebbles_arm_1k.jpg"
+bytes = 802567
+md5 = "a4e824cfb2bb6ac6fc84e0f304b829a7"
 
 [[set.file]]
 map = "height"

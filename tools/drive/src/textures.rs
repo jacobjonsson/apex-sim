@@ -10,10 +10,14 @@
 //! URL, size, the MD5 the source publishes and the SHA-256 once fetched.
 //! A file may come out of an archive (`from`) that the set downloads as a
 //! whole (ambientCG's zips).
+//! Maps may share one packed file (Poly Haven's `arm`: AO in red,
+//! roughness in green, metalness in blue; per-map `channel`), downloaded
+//! once. A set marked `optional` (gravel) is left out of a default `fetch`
+//! unless `--optional` or its name is given (APE-136).
 //!
 //! The files live in `data/raw/textures/<set>/<name>` (git-ignored, like
-//! the other downloaded data: ~37 MB of JPEGs and 16-bit PNG normal
-//! maps, too much for git),
+//! the other downloaded data: ~26 MB of JPEGs and 16-bit PNG normal
+//! maps (34 MB with the optional gravel set), too much for git),
 //! fetched on demand by `drive textures fetch`, which lists every file
 //! with its URL and size and asks first (`--dry-run` only lists). Each
 //! download is checked (size, MD5 and SHA-256 where known) before it
@@ -64,6 +68,10 @@ pub struct Set {
     pub name: String,
     /// asphalt, concrete, grass, soil, or gravel (not used yet).
     pub layer: String,
+    /// Left out of a default `fetch` (`--optional` or naming the set brings
+    /// it): the gravel set, until gravel traps exist (APE-19).
+    #[serde(default)]
+    pub optional: bool,
     pub title: String,
     pub source: String,
     /// The set's page at the source.
@@ -112,6 +120,11 @@ pub struct File {
     /// albedo, normal, roughness, ao or height.
     pub map: String,
     pub name: String,
+    /// The channel of the file that holds this map: "r", "g" or "b", for a
+    /// packed file shared with other maps (Poly Haven's `arm`: AO in red,
+    /// roughness in green, metalness in blue). Default: the file is the map.
+    #[serde(default)]
+    pub channel: Option<String>,
     /// Downloaded on its own; or
     #[serde(default)]
     pub url: Option<String>,
@@ -127,6 +140,11 @@ pub struct File {
 }
 
 const MAPS: [&str; 5] = ["albedo", "normal", "roughness", "ao", "height"];
+
+/// 0, 1, 2 for "r", "g", "b".
+fn channel_index(c: &str) -> Option<usize> {
+    ["r", "g", "b"].iter().position(|x| *x == c)
+}
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -163,6 +181,19 @@ impl Manifest {
                 if s.files[..j].iter().any(|o| o.map == f.map) {
                     return Err(format!("{n}: two {} files", f.map));
                 }
+                if let Some(c) = &f.channel
+                    && channel_index(c).is_none()
+                {
+                    return Err(format!("{n} {}: channel {c:?}: expected r, g or b", f.map));
+                }
+                // Maps sharing a file (a packed one) are one download: they
+                // must agree on it and each take another channel.
+                if let Some(o) = s.files[..j].iter().find(|o| o.name == f.name) {
+                    let same = (&o.url, &o.bytes, &o.md5, &o.from) == (&f.url, &f.bytes, &f.md5, &f.from);
+                    if !same || o.channel.is_none() || f.channel.is_none() || o.channel == f.channel {
+                        return Err(format!("{n}: {} and {} share {} but not as two channels of one download", o.map, f.map, f.name));
+                    }
+                }
                 match (&f.url, &f.from) {
                     (Some(_), None) if f.bytes.is_some() => {}
                     (None, Some(a)) if s.archives.iter().any(|x| x.name == *a) => {}
@@ -192,11 +223,18 @@ impl Set {
         self.files.iter().find(|f| f.map == map)
     }
 
-    /// Every download of the set: its archives, then its own files.
+    /// Every download of the set: its archives, then its own files (maps
+    /// that share a packed file count it once).
     pub fn downloads(&self) -> Vec<Download> {
-        let own = self.files.iter().filter_map(|f| {
-            Some(Download { name: f.name.clone(), url: f.url.clone()?, bytes: f.bytes?, md5: f.md5.clone(), sha256: f.sha256.clone() })
-        });
+        let mut own: Vec<Download> = Vec::new();
+        for f in &self.files {
+            if own.iter().any(|d| d.name == f.name) {
+                continue;
+            }
+            if let (Some(url), Some(bytes)) = (&f.url, f.bytes) {
+                own.push(Download { name: f.name.clone(), url: url.clone(), bytes, md5: f.md5.clone(), sha256: f.sha256.clone() });
+            }
+        }
         self.archives.iter().cloned().chain(own).collect()
     }
 
@@ -208,11 +246,21 @@ impl Set {
     /// The set decoded from its files under `root`.
     fn read(&self, root: &Path, layer: Layer) -> Result<ScannedSet, String> {
         let dir = root.join(&self.name);
+        // A packed file is decoded once for all its maps.
+        let cache = std::cell::RefCell::new(std::collections::HashMap::<String, apex_render::Image>::new());
         let image = |map: &str| -> Result<Option<apex_render::Image>, String> {
             let Some(f) = self.file(map) else { return Ok(None) };
             let path = dir.join(&f.name);
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            decode_image(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+            let mut cache = cache.borrow_mut();
+            if !cache.contains_key(&f.name) {
+                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                cache.insert(f.name.clone(), decode_image(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
+            }
+            let whole = &cache[&f.name];
+            match f.channel.as_deref().and_then(channel_index) {
+                Some(c) => take_channel(whole, c).map(Some).map_err(|e| format!("{} ({map}): {e}", path.display())),
+                None => Ok(Some(whole.clone())),
+            }
         };
         Ok(ScannedSet {
             layer,
@@ -226,6 +274,18 @@ impl Set {
             flatten: self.flatten_m,
         })
     }
+}
+
+/// Channel `c` of `image` as an image of its own (the renderer reads the
+/// first channel of a roughness or AO map).
+fn take_channel(image: &apex_render::Image, c: usize) -> Result<apex_render::Image, String> {
+    let n = image.channels;
+    // A greyscale file has one channel, whichever is asked.
+    let c = if n == 1 { 0 } else { c };
+    if c >= n {
+        return Err(format!("has {n} channel(s), no channel {c}"));
+    }
+    Ok(apex_render::Image { width: image.width, height: image.height, channels: 1, samples: image.samples.chunks_exact(n).map(|p| p[c]).collect() })
 }
 
 /// The textures from the sets under `root`, with a line per layer saying
@@ -305,7 +365,7 @@ pub fn surface_textures(root: Option<&Path>) -> Option<&'static SurfaceTextures>
         .as_ref()
 }
 
-/// `drive textures [standin [DIR] | fetch [--dry-run] [--force] [SET...]]`.
+/// `drive textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]`.
 pub fn command(args: &[String]) -> Result<(), String> {
     let manifest = Manifest::load(Path::new(MANIFEST))?;
     let root = Path::new(DEFAULT_ROOT);
@@ -321,13 +381,14 @@ pub fn command(args: &[String]) -> Result<(), String> {
                 match a.as_str() {
                     "--dry-run" => opts.dry_run = true,
                     "--force" => opts.force = true,
+                    "--optional" => opts.optional = true,
                     s if !s.starts_with("--") => opts.only.push(s.to_string()),
                     s => return Err(format!("textures fetch: unknown option {s}")),
                 }
             }
             fetch(&manifest, root, &opts)
         }
-        Some(other) => Err(format!("textures {other}: expected nothing, `standin [DIR]` or `fetch [--dry-run] [--force] [SET...]`")),
+        Some(other) => Err(format!("textures {other}: expected nothing, `standin [DIR]` or `fetch [--dry-run] [--force] [--optional] [SET...]`")),
     }
 }
 
@@ -351,9 +412,9 @@ fn write_standins(manifest: &Manifest, dir: &Path) -> Result<(), String> {
         let images = stand_in(layer, s.tile_m, STANDIN_SIZE, s.normal_y()?);
         let out = dir.join(&s.name);
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-        for f in &s.files {
-            let path = out.join(&f.name);
-            std::fs::write(&path, standin_file(&images, &f.map, &f.name)).map_err(|e| format!("{}: {e}", path.display()))?;
+        for (name, bytes) in standin_files(s, &images) {
+            let path = out.join(&name);
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         println!("{}: {} stand-in maps ({} x {}) in {}", s.name, s.files.len(), STANDIN_SIZE, STANDIN_SIZE, out.display());
     }
@@ -361,16 +422,42 @@ fn write_standins(manifest: &Manifest, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A stand-in map as its file `name` would hold it: JPEG for .jpg, else
-/// PNG.
-fn standin_file(s: &StandIn, map: &str, name: &str) -> Vec<u8> {
-    let rgba = match map {
+/// The set's stand-in files, one per distinct name: a packed file gets
+/// each of its maps in its channel (the others black, like `arm`'s metalness).
+fn standin_files(set: &Set, s: &StandIn) -> Vec<(String, Vec<u8>)> {
+    let map_of = |map: &str| match map {
         "albedo" => &s.albedo,
         "normal" => &s.normal,
         "roughness" => &s.roughness,
         "ao" => &s.ao,
         _ => &s.height,
     };
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for f in &set.files {
+        if out.iter().any(|(n, _)| *n == f.name) {
+            continue;
+        }
+        let packed: Vec<&File> = set.files.iter().filter(|o| o.name == f.name && o.channel.is_some()).collect();
+        let rgba = if packed.is_empty() {
+            map_of(&f.map).clone()
+        } else {
+            let mut rgba: Vec<u8> = [0, 0, 0, 255].repeat(s.size * s.size);
+            for o in packed {
+                let c = o.channel.as_deref().and_then(channel_index).unwrap_or(0);
+                for (px, g) in rgba.chunks_exact_mut(4).zip(map_of(&o.map).chunks_exact(4)) {
+                    px[c] = g[0];
+                }
+            }
+            rgba
+        };
+        out.push((f.name.clone(), encode_standin(s, &rgba, &f.name)));
+    }
+    out
+}
+
+/// An RGBA stand-in image as its file `name` would hold it: JPEG for .jpg,
+/// else PNG.
+fn encode_standin(s: &StandIn, rgba: &[u8], name: &str) -> Vec<u8> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         apex_render::encode_jpeg(s.size as u32, s.size as u32, rgba, STANDIN_JPEG_QUALITY)
@@ -388,8 +475,10 @@ fn decode_image(bytes: &[u8]) -> Result<apex_render::Image, String> {
 pub struct FetchOptions {
     pub dry_run: bool,
     pub force: bool,
-    /// Only these sets (default: all).
+    /// Only these sets (default: all but the optional ones).
     pub only: Vec<String>,
+    /// Also the optional sets (gravel).
+    pub optional: bool,
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -399,6 +488,12 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// The sets a fetch is for: the named ones, else every set but the
+/// optional ones (unless `--optional`).
+fn chosen_sets<'a>(manifest: &'a Manifest, opts: &FetchOptions) -> Vec<&'a Set> {
+    manifest.sets.iter().filter(|s| if opts.only.is_empty() { opts.optional || !s.optional } else { opts.only.contains(&s.name) }).collect()
+}
+
 /// Lists the downloads, asks, fetches and checks them.
 fn fetch(manifest: &Manifest, root: &Path, opts: &FetchOptions) -> Result<(), String> {
     for name in &opts.only {
@@ -406,7 +501,8 @@ fn fetch(manifest: &Manifest, root: &Path, opts: &FetchOptions) -> Result<(), St
             return Err(format!("no set {name} in {MANIFEST}"));
         }
     }
-    let sets: Vec<&Set> = manifest.sets.iter().filter(|s| opts.only.is_empty() || opts.only.contains(&s.name)).collect();
+    let sets = chosen_sets(manifest, opts);
+    let left_out: Vec<&str> = manifest.sets.iter().filter(|s| !sets.iter().any(|x| x.name == s.name)).map(|s| s.name.as_str()).collect();
     let mut todo: Vec<(&Set, Download)> = Vec::new();
     for s in &sets {
         let keep = s.present(root) && !opts.force;
@@ -424,6 +520,9 @@ fn fetch(manifest: &Manifest, root: &Path, opts: &FetchOptions) -> Result<(), St
     let mut licences: Vec<&str> = sets.iter().map(|s| s.licence.as_str()).collect();
     licences.sort_unstable();
     licences.dedup();
+    if !left_out.is_empty() {
+        println!("Left out (optional, unused so far): {}; `--optional` or naming the set brings it.", left_out.join(", "));
+    }
     println!("Licences: {} (CC0: a public domain dedication, no attribution required; credited in the manifest).", licences.join(", "));
     if todo.is_empty() {
         println!("Nothing to download.");
@@ -658,9 +757,102 @@ mod tests {
                 assert!(jpeg != (f.map == "normal" && f.from.is_none()), "{} {}: {}", s.name, f.map, f.name);
             }
         }
-        // What `fetch` downloads in all: 36.7 MB (73.6 MB as PNG).
-        let total: u64 = m.sets.iter().flat_map(Set::downloads).map(|d| d.bytes).sum();
-        assert_eq!(total, 36_660_777);
+        // What `fetch` downloads: 25.5 MB by default (APE-136: 36.7 MB
+        // before the gravel set went optional and AO and roughness shared
+        // the packed `arm` files), 34.4 MB with the gravel set.
+        let total = |opts: &FetchOptions| -> u64 { chosen_sets(&m, opts).iter().flat_map(|s| s.downloads()).map(|d| d.bytes).sum() };
+        assert_eq!(total(&FetchOptions::default()), 25_541_609);
+        assert_eq!(total(&FetchOptions { optional: true, ..Default::default() }), 34_382_766);
+        // Poly Haven's arm: AO in red, roughness in green.
+        let asphalt = m.sets.iter().find(|s| s.layer == "asphalt").unwrap();
+        let (ao, rough) = (asphalt.file("ao").unwrap(), asphalt.file("roughness").unwrap());
+        assert_eq!((ao.name.as_str(), ao.channel.as_deref()), ("asphalt_track_arm_1k.jpg", Some("r")));
+        assert_eq!((rough.name.as_str(), rough.channel.as_deref()), (ao.name.as_str(), Some("g")));
+    }
+
+    #[test]
+    fn gravel_is_left_out_of_a_default_fetch() {
+        let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
+        let names = |opts: &FetchOptions| -> Vec<String> { chosen_sets(&m, opts).iter().map(|s| s.name.clone()).collect() };
+        let gravel = "ganges_river_pebbles".to_string();
+        assert!(m.sets.iter().any(|s| s.name == gravel && s.optional));
+        assert!(!names(&FetchOptions::default()).contains(&gravel));
+        assert!(names(&FetchOptions { optional: true, ..Default::default() }).contains(&gravel));
+        // Naming it brings it, and only it.
+        assert_eq!(names(&FetchOptions { only: vec![gravel.clone()], ..Default::default() }), vec![gravel]);
+    }
+
+    #[test]
+    fn packed_maps_share_a_download() {
+        let text = r#"
+            [[set]]
+            name = "a"
+            layer = "asphalt"
+            title = "A"
+            source = "S"
+            page = "https://example.org/a"
+            author = "X"
+            licence = "CC0 1.0"
+            size_m = 2.0
+            tile_m = 2.0
+            normal = "opengl"
+            [[set.file]]
+            map = "albedo"
+            name = "a.png"
+            url = "https://example.org/a.png"
+            bytes = 10
+            [[set.file]]
+            map = "ao"
+            channel = "r"
+            name = "arm.jpg"
+            url = "https://example.org/arm.jpg"
+            bytes = 7
+            [[set.file]]
+            map = "roughness"
+            channel = "g"
+            name = "arm.jpg"
+            url = "https://example.org/arm.jpg"
+            bytes = 7
+        "#;
+        let parse = |t: &str| toml::from_str::<Manifest>(t).map_err(|e| e.to_string()).and_then(|m| m.check().map(|_| m));
+        let m = parse(text).unwrap();
+        assert_eq!(m.sets[0].files.len(), 3);
+        assert_eq!(m.sets[0].downloads().iter().map(|d| d.bytes).sum::<u64>(), 17, "arm.jpg once");
+        assert!(parse(&text.replace("channel = \"g\"", "channel = \"r\"")).unwrap_err().contains("two channels"));
+        assert!(parse(&text.replace("channel = \"g\"", "channel = \"x\"")).unwrap_err().contains("expected r, g or b"));
+        assert!(parse(&text.replace("bytes = 7\n        \"#", "bytes = 8\n        \"#").replacen("bytes = 7", "bytes = 8", 1)).unwrap_err().contains("two channels"));
+        assert!(parse(&text.replace("channel = \"g\"\n", "")).unwrap_err().contains("two channels"));
+    }
+
+    /// The packed stand-in file holds AO in red and roughness in green, and
+    /// reads back as each map through the loader's channel path.
+    #[test]
+    fn stand_in_arm_round_trips() {
+        let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
+        let set = m.sets.iter().find(|s| s.layer == "asphalt").unwrap();
+        // Flat, unlike each other: JPEG's halved chroma blurs fine detail
+        // that differs between channels, so the maps are told apart by level.
+        let mut images = stand_in(Layer::Asphalt, set.tile_m, 64, set.normal_y().unwrap());
+        images.ao = [200, 200, 200, 255].repeat(64 * 64);
+        images.roughness = [60, 60, 60, 255].repeat(64 * 64);
+        let files = standin_files(set, &images);
+        assert_eq!(files.len(), set.files.len() - 1, "one file for AO and roughness");
+        let dir = std::env::temp_dir().join(format!("apex-textures-arm-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(&set.name)).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(&set.name).join(name), bytes).unwrap();
+        }
+        let read = set.read(&dir, Layer::Asphalt);
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = read.unwrap();
+        let (ao, rough) = (s.ao.unwrap(), s.roughness.unwrap());
+        assert_eq!((ao.channels, rough.channels), (1, 1));
+        assert_eq!((ao.width, rough.width), (64, 64));
+        // JPEG at quality 90: close, not exact.
+        let mean = |i: &apex_render::Image| i.samples.iter().map(|&v| f64::from(v)).sum::<f64>() / i.samples.len() as f64 / 65535.0;
+        let want = |g: &[u8]| g.chunks_exact(4).map(|p| f64::from(p[0])).sum::<f64>() / (g.len() / 4) as f64 / 255.0;
+        assert!((mean(&ao) - want(&images.ao)).abs() < 0.03, "ao {} vs {}", mean(&ao), want(&images.ao));
+        assert!((mean(&rough) - want(&images.roughness)).abs() < 0.03, "rough {} vs {}", mean(&rough), want(&images.roughness));
     }
 
     #[test]
@@ -719,8 +911,8 @@ mod tests {
         for s in &small.sets {
             let images = stand_in(s.render_layer().unwrap(), s.tile_m, 64, s.normal_y().unwrap());
             std::fs::create_dir_all(dir.join(&s.name)).unwrap();
-            for f in &s.files {
-                std::fs::write(dir.join(&s.name).join(&f.name), standin_file(&images, &f.map, &f.name)).unwrap();
+            for (name, bytes) in standin_files(s, &images) {
+                std::fs::write(dir.join(&s.name).join(name), bytes).unwrap();
             }
         }
         let (textures, notes) = load(&small, &dir);
