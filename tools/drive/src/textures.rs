@@ -40,7 +40,7 @@
 use apex_render::texture::{Layer, NormalY, ScannedSet, StandIn, SurfaceTextures, scanned_size, stand_in};
 use serde::Deserialize;
 use std::io::{BufRead, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const MANIFEST: &str = "data/textures/manifest.toml";
@@ -375,16 +375,29 @@ pub fn surface_textures(root: Option<&Path>) -> Option<&'static SurfaceTextures>
         .as_ref()
 }
 
-/// `drive textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]`.
-pub fn command(args: &[String]) -> Result<(), String> {
-    let manifest = Manifest::load(Path::new(MANIFEST))?;
-    let root = Path::new(DEFAULT_ROOT);
+/// What `drive textures ...` asks for.
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// `drive textures`: list the sets and whether they are fetched.
+    List,
+    /// `drive textures standin [DIR]`.
+    Standin(PathBuf),
+    /// `drive textures fetch [--dry-run] [--force] [--optional] [SET...]`.
+    Fetch(FetchOptions),
+}
+
+const USAGE: &str = "expected nothing, `standin [DIR]` or `fetch [--dry-run] [--force] [--optional] [SET...]`";
+
+/// The arguments after `drive textures`, checked before anything runs.
+pub fn parse(args: &[String]) -> Result<Action, String> {
     match args.first().map(String::as_str) {
-        None => {
-            list(&manifest, root);
-            Ok(())
-        }
-        Some("standin") => write_standins(&manifest, Path::new(args.get(1).map_or(STANDIN_ROOT, String::as_str))),
+        None => Ok(Action::List),
+        Some("standin") => match &args[1..] {
+            [] => Ok(Action::Standin(PathBuf::from(STANDIN_ROOT))),
+            [dir] if !dir.starts_with('-') => Ok(Action::Standin(PathBuf::from(dir))),
+            [dir] => Err(format!("textures standin: unknown option {dir:?} ({USAGE})")),
+            [_, extra, ..] => Err(format!("textures standin: unexpected argument {extra:?} (one DIR at most)")),
+        },
         Some("fetch") => {
             let mut opts = FetchOptions::default();
             for a in &args[1..] {
@@ -392,13 +405,27 @@ pub fn command(args: &[String]) -> Result<(), String> {
                     "--dry-run" => opts.dry_run = true,
                     "--force" => opts.force = true,
                     "--optional" => opts.optional = true,
-                    s if !s.starts_with("--") => opts.only.push(s.to_string()),
-                    s => return Err(format!("textures fetch: unknown option {s}")),
+                    s if !s.starts_with('-') => opts.only.push(s.to_string()),
+                    s => return Err(format!("textures fetch: unknown option {s:?} ({USAGE})")),
                 }
             }
-            fetch(&manifest, root, &opts)
+            Ok(Action::Fetch(opts))
         }
-        Some(other) => Err(format!("textures {other}: expected nothing, `standin [DIR]` or `fetch [--dry-run] [--force] [--optional] [SET...]`")),
+        Some(other) => Err(format!("textures {other:?}: {USAGE}")),
+    }
+}
+
+/// `drive textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]`.
+pub fn command(action: &Action) -> Result<(), String> {
+    let manifest = Manifest::load(Path::new(MANIFEST))?;
+    let root = Path::new(DEFAULT_ROOT);
+    match action {
+        Action::List => {
+            list(&manifest, root);
+            Ok(())
+        }
+        Action::Standin(dir) => write_standins(&manifest, dir),
+        Action::Fetch(opts) => fetch(&manifest, root, opts),
     }
 }
 

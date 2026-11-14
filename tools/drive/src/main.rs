@@ -2,7 +2,9 @@
 //! with your wheel and pedals, felt through force feedback, seen through the
 //! Direct3D 12 renderer.
 //!
-//!   drive calibrate            detect pedal axes, write config/controls.toml
+//!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
+//!                              (DEVICE: part of the pedals' name, default
+//!                              "pedal")
 //!   drive calibrate-buttons    detect shift paddles and reset button
 //!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
@@ -67,6 +69,11 @@
 //!                              recording (`--headless`: no window, as fast
 //!                              as the CPU allows; `--speed X`: X times real
 //!                              time)
+//!
+//! The command comes first, then the options. Anything else on the command
+//! line (an unknown command or option, a stray argument, an option's
+//! missing or bad value) is an error: drive prints it with a short usage
+//! (also `drive --help`) and exits before opening anything (APE-158).
 //!
 //! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
 //!          --track TRACK a track library id (`drive tracks` lists them,
@@ -1161,24 +1168,155 @@ mod app {
         }
     }
 
-    pub fn run(args: Vec<String>) -> AnyResult<()> {
-        let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "calibrate-menu" | "preview" | "bench" | "lap" | "replay" | "audio" | "menu" | "menu-preview")) => (Some(c), &args[1..]),
-            // Lists the track library and returns: no devices, no FFB.
-            Some("tracks") => return list_tracks(Path::new("data")),
-            // Texture sets: list, stand-ins, fetch (asks first). No devices.
-            Some("textures") => return Ok(crate::textures::command(&args[1..])?),
-            // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
-            Some("dash-beacon") => {
-                dash::beacon();
-                return Ok(());
-            }
-            _ => (None, &args[..]),
+    /// The short usage `drive` prints with a command-line error or for
+    /// `--help`; the full one is this file's header.
+    const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
+
+  (no command)               drive: wheel, pedals and force feedback
+  calibrate [DEVICE]         detect pedal axes (DEVICE: part of its name)
+  calibrate-buttons          detect shift paddles and reset button
+  calibrate-shifter          detect an H-pattern shifter's gear slots
+  calibrate-menu             detect wheel buttons for the menus
+  menu                       the front end; Drive starts driving
+  menu-preview               the front end with no devices
+  preview [SECONDS]          renderer check, a robot drives (default 10)
+  bench [SECONDS]            the preview per quality preset (default 20)
+  lap [LAPS]                 headless robot laps (default 2)
+  audio [SECONDS]            the robot's sound to a WAV (default 70)
+  audio FILE [SECONDS]       a recorded session's sound to a WAV
+  replay FILE                plays a recorded session back
+  tracks                     lists the track library
+  textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]
+
+The command comes first, then the options (--track ID, --car FILE,
+--triple, --quality low|medium|high, ...): see the header of
+tools/drive/src/main.rs for all of them.";
+
+    /// The commands that take the common options.
+    const COMMANDS: [&str; 11] = [
+        "calibrate",
+        "calibrate-buttons",
+        "calibrate-shifter",
+        "calibrate-menu",
+        "preview",
+        "bench",
+        "lap",
+        "replay",
+        "audio",
+        "menu",
+        "menu-preview",
+    ];
+
+    /// What the command line asks for, parsed and checked in full before
+    /// anything opens a device, a window or a thread (APE-158: a stray
+    /// argument used to be dropped, so `drive drive menu` drove, force
+    /// feedback live).
+    #[derive(Debug, Clone)]
+    enum Cli {
+        /// `--help`: the usage, nothing else.
+        Help,
+        Tracks,
+        Textures(crate::textures::Action),
+        /// The dash's stand-in acs.exe (dash.rs).
+        DashBeacon,
+        Run(Mode, Box<Options>),
+    }
+
+    /// The modes that take the common options, with their own arguments.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Mode {
+        Drive,
+        Calibrate { device: Option<String> },
+        CalibrateButtons,
+        CalibrateShifter,
+        CalibrateMenu,
+        Preview { seconds: f64 },
+        Bench { seconds: f64 },
+        Lap { laps: usize },
+        Replay { file: PathBuf },
+        /// A recorded session's sound (`file`), or the robot's.
+        Audio { file: Option<PathBuf>, seconds: Option<f64> },
+        Menu,
+        MenuPreview,
+    }
+
+    /// The options every mode takes (each uses those it needs).
+    #[derive(Debug, Clone)]
+    struct Options {
+        car_file: String,
+        /// None: the library's default track.
+        track: Option<String>,
+        proving_ground: bool,
+        gain: Option<f64>,
+        display: DisplayArgs,
+        stream_port: Option<u16>,
+        tires: TireStart,
+        auto_start: bool,
+        robot: Robot,
+        wet: Option<f64>,
+        record: Option<PathBuf>,
+        headless: bool,
+        speed: f64,
+        no_dash: bool,
+    }
+
+    /// The value after option `flag`. Missing, or another option, is an
+    /// error: `--track --triple` must not look for a track "--triple".
+    fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str, what: &str) -> Result<&'a str, String> {
+        match it.next() {
+            Some(v) if !v.starts_with("--") => Ok(v),
+            Some(v) => Err(format!("{flag} needs {what}, got the option {v:?}")),
+            None => Err(format!("{flag} needs {what}")),
+        }
+    }
+
+    /// `v`, the value of `flag`, as a `T`.
+    fn parsed<T: std::str::FromStr>(flag: &str, v: &str, what: &str) -> Result<T, String> {
+        v.trim().parse().map_err(|_| format!("{flag} {v:?}: expected {what}"))
+    }
+
+    /// `v`, the value of `flag`, as a finite number that `ok` accepts.
+    fn real(flag: &str, v: &str, what: &str, ok: impl Fn(f64) -> bool) -> Result<f64, String> {
+        match v.trim().parse::<f64>() {
+            Ok(x) if x.is_finite() && ok(x) => Ok(x),
+            _ => Err(format!("{flag} {v:?}: expected {what}")),
+        }
+    }
+
+    /// A command's SECONDS: a positive number.
+    fn seconds(command: &str, v: &str) -> Result<f64, String> {
+        real(&format!("drive {command}"), v, "a positive number of SECONDS", |s| s > 0.0)
+    }
+
+    /// The command line (without the program's name), checked: an unknown
+    /// command or option, a stray argument, or an option's missing or bad
+    /// value is an error.
+    fn parse(args: &[String]) -> Result<Cli, String> {
+        if args.iter().any(|a| a == "--help" || a == "-h") || args.first().is_some_and(|a| a == "help") {
+            return Ok(Cli::Help);
+        }
+        let nothing_after = |command: &str| match args.get(1) {
+            Some(extra) => Err(format!("drive {command} takes no arguments, got {extra:?}")),
+            None => Ok(()),
         };
-        let mut positional = Vec::new();
+        let (command, rest) = match args.first().map(String::as_str) {
+            Some("tracks") => return nothing_after("tracks").map(|()| Cli::Tracks),
+            Some("textures") => return crate::textures::parse(&args[1..]).map(Cli::Textures),
+            Some("dash-beacon") => return nothing_after("dash-beacon").map(|()| Cli::DashBeacon),
+            // The program is `drive` already: `cargo run -p apex-drive --
+            // drive menu` is a slip for `-- menu`, never a drive.
+            Some("drive") => {
+                return Err("unknown command \"drive\": the program is drive already, so the menu is `drive menu` \
+                            (`cargo run -p apex-drive -- menu`); with no command at all it drives"
+                    .into());
+            }
+            Some(c) if COMMANDS.contains(&c) => (Some(c), &args[1..]),
+            Some(c) if !c.starts_with('-') => return Err(format!("unknown command {c:?}")),
+            _ => (None, args),
+        };
+        let mut positional: Vec<&str> = Vec::new();
         let mut car_file = DEFAULT_CAR.to_string();
-        // None: the library's default track.
-        let mut track_arg = None;
+        let mut track = None;
         let mut proving_ground = false;
         let mut gain = None;
         let mut display = DisplayArgs::default();
@@ -1196,7 +1334,8 @@ mod app {
         let mut no_dash = false;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
-            match a.as_str() {
+            let flag = a.as_str();
+            match flag {
                 "--triple" => display.triple = true,
                 "--no-hud" => display.no_hud = true,
                 "--no-shadows" => display.no_shadows = true,
@@ -1204,133 +1343,199 @@ mod app {
                 "--no-auto-exposure" => display.no_auto_exposure = true,
                 "--head-movement" => display.head_movement = true,
                 "--sun" => {
-                    let v = it.next().ok_or("--sun needs ELEVATION,BEARING in degrees")?;
-                    let (e, b) = v.split_once(',').ok_or("--sun needs ELEVATION,BEARING, e.g. 20,270")?;
-                    display.sun = Some((e.trim().parse()?, b.trim().parse()?));
+                    let v = value(&mut it, flag, "ELEVATION,BEARING in degrees")?;
+                    let (e, b) = v.split_once(',').ok_or(format!("--sun {v:?}: expected ELEVATION,BEARING, e.g. 20,270"))?;
+                    let e = real(flag, e, "an elevation -10 .. 90 deg", |e| (-10.0..=90.0).contains(&e))?;
+                    display.sun = Some((e, real(flag, b, "a bearing in degrees", |_| true)?));
                 }
-                "--date" => display.date = Some(it.next().ok_or("--date needs MM-DD or YYYY-MM-DD")?.clone()),
-                "--skies" => display.skies = Some(it.next().ok_or("--skies needs a list, e.g. june,january, or all")?.clone()),
-                "--time" => display.time = Some(it.next().ok_or("--time needs HH:MM")?.clone()),
-                "--clouds" => display.clouds = Some(it.next().ok_or("--clouds needs a cover 0..1")?.parse()?),
-                "--visibility" => display.visibility = Some(it.next().ok_or("--visibility needs km")?.parse()?),
-                "--rain" => display.rain = Some(it.next().ok_or("--rain needs an intensity 0..1")?.parse()?),
+                "--date" => {
+                    let v = value(&mut it, flag, "MM-DD or YYYY-MM-DD")?;
+                    DateTime::parse(v, "12:00", DEFAULT_YEAR).map_err(|e| format!("--date: {e}"))?;
+                    display.date = Some(v.to_string());
+                }
+                "--time" => {
+                    let v = value(&mut it, flag, "HH:MM")?;
+                    DateTime::parse("06-20", v, DEFAULT_YEAR).map_err(|e| format!("--time: {e}"))?;
+                    display.time = Some(v.to_string());
+                }
+                "--skies" => {
+                    let v = value(&mut it, flag, "a list, e.g. june,january, or all")?;
+                    if let Some(n) = v.split(',').find(|n| v != "all" && !BENCH_SKIES.iter().any(|s| s.name == n.trim())) {
+                        let names: Vec<&str> = BENCH_SKIES.iter().map(|s| s.name).collect();
+                        return Err(format!("--skies: no sky {n:?} (it takes {} or all)", names.join(", ")));
+                    }
+                    display.skies = Some(v.to_string());
+                }
+                "--clouds" => display.clouds = Some(real(flag, value(&mut it, flag, "a cover 0..1")?, "a cover 0 .. 1", |c| (0.0..=1.0).contains(&c))?),
+                "--visibility" => display.visibility = Some(real(flag, value(&mut it, flag, "km")?, "0.5 .. 500 km", |v| (0.5..=500.0).contains(&v))?),
+                "--rain" => display.rain = Some(real(flag, value(&mut it, flag, "an intensity 0..1")?, "an intensity 0 .. 1", |r| (0.0..=1.0).contains(&r))?),
                 "--no-sound" => display.sound.enabled = false,
                 "--no-dash" => no_dash = true,
                 "--volume" => {
-                    let v = it.next().ok_or("--volume needs a level 0..1")?.parse::<f32>()?;
-                    if !(0.0..=1.0).contains(&v) {
-                        return Err(format!("--volume {v}: expected 0 .. 1").into());
-                    }
-                    display.sound.volume = v;
+                    display.sound.volume = real(flag, value(&mut it, flag, "a level 0..1")?, "a level 0 .. 1", |v| (0.0..=1.0).contains(&v))? as f32;
                     display.volume_set = true;
                 }
-                "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
-                "--quality" => display.quality = Some(Quality::parse(it.next().ok_or("--quality needs low, medium or high")?)?),
+                "--msaa" => display.msaa = Some(parsed(flag, value(&mut it, flag, "a sample count")?, "a sample count, e.g. 4")?),
+                "--quality" => display.quality = Some(Quality::parse(value(&mut it, flag, "low, medium or high")?)?),
                 "--field" => {
-                    let n = it.next().ok_or("--field needs a number of cars")?.parse::<usize>()?;
+                    let n = parsed(flag, value(&mut it, flag, "a number of cars")?, "1 .. 60 cars")?;
                     if !(1..=60).contains(&n) {
-                        return Err(format!("--field {n}: expected 1 .. 60 cars").into());
+                        return Err(format!("--field {n}: expected 1 .. 60 cars"));
                     }
                     display.field = Some(n);
                 }
-                "--gpu-budget" => {
-                    let ms = it.next().ok_or("--gpu-budget needs milliseconds")?.parse::<f64>()?;
-                    if !(ms > 0.0 && ms.is_finite()) {
-                        return Err(format!("--gpu-budget {ms}: expected a positive time in ms").into());
-                    }
-                    display.gpu_budget = Some(ms);
-                }
-                "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
+                "--gpu-budget" => display.gpu_budget = Some(real(flag, value(&mut it, flag, "milliseconds")?, "a positive time in ms", |ms| ms > 0.0)?),
+                "--shots" => display.shots = Some(PathBuf::from(value(&mut it, flag, "a directory")?)),
                 "--test-scene" => display.test_scene = true,
                 "--repeatable" => display.repeatable = true,
                 "--count-pixels" => display.count_pixels = true,
                 "--lap" => display.lap = true,
                 "--test-library" => display.test_library = true,
-                "--textures" => display.textures = Some(it.next().ok_or("--textures needs a directory or none")?.clone()),
+                "--textures" => display.textures = Some(value(&mut it, flag, "a directory or none")?.to_string()),
                 "--size" => {
-                    let v = it.next().ok_or("--size needs WxH")?;
-                    let (w, h) = v.split_once('x').ok_or("--size needs WxH, e.g. 1920x1080")?;
-                    display.size = Some((w.parse()?, h.parse()?));
+                    let v = value(&mut it, flag, "WxH")?;
+                    match v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) {
+                        Some((w, h)) if w > 0 && h > 0 => display.size = Some((w, h)),
+                        _ => return Err(format!("--size {v:?}: expected WxH, e.g. 1920x1080")),
+                    }
                 }
-                "--car" => car_file = it.next().ok_or("--car needs a file")?.clone(),
+                "--car" => car_file = value(&mut it, flag, "a file")?.to_string(),
                 "--track" => {
-                    track_arg = Some(it.next().ok_or("--track needs a track id or file")?.clone());
+                    track = Some(value(&mut it, flag, "a track id or file")?.to_string());
                     proving_ground = false;
                 }
                 "--proving-ground" => proving_ground = true,
-                "--stream-port" => stream_port = Some(it.next().ok_or("--stream-port needs a port")?.parse()?),
+                "--stream-port" => stream_port = Some(parsed(flag, value(&mut it, flag, "a port")?, "a port 0 .. 65535")?),
                 "--no-stream" => stream_port = None,
-                "--ambient" => air_c = it.next().ok_or("--ambient needs degC")?.parse()?,
-                "--track-temp" => road_c = Some(it.next().ok_or("--track-temp needs degC")?.parse()?),
+                "--ambient" => air_c = real(flag, value(&mut it, flag, "degC")?, "a temperature in degC", |_| true)?,
+                "--track-temp" => road_c = Some(real(flag, value(&mut it, flag, "degC")?, "a temperature in degC", |_| true)?),
                 "--warm-tires" => tires.warm = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
-                "--wet" => {
-                    let w = it.next().ok_or("--wet needs a wetness 0..1")?.parse::<f64>()?;
-                    if !(0.0..=1.0).contains(&w) {
-                        return Err(format!("--wet {w}: expected 0 (dry) .. 1 (fully wet)").into());
-                    }
-                    wet = Some(w);
-                }
+                "--wet" => wet = Some(real(flag, value(&mut it, flag, "a wetness 0..1")?, "0 (dry) .. 1 (fully wet)", |w| (0.0..=1.0).contains(&w))?),
                 "--no-auto-start" => auto_start = false,
-                "--pace" => {
-                    let g = it.next().ok_or("--pace needs a lateral g")?.parse::<f64>()?;
-                    if !(g > 0.0 && g.is_finite()) {
-                        return Err(format!("--pace must be a positive lateral g, got {g}").into());
-                    }
-                    pace = Some(g);
-                }
+                "--pace" => pace = Some(real(flag, value(&mut it, flag, "a lateral g")?, "a positive lateral g", |g| g > 0.0)?),
                 "--centreline" => centreline = true,
-                "--gain" => gain = Some(it.next().ok_or("--gain needs a value")?.parse::<f64>()?),
-                "--record" => record = Some(PathBuf::from(it.next().ok_or("--record needs a file")?)),
+                "--gain" => gain = Some(real(flag, value(&mut it, flag, "a value")?, "a number", |_| true)?),
+                "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--headless" => headless = true,
-                "--speed" => speed = it.next().ok_or("--speed needs a factor")?.parse::<f64>()?,
-                other if !other.starts_with("--") => positional.push(other.to_string()),
-                other => return Err(format!("unknown argument {other:?} (see source header for usage)").into()),
+                "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
+                // A negative number is an argument (and then a bad one).
+                other if !other.starts_with('-') || other.parse::<f64>().is_ok() => positional.push(other),
+                other => return Err(format!("unknown option {other:?}")),
             }
         }
         tires.ambient = Ambient::from_celsius(air_c, road_c.unwrap_or(air_c + ROAD_ABOVE_AIR_C));
-        let number = |default: f64| positional.first().map(|s| s.parse::<f64>()).transpose().map(|v| v.unwrap_or(default));
-        let venue = || Venue::open(Path::new("data"), &car_file, (!proving_ground).then_some(track_arg.as_deref()), tires, auto_start, wet);
-        let record_to = |default: &str| record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
-        match command {
-            Some("calibrate") => calibrate(rest),
-            Some("calibrate-buttons") => calibrate_buttons(),
-            Some("calibrate-shifter") => calibrate_shifter(&venue()?),
-            Some("preview") => {
-                let (_, checks) = preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay"), Robot { centreline, pace })?;
+
+        let mut positional = positional.into_iter();
+        let mut next = || positional.next();
+        let mode = match command {
+            None => Mode::Drive,
+            Some("calibrate") => Mode::Calibrate { device: next().map(str::to_string) },
+            Some("calibrate-buttons") => Mode::CalibrateButtons,
+            Some("calibrate-shifter") => Mode::CalibrateShifter,
+            Some("calibrate-menu") => Mode::CalibrateMenu,
+            Some("preview") => Mode::Preview { seconds: next().map(|s| seconds("preview", s)).transpose()?.unwrap_or(10.0) },
+            Some("bench") => Mode::Bench { seconds: next().map(|s| seconds("bench", s)).transpose()?.unwrap_or(20.0) },
+            Some("lap") => match next().map(|s| parsed::<usize>("drive lap", s, "a whole number of LAPS, 1 or more")).transpose()? {
+                Some(0) => return Err("drive lap 0: expected 1 or more LAPS".into()),
+                laps => Mode::Lap { laps: laps.unwrap_or(2) },
+            },
+            Some("replay") => Mode::Replay { file: PathBuf::from(next().ok_or("drive replay needs a file, e.g. out/drive/session.replay")?) },
+            Some("audio") => match next() {
+                // A number is the robot's SECONDS; anything else a FILE.
+                Some(s) if s.parse::<f64>().is_ok() => Mode::Audio { file: None, seconds: Some(seconds("audio", s)?) },
+                Some(file) => Mode::Audio { file: Some(PathBuf::from(file)), seconds: next().map(|s| seconds("audio", s)).transpose()? },
+                None => Mode::Audio { file: None, seconds: None },
+            },
+            Some("menu") => Mode::Menu,
+            Some("menu-preview") => Mode::MenuPreview,
+            Some(other) => return Err(format!("unknown command {other:?}")),
+        };
+        if let Some(extra) = next() {
+            let after = command.map_or("the options".to_string(), |c| format!("`drive {c}`"));
+            let hint = if COMMANDS.contains(&extra) || ["drive", "tracks", "textures"].contains(&extra) {
+                " (one command at a time, and it comes first)"
+            } else {
+                ""
+            };
+            return Err(format!("unexpected argument {extra:?} after {after}{hint}"));
+        }
+        Ok(Cli::Run(
+            mode,
+            Box::new(Options {
+                car_file,
+                track,
+                proving_ground,
+                gain,
+                display,
+                stream_port,
+                tires,
+                auto_start,
+                robot: Robot { centreline, pace },
+                wet,
+                record,
+                headless,
+                speed,
+                no_dash,
+            }),
+        ))
+    }
+
+    pub fn run(args: Vec<String>) -> AnyResult<()> {
+        // Everything is checked before anything runs: a slip on the
+        // command line never falls through to driving.
+        let (mode, o) = match parse(&args).map_err(|e| format!("{e}\n\n{USAGE}"))? {
+            Cli::Help => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            // Lists the track library and returns: no devices, no FFB.
+            Cli::Tracks => return list_tracks(Path::new("data")),
+            // Texture sets: list, stand-ins, fetch (asks first). No devices.
+            Cli::Textures(action) => return Ok(crate::textures::command(&action)?),
+            // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
+            Cli::DashBeacon => {
+                dash::beacon();
+                return Ok(());
+            }
+            Cli::Run(mode, options) => (mode, options),
+        };
+        let display = &o.display;
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet);
+        let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
+        match mode {
+            Mode::Calibrate { device } => calibrate(device.as_deref()),
+            Mode::CalibrateButtons => calibrate_buttons(),
+            Mode::CalibrateShifter => calibrate_shifter(&venue()?),
+            Mode::Preview { seconds } => {
+                let (_, checks) = preview(&venue()?, seconds, display, o.stream_port, &record_to("preview.replay"), o.robot)?;
                 budget_verdict(&checks)
             }
-            Some("bench") => bench(&venue()?, number(20.0)?, &display, &record_to("bench.replay"), Robot { centreline, pace }),
-            Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, Robot { centreline, pace }, &record_to("lap.replay")),
-            Some("replay") => {
-                let file = positional.first().ok_or("drive replay needs a file, e.g. out/drive/session.replay")?;
-                if !(speed > 0.0 && speed.is_finite()) {
-                    return Err(format!("--speed {speed}: expected a positive factor").into());
-                }
-                play(Path::new(file), headless, speed, &display, stream_port)
-            }
-            Some("audio") => {
-                let out = record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
-                match positional.first().filter(|p| p.parse::<f64>().is_err()) {
-                    Some(file) => render_replay_audio(Path::new(file), positional.get(1).map(|s| s.parse()).transpose()?, &out, display.sound.volume),
-                    None => render_robot_audio(&venue()?, number(70.0)?, Robot { centreline, pace }, &out, display.sound.volume),
+            Mode::Bench { seconds } => bench(&venue()?, seconds, display, &record_to("bench.replay"), o.robot),
+            Mode::Lap { laps } => headless_laps(&venue()?, laps, o.robot, &record_to("lap.replay")),
+            Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
+            Mode::Audio { file, seconds } => {
+                let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
+                match file {
+                    Some(file) => render_replay_audio(&file, seconds, &out, display.sound.volume),
+                    None => render_robot_audio(&venue()?, seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume),
                 }
             }
-            Some("calibrate-menu") => calibrate_menu(),
-            Some("menu-preview") => menu_preview(&display, track_arg.as_deref()),
-            Some("menu") => match front_end(&display, track_arg.as_deref())? {
+            Mode::CalibrateMenu => calibrate_menu(),
+            Mode::MenuPreview => menu_preview(display, o.track.as_deref()),
+            Mode::Menu => match front_end(display, o.track.as_deref())? {
                 // The front end's window is closed (and the wheel it read
                 // buttons from let go) before driving opens its own.
                 Some(sel) => {
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), tires, auto_start, wet)?;
-                    drive(&venue, &sel.car_file, gain, no_dash, &display, stream_port, &record_to("session.replay"))
+                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)?;
+                    drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
                 }
                 None => Ok(()),
             },
-            _ => drive(&venue()?, &car_file, gain, no_dash, &display, stream_port, &record_to("session.replay")),
+            Mode::Drive => drive(&venue()?, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
         }
     }
 
@@ -1704,10 +1909,11 @@ mod app {
             .filter(|(_, d)| d.abs() > 0.3)
     }
 
-    fn calibrate(args: &[String]) -> AnyResult<()> {
+    /// `drive calibrate [DEVICE]`: DEVICE is part of the pedals' name.
+    fn calibrate(device: Option<&str>) -> AnyResult<()> {
         let di = DirectInput::new()?;
         let devices = di.devices()?;
-        let wanted = args.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "pedal".into());
+        let wanted = device.map_or_else(|| "pedal".into(), str::to_lowercase);
         let info = devices
             .iter()
             .find(|d| d.product_name.to_lowercase().contains(&wanted))
@@ -4876,6 +5082,190 @@ msaa_samples = 4
             assert_eq!(gear_label(-1), "R");
             assert_eq!(gear_label(0), "N");
             assert_eq!(gear_label(3), "3");
+        }
+
+        fn cli(args: &[&str]) -> Result<Cli, String> {
+            parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        }
+
+        /// `args` parsed into a mode and its options; panics if they don't.
+        fn runs(args: &[&str]) -> (Mode, Options) {
+            match cli(args) {
+                Ok(Cli::Run(mode, options)) => (mode, *options),
+                other => panic!("{args:?}: {other:?}"),
+            }
+        }
+
+        /// The error `args` give; panics if they parse.
+        fn refused(args: &[&str]) -> String {
+            match cli(args) {
+                Err(e) => e,
+                Ok(c) => panic!("{args:?} parsed as {c:?}"),
+            }
+        }
+
+        /// APE-158: a stray argument, an unknown command or option, or an
+        /// option's missing or bad value is an error, never a drive.
+        #[test]
+        fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
+            // `cargo run -p apex-drive -- drive menu` drove, FFB live.
+            assert!(refused(&["drive", "menu"]).contains("\"drive\""));
+            assert!(refused(&["drive"]).contains("\"drive\""));
+            assert!(refused(&["menu", "extra"]).contains("\"extra\""));
+            assert!(refused(&["--trak", "x"]).contains("\"--trak\""));
+            assert!(refused(&["preview", "abc"]).contains("\"abc\""));
+            assert!(refused(&["bench", "--quality"]).contains("--quality"));
+            assert!(refused(&["bench", "--quality", "ultra"]).contains("\"ultra\""));
+            // A command after the options, or a second one.
+            assert!(refused(&["--triple", "menu"]).contains("comes first"));
+            assert!(refused(&["--track", "brands_hatch_gp", "preview"]).contains("comes first"));
+            assert!(refused(&["menu", "drive"]).contains("comes first"));
+            assert!(refused(&["preview", "10", "lap"]).contains("comes first"));
+            for args in [
+                &["menuu"][..],
+                &["-x"],
+                &["--track"],
+                &["--track", "--triple"],
+                &["preview", "10", "20"],
+                &["preview", "-5"],
+                &["preview", "0"],
+                &["bench", "inf"],
+                &["lap", "0"],
+                &["lap", "2.5"],
+                &["lap", "1", "2"],
+                &["replay"],
+                &["replay", "a.replay", "b.replay"],
+                &["audio", "a.replay", "x"],
+                &["audio", "30", "40"],
+                &["calibrate", "fanatec", "pedals"],
+                &["calibrate-buttons", "x"],
+                &["calibrate-shifter", "x"],
+                &["calibrate-menu", "x"],
+                &["menu-preview", "x"],
+                &["menu-preview", "--shots"],
+                &["tracks", "extra"],
+                &["tracks", "--track", "x"],
+                &["dash-beacon", "x"],
+                &["textures", "bogus"],
+                &["textures", "standin", "a", "b"],
+                &["textures", "standin", "--dry-run"],
+                &["textures", "fetch", "--dryrun"],
+                &["--size", "1920"],
+                &["--size", "0x1080"],
+                &["--date", "13-40"],
+                &["--time", "25:00"],
+                &["--sun", "20"],
+                &["--sun", "95,270"],
+                &["--skies", "june,march"],
+                &["--clouds", "2"],
+                &["--visibility", "0"],
+                &["--rain", "-0.5"],
+                &["--volume", "1.5"],
+                &["--msaa", "four"],
+                &["--field", "0"],
+                &["--field", "61"],
+                &["--gpu-budget", "0"],
+                &["--wet", "2"],
+                &["--pace", "0"],
+                &["--gain", "nan"],
+                &["--ambient", "warm"],
+                &["--stream-port", "70000"],
+                &["replay", "a.replay", "--speed", "0"],
+            ] {
+                refused(args);
+            }
+        }
+
+        /// Every form in the usage header, README and CLAUDE.md parses
+        /// as before.
+        #[test]
+        fn the_documented_command_lines_parse() {
+            let (mode, o) = runs(&[]);
+            assert_eq!(mode, Mode::Drive);
+            assert!(o.track.is_none() && !o.proving_ground && o.car_file == DEFAULT_CAR && o.stream_port == Some(stream::DEFAULT_PORT));
+            assert!(o.robot.pace.is_none() && !o.robot.centreline && o.auto_start && o.speed == 1.0);
+            let (mode, o) = runs(&["--track", "brands_hatch_gp", "--triple"]);
+            assert!(mode == Mode::Drive && o.track.as_deref() == Some("brands_hatch_gp") && o.display.triple);
+
+            let (mode, o) = runs(&["preview", "20", "--track", "brands_hatch_gp", "--shots", "DIR", "--repeatable"]);
+            assert_eq!(mode, Mode::Preview { seconds: 20.0 });
+            assert!(o.display.shots == Some(PathBuf::from("DIR")) && o.display.repeatable);
+            assert_eq!(runs(&["preview"]).0, Mode::Preview { seconds: 10.0 });
+            assert_eq!(runs(&["preview", "3"]).0, Mode::Preview { seconds: 3.0 });
+            let (_, o) = runs(&["preview", "--textures", "out/textures/standin"]);
+            assert_eq!(o.display.textures.as_deref(), Some("out/textures/standin"));
+
+            let (mode, o) = runs(&["bench", "--lap", "--date", "01-15"]);
+            assert!(mode == Mode::Bench { seconds: 20.0 } && o.display.lap && o.display.date.as_deref() == Some("01-15"));
+            let (mode, o) = runs(&["bench", "10", "--quality", "low", "--field", "24", "--size", "5760x1080", "--gpu-budget", "2.083", "--count-pixels", "--skies", "june,evening"]);
+            assert_eq!(mode, Mode::Bench { seconds: 10.0 });
+            let d = &o.display;
+            assert!(d.quality == Some(Quality::Low) && d.field == Some(24) && d.size == Some((5760, 1080)) && d.gpu_budget == Some(2.083) && d.count_pixels);
+            assert_eq!(runs(&["bench", "--skies", "all"]).1.display.skies.as_deref(), Some("all"));
+
+            assert_eq!(runs(&["lap"]).0, Mode::Lap { laps: 2 });
+            let (mode, o) = runs(&["lap", "3", "--track", "cadwell_park"]);
+            assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("cadwell_park"));
+            let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);
+            assert!(o.robot.pace == Some(0.9) && o.robot.centreline);
+
+            assert_eq!(runs(&["audio"]).0, Mode::Audio { file: None, seconds: None });
+            assert_eq!(runs(&["audio", "30"]).0, Mode::Audio { file: None, seconds: Some(30.0) });
+            let (mode, o) = runs(&["audio", "out/drive/session.replay", "12", "--record", "out/a.wav", "--volume", "0.5"]);
+            assert_eq!(mode, Mode::Audio { file: Some(PathBuf::from("out/drive/session.replay")), seconds: Some(12.0) });
+            assert!(o.record == Some(PathBuf::from("out/a.wav")) && o.display.sound.volume == 0.5 && o.display.volume_set);
+            assert_eq!(runs(&["audio", "x.replay"]).0, Mode::Audio { file: Some(PathBuf::from("x.replay")), seconds: None });
+
+            let (mode, o) = runs(&["replay", "out/drive/session.replay", "--headless", "--speed", "4"]);
+            assert!(mode == Mode::Replay { file: PathBuf::from("out/drive/session.replay") } && o.headless && o.speed == 4.0);
+
+            assert_eq!(runs(&["menu"]).0, Mode::Menu);
+            assert_eq!(runs(&["menu", "--track", "brands_hatch_indy", "--triple"]).0, Mode::Menu);
+            let (mode, o) = runs(&["menu-preview", "--shots", "DIR", "--triple", "--test-library"]);
+            assert!(mode == Mode::MenuPreview && o.display.shots.is_some() && o.display.triple && o.display.test_library);
+            assert_eq!(runs(&["calibrate"]).0, Mode::Calibrate { device: None });
+            assert_eq!(runs(&["calibrate", "Fanatec"]).0, Mode::Calibrate { device: Some("Fanatec".into()) });
+            assert_eq!(runs(&["calibrate-buttons"]).0, Mode::CalibrateButtons);
+            assert_eq!(runs(&["calibrate-shifter"]).0, Mode::CalibrateShifter);
+            assert_eq!(runs(&["calibrate-menu"]).0, Mode::CalibrateMenu);
+
+            assert!(matches!(cli(&["tracks"]), Ok(Cli::Tracks)));
+            assert!(matches!(cli(&["dash-beacon"]), Ok(Cli::DashBeacon)));
+            assert!(matches!(cli(&["--help"]), Ok(Cli::Help)));
+            assert!(matches!(cli(&["preview", "-h"]), Ok(Cli::Help)));
+            use crate::textures::Action;
+            assert!(matches!(cli(&["textures"]), Ok(Cli::Textures(Action::List))));
+            assert!(matches!(cli(&["textures", "standin"]), Ok(Cli::Textures(Action::Standin(d))) if d == Path::new(crate::textures::STANDIN_ROOT)));
+            assert!(matches!(cli(&["textures", "standin", "out/x"]), Ok(Cli::Textures(Action::Standin(d))) if d == Path::new("out/x")));
+            assert!(matches!(cli(&["textures", "fetch", "--dry-run"]), Ok(Cli::Textures(Action::Fetch(f))) if f.dry_run && !f.force && f.only.is_empty()));
+            assert!(matches!(
+                cli(&["textures", "fetch", "--force", "--optional", "asphalt", "grass"]),
+                Ok(Cli::Textures(Action::Fetch(f))) if f.force && f.optional && f.only == ["asphalt", "grass"]
+            ));
+        }
+
+        /// Every option in the usage header, with its value.
+        #[test]
+        fn every_option_parses() {
+            let (mode, o) = runs(&[
+                "--car", "cars/x.toml", "--track", "t", "--proving-ground", "--gain", "0.8", "--quality", "medium", "--msaa", "1", "--no-hud",
+                "--no-shadows", "--no-ao", "--no-auto-exposure", "--head-movement", "--date", "2026-01-15", "--time", "18:30", "--sun", "-5,270",
+                "--clouds", "0.5", "--visibility", "12", "--rain", "0.3", "--test-scene", "--ambient", "-5", "--track-temp", "10",
+                "--warm-tires", "--no-thermal-grip", "--wet", "0.5", "--no-auto-start", "--record", "out/x.replay", "--stream-port", "5000",
+                "--no-sound", "--volume", "0", "--no-dash",
+            ]);
+            assert_eq!(mode, Mode::Drive);
+            assert!(o.car_file == "cars/x.toml" && o.track.as_deref() == Some("t") && o.proving_ground && o.gain == Some(0.8));
+            let d = &o.display;
+            assert!(d.quality == Some(Quality::Medium) && d.msaa == Some(1) && d.no_hud && d.no_shadows && d.no_ao && d.no_auto_exposure);
+            assert!(d.head_movement && d.date.as_deref() == Some("2026-01-15") && d.time.as_deref() == Some("18:30") && d.sun == Some((-5.0, 270.0)));
+            assert!(d.clouds == Some(0.5) && d.visibility == Some(12.0) && d.rain == Some(0.3) && d.test_scene && !d.sound.enabled && d.volume_set);
+            assert!(o.tires.warm && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
+            assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
+            // The road defaults to the air plus 5; --no-stream; --track
+            // after --proving-ground wins, as before.
+            let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);
+            assert!(o.tires.ambient == Ambient::from_celsius(10.0, 15.0) && o.stream_port.is_none() && !o.proving_ground);
         }
 
         #[test]
