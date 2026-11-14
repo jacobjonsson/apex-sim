@@ -1551,11 +1551,22 @@ float4 ps_sky(PSFull i) : SV_Target
 // and the direction to the surface it lands on, fading with distance. A
 // 4x4 rotation pattern spreads 12 samples over 192 directions; the
 // composite's 4x4 blur averages it away. Writes the occlusion and the
-// view depth (for that blur).
+// view depth (for that blur). What it costs is where the taps land, not
+// the arithmetic: neighbouring texels turn their disks differently, so the
+// far taps scatter over a wide window of the depth and miss the cache
+// (5760x1080: 0.165 ms with the disk capped at 160 pixels, 0.07 ms at 40),
+// hence the mips below (APE-117).
 static const int AO_SAMPLES = 12;
 static const float AO_RADIUS = 0.8;
 static const float AO_MAX_PIXELS = 160.0;
 static const float AO_STRENGTH = 3.5;
+// The AO depth's mips (d3d12.rs `AO_DEPTH_MIPS`), and how far out [half-
+// resolution texels, log2] a tap stays on the finest: beyond, each
+// doubling of the distance takes the next mip (as SAO: McGuire et al.,
+// "Scalable Ambient Obscurance", 2012), so the far taps, scattered in
+// every direction by the rotation pattern, stay in cache.
+static const float AO_DEPTH_MIPS = 4.0;
+static const float AO_LOG_NEAR_TEXELS = 4.0;
 static const float BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 // The near plane (lib.rs `NEAR`): with reverse-Z and an infinite far plane,
 // every view's depth buffer holds NEAR / view depth.
@@ -1591,6 +1602,53 @@ float ps_ao_depth(float4 half_pos : SV_Position) : SV_Target
     return LOAD_DEPTH(int2(floor(half_pos.xy) * 2.0));
 }
 
+// Its mips, for the AO's far taps: each block's top-left pixel's depth as
+// well (`surface.x` full-resolution pixels to the texel), straight from the
+// depth buffer. A point, not an average: an average of a car's edge and the
+// track behind it is a surface that is not there.
+float ps_ao_depth_mip(float4 pos : SV_Position) : SV_Target
+{
+    return LOAD_DEPTH(int2(floor(pos.xy)) * int(surface.x));
+}
+
+// Where the AO's taps land, cheaply: on the near plane (depth 1 holds
+// view depth NEAR) a point is an affine function of its pixel, and any
+// point is that one scaled by its view depth over NEAR, i.e. by 1 / depth.
+// `r0` is pixel `px0`'s point on the near plane, `rx` and `ry` the step
+// one pixel right and down; a tap costs two multiply-adds and a divide
+// instead of a 4x4 unprojection (APE-117).
+struct NearPlane
+{
+    float2 px0;
+    float3 r0, rx, ry;
+};
+
+NearPlane near_plane(float2 px)
+{
+    NearPlane p;
+    p.px0 = px;
+    p.r0 = position_at(px, 1.0);
+    p.rx = position_at(px + float2(1.0, 0.0), 1.0) - p.r0;
+    p.ry = position_at(px + float2(0.0, 1.0), 1.0) - p.r0;
+    return p;
+}
+
+// The AO depth's texel under full-resolution pixel `px` in mip `mip`
+// (each texel the top-left pixel of a block 2 << mip pixels wide), kept to
+// texels whose pixel is in the view (on the triple screens a texel can
+// straddle two): its depth, and where it is (`at`).
+float tap_depth(NearPlane p, float2 px, uint mip, out float3 at)
+{
+    uint shift = mip + 1;
+    int2 lo = (int2(base.xy) + (1 << shift) - 1) >> shift;
+    int2 hi = (int2(base.xy + base.zw) >> shift) - 1;
+    int2 t = clamp(int2(px) >> shift, lo, hi);
+    float d = ao_depth_tex.Load(int3(t, mip));
+    float2 o = float2(t << shift) + 0.5 - p.px0;
+    at = (p.r0 + o.x * p.rx + o.y * p.ry) / max(d, 1e-12);
+    return d;
+}
+
 float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
 {
     // The top-left pixel of this texel's 2x2 block, in full resolution
@@ -1599,12 +1657,16 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     float d = ao_depth_tex.Load(int3(int2(half_pos.xy), 0));
     if (d <= 0.0)
         return float2(1.0, 1e6); // sky
-    float3 c = position_at(px, d);
+    NearPlane np = near_plane(px);
+    float3 c = np.r0 / d;
     float depth = NEAR / d;
     // Normal from the neighbouring texels on the flatter side of each axis,
     // so it does not bend across an edge.
-    float3 l = neighbour(px - float2(2.0, 0.0)), r = neighbour(px + float2(2.0, 0.0));
-    float3 u = neighbour(px - float2(0.0, 2.0)), b = neighbour(px + float2(0.0, 2.0));
+    float3 l, r, u, b;
+    tap_depth(np, px - float2(2.0, 0.0), 0, l);
+    tap_depth(np, px + float2(2.0, 0.0), 0, r);
+    tap_depth(np, px - float2(0.0, 2.0), 0, u);
+    tap_depth(np, px + float2(0.0, 2.0), 0, b);
     float3 dx = dot(r - c, r - c) < dot(c - l, c - l) ? r - c : c - l;
     float3 dy = dot(b - c, b - c) < dot(c - u, c - u) ? b - c : c - u;
     float3 n = normalize(cross(dx, dy));
@@ -1615,24 +1677,34 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     if (radius < 1.5)
         return float2(1.0, depth);
     float world_radius = radius / pixels_per_metre;
-    float r2 = world_radius * world_radius;
-    // 4x4 ordered (Bayer) pattern of starting angles, over the AO texels.
+    float inv_r2 = 1.0 / (world_radius * world_radius);
+    // 4x4 ordered (Bayer) pattern of starting angles, over the AO texels:
+    // the spiral of taps (golden angle apart, constants once unrolled)
+    // turned by it.
     uint2 q = uint2(half_pos.xy) & 3;
     float angle = (BAYER[q.y * 4 + q.x] + 0.5) / 16.0 * 2.0 * PI;
+    float2 turn = float2(cos(angle), sin(angle)) * radius;
+    // log2 of the radius in half-resolution texels.
+    float log_radius = log2(0.5 * radius);
     float occlusion = 0.0;
     [unroll] for (int k = 0; k < AO_SAMPLES; ++k)
     {
         float t = (k + 0.5) / AO_SAMPLES;
-        float a = angle + k * 2.39996; // golden angle
-        float2 s = px + float2(cos(a), sin(a)) * (radius * t);
+        float2 g = float2(cos(k * 2.39996), sin(k * 2.39996)) * t; // golden angle
+        float2 s = px + float2(turn.x * g.x - turn.y * g.y, turn.y * g.x + turn.x * g.y);
+        // The further out, the coarser the mip: a tap AO_NEAR_TEXELS or
+        // more out reads a mip whose texels are as far apart, relatively,
+        // as the half resolution's are at that distance (log2(t) is a
+        // constant once unrolled).
+        uint mip = (uint)clamp(log_radius + log2(t) - AO_LOG_NEAR_TEXELS + 1.0, 0.0, AO_DEPTH_MIPS - 1.0);
         float3 at;
-        float sd = half_depth(s, at);
+        float sd = tap_depth(np, s, mip, at);
         if (sd <= 0.0)
             continue;
         float3 w = at - c;
         float ww = dot(w, w);
         float cosine = dot(w, n) * rsqrt(ww + 1e-6);
-        occlusion += saturate(cosine - 0.15) * saturate(1.0 - ww / r2);
+        occlusion += saturate(cosine - 0.15) * saturate(1.0 - ww * inv_r2);
     }
     return float2(saturate(1.0 - AO_STRENGTH * occlusion / AO_SAMPLES), depth);
 }
