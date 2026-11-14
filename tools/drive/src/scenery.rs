@@ -228,7 +228,8 @@ impl SceneryMeshes {
         for l in &self.lamps {
             let lit = l.lit(lights);
             let material = match (lit, l.green) {
-                // Bright, but not so bright the tone curve turns them white.
+                // Bright; lamps keep their colour through the tone curve
+                // however bright (APE-99).
                 (true, false) => Material::emissive([1.6, 0.02, 0.005]),
                 (true, true) => Material::emissive([0.02, 1.2, 0.08]),
                 (false, false) => Material::glossy([0.06, 0.008, 0.006], 0.25),

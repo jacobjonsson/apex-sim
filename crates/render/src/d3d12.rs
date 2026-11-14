@@ -3158,7 +3158,7 @@ enum Blend {
     /// Alpha blended, alpha too (the overlay).
     Overlay,
     /// Alpha blended colour; the target's alpha (the scene's sky-light
-    /// share) kept as it is.
+    /// share, or a lamp's mark) kept as it is.
     Decal,
 }
 

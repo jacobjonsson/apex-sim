@@ -6,10 +6,12 @@
 //
 // Frame: the scene is lit in HDR (radiance, see sky.rs for the units) into
 // a multisampled RGBA16F target whose alpha holds the share of each sample's
-// colour that is sky light (what ambient occlusion may take away). Then
-// screen-space AO from the depth buffer, and a composite pass that applies
-// it, tone maps every sample and averages them into the back buffer. The
-// HUD is drawn after that, untouched by exposure or tone mapping.
+// colour that is sky light (what ambient occlusion may take away), or on a
+// lamp minus the share that is lamp light (tone mapped with its hue held).
+// Then screen-space AO from the depth buffer, and a composite pass that
+// applies it, tone maps every sample and averages them into the back
+// buffer. The HUD is drawn after that, untouched by exposure or tone
+// mapping.
 //
 // The sky (sky.rs, atmosphere.rs): the clear sky is a table of radiance over
 // the hemisphere, by azimuth from the sun and elevation; clouds are a noise
@@ -456,7 +458,8 @@ float3 fresnel(float3 f0, float c)
 // shading normal (detail normals; the same without), `occlusion` how much
 // of the sky light reaches the point (cavities, hollows). Returns the
 // radiance and, in w, the share of it that is sky light (for ambient
-// occlusion).
+// occlusion), or for a lamp (`emitted`), minus the share that is its own
+// light.
 float4 shade_detailed(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 ng, float3 ns, float occlusion)
 {
     float distance = length(wpos);
@@ -506,8 +509,14 @@ float4 shade_detailed(float3 albedo, float roughness, float metallic, float clea
 
     float3 t;
     float3 c = min(aerial(direct + ambient + emitted, wpos, t), MAX_RADIANCE);
-    float share = saturate(luminance(ambient * t) / max(luminance(c), 1e-6));
-    return float4(c, share);
+    float total = max(luminance(c), 1e-6);
+    // A lamp marks itself with minus the share of lamp light in place of
+    // the sky's (its dark glossy body has next to none for the AO to
+    // take): the composite tone maps that light with its hue held (`tone`).
+    float lamp = saturate(luminance(emitted * t) / total);
+    if (lamp > 0.0)
+        return float4(c, -lamp);
+    return float4(c, saturate(luminance(ambient * t) / total));
 }
 
 float4 shade(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 nrm)
@@ -952,7 +961,9 @@ float4 ps_fence(PSIn i) : SV_Target
 
 // Mirror glass: the mirror's image (drawn from the camera's reflection, so
 // already lit and hazed), mirrored left to right, as much as the silvering
-// reflects. Image k is rows k / MAX_MIRRORS .. (k + 1) / MAX_MIRRORS.
+// reflects. Image k is rows k / MAX_MIRRORS .. (k + 1) / MAX_MIRRORS. Lamps
+// in it stay lamps (their mark, see `shade_detailed`); no sky share (the
+// AO round the glass is not the image's).
 float4 shade_mirror(float2 uv)
 {
     uint w, h;
@@ -961,8 +972,8 @@ float4 shade_mirror(float2 uv)
     float slot = h / MAX_MIRRORS;
     float v = clamp(1.0 - uv.y, 0.5 / slot, 1.0 - 0.5 / slot);
     float2 st = float2(1.0 - uv.x, (k + v) / MAX_MIRRORS);
-    float3 c = mirror_tex.SampleLevel(linear_clamp, st, 0).rgb * MIRROR_REFLECTANCE;
-    return float4(min(c, MAX_RADIANCE), 0.0);
+    float4 m = mirror_tex.SampleLevel(linear_clamp, st, 0);
+    return float4(min(m.rgb * MIRROR_REFLECTANCE, MAX_RADIANCE), min(m.a, 0.0));
 }
 
 float4 ps_lit(PSIn i) : SV_Target
@@ -1464,6 +1475,27 @@ float3 tonemap(float3 c)
     return saturate(mul(from_aces, a / b));
 }
 
+// One HDR sample `h` exposed and tone mapped, its sky light (alpha >= 0:
+// the share, see `shade_detailed`) scaled by the ambient occlusion `ao`.
+// ACES turns bright saturated colours paler and shifts their hue: an
+// emissive pure green came out sRGB (156, 230, 102), the dash's shift
+// lights no longer read as LEDs (APE-99). Lamp light (alpha < 0: minus its
+// share) keeps its own colour instead, scaled so its brightest channel is
+// what ACES makes of it, as bright as before but not paler, however bright.
+// A sample that is at least half lamp light is held whole (the lens's own
+// reflection of the sky stays in it, faint): blended by the share, the
+// pale ACES lamp leaked into it (sRGB 21 of red in a pure green rather
+// than 13), more so through the haze. The rest of the scene goes through
+// ACES as it did.
+float3 tone(float4 h, float ao)
+{
+    float3 c = h.rgb * (1.0 - max(h.a, 0.0) * (1.0 - ao)) * flags.w;
+    float3 t = tonemap(c);
+    float peak = max(c.r, max(c.g, c.b));
+    float3 held = c * (max(t.r, max(t.g, t.b)) / max(peak, 1e-6));
+    return lerp(t, held, saturate(-2.0 * h.a));
+}
+
 float3 linear_to_srgb(float3 c)
 {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
@@ -1520,7 +1552,7 @@ float3 visor_drops(float2 px, float3 c)
         {
             float a = (k + 0.5) * 0.5 * PI + h2.x;
             float2 tap = clamp(seen + float2(cos(a), sin(a)) * (0.5 * r_px), float2(0.5, 0.5), base.zw - 0.5);
-            lens += tonemap(LOAD_HDR(int2(tap), 0).rgb * flags.w);
+            lens += tone(LOAD_HDR(int2(tap), 0), 1.0);
         }
         float rd = sqrt(dd);
         lens *= 0.25 * lerp(1.0, 0.8, smoothstep(0.6, 1.0, rd));
@@ -1535,7 +1567,7 @@ float3 visor_drops(float2 px, float3 c)
 // half-resolution texels round the pixel, weighted by how near each one's
 // depth is to the pixel's, so it does not bleed across edges) takes its
 // share of each sample's sky light; each
-// sample is exposed and tone mapped, then they are averaged (resolving
+// sample is exposed and tone mapped (`tone`), then they are averaged (resolving
 // after the tone curve keeps the edges of bright sky and dark car smooth).
 // The shader encodes sRGB itself, with a little dither against banding in
 // the sky.
@@ -1564,10 +1596,7 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
     }
     float3 c = 0.0;
     [unroll] for (int s = 0; s < MSAA_SAMPLES; ++s)
-    {
-        float4 h = LOAD_HDR(p, s);
-        c += tonemap(h.rgb * (1.0 - h.a * (1.0 - ao)) * flags.w);
-    }
+        c += tone(LOAD_HDR(p, s), ao);
     c /= MSAA_SAMPLES;
     [branch] if (weather.w > 0.5 && weather.y > 0.0)
         c = visor_drops(pos.xy, c);

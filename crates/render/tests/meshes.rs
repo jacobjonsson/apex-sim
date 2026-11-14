@@ -80,9 +80,10 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
     let (left, right, middle) = (pixel(&shot, 160 - off, 100), pixel(&shot, 160 + off, 100), pixel(&shot, 160, 100));
     let (shaded, sky) = (pixel(&shot, 115, 69), pixel(&shot, 160, 5));
     eprintln!("red {left:?}, green {right:?}, box {middle:?}, shaded {shaded:?}, sky {sky:?}");
-    assert!(left[0] > 240 && left[1] < 60 && left[2] < 60, "left instance not red: {left:?}");
-    // Bright saturated green comes out paler through the tone curve.
-    assert!(right[1] > 200 && right[1] > right[0] + 50 && right[1] > right[2] + 100, "right instance not green: {right:?}");
+    // Lamps keep their colour through the tone curve (tests/lamps.rs; the
+    // green was a pale (156, 230, 102) before APE-99).
+    assert!(left[0] > 240 && left[1] < 40 && left[2] < 40, "left instance not red: {left:?}");
+    assert!(right[1] > 200 && right[0] < 40 && right[2] < 40, "right instance not green: {right:?}");
     // The box between them, lit blue (no green or red from the instances).
     assert!(middle[2] > 100 && middle[0] < 40 && middle[1] < 40, "box not blue: {middle:?}");
     // Sky light only (grey 0.5 under a blue sky: sRGB ~(58, 74, 95)), not
