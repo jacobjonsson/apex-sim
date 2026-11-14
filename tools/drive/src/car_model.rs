@@ -471,7 +471,8 @@ const FULL: Segments = Segments {
     outline: 40,
     tire: 64,
     rim: 48,
-    hub: 24,
+    // Its turned highlight shows a coarser hub's facets in a close-up.
+    hub: 32,
     ball: 14,
     tube: 14,
     cylinder: 28,
@@ -805,8 +806,28 @@ fn rim(tire: &TireShape, seg: Segments) -> Mesh {
     let hw = face + 0.03;
     let to_y = Quat::from_axis_angle(Vec3::X, -FRAC_PI_2);
     let mut m = lathe(&[[rb - 0.012, -hw], [rb, -hw], [rb, hw], [rb - 0.012, hw]], seg.rim, true).transformed(to_y, Vec3::ZERO);
-    m.append(&lathe(&[[0.0, face - 0.03], [0.055, face - 0.03], [0.055, face + 0.012], [0.03, face + 0.028], [0.0, face + 0.028]], seg.hub, false).transformed(to_y, Vec3::ZERO));
+    m.append(&lathe(&hub_profile(face, seg.hub), seg.hub, false).transformed(to_y, Vec3::ZERO));
     m
+}
+
+/// The hub's profile (radius, along the axle) [m]: a 55 mm boss from
+/// behind the spokes to just past their face, then a dome (a quarter
+/// ellipse) to the axle 28 mm out. No crease where the boss meets the
+/// dome, so seen edge-on its outline is round; the dome has a step per six
+/// of the hub's `segments` round, up to five (one, a cone, further off).
+fn hub_profile(face: f64, segments: usize) -> Vec<[f64; 2]> {
+    const R: f64 = 0.055;
+    const BOSS: f64 = 0.006;
+    const DOME: f64 = 0.022;
+    let steps = (segments / 6).clamp(1, 5);
+    let mut p = vec![[0.0, face - 0.03], [R, face - 0.03], [R, face + BOSS]];
+    for k in 1..=steps {
+        let t = FRAC_PI_2 * k as f64 / steps as f64;
+        // The last point exactly on the axle: the lathe's pole.
+        let r = if k == steps { 0.0 } else { R * t.cos() };
+        p.push([r, face + BOSS + DOME * t.sin()]);
+    }
+    p
 }
 
 /// The rim's five spokes, from the hub to the barrel, so its turning shows:

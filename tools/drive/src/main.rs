@@ -99,7 +99,8 @@
 //!          --shots DIR   preview only: save PNG screenshots of the cockpit
 //!                        (from 40 % of the run) and chase view (at 90 %),
 //!                        the car from the front, side, rear and its front
-//!                        wheel (52-86 %), and the chase view and the car
+//!                        wheel (52-86 %), that wheel's brake disc from
+//!                        inboard (80 %), and the chase view and the car
 //!                        from above in a tight corner after 55 %; all but
 //!                        the 90 % one wait a little for the wheels to be
 //!                        steered; the cockpit with the steering wheel
@@ -2300,7 +2301,9 @@ mod app {
                     (0.52, 0.62, 0.06, "preview_front34.png", orbit(0.65, 4.6, 0.55, Vec3::new(0.2, 0.0, -0.1))),
                     (0.60, 0.70, 0.04, "preview_side.png", orbit(FRAC_PI_2, 5.2, 0.15, Vec3::new(0.0, 0.0, -0.05))),
                     (0.66, 0.78, 0.06, "preview_wheel.png", orbit(0.42, 2.5, 0.05, Vec3::new(front_axle, 0.6, 0.27 - cg))),
-                    (0.74, 0.86, 0.04, "preview_rear34.png", orbit(PI - 0.6, 4.4, 0.6, Vec3::new(-0.3, 0.0, -0.1))),
+                    // The left front from inboard, across the nose: the
+                    // brake disc inside the rim, hidden from outside.
+                    (0.80, 0.80, 0.0, "preview_disc.png", orbit(-0.1, 2.2, 0.6, Vec3::new(front_axle, 0.54, 0.27 - cg))),                    (0.74, 0.86, 0.04, "preview_rear34.png", orbit(PI - 0.6, 4.4, 0.6, Vec3::new(-0.3, 0.0, -0.1))),
                     (0.90, 0.90, 0.0, "preview_chase.png", ShotView::Live),
                     // The chase view and the car from above in a tight corner.
                     (0.55, 0.97, 0.10, "preview_chase_corner.png", ShotView::Live),
