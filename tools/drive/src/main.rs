@@ -879,8 +879,6 @@ mod app {
         /// Keyboard shift requests, counted on the render thread.
         shift_up: AtomicU32,
         shift_down: AtomicU32,
-        /// Switch cockpit/chase camera (set by the preview).
-        toggle_camera: AtomicBool,
         /// Starter key pressed (S), taken by the physics thread.
         start: AtomicBool,
         /// Latest sound frame, physics to the audio thread.
@@ -1857,7 +1855,7 @@ mod app {
 
         // Whatever happens on the render side, physics must be stopped and
         // joined: that is what zeroes the wheel's force on the way out.
-        let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[], false);
+        let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[], None);
         shared.stop.store(true, Ordering::SeqCst);
         let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
         let photon = match render_result {
@@ -1925,7 +1923,6 @@ mod app {
                 let start = Instant::now();
                 let mut steps = 0u64;
                 let mut out = CarOutput::default();
-                let mut toggled = false;
                 let mut row = Vec::with_capacity(telemetry_channels().len());
                 let mut track_hint = None;
                 let mut step_time = PhysicsStepTime::default();
@@ -1938,11 +1935,6 @@ mod app {
                     // by the FFB thread up to a tick ago.
                     let (_, wheel_stamp) = ffb.wheel_position_stamped();
                     let input_stamp = latency::oldest(wheel_stamp, latency::stamp(now));
-                    // Second half of the preview from the chase camera.
-                    if !toggled && start.elapsed().as_secs_f64() > 0.5 * seconds {
-                        toggled = true;
-                        shared.toggle_camera.store(true, Ordering::SeqCst);
-                    }
                     if shared.reset.swap(false, Ordering::SeqCst) {
                         tape.command(Command::Reset);
                         car = venue.reset_car(&car);
@@ -2071,7 +2063,7 @@ mod app {
             }
             None => Vec::new(),
         };
-        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, true);
+        let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, Some(seconds));
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let ffb_latency = ffb.latency();
@@ -2507,7 +2499,7 @@ mod app {
                 Ok(())
             })?
         };
-        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots, false);
+        let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots, None);
         shared.stop.store(true, Ordering::SeqCst);
         physics_thread.join().map_err(|_| "physics thread panicked")??;
         let report = render_result?;
@@ -2643,7 +2635,12 @@ mod app {
     }
 
     /// Main thread: window, renderer, keys. Returns the average frame rate.
-    /// `shots`: PNG screenshots to take.
+    /// `shots`: PNG screenshots to take. `preview_seconds`: the preview's
+    /// run, which shows the start sequence a second in and turns to the
+    /// chase camera halfway, both on this loop's clock: the one the shots
+    /// are timed on. The physics clock starts about a second earlier (the
+    /// scenery and track maps build in between), so a switch timed there
+    /// beat the cockpit shot due just before it (APE-112).
     fn render_loop(
         cfg: &ControlsConfig,
         venue: &Venue,
@@ -2651,7 +2648,7 @@ mod app {
         physics_thread: &thread::JoinHandle<impl Send>,
         args: &DisplayArgs,
         shots: &[Shot],
-        demo_lights: bool,
+        preview_seconds: Option<f64>,
     ) -> AnyResult<RenderReport> {
         let display = args.apply(cfg.display.clone());
         let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
@@ -2792,6 +2789,7 @@ mod app {
         let mut cpu_ms: Vec<f32> = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
+        let mut chase_from = preview_seconds.map(|s| 0.5 * s);
         let start = Instant::now();
         let mut overlay = Overlay::new();
         let mut taken = vec![false; shots.len()];
@@ -2833,7 +2831,9 @@ mod app {
                     _ => {}
                 }
             }
-            if shared.toggle_camera.swap(false, Ordering::SeqCst) {
+            // The preview's second half from the chase camera.
+            if chase_from.is_some_and(|t| elapsed >= t) {
+                chase_from = None;
                 chase = !chase;
             }
             if let Some((w, h)) = window.take_resize() {
@@ -2874,7 +2874,7 @@ mod app {
             }
             if let Some((sc, lamp)) = &scenery {
                 // The preview runs the start sequence once, a second in.
-                let lights = if demo_lights { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
+                let lights = if preview_seconds.is_some() { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
                 sc.light_instances(*lamp, lights, &mut meshes);
             }
             car.instances(&snap, shutter, &mut meshes);
