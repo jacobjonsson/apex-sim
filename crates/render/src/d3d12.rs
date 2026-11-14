@@ -3910,7 +3910,8 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 /// elsewhere): they cover most of a view and are fetched in up to three
 /// layers a pixel, and their noisy texture shows no loss at 8x; the
 /// asphalt ahead, where it does, keeps the full 16x. 16x to 8x on them
-/// saved 0.1 ms of the scene pass on triple screens (APE-111).
+/// saved 0.1 ms of the scene pass on triple screens (APE-111). The
+/// shaders' `ground_texels` assumes this limit.
 const GROUND_ANISOTROPY: u32 = 8;
 
 /// Leaf cards cast into this many of the sun's cascades, finest first.

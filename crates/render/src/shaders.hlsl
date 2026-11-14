@@ -574,6 +574,20 @@ struct Texel
     float cavity;
 };
 
+// The densest the grass and soil are sampled at [texels/m]
+// (`GROUND_TEXELS_PER_M` in texture.rs).
+static const float GROUND_TEXELS_PER_M = 256.0;
+
+// How much of a texture (in uv units) the ground sampler filters a pixel
+// down to: its footprint's minor axis, or a `GROUND_ANISOTROPY`th of the
+// major where that is longer (the anisotropic filter's limit).
+float ground_texels(float2 dx, float2 dy)
+{
+    float major = max(max(length(dx), length(dy)), 1e-12);
+    float minor = abs(dx.x * dy.y - dx.y * dy.x) / major;
+    return max(minor, major / 8.0);
+}
+
 // Explicit gradients, so a layer can be fetched inside a branch (only
 // where it is needed).
 Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
@@ -587,8 +601,15 @@ Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
         // A scanned ground set may be finer than the ground needs: its
         // gradients are widened to the density the grass is sampled at
         // (`SurfaceTextures::ground_gradient_scale`; 1 when procedural).
-        dx *= detail_params.w;
-        dy *= detail_params.w;
+        float g = detail_params.w;
+        // The grass by less near the car, where that left the lawn
+        // blurred (APE-149): at its own resolution where a pixel covers
+        // under a texel of that density, widening with the footprint to
+        // the full scale where it covers `g` of them.
+        if (layer == LAYER_GRASS)
+            g = clamp(ground_texels(dx, dy) * (GROUND_TEXELS_PER_M / tiles[LAYER_GRASS]), 1.0, g);
+        dx *= g;
+        dy *= g;
         a = albedo_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
         d = detail_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
     }

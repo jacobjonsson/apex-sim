@@ -254,6 +254,14 @@ impl SurfaceTextures {
     /// density over most of the screen, for detail too fine to see from
     /// the car: with the stand-in sets the scene pass took 5.8 % longer
     /// than procedural (`drive bench`, high), 3.4 % with this cap.
+    ///
+    /// The soil takes it everywhere; the grass only from some 20 m out
+    /// (`fetch_layer` in shaders.hlsl). Nearer, where a pixel covers less
+    /// than a texel at [`GROUND_TEXELS_PER_M`], it is read at its own
+    /// resolution, and in between the widening grows with the pixel's
+    /// footprint: with the full cap the verge next to the car came out
+    /// as blurred as a 6 mm texel against the procedural grass's 4 mm
+    /// grain (APE-149).
     pub fn ground_gradient_scale(&self) -> f32 {
         let densest = [Layer::Grass, Layer::Soil].map(|l| self.albedo.size as f64 / self.tiles[l as usize]).into_iter().fold(0.0, f64::max);
         (densest / GROUND_TEXELS_PER_M).max(1.0) as f32

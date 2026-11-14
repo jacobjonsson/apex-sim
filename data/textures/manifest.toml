@@ -39,7 +39,8 @@
 # normal map's tilt lives in its red and green, so the asphalt and kerbs
 # seen up close would lose half their relief detail. ambientCG serves a
 # set only as one zip per format: the lawn comes all JPEG (its normals are
-# read at a third of their resolution anyway, `ground_gradient_scale`).
+# read at a third of their resolution beyond some 20 m, and at their own
+# only on the verge near the car, `ground_gradient_scale`).
 # Checked on the fetched files (APE-93): Poly Haven's JPEGs here are 4:2:0
 # (the `arm` files at quality 85 or 100), and the normal PNGs re-encoded so
 # (4:2:0, quality 90-98) come back tilted by 2.7-3.6 deg on average, 10-12
