@@ -867,6 +867,22 @@ mod app {
         fn moves_with_the_car(&self) -> bool {
             !matches!(self, ShotView::Fixed(_) | ShotView::Scenery(_))
         }
+
+        /// Whether the shot brings its own camera and field of view (not
+        /// the live view or the driver's eye as the rig shows it).
+        fn own_projection(&self) -> bool {
+            !matches!(self, ShotView::Live | ShotView::Cockpit | ShotView::CockpitPosed(_))
+        }
+    }
+
+    /// The screens a frame is split into (`aspect`: one screen's width over
+    /// its height). A shot with its own camera is drawn with that camera's
+    /// one symmetric projection over the whole window, as on a single
+    /// screen: the triple projection would replace its field of view (a
+    /// mirror shot came out as the arm and dash, APE-116). The live view
+    /// and the driver's-eye shots keep the triple screens.
+    fn frame_screens(triple: Option<TripleScreen>, view: Option<ShotView>, aspect: f64) -> Option<[apex_render::ScreenRect; 3]> {
+        triple.filter(|_| !view.is_some_and(|v| v.own_projection())).map(|t| t.screens(aspect))
     }
 
     /// Live telemetry stream: rows queued for the sender thread. Enough for
@@ -3150,8 +3166,6 @@ mod app {
             let mirrors = car.mirrors(&snap);
             cockpit.instances(&snap, &mut meshes);
             let (w, h) = renderer.size();
-            // Triple screens: each third of the window is one monitor.
-            let screens = triple.map(|t| t.screens(f64::from(w) / 3.0 / f64::from(h)));
             overlay.clear();
             if display.hud {
                 let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
@@ -3175,6 +3189,9 @@ mod app {
                 pending_shot = Some(&shots[i]);
                 taken[i] = true;
             }
+            // Triple screens: each third of the window is one monitor (not
+            // for a shot from its own camera, see `frame_screens`).
+            let screens = frame_screens(triple, pending_shot.map(|s| s.view), f64::from(w) / 3.0 / f64::from(h));
             // A shot from a fixed camera: this one frame is drawn from it.
             if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun(), head_pose)) {
                 camera = c;
@@ -4109,6 +4126,27 @@ msaa_samples = 4
             assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nmsaa = 4\n")).is_err());
             let flat_out = TripleScreenConfig { side_angle_deg: 95.0, ..TripleScreenConfig::default() };
             assert!(flat_out.geometry().is_err());
+        }
+
+        /// On triple screens a shot with its own camera (a mirror zoom, an
+        /// orbit) is one symmetric view; the live view and the driver's eye
+        /// keep the three screens (APE-116).
+        #[test]
+        fn shots_with_their_own_camera_skip_the_triple_projection() {
+            let triple = Some(TripleScreenConfig::default().geometry().unwrap());
+            let aspect = 16.0 / 9.0;
+            let orbit = ShotView::Orbit { bearing: 0.0, distance: 5.0, height: 1.0, target: Vec3::ZERO };
+            let fixed = ShotView::Fixed(apex_render::Camera { position: Vec3::ZERO, orientation: apex_core::math::Quat::IDENTITY, vertical_fov: 1.0 });
+            let sun = ShotView::SunOrbit { bearing: 0.0, distance: 5.0, height: 1.0, target: Vec3::ZERO };
+            for own in [ShotView::Mirror(0.25), orbit, sun, fixed, ShotView::Scenery("preview_scenery_gantry.png")] {
+                assert!(frame_screens(triple, Some(own), aspect).is_none(), "{own:?}");
+            }
+            for rig in [ShotView::Live, ShotView::Cockpit, ShotView::CockpitPosed(1.0)] {
+                assert!(frame_screens(triple, Some(rig), aspect).is_some(), "{rig:?}");
+            }
+            assert!(frame_screens(triple, None, aspect).is_some());
+            // A single screen stays one view whatever the shot.
+            assert!(frame_screens(None, None, aspect).is_none() && frame_screens(None, Some(ShotView::Cockpit), aspect).is_none());
         }
 
         #[test]
