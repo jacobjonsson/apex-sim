@@ -140,8 +140,17 @@ const BLUE: [f32; 4] = [0.08, 0.25, 0.9, 1.0];
 /// The force-feedback meter: kept apart from the red it turns when
 /// clipping.
 const AMBER: [f32; 4] = [0.8, 0.45, 0.03, 1.0];
-/// The empty part of a bar.
-const TRACK: [f32; 4] = [1.0, 1.0, 1.0, 0.10];
+/// The empty part of a bar: darker than the panel, so a coloured fill
+/// stands out and an empty bar reads as empty; a faint edge shows its
+/// extent.
+const TRACK: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
+const TRACK_EDGE: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
+
+/// A bar's empty track, corner radius `r`.
+fn track(o: &mut Overlay, [x, y, w, h]: Rect, r: f32) {
+    o.round_rect(x, y, w, h, r, TRACK);
+    o.round_rect_outline(x, y, w, h, r, 1.0, TRACK_EDGE);
+}
 
 /// A box in window pixels: x, y, width, height.
 pub type Rect = [f32; 4];
@@ -211,7 +220,7 @@ fn number(size: f32, k: f32) -> TextStyle {
 /// A bar filled `v` (0..1) of its track from the bottom up.
 fn vbar(o: &mut Overlay, [x, y, w, h]: Rect, v: f64, color: [f32; 4]) {
     let r = 0.25 * w;
-    o.round_rect(x, y, w, h, r, TRACK);
+    track(o, [x, y, w, h], r);
     let f = v.clamp(0.0, 1.0) as f32 * h;
     o.round_rect(x, y + h - f, w, f, r, color);
 }
@@ -237,7 +246,7 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     // Rev bar across the top: green, yellow near the shift point, red at
     // the limiter (the same bands as the dash lights).
     let [bx, by, bw, bh] = l.rev;
-    o.round_rect(bx, by, bw, bh, 0.5 * bh, TRACK);
+    track(o, l.rev, 0.5 * bh);
     let limit = d.rev_limit.max(1.0);
     let fill = (d.rpm / limit).clamp(0.0, 1.0) as f32;
     let rev_color = if d.rpm >= shift_light_rpm(limit, 7) {
@@ -274,7 +283,7 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     // Steering: a bar from the centre towards the side the wheel is turned,
     // full at the car's lock, and the centre marked in the accent.
     let [tx, ty, tw, th] = l.steering;
-    o.round_rect(tx, ty, tw, th, 0.5 * th, TRACK);
+    track(o, l.steering, 0.5 * th);
     let lock = d.steering_lock_deg.max(1.0);
     let s = (d.steering_deg / lock).clamp(-1.0, 1.0) as f32 * 0.5 * tw;
     let centre = tx + 0.5 * tw;
@@ -524,7 +533,7 @@ mod tests {
     fn rev_bar_changes_colour_with_the_dash_lights() {
         let colour = |rpm: f64| {
             let (o, l) = drawn(&HudData { rpm, ..sample() });
-            let fill: Vec<_> = o.quads().iter().filter(|q| q.colors[0] != TRACK && within(centre(q), l.rev)).collect();
+            let fill: Vec<_> = o.quads().iter().filter(|q| q.colors[0] != TRACK && q.colors[0] != TRACK_EDGE && within(centre(q), l.rev)).collect();
             assert_eq!(fill.len(), 1);
             (fill[0].colors[0], 2.0 * fill[0].params[0] / l.rev[2])
         };
@@ -585,6 +594,64 @@ mod tests {
         assert!(count(&d, GREEN) > 10);
         d.lap.sectors[1].this_lap = true;
         assert!(count(&d, SOFT) < soft, "this lap's sector 2 is no longer grey");
+    }
+
+    /// GPU check: the HUD rendered over the sky and ground, the pedal bars
+    /// read on screen: at 60 % throttle the T bar is green up to 60 % of
+    /// its height and dark above, the B bar red to half, an empty bar dark.
+    /// Needs a Direct3D 12 device and a desktop; without them it passes.
+    #[test]
+    fn pedal_bars_show_their_fill_on_the_gpu() {
+        use apex_core::math::{Quat, Vec3};
+        use apex_platform::window::Window;
+        use apex_render::{Camera, RenderOptions, Renderer, Scene};
+        let (w, h) = (960u32, 540u32);
+        let mut window = match Window::new("apex HUD test", w, h) {
+            Ok(w) => w,
+            Err(e) => return eprintln!("skipped: no window ({e})"),
+        };
+        let mut renderer = match Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1, auto_exposure: false, ..RenderOptions::default() }) {
+            Ok(r) => r,
+            Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
+        };
+        window.pump();
+        let d = HudData { throttle: 0.6, brake: 0.5, clutch: Some(0.0), ..sample() };
+        let mut overlay = Overlay::new();
+        build(&mut overlay, &d, 0.0, w as f32, h as f32);
+        let l = Layout::new(0.0, w as f32, h as f32);
+        let scene = Scene {
+            camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 0.9 },
+            boxes: &[],
+            meshes: &[],
+            paved_ground: true,
+            screens: &[],
+            overlay: &overlay,
+            shadow_focus: None,
+            effects: Default::default(),
+        };
+        renderer.request_screenshot();
+        renderer.render(&scene).unwrap();
+        let shot = loop {
+            if let Some(s) = renderer.take_screenshot().unwrap() {
+                break s;
+            }
+            renderer.render(&scene).unwrap();
+        };
+        // The pixel at `up` (0 bottom .. 1 top) of bar `i`'s centre line.
+        let at = |i: usize, up: f32| {
+            let [x, y, bw, bh] = l.bars[i];
+            let (px, py) = ((x + 0.5 * bw) as u32, (y + bh * (1.0 - up)) as u32);
+            let k = ((py * shot.width + px) * 4) as usize;
+            [shot.rgba[k], shot.rgba[k + 1], shot.rgba[k + 2]]
+        };
+        let green = |p: [u8; 3]| p[1] > 150 && p[1] > p[0] + 60 && p[1] > p[2] + 60;
+        let red = |p: [u8; 3]| p[0] > 150 && p[0] > p[1] + 80 && p[0] > p[2] + 80;
+        let dark = |p: [u8; 3]| p.iter().all(|&c| c < 60);
+        eprintln!("T {:?} / {:?}, B {:?} / {:?}, C {:?}", at(2, 0.3), at(2, 0.85), at(1, 0.25), at(1, 0.75), at(0, 0.5));
+        assert!(green(at(2, 0.1)) && green(at(2, 0.3)) && green(at(2, 0.55)), "throttle fill {:?}", at(2, 0.3));
+        assert!(dark(at(2, 0.7)) && dark(at(2, 0.9)), "above the throttle: {:?}", at(2, 0.85));
+        assert!(red(at(1, 0.25)) && dark(at(1, 0.75)), "brake {:?} / {:?}", at(1, 0.25), at(1, 0.75));
+        assert!(dark(at(0, 0.5)), "clutch released: {:?}", at(0, 0.5));
     }
 
     #[test]
