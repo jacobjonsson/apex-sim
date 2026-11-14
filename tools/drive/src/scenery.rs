@@ -1413,8 +1413,11 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Crown, Range::Near, base, &near);
     let mean_lobe = crown.lobes.iter().map(|l| 0.5 * (l.radii.x + l.radii.z)).sum::<f64>() / crown.lobes.len() as f64;
     let cards = if bare {
-        // Through the crown, not on it: nothing solid fills it.
-        Cards { count: (5.0 * crown.lobes.len() as f64).clamp(14.0, 36.0) as usize, half: (0.5 * mean_lobe).clamp(0.6, 2.0), out: 0.55, upper: false }
+        // Through the crown, not on it: nothing solid fills it. As
+        // big as the leaves' (APE-142: at half a lobe the twigs hung
+        // well past the limbs, and nearly every pixel of a near winter
+        // crown is several cards deep, none of them hiding the next).
+        Cards { count: (5.0 * crown.lobes.len() as f64).clamp(14.0, 36.0) as usize, half: (0.4 * mean_lobe).clamp(0.6, 1.6), out: 0.55, upper: false }
     } else {
         Cards { count: (8.0 * crown.lobes.len() as f64 * density).clamp(14.0, 48.0) as usize, half: (0.4 * mean_lobe).clamp(0.5, 1.6), out: 0.8, upper: false }
     };
