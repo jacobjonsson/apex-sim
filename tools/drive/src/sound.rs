@@ -120,7 +120,7 @@ pub struct SoundArgs {
 
 impl Default for SoundArgs {
     fn default() -> Self {
-        Self { enabled: true, volume: 0.7 }
+        Self { enabled: true, volume: crate::menu::settings::DEFAULT_VOLUME as f32 }
     }
 }
 

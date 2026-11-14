@@ -1,0 +1,596 @@
+//! The front end: main menu, track select, car select and settings.
+//!
+//! `Menu` is the state machine (which screen, which row, what is chosen),
+//! driven by `Input`s from the keyboard or the wheel (`input.rs`) and
+//! drawn into the overlay by `draw.rs` in the vector font
+//! (`apex_render::font`); `frontend.rs` puts it in a window over the
+//! chosen track. Choosing Drive hands back a `Selection`. The settings
+//! screen edits config/controls.toml (`settings.rs`).
+
+pub mod draw;
+pub mod input;
+pub mod settings;
+
+use apex_track::TrackLibrary;
+use apex_vehicle::CarDefinition;
+use input::Input;
+use settings::{ControlsInfo, Field, Settings};
+use std::path::Path;
+
+/// The screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Main,
+    Track,
+    Car,
+    Settings,
+}
+
+/// The main menu's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainItem {
+    Drive,
+    Track,
+    Car,
+    Settings,
+    Quit,
+}
+
+impl MainItem {
+    pub const ALL: [MainItem; 5] = [MainItem::Drive, MainItem::Track, MainItem::Car, MainItem::Settings, MainItem::Quit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MainItem::Drive => "Drive",
+            MainItem::Track => "Track",
+            MainItem::Car => "Car",
+            MainItem::Settings => "Settings",
+            MainItem::Quit => "Quit",
+        }
+    }
+}
+
+/// The track screen's rows after the tracks: the session's options. Only
+/// laps can be set yet: there are no other cars to race (APE-41).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackOption {
+    Laps,
+    Opponents,
+    AiLevel,
+}
+
+impl TrackOption {
+    pub const ALL: [TrackOption; 3] = [TrackOption::Laps, TrackOption::Opponents, TrackOption::AiLevel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TrackOption::Laps => "Laps",
+            TrackOption::Opponents => "Opponents",
+            TrackOption::AiLevel => "AI level",
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self == TrackOption::Laps
+    }
+}
+
+/// Most laps the track screen offers.
+pub const MAX_LAPS: u32 = 50;
+
+/// What Drive hands to the driving mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    /// Track library id.
+    pub track_id: String,
+    /// Car file, relative to data/.
+    pub car_file: String,
+    /// Laps to drive; None: practice, no end.
+    pub laps: Option<u32>,
+}
+
+/// A track as the front end shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackInfo {
+    pub id: String,
+    pub name: String,
+    pub layout: String,
+    pub length_m: f64,
+    /// ISO 3166-1 alpha-2, or "--" for an invented track.
+    pub country: String,
+    pub credits: String,
+    pub licence: String,
+    /// The centreline seen from above, in driving order from the
+    /// start/finish line [m] (x east, y north in the track's frame).
+    pub map: Vec<[f64; 2]>,
+    /// Lowest and highest point of the centreline [m].
+    pub elevation: [f64; 2],
+}
+
+impl TrackInfo {
+    /// Every track in the library, with its map from its track file.
+    pub fn library(data: &Path) -> Result<Vec<TrackInfo>, String> {
+        let lib = TrackLibrary::load(data).map_err(|e| e.to_string())?;
+        lib.tracks
+            .iter()
+            .map(|t| {
+                let text = std::fs::read_to_string(data.join(&t.file)).map_err(|e| format!("{}: {e}", t.file))?;
+                let (map, elevation) = centreline(&text).map_err(|e| format!("{}: {e}", t.file))?;
+                Ok(TrackInfo {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    layout: t.layout.clone(),
+                    length_m: t.length_m,
+                    country: t.country.clone(),
+                    credits: t.credits.clone(),
+                    licence: t.licence.clone(),
+                    map,
+                    elevation,
+                })
+            })
+            .collect()
+    }
+
+    /// "Brands Hatch Grand Prix"-style title: name and layout.
+    pub fn title(&self) -> String {
+        format!("{} {}", self.name, self.layout)
+    }
+
+    pub fn country_name(&self) -> &str {
+        match self.country.as_str() {
+            "--" => "Invented",
+            "GB" => "Great Britain",
+            other => other,
+        }
+    }
+}
+
+/// The track file's centreline, smoothed (centripetal Catmull-Rom through
+/// its points, as the track is built) and resampled about every 10 m, and
+/// its height range.
+fn centreline(text: &str) -> Result<(Vec<[f64; 2]>, [f64; 2]), String> {
+    let t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let points: Vec<[f64; 3]> = t
+        .get("points")
+        .and_then(toml::Value::as_array)
+        .ok_or("no points")?
+        .iter()
+        .map(|p| {
+            let v: Vec<f64> = p.as_array().into_iter().flatten().filter_map(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64))).collect();
+            if v.len() >= 3 { Ok([v[0], v[1], v[2]]) } else { Err(format!("point {p}: expected [x, y, z, ...]")) }
+        })
+        .collect::<Result<_, _>>()?;
+    if points.len() < 3 {
+        return Err("fewer than 3 points".into());
+    }
+    let n = points.len();
+    let dist = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    let mut out = Vec::new();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..n {
+        let p = [points[(i + n - 1) % n], points[i], points[(i + 1) % n], points[(i + 2) % n]];
+        let steps = (dist(p[1], p[2]) / 10.0).ceil().max(1.0) as usize;
+        for k in 0..steps {
+            let q = catmull_rom(p, k as f64 / steps as f64);
+            out.push([q[0], q[1]]);
+            lo = lo.min(q[2]);
+            hi = hi.max(q[2]);
+        }
+    }
+    Ok((out, [lo, hi]))
+}
+
+/// Centripetal Catmull-Rom between p1 and p2 at `t` in 0..1.
+fn catmull_rom(p: [[f64; 3]; 4], t: f64) -> [f64; 3] {
+    let knot = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt().sqrt().max(1e-6);
+    let t1 = knot(p[0], p[1]);
+    let t2 = t1 + knot(p[1], p[2]);
+    let t3 = t2 + knot(p[2], p[3]);
+    let u = t1 + t * (t2 - t1);
+    let lerp = |a: [f64; 3], b: [f64; 3], ta: f64, tb: f64| -> [f64; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * (u - ta) / (tb - ta)) };
+    let a1 = lerp(p[0], p[1], 0.0, t1);
+    let a2 = lerp(p[1], p[2], t1, t2);
+    let a3 = lerp(p[2], p[3], t2, t3);
+    let b1 = lerp(a1, a2, 0.0, t2);
+    let b2 = lerp(a2, a3, t1, t3);
+    lerp(b1, b2, t1, t2)
+}
+
+/// A car as the front end shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarInfo {
+    /// Relative to data/.
+    pub file: String,
+    pub name: String,
+    /// (label, value) pairs for the spec sheet.
+    pub specs: Vec<(String, String)>,
+    /// The engine's torque curve, [rpm, N m].
+    pub torque_curve: Vec<[f64; 2]>,
+    pub rev_limit_rpm: f64,
+}
+
+impl CarInfo {
+    /// Every car file in data/cars, by name.
+    pub fn all(data: &Path) -> Result<Vec<CarInfo>, String> {
+        let dir = data.join("cars");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".toml"))
+            .map(|n| format!("cars/{n}"))
+            .collect();
+        files.sort();
+        files.iter().map(|f| Self::load(data, f)).collect()
+    }
+
+    pub fn load(data: &Path, file: &str) -> Result<CarInfo, String> {
+        let text = std::fs::read_to_string(data.join(file)).map_err(|e| format!("{file}: {e}"))?;
+        let def = CarDefinition::load(data, file)?;
+        Ok(Self::from_definition(file, &text, &def))
+    }
+
+    fn from_definition(file: &str, text: &str, def: &CarDefinition) -> CarInfo {
+        let p = &def.params;
+        let e = &p.engine;
+        let power = |&[rpm, nm]: &[f64; 2]| nm * rpm * std::f64::consts::TAU / 60.0;
+        let peak_power = e.torque_curve.iter().filter(|q| q[0] <= e.rev_limit_rpm + 1.0).max_by(|a, b| power(a).total_cmp(&power(b))).copied().unwrap_or([0.0, 0.0]);
+        let peak_torque = e.torque_curve.iter().max_by(|a, b| a[1].total_cmp(&b[1])).copied().unwrap_or([0.0, 0.0]);
+        let g = &p.gearbox;
+        // At the limiter in top gear, on the rear tires' loaded radius.
+        let radius = def.rear_tire.loaded_radius(def.static_load(false));
+        let top = g.ratios.last().map(|r| e.rev_limit_rpm * std::f64::consts::TAU / 60.0 / (r * g.final_drive) * radius * 3.6);
+        let kw = power(&peak_power) / 1e3;
+        let mut specs = vec![
+            ("Power".into(), format!("{kw:.0} kW ({:.0} PS) at {:.0} rpm", kw * 1.359_62, peak_power[0])),
+            ("Torque".into(), format!("{:.0} N m at {:.0} rpm", peak_torque[1], peak_torque[0])),
+            ("Rev limit".into(), format!("{:.0} rpm", e.rev_limit_rpm)),
+            ("Mass".into(), format!("{:.0} kg with driver", p.mass.mass)),
+            ("Weight on the front".into(), format!("{:.0} %", p.mass.weight_front * 100.0)),
+            ("Gearbox".into(), format!("{}-speed dog box", g.ratios.len())),
+            ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
+            ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias * 100.0)),
+            ("Aero".into(), if p.aero.downforce_area > 0.0 { format!("CdA {:.2} m\u{b2}, ClA {:.2} m\u{b2}", p.aero.drag_area, p.aero.downforce_area) } else { "No wings".into() }),
+        ];
+        if let Some(top) = top {
+            specs.push(("Top speed".into(), format!("{top:.0} km/h at the limiter")));
+        }
+        CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm }
+    }
+}
+
+/// A car's name from its file's first comment ("# Formula Ford 1600
+/// (Kent) class car. ..." -> "Formula Ford 1600 (Kent)"), else from its
+/// file name.
+fn car_name(text: &str, file: &str) -> String {
+    let first = text.lines().next().and_then(|l| l.strip_prefix('#')).map(str::trim).unwrap_or("");
+    let sentence = first.split(". ").next().unwrap_or("").trim_end_matches('.');
+    let name = sentence.trim_end_matches(" class car").trim_end_matches(" car").trim();
+    if name.is_empty() {
+        let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        stem.replace('_', " ")
+    } else {
+        name.to_string()
+    }
+}
+
+/// What an input led to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Still in the menu.
+    Stay,
+    /// Drive: the session to start.
+    Drive(Selection),
+    Quit,
+    /// The settings were left changed: write them (then
+    /// `Menu::settings_written`).
+    SaveSettings,
+}
+
+/// The front end's state.
+#[derive(Debug, Clone)]
+pub struct Menu {
+    pub screen: Screen,
+    pub tracks: Vec<TrackInfo>,
+    pub cars: Vec<CarInfo>,
+    pub settings: Settings,
+    /// The settings as last read or written.
+    pub saved: Settings,
+    pub controls: ControlsInfo,
+    /// There is a config to write the settings to.
+    pub has_config: bool,
+    /// The highlighted row of each screen.
+    pub main_row: usize,
+    pub track_row: usize,
+    pub car_row: usize,
+    pub settings_row: usize,
+    /// The chosen track and car (indices), and laps (0: practice).
+    pub track: usize,
+    pub car: usize,
+    pub laps: u32,
+}
+
+impl Menu {
+    /// A menu on `track_id` (or the library's first track) and the first
+    /// car, settings from the config (`None`: there is none yet).
+    pub fn new(tracks: Vec<TrackInfo>, cars: Vec<CarInfo>, config: Option<&str>, track_id: Option<&str>) -> Result<Self, String> {
+        if tracks.is_empty() || cars.is_empty() {
+            return Err("the front end needs at least one track and one car".into());
+        }
+        let settings = config.map(Settings::from_toml).transpose()?.unwrap_or_default();
+        let track = track_id.and_then(|id| tracks.iter().position(|t| t.id == id)).unwrap_or(0);
+        Ok(Self {
+            screen: Screen::Main,
+            controls: config.map(ControlsInfo::from_toml).unwrap_or_default(),
+            has_config: config.is_some(),
+            tracks,
+            cars,
+            settings,
+            saved: settings,
+            main_row: 0,
+            track_row: track,
+            car_row: 0,
+            settings_row: 0,
+            track,
+            car: 0,
+            laps: 0,
+        })
+    }
+
+    pub fn selection(&self) -> Selection {
+        Selection { track_id: self.tracks[self.track].id.clone(), car_file: self.cars[self.car].file.clone(), laps: (self.laps > 0).then_some(self.laps) }
+    }
+
+    pub fn settings_changed(&self) -> bool {
+        self.settings != self.saved
+    }
+
+    /// The settings were written (or dropped, when there is no config).
+    pub fn settings_written(&mut self) {
+        self.saved = self.settings;
+    }
+
+    /// The track screen's option row `row` is on (None: a track).
+    pub fn track_option(&self, row: usize) -> Option<TrackOption> {
+        row.checked_sub(self.tracks.len()).and_then(|i| TrackOption::ALL.get(i).copied())
+    }
+
+    fn track_rows(&self) -> usize {
+        self.tracks.len() + TrackOption::ALL.len()
+    }
+
+    /// The next row from `row` by `dir`, skipping the options that cannot
+    /// be set yet; stays put at the ends.
+    fn next_track_row(&self, row: usize, dir: i32) -> usize {
+        let mut r = row as i32;
+        loop {
+            r += dir;
+            if r < 0 || r >= self.track_rows() as i32 {
+                return row;
+            }
+            if self.track_option(r as usize).is_none_or(TrackOption::enabled) {
+                return r as usize;
+            }
+        }
+    }
+
+    pub fn input(&mut self, input: Input) -> Outcome {
+        let step = |row: usize, len: usize, dir: i32| (row as i32 + dir).clamp(0, len as i32 - 1) as usize;
+        match self.screen {
+            Screen::Main => {
+                let n = MainItem::ALL.len();
+                match input {
+                    Input::Up => self.main_row = (self.main_row + n - 1) % n,
+                    Input::Down => self.main_row = (self.main_row + 1) % n,
+                    Input::Select => match MainItem::ALL[self.main_row] {
+                        MainItem::Drive => return Outcome::Drive(self.selection()),
+                        MainItem::Track => {
+                            self.track_row = self.track;
+                            self.screen = Screen::Track;
+                        }
+                        MainItem::Car => {
+                            self.car_row = self.car;
+                            self.screen = Screen::Car;
+                        }
+                        MainItem::Settings => self.screen = Screen::Settings,
+                        MainItem::Quit => return Outcome::Quit,
+                    },
+                    // Back on the main menu goes to Quit; again quits.
+                    Input::Back if MainItem::ALL[self.main_row] == MainItem::Quit => return Outcome::Quit,
+                    Input::Back => self.main_row = n - 1,
+                    Input::Left | Input::Right => {}
+                }
+            }
+            Screen::Track => match input {
+                Input::Up | Input::Down => {
+                    self.track_row = self.next_track_row(self.track_row, if input == Input::Up { -1 } else { 1 });
+                    // Highlighting a track picks it: the map and the
+                    // details follow.
+                    if self.track_row < self.tracks.len() {
+                        self.track = self.track_row;
+                    }
+                }
+                Input::Left | Input::Right if self.track_option(self.track_row) == Some(TrackOption::Laps) => {
+                    let dir: i32 = if input == Input::Left { -1 } else { 1 };
+                    self.laps = (self.laps as i32 + dir).clamp(0, MAX_LAPS as i32) as u32;
+                }
+                Input::Select if self.track_option(self.track_row) == Some(TrackOption::Laps) => {
+                    self.laps = if self.laps >= MAX_LAPS { 0 } else { self.laps + 1 };
+                }
+                Input::Select | Input::Back => self.screen = Screen::Main,
+                Input::Left | Input::Right => {}
+            },
+            Screen::Car => match input {
+                Input::Up | Input::Down => {
+                    self.car_row = step(self.car_row, self.cars.len(), if input == Input::Up { -1 } else { 1 });
+                    self.car = self.car_row;
+                }
+                Input::Select | Input::Back => self.screen = Screen::Main,
+                Input::Left | Input::Right => {}
+            },
+            Screen::Settings => {
+                let field = Field::ALL[self.settings_row];
+                match input {
+                    Input::Up | Input::Down => self.settings_row = step(self.settings_row, Field::ALL.len(), if input == Input::Up { -1 } else { 1 }),
+                    Input::Left => self.settings.change(field, -1),
+                    Input::Right => self.settings.change(field, 1),
+                    Input::Select if field.is_toggle() => self.settings.change(field, 1),
+                    Input::Select => {}
+                    Input::Back => {
+                        self.screen = Screen::Main;
+                        if self.settings_changed() {
+                            return Outcome::SaveSettings;
+                        }
+                    }
+                }
+            }
+        }
+        Outcome::Stay
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Input::*;
+
+    fn track(id: &str) -> TrackInfo {
+        TrackInfo {
+            id: id.into(),
+            name: id.into(),
+            layout: "Full".into(),
+            length_m: 2000.0,
+            country: "GB".into(),
+            credits: String::new(),
+            licence: String::new(),
+            map: vec![[0.0, 0.0], [100.0, 0.0], [50.0, 50.0]],
+            elevation: [0.0, 5.0],
+        }
+    }
+
+    fn car(file: &str) -> CarInfo {
+        CarInfo { file: file.into(), name: file.into(), specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0 }
+    }
+
+    fn menu() -> Menu {
+        Menu::new(vec![track("a"), track("b"), track("c")], vec![car("cars/x.toml"), car("cars/y.toml")], Some("ffb_gain = 0.5\n"), Some("b")).unwrap()
+    }
+
+    fn press(m: &mut Menu, inputs: &[Input]) -> Outcome {
+        let mut last = Outcome::Stay;
+        for &i in inputs {
+            last = m.input(i);
+        }
+        last
+    }
+
+    #[test]
+    fn every_screen_is_reached_and_left() {
+        let mut m = menu();
+        assert_eq!((m.screen, m.track), (Screen::Main, 1));
+        press(&mut m, &[Down, Select]);
+        assert_eq!(m.screen, Screen::Track);
+        press(&mut m, &[Back, Down, Select]);
+        assert_eq!(m.screen, Screen::Car);
+        press(&mut m, &[Select, Down, Select]);
+        assert_eq!(m.screen, Screen::Settings);
+        assert_eq!(press(&mut m, &[Back]), Outcome::Stay, "nothing changed: nothing to save");
+        assert_eq!(m.screen, Screen::Main);
+        // The main menu wraps; Back goes to Quit, and again quits.
+        press(&mut m, &[Up, Up, Up]);
+        assert_eq!(MainItem::ALL[m.main_row], MainItem::Drive);
+        press(&mut m, &[Up]);
+        assert_eq!(MainItem::ALL[m.main_row], MainItem::Quit);
+        press(&mut m, &[Down]);
+        assert_eq!(press(&mut m, &[Back]), Outcome::Stay);
+        assert_eq!(press(&mut m, &[Back]), Outcome::Quit);
+        let mut m = menu();
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Quit);
+    }
+
+    #[test]
+    fn track_screen_picks_the_track_and_laps_and_skips_what_is_not_there() {
+        let mut m = menu();
+        press(&mut m, &[Down, Select, Up]);
+        assert_eq!((m.track_row, m.track), (0, 0));
+        press(&mut m, &[Up]);
+        assert_eq!(m.track_row, 0, "stays at the top");
+        // Down past the tracks to Laps, then no further (the AI rows are
+        // placeholders).
+        press(&mut m, &[Down, Down, Down, Down, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        assert_eq!(m.track, 2, "the last track highlighted stays chosen");
+        press(&mut m, &[Left, Right, Right, Right]);
+        assert_eq!(m.laps, 3);
+        press(&mut m, &[Left, Left, Left, Left]);
+        assert_eq!(m.laps, 0, "0 is practice");
+        press(&mut m, &[Right, Right, Right, Right, Right, Select, Back]);
+        assert_eq!(m.screen, Screen::Main);
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6) }));
+        // Reopened, the highlight starts on the chosen track.
+        press(&mut m, &[Down, Select]);
+        assert_eq!(m.track_row, 2);
+        assert!(!TrackOption::Opponents.enabled() && !TrackOption::AiLevel.enabled());
+    }
+
+    #[test]
+    fn car_screen_picks_the_car() {
+        let mut m = menu();
+        press(&mut m, &[Down, Down, Select, Down, Down, Select]);
+        assert_eq!((m.screen, m.car), (Screen::Main, 1));
+        m.main_row = 0;
+        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
+        assert_eq!(sel.car_file, "cars/y.toml");
+        assert_eq!(sel.laps, None);
+    }
+
+    #[test]
+    fn settings_change_and_ask_to_be_saved_on_the_way_out() {
+        let mut m = menu();
+        press(&mut m, &[Down, Down, Down, Select]);
+        assert_eq!(m.screen, Screen::Settings);
+        // Quality down, the HUD off with select, the gain up twice.
+        press(&mut m, &[Left, Down, Select]);
+        while Field::ALL[m.settings_row] != Field::FfbGain {
+            m.input(Down);
+        }
+        press(&mut m, &[Right, Right]);
+        assert_eq!((m.settings.quality, m.settings.hud, m.settings.ffb_gain), (crate::quality::Quality::Medium, false, 0.6));
+        assert!(m.settings_changed());
+        assert_eq!(m.input(Back), Outcome::SaveSettings);
+        m.settings_written();
+        assert!(!m.settings_changed());
+        // The last row is the last field.
+        press(&mut m, &[Select]);
+        for _ in 0..20 {
+            m.input(Down);
+        }
+        assert_eq!(Field::ALL[m.settings_row], Field::Volume);
+    }
+
+    #[test]
+    fn library_tracks_have_maps_and_the_car_its_specs() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let tracks = TrackInfo::library(&data).unwrap();
+        assert!(tracks.len() >= 6);
+        assert_eq!(tracks[0].id, "apex_park");
+        for t in &tracks {
+            // The map's length is the lap's, near enough (the library's is
+            // the built track's).
+            let len: f64 = t.map.iter().zip(t.map.iter().cycle().skip(1)).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).sum();
+            assert!((len / t.length_m - 1.0).abs() < 0.03, "{}: map {len:.0} m, library {:.0} m", t.id, t.length_m);
+            assert!(t.elevation[1] >= t.elevation[0]);
+            assert!(!t.credits.is_empty() && !t.licence.is_empty());
+        }
+        let cars = CarInfo::all(&data).unwrap();
+        let ff = cars.iter().find(|c| c.file == "cars/ff1600_placeholder.toml").unwrap();
+        assert_eq!(ff.name, "Formula Ford 1600 (Kent)");
+        let spec = |label: &str| ff.specs.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap();
+        assert_eq!(spec("Power"), "80 kW (109 PS) at 6500 rpm");
+        assert_eq!(spec("Mass"), "500 kg with driver");
+        assert_eq!(spec("Weight on the front"), "40 %");
+        assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
+        assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
+        assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
+    }
+}

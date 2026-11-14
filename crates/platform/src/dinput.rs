@@ -39,20 +39,24 @@ fn diprop(id: usize) -> *const GUID {
 const DIPROP_RANGE_ID: usize = 4;
 const DIPROP_AUTOCENTER_ID: usize = 9;
 
-/// Our device data format: 8 axes then 128 buttons. Layout must match the
-/// object table built in [`set_data_format`].
+/// Our device data format: 8 axes, 128 buttons, then the first hat (POV).
+/// Layout must match the object table built in [`set_data_format`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct RawState {
     axes: [i32; AXIS_COUNT],
     buttons: [u8; BUTTON_COUNT],
+    pov: u32,
 }
 
 impl Default for RawState {
     fn default() -> Self {
-        Self { axes: [0; AXIS_COUNT], buttons: [0; BUTTON_COUNT] }
+        Self { axes: [0; AXIS_COUNT], buttons: [0; BUTTON_COUNT], pov: CENTRED_POV }
     }
 }
+
+/// A hat at rest reads 0xFFFF in its low word (DirectInput).
+const CENTRED_POV: u32 = 0xFFFF_FFFF;
 
 /// Names of the 8 axis slots, in data-format order.
 pub const AXIS_NAMES: [&str; AXIS_COUNT] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
@@ -63,11 +67,15 @@ pub struct InputState {
     /// Normalised -1..=1. Axes the device does not have read 0.
     pub axes: [f64; AXIS_COUNT],
     pub buttons: [bool; BUTTON_COUNT],
+    /// The first hat switch (a D-pad on many rims), in hundredths of a
+    /// degree clockwise from up; None when it is centred or the device has
+    /// none.
+    pub pov: Option<u32>,
 }
 
 impl Default for InputState {
     fn default() -> Self {
-        Self { axes: [0.0; AXIS_COUNT], buttons: [false; BUTTON_COUNT] }
+        Self { axes: [0.0; AXIS_COUNT], buttons: [false; BUTTON_COUNT], pov: None }
     }
 }
 
@@ -89,6 +97,8 @@ pub struct DeviceInfo {
 pub struct Capabilities {
     pub axes: u32,
     pub buttons: u32,
+    /// Hat switches (POVs).
+    pub povs: u32,
     pub force_feedback: bool,
     /// Device-reported FFB sample period [us] (0 = unknown).
     pub ff_sample_period_us: u32,
@@ -220,6 +230,7 @@ impl DirectInput {
         let caps = Capabilities {
             axes: caps.dwAxes,
             buttons: caps.dwButtons,
+            povs: caps.dwPOVs,
             force_feedback: caps.dwFlags & DIDC_FORCEFEEDBACK != 0,
             ff_sample_period_us: caps.dwFFSamplePeriod,
             ff_min_time_resolution_us: caps.dwFFMinTimeResolution,
@@ -276,6 +287,8 @@ impl Device {
         for (out, &b) in state.buttons.iter_mut().zip(&raw.buttons) {
             *out = b & 0x80 != 0;
         }
+        // Only a device with a hat fills its slot.
+        state.pov = (self.caps.povs > 0 && raw.pov & 0xFFFF != 0xFFFF).then_some(raw.pov);
         Ok(state)
     }
 
@@ -388,7 +401,7 @@ fn set_data_format(dev: &IDirectInputDevice8W) -> Result<()> {
         &GUID_Slider,
         &GUID_Slider,
     ];
-    let mut objects: Vec<DIOBJECTDATAFORMAT> = Vec::with_capacity(AXIS_COUNT + BUTTON_COUNT);
+    let mut objects: Vec<DIOBJECTDATAFORMAT> = Vec::with_capacity(AXIS_COUNT + BUTTON_COUNT + 1);
     for (i, guid) in axis_guids.into_iter().enumerate() {
         objects.push(DIOBJECTDATAFORMAT {
             pguid: guid,
@@ -406,6 +419,13 @@ fn set_data_format(dev: &IDirectInputDevice8W) -> Result<()> {
             dwFlags: 0,
         });
     }
+    // The first hat, after the buttons (optional: most pedals have none).
+    objects.push(DIOBJECTDATAFORMAT {
+        pguid: &GUID_POV,
+        dwOfs: std::mem::offset_of!(RawState, pov) as u32,
+        dwType: DIDFT_POV | DIDFT_OPTIONAL | DIDFT_ANYINSTANCE,
+        dwFlags: 0,
+    });
     let mut format = DIDATAFORMAT {
         dwSize: size_of::<DIDATAFORMAT>() as u32,
         dwObjSize: size_of::<DIOBJECTDATAFORMAT>() as u32,

@@ -148,7 +148,8 @@ const DSV_COUNT: usize = 3 + CASCADES;
 /// The scene's depth while the effects test and read it.
 const DEPTH_READ_STATE: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_DEPTH_READ.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
-/// Overlay rectangles drawn per frame; any beyond are dropped.
+/// Overlay rectangles and shaped quads drawn per frame; any beyond are
+/// dropped. A front-end screen in the vector font takes a few thousand.
 const MAX_OVERLAY_RECTS: usize = 16_384;
 
 const SHADERS: &str = include_str!("shaders.hlsl");
@@ -609,12 +610,17 @@ struct MirrorTargets {
     _depth: ID3D12Resource,
 }
 
-/// Overlay vertex: clip-space position and linear RGBA.
+/// Overlay vertex: clip-space position, linear RGBA, and the shape's own
+/// frame [px], parameters and kind (`OverlayQuad`; a rectangle is a solid
+/// quad).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct OverlayVertex {
     pos: [f32; 2],
     color: [f32; 4],
+    local: [f32; 2],
+    shape: [f32; 4],
+    kind: u32,
 }
 
 /// Mesh vertices and indices in GPU memory.
@@ -2149,22 +2155,37 @@ impl Renderer {
         Ok(instances.len() as u32)
     }
 
-    /// Write the overlay's rectangles into this frame's upload buffer as
-    /// clip-space triangles. Returns the vertex count.
+    /// Write the overlay's rectangles and shaped quads, in the order they
+    /// were added, into this frame's upload buffer as clip-space triangles.
+    /// Returns the vertex count.
     fn write_overlay(&self, idx: usize, scene: &Scene) -> Result<u32> {
-        let rects = &scene.overlay.rects()[..scene.overlay.rects().len().min(MAX_OVERLAY_RECTS)];
-        if rects.is_empty() {
+        let (rects, quads) = (scene.overlay.rects(), scene.overlay.quads());
+        if rects.is_empty() && quads.is_empty() {
             return Ok(0);
         }
         let (sx, sy) = (2.0 / self.width as f32, 2.0 / self.height as f32);
-        let mut v = Vec::with_capacity(rects.len() * 6);
-        for r in rects {
+        let clip = |p: [f32; 2]| [p[0] * sx - 1.0, 1.0 - p[1] * sy];
+        let mut v = Vec::with_capacity((rects.len() + quads.len()).min(MAX_OVERLAY_RECTS) * 6);
+        let quad = |v: &mut Vec<OverlayVertex>, q: &crate::OverlayQuad| {
+            let p = |i: usize| OverlayVertex { pos: clip(q.corners[i]), color: q.colors[i], local: q.local[i], shape: q.params, kind: q.kind as u32 };
+            v.extend([p(0), p(1), p(2), p(0), p(2), p(3)]);
+        };
+        let mut next_quad = 0;
+        for (i, r) in rects.iter().enumerate() {
+            while next_quad < quads.len() && quads[next_quad].after <= i {
+                quad(&mut v, &quads[next_quad]);
+                next_quad += 1;
+            }
             let (x0, x1) = (r.x * sx - 1.0, (r.x + r.w) * sx - 1.0);
             let (y0, y1) = (1.0 - r.y * sy, 1.0 - (r.y + r.h) * sy);
             let c = r.color;
-            let p = |x, y| OverlayVertex { pos: [x, y], color: c };
+            let p = |x, y| OverlayVertex { pos: [x, y], color: c, local: [0.0; 2], shape: [0.0; 4], kind: crate::ShapeKind::Solid as u32 };
             v.extend([p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y0), p(x1, y1), p(x0, y1)]);
         }
+        for q in &quads[next_quad..] {
+            quad(&mut v, q);
+        }
+        v.truncate(MAX_OVERLAY_RECTS * 6);
         let bytes = as_bytes(&v);
         // SAFETY: the buffer holds MAX_OVERLAY_RECTS * 6 vertices and `v` at
         // most that many; the GPU finished with this frame's buffer (the
@@ -3200,11 +3221,15 @@ fn particle_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
     vec![per_instance(s!("POSITION"), 0), per_instance(s!("PARAMS"), 16)]
 }
 
-/// Overlay vertex layout: clip-space xy and RGBA.
+/// Overlay vertex layout: clip-space xy, RGBA, the shape's frame,
+/// parameters and kind (`OverlayVertex`).
 fn overlay_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
     vec![
         element(s!("POSITION"), DXGI_FORMAT_R32G32_FLOAT, 0),
         element(s!("COLOR"), DXGI_FORMAT_R32G32B32A32_FLOAT, 8),
+        element(s!("LOCAL"), DXGI_FORMAT_R32G32_FLOAT, 24),
+        element(s!("SHAPE"), DXGI_FORMAT_R32G32B32A32_FLOAT, 32),
+        element(s!("KIND"), DXGI_FORMAT_R32_UINT, 48),
     ]
 }
 

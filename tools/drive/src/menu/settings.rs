@@ -1,0 +1,594 @@
+//! The settings screen's values, read from and written to
+//! config/controls.toml (the file `drive calibrate` writes; its schema is
+//! `ControlsConfig` in main.rs).
+//!
+//! Writing edits the file's text in place: only the lines of the values
+//! that changed are rewritten (a trailing comment kept), a missing key is
+//! added to its table and a missing table appended, so the rest of the
+//! file (comments, order, keys this screen does not know) is untouched.
+//! Every edit is read back before it is kept.
+
+use crate::quality::Quality;
+use toml::{Table, Value};
+
+/// What the settings screen changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    /// `[display] quality`.
+    pub quality: Quality,
+    /// `[display] hud`.
+    pub hud: bool,
+    /// `[display] auto_exposure`.
+    pub auto_exposure: bool,
+    /// `[display.triple_screen] enabled`.
+    pub triple_screen: bool,
+    /// `ffb_gain`: car steering torque to rim torque.
+    pub ffb_gain: f64,
+    /// `ffb_max_output`: share of the base's peak torque a full command
+    /// reaches.
+    pub ffb_max_output: f64,
+    /// `wheel_rotation_deg`: lock to lock, as set in the wheelbase's own
+    /// software.
+    pub wheel_rotation_deg: f64,
+    /// `[audio] volume`, 0..1.
+    pub volume: f64,
+}
+
+impl Default for Settings {
+    /// What `drive` uses when the config leaves them out (the wheel's own
+    /// values have no default: `drive calibrate` writes them).
+    fn default() -> Self {
+        Self {
+            quality: Quality::default(),
+            hud: true,
+            auto_exposure: true,
+            triple_screen: false,
+            ffb_gain: 0.5,
+            ffb_max_output: 0.8,
+            wheel_rotation_deg: 900.0,
+            volume: DEFAULT_VOLUME,
+        }
+    }
+}
+
+/// Master volume without `[audio] volume` or `--volume`.
+pub const DEFAULT_VOLUME: f64 = 0.7;
+
+/// The rows of the settings screen that change something, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Quality,
+    Hud,
+    AutoExposure,
+    TripleScreen,
+    FfbGain,
+    FfbMaxOutput,
+    WheelRotation,
+    Volume,
+}
+
+impl Field {
+    pub const ALL: [Field; 8] = [
+        Field::Quality,
+        Field::Hud,
+        Field::AutoExposure,
+        Field::TripleScreen,
+        Field::FfbGain,
+        Field::FfbMaxOutput,
+        Field::WheelRotation,
+        Field::Volume,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Quality => "Quality preset",
+            Field::Hud => "HUD",
+            Field::AutoExposure => "Auto exposure",
+            Field::TripleScreen => "Triple screens",
+            Field::FfbGain => "Force feedback gain",
+            Field::FfbMaxOutput => "Maximum force",
+            Field::WheelRotation => "Wheel rotation",
+            Field::Volume => "Volume",
+        }
+    }
+
+    /// The section it is listed under.
+    pub fn section(self) -> &'static str {
+        match self {
+            Field::Quality | Field::Hud | Field::AutoExposure | Field::TripleScreen => "GRAPHICS",
+            Field::FfbGain | Field::FfbMaxOutput | Field::WheelRotation => "FORCE FEEDBACK",
+            Field::Volume => "AUDIO",
+        }
+    }
+
+    /// What it does, for the help panel.
+    pub fn help(self) -> &'static str {
+        match self {
+            Field::Quality => {
+                "The renderer's costlier settings together: MSAA, shadow map size, ambient occlusion, texture filtering and how far out the scenery and the other cars keep their detail. High is the full look; medium and low are for a GPU that cannot hold the rig's refresh rate with it. Choosing a preset here clears the config's own MSAA, shadow and AO overrides."
+            }
+            Field::Hud => "Speed, gear, revs, inputs, force-feedback level and lap times over the view.",
+            Field::AutoExposure => "The exposure follows the light (a low sun, cloud shadows, the trees) over a few seconds, like an eye. Off: the fixed midday exposure.",
+            Field::TripleScreen => {
+                "One view across three monitors, each drawn from where your eye is, the bezels skipped. The geometry comes from [display.triple_screen] in config/controls.toml. Turn the graphics driver's own bezel correction off."
+            }
+            Field::FfbGain => {
+                "The car's steering torque to the rim: the force command is torque x gain / the base's peak torque. Raise it for a heavier wheel; the HUD's FFB bar turns red when the command clips."
+            }
+            Field::FfbMaxOutput => {
+                "The share of the base's peak torque a full command reaches, and the cap on the total with the soft lock. Raising it makes the wheel stronger but does not move the clip point."
+            }
+            Field::WheelRotation => {
+                "Lock to lock. Set it to the rotation in the wheelbase's own software (SimPro Manager): the steering and the soft lock are worked out from it."
+            }
+            Field::Volume => "The car's sound: engine, gearbox, tyres, kerbs and wind.",
+        }
+    }
+
+    /// Bool fields toggle; the others step.
+    pub fn is_toggle(self) -> bool {
+        matches!(self, Field::Hud | Field::AutoExposure | Field::TripleScreen)
+    }
+}
+
+/// `v` stepped by `steps` of `step`, kept in `lo..=hi` and on the step
+/// grid (no 0.30000000000000004).
+fn stepped(v: f64, steps: i32, step: f64, lo: f64, hi: f64) -> f64 {
+    let n = (v / step).round() + f64::from(steps);
+    // Rounded to a millionth: 12 x 0.05 is 0.6, not 0.6000000000000001.
+    ((n * step * 1e6).round() / 1e6).clamp(lo, hi)
+}
+
+impl Settings {
+    /// Step `field` by `dir` (+1 right, -1 left); toggles flip either way.
+    pub fn change(&mut self, field: Field, dir: i32) {
+        match field {
+            Field::Quality => {
+                let i = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(2) as i32;
+                self.quality = Quality::ALL[(i + dir).clamp(0, 2) as usize];
+            }
+            Field::Hud => self.hud = !self.hud,
+            Field::AutoExposure => self.auto_exposure = !self.auto_exposure,
+            Field::TripleScreen => self.triple_screen = !self.triple_screen,
+            Field::FfbGain => self.ffb_gain = stepped(self.ffb_gain, dir, 0.05, 0.05, 3.0),
+            Field::FfbMaxOutput => self.ffb_max_output = stepped(self.ffb_max_output, dir, 0.05, 0.1, 1.0),
+            Field::WheelRotation => self.wheel_rotation_deg = stepped(self.wheel_rotation_deg, dir, 30.0, 180.0, 2520.0),
+            Field::Volume => self.volume = stepped(self.volume, dir, 0.05, 0.0, 1.0),
+        }
+    }
+
+    /// `field`'s value as the screen shows it.
+    pub fn value_text(&self, field: Field) -> String {
+        let on = |b: bool| if b { "On" } else { "Off" }.to_string();
+        match field {
+            Field::Quality => match self.quality {
+                Quality::Low => "Low",
+                Quality::Medium => "Medium",
+                Quality::High => "High",
+            }
+            .into(),
+            Field::Hud => on(self.hud),
+            Field::AutoExposure => on(self.auto_exposure),
+            Field::TripleScreen => on(self.triple_screen),
+            Field::FfbGain => format!("{:.2}", self.ffb_gain),
+            Field::FfbMaxOutput => format!("{:.0} %", self.ffb_max_output * 100.0),
+            Field::WheelRotation => format!("{:.0}\u{b0}", self.wheel_rotation_deg),
+            Field::Volume => format!("{:.0} %", self.volume * 100.0),
+        }
+    }
+
+    /// The settings in a config's text; what it leaves out at its default.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        let t: Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let d = Self::default();
+        let quality = match get(&t, "display", "quality").and_then(Value::as_str) {
+            Some(q) => Quality::parse(q)?,
+            None => d.quality,
+        };
+        let flag = |table, key, default| get(&t, table, key).and_then(Value::as_bool).unwrap_or(default);
+        let number = |table, key, default| get(&t, table, key).and_then(as_f64).unwrap_or(default);
+        Ok(Self {
+            quality,
+            hud: flag("display", "hud", d.hud),
+            auto_exposure: flag("display", "auto_exposure", d.auto_exposure),
+            triple_screen: flag("display.triple_screen", "enabled", d.triple_screen),
+            ffb_gain: number("", "ffb_gain", d.ffb_gain),
+            ffb_max_output: number("", "ffb_max_output", d.ffb_max_output),
+            wheel_rotation_deg: number("", "wheel_rotation_deg", d.wheel_rotation_deg),
+            volume: number("audio", "volume", d.volume),
+        })
+    }
+
+    /// The config `text` with the values that differ from `before` set to
+    /// this one's. A new quality preset also drops `[display]`'s own MSAA,
+    /// shadow and AO overrides (as `--quality` does), so the preset is what
+    /// is drawn. Checked by reading the result back.
+    pub fn write_into(&self, before: &Settings, text: &str) -> Result<String, String> {
+        let mut out = text.to_string();
+        let mut set = |table: &str, key: &str, value: String| out = set_value(&out, table, key, &value);
+        if self.quality != before.quality {
+            set("display", "quality", format!("\"{}\"", self.quality.name()));
+        }
+        if self.hud != before.hud {
+            set("display", "hud", self.hud.to_string());
+        }
+        if self.auto_exposure != before.auto_exposure {
+            set("display", "auto_exposure", self.auto_exposure.to_string());
+        }
+        if self.triple_screen != before.triple_screen {
+            set("display.triple_screen", "enabled", self.triple_screen.to_string());
+        }
+        if self.ffb_gain != before.ffb_gain {
+            set("", "ffb_gain", float(self.ffb_gain));
+        }
+        if self.ffb_max_output != before.ffb_max_output {
+            set("", "ffb_max_output", float(self.ffb_max_output));
+        }
+        if self.wheel_rotation_deg != before.wheel_rotation_deg {
+            set("", "wheel_rotation_deg", float(self.wheel_rotation_deg));
+        }
+        if self.volume != before.volume {
+            set("audio", "volume", float(self.volume));
+        }
+        if self.quality != before.quality {
+            for key in ["msaa_samples", "shadows", "ambient_occlusion"] {
+                out = remove_key(&out, "display", key);
+            }
+        }
+        let back = Settings::from_toml(&out).map_err(|e| format!("the edited config does not read back: {e}"))?;
+        if back != *self {
+            return Err(format!("the edited config reads back as {back:?}, not {self:?}"));
+        }
+        Ok(out)
+    }
+}
+
+/// The wheel and pedals the config names, for the settings screen (read
+/// only: `drive calibrate*` sets them).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ControlsInfo {
+    pub wheel: Option<String>,
+    pub pedals: Option<String>,
+    pub base_max_torque_nm: Option<f64>,
+    pub clutch: bool,
+    pub shifter: bool,
+    /// Upshift, downshift, reset, starter.
+    pub buttons: [Option<i64>; 4],
+}
+
+impl ControlsInfo {
+    pub fn from_toml(text: &str) -> Self {
+        let Ok(t) = toml::from_str::<Table>(text) else {
+            return Self::default();
+        };
+        let string = |key| get(&t, "", key).and_then(Value::as_str).map(str::to_string);
+        let button = |key| get(&t, "buttons", key).and_then(Value::as_integer);
+        Self {
+            wheel: string("wheel_device"),
+            pedals: string("pedal_device"),
+            base_max_torque_nm: get(&t, "", "base_max_torque_nm").and_then(as_f64),
+            clutch: t.contains_key("clutch"),
+            shifter: t.contains_key("shifter"),
+            buttons: [button("upshift"), button("downshift"), button("reset"), button("starter")],
+        }
+    }
+}
+
+fn as_f64(v: &Value) -> Option<f64> {
+    v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
+}
+
+/// `key` in the table at dotted path `table` ("" = the root).
+fn get<'a>(t: &'a Table, table: &str, key: &str) -> Option<&'a Value> {
+    let mut at = t;
+    for part in table.split('.').filter(|p| !p.is_empty()) {
+        at = at.get(part)?.as_table()?;
+    }
+    at.get(key)
+}
+
+/// A float as TOML writes it: always with a decimal point, no float noise.
+fn float(v: f64) -> String {
+    let s = format!("{:.4}", v);
+    let s = s.trim_end_matches('0');
+    if s.ends_with('.') { format!("{s}0") } else { s.to_string() }
+}
+
+/// The table a line opens (`[a.b]` -> "a.b"), or None. Array tables
+/// (`[[x]]`) count as a table no key of ours lives in.
+fn header(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.starts_with("[[") {
+        return Some(format!("[[{}", t.trim_start_matches('[')));
+    }
+    let inner = t.strip_prefix('[')?;
+    let end = inner.find(']')?;
+    Some(inner[..end].split('.').map(|p| p.trim().trim_matches('"')).collect::<Vec<_>>().join("."))
+}
+
+/// Where a line's `#` comment starts (outside strings), if it has one.
+fn comment_at(line: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The key a `key = value` line sets (bare or quoted), or None.
+fn line_key(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    if t.starts_with('#') || t.starts_with('[') {
+        return None;
+    }
+    let eq = t.find('=')?;
+    let key = t[..eq].trim().trim_matches('"');
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// Brackets opened minus closed outside strings and comments: a value
+/// that runs over several lines (a long array) until it is back to 0.
+fn bracket_depth(line: &str) -> i32 {
+    let code = &line[..comment_at(line).unwrap_or(line.len())];
+    let mut quote: Option<char> = None;
+    let mut depth = 0;
+    for c in code.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '[' || c == '{' => depth += 1,
+            None if c == ']' || c == '}' => depth -= 1,
+            None => {}
+        }
+    }
+    depth
+}
+
+/// One parsed line: which table it is in, and the key it sets.
+struct Line<'a> {
+    text: &'a str,
+    table: String,
+    key: Option<String>,
+}
+
+fn lines(text: &str) -> Vec<Line<'_>> {
+    let mut table = String::new();
+    let mut depth = 0;
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut key = None;
+        if depth == 0 {
+            if let Some(h) = header(line) {
+                table = h;
+            } else {
+                key = line_key(line);
+            }
+        }
+        // A value spilling onto the next lines (only after `key =`).
+        depth = (depth + if depth > 0 || key.is_some() { bracket_depth(line) } else { 0 }).max(0);
+        out.push(Line { text: line, table: table.clone(), key });
+    }
+    out
+}
+
+fn join(lines: &[String], text: &str) -> String {
+    lines.join(if text.contains("\r\n") { "\r\n" } else { "\n" })
+}
+
+/// `text` with `key` in `table` ("" = the root, "a.b" for `[a.b]`) set to
+/// the TOML `value`: its line rewritten (keeping the indent and any
+/// trailing comment), or added after the table's last key, or the table
+/// appended. Everything else stays as it was.
+pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
+    let parsed = lines(text);
+    let mut out: Vec<String> = parsed.iter().map(|l| l.text.to_string()).collect();
+    if let Some(i) = parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) {
+        // A key line always has its `=`; the indent and key stay as they
+        // were, written `key = value`.
+        let line = parsed[i].text;
+        let eq = line.find('=').unwrap_or(line.len());
+        let comment = comment_at(line).filter(|&c| c > eq).map(|c| {
+            let gap = line[..c].len() - line[..c].trim_end().len();
+            format!("{}{}", " ".repeat(gap.max(1)), &line[c..])
+        });
+        out[i] = format!("{} = {value}{}", line[..eq].trim_end(), comment.unwrap_or_default());
+        return join(&out, text);
+    }
+    let new_line = format!("{key} = {value}");
+    // The table's last key line (multi-line values end where the next
+    // line starts a key, a header or a blank).
+    let content = |l: &Line| header(l.text).is_none() && !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#');
+    let last_in_table = parsed.iter().rposition(|l| l.table == table && content(l));
+    let header_line = parsed.iter().position(|l| header(l.text).as_deref() == Some(table));
+    match (last_in_table, header_line) {
+        (Some(last), _) => out.insert(last + 1, new_line),
+        (None, Some(h)) => out.insert(h + 1, new_line),
+        (None, None) if table.is_empty() => {
+            // No root keys yet: before the first table (after the file's
+            // leading comments).
+            let first = parsed.iter().position(|l| header(l.text).is_some()).unwrap_or(out.len());
+            out.insert(first, new_line);
+            if first < parsed.len() {
+                out.insert(first + 1, String::new());
+            }
+        }
+        (None, None) => {
+            while out.last().is_some_and(|l| l.trim().is_empty()) {
+                out.pop();
+            }
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            out.push(format!("[{table}]"));
+            out.push(new_line);
+            out.push(String::new());
+        }
+    }
+    join(&out, text)
+}
+
+/// `text` without the line that sets `key` in `table` (if any).
+pub fn remove_key(text: &str, table: &str, key: &str) -> String {
+    let parsed = lines(text);
+    match parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) {
+        Some(i) if bracket_depth(parsed[i].text) == 0 => {
+            let out: Vec<String> = parsed.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.text.to_string()).collect();
+            join(&out, text)
+        }
+        _ => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A config as `drive calibrate` writes it, then edited by hand.
+    const CONFIG: &str = "# Written by `drive calibrate`.\n\
+# Edit wheel_rotation_deg to match SimPro Manager.\n\
+\n\
+wheel_device = \"SIMAGIC\"\n\
+pedal_device = \"PurrPRO FORMULA PEDALS\"\n\
+wheel_rotation_deg = 900.0\n\
+base_max_torque_nm = 12.0\n\
+ffb_gain = 0.5 # felt right on 2026-11-02\n\
+ffb_max_output = 0.8\n\
+vertical_fov_deg = 50.0\n\
+\n\
+[throttle]\n\
+axis = 2\n\
+released = -1.0\n\
+pressed = 1.0\n\
+\n\
+[buttons]\n\
+upshift = 12\n\
+downshift = 13\n\
+reset = 19\n\
+\n\
+[display]\n\
+msaa_samples = 4\n\
+hud = true\n\
+\n\
+[display.triple_screen]\n\
+enabled = false\n\
+screen_width_mm = 598.0\n";
+
+    #[test]
+    fn settings_read_from_a_config_and_default_what_it_leaves_out() {
+        let s = Settings::from_toml(CONFIG).unwrap();
+        assert_eq!(s, Settings { ffb_gain: 0.5, ffb_max_output: 0.8, wheel_rotation_deg: 900.0, ..Settings::default() });
+        let s = Settings::from_toml("ffb_gain = 1\n[display]\nquality = \"low\"\nhud = false\n[audio]\nvolume = 0.25\n").unwrap();
+        assert_eq!((s.ffb_gain, s.quality, s.hud, s.volume), (1.0, Quality::Low, false, 0.25));
+        assert!(Settings::from_toml("[display]\nquality = \"ultra\"\n").is_err());
+        let info = ControlsInfo::from_toml(CONFIG);
+        assert_eq!(info.wheel.as_deref(), Some("SIMAGIC"));
+        assert_eq!(info.buttons, [Some(12), Some(13), Some(19), None]);
+        assert!(!info.clutch && !info.shifter);
+    }
+
+    #[test]
+    fn unchanged_settings_leave_the_file_byte_for_byte() {
+        let s = Settings::from_toml(CONFIG).unwrap();
+        assert_eq!(s.write_into(&s, CONFIG).unwrap(), CONFIG);
+    }
+
+    #[test]
+    fn changes_round_trip_and_keep_comments_and_other_keys() {
+        let before = Settings::from_toml(CONFIG).unwrap();
+        let mut s = before;
+        s.change(Field::FfbGain, 3);
+        s.change(Field::Hud, 1);
+        s.change(Field::TripleScreen, 1);
+        s.change(Field::Quality, -1);
+        s.change(Field::Volume, -2);
+        s.change(Field::WheelRotation, 4);
+        let text = s.write_into(&before, CONFIG).unwrap();
+        assert_eq!(Settings::from_toml(&text).unwrap(), s);
+        // Edited in place, the comment kept.
+        assert!(text.contains("ffb_gain = 0.65 # felt right on 2026-11-02\n"), "{text}");
+        assert!(text.contains("wheel_rotation_deg = 1020.0\n"));
+        assert!(text.contains("[display]\nhud = false\n"), "{text}");
+        assert!(text.contains("[display.triple_screen]\nenabled = true\nscreen_width_mm = 598.0\n"));
+        // A preset replaces the config's own MSAA.
+        assert!(text.contains("quality = \"medium\"") && !text.contains("msaa_samples"));
+        // New table at the end.
+        assert!(text.ends_with("[audio]\nvolume = 0.6\n"), "{text}");
+        // Everything else as it was: the header comments, the buttons...
+        for line in CONFIG.lines().filter(|l| !["ffb_gain", "wheel_rotation_deg", "hud", "enabled", "msaa_samples"].iter().any(|k| l.starts_with(k))) {
+            assert!(text.lines().any(|t| t == line), "lost {line:?}");
+        }
+        // ...and a second edit is still in place, not appended.
+        let mut again = s;
+        again.change(Field::Volume, 1);
+        let text2 = again.write_into(&s, &text).unwrap();
+        assert_eq!(text2.matches("volume").count(), 1);
+        assert_eq!(Settings::from_toml(&text2).unwrap().volume, 0.65);
+    }
+
+    #[test]
+    fn edits_cope_with_crlf_missing_tables_and_odd_spacing() {
+        let crlf = CONFIG.replace('\n', "\r\n");
+        let before = Settings::from_toml(&crlf).unwrap();
+        let mut s = before;
+        s.change(Field::AutoExposure, 1);
+        let text = s.write_into(&before, &crlf).unwrap();
+        assert!(text.contains("[display]\r\nmsaa_samples = 4\r\nhud = true\r\nauto_exposure = false\r\n"), "{text:?}");
+        assert!(!text.replace("\r\n", "").contains('\n'));
+        // An empty file gets its root keys and tables.
+        let t = set_value("", "", "ffb_gain", "0.7");
+        let t = set_value(&t, "display.triple_screen", "enabled", "true");
+        let back: Table = toml::from_str(&t).unwrap();
+        assert_eq!(back["ffb_gain"].as_float(), Some(0.7));
+        assert_eq!(back["display"]["triple_screen"]["enabled"].as_bool(), Some(true));
+        // Root keys go before the first table.
+        let t = set_value("# c\n[display]\nhud = true\n", "", "ffb_gain", "0.7");
+        assert_eq!(t, "# c\nffb_gain = 0.7\n\n[display]\nhud = true\n");
+        // `key=value` and a `#` inside a string.
+        let t = set_value("name=\"a # b\"\nffb_gain=0.5\n", "", "ffb_gain", "0.6");
+        assert_eq!(t, "name=\"a # b\"\nffb_gain = 0.6\n");
+        let t = set_value("name = \"a # b\" # note\n", "", "name", "\"c\"");
+        assert_eq!(t, "name = \"c\" # note\n");
+        // A key of the same name in another table is left alone, and a
+        // multi-line array does not hide the table's keys.
+        let t = set_value("[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = true\n", "display", "hud", "false");
+        assert_eq!(t, "[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = false\n");
+        assert_eq!(remove_key("[display]\nmsaa_samples = 4\nhud = true\n", "display", "msaa_samples"), "[display]\nhud = true\n");
+    }
+
+    #[test]
+    fn values_step_on_their_grid_and_stay_in_range() {
+        let mut s = Settings::default();
+        for _ in 0..3 {
+            s.change(Field::FfbGain, 1);
+        }
+        assert_eq!(s.ffb_gain, 0.65);
+        for _ in 0..100 {
+            s.change(Field::FfbGain, -1);
+            s.change(Field::Volume, 1);
+            s.change(Field::Quality, 1);
+        }
+        assert_eq!((s.ffb_gain, s.volume, s.quality), (0.05, 1.0, Quality::High));
+        s.change(Field::Quality, -1);
+        assert_eq!(s.value_text(Field::Quality), "Medium");
+        assert_eq!(s.value_text(Field::Volume), "100 %");
+        assert_eq!(s.value_text(Field::WheelRotation), "900\u{b0}");
+        assert_eq!(float(0.65), "0.65");
+        assert_eq!(float(900.0), "900.0");
+    }
+}

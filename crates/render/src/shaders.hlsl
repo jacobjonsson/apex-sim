@@ -1914,18 +1914,28 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
     return float4(c + (r.x + r.y - 1.0) / 255.0, 1.0);
 }
 
-// 2D overlay (HUD): clip-space rectangles with a linear RGBA colour, alpha
-// blended over the tone-mapped image.
+// 2D overlay (HUD, front end): clip-space quads with a linear RGBA colour,
+// alpha blended over the tone-mapped image. A shaped quad (overlay.rs,
+// `ShapeKind`) carries its own frame in pixels and its shape's parameters;
+// the signed distance to the shape's edge gives each pixel's coverage, half
+// a pixel either side of it (antialiased without a texture). Kept in step
+// with `OverlayQuad::distance`.
 struct VSOverlayIn
 {
     float2 pos : POSITION;
     float4 col : COLOR;
+    float2 local : LOCAL;
+    float4 shape : SHAPE;
+    uint kind : KIND;
 };
 
 struct PSOverlayIn
 {
     float4 pos : SV_Position;
     float4 col : TEXCOORD0;
+    float2 local : TEXCOORD1;
+    nointerpolation float4 shape : TEXCOORD2;
+    nointerpolation uint kind : TEXCOORD3;
 };
 
 PSOverlayIn vs_overlay(VSOverlayIn i)
@@ -1933,10 +1943,46 @@ PSOverlayIn vs_overlay(VSOverlayIn i)
     PSOverlayIn o;
     o.pos = float4(i.pos, 0.0, 1.0);
     o.col = i.col;
+    o.local = i.local;
+    o.shape = i.shape;
+    o.kind = i.kind;
     return o;
+}
+
+static const float OVERLAY_TAU = 6.28318530718;
+
+// Signed distance [px] from the shape's edge, negative inside.
+float overlay_distance(uint kind, float2 p, float4 s)
+{
+    if (kind == 1)
+    {
+        // Rounded box: half size, corner radius, half the outline's width.
+        float2 q = abs(p) - s.xy + s.z;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - s.z;
+        return s.w > 0.0 ? abs(d + s.w) - s.w : d;
+    }
+    if (kind == 2)
+    {
+        // Capsule along +x: length, half width.
+        return length(float2(p.x - clamp(p.x, 0.0, s.x), p.y)) - s.y;
+    }
+    if (kind == 3)
+    {
+        // Arc: radius, half width, start angle, sweep.
+        float t = atan2(p.y, p.x) - s.z;
+        t -= OVERLAY_TAU * floor(t / OVERLAY_TAU);
+        if (t <= s.w)
+            return abs(length(p) - s.x) - s.y;
+        float2 e0 = s.x * float2(cos(s.z), sin(s.z));
+        float2 e1 = s.x * float2(cos(s.z + s.w), sin(s.z + s.w));
+        return min(length(p - e0), length(p - e1)) - s.y;
+    }
+    return -1e6;
 }
 
 float4 ps_overlay(PSOverlayIn i) : SV_Target
 {
-    return i.col;
+    float coverage = saturate(0.5 - overlay_distance(i.kind, i.local, i.shape));
+    clip(coverage - 1.0 / 512.0);
+    return float4(i.col.rgb, i.col.a * coverage);
 }

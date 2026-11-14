@@ -32,6 +32,7 @@ mod d3d12;
 #[cfg(windows)]
 pub use d3d12::{DrawStats, GpuTimes, MAX_DECALS, PresentTiming, RenderOptions, Renderer, Screenshot};
 pub mod effects;
+pub mod font;
 pub mod mesh;
 pub mod particles;
 mod overlay;
@@ -45,7 +46,7 @@ pub mod texture;
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;
 pub use particles::{Particle, ParticleKind, ParticleSystem};
-pub use overlay::{Overlay, OverlayRect};
+pub use overlay::{Overlay, OverlayQuad, OverlayRect, ShapeKind};
 pub use png::{Image, decode_png, encode_png};
 
 use apex_core::math::{Quat, Vec3};

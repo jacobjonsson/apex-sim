@@ -29,14 +29,28 @@
 //!                              (--record sets the WAV path for both)
 //!   drive tracks               lists the track library (data/tracks/
 //!                              library.toml) and exits: no devices
-//!   drive textures             lists the photo-scanned texture sets
+//!   drive textures            lists the photo-scanned texture sets
 //!                              (data/textures/manifest.toml) and whether
 //!                              they are fetched; `textures fetch
 //!                              [--dry-run] [SET...]` lists their downloads
 //!                              and asks before fetching them; `textures
 //!                              standin [DIR]` writes stand-ins made from
 //!                              the procedural textures (textures.rs)
-//!   drive replay FILE         plays a recorded session back, rendered like
+//!   drive menu                the front end (`frontend.rs`, `menu/`):
+//!                              main menu, track, car and settings, over
+//!                              the chosen track; Drive starts `drive` on
+//!                              the chosen track and car. Reads the wheel's
+//!                              buttons and hat (shared, no force feedback)
+//!                              while the menus are up
+//!   drive menu-preview         the front end with no devices; settings
+//!                              go to a copy, out/menu-preview/
+//!                              controls.toml. `--shots DIR`: walks through
+//!                              every screen by itself, photographs each,
+//!                              then again on triple screens (`--triple`:
+//!                              only that)
+//!   drive calibrate-menu       detect wheel buttons for the menus
+//!                              (`[menu_buttons]`; a hat works without)
+//!   drive replay FILE          plays a recorded session back, rendered like
 //!                              the preview: no devices, no force feedback.
 //!                              Checks that it ends bit-identical to the
 //!                              recording (`--headless`: no window, as fast
@@ -259,6 +273,10 @@ mod sound;
 mod test_scene;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod textures;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod menu;
+#[cfg(windows)]
+mod frontend;
 
 #[cfg(windows)]
 mod app {
@@ -287,6 +305,8 @@ mod app {
     use crate::surface;
     use crate::sound::{self, SoundTap};
     use crate::test_scene;
+    use crate::frontend::{self, FrontEnd};
+    use crate::menu::input::MenuButtons;
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
@@ -421,6 +441,25 @@ mod app {
         display: DisplayConfig,
         #[serde(default)]
         dash: DashConfig,
+        #[serde(default)]
+        audio: AudioConfig,
+        /// Wheel buttons for the front end (`drive calibrate-menu`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        menu_buttons: Option<MenuButtons>,
+    }
+
+    /// Sound (`[audio]`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct AudioConfig {
+        /// Master volume 0..1 (`--volume` overrides it).
+        volume: f64,
+    }
+
+    impl Default for AudioConfig {
+        fn default() -> Self {
+            Self { volume: crate::menu::settings::DEFAULT_VOLUME }
+        }
     }
 
     /// The wheel's dash and rev lights (`[dash]`, see `dash.rs`).
@@ -703,6 +742,8 @@ mod app {
     struct DisplayArgs {
         /// Sound is set up with the window (render loop), so it rides here.
         sound: sound::SoundArgs,
+        /// `--volume` was given: it beats `[audio] volume`.
+        volume_set: bool,
         triple: bool,
         quality: Option<Quality>,
         msaa: Option<u32>,
@@ -962,7 +1003,7 @@ mod app {
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "bench" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
+            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "calibrate-menu" | "preview" | "bench" | "lap" | "replay" | "audio" | "menu" | "menu-preview")) => (Some(c), &args[1..]),
             // Lists the track library and returns: no devices, no FFB.
             Some("tracks") => return list_tracks(Path::new("data")),
             // Texture sets: list, stand-ins, fetch (asks first). No devices.
@@ -1020,6 +1061,7 @@ mod app {
                         return Err(format!("--volume {v}: expected 0 .. 1").into());
                     }
                     display.sound.volume = v;
+                    display.volume_set = true;
                 }
                 "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
                 "--quality" => display.quality = Some(Quality::parse(it.next().ok_or("--quality needs low, medium or high")?)?),
@@ -1109,8 +1151,168 @@ mod app {
                     None => render_robot_audio(&venue()?, number(70.0)?, Robot { centreline, pace }, &out, display.sound.volume),
                 }
             }
+            Some("calibrate-menu") => calibrate_menu(),
+            Some("menu-preview") => menu_preview(&display, track_arg.as_deref()),
+            Some("menu") => match front_end(&display, track_arg.as_deref())? {
+                // The front end's window is closed (and the wheel it read
+                // buttons from let go) before driving opens its own.
+                Some(sel) => {
+                    if let Some(laps) = sel.laps {
+                        println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
+                    }
+                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), tires, auto_start, wet)?;
+                    drive(&venue, &sel.car_file, gain, no_dash, &display, stream_port, &record_to("session.replay"))
+                }
+                None => Ok(()),
+            },
             _ => drive(&venue()?, &car_file, gain, no_dash, &display, stream_port, &record_to("session.replay")),
         }
+    }
+
+    /// The front end's settings for a run: the config's display (with the
+    /// command line's over it) and where the wheel's buttons are read.
+    fn front_end_settings(display: &DisplayArgs, track: Option<&str>, config: PathBuf) -> AnyResult<FrontEnd> {
+        let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+        let d = display.apply(cfg.as_ref().map(|c| c.display.clone()).unwrap_or_default());
+        let triple = if d.triple_screen.enabled { Some(d.triple_screen.geometry()?) } else { None };
+        Ok(FrontEnd {
+            data: PathBuf::from("data"),
+            size: display.size.unwrap_or(if triple.is_some() { BENCH_SIZE } else { (1600, 900) }),
+            triple,
+            span_all_monitors: d.triple_screen.span_all_monitors,
+            options: d.render_options(),
+            vertical_fov_deg: 38.0,
+            track_id: track.map(str::to_string),
+            config,
+            shots: None,
+            shot_prefix: String::new(),
+            wheel: None,
+        })
+    }
+
+    /// `drive menu`: the front end, with the wheel's buttons and hat
+    /// (read shared, never force feedback) when the config names a wheel.
+    fn front_end(display: &DisplayArgs, track: Option<&str>) -> AnyResult<Option<crate::menu::Selection>> {
+        let mut fe = front_end_settings(display, track, PathBuf::from(CONFIG_PATH))?;
+        let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+        if let Some(cfg) = cfg {
+            let di = DirectInput::new()?;
+            match di.devices()?.into_iter().find(|d| d.product_name.contains(&cfg.wheel_device)) {
+                Some(info) => {
+                    let mut dev = di.open(&info, Access::Shared)?;
+                    let buttons = cfg.menu_buttons.unwrap_or_default().or_paddles(cfg.buttons.upshift, cfg.buttons.downshift);
+                    // DirectInput lives as long as the device it opened.
+                    let poll: frontend::WheelPoll = Box::new(move || {
+                        let _ = &di;
+                        dev.poll().ok().map(|s| (s.button_mask(), s.pov))
+                    });
+                    fe.wheel = Some((poll, buttons));
+                }
+                None => println!("menu: wheel {:?} not found; keyboard only", cfg.wheel_device),
+            }
+        }
+        frontend::run(fe)
+    }
+
+    /// `drive menu-preview`: the front end with no devices at all. With
+    /// `--shots DIR` it walks through every screen by itself and
+    /// photographs each, then does it again on triple screens (5760 x 1080,
+    /// the menus on the centre one; `--triple` for only that). The
+    /// settings screen writes to a copy of the config,
+    /// out/menu-preview/controls.toml, never the config itself.
+    fn menu_preview(display: &DisplayArgs, track: Option<&str>) -> AnyResult<()> {
+        let copy = PathBuf::from("out/menu-preview/controls.toml");
+        let fresh_copy = || -> AnyResult<()> {
+            fs::create_dir_all("out/menu-preview")?;
+            match fs::read_to_string(CONFIG_PATH) {
+                Ok(text) => fs::write(&copy, text)?,
+                Err(_) => {
+                    let _ = fs::remove_file(&copy);
+                }
+            }
+            Ok(())
+        };
+        let runs: Vec<(bool, &str)> = match (&display.shots, display.triple) {
+            (Some(_), false) => vec![(false, ""), (true, "triple_")],
+            (_, triple) => vec![(triple, "")],
+        };
+        for (triple, prefix) in runs {
+            fresh_copy()?;
+            let mut args = display.clone();
+            args.triple = triple;
+            // The extra triple-screen walk is always three 1920 x 1080
+            // screens (`--size` is for the single one).
+            if triple && (display.size.is_none() || !display.triple) {
+                args.size = Some(BENCH_SIZE);
+            }
+            let mut fe = front_end_settings(&args, track, copy.clone())?;
+            // A rig without a triple-screen config still gets the default
+            // geometry.
+            if triple && fe.triple.is_none() {
+                fe.triple = Some(TripleScreenConfig::default().geometry()?);
+            }
+            // The single-screen walk is single even if the rig's config
+            // turns triple screens on.
+            if !triple && display.shots.is_some() && !display.triple {
+                fe.triple = None;
+                fe.size = display.size.unwrap_or((1600, 900));
+            }
+            fe.shots = display.shots.clone();
+            fe.shot_prefix = prefix.to_string();
+            match frontend::run(fe)? {
+                Some(sel) => println!("menu-preview: Drive would start {} with {}, {}", sel.track_id, sel.car_file, sel.laps.map_or("practice".into(), |n| format!("{n} laps"))),
+                None => println!("menu-preview: closed"),
+            }
+        }
+        println!("menu-preview: settings went to {} (config/controls.toml untouched)", copy.display());
+        Ok(())
+    }
+
+    /// Detect the wheel buttons that drive the front end's menus.
+    fn calibrate_menu() -> AnyResult<()> {
+        let text = fs::read_to_string(CONFIG_PATH).map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
+        let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+        let di = DirectInput::new()?;
+        let info = di
+            .devices()?
+            .into_iter()
+            .find(|d| d.product_name.contains(&cfg.wheel_device))
+            .ok_or_else(|| format!("wheel {:?} not found", cfg.wheel_device))?;
+        // Shared: buttons only, no force feedback.
+        let mut dev = di.open(&info, Access::Shared)?;
+        println!("Wheel buttons for the menus on {}. A hat (D-pad) is used by itself; skip what it covers.\n", info.product_name);
+        wait_enter("Let go of all wheel buttons and paddles, then press Enter.")?;
+        let rest = dev.poll()?.button_mask();
+        let mut detect = |what: &str| -> AnyResult<Option<u32>> {
+            println!("Press the button for {what} now (10 s; wait to skip).");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let new = dev.poll()?.button_mask() & !rest;
+                if new != 0 {
+                    let b = new.trailing_zeros();
+                    println!("  -> {what}: button {b}");
+                    while dev.poll()?.button_mask() & !rest != 0 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    return Ok(Some(b));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            println!("  -> {what}: skipped");
+            Ok(None)
+        };
+        let buttons = MenuButtons {
+            up: detect("UP")?,
+            down: detect("DOWN")?,
+            left: detect("LEFT (the downshift paddle if skipped)")?,
+            right: detect("RIGHT (the upshift paddle if skipped)")?,
+            select: detect("SELECT")?,
+            back: detect("BACK")?,
+        };
+        cfg.menu_buttons = Some(buttons);
+        save_config(&cfg)?;
+        println!("\nSaved {CONFIG_PATH}.");
+        Ok(())
     }
 
     /// Which robot drives `drive preview` / `drive lap`.
@@ -1398,6 +1600,8 @@ mod app {
                 shifter: None,
                 display: DisplayConfig::default(),
                 dash: DashConfig::default(),
+                audio: AudioConfig::default(),
+                menu_buttons: None,
             })
         };
         save_config(&cfg)?;
@@ -2245,6 +2449,8 @@ mod app {
             shifter: None,
             display: cfg.map(|c| c.display.clone()).unwrap_or_default(),
             dash: DashConfig { enabled: false },
+            audio: cfg.map(|c| c.audio.clone()).unwrap_or_default(),
+            menu_buttons: None,
         }
     }
 
@@ -2732,7 +2938,9 @@ mod app {
             display.sky.rain
         );
         // Sound lives as long as the window; dropping it stops the stream.
-        let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
+        // The config's volume unless --volume set one.
+        let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
+        let audio = sound::start_output(Arc::clone(&shared.sound), sound_args);
         println!(
             "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
             display.quality.name(),
