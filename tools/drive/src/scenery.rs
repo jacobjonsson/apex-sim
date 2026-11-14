@@ -84,6 +84,9 @@ pub(crate) enum Look {
     Land,
     /// The far land's hedgerows and woods: leaves, no shadow.
     Canopy,
+    /// The far land's buildings (APE-154): vertex colours on a rough
+    /// dielectric, as `Matte`, no shadow.
+    Village,
 }
 
 impl Look {
@@ -104,11 +107,12 @@ impl Look {
             Look::Asphalt => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Asphalt),
             Look::Land => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Grass),
             Look::Canopy => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
+            Look::Village => Look::Matte.material(season),
         }
     }
 
     fn casts_shadows(self) -> bool {
-        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze)
+        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze | Look::Village)
     }
 
     fn shadow_only(self) -> bool {
@@ -1739,7 +1743,8 @@ mod tests {
             if material.detail == Detail::Foliage {
                 material.detail_params[0] = 0.0;
             }
-            let key = (m.origin.x.to_bits(), m.origin.y.to_bits(), format!("{material:?}"));
+            let village = m.material == Look::Village.material(Season::default()) && !m.cast_shadows;
+            let key = (m.origin.x.to_bits(), m.origin.y.to_bits(), format!("{}{material:?}", if village { "village " } else { "" }));
             patches.entry(key).or_default().push(m.draw_range);
         }
         let mut layered = 0;
@@ -1749,8 +1754,9 @@ mod tests {
             ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
             ranges.dedup();
             assert_eq!(ranges[0][0], 0.0, "{ranges:?}");
-            // Leaf cards stop where the far level's plain lump takes over.
-            if !key.2.contains("Leaves") {
+            // Leaf cards stop where the far level's plain lump takes over;
+            // the far land's smallest buildings (APE-154) far out.
+            if !key.2.contains("Leaves") && !key.2.starts_with("village") {
                 assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?}");
             }
             for w in ranges.windows(2) {

@@ -190,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dsm: raw.join(&recipe.dsm),
             features: raw.join(&recipe.features),
             intensity: recipe.intensity.then(|| raw.clone()),
-            far: recipe.far.as_ref().map(|f| fetch::FarSources { grid: f.grid, cell: f.cell, dtm: raw.join(&f.dtm), dsm: raw.join(&f.dsm), landuse: raw.join(&f.landuse) }),
+            far: recipe.far.as_ref().map(|f| fetch::FarSources { grid: f.grid, cell: f.cell, dtm: raw.join(&f.dtm), dsm: raw.join(&f.dsm), landuse: raw.join(&f.landuse), built: raw.join(&f.built) }),
         };
         return fetch::run(&sources, data, opts);
     }
@@ -310,7 +310,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let text = String::from_utf8_lossy(&landuse);
                     let (ways, relations) = (osm::parse(&text)?, osm::parse_relations(&text)?);
-                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, grid: f.grid, to_grid: &to_grid, outline: &outline };
+                    // The villages and roads (APE-154), when fetched.
+                    let built_ways = match std::fs::read(raw.join(&f.built)) {
+                        Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?,
+                        Err(_) => {
+                            println!("far land: no buildings or roads, {} is missing (fetch with: track-import fetch --far {recipe_path})", f.built);
+                            Vec::new()
+                        }
+                    };
+                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, built: &built_ways, grid: f.grid, to_grid: &to_grid, outline: &outline };
                     let fb = far::build(&inputs)?;
                     for line in &fb.report {
                         println!("  {line}");
@@ -321,7 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Ground and canopy: Environment Agency LIDAR Composite DTM 2022 and First Return DSM, scaled to 10 m.".into(),
                         "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.".into(),
                         "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/".into(),
-                        "Land use, woods and hedges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
+                        "Land use, woods, hedges, building footprints and roads: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
                         "  This file and its samples are derived from OpenStreetMap data and are available".into(),
                         "  under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/".into(),
                         String::new(),

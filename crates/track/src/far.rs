@@ -16,6 +16,12 @@
 //! zero where no trees stand) and the land (`u8`: its use in the low four
 //! bits, [`LandUse`], and a tone in the high four, the same over one
 //! mapped area so each field reads as one).
+//!
+//! The villages and roads (APE-154): after the samples, `buildings`
+//! records of [`BUILDING_BYTES`] each, one block per mapped footprint
+//! ([`FarBuilding`]: its oriented rectangle and roof height, little-endian
+//! u16 and u8 fields); the major roads are lines in the far file
+//! ([`Road`]).
 
 use crate::TrackError;
 use serde::Deserialize;
@@ -79,6 +85,82 @@ pub struct FarFile {
     /// Trees standing in them: [x, y, height] [m] from `origin`.
     #[serde(default)]
     pub hedge_trees: Vec<[f64; 3]>,
+    /// Building records after the samples (APE-154).
+    #[serde(default)]
+    pub buildings: usize,
+    /// The major roads: [x, y] [m] from `origin`.
+    #[serde(default)]
+    pub roads: Vec<Road>,
+}
+
+/// A major road on the far land (APE-154): its line and width.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Road {
+    /// Its carriageway's width [m].
+    pub width: f64,
+    /// Its line, [x, y] [m].
+    pub line: Vec<[f64; 2]>,
+}
+
+/// A building on the far land (APE-154): a block over the rectangle that
+/// stands for its footprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FarBuilding {
+    /// The rectangle's middle [m].
+    pub centre: [f64; 2],
+    /// Half its length (along `angle`) and half its width [m].
+    pub half: [f64; 2],
+    /// Its length's direction, counter-clockwise from +x [rad], 0..pi.
+    pub angle: f64,
+    /// Its roof's top over the ground [m].
+    pub height: f64,
+    /// Whether that height is the LiDAR's (else guessed from its size).
+    pub measured: bool,
+}
+
+/// Bytes per building record: x, y (u16, 0.2 m from the far file's
+/// origin), half length and half width (u16, 0.05 m), angle (u16, pi /
+/// 65536), height (u8, 0.25 m), flags (u8: 1, measured).
+pub const BUILDING_BYTES: usize = 12;
+const BUILDING_XY: f64 = 0.2;
+const BUILDING_HALF: f64 = 0.05;
+const BUILDING_HEIGHT: f64 = 0.25;
+
+/// Whether a building can be stored ([`encode_buildings`]): on the grid
+/// (from its origin) and under 3 km long.
+pub fn building_fits(b: &FarBuilding) -> bool {
+    let top = 65535.0 * BUILDING_XY;
+    (0.0..top).contains(&b.centre[0]) && (0.0..top).contains(&b.centre[1]) && b.half.iter().all(|&h| h > 0.0 && h < 65535.0 * BUILDING_HALF)
+}
+
+/// The building records' bytes (positions from the far file's origin);
+/// those that do not fit ([`building_fits`]) are left out.
+pub fn encode_buildings(buildings: &[FarBuilding]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buildings.len() * BUILDING_BYTES);
+    for b in buildings.iter().filter(|b| building_fits(b)) {
+        let u16_of = |v: f64| (v.round().clamp(0.0, 65535.0) as u16).to_le_bytes();
+        out.extend(u16_of(b.centre[0] / BUILDING_XY));
+        out.extend(u16_of(b.centre[1] / BUILDING_XY));
+        out.extend(u16_of(b.half[0] / BUILDING_HALF));
+        out.extend(u16_of(b.half[1] / BUILDING_HALF));
+        let angle = (b.angle.rem_euclid(std::f64::consts::PI) / std::f64::consts::PI * 65536.0).round() as u32 % 65536;
+        out.extend((angle as u16).to_le_bytes());
+        out.push((b.height / BUILDING_HEIGHT).round().clamp(1.0, 255.0) as u8);
+        out.push(u8::from(b.measured));
+    }
+    out
+}
+
+fn decode_building(s: &[u8]) -> FarBuilding {
+    let u = |k: usize| f64::from(u16::from_le_bytes([s[k], s[k + 1]]));
+    FarBuilding {
+        centre: [u(0) * BUILDING_XY, u(2) * BUILDING_XY],
+        half: [u(4) * BUILDING_HALF, u(6) * BUILDING_HALF],
+        angle: u(8) * std::f64::consts::PI / 65536.0,
+        height: f64::from(s[10]) * BUILDING_HEIGHT,
+        measured: s[11] & 1 != 0,
+    }
 }
 
 /// `[far]` in a scenery file: the far file, and where the track's frame
@@ -110,11 +192,25 @@ pub struct FarLand {
     pub hedges: Vec<Vec<[f64; 2]>>,
     /// Trees in them: [x, y, height] [m].
     pub hedge_trees: Vec<[f64; 3]>,
+    /// The buildings (APE-154), their centres [m].
+    pub buildings: Vec<FarBuilding>,
+    /// The major roads, their lines [m].
+    pub roads: Vec<Road>,
 }
 
 impl std::fmt::Debug for FarLand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FarLand {{ {} x {} at {} m from {:?}, {} hedges }}", self.cols, self.rows, self.cell, self.origin, self.hedges.len())
+        write!(
+            f,
+            "FarLand {{ {} x {} at {} m from {:?}, {} hedges, {} buildings, {} roads }}",
+            self.cols,
+            self.rows,
+            self.cell,
+            self.origin,
+            self.hedges.len(),
+            self.buildings.len(),
+            self.roads.len()
+        )
     }
 }
 
@@ -151,9 +247,11 @@ impl FarLand {
         if file.cols < 2 || file.rows < 2 || !file.cell.is_finite() || file.cell <= 0.0 {
             return Err(format!("far land: {} x {} samples {} m apart", file.cols, file.rows, file.cell));
         }
-        if bytes.len() != n * SAMPLE_BYTES {
-            return Err(format!("far land: {} bytes for {} x {} samples (need {})", bytes.len(), file.cols, file.rows, n * SAMPLE_BYTES));
+        let need = n * SAMPLE_BYTES + file.buildings * BUILDING_BYTES;
+        if bytes.len() != need {
+            return Err(format!("far land: {} bytes for {} x {} samples and {} buildings (need {need})", bytes.len(), file.cols, file.rows, file.buildings));
         }
+        let (bytes, records) = bytes.split_at(n * SAMPLE_BYTES);
         let mut land = Self {
             origin: [file.origin[0] - frame[0], file.origin[1] - frame[1]],
             cell: file.cell,
@@ -175,6 +273,14 @@ impl FarLand {
             let [x, y] = shift([t[0], t[1]]);
             [x, y, t[2]]
         }).collect();
+        land.buildings = records
+            .chunks_exact(BUILDING_BYTES)
+            .map(|r| {
+                let b = decode_building(r);
+                FarBuilding { centre: shift(b.centre), ..b }
+            })
+            .collect();
+        land.roads = file.roads.iter().map(|r| Road { width: r.width, line: r.line.iter().map(|&p| shift(p)).collect() }).collect();
         Ok(land)
     }
 
@@ -217,6 +323,8 @@ mod tests {
             canopy_scale: 0.25,
             hedges: vec![vec![[10.0, 0.0], [30.0, 5.0]]],
             hedge_trees: vec![[20.0, 2.0, 11.0]],
+            buildings: 0,
+            roads: vec![Road { width: 7.5, line: vec![[0.0, 0.0], [40.0, 20.0]] }],
         };
         let ground = [100.0, 101.05, 99.9, 120.0, 80.0, 100.0];
         let canopy = [0.0, 12.5, 0.0, 30.0, 0.0, 70.0];
@@ -233,6 +341,26 @@ mod tests {
         assert_eq!(f.land_use(2, 1), (LandUse::Water, 15));
         assert_eq!(f.hedges, vec![vec![[-90.0, 100.0], [-70.0, 105.0]]]);
         assert_eq!(f.hedge_trees, vec![[-80.0, 102.0, 11.0]]);
+        assert_eq!(f.roads, vec![Road { width: 7.5, line: vec![[-100.0, 100.0], [-60.0, 120.0]] }]);
+        assert!(f.buildings.is_empty());
         assert!(FarLand::from_file(&file, &bytes[4..], [0.0; 3]).is_err());
+
+        // Buildings (APE-154) after the samples, to their units.
+        let houses = [
+            FarBuilding { centre: [12.3, 45.6], half: [5.0, 3.5], angle: 2.0, height: 7.6, measured: true },
+            FarBuilding { centre: [4000.0, 9.9], half: [60.0, 21.05], angle: 0.0, height: 11.0, measured: false },
+            FarBuilding { centre: [-5.0, 10.0], half: [5.0, 3.0], angle: 0.0, height: 7.0, measured: false },
+        ];
+        let mut with = bytes.clone();
+        with.extend(encode_buildings(&houses));
+        assert_eq!(with.len(), bytes.len() + 2 * BUILDING_BYTES, "the one off the grid is left out");
+        let f = FarLand::from_file(&FarFile { buildings: 2, ..file.clone() }, &with, [1100.0, 1900.0, 90.0]).unwrap();
+        assert_eq!(f.buildings.len(), 2);
+        let b = f.buildings[0];
+        assert!((b.centre[0] + 87.7).abs() < 0.11 && (b.centre[1] - 145.6).abs() < 0.11, "{b:?}");
+        assert!((b.half[0] - 5.0).abs() < 0.03 && (b.half[1] - 3.5).abs() < 0.03 && (b.angle - 2.0).abs() < 1e-4, "{b:?}");
+        assert!((b.height - 7.5).abs() < 1e-9 && b.measured, "{b:?}");
+        assert!(!f.buildings[1].measured && (f.buildings[1].half[1] - 21.05).abs() < 0.03);
+        assert!(FarLand::from_file(&FarFile { buildings: 3, ..file }, &with, [0.0; 3]).is_err());
     }
 }

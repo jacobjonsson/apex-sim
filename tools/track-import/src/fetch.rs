@@ -23,8 +23,11 @@
 //!   Overpass query for the land use (`landuse=*`, `natural=wood`, ways
 //!   and multipolygons) and `barrier=hedge` ways over it. These answers
 //!   are capped at [`FAR_CAP`] x their estimate, so a server that ignored
-//!   the scaling (and sent the full 1 m grid) is cut off. `--far` fetches
-//!   only these.
+//!   the scaling (and sent the full 1 m grid) is cut off. With it, the
+//!   villages and roads (APE-154): an Overpass query for the building
+//!   footprints (geometry only, `out skel`) and the major roads (motorway,
+//!   trunk, primary, secondary and their links) over the same box, capped
+//!   alike. `--far` fetches only these.
 //!
 //! It prints each file's name, URL and estimated size and asks before
 //! downloading anything (`--dry-run` only prints). Files already on disk
@@ -89,6 +92,8 @@ pub struct FarSources {
     pub dtm: PathBuf,
     pub dsm: PathBuf,
     pub landuse: PathBuf,
+    /// Buildings and major roads (APE-154).
+    pub built: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,9 +195,21 @@ pub fn landuse_query(bbox: [f64; 4]) -> String {
     )
 }
 
+/// The far land's villages and roads (APE-154): building footprints as
+/// bare geometry (`out skel geom`: no tags, the bulk of the answer), and
+/// the major roads with their tags (class, lanes, tunnels), in the bbox.
+pub fn built_query(bbox: [f64; 4]) -> String {
+    let b = overpass_bbox(bbox);
+    format!(
+        "[out:json][timeout:180];way[\"building\"]{b};out skel geom qt;way[\"highway\"~\"^(motorway|trunk|primary|secondary)(_link)?$\"]{b};out geom qt;"
+    )
+}
+
 /// The far land's downloads. The scaled grids come to about 6.5 bytes a
 /// cell (Brands Hatch's 1210 x 1200 were 9.4 MB each); Overpass land use
-/// runs ~25-40 KB/km^2 in Kent's farmland (5.6 MB over 154 km^2).
+/// runs ~25-40 KB/km^2 in Kent's farmland (5.6 MB over 154 km^2). The
+/// buildings run ~500 bytes each as bare geometry; at ~160 a km^2 (Kent's
+/// villages and Swanley's edge) about 80 KB/km^2.
 pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let (w, h) = far_size(f.grid, f.cell);
     let bbox = grid_to_bbox(f.grid);
@@ -201,6 +218,7 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let grid = |what: &str| format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} at {} m ({w} x {h}){what}", f.grid[0], f.grid[2], f.grid[1], f.grid[3], f.cell);
     let estimate = w * h * 13 / 2;
     let landuse = (km2 * 35e3) as u64;
+    let built = (km2 * 80e3) as u64;
     vec![
         Download {
             what: "far terrain (EA LIDAR DTM, scaled down, GeoTIFF)",
@@ -231,6 +249,16 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
             estimate: landuse,
             area: format!("lat {s}..{n}, lon {we}..{e} ({km2:.0} km^2)"),
             cap: Some(FAR_CAP * landuse),
+        },
+        Download {
+            what: "far villages and roads (OSM building footprints, motorway..secondary roads, Overpass JSON)",
+            kind: Kind::OverpassMaybeEmpty,
+            path: f.built.clone(),
+            url: OVERPASS.into(),
+            query: Some(built_query(bbox)),
+            estimate: built,
+            area: format!("lat {s}..{n}, lon {we}..{e} ({km2:.0} km^2)"),
+            cap: Some(FAR_CAP * built),
         },
     ]
 }
@@ -805,17 +833,32 @@ mod tests {
     /// box's lat/lon bounds.
     #[test]
     fn far_plan_scales_down_and_caps() {
-        let f = FarSources { grid: [551_400.0, 158_600.0, 563_500.0, 170_600.0], cell: 10.0, dtm: "d/a.tif".into(), dsm: "d/b.tif".into(), landuse: "d/c.json".into() };
+        let f = FarSources {
+            grid: [551_400.0, 158_600.0, 563_500.0, 170_600.0],
+            cell: 10.0,
+            dtm: "d/a.tif".into(),
+            dsm: "d/b.tif".into(),
+            landuse: "d/c.json".into(),
+            built: "d/e.json".into(),
+        };
         let p = far_plan(&f);
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 4);
         assert_eq!(
             p[0].url,
             format!("{WCS}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={COVERAGE}&format=image/tiff&subset=E(551400,563500)&subset=N(158600,170600)&SCALESIZE=i(1210),j(1200)")
         );
         assert!(p[1].url.starts_with(DSM_WCS) && p[1].url.contains(DSM_COVERAGE) && p[1].url.ends_with("&SCALESIZE=i(1210),j(1200)"));
         assert_eq!(p[0].estimate, 1210 * 1200 * 13 / 2);
-        let total: u64 = p.iter().map(|d| d.estimate).sum();
+        let total: u64 = p[..3].iter().map(|d| d.estimate).sum();
         assert!(total < 25_000_000, "{total}");
+        // The villages and roads (APE-154): one more Overpass query over
+        // the same box, ~12 MB, capped like the rest.
+        assert!((5_000_000..20_000_000).contains(&p[3].estimate), "{}", p[3].estimate);
+        assert_eq!((p[3].url.as_str(), p[3].kind, p[3].area.as_str()), (OVERPASS, Kind::OverpassMaybeEmpty, p[2].area.as_str()));
+        let q = p[3].query.as_deref().unwrap();
+        for part in ["way[\"building\"](", "out skel geom qt;", "way[\"highway\"~\"^(motorway|trunk|primary|secondary)(_link)?$\"](", "out geom qt;"] {
+            assert!(q.contains(part), "{part}: {q}");
+        }
         assert!(p.iter().all(|d| d.cap.is_some_and(|c| c == FAR_CAP * d.estimate)));
         let a = curl_args(&p[0], Path::new("x.part"));
         assert!(a.windows(2).any(|w| w[0] == "--max-filesize" && w[1] == (FAR_CAP * p[0].estimate).to_string()));

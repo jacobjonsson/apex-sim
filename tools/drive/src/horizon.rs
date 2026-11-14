@@ -29,6 +29,8 @@
 //! - Woods: the measured canopy as a blanket over the ground, its edge
 //!   dropping to the ground, outside the track's own scenery.
 //! - Hedgerows: the mapped hedges, as above, with their measured trees.
+//! - Villages and roads: the mapped buildings and major roads
+//!   ([`crate::villages`], APE-154).
 
 use crate::scenery::{Batches, Look, Range, Season, Species, foliage_tone, push, rand};
 use apex_core::math::Vec3;
@@ -335,9 +337,9 @@ fn vertex_normal(m: &Mesh, i: u32) -> Vec3 {
 
 /// Measured far land is batched in patches this many samples wide (960 m
 /// at 20 m).
-const MEASURED_PATCH: usize = 48;
+pub(crate) const MEASURED_PATCH: usize = 48;
 /// Its far level of detail keeps every this many samples (80 m).
-const MEASURED_COARSE: usize = 4;
+pub(crate) const MEASURED_COARSE: usize = 4;
 /// Each patch's edge hangs a skirt this far down [m]: where a near patch
 /// meets a far one, their edges differ between the far one's vertices.
 pub(crate) const SKIRT: f64 = 8.0;
@@ -391,6 +393,8 @@ fn measured_land(h: &Horizon, m: &Measured, season: Season) -> Vec<StaticMesh> {
         hedgerow(&mut b, h, g, season, true);
         hedgerow(&mut b, h, g, season, false);
     }
+    // Its villages and roads (APE-154).
+    crate::villages::villages(&mut b, h, m);
     b.into_static()
 }
 
@@ -630,9 +634,10 @@ mod tests {
     }
 
     /// Brands Hatch's measured far land (APE-130): the ground lies on the
-    /// far land's surface (its skirts `SKIRT` under it), near and far
-    /// levels both there, the canopy over the ground and no taller than
-    /// the LiDAR's tallest trees; and the shadow caster stays under it.
+    /// far land's surface (its skirts `SKIRT` under it; its roads, APE-154,
+    /// lifted over the ground of their level), near and far levels both
+    /// there, the canopy over the ground and no taller than the LiDAR's
+    /// tallest trees; and the shadow caster stays under it.
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -640,7 +645,7 @@ mod tests {
         let track = apex_track::Track::load(&data, file).unwrap();
         let scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
         let h = Horizon::build(&track, &scenery);
-        assert!(h.measured.is_some());
+        let measured = h.measured.as_ref().expect("measured far land");
         let season = Season { day: 172.0 };
         let meshes = far_land(&h, season);
         let (land, canopy) = (Look::Land.material(season), Look::Canopy.material(season));
@@ -649,11 +654,16 @@ mod tests {
             triangles += m.indices.len() / 3;
             let at = |v: &apex_render::MeshVertex| (m.origin.x + f64::from(v.position[0]), m.origin.y + f64::from(v.position[1]), f64::from(v.position[2]));
             if m.material == land {
-                if m.draw_range[0] == 0.0 { near += 1 } else { far += 1 }
+                let level = m.draw_range[0] > 0.0;
+                if level { far += 1 } else { near += 1 }
                 for v in &m.vertices {
                     let (x, y, z) = at(v);
                     let g = h.height(x, y);
-                    assert!((z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02, "ground vertex at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}");
+                    let road = crate::villages::drawn_ground(&h, measured, level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
+                    assert!(
+                        (z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02 || (z - road).abs() < 0.02,
+                        "ground vertex at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}"
+                    );
                 }
             } else if m.material == canopy && m.draw_range == [0.0, LAND_NEAR] {
                 for v in &m.vertices {
@@ -679,7 +689,10 @@ mod tests {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         for (file, want) in [("tracks/cadwell_park.toml", [0x5e17_c69d_fe4b_474fu64, 0x9416_e83a_593c_2e97, 0xca7c_039d_d062_ffb9]), ("tracks/apex_park.toml", [0xc093_cae4_5efd_bd29, 0x2f92_ae42_d6cf_3492, 0xc306_b0ee_bec7_936d])] {
             let track = apex_track::Track::load(&data, file).unwrap();
-            let scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
+            let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
+            // Cadwell Park's far land is measured now (APE-155): without it,
+            // the procedural one.
+            scenery.far = None;
             let h = Horizon::build(&track, &scenery);
             let got = [digest(&far_land(&h, Season { day: 172.0 })), digest(&far_land(&h, Season { day: 15.0 })), digest(&ground_caster(&track, &h))];
 

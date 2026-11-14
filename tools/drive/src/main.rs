@@ -304,6 +304,7 @@ mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod field;
 mod horizon;
+mod villages;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod quality;
 #[cfg(windows)]
@@ -3744,12 +3745,15 @@ tools/drive/src/main.rs for all of them.";
                     Some(m) => {
                         let e = m.extent();
                         let treed = m.land.canopy.iter().filter(|&&c| c > 0.0).count() as f64 / m.land.canopy.len() as f64;
+                        let roads: f64 = m.land.roads.iter().map(|r| r.line.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).sum::<f64>()).sum();
                         format!(
-                            "measured, {:.1} x {:.1} km at {} m ({:.0} % under trees), {hedges}, the plane beyond at {:.0} m",
+                            "measured, {:.1} x {:.1} km at {} m ({:.0} % under trees), {hedges}, {} buildings, {:.0} km of major roads, the plane beyond at {:.0} m",
                             (e[2] - e[0]) / 1e3,
                             (e[3] - e[1]) / 1e3,
                             m.land.cell,
                             100.0 * treed,
+                            m.land.buildings.len(),
+                            roads / 1e3,
                             m.level
                         )
                     }
