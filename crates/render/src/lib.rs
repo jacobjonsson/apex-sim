@@ -253,9 +253,10 @@ pub struct StaticMesh {
     pub indices: Vec<u32>,
     pub material: Material,
     /// Drawn while the camera is at least `draw_range[0]` and less than
-    /// `draw_range[1]` from the centre of its bounding sphere [m]: one
-    /// level of detail of a patch of scenery (the next takes over where
-    /// this one stops).
+    /// `draw_range[1]` from `origin` [m]: one level of detail of a patch of
+    /// scenery. The levels of a patch share its origin, so the next takes
+    /// over exactly where this one stops (measured from each mesh's own
+    /// bounding sphere, they overlapped or left gaps: flicker, APE-102).
     pub draw_range: [f64; 2],
     /// Drawn into the sun's shadow map.
     pub cast_shadows: bool,
@@ -379,6 +380,13 @@ impl TripleScreen {
         let edge = left.center - left.right * left.half_width;
         2.0 * edge.y.atan2(edge.x)
     }
+}
+
+/// Whether a static mesh with origin `origin` and `draw_range` is drawn
+/// from `camera` (see [`StaticMesh::draw_range`]).
+fn in_draw_range(origin: Vec3, range: [f64; 2], camera: Vec3) -> bool {
+    let d = (origin - camera).length();
+    d >= range[0] && d < range[1]
 }
 
 /// Row-major 4x4 matrix for the GPU, column-vector convention (p' = M p).
@@ -881,6 +889,30 @@ mod tests {
         let right = -left;
         assert!(sphere_in_frustum(&sp, right * 30.0 + fwd * 15.0, 1.0), "the right screen sees the right");
         assert!(!sphere_in_frustum(&sp, left * 30.0, 1.0));
+    }
+
+    /// Levels of detail with ranges that tile [0, inf) and one origin:
+    /// exactly one is drawn wherever the camera is, including right at the
+    /// switch distances.
+    #[test]
+    fn exactly_one_level_of_detail_is_drawn() {
+        let origin = Vec3::new(1260.0, -540.0, 0.0);
+        let levels = [[0.0, 230.0], [230.0, 700.0], [700.0, f64::INFINITY]];
+        let mut cameras = Vec::new();
+        for k in 0..2000 {
+            let a = f64::from(k) * 0.37;
+            let r = f64::from(k) * 0.5;
+            cameras.push(origin + Vec3::new(r * a.cos(), r * a.sin(), 2.0 + f64::from(k % 7)));
+        }
+        // Exactly on the boundaries too.
+        for d in [230.0, 700.0] {
+            cameras.push(origin + Vec3::new(d, 0.0, 0.0));
+            cameras.push(origin + Vec3::new(0.0, d.next_down(), 0.0));
+        }
+        for c in cameras {
+            let drawn = levels.iter().filter(|&&r| in_draw_range(origin, r, c)).count();
+            assert_eq!(drawn, 1, "camera {c:?}");
+        }
     }
 
     #[test]

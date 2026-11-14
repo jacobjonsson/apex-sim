@@ -16,7 +16,7 @@ use crate::sky::{ENV_MIPS, ENV_SIZE, EnvMap, SUN_ANGULAR_RADIUS, Sky, f16_bits};
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures, TextureArray};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
-    TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, invert, mesh_world, normal_scale, sphere_in_frustum, views,
+    TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -406,7 +406,7 @@ struct GpuStaticMesh {
     gpu: GpuMesh,
     origin: Vec3,
     material: Material,
-    /// Camera distance from the bounding sphere's centre it is drawn at [m].
+    /// Camera distance from `origin` it is drawn at [m].
     draw_range: [f64; 2],
     cast_shadows: bool,
 }
@@ -1614,11 +1614,12 @@ impl Renderer {
                 .static_meshes
                 .iter()
                 .filter_map(|m| {
-                    let centre = m.origin + m.gpu.center;
-                    let d = (centre - cam.position).length();
-                    if d < m.draw_range[0] || d >= m.draw_range[1] {
+                    // From the origin, which every level of a patch shares
+                    // (not the mesh's own bounding sphere: APE-102).
+                    if !in_draw_range(m.origin, m.draw_range, cam.position) {
                         return None;
                     }
+                    let centre = m.origin + m.gpu.center;
                     let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
                     Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail == Detail::Fence))
                 })

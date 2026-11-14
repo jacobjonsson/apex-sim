@@ -913,6 +913,33 @@ mod tests {
         }
     }
 
+    /// The levels of detail of every patch share its origin and their
+    /// ranges tile [0, inf) with no overlap (the renderer measures the
+    /// range from the origin: APE-102).
+    #[test]
+    fn levels_of_detail_tile_each_patch() {
+        let file = "tracks/brands_hatch_gp.toml";
+        let track = Track::load(&data(), file).unwrap();
+        let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap());
+        let mut patches: HashMap<(u64, u64, String), Vec<[f64; 2]>> = HashMap::new();
+        // Meshes drawn at every distance are not levels of anything.
+        for m in built.statics.iter().filter(|m| m.draw_range != [0.0, f64::INFINITY]) {
+            let key = (m.origin.x.to_bits(), m.origin.y.to_bits(), format!("{:?}", m.material));
+            patches.entry(key).or_default().push(m.draw_range);
+        }
+        let mut layered = 0;
+        for ranges in patches.values_mut() {
+            ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            assert_eq!(ranges[0][0], 0.0, "{ranges:?}");
+            assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?}");
+            for w in ranges.windows(2) {
+                assert_eq!(w[0][1], w[1][0], "gap or overlap: {ranges:?}");
+            }
+            layered += usize::from(ranges.len() > 1);
+        }
+        assert!(layered > 50, "{layered} patches with levels of detail");
+    }
+
     #[test]
     fn swept_and_extruded_shapes_are_closed_and_outward() {
         let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 1.0, 0.2), Vec3::new(9.0, 4.0, 0.3)];
