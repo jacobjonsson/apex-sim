@@ -138,8 +138,12 @@ pub enum Detail {
     /// Leaves: the vertex colour varied leaf by leaf (3D noise in world
     /// space), lit through as well as on (the sun shines through a crown's
     /// far side). A tree's crown sets `detail_params` = [1 to cut its rim
-    /// to leaves (up close; drawn in a pipeline of its own), else 0; 0; a
-    /// leaf's length [m]]: shaded as leaves in the pattern of its
+    /// to leaves (up close; drawn in a pipeline of its own), 2 to draw it
+    /// as a see-through haze of twigs, or of needles where the vertex uv.y
+    /// is 1, thinning to nothing at its rim (a bare broadleaf's or a pine's
+    /// crown from mid range out, APE-147; lit per vertex in a pipeline of
+    /// its own, after the solid scene), else 0; 0; a leaf's length [m]]:
+    /// shaded as leaves in the pattern of its
     /// [`Detail::Leaves`] cards instead (what shows through their gaps),
     /// as needles 0.8 as long where the vertex uv.y is 1 (a conifer),
     /// plain where uv.x is 1 (trunk, branches).

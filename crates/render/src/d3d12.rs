@@ -770,6 +770,9 @@ struct ScenePipelines {
     leaves: ID3D12PipelineState,
     /// The crowns' solid masses up close, their rims cut to leaves.
     crowns: ID3D12PipelineState,
+    /// Hazy crowns further out (APE-147), lit per vertex, after what is
+    /// solid.
+    hazes: ID3D12PipelineState,
     /// See-through fence fabric, after the opaque scene.
     fence: ID3D12PipelineState,
     sky: ID3D12PipelineState,
@@ -1357,6 +1360,7 @@ impl Renderer {
                     pso(label("meshes"), "vs_colored", "ps_lit", || input_layout(true), opaque)?;
                     pso(label("leaves"), "vs_leaves", "ps_leaves", || input_layout(true), Pso { cull: false, ..opaque })?;
                     pso(label("crowns"), "vs_colored", "ps_crown", || input_layout(true), opaque)?;
+                    pso(label("hazes"), "vs_haze", "ps_haze", || input_layout(true), opaque)?;
                     pso(label("fence"), "vs_colored", "ps_fence", || input_layout(true), blended)?;
                     pso(label("sky"), "vs_fullscreen", "ps_sky", Vec::new, full(HDR_FORMAT, samples, DepthMode::Behind))?;
                     pso(label("decals"), "vs_decal", "ps_decal", decal_layout, blended)?;
@@ -1407,6 +1411,7 @@ impl Renderer {
                     meshes: take("meshes")?,
                     leaves: take("leaves")?,
                     crowns: take("crowns")?,
+                    hazes: take("hazes")?,
                     fence: take("fence")?,
                     sky: take("sky")?,
                     decals: take("decals")?,
@@ -3176,9 +3181,16 @@ impl Renderer {
                 let seen = |centre: Vec3, radius: f64| sphere_in_frustum(&planes, centre - cam.position, radius);
                 // The cars; the crowns up close, their rims cut to leaves
                 // in their own pipeline (APE-129); the rest of the scenery.
+                // The hazy crowns further out (APE-147) come after it all.
                 let crown = |s: &&(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)| s.5 == Detail::Foliage && s.1.surface[1] > 0.5;
                 let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves) && !crown(s)).map(|s| (s.0, s.1, s.2, s.3, s.5));
-                let crowns: Vec<(&GpuMesh, ObjectConstants)> = statics.iter().filter(|s| crown(s) && seen(s.2, s.3)).map(|s| (s.0, s.1)).collect();
+                let (mut hazes, crowns): (Vec<_>, Vec<_>) =
+                    statics.iter().filter(|s| crown(s) && seen(s.2, s.3)).map(|s| (s.0, s.1, (s.2 - cam.position).length() - s.3)).partition(|s| s.1.surface[1] > 1.5);
+                // Hazes nearest first, as the leaf cards: what they cover
+                // hides what lies behind them.
+                hazes.sort_by(|a, b| a.2.total_cmp(&b.2));
+                let hazes: Vec<(&GpuMesh, ObjectConstants)> = hazes.into_iter().map(|h| (h.0, h.1)).collect();
+                let crowns: Vec<(&GpuMesh, ObjectConstants)> = crowns.into_iter().map(|c| (c.0, c.1)).collect();
                 let cars: Vec<(&GpuMesh, ObjectConstants)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1)).collect();
                 let (rest, orders): (Vec<(&GpuMesh, ObjectConstants)>, Vec<u8>) =
                     opaque.filter(|v| seen(v.2, v.3)).map(|v| ((v.0, v.1), draw_order(v.4))).unzip();
@@ -3201,6 +3213,15 @@ impl Renderer {
                     start = end;
                     mark(profile, 3 + usize::from(order));
                 }
+                // The hazy crowns after what is solid: they hide little,
+                // and drawn before the scenery, the terrain and the hills
+                // every one behind those was shaded too (0.84 times the
+                // screen's pixels on a January bench).
+                if !hazes.is_empty() {
+                    list.SetPipelineState(&psos.hazes);
+                    draw_meshes(&hazes, view_proj);
+                }
+                mark(profile, 7);
                 // Leaf cards after what is solid (the crowns' cores hide
                 // most of them), nearest first, so the depth test spares
                 // what lies behind the leaves in front.
@@ -3215,12 +3236,12 @@ impl Renderer {
                     list.SetPipelineState(&psos.leaves);
                     draw_meshes(&leaves, view_proj);
                 }
-                mark(profile, 7);
+                mark(profile, 8);
                 list.SetPipelineState(&psos.ground);
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
                 draw(&ground.with(view_proj, camera), QUAD_INDICES, CUBE_INDICES, CUBE_VERTICES);
-                mark(profile, 8);
+                mark(profile, 9);
                 // Skid marks over the surfaces (tested against their
                 // depth, not written).
                 if let Some(c) = &decal_constants
@@ -4016,7 +4037,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 31] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 33] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -4031,6 +4052,8 @@ const ENTRY_POINTS: [(&CStr, &CStr); 31] = [
     (c"ps_leaves_shadow", c"ps_5_1"),
     (c"vs_visor_drop", c"vs_5_1"),
     (c"ps_crown", c"ps_5_1"),
+    (c"vs_haze", c"vs_5_1"),
+    (c"ps_haze", c"ps_5_1"),
     (c"ps_lit", c"ps_5_1"),
     (c"ps_ground", c"ps_5_1"),
     (c"ps_fence", c"ps_5_1"),

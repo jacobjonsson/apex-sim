@@ -984,6 +984,25 @@ float noise3(float3 p)
     return lerp(lerp(a, b, f.y), lerp(c, d, f.y), f.z);
 }
 
+// `noise3` at half a cell per metre: clumps a couple of metres across. Its
+// lattice repeats every 500 cells, so it too stays put as the camera's
+// 1000 m modulo wraps.
+float noise3_coarse(float3 p)
+{
+    float3 q = p * 0.5;
+    float3 i = floor(q);
+    float3 f = q - i;
+    f = f * f * (3.0 - 2.0 * f);
+    float3 j = i + 1.0;
+    i -= 500.0 * floor(i / 500.0);
+    j -= 500.0 * floor(j / 500.0);
+    float a = lerp(lattice_hash(i), lattice_hash(float3(j.x, i.y, i.z)), f.x);
+    float b = lerp(lattice_hash(float3(i.x, j.y, i.z)), lattice_hash(float3(j.x, j.y, i.z)), f.x);
+    float c = lerp(lattice_hash(float3(i.x, i.y, j.z)), lattice_hash(float3(j.x, i.y, j.z)), f.x);
+    float d = lerp(lattice_hash(float3(i.x, j.y, j.z)), lattice_hash(j), f.x);
+    return lerp(lerp(a, b, f.y), lerp(c, d, f.y), f.z);
+}
+
 // The sun shining through leaves of `albedo` on a crown's far side (outward
 // normal ng), strongest looking towards the sun, as the eye sees it.
 float3 sun_through_leaves(float3 albedo, float3 wpos, float3 ng)
@@ -1467,6 +1486,109 @@ void ps_leaves_shadow(PSLeafIn i)
     float cover = i.nrm.x > 0.5 ? leaf_mean_cover(i.uv, i.card.x, i.card.y) / i.nrm.y : leaf_cover(i.uv, i.card.x, i.card.y, leaf);
     float dither = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
     clip(cover - dither - 1e-3);
+}
+
+// A crown far off seen as a haze (APE-147): a bare broadleaf's twigs, or a
+// pine's needles, round a lump the size of the crown (`surface.y` 2; it once
+// drew as a solid, dark, six-sided lump on a stick). How much of the pixel
+// the twigs or needles cover: as much as a cloud of them would, looked
+// through along the eye's chord through the crown, which is longest through
+// the middle and nothing at the rim (the lump's normals are the hull's, so
+// the chord is about its diameter times n.v; the twigs thin out towards the
+// rim faster than that, as n.v to the power 1.5, and fade out over its
+// outer reaches, where the coarse lump's facets are), and thicker or thinner
+// in clumps a few metres across (`coarse`, the noise at the lump's
+// vertices) and of half a metre, so the rim is ragged and the lump's outline
+// never shows. Twigs let the sky through even at the
+// middle, as the near cards do; needles hardly. Where even the densest
+// clump would hardly show (towards the rim) the noise is skipped.
+// `footprint`: the pixel's width [m], to fade out clumps under a pixel;
+// `clumps`: how dense they are there, 0..1.
+// The optical depth straight through the middle of a bare crown and of a
+// pine's.
+static const float HAZE_TWIGS = 1.0;
+static const float HAZE_NEEDLES = 5.0;
+
+float haze_cover(float3 ng, float3 v, float3 p, float footprint, bool needles, float coarse, out float clumps)
+{
+    float chord = saturate(dot(ng, v));
+    float thin = chord * sqrt(chord) * smoothstep(0.0, 0.3, chord);
+    // The optical depth through the densest clump.
+    float most = (needles ? HAZE_NEEDLES : HAZE_TWIGS) * thin * 2.0;
+    clumps = 0.5;
+    float depth = 0.0;
+    [branch] if (most > 0.03)
+    {
+        float fine = 0.5;
+        [branch] if (footprint < 0.3)
+            fine = lerp(noise3(p * 2.0 + 13.0), 0.5, smoothstep(0.12, 0.3, footprint));
+        // Value noise keeps near its middle: stretched, so clumps and holes
+        // show.
+        clumps = saturate(0.5 + 2.0 * (0.6 * coarse + 0.4 * fine - 0.5));
+        depth = most * clumps;
+    }
+    return 1.0 - exp(-depth);
+}
+
+struct PSHazeIn
+{
+    float4 pos : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float3 nrm : TEXCOORD1;
+    float2 uv : TEXCOORD2;
+    // Lit at the vertices (`vs_haze`): the light the twigs (or needles)
+    // send the eye through the haze, and in `lit.a` its sky light's
+    // luminance; the haze's own light.
+    float4 lit : TEXCOORD3;
+    float3 haze : TEXCOORD4;
+    // The coarse clumps' noise (`haze_cover`).
+    float coarse : TEXCOORD5;
+};
+
+// A hazy crown is lit at its vertices, not its pixels, as the twig cards are
+// at their centres (APE-142): lit per pixel as the crowns up close are, its
+// pixels (a whole crown's, layered through a wood) cost ten times the twig
+// cards they replace. Twigs and needles face every way: the normal leans
+// towards the eye, as the cards' do. Diffuse only: rough, dark wood or
+// needles hardly mirror the sky. A conifer's needles by the vertex uv.y.
+// Its boughs and trunk are drawn as the trunks are (`ps_lit`).
+PSHazeIn vs_haze(VSColoredIn i)
+{
+    PSHazeIn o;
+    float4 w = mul(world, float4(i.pos, 1.0));
+    o.wpos = w.xyz;
+    o.pos = mul(view_proj, w);
+    float3 ng = normalize(mul((float3x3)world, i.nrm * normal_scale.xyz));
+    o.nrm = ng;
+    o.uv = i.uv;
+    float d = max(length(w.xyz), 1e-3);
+    float3 v = -w.xyz / d;
+    float3 n = normalize(ng + v * 0.6);
+    float3 albedo = base.rgb * i.col;
+    float sun = dot(ng, sun_dir.xyz) > 0.0 ? sun_visibility(w.xyz, ng) * cloud_shadow(w.xyz) : 0.0;
+    float3 t = exp(-optical_depth(d, w.z));
+    float3 direct = albedo / PI * saturate(dot(n, sun_dir.xyz)) * sun_light.rgb * sun;
+    float3 ambient = albedo * sky_diffuse(n);
+    o.lit = float4((direct + ambient) * t, luminance(ambient * t));
+    o.haze = inscatter(-v, d);
+    o.coarse = noise3_coarse(w.xyz + float3(camera.xy, camera.z));
+    return o;
+}
+
+float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
+{
+    float3 p = i.wpos + float3(camera.xy, camera.z);
+    float footprint = length(fwidth(p));
+    float3 v = -i.wpos / max(length(i.wpos), 1e-6);
+    float clumps;
+    float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y > 0.5, i.coarse, clumps);
+    coverage = coverage_mask(cover, i.pos.xy);
+    if (coverage == 0)
+        discard;
+    // Denser clumps, more twigs in each other's shade.
+    float shade = lerp(1.15, 0.85, clumps);
+    float3 c = min(i.lit.rgb * shade + i.haze, MAX_RADIANCE);
+    return float4(c, saturate(i.lit.a * shade / max(luminance(c), 1e-6)));
 }
 
 // A crown's solid masses up close (`shade_crown`, rim cut set), drawn in

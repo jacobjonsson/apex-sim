@@ -159,9 +159,10 @@ impl FrameStats {
 /// timed on its own (APE-135): the boxes and
 /// cars; the tree crowns up close; the rest of the scenery (stands,
 /// barriers, buildings, trunks, far crowns); the track's surfaces; the
-/// terrain around it; the far land's fields; the leaf cards; the 80 km
+/// terrain around it; the far land's fields; the hazy crowns of bare trees
+/// and pines from mid range out (APE-147); the leaf cards; the 80 km
 /// ground quad under it all; the skid marks and the sky.
-pub const SCENE_GROUPS: [&str; 9] = ["cars", "crowns", "scenery", "track", "terrain", "far land", "leaves", "ground", "sky"];
+pub const SCENE_GROUPS: [&str; 10] = ["cars", "crowns", "scenery", "track", "terrain", "far land", "hazes", "leaves", "ground", "sky"];
 
 /// Where the scene pass's time goes, per draw group (`SCENE_GROUPS`),
 /// summed over the views, over the frames shown.
