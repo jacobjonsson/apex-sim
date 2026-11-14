@@ -34,7 +34,7 @@
 // fabric, spoke blur discs, particles (lit per particle, softened where
 // they meet the scene's depth) and rain streaks. Mirror glass shows the
 // mirrors' images, drawn before the views from the camera's reflection.
-// The composite adds the drops on the visor.
+// Drops on the visor are drawn over the composite.
 
 #ifndef MSAA_SAMPLES
 #define MSAA_SAMPLES 1
@@ -82,6 +82,7 @@ cbuffer Frame : register(b1)
     float4 weather;                    // x: wetness, y: rain, z: time [s] (mod 1000), w: 1 = looking through a visor
     float4 motion;                     // xyz: the camera's velocity [m/s], w: its speed [m/s]
     float4 rain_box;                   // xyz: the rain's offset in its box [m], w: the box's side [m]
+    float4 visor;                      // x: drops on the visor this frame (`visor_cells`)
 };
 
 Texture2DArray<float> shadow_map : register(t0);
@@ -108,6 +109,7 @@ Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repe
 Texture2D<float4> mirror_tex : register(t12);     // the mirrors' images, one above the other
 Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (each 2x2 block's top left), for the AO and the reflections
 Texture2D<float4> ssr_tex : register(t14);        // screen-space reflections at half resolution: what they change (rgb), view depth (a; < 0: none)
+StructuredBuffer<float4> visor_cells : register(t15); // the visor's drops this frame (`effects::visor_drops`): centre [cells], radius [cells], age
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -1936,6 +1938,36 @@ static const uint PARTICLE_DUST = 2;
 static const uint PARTICLE_GRASS = 3;
 static const uint PARTICLE_SMOKE = 4;
 
+// A puff fades out as its radius grows from FADE_SIZE to CULL_SIZE of the
+// view's half-height, at full spray opacity (SIZE_OPACITY); a fainter one
+// sooner, by the square root of how much fainter (`vs_particle`).
+static const float PARTICLE_FADE_SIZE = 0.4;
+static const float PARTICLE_CULL_SIZE = 0.7;
+static const float PARTICLE_SIZE_OPACITY = 0.22;
+// The most a puff's noise makes of its density (`ps_particle`), and the
+// least alpha worth drawing: below it a pixel is left alone.
+static const float PARTICLE_PEAK = 1.35;
+static const float PARTICLE_MIN_ALPHA = 1.0 / 256.0;
+
+// How far out from its centre (share of its radius) a puff of `opacity`
+// is dense enough to draw: where exp(-2.5 d^2) (1 - d) PARTICLE_PEAK
+// opacity falls to PARTICLE_MIN_ALPHA (bisected; the density falls all
+// the way out).
+float particle_extent(float opacity)
+{
+    float target = PARTICLE_MIN_ALPHA / max(opacity * PARTICLE_PEAK, 1e-6);
+    float lo = 0.0, hi = 1.0;
+    [unroll] for (int n = 0; n < 7; ++n)
+    {
+        float d = 0.5 * (lo + hi);
+        if (exp(-2.5 * d * d) * (1.0 - d) > target)
+            lo = d;
+        else
+            hi = d;
+    }
+    return hi;
+}
+
 struct VSParticleIn
 {
     float4 pos_radius : POSITION; // camera-relative centre [m], radius [m]
@@ -1975,12 +2007,34 @@ PSParticleIn vs_particle(VSParticleIn i)
     float3 up = cross(side, f);
     // Grass bits are small, longer than wide; the clouds round.
     float2 shape = kind == PARTICLE_GRASS ? float2(1.0, 0.45) : float2(1.0, 1.0);
+    // A puff passing the eye covers much of the view while it fades
+    // (`ps_particle`), and an old one has grown big and faint: their many
+    // pixels cost most of the pass and spiked it as the spray swept past
+    // the camera (APE-121). Each fades out instead as its radius grows
+    // from PARTICLE_FADE_SIZE to PARTICLE_CULL_SIZE of the view's
+    // half-height, sooner the fainter it is (by the square root: a puff's
+    // cost is its area, what it adds its opacity). One that would not
+    // show (that, too faint, or all of it nearer the eye than the pixels'
+    // fade lets through) is not drawn at all: every corner of its quad at
+    // one point outside the view. The rest are drawn only out to where
+    // they are dense enough to see.
+    float centre_depth = mul(view_proj, float4(c, 1.0)).w;
+    float size = radius * length(view_proj[1].xyz) / max(centre_depth, 1e-3);
+    size /= sqrt(max(i.params.x, 1e-6) / PARTICLE_SIZE_OPACITY);
+    float opacity = i.params.x * (1.0 - smoothstep(PARTICLE_FADE_SIZE, PARTICLE_CULL_SIZE, size));
+    if (opacity * PARTICLE_PEAK < PARTICLE_MIN_ALPHA || centre_depth + radius < 0.25)
+    {
+        o = (PSParticleIn)0;
+        o.pos = float4(2.0, 2.0, 0.5, 1.0);
+        return o;
+    }
+    float extent = kind == PARTICLE_GRASS ? 1.0 : particle_extent(opacity);
     float turn = seed * 2.0 * PI;
-    float2 ks = k * shape;
+    float2 ks = k * shape * extent;
     float2 kr = float2(ks.x * cos(turn) - ks.y * sin(turn), ks.x * sin(turn) + ks.y * cos(turn));
     float3 w = c + (side * kr.x + up * kr.y) * radius;
     o.pos = mul(view_proj, float4(w, 1.0));
-    o.uv = k;
+    o.uv = k * extent;
     o.depth = o.pos.w;
     o.info = float3(kind, seed, radius);
 
@@ -2009,7 +2063,7 @@ PSParticleIn vs_particle(VSParticleIn i)
     }
     float3 t;
     float3 col = aerial(albedo * scatter, c, t);
-    o.color = float4(min(col, MAX_RADIANCE), i.params.x);
+    o.color = float4(min(col, MAX_RADIANCE), opacity);
     return o;
 }
 
@@ -2028,11 +2082,16 @@ float4 ps_particle(PSParticleIn i) : SV_Target
     }
     else
     {
-        // A soft puff, lumpy by a noise that turns with the seed.
+        // A soft puff, lumpy by a noise that turns with the seed. Where
+        // even the densest noise would leave it too faint to see (its rim,
+        // the quad's corners, a puff thinning out), nothing is drawn: the
+        // noise is most of a particle's cost.
+        float density = exp(-2.5 * d * d) * saturate(1.0 - d);
+        if (density * PARTICLE_PEAK * i.color.a < PARTICLE_MIN_ALPHA)
+            discard;
         float3 q = float3(i.uv * 1.7, seed * 37.0);
         float n = noise3(q * 1.3) * 0.6 + noise3(q * 3.1 + 11.0) * 0.4;
-        float density = exp(-2.5 * d * d) * saturate(1.0 - d);
-        alpha = density * lerp(0.45, 1.35, n);
+        alpha = density * lerp(0.45, PARTICLE_PEAK, n);
         // Soft where it meets the scene: a cloud does not end in a hard
         // line on the road.
         float scene = LOAD_DEPTH(int2(i.pos.xy));
@@ -2166,63 +2225,74 @@ float3 linear_to_srgb(float3 c)
 // Drops of rain on the helmet's visor (effects.rs): a few centimetres from
 // the eye they are far out of focus, so each is a blurred lens over the
 // scene, showing it upside down and smaller, darker at its rim. Screen
-// cells of 1/18 of the window's height each hold a drop now and then (a
-// pixel looks for one in its cell and the eight round it): more in heavier
-// rain; standing still they sit for seconds, at speed the air blows them
-// up and out across the visor, stretched, and they come and go quickly.
-// `c` is the tone-mapped colour here.
-float3 visor_drops(float2 px, float3 c)
+// cells of 1/18 of the window's height each hold a drop now and then: more
+// in heavier rain; standing still they sit for seconds, at speed the air
+// blows them up and out across the visor, stretched, and they come and go
+// quickly. The CPU works out which cells hold one, where, how big and how
+// old (`effects::visor_drops`); each is drawn as a quad round it over the
+// composited image, blended into the back buffer's sRGB view (in linear
+// light). Only the drops' own pixels pay for them (APE-121: looked for by
+// every pixel of the composite they cost 0.26 ms a frame on triple
+// screens).
+static const float VISOR_CELLS = 18.0;
+
+struct PSVisorIn
 {
-    const float CELLS = 18.0;
+    float4 pos : SV_Position;
+    float2 e : TEXCOORD0;                    // in the drop's ellipse: the unit circle
+    nointerpolation float3 info : TEXCOORD1; // radius [px], the lens taps' turn, life (0 .. 1)
+};
+
+PSVisorIn vs_visor_drop(uint corner : SV_VertexID, uint id : SV_InstanceID)
+{
+    PSVisorIn o;
+    const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+    float2 k = corners[corner % 6];
+    float4 drop = visor_cells[min(id, (uint)visor.x - 1)];
     float h = base.w;
+    float r = drop.z;
+    float age = drop.w;
     float blow = saturate(motion.w / 30.0);
-    float rate = lerp(0.25, 2.5, blow);
-    float cover = saturate(weather.y * 1.4) * lerp(0.55, 0.3, blow);
-    // At speed the drops run up and out from the middle.
-    float2 run = normalize((px - 0.5 * base.zw) / h + float2(0.0, -0.6));
-    float2 q = px / h * CELLS;
-    float2 home = floor(q);
-    [loop] for (int n = 0; n < 9; ++n)
+    // At speed the drops run up and out from the middle, stretched along
+    // their run.
+    float2 run = normalize((drop.xy * h / VISOR_CELLS - 0.5 * base.zw) / h + float2(0.0, -0.6));
+    float2 across = float2(-run.y, run.x);
+    float2 centre = drop.xy - run * (blow * age * 0.3);
+    float2 q = centre + run * (k.x * r * (1.0 + 1.5 * blow)) + across * (k.y * r);
+    float2 px = q * h / VISOR_CELLS;
+    o.pos = float4(px.x / base.z * 2.0 - 1.0, 1.0 - px.y / h * 2.0, 0.0, 1.0);
+    o.e = k;
+    // Life: in fast, out slowly (evaporating or blown away). The taps'
+    // turn is the drop's place in its cell (0.3 .. 0.7).
+    float life = saturate(age / 0.08) * saturate((1.0 - age) / 0.4);
+    o.info = float3(r * h / VISOR_CELLS, (frac(drop.x) - 0.3) / 0.4, life);
+    return o;
+}
+
+// The lens: what is behind, upside down and smaller, blurred (out of
+// focus) by four taps round that point; a little darker towards its rim, a
+// soft glint of the sky above in its top, and a soft edge (out of focus
+// too).
+float4 ps_visor_drop(PSVisorIn i) : SV_Target
+{
+    float2 e = i.e;
+    float dd = dot(e, e);
+    if (dd >= 1.0)
+        discard;
+    float r_px = i.info.x;
+    float2 seen = i.pos.xy - e * (0.8 * r_px);
+    float3 lens = 0.0;
+    [unroll] for (int k = 0; k < 4; ++k)
     {
-        float2 cell = home + float2(n % 3 - 1, n / 3 - 1);
-        uint2 ci = uint2(int2(cell) + 4096);
-        float2 h0 = hash2(ci);
-        float t = weather.z * rate * (0.7 + 0.6 * h0.y) + h0.x * 13.0;
-        float gen = floor(t);
-        float age = t - gen;
-        float2 h1 = hash2(ci + uint2((uint)gen * 7919u, 17u));
-        if (h1.x > cover)
-            continue;
-        float2 h2 = hash2(ci + uint2((uint)gen * 104729u, 29u));
-        float r = lerp(0.12, 0.3, h1.y * h1.y);
-        float2 d = q - (cell + 0.3 + 0.4 * h2 - run * (blow * age * 0.3));
-        // Blown drops stretch along their run.
-        float2 e = float2(dot(d, run) / (1.0 + 1.5 * blow), dot(d, float2(-run.y, run.x))) / r;
-        float dd = dot(e, e);
-        if (dd >= 1.0)
-            continue;
-        // Life: in fast, out slowly (evaporating or blown away).
-        float life = saturate(age / 0.08) * saturate((1.0 - age) / 0.4);
-        // The lens: what is behind, upside down and smaller, blurred (out
-        // of focus) by four taps round that point; a little darker towards
-        // its rim, a soft glint of the sky above in its top, and a soft
-        // edge (out of focus too).
-        float r_px = r * h / CELLS;
-        float2 seen = px - e * (0.8 * r_px);
-        float3 lens = 0.0;
-        [unroll] for (int k = 0; k < 4; ++k)
-        {
-            float a = (k + 0.5) * 0.5 * PI + h2.x;
-            float2 tap = clamp(seen + float2(cos(a), sin(a)) * (0.5 * r_px), float2(0.5, 0.5), base.zw - 0.5);
-            lens += tone(LOAD_HDR(int2(tap), 0), 1.0);
-        }
-        float rd = sqrt(dd);
-        lens *= 0.25 * lerp(1.0, 0.8, smoothstep(0.6, 1.0, rd));
-        lens += 0.06 * (1.0 - smoothstep(0.0, 0.45, length(e - float2(-0.3, -0.4))));
-        float edge = 1.0 - smoothstep(0.65, 1.0, rd);
-        return lerp(c, lens, life * edge * 0.85);
+        float a = (k + 0.5) * 0.5 * PI + i.info.y;
+        float2 tap = clamp(seen + float2(cos(a), sin(a)) * (0.5 * r_px), float2(0.5, 0.5), base.zw - 0.5);
+        lens += tone(LOAD_HDR(int2(tap), 0), 1.0);
     }
-    return c;
+    float rd = sqrt(dd);
+    lens *= 0.25 * lerp(1.0, 0.8, smoothstep(0.6, 1.0, rd));
+    lens += 0.06 * (1.0 - smoothstep(0.0, 0.45, length(e - float2(-0.3, -0.4))));
+    float edge = 1.0 - smoothstep(0.65, 1.0, rd);
+    return float4(lens, i.info.z * edge * 0.85);
 }
 
 // The reflections' change at pixel p: the half-resolution texels round it,
@@ -2297,8 +2367,6 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
         c += tone(float4(h.rgb, wet.y), ao);
     }
     c /= MSAA_SAMPLES;
-    [branch] if (weather.w > 0.5 && weather.y > 0.0)
-        c = visor_drops(pos.xy, c);
     c = linear_to_srgb(c);
     // Dither: triangular noise of +-1 step (two uniform numbers summed).
     // Uniform noise of +-half a step left values on a whole step clean and

@@ -15,12 +15,13 @@
 //! 6. on a wet track, screen-space reflections on the wet ground, per view
 //!    (`ps_ssr`, APE-110);
 //! 7. composite into the back buffer: AO, reflections, exposure and tone
-//!    mapping per sample, averaged (the MSAA resolve), drops on the visor,
-//!    sRGB encoded with dither; and the scene's luminance on a small grid,
+//!    mapping per sample, averaged (the MSAA resolve), sRGB encoded with
+//!    dither, then the drops on the visor over it, a quad each (worked out
+//!    on the CPU, `effects::visor_drops`); and the scene's luminance on a small grid,
 //!    read back a frame or two later for the auto exposure (`exposure.rs`);
 //! 8. the 2D overlay on top, and the frame is presented.
 
-use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MIRROR_SIZE, RAIN_BOX, rain_offset};
+use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
 use crate::particles::MAX_PARTICLES;
 use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
@@ -323,8 +324,9 @@ struct DrawConstants {
     surface: [f32; 4],
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
-// Root constants, a root CBV (2 DWORDs) and a descriptor table (1 DWORD).
-const _: () = assert!(ROOT_CONSTANT_COUNT + 3 <= 64, "root signatures hold at most 64 DWORDs");
+// Root constants, a root CBV (2 DWORDs), a descriptor table (1 DWORD) and
+// a root SRV (2 DWORDs).
+const _: () = assert!(ROOT_CONSTANT_COUNT + 5 <= 64, "root signatures hold at most 64 DWORDs");
 
 /// Per-frame constants; layout matches `cbuffer Frame` in the shaders.
 #[repr(C)]
@@ -351,10 +353,12 @@ struct EffectConstants {
     motion: [f32; 4],
     /// The rain's offset in its box [m], the box's side.
     rain_box: [f32; 4],
+    /// The visor's drops this frame (`visor_drops`): how many.
+    visor: [f32; 4],
 }
 
 impl EffectConstants {
-    fn new(e: &Effects, camera: Vec3) -> Self {
+    fn new(e: &Effects, camera: Vec3, visor_drops: u32) -> Self {
         let v = e.camera_velocity;
         let o = rain_offset(camera, e.time);
         let w = e.weather;
@@ -362,6 +366,7 @@ impl EffectConstants {
             weather: [w.wetness.clamp(0.0, 1.0), w.rain.clamp(0.0, 1.0), e.time.rem_euclid(1000.0) as f32, if e.visor { 1.0 } else { 0.0 }],
             motion: [v.x as f32, v.y as f32, v.z as f32, v.length() as f32],
             rain_box: [o[0], o[1], o[2], RAIN_BOX as f32],
+            visor: [visor_drops as f32, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -805,6 +810,12 @@ pub struct Renderer {
     mirrors: MirrorTargets,
     /// Per-frame upload buffers for the particles, sorted far to near.
     particle_buffers: Vec<ID3D12Resource>,
+    /// Drops on the visor, blended over the composited image.
+    visor_pso: ID3D12PipelineState,
+    /// Per-frame upload buffers for the visor's drops (root SRV t15), and
+    /// the CPU's copy as it works them out.
+    visor_buffers: Vec<ID3D12Resource>,
+    visor_drops: Vec<[f32; 4]>,
     ao_pso: ID3D12PipelineState,
     ao_depth_pso: ID3D12PipelineState,
     ao_depth_mip_pso: ID3D12PipelineState,
@@ -992,6 +1003,14 @@ impl Renderer {
                 &overlay_layout(),
                 Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
             )?;
+            // Into the back buffer's sRGB view: each drop blends with the
+            // image behind it in linear light, as the composite's lerp did.
+            let visor_pso = pso(
+                shader("vs_visor_drop")?,
+                shader("ps_visor_drop")?,
+                &[],
+                Pso { blend: Blend::Overlay, ..full(RTV_FORMAT, 1, DepthMode::None) },
+            )?;
 
             let (vertices, indices) = geometry();
             let vertex_buffer = upload_buffer(&device, as_bytes(&vertices))?;
@@ -1029,6 +1048,8 @@ impl Renderer {
             };
             let particle_bytes = vec![0u8; MAX_PARTICLES * size_of::<ParticleInstance>()];
             let particle_buffers = (0..FRAME_COUNT).map(|_| upload_buffer(&device, &particle_bytes)).collect::<Result<Vec<_>>>()?;
+            let visor_bytes = vec![0u8; MAX_VISOR_CELLS * size_of::<[f32; 4]>()];
+            let visor_buffers = (0..FRAME_COUNT).map(|_| upload_buffer(&device, &visor_bytes)).collect::<Result<Vec<_>>>()?;
 
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let fence_event = CreateEventW(None, false, false, None)?;
@@ -1166,6 +1187,9 @@ impl Renderer {
                 rain_pso,
                 mirrors,
                 particle_buffers,
+                visor_pso,
+                visor_buffers,
+                visor_drops: Vec::with_capacity(MAX_VISOR_CELLS),
                 ao_pso,
                 ao_depth_pso,
                 ao_depth_mip_pso,
@@ -2069,7 +2093,7 @@ impl Renderer {
     /// This frame slot's constants: the shadow cascades, the sun and sky,
     /// the surface detail (the ground map relative to the camera), the
     /// weather.
-    fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES], camera: Vec3, effects: &Effects) -> Result<()> {
+    fn write_frame_constants(&self, idx: usize, cascades: &[Cascade; CASCADES], camera: Vec3, effects: &Effects, visor_drops: u32) -> Result<()> {
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         let mut surfaces = self.surfaces;
         if let Some((origin, extent)) = self.ground_map {
@@ -2083,7 +2107,7 @@ impl Renderer {
             lighting: self.lighting,
             surfaces,
             atmosphere: self.atmosphere.at(camera, self.sky.clouds.offset),
-            effects: EffectConstants::new(effects, camera),
+            effects: EffectConstants::new(effects, camera, visor_drops),
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
@@ -2316,6 +2340,36 @@ impl Renderer {
         Ok(instances.len() as u32)
     }
 
+    /// Work out the drops on the visor (`effects::visor_drops`) into this
+    /// frame's upload buffer when the scene is seen through one in the
+    /// rain. Returns how many.
+    fn write_visor_drops(&mut self, idx: usize, scene: &Scene) -> Result<u32> {
+        let e = &scene.effects;
+        self.visor_drops.clear();
+        if e.visor {
+            let rain = f64::from(e.weather.rain.clamp(0.0, 1.0));
+            visor_drops(self.width, self.height, e.time, rain, e.camera_velocity.length(), &mut self.visor_drops);
+        }
+        if self.visor_drops.is_empty() {
+            return Ok(0);
+        }
+        let bytes = as_bytes(&self.visor_drops);
+        // SAFETY: the buffer holds MAX_VISOR_CELLS drops and `visor_drops`
+        // gives at most that many; the GPU finished with this frame slot's
+        // buffer (its fence was waited on before this call).
+        unsafe {
+            let buffer = &self.visor_buffers[idx];
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
+            if ptr.is_null() {
+                return Err(Error::new(HRESULT(-1), "Map returned null"));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            buffer.Unmap(0, None);
+        }
+        Ok(self.visor_drops.len() as u32)
+    }
+
     /// Write the overlay's rectangles and shaped quads, in the order they
     /// were added, into this frame's upload buffer as clip-space triangles.
     /// Returns the vertex count.
@@ -2424,8 +2478,9 @@ impl Renderer {
             self.collect_luminance(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
             let particle_count = self.write_particles(idx, scene)?;
+            let visor = self.write_visor_drops(idx, scene)?;
             let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun, self.shadow_size);
-            self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects)?;
+            self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects, visor)?;
             self.decals.sync(idx)?;
 
             let alloc = &self.allocators[idx];
@@ -2437,6 +2492,7 @@ impl Renderer {
             let frame_slot = self.frame_constants.GetGPUVirtualAddress() + idx as u64 * FRAME_CONSTANTS_STRIDE;
             list.SetGraphicsRootConstantBufferView(1, frame_slot);
             list.SetGraphicsRootDescriptorTable(2, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetGraphicsRootShaderResourceView(3, self.visor_buffers[idx].GetGPUVirtualAddress());
             let timestamp = |k: u32| {
                 if let Some(t) = &self.timer {
                     list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, idx as u32 * TIMESTAMPS + k);
@@ -2862,6 +2918,13 @@ impl Renderer {
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);
+            // The drops on the visor over it, a quad each.
+            if visor > 0 {
+                let rtv = self.rtv(idx);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.SetPipelineState(&self.visor_pso);
+                list.DrawInstanced(6, visor, 0, 0);
+            }
             // The scene's luminance for the auto exposure, copied out for
             // the CPU to read when this slot comes round again.
             if let Some(m) = &mut self.metering {
@@ -3264,6 +3327,12 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        // The visor's drops this frame (t15).
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: SRV_COUNT, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        },
     ];
     // Bilinear depth comparison (2x2 PCF per tap); lit where the
     // receiver's reverse-Z depth is at least the stored one.
@@ -3324,7 +3393,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D1
 }
 
 /// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 27] = [
+const ENTRY_POINTS: [(&CStr, &CStr); 29] = [
     (c"vs_main", c"vs_5_1"),
     (c"vs_colored", c"vs_5_1"),
     (c"vs_shadow", c"vs_5_1"),
@@ -3337,6 +3406,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 27] = [
     (c"vs_leaves_shadow", c"vs_5_1"),
     (c"ps_leaves", c"ps_5_1"),
     (c"ps_leaves_shadow", c"ps_5_1"),
+    (c"vs_visor_drop", c"vs_5_1"),
     (c"ps_lit", c"ps_5_1"),
     (c"ps_ground", c"ps_5_1"),
     (c"ps_fence", c"ps_5_1"),
@@ -3352,6 +3422,7 @@ const ENTRY_POINTS: [(&CStr, &CStr); 27] = [
     (c"ps_luminance", c"ps_5_1"),
     (c"ps_composite", c"ps_5_1"),
     (c"ps_overlay", c"ps_5_1"),
+    (c"ps_visor_drop", c"ps_5_1"),
 ];
 
 /// Compile `entries` at once, a thread each: the compiler parses the whole

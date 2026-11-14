@@ -60,6 +60,77 @@ pub fn rain_offset(camera: Vec3, time: f64) -> [f32; 3] {
     [o.x, o.y, o.z].map(|v| v.rem_euclid(RAIN_BOX) as f32)
 }
 
+/// Screen cells per window height on the visor, each holding a drop now
+/// and then (`visor_drops`).
+pub const VISOR_CELLS: f64 = 18.0;
+/// Most visor cells a frame looks at (and so most drops: its buffer's
+/// size): enough for a window 11 times as wide as it is tall.
+pub const MAX_VISOR_CELLS: usize = 4096;
+
+/// The drops on the visor now, each drawn as a quad round it over the
+/// composited image (`vs_visor_drop`): screen cells of 1/[`VISOR_CELLS`]
+/// of the window's height each hold a drop now and then, coming and going
+/// by the cell's own clock; more in heavier `rain` (0 .. 1). Standing
+/// still they sit for seconds; at `speed` [m/s] the air blows them across
+/// the visor and they come and go quickly. Worked out once per frame here:
+/// the composite used to look for them at every pixel, in the nine cells
+/// round it, hashing each two or three times, which with the lens code
+/// alongside cost 0.26 ms a frame on triple screens (APE-121).
+///
+/// `out` gets the drops of the window's cells and those one cell beyond
+/// its edges (they reach in): each its centre [cells from the window's
+/// top left] (before the air blows it), radius [cells] and age (0 .. 1 of
+/// its life). Returns how many cells were looked at: none without rain or
+/// when the window has more than [`MAX_VISOR_CELLS`].
+pub fn visor_drops(width: u32, height: u32, time: f64, rain: f64, speed: f64, out: &mut Vec<[f32; 4]>) -> usize {
+    out.clear();
+    if rain <= 0.0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let columns = (f64::from(width) / f64::from(height) * VISOR_CELLS).ceil() as i32 + 2;
+    let rows = VISOR_CELLS as i32 + 2;
+    if (columns * rows) as usize > MAX_VISOR_CELLS {
+        return 0;
+    }
+    let blow = (speed / 30.0).clamp(0.0, 1.0);
+    let rate = 0.25 + (2.5 - 0.25) * blow;
+    let cover = (rain * 1.4).clamp(0.0, 1.0) * (0.55 + (0.3 - 0.55) * blow);
+    // The shaders' clock: seconds modulo 1000, in single precision.
+    let t0 = f64::from(time.rem_euclid(1000.0) as f32);
+    for y in -1..rows - 1 {
+        for x in -1..columns - 1 {
+            let c = [(x + 4096) as u32, (y + 4096) as u32];
+            let h0 = hash2(c);
+            let t = t0 * rate * (0.7 + 0.6 * h0[1]) + h0[0] * 13.0;
+            let generation = t.floor();
+            let g = generation as u32;
+            let h1 = hash2([c[0].wrapping_add(g.wrapping_mul(7919)), c[1].wrapping_add(17)]);
+            if h1[0] > cover {
+                continue;
+            }
+            let h2 = hash2([c[0].wrapping_add(g.wrapping_mul(104_729)), c[1].wrapping_add(29)]);
+            let r = 0.12 + (0.3 - 0.12) * h1[1] * h1[1];
+            let centre = [f64::from(x) + 0.3 + 0.4 * h2[0], f64::from(y) + 0.3 + 0.4 * h2[1]];
+            out.push([centre[0] as f32, centre[1] as f32, r as f32, (t - generation) as f32]);
+        }
+    }
+    (columns * rows) as usize
+}
+
+/// The shaders' PCG hash (`pcg`).
+fn pcg(v: u32) -> u32 {
+    let state = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+    (word >> 22) ^ word
+}
+
+/// The shaders' `hash2`: two uniform numbers in 0 .. 1 for `p`.
+fn hash2(p: [u32; 2]) -> [f64; 2] {
+    let a = pcg(p[0].wrapping_add(pcg(p[1])));
+    let b = pcg(a ^ 0x9e37_79b9);
+    [f64::from(a >> 8) / 16_777_216.0, f64::from(b >> 8) / 16_777_216.0]
+}
+
 /// Rear-view mirror images drawn at most.
 pub const MAX_MIRRORS: usize = 3;
 /// Each mirror's image [px]: a little above what the glass covers on a
@@ -279,6 +350,41 @@ mod tests {
             let mean = (0..2000).map(|k| spoke_coverage(TAU * f64::from(k) / 2000.0, r, n, hw, swept)).sum::<f64>() / 2000.0;
             assert!((mean - share).abs() < 2e-3, "{swept}: {mean} vs {share}");
             assert_eq!(spoke_coverage(0.2, r, n, hw, swept), spoke_coverage(0.2, r, n, hw, -swept));
+        }
+    }
+
+    /// The visor's drops: about the share of the cells (the window's and
+    /// one all round) the rain covers hold one (fewer as the air blows
+    /// them off), each in its cell's middle, in range; standing still they
+    /// sit, at speed most come and go within half a second. No rain, or
+    /// too wide a window, no drops.
+    #[test]
+    fn visor_drops_cover_the_cells_and_blow_away_at_speed() {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        assert_eq!(visor_drops(5760, 1080, 12.0, 0.0, 40.0, &mut a), 0);
+        assert!(a.is_empty());
+        assert_eq!(visor_drops(12000, 1000, 12.0, 0.7, 40.0, &mut a), 0, "more cells than the buffer holds");
+        assert!(a.is_empty());
+        for (speed, cover) in [(0.0, 0.98 * 0.55), (40.0, 0.98 * 0.3)] {
+            let cells = visor_drops(5760, 1080, 123.4, 0.7, speed, &mut a);
+            assert_eq!(cells, 98 * 20);
+            let share = a.len() as f64 / cells as f64;
+            assert!((share - cover).abs() < 0.05, "{speed} m/s: {share:.3} of the cells vs {cover:.3}");
+            for d in &a {
+                let (fx, fy) = (d[0] - d[0].floor(), d[1] - d[1].floor());
+                assert!((0.3..0.7).contains(&fx) && (0.3..0.7).contains(&fy), "{d:?}");
+                assert!((-1.0..97.0).contains(&d[0]) && (-1.0..19.0).contains(&d[1]), "{d:?}");
+                assert!((0.12..=0.3).contains(&d[2]) && (0.0..1.0).contains(&d[3]), "{d:?}");
+            }
+            // Half a second on: the share of the drops still there.
+            visor_drops(5760, 1080, 123.9, 0.7, speed, &mut b);
+            let kept = a.iter().filter(|p| b.iter().any(|q| q[..3] == p[..3])).count() as f64 / a.len() as f64;
+            if speed == 0.0 {
+                assert!(kept > 0.8, "standing still only {kept:.2} stayed");
+            } else {
+                assert!(kept < 0.5, "at speed {kept:.2} stayed");
+            }
         }
     }
 
