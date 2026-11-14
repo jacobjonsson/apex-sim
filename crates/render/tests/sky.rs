@@ -131,7 +131,7 @@ fn the_shaders_draw_the_cpus_sky_clouds_and_haze() {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
     };
-    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: false };
+    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: false, ..RenderOptions::default() };
     let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),

@@ -31,7 +31,8 @@ pub fn sun_direction() -> Vec3 {
     SUN.try_normalize().unwrap_or(Vec3::Z)
 }
 
-/// Shadow map size per cascade [texels].
+/// Shadow map size per cascade by default [texels] (the quality presets
+/// can lower it: `RenderOptions::shadow_map_size`).
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 
 /// Half widths of the cascades [m]: the car with its shadow (the sun is
@@ -95,9 +96,16 @@ impl Cascade {
     }
 
     /// The cascades for a frame: fitted around `focus`, seen from `camera`,
-    /// for the sun along unit `sun`.
-    pub fn fit(focus: Vec3, camera: Vec3, sun: Vec3) -> [Self; CASCADES] {
-        std::array::from_fn(|k| Self::new(focus, CASCADE_RADII[k], CASCADE_HALF_DEPTHS[k], camera, SHADOW_MAP_SIZE, sun))
+    /// for the sun along unit `sun`, in a map `size` texels square.
+    pub fn fit(focus: Vec3, camera: Vec3, sun: Vec3, size: u32) -> [Self; CASCADES] {
+        std::array::from_fn(|k| Self::new(focus, CASCADE_RADII[k], CASCADE_HALF_DEPTHS[k], camera, size, sun))
+    }
+
+    /// Whether a caster of `radius` [m] is worth drawing into this cascade:
+    /// one under half a texel across leaves no shadow the filter could
+    /// show (a wishbone in the 0.39 m texels of the circuit cascade).
+    pub fn resolves(&self, radius: f64) -> bool {
+        2.0 * radius >= 0.5 * self.texel
     }
 
     /// Whether a sphere (world centre, radius) can throw a shadow into this
@@ -222,11 +230,18 @@ mod tests {
         assert!(c.may_cast(sun_direction() * 20.0, 0.1));
         assert!(!c.may_cast(Vec3::new(10.0, 0.0, 0.0), 1.0));
         assert!(c.may_cast(Vec3::new(10.0, 0.0, 0.0), 8.0));
-        let fit = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction());
+        let fit = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction(), SHADOW_MAP_SIZE);
         assert!(fit[1].may_cast(Vec3::new(10.0, 0.0, 0.0), 1.0), "the wider cascade takes it");
         // A building 300 m away: only the circuit's cascade.
         assert!(!fit[1].may_cast(Vec3::new(300.0, 0.0, 5.0), 10.0) && fit[2].may_cast(Vec3::new(300.0, 0.0, 5.0), 10.0));
         assert!((fit[2].texel - 800.0 / 2048.0).abs() < 1e-12);
+        // A ball joint shadows the car's own cascade, not the circuit's
+        // 0.39 m texels; a wheel shadows both.
+        assert!(fit[0].resolves(0.02) && fit[1].resolves(0.02) && !fit[2].resolves(0.02));
+        assert!(fit[2].resolves(0.3));
+        // Half the map size, twice the texel.
+        let half = Cascade::fit(Vec3::ZERO, Vec3::ZERO, sun_direction(), 1024);
+        assert!((half[2].texel - 2.0 * fit[2].texel).abs() < 1e-12);
     }
 
     #[test]

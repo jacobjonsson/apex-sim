@@ -7,7 +7,7 @@
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -18,6 +18,8 @@ pub type Result<T> = windows::core::Result<T>;
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 static KEYS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Largest window side [px] (Direct3D 12's largest texture).
+const MAX_WINDOW: i32 = 16384;
 
 /// Virtual-key codes for the keys the sim uses.
 pub mod keys {
@@ -37,6 +39,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let packed = lparam.0 as u32;
             if let Ok(mut r) = RESIZE.lock() {
                 *r = Some((packed & 0xFFFF, packed >> 16));
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            // Windows caps a window at the desktop's size; a triple-screen
+            // benchmark (`drive bench`, 5760x1080) on one smaller monitor
+            // needs it bigger, running off the screen's edge.
+            let info = lparam.0 as *mut MINMAXINFO;
+            if !info.is_null() {
+                // SAFETY: for this message lParam points at the system's
+                // MINMAXINFO, valid for the duration of the call.
+                unsafe { (*info).ptMaxTrackSize = POINT { x: MAX_WINDOW, y: MAX_WINDOW } };
             }
             LRESULT(0)
         }
@@ -84,8 +98,14 @@ impl Window {
                 lpszClassName: class,
                 ..Default::default()
             };
+            // A window this process made before (`drive bench` runs one per
+            // preset; GPU tests run side by side) registered the class
+            // already: it serves again.
             if RegisterClassExW(&wc) == 0 {
-                return Err(windows::core::Error::from_thread());
+                let e = windows::core::Error::from_thread();
+                if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                    return Err(e);
+                }
             }
             let mut rect = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
             AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;

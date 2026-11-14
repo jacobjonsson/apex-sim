@@ -42,6 +42,9 @@ We track the project in Linear, team **APE**
   Test with tools that touch no devices:
   - `cargo run --release -p apex-drive -- preview [SECONDS]`: renderer
     check, a robot drives
+  - `cargo run --release -p apex-drive -- bench [SECONDS]`: the preview
+    on triple screens (5760x1080) with a 24-car field, once per quality
+    preset; GPU per pass against the budget, `out/drive/bench.csv`
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
     (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session

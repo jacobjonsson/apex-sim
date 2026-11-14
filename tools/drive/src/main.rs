@@ -8,7 +8,18 @@
 //!   drive [options]            drive
 //!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
 //!                              prints input-to-force (simulated wheel) and
-//!                              input-to-photon latency against the targets
+//!                              input-to-photon latency against the targets,
+//!                              and the GPU's time per pass against its
+//!                              budget (half a 240 Hz frame at the 99th
+//!                              percentile, see quality.rs): over it, the
+//!                              run fails (exit code 1)
+//!   drive bench [SECONDS]      the preview (default 20 s) on triple
+//!                              screens (5760x1080 unless --size) with a
+//!                              24-car field (unless --field), once per
+//!                              quality preset, low to high: a table of
+//!                              fps, GPU per pass, draws and the budget,
+//!                              also in out/drive/bench.csv; fails if any
+//!                              preset is over budget
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
@@ -34,6 +45,10 @@
 //!          --gain F      override ffb_gain from the config
 //!          --triple      triple-screen projection (geometry from
 //!                        [display.triple_screen] in the config, or defaults)
+//!          --quality Q   low, medium or high (default; [display]
+//!                        quality): the renderer's costlier settings
+//!                        together (see quality.rs); replaces the config's
+//!                        own msaa_samples, shadows and ambient_occlusion
 //!          --msaa N      MSAA samples (1 = off), overrides [display]
 //!          --no-hud      hide the HUD
 //!          --no-shadows  no sun shadows, overrides [display]
@@ -75,6 +90,13 @@
 //!                        car from behind and above just after each of the
 //!                        session's hardest slides (up to 6, with their
 //!                        skid marks in front of the camera)
+//!          --field N     preview/bench: N cars on the track, the robot and
+//!                        N - 1 copies of its car round it, two abreast in
+//!                        rows 12 m apart ahead and behind (rendering
+//!                        only, see field.rs); default 1
+//!          --gpu-budget MS   preview/bench: the GPU's budget per frame at
+//!                        the 99th percentile [ms] (default 2.083: half a
+//!                        240 Hz frame); each pass gets its share
 //!          --test-scene  the procedural mesh primitives on a plinth left
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
@@ -116,9 +138,11 @@
 //! this, never the preview, lap or replay modes.
 //!
 //! Display settings live in `[display]` in config/controls.toml (all
-//! optional): `msaa_samples` (4), `hud` (true), `shadows` (true: sun
+//! optional): `quality` ("high": also "medium", "low"; see quality.rs),
+//! and over the preset `msaa_samples` (high: 4), `shadows` (true: sun
 //! shadows from a shadow map fitted around the car), `ambient_occlusion`
-//! (true: screen-space contact darkening), and `[display.triple_screen]`
+//! (high: true; screen-space contact darkening); `hud` (true), and
+//! `[display.triple_screen]`
 //! with `enabled` (false), `screen_width_mm` (lit width of one screen),
 //! `bezel_mm` (gap between neighbouring lit areas), `distance_mm` (eye to
 //! the centre screen), `side_angle_deg` (side screens turned in from flat)
@@ -200,6 +224,10 @@ mod car_model;
 mod cockpit;
 #[cfg(windows)]
 mod effects;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod field;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod quality;
 #[cfg(windows)]
 mod scene;
 #[cfg(windows)]
@@ -227,7 +255,9 @@ mod app {
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
-    use crate::car_model::{CarMeshes, CarModel};
+    use crate::car_model::{CarMeshes, CarModel, Lod};
+    use crate::field;
+    use crate::quality::{Budget, Check, Preset, Quality};
     use crate::cockpit::CockpitMeshes;
     use crate::effects::WheelEffects;
     use crate::scene::{self, CarShape, Snapshot};
@@ -238,7 +268,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{Effects, Overlay, RenderOptions, Renderer, Scene, TripleScreen, Weather, encode_png};
+    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, Scene, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -390,13 +420,21 @@ mod app {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields, default)]
     struct DisplayConfig {
-        /// MSAA samples per pixel; 1 = off. The GPU's best at or below.
-        msaa_samples: u32,
+        /// The preset the renderer's costlier settings come from.
+        quality: Quality,
+        /// Over the preset: MSAA samples per pixel; 1 = off. The GPU's best
+        /// at or below.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        msaa_samples: Option<u32>,
         hud: bool,
-        /// Sun shadows (the car on the track, and on itself).
-        shadows: bool,
-        /// Screen-space ambient occlusion (contact darkening).
-        ambient_occlusion: bool,
+        /// Over the preset: sun shadows (the car on the track, and on
+        /// itself).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shadows: Option<bool>,
+        /// Over the preset: screen-space ambient occlusion (contact
+        /// darkening).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ambient_occlusion: Option<bool>,
         /// Exposure follows the light (low sun, cloud shadows); off: fixed.
         auto_exposure: bool,
         triple_screen: TripleScreenConfig,
@@ -406,13 +444,44 @@ mod app {
     impl Default for DisplayConfig {
         fn default() -> Self {
             Self {
-                msaa_samples: 4,
+                quality: Quality::default(),
+                msaa_samples: None,
                 hud: true,
-                shadows: true,
-                ambient_occlusion: true,
+                shadows: None,
+                ambient_occlusion: None,
                 auto_exposure: true,
                 triple_screen: TripleScreenConfig::default(),
                 sky: SkyConfig::default(),
+            }
+        }
+    }
+
+    impl DisplayConfig {
+        /// The quality preset with what `[display]` sets itself over it.
+        fn preset(&self) -> Preset {
+            let mut p = self.quality.preset();
+            if let Some(m) = self.msaa_samples {
+                p.msaa_samples = m.max(1);
+            }
+            if let Some(on) = self.shadows {
+                p.shadows = on;
+            }
+            if let Some(on) = self.ambient_occlusion {
+                p.ambient_occlusion = on;
+            }
+            p
+        }
+
+        fn render_options(&self) -> RenderOptions {
+            let p = self.preset();
+            RenderOptions {
+                msaa_samples: p.msaa_samples,
+                shadows: p.shadows,
+                ambient_occlusion: p.ambient_occlusion,
+                auto_exposure: self.auto_exposure,
+                shadow_map_size: p.shadow_map_size,
+                anisotropy: p.anisotropy,
+                detail_distance: p.scenery_detail,
             }
         }
     }
@@ -597,6 +666,7 @@ mod app {
         /// Sound is set up with the window (render loop), so it rides here.
         sound: sound::SoundArgs,
         triple: bool,
+        quality: Option<Quality>,
         msaa: Option<u32>,
         no_hud: bool,
         no_shadows: bool,
@@ -614,6 +684,10 @@ mod app {
         shots: Option<PathBuf>,
         /// Mesh primitives by the start line (`test_scene.rs`).
         test_scene: bool,
+        /// Cars on the track, the robot's included (`field.rs`).
+        field: Option<usize>,
+        /// The GPU's budget per frame [ms] instead of the default.
+        gpu_budget: Option<f64>,
     }
 
     /// A preview screenshot: when, where to, and from which camera.
@@ -721,8 +795,20 @@ mod app {
         fn apply(&self, mut d: DisplayConfig) -> DisplayConfig {
             d.triple_screen.enabled |= self.triple;
             d.hud &= !self.no_hud;
-            d.shadows &= !self.no_shadows;
-            d.ambient_occlusion &= !self.no_ao;
+            // A preset on the command line replaces the config's, and the
+            // config's own settings over it; flags then go over that.
+            if let Some(q) = self.quality {
+                d.quality = q;
+                d.msaa_samples = None;
+                d.shadows = None;
+                d.ambient_occlusion = None;
+            }
+            if self.no_shadows {
+                d.shadows = Some(false);
+            }
+            if self.no_ao {
+                d.ambient_occlusion = Some(false);
+            }
             d.auto_exposure &= !self.no_auto_exposure;
             if let Some(date) = &self.date {
                 d.sky.date = date.clone();
@@ -750,7 +836,7 @@ mod app {
                 d.sky.rain = r;
             }
             if let Some(m) = self.msaa {
-                d.msaa_samples = m;
+                d.msaa_samples = Some(m);
             }
             d
         }
@@ -834,7 +920,7 @@ mod app {
 
     pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (command, rest) = match args.first().map(String::as_str) {
-            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
+            Some(c @ ("calibrate" | "calibrate-buttons" | "calibrate-shifter" | "preview" | "bench" | "lap" | "replay" | "audio")) => (Some(c), &args[1..]),
             // Lists the track library and returns: no devices, no FFB.
             Some("tracks") => return list_tracks(Path::new("data")),
             // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
@@ -891,6 +977,21 @@ mod app {
                     display.sound.volume = v;
                 }
                 "--msaa" => display.msaa = Some(it.next().ok_or("--msaa needs a sample count")?.parse()?),
+                "--quality" => display.quality = Some(Quality::parse(it.next().ok_or("--quality needs low, medium or high")?)?),
+                "--field" => {
+                    let n = it.next().ok_or("--field needs a number of cars")?.parse::<usize>()?;
+                    if !(1..=60).contains(&n) {
+                        return Err(format!("--field {n}: expected 1 .. 60 cars").into());
+                    }
+                    display.field = Some(n);
+                }
+                "--gpu-budget" => {
+                    let ms = it.next().ok_or("--gpu-budget needs milliseconds")?.parse::<f64>()?;
+                    if !(ms > 0.0 && ms.is_finite()) {
+                        return Err(format!("--gpu-budget {ms}: expected a positive time in ms").into());
+                    }
+                    display.gpu_budget = Some(ms);
+                }
                 "--shots" => display.shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
                 "--test-scene" => display.test_scene = true,
                 "--size" => {
@@ -942,7 +1043,11 @@ mod app {
             Some("calibrate") => calibrate(rest),
             Some("calibrate-buttons") => calibrate_buttons(),
             Some("calibrate-shifter") => calibrate_shifter(&venue()?),
-            Some("preview") => preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay"), Robot { centreline, pace }),
+            Some("preview") => {
+                let (_, checks) = preview(&venue()?, number(10.0)?, &display, stream_port, &record_to("preview.replay"), Robot { centreline, pace })?;
+                budget_verdict(&checks)
+            }
+            Some("bench") => bench(&venue()?, number(20.0)?, &display, &record_to("bench.replay"), Robot { centreline, pace }),
             Some("lap") => headless_laps(&venue()?, number(2.0)? as usize, Robot { centreline, pace }, &record_to("lap.replay")),
             Some("replay") => {
                 let file = positional.first().ok_or("drive replay needs a file, e.g. out/drive/session.replay")?;
@@ -1779,7 +1884,9 @@ mod app {
     /// Renderer check with no devices and no force feedback: a robot drives
     /// (round the track, or in circles on the proving ground) and the window
     /// closes after `seconds`. The second half is seen from the chase camera.
-    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<()> {
+    /// The preview: what it measured and the GPU against its budget (empty
+    /// without GPU timestamps).
+    fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         // The FFB meter shows what the configured wheel would get (nothing
         // is sent to any device).
@@ -1978,7 +2085,104 @@ mod app {
         report.photon.print();
         let mut rows = ffb_measured(&ffb_latency);
         rows.extend(report.photon.measured());
-        write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)
+        write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)?;
+        let budget = display.gpu_budget.map_or_else(Budget::default, |frame_ms| Budget { frame_ms });
+        let checks = match &report.gpu {
+            Some(g) => budget.check(g.frame_p99_ms, [g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms]),
+            None => Vec::new(),
+        };
+        if checks.is_empty() {
+            println!("gpu budget: not checked (no GPU timestamps)");
+        } else {
+            println!("gpu budget ({:.3} ms per frame at p99, half a {:.0} Hz frame; passes their share on the mean):", budget.frame_ms, crate::quality::TARGET_HZ);
+            for c in &checks {
+                println!("{}", c.line());
+            }
+            write_budget_csv(Path::new(PREVIEW_GPU_PATH), &checks)?;
+        }
+        Ok((report, checks))
+    }
+
+    /// Where the preview writes its GPU budget lines, and the bench its
+    /// table.
+    const PREVIEW_GPU_PATH: &str = "out/drive/preview_gpu.csv";
+    const BENCH_PATH: &str = "out/drive/bench.csv";
+    /// The bench's window (three 1920x1080 screens side by side) and field.
+    const BENCH_SIZE: (u32, u32) = (5760, 1080);
+    const BENCH_FIELD: usize = 24;
+
+    fn write_budget_csv(path: &Path, checks: &[Check]) -> AnyResult<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut w = BufWriter::new(File::create(path)?);
+        writeln!(w, "check,statistic,measured_ms,budget_ms,verdict")?;
+        for c in checks {
+            writeln!(w, "{},{},{:.4},{:.4},{}", c.name, c.statistic, c.measured, c.limit, if c.pass() { "PASS" } else { "FAIL" })?;
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    /// An error naming every check over budget: a run that does not hold
+    /// the rig's frame rate fails, loudly.
+    fn budget_verdict(checks: &[Check]) -> AnyResult<()> {
+        let over: Vec<String> = checks.iter().filter(|c| !c.pass()).map(|c| format!("{} {:.3} > {:.3} ms", c.name, c.measured, c.limit)).collect();
+        if over.is_empty() { Ok(()) } else { Err(format!("GPU over budget: {}", over.join(", ")).into()) }
+    }
+
+    /// The preview on triple screens with a full field, once per quality
+    /// preset, low to high, and a table of what each measured.
+    fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot) -> AnyResult<()> {
+        if venue.track.is_none() {
+            return Err("drive bench needs a track (the field drives on it)".into());
+        }
+        let mut runs = Vec::new();
+        for quality in Quality::ALL {
+            let args = DisplayArgs {
+                quality: Some(quality),
+                triple: true,
+                size: Some(display.size.unwrap_or(BENCH_SIZE)),
+                field: Some(display.field.unwrap_or(BENCH_FIELD)),
+                shots: None,
+                sound: sound::SoundArgs { enabled: false, ..display.sound },
+                ..display.clone()
+            };
+            println!("\n=== bench: {} quality ===", quality.name());
+            let (report, checks) = preview(venue, seconds, &args, None, record, robot)?;
+            runs.push((quality, report, checks));
+        }
+        let (w, h) = runs[0].1.size;
+        println!("\nbench: {}, triple screens {w}x{h}, {} cars, {seconds:.0} s per preset (GPU ms per frame, mean unless marked):", venue.track_id.as_deref().unwrap_or("track"), runs[0].1.field);
+        println!("  quality  fps   frame  p99    max   shadows mirrors scene  effects AO     post   draws  M tris  cpu p99  budget");
+        let mut csv = String::from("quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,mirrors_ms,scene_ms,effects_ms,ao_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget
+");
+        let mut failed = Vec::new();
+        for (quality, r, checks) in &runs {
+            let verdict = if checks.is_empty() {
+                "n/a"
+            } else if checks.iter().all(Check::pass) {
+                "PASS"
+            } else {
+                failed.push(quality.name());
+                "FAIL"
+            };
+            let g = r.gpu.unwrap_or(GpuTimes { frames: 0, frame_ms: 0.0, frame_p50_ms: 0.0, frame_p99_ms: 0.0, frame_max_ms: 0.0, shadow_ms: 0.0, mirror_ms: 0.0, scene_ms: 0.0, effects_ms: 0.0, ao_ms: 0.0, post_ms: 0.0 });
+            let d = r.draws;
+            println!(
+                "  {:<7} {:>4.0}  {:.3}  {:.3}  {:.3}  {:.3}   {:.3}   {:.3}  {:.3}   {:.3}  {:.3}  {:>5.0}  {:>6.2}  {:.2}     {verdict}",
+                quality.name(), r.fps, g.frame_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, d.draws, d.triangles / 1e6, r.cpu_ms.1
+            );
+            csv += &format!(
+                "{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
+                quality.name(), r.size.0, r.size.1, r.field, r.fps, g.frame_ms, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms,
+                d.draws, d.shadow_draws, d.triangles, r.cpu_ms.0, r.cpu_ms.1, r.field_lods[0], r.field_lods[1], r.field_lods[2]
+            );
+        }
+        fs::create_dir_all("out/drive")?;
+        fs::write(BENCH_PATH, csv)?;
+        println!("bench table: {BENCH_PATH}");
+        if failed.is_empty() { Ok(()) } else { Err(format!("GPU over budget at {} quality", failed.join(", ")).into()) }
     }
 
     /// A config for the render loop when no wheel is driven (preview,
@@ -2322,6 +2526,18 @@ mod app {
     struct RenderReport {
         fps: f64,
         photon: PhotonMeter,
+        /// GPU time per frame and per pass (None without timestamps).
+        gpu: Option<GpuTimes>,
+        draws: DrawStats,
+        /// The render thread's time per frame, from the swapchain's go to
+        /// the frame submitted [ms]: median, 99th percentile.
+        cpu_ms: (f64, f64),
+        /// Cars on the track, the driven one's included, and the others
+        /// drawn per frame at each level of detail (mean): full, mid, far.
+        field: usize,
+        field_lods: [f64; 3],
+        /// The window's size [px].
+        size: (u32, u32),
     }
 
     /// Input to photon, measured on the render thread: each frame carries
@@ -2443,12 +2659,8 @@ mod app {
         let mut window = Window::new("apex-sim", ww, wh)?;
         window.set_fullscreen_spans_all_monitors(triple.is_some() && display.triple_screen.span_all_monitors);
         let (w, h) = window.client_size();
-        let options = RenderOptions {
-            msaa_samples: display.msaa_samples.max(1),
-            shadows: display.shadows,
-            ambient_occlusion: display.ambient_occlusion,
-            auto_exposure: display.auto_exposure,
-        };
+        let options = display.render_options();
+        let preset = display.preset();
         let mut renderer = Renderer::new(window.hwnd(), w, h, &options)?;
         let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
         let (sky, from) = display.sky.settings(&place)?;
@@ -2472,11 +2684,15 @@ mod app {
         // Sound lives as long as the window; dropping it stops the stream.
         let audio = sound::start_output(Arc::clone(&shared.sound), args.sound);
         println!(
-            "display: MSAA {}x, HUD {}, shadows {}, AO {}, auto exposure {}, {}",
+            "display: {} quality: MSAA {}x, shadows {}, AO {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
+            display.quality.name(),
             renderer.msaa_samples(),
-            if display.hud { "on" } else { "off" },
-            if renderer.shadows() { "on" } else { "off" },
+            if renderer.shadows() { format!("on ({} texels)", renderer.shadow_map_size()) } else { "off".into() },
             if renderer.ambient_occlusion() { "on" } else { "off" },
+            options.anisotropy,
+            options.detail_distance,
+            preset.car_detail,
+            if display.hud { "on" } else { "off" },
             if renderer.auto_exposure().is_some() { "on" } else { "off" },
             match &triple {
                 Some(t) => format!(
@@ -2559,6 +2775,21 @@ mod app {
         let car = CarMeshes::new(&mut renderer, model)?;
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
         let mut meshes = Vec::new();
+        // The field round the robot (preview and bench, on a track).
+        let field_cars = match (&venue.track, args.field) {
+            (Some(_), Some(n)) => n,
+            (None, Some(n)) if n > 1 => {
+                println!("field: only on a track; the proving ground has the one car");
+                1
+            }
+            _ => 1,
+        };
+        if field_cars > 1 {
+            println!("field: {field_cars} cars, two abreast in rows {:.0} m apart ahead of and behind the robot (drawn only)", field::ROW_GAP);
+        }
+        let (mut ghosts, mut field_hint) = (Vec::new(), None);
+        let mut lod_counts = [0u64; 3];
+        let mut cpu_ms: Vec<f32> = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
         let mut chase = false;
         let start = Instant::now();
@@ -2616,6 +2847,7 @@ mod app {
                 profile_scope!("wait for swapchain");
                 renderer.wait_for_frame();
             }
+            let cpu_start = Instant::now();
             if let Some(Ok(((ground, rubber), took))) = track_maps.as_ref().map(|rx: &std::sync::mpsc::Receiver<_>| rx.try_recv()) {
                 if let Some(map) = &ground {
                     renderer.set_ground_map(map)?;
@@ -2690,6 +2922,21 @@ mod app {
                 meshes.truncate(cockpit_from);
                 cockpit.instances(&Snapshot { steering_wheel_angle: angle, ..snap }, &mut meshes);
             }
+            // The other cars, each at the level of detail its distance from
+            // this frame's camera calls for (the view's pixels per radian:
+            // the centre screen's on triple screens).
+            if let (Some(track), true) = (&venue.track, field_cars > 1) {
+                field::place(track, &snap, field_cars, &mut field_hint, &mut ghosts);
+                let pixels_per_radian = match &screens {
+                    Some(s) => 0.5 * f64::from(h) * s[1].eye_distance() / s[1].half_height,
+                    None => 0.5 * f64::from(h) / (0.5 * camera.vertical_fov).tan(),
+                };
+                for g in &ghosts {
+                    let lod = Lod::pick((g.position - camera.position).length(), pixels_per_radian, preset.car_detail);
+                    lod_counts[lod as usize] += 1;
+                    car.instances_at(g, shutter, lod, false, &mut meshes);
+                }
+            }
             // The view: through the visor in the cockpit, riding with the car
             // unless a fixed camera took over.
             let view = pending_shot.map(|s| s.view);
@@ -2714,6 +2961,9 @@ mod app {
                     mirrors: &mirrors,
                 },
             })?;
+            if cpu_ms.len() < 1 << 20 {
+                cpu_ms.push((cpu_start.elapsed().as_secs_f64() * 1e3) as f32);
+            }
             // A screenshot frame is copied, not shown (APE-95): no photon.
             if pending_shot.is_none() {
                 photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
@@ -2753,10 +3003,34 @@ mod app {
             }
         }
         sound::print_stats(audio.as_ref());
-        if let Some(g) = renderer.gpu_times() {
+        let gpu = renderer.gpu_times();
+        if let Some(g) = gpu {
             println!(
-                "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps)",
-                g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, g.frames
+                "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, AO {:.3}, post {:.3} ms (mean of {} frames, timestamps); frame p50 {:.3}, p99 {:.3}, max {:.3} ms",
+                g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.ao_ms, g.post_ms, g.frames, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms
+            );
+        }
+        let draws = renderer.draw_stats();
+        println!(
+            "draws: {:.0} per frame ({:.0} into the shadow map), {:.2} M triangles ({:.2} M shadow)",
+            draws.draws,
+            draws.shadow_draws,
+            draws.triangles / 1e6,
+            draws.shadow_triangles / 1e6
+        );
+        cpu_ms.sort_by(f32::total_cmp);
+        let pct = |q: f64| cpu_ms.get(((cpu_ms.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
+        let cpu = (pct(0.5), pct(0.99));
+        println!("cpu: render thread p50 {:.3} ms, p99 {:.3} ms per frame (scene, instances, recording, submit)", cpu.0, cpu.1);
+        let frames_drawn = cpu_ms.len().max(1) as f64;
+        let field_lods = lod_counts.map(|c| c as f64 / frames_drawn);
+        if field_cars > 1 {
+            println!(
+                "field: {} other cars per frame: {:.1} in full, {:.1} mid, {:.1} far (mean)",
+                field_cars - 1,
+                field_lods[0],
+                field_lods[1],
+                field_lods[2]
             );
         }
         if wheel_effects.peak() > 0 {
@@ -2780,7 +3054,16 @@ mod app {
         if renderer.decal_count() > 0 {
             println!("skid marks: {} pieces", renderer.decal_count());
         }
-        Ok(RenderReport { fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(), photon })
+        Ok(RenderReport {
+            fps: renderer.frames() as f64 / start.elapsed().as_secs_f64(),
+            photon,
+            gpu,
+            draws,
+            cpu_ms: cpu,
+            field: field_cars,
+            field_lods,
+            size: renderer.size(),
+        })
     }
 
     /// The car's column friction and damping (N m and rad/s at the car's
@@ -3512,8 +3795,9 @@ mod app {
             // No [display]: 4x MSAA, HUD on, triple screens off.
             let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
             assert_eq!(cfg.display, DisplayConfig::default());
-            assert!(!cfg.display.triple_screen.enabled && cfg.display.hud && cfg.display.msaa_samples == 4);
-            assert!(cfg.display.shadows, "shadows on by default");
+            assert!(!cfg.display.triple_screen.enabled && cfg.display.hud && cfg.display.preset().msaa_samples == 4);
+            assert!(cfg.display.preset().shadows, "shadows on by default");
+            assert_eq!(cfg.display.quality, Quality::High);
             // A [display] without `shadows` (as written before it existed)
             // keeps them on; `shadows = false` turns them off.
             let older = format!("{minimal}
@@ -3521,12 +3805,28 @@ mod app {
 msaa_samples = 4
 hud = true
 ");
-            assert!(toml::from_str::<ControlsConfig>(&older).unwrap().display.shadows);
+            assert!(toml::from_str::<ControlsConfig>(&older).unwrap().display.preset().shadows);
             let off = format!("{minimal}
 [display]
 shadows = false
 ");
-            assert!(!toml::from_str::<ControlsConfig>(&off).unwrap().display.shadows);
+            assert!(!toml::from_str::<ControlsConfig>(&off).unwrap().display.preset().shadows);
+            // A preset, with the config's own MSAA over it.
+            let low = format!("{minimal}
+[display]
+quality = \"low\"
+msaa_samples = 4
+");
+            let d = toml::from_str::<ControlsConfig>(&low).unwrap().display;
+            assert_eq!(d.quality, Quality::Low);
+            let p = d.preset();
+            assert!(p.msaa_samples == 4 && !p.ambient_occlusion && p.shadow_map_size == 1024);
+            let o = d.render_options();
+            assert!(o.msaa_samples == 4 && o.anisotropy == 4 && o.detail_distance == 0.5 && o.shadow_map_size == 1024);
+            assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nquality = \"ultra\"\n")).is_err());
+            // Written back, the unset overrides stay unset.
+            let written = toml::to_string(&cfg).unwrap();
+            assert!(written.contains("quality = \"high\"") && !written.contains("msaa_samples"), "{written}");
             // Partial triple-screen section: the rest keeps its defaults.
             let triple = format!("{minimal}\n[display.triple_screen]\nenabled = true\nbezel_mm = 30.0\n");
             let cfg: ControlsConfig = toml::from_str(&triple).unwrap();
@@ -3544,10 +3844,16 @@ shadows = false
         fn display_args_override_the_config() {
             let args = DisplayArgs { triple: true, msaa: Some(1), no_hud: true, no_shadows: true, ..Default::default() };
             let d = args.apply(DisplayConfig::default());
-            assert!(d.triple_screen.enabled && !d.hud && d.msaa_samples == 1 && !d.shadows);
+            assert!(d.triple_screen.enabled && !d.hud && d.preset().msaa_samples == 1 && !d.preset().shadows);
             // No flags: the config stands.
-            let cfg = DisplayConfig { msaa_samples: 8, ..DisplayConfig::default() };
+            let cfg = DisplayConfig { msaa_samples: Some(8), ..DisplayConfig::default() };
             assert_eq!(DisplayArgs::default().apply(cfg.clone()), cfg);
+            // --quality replaces the config's preset and its own settings;
+            // flags go over it.
+            let medium = DisplayArgs { quality: Some(Quality::Medium), ..Default::default() }.apply(cfg.clone());
+            assert_eq!(medium.preset(), Quality::Medium.preset());
+            let p = DisplayArgs { quality: Some(Quality::Medium), no_ao: true, msaa: Some(4), ..Default::default() }.apply(cfg).preset();
+            assert!(p.msaa_samples == 4 && !p.ambient_occlusion && p.anisotropy == 8);
         }
 
         #[test]

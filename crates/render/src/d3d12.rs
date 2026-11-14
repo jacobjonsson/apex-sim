@@ -33,6 +33,7 @@ use crate::{
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::mem::{ManuallyDrop, size_of, transmute_copy};
@@ -140,8 +141,8 @@ const MAX_OVERLAY_RECTS: usize = 16_384;
 
 const SHADERS: &str = include_str!("shaders.hlsl");
 
-/// Renderer settings fixed at creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Renderer settings fixed at creation (the quality presets set them).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderOptions {
     /// MSAA samples per pixel (1 = off). The largest count the GPU supports
     /// at or below this is used.
@@ -154,20 +155,46 @@ pub struct RenderOptions {
     /// Exposure follows the scene's light (`exposure.rs`); off: the fixed
     /// midday exposure.
     pub auto_exposure: bool,
+    /// Each shadow cascade's size [texels], 256 .. 4096 (a power of two
+    /// is not needed). The car's own cascade has 3.4 mm texels at 2048.
+    pub shadow_map_size: u32,
+    /// Anisotropic filtering of the surface textures, 1 (trilinear) .. 16.
+    pub anisotropy: u32,
+    /// Scales the distances static meshes switch level of detail at
+    /// ([`crate::StaticMesh::draw_range`]): 0.5 swaps the trees for their
+    /// simpler levels at half the distance. Every level's range scales
+    /// alike, so they still tile.
+    pub detail_distance: f64,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { msaa_samples: 4, shadows: true, ambient_occlusion: true, auto_exposure: true }
+        Self {
+            msaa_samples: 4,
+            shadows: true,
+            ambient_occlusion: true,
+            auto_exposure: true,
+            shadow_map_size: SHADOW_MAP_SIZE,
+            anisotropy: 16,
+            detail_distance: 1.0,
+        }
     }
 }
 
-/// Mean GPU time per frame since the renderer was made, from timestamps.
+/// Bounds of [`RenderOptions::shadow_map_size`].
+const SHADOW_MAP_SIZES: (u32, u32) = (256, 4096);
+
+/// Mean GPU time per frame since the renderer was made, from timestamps,
+/// and how the whole frame's time is spread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpuTimes {
     pub frames: u64,
     /// Whole frame (all of the below) [ms].
     pub frame_ms: f64,
+    /// The whole frame's median, 99th percentile and longest [ms].
+    pub frame_p50_ms: f64,
+    pub frame_p99_ms: f64,
+    pub frame_max_ms: f64,
     /// The shadow pass alone (all cascades) [ms].
     pub shadow_ms: f64,
     /// The mirrors' images [ms].
@@ -182,6 +209,20 @@ pub struct GpuTimes {
     /// Composite (AO, tone mapping, resolve), overlay and any screenshot
     /// copy [ms].
     pub post_ms: f64,
+}
+
+/// What the CPU asked the GPU to draw, per frame on average since the
+/// renderer was made: what levels of detail and culling save.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DrawStats {
+    pub frames: u64,
+    /// Draw calls per frame, all passes.
+    pub draws: f64,
+    /// Of which into the shadow map.
+    pub shadow_draws: f64,
+    /// Triangles submitted per frame (indexed draws), all passes.
+    pub triangles: f64,
+    pub shadow_triangles: f64,
 }
 
 /// When the most recently displayed frame reached the screen, from DXGI's
@@ -634,6 +675,22 @@ struct GpuTimer {
     shadow_frames: u64,
     /// Seconds summed: frame, shadow, mirrors, scene, effects, AO, post.
     sums: [f64; 7],
+    /// Each frame's whole time [ms], for its percentiles (the first
+    /// `MAX_TIMED_FRAMES`).
+    frame_ms: Vec<f32>,
+}
+
+/// Frames whose GPU time is kept for percentiles: 18 minutes at 240 Hz.
+const MAX_TIMED_FRAMES: usize = 1 << 18;
+
+/// Draws and triangles counted while recording, summed over frames.
+#[derive(Debug, Default)]
+struct DrawCounts {
+    frames: u64,
+    draws: u64,
+    shadow_draws: u64,
+    triangles: u64,
+    shadow_triangles: u64,
 }
 
 #[derive(Debug)]
@@ -670,6 +727,11 @@ pub struct Renderer {
     overlay_pso: ID3D12PipelineState,
     /// None: shadows off.
     shadow: Option<ShadowMap>,
+    /// Each cascade's size [texels].
+    shadow_size: u32,
+    /// Scales static meshes' draw ranges.
+    detail_distance: f64,
+    draw_counts: DrawCounts,
     /// None: auto exposure off.
     metering: Option<Metering>,
     /// The sky (sun, atmosphere, clouds) everything is lit by.
@@ -788,7 +850,7 @@ impl Renderer {
             list.Close()?;
 
             let samples = supported_samples(&device, options.msaa_samples);
-            let root_signature = create_root_signature(&device)?;
+            let root_signature = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
             let shaders = compile_all(&ENTRY_POINTS, samples)?;
             let shader = |name: &str| -> Result<&[u8]> {
                 shaders.get(name).map(Vec::as_slice).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled")))
@@ -877,8 +939,8 @@ impl Renderer {
             let fence_event = CreateEventW(None, false, false, None)?;
 
             // Shadow map (or a 1-texel stand-in), its DSVs and its SRV.
-            let shadow_size = if options.shadows { SHADOW_MAP_SIZE } else { 1 };
-            let shadow_texture = create_shadow_texture(&device, shadow_size)?;
+            let shadow_map_size = options.shadow_map_size.clamp(SHADOW_MAP_SIZES.0, SHADOW_MAP_SIZES.1);
+            let shadow_texture = create_shadow_texture(&device, if options.shadows { shadow_map_size } else { 1 })?;
             let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
             let dsv_start = dsv_heap.GetCPUDescriptorHandleForHeapStart();
             for k in 0..CASCADES {
@@ -1011,6 +1073,9 @@ impl Renderer {
                 composite_pso,
                 overlay_pso,
                 shadow,
+                shadow_size: shadow_map_size,
+                detail_distance: if options.detail_distance > 0.0 { options.detail_distance } else { 1.0 },
+                draw_counts: DrawCounts::default(),
                 metering: None,
                 atmosphere: AtmosphereConstants::new(&sky),
                 sky: sky.clone(),
@@ -1082,9 +1147,15 @@ impl Renderer {
         }
         let mean = |s: f64| s * 1e3 / t.frames as f64;
         let shadow_ms = if t.shadow_frames > 0 { t.sums[1] * 1e3 / t.shadow_frames as f64 } else { 0.0 };
+        let mut sorted = t.frame_ms.clone();
+        sorted.sort_by(f32::total_cmp);
+        let pct = |q: f64| sorted.get(((sorted.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
         Some(GpuTimes {
             frames: t.frames,
             frame_ms: mean(t.sums[0]),
+            frame_p50_ms: pct(0.5),
+            frame_p99_ms: pct(0.99),
+            frame_max_ms: pct(1.0),
             shadow_ms,
             mirror_ms: mean(t.sums[2]),
             scene_ms: mean(t.sums[3]),
@@ -1092,6 +1163,24 @@ impl Renderer {
             ao_ms: mean(t.sums[5]),
             post_ms: mean(t.sums[6]),
         })
+    }
+
+    /// Draw calls and triangles per frame so far.
+    pub fn draw_stats(&self) -> DrawStats {
+        let c = &self.draw_counts;
+        let per = |v: u64| if c.frames > 0 { v as f64 / c.frames as f64 } else { 0.0 };
+        DrawStats {
+            frames: c.frames,
+            draws: per(c.draws),
+            shadow_draws: per(c.shadow_draws),
+            triangles: per(c.triangles),
+            shadow_triangles: per(c.shadow_triangles),
+        }
+    }
+
+    /// Each shadow cascade's size [texels] (whether or not shadows are on).
+    pub fn shadow_map_size(&self) -> u32 {
+        self.shadow_size
     }
 
     /// Whether screen-space ambient occlusion is drawn.
@@ -1762,7 +1851,7 @@ impl Renderer {
         }
         let c = FrameConstants {
             shadow_proj: cascades.map(|c| c.view_proj),
-            shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / SHADOW_MAP_SIZE as f32, 0.0]),
+            shadow_params: cascades.map(|c| [c.texel as f32, c.depth_per_metre as f32, 1.0 / self.shadow_size as f32, 0.0]),
             flags: [on(self.shadow.is_some()), on(self.ambient_occlusion), (ENV_MIPS - 1) as f32, self.exposure() as f32],
             lighting: self.lighting,
             surfaces,
@@ -1812,6 +1901,9 @@ impl Renderer {
             let s = |a: usize, b: usize| (ticks[b] - ticks[a]) as f64 / f;
             t.frames += 1;
             t.sums[0] += s(0, 6);
+            if t.frame_ms.len() < MAX_TIMED_FRAMES {
+                t.frame_ms.push((s(0, 6) * 1e3) as f32);
+            }
             if t.with_shadows[idx] {
                 t.shadow_frames += 1;
                 t.sums[1] += s(0, 1);
@@ -2071,7 +2163,7 @@ impl Renderer {
             self.collect_luminance(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
             let particle_count = self.write_particles(idx, scene)?;
-            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun);
+            let cascades = Cascade::fit(scene.shadow_focus.unwrap_or(scene.camera.position), scene.camera.position, self.sky.sun, self.shadow_size);
             self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects)?;
             self.decals.sync(idx)?;
 
@@ -2106,9 +2198,13 @@ impl Renderer {
             // coordinates repeats over a divisor of 200 m, so nothing
             // jumps when this wraps.
             let camera = [cam.position.x.rem_euclid(1000.0) as f32, cam.position.y.rem_euclid(1000.0) as f32, cam.position.z as f32, paved];
+            // Geometry draws and their triangles, counted for `draw_stats`.
+            let (draws, triangles) = (Cell::new(0u64), Cell::new(0u64));
             let draw = |c: &DrawConstants, index_count: u32, first_index: u32, base_vertex: i32| {
                 list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, c as *const DrawConstants as *const c_void, 0);
                 list.DrawIndexedInstanced(index_count, 1, first_index, base_vertex, 0);
+                draws.set(draws.get() + 1);
+                triangles.set(triangles.get() + u64::from(index_count / 3));
             };
             // Ground: an 80 km quad under the camera (out to where the haze
             // has all but hidden it), just below the z = 0 plane so
@@ -2140,7 +2236,8 @@ impl Renderer {
                 .filter_map(|m| {
                     // From the origin, which every level of a patch shares
                     // (not the mesh's own bounding sphere: APE-102).
-                    if !in_draw_range(m.origin, m.draw_range, cam.position) {
+                    let range = m.draw_range.map(|d| d * self.detail_distance);
+                    if !in_draw_range(m.origin, range, cam.position) {
                         return None;
                     }
                     let centre = m.origin + m.gpu.center;
@@ -2178,7 +2275,7 @@ impl Renderer {
                 apex_core::profile_scope!("shadow pass");
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
                 list.SetPipelineState(&sm.pso);
-                let size = SHADOW_MAP_SIZE;
+                let size = self.shadow_size;
                 list.RSSetViewports(&[D3D12_VIEWPORT { Width: size as f32, Height: size as f32, MaxDepth: 1.0, ..Default::default() }]);
                 list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size as i32, bottom: size as i32 }]);
                 for (k, cascade) in cascades.iter().enumerate() {
@@ -2188,14 +2285,15 @@ impl Renderer {
                     list.IASetVertexBuffers(0, Some(&[self.vbv]));
                     list.IASetIndexBuffer(Some(&self.ibv));
                     for (b, center, radius) in &boxes {
-                        if cascade.may_cast(*center, *radius) {
+                        if cascade.may_cast(*center, *radius) && cascade.resolves(*radius) {
                             draw(&b.with(cascade.view_proj, camera), CUBE_INDICES, 0, 0);
                         }
                     }
                     let mut bound: Option<*const GpuMesh> = None;
                     let casters = statics.iter().filter(|s| s.4).map(|s| (s.0, s.1, s.2, s.3)).chain(instances.iter().copied());
                     for (m, c, center, radius) in casters {
-                        if !cascade.may_cast(center, radius) {
+                        // Off this cascade, or too small for its texels.
+                        if !cascade.may_cast(center, radius) || !cascade.resolves(radius) {
                             continue;
                         }
                         let id = m as *const GpuMesh;
@@ -2210,6 +2308,7 @@ impl Renderer {
                 list.ResourceBarrier(&[transition(&sm.texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
             }
             timestamp(1);
+            let shadow_counts = (draws.get(), triangles.get());
 
             // A viewport (and its scissor) at x, y, w x h pixels.
             let set_rect = |x: u32, y: u32, w: u32, h: u32| {
@@ -2530,6 +2629,12 @@ impl Renderer {
                 list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, TIMESTAMPS, &t.readback, u64::from(first) * 8);
             }
             let with_shadows = self.shadow.is_some();
+            let counts = &mut self.draw_counts;
+            counts.frames += 1;
+            counts.draws += draws.get();
+            counts.triangles += triangles.get();
+            counts.shadow_draws += shadow_counts.0;
+            counts.shadow_triangles += shadow_counts.1;
             if let Some(t) = &mut self.timer {
                 t.pending[idx] = true;
                 t.with_shadows[idx] = with_shadows;
@@ -2634,6 +2739,7 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Gpu
             frames: 0,
             shadow_frames: 0,
             sums: [0.0; 7],
+            frame_ms: Vec::new(),
         })
     }
 }
@@ -2748,10 +2854,10 @@ fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D
 /// target, depth, AO, surface albedo and detail, track map, ground map,
 /// clear sky table, aerial perspective table, cloud map, mirror images), the shadow map's
 /// comparison sampler (s0), a trilinear clamp sampler for the environment,
-/// the ground map and the atmosphere's tables (s1) and a 16x anisotropic
-/// wrapping one for the surface textures, the track map and the clouds
-/// (s2).
-fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+/// the ground map and the atmosphere's tables (s1) and an anisotropic
+/// (`anisotropy`x, trilinear at 1) wrapping one for the surface textures,
+/// the track map and the clouds (s2).
+fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<ID3D12RootSignature> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         NumDescriptors: SRV_COUNT,
@@ -2804,11 +2910,11 @@ fn create_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
         ..shadow_sampler
     };
     let aniso = D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER_ANISOTROPIC,
+        Filter: if anisotropy > 1 { D3D12_FILTER_ANISOTROPIC } else { D3D12_FILTER_MIN_MAG_MIP_LINEAR },
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
         AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-        MaxAnisotropy: 16,
+        MaxAnisotropy: anisotropy,
         ShaderRegister: 2,
         ..linear
     };

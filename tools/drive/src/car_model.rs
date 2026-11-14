@@ -22,6 +22,13 @@
 //! plane, as opaque as the spokes cover it over the frame
 //! (`apex_render::Detail::Spokes`). The mirrors' glass shows what the
 //! renderer draws from the camera's reflection in it ([`CarMeshes::mirrors`]).
+//!
+//! Further away the car is drawn in fewer, coarser pieces ([`Lod`]): from
+//! about 15 m the body in two (painted and the rest, the suspension fixed
+//! at ride height in it) and four whole wheels, still steered and turning,
+//! 6 draws instead of ~130; from about 60 m one piece, 1 draw. The
+//! distances scale with the view's pixels per radian, so the narrower
+//! frusta of triple screens keep detail further out.
 
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
@@ -399,15 +406,86 @@ const fn sec(x: f64, half_width: f64, bottom: f64, top: f64, exponent: f64) -> S
     Section { x, half_width, bottom, top, exponent }
 }
 
-/// Points round each section.
-const OUTLINE: usize = 40;
+/// How finely the curved parts are built: points round each body
+/// section, segments round a tire, a rim's barrel and its hub, a ball, a
+/// tube, a cast cylinder and the helmet; every `profile`-th point of the
+/// tire's cross-section; the stripe's points across its top and round
+/// each edge. And what a coarser level leaves out: the suspension's ball
+/// joints, the whole suspension, the spokes.
+#[derive(Debug, Clone, Copy)]
+struct Segments {
+    outline: usize,
+    tire: usize,
+    rim: usize,
+    hub: usize,
+    ball: usize,
+    tube: usize,
+    cylinder: usize,
+    helmet: usize,
+    profile: usize,
+    stripe_arc: usize,
+    stripe_end: usize,
+    joints: bool,
+    suspension: bool,
+    spokes: bool,
+}
 
-fn body_loft(sections: &[Section], y: f64) -> Mesh {
+/// The car up close, and its coarser levels of detail ([`Lod`]).
+const FULL: Segments = Segments {
+    outline: 40,
+    tire: 64,
+    rim: 48,
+    hub: 24,
+    ball: 14,
+    tube: 14,
+    cylinder: 28,
+    helmet: 32,
+    profile: 1,
+    stripe_arc: 12,
+    stripe_end: 5,
+    joints: true,
+    suspension: true,
+    spokes: true,
+};
+const MID: Segments = Segments {
+    outline: 16,
+    tire: 16,
+    rim: 12,
+    hub: 8,
+    ball: 6,
+    tube: 4,
+    cylinder: 10,
+    helmet: 12,
+    profile: 2,
+    stripe_arc: 6,
+    stripe_end: 3,
+    joints: false,
+    ..FULL
+};
+/// From 60 m a wishbone and a spoke are under half a pixel thick.
+const FAR: Segments = Segments {
+    outline: 8,
+    tire: 10,
+    rim: 8,
+    hub: 6,
+    ball: 4,
+    tube: 4,
+    cylinder: 6,
+    helmet: 6,
+    profile: 4,
+    stripe_arc: 4,
+    stripe_end: 2,
+    joints: false,
+    suspension: false,
+    spokes: false,
+};
+
+fn body_loft(sections: &[Section], y: f64, outline: usize) -> Mesh {
     let s: Vec<LoftSection> = sections
         .iter()
         .map(|s| LoftSection {
             center: Vec3::new(s.x, y, 0.5 * (s.bottom + s.top)),
-            outline: superellipse(s.half_width, 0.5 * (s.top - s.bottom), s.exponent, OUTLINE),
+            outline: superellipse(s.half_width, 0.5 * (s.top - s.bottom), s.exponent, outline),
         })
         .collect();
     loft(&s, true)
@@ -416,9 +494,8 @@ fn body_loft(sections: &[Section], y: f64) -> Mesh {
 /// A stripe `half_width` wide along the top of a [`body_loft`] on the
 /// centreline: its top follows the section's curve 4 mm proud of it, its
 /// rounded edges reach as far into it, so no gap shows.
-fn stripe_loft(sections: &[Section], half_width: f64) -> Mesh {
-    const ARC: usize = 12;
-    const END: usize = 5;
+fn stripe_loft(sections: &[Section], half_width: f64, seg: Segments) -> Mesh {
+    let (arc, end_points) = (seg.stripe_arc, seg.stripe_end);
     // Half the shell's thickness [m].
     const H: f64 = 0.004;
     let s: Vec<LoftSection> = sections
@@ -440,14 +517,14 @@ fn stripe_loft(sections: &[Section], half_width: f64) -> Mesh {
                 [p.0 + k * n.0, p.1 + k * n.1]
             };
             let t0 = (w / a).powf(0.5 * e).acos();
-            let ts: Vec<f64> = (0..ARC).map(|i| t0 + (PI - 2.0 * t0) * i as f64 / (ARC - 1) as f64).collect();
+            let ts: Vec<f64> = (0..arc).map(|i| t0 + (PI - 2.0 * t0) * i as f64 / (arc - 1) as f64).collect();
             // Rounded end round the arc's end at `t`, from the +n side to
             // the -n side, bulging along `away`.
             let end = |t: f64, away: f64, out: &mut Vec<[f64; 2]>, outer_first: bool| {
                 let (p, n) = (at(t), normal(t));
                 let d = scale2(unit2(sub2(at(t + 1e-4 * away), at(t - 1e-4 * away))), 1.0);
-                for j in 1..END {
-                    let phi = PI * j as f64 / END as f64;
+                for j in 1..end_points {
+                    let phi = PI * j as f64 / end_points as f64;
                     let phi = if outer_first { phi } else { PI - phi };
                     let (c, sn) = (phi.cos(), phi.sin());
                     out.push([p.0 + H * (c * n.0 + sn * d.0), p.1 + H * (c * n.1 + sn * d.1)]);
@@ -457,8 +534,8 @@ fn stripe_loft(sections: &[Section], half_width: f64) -> Mesh {
             // the body; a chord keeps the outline convex, so the loft's end
             // caps, fans from its centroid, cannot fold), rounded end.
             let mut outline: Vec<[f64; 2]> = ts.iter().map(|&t| off(t, H)).collect();
-            end(ts[ARC - 1], 1.0, &mut outline, true);
-            outline.push(off(ts[ARC - 1], -H));
+            end(ts[arc - 1], 1.0, &mut outline, true);
+            outline.push(off(ts[arc - 1], -H));
             outline.push(off(ts[0], -H));
             end(ts[0], -1.0, &mut outline, false);
             LoftSection { center: Vec3::new(s.x, 0.0, 0.5 * (s.bottom + s.top)), outline }
@@ -474,14 +551,14 @@ fn x_cylinder(x0: f64, x1: f64, r0: f64, r1: f64, y: f64, z: f64, segments: usiz
     lathe(&[[0.0, 0.0], [r0, 0.0], [r1, len], [0.0, len]], segments, false).transformed(z_to(dir), Vec3::new(x0, y, z))
 }
 
-/// A bent tube through `points`, balls at the bends.
-fn tube_path(points: &[Vec3], radius: f64) -> Mesh {
+/// A bent tube through `points`, balls at the bends, `segments` round.
+fn tube_path(points: &[Vec3], radius: f64, segments: usize) -> Mesh {
     let mut m = Mesh::new();
     for w in points.windows(2) {
-        m.append(&tube(w[0], w[1], radius, 14));
+        m.append(&tube(w[0], w[1], radius, segments));
     }
     for &p in &points[1..points.len() - 1] {
-        m.append(&sphere(radius, 14).transformed(Quat::IDENTITY, p));
+        m.append(&sphere(radius, segments).transformed(Quat::IDENTITY, p));
     }
     m
 }
@@ -622,6 +699,20 @@ impl Parts {
     }
 }
 
+/// A tire built as finely as `seg` says: its cross-section thinned to
+/// every `seg.profile`-th point (the bead and the tread's edges kept).
+fn tire_mesh(tire: &TireShape, seg: Segments) -> Mesh {
+    if seg.profile <= 1 {
+        return tire.mesh(seg.tire);
+    }
+    // The profile is a half (bead out to the tread) and its mirror back.
+    let p = tire.profile();
+    let half = p.len() / 2;
+    let keep: Vec<usize> = (0..half).filter(|&i| i % seg.profile == 0 || i == half - 1).collect();
+    let thin: Vec<[f64; 2]> = keep.iter().map(|&i| p[i]).chain(keep.iter().rev().map(|&i| p[p.len() - 1 - i])).collect();
+    lathe(&thin, seg.tire, true).transformed(Quat::from_axis_angle(Vec3::X, -FRAC_PI_2), Vec3::ZERO)
+}
+
 /// The rim's barrel radius and the y of its spokes' plane for `tire`.
 fn rim_size(tire: &TireShape) -> (f64, f64) {
     let rb = tire.rim_radius - 0.002;
@@ -631,12 +722,12 @@ fn rim_size(tire: &TireShape) -> (f64, f64) {
 
 /// A rim for `tire`: barrel at the bead seat and a hub on the outer (+y)
 /// face; its spokes are [`spokes`].
-fn rim(tire: &TireShape) -> Mesh {
+fn rim(tire: &TireShape, seg: Segments) -> Mesh {
     let (rb, face) = rim_size(tire);
     let hw = face + 0.03;
     let to_y = Quat::from_axis_angle(Vec3::X, -FRAC_PI_2);
-    let mut m = lathe(&[[rb - 0.012, -hw], [rb, -hw], [rb, hw], [rb - 0.012, hw]], 48, true).transformed(to_y, Vec3::ZERO);
-    m.append(&lathe(&[[0.0, face - 0.03], [0.055, face - 0.03], [0.055, face + 0.012], [0.03, face + 0.028], [0.0, face + 0.028]], 24, false).transformed(to_y, Vec3::ZERO));
+    let mut m = lathe(&[[rb - 0.012, -hw], [rb, -hw], [rb, hw], [rb - 0.012, hw]], seg.rim, true).transformed(to_y, Vec3::ZERO);
+    m.append(&lathe(&[[0.0, face - 0.03], [0.055, face - 0.03], [0.055, face + 0.012], [0.03, face + 0.028], [0.0, face + 0.028]], seg.hub, false).transformed(to_y, Vec3::ZERO));
     m
 }
 
@@ -744,27 +835,33 @@ fn spring(length: f64) -> Mesh {
 
 /// Builds every part from the model's dimensions.
 pub fn parts(model: &CarModel) -> Parts {
-    let mut paint = body_loft(&NOSE, 0.0);
-    paint.append(&body_loft(&TUB, 0.0));
-    paint.append(&body_loft(&ENGINE_COVER, 0.0));
-    paint.append(&body_loft(&COWL, 0.0));
+    parts_at(model, FULL)
+}
+
+/// The same, curved parts built as finely as `seg` says.
+fn parts_at(model: &CarModel, seg: Segments) -> Parts {
+    let o = seg.outline;
+    let mut paint = body_loft(&NOSE, 0.0, o);
+    paint.append(&body_loft(&TUB, 0.0, o));
+    paint.append(&body_loft(&ENGINE_COVER, 0.0, o));
+    paint.append(&body_loft(&COWL, 0.0, o));
     let mut dark = Mesh::new();
     for y in [-1.0, 1.0] {
-        paint.append(&body_loft(&COCKPIT_SIDE, y * COCKPIT_SIDE_Y));
-        paint.append(&body_loft(&SIDEPOD, y * SIDEPOD_Y));
+        paint.append(&body_loft(&COCKPIT_SIDE, y * COCKPIT_SIDE_Y, o));
+        paint.append(&body_loft(&SIDEPOD, y * SIDEPOD_Y, o));
         // Radiator inlet, just ahead of the pod's front face.
         let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
-        dark.append(&body_loft(&inlet, y * SIDEPOD_Y));
+        dark.append(&body_loft(&inlet, y * SIDEPOD_Y, o));
         // Mirror on a stalk from the cockpit side: a rounded pod behind
         // the glass, turned with it (see `mirror_frame`).
         let (face, ..) = mirror_frame(y);
         let turn = mirror_rotation(y);
-        paint.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, 10));
+        paint.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, seg.tube.min(10)));
         let pod = [sec(0.003, 0.045, -0.026, 0.026, 3.5), sec(0.038, 0.05, -0.03, 0.03, 3.5), sec(0.063, 0.03, -0.018, 0.018, 3.0)];
-        paint.append(&body_loft(&pod, 0.0).transformed(turn, face));
+        paint.append(&body_loft(&pod, 0.0, o).transformed(turn, face));
     }
-    let mut stripe = stripe_loft(&NOSE, 0.055);
-    stripe.append(&stripe_loft(&ENGINE_COVER, 0.055));
+    let mut stripe = stripe_loft(&NOSE, 0.055, seg);
+    stripe.append(&stripe_loft(&ENGINE_COVER, 0.055, seg));
 
     // Seat: base and a reclined back.
     dark.append(&cuboid(Vec3::new(0.40, 0.44, 0.04)).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345)));
@@ -781,19 +878,19 @@ pub fn parts(model: &CarModel) -> Parts {
         Vec3::new(xh, 0.20, HOOP_TOP - 0.07),
         Vec3::new(xh + 0.01, 0.24, 0.50),
     ];
-    frame.append(&tube_path(&hoop, r));
+    frame.append(&tube_path(&hoop, r, seg.tube));
     for y in [-1.0, 1.0] {
-        frame.append(&tube(Vec3::new(xh - 0.005, y * 0.12, HOOP_TOP), Vec3::new(-0.98, y * 0.15, 0.55), 0.014, 12));
+        frame.append(&tube(Vec3::new(xh - 0.005, y * 0.12, HOOP_TOP), Vec3::new(-0.98, y * 0.15, 0.55), 0.014, seg.tube.min(12)));
     }
 
     // Bellhousing, gearbox (its axle line through the rear hubs' height)
     // with the selector housing on top, rain light on a post.
     let rear_x = model.axle_x[1];
     let zg = model.radius[1] - 0.02;
-    let mut casting = x_cylinder(rear_x + 0.18, rear_x, 0.16, 0.115, 0.0, zg, 28);
-    casting.append(&x_cylinder(rear_x, rear_x - 0.47, 0.115, 0.10, 0.0, zg, 28));
+    let mut casting = x_cylinder(rear_x + 0.18, rear_x, 0.16, 0.115, 0.0, zg, seg.cylinder);
+    casting.append(&x_cylinder(rear_x, rear_x - 0.47, 0.115, 0.10, 0.0, zg, seg.cylinder));
     casting.append(&cuboid(Vec3::new(0.25, 0.12, 0.08)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.27, 0.0, zg + 0.11)));
-    casting.append(&tube(Vec3::new(rear_x - 0.44, 0.0, zg + 0.07), Vec3::new(rear_x - 0.51, 0.0, zg + 0.16), 0.008, 8));
+    casting.append(&tube(Vec3::new(rear_x - 0.44, 0.0, zg + 0.07), Vec3::new(rear_x - 0.51, 0.0, zg + 0.16), 0.008, seg.tube.min(8)));
     let lamp = cuboid(Vec3::new(0.03, 0.08, 0.05)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.525, 0.0, zg + 0.17));
 
     // Exhaust out of the right side of the engine cover, back past the
@@ -806,20 +903,21 @@ pub fn parts(model: &CarModel) -> Parts {
             Vec3::new(rear_x - 0.45, -0.17, 0.30),
         ],
         0.03,
+        seg.tube,
     );
-    exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, 16));
+    exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, seg.cylinder.min(16)));
 
     // Helmet with a dark visor band across its front (vertex colours
     // multiply the paint).
     let (hc, hr) = HELMET;
-    let mut helmet = sphere(hr, 32).transformed(Quat::IDENTITY, hc);
+    let mut helmet = sphere(hr, seg.helmet).transformed(Quat::IDENTITY, hc);
     for v in &mut helmet.vertices {
         let [nx, ny, nz] = v.normal;
         if nx > 0.45 && (-0.12..0.38).contains(&nz) && ny.abs() < 0.85 {
             v.color = [0.04, 0.04, 0.05];
         }
     }
-    let suit = body_loft(&DRIVER, 0.0);
+    let suit = body_loft(&DRIVER, 0.0, o);
     // The mirrors' glass: a thin dark slab in each pod's back, its face on
     // `mirror_frame`'s plane (the silvered face is `mirror_face`).
     let mut glass = Mesh::new();
@@ -840,24 +938,174 @@ pub fn parts(model: &CarModel) -> Parts {
         suit,
         lamp,
         glass,
-        tires: [model.tires[0].mesh(64), model.tires[1].mesh(64)],
-        rims: [rim(&model.tires[0]), rim(&model.tires[1])],
+        tires: [tire_mesh(&model.tires[0], seg), tire_mesh(&model.tires[1], seg)],
+        rims: [rim(&model.tires[0], seg), rim(&model.tires[1], seg)],
         spokes: [spokes(&model.tires[0]), spokes(&model.tires[1])],
         spoke_discs: [spoke_disc(&model.tires[0]), spoke_disc(&model.tires[1])],
         mirrors: [mirror_face(1.0), mirror_face(-1.0)],
-        tube: tube(Vec3::ZERO, Vec3::Z, 1.0, 14),
-        ball: sphere(1.0, 14),
+        tube: tube(Vec3::ZERO, Vec3::Z, 1.0, seg.tube),
+        ball: sphere(1.0, seg.ball),
         springs: [spring(model.spring_length(0)), spring(model.spring_length(1))],
     }
 }
 
+// ------------------------------------------------------ levels of detail
+
+/// How much of a car is drawn ([`CarMeshes::instances_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lod {
+    /// Every part, each moving as it does: ~130 draws.
+    Full,
+    /// The body in two pieces with the suspension fixed at ride height in
+    /// them, and four whole wheels, steered and turning: 6 draws.
+    Mid,
+    /// One piece, the wheels at rest: 1 draw.
+    Far,
+}
+
+/// The pixels per radian [`LOD_DISTANCES`] are for: about a 900 px tall
+/// view with a 50 deg vertical field of view (965).
+pub const REFERENCE_PIXELS_PER_RADIAN: f64 = 1000.0;
+/// Full detail nearer than the first [m], [`Lod::Mid`] nearer than the
+/// second, at the reference resolution. At 15 m a wishbone is 1.5 px thick
+/// and the car 270 px long; at 60 m a wheel is 9 px tall.
+pub const LOD_DISTANCES: [f64; 2] = [15.0, 60.0];
+
+impl Lod {
+    /// The level for a car `distance` [m] from the camera of a view with
+    /// `pixels_per_radian`; `detail` scales the switch distances (the
+    /// quality preset's, 1 at high).
+    pub fn pick(distance: f64, pixels_per_radian: f64, detail: f64) -> Lod {
+        let scale = pixels_per_radian / REFERENCE_PIXELS_PER_RADIAN * detail;
+        if distance < LOD_DISTANCES[0] * scale {
+            Lod::Full
+        } else if distance < LOD_DISTANCES[1] * scale {
+            Lod::Mid
+        } else {
+            Lod::Far
+        }
+    }
+}
+
+/// The coarser levels' pieces, ground frame (wheels about the y axis like
+/// [`Parts::tires`]). Each merges parts of several materials under one, so
+/// its vertex colours carry each part's colour.
+pub struct LodParts {
+    /// [`Lod::Mid`]: the paintwork (body, stripe, helmet), the rest of the
+    /// body with the suspension at ride height, a whole front and rear
+    /// wheel (tire, rim, spokes).
+    pub mid_paint: Mesh,
+    pub mid_rest: Mesh,
+    pub mid_wheels: [Mesh; 2],
+    /// [`Lod::Far`]: all of it, the wheels at rest.
+    pub far: Mesh,
+}
+
+/// What the merged pieces are shaded with: the paintwork's lacquer, a
+/// satin finish for the rest (its metals as grey), the wheels between
+/// rubber and alloy, and the whole car in the distance.
+const MID_PAINT: Material = Material::paint([1.0; 3], 0.35);
+const MID_REST: Material = Material::glossy([1.0; 3], 0.55);
+const MID_WHEEL: Material = Material::glossy([1.0; 3], 0.75);
+const FAR_CAR: Material = Material::glossy([1.0; 3], 0.5);
+/// The mirrors' faces on cars other than the driver's (whose mirrors show
+/// the images the renderer draws for them).
+const MIRROR_GLASS: Material = Material::metal([0.9; 3], 0.08);
+
+/// `mesh` with `material`'s colour taken into its vertex colours. A
+/// metal's colour is its reflection's; drawn as a dielectric it would be
+/// that bright all over, so it goes in at half (what a rough metal
+/// averages to under the sky, near enough at this size).
+fn tinted(mesh: &Mesh, material: &Material) -> Mesh {
+    let mut m = mesh.clone();
+    let k = 1.0 - METAL_AS_DIFFUSE * material.metallic;
+    for v in &mut m.vertices {
+        for (c, b) in v.color.iter_mut().zip(material.base_color) {
+            *c *= b * k;
+        }
+    }
+    m
+}
+
+/// How much darker a metal goes into a merged piece's colours.
+const METAL_AS_DIFFUSE: f32 = 0.5;
+
+/// The paintwork and the rest of the body as two pieces.
+fn body_pieces(p: &Parts) -> (Mesh, Mesh) {
+    let mut paint = tinted(&p.paint, &PAINT);
+    paint.append(&tinted(&p.stripe, &STRIPE));
+    paint.append(&tinted(&p.helmet, &HELMET_PAINT));
+    let mut rest = Mesh::new();
+    for (m, mat) in [(&p.dark, DARK), (&p.frame, FRAME), (&p.casting, CASTING), (&p.exhaust, EXHAUST), (&p.suit, SUIT), (&p.lamp, LAMP), (&p.glass, GLASS)] {
+        rest.append(&tinted(m, &mat));
+    }
+    (paint, rest)
+}
+
+/// The suspension of all four corners at ride height, straight ahead
+/// (links, and joints if `seg` has them; the springs are lost in the
+/// dampers at this size); nothing if `seg` leaves it out.
+fn suspension_at_rest(model: &CarModel, seg: Segments) -> Mesh {
+    let wheels = [WheelState::default(); 4];
+    let mut m = Mesh::new();
+    if !seg.suspension {
+        return m;
+    }
+    for corner in 0..4 {
+        let parts = model.corner_parts(corner, &wheels);
+        for l in &parts.links {
+            if (l.b - l.a).length() > 1e-6 {
+                m.append(&tinted(&tube(l.a, l.b, l.radius, seg.tube), &material(l.part)));
+            }
+        }
+        for &(p, r) in parts.joints.iter().filter(|_| seg.joints) {
+            m.append(&tinted(&sphere(r, seg.ball).transformed(Quat::IDENTITY, p), &ARM));
+        }
+    }
+    m
+}
+
+/// A whole wheel: tire, rim and (if `seg` has them) spokes about the y
+/// axis, rim face to +y.
+fn wheel_piece(tire: &TireShape, seg: Segments) -> Mesh {
+    let mut m = tinted(&tire_mesh(tire, seg), &RUBBER);
+    m.append(&tinted(&rim(tire, seg), &ALLOY));
+    if seg.spokes {
+        m.append(&tinted(&spokes(tire), &ALLOY));
+    }
+    m
+}
+
+/// Builds the coarser levels from the model's dimensions.
+pub fn lod_parts(model: &CarModel) -> LodParts {
+    let (mid_paint, mut mid_rest) = body_pieces(&parts_at(model, MID));
+    mid_rest.append(&suspension_at_rest(model, MID));
+    let mid_wheels = [wheel_piece(&model.tires[0], MID), wheel_piece(&model.tires[1], MID)];
+    let (mut far, rest) = body_pieces(&parts_at(model, FAR));
+    far.append(&rest);
+    far.append(&suspension_at_rest(model, FAR));
+    for corner in 0..4 {
+        let t = model.wheel_pose(corner, &WheelState::default());
+        far.append(&wheel_piece(&model.tires[corner / 2], FAR).transformed(t.rotation, t.translation));
+    }
+    LodParts { mid_paint, mid_rest, mid_wheels, far }
+}
+
 // ----------------------------------------------------------- on the GPU
 
-/// The car's meshes on the GPU.
+/// The car's meshes on the GPU, every level of detail.
 pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
+    lod: LodIds,
     spring_length: [f64; 2],
+}
+
+struct LodIds {
+    mid_paint: MeshId,
+    mid_rest: MeshId,
+    mid_wheels: [MeshId; 2],
+    far: MeshId,
 }
 
 struct Ids {
@@ -892,8 +1140,15 @@ impl CarMeshes {
             ball: add(&p.ball)?,
             springs: [add(&p.springs[0])?, add(&p.springs[1])?],
         };
+        let l = lod_parts(&model);
+        let lod = LodIds {
+            mid_paint: add(&l.mid_paint)?,
+            mid_rest: add(&l.mid_rest)?,
+            mid_wheels: [add(&l.mid_wheels[0])?, add(&l.mid_wheels[1])?],
+            far: add(&l.far)?,
+        };
         let spring_length = [model.spring_length(0), model.spring_length(1)];
-        Ok(Self { model, ids, spring_length })
+        Ok(Self { model, ids, lod, spring_length })
     }
 
     /// The mirrors' glass in the world, left then right, for the renderer
@@ -915,10 +1170,17 @@ impl CarMeshes {
         })
     }
 
-    /// The car posed from `s`, appended to `out`. `shutter` [s] is how long
-    /// a frame is seen: spokes that turn more than [`BLUR_FROM`] in it are
-    /// drawn blurred.
+    /// The driver's car posed from `s`, in full, appended to `out`.
+    /// `shutter` [s] is how long a frame is seen: spokes that turn more than
+    /// [`BLUR_FROM`] in it are drawn blurred.
     pub fn instances(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
+        self.instances_at(s, shutter, Lod::Full, true, out);
+    }
+
+    /// A car posed from `s` at level of detail `lod`, appended to `out`.
+    /// `own`: the driver's car, whose mirrors show the renderer's mirror
+    /// images; another car's are plain glass.
+    pub fn instances_at(&self, s: &Snapshot, shutter: f64, lod: Lod, own: bool, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
         let q = s.orientation;
@@ -926,11 +1188,28 @@ impl CarMeshes {
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -m.cg_height);
         let world = |p: Vec3| pose.transform_point(p + lift);
+        match lod {
+            Lod::Full => {}
+            Lod::Mid => {
+                out.push(MeshInstance::new(self.lod.mid_paint, world(Vec3::ZERO), q, MID_PAINT));
+                out.push(MeshInstance::new(self.lod.mid_rest, world(Vec3::ZERO), q, MID_REST));
+                for (i, w) in s.wheels.iter().enumerate() {
+                    let t = m.wheel_pose(i, w);
+                    out.push(MeshInstance::new(self.lod.mid_wheels[i / 2], world(t.translation), q * t.rotation, MID_WHEEL));
+                }
+                return;
+            }
+            Lod::Far => {
+                out.push(MeshInstance::new(self.lod.far, world(Vec3::ZERO), q, FAR_CAR));
+                return;
+            }
+        }
         for &(id, mat) in &ids.body {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, mat));
         }
         for (k, &id) in ids.mirrors.iter().enumerate() {
-            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
+            let glass = if own { Material::mirror(k as u32) } else { MIRROR_GLASS };
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, glass));
         }
         for (i, w) in s.wheels.iter().enumerate() {
             let t = m.wheel_pose(i, w);
@@ -1286,6 +1565,160 @@ mod tests {
         };
         for travel in [0.04, -0.03] {
             assert!((rod(travel) - rod(0.0)).abs() < 1e-9, "pushrod {} -> {}", rod(0.0), rod(travel));
+        }
+    }
+
+    /// The full car at rest as it is drawn (body, wheels, suspension), in
+    /// one mesh, and its triangles counting the springs.
+    fn assembled_full(m: &CarModel) -> (Mesh, usize) {
+        let p = parts(m);
+        let mut car = Mesh::new();
+        for b in p.body() {
+            car.append(b);
+        }
+        for corner in 0..4 {
+            let t = m.wheel_pose(corner, &WheelState::default());
+            for part in [&p.tires[corner / 2], &p.rims[corner / 2], &p.spokes[corner / 2]] {
+                car.append(&part.clone().transformed(t.rotation, t.translation));
+            }
+        }
+        car.append(&suspension_at_rest(m, FULL));
+        let springs = 2 * (p.springs[0].triangle_count() + p.springs[1].triangle_count());
+        let triangles = car.triangle_count() + springs;
+        (car, triangles)
+    }
+
+    /// The coarser levels are closed and outward like every part, keep the
+    /// car's outline to a centimetre or two, and cost a small share of the
+    /// full car's triangles.
+    #[test]
+    fn levels_of_detail_keep_the_shape_for_a_fraction_of_the_triangles() {
+        let m = model();
+        let lod = lod_parts(&m);
+        let pieces = [
+            ("mid paint", &lod.mid_paint),
+            ("mid rest", &lod.mid_rest),
+            ("mid front wheel", &lod.mid_wheels[0]),
+            ("mid rear wheel", &lod.mid_wheels[1]),
+            ("far", &lod.far),
+        ];
+        for (name, mesh) in pieces {
+            assert!(mesh.signed_volume() > 0.0, "{name} inside out");
+            assert!(mesh.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
+            assert!(mesh.max_normal_length_error() < 1e-5, "{name}: normals not unit");
+            assert_eq!(mesh.degenerate_triangles(), 0, "{name}: degenerate triangles");
+            assert_eq!(mesh.open_edges(), 0, "{name}: not closed");
+        }
+        let (full, full_tris) = assembled_full(&m);
+        let mut mid = lod.mid_paint.clone();
+        mid.append(&lod.mid_rest);
+        for corner in 0..4 {
+            let t = m.wheel_pose(corner, &WheelState::default());
+            mid.append(&lod.mid_wheels[corner / 2].clone().transformed(t.rotation, t.translation));
+        }
+        let (mid_tris, far_tris) = (mid.triangle_count(), lod.far.triangle_count());
+        eprintln!("triangles: full {full_tris}, mid {mid_tris}, far {far_tris}");
+        assert!(4 * mid_tris < full_tris, "mid {mid_tris} of {full_tris}");
+        assert!(12 * far_tris < full_tris, "far {far_tris} of {full_tris}");
+        let (lo, hi) = full.bounds();
+        for (name, mesh) in [("mid", &mid), ("far", &lod.far)] {
+            let (l, h) = mesh.bounds();
+            assert!(close(l, lo, 0.03) && close(h, hi, 0.03), "{name}: {l:?} .. {h:?} vs {lo:?} .. {hi:?}");
+        }
+        // The paint is the car's blue, the tires near black.
+        let blue = lod.mid_paint.vertices.iter().filter(|v| v.color == PAINT.base_color).count();
+        assert!(blue > lod.mid_paint.vertices.len() / 2);
+        assert!(lod.mid_wheels[0].vertices.iter().any(|v| v.color == RUBBER.base_color));
+    }
+
+    #[test]
+    fn level_of_detail_follows_the_size_on_screen() {
+        let r = REFERENCE_PIXELS_PER_RADIAN;
+        assert_eq!(Lod::pick(5.0, r, 1.0), Lod::Full);
+        assert_eq!(Lod::pick(30.0, r, 1.0), Lod::Mid);
+        assert_eq!(Lod::pick(200.0, r, 1.0), Lod::Far);
+        // Never finer further away.
+        let mut last = Lod::Full;
+        for k in 0..400 {
+            let l = Lod::pick(f64::from(k) * 0.5, r, 1.0);
+            assert!(l >= last, "{k}");
+            last = l;
+        }
+        // Twice the pixels per radian (the triple screens' centre screen is
+        // about that): the same level twice as far; a lower preset's detail
+        // halves the distances.
+        assert_eq!(Lod::pick(25.0, 2.0 * r, 1.0), Lod::Full);
+        assert_eq!(Lod::pick(100.0, 2.0 * r, 1.0), Lod::Mid);
+        assert_eq!(Lod::pick(10.0, r, 0.5), Lod::Mid);
+    }
+
+    /// GPU check of the levels: another car seen from 25 m in full and as
+    /// [`Lod::Mid`], and from 80 m in full and as [`Lod::Far`], through a
+    /// lens that makes it fill a third of the picture: the same pixels
+    /// covered, the same colour on average. Needs a Direct3D 12 device and
+    /// a desktop; without them it passes.
+    #[test]
+    fn levels_of_detail_look_alike_on_the_gpu() {
+        use apex_platform::window::Window;
+        use apex_render::{Camera, Overlay, RenderOptions, Scene};
+        let (w, h) = (320u32, 200u32);
+        let mut window = match Window::new("apex car lod test", w, h) {
+            Ok(w) => w,
+            Err(e) => return eprintln!("skipped: no window ({e})"),
+        };
+        let options = RenderOptions { msaa_samples: 4, auto_exposure: false, ambient_occlusion: false, ..RenderOptions::default() };
+        let mut renderer = match Renderer::new(window.hwnd(), w, h, &options) {
+            Ok(r) => r,
+            Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
+        };
+        window.pump();
+        let model = model();
+        let car = CarMeshes::new(&mut renderer, model.clone()).unwrap();
+        let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, model.cg_height - 0.05), ..Default::default() };
+        snap.wheels[0].steer = 0.2;
+        snap.wheels[1].steer = 0.18;
+        let overlay = Overlay::new();
+        let mut shoot = |meshes: &[MeshInstance], distance: f64| {
+            // From ahead and to the left, 15 deg above.
+            let (yaw, up) = (0.6f64, 0.26f64);
+            let dir = Vec3::new(yaw.cos() * up.cos(), yaw.sin() * up.cos(), up.sin());
+            let orientation = Quat::from_axis_angle(Vec3::Z, yaw + PI) * Quat::from_axis_angle(Vec3::Y, up);
+            let camera = Camera { position: snap.position + dir * distance, orientation, vertical_fov: 2.0 * (2.4 / distance).atan() };
+            let scene = Scene { camera, boxes: &[], meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: Some(snap.position), effects: Default::default() };
+            renderer.request_screenshot();
+            renderer.render(&scene).unwrap();
+            renderer.take_screenshot().unwrap().expect("no screenshot")
+        };
+        for (lod, distance) in [(Lod::Mid, 25.0), (Lod::Far, 80.0)] {
+            let (mut full, mut coarse) = (Vec::new(), Vec::new());
+            car.instances_at(&snap, 1.0 / 240.0, Lod::Full, false, &mut full);
+            car.instances_at(&snap, 1.0 / 240.0, lod, false, &mut coarse);
+            assert!(full.len() > 100, "{} draws in full", full.len());
+            assert_eq!(coarse.len(), if lod == Lod::Mid { 6 } else { 1 });
+            let empty = shoot(&[], distance);
+            let (a, b) = (shoot(&full, distance), shoot(&coarse, distance));
+            // Pixels the car (or its shadow) changes, and their mean colour.
+            let covered = |shot: &apex_render::Screenshot| -> (usize, [f64; 3]) {
+                let mut n = 0;
+                let mut sum = [0.0; 3];
+                for i in (0..shot.rgba.len()).step_by(4) {
+                    if (0..3).any(|k| shot.rgba[i + k].abs_diff(empty.rgba[i + k]) > 12) {
+                        n += 1;
+                        for (k, total) in sum.iter_mut().enumerate() {
+                            *total += f64::from(shot.rgba[i + k]);
+                        }
+                    }
+                }
+                (n, sum.map(|s| s / n.max(1) as f64))
+            };
+            let ((na, ca), (nb, cb)) = (covered(&a), covered(&b));
+            eprintln!("{lod:?} at {distance} m: full covers {na} px, mean {ca:.0?}; coarse {nb} px, mean {cb:.0?}");
+            assert!(na > 3000, "the car fills the picture: {na} px");
+            let ratio = nb as f64 / na as f64;
+            assert!((0.93..1.07).contains(&ratio), "{lod:?}: covers {nb} px vs {na} in full");
+            for k in 0..3 {
+                assert!((ca[k] - cb[k]).abs() < 12.0, "{lod:?}: mean colour {cb:?} vs {ca:?} in full");
+            }
         }
     }
 

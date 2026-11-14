@@ -2,7 +2,9 @@
 //! from straight above: with shadows on, the ground just beside its base on
 //! the side away from the sun is in shadow (attached: no peter-panning) and
 //! the cube's sunlit top is unchanged (no acne); with them off, that ground
-//! is as bright as anywhere else.
+//! is as bright as anywhere else. A low quality preset's smaller map
+//! (1024 texels, trilinear filtering) still shadows the same ground, and the
+//! draw counts see the cube in every cascade.
 //!
 //! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
 //! on; without either it prints why and passes.
@@ -39,9 +41,17 @@ fn pixel(x: f64, y: f64, z: f64) -> (u32, u32) {
 }
 
 fn render(window: &mut Window, shadows: bool) -> Option<Screenshot> {
-    // No AO: it darkens the ground by the cube a little whether or not
-    // there are shadows, and this test is about the shadows alone.
-    let options = RenderOptions { msaa_samples: 4, shadows, ambient_occlusion: false, auto_exposure: false };
+    render_with(window, RenderOptions { shadows, ..options() })
+}
+
+/// No AO: it darkens the ground by the cube a little whether or not there
+/// are shadows, and this test is about the shadows alone.
+fn options() -> RenderOptions {
+    RenderOptions { msaa_samples: 4, ambient_occlusion: false, auto_exposure: false, ..RenderOptions::default() }
+}
+
+fn render_with(window: &mut Window, options: RenderOptions) -> Option<Screenshot> {
+    let shadows = options.shadows;
     let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => r,
         Err(e) => {
@@ -50,6 +60,7 @@ fn render(window: &mut Window, shadows: bool) -> Option<Screenshot> {
         }
     };
     assert_eq!(renderer.shadows(), shadows);
+    assert_eq!(renderer.shadow_map_size(), options.shadow_map_size);
     window.pump();
     // Far from the origin, as on a track.
     let origin = Vec3::new(2500.0, -1800.0, 0.0);
@@ -86,7 +97,15 @@ fn render(window: &mut Window, shadows: bool) -> Option<Screenshot> {
     if let Some(t) = renderer.gpu_times() {
         assert!(t.frame_ms > 0.0 && t.shadow_ms >= 0.0 && t.shadow_ms <= t.frame_ms, "{t:?}");
         assert_eq!(t.shadow_ms > 0.0, shadows, "{t:?}");
+        assert!(t.frame_p50_ms > 0.0 && t.frame_p50_ms <= t.frame_p99_ms && t.frame_p99_ms <= t.frame_max_ms, "{t:?}");
     }
+    // The cube and the ground in each view; the cube once per cascade (it
+    // is big enough for the circuit's 0.39 m texels too).
+    let d = renderer.draw_stats();
+    assert_eq!(d.frames, 4);
+    assert_eq!(d.shadow_draws, if shadows { 3.0 } else { 0.0 }, "{d:?}");
+    assert_eq!(d.shadow_triangles, d.shadow_draws * 12.0, "{d:?}");
+    assert!(d.draws >= d.shadow_draws + 2.0, "{d:?}");
     Some(shot)
 }
 
@@ -120,4 +139,10 @@ fn a_cube_casts_an_attached_shadow_and_does_not_shadow_its_lit_top() {
     let (top_on, top_off) = (luma(&on, tx, ty), luma(&off, tx, ty));
     assert!((top_on - top_off).abs() <= 2.0, "lit top {top_on} with shadows vs {top_off} without");
     assert!(top_on > lit_on, "the cube's top is the lighter grey: {top_on} vs {lit_on}");
+
+    // The low preset's map: twice the texel, the same shadow by the base.
+    let low = render_with(&mut window, RenderOptions { shadow_map_size: 1024, anisotropy: 1, ..options() }).unwrap();
+    let shadow_low = luma(&low, sx, sy);
+    assert!((luma(&low, lx, ly) - lit_on).abs() <= 2.0);
+    assert!((shadow_low - shadow_on).abs() <= 4.0, "1024 texels: {shadow_low} vs {shadow_on} at 2048");
 }

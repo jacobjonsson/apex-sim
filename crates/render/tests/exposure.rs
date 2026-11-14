@@ -42,7 +42,7 @@ fn an_evening_scene_settles_on_more_exposure_than_midday() {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
     };
-    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: true };
+    let options = RenderOptions { msaa_samples: 4, shadows: false, ambient_occlusion: false, auto_exposure: true, ..RenderOptions::default() };
     let mut renderer = match Renderer::new(window.hwnd(), W, H, &options) {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
