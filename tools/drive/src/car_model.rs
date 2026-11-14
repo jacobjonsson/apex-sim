@@ -44,7 +44,7 @@
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube, z_to};
-use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshVertex, Mirror, Renderer};
+use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshPacker, MeshVertex, Mirror, PackedMeshes, Renderer};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -1285,41 +1285,70 @@ struct Ids {
     springs: [MeshId; 2],
 }
 
+/// A car's meshes made and packed into GPU memory (`CarMeshes::prepare`,
+/// on any thread: a front end's worker), for `CarMeshes::upload` to give
+/// their ids on the render thread without uploading anything.
+pub struct PreparedCar {
+    model: CarModel,
+    packed: PackedMeshes,
+}
+
 impl CarMeshes {
+    /// Make the car's meshes and upload them (`prepare`, then `upload`).
     pub fn new(renderer: &mut Renderer, model: CarModel) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let prepared = Self::prepare(&renderer.packer(), model)?;
+        Ok(Self::upload(renderer, prepared))
+    }
+
+    /// The CPU half and the copy: every level of detail's meshes made and
+    /// packed into one GPU buffer, in the order `upload` hands out their
+    /// ids.
+    pub fn prepare(packer: &MeshPacker, model: CarModel) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
         let p = parts(&model);
-        let mut add = |m: &Mesh| renderer.add_mesh(m);
-        let mut body = Vec::with_capacity(BODY_MATERIALS.len());
-        for (m, mat) in p.body().into_iter().zip(BODY_MATERIALS) {
-            body.push((add(m)?, mat));
-        }
+        let l = lod_parts(&model);
         let (lo, hi) = p.lamp.bounds();
-        let lamp = add(&cuboid(hi - lo + Vec3::new(0.004, 0.004, 0.004)).transformed(Quat::IDENTITY, (lo + hi) * 0.5))?;
+        let lamp = cuboid(hi - lo + Vec3::new(0.004, 0.004, 0.004)).transformed(Quat::IDENTITY, (lo + hi) * 0.5);
+        let arms = [crate::arms::upper_arm(crate::arms::FULL), crate::arms::forearm(crate::arms::FULL), crate::arms::forearm_right(crate::arms::FULL)];
+        let steering_wheel = steering_wheel_piece(48, 8);
+        let mut meshes: Vec<&Mesh> = p.body().to_vec();
+        meshes.extend([&lamp, &arms[0], &arms[1], &arms[2], &steering_wheel]);
+        for pair in [&p.tires, &p.rims, &p.spokes, &p.spoke_discs, &p.mirrors] {
+            meshes.extend(pair);
+        }
+        let disc = disc_mesh(FULL.disc);
+        meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1]]);
+        meshes.extend([&l.mid_paint, &l.mid_rest, &l.mid_wheels[0], &l.mid_wheels[1], &l.far]);
+        let packed = packer.pack_meshes(&meshes)?;
+        Ok(PreparedCar { model, packed })
+    }
+
+    /// The render thread's half: the packed meshes get their ids. No
+    /// upload, no wait.
+    pub fn upload(renderer: &mut Renderer, prepared: PreparedCar) -> Self {
+        let PreparedCar { model, packed } = prepared;
+        let mut given = renderer.add_packed_meshes(packed).into_iter();
+        let mut next = || given.next().expect("as many ids as meshes prepared");
+        let body = BODY_MATERIALS.iter().map(|&mat| (next(), mat)).collect();
         let ids = Ids {
             body,
-            lamp,
-            upper_arm: add(&crate::arms::upper_arm(crate::arms::FULL))?,
-            forearms: [add(&crate::arms::forearm(crate::arms::FULL))?, add(&crate::arms::forearm_right(crate::arms::FULL))?],
-            steering_wheel: add(&steering_wheel_piece(48, 8))?,
-            tires: [add(&p.tires[0])?, add(&p.tires[1])?],
-            rims: [add(&p.rims[0])?, add(&p.rims[1])?],
-            spokes: [add(&p.spokes[0])?, add(&p.spokes[1])?],
-            spoke_discs: [add(&p.spoke_discs[0])?, add(&p.spoke_discs[1])?],
-            mirrors: [add(&p.mirrors[0])?, add(&p.mirrors[1])?],
-            tube: add(&p.tube)?,
-            disc: add(&disc_mesh(FULL.disc))?,
-            ball: add(&p.ball)?,
-            springs: [add(&p.springs[0])?, add(&p.springs[1])?],
+            lamp: next(),
+            upper_arm: next(),
+            forearms: [next(), next()],
+            steering_wheel: next(),
+            tires: [next(), next()],
+            rims: [next(), next()],
+            spokes: [next(), next()],
+            spoke_discs: [next(), next()],
+            mirrors: [next(), next()],
+            tube: next(),
+            disc: next(),
+            ball: next(),
+            springs: [next(), next()],
         };
-        let l = lod_parts(&model);
-        let lod = LodIds {
-            mid_paint: add(&l.mid_paint)?,
-            mid_rest: add(&l.mid_rest)?,
-            mid_wheels: [add(&l.mid_wheels[0])?, add(&l.mid_wheels[1])?],
-            far: add(&l.far)?,
-        };
+        let lod = LodIds { mid_paint: next(), mid_rest: next(), mid_wheels: [next(), next()], far: next() };
+        assert_eq!(given.len(), 0, "an id for every mesh prepared");
         let spring_length = [model.spring_length(0), model.spring_length(1)];
-        Ok(Self { model, ids, lod, spring_length, rain_light: false })
+        Self { model, ids, lod, spring_length, rain_light: false }
     }
 
     /// Every mesh this car uploaded, for `Renderer::remove_meshes` when

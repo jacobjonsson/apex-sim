@@ -430,21 +430,11 @@ pub struct CockpitMeshes {
 impl CockpitMeshes {
     pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let p = parts(rev_limit);
-        Ok(Self {
-            rim: renderer.add_mesh(&p.rim)?,
-            spokes: renderer.add_mesh(&p.spokes)?,
-            boss: renderer.add_mesh(&p.boss)?,
-            marker: renderer.add_mesh(&p.marker)?,
-            panel: renderer.add_mesh(&p.panel)?,
-            dial: renderer.add_mesh(&p.dial)?,
-            glass: renderer.add_mesh(&p.glass)?,
-            trim: renderer.add_mesh(&p.trim)?,
-            column: renderer.add_mesh(&p.column)?,
-            needle: renderer.add_mesh(&p.needle)?,
-            lens: renderer.add_mesh(&p.lens)?,
-            segment: renderer.add_mesh(&p.segment)?,
-            cg_height,
-        })
+        let ids = renderer.add_meshes(&[&p.rim, &p.spokes, &p.boss, &p.marker, &p.panel, &p.dial, &p.glass, &p.trim, &p.column, &p.needle, &p.lens, &p.segment])?;
+        let [rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment] = ids[..] else {
+            return Err("cockpit: an id per mesh".into());
+        };
+        Ok(Self { rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment, cg_height })
     }
 
     /// The cockpit posed from `s`, appended to `out`.

@@ -3029,9 +3029,7 @@ mod app {
             Some(track) => {
                 let meshes = scene::track_meshes(track);
                 let uploading = Instant::now();
-                for mesh in &meshes {
-                    renderer.add_static_mesh(mesh)?;
-                }
+                renderer.add_static_meshes(&meshes)?;
                 track_upload = uploading.elapsed().as_secs_f64();
                 // The ground and rubber maps take a while on a long track
                 // (the racing line): built alongside, laid when ready.

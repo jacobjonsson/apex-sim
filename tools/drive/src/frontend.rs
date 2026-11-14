@@ -10,11 +10,14 @@
 //! car), following the highlighted track and car live, on every screen:
 //! once a choice has stayed put for a moment (`SETTLE_CHOICE`), a worker
 //! thread builds the new track's meshes, scenery, surface maps and sky
-//! (`Build`), while the old backdrop keeps moving behind the menus; then
-//! the render thread drops the old track from the one renderer the front
-//! end keeps (`Renderer::clear_track`) and uploads the new.
+//! and the car's meshes (`Build`), and packs the meshes into GPU memory
+//! through the renderer's copy queue (`MeshPacker`), while the old
+//! backdrop keeps moving behind the menus; then the render thread drops
+//! the old track from the one renderer the front end keeps
+//! (`Renderer::clear_track`), adds the packed meshes (no upload, no wait)
+//! and uploads the maps and the sky.
 
-use crate::car_model::{CarMeshes, CarModel};
+use crate::car_model::{CarMeshes, CarModel, PreparedCar};
 use crate::menu::draw::{self, Extras, Region};
 use crate::menu::input::{self, Input, MenuButtons, WheelNav};
 use crate::menu::{Menu, Outcome, Screen, Selection};
@@ -25,7 +28,7 @@ use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
 use apex_render::sky::SkySettings;
 use apex_render::{
-    Camera, Effects, GroundMap, Overlay, PreparedSky, RenderOptions, Renderer, Scene, StaticMesh, TrackMap, TripleScreen, Weather, encode_png,
+    Camera, Effects, GroundMap, MeshPacker, Overlay, PackedStatics, PreparedSky, RenderOptions, Renderer, Scene, TrackMap, TripleScreen, Weather, encode_png,
 };
 use apex_track::Track;
 use apex_vehicle::{Car, CarDefinition, Controls};
@@ -118,24 +121,24 @@ fn walk(long: bool) -> Vec<Step> {
 const SETTLE_CHOICE: f64 = 0.3;
 
 /// The CPU half of a backdrop, made on a worker thread: the track and all
-/// that is drawn of it, ready to upload (when the track changes), and the
-/// car settled on its grid. Only the uploads are left for the render
-/// thread (`Backdrop::apply`).
+/// that is drawn of it (when the track changes), the car settled on its
+/// grid, and the meshes of both packed into GPU memory. Only the maps' and
+/// the sky's uploads are left for the render thread (`Backdrop::apply`).
 struct Build {
     /// (track index, car index) it shows.
     key: (usize, usize),
     track: Option<TrackPart>,
     def: CarDefinition,
-    /// The car's model, when the car changes.
-    model: Option<CarModel>,
+    /// The car's meshes, packed, when the car changes.
+    car: Option<PreparedCar>,
     snap: Snapshot,
     took: Duration,
 }
 
 struct TrackPart {
     track: Arc<Track>,
-    /// The track's surfaces and its scenery's.
-    statics: Vec<StaticMesh>,
+    /// The track's surfaces and its scenery's, packed.
+    statics: PackedStatics,
     /// The scenery (its statics moved into `statics`).
     scenery: SceneryMeshes,
     overview: Option<Camera>,
@@ -154,6 +157,8 @@ struct Request {
     /// The car's model is wanted (the car changes).
     new_car: bool,
     fov: f64,
+    /// Packs the meshes into GPU memory.
+    packer: MeshPacker,
 }
 
 impl Build {
@@ -185,6 +190,7 @@ impl Build {
                 });
                 let (maps, sky) = (maps.map_err(|_| "track maps failed")?, sky.map_err(|_| "sky failed")?);
                 let overview = scenery.cameras(&track, r.fov).into_iter().find(|c| c.0 == "preview_scenery_overview.png").map(|c| c.1);
+                let statics = r.packer.pack_statics(&statics)?;
                 let part = TrackPart { track: Arc::clone(&track), statics, scenery, overview, sky, maps };
                 (track, Some(part))
             }
@@ -200,8 +206,8 @@ impl Build {
             out = car.step(&held, 1e-3);
         }
         let snap = Snapshot::of(&car, &out, &held, 0.0, &Snapshot::default());
-        let model = r.new_car.then(|| CarModel::new(&def));
-        Ok(Self { key: r.key, track: part, def, model, snap, took: started.elapsed() })
+        let car = if r.new_car { Some(CarMeshes::prepare(&r.packer, CarModel::new(&def))?) } else { None };
+        Ok(Self { key: r.key, track: part, def, car, snap, took: started.elapsed() })
     }
 
     /// Start making one on a worker thread.
@@ -234,33 +240,52 @@ struct Backdrop {
 
 impl Backdrop {
     /// Show `b` in place of `old`: drop the old track's meshes and maps and
-    /// upload the new (or keep them, when only the car changed), and swap
-    /// the car's meshes if it changed. The render thread's part: uploads.
-    fn apply(renderer: &mut Renderer, old: Option<Backdrop>, b: Build) -> AnyResult<Self> {
+    /// add the new (or keep them, when only the car changed), and swap the
+    /// car's meshes if it changed. The render thread's part: the meshes are
+    /// in GPU memory already; the maps and the sky are uploaded. Also
+    /// returns how long each step took.
+    fn apply(renderer: &mut Renderer, old: Option<Backdrop>, b: Build) -> AnyResult<(Self, String)> {
+        let mut steps = Vec::new();
+        let mut at = Instant::now();
+        let mut step = |name: &'static str| {
+            steps.push(format!("{name} {:.1}", at.elapsed().as_secs_f64() * 1e3));
+            at = Instant::now();
+        };
         let (track, scenery, overview, old_car) = match (b.track, old) {
             (Some(p), old) => {
                 renderer.clear_track()?;
-                renderer.add_static_meshes(&p.statics)?;
+                step("clear");
+                renderer.add_packed_statics(p.statics);
+                step("meshes");
                 renderer.set_prepared_sky(p.sky)?;
+                step("sky");
                 if let Some(map) = &p.maps.0 {
                     renderer.set_ground_map(map)?;
                 }
                 renderer.set_track_map(&p.maps.1)?;
+                step("maps");
                 (p.track, p.scenery, p.overview, old.map(|o| (o.key.1, o.car)))
             }
             (None, Some(o)) => (o.track, o.scenery, o.overview, Some((o.key.1, o.car))),
             (None, None) => return Err("a car without a track to show it on".into()),
         };
-        let car = match (old_car, b.model) {
+        let car = match (old_car, b.car) {
             (Some((index, car)), None) if index == b.key.1 => car,
-            (old_car, model) => {
+            (old_car, prepared) => {
                 if let Some((_, car)) = old_car {
                     renderer.remove_meshes(&car.mesh_ids())?;
                 }
-                CarMeshes::new(renderer, model.unwrap_or_else(|| CarModel::new(&b.def)))?
+                let prepared = match prepared {
+                    Some(p) => p,
+                    None => CarMeshes::prepare(&renderer.packer(), CarModel::new(&b.def))?,
+                };
+                let car = CarMeshes::upload(renderer, prepared);
+                step("car");
+                car
             }
         };
-        Ok(Self { key: b.key, track, scenery, car, snap: b.snap, shape: CarShape::new(&b.def), overview, built: Instant::now() })
+        let backdrop = Self { key: b.key, track, scenery, car, snap: b.snap, shape: CarShape::new(&b.def), overview, built: Instant::now() };
+        Ok((backdrop, steps.join(", ")))
     }
 
     /// Ready to be photographed: the exposure given time to settle.
@@ -439,6 +464,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 same_track: b.filter(|b| b.key.0 == want.0).map(|b| Arc::clone(&b.track)),
                 new_car: b.is_none_or(|b| b.key.1 != want.1),
                 fov: fe.vertical_fov_deg.to_radians(),
+                packer: renderer.packer(),
             })?);
         }
         let finished = match job.as_ref().map(|j| j.rx.try_recv()) {
@@ -453,11 +479,12 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 let switched = Instant::now();
                 let (took, new_track) = (build.took, build.track.is_some());
                 let new_car = backdrop.as_ref().is_none_or(|b| b.key.1 != build.key.1);
-                backdrop = Some(Backdrop::apply(&mut renderer, backdrop.take(), build)?);
+                let (shown, steps) = Backdrop::apply(&mut renderer, backdrop.take(), build)?;
+                backdrop = Some(shown);
                 hitch.switched(if new_track { "track" } else if new_car { "car" } else { "nothing" }, switched.elapsed());
                 let held = renderer.resources();
                 println!(
-                    "menu: backdrop {} with {} built in {:.0} ms off the render thread, switched to in {:.0} ms; {} static meshes ({:.0} MB), {} meshes, {} MB video memory",
+                    "menu: backdrop {} with {} built in {:.0} ms off the render thread, switched to in {:.1} ms ({steps} ms); {} static meshes ({:.0} MB), {} meshes, {} MB video memory",
                     menu.tracks[want.0].id,
                     menu.cars[want.1].file,
                     took.as_secs_f64() * 1e3,
@@ -591,18 +618,18 @@ const TEST_TRACKS: usize = 20;
 const TEST_CARS: usize = 8;
 
 /// The library made long: its tracks repeated to `TEST_TRACKS`, its cars
-/// to `TEST_CARS`, each repeat marked with its copy's number. A repeat is
+/// to `TEST_CARS`, each repeat numbered (#2, #3 ...). A repeat is
 /// the same track or car (same id or file), so it builds as it would.
 fn test_library(tracks: &mut Vec<crate::menu::TrackInfo>, cars: &mut Vec<crate::menu::CarInfo>) {
     let (t, c) = (tracks.len(), cars.len());
     for i in t..TEST_TRACKS {
         let mut copy = tracks[i % t].clone();
-        copy.layout = format!("{} (copy {})", copy.layout, i / t + 1);
+        copy.layout = format!("{} #{}", copy.layout, i / t + 1);
         tracks.push(copy);
     }
     for i in c..TEST_CARS {
         let mut copy = cars[i % c].clone();
-        copy.name = format!("{} (copy {})", copy.name, i / c + 1);
+        copy.name = format!("{} #{}", copy.name, i / c + 1);
         cars.push(copy);
     }
 }

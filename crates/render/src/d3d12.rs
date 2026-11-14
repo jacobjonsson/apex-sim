@@ -24,13 +24,14 @@
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
 use crate::particles::MAX_PARTICLES;
-use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE, bounding_sphere};
+use crate::shadow::{CASCADES, Cascade, SHADOW_MAP_SIZE};
 use crate::atmosphere::{AERIAL_RANGE, AERIAL_SIZE, SKY_VIEW_SIZE};
 use crate::sky::{
     CLOUD_ALTITUDE, CLOUD_DETAIL, CLOUD_DETAIL_AMOUNT, CLOUD_FADE, CLOUD_MAP_SIZE, CLOUD_MAX_SLANT, CLOUD_PERIOD, CLOUD_SOFTNESS,
     CLOUD_SUN_PROBE, CLOUD_TAU, CloudMap, ENV_MIPS, ENV_SIZE, EnvMap, Rgb, SUN_ANGULAR_RADIUS, Sky, SkySettings, f16_bits,
 };
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
+use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
@@ -676,17 +677,37 @@ struct OverlayVertex {
     kind: u32,
 }
 
-/// Mesh vertices and indices in GPU memory.
+/// Mesh vertices and indices in GPU memory: a part of a buffer packed by
+/// a `MeshPacker`, which the meshes packed with it share.
 #[derive(Debug)]
 struct GpuMesh {
-    _vertices: ID3D12Resource,
-    _indices: ID3D12Resource,
+    _buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
     index_count: u32,
     /// Bounding sphere in mesh coordinates, for culling shadow casters.
     center: Vec3,
     radius: f64,
+}
+
+impl GpuMesh {
+    /// The mesh `part` of a packed `buffer`.
+    fn new(buffer: &ID3D12Resource, part: &Part) -> Self {
+        // SAFETY: querying the address of a buffer we own.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        Self {
+            vbv: D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: base + part.vertex_offset,
+                SizeInBytes: part.vertex_bytes,
+                StrideInBytes: size_of::<MeshVertex>() as u32,
+            },
+            ibv: D3D12_INDEX_BUFFER_VIEW { BufferLocation: base + part.index_offset, SizeInBytes: part.index_bytes, Format: DXGI_FORMAT_R32_UINT },
+            index_count: part.index_count,
+            center: part.center,
+            radius: part.radius,
+            _buffer: buffer.clone(),
+        }
+    }
 }
 
 /// A static mesh: drawn every frame where it was put.
@@ -872,6 +893,12 @@ pub struct Renderer {
     meshes: Vec<Option<GpuMesh>>,
     /// Slots of `meshes` freed by `remove_meshes`, reused by `add_mesh`.
     free_meshes: Vec<u32>,
+    /// Packs meshes into GPU memory through a copy queue (`upload.rs`).
+    packer: MeshPacker,
+    /// Meshes dropped from the scene while frames that draw them may still
+    /// be in flight, with the fence value after those frames: freed once
+    /// the fence passes it (`release_retired`), instead of waiting.
+    retired: Vec<(u64, GpuMesh)>,
     /// For the video memory in use (`video_memory`); None before DXGI 1.4.
     adapter: Option<IDXGIAdapter3>,
     _vertex_buffer: ID3D12Resource,
@@ -1169,6 +1196,7 @@ impl Renderer {
                 ..Default::default()
             };
 
+            let packer = MeshPacker::new(&device)?;
             let mut r = Self {
                 device,
                 queue,
@@ -1228,6 +1256,8 @@ impl Renderer {
                 static_meshes: Vec::new(),
                 meshes: Vec::new(),
                 free_meshes: Vec::new(),
+                packer,
+                retired: Vec::new(),
                 adapter: adapter.cast().ok(),
                 _vertex_buffer: vertex_buffer,
                 _index_buffer: index_buffer,
@@ -1780,80 +1810,47 @@ impl Renderer {
         self.decals.ring.len()
     }
 
+    /// A packer for meshes, to use on any thread: what it packs is in GPU
+    /// memory when it returns, for `add_packed_statics` and
+    /// `add_packed_meshes` to add without uploading or waiting (a front end
+    /// packs the next track on its worker).
+    pub fn packer(&self) -> MeshPacker {
+        self.packer.clone()
+    }
+
     /// Upload a static mesh to GPU memory; it is drawn every frame from now on.
     pub fn add_static_mesh(&mut self, mesh: &StaticMesh) -> Result<()> {
-        if let Some(mut gpu) = self.upload_mesh(&mesh.vertices, &mesh.indices)? {
-            gpu.radius += f64::from(card_reach(mesh));
-            self.static_meshes.push(GpuStaticMesh {
-                gpu,
-                origin: mesh.origin,
-                material: mesh.material,
-                draw_range: mesh.draw_range,
-                cast_shadows: mesh.cast_shadows && mesh.material.detail != Detail::Fence,
-            });
-            self.sort_static_meshes();
-        }
-        Ok(())
+        self.add_static_meshes(std::slice::from_ref(mesh))
     }
 
     /// Upload many static meshes at once: one buffer for all their
-    /// vertices and indices, one copy and one wait (scenery comes in
-    /// hundreds of meshes; a buffer and a round trip each took ~2 ms).
+    /// vertices and indices, copied in bounded chunks on the copy queue
+    /// (`MeshPacker::pack_statics`); waits for that copy, never for the
+    /// frames in flight.
     pub fn add_static_meshes(&mut self, meshes: &[StaticMesh]) -> Result<()> {
-        let meshes: Vec<&StaticMesh> = meshes.iter().filter(|m| !m.indices.is_empty() && !m.vertices.is_empty()).collect();
-        if meshes.is_empty() {
-            return Ok(());
-        }
-        if meshes.iter().any(|m| m.indices.iter().any(|&i| i as usize >= m.vertices.len())) {
-            return Err(Error::new(HRESULT(-1), "static mesh index out of range"));
-        }
-        // Everything in one blob: each mesh's vertices then indices, each
-        // part 256-byte aligned.
-        let align = |n: usize| n.div_ceil(256) * 256;
-        let mut blob: Vec<u8> = Vec::new();
-        let mut parts = Vec::with_capacity(meshes.len());
-        for m in &meshes {
-            let vo = blob.len();
-            blob.extend_from_slice(as_bytes(&m.vertices));
-            blob.resize(align(blob.len()), 0);
-            let io = blob.len();
-            blob.extend_from_slice(as_bytes(&m.indices));
-            blob.resize(align(blob.len()), 0);
-            parts.push((vo, io));
-        }
-        let buffer = self.upload_static(&blob)?;
-        // SAFETY: querying the address of a buffer we own.
-        let base = unsafe { buffer.GetGPUVirtualAddress() };
-        for (m, (vo, io)) in meshes.iter().zip(parts) {
-            let (center, radius) = bounding_sphere(m.vertices.iter().map(|v| v.position));
-            let radius = radius + card_reach(m);
-            let gpu = GpuMesh {
-                vbv: D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: base + vo as u64,
-                    SizeInBytes: std::mem::size_of_val(m.vertices.as_slice()) as u32,
-                    StrideInBytes: size_of::<MeshVertex>() as u32,
-                },
-                ibv: D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: base + io as u64,
-                    SizeInBytes: std::mem::size_of_val(m.indices.as_slice()) as u32,
-                    Format: DXGI_FORMAT_R32_UINT,
-                },
-                index_count: m.indices.len() as u32,
-                center: Vec3::new(f64::from(center[0]), f64::from(center[1]), f64::from(center[2])),
-                radius: f64::from(radius),
-                _vertices: buffer.clone(),
-                _indices: buffer.clone(),
-            };
+        let packed = self.packer.pack_statics(meshes)?;
+        self.add_packed_statics(packed);
+        Ok(())
+    }
+
+    /// Draw static meshes packed by a `MeshPacker` every frame from now on.
+    /// No upload and no wait: they are in GPU memory already.
+    pub fn add_packed_statics(&mut self, packed: PackedStatics) {
+        let PackedStatics { meshes, info } = packed;
+        let Some(buffer) = meshes.buffer else { return };
+        for (part, info) in meshes.parts.iter().zip(info) {
+            let Some(part) = part else { continue };
+            let mut gpu = GpuMesh::new(&buffer, part);
+            gpu.radius += f64::from(info.reach);
             self.static_meshes.push(GpuStaticMesh {
                 gpu,
-                origin: m.origin,
-                material: m.material,
-                draw_range: m.draw_range,
-                cast_shadows: m.cast_shadows && m.material.detail != Detail::Fence,
+                origin: info.origin,
+                material: info.material,
+                draw_range: info.draw_range,
+                cast_shadows: info.cast_shadows && info.material.detail != Detail::Fence,
             });
         }
         self.sort_static_meshes();
-        Ok(())
     }
 
     /// Static meshes in the order the views draw them: whatever stands on
@@ -1864,70 +1861,104 @@ impl Renderer {
     }
 
     /// Upload a mesh to GPU memory once; draw it any number of times per
-    /// frame through `Scene::meshes`. Blocks until the copy is done (a load
-    /// time call).
+    /// frame through `Scene::meshes`. Waits for its copy (a load time
+    /// call); many at once go faster through `add_meshes`.
     pub fn add_mesh(&mut self, mesh: &Mesh) -> Result<MeshId> {
-        if mesh.indices.iter().any(|&i| i as usize >= mesh.vertices.len()) {
-            return Err(Error::new(HRESULT(-1), "mesh index out of range"));
-        }
-        let gpu = self.upload_mesh(&mesh.vertices, &mesh.indices)?;
-        if let Some(slot) = self.free_meshes.pop() {
-            self.meshes[slot as usize] = gpu;
-            return Ok(MeshId(slot));
-        }
-        self.meshes.push(gpu);
-        Ok(MeshId((self.meshes.len() - 1) as u32))
+        Ok(self.add_meshes(&[mesh])?[0])
     }
 
-    /// Release meshes uploaded with `add_mesh` (a car no longer shown):
-    /// their GPU memory is freed and `add_mesh` hands their ids out again,
-    /// so they must not be drawn any more. Waits for the frames in flight;
-    /// ids already removed are skipped.
+    /// Upload meshes in one buffer (`MeshPacker::pack_meshes`) and give
+    /// each its id, in order.
+    pub fn add_meshes(&mut self, meshes: &[&Mesh]) -> Result<Vec<MeshId>> {
+        let packed = self.packer.pack_meshes(meshes)?;
+        Ok(self.add_packed_meshes(packed))
+    }
+
+    /// Give meshes packed by a `MeshPacker` their ids, in the order they
+    /// were packed: no upload and no wait, they are in GPU memory already.
+    pub fn add_packed_meshes(&mut self, packed: PackedMeshes) -> Vec<MeshId> {
+        let PackedMeshes { buffer, parts } = packed;
+        parts
+            .iter()
+            .map(|part| {
+                let gpu = part.as_ref().zip(buffer.as_ref()).map(|(part, buffer)| GpuMesh::new(buffer, part));
+                if let Some(slot) = self.free_meshes.pop() {
+                    self.meshes[slot as usize] = gpu;
+                    return MeshId(slot);
+                }
+                self.meshes.push(gpu);
+                MeshId((self.meshes.len() - 1) as u32)
+            })
+            .collect()
+    }
+
+    /// Release meshes uploaded with `add_mesh` (a car no longer shown): they
+    /// must not be drawn any more, and `add_mesh` hands their ids out
+    /// again. Their GPU memory is freed once the frames in flight are done
+    /// with it (no wait here). Ids already removed are skipped.
     pub fn remove_meshes(&mut self, ids: &[MeshId]) -> Result<()> {
-        self.wait_idle()?;
         for id in ids {
             if (id.0 as usize) < self.meshes.len() && !self.free_meshes.contains(&id.0) {
-                self.meshes[id.0 as usize] = None;
+                if let Some(gpu) = self.meshes[id.0 as usize].take() {
+                    self.retire(gpu);
+                }
                 self.free_meshes.push(id.0);
             }
         }
+        self.release_retired();
         Ok(())
+    }
+
+    /// Keep `gpu` until the frames submitted so far are done with it.
+    fn retire(&mut self, gpu: GpuMesh) {
+        self.retired.push((self.fence_value, gpu));
+    }
+
+    /// Free the retired meshes no frame in flight draws any more.
+    fn release_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        // SAFETY: reading our own fence.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        self.retired.retain(|(after, _)| *after > done);
     }
 
     /// Drop everything that belongs to a track, for the next one: the
     /// static meshes, the decals, and the track and ground maps (back to
     /// their stand-ins: no rubber, level open ground). The sky, the surface
-    /// textures and the meshes from `add_mesh` stay. Waits for the frames
-    /// in flight, so the GPU memory is released when it returns.
+    /// textures and the meshes from `add_mesh` stay. The meshes' GPU memory
+    /// is freed once the frames in flight are done with it; the maps wait
+    /// for them (their descriptors are rewritten).
     pub fn clear_track(&mut self) -> Result<()> {
-        self.wait_idle()?;
-        self.static_meshes.clear();
+        for m in std::mem::take(&mut self.static_meshes) {
+            self.retire(m.gpu);
+        }
         self.clear_decals();
         self._track_map = Some(self.upload_map(TRACK_MAP_FORMAT, 1, 1, &[0], SRV_TRACK_MAP)?);
         self._ground_map = Some(self.upload_map(GROUND_MAP_FORMAT, 1, 1, &[128, 128, 128, 255], SRV_GROUND_MAP)?);
         self.surfaces.detail_params[1] = 0.0;
         self.surfaces.detail_params[2] = 0.0;
         self.ground_map = None;
+        self.release_retired();
         Ok(())
     }
 
     /// What the renderer holds for the scene, to check that replacing a
     /// track or a car leaves nothing behind.
     pub fn resources(&self) -> Resources {
-        let mut seen = std::collections::HashSet::new();
-        // Each buffer once: a batch of static meshes shares one.
-        let mut bytes = |m: &GpuMesh| -> u64 {
-            [&m._vertices, &m._indices]
-                .into_iter()
-                .filter(|b| seen.insert(b.as_raw() as usize))
+        // Each buffer once: the meshes packed together share one.
+        let buffers = |meshes: &mut dyn Iterator<Item = &GpuMesh>| -> (usize, u64) {
+            let mut seen = std::collections::HashSet::new();
+            let bytes = meshes
+                .filter(|m| seen.insert(m._buffer.as_raw() as usize))
                 // SAFETY: reading the description of a buffer we own.
-                .map(|b| unsafe { b.GetDesc() }.Width)
-                .sum()
+                .map(|m| unsafe { m._buffer.GetDesc() }.Width)
+                .sum();
+            (seen.len(), bytes)
         };
-        let static_bytes = self.static_meshes.iter().map(|m| bytes(&m.gpu)).sum();
-        let mesh_bytes = self.meshes.iter().flatten().map(&mut bytes).sum();
-        // Static and dynamic meshes never share a buffer.
-        let static_buffers = seen.len() - 2 * self.meshes.iter().flatten().count();
+        let (static_buffers, static_bytes) = buffers(&mut self.static_meshes.iter().map(|m| &m.gpu));
+        let (_, mesh_bytes) = buffers(&mut self.meshes.iter().flatten());
         let map_texels = [&self._track_map, &self._ground_map]
             .into_iter()
             .flatten()
@@ -1957,62 +1988,6 @@ impl Renderer {
         // SAFETY: an out-parameter on the stack.
         unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
         Some(info.CurrentUsage)
-    }
-
-    /// Vertex and index buffers in GPU memory; None if there is nothing to
-    /// draw.
-    fn upload_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32]) -> Result<Option<GpuMesh>> {
-        if indices.is_empty() || vertices.is_empty() {
-            return Ok(None);
-        }
-        let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
-        let center = Vec3::new(f64::from(center[0]), f64::from(center[1]), f64::from(center[2]));
-        let vb = self.upload_static(as_bytes(vertices))?;
-        let ib = self.upload_static(as_bytes(indices))?;
-        // SAFETY: querying addresses of buffers we own.
-        let (vb_address, ib_address) = unsafe { (vb.GetGPUVirtualAddress(), ib.GetGPUVirtualAddress()) };
-        Ok(Some(GpuMesh {
-            vbv: D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: vb_address,
-                SizeInBytes: std::mem::size_of_val(vertices) as u32,
-                StrideInBytes: size_of::<MeshVertex>() as u32,
-            },
-            ibv: D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: ib_address,
-                SizeInBytes: std::mem::size_of_val(indices) as u32,
-                Format: DXGI_FORMAT_R32_UINT,
-            },
-            index_count: indices.len() as u32,
-            center,
-            radius: f64::from(radius),
-            _vertices: vb,
-            _indices: ib,
-        }))
-    }
-
-    /// Copy `data` into a new default-heap (GPU-local) buffer, through a
-    /// temporary upload buffer. Blocks until the copy is done.
-    fn upload_static(&mut self, data: &[u8]) -> Result<ID3D12Resource> {
-        let staging = upload_buffer(&self.device, data)?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = buffer_desc(data.len() as u64);
-        self.wait_idle()?;
-        // SAFETY: resources created and used on our own queue; we wait for
-        // the copy to finish before the staging buffer drops.
-        unsafe {
-            let mut buffer: Option<ID3D12Resource> = None;
-            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)?;
-            let buffer = buffer.ok_or_else(Error::empty)?;
-            let alloc = &self.allocators[0];
-            alloc.Reset()?;
-            self.list.Reset(alloc, None)?;
-            self.list.CopyBufferRegion(&buffer, 0, &staging, 0, data.len() as u64);
-            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.wait_idle()?;
-            Ok(buffer)
-        }
     }
 
     /// Frames presented so far.
@@ -2487,6 +2462,7 @@ impl Renderer {
                 self.wait_for(self.frame_fence[idx])?;
             }
             apex_core::profile_scope!("record");
+            self.release_retired();
             self.collect_gpu_times(idx)?;
             self.collect_luminance(idx)?;
             let overlay_vertices = self.write_overlay(idx, scene)?;
@@ -3282,7 +3258,7 @@ const LEAF_CASCADES: usize = 2;
 
 /// How far a static mesh's leaf cards reach past their centres (the
 /// vertex positions) [m]: their largest corner. 0 for other meshes.
-fn card_reach(mesh: &StaticMesh) -> f32 {
+pub(crate) fn card_reach(mesh: &StaticMesh) -> f32 {
     if mesh.material.detail != Detail::Leaves {
         return 0.0;
     }
@@ -3704,8 +3680,7 @@ fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 }
 
 /// A CPU-written buffer in the upload heap: the small shared box/quad
-/// geometry, the overlay's per-frame vertices, and staging for static
-/// meshes (see `upload_static`).
+/// geometry, the overlay's per-frame vertices, and staging for textures.
 fn upload_buffer(device: &ID3D12Device, data: &[u8]) -> Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = buffer_desc(data.len() as u64);
