@@ -12,21 +12,24 @@
 //! whole (ambientCG's zips).
 //!
 //! The files live in `data/raw/textures/<set>/<name>` (git-ignored, like
-//! the other downloaded data: ~75 MB of 16-bit PNGs, too much for git),
+//! the other downloaded data: ~37 MB of JPEGs and 16-bit PNG normal
+//! maps, too much for git),
 //! fetched on demand by `drive textures fetch`, which lists every file
 //! with its URL and size and asks first (`--dry-run` only lists). Each
 //! download is checked (size, MD5 and SHA-256 where known) before it
 //! replaces anything; archives are unpacked with the system `tar`.
 //!
 //! Loading ([`surface_textures`]): every set whose files are all there is
-//! decoded (PNG, `apex_render::decode_png`) and handed to
+//! decoded (PNG or JPEG by their first bytes, `apex_render::decode_png`,
+//! `decode_jpeg`) and handed to
 //! `SurfaceTextures::with_sets`; a set that is missing or does not decode
 //! is left out, its layer procedural, and said so. With no files at all
 //! the renderer keeps the procedural textures exactly: a fresh checkout
 //! looks as before.
 //!
 //! `drive textures standin [DIR]` writes stand-ins for the sets, made from
-//! the procedural layers, as PNG files under the same names (default
+//! the procedural layers, as PNG or JPEG files (by the names' extension,
+//! JPEG at quality 90) under the same names (default
 //! `out/textures/standin`), so the whole path can be tried without
 //! downloads: `drive preview --textures out/textures/standin`.
 
@@ -44,6 +47,8 @@ pub const STANDIN_ROOT: &str = "out/textures/standin";
 const USER_AGENT: &str = "apex-textures/0.1";
 /// Side of the stand-in images (as the 1K sets the manifest picks).
 const STANDIN_SIZE: usize = 1024;
+/// The stand-ins' JPEG quality (libjpeg's scale).
+const STANDIN_JPEG_QUALITY: u8 = 90;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,7 +212,7 @@ impl Set {
             let Some(f) = self.file(map) else { return Ok(None) };
             let path = dir.join(&f.name);
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            apex_render::decode_png(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+            decode_image(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display()))
         };
         Ok(ScannedSet {
             layer,
@@ -348,7 +353,7 @@ fn write_standins(manifest: &Manifest, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         for f in &s.files {
             let path = out.join(&f.name);
-            std::fs::write(&path, standin_png(&images, &f.map)).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(&path, standin_file(&images, &f.map, &f.name)).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         println!("{}: {} stand-in maps ({} x {}) in {}", s.name, s.files.len(), STANDIN_SIZE, STANDIN_SIZE, out.display());
     }
@@ -356,7 +361,9 @@ fn write_standins(manifest: &Manifest, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn standin_png(s: &StandIn, map: &str) -> Vec<u8> {
+/// A stand-in map as its file `name` would hold it: JPEG for .jpg, else
+/// PNG.
+fn standin_file(s: &StandIn, map: &str, name: &str) -> Vec<u8> {
     let rgba = match map {
         "albedo" => &s.albedo,
         "normal" => &s.normal,
@@ -364,7 +371,17 @@ fn standin_png(s: &StandIn, map: &str) -> Vec<u8> {
         "ao" => &s.ao,
         _ => &s.height,
     };
-    apex_render::encode_png(s.size as u32, s.size as u32, rgba)
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        apex_render::encode_jpeg(s.size as u32, s.size as u32, rgba, STANDIN_JPEG_QUALITY)
+    } else {
+        apex_render::encode_png(s.size as u32, s.size as u32, rgba)
+    }
+}
+
+/// A PNG or JPEG file, told apart by its first bytes.
+fn decode_image(bytes: &[u8]) -> Result<apex_render::Image, String> {
+    if bytes.starts_with(&[0xFF, 0xD8]) { apex_render::decode_jpeg(bytes) } else { apex_render::decode_png(bytes) }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -634,7 +651,16 @@ mod tests {
             assert!((s.tile_m / s.size_m - 1.0).abs() < 0.2, "{}: {} m scan stretched to {} m", s.name, s.size_m, s.tile_m);
             assert!(s.downloads().iter().all(|d| d.url.starts_with("https://") && d.bytes > 0));
             assert!(s.file("normal").is_some() && s.file("roughness").is_some(), "{}", s.name);
+            // JPEG but for the normal maps, which stay PNG where a set's
+            // files come one by one (APE-120).
+            for f in &s.files {
+                let jpeg = f.name.ends_with(".jpg");
+                assert!(jpeg != (f.map == "normal" && f.from.is_none()), "{} {}: {}", s.name, f.map, f.name);
+            }
         }
+        // What `fetch` downloads in all: 36.7 MB (73.6 MB as PNG).
+        let total: u64 = m.sets.iter().flat_map(Set::downloads).map(|d| d.bytes).sum();
+        assert_eq!(total, 36_660_777);
     }
 
     #[test]
@@ -678,9 +704,9 @@ mod tests {
         assert!(verify(&d, b"abc").unwrap_err().contains("SHA-256"));
     }
 
-    /// Stand-ins written under the manifest's names load back through the
-    /// real path, one set per layer; with no files there, nothing loads
-    /// (the procedural textures stay).
+    /// Stand-ins written under the manifest's names (JPEG and PNG) load
+    /// back through the real path, one set per layer; with no files
+    /// there, nothing loads (the procedural textures stay).
     #[test]
     fn stand_ins_load_through_the_manifest() {
         let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
@@ -694,7 +720,7 @@ mod tests {
             let images = stand_in(s.render_layer().unwrap(), s.tile_m, 64, s.normal_y().unwrap());
             std::fs::create_dir_all(dir.join(&s.name)).unwrap();
             for f in &s.files {
-                std::fs::write(dir.join(&s.name).join(&f.name), standin_png(&images, &f.map)).unwrap();
+                std::fs::write(dir.join(&s.name).join(&f.name), standin_file(&images, &f.map, &f.name)).unwrap();
             }
         }
         let (textures, notes) = load(&small, &dir);

@@ -43,11 +43,13 @@ pub mod sun;
 pub mod sky;
 mod png;
 pub mod bc;
+mod jpeg;
 pub mod texture;
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;
 pub use particles::{Particle, ParticleKind, ParticleSystem};
 pub use overlay::{Overlay, OverlayQuad, OverlayRect, ShapeKind};
+pub use jpeg::{decode_jpeg, encode_jpeg};
 pub use png::{Image, decode_png, encode_png};
 
 use apex_core::math::{Quat, Vec3};
