@@ -362,6 +362,97 @@ pub fn braking_with(mut car: Car, kmh: f64) -> Braking {
     b
 }
 
+/// Repeated hard stops (APE-188): how a car's brakes heat, settle and fade.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FadeTest {
+    /// Each stop starts here [m/s] and ends at [`FADE_STOP_SPEED`].
+    pub speed: f64,
+    /// Brake pedal, held through each stop (no modulation, so the stop
+    /// follows the pads' friction) [0..=1].
+    pub pedal: f64,
+    /// Time at `speed` before each stop, cooling [s].
+    pub cruise: f64,
+    pub stops: usize,
+}
+
+/// A stop ends below this [m/s].
+pub const FADE_STOP_SPEED: f64 = 1.0;
+
+impl FadeTest {
+    /// The standard test for `def`: from 80 % of its top speed on the
+    /// limiter, with the pedal where the brakes give 1 g of torque at their
+    /// window's friction (`m g r / max_torque`: below the tires' limit, so
+    /// no wheel locks and the stop is the brakes'), 5 s at that speed
+    /// between stops (a fade test: far less cooling than a lap gives), 20
+    /// stops.
+    pub fn standard(def: &CarDefinition) -> Self {
+        let p = &def.params;
+        let radius = |front: bool| if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+        let g = &p.gearbox;
+        let top_ratio = g.ratios.last().copied().unwrap_or(1.0) * g.final_drive;
+        let top = p.engine.rev_limit_rpm * std::f64::consts::TAU / 60.0 / top_ratio * radius(false);
+        let pedal = p.mass.mass * GRAVITY * 0.5 * (radius(true) + radius(false)) / p.brakes.max_torque();
+        Self { speed: 0.8 * top, pedal: pedal.min(1.0), cruise: 5.0, stops: 20 }
+    }
+}
+
+/// One stop of a [`FadeTest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stop {
+    /// Stopping distance [m] and time [s] from `speed` to
+    /// [`FADE_STOP_SPEED`], and the mean deceleration [g].
+    pub distance: f64,
+    pub time: f64,
+    pub mean_decel: f64,
+    /// Front-left disc as the stop began and its hottest [K]; the hottest
+    /// front-left pad and rear-left disc [K] (0 for brakes without
+    /// temperatures).
+    pub disc_start: f64,
+    pub disc_peak: f64,
+    pub pad_peak: f64,
+    pub rear_disc_peak: f64,
+    /// Lowest front pad friction relative to the window's [-].
+    pub friction: f64,
+}
+
+/// Runs `test` on `car` as given (its brakes as set: `Car::new` warm, or
+/// at ambient), calling `each` after every step with the time, the car,
+/// its controls and output (for a log). Straight line on its surface.
+pub fn repeated_stops(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> Vec<Stop> {
+    let mut t = 0.0;
+    let mut stops = Vec::with_capacity(test.stops);
+    let disc = |car: &Car, i: usize| car.brake_temperatures().map_or((0.0, 0.0), |b| (b[i].disc, b[i].pad));
+    for _ in 0..test.stops {
+        car.set_speed(test.speed);
+        let cruise_end = t + test.cruise;
+        while t < cruise_end {
+            let (throttle, brake) = hold_speed(&car, test.speed);
+            let c = Controls { throttle, brake, ..Default::default() };
+            let out = car.step(&c, DT);
+            t += DT;
+            each(t, &car, &c, &out);
+        }
+        let mut s = Stop { disc_start: disc(&car, 0).0, friction: f64::INFINITY, ..Stop::default() };
+        let v0 = car.body_velocity().x;
+        let c = Controls { brake: test.pedal, ..Default::default() };
+        while car.body_velocity().x > FADE_STOP_SPEED && s.time < 60.0 {
+            let out = car.step(&c, DT);
+            t += DT;
+            s.time += DT;
+            s.distance += car.body_velocity().x * DT;
+            let (d, pad) = disc(&car, 0);
+            s.disc_peak = s.disc_peak.max(d);
+            s.pad_peak = s.pad_peak.max(pad);
+            s.rear_disc_peak = s.rear_disc_peak.max(disc(&car, 2).0);
+            s.friction = s.friction.min(out.corners[0].brake.friction);
+            each(t, &car, &c, &out);
+        }
+        s.mean_decel = (v0 - FADE_STOP_SPEED) / s.time / GRAVITY;
+        stops.push(s);
+    }
+    stops
+}
+
 /// Runs every manoeuvre.
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
@@ -457,5 +548,27 @@ mod tests {
         let m = Measurements { mass: def.params.mass.mass, ..Default::default() };
         let mass = check(FF1600_TARGETS, &m).into_iter().find(|(t, _, _)| t.key == Metric::Mass).unwrap();
         assert!(!mass.2);
+    }
+
+    /// APE-188's rig scenario on the FF1600, from ambient: the first stops
+    /// are long (cold pads), those in the window the shortest at the 1 g
+    /// the pedal is set for, then the discs climb into fade and settle
+    /// there, the stops growing again.
+    #[test]
+    fn repeated_stops_bite_cold_settle_and_fade() {
+        let def = ff1600();
+        let test = FadeTest::standard(&def);
+        let mut car = Car::new(def.clone());
+        car.set_brake_temperatures(apex_tire::Ambient::default().air);
+        let stops = repeated_stops(car, &test, |_, _, _, _| {});
+        let best = stops.iter().copied().min_by(|a, b| a.distance.total_cmp(&b.distance)).unwrap();
+        let (first, last) = (stops[0], stops[stops.len() - 1]);
+        assert!((best.friction - 1.0).abs() < 1e-9 && (best.mean_decel - 1.0).abs() < 0.03, "{best:?}");
+        assert!(first.distance > 1.08 * best.distance && first.friction < 0.85, "{first:?} vs {best:?}");
+        assert!(last.distance > 1.08 * best.distance && last.friction < 0.8, "{last:?} vs {best:?}");
+        for w in stops.windows(2) {
+            assert!(w[1].disc_peak > w[0].disc_peak, "{stops:#?}");
+        }
+        assert!(last.disc_peak - stops[stops.len() - 2].disc_peak < 5.0, "not settled: {stops:#?}");
     }
 }

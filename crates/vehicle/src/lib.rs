@@ -4,11 +4,12 @@
 //! (engine, clutch, gearbox, compliant driveline, differentials; rear-, front-
 //! or all-wheel drive), the suspension kinematics, the
 //! steering (kingpin geometry, column), then the
-//! car (6-DOF chassis on four corners, each with its own unsprung mass) and
-//! its aero map.
+//! car (6-DOF chassis on four corners, each with its own unsprung mass), its
+//! aero map and its brakes (pressure, pad friction and temperatures).
 //! `validation` runs the standard manoeuvres against targets for the class.
 
 pub mod aero;
+pub mod brakes;
 pub mod car;
 pub mod contact;
 pub mod drivetrain;
@@ -20,6 +21,7 @@ pub mod suspension;
 pub mod validation;
 pub mod wheel;
 
+pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures};
 pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput};
 pub use drivetrain::{CentreDiffParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams};
 pub use params::{CarDefinition, CarParams};

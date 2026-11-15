@@ -95,12 +95,69 @@ friction = 0.3
 damping = 0.5
 friction_speed = 0.3
 
-# AWSIM: up to 6000 kPa, 1.0 N m per kPa, 54 % front. The page does not say
-# whether the torque is per wheel; read here as all four wheels together, it
-# locks the fronts below full pedal at low speed and near it at 75 m/s.
-[brakes]
-max_torque = 6000.0 # N m, all four wheels [AWSIM, read as total]
-front_bias = 0.54   # [AWSIM]
+# Brakes (APE-188; crates/vehicle/src/brakes.rs). AWSIM: up to 6000 kPa,
+# 1.0 N m per kPa, 54 % front. The page does not say whether the torque is
+# per wheel; read here as all four wheels together (6000 N m at full
+# command, the pads in their window), it locks the fronts below full pedal
+# at low speed and near it at 75 m/s. Brake-by-wire: an actuator pushes the
+# balance bar ("pedal" is its full command). The hardware is [est]: Indy
+# Lights is a cost-capped spec series and, as far as we know, ran iron discs
+# (carbon-carbon is IndyCar's); we take vented iron discs with six-pot
+# calipers and endurance racing pads. The actuator force and the bar are set
+# for AWSIM's 6000 N m and 54 % front: 60.7 bar in the front line (AWSIM's
+# 6000 kPa), 61.8 in the rear's.
+[brakes.pedal]
+force = 3492.1    # N, the actuator's full command [est]
+ratio = 1.0
+balance = 0.49551 # share on the front master cylinder
+
+[brakes.front]
+master_cylinder_mm = 19.05     # 3/4 in [est]
+pistons_mm = [27.0, 30.0, 33.0] # six-pot: three a side [est]
+effective_radius = 0.125       # m: 300 mm disc, 50 mm pads [est]
+
+# Vented grey-iron disc, 300 x 28 mm: ~5.5 kg x 500 J/(kg K). The vanes
+# pump air as the wheel turns and a duct feeds them: b about three times
+# the FF1600's solid disc (over twice its area, the vanes' flow). eps ~0.6.
+# All [est].
+[brakes.front.disc]
+heat_capacity = 2750.0  # J/K
+convection = [1.5, 2.0] # W/K: 40 W/K at 40 m/s, 61 at 70
+radiating_area = 0.10   # m^2: faces and rim
+emissivity = 0.6
+to_hub = 1.2            # W/K [est]
+
+# Endurance racing pads [est, the published shape for high-temperature
+# iron-disc compounds]: 0.36 cold (72 % of the window's), the window
+# 300-700 degC at 0.50, fading above it to 0.30 at 1000. Settled over 8
+# robot laps the fronts run 440-590 degC and the rears 385-510 at Cadwell
+# Park and Apex Park.
+[brakes.front.pad]
+heat_capacity = 350.0    # J/K
+to_disc = 2.5            # W/K
+convection = [0.5, 0.2]  # W/K
+heat_share = 0.06
+mu_by_temperature_c = [[20.0, 0.36], [150.0, 0.44], [300.0, 0.50], [700.0, 0.50], [800.0, 0.45], [900.0, 0.37], [1000.0, 0.30]]
+
+# The rear: the same disc and pads, smaller pistons [est].
+[brakes.rear]
+master_cylinder_mm = 19.05
+pistons_mm = [25.4, 27.0, 30.0]
+effective_radius = 0.125
+
+[brakes.rear.disc]
+heat_capacity = 2750.0
+convection = [1.5, 2.0]
+radiating_area = 0.10
+emissivity = 0.6
+to_hub = 1.2
+
+[brakes.rear.pad]
+heat_capacity = 350.0
+to_disc = 2.5
+convection = [0.5, 0.2]
+heat_share = 0.06
+mu_by_temperature_c = [[20.0, 0.36], [150.0, 0.44], [300.0, 0.50], [700.0, 0.50], [800.0, 0.45], [900.0, 0.37], [1000.0, 0.30]]
 
 # 2.0 l turbo four [AWSIM]: 473.25 hp (352.9 kW) at 6110 rpm, 566.91 N m at
 # 5860 rpm, red line 7500 rpm. Other sources say 390 or 449 hp (unresolved).

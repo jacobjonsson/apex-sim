@@ -503,13 +503,17 @@ impl Wheel {
 
     /// Spin dynamics: `I domega/dt = drive - load`, with the brake as an
     /// implicit Coulomb clamp (holds the wheel at exactly zero when it can).
-    pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) {
+    /// Returns the friction power in the brake over the step [W]: the spin
+    /// energy it took, `I (omega_free^2 - omega^2) / (2 dt)` (zero on a
+    /// wheel already held, whose brake does not slip).
+    pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) -> f64 {
         apex_core::profile_scope!("wheel spin");
         let inertia = self.params.inertia;
         let free_torque = drive_torque - self.load_torque(out, fz);
         let omega_free = self.omega + free_torque * dt / inertia;
         let brake_dw = brake_torque.max(0.0) * dt / inertia;
         self.omega = if omega_free.abs() <= brake_dw { 0.0 } else { omega_free - brake_dw * omega_free.signum() };
+        0.5 * inertia * (omega_free * omega_free - self.omega * self.omega) / dt
     }
 
     pub fn inertia(&self) -> f64 {

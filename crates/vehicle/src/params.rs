@@ -1,6 +1,7 @@
 //! Car definition files.
 
 use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
+pub use crate::brakes::BrakeParams;
 use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
@@ -21,6 +22,8 @@ pub struct CarParams {
     pub front: AxleParams,
     pub rear: AxleParams,
     pub steering: SteeringParams,
+    /// Pedal, balance bar and each axle's brakes with their temperatures,
+    /// or the compact constant-friction form (see [`crate::brakes`]).
     pub brakes: BrakeParams,
     pub engine: EngineParams,
     pub clutch: ClutchParams,
@@ -228,13 +231,6 @@ impl SteeringParams {
             scrub: self.scrub_radius,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrakeParams {
-    pub max_torque: f64,
-    pub front_bias: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -448,6 +444,7 @@ impl CarParams {
     fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        self.brakes.validate()?;
         for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
             if let Some(b) = &axle.bump_stop {
                 b.validate().map_err(|e| format!("{name}.{e}"))?;
@@ -513,7 +510,6 @@ impl CarParams {
                 self.steering.caster_deg.abs() < 30.0 && self.steering.kpi_deg.abs() < 30.0,
                 "steering.caster_deg and kpi_deg must be within +-30",
             ),
-            ((0.0..=1.0).contains(&self.brakes.front_bias), "brakes.front_bias must be in [0, 1]"),
             (self.aero.drag_area >= 0.0, "aero.drag_area must be >= 0"),
             (
                 self.aero.downforce_front >= 0.0 && self.aero.downforce_rear >= 0.0,

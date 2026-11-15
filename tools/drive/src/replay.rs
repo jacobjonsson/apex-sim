@@ -831,6 +831,7 @@ mod tests {
         let reset = |old: &Car| {
             let mut c = new_car();
             c.set_tire_states(old.tire_temperatures());
+            c.set_brake_states(old.brake_temperatures());
             c
         };
         let mut car = new_car();

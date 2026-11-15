@@ -32,11 +32,19 @@
 //!   half-shaft torque acts about its steering axis as well as its tire's
 //!   drive force, so the column feels drive about the wheel-centre offset
 //!   (the shaft's torque is reacted in the differential, not the upright,
-//!   unlike the outboard brakes'). Brakes with fixed front bias. Aero drag
+//!   unlike the outboard brakes'). Aero drag
 //!   through the CG or at a set height (pitching the car), downforce per
 //!   axle along the body's -z; with an aero map all three follow the ride
 //!   height (measured at the map's reference points each step), yaw and
 //!   roll, and the balance moves with them (see [`crate::aero`]).
+//! - **Brakes:** pedal, balance bar and line pressures to each caliper's
+//!   clamp, times the pads' friction at the disc's temperature, times the
+//!   effective radius: a Coulomb clamp on the wheel. Each corner's disc and
+//!   pads heat with the friction power and cool into the air, by radiation
+//!   and into the hub (see [`crate::brakes`]). `Car::new` starts them warm
+//!   (in the pads' window), the drive tool at ambient
+//!   (`set_brake_temperatures`). A car file in the compact form has
+//!   constant friction and no temperatures.
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
 //!   the ground plane. The tire envelops the road along its heading
@@ -93,6 +101,7 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients};
+use crate::brakes::{BrakeOutput, BrakeTemperatures};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::{CarDefinition, MassProperties};
@@ -151,6 +160,8 @@ pub struct CornerOutput {
     /// Contact point on the ground under the patch centre, world frame [m]
     /// (where the tire force acts; for track limits).
     pub contact: Vec3,
+    /// The brake: its torque, heat and temperatures.
+    pub brake: BrakeOutput,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -227,6 +238,9 @@ pub struct Car {
     fuel: Option<f64>,
     /// Fuel per joule of indicated work [kg/J] (0 without a tank).
     isfc: f64,
+    /// Each corner's brake temperatures; None for a compact `[brakes]`
+    /// (constant friction).
+    brakes: Option<[BrakeTemperatures; 4]>,
     /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
     /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
@@ -333,6 +347,7 @@ impl Car {
             mass: p.mass_properties(0.0),
             fuel: None,
             isfc: p.indicated_sfc().unwrap_or(0.0),
+            brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -384,11 +399,49 @@ impl Car {
         }
     }
 
+    /// Every brake warm, in its pads' window: how `Car::new` starts.
+    fn warm_brake_states(def: &CarDefinition) -> [BrakeTemperatures; 4] {
+        let b = &def.params.brakes;
+        std::array::from_fn(|i| if i < RL { &b.front } else { &b.rear }.as_ref().map_or(BrakeTemperatures::uniform(0.0), |a| a.warm()))
+    }
+
+    /// Every disc and pad at `temperature` [K]: brakes that have stood in
+    /// the paddock. No effect on a car with constant-friction brakes.
+    pub fn set_brake_temperatures(&mut self, temperature: f64) {
+        if let Some(b) = &mut self.brakes {
+            *b = [BrakeTemperatures::uniform(temperature); 4];
+        }
+    }
+
+    /// Brakes warm, in the middle of their pads' window (as after an
+    /// out-lap): how `Car::new` starts.
+    pub fn warm_brakes(&mut self) {
+        if self.brakes.is_some() {
+            self.brakes = Some(Self::warm_brake_states(&self.def));
+        }
+    }
+
+    /// Every brake's temperatures [FL, FR, RL, RR]; None for
+    /// constant-friction brakes (a compact `[brakes]`).
+    pub fn brake_temperatures(&self) -> Option<[BrakeTemperatures; 4]> {
+        self.brakes
+    }
+
+    /// Restore temperatures taken with [`Self::brake_temperatures`] (e.g.
+    /// across a reset to the grid). None, or a car without brake
+    /// temperatures, changes nothing.
+    pub fn set_brake_states(&mut self, states: Option<[BrakeTemperatures; 4]>) {
+        if let (Some(b), Some(s)) = (&mut self.brakes, states) {
+            *b = s;
+        }
+    }
+
     /// A 64-bit digest of the car's whole simulated state: body pose and
     /// velocities, every corner, wheel and tire (slip, temperatures), the
-    /// drivetrain, the fuel aboard, and the step-to-step memory (previous steer and
-    /// acceleration). The definition and the surface are left out (they do
-    /// not evolve). Equal digests mean bit-identical states with
+    /// drivetrain, the fuel aboard, the brakes' temperatures, and the
+    /// step-to-step memory (previous steer and acceleration). The
+    /// definition and the surface are left out (they do not evolve). Equal
+    /// digests mean bit-identical states with
     /// overwhelming probability (`apex_core::digest`): what a replay checks
     /// at its end.
     pub fn state_digest(&self) -> u64 {
@@ -396,7 +449,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass),
+            (self.fuel, self.mass, self.brakes),
             self.position,
             self.orientation,
             self.velocity,
@@ -508,7 +561,7 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the fuel stays aboard.
+    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -708,12 +761,14 @@ impl Car {
         let body_up = rot.column(2);
         let front_steer = self.front_steer(controls.steering_wheel_angle);
         let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
-        let brake_total = controls.brake.clamp(0.0, 1.0) * p.brakes.max_torque;
+        let pedal = controls.brake.clamp(0.0, 1.0);
+        let axle_brakes = [p.brakes.axle(true), p.brakes.axle(false)];
 
         let mut out = CarOutput::default();
         let mut force = gravity * mass;
         let mut torque = Vec3::ZERO; // about the reference point, world frame
         let mut brakes = [0.0; 4];
+        let mut corner_speed = [0.0; 4]; // over the ground, for the brakes' cooling
         let mut steer = [0.0; 4];
         let mut tire_force = [Vec3::ZERO; 4];
         let mut contact = [Vec3::ZERO; 4];
@@ -775,18 +830,21 @@ impl Car {
             let hy = n.cross(hx);
             let camber = (-axis.dot(n)).clamp(-1.0, 1.0).asin();
 
-            let brake_share = if front { p.brakes.front_bias } else { 1.0 - p.brakes.front_bias } / 2.0;
+            // The brake's clamp at the disc's temperature as the step begins.
+            let disc = self.brakes.map_or(0.0, |b| b[i].disc);
+            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc);
             let input = WheelInput {
                 fz,
                 vx: vel.dot(hx),
                 vy: vel.dot(hy),
                 camber,
                 drive_torque: 0.0, // driven: applied below, after the drivetrain solve
-                brake_torque: brake_total * brake_share,
+                brake_torque,
                 yaw_rate: omega_world.dot(n) + self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt),
                 surface: g.properties,
             };
             brakes[i] = input.brake_torque;
+            corner_speed[i] = input.vx.hypot(input.vy);
             let w = self.wheels[i].update_contact(&input, dt);
 
             tire_force[i] = hx * w.forces.fx + hy * w.forces.fy + n * fz;
@@ -805,6 +863,7 @@ impl Car {
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
                 contact: contact[i],
+                brake: BrakeOutput { capacity: brake_torque, friction, ..BrakeOutput::default() },
             };
         }
         self.prev_steer = Some(steer);
@@ -813,7 +872,7 @@ impl Car {
         // drivetrain.
         let driven = p.driven_wheels();
         for i in (0..4).filter(|&i| !driven[i]) {
-            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
+            out.corners[i].brake.power = self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
         }
         let loads = std::array::from_fn(|i| {
             if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
@@ -828,7 +887,7 @@ impl Car {
         );
         for i in (0..4).filter(|&i| driven[i]) {
             let torque = out.drivetrain.wheel_torques[i];
-            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
+            out.corners[i].brake.power = self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
             // A driven front: the half-shaft's torque on the hub, about the
             // steering axis (its reaction is in the differential).
             if i < RL {
@@ -836,6 +895,17 @@ impl Car {
             }
         }
         self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
+        // Brakes: heated by their friction power, cooled by the air.
+        if let Some(states) = &mut self.brakes {
+            for (i, state) in states.iter_mut().enumerate() {
+                let axle = if i < RL { &p.brakes.front } else { &p.brakes.rear };
+                if let Some(a) = axle {
+                    let b = &mut out.corners[i].brake;
+                    b.hub_heat = a.step(state, b.power, corner_speed[i], self.wheels[i].ambient(), dt);
+                    b.temperatures = Some(*state);
+                }
+            }
+        }
         // Fuel: burned in proportion to the indicated work; dry, the engine
         // starves from the next step.
         if let Some(fuel) = &mut self.fuel {
@@ -1705,7 +1775,7 @@ mod tests {
             // masses' inertia) equals it.
             let m = &p.mass;
             let k = m.mass * m.cg_height / p.geometry.wheelbase;
-            let bias = p.brakes.front_bias;
+            let bias = p.brakes.front_bias();
             p.front.sv_ic_height = p.front.sv_swing_arm_length * k / (bias * m.mass - 2.0 * p.front.unsprung_mass);
             p.rear.sv_ic_height = p.rear.sv_swing_arm_length * k / ((1.0 - bias) * m.mass - 2.0 * p.rear.unsprung_mass);
         }));
@@ -2412,5 +2482,96 @@ mod tests {
         assert!((caster(dived) - caster(rest) + pose.pitch).abs() < 1e-3, "caster {} -> {}", caster(rest), caster(dived));
         assert!((kpi(dived) - kpi(rest) + pose.camber).abs() < 1e-3, "kpi {} -> {}", kpi(rest), kpi(dived));
         assert!(caster(dived) > caster(rest) && kpi(dived) > kpi(rest));
+    }
+
+    /// Full pedal from `kmh` with `pedal`: distance [m], the brakes' heat
+    /// summed over the stop [J], and the car at the end.
+    fn stop(mut car: Car, kmh: f64, pedal: f64, dt: f64) -> (f64, f64, Car) {
+        car.set_speed(kmh / 3.6);
+        let (mut distance, mut heat) = (0.0, 0.0);
+        while car.body_velocity().x > 0.2 {
+            let out = car.step(&Controls { brake: pedal, clutch: Some(1.0), ..Default::default() }, dt);
+            distance += car.body_velocity().x * dt;
+            heat += out.corners.iter().map(|c| c.brake.power).sum::<f64>() * dt;
+        }
+        (distance, heat, car)
+    }
+
+    /// The hardware brakes (APE-188) with the pads in their window brake as
+    /// the compact form with the same torque and bias did, and a compact
+    /// `[brakes]` has constant friction and no temperatures.
+    #[test]
+    fn warm_brakes_stop_as_the_compact_form_and_compact_has_no_temperatures() {
+        let warm = new_car();
+        let b = &warm.definition().params.brakes;
+        assert!((b.max_torque() - 2150.0).abs() < 0.5 && (b.front_bias() - 0.6).abs() < 1e-4, "{} {}", b.max_torque(), b.front_bias());
+        let compact = car_with(|p| p.brakes = crate::BrakeParams::constant(2150.0, 0.6));
+        assert_eq!(compact.brake_temperatures(), None);
+        let (d_warm, _, _) = stop(warm, 100.0, 0.6, 1e-3);
+        let (d_compact, heat, mut after) = stop(compact, 100.0, 0.6, 1e-3);
+        assert!((d_warm - d_compact).abs() < 0.01, "{d_warm} vs {d_compact} m");
+        assert!(heat > 0.0);
+        after.set_brake_temperatures(1000.0);
+        let out = after.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+        assert_eq!(after.brake_temperatures(), None);
+        assert_eq!((out.corners[FL].brake.capacity, out.corners[FL].brake.friction, out.corners[FL].brake.temperatures), (645.0, 1.0, None));
+    }
+
+    /// The brakes take the car's kinetic energy (less drag and rolling)
+    /// as heat, and the discs rise by their share over their heat
+    /// capacity; cold pads bite less, the stop is longer. The same at
+    /// 1 kHz and 360 Hz.
+    #[test]
+    fn a_stop_heats_the_discs_by_the_energy_and_cold_pads_bite_less() {
+        let mut cold = new_car();
+        cold.set_brake_temperatures(293.15);
+        // 0.5 pedal: under the lock-up, so the brakes take the energy.
+        let (d_cold, heat, after) = stop(cold, 100.0, 0.5, 1e-3);
+        let kinetic = 0.5 * 500.0 * (100.0_f64 / 3.6).powi(2);
+        assert!(heat < kinetic && heat > 0.88 * kinetic, "{heat} J of {kinetic}");
+        let t = after.brake_temperatures().unwrap();
+        let front = &after.definition().params.brakes.front.as_ref().unwrap();
+        let disc_share = 1.0 - front.pad.heat_share;
+        // The front discs' share of the heat (60 % bias at equal friction).
+        let ideal = 0.6 * heat / 2.0 * disc_share / front.disc.heat_capacity;
+        let rise = t[FL].disc - 293.15;
+        assert!(rise > 0.85 * ideal && rise < 1.05 * ideal, "{rise} K vs {ideal}");
+        assert!(t[FL].disc > t[FL].pad && t[FL].pad > 293.15 && t[RL].disc > 293.15, "{t:?}");
+        assert!((t[FL].disc - t[FR].disc).abs() < 0.5, "{t:?}");
+        let (d_warm, _, _) = stop(new_car(), 100.0, 0.5, 1e-3);
+        assert!(d_cold > 1.08 * d_warm, "cold {d_cold} m, warm {d_warm} m");
+        // 360 Hz.
+        let mut slow = new_car();
+        slow.set_brake_temperatures(293.15);
+        let (d_slow, _, after_slow) = stop(slow, 100.0, 0.5, 1.0 / 360.0);
+        let ts = after_slow.brake_temperatures().unwrap();
+        assert!((ts[FL].disc - t[FL].disc).abs() < 0.01 * rise, "{ts:?} vs {t:?}");
+        assert!((d_slow - d_cold).abs() < 0.01 * d_cold, "{d_slow} vs {d_cold}");
+    }
+
+    /// Brake temperatures are state: in the digest, kept by `place`, set
+    /// and restored as a whole.
+    #[test]
+    fn brake_temperatures_are_state() {
+        let mut car = new_car();
+        let warm = car.brake_temperatures().unwrap();
+        let front = car.definition().params.brakes.front.clone().unwrap();
+        assert_eq!(warm[FL], front.warm());
+        let d0 = car.state_digest();
+        car.set_brake_temperatures(300.0);
+        assert_ne!(car.state_digest(), d0);
+        assert_eq!(car.brake_temperatures().unwrap(), [crate::BrakeTemperatures::uniform(300.0); 4]);
+        car.place(5.0, 0.0, 1.0);
+        assert_eq!(car.brake_temperatures().unwrap()[RR].disc, 300.0);
+        car.set_brake_states(Some(warm));
+        assert_eq!(car.brake_temperatures(), Some(warm));
+        car.set_brake_temperatures(300.0);
+        car.warm_brakes();
+        assert_eq!(car.brake_temperatures(), Some(warm));
+        assert_eq!(car.state_digest(), {
+            let mut c = new_car();
+            c.place(5.0, 0.0, 1.0);
+            c.state_digest()
+        });
     }
 }

@@ -49,6 +49,25 @@ line 6800 rpm [reg, S1]; engine curve peaking at 80 kW (109 PS), between
 Ford's 105 PS (S3) and the 110-116 hp listings (S4-S6); no aero downforce
 [reg, S1].
 
+## Brakes (APE-188)
+
+The brakes are described as hardware (`[brakes]`, see
+`crates/vehicle/src/brakes.rs`): pedal and balance bar, master cylinders,
+two-pot opposed calipers on solid 254 mm iron discs (S4's 10 in [pub]),
+club pads. No FF1600 brake drawing or pad data is published, so every
+size, heat capacity, cooling coefficient and the friction curve is
+**[est]**. The pedal force and balance bar are set so full pedal with the
+pads in their window gives the 2150 N m, 60 % front that the car was
+validated with, so the chassis-rig validation table is unchanged (`Car::new`, which the
+validation uses, starts the brakes warm in the window: 100-0 km/h 34.00 m
+before and after).
+
+What is new and not validated: the pads' cold bite (0.37 at 20 degC
+against 0.45 in the 200-550 degC window: 82 %) and fade (0.26 by 850
+degC), and the discs' temperatures: 380-515 degC at the fronts over a
+settled robot lap. A real car's disc temperatures (thermal paint or an IR
+sensor) and its pad supplier's friction curve would replace them.
+
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 
 The ticket asks for real Magic Formula coefficients. None could be found:
@@ -85,13 +104,13 @@ it no fuel, so the table is the same with the tank in the file.
 |--------|------|-------|--------|
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
 | Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
-| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.21 s |
+| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.23 s |
 | Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
 | Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.36 deg/g |
 | Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 64 ms |
-| Step steer yaw rate overshoot | 0-30 % | est | 13 % |
-| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 33.1 m |
-| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.17 g (fronts lock at full pedal) |
+| Step steer yaw rate overshoot | 0-30 % | est | 13.5 % |
+| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.00 m |
+| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.13 g (fronts lock at full pedal) |
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
 response, braking distances and lap times for a real FF1600. Lap records

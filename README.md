@@ -15,7 +15,7 @@ and the handling targets it is checked against.
 |---|---|
 | `crates/core` | Fixed-step clock, vector math, telemetry recorder and live stream, latency histograms, Tracy profiling hooks (`tracy` feature) |
 | `crates/tire` | Tire models (Magic Formula baseline; `brush`: a discretised brush on a flexible carcass, opt-in with `--tire-model brush`, fitted to the MF by `brush_fit`; lumped temperatures and pressure) |
-| `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses and a fuel load that moves its mass, CG and inertia; car-to-car contact (`contact`: capsules for the wheels, nose, tub and sidepods, penalty spring-damper with friction, symmetric to the bit) |
+| `crates/vehicle` | Vehicle dynamics: wheel + transient tire, drivetrain, suspension kinematics, steering (kingpin geometry, column), 6-DOF car with unsprung masses and a fuel load that moves its mass, CG and inertia; brakes from pedal to line pressure to clamp, pad friction against disc temperature, each corner's disc and pad heating and cooling (`brakes`); car-to-car contact (`contact`: capsules for the wheels, nose, tub and sidepods, penalty spring-damper with friction, symmetric to the bit) |
 | `crates/track` | Tracks: centreline spline (with banking and a width per point), surface geometry and materials, terrain (generated or a measured heightmap), lap timing, scenery (`scenery`: barriers, buildings, grandstands and trees from the track's scenery file, plus guard rails, tyre walls, pit wall and lane, start gantry, marshal posts and braking boards placed from the track itself; `horizon`: the far land beyond the track's ground, measured where the scenery file names a far file (`far`: coarse LiDAR ground and canopy, OpenStreetMap land use, hedges, buildings and major roads, kilometres out; the canopy split into woods and the trees standing alone or in lines), else fields, hedgerows and woods on made-up hills out to 6 km) |
 | `crates/audio` | Car sound synthesised from physics state: engine firing pulses through exhaust resonances, gear whine and clunks, tire squeal, kerbs, wind; the other cars round the listener (`field`: a cheaper voice each, level and air absorption with distance, pan, Doppler); WAV writer |
 | `crates/render` | Direct3D 12 renderer (FFI, allowed `unsafe` like platform): metallic-roughness PBR (GGX, clearcoat; woven carbon fibre and clear glass), a physically based sky (`atmosphere`: Rayleigh, Mie and ozone scattering with multiple scattering; `sky`: sun position, haze and a cumulus layer that casts shadows) lighting and reflecting on everything (prefiltered cubemap and SH irradiance, built on the CPU) and seen through aerial perspective, HDR with auto exposure (metered on the GPU, adapting over seconds) and ACES tone mapping, half-resolution SSAO, screen-space reflections on wet ground, MSAA, back-face culling, triple-screen frusta, sun shadows (three cascades out to 400 m, PCF), 2D overlay (rectangles, and antialiased rounded boxes, lines, arcs and gradients) with a vector font (`font`), screenshots, per-pass GPU timestamps, one track swapped for the next in place (`clear_track`, `remove_meshes`; `resources` and `video_memory` show what is held); instanced meshes with materials and a procedural mesh toolkit (`mesh`: box, tube, sphere, tire, lathe, loft, `z_to`; `lathe_uv`, `loft_uv` with texture coordinates in metres); textured meshes in glTF's metallic-roughness layout (`mesh_textures`: colour, occlusion-roughness-metalness and normal images as texture arrays, mipmapped and block-compressed to BC3/BC5, normals with +y up the image as Blender exports them); procedural surface textures (`texture`: asphalt, kerb concrete, grass, soil; mipmapped, anisotropic, no visible tiling; the albedo block-compressed to BC3 at load, `bc`), or photo-scanned CC0 sets in their place (albedo, normal, roughness, AO, height; read by PNG and JPEG decoders, `png` and `jpeg`), with per-surface detail, a track map (rubber), a ground map (terrain normals and sky visibility) and decals (skid marks); foliage shading, leaf cards (faced to the eye, cut to leaves per MSAA sample, the sky showing between them; in the shadow map too) and see-through chain-link fence fabric; per-view frustum culling and per-mesh distance ranges (levels of detail) for static scenery; effects (`effects`, `particles`): a wet track (darker, glossier, puddles with rain rings, the rubbered line drying first), rain streaks, drops on the visor, particles (spray, mist, dust, grass clippings, tire smoke) lit per particle and softened against the scene, rear-view mirrors drawn from the camera's reflection, the blur of turning spokes; quality options (`RenderOptions`: shadow map size, anisotropy, how far the scenery keeps its detail), GPU time per pass with the frame's percentiles, draw and triangle counts |
@@ -160,6 +160,45 @@ starves. A car carries fuel only when given it (`Car::set_fuel`): races
 and qualifying fuel every car for the session, `--fuel L|full` sets it,
 and practice, `drive lap` and `chassis-rig` run the car as weighed, so
 their reference numbers stand.
+
+`[brakes]` (APE-188, `crates/vehicle/src/brakes.rs`) describes the
+hardware: `[brakes.pedal]` (`force` at full pedal, leverage `ratio`, the
+balance bar's front share `balance`), and per axle `[brakes.front]` /
+`[brakes.rear]` (`master_cylinder_mm`, the caliper's `pistons_mm` on one
+side, `effective_radius`), each with a `disc` (heat capacity, convection
+`a + b v^0.8`, radiation, conduction to the hub) and `pad` (heat capacity
+and share, `mu_by_temperature_c`: the friction curve, cold bite, window,
+fade). Torque is `brake x 2 x p_line x A_pistons x mu(T_disc) x r_eff`;
+the disc and pad temperatures follow the friction power. `Car::new`
+starts the brakes warm (in their window); `drive` and its modes start them
+at ambient with the tires (`--warm-tires` warms both), and telemetry
+carries `brake_disc_*` and `brake_friction_*`. The compact form,
+`max_torque` and `front_bias` alone, is constant friction without
+temperatures (the brakes before APE-188).
+
+```toml
+[brakes.pedal]
+force = 557.09   # N at full pedal
+ratio = 3.5
+balance = 0.51783
+[brakes.front]
+master_cylinder_mm = 15.875
+pistons_mm = [41.275]
+effective_radius = 0.105
+[brakes.front.disc]
+heat_capacity = 1200.0
+convection = [0.7, 0.65]
+radiating_area = 0.074
+emissivity = 0.55
+to_hub = 0.8
+[brakes.front.pad]
+heat_capacity = 200.0
+to_disc = 1.5
+convection = [0.3, 0.12]
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.37], [200.0, 0.45], [550.0, 0.45], [750.0, 0.33]]
+# [brakes.rear] likewise
+```
 
 - `apex_park` (the default): an original 1.9 km club circuit.
 - `brands_hatch_indy`: the Brands Hatch Indy circuit, built by

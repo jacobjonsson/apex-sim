@@ -35,10 +35,21 @@
 //!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s (another
 //!                    car's gearing: 4000 rpm in 2nd), driveline
 //!                    torque ringing (shunt) and how fast the tires damp it
+//!   brake_fade.csv   repeated hard stops (below), every 10 ms: front-left
+//!                    and rear-left disc and pad temperatures, friction,
+//!                    brake power and heat into the hub
 //!
 //! Tire temperatures: the ramp steer and full braking from 100 km/h with
 //! warm tires (as `Car::new`, what the validation uses) and with tires at
 //! 20 and 5 degC (a first lap), and a sustained skidpad that warms them up.
+//!
+//! Brakes (APE-188): line pressures and torques at full pedal, each pad's
+//! window and cold bite; then 20 hard stops (`validation::FadeTest`) from
+//! 80 % of the top speed, the pedal held at 1 g of brake torque, 5 s at
+//! speed between, from 20 degC: per stop the front disc's temperature as
+//! it began and at its hottest, the pad, the rear disc, the lowest
+//! friction, the distance and the mean deceleration; and the first stop
+//! again with warm brakes. A car with constant-friction brakes says so.
 //!
 //! Understeer gradient off and on power: the ramp steer again with the
 //! speed held by a PI throttle, freely and against a pull of 0.25 g at the
@@ -148,6 +159,7 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     power_understeer(&def);
     centre_split(&def);
     tire_temperatures(&def);
+    brake_fade(&def, out_dir)?;
 
     println!("\nwrote CSVs to {}", out_dir.display());
     if variant {
@@ -159,6 +171,100 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
         return Ok(());
     }
     validate(&def)
+}
+
+/// The brakes (APE-188): the hardware's pressures and torques, then
+/// repeated hard stops from ambient (`validation::repeated_stops`): disc
+/// temperatures rising and settling, the stopping distance with the pads'
+/// friction (cold bite, the window, fade). Logged to brake_fade.csv.
+fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let b = &def.params.brakes;
+    println!("\nbrakes (APE-188):");
+    let (Some(pf), Some(pr), Some(front), Some(rear)) = (b.line_pressure(true), b.line_pressure(false), &b.front, &b.rear) else {
+        println!(
+            "  constant friction (compact [brakes]): {:.0} N m at full pedal, {:.0} % front; no temperatures",
+            b.max_torque(),
+            b.front_bias() * 100.0
+        );
+        return Ok(());
+    };
+    println!(
+        "  full pedal: {:.1} / {:.1} bar front / rear, {:.0} / {:.0} N m a wheel with the pads in their window: {:.0} N m, {:.1} % front",
+        pf / 1e5,
+        pr / 1e5,
+        b.nominal_wheel_torque(true),
+        b.nominal_wheel_torque(false),
+        b.max_torque(),
+        b.front_bias() * 100.0
+    );
+    for (name, a) in [("front", front), ("rear", rear)] {
+        let (lo, hi) = a.pad.window();
+        let cold = a.pad.mu(Ambient::default().air) / a.pad.nominal_mu();
+        println!(
+            "  {name}: window {:.0}-{:.0} degC at mu {:.2}; at 20 degC {:.0} % of it; warm start {:.0} degC",
+            lo - ZERO_CELSIUS,
+            hi - ZERO_CELSIUS,
+            a.pad.nominal_mu(),
+            cold * 100.0,
+            a.warm().disc - ZERO_CELSIUS
+        );
+    }
+
+    let test = validation::FadeTest::standard(def);
+    let mut channels = vec![Channel::new("time", "s"), Channel::new("speed", "m/s"), Channel::new("brake", "-"), Channel::new("long_accel", "g")];
+    for c in ["fl", "rl"] {
+        channels.push(Channel::new(format!("disc_{c}"), "degC"));
+        channels.push(Channel::new(format!("pad_{c}"), "degC"));
+        channels.push(Channel::new(format!("friction_{c}"), "-"));
+        channels.push(Channel::new(format!("brake_power_{c}"), "kW"));
+        channels.push(Channel::new(format!("hub_heat_{c}"), "W"));
+    }
+    let mut rec = Recorder::new(channels);
+    let mut row = Vec::new();
+    let mut k = 0usize;
+    let mut cold = Car::new(def.clone());
+    cold.set_brake_temperatures(Ambient::default().air);
+    let stops = validation::repeated_stops(cold, &test, |t, car, c, out| {
+        k += 1;
+        if !k.is_multiple_of(10) {
+            return;
+        }
+        row.clear();
+        row.extend([t, car.body_velocity().x, c.brake, out.acceleration.x / GRAVITY]);
+        let temps = car.brake_temperatures().expect("hardware brakes have temperatures");
+        for i in [FL, RL] {
+            let b = &out.corners[i].brake;
+            row.extend([temps[i].disc - ZERO_CELSIUS, temps[i].pad - ZERO_CELSIUS, b.friction, b.power / 1e3, b.hub_heat]);
+        }
+        rec.record(&row);
+    });
+    save(&rec, out_dir, "brake_fade.csv")?;
+    let warm = validation::repeated_stops(Car::new(def.clone()), &validation::FadeTest { stops: 1, ..test }, |_, _, _, _| {})[0];
+    println!(
+        "  {} stops from {:.0} km/h, pedal {:.2} (1 g of brake torque in the window), {:.0} s at speed before each; from 20 degC (FL disc, pad; RL disc):",
+        test.stops,
+        test.speed * 3.6,
+        test.pedal,
+        test.cruise
+    );
+    println!("    {:>4} {:>18} {:>8} {:>8} {:>9} {:>10} {:>9}", "stop", "disc start..peak", "pad", "rear", "friction", "distance", "decel");
+    let row = |label: &str, s: &validation::Stop| {
+        println!(
+            "    {label:>4} {:>8.0}..{:<5.0} C {:>6.0} C {:>6.0} C {:>9.3} {:>8.1} m {:>7.3} g",
+            s.disc_start - ZERO_CELSIUS,
+            s.disc_peak - ZERO_CELSIUS,
+            s.pad_peak - ZERO_CELSIUS,
+            s.rear_disc_peak - ZERO_CELSIUS,
+            s.friction,
+            s.distance,
+            s.mean_decel
+        );
+    };
+    for (n, s) in stops.iter().enumerate() {
+        row(&format!("{}", n + 1), s);
+    }
+    row("warm", &warm);
+    Ok(())
 }
 
 /// Grip limit, steering torque and braking with warm and cold tires, and a
@@ -592,7 +698,7 @@ fn settled(def: &CarDefinition) -> CarOutput {
 /// Front-view and side-view geometry per axle, from the car file.
 fn kinematics(def: &CarDefinition) {
     let p = &def.params;
-    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias);
+    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
     let rest = settled(def);
     let car = Car::new(def.clone());
     println!(
@@ -924,7 +1030,7 @@ fn anti_pitch(def: &CarDefinition) {
             - rest.corners[r].suspension_force;
         1.0 - ds / dfz
     };
-    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias);
+    let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
     let front = p.front.geometry(p.geometry.track_front);
     let rear = p.rear.geometry(p.geometry.track_rear);
 

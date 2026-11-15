@@ -55,6 +55,8 @@ pub struct Frame {
     pub tyre_surface_c: [f64; 4],
     /// Gauge inflation pressures [Pa].
     pub tyre_pressure_pa: [f64; 4],
+    /// Brake disc temperatures [degC] (0 without brake temperatures).
+    pub brake_disc_c: [f64; 4],
     /// Fuel left [l] (0 when none is carried).
     pub fuel_l: f64,
     pub laps: LapFrame,
@@ -183,9 +185,10 @@ pub fn encode_physics(buf: &mut [u8], packet: i32, f: &Frame) {
     // autoShifterOn, rideHeight[2], turboBoost, ballast, airDensity,
     // airTemp, roadTemp, localAngularVel[3], finalFF, performanceMeter,
     // engineBrake, ersRecoveryLevel, ersPowerLevel, ersHeatCharging,
-    // ersIsCharging, kersCurrentKJ, drsAvailable, drsEnabled, brakeTemp[4],
-    // clutch
-    p.skip4(6 + 5 + 6 + 2 + 5 + 3 + 2 + 5 + 1 + 2 + 4 + 1);
+    // ersIsCharging, kersCurrentKJ, drsAvailable, drsEnabled
+    p.skip4(6 + 5 + 6 + 2 + 5 + 3 + 2 + 5 + 1 + 2);
+    p.floats(&f.brake_disc_c); // brakeTemp
+    p.skip4(1); // clutch
     // tyreTempI, tyreTempM, tyreTempO: the tread surface for all three.
     for _ in 0..3 {
         p.floats(&f.tyre_surface_c);
@@ -383,6 +386,7 @@ mod tests {
             tyre_core_c: [70.0, 71.0, 72.0, 73.0],
             tyre_surface_c: [80.0, 81.0, 82.0, 83.0],
             tyre_pressure_pa: [20.0 * PSI; 4],
+            brake_disc_c: [300.0, 310.0, 250.0, 260.0],
             fuel_l: 18.5,
             laps: LapFrame::default(),
         };
@@ -398,6 +402,9 @@ mod tests {
         assert!((f32_at(&b, 88) - 20.0).abs() < 1e-4); // wheelsPressure[0] [psi]
         assert_eq!(f32_at(&b, 152), 70.0); // tyreCoreTemperature[0]
         assert_eq!(f32_at(&b, 196), 0.04); // suspensionTravel[3]
+        assert_eq!(f32_at(&b, 348), 300.0); // brakeTemp[0]
+        assert_eq!(f32_at(&b, 360), 260.0); // brakeTemp[3]
+        assert_eq!(f32_at(&b, 364), 0.0); // clutch: not written
         assert_eq!(f32_at(&b, 368), 80.0); // tyreTempI[0]
         assert_eq!(f32_at(&b, 384 + 12), 83.0); // tyreTempM[3]
         assert_eq!(f32_at(&b, 400), 80.0); // tyreTempO[0]

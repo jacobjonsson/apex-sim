@@ -245,9 +245,12 @@
 //!                        puts the car back on the track where it is,
 //!                        clear of other cars, damage and tires kept
 //!          --ambient C   air temperature [degC], default 20; the tires
-//!                        start at it (cold), pressures as set cold
+//!                        and brakes start at it (cold), pressures as set
+//!                        cold
 //!          --track-temp C   road temperature [degC], default air + 5
-//!          --warm-tires  start with the tires at their optimum instead
+//!          --warm-tires  start with the tires at their optimum and the
+//!                        brakes in their pads' window instead (as after
+//!                        an out-lap)
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
 //!          --tire-model M   mf (default) or brush: the brush tire model
 //!                        (apex_tire::brush, APE-167) on cars whose tire
@@ -2038,11 +2041,13 @@ tools/drive/src/main.rs for all of them.";
         fuel_plan: Arc<std::sync::OnceLock<Option<(f64, f64)>>>,
     }
 
-    /// Weather and the tires' state at the start of a session.
+    /// Weather and the tires' (and brakes') state at the start of a
+    /// session.
     #[derive(Debug, Clone, Copy)]
     struct TireStart {
         ambient: Ambient,
-        /// Start at the optimum (as after an out-lap) instead of at ambient.
+        /// Start the tires at the optimum and the brakes in their window
+        /// (as after an out-lap) instead of at ambient.
         warm: bool,
         /// Temperature and pressure change the grip.
         thermal_grip: bool,
@@ -2193,7 +2198,7 @@ tools/drive/src/main.rs for all of them.";
         }
 
         /// A fresh car on the grid (or at the proving ground's origin),
-        /// tires at ambient (or warm, `--warm-tires`).
+        /// tires and brakes at ambient (or warm, `--warm-tires`).
         fn new_car(&self) -> Car {
             let mut car = Car::new(self.def.clone());
             if let Some(track) = &self.track {
@@ -2209,14 +2214,16 @@ tools/drive/src/main.rs for all of them.";
             car.set_fuel(self.fuel).expect("refuel checked the tank");
             if !self.tires.warm {
                 car.set_tire_temperatures(self.tires.ambient.air);
+                car.set_brake_temperatures(self.tires.ambient.air);
             }
             car
         }
 
-        /// Back to the grid; the tires keep their temperatures.
+        /// Back to the grid; the tires and brakes keep their temperatures.
         fn reset_car(&self, old: &Car) -> Car {
             let mut car = self.new_car();
             car.set_tire_states(old.tire_temperatures());
+            car.set_brake_states(old.brake_temperatures());
             car
         }
 
@@ -2605,6 +2612,15 @@ tools/drive/src/main.rs for all of them.";
         // Fuel aboard and its flow (APE-189; 0 when none is carried).
         ch.push(Channel::new("fuel", "kg"));
         ch.push(Channel::new("fuel_flow", "g/s"));
+        // Brakes (APE-188): disc temperature (0 for a car with
+        // constant-friction brakes) and the pads' friction relative to
+        // their window's (1 in it).
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_disc_{c}"), "degC"));
+        }
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_friction_{c}"), "-"));
+        }
         ch
     }
 
@@ -2652,6 +2668,9 @@ tools/drive/src/main.rs for all of them.";
         row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS));
         row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).pressure() / 1e3));
         row.extend([car.fuel().unwrap_or(0.0), out.fuel_flow * 1e3]);
+        let brakes = car.brake_temperatures();
+        row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)));
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.friction));
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -2830,6 +2849,12 @@ tools/drive/src/main.rs for all of them.";
         }
         println!("  fuel: {}", venue.fuel_text());
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
+        if car.brake_temperatures().is_some() {
+            println!(
+                "           mean brake disc temperature (coolest..hottest) [degC], lowest pad friction on the brakes against the window's; front | rear; brakes {}",
+                if venue.tires.warm { "warm" } else { "at ambient" }
+            );
+        }
         // Fuel aboard as the lap began [kg] (APE-189).
         let mut lap_fuel = car.fuel();
         // A race (`--race`) runs to the flag and everyone home (or a
@@ -3038,6 +3063,18 @@ tools/drive/src/main.rs for all of them.";
         /// Per axle: surface, carcass, gas pressure, grip sums; lowest grip.
         sums: [[f64; 4]; 2],
         lowest: [f64; 2],
+        /// Per axle (APE-188): disc temperature sum, hottest and coolest
+        /// disc [K], lowest pad friction relative to the window's; None for
+        /// constant-friction brakes.
+        brakes: Option<BrakeLapStats>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct BrakeLapStats {
+        disc_sum: [f64; 2],
+        hottest: [f64; 2],
+        coolest: [f64; 2],
+        friction: [f64; 2],
     }
 
     impl TireLapStats {
@@ -3056,6 +3093,25 @@ tools/drive/src/main.rs for all of them.";
                 s[3] += 0.5 * out.corners[i].wheel.thermal_grip;
                 self.lowest[axle] = self.lowest[axle].min(out.corners[i].wheel.thermal_grip);
             }
+            if let Some(temps) = car.brake_temperatures() {
+                let b = self.brakes.get_or_insert(BrakeLapStats {
+                    disc_sum: [0.0; 2],
+                    hottest: [f64::NEG_INFINITY; 2],
+                    coolest: [f64::INFINITY; 2],
+                    friction: [f64::INFINITY; 2],
+                });
+                for i in [FL, FR, RL, RR] {
+                    let axle = usize::from(i >= RL);
+                    let disc = temps[i].disc;
+                    b.disc_sum[axle] += 0.5 * disc;
+                    b.hottest[axle] = b.hottest[axle].max(disc);
+                    b.coolest[axle] = b.coolest[axle].min(disc);
+                    // Only where the brake is in use.
+                    if out.corners[i].brake.capacity > 0.0 {
+                        b.friction[axle] = b.friction[axle].min(out.corners[i].brake.friction);
+                    }
+                }
+            }
         }
 
         /// The lap's summary; starts the next lap.
@@ -3072,7 +3128,19 @@ tools/drive/src/main.rs for all of them.";
                     self.lowest[a]
                 )
             };
-            let line = format!("{} | {}", axle(0), axle(1));
+            let mut line = format!("{} | {}", axle(0), axle(1));
+            if let Some(b) = &self.brakes {
+                let axle = |a: usize| {
+                    let friction = if b.friction[a].is_finite() { format!("{:.3}", b.friction[a]) } else { "-".into() };
+                    format!(
+                        "{:.0} degC ({:.0}..{:.0}) friction {friction}",
+                        b.disc_sum[a] / n - ZERO_CELSIUS,
+                        b.coolest[a] - ZERO_CELSIUS,
+                        b.hottest[a] - ZERO_CELSIUS
+                    )
+                };
+                line += &format!("\n         brake discs {} | {}", axle(0), axle(1));
+            }
             *self = Self::default();
             line
         }
@@ -5256,6 +5324,7 @@ tools/drive/src/main.rs for all of them.";
             tyre_core_c: corners.map(|i| car.wheel(i).thermal().carcass - ZERO_CELSIUS),
             tyre_surface_c: corners.map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS),
             tyre_pressure_pa: corners.map(|i| car.wheel(i).pressure()),
+            brake_disc_c: corners.map(|i| car.brake_temperatures().map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)),
             fuel_l: car.fuel().zip(car.definition().params.fuel).map_or(0.0, |(kg, t)| kg / t.density_kg_per_l),
             laps: dash::LapFrame {
                 completed: timer.laps.len(),
@@ -5867,8 +5936,9 @@ tools/drive/src/main.rs for all of them.";
             assert!(!starter.update(&car, true, true, t));
         }
 
-        /// The session starts the tires at ambient (cold), a reset keeps
-        /// what they have since gained, and the log carries them.
+        /// The session starts the tires and brakes at ambient (cold), a
+        /// reset keeps what they have since gained, and the log carries
+        /// them.
         #[test]
         fn tires_start_at_ambient_and_survive_a_reset() {
             let ambient = Ambient::from_celsius(12.0, 18.0);
@@ -5878,26 +5948,37 @@ tools/drive/src/main.rs for all of them.";
                 assert_eq!((t.surface, t.carcass, t.gas), (ambient.air, ambient.air, ambient.air));
             }
             assert_eq!(car.wheel(FL).ambient(), &ambient);
+            assert_eq!(car.brake_temperatures(), Some([apex_vehicle::BrakeTemperatures::uniform(ambient.air); 4]));
             let c = Controls { steering_wheel_angle: 0.6, throttle: 0.4, ..Default::default() };
             for _ in 0..3000 {
                 car.step(&c, 1e-3);
             }
+            for _ in 0..500 {
+                car.step(&Controls { brake: 0.5, ..c }, 1e-3);
+            }
             let warmed = car.tire_temperatures();
             assert!(warmed[FL].surface > ambient.air, "no heating");
-            assert_eq!(v.reset_car(&car).tire_temperatures(), warmed);
+            let braked = car.brake_temperatures().unwrap();
+            assert!(braked[FL].disc > ambient.air + 1.0, "no brake heating: {braked:?}");
+            let reset = v.reset_car(&car);
+            assert_eq!(reset.tire_temperatures(), warmed);
+            assert_eq!(reset.brake_temperatures(), Some(braked));
             let warm = venue(TireStart { warm: true, ..TireStart::default() }).new_car();
             assert_eq!(warm.wheel(RL).thermal(), &warm.wheel(RL).tire().thermal.warm());
+            let front = warm.definition().params.brakes.front.clone().unwrap();
+            assert_eq!(warm.brake_temperatures().unwrap()[FL], front.warm());
 
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
             let channels = telemetry_channels();
             // The channel count of the log and stream (26 before tire
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
-            // before the fuel, APE-189).
-            assert_eq!(channels.len(), 38);
+            // before the fuel, APE-189, 38 before the brakes, APE-188).
+            assert_eq!(channels.len(), 46);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
+            assert!((at("brake_disc_fl") - (braked[FL].disc - ZERO_CELSIUS)).abs() < 1e-9);
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
         }
 

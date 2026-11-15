@@ -103,9 +103,71 @@ friction = 0.3        # N m, manual rack, column bearings, UJs (0.5 felt heavy a
 damping = 0.5         # N m s/rad: lowest that still settles hands-off at 100 km/h with friction 0.3 (ffb-replay hands-off: 13 deg overshoot, 1.8 s); 0.8 felt heavy
 friction_speed = 0.3  # rad/s over which friction builds up (tanh)
 
-[brakes]
-max_torque = 2150.0 # N m, all four wheels at full pedal [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near full pedal]
-front_bias = 0.60
+# Brakes (APE-188; crates/vehicle/src/brakes.rs). Unassisted, a pedal on a
+# balance bar between two master cylinders; a two-pot (opposed) caliper on a
+# solid cast-iron disc at each wheel, outboard on the uprights, club racing
+# pads. No FF1600 brake hardware is published: the sizes are [est] for the
+# class (S4: 10 in discs [pub]). The pedal force and the balance bar are set
+# so full pedal, the pads in their window, gives what the car was validated
+# with before this model: 2150 N m on all four wheels, 60 % on the front
+# [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near
+# full pedal]. 51 bar in the front line, 47.5 bar in the rear's.
+[brakes.pedal]
+force = 557.09   # N at full pedal (57 kgf) [est]
+ratio = 3.5      # pedal leverage [est]
+balance = 0.51783 # share of the push-rod force on the front master cylinder
+
+[brakes.front]
+master_cylinder_mm = 15.875 # 5/8 in [est]
+pistons_mm = [41.275]       # one 1 5/8 in piston a side [est]
+effective_radius = 0.105    # m: 254 mm disc, 45 mm pads [est]
+
+# Solid grey-iron disc, 254 x 10 mm, ring to ~150 mm: 2.4 kg x 500 J/(kg K)
+# (iron's specific heat rises from 460 to ~600 between 20 and 600 degC).
+# Convection: a + b v^0.8 W/K; b from a turbulent flat plate on both faces
+# and the rim (0.074 m^2, ~170 W/(m^2 K) at 40 m/s in the open wheel's
+# airflow), a for still air. Machined iron that has oxidised, eps ~0.55.
+# All [est]. In a long stop it radiates ~1 kW at 500 degC, 2.5 kW at 700.
+[brakes.front.disc]
+heat_capacity = 1200.0  # J/K
+convection = [0.7, 0.65] # W/K: 13 W/K at 40 m/s
+radiating_area = 0.074  # m^2
+emissivity = 0.55
+to_hub = 0.8            # W/K through the bell and studs into the hub [est]
+
+# Club racing pads (both of a caliper, backing plates and pistons: ~0.4 kg)
+# [est]. The friction material insulates: 8 % of the heat goes into the pads.
+# Friction [est, the published shape for club iron-disc compounds]: 0.37
+# cold (82 % of the window's), the window 200-550 degC at 0.45, fading
+# above it to 0.26 at 850. Settled over 8 robot laps (`drive lap 8`) the
+# fronts run 380-515 degC and the rears 260-355 at Cadwell Park and Apex
+# Park; 20 hard stops on the rig (chassis-rig) take the fronts to 735.
+[brakes.front.pad]
+heat_capacity = 200.0     # J/K
+to_disc = 1.5             # W/K through the friction faces
+convection = [0.3, 0.12]  # W/K, the caliper body
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
+
+# The rear: the same disc and pads, a smaller piston [est].
+[brakes.rear]
+master_cylinder_mm = 15.875 # 5/8 in [est]
+pistons_mm = [34.925]       # 1 3/8 in [est]
+effective_radius = 0.105
+
+[brakes.rear.disc]
+heat_capacity = 1200.0
+convection = [0.7, 0.65]
+radiating_area = 0.074
+emissivity = 0.55
+to_hub = 0.8
+
+[brakes.rear.pad]
+heat_capacity = 200.0
+to_disc = 1.5
+convection = [0.3, 0.12]
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
 
 # Ford Kent 1600 (FF1600 spec: Weber 32/36 DGV, sealed camshaft). Ford quotes
 # 105 PS for the race Kent [pub]; other listings give 110-116 hp. The curve

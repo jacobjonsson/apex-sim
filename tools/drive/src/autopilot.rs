@@ -155,7 +155,7 @@ impl Plan {
         let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, downforce };
         let profile = line.speed_profile(&grip, power, drag);
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
-        let brake_full = p.brakes.max_torque / (r * m);
+        let brake_full = p.brakes.max_torque() / (r * m);
         Self { line, profile, grip, inset, brake_full }
     }
 
