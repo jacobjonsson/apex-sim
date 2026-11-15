@@ -26,6 +26,8 @@ pub mod pack;
 use crate::autopilot::Autopilot;
 use crate::laps::wheel_contacts;
 use crate::scene::Snapshot;
+use crate::sound;
+use apex_audio::OtherCar;
 use apex_track::{LapTimer, Track};
 use apex_vehicle::{Car, CarOutput, Controls};
 use std::sync::Arc;
@@ -185,6 +187,15 @@ impl Field {
         ))
     }
 
+    /// The robots as the other cars' sound hears them, into `out`
+    /// (cleared first).
+    pub fn sounds(&self, out: &mut Vec<OtherCar>) {
+        out.clear();
+        for r in &self.rivals {
+            out.push(sound::other_car(&r.car, &r.out, &r.controls, sound::peak_torque(&r.car)));
+        }
+    }
+
     /// The robots as the renderer draws them, into `out` (cleared first).
     pub fn snapshots(&mut self, out: &mut Vec<Snapshot>) {
         out.clear();
@@ -197,8 +208,8 @@ impl Field {
 
 /// A [`Field`] stepped on its own thread ("field", normal priority), up
 /// to the step count the physics thread hands it ([`Self::advance_to`]).
-/// It publishes the cars' snapshots each time it has caught up. The physics
-/// thread never waits for it.
+/// It publishes the cars' snapshots and sound each time it has caught up.
+/// The physics thread never waits for it.
 #[derive(Debug)]
 pub struct FieldThread {
     sync: Arc<FieldSync>,
@@ -215,7 +226,7 @@ struct FieldSync {
 impl FieldThread {
     /// Start stepping `field` on `track` by `dt`; `publish` gets the
     /// snapshots whenever the field has caught up.
-    pub fn start(mut field: Field, track: Arc<Track>, dt: f64, publish: impl Fn(&[Snapshot]) + Send + 'static) -> std::io::Result<Self> {
+    pub fn start(mut field: Field, track: Arc<Track>, dt: f64, publish: impl Fn(&[Snapshot], &[OtherCar]) + Send + 'static) -> std::io::Result<Self> {
         let robots = field.len();
         let sync = Arc::new(FieldSync::default());
         let s = Arc::clone(&sync);
@@ -223,6 +234,7 @@ impl FieldThread {
             apex_core::profile::thread_name("field");
             let mut done = 0u64;
             let mut shots = Vec::with_capacity(field.len());
+            let mut sounds = Vec::with_capacity(field.len());
             loop {
                 let target = s.target.load(Ordering::Acquire);
                 if done < target {
@@ -231,7 +243,8 @@ impl FieldThread {
                         done += 1;
                     }
                     field.snapshots(&mut shots);
-                    publish(&shots);
+                    field.sounds(&mut sounds);
+                    publish(&shots, &sounds);
                     continue;
                 }
                 // Stopped only once caught up with the last target.
@@ -283,9 +296,9 @@ pub enum Stepper {
 
 impl Stepper {
     /// `field` on threads of its own, [`ROBOTS_PER_THREAD`] robots each,
-    /// unless `inline` (or it is empty). `publish(first, cars)`: a
+    /// unless `inline` (or it is empty). `publish(first, cars, sounds)`: a
     /// thread's cars, `first` the index of its first in the field.
-    pub fn new(field: Field, track: Option<&Arc<Track>>, dt: f64, inline: bool, publish: impl Fn(usize, &[Snapshot]) + Clone + Send + 'static) -> std::io::Result<Self> {
+    pub fn new(field: Field, track: Option<&Arc<Track>>, dt: f64, inline: bool, publish: impl Fn(usize, &[Snapshot], &[OtherCar]) + Clone + Send + 'static) -> std::io::Result<Self> {
         match track {
             Some(track) if !inline && !field.is_empty() => {
                 let mut threads = Vec::new();
@@ -293,7 +306,7 @@ impl Stepper {
                 for part in field.split(ROBOTS_PER_THREAD) {
                     let (at, publish) = (first, publish.clone());
                     first += part.len();
-                    threads.push(FieldThread::start(part, track.clone(), dt, move |s| publish(at, s))?);
+                    threads.push(FieldThread::start(part, track.clone(), dt, move |s, a| publish(at, s, a))?);
                 }
                 Ok(Self::Threads(threads))
             }
@@ -310,12 +323,14 @@ impl Stepper {
         }
     }
 
-    /// An inline field's snapshots, into `out` (a threaded field publishes
-    /// its own); false if there is nothing to publish.
-    pub fn snapshots(&mut self, out: &mut Vec<Snapshot>) -> bool {
+    /// An inline field's snapshots and sounds, into `out` and `sounds` (a
+    /// threaded field publishes its own); false if there is nothing to
+    /// publish.
+    pub fn snapshots(&mut self, out: &mut Vec<Snapshot>, sounds: &mut Vec<OtherCar>) -> bool {
         match self {
             Self::Inline(f) if !f.is_empty() => {
                 f.snapshots(out);
+                f.sounds(sounds);
                 true
             }
             _ => false,
@@ -432,7 +447,7 @@ mod tests {
         }
         let published = Arc::new(AtomicU64::new(0));
         let p = Arc::clone(&published);
-        let threaded = FieldThread::start(Field::new(&track, 4, 1, new_car, &pilot), track.clone(), dt, move |s| {
+        let threaded = FieldThread::start(Field::new(&track, 4, 1, new_car, &pilot), track.clone(), dt, move |s, _| {
             p.fetch_add(s.len() as u64, Ordering::Relaxed);
         })
         .unwrap();

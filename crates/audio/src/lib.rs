@@ -20,6 +20,10 @@
 //!   ridge-passing frequency; a swish on grass; a thump on sharp load
 //!   spikes. Left tires pan left, right tires right.
 //! - **Wind**: filtered noise, quadratic in speed (open cockpit).
+//! - **Other cars** ([`field`], APE-26): a cheaper engine and squeal voice
+//!   each, placed round the [`Listener`] (the player's seat): level and
+//!   air absorption with distance, pan, Doppler. Mixed in before the
+//!   master level and soft clip ([`Synth::render_with`]).
 //!
 //! Everything is deterministic: the same frames give the same samples.
 //! Events shorter than an audio block (a gear going in, a load spike) reach
@@ -27,7 +31,10 @@
 //! between blocks.
 
 mod dsp;
+pub mod field;
 pub mod wav;
+
+pub use field::{FieldVoices, Listener, OtherCar};
 
 use dsp::{Bandpass, DcBlock, Decay, Noise, OnePole, Phase, pan, smoothstep};
 
@@ -91,6 +98,8 @@ pub struct AudioFrame {
     pub speed: f64,
     /// FL, FR, RL, RR.
     pub tires: [TireFrame; 4],
+    /// Where the other cars are heard from (the player's seat).
+    pub listener: Listener,
 }
 
 impl AudioFrame {
@@ -120,11 +129,13 @@ pub struct Mix {
     pub tires: f32,
     pub road: f32,
     pub wind: f32,
+    /// The other cars ([`field`]).
+    pub others: f32,
 }
 
 impl Default for Mix {
     fn default() -> Self {
-        Self { master: 0.7, engine: 1.0, gearbox: 1.0, tires: 1.0, road: 1.0, wind: 1.0 }
+        Self { master: 0.7, engine: 1.0, gearbox: 1.0, tires: 1.0, road: 1.0, wind: 1.0, others: 1.0 }
     }
 }
 
@@ -204,6 +215,9 @@ pub struct Synth {
     wind: OnePole,
     wind_hp: DcBlock,
     dc: [DcBlock; 2],
+    // Other cars, rendered into `scratch` each block.
+    field: FieldVoices,
+    scratch: Vec<f32>,
 }
 
 impl Synth {
@@ -238,6 +252,8 @@ impl Synth {
             wind: OnePole::default(),
             wind_hp: DcBlock::default(),
             dc: [DcBlock::default(), DcBlock::default()],
+            field: FieldVoices::new(sr),
+            scratch: Vec::new(),
         }
     }
 
@@ -248,6 +264,17 @@ impl Synth {
     /// Render `out.len() / 2` interleaved stereo frames, moving from the
     /// previous frame's state to `frame` across the block.
     pub fn render(&mut self, frame: &AudioFrame, out: &mut [f32]) {
+        self.render_with(frame, &[], out);
+    }
+
+    /// [`Self::render`] with the other cars `others` (each at the same
+    /// index from block to block) heard from `frame.listener`.
+    pub fn render_with(&mut self, frame: &AudioFrame, others: &[OtherCar], out: &mut [f32]) {
+        self.scratch.clear();
+        if !others.is_empty() {
+            self.scratch.resize(out.len(), 0.0);
+            self.field.render_add(&frame.listener, others, &mut self.scratch);
+        }
         if self.first {
             self.prev = *frame;
             self.dogs_seen = frame.dog_impulses;
@@ -261,7 +288,11 @@ impl Synth {
         let prev = self.prev;
         for (i, s) in out.chunks_exact_mut(2).enumerate() {
             let f = prev.lerp(frame, (i + 1) as f64 / n as f64);
-            let (l, r) = self.sample(&f);
+            let others = match self.scratch.get(2 * i..2 * i + 2) {
+                Some(o) => (o[0], o[1]),
+                None => (0.0, 0.0),
+            };
+            let (l, r) = self.sample(&f, others);
             s[0] = l;
             s[1] = r;
         }
@@ -288,13 +319,13 @@ impl Synth {
         }
     }
 
-    fn sample(&mut self, f: &AudioFrame) -> (f32, f32) {
+    fn sample(&mut self, f: &AudioFrame, others: (f32, f32)) -> (f32, f32) {
         let engine = self.engine(f) * self.mix.engine;
         let gearbox = self.gearbox(f) * self.mix.gearbox;
         let wind = self.wind(f) * self.mix.wind;
         // The engine sits behind the driver: centred. Gearbox likewise.
-        let mut l = engine + gearbox + wind;
-        let mut r = l;
+        let mut l = engine + gearbox + wind + others.0 * self.mix.others;
+        let mut r = engine + gearbox + wind + others.1 * self.mix.others;
         let speed = f.speed as f32;
         for i in 0..4 {
             let (tl, tr) = self.tire(i, f, speed);

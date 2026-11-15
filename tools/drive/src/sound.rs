@@ -6,8 +6,13 @@
 //! Neither side ever waits on the other: both use `try_lock`, and a busy
 //! lock just means the publish or read is skipped this time (physics
 //! publishes again 1 ms later; the audio thread keeps the last frame).
+//!
+//! The other cars (APE-26): each field thread publishes its robots'
+//! [`OtherCar`]s ([`FieldSoundLink`]) whenever it catches up; the synth
+//! places them round the player's seat (`AudioFrame::listener`, from
+//! [`SoundTap`]).
 
-use apex_audio::{AudioFrame, Ground, Synth};
+use apex_audio::{AudioFrame, Ground, Listener, OtherCar, Synth};
 use apex_platform::audio::AudioOutput;
 use apex_track::{Material, Track};
 use apex_vehicle::{Car, CarOutput, Controls};
@@ -42,6 +47,64 @@ impl SoundLink {
         }
     }
 }
+
+/// The other cars' latest sound state, field threads to the audio thread.
+#[derive(Debug, Default)]
+pub struct FieldSoundLink(Mutex<Vec<OtherCar>>);
+
+impl FieldSoundLink {
+    /// A field thread's cars, `first` the index of its first: never waits
+    /// (a busy lock skips this publish).
+    pub fn publish(&self, first: usize, cars: &[OtherCar]) {
+        if let Ok(mut f) = self.0.try_lock() {
+            if f.len() < first + cars.len() {
+                f.resize(first + cars.len(), OtherCar::default());
+            }
+            f[first..first + cars.len()].copy_from_slice(cars);
+        }
+    }
+
+    /// Audio side: never waits; `last` keeps its value if the lock is busy.
+    pub fn read(&self, last: &mut Vec<OtherCar>) {
+        if let Ok(f) = self.0.try_lock() {
+            last.clear();
+            last.extend_from_slice(&f);
+        }
+    }
+}
+
+/// `car`'s sound state for another car's listener (`peak_torque` [N m]:
+/// its engine's, for the load).
+pub fn other_car(car: &Car, out: &CarOutput, controls: &Controls, peak_torque: f64) -> OtherCar {
+    let d = &out.drivetrain;
+    let v = |x: apex_core::math::Vec3| [x.x, x.y, x.z];
+    OtherCar {
+        rpm: d.rpm,
+        load: d.engine_torque / peak_torque.max(1.0),
+        throttle: controls.throttle,
+        limiter: d.limiter,
+        stalled: d.stalled,
+        slip_power: out.corners.iter().map(|c| c.wheel.slip_power).sum(),
+        position: v(car.position),
+        velocity: v(car.velocity),
+    }
+}
+
+/// The car's engine's peak torque [N m].
+pub fn peak_torque(car: &Car) -> f64 {
+    car.drivetrain().params().engine.torque_curve.iter().map(|c| c[1]).fold(1.0, f64::max)
+}
+
+/// Where the driver of `car` hears from: their head, facing forward.
+pub fn listener(car: &Car) -> Listener {
+    let v = |x: apex_core::math::Vec3| [x.x, x.y, x.z];
+    let head = car.position + car.orientation.rotate(HEAD);
+    Listener { position: v(head), forward: v(car.orientation.rotate(apex_core::math::Vec3::X)), left: v(car.orientation.rotate(apex_core::math::Vec3::Y)), velocity: v(car.velocity) }
+}
+
+/// The driver's head from the CG, body frame [m] (`car_model::HELMET`'s
+/// place, near enough).
+const HEAD: apex_core::math::Vec3 = apex_core::math::Vec3::new(-0.4, 0.0, 0.5);
 
 /// Builds [`AudioFrame`]s from the car, one per physics step.
 #[derive(Debug, Clone)]
@@ -78,6 +141,7 @@ impl SoundTap {
         f.dog_impulses += d.dog_impulse.abs();
         f.grinding = d.grinding;
         f.speed = car.velocity.length();
+        f.listener = listener(car);
         let (a_fast, a_slow) = (1.0 - (-dt * std::f64::consts::TAU * 15.0).exp(), 1.0 - (-dt * std::f64::consts::TAU * 0.5).exp());
         for (i, (t, c)) in f.tires.iter_mut().zip(&out.corners).enumerate() {
             t.slip_power = c.wheel.slip_power;
@@ -124,18 +188,20 @@ impl Default for SoundArgs {
     }
 }
 
-/// Start playing what `link` publishes. Sound is optional: on failure this
-/// prints why and returns None.
-pub fn start_output(link: Arc<SoundLink>, args: SoundArgs) -> Option<AudioOutput> {
+/// Start playing what `link` (and `field`, the other cars) publishes.
+/// Sound is optional: on failure this prints why and returns None.
+pub fn start_output(link: Arc<SoundLink>, field: Arc<FieldSoundLink>, args: SoundArgs) -> Option<AudioOutput> {
     if !args.enabled {
         return None;
     }
     let mut synth = Synth::new(SAMPLE_RATE as f32);
     synth.mix.master = args.volume.clamp(0.0, 1.0);
     let mut frame = AudioFrame::default();
+    let mut others = Vec::with_capacity(64);
     match AudioOutput::start(SAMPLE_RATE, move |buf| {
         link.read(&mut frame);
-        synth.render(&frame, buf);
+        field.read(&mut others);
+        synth.render_with(&frame, &others, buf);
     }) {
         Ok(out) => {
             println!("sound: {} Hz stereo, {:.0} ms device buffer, volume {:.2} (--volume, --no-sound)", out.sample_rate(), f64::from(out.buffer_frames()) * 1e3 / f64::from(SAMPLE_RATE), args.volume);
@@ -156,24 +222,39 @@ pub fn print_stats(out: Option<&AudioOutput>) {
     }
 }
 
+/// Physics steps per audio block in [`render_wav`]: 10 ms, like the
+/// device's period.
+pub fn block_steps(dt: f64) -> usize {
+    ((0.010 / dt).round() as usize).max(1)
+}
+
 /// Render physics-rate `frames` (one per `dt`) to a stereo WAV at
-/// [`SAMPLE_RATE`], one audio block per `block_steps` frames (as the live
-/// audio thread would see them, roughly). Returns the peak sample.
-pub fn render_wav(frames: &[AudioFrame], dt: f64, volume: f32, path: &Path) -> std::io::Result<f32> {
-    let mut synth = Synth::new(SAMPLE_RATE as f32);
-    synth.mix.master = volume;
-    // 10 ms blocks, like the device's period.
-    let block_steps = ((0.010 / dt).round() as usize).max(1);
-    let block_frames = (block_steps as f64 * dt * f64::from(SAMPLE_RATE)).round() as usize;
-    let mut samples = Vec::with_capacity(frames.len() / block_steps * block_frames * 2);
-    let mut buf = vec![0.0f32; block_frames * 2];
-    for chunk in frames.chunks(block_steps) {
-        synth.render(chunk.last().expect("chunks are non-empty"), &mut buf);
-        samples.extend_from_slice(&buf);
-    }
+/// [`SAMPLE_RATE`], one audio block per [`block_steps`] frames (as the
+/// live audio thread would see them, roughly), with the other cars of
+/// `others` (one list per block; none past its end). Returns the samples
+/// (interleaved) and the peak.
+pub fn render_wav(frames: &[AudioFrame], others: &[Vec<OtherCar>], dt: f64, volume: f32, path: &Path) -> std::io::Result<(Vec<f32>, f32)> {
+    let samples = render(frames, others, dt, volume);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     apex_audio::wav::write(BufWriter::new(std::fs::File::create(path)?), &samples, 2, SAMPLE_RATE)?;
-    Ok(samples.iter().fold(0.0, |m, s| m.max(s.abs())))
+    let peak = samples.iter().fold(0.0, |m: f32, s| m.max(s.abs()));
+    Ok((samples, peak))
+}
+
+/// [`render_wav`]'s samples, without writing them.
+pub fn render(frames: &[AudioFrame], others: &[Vec<OtherCar>], dt: f64, volume: f32) -> Vec<f32> {
+    let mut synth = Synth::new(SAMPLE_RATE as f32);
+    synth.mix.master = volume;
+    let block_steps = block_steps(dt);
+    let block_frames = (block_steps as f64 * dt * f64::from(SAMPLE_RATE)).round() as usize;
+    let mut samples = Vec::with_capacity(frames.len() / block_steps * block_frames * 2);
+    let mut buf = vec![0.0f32; block_frames * 2];
+    for (k, chunk) in frames.chunks(block_steps).enumerate() {
+        let cars = others.get(k).map_or(&[][..], Vec::as_slice);
+        synth.render_with(chunk.last().expect("chunks are non-empty"), cars, &mut buf);
+        samples.extend_from_slice(&buf);
+    }
+    samples
 }

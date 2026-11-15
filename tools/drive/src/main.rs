@@ -35,7 +35,13 @@
 //!                              the CPU allows, and reports lap and sector
 //!                              times and whether each lap is valid
 //!   drive audio [SECONDS]      the robot drives SECONDS (default 70) headless
-//!                              and its sound goes to out/audio/robot.wav
+//!                              and its sound goes to out/audio/robot.wav;
+//!                              with --field N the other cars' too, heard
+//!                              from its seat (it starts mid-grid), or from
+//!                              trackside with --listen-at S (6 m beyond
+//!                              the left edge at S m along the lap): then
+//!                              it lists each car's pass, its level and
+//!                              Doppler
 //!   drive audio FILE [SECONDS] a recorded session's sound to a WAV file
 //!                              (--record sets the WAV path for both)
 //!   drive tracks               lists the track library (data/tracks/
@@ -1078,6 +1084,8 @@ mod app {
         lockstep_moved: Condvar,
         /// Latest sound frame, physics to the audio thread.
         sound: Arc<sound::SoundLink>,
+        /// The other cars' sound, field threads to the audio thread.
+        field_sound: Arc<sound::FieldSoundLink>,
     }
 
     /// `drive preview --repeatable` (APE-148): instead of keeping up with
@@ -1269,6 +1277,8 @@ tools/drive/src/main.rs for all of them.";
         headless: bool,
         speed: f64,
         no_dash: bool,
+        /// `drive audio`: listen from trackside here [m along the lap].
+        listen_at: Option<f64>,
     }
 
     /// The value after option `flag`. Missing, or another option, is an
@@ -1343,6 +1353,7 @@ tools/drive/src/main.rs for all of them.";
         let mut headless = false;
         let mut speed = 1.0;
         let mut no_dash = false;
+        let mut listen_at = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -1430,6 +1441,7 @@ tools/drive/src/main.rs for all of them.";
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
+                "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
                 other if !other.starts_with('-') || other.parse::<f64>().is_ok() => positional.push(other),
                 other => return Err(format!("unknown option {other:?}")),
@@ -1488,6 +1500,7 @@ tools/drive/src/main.rs for all of them.";
                 headless,
                 speed,
                 no_dash,
+                listen_at,
             }),
         ))
     }
@@ -1529,7 +1542,7 @@ tools/drive/src/main.rs for all of them.";
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
                     Some(file) => render_replay_audio(&file, seconds, &out, display.sound.volume),
-                    None => render_robot_audio(&venue()?, seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume),
+                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
                 }
             }
             Mode::CalibrateMenu => calibrate_menu(),
@@ -2576,15 +2589,17 @@ tools/drive/src/main.rs for all of them.";
     /// closes after `seconds`. The second half is seen from the chase camera.
     /// The preview: what it measured and the GPU against its budget (empty
     /// without GPU timestamps).
-    /// Hand the other cars to the render thread: `shots` are the field's
-    /// cars from index `first` on (a field thread's share).
-    fn publish_field(shared: &Shared, first: usize, shots: &[Snapshot]) {
+    /// Hand the other cars to the render and audio threads: `shots` and
+    /// `sounds` are the field's cars from index `first` on (a field
+    /// thread's share).
+    fn publish_field(shared: &Shared, first: usize, shots: &[Snapshot], sounds: &[apex_audio::OtherCar]) {
         if let Ok(mut f) = shared.field.lock() {
             if f.len() < first + shots.len() {
                 f.resize(first + shots.len(), Snapshot::default());
             }
             f[first..first + shots.len()].copy_from_slice(shots);
         }
+        shared.field_sound.publish(first, sounds);
     }
 
     fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
@@ -2623,13 +2638,15 @@ tools/drive/src/main.rs for all of them.";
                 let mut pilot = robot.pilot(&venue);
                 let mut field = venue.new_field(&pilot);
                 let mut field_shots = Vec::with_capacity(field.len());
+                let mut field_sounds = Vec::with_capacity(field.len());
                 field.snapshots(&mut field_shots);
-                publish_field(&shared, 0, &field_shots);
+                field.sounds(&mut field_sounds);
+                publish_field(&shared, 0, &field_shots, &field_sounds);
                 // On its own thread (see field.rs), but in step with the
                 // frames under --repeatable.
                 let mut field = {
                     let shared = Arc::clone(&shared);
-                    Stepper::new(field, venue.track.as_ref(), 1.0 / f64::from(PHYSICS_HZ), repeatable, move |first, s| publish_field(&shared, first, s))?
+                    Stepper::new(field, venue.track.as_ref(), 1.0 / f64::from(PHYSICS_HZ), repeatable, move |first, s, a| publish_field(&shared, first, s, a))?
                 };
                 let mut timer = LapTimer::new();
                 let mut clip = ClipMeter::new();
@@ -2720,8 +2737,8 @@ tools/drive/src/main.rs for all of them.";
                         s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
                         s.input_stamp = input_stamp;
                     }
-                    if field.snapshots(&mut field_shots) {
-                        publish_field(&shared, 0, &field_shots);
+                    if field.snapshots(&mut field_shots, &mut field_sounds) {
+                        publish_field(&shared, 0, &field_shots, &field_sounds);
                     }
                     if repeatable {
                         // The frame waiting for these steps may go on.
@@ -3285,28 +3302,124 @@ tools/drive/src/main.rs for all of them.";
     }
 
     /// `drive audio [SECONDS]`: the robot drives headless for SECONDS and its
-    /// sound goes to a WAV file.
-    fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_path: &Path, volume: f32) -> AnyResult<()> {
+    /// sound goes to a WAV file, with the other cars' (`--field`, APE-26)
+    /// as heard from its seat, or from trackside at `listen_at` [m along
+    /// the lap], 6 m beyond the left edge, facing the track (the robot's
+    /// own car then one of the field heard from there).
+    fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_path: &Path, volume: f32, listen_at: Option<f64>) -> AnyResult<()> {
         let track = venue.track.as_ref().ok_or("drive audio needs a track")?;
         let mut car = venue.new_car();
         let mut tape = TapeWriter::new(&venue.replay_header("robot (drive audio)"));
         let mut pilot = robot.pilot(venue);
+        let mut field = venue.new_field(&pilot);
         let mut tap = SoundTap::new(&car);
         let dt = 1.0 / f64::from(PHYSICS_HZ);
+        let block = sound::block_steps(dt);
         let mut out = CarOutput::default();
         let mut frames = Vec::with_capacity((seconds / dt) as usize);
+        let mut others: Vec<Vec<apex_audio::OtherCar>> = Vec::new();
+        // The cars' numbers in `others` order: the field's, then this car's
+        // when it is heard from trackside.
+        let mut numbers: Vec<u32> = field.rivals.iter().map(|r| r.number).collect();
+        let trackside = listen_at.map(|at| {
+            let st = track.stations()[track.station_index(at)];
+            let p = st.centre + st.left * (st.half_width + 6.0) + Vec3::new(0.0, 0.0, 1.2);
+            let face = -st.left;
+            let v = |x: Vec3| [x.x, x.y, x.z];
+            numbers.push(venue.number());
+            apex_audio::Listener { position: v(p), forward: v(face), left: v(st.tangent), velocity: [0.0; 3] }
+        });
+        if let Some(at) = listen_at {
+            println!("listening from trackside at s = {:.0} m, 6 m beyond the left edge", at.rem_euclid(track.length()));
+        }
+        let peak = sound::peak_torque(&car);
         let mut timer = LapTimer::new();
         for step in 0..(seconds / dt) as u64 {
             let c = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
             tape.step(&c);
             out = car.step(&c, dt);
-            frames.push(*tap.update(&car, &out, &c, Some(track), dt));
+            let mut frame = *tap.update(&car, &out, &c, Some(track), dt);
+            field.step(track, dt);
+            if let Some(l) = trackside {
+                // Trackside: this car is one of the field, nothing on board.
+                frame = apex_audio::AudioFrame { stalled: true, listener: l, ..Default::default() };
+            }
+            frames.push(frame);
+            if (step as usize + 1).is_multiple_of(block) {
+                let mut cars = Vec::with_capacity(field.len() + 1);
+                field.sounds(&mut cars);
+                if trackside.is_some() {
+                    cars.push(sound::other_car(&car, &out, &c, peak));
+                }
+                others.push(cars);
+            }
             let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), (step + 1) as f64 * dt);
             for line in laps::event_lines(&ev, &timer) {
                 println!("robot {line}");
             }
         }
-        write_audio(&frames, dt, volume, out_path)
+        let samples = write_audio(&frames, &others, dt, volume, out_path)?;
+        if trackside.is_some() {
+            print_passes(&frames, &others, &numbers, &samples, block as f64 * dt);
+        } else if !field.is_empty() {
+            // On board: what the field adds to the car's own sound.
+            let alone = sound::render(&frames, &[], dt, volume);
+            let rms = |x: &[f32]| (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt();
+            println!("field: {} other cars heard from the seat add {:+.1} dB to the car's own sound (RMS over the run)", field.len(), 20.0 * (rms(&samples) / rms(&alone).max(1e-9)).log10());
+        }
+        if let Some(t) = field.timing() {
+            println!("field physics: {t}");
+        }
+        Ok(())
+    }
+
+    /// The other cars as heard in `drive audio --field`: for each time a car
+    /// comes within 25 m of the listener, when, how close, its level then
+    /// over the run's quietest second, and its Doppler ratio a second
+    /// before and after; and how much the field adds to the whole.
+    fn print_passes(frames: &[apex_audio::AudioFrame], others: &[Vec<apex_audio::OtherCar>], numbers: &[u32], samples: &[f32], block_time: f64) {
+        use apex_audio::field::Placement;
+        let listener = |k: usize| frames[((k + 1) * frames.len() / others.len()).min(frames.len()) - 1].listener;
+        let place = |k: usize, car: usize| others[k].get(car).map(|c| Placement::of(&listener(k), c));
+        // RMS of the blocks in [from, to).
+        let per_block = samples.len() / others.len().max(1);
+        let rms = |from: usize, to: usize| {
+            let x = &samples[from.min(others.len()) * per_block..to.min(others.len()) * per_block];
+            (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+        };
+        let second = (1.0 / block_time).round() as usize;
+        let quietest = (0..others.len().saturating_sub(second)).step_by(second / 4).map(|k| rms(k, k + second)).fold(f64::INFINITY, f64::min);
+        let db = |x: f64| 20.0 * (x / quietest.max(1e-9)).log10();
+        println!("passes (within 25 m of the listener; level over the quietest second, {:.1} dBFS):", 20.0 * quietest.max(1e-9).log10());
+        let cars = others.iter().map(Vec::len).max().unwrap_or(0);
+        let mut passes = 0;
+        for car in 0..cars {
+            let mut k = 1;
+            while k + 1 < others.len() {
+                let d = |k: usize| place(k, car).map_or(f64::INFINITY, |p| p.distance);
+                if d(k) < 25.0 && d(k) <= d(k - 1) && d(k) < d(k + 1) {
+                    let at = k as f64 * block_time;
+                    let before = place(k.saturating_sub(second), car).map_or(1.0, |p| p.doppler);
+                    let after = place((k + second).min(others.len() - 1), car).map_or(1.0, |p| p.doppler);
+                    let level = rms(k.saturating_sub(second / 10), k + second / 10);
+                    if passes < 40 {
+                        println!(
+                            "  #{:<2} at {:6.2} s, {:4.1} m: {:+5.1} dB, Doppler {:.3} before, {:.3} after",
+                            numbers.get(car).copied().unwrap_or(0),
+                            at,
+                            d(k),
+                            db(level),
+                            before,
+                            after
+                        );
+                    }
+                    passes += 1;
+                    k += second;
+                }
+                k += 1;
+            }
+        }
+        println!("  {passes} passes in all");
     }
 
     /// `drive audio FILE [SECONDS]`: a recorded session's sound to a WAV file.
@@ -3325,12 +3438,12 @@ tools/drive/src/main.rs for all of them.";
             lines.clear();
             frames.push(*tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
         }
-        write_audio(&frames, pb.dt, volume, out_path)
+        write_audio(&frames, &[], pb.dt, volume, out_path).map(|_| ())
     }
 
-    fn write_audio(frames: &[apex_audio::AudioFrame], dt: f64, volume: f32, path: &Path) -> AnyResult<()> {
+    fn write_audio(frames: &[apex_audio::AudioFrame], others: &[Vec<apex_audio::OtherCar>], dt: f64, volume: f32, path: &Path) -> AnyResult<Vec<f32>> {
         let wall = Instant::now();
-        let peak = sound::render_wav(frames, dt, volume, path)?;
+        let (samples, peak) = sound::render_wav(frames, others, dt, volume, path)?;
         let squeal = frames.iter().filter(|f| f.tires.iter().any(|t| t.slip_power > 3_000.0)).count();
         let kerb = frames.iter().filter(|f| f.tires.iter().any(|t| t.ground == apex_audio::Ground::Kerb)).count();
         let slip = {
@@ -3348,7 +3461,7 @@ tools/drive/src/main.rs for all of them.";
             100.0 * squeal as f64 / frames.len().max(1) as f64,
             100.0 * kerb as f64 / frames.len().max(1) as f64,
         );
-        Ok(())
+        Ok(samples)
     }
 
     /// The `count` hardest slides of a session, at least `gap` s apart: (time
@@ -3743,7 +3856,7 @@ tools/drive/src/main.rs for all of them.";
         // Sound lives as long as the window; dropping it stops the stream.
         // The config's volume unless --volume set one.
         let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
-        let audio = sound::start_output(Arc::clone(&shared.sound), sound_args);
+        let audio = sound::start_output(Arc::clone(&shared.sound), Arc::clone(&shared.field_sound), sound_args);
         println!(
             "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
             display.quality.name(),
@@ -4511,12 +4624,13 @@ tools/drive/src/main.rs for all of them.";
         // player's car each step, once its force has gone to the wheel.
         let field = if venue.field > 1 { venue.new_field(&Robot { centreline: false, pace: None }.pilot(venue)) } else { Field::default() };
         let mut field_shots = Vec::with_capacity(field.len());
+        let mut field_sounds = Vec::with_capacity(field.len());
         if !field.is_empty() {
             println!("field:  {} robots on the grid ahead of you (no contact yet: they drive through you)", field.len());
         }
         let mut field = {
             let shared = Arc::clone(shared);
-            Stepper::new(field, venue.track.as_ref(), clock.dt(), false, move |first, s| publish_field(&shared, first, s))?
+            Stepper::new(field, venue.track.as_ref(), clock.dt(), false, move |first, s, a| publish_field(&shared, first, s, a))?
         };
         // Every input that reaches the car, for `drive replay`.
         let mut tape = TapeWriter::new(&venue.replay_header("driver"));
@@ -4662,8 +4776,8 @@ tools/drive/src/main.rs for all of them.";
                 s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
                 s.input_stamp = input_stamp;
             }
-            if field.snapshots(&mut field_shots) {
-                publish_field(shared, 0, &field_shots);
+            if field.snapshots(&mut field_shots, &mut field_sounds) {
+                publish_field(shared, 0, &field_shots, &field_sounds);
             }
 
             let t = (now - start).as_secs_f64();
@@ -5375,7 +5489,7 @@ msaa_samples = 4
                 "--no-shadows", "--no-ao", "--no-auto-exposure", "--head-movement", "--date", "2026-01-15", "--time", "18:30", "--sun", "-5,270",
                 "--clouds", "0.5", "--visibility", "12", "--rain", "0.3", "--test-scene", "--ambient", "-5", "--track-temp", "10",
                 "--warm-tires", "--no-thermal-grip", "--wet", "0.5", "--no-auto-start", "--record", "out/x.replay", "--stream-port", "5000",
-                "--no-sound", "--volume", "0", "--no-dash",
+                "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300",
             ]);
             assert_eq!(mode, Mode::Drive);
             assert!(o.car_file == "cars/x.toml" && o.track.as_deref() == Some("t") && o.proving_ground && o.gain == Some(0.8));
@@ -5385,6 +5499,7 @@ msaa_samples = 4
             assert!(d.clouds == Some(0.5) && d.visibility == Some(12.0) && d.rain == Some(0.3) && d.test_scene && !d.sound.enabled && d.volume_set);
             assert!(o.tires.warm && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
             assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
+            assert_eq!(o.listen_at, Some(300.0));
             // The road defaults to the air plus 5; --no-stream; --track
             // after --proving-ground wins, as before.
             let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);
