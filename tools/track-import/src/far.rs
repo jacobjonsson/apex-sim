@@ -209,7 +209,7 @@ fn fill(cells: &mut [u8], cols: usize, rows: usize, west: f64, north: f64, cell:
             }
         }
         xs.sort_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let c0 = ((pair[0] - west) / cell - 0.5).ceil().max(0.0) as usize;
             let c1 = ((pair[1] - west) / cell - 0.5).floor();
             if c1 < 0.0 {

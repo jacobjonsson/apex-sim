@@ -108,7 +108,7 @@ impl Mesh {
     pub fn degenerate_triangles(&self) -> usize {
         let w = self.welded();
         self.indices
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .filter(|t| w[t[0] as usize] == w[t[1] as usize] || w[t[1] as usize] == w[t[2] as usize] || w[t[0] as usize] == w[t[2] as usize])
             .count()
     }
@@ -124,7 +124,7 @@ impl Mesh {
         // Net uses of each undirected edge: +1 running from the smaller
         // welded position to the larger, -1 the other way.
         let mut net: HashMap<([i64; 3], [i64; 3]), i64> = HashMap::new();
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let p = [w[t[0] as usize], w[t[1] as usize], w[t[2] as usize]];
             if p[0] == p[1] || p[1] == p[2] || p[0] == p[2] {
                 continue;
@@ -142,7 +142,7 @@ impl Mesh {
     /// mesh winds counter-clockwise seen from outside [m^3].
     pub fn signed_volume(&self) -> f64 {
         self.indices
-            .chunks_exact(3)
+            .as_chunks::<3>().0.iter()
             .map(|t| {
                 let [a, b, c] = [0, 1, 2].map(|k| vec3(self.vertices[t[k] as usize].position));
                 a.dot(b.cross(c)) / 6.0
@@ -156,7 +156,7 @@ impl Mesh {
     /// counter-clockwise towards. 1 for flat shading.
     pub fn min_normal_agreement(&self) -> f64 {
         let mut worst = 1.0f64;
-        for t in self.indices.chunks_exact(3) {
+        for t in self.indices.as_chunks::<3>().0 {
             let [a, b, c] = [0, 1, 2].map(|k| vec3(self.vertices[t[k] as usize].position));
             let face = (b - a).cross(c - a);
             if face.length() < 1e-12 {
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(lo[1], 0.0);
         assert!((hi[1] - 4.0).abs() < 1e-6, "v: the profile's length, 1 + 2 + 1 m: {}", hi[1]);
         // No triangle wraps back across the seam: u spans one segment.
-        for t in m.indices.chunks_exact(3) {
+        for t in m.indices.as_chunks::<3>().0 {
             let us: Vec<f32> = t.iter().map(|&k| m.vertices[k as usize].uv[0]).collect();
             let (a, b) = us.iter().fold((f32::MAX, f32::MIN), |(a, b), &u| (a.min(u), b.max(u)));
             assert!(b - a <= 1.0 / 16.0 + 1e-6 || a == 0.5 || b == 0.5, "triangle across the seam: {us:?}");

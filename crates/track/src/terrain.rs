@@ -107,7 +107,7 @@ impl Terrain {
         if bytes.len() != 2 * cols * rows {
             return Err(format!("heightmap {}: {} bytes, expected {} ({cols} x {rows} i16)", def.file, bytes.len(), 2 * cols * rows));
         }
-        let z: Vec<f64> = bytes.chunks_exact(2).map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) * def.scale).collect();
+        let z: Vec<f64> = bytes.as_chunks::<2>().0.iter().map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])) * def.scale).collect();
         let border = (0..cols).flat_map(|x| [x, (rows - 1) * cols + x]).chain((0..rows).flat_map(|y| [y * cols, y * cols + cols - 1]));
         if let Some(k) = border.into_iter().find(|&k| z[k] != 0.0) {
             return Err(format!("heightmap {}: border sample ({}, {}) is {} m, must be 0", def.file, k % cols, k / cols, z[k]));

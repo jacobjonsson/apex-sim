@@ -311,7 +311,7 @@ fn parse_frame(s: &[u8], progressive: bool) -> Result<Frame, String> {
         return Err(format!("{n} components (only greyscale and colour are read)"));
     }
     let mut comps = Vec::new();
-    for c in s.get(6..6 + 3 * n).ok_or("truncated frame")?.chunks_exact(3) {
+    for c in s.get(6..6 + 3 * n).ok_or("truncated frame")?.as_chunks::<3>().0 {
         let (h, v) = (usize::from(c[1] >> 4), usize::from(c[1] & 15));
         if !(1..=4).contains(&h) || !(1..=4).contains(&v) || c[2] > 3 {
             return Err("bad component".into());
@@ -335,7 +335,7 @@ fn parse_scan(s: &[u8], f: &Frame) -> Result<Scan, String> {
         return Err("bad scan header".into());
     }
     let mut comps = Vec::new();
-    for c in s[1..1 + 2 * n].chunks_exact(2) {
+    for c in s[1..1 + 2 * n].as_chunks::<2>().0 {
         let i = f.comps.iter().position(|x| x.id == c[0]).ok_or("scan of an unknown component")?;
         comps.push((i, usize::from(c[1] >> 4) & 3, usize::from(c[1] & 15) & 3));
     }
@@ -804,7 +804,7 @@ const STANDARD_Q: [[u16; 64]; 2] = [
 pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     assert_eq!(rgba.len(), 4 * w * h, "RGBA image of {w} x {h}");
-    let rgb: Vec<[u8; 3]> = rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb: Vec<[u8; 3]> = rgba.as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2]]).collect();
     let grey = rgb.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
     encode(&rgb, w, h, Options { grey, subsample: true, quality: Some(quality.clamp(1, 100)), progressive: false, restart: 0 })
 }

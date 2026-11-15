@@ -498,9 +498,7 @@ mod tests {
             let mut line = ring(2000.0);
             // A tight spot at the end of a long straight-ish arc.
             let n = line.curvature.len();
-            for k in n - 20..n {
-                line.curvature[k] = 1.0 / 20.0;
-            }
+            line.curvature[n - 20..].fill(1.0 / 20.0);
             line.grade.fill(grade);
             let prof = line.speed_profile(&GripLimits { top_speed: 50.0, ..g }, |_| 50.0, |_| 0.0);
             // Count back from the hairpin while the car is still braking.

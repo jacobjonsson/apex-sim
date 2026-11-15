@@ -268,7 +268,7 @@ impl FarLand {
             land: Vec::with_capacity(n),
             ..Self::default()
         };
-        for s in bytes.chunks_exact(SAMPLE_BYTES) {
+        for s in bytes.as_chunks::<SAMPLE_BYTES>().0 {
             land.ground.push((f64::from(i16::from_le_bytes([s[0], s[1]])) * file.scale - frame[2]) as f32);
             land.canopy.push((f64::from(s[2]) * file.canopy_scale) as f32);
             land.land.push(s[3]);
@@ -280,7 +280,7 @@ impl FarLand {
             [x, y, t[2]]
         }).collect();
         land.buildings = records
-            .chunks_exact(BUILDING_BYTES)
+            .as_chunks::<BUILDING_BYTES>().0.iter()
             .map(|r| {
                 let b = decode_building(r);
                 FarBuilding { centre: shift(b.centre), ..b }

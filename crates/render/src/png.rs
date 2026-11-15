@@ -118,7 +118,7 @@ pub fn decode_png(file: &[u8]) -> Result<Image, String> {
         let (kind, data) = body.split_at(4);
         match kind {
             b"IHDR" if data.len() == 13 => header = Some(Header::parse(data)?),
-            b"PLTE" => palette = data.chunks_exact(3).map(|c| [c[0], c[1], c[2], 255].map(|v| u16::from(v) * 257)).collect(),
+            b"PLTE" => palette = data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2], 255].map(|v| u16::from(v) * 257)).collect(),
             b"tRNS" => transparency = data.to_vec(),
             b"IDAT" => z.extend_from_slice(data),
             b"IEND" => break,

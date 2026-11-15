@@ -481,7 +481,7 @@ fn standin_files(set: &Set, s: &StandIn) -> Vec<(String, Vec<u8>)> {
             let mut rgba: Vec<u8> = [0, 0, 0, 255].repeat(s.size * s.size);
             for o in packed {
                 let c = o.channel.as_deref().and_then(channel_index).unwrap_or(0);
-                for (px, g) in rgba.chunks_exact_mut(4).zip(map_of(&o.map).chunks_exact(4)) {
+                for (px, g) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(map_of(&o.map).as_chunks::<4>().0) {
                     px[c] = g[0];
                 }
             }
@@ -678,7 +678,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     ];
     let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
     let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in padded(data, false).chunks_exact(64) {
+    for block in padded(data, false).as_chunks::<64>().0 {
         let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("4 bytes")));
         let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
@@ -716,7 +716,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
     let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    for block in padded(data, true).chunks_exact(64) {
+    for block in padded(data, true).as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().expect("4 bytes"));
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!((ao.width, rough.width), (64, 64));
         // JPEG at quality 90: close, not exact.
         let mean = |i: &apex_render::Image| i.samples.iter().map(|&v| f64::from(v)).sum::<f64>() / i.samples.len() as f64 / 65535.0;
-        let want = |g: &[u8]| g.chunks_exact(4).map(|p| f64::from(p[0])).sum::<f64>() / (g.len() / 4) as f64 / 255.0;
+        let want = |g: &[u8]| g.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])).sum::<f64>() / (g.len() / 4) as f64 / 255.0;
         assert!((mean(&ao) - want(&images.ao)).abs() < 0.03, "ao {} vs {}", mean(&ao), want(&images.ao));
         assert!((mean(&rough) - want(&images.roughness)).abs() < 0.03, "rough {} vs {}", mean(&rough), want(&images.roughness));
     }

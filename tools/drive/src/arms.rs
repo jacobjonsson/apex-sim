@@ -350,7 +350,7 @@ fn mirrored_y(mut mesh: Mesh) -> Mesh {
         v.position[1] = -v.position[1];
         v.normal[1] = -v.normal[1];
     }
-    for t in mesh.indices.chunks_exact_mut(3) {
+    for t in mesh.indices.as_chunks_mut::<3>().0 {
         t.swap(1, 2);
     }
     mesh

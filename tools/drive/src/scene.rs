@@ -231,7 +231,7 @@ pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
             let mut remap = vec![u32::MAX; vertices.len()];
             let cast_shadows = surface != apex_track::Material::Grass;
             let mut mesh = StaticMesh { origin, material: surface_material(surface), cast_shadows, ..StaticMesh::default() };
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 if vertices[tri[0] as usize].material != surface {
                     continue;
                 }
