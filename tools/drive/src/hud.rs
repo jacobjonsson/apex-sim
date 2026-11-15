@@ -9,7 +9,8 @@
 //! with soft corners, the menus' greys and accent.
 
 use crate::menu::draw::{ACCENT, INK, PANEL, PANEL_EDGE, RULE, SOFT};
-use crate::race::{Gap, Phase, RaceView, RESULT_ROWS, TOWER_ROWS};
+use crate::autopilot::Flag;
+use crate::race::{Gap, Phase, RaceView, RESULT_ROWS, TOWER_ROWS, WARNINGS};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
@@ -190,6 +191,8 @@ pub struct Layout {
     pub alongside: [Rect; 2],
     /// The results screen (APE-39), centred, at its tallest.
     pub results: Rect,
+    /// Flags and penalties (APE-40): a banner top centre.
+    pub banner: Rect,
 }
 
 /// The results screen: its title and its rows, and its width
@@ -225,6 +228,7 @@ impl Layout {
             race: [x0 + width - 390.0 * k, 30.0 * k, 360.0 * k, 206.0 * k],
             tower: [lap[0], lap[1] + lap[3] + 20.0 * k, lap[2], (TOWER_HEAD + TOWER_ROWS as f32 * TOWER_ROW + 12.0) * k],
             alongside: [-1.0, 1.0].map(|side: f32| [x0 + 0.5 * width + side * 330.0 * k - 6.0 * k, 0.5 * height - 90.0 * k, 12.0 * k, 180.0 * k]),
+            banner: [x0 + 0.5 * width - 320.0 * k, 30.0 * k, 640.0 * k, 44.0 * k],
             results: {
                 let h = (RESULTS_HEAD + RESULT_ROWS as f32 * RESULTS_ROW + 16.0) * k;
                 [x0 + 0.5 * width - 0.5 * RESULTS_WIDTH * k, 0.5 * height - 0.5 * h, RESULTS_WIDTH * k, h]
@@ -271,6 +275,7 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     if let Some(r) = &d.race {
         race_panel(o, r, &l);
         tower(o, r, &l);
+        banner(o, r, &l);
         // Finished: the results; else whoever is alongside.
         if r.standing.finished {
             results(o, r, &l);
@@ -491,6 +496,44 @@ fn results(o: &mut Overlay, r: &RaceView, l: &Layout) {
     }
 }
 
+/// A penalty or a track-limits strike is shown this long [s].
+const NOTICE: f64 = 5.0;
+
+/// What the banner says now, its fill and its ink: a penalty just given,
+/// a track-limits strike, else the flag shown to the car.
+pub fn banner_text(r: &RaceView) -> Option<(String, [f32; 4], [f32; 4])> {
+    const DARK: [f32; 4] = [0.02, 0.02, 0.02, 1.0];
+    const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    if r.time - r.last_penalty < NOTICE {
+        return Some((format!("TIME PENALTY: +{:.0} S IN ALL", r.penalty), RED, WHITE));
+    }
+    if r.time - r.last_strike < NOTICE {
+        return Some(if r.strikes >= WARNINGS {
+            ("BLACK AND WHITE FLAG: TRACK LIMITS".into(), DARK, WHITE)
+        } else {
+            (format!("TRACK LIMITS: WARNING {} OF {}", r.strikes, WARNINGS - 1), DARK, WHITE)
+        });
+    }
+    match r.flag {
+        Flag::Yellow => Some(("YELLOW FLAG: NO OVERTAKING".into(), YELLOW, DARK)),
+        Flag::Blue => Some(("BLUE FLAG: LET THE FASTER CAR BY".into(), BLUE, WHITE)),
+        Flag::None => None,
+    }
+}
+
+/// The banner, top centre, when there is something to say.
+fn banner(o: &mut Overlay, r: &RaceView, l: &Layout) {
+    let Some((text, fill, ink)) = banner_text(r) else { return };
+    let k = l.k;
+    let [x, y, w, h] = l.banner;
+    o.round_rect(x, y, w, h, 10.0 * k, fill);
+    o.round_rect_outline(x, y, w, h, 10.0 * k, k.max(1.0), PANEL_EDGE);
+    font::draw_text_centred(o, x + 0.5 * w, y + 0.5 * h - 0.5 * BANNER_SIZE * k, TextStyle::new(BANNER_SIZE * k).weight(0.15).spaced(0.2), &text, ink);
+}
+
+/// The banner's capital height [reference px].
+const BANNER_SIZE: f32 = 15.0;
+
 /// "JUMP START" is shown this long after the lights went out [s].
 const JUMP_SHOWN: f64 = 20.0;
 
@@ -670,7 +713,7 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1]];
+            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1], l.banner];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -689,14 +732,14 @@ mod tests {
         r.standing.finished = true;
         r.results_len = RESULT_ROWS;
         for (i, row) in r.results.iter_mut().enumerate() {
-            *row = crate::race::ResultRow { position: i as u16 + 50, number: 60, laps: 200, time: Some(5999.0), gap: Gap::Laps(88), best: Some(599.0), me: i == 19, jumped: false, finished: true };
+            *row = crate::race::ResultRow { position: i as u16 + 50, number: 60, laps: 200, time: Some(5999.0), gap: Gap::Laps(88), best: Some(599.0), me: i == 19, jumped: false, finished: true, penalty: 0.0 };
         }
         d.race = Some(r);
         for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 1600.0, 900.0), (0.0, 800.0, 450.0)] {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.results];
+            let parts = [l.lap, l.car, l.race, l.tower, l.results, l.banner];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -715,6 +758,35 @@ mod tests {
             assert!(font::text_width(text, style) + 12.0 * k < (to - from) * k, "{text} in {from}..{to}");
         }
         assert!(font::text_width("QUALIFYING RESULTS", label(k).weight(0.15)) < 676.0 * k);
+        // The banner's longest message fits.
+        let style = TextStyle::new(BANNER_SIZE * k).weight(0.15).spaced(0.2);
+        for t in ["BLACK AND WHITE FLAG: TRACK LIMITS", "BLUE FLAG: LET THE FASTER CAR BY", "TIME PENALTY: +88 S IN ALL"] {
+            assert!(font::text_width(t, style) + 24.0 * k < Layout::new(0.0, 1920.0, 1080.0).banner[2], "{t}");
+        }
+    }
+
+    /// The banner (APE-40): a penalty just given first, then a strike,
+    /// then the flag; nothing when all is clear.
+    #[test]
+    fn the_banner_says_the_newest_thing() {
+        let mut r = race_view();
+        r.time = 100.0;
+        r.last_strike = f64::NEG_INFINITY;
+        r.last_penalty = f64::NEG_INFINITY;
+        r.flag = Flag::None;
+        assert!(banner_text(&r).is_none());
+        r.flag = Flag::Yellow;
+        assert!(banner_text(&r).unwrap().0.starts_with("YELLOW"));
+        r.strikes = 2;
+        r.last_strike = 98.0;
+        assert_eq!(banner_text(&r).unwrap().0, "TRACK LIMITS: WARNING 2 OF 2");
+        r.strikes = 3;
+        assert!(banner_text(&r).unwrap().0.starts_with("BLACK AND WHITE"));
+        r.penalty = 10.0;
+        r.last_penalty = 99.0;
+        assert_eq!(banner_text(&r).unwrap().0, "TIME PENALTY: +10 S IN ALL");
+        r.time = 110.0;
+        assert!(banner_text(&r).unwrap().0.starts_with("YELLOW"));
         let l = Layout::new(0.0, 1920.0, 1080.0);
         let k = l.k;
         let inner = l.race[2] - 44.0 * k;

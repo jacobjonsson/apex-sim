@@ -28,7 +28,7 @@
 //! steps cars: each runs its own [`Director`] and they agree, so the race
 //! replays exactly.
 
-use crate::autopilot::{Autopilot, Traffic};
+use crate::autopilot::{Autopilot, Flag, Traffic};
 use crate::scenery::StartLights;
 use std::sync::Arc;
 
@@ -57,6 +57,26 @@ pub const TOWER_ROWS: usize = 12;
 pub const TOWER_TOP: usize = 3;
 /// Rows of the results screen.
 pub const RESULT_ROWS: usize = 20;
+/// Flags and penalties (APE-40). A car is stopped when slower than
+/// [`STOPPED_SPEED`] [m/s] along the track while racing (not finished),
+/// from [`STOPPED_AFTER`] s after the start; the yellow flag is out from
+/// [`YELLOW_BEFORE`] m before it to [`YELLOW_AFTER`] m past it.
+pub const STOPPED_SPEED: f64 = 5.0;
+pub const STOPPED_AFTER: f64 = 5.0;
+pub const YELLOW_BEFORE: f64 = 250.0;
+pub const YELLOW_AFTER: f64 = 30.0;
+/// The blue flag: a car a lap or more ahead (further round the race) is
+/// this close behind [s at its speed].
+pub const BLUE_TIME: f64 = 1.5;
+/// Track limits in a race: every time beyond [`LIMITS`] is a strike; the
+/// first [`WARNINGS`] are warnings (the last of them the black and white
+/// flag), each after that a [`PENALTY`] s time penalty. A jump start is
+/// [`PENALTY`] s too.
+pub const WARNINGS: u32 = 3;
+pub const PENALTY: f64 = 5.0;
+/// Back within this far of the edge [m] before a new excursion counts.
+pub const LIMITS_BACK: f64 = 0.3;
+
 /// Qualifying: the cars leave the grid this far apart [s].
 pub const RELEASE_GAP: f64 = 2.0;
 /// A lap does not count once the car's centre is this far beyond the
@@ -157,6 +177,20 @@ pub struct Entry {
     pub finished: Option<f64>,
     /// The line it must reach to finish [m of progress] (set at the flag).
     finish_line: Option<f64>,
+    /// Along the track [m/s] (the last step).
+    speed: f64,
+    /// Stopped now (a yellow flag for the cars coming up), and beyond the
+    /// track limits now.
+    pub stopped: bool,
+    beyond: bool,
+    /// Track-limits strikes, and when the last was [s].
+    pub strikes: u32,
+    pub last_strike: f64,
+    /// Time penalties [s], and when the last was given [s].
+    pub penalty: f64,
+    pub last_penalty: f64,
+    /// The flag shown to it now.
+    pub flag: Flag,
 }
 
 impl Entry {
@@ -231,6 +265,7 @@ impl Director {
         let total = if self.is_qualifying() { f64::INFINITY } else { self.setup.distance(self.length) };
         let was = self.phase;
         let limits = self.limits.clone();
+        let qualifying = self.is_qualifying();
         for (e, tr) in self.entries.iter_mut().zip(traffic) {
             // Distance covered: the grid behind the line (negative), then
             // every move along the lap.
@@ -242,6 +277,7 @@ impl Director {
             };
             e.last_s = Some(tr.s);
             e.offset = tr.offset;
+            e.speed = tr.speed;
             // Timing marks passed (forwards) this step.
             if e.progress > before {
                 let n = e.marks.len();
@@ -258,14 +294,34 @@ impl Director {
             }
             if let Some(w) = &limits {
                 let i = ((tr.s / length * w.len() as f64) as usize).min(w.len() - 1);
-                if tr.offset.abs() > w[i] + LIMITS {
+                let past = tr.offset.abs() - w[i];
+                if past > LIMITS {
                     e.lap_ok = false;
+                    // A race strike, once per excursion.
+                    if !e.beyond && !qualifying && t > go && e.finished.is_none() {
+                        e.strikes += 1;
+                        e.last_strike = t;
+                        if e.strikes > WARNINGS {
+                            e.penalty += PENALTY;
+                            e.last_penalty = t;
+                            self.events.push(format!("#{} {PENALTY:.0} s penalty: track limits ({} times)", e.number, e.strikes));
+                        } else if e.strikes == WARNINGS {
+                            self.events.push(format!("#{} black and white flag: track limits ({} times)", e.number, e.strikes));
+                        } else {
+                            self.events.push(format!("#{} track limits warning {}", e.number, e.strikes));
+                        }
+                    }
+                    e.beyond = true;
+                } else if past < LIMITS - LIMITS_BACK {
+                    e.beyond = false;
                 }
             }
             let grid = *e.grid.get_or_insert(e.progress);
             if t < go && (e.progress - grid).abs() > JUMP_DISTANCE && !e.jumped {
                 e.jumped = true;
-                self.events.push(format!("#{} jumped the start", e.number));
+                e.penalty += PENALTY;
+                e.last_penalty = t;
+                self.events.push(format!("#{} jumped the start: {PENALTY:.0} s penalty", e.number));
             }
             if e.finished.is_some() {
                 continue;
@@ -345,6 +401,56 @@ impl Director {
         if self.phase != was && self.phase == Phase::Over {
             self.events.push("every car has finished".into());
         }
+        self.flags(traffic.len() == self.entries.len());
+    }
+
+    /// The yellow and blue flags from where the cars are now (`fresh`:
+    /// this step's traffic was had; else they stay as they were).
+    fn flags(&mut self, fresh: bool) {
+        if !fresh {
+            return;
+        }
+        let (t, len) = (self.time, self.length);
+        let go = self.setup.go();
+        // Stopped cars, each a yellow flag behind it.
+        let mut news = Vec::new();
+        for e in &mut self.entries {
+            let racing = t > go.max(e.release) + STOPPED_AFTER && e.finished.is_none() && self.phase != Phase::Grid;
+            let stopped = racing && e.speed < STOPPED_SPEED;
+            if stopped && !e.stopped {
+                news.push(format!("yellow flag: #{} stopped at {:.0} m", e.number, e.last_s.unwrap_or(0.0)));
+            }
+            e.stopped = stopped;
+        }
+        self.events.extend(news);
+        let ahead = |from: f64, to: f64| (to - from + 0.5 * len).rem_euclid(len) - 0.5 * len;
+        let n = self.entries.len();
+        for k in 0..n {
+            let me = &self.entries[k];
+            let Some(s) = me.last_s else { continue };
+            let mut flag = Flag::None;
+            if me.finished.is_none() {
+                for (j, other) in self.entries.iter().enumerate() {
+                    if j == k {
+                        continue;
+                    }
+                    let Some(o) = other.last_s else { continue };
+                    let d = ahead(s, o);
+                    // A stopped car just ahead (or just behind): yellow.
+                    if other.stopped && d > -YELLOW_AFTER && d < YELLOW_BEFORE {
+                        flag = Flag::Yellow;
+                        break;
+                    }
+                    // A car further round the race (a lap or more up)
+                    // closing from just behind: blue.
+                    let reach = BLUE_TIME * other.speed.max(10.0);
+                    if !self.is_qualifying() && other.finished.is_none() && other.progress > me.progress + 0.5 * len && d < 0.0 && -d < reach {
+                        flag = Flag::Blue;
+                    }
+                }
+            }
+            self.entries[k].flag = flag;
+        }
     }
 
     /// The order now: by distance covered, a finished car counted at the
@@ -366,8 +472,9 @@ impl Director {
             });
             return order;
         }
+        // Finished: at the line, by the time with its penalties.
         let at = |e: &Entry| match e.finished {
-            Some(f) => (e.laps.len() as f64 * self.length, f),
+            Some(f) => (e.laps.len() as f64 * self.length, f + e.penalty),
             None => (e.progress, f64::INFINITY),
         };
         order.sort_by(|&a, &b| {
@@ -393,7 +500,7 @@ impl Director {
         let laps = |d: f64| Gap::Laps((d / self.length).floor() as u32);
         if let (Some(fc), Some(fa)) = (c.finished, a.finished) {
             return match a.laps.len().saturating_sub(c.laps.len()) {
-                0 => Gap::Time(fc - fa),
+                0 => Gap::Time(fc + c.penalty - fa - a.penalty),
                 n => Gap::Laps(n as u32),
             };
         }
@@ -468,6 +575,7 @@ impl Director {
     pub fn drive(&self, k: usize, pilot: &mut Autopilot) {
         let release = self.entries.get(k).map_or(0.0, |e| e.release);
         pilot.hold = self.time < self.setup.go().max(release);
+        pilot.flag = self.entries.get(k).map_or(Flag::None, |e| e.flag);
         pilot.cruise = self.entries.get(k).and_then(|e| e.finished).map(|_| COOL_DOWN);
     }
 
@@ -488,6 +596,11 @@ impl Director {
             remaining: self.is_qualifying().then(|| (f64::from(self.setup.qualifying) - self.time).max(0.0)),
             results: self.result_rows(k),
             results_len: self.entries.len().min(RESULT_ROWS),
+            flag: self.entries.get(k).map_or(Flag::None, |e| e.flag),
+            strikes: self.entries.get(k).map_or(0, |e| e.strikes),
+            last_strike: self.entries.get(k).map_or(f64::NEG_INFINITY, |e| if e.strikes > 0 { e.last_strike } else { f64::NEG_INFINITY }),
+            penalty: self.entries.get(k).map_or(0.0, |e| e.penalty),
+            last_penalty: self.entries.get(k).map_or(f64::NEG_INFINITY, |e| if e.penalty > 0.0 { e.last_penalty } else { f64::NEG_INFINITY }),
         }
     }
 
@@ -509,12 +622,13 @@ impl Director {
                 position: p as u16 + 1,
                 number: e.number,
                 laps: e.laps.len() as u16,
-                time: if self.is_qualifying() { e.best_valid() } else { e.finished.map(|f| f - go) },
+                time: if self.is_qualifying() { e.best_valid() } else { e.finished.map(|f| f - go + e.penalty) },
                 gap: if p == 0 { Gap::Leader } else { self.gap(k, order[0]) },
                 best: if self.is_qualifying() { e.best() } else { e.best_valid() },
                 me: k == me,
                 jumped: e.jumped,
                 finished: e.finished.is_some(),
+                penalty: e.penalty,
             };
         }
         rows
@@ -542,7 +656,7 @@ impl Director {
                 out.push_str(&format!("{},{},{},{gap},{},{}\n", p + 1, e.number, t(e.best_valid()), e.laps.len(), e.valid.iter().filter(|v| **v).count()));
             }
         } else {
-            out.push_str("position,number,laps,time_s,gap_s,laps_down,best_lap_s,jump_start\n");
+            out.push_str("position,number,laps,time_s,gap_s,laps_down,best_lap_s,jump_start,track_limits,penalty_s\n");
             for (p, &k) in order.iter().enumerate() {
                 let e = &self.entries[k];
                 let (gap, down) = match (p, self.gap(k, order[0])) {
@@ -551,7 +665,7 @@ impl Director {
                     (_, Gap::Laps(n)) => (String::new(), n),
                     _ => (String::new(), 0),
                 };
-                out.push_str(&format!("{},{},{},{},{gap},{down},{},{}\n", p + 1, e.number, e.laps.len(), t(e.finished.map(|f| f - go)), t(e.best_valid()), e.jumped));
+                out.push_str(&format!("{},{},{},{},{gap},{down},{},{},{},{:.0}\n", p + 1, e.number, e.laps.len(), t(e.finished.map(|f| f - go + e.penalty)), t(e.best_valid()), e.jumped, e.strikes, e.penalty));
             }
         }
         out
@@ -594,14 +708,19 @@ impl Director {
                 let e = &self.entries[k];
                 let down = leader_laps.saturating_sub(e.laps.len());
                 let time = match (e.finished, winner) {
-                    (Some(f), Some(_)) if p == 0 => lap_text(f - go),
-                    (Some(f), Some(w)) if down == 0 => format!("+{:.3}", f - w),
+                    (Some(f), Some(_)) if p == 0 => lap_text(f - go + e.penalty),
+                    (Some(_), Some(_)) if down == 0 => match self.gap(k, order[0]) {
+                        Gap::Time(g) => format!("+{g:.3}"),
+                        g => g.text(),
+                    },
                     (Some(_), _) => format!("+{down} lap{}", if down == 1 { "" } else { "s" }),
                     (None, _) => "running".into(),
                 };
                 let best = e.best().map_or("--".into(), lap_text);
                 let jumped = if e.jumped { "  jump start" } else { "" };
-                format!("P{:<2} #{:<2} {:>2} laps {time:>10}  best {best}{jumped}", p + 1, e.number, e.laps.len())
+                let penalty = if e.penalty > 0.0 { format!("  ({:.0} s penalty)", e.penalty) } else { String::new() };
+                let limits = if e.strikes > 0 { format!("  track limits {}", e.strikes) } else { String::new() };
+                format!("P{:<2} #{:<2} {:>2} laps {time:>10}  best {best}{jumped}{limits}{penalty}", p + 1, e.number, e.laps.len())
             })
             .collect()
     }
@@ -649,6 +768,13 @@ pub struct RaceView {
     /// The results screen: its first `results_len` rows.
     pub results: [ResultRow; RESULT_ROWS],
     pub results_len: usize,
+    /// The flag shown to this car, its track-limits strikes and when the
+    /// last was, its penalties [s] and when the last was given [s].
+    pub flag: Flag,
+    pub strikes: u32,
+    pub last_strike: f64,
+    pub penalty: f64,
+    pub last_penalty: f64,
 }
 
 /// A row of the results screen.
@@ -667,6 +793,8 @@ pub struct ResultRow {
     pub me: bool,
     pub jumped: bool,
     pub finished: bool,
+    /// Time penalties [s], in `time` already.
+    pub penalty: f64,
 }
 
 /// A gap between two cars.
@@ -785,7 +913,7 @@ mod tests {
         let s = d.standing(1);
         assert_eq!((s.position, s.cars, s.finished), (2, 3, true));
         let r = d.results();
-        assert!(r[0].starts_with("P1  #1   2 laps") && r[2].contains("+1 lap") && r[2].ends_with("jump start"), "{r:#?}");
+        assert!(r[0].starts_with("P1  #1   2 laps") && r[2].contains("+1 lap") && r[2].contains("jump start  (5 s penalty)"), "{r:#?}");
     }
 
     /// Cars at steady speeds on a 1000 m lap.
@@ -901,5 +1029,64 @@ mod tests {
         assert!(csv.starts_with("position,number,best_lap_s,gap_s,laps,valid_laps\n1,1,25.0"), "{csv}");
         assert!(d.results()[2].contains("#2"));
         assert_eq!(d.view(1).remaining, Some(0.0));
+    }
+
+    /// Flags and penalties (APE-40) on a 1000 m lap, 10 m wide: car 3
+    /// stops at 600 m: car 2 coming up 200 m behind it is shown yellow,
+    /// car 1 310 m behind is not; car 1 a lap up closing on car 2 shows car 2 blue;
+    /// car 1 over the limits five times: two warnings, the black and
+    /// white flag, then 5 s twice, counted in its race time.
+    #[test]
+    fn flags_and_penalties() {
+        let setup = RaceSetup::race(5, 1);
+        let mut d = Director::new(setup, 1000.0, &[1, 2, 3], 0.01).with_limits(Arc::new(vec![5.0; 100]));
+        let go = setup.go();
+        let step = |d: &mut Director, cars: [(f64, f64, f64); 3]| {
+            let traffic: Vec<Traffic> = cars.iter().map(|&(p, offset, speed)| Traffic { s: p.rem_euclid(1000.0), offset, speed }).collect();
+            d.step(&traffic);
+        };
+        // On the grid to the start.
+        while d.time < go + 0.5 {
+            step(&mut d, [(-10.0, 0.0, 0.0), (-18.0, 0.0, 0.0), (-26.0, 0.0, 0.0)]);
+        }
+        // Car 1 has done a lap more than car 2 (moved by hand to 1290 m);
+        // car 3 stopped at 600 m, car 2 at 400 m coming up to it, car 1
+        // 110 m further back.
+        let mut p1 = -10.0;
+        while p1 < 1290.0 {
+            p1 += 2.0;
+            step(&mut d, [(p1, 0.0, 40.0), (-18.0 + (p1 + 10.0) * 0.26, 0.0, 30.0), (-26.0 + (p1 + 10.0) * 0.4, 0.0, 30.0)]);
+        }
+        let (p2, p3) = (400.0, 600.0);
+        for _ in 0..800 {
+            step(&mut d, [(p1, 0.0, 40.0), (p2, 0.0, 30.0), (p3, 0.0, 0.0)]);
+        }
+        assert!(d.entries[2].stopped);
+        assert_eq!(d.entries[1].flag, Flag::Yellow, "car 2, 200 m behind the stopped car");
+        assert_eq!(d.entries[0].flag, Flag::None, "car 1 is 310 m behind it");
+        assert!(d.events.iter().any(|e| e == "yellow flag: #3 stopped at 600 m"), "{:?}", d.events);
+        // Car 3 going again: car 2's flag is blue (car 1 a lap up, 10 m
+        // behind it).
+        for _ in 0..10 {
+            step(&mut d, [(1390.0, 0.0, 40.0), (400.0, 0.0, 30.0), (620.0, 0.0, 30.0)]);
+        }
+        assert!(d.entries[0].progress > d.entries[1].progress + 500.0);
+        assert_eq!(d.entries[1].flag, Flag::Blue);
+        let mut pilot = Autopilot::new();
+        d.drive(1, &mut pilot);
+        assert_eq!(pilot.flag, Flag::Blue);
+        // Car 1 wide five times: 6 m out is beyond 5 + 0.9.
+        let mut p1 = 1390.0;
+        for k in 0..5 {
+            for wide in [false, true, true, false] {
+                p1 += 1.0;
+                step(&mut d, [(p1, if wide { 6.5 } else { 0.0 }, 40.0), (400.0 + k as f64, 0.0, 30.0), (620.0 + k as f64, 0.0, 30.0)]);
+            }
+        }
+        let e = &d.entries[0];
+        assert_eq!((e.strikes, e.penalty), (5, 10.0));
+        assert!(d.events.iter().any(|e| e.contains("#1 black and white flag")), "{:?}", d.events);
+        assert!(d.events.iter().filter(|e| e.contains("#1 5 s penalty")).count() == 2);
+        assert!(d.csv().lines().any(|l| l.starts_with("1,1,") && l.ends_with(",5,10")), "{}", d.csv());
     }
 }

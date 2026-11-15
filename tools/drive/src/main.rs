@@ -205,8 +205,14 @@
 //!                        lights out; the chequered flag when the leader
 //!                        has done N laps, everyone else finishing as they
 //!                        next cross the line, then a cool-down lap.
-//!                        Moving before the lights go out is a jump start.
-//!                        `lap --race N` prints the results
+//!                        Moving before the lights go out is a jump start
+//!                        (5 s penalty). Flags (APE-40): yellow up to
+//!                        250 m before a stopped car (the robots slow and
+//!                        do not pass), blue for a car a lap down with
+//!                        the leader closing (the robots make room); track
+//!                        limits (the car's centre 0.9 m past the edge):
+//!                        two warnings, the black and white flag, then 5 s
+//!                        a time. `lap --race N` prints the results
 //!          --qualify M   qualifying for M minutes (APE-39) before the
 //!                        race (`drive` and `lap`; alone in the other
 //!                        modes): the cars leave the grid 2 s apart and

@@ -161,6 +161,20 @@ fn torque_at(curve: &[[f64; 2]], rpm: f64) -> f64 {
     curve[curve.len() - 1][1]
 }
 
+/// The flag a marshal shows a driver (APE-40).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Flag {
+    #[default]
+    None,
+    /// A car stopped ahead: slow down, no overtaking.
+    Yellow,
+    /// A car about to lap you: let it by.
+    Blue,
+}
+
+/// Under a yellow flag a robot drives at this share of its pace.
+pub const YELLOW_PACE: f64 = 0.85;
+
 /// Another car as a robot sees it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Traffic {
@@ -405,11 +419,15 @@ pub struct Autopilot {
     pub hold: bool,
     /// Finished (the cool-down lap): this share of its pace.
     pub cruise: Option<f64>,
+    /// The flag shown to it (APE-40): under yellow it slows and makes no
+    /// room for a pass; under blue it makes room for the car behind at
+    /// once.
+    pub flag: Flag,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
     }
 
     /// Default pace of the racing-line robot [g].
@@ -567,7 +585,8 @@ impl Autopilot {
         // Pedals: the profile, under the speed the car ahead allows.
         let ahead = u + PEDAL_LEAD * speed / ds;
         let a_plan = interp(&plan.profile.accel, ahead);
-        let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5) * self.cruise.unwrap_or(1.0);
+        let yellow = if self.flag == Flag::Yellow { YELLOW_PACE } else { 1.0 };
+        let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5) * self.cruise.unwrap_or(1.0) * yellow;
         // Making room, it lifts.
         let lift = if self.room.is_some() { ROOM_LIFT } else { 1.0 };
         let target = (interp(&plan.profile.speed, ahead) * factor * lift).min(limit);
@@ -709,10 +728,13 @@ impl Autopilot {
                 self.room_after = self.clock + ROOM_SQUEEZED;
             }
         } else if let Some((j, _)) = presser
-            && self.pressure > PRESSURE_TIME
+            // Pressed long enough, or shown the blue flag; never under
+            // yellow (no overtaking).
+            && (self.pressure > PRESSURE_TIME || self.flag == Flag::Blue)
+            && self.flag != Flag::Yellow
             && self.travelled > ROOM_FROM
             && to_brake > ROOM_STRAIGHT
-            && self.clock > self.room_after
+            && (self.clock > self.room_after || self.flag == Flag::Blue)
             && wanted.is_none()
         {
             // To the side with the room, a car's width and some off its
@@ -732,6 +754,7 @@ impl Autopilot {
         }
         if self.defence.is_none()
             && self.room.is_none()
+            && self.flag == Flag::None
             && closing
             && self.pressure < 0.5 * PRESSURE_TIME
             && wanted.is_none()
