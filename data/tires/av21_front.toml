@@ -59,6 +59,75 @@ set_temperature_c = 20.0
 optimum_pressure_kpa = 175.0 # [est]
 pressure_grip_loss = 0.02
 
+[brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in
+# (`--tire-model brush`); the car runs on the MF above by default. Fitted to
+# that MF from 0.5 to 3 x Fz0 (`tire-rig fit-brush TIRE 1.0 3`, APE-195):
+# c_p and the base's shape modes (twist / stretch on the moment of the
+# forces, the tread band's bending on the force) make the slip stiffnesses
+# saturate with load like the MF's Kx(Fz), Ky(Fz); the mix of the modes and
+# the pressure exponent fit the curves' shape up to the peaks with mu scaled
+# to the MF peak at each load (RMS <= 3.9 %, max 7.2 % of the peak force); the
+# camber factor fits its camber thrust. mu itself is constant: no
+# [brush.friction] yet (the slick compound's friction law is APE-169; the
+# MF's mu falls 12 % per Fz0, pdx2 / pdy2), and past the peak the
+# constant-mu brush stays at mu Fz where the MF falls.
+elements = 30
+patch_length_factor = 1.0   # a = c sqrt(R0 delta) -> 50 mm at 2300 N; trail 23.2 mm (MF: 24.0 mm)
+pressure_exponent = 2.92    # q_z ~ 1 - |x/a|^n, between parabolic and trapezoidal
+stiffness_x = 3.0158e7      # N/m^2, c_px; with the base's modes C_x 127 kN at 2300 N (MF 126.5)
+stiffness_y = 4.0138e7      # N/m^2, c_py; with the modes C_y 122 kN/rad (MF 125.1)
+friction_x = 1.80
+friction_y = 1.75
+stretch_stiffness = 32757.2     # N m: beta 0.075 at 2300 N, grows as a^3
+twist_stiffness = 21798.4       # N m/rad: beta 0.15 (structure.torsional_stiffness: 2500)
+bending_stiffness_x = 550812.1  # N: beta 0.09, grows as a^2; over the carcass stiffness 1.1 m
+bending_stiffness_y = 162906.9  # N: beta 0.41; over the carcass stiffness 0.81 m
+camber_factor = 0.0428          # share of a rigid ring's camber bending (Pacejka's eps_gamma)
+
+[targets] # PROVISIONAL (apex_tire::targets, APE-198): what the constant-mu brush fitted to the [est]
+# MF above (APE-195) does, so `tire-rig report` has something to hold it to. APE-169 replaces them with
+# sourced slick targets (peak slip angle 5.6-6.7 deg rising with load over 4-8 kN, ~12-13 % peak-mu
+# loss per doubling, relaxation 0.2-0.4 m, a working window) and fits the slick to them. Until then
+# no load sensitivity of mu (constant mu has none), no temperature window and no locked_mu.
+provisional = true
+peak_mu_y = [
+  { load = 2300.0, value = 1.75, tolerance = 0.02, source = "provisional: MF pdy1 1.75 at Fz0 [est], the brush's constant mu" },
+]
+peak_mu_x = [
+  { load = 2300.0, value = 1.80, tolerance = 0.02, source = "provisional: MF pdx1 1.80 at Fz0 [est], the brush's constant mu" },
+]
+peak_slip_angle_deg = [
+  { load = 1150.0, value = 5.1, tolerance = 0.5, source = "provisional: the brush fitted to the [est] MF (APE-195), at full sliding; MF 3.9 deg" },
+  { load = 2300.0, value = 5.8, tolerance = 0.5, source = "provisional: the brush (APE-195); MF 4.4 deg [est]" },
+  { load = 4600.0, value = 7.2, tolerance = 0.5, source = "provisional: the brush (APE-195); MF 6.2 deg [est]" },
+]
+peak_slip_ratio = [
+  { load = 1150.0, value = 0.123, tolerance = 0.012, source = "provisional: the brush fitted to the [est] MF (APE-195), at full sliding; MF 0.083" },
+  { load = 2300.0, value = 0.127, tolerance = 0.012, source = "provisional: the brush (APE-195); MF 0.089 [est]" },
+  { load = 4600.0, value = 0.137, tolerance = 0.012, source = "provisional: the brush (APE-195); MF 0.101 [est]" },
+]
+cornering_stiffness = [
+  { load = 1150.0, value = 78100.0, tolerance = 3100.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 73600)" },
+  { load = 2300.0, value = 122400.0, tolerance = 4900.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 125120)" },
+  { load = 4600.0, value = 153500.0, tolerance = 6100.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 156400)" },
+]
+slip_stiffness = [
+  { load = 1150.0, value = 69300.0, tolerance = 2800.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 69902)" },
+  { load = 2300.0, value = 126800.0, tolerance = 5100.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 126500)" },
+  { load = 4600.0, value = 207800.0, tolerance = 8300.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 207139)" },
+]
+trail = [
+  { load = 1150.0, value = 0.0141, tolerance = 0.002, source = "provisional: the brush on the geometric patch; MF 14.6 mm [est]" },
+  { load = 2300.0, value = 0.0232, tolerance = 0.002, source = "provisional: the brush on the geometric patch; MF qdz1 24.0 mm [est]" },
+  { load = 4600.0, value = 0.0423, tolerance = 0.003, source = "provisional: the brush on the geometric patch; MF 27.0 mm [est]" },
+]
+relaxation_length_y = [
+  { load = 2300.0, value = 0.62, tolerance = 0.03, source = "provisional: structure.lateral_carcass_stiffness 200 kN/m [est] (MF 0.63 m, step steer 0.60 m); APE-169: a slick's 0.2-0.4 m" },
+]
+camber_thrust_per_deg = [
+  { load = 2300.0, value = 5.8, tolerance = 0.5, source = "provisional: camber factor fitted to the MF's pvy3 0.15 [est], 6.0 N/deg at Fz0" },
+]
+
 [lateral]
 pcy1 = 1.40 # shape
 pdy1 = 1.75 # peak friction: racing slick [est]
@@ -123,13 +192,17 @@ qhz2 = 0.0
 qhz3 = 0.0
 qhz4 = 0.0
 
-[combined]
-rbx1 = 12.0
-rbx2 = 10.0
+[combined] # weighting G_xa (side slip cuts Fx), G_yk (slip ratio cuts Fy), [est]:
+# fitted (APE-204) so the combined forces stay on the friction ellipse of
+# this file's own pure-slip peaks Dx(Fz), Dy(Fz): the outer edge of
+# |(Fx / Dx, Fy / Dy)| is 0.986-1.014 x the ellipse from 0.5 to 2 Fz0
+# (MagicFormula::combined_envelope). Not fitted to combined-slip data.
+rbx1 = 18.4
+rbx2 = 23.1
 rcx1 = 1.0
 rhx1 = 0.0
-rby1 = 10.0
-rby2 = 8.0
+rby1 = 53.9
+rby2 = 36.7
 rby3 = 0.0
 rcy1 = 1.0
 rhy1 = 0.0

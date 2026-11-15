@@ -52,6 +52,14 @@
 //! and carcass themselves (relaxation length 2a/3 + C/k), and at standstill
 //! the bristles hold the car by static friction, so no slip caps are needed.
 //! Bore torque and temperatures are shared with the MF path.
+//!
+//! A brush with a rubber friction law (`[brush.friction]`, APE-168) takes
+//! the surface temperature itself (the reference temperature with the
+//! thermal grip off) and so drops the thermal window from its grip factor
+//! (only the pressure factor stays); its slip heat is the brush's own
+//! friction power (the rest of |Fx Vsx| + |Fy Vy|, the bristles' elastic
+//! work, heats the carcass), and the road cools the tread through the
+//! adhering part of the patch.
 
 use apex_core::surface::SurfaceProperties;
 use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatInput, ThermalState, Tire, TireForces, TireInput};
@@ -208,7 +216,9 @@ pub struct WheelOutput {
     /// Grip factor from tire temperature and pressure this step [-]
     /// (1 with the thermal model off).
     pub thermal_grip: f64,
-    /// Contact-patch friction power [W] (part of it heats the tire).
+    /// Contact-patch friction power [W] (part of it heats the tire): with a
+    /// brush friction law the sliding elements' own, otherwise
+    /// |Fx Vsx| + |Fy Vy|.
     pub slip_power: f64,
 }
 
@@ -312,8 +322,35 @@ impl Wheel {
     }
 
     /// Grip factor from temperature and pressure [-] (1 when switched off).
+    /// A brush with a friction law gets its temperature dependence from the
+    /// law itself: for it this is the pressure factor times the law's
+    /// friction relative to its reference temperature
+    /// (`FrictionLaw::temperature_grip`), for telemetry and the bore torque;
+    /// its forces take only the pressure factor ([`Self::applied_grip`]).
     pub fn thermal_grip(&self) -> f64 {
-        if self.thermal_grip { self.tire.thermal.grip(&self.thermal) } else { 1.0 }
+        if !self.thermal_grip {
+            return 1.0;
+        }
+        let th = &self.tire.thermal;
+        match self.friction_law() {
+            Some(brush) => {
+                let law = brush.friction.expect("checked");
+                th.pressure_grip_of(&self.thermal) * law.temperature_grip(self.thermal.surface, 0.5 * (brush.friction_x + brush.friction_y))
+            }
+            None => th.grip(&self.thermal),
+        }
+    }
+
+    /// The grip factor the force model applies on top of the surface's [-]:
+    /// [`Self::thermal_grip`], or its pressure part alone for a brush with a
+    /// friction law (which takes the temperature itself).
+    fn applied_grip(&self, thermal_grip: f64) -> f64 {
+        if self.thermal_grip && self.friction_law().is_some() { self.tire.thermal.pressure_grip_of(&self.thermal) } else { thermal_grip }
+    }
+
+    /// The brush, when the forces come from a brush with a friction law.
+    fn friction_law(&self) -> Option<&apex_tire::Brush> {
+        self.tire.brush.as_ref().filter(|b| self.model == TireModel::Brush && b.friction.is_some())
     }
 
     pub fn tire(&self) -> &Tire {
@@ -350,7 +387,7 @@ impl Wheel {
         let slip_velocity_x = self.omega * r_eff - input.vx;
 
         let thermal_grip = self.thermal_grip();
-        let grip = input.surface.grip * thermal_grip;
+        let grip = input.surface.grip * self.applied_grip(thermal_grip);
         let mut out = WheelOutput {
             loaded_radius: r_loaded,
             effective_radius: r_eff,
@@ -359,12 +396,19 @@ impl Wheel {
             ..Default::default()
         };
 
+        // Friction power and road contact, when the brush's friction law
+        // gives them.
+        let mut brush_heat = None;
         if fz > 0.0 {
             out.forces = match self.model {
                 TireModel::MagicFormula => self.magic_formula_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
-                TireModel::Brush => self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
+                TireModel::Brush => {
+                    let (forces, heat) = self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out);
+                    brush_heat = heat;
+                    forces
+                }
             };
-            out.bore_torque = self.patch_twist(input, fz, grip, dt);
+            out.bore_torque = self.patch_twist(input, fz, input.surface.grip * thermal_grip, dt);
             out.forces.mz += out.bore_torque;
         } else {
             // Airborne: the carcass springs back, no contact forces.
@@ -378,13 +422,16 @@ impl Wheel {
         // Heat: friction in the patch and hysteresis in the carcass (the
         // tire's own rolling resistance; a soft surface's extra drag works
         // the ground, not the tire).
-        out.slip_power = (out.forces.fx * slip_velocity_x).abs() + (out.forces.fy * input.vy).abs();
+        let work = (out.forces.fx * slip_velocity_x).abs() + (out.forces.fy * input.vy).abs();
+        out.slip_power = brush_heat.map_or(work, |(power, _)| power);
         let heat = HeatInput {
             slip_power: out.slip_power,
+            bulk_power: (work - out.slip_power).max(0.0),
             rolling_power: tire.structure.rolling_resistance * fz * speed,
             speed,
             fz,
             nominal_load: tire.mf.nominal_load,
+            road_contact: brush_heat.map(|(_, contact)| contact),
         };
         tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
         out
@@ -442,8 +489,10 @@ impl Wheel {
     }
 
     /// Brush on the carcass springs (`apex_tire::brush`), with the low-speed
-    /// dampers as carcass damping. Reports kinematic slip.
-    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> TireForces {
+    /// dampers as carcass damping. Reports kinematic slip. With a friction
+    /// law also returns the friction power [W] and the road contact relative
+    /// to the nominal patch (adhering share times patch length) for the heat.
+    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> (TireForces, Option<(f64, f64)>) {
         let tire = &*self.tire;
         let p = &self.params;
         let brush = tire.brush.as_ref().expect("set_tire_model checks for [brush]");
@@ -458,16 +507,29 @@ impl Wheel {
         let reference = input.vx.abs().max(BRUSH_SLIP_SPEED_FLOOR);
         out.slip_ratio = slip_velocity_x / reference;
         out.slip_angle = (-input.vy).atan2(reference);
+        let half_length = tire.brush_half_length(fz);
+        let temperature = match brush.friction {
+            Some(law) if !self.thermal_grip => law.reference_temperature(),
+            _ => self.thermal.surface,
+        };
         let brush_input = BrushInput {
             fz,
-            half_length: tire.brush_half_length(fz),
+            half_length,
             rolling_speed: self.omega * out.effective_radius,
             slip_velocity_x,
             lateral_velocity: input.vy,
             grip,
+            temperature,
             carcass,
+            camber: input.camber,
+            radius: tire.mf.unloaded_radius,
         };
-        brush.step(&mut self.brush, &brush_input, dt).forces
+        let o = brush.step(&mut self.brush, &brush_input, dt);
+        let heat = brush.friction.map(|_| {
+            let nominal = tire.brush_half_length(tire.mf.nominal_load);
+            (o.friction_power, (1.0 - o.sliding) * half_length / nominal)
+        });
+        (o.forces, heat)
     }
 
     /// Bore torque: turning the wheel against the ground twists the contact
@@ -694,7 +756,12 @@ mod tests {
 
     #[test]
     fn brush_needs_a_brush_section() {
-        let tire = Arc::new(Tire::from_toml_str(include_str!("../../../data/tires/av21_front.toml")).unwrap());
+        // A tire file without its [brush] section.
+        let data = include_str!("../../../data/tires/av21_front.toml");
+        let (head, rest) = data.split_once("[brush]").expect("a [brush] section");
+        let without = format!("{head}{}", &rest[rest.find("\n[").expect("a section after it")..]);
+        let tire = Arc::new(Tire::from_toml_str(&without).unwrap());
+        assert!(tire.brush.is_none());
         let mut w = Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap());
         assert!(w.set_tire_model(TireModel::Brush).is_err());
         assert_eq!(w.tire_model(), TireModel::MagicFormula);
@@ -720,13 +787,18 @@ mod tests {
         assert!(c.vx.abs() < 1e-9 && c.wheel.omega().abs() < 1e-9);
     }
 
-    /// Locked: the whole patch slides at mu_x Fz (constant friction: no
-    /// drop past the peak yet), then the bristles hold the car still.
+    /// Locked, isothermal (the friction law at its reference temperature):
+    /// the whole patch slides below the peak friction, the flash heating
+    /// lowering it the more the faster it slides (APE-207: ~1.03 at 20 m/s
+    /// against a peak of 1.45, the MF's 1.01; the mean from ~10 m/s to rest
+    /// is ~1.29), then the bristles hold the car still.
     #[test]
     fn brush_locked_wheel_slides_at_mu_and_holds() {
         let mut c = brush_car(20.0);
         let dt = 1e-3;
-        let mu = c.wheel.tire().brush.unwrap().friction_x;
+        let tire = c.wheel.tire();
+        let fz = tire.mf.nominal_load;
+        let (peak, locked) = (tire.mf.peak_longitudinal(fz, 0.0) / fz, -tire.mf.pure_longitudinal(fz, -1.0, 0.0) / fz);
         let (mut t, mut v_half) = (0.0, None);
         while c.vx > 0.01 && t < 10.0 {
             c.step(0.0, 5000.0, dt);
@@ -737,7 +809,7 @@ mod tests {
         }
         let (t0, v0) = v_half.unwrap();
         let decel = v0 / (t - t0) / crate::GRAVITY;
-        assert!((decel / mu - 1.0).abs() < 0.02, "decel {decel} g vs mu {mu}");
+        assert!(decel > locked && decel < 0.95 * peak, "decel {decel} g vs the MF's locked {locked} and peak {peak}");
         let mut max_v: f64 = 0.0;
         for i in 0..2000 {
             c.step(0.0, 5000.0, dt);
@@ -747,6 +819,41 @@ mod tests {
         }
         assert!(max_v < 0.01, "still moving {max_v} m/s after stopping");
         assert_eq!(c.wheel.omega(), 0.0);
+    }
+
+    /// A brush with a friction law takes the surface temperature itself:
+    /// warm (at the law's reference temperature, pressures at the optimum)
+    /// it gives the isothermal forces; cold it grips less through the law
+    /// alone, more than the thermal window would take (that window is not
+    /// applied on top). Its slip heat is the sliding elements' friction
+    /// power, less than |Fy Vy| in partial sliding.
+    #[test]
+    fn brush_friction_law_takes_the_temperature_itself() {
+        let (fz, vx) = (1500.0, 25.0);
+        let run = |w: &mut Wheel, alpha_deg: f64| {
+            w.set_rolling(vx, fz);
+            let vy = -vx * alpha_deg.to_radians().tan();
+            (0..300).map(|_| w.step(&WheelInput { fz, vx, vy, ..Default::default() }, 1e-3)).last().unwrap()
+        };
+        let law = thermal_wheel().tire().brush.unwrap().friction.expect("the FF1600 front has a friction law");
+        let mut iso = brush_wheel();
+        let mut warm = thermal_wheel();
+        warm.set_tire_model(TireModel::Brush).unwrap();
+        let mut ref_state = warm.tire().thermal.warm();
+        ref_state.surface = law.reference_temperature();
+        warm.set_thermal(ref_state);
+        let mut cold = thermal_wheel();
+        cold.set_tire_model(TireModel::Brush).unwrap();
+        cold.set_thermal(apex_tire::ThermalState::uniform(cold.ambient().air));
+        let (a, b, c) = (run(&mut iso, 7.0), run(&mut warm, 7.0), run(&mut cold, 7.0));
+        assert!((b.forces.fy / a.forces.fy - 1.0).abs() < 0.01, "warm {} vs isothermal {}", b.forces.fy, a.forces.fy);
+        assert!((b.thermal_grip - 1.0).abs() < 0.01, "warm grip {}", b.thermal_grip);
+        let window = cold.tire().thermal.grip(cold.thermal());
+        assert!(c.forces.fy < 0.9 * window * b.forces.fy, "cold Fy {} vs warm {} (window {window})", c.forces.fy, b.forces.fy);
+        assert!(c.thermal_grip < 0.9, "cold grip {}", c.thermal_grip);
+        let small = run(&mut warm, 2.0);
+        let work = (small.forces.fy * vx * 2f64.to_radians().tan()).abs();
+        assert!(small.slip_power > 0.0 && small.slip_power < 0.8 * work, "{} W of {work} W", small.slip_power);
     }
 
     #[test]
@@ -770,7 +877,11 @@ mod tests {
     fn brush_excess_drive_torque_spins_the_wheel() {
         let mut c = brush_car(0.0);
         let dt = 1e-3;
-        let mu = c.wheel.tire().brush.unwrap().friction_x;
+        // The most the friction law can give at this load: its curve peaks
+        // at 1, times the load sensitivity's pressure factor.
+        let (brush, fz) = (c.wheel.tire().brush.unwrap(), c.fz());
+        let mean_pressure = |w: f64| fz / (2.0 * c.wheel.tire().brush_half_length(fz) * w);
+        let mu = brush.friction_x * brush.friction.map_or(1.0, |l| l.pressure_factor(mean_pressure(l.contact_width)));
         let mut last = WheelOutput::default();
         for _ in 0..2000 {
             let v0 = c.vx;

@@ -69,17 +69,127 @@ pressure_grip_loss = 0.02
 
 [brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in
 # (`--tire-model brush`); the car runs on the MF above by default. Fitted to
-# that MF at the nominal load (`tire-rig fit-brush`): C = 2 c_p a^2 is its
-# slip / cornering stiffness, mu its peak; the pressure exponent fits the
-# curves up to the peaks (RMS 4.5 %, max 7.2 % of the peak force). Past the
-# peak the constant-mu brush stays at mu Fz where the MF falls (APE-168).
+# that MF from 0.5 to 2 x Fz0 (`tire-rig fit-brush TIRE 1.0 2`, APE-195):
+# c_p and the base's shape modes (twist / stretch on the moment of the
+# forces, the tread band's bending on the force) make the slip stiffnesses
+# saturate with load like the MF's Kx(Fz), Ky(Fz); the mix of the modes and
+# the pressure exponent fit the curves' shape up to the peaks with mu scaled
+# to the MF peak at each load (RMS <= 3.2 %, max 5.7 % of the peak force); the
+# camber factor fits its camber thrust. mu_x, mu_y are the scale of the
+# friction law in [brush.friction] (APE-168), which adds the load, sliding
+# speed and temperature dependence of mu.
 elements = 30
-patch_length_factor = 1.0   # a = c sqrt(R0 delta) -> 56 mm at 2000 N; trail a/3 = 18.6 mm (MF: 27.9 mm)
+patch_length_factor = 1.0   # a = c sqrt(R0 delta) -> 56 mm at 2000 N; trail 22.5 mm (MF: 27.9 mm)
 pressure_exponent = 2.85    # q_z ~ 1 - |x/a|^n, between parabolic and trapezoidal
-stiffness_x = 1.127e7       # N/m^2, c_px -> C_x 70.0 kN at 2000 N
-stiffness_y = 9.792e6       # N/m^2, c_py -> C_y 60.8 kN/rad at 2000 N
-friction_x = 1.45
-friction_y = 1.40
+stiffness_x = 1.3199e7      # N/m^2, c_px; with the base's modes C_x 70.3 kN at 2000 N (MF 70.0)
+stiffness_y = 1.4018e7      # N/m^2, c_py; with the modes C_y 59.7 kN/rad (MF 60.8)
+friction_x = 1.629           # scale of the friction law below: peak Fx 1.45 Fz at 65 degC, 2000 N (MF)
+friction_y = 1.563           # peak Fy 1.40 Fz there (with the base's modes above, APE-195)
+stretch_stiffness = 15203.2     # N m: beta 0.10 at 2000 N, grows as a^3
+twist_stiffness = 8073.2        # N m/rad: beta 0.20
+bending_stiffness_x = 455529.7  # N: beta 0.06, grows as a^2; over the carcass stiffness 1.3 m
+bending_stiffness_y = 135010.3  # N: beta 0.22; over the carcass stiffness 1.1 m
+camber_factor = 0.0615          # share of a rigid ring's camber bending (Pacejka's eps_gamma)
+
+[brush.friction] # rubber friction law (apex_tire::friction, APE-168, APE-207): mu_x,
+# mu_y above become the scale of mu(v, T) = w G_h(x(T)) + (1 - w) G_a(x(T + dT)),
+# x the log sliding speed reduced to Tg (WLF, Arrhenius far above Tg): the
+# hysteresis at the tread surface's temperature T, the adhesion at the
+# asperity contacts' flash temperature T + dT, with each element's cold-to-hot
+# history. The flash heating at road sliding speeds takes the adhesion past
+# its peak and the hysteresis onto its glassy side, so friction falls with
+# sliding speed past the tire's peak: locked mu ~1.03 against the MF's 1.01
+# (peak 1.45). The temperature window comes from the law: the [thermal]
+# window above is not applied to this brush (only its pressure factor). Tg and
+# the scale fitted with `tire-rig fit-friction`, the rest by hand against the
+# APE-168/207 targets; checked by `tire-rig`.
+glass_temperature_c = -20.3     # Tg, the compound's knob: fitted so the working range (peak Fy within
+                                # 3 %) is centred on 65 degC: 52.0 - 78.1 degC (26.1 K). Persson & Xu (2025)
+                                # measured -12 degC on a racing compound that works hotter
+activation_energy_ev = 1.0      # Arrhenius shift above Tg + ~96 K, where the WLF stops holding (Ferry);
+                                # Persson & Xu's activation energy of rubber friction, ~1 eV
+adhesion_log_speed = -11.92     # log10 of the reduced speed [m/s] at Tg where adhesion peaks: ~60 um/s
+                                # at 20 degC, between Persson & Xu's racing tread (~1 um/s) and
+                                # passenger tread (~10 mm/s) [est]
+adhesion_c = 0.17               # Persson's log-Gaussian width, FWHM 4 decades (passenger tread)
+hysteresis_log_speed = -10.82   # ~0.8 mm/s at 20 degC: above the adhesion's, as on Grosch's rough
+                                # tracks against his smooth ones [est]
+hysteresis_width = 2.3          # decades (s.d.) on the rubbery side, rising slowly with speed [est]
+hysteresis_glassy_width = 1.2   # and on the glassy side, falling faster past the peak, as Grosch's
+                                # master curves on rough tracks do [est]
+hysteresis_share = 0.6          # of the peak friction, adhesion the rest: comparable contributions
+                                # (Persson & Xu) [est]
+hysteresis_glassy_level = 0.47  # glassy rubber keeps about half its hysteresis friction, so a cold
+                                # tire still grips (~2/3 of the warm peak at 7 deg, 20 degC) [est]
+flash_contact_fraction = 0.19   # macroasperity contacts' share of the patch, 10 - 30 % (Persson
+                                # 2010): hot flash temperature 49 / 79 / 148 K at 1 / 3 / 20 m/s (101 kPa;
+                                # Persson & Xu ~40 K at 1 m/s)
+flash_pressure_exponent = 0.0   # the contacts' stress does not follow the nominal pressure: rubber's
+                                # real contact area grows with the load (Persson & Xu)
+contact_width = 0.178           # m, the tread width, for the contact pressure
+pressure_sensitivity = 0.44     # (p / p_ref)^-n of the mean pressure: peak mu falls 10.8 % and 11.6 % per
+                                # doubling of load from 0.5 to 2 x Fz0 (the literature's ~12 %,
+                                # deliberately more than this MF's ~3 - 6 %)
+reference_pressure_kpa = 100.0  # mean contact pressure at the nominal load
+reference_temperature_c = 65.0  # thermal.optimum_temperature_c, the validated warm state
+reference_speed = 20.0          # m/s: the fit and the steady-state curves
+
+[targets] # what this tire is meant to do (apex_tire::targets, APE-198): `tire-rig report` checks the
+# brush against them, `tire-rig fit` fits the brush to them. Steady state, pure slip, at the friction
+# law's 20 m/s and 65 degC; loads 0.5 / 1 / 2 x Fz0. No measured data exists for this tire: every
+# value is what the brush fitted to the MF placeholder (APE-195) on the APE-168 law does, and so an
+# ESTIMATE, the MF's own figures [est] beside it. Tolerances: about what the brush's fit to the MF
+# allows (2-3 %), so a change to the brush or the law that moves these shows up. Peak slips and
+# locked_mu follow the APE-207 law, which loses grip past the peak (before it the top was flat).
+peak_mu_y = [
+  { load = 1000.0, value = 1.585, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.40 at Fz0; MF placeholder 1.44 [est]" },
+  { load = 2000.0, value = 1.400, tolerance = 0.02, source = "MF placeholder pdy1 1.40 at Fz0 [est, hand-picked for a cross-ply club tire], the law's scale calibrated to it" },
+  { load = 4000.0, value = 1.227, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.40 at Fz0; MF placeholder 1.32 [est]" },
+]
+peak_mu_x = [
+  { load = 1000.0, value = 1.639, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.45 at Fz0; MF placeholder 1.49 [est]" },
+  { load = 2000.0, value = 1.450, tolerance = 0.02, source = "MF placeholder pdx1 1.45 at Fz0 [est], the law's scale calibrated to it" },
+  { load = 4000.0, value = 1.271, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.45 at Fz0; MF placeholder 1.37 [est]" },
+]
+mu_loss_per_doubling = { loads = [1000.0, 4000.0], value = 0.11, tolerance = 0.02, source = "rubber friction's load sensitivity (APE-168: flash heating plus (p/p_ref)^-n), ~12 % per doubling in the literature, held at ~11 % by APE-207 (n 0.44) so ramp-steer grip stays within 4 % of the MF car; the MF placeholder has ~4 % [est]" }
+peak_slip_angle_deg = [
+  { load = 1000.0, value = 6.2, tolerance = 0.5, source = "where the brush peaks on the APE-207 law (grip falls past it); MF placeholder 5.8 deg [est]" },
+  { load = 2000.0, value = 6.2, tolerance = 0.5, source = "the brush on the APE-207 law; MF placeholder 6.4 deg [est]" },
+  { load = 4000.0, value = 6.6, tolerance = 0.5, source = "the brush on the APE-207 law; MF placeholder 9.2 deg [est]" },
+]
+peak_slip_ratio = [
+  { load = 1000.0, value = 0.115, tolerance = 0.015, source = "where the brush peaks on the APE-207 law (grip falls past it); MF placeholder 0.104 [est]" },
+  { load = 2000.0, value = 0.115, tolerance = 0.015, source = "the brush on the APE-207 law; MF placeholder 0.112 [est]" },
+  { load = 4000.0, value = 0.112, tolerance = 0.015, source = "the brush on the APE-207 law; MF placeholder 0.130 [est]" },
+]
+locked_mu = [
+  { load = 2000.0, value = 1.013, tolerance = 0.05, source = "the MF placeholder's locked-wheel grip at Fz0 (APE-207 target) [est]: real tires lose 20-35 % of their peak when locked" },
+]
+cornering_stiffness = [
+  { load = 1000.0, value = 35765.0, tolerance = 1400.0, source = "MF placeholder Ky (pky1 35, pky2 2: peaks at 2 Fz0) [est]; the brush's c_p and modes fitted to it within 3 % (APE-195)" },
+  { load = 2000.0, value = 60800.0, tolerance = 2400.0, source = "MF placeholder Ky (pky1 35, pky2 2: peaks at 2 Fz0) [est]; the brush's c_p and modes fitted to it within 3 % (APE-195)" },
+  { load = 4000.0, value = 76000.0, tolerance = 3000.0, source = "MF placeholder Ky (pky1 35, pky2 2: peaks at 2 Fz0) [est]; the brush's c_p and modes fitted to it within 3 % (APE-195)" },
+]
+slip_stiffness = [
+  { load = 1000.0, value = 38681.0, tolerance = 1500.0, source = "MF placeholder Kx (pkx1 35) [est]; the brush fitted to it within 1 % (APE-195)" },
+  { load = 2000.0, value = 70000.0, tolerance = 2800.0, source = "MF placeholder Kx (pkx1 35) [est]; the brush fitted to it within 1 % (APE-195)" },
+  { load = 4000.0, value = 114622.0, tolerance = 4600.0, source = "MF placeholder Kx (pkx1 35) [est]; the brush fitted to it within 1 % (APE-195)" },
+]
+trail = [
+  { load = 1000.0, value = 0.0145, tolerance = 0.002, source = "the brush on the geometric patch (a = sqrt(R0 delta), patch_length_factor 1); MF placeholder qdz1 16.4 mm [est]" },
+  { load = 2000.0, value = 0.0225, tolerance = 0.002, source = "the brush on the geometric patch; MF placeholder 27.9 mm [est]" },
+  { load = 4000.0, value = 0.0375, tolerance = 0.002, source = "the brush on the geometric patch; MF placeholder 36.3 mm [est]" },
+]
+relaxation_length_y = [
+  { load = 2000.0, value = 0.509, tolerance = 0.025, source = "structure.lateral_carcass_stiffness [est] sized for the MF's 0.51 m at Fz0; the brush 0.509 m (step steer 0.496 m)" },
+]
+camber_thrust_per_deg = [
+  { load = 1000.0, value = 1.98, tolerance = 0.2, source = "the brush's camber factor fitted to the MF placeholder's pvy3 thrust [est]; it grows about as Fz^1.3, the MF's as Fz (2.6 N/deg)" },
+  { load = 2000.0, value = 5.11, tolerance = 0.4, source = "MF placeholder pvy3 0.15 [est]: 5.24 N/deg at Fz0, the camber factor's fit" },
+  { load = 4000.0, value = 12.3, tolerance = 1.0, source = "the brush's camber factor (as at 1000 N); MF placeholder 10.5 N/deg [est]" },
+]
+working_range_c = { value = [50.7, 79.2], tolerance = 2.0, source = "centred on thermal.optimum_temperature_c 65 degC [est, a cross-ply club tire works low] by T_g; width from the law's shape (APE-168, [est]); Pirelli's within-3 % definition" }
+warm_up_c = { value = 39.4, tolerance = 3.0, source = "the law's cold flank (APE-168, [est]): glassy hysteresis keeps a cold tire gripping" }
 
 [lateral]
 pcy1 = 1.40   # shape
@@ -145,13 +255,17 @@ qhz2 = 0.0
 qhz3 = 0.0
 qhz4 = 0.0
 
-[combined]
-rbx1 = 12.0
-rbx2 = 10.0
+[combined] # weighting G_xa (side slip cuts Fx), G_yk (slip ratio cuts Fy), [est]:
+# fitted (APE-204) so the combined forces stay on the friction ellipse of
+# this file's own pure-slip peaks Dx(Fz), Dy(Fz): the outer edge of
+# |(Fx / Dx, Fy / Dy)| is 0.976-1.023 x the ellipse from 0.5 to 2 Fz0
+# (MagicFormula::combined_envelope). Not fitted to combined-slip data.
+rbx1 = 19.4
+rbx2 = 19.5
 rcx1 = 1.0
 rhx1 = 0.0
-rby1 = 10.0
-rby2 = 8.0
+rby1 = 23.5
+rby2 = 19.3
 rby3 = 0.0
 rcy1 = 1.0
 rhy1 = 0.0
