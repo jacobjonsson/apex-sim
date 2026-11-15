@@ -24,8 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned (APE-214): with -D warnings, a new stable's lints would turn
+      # main red with no code change. Bump on purpose and fix the new lints
+      # in the same change.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.0
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
