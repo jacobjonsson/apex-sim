@@ -179,6 +179,21 @@ fn laps_text(laps: u32) -> String {
     }
 }
 
+/// The session in a line: "Qualifying 10 min, 5 laps, 11 opponents at
+/// 95 %".
+fn session_text(m: &Menu) -> String {
+    let mut s = String::new();
+    if m.qualifying > 0 {
+        s.push_str(&format!("Qualifying {} min, ", m.qualifying));
+    }
+    s.push_str(&laps_text(m.laps));
+    match m.opponents {
+        0 => s.push_str(", alone"),
+        n => s.push_str(&format!(", {n} opponent{} at {} %", if n == 1 { "" } else { "s" }, m.ai_level)),
+    }
+    s
+}
+
 fn main_menu(ui: &mut Ui, m: &Menu) {
     // The name: APEX in bold, SIM light in the accent.
     let logo = ui.style(46.0, 0.16).spaced(0.10);
@@ -196,7 +211,7 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
         let selected = i == m.main_row;
         let h = if selected { 98.0 } else { 70.0 };
         let detail = match it {
-            MainItem::Drive => format!("{} \u{b7} {} \u{b7} {}", track.title(), car.name, laps_text(m.laps)),
+            MainItem::Drive => format!("{} \u{b7} {} \u{b7} {}", track.title(), car.name, session_text(m)),
             MainItem::Track => format!("{} \u{b7} {:.2} km", track.title(), track.length_m / 1e3),
             MainItem::Car => car.name.clone(),
             MainItem::Settings => "Graphics, force feedback, audio".into(),
@@ -221,12 +236,15 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
     ui.text(x + 30.0, y + 58.0, name, &track.name, INK);
     let body = ui.style(14.0, 0.11);
     ui.text(x + 30.0, y + 94.0, body, &format!("{} \u{b7} {:.2} km", track.layout, track.length_m / 1e3), SOFT);
-    ui.rect(x + 30.0, y + 132.0, 330.0, 1.0, RULE);
-    ui.kicker(x + 30.0, y + 152.0, "CAR", SOFT);
+    ui.rect(x + 30.0, y + 124.0, 330.0, 1.0, RULE);
+    ui.kicker(x + 30.0, y + 142.0, "CAR", SOFT);
     let value = ui.style(16.0, 0.12);
-    ui.text(x + 30.0, y + 174.0, value, &car.name, INK);
-    ui.kicker(x + 30.0, y + 214.0, "LAPS", SOFT);
-    ui.text(x + 30.0, y + 236.0, value, &laps_text(m.laps), INK);
+    ui.text(x + 30.0, y + 162.0, value, &car.name, INK);
+    ui.kicker(x + 30.0, y + 198.0, "SESSION", SOFT);
+    let laps = if m.qualifying > 0 { format!("Q {} min + {}", m.qualifying, laps_text(m.laps)) } else { laps_text(m.laps) };
+    ui.text(x + 30.0, y + 218.0, value, &laps, INK);
+    let field = if m.opponents == 0 { "Alone".to_string() } else { format!("{} cars \u{b7} AI {} %", m.opponents + 1, m.ai_level) };
+    ui.text(x + 30.0, y + 244.0, ui.style(13.0, 0.11), &field, SOFT);
     track_map(ui, track, [x + 400.0, y + 40.0, 200.0, 200.0], 0.55);
 }
 
@@ -317,20 +335,24 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         let row = m.tracks.len() + j;
         let cursor = m.track_row == row;
         if cursor {
-            ui.highlight(lx + 12.0, y, lw - 24.0, 56.0);
+            ui.highlight(lx + 12.0, y, lw - 24.0, 48.0);
         }
         let (c, value) = match opt {
             TrackOption::Laps => (INK, laps_text(m.laps)),
-            TrackOption::Opponents => (FAINT, "None yet".to_string()),
-            TrackOption::AiLevel => (FAINT, "None yet".to_string()),
+            TrackOption::Qualifying if m.qualifying == 0 => (INK, "None".to_string()),
+            TrackOption::Qualifying => (INK, format!("{} min", m.qualifying)),
+            TrackOption::Opponents if m.opponents == 0 => (INK, "None".to_string()),
+            TrackOption::Opponents => (INK, m.opponents.to_string()),
+            TrackOption::AiLevel if m.opponents == 0 => (FAINT, format!("{} %", m.ai_level)),
+            TrackOption::AiLevel => (INK, format!("{} %", m.ai_level)),
         };
-        ui.text(lx + 40.0, y + 19.0, label, opt.label(), c);
+        ui.text(lx + 40.0, y + 15.0, label, opt.label(), c);
         if opt.enabled() {
-            ui.chooser(lx + lw - 36.0, y + 19.0, label, &value, cursor);
+            ui.chooser(lx + lw - 36.0, y + 15.0, label, &value, cursor);
         } else {
-            ui.text_right(lx + lw - 36.0, y + 19.0, label, &value, FAINT);
+            ui.text_right(lx + lw - 36.0, y + 15.0, label, &value, FAINT);
         }
-        y += 60.0;
+        y += 52.0;
     }
 
     // The highlighted track: name, numbers, map, credits.
@@ -343,7 +365,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
     let stats = [
         ("LENGTH", format!("{:.2} km", t.length_m / 1e3)),
         ("ELEVATION CHANGE", format!("{:.0} m", t.elevation[1] - t.elevation[0])),
-        ("SESSION", laps_text(m.laps)),
+        ("SESSION", if m.qualifying > 0 { format!("Q + {}", laps_text(m.laps)) } else { laps_text(m.laps) }),
         ("COUNTRY", t.country_name().to_string()),
     ];
     let big = ui.style(22.0, 0.13);
@@ -533,7 +555,7 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
 fn footer(ui: &mut Ui, m: &Menu) {
     let mut hints: Vec<(&str, &str)> = match m.screen {
         Screen::Main => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Choose"), ("Esc", "Quit")],
-        Screen::Track => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Laps"), ("Enter", "Done"), ("Esc", "Back")],
+        Screen::Track => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Enter", "Done"), ("Esc", "Back")],
         Screen::Car => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Done"), ("Esc", "Back")],
         Screen::Settings => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Esc", "Save and back")],
     };

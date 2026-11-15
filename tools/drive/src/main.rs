@@ -1646,11 +1646,14 @@ tools/drive/src/main.rs for all of them.";
             Mode::Menu => match front_end(display, o.track.as_deref())? {
                 // The front end's window is closed (and the wheel it read
                 // buttons from let go) before driving opens its own.
+                // The menu sets up the session (APE-41): its laps,
+                // qualifying, robots and their level; the command line's
+                // flags stand where the menu was left alone.
                 Some(sel) => {
-                    if let Some(laps) = sel.laps {
-                        println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
-                    }
-                    let venue = Venue { damage: o.damage, race: race.or(qualifying), ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
+                    let race = sel.laps.map(|laps| RaceSetup::race(laps, seed)).or(race);
+                    let qualifying = sel.qualifying.map(|m| RaceSetup::qualifying(m * 60)).or(qualifying);
+                    let robots = Robot { pace: Some(Autopilot::RACING_PACE * f64::from(sel.ai_level) / 100.0), ..Robot::default() };
+                    let venue = Venue { damage: o.damage, race: race.or(qualifying), ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots);
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),
@@ -1777,7 +1780,7 @@ tools/drive/src/main.rs for all of them.";
             fe.shot_prefix = prefix.to_string();
             fe.test_library = display.test_library;
             match frontend::run(fe)? {
-                Some(sel) => println!("menu-preview: Drive would start {} with {}, {}", sel.track_id, sel.car_file, sel.laps.map_or("practice".into(), |n| format!("{n} laps"))),
+                Some(sel) => println!("menu-preview: Drive would start {} with {}, {}", sel.track_id, sel.car_file, sel.session()),
                 None => println!("menu-preview: closed"),
             }
         }

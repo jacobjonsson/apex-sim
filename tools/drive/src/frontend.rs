@@ -101,7 +101,7 @@ enum Step {
 }
 
 /// Every screen, and the moves between them: the main menu, the track
-/// screen on three tracks and with laps set, the main menu on the new
+/// screen on three tracks and with the session set, the main menu on the new
 /// track, the car, the settings before and after a change (saved on the
 /// way out), then Drive. With the test library (`long`), the track list
 /// paged through and to its end, and the car changed twice.
@@ -113,9 +113,11 @@ fn walk(long: bool) -> Vec<Step> {
     if long {
         s.extend([Press(PageDown), Press(PageDown), Settle, Shot("04b_track_paged_{track}")]);
     }
-    s.extend([Press(End), Press(Down), Press(Down), Press(Down), Press(Down)]);
-    s.extend([Press(Right), Press(Right), Press(Right), Press(Right), Press(Right), Wait(0.3), Shot("05_track_laps")]);
-    s.extend([Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
+    // The session: 5 laps, 10 minutes of qualifying, 6 opponents at 95 %.
+    s.extend([Press(End), Press(Down), Press(Right), Press(Right), Press(Right), Press(Right), Press(Right)]);
+    s.extend([Press(Down), Press(Right), Press(Right), Press(Down), Press(Left), Press(Left), Press(Left), Press(Left), Press(Left)]);
+    s.extend([Press(Down), Press(Left), Wait(0.3), Shot("05_track_session")]);
+    s.extend([Press(Up), Press(Up), Press(Up), Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
     s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car")]);
     if long {
         s.extend([Press(Down), Settle, Shot("08b_car_second"), Press(End), Settle, Shot("08c_car_last")]);
@@ -470,7 +472,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 Outcome::Stay => {}
                 Outcome::Quit => return Ok(None),
                 Outcome::Drive(sel) => {
-                    println!("menu: drive {} with {}, {}", sel.track_id, sel.car_file, sel.laps.map_or("practice".into(), |n| format!("{n} laps")));
+                    println!("menu: drive {} with {}, {}", sel.track_id, sel.car_file, sel.session());
                     return Ok(Some(sel));
                 }
                 Outcome::SaveSettings => {

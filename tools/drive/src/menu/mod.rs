@@ -50,33 +50,43 @@ impl MainItem {
     }
 }
 
-/// The track screen's rows after the tracks: the session's options. Only
-/// laps can be set yet: there are no other cars to race (APE-41).
+/// The track screen's rows after the tracks: the session's options
+/// (APE-41): the race's laps (0: practice), qualifying first, how many
+/// robots and how fast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackOption {
     Laps,
+    Qualifying,
     Opponents,
     AiLevel,
 }
 
 impl TrackOption {
-    pub const ALL: [TrackOption; 3] = [TrackOption::Laps, TrackOption::Opponents, TrackOption::AiLevel];
+    pub const ALL: [TrackOption; 4] = [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel];
 
     pub fn label(self) -> &'static str {
         match self {
             TrackOption::Laps => "Laps",
+            TrackOption::Qualifying => "Qualifying",
             TrackOption::Opponents => "Opponents",
             TrackOption::AiLevel => "AI level",
         }
     }
 
     pub fn enabled(self) -> bool {
-        self == TrackOption::Laps
+        true
     }
 }
 
 /// Most laps the track screen offers.
 pub const MAX_LAPS: u32 = 50;
+/// Qualifying: 0 (none) to this many minutes, in steps.
+pub const MAX_QUALIFYING: u32 = 30;
+pub const QUALIFYING_STEP: u32 = 5;
+/// Robots: up to a 60-car grid.
+pub const MAX_OPPONENTS: u32 = 59;
+/// The robots' pace, percent of the reference robot's (`--ai-level`).
+pub const AI_LEVELS: [u32; 3] = [50, 110, 5];
 
 /// Rows the track screen's list shows at once (the session's options go
 /// under it), and the car screen's (the engine chart under it).
@@ -124,8 +134,29 @@ pub struct Selection {
     pub track_id: String,
     /// Car file, relative to data/.
     pub car_file: String,
-    /// Laps to drive; None: practice, no end.
+    /// Laps to race; None: practice, no end.
     pub laps: Option<u32>,
+    /// Qualifying first [minutes]; None: straight to the race.
+    pub qualifying: Option<u32>,
+    /// Robots on the track with you, and their pace [% of the reference
+    /// robot's].
+    pub opponents: u32,
+    pub ai_level: u32,
+}
+
+impl Selection {
+    /// "5 laps after 10 minutes of qualifying, 6 opponents at 95 %".
+    pub fn session(&self) -> String {
+        let mut s = self.laps.map_or("practice".into(), |n| format!("{n} lap{}", if n == 1 { "" } else { "s" }));
+        if let Some(q) = self.qualifying {
+            s.push_str(&format!(" after {q} minutes of qualifying"));
+        }
+        match self.opponents {
+            0 => s.push_str(", alone"),
+            n => s.push_str(&format!(", {n} opponent{} at {} %", if n == 1 { "" } else { "s" }, self.ai_level)),
+        }
+        s
+    }
 }
 
 /// A track as the front end shows it.
@@ -351,6 +382,10 @@ pub struct Menu {
     pub track: usize,
     pub car: usize,
     pub laps: u32,
+    /// Qualifying [minutes, 0: none], robots and their level [%].
+    pub qualifying: u32,
+    pub opponents: u32,
+    pub ai_level: u32,
 }
 
 impl Menu {
@@ -379,13 +414,40 @@ impl Menu {
             track,
             car: 0,
             laps: 0,
+            qualifying: 0,
+            opponents: 11,
+            ai_level: 100,
         };
         menu.follow();
         Ok(menu)
     }
 
     pub fn selection(&self) -> Selection {
-        Selection { track_id: self.tracks[self.track].id.clone(), car_file: self.cars[self.car].file.clone(), laps: (self.laps > 0).then_some(self.laps) }
+        Selection {
+            track_id: self.tracks[self.track].id.clone(),
+            car_file: self.cars[self.car].file.clone(),
+            laps: (self.laps > 0).then_some(self.laps),
+            qualifying: (self.qualifying > 0).then_some(self.qualifying),
+            opponents: self.opponents,
+            ai_level: self.ai_level,
+        }
+    }
+
+    /// Change the session option `opt` a step by `dir` (-1, +1), stopping
+    /// at the ends; `wrap` (select) goes round from the top to the bottom.
+    fn change(&mut self, opt: TrackOption, dir: i32, wrap: bool) {
+        let step = |v: u32, lo: u32, hi: u32, by: u32| -> u32 {
+            if wrap && v + by > hi {
+                return lo;
+            }
+            (v as i64 + i64::from(dir) * i64::from(by)).clamp(i64::from(lo), i64::from(hi)) as u32
+        };
+        match opt {
+            TrackOption::Laps => self.laps = step(self.laps, 0, MAX_LAPS, 1),
+            TrackOption::Qualifying => self.qualifying = step(self.qualifying, 0, MAX_QUALIFYING, QUALIFYING_STEP),
+            TrackOption::Opponents => self.opponents = step(self.opponents, 0, MAX_OPPONENTS, 1),
+            TrackOption::AiLevel => self.ai_level = step(self.ai_level, AI_LEVELS[0], AI_LEVELS[1], AI_LEVELS[2]),
+        }
     }
 
     pub fn settings_changed(&self) -> bool {
@@ -472,12 +534,13 @@ impl Menu {
                         self.track = self.track_row;
                     }
                 }
-                Input::Left | Input::Right if self.track_option(self.track_row) == Some(TrackOption::Laps) => {
-                    let dir: i32 = if input == Input::Left { -1 } else { 1 };
-                    self.laps = (self.laps as i32 + dir).clamp(0, MAX_LAPS as i32) as u32;
+                Input::Left | Input::Right if self.track_option(self.track_row).is_some() => {
+                    let opt = self.track_option(self.track_row).expect("an option row");
+                    self.change(opt, if input == Input::Left { -1 } else { 1 }, false);
                 }
-                Input::Select if self.track_option(self.track_row) == Some(TrackOption::Laps) => {
-                    self.laps = if self.laps >= MAX_LAPS { 0 } else { self.laps + 1 };
+                Input::Select if self.track_option(self.track_row).is_some() => {
+                    let opt = self.track_option(self.track_row).expect("an option row");
+                    self.change(opt, 1, true);
                 }
                 Input::Select | Input::Back => self.screen = Screen::Main,
                 Input::Left | Input::Right => {}
@@ -591,9 +654,8 @@ mod tests {
         assert_eq!((m.track_row, m.track), (0, 0));
         press(&mut m, &[Up]);
         assert_eq!(m.track_row, 0, "stays at the top");
-        // Down past the tracks to Laps, then no further (the AI rows are
-        // placeholders).
-        press(&mut m, &[Down, Down, Down, Down, Down]);
+        // Down past the tracks to Laps.
+        press(&mut m, &[Down, Down, Down]);
         assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
         assert_eq!(m.track, 2, "the last track highlighted stays chosen");
         press(&mut m, &[Left, Right, Right, Right]);
@@ -602,11 +664,48 @@ mod tests {
         assert_eq!(m.laps, 0, "0 is practice");
         press(&mut m, &[Right, Right, Right, Right, Right, Select, Back]);
         assert_eq!(m.screen, Screen::Main);
-        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6) }));
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100 }));
         // Reopened, the highlight starts on the chosen track.
         press(&mut m, &[Down, Select]);
         assert_eq!(m.track_row, 2);
-        assert!(!TrackOption::Opponents.enabled() && !TrackOption::AiLevel.enabled());
+    }
+
+    /// The session (APE-41): qualifying in 5-minute steps (select goes
+    /// round to none), opponents 0 to 59, the AI level 50 to 110 % in
+    /// 5s; all reach the selection.
+    #[test]
+    fn track_screen_sets_up_the_race() {
+        let mut m = menu();
+        press(&mut m, &[Down, Select, Home, Down, Down, Down, Right, Right, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Qualifying));
+        press(&mut m, &[Right, Right, Left, Right]);
+        assert_eq!(m.qualifying, 10);
+        for _ in 0..10 {
+            m.input(Right);
+        }
+        assert_eq!(m.qualifying, MAX_QUALIFYING);
+        press(&mut m, &[Select]);
+        assert_eq!(m.qualifying, 0, "round to none");
+        press(&mut m, &[Select, Select, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Opponents));
+        for _ in 0..70 {
+            m.input(Right);
+        }
+        assert_eq!(m.opponents, MAX_OPPONENTS);
+        for _ in 0..70 {
+            m.input(Left);
+        }
+        assert_eq!(m.opponents, 0);
+        press(&mut m, &[Right, Right, Right, Down, Left, Left, Down]);
+        assert_eq!((m.track_option(m.track_row), m.ai_level), (Some(TrackOption::AiLevel), 90));
+        for _ in 0..20 {
+            m.input(Right);
+        }
+        assert_eq!(m.ai_level, 110);
+        press(&mut m, &[Back]);
+        m.main_row = 0;
+        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
+        assert_eq!((sel.laps, sel.qualifying, sel.opponents, sel.ai_level), (Some(2), Some(10), 3, 110));
     }
 
     #[test]
