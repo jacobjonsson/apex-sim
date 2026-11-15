@@ -65,6 +65,21 @@ set_temperature_c = 20.0
 optimum_pressure_kpa = 165.0    # gauge, hot (gas at ~50 degC)
 pressure_grip_loss = 0.02       # grip loss at 20 % off the optimum pressure
 
+
+[brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in
+# (`--tire-model brush`); the car runs on the MF above by default. Fitted to
+# that MF at the nominal load (`tire-rig fit-brush`): C = 2 c_p a^2 is its
+# slip / cornering stiffness, mu its peak; the pressure exponent fits the
+# curves up to the peaks (RMS 4.5 %, max 7.2 % of the peak force). Past the
+# peak the constant-mu brush stays at mu Fz where the MF falls (APE-168).
+elements = 30
+patch_length_factor = 1.0   # a = c sqrt(R0 delta) -> 47 mm at 1500 N; trail a/3 = 15.7 mm (MF: 26.7 mm)
+pressure_exponent = 2.85    # q_z ~ 1 - |x/a|^n, between parabolic and trapezoidal
+stiffness_x = 1.181e7       # N/m^2, c_px -> C_x 52.5 kN at 1500 N
+stiffness_y = 9.449e6       # N/m^2, c_py -> C_y 42.0 kN/rad at 1500 N
+friction_x = 1.45
+friction_y = 1.40
+
 [lateral]
 pcy1 = 1.40   # shape
 pdy1 = 1.40   # peak friction

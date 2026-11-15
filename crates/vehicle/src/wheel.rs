@@ -42,11 +42,23 @@
 //! The update is semi-implicit: deflection and forces from the current
 //! state, then spin from those forces. The fastest mode (spin inertia on the
 //! carcass spring, ~30 Hz for a 13" wheel) is stable well below 360 Hz.
+//!
+//! # Brush model
+//!
+//! With [`TireModel::Brush`] (tires with a `[brush]` section) the carcass
+//! deflection and Magic Formula above are replaced by `apex_tire::brush`: a
+//! discretised brush on the same carcass springs, with the low-speed
+//! dampers above as carcass damping. Its transient comes from the brush
+//! and carcass themselves (relaxation length 2a/3 + C/k), and at standstill
+//! the bristles hold the car by static friction, so no slip caps are needed.
+//! Bore torque and temperatures are shared with the MF path.
 
 use apex_core::surface::SurfaceProperties;
-use apex_tire::{Ambient, HeatInput, ThermalState, Tire, TireForces, TireInput};
+use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatInput, ThermalState, Tire, TireForces, TireInput};
 use serde::Deserialize;
 use std::f64::consts::PI;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Slip velocity [m/s] over which rolling resistance fades in around
@@ -76,6 +88,43 @@ const STANDSTILL_SLIDING_FACTOR: f64 = 3.0;
 
 /// Time constant smoothing the contact-patch twist rate [s].
 const TWIST_RATE_FILTER: f64 = 0.005;
+
+/// Speed [m/s] below which the brush model's reported (kinematic) slip is
+/// taken relative to this instead of the wheel speed, so it stays finite at
+/// standstill. Reporting only: the brush itself works on slip velocities.
+const BRUSH_SLIP_SPEED_FLOOR: f64 = 1.0;
+
+/// Which force model a wheel's tire runs on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TireModel {
+    /// Magic Formula 5.2 on the carcass-deflection transient (the default).
+    #[default]
+    MagicFormula,
+    /// Discretised brush on a flexible carcass (`apex_tire::brush`); needs a
+    /// `[brush]` section in the tire file.
+    Brush,
+}
+
+impl FromStr for TireModel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "mf" | "magic-formula" => Ok(Self::MagicFormula),
+            "brush" => Ok(Self::Brush),
+            _ => Err(format!("tire model {s:?}: expected mf or brush")),
+        }
+    }
+}
+
+impl fmt::Display for TireModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MagicFormula => "mf",
+            Self::Brush => "brush",
+        })
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +232,9 @@ pub struct Wheel {
     ambient: Ambient,
     /// Whether temperature and pressure change the grip.
     thermal_grip: bool,
+    model: TireModel,
+    /// Bristle and carcass deflections (brush model only).
+    brush: BrushState,
 }
 
 impl Wheel {
@@ -200,7 +252,31 @@ impl Wheel {
             thermal,
             ambient: Ambient::default(),
             thermal_grip: true,
+            model: TireModel::MagicFormula,
+            brush: BrushState::default(),
         }
+    }
+
+    pub fn tire_model(&self) -> TireModel {
+        self.model
+    }
+
+    /// Switch the force model. The brush needs a `[brush]` section in the
+    /// tire file. The transient state starts relaxed.
+    pub fn set_tire_model(&mut self, model: TireModel) -> Result<(), String> {
+        if model == TireModel::Brush && self.tire.brush.is_none() {
+            return Err("the tire file has no [brush] section".into());
+        }
+        self.model = model;
+        self.deflection_x = 0.0;
+        self.deflection_y = 0.0;
+        self.brush.reset();
+        Ok(())
+    }
+
+    /// Bristle and carcass deflections of the brush model.
+    pub fn brush_state(&self) -> &BrushState {
+        &self.brush
     }
 
     /// Tire temperatures [K].
@@ -259,14 +335,14 @@ impl Wheel {
         self.deflection_y = 0.0;
         self.twist = 0.0;
         self.twist_rate = 0.0;
+        self.brush.reset();
     }
 
     /// Contact phase: carcass deflection, slip, tire forces and bore torque.
     /// Does not change the spin rate (see [`Self::integrate_spin`]).
     pub fn update_contact(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
         apex_core::profile_scope!("tire contact");
-        let tire = &*self.tire;
-        let p = &self.params;
+        let tire = Arc::clone(&self.tire);
         let fz = input.fz.max(0.0);
         let r_loaded = tire.loaded_radius(fz);
         let r_eff = tire.effective_rolling_radius(fz);
@@ -284,87 +360,19 @@ impl Wheel {
         };
 
         if fz > 0.0 {
-            let sigma_x = tire.relaxation_length_x(fz);
-            let sigma_y = tire.relaxation_length_y(fz, input.camber);
-            let (ux0, uy0) = (self.deflection_x, self.deflection_y);
-            let peak_x = tire.mf.peak_longitudinal(fz, input.camber) * grip;
-            let peak_y = tire.mf.peak_lateral(fz, input.camber) * grip;
-            let w = low_speed_weight(speed, p.low_speed_threshold);
-            // Past the caps the contact patch is sliding: the carcass can't
-            // wind up further, so it can't unwind later either. At speed the
-            // caps are wide (rolling relaxes the carcass in milliseconds); at
-            // standstill they shrink to the friction limit.
-            let s = &tire.structure;
-            let blend = |moving: f64, still: f64| moving * (1.0 - w) + still * w;
-            let cap_x = blend(
-                MAX_SLIP_RATIO * sigma_x,
-                STANDSTILL_SLIDING_FACTOR * peak_x / s.longitudinal_carcass_stiffness,
-            );
-            let cap_y = blend(
-                MAX_SLIP_ANGLE.tan() * sigma_y,
-                STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness,
-            );
-            let ux_free = relax(ux0, slip_velocity_x, speed / sigma_x, dt);
-            let uy_free = relax(uy0, -input.vy, speed / sigma_y, dt);
-            self.deflection_x = ux_free.clamp(-cap_x, cap_x);
-            self.deflection_y = uy_free.clamp(-cap_y, cap_y);
-            // Elastic carcass speed for the damper: zero while the patch slides
-            // (clamped), so cap changes never masquerade as carcass motion.
-            let elastic_rate = |free: f64, clamped: f64, before: f64| if free == clamped { (clamped - before) / dt } else { 0.0 };
-            let rate_x = elastic_rate(ux_free, self.deflection_x, ux0);
-            let rate_y = elastic_rate(uy_free, self.deflection_y, uy0);
-
-            out.slip_ratio = self.deflection_x / sigma_x;
-            if ux_free != self.deflection_x {
-                // Sliding at the cap: follow the true slip (see
-                // MAX_SLIP_RATIO), faded out towards standstill where it is
-                // singular and the friction cap rules.
-                let true_slip = (slip_velocity_x / speed.max(1e-3)).abs().min(MAX_FORCE_SLIP_RATIO);
-                let extra = (true_slip - out.slip_ratio.abs()).max(0.0) * (1.0 - w);
-                out.slip_ratio += extra * out.slip_ratio.signum();
-            }
-            out.slip_angle = (self.deflection_y / sigma_y).atan();
-            let mut f = tire.mf.forces(&TireInput {
-                fz,
-                slip_angle: out.slip_angle,
-                slip_ratio: out.slip_ratio,
-                camber: input.camber,
-                grip,
-            });
-
-            // Carcass damping acts on the deflection *rate* (a damper in
-            // parallel with the carcass spring): it vanishes once the patch
-            // slides, and can never push past the friction limit.
-            f.fx += p.low_speed_damping_x * rate_x * w;
-            f.fy += p.low_speed_damping_y * rate_y * w;
-            f.fx = f.fx.clamp(-peak_x, peak_x);
-            f.fy = f.fy.clamp(-peak_y, peak_y);
-
-            // Bore torque: turning the wheel against the ground twists the
-            // contact patch, a damped torsional spring up to the friction
-            // limit, after which the patch rotates on the spot. Rolling
-            // relaxes the twist within a few cm (see
-            // `Tire::twist_relaxation_length`), so it is the weight of
-            // parking-speed steering and fades once moving.
-            let twist0 = self.twist;
-            let max_bore = tire.max_bore_torque(fz, input.camber) * grip;
-            let max_twist = max_bore / s.torsional_stiffness;
-            let twist_relaxation = speed / tire.twist_relaxation_length(fz, input.camber);
-            self.twist = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
-            // The rate comes from differencing a quantised wheel position at
-            // 1 kHz: smooth it (5 ms) so the damper doesn't add grain.
-            let raw_rate = (self.twist - twist0) / dt;
-            self.twist_rate += (raw_rate - self.twist_rate) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
-            out.bore_torque = -(s.torsional_stiffness * self.twist + s.torsional_damping * self.twist_rate)
-                .clamp(-max_bore, max_bore);
-            f.mz += out.bore_torque;
-            out.forces = f;
+            out.forces = match self.model {
+                TireModel::MagicFormula => self.magic_formula_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
+                TireModel::Brush => self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
+            };
+            out.bore_torque = self.patch_twist(input, fz, grip, dt);
+            out.forces.mz += out.bore_torque;
         } else {
             // Airborne: the carcass springs back, no contact forces.
             self.deflection_x = 0.0;
             self.deflection_y = 0.0;
             self.twist = 0.0;
             self.twist_rate = 0.0;
+            self.brush.reset();
         }
 
         // Heat: friction in the patch and hysteresis in the carcass (the
@@ -380,6 +388,106 @@ impl Wheel {
         };
         tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
         out
+    }
+
+    /// Magic Formula on the carcass-deflection transient (module docs).
+    fn magic_formula_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> TireForces {
+        let tire = &*self.tire;
+        let p = &self.params;
+        let speed = input.vx.abs();
+        let sigma_x = tire.relaxation_length_x(fz);
+        let sigma_y = tire.relaxation_length_y(fz, input.camber);
+        let (ux0, uy0) = (self.deflection_x, self.deflection_y);
+        let peak_x = tire.mf.peak_longitudinal(fz, input.camber) * grip;
+        let peak_y = tire.mf.peak_lateral(fz, input.camber) * grip;
+        let w = low_speed_weight(speed, p.low_speed_threshold);
+        // Past the caps the contact patch is sliding: the carcass can't
+        // wind up further, so it can't unwind later either. At speed the
+        // caps are wide (rolling relaxes the carcass in milliseconds); at
+        // standstill they shrink to the friction limit.
+        let s = &tire.structure;
+        let blend = |moving: f64, still: f64| moving * (1.0 - w) + still * w;
+        let cap_x = blend(MAX_SLIP_RATIO * sigma_x, STANDSTILL_SLIDING_FACTOR * peak_x / s.longitudinal_carcass_stiffness);
+        let cap_y = blend(MAX_SLIP_ANGLE.tan() * sigma_y, STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness);
+        let ux_free = relax(ux0, slip_velocity_x, speed / sigma_x, dt);
+        let uy_free = relax(uy0, -input.vy, speed / sigma_y, dt);
+        self.deflection_x = ux_free.clamp(-cap_x, cap_x);
+        self.deflection_y = uy_free.clamp(-cap_y, cap_y);
+        // Elastic carcass speed for the damper: zero while the patch slides
+        // (clamped), so cap changes never masquerade as carcass motion.
+        let elastic_rate = |free: f64, clamped: f64, before: f64| if free == clamped { (clamped - before) / dt } else { 0.0 };
+        let rate_x = elastic_rate(ux_free, self.deflection_x, ux0);
+        let rate_y = elastic_rate(uy_free, self.deflection_y, uy0);
+
+        out.slip_ratio = self.deflection_x / sigma_x;
+        if ux_free != self.deflection_x {
+            // Sliding at the cap: follow the true slip (see
+            // MAX_SLIP_RATIO), faded out towards standstill where it is
+            // singular and the friction cap rules.
+            let true_slip = (slip_velocity_x / speed.max(1e-3)).abs().min(MAX_FORCE_SLIP_RATIO);
+            let extra = (true_slip - out.slip_ratio.abs()).max(0.0) * (1.0 - w);
+            out.slip_ratio += extra * out.slip_ratio.signum();
+        }
+        out.slip_angle = (self.deflection_y / sigma_y).atan();
+        let mut f = tire.mf.forces(&TireInput { fz, slip_angle: out.slip_angle, slip_ratio: out.slip_ratio, camber: input.camber, grip });
+
+        // Carcass damping acts on the deflection *rate* (a damper in
+        // parallel with the carcass spring): it vanishes once the patch
+        // slides, and can never push past the friction limit.
+        f.fx += p.low_speed_damping_x * rate_x * w;
+        f.fy += p.low_speed_damping_y * rate_y * w;
+        f.fx = f.fx.clamp(-peak_x, peak_x);
+        f.fy = f.fy.clamp(-peak_y, peak_y);
+        f
+    }
+
+    /// Brush on the carcass springs (`apex_tire::brush`), with the low-speed
+    /// dampers as carcass damping. Reports kinematic slip.
+    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> TireForces {
+        let tire = &*self.tire;
+        let p = &self.params;
+        let brush = tire.brush.as_ref().expect("set_tire_model checks for [brush]");
+        let w = low_speed_weight(input.vx.abs(), p.low_speed_threshold);
+        let s = &tire.structure;
+        let carcass = Carcass {
+            stiffness_x: s.longitudinal_carcass_stiffness,
+            stiffness_y: s.lateral_carcass_stiffness,
+            damping_x: p.low_speed_damping_x * w,
+            damping_y: p.low_speed_damping_y * w,
+        };
+        let reference = input.vx.abs().max(BRUSH_SLIP_SPEED_FLOOR);
+        out.slip_ratio = slip_velocity_x / reference;
+        out.slip_angle = (-input.vy).atan2(reference);
+        let brush_input = BrushInput {
+            fz,
+            half_length: tire.brush_half_length(fz),
+            rolling_speed: self.omega * out.effective_radius,
+            slip_velocity_x,
+            lateral_velocity: input.vy,
+            grip,
+            carcass,
+        };
+        brush.step(&mut self.brush, &brush_input, dt).forces
+    }
+
+    /// Bore torque: turning the wheel against the ground twists the contact
+    /// patch, a damped torsional spring up to the friction limit, after
+    /// which the patch rotates on the spot. Rolling relaxes the twist within
+    /// a few cm (see `Tire::twist_relaxation_length`), so it is the weight
+    /// of parking-speed steering and fades once moving.
+    fn patch_twist(&mut self, input: &WheelInput, fz: f64, grip: f64, dt: f64) -> f64 {
+        let tire = &*self.tire;
+        let s = &tire.structure;
+        let twist0 = self.twist;
+        let max_bore = tire.max_bore_torque(fz, input.camber) * grip;
+        let max_twist = max_bore / s.torsional_stiffness;
+        let twist_relaxation = input.vx.abs() / tire.twist_relaxation_length(fz, input.camber);
+        self.twist = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
+        // The rate comes from differencing a quantised wheel position at
+        // 1 kHz: smooth it (5 ms) so the damper doesn't add grain.
+        let raw_rate = (self.twist - twist0) / dt;
+        self.twist_rate += (raw_rate - self.twist_rate) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
+        -(s.torsional_stiffness * self.twist + s.torsional_damping * self.twist_rate).clamp(-max_bore, max_bore)
     }
 
     /// Torque the road and rolling resistance put against forward spin [N m],
@@ -572,6 +680,151 @@ mod tests {
             m = w.step(&WheelInput { fz, vx: 10.0, yaw_rate: 0.3, ..Default::default() }, 1e-3).bore_torque;
         }
         assert!(m.abs() < 0.1 * w.tire().max_bore_torque(fz, 0.0), "bore torque {m} N m while rolling");
+    }
+
+    fn brush_wheel() -> Wheel {
+        let mut w = bare_wheel();
+        w.set_tire_model(TireModel::Brush).unwrap();
+        w
+    }
+
+    fn brush_car(vx: f64) -> QuarterCar {
+        QuarterCar::new(brush_wheel(), CORNER_MASS, vx)
+    }
+
+    #[test]
+    fn brush_needs_a_brush_section() {
+        let tire = Arc::new(Tire::from_toml_str(include_str!("../../../data/tires/av21_front.toml")).unwrap());
+        let mut w = Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap());
+        assert!(w.set_tire_model(TireModel::Brush).is_err());
+        assert_eq!(w.tire_model(), TireModel::MagicFormula);
+        assert_eq!("brush".parse::<TireModel>(), Ok(TireModel::Brush));
+        assert_eq!("mf".parse::<TireModel>(), Ok(TireModel::MagicFormula));
+        assert!("pacejka".parse::<TireModel>().is_err());
+    }
+
+    #[test]
+    fn brush_free_rolling_and_standstill() {
+        let mut c = brush_car(30.0);
+        let mut last = WheelOutput::default();
+        for _ in 0..3000 {
+            last = c.step(0.0, 0.0, 1e-3);
+        }
+        assert!(last.slip_ratio.abs() < 2e-3, "slip ratio {}", last.slip_ratio);
+        let lost = 30.0 - c.vx;
+        assert!((0.2..0.5).contains(&lost), "lost {lost} m/s in 3 s");
+        let mut c = brush_car(0.0);
+        for _ in 0..5000 {
+            assert!(c.step(0.0, 0.0, 1e-3).forces.fx.is_finite());
+        }
+        assert!(c.vx.abs() < 1e-9 && c.wheel.omega().abs() < 1e-9);
+    }
+
+    /// Locked: the whole patch slides at mu_x Fz (constant friction: no
+    /// drop past the peak yet), then the bristles hold the car still.
+    #[test]
+    fn brush_locked_wheel_slides_at_mu_and_holds() {
+        let mut c = brush_car(20.0);
+        let dt = 1e-3;
+        let mu = c.wheel.tire().brush.unwrap().friction_x;
+        let (mut t, mut v_half) = (0.0, None);
+        while c.vx > 0.01 && t < 10.0 {
+            c.step(0.0, 5000.0, dt);
+            t += dt;
+            if v_half.is_none() && t >= 0.5 {
+                v_half = Some((t, c.vx));
+            }
+        }
+        let (t0, v0) = v_half.unwrap();
+        let decel = v0 / (t - t0) / crate::GRAVITY;
+        assert!((decel / mu - 1.0).abs() < 0.02, "decel {decel} g vs mu {mu}");
+        let mut max_v: f64 = 0.0;
+        for i in 0..2000 {
+            c.step(0.0, 5000.0, dt);
+            if i >= 1000 {
+                max_v = max_v.max(c.vx.abs());
+            }
+        }
+        assert!(max_v < 0.01, "still moving {max_v} m/s after stopping");
+        assert_eq!(c.wheel.omega(), 0.0);
+    }
+
+    #[test]
+    fn brush_stopping_is_step_size_independent() {
+        let stop = |rate: f64| {
+            let mut c = brush_car(20.0);
+            let dt = 1.0 / rate;
+            let (mut x, mut t) = (0.0, 0.0);
+            while c.vx > 0.01 && t < 10.0 {
+                c.step(0.0, 5000.0, dt);
+                x += c.vx * dt;
+                t += dt;
+            }
+            x
+        };
+        let (a, b) = (stop(360.0), stop(1000.0));
+        assert!((a / b - 1.0).abs() < 0.01, "360 Hz {a} m vs 1 kHz {b} m");
+    }
+
+    #[test]
+    fn brush_excess_drive_torque_spins_the_wheel() {
+        let mut c = brush_car(0.0);
+        let dt = 1e-3;
+        let mu = c.wheel.tire().brush.unwrap().friction_x;
+        let mut last = WheelOutput::default();
+        for _ in 0..2000 {
+            let v0 = c.vx;
+            last = c.step(800.0, 0.0, dt);
+            let accel_g = (c.vx - v0) / dt / crate::GRAVITY;
+            assert!(accel_g <= mu * (1.0 + 1e-9), "accel {accel_g} g exceeds grip");
+        }
+        assert!(last.slip_ratio > 0.2, "slip ratio {} should be in wheelspin", last.slip_ratio);
+        assert!(c.vx > 5.0, "car should still be accelerating, at {} m/s", c.vx);
+    }
+
+    /// Parked on a 20 % slope with the brake on: the bristles hold it by
+    /// static friction (no creep). Brake off and drive: it pulls away
+    /// without a stall or a jolt, rolling back no more than the carcass
+    /// gives.
+    #[test]
+    fn brush_parks_on_a_slope_and_pulls_away() {
+        let mut w = brush_wheel();
+        let dt = 1e-3;
+        let theta = 0.2f64.atan();
+        let fz = CORNER_MASS * crate::GRAVITY * theta.cos();
+        let downhill = CORNER_MASS * crate::GRAVITY * theta.sin(); // pulls backwards
+        let (mut vx, mut x) = (0.0, 0.0);
+        let step = |w: &mut Wheel, drive: f64, brake: f64, vx: &mut f64, x: &mut f64| {
+            let out = w.step(&WheelInput { fz, vx: *vx, drive_torque: drive, brake_torque: brake, ..Default::default() }, dt);
+            *vx += (out.forces.fx - downhill) / CORNER_MASS * dt;
+            *x += *vx * dt;
+            out
+        };
+        // The car rings on the carcass spring (damped) for a second or two.
+        for _ in 0..2000 {
+            step(&mut w, 0.0, 2000.0, &mut vx, &mut x);
+        }
+        let settled = x;
+        for _ in 0..5000 {
+            step(&mut w, 0.0, 2000.0, &mut vx, &mut x);
+        }
+        assert!((x - settled).abs() < 1e-6, "crept {} mm in 5 s", (x - settled) * 1e3);
+        assert!(x < 0.0 && x > -0.02, "settled {} mm down the slope", x * 1e3);
+        // Pull away with ~twice the holding torque.
+        let torque = 2.0 * downhill * w.tire().loaded_radius(fz);
+        let start = x;
+        let mut lowest = x;
+        let mut prev_vx = vx;
+        let mut jerk: f64 = 0.0;
+        for _ in 0..3000 {
+            step(&mut w, torque, 0.0, &mut vx, &mut x);
+            lowest = lowest.min(x);
+            jerk = jerk.max(((vx - prev_vx) / dt).abs());
+            prev_vx = vx;
+        }
+        assert!(start - lowest < 0.005, "rolled back {} mm", (start - lowest) * 1e3);
+        assert!(vx > 2.0, "only {vx} m/s after 3 s");
+        assert!(jerk < 2.0 * crate::GRAVITY, "peak acceleration {} g", jerk / crate::GRAVITY);
     }
 
     #[test]

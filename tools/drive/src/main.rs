@@ -235,6 +235,9 @@
 //!          --track-temp C   road temperature [degC], default air + 5
 //!          --warm-tires  start with the tires at their optimum instead
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
+//!          --tire-model M   mf (default) or brush: the brush tire model
+//!                        (apex_tire::brush, APE-167) on cars whose tire
+//!                        files have a [brush] section
 //!          --wet W       track wetness, 0 dry .. 1 fully wet (overrides
 //!                        `[surface] wetness` in the track file, default 0):
 //!                        grip falls by material, see apex_track::wet_blend;
@@ -431,7 +434,7 @@ mod app {
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
     use apex_tire::thermal::ZERO_CELSIUS;
-    use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
+    use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, TireModel, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -1523,6 +1526,7 @@ tools/drive/src/main.rs for all of them.";
                 "--track-temp" => road_c = Some(real(flag, value(&mut it, flag, "degC")?, "a temperature in degC", |_| true)?),
                 "--warm-tires" => tires.warm = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
+                "--tire-model" => tires.model = value(&mut it, flag, "mf or brush")?.parse()?,
                 "--wet" => wet = Some(real(flag, value(&mut it, flag, "a wetness 0..1")?, "0 (dry) .. 1 (fully wet)", |w| (0.0..=1.0).contains(&w))?),
                 "--no-auto-start" => auto_start = false,
                 "--pace" => pace = Some(real(flag, value(&mut it, flag, "a lateral g")?, "a positive lateral g", |g| g > 0.0)?),
@@ -1950,11 +1954,13 @@ tools/drive/src/main.rs for all of them.";
         warm: bool,
         /// Temperature and pressure change the grip.
         thermal_grip: bool,
+        /// Force model (`--tire-model`).
+        model: TireModel,
     }
 
     impl Default for TireStart {
         fn default() -> Self {
-            Self { ambient: Ambient::default(), warm: false, thermal_grip: true }
+            Self { ambient: Ambient::default(), warm: false, thermal_grip: true, model: TireModel::MagicFormula }
         }
     }
 
@@ -1964,6 +1970,7 @@ tools/drive/src/main.rs for all of them.";
         /// relative to `data`, as the command line asks for them.
         fn open(data: &Path, car_file: &str, track: Option<Option<&str>>, tires: TireStart, auto_start: bool, wet: Option<f64>) -> AnyResult<Self> {
             let def = CarDefinition::load(data, car_file)?;
+            Car::new(def.clone()).set_tire_model(tires.model).map_err(|e| format!("--tire-model {}: {e} ({car_file})", tires.model))?;
             let (selection, mut track) = match track {
                 None => (None, None),
                 Some(arg) => {
@@ -2049,6 +2056,7 @@ tools/drive/src/main.rs for all of them.";
             }
             car.set_ambient(self.tires.ambient);
             car.set_thermal_grip(self.tires.thermal_grip);
+            car.set_tire_model(self.tires.model).expect("checked when the venue opened");
             car.set_auto_start(self.auto_start);
             car.set_damage(self.damage);
             if !self.tires.warm {
@@ -2093,6 +2101,7 @@ tools/drive/src/main.rs for all of them.";
                 thermal_grip: self.tires.thermal_grip,
                 auto_start: self.auto_start,
                 damage: self.damage,
+                brush_tires: self.tires.model == TireModel::Brush,
                 source: source.into(),
                 start_digest: self.new_car().state_digest(),
                 grid_slot: self.grid_slot.map(|k| k as u32),
@@ -2115,7 +2124,7 @@ tools/drive/src/main.rs for all of them.";
             Ok(Self {
                 def,
                 track: track.map(Arc::new),
-                tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, thermal_grip: h.thermal_grip },
+                tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, thermal_grip: h.thermal_grip, model: if h.brush_tires { TireModel::Brush } else { TireModel::MagicFormula } },
                 auto_start: h.auto_start,
                 car_file: h.car.clone(),
                 track_file: h.track.clone(),
@@ -2632,7 +2641,7 @@ tools/drive/src/main.rs for all of them.";
         let mut t = 0.0;
         let a = venue.tires.ambient;
         println!(
-            "robot driving {} of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}",
+            "robot driving {} of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}{}",
             match venue.race {
                 Some(r) if r.is_qualifying() => format!("{:.0} minutes of qualifying as #{}", f64::from(r.qualifying) / 60.0, venue.number()),
             Some(r) => format!("a {}-lap race from slot {} as #{}", r.laps, venue.grid_slot.map_or(1, |k| k + 1), venue.number()),
@@ -2645,6 +2654,7 @@ tools/drive/src/main.rs for all of them.";
             a.road - ZERO_CELSIUS,
             if venue.tires.warm { "warm" } else { "at ambient" },
             if venue.tires.thermal_grip { "" } else { " (grip not affected)" },
+            if venue.tires.model == TireModel::Brush { ", brush model" } else { "" },
         );
         println!("  {}", surface_text(track));
         match pilot.plan() {
@@ -5724,7 +5734,7 @@ tools/drive/src/main.rs for all of them.";
                 track_id: sel.id,
                 wet: Some(0.35),
                 auto_start: false,
-                ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, thermal_grip: false })
+                ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, thermal_grip: false, model: TireModel::MagicFormula })
             };
             let h = v.replay_header("test");
             assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/apex_park.toml"), Some("apex_park"), Some(digest)));

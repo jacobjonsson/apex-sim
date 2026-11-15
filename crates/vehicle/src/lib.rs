@@ -20,7 +20,7 @@ pub mod wheel;
 pub use car::{Car, CarOutput, Controls, CornerOutput};
 pub use drivetrain::{Drivetrain, DrivetrainOutput, DrivetrainParams};
 pub use params::{CarDefinition, CarParams};
-pub use wheel::{Wheel, WheelInput, WheelOutput, WheelParams};
+pub use wheel::{TireModel, Wheel, WheelInput, WheelOutput, WheelParams};
 
 /// Standard gravity [m/s^2].
 pub const GRAVITY: f64 = 9.81;
