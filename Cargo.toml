@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+# Python scripts for Blender, not a crate (APE-205).
+exclude = ["tools/blender"]
 
 [workspace.package]
 version = "0.1.0"
