@@ -32,7 +32,7 @@ mod d3d12;
 #[cfg(windows)]
 pub use d3d12::{DrawStats, MAX_DECALS, PackedGroundMap, PackedTrackMap, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 #[cfg(windows)]
-pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES};
+pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES, UploadedMeshTextures};
 pub mod effects;
 pub mod font;
 pub mod mesh;
@@ -55,6 +55,8 @@ mod shader_cache;
 #[cfg(windows)]
 mod pipeline_cache;
 pub mod texture;
+pub mod mesh_textures;
+pub use mesh_textures::{MeshTextures, PackedMeshTextures, TextureLayers};
 pub use effects::{Effects, Mirror, Weather};
 pub use mesh::Mesh;
 pub use particles::{Particle, ParticleKind, ParticleSystem};
@@ -199,6 +201,16 @@ pub enum Detail {
     /// bare twigs (joined into a network up the card); a leaf's length
     /// [m]]. Static meshes only.
     Leaves,
+    /// Images from [`MeshTextures`] in glTF's metallic-roughness layout,
+    /// mapped by the vertex uv (glTF's: u right, v down the image): the
+    /// base colour multiplies the material's and the vertex colour, the
+    /// orm image's roughness and metalness multiply the material's and its
+    /// occlusion darkens the sky's light, and the normal image tilts the
+    /// shading normal in the frame the uv draw on the surface; the
+    /// clearcoat stays the material's. `detail_params` = the layer of
+    /// each slot ([`TextureLayers`]), -1 for none. See
+    /// [`Material::textured`].
+    Textured,
 }
 
 /// Which of the mesh's own axes brushed metal's grain runs along, or
@@ -276,6 +288,13 @@ impl Material {
     /// mesh's `axis` instead of its z (a wheel turning about its y).
     pub const fn grain_about(self, axis: GrainAxis) -> Self {
         Self { detail_params: [self.detail_params[0], axis as u8 as f32, self.detail_params[2]], ..self }
+    }
+
+    /// This material with images (see [`Detail::Textured`]): its base
+    /// colour, roughness and metalness become the factors the images'
+    /// values are multiplied by, as glTF's are. Replaces any other detail.
+    pub const fn textured(self, layers: TextureLayers) -> Self {
+        Self { detail: Detail::Textured, detail_params: layers.as_params(), ..self }
     }
 
     /// Glass showing mirror image `index` (see [`Detail::Mirror`]).

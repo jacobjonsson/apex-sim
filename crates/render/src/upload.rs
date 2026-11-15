@@ -26,13 +26,15 @@
 
 use crate::d3d12::card_reach;
 use crate::shadow::bounding_sphere;
-use crate::{Material, Mesh, MeshVertex, StaticMesh};
+use crate::texture::BlockArray;
+use crate::{Material, Mesh, MeshVertex, PackedMeshTextures, StaticMesh};
 use apex_core::math::Vec3;
 use std::ffi::c_void;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
+    DXGI_FORMAT_BC6H_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_SAMPLE_DESC,
 };
 use windows::core::{Error, HRESULT, Interface, Result};
 
@@ -291,6 +293,39 @@ impl MeshPacker {
 }
 
 /// Whether `format` is stored in 4 x 4 blocks (BC1 .. BC7).
+/// The textured meshes' arrays in GPU memory ([`MeshPacker::upload_mesh_textures`]),
+/// for `Renderer::set_uploaded_mesh_textures`: colour, orm and normals,
+/// each with its layer and mip counts.
+#[derive(Debug, Clone)]
+pub struct UploadedMeshTextures {
+    pub(crate) arrays: [(ID3D12Resource, DXGI_FORMAT, u32, u32); 3],
+}
+
+impl MeshPacker {
+    /// Upload packed mesh textures ([`crate::MeshTextures::pack`]) on the
+    /// copy queue: sRGB BC3 colour, BC3 orm, BC5 normals.
+    pub fn upload_mesh_textures(&self, packed: &PackedMeshTextures) -> Result<UploadedMeshTextures> {
+        let one = |a: &BlockArray, format: DXGI_FORMAT| -> Result<(ID3D12Resource, DXGI_FORMAT, u32, u32)> {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: a.size as u64,
+                Height: a.size as u32,
+                DepthOrArraySize: a.layers.len() as u16,
+                MipLevels: a.mips() as u16,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let subresources: Vec<&[u8]> = a.layers.iter().flatten().map(Vec::as_slice).collect();
+            let texture = self.upload_texture(&desc, &subresources, a.format.block_bytes())?;
+            Ok((texture, format, a.layers.len() as u32, a.mips() as u32))
+        };
+        Ok(UploadedMeshTextures {
+            arrays: [one(&packed.color, DXGI_FORMAT_BC3_UNORM_SRGB)?, one(&packed.orm, DXGI_FORMAT_BC3_UNORM)?, one(&packed.normal, DXGI_FORMAT_BC5_UNORM)?],
+        })
+    }
+}
+
 fn block_compressed(format: DXGI_FORMAT) -> bool {
     (DXGI_FORMAT_BC1_TYPELESS.0..=DXGI_FORMAT_BC5_SNORM.0).contains(&format.0) || (DXGI_FORMAT_BC6H_TYPELESS.0..=DXGI_FORMAT_BC7_UNORM_SRGB.0).contains(&format.0)
 }

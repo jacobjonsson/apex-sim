@@ -206,8 +206,24 @@ pub fn cuboid(size: Vec3) -> Mesh {
 /// from the bottom pole up the outside to the top pole. An open profile
 /// should start and end on the axis (r = 0) to be closed; `closed_loop`
 /// joins the last point back to the first (a torus). `segments` around.
+/// Texture coordinates zero (shading that reads them as flags, such as
+/// the trees' foliage, relies on it); [`lathe_uv`] gives them.
 pub fn lathe(profile: &[[f64; 2]], segments: usize, closed_loop: bool) -> Mesh {
+    revolve(profile, segments, closed_loop, false)
+}
+
+/// A [`lathe`] with texture coordinates (APE-183): u the share of a turn
+/// (0 .. 1; each ring's vertex at angle 0 doubled so u runs on to 1 and no
+/// triangle wraps back across the seam), v the distance along the profile
+/// from its start [m].
+pub fn lathe_uv(profile: &[[f64; 2]], segments: usize, closed_loop: bool) -> Mesh {
+    revolve(profile, segments, closed_loop, true)
+}
+
+fn revolve(profile: &[[f64; 2]], segments: usize, closed_loop: bool, uv: bool) -> Mesh {
     let segments = segments.max(3);
+    // Vertices round a ring: one more with texture coordinates (the seam).
+    let around = if uv { segments + 1 } else { segments };
     let n = profile.len();
     let count = if closed_loop { n } else { n.saturating_sub(1) };
     // Non-degenerate profile segments and their (r, z) outward normals.
@@ -231,7 +247,11 @@ pub fn lathe(profile: &[[f64; 2]], segments: usize, closed_loop: bool) -> Mesh {
     let angle = |j: usize| TAU * (j % segments) as f64 / segments as f64;
     let mut m = Mesh::new();
     let ns = segs.len();
+    let mut along = 0.0;
     for (s, &(i0, i1, nrm)) in segs.iter().enumerate() {
+        let len = (profile[i1][0] - profile[i0][0]).hypot(profile[i1][1] - profile[i0][1]);
+        let (v0, v1) = (along as f32, (along + len) as f32);
+        along += len;
         let has_prev = closed_loop || s > 0;
         let has_next = closed_loop || s + 1 < ns;
         let prev = segs[(s + ns - 1) % ns].2;
@@ -240,24 +260,31 @@ pub fn lathe(profile: &[[f64; 2]], segments: usize, closed_loop: bool) -> Mesh {
         let n1 = if has_next { smooth(nrm, next).unwrap_or(nrm) } else { nrm };
         // Ring of vertices at one end of the segment; a single vertex on
         // the axis (a pole), with the axis as its normal.
-        let mut ring = |p: [f64; 2], nn: [f64; 2]| -> Vec<u32> {
+        let mut ring = |p: [f64; 2], nn: [f64; 2], v: f32| -> Vec<u32> {
             if p[0].abs() < 1e-12 {
                 let up = if nn[1] >= 0.0 { 1.0 } else { -1.0 };
-                let v = m.push(Vec3::new(0.0, 0.0, p[1]), Vec3::new(0.0, 0.0, up));
-                return vec![v; segments];
+                let k = m.push(Vec3::new(0.0, 0.0, p[1]), Vec3::new(0.0, 0.0, up));
+                if uv {
+                    m.vertices[k as usize].uv = [0.5, v];
+                }
+                return vec![k; around];
             }
-            (0..segments)
+            (0..around)
                 .map(|j| {
                     let (sin, cos) = angle(j).sin_cos();
-                    m.push(Vec3::new(p[0] * cos, p[0] * sin, p[1]), Vec3::new(nn[0] * cos, nn[0] * sin, nn[1]))
+                    let k = m.push(Vec3::new(p[0] * cos, p[0] * sin, p[1]), Vec3::new(nn[0] * cos, nn[0] * sin, nn[1]));
+                    if uv {
+                        m.vertices[k as usize].uv = [j as f32 / segments as f32, v];
+                    }
+                    k
                 })
                 .collect()
         };
-        let a_ring = ring(profile[i0], n0);
-        let d_ring = ring(profile[i1], n1);
+        let a_ring = ring(profile[i0], n0, v0);
+        let d_ring = ring(profile[i1], n1, v1);
         let (pole0, pole1) = (profile[i0][0].abs() < 1e-12, profile[i1][0].abs() < 1e-12);
         for j in 0..segments {
-            let k = (j + 1) % segments;
+            let k = (j + 1) % around;
             // a -> b runs around (+angle), a -> d along the profile; their
             // cross product is the outward normal.
             let (a, b, c, d) = (a_ring[j], a_ring[k], d_ring[k], d_ring[j]);
@@ -380,8 +407,23 @@ pub fn superellipse(a: f64, b: f64, exponent: f64, n: usize) -> Vec<[f64; 2]> {
 /// Sweep cross-sections along a spine (their centres, in order) into a
 /// smooth skin; `caps` closes both ends with flat faces. Every section needs
 /// the same number of points, corresponding in order. Bodywork: the tub,
-/// nose, engine cover, sidepods.
+/// nose, engine cover, sidepods. Texture coordinates zero; [`loft_uv`]
+/// gives them.
 pub fn loft(sections: &[LoftSection], caps: bool) -> Mesh {
+    sweep(sections, caps, false)
+}
+
+/// A [`loft`] with texture coordinates in metres (APE-183): u along the
+/// spine from the first section's centre, v round each outline from its
+/// point 0 (the seam, doubled so v runs on past it) less half the
+/// outline's length, so v is 0 halfway round from the seam and runs from
+/// about -half to +half the outline's length. The caps take their end's
+/// coordinates, their centre v = 0.
+pub fn loft_uv(sections: &[LoftSection], caps: bool) -> Mesh {
+    sweep(sections, caps, true)
+}
+
+fn sweep(sections: &[LoftSection], caps: bool, uv: bool) -> Mesh {
     let ns = sections.len();
     let Some(n) = sections.first().map(|s| s.outline.len()) else { return Mesh::new() };
     assert!(ns >= 2 && n >= 3, "a loft needs two sections of three points or more");
@@ -413,14 +455,20 @@ pub fn loft(sections: &[LoftSection], caps: bool) -> Mesh {
         }
     }
     // Smooth normals: area-weighted face normals summed at each grid point.
+    // With texture coordinates the skin's vertices are the grid's with each
+    // outline's point 0 doubled at its end (`ex`), so they can run on past
+    // it.
     let at = |i: usize, j: usize| i * n + j % n;
+    let w = if uv { n + 1 } else { n };
+    let ex = |i: usize, j: usize| (i * w + j % w) as u32;
     let mut normals = vec![Vec3::ZERO; ns * n];
     let mut tris = Vec::with_capacity((ns - 1) * n * 2);
     for i in 0..ns - 1 {
         for j in 0..n {
             // a -> b around the outline, a -> d along the spine: outward.
             let (a, b, c, d) = (at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j));
-            for t in [[a, b, d], [b, c, d]] {
+            let (ea, eb, ec, ed) = (ex(i, j), ex(i, j + 1), ex(i + 1, j + 1), ex(i + 1, j));
+            for (t, e) in [([a, b, d], [ea, eb, ed]), ([b, c, d], [eb, ec, ed])] {
                 let face = (grid[t[1]] - grid[t[0]]).cross(grid[t[2]] - grid[t[0]]);
                 if face.length() < 1e-12 {
                     continue;
@@ -428,23 +476,42 @@ pub fn loft(sections: &[LoftSection], caps: bool) -> Mesh {
                 for k in t {
                     normals[k] += face;
                 }
-                tris.push(t);
+                tris.push(e);
             }
         }
     }
+    let mut u = 0.0;
     let mut m = Mesh::new();
-    for (p, nrm) in grid.iter().zip(&normals) {
-        m.push(*p, nrm.try_normalize().unwrap_or(Vec3::Z));
+    for i in 0..ns {
+        if i > 0 {
+            u += (sections[i].center - sections[i - 1].center).length();
+        }
+        let length: f64 = (0..n).map(|j| (grid[at(i, j + 1)] - grid[at(i, j)]).length()).sum();
+        let mut v = -0.5 * length;
+        for j in 0..w {
+            if j > 0 {
+                v += (grid[at(i, j)] - grid[at(i, j - 1)]).length();
+            }
+            let k = m.push(grid[at(i, j)], normals[at(i, j)].try_normalize().unwrap_or(Vec3::Z));
+            if uv {
+                m.vertices[k as usize].uv = [u as f32, v as f32];
+            }
+        }
     }
-    m.indices.extend(tris.iter().flatten().map(|&k| k as u32));
+    m.indices.extend(tris.iter().flatten());
     if caps {
         for (i, outward) in [(0, -tangents[0]), (ns - 1, tangents[ns - 1])] {
             let ring = &grid[i * n..(i + 1) * n];
             let centre = ring.iter().fold(Vec3::ZERO, |s, &p| s + p) / n as f64;
+            // The cap's texture coordinates: the end's own, the centre at
+            // v = 0 (all zero without them).
+            let end_u = m.vertices[ex(i, 0) as usize].uv[0];
             let c = m.push(centre, outward);
+            m.vertices[c as usize].uv = [end_u, 0.0];
             let base = m.vertices.len() as u32;
-            for &p in ring {
-                m.push(p, outward);
+            for (j, &p) in ring.iter().enumerate() {
+                let k = m.push(p, outward);
+                m.vertices[k as usize].uv = m.vertices[ex(i, j) as usize].uv;
             }
             for j in 0..n as u32 {
                 let (p, q) = (base + j, base + (j + 1) % n as u32);
@@ -554,6 +621,42 @@ mod tests {
         // Profile given clockwise: inside out, which the volume reveals.
         let inverted = lathe(&[[0.0, 2.0], [1.0, 2.0], [1.0, 0.0], [0.0, 0.0]], 16, false);
         assert!(inverted.signed_volume() < 0.0);
+    }
+
+    #[test]
+    fn lathe_uv_go_round_once_and_along_the_profile() {
+        let m = lathe_uv(&[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]], 16, false);
+        assert!(lathe(&[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]], 16, false).vertices.iter().all(|v| v.uv == [0.0; 2]), "plain lathe: no uv");
+        let (lo, hi) = m.vertices.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), v| {
+            ([lo[0].min(v.uv[0]), lo[1].min(v.uv[1])], [hi[0].max(v.uv[0]), hi[1].max(v.uv[1])])
+        });
+        assert_eq!((lo[0], hi[0]), (0.0, 1.0), "u: one turn, the seam doubled");
+        assert_eq!(lo[1], 0.0);
+        assert!((hi[1] - 4.0).abs() < 1e-6, "v: the profile's length, 1 + 2 + 1 m: {}", hi[1]);
+        // No triangle wraps back across the seam: u spans one segment.
+        for t in m.indices.chunks_exact(3) {
+            let us: Vec<f32> = t.iter().map(|&k| m.vertices[k as usize].uv[0]).collect();
+            let (a, b) = us.iter().fold((f32::MAX, f32::MIN), |(a, b), &u| (a.min(u), b.max(u)));
+            assert!(b - a <= 1.0 / 16.0 + 1e-6 || a == 0.5 || b == 0.5, "triangle across the seam: {us:?}");
+        }
+    }
+
+    #[test]
+    fn loft_uv_are_metres_along_the_spine_and_round_the_outline() {
+        // A 2 x 1 box section from x = 0 to 3: v runs -3 .. 3 round it.
+        let section = |x: f64| LoftSection { center: Vec3::new(x, 0.0, 0.0), outline: vec![[-1.0, -0.5], [1.0, -0.5], [1.0, 0.5], [-1.0, 0.5]] };
+        let m = loft_uv(&[section(0.0), section(3.0)], true);
+        assert!(loft(&[section(0.0), section(3.0)], true).vertices.iter().all(|v| v.uv == [0.0; 2]), "plain loft: no uv");
+        assert_solid(&m, "box loft");
+        let us: Vec<f32> = m.vertices.iter().map(|v| v.uv[0]).collect();
+        assert!(us.iter().all(|&u| u == 0.0 || u == 3.0), "{us:?}");
+        let vs: Vec<f32> = m.vertices.iter().map(|v| v.uv[1]).collect();
+        let (lo, hi) = vs.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!((lo + 3.0).abs() < 1e-6 && (hi - 3.0).abs() < 1e-6, "{lo} .. {hi}");
+        // Halfway round from the seam (point 0, (-1, -0.5)) is point 2,
+        // (1, 0.5): v = 0 there.
+        let p2 = m.vertices.iter().find(|v| v.position == [0.0, 1.0, 0.5]).unwrap();
+        assert!(p2.uv[1].abs() < 1e-6, "{:?}", p2.uv);
     }
 
     fn tire() -> TireShape {

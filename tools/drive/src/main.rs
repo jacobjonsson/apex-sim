@@ -356,6 +356,7 @@ mod arms;
 #[cfg(windows)]
 mod car_model;
 mod livery;
+mod skin;
 mod walls;
 #[cfg(windows)]
 mod cockpit;
