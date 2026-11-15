@@ -3,11 +3,15 @@
 //! # Shapes
 //!
 //! Each car is a handful of capsules (a segment swept by a sphere) in its
-//! body frame, from the CG: the four wheels, each a capsule along the
-//! rolling direction at hub height, as long as the tire is tall and as
-//! wide as its tread (so in plan and from the side it is the tire's
-//! stadium; open wheels touch other wheels first, and a wheel over a
-//! wheel is the classic open-wheel accident); the nose in two pieces
+//! body frame, from the CG: the four wheels, each four capsules through
+//! the hub in the wheel's plane, 45 degrees apart, as long as the tire is
+//! tall and as wide as its tread (so in plan the tire's stadium and from
+//! the side its disc; open wheels touch other wheels first, and a wheel
+//! over a wheel is the classic open-wheel accident), counting only its
+//! deepest touch on each part it meets so a disc pushes as one; each
+//! wheel's suspension at
+//! hub height, out from the body, so another car's wheel cannot lodge
+//! between a wheel and the gearbox or nose; the nose in two pieces
 //! tapering forward; the tub and engine down the middle; the two
 //! sidepods. Sizes come from the car's geometry and tires
 //! ([`ContactShape::new`]); the bodywork's from the FF1600's (the drive
@@ -28,6 +32,16 @@
 //! hit gives back little of what it took. The damper comes in over the
 //! first 2 cm of overlap, so a fast hit does not start with a jump.
 //!
+//! Wheels are not bodywork (APE-179): a wheel is its own spring, tyre and
+//! suspension ([`ContactParams::wheel_stiffness`]), in series with what
+//! it meets, and gives back much more of what it took
+//! ([`ContactParams::wheel_unload`]), so touching wheels bounce apart. A
+//! pair's unloading is each side's, weighted by how much of the overlap
+//! that side takes. And a wheel's surface turns: friction works against
+//! the sliding of the tread or sidewall, not the hub, so two wheels
+//! touching tread to tread slide past each other (one is lifted, the
+//! other pressed down) instead of locking together.
+//!
 //! The forces of step k come from the cars' states after step k - 1
 //! ([`BodyState`]), so each car can be stepped on its own thread and both
 //! sides of a contact work out the same force from the same numbers, bit
@@ -43,7 +57,10 @@
 //! capsule meets a wall where, seen from above, it comes within its radius
 //! and the slab's half thickness of the segment and its height range
 //! reaches the slab's: the push is horizontal, away from the wall, with
-//! friction along it. [`WallMap`] finds the walls near a car (a grid of
+//! friction along it. A wall pushes out to the side the car's CG is on
+//! (APE-178): a capsule driven past the slab's centre line in a hard hit
+//! is pushed back the way it came, not on through, so a car never ends
+//! up hooked in a barrier. [`WallMap`] finds the walls near a car (a grid of
 //! cells). Walls do not move, so a car against them needs nothing from
 //! any other thread.
 
@@ -55,6 +72,9 @@ use apex_core::math::{Quat, Vec3};
 pub enum Part {
     /// FL, FR, RL, RR.
     Wheel(usize),
+    /// The wishbones (and at the rear the driveshaft) from the body out to
+    /// wheel FL, FR, RL, RR.
+    Arm(usize),
     Nose,
     Tub,
     /// +1 left, -1 right.
@@ -67,6 +87,11 @@ impl Part {
         matches!(self, Part::Wheel(0 | 1))
     }
 }
+
+/// The suspension arms' capsule: from this far out of the centre line
+/// [m], as thick as the wishbones' spread at the upright [m].
+const ARM_ROOT: f64 = 0.12;
+const ARM_RADIUS: f64 = 0.06;
 
 /// A segment from `a` to `b` swept by a sphere of radius `r`, body frame
 /// from the CG [m].
@@ -95,7 +120,9 @@ impl ContactShape {
         let b = p.geometry.wheelbase * m.weight_front;
         // Heights from the ground to body frame (origin at the CG).
         let z = |h: f64| h - m.cg_height;
-        let mut capsules = Vec::new();
+        // The wheels' horizontal capsules first (capsule i is wheel i), then
+        // their arms, then the rest of each wheel's disc.
+        let (mut capsules, mut arms, mut discs) = (Vec::new(), Vec::new(), Vec::new());
         for (i, front) in [(0, true), (1, true), (2, false), (3, false)] {
             let tire = if front { &def.front_tire } else { &def.rear_tire };
             let (radius, width) = (tire.mf.unloaded_radius, tire.structure.tread_width.max(0.12));
@@ -104,8 +131,26 @@ impl ContactShape {
             let y = if i % 2 == 0 { 0.5 * track } else { -0.5 * track };
             let r = 0.5 * width;
             let half = (radius - r).max(0.0);
-            capsules.push(Capsule { a: Vec3::new(x - half, y, z(radius)), b: Vec3::new(x + half, y, z(radius)), r, part: Part::Wheel(i) });
+            let hub = Vec3::new(x, y, z(radius));
+            // Four capsules through the hub in the wheel's plane, 45 deg
+            // apart: from the side the tire's disc to within ~10 % of its
+            // radius (APE-181: one along the ground left the tire's top and
+            // bottom thirds untouchable, and another car's wheel sank into a
+            // sidepod before it was pushed).
+            for (k, deg) in [0.0f64, 45.0, 90.0, 135.0].into_iter().enumerate() {
+                let (s, c) = deg.to_radians().sin_cos();
+                let d = Vec3::new(c, 0.0, s) * half;
+                let spoke = Capsule { a: hub - d, b: hub + d, r, part: Part::Wheel(i) };
+                if k == 0 { capsules.push(spoke) } else { discs.push(spoke) }
+            }
+            // The suspension at hub height, from the body to the wheel's
+            // inner face: without it another car's wheel fits between this
+            // wheel and the gearbox or nose and is held there (APE-179).
+            let inner = y.signum() * (y.abs() - r).max(ARM_ROOT);
+            arms.push(Capsule { a: Vec3::new(x, y.signum() * ARM_ROOT, z(radius)), b: Vec3::new(x, inner, z(radius)), r: ARM_RADIUS, part: Part::Arm(i) });
         }
+        capsules.extend(arms);
+        capsules.extend(discs);
         // The FF1600's body (`car_model.rs`, ground frame there too): the
         // nose from the scuttle to the tip, the tub and engine cover to the
         // gearbox, the sidepods between the axles.
@@ -130,16 +175,42 @@ pub struct BodyState {
     pub velocity: Vec3,
     /// World frame [rad/s].
     pub angular_velocity: Vec3,
+    /// Each wheel's spin about its axle, FL FR RL RR [rad/s], positive
+    /// rolling forward.
+    pub wheel_spin: [f64; 4],
 }
 
 impl BodyState {
     pub fn of(car: &Car) -> Self {
-        Self { position: car.position, orientation: car.orientation, velocity: car.velocity, angular_velocity: car.orientation.rotate(car.angular_velocity) }
+        Self {
+            position: car.position,
+            orientation: car.orientation,
+            velocity: car.velocity,
+            angular_velocity: car.orientation.rotate(car.angular_velocity),
+            wheel_spin: std::array::from_fn(|i| car.wheel(i).omega()),
+        }
     }
 
     /// Velocity of the body at world point `p` [m/s].
     fn velocity_at(&self, p: Vec3) -> Vec3 {
         self.velocity + self.angular_velocity.cross(p - self.position)
+    }
+
+    /// How fast capsule `cap`'s surface at world point `p` moves over the
+    /// body [m/s]: on a wheel, its tread or sidewall turning about the hub
+    /// (APE-179); nothing elsewhere. Two wheels touching tread to tread
+    /// slide past each other at twice the road speed, up and down, so
+    /// their friction lifts one and presses the other down instead of
+    /// locking them together. It is tangent to the real tire, so it only
+    /// ever enters the sliding, never the closing speed (the capsule's
+    /// normal is not the tire's). The friction's torque on the wheel's
+    /// spin is left out: a touch is short and the tire's own grip
+    /// dominates it.
+    fn spin_velocity(&self, cap: &Capsule, p: Vec3) -> Vec3 {
+        let Part::Wheel(i) = cap.part else { return Vec3::ZERO };
+        let hub = self.world((cap.a + cap.b) * 0.5);
+        let axle = self.orientation.rotate(Vec3::Y);
+        (axle * self.wheel_spin[i]).cross(p - hub)
     }
 
     fn world(&self, p: Vec3) -> Vec3 {
@@ -165,6 +236,54 @@ pub struct ContactParams {
     /// The spring's share while the overlap shrinks (crumpled bodywork
     /// does not spring back).
     pub unload: f64,
+    /// A wheel's own stiffness, tyre and suspension in series [N/m]: in
+    /// series with what it meets (APE-179).
+    pub wheel_stiffness: f64,
+    /// A wheel's spring's share while it unloads: rubber and steel spring
+    /// back, so wheels that touch bounce apart rather than stay pressed
+    /// together.
+    pub wheel_unload: f64,
+}
+
+/// How far a wheel gives, tyre and suspension, before its rim and
+/// wishbones meet what it hit [m] (APE-181). Past it the wheel is as hard
+/// as bodywork and crumples like it: an AV-21's wheel used to squash
+/// 0.23 m into another's in a 10 m/s side hit, its axis past the other's,
+/// and the pair then held the cars into each other.
+const WHEEL_TRAVEL: f64 = 0.05;
+
+/// One side of a contact: how much it gives per newton [m/N] and the
+/// share of its spring it gives back, as far as `travel` [m].
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    compliance: f64,
+    unload: f64,
+    travel: f64,
+}
+
+impl Side {
+    /// A capsule of a car: a wheel springs, the body crumples. `body` is
+    /// the body's own stiffness against this contact [N/m].
+    fn of(part: Part, body: f64, params: &ContactParams) -> Self {
+        match part {
+            Part::Wheel(_) => Side { compliance: 1.0 / params.wheel_stiffness, unload: params.wheel_unload, travel: WHEEL_TRAVEL },
+            _ => Side { compliance: 1.0 / body, unload: params.unload, travel: 0.0 },
+        }
+    }
+
+    /// The spring force of sides `a` and `b` overlapping by `depth`,
+    /// closing at `closing` [N]: the two in series, each giving back its
+    /// share by how much of the overlap it takes, as far as their travel;
+    /// past it `hard` [N/m] more, crumpling (`unload`).
+    fn spring(a: Side, b: Side, hard: f64, unload: f64, depth: f64, closing: f64) -> f64 {
+        let c = a.compliance + b.compliance;
+        let (k, soft) = (1.0 / c, (a.compliance * a.unload + b.compliance * b.unload) / c);
+        let travel = a.travel + b.travel;
+        if travel <= 0.0 {
+            return k * depth * loading(closing, soft);
+        }
+        k * depth.min(travel) * loading(closing, soft) + hard * (depth - travel).max(0.0) * loading(closing, unload)
+    }
 }
 
 /// The damper comes in over the first 2 cm of overlap (as Hunt and
@@ -182,9 +301,11 @@ fn loading(closing: f64, unload: f64) -> f64 {
 
 impl Default for ContactParams {
     /// Stiff enough that two cars closing at 20 m/s overlap by ~0.15 m;
-    /// with the unloading, little comes back.
+    /// with the unloading, little comes back. Wheels a quarter as stiff
+    /// as a body capsule, giving back 40 % (two wheels touching side by
+    /// side part at about a third of their closing speed).
     fn default() -> Self {
-        Self { stiffness: 4.0e6, damping: 4.0e3, friction: 0.5, slip_speed: 0.3, max_force: 1.0e6, unload: 0.05 }
+        Self { stiffness: 4.0e6, damping: 4.0e3, friction: 0.5, slip_speed: 0.3, max_force: 1.0e6, unload: 0.05, wheel_stiffness: 2.0e6, wheel_unload: 0.4 }
     }
 }
 
@@ -275,6 +396,7 @@ fn pair_forces_ordered(shape_a: &ContactShape, a: &BodyState, shape_b: &ContactS
     if (a.position - b.position).length() > shape_a.reach + shape_b.reach {
         return;
     }
+    let from = out.len();
     for ca in &shape_a.capsules {
         let (pa, qa) = (a.world(ca.a), a.world(ca.b));
         for cb in &shape_b.capsules {
@@ -291,8 +413,12 @@ fn pair_forces_ordered(shape_a: &ContactShape, a: &BodyState, shape_b: &ContactS
             let point = xb + normal * (cb.r - 0.5 * depth);
             let rel = a.velocity_at(point) - b.velocity_at(point);
             let closing = -rel.dot(normal);
-            let push = (params.stiffness * depth * loading(closing, params.unload) + params.damping * closing * damping_in(depth)).max(0.0);
-            let slide = rel - normal * rel.dot(normal);
+            // Each body capsule takes half a body pair's overlap.
+            let side = |part| Side::of(part, 2.0 * params.stiffness, params);
+            let spring = Side::spring(side(ca.part), side(cb.part), params.stiffness, params.unload, depth, closing);
+            let push = (spring + params.damping * closing * damping_in(depth)).max(0.0);
+            let slip = rel + a.spin_velocity(ca, point) - b.spin_velocity(cb, point);
+            let slide = slip - normal * slip.dot(normal);
             let speed = slide.length();
             let friction = if speed > 1e-9 { slide * (-params.friction * push * (speed / params.slip_speed).min(1.0) / speed) } else { Vec3::ZERO };
             let mut force = normal * push + friction;
@@ -300,9 +426,25 @@ fn pair_forces_ordered(shape_a: &ContactShape, a: &BodyState, shape_b: &ContactS
             if size > params.max_force {
                 force = force * (params.max_force / size);
             }
-            out.push(Contact { point, normal, depth, force_on_a: force, part_a: ca.part, part_b: cb.part, closing_speed: closing });
+            keep_deepest(out, from, Contact { point, normal, depth, force_on_a: force, part_a: ca.part, part_b: cb.part, closing_speed: closing });
         }
     }
+}
+
+/// Add `c` to the contacts `out[from..]`, but a wheel's disc pushes as one
+/// (its four capsules overlap each other): of its touches on the same part,
+/// only the deepest counts.
+fn keep_deepest(out: &mut Vec<Contact>, from: usize, c: Contact) {
+    let wheel = |p: Part| matches!(p, Part::Wheel(_));
+    if (wheel(c.part_a) || wheel(c.part_b))
+        && let Some(k) = out[from..].iter_mut().find(|k| k.part_a == c.part_a && k.part_b == c.part_b)
+    {
+        if c.depth > k.depth {
+            *k = c;
+        }
+        return;
+    }
+    out.push(c);
 }
 
 /// A barrier slab: along `a`-`b` seen from above (world x, y [m]), from
@@ -318,6 +460,11 @@ pub struct Wall {
     pub stiffness: f64,
     pub damping: f64,
     pub friction: f64,
+    /// The spring's share while the overlap shrinks (APE-191): against
+    /// concrete it is all the car's crush, which stays crushed (as
+    /// [`ContactParams::unload`]); a rail flexes, tyres and a fence give,
+    /// and they spring back, so a car is not held in them.
+    pub unload: f64,
 }
 
 /// Closest point to `p` on segment `a`-`b` in 2D, and its parameter.
@@ -328,49 +475,89 @@ fn closest_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> ([f64; 2], f64) {
     ([a[0] + dx * t, a[1] + dy * t], t)
 }
 
+/// Where the capsule axis `p`-`q` comes nearest wall `w` seen from above,
+/// for a car whose CG is at `cg` (APE-178): (distance, point on the axis,
+/// point on the wall's centre line, normal out of the wall).
+///
+/// Beside the wall (the part of the axis whose foot falls on the wall's
+/// segment) the distance is signed, positive on the CG's side of the
+/// wall's line, and the normal is the line's towards the CG; so a capsule
+/// pushed past the centre line in a hard hit is pushed back out the way
+/// it came, harder the further it went, never on through. Beyond the
+/// wall's ends the distance is to the end and the normal points away
+/// from it (the slab's round end caps, so a polyline's joints are smooth).
+fn nearest_on_wall(p: Vec3, q: Vec3, w: &Wall, cg: Vec3) -> (f64, Vec3, [f64; 2], Vec3) {
+    let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
+    let len = dx.hypot(dy);
+    let rel = |v: Vec3| (v.x - w.a[0], v.y - w.a[1]);
+    // The wall's direction and its normal on the CG's side.
+    let u = if len > 1e-9 { (dx / len, dy / len) } else { (1.0, 0.0) };
+    let (cx, cy) = rel(cg);
+    let side = if cx * -u.1 + cy * u.0 < 0.0 { -1.0 } else { 1.0 };
+    let n = (-u.1 * side, u.0 * side);
+    let along = |v: Vec3| rel(v).0 * u.0 + rel(v).1 * u.1;
+    let across = |v: Vec3| rel(v).0 * n.0 + rel(v).1 * n.1;
+    let foot = |t: f64| [w.a[0] + u.0 * t, w.a[1] + u.1 * t];
+    let (sp, sq) = (along(p), along(q));
+    // The axis at along-wall position `t` (a capsule square to the wall has
+    // one position: either end).
+    let on_axis = |t: f64| if (sq - sp).abs() > 1e-12 { p + (q - p) * ((t - sp) / (sq - sp)).clamp(0.0, 1.0) } else { p };
+    let mut best: Option<(f64, Vec3, [f64; 2], Vec3)> = None;
+    let mut consider = |c: (f64, Vec3, [f64; 2], Vec3)| {
+        if best.is_none_or(|b| c.0 < b.0) {
+            best = Some(c);
+        }
+    };
+    // Beside the wall: across is linear along the axis, so its least is at
+    // an end of the part beside it.
+    let (lo, hi) = (sp.min(sq).max(0.0), sp.max(sq).min(len));
+    if lo <= hi && len > 1e-9 {
+        let ends = if (sq - sp).abs() > 1e-12 { [on_axis(lo), on_axis(hi)] } else { [p, q] };
+        for x in ends {
+            consider((across(x), x, foot(along(x).clamp(0.0, len)), Vec3::new(n.0, n.1, 0.0)));
+        }
+    }
+    // Beyond each end: the nearest point of the axis's part out there.
+    for (end, beyond) in [(w.a, sp.min(sq) < 0.0), (w.b, sp.max(sq) > len || len <= 1e-9)] {
+        if !beyond {
+            continue;
+        }
+        let t = closest_2d(end, [p.x, p.y], [q.x, q.y]).1;
+        let x = p + (q - p) * t;
+        let radial = Vec3::new(x.x - end[0], x.y - end[1], 0.0);
+        let dist = radial.length();
+        consider((dist, x, end, radial.try_normalize().unwrap_or(Vec3::new(n.0, n.1, 0.0))));
+    }
+    best.unwrap_or((f64::INFINITY, p, w.a, Vec3::new(n.0, n.1, 0.0)))
+}
+
 /// The car's capsules against `walls`, appended to `out` as contacts on
 /// it (`part_b` means nothing for a wall). `params` caps the force.
 pub fn wall_forces(shape: &ContactShape, car: &BodyState, walls: &[&Wall], params: &ContactParams, out: &mut Vec<Contact>) {
-    for c in &shape.capsules {
-        let (p, q) = (car.world(c.a), car.world(c.b));
-        for w in walls {
+    for w in walls {
+        // Each wheel's deepest touch on this wall.
+        let from = out.len();
+        for c in &shape.capsules {
+            let (p, q) = (car.world(c.a), car.world(c.b));
             // The capsule's height range against the slab's.
             if p.z.min(q.z) - c.r > w.top || p.z.max(q.z) + c.r < w.bottom {
                 continue;
             }
-            // Seen from above: the closest pair between the capsule's axis
-            // and the wall's segment, from each one's ends to the other
-            // (exact unless they cross, when the depth is the most anyway).
-            let mut best: Option<(f64, Vec3, [f64; 2])> = None;
-            let mut consider = |cap: Vec3, wall: [f64; 2]| {
-                let d = (cap.x - wall[0]).hypot(cap.y - wall[1]);
-                if best.is_none_or(|b| d < b.0) {
-                    best = Some((d, cap, wall));
-                }
-            };
-            for cap in [p, q] {
-                consider(cap, closest_2d([cap.x, cap.y], w.a, w.b).0);
-            }
-            for end in [w.a, w.b] {
-                let t = closest_2d(end, [p.x, p.y], [q.x, q.y]).1;
-                consider(p + (q - p) * t, end);
-            }
-            let Some((dist, at, wall)) = best else { continue };
+            let (dist, at, wall, normal) = nearest_on_wall(p, q, w, car.position);
             let depth = c.r + w.half_thickness - dist;
             if depth <= 0.0 {
                 continue;
             }
-            let normal = Vec3::new(at.x - wall[0], at.y - wall[1], 0.0).try_normalize().unwrap_or_else(|| {
-                // On the wall's line: out on the car's side of it.
-                let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
-                let side = (car.position.x - w.a[0]) * -dy + (car.position.y - w.a[1]) * dx;
-                Vec3::new(-dy, dx, 0.0).try_normalize().unwrap_or(Vec3::X) * if side < 0.0 { -1.0 } else { 1.0 }
-            });
             let point = Vec3::new(wall[0], wall[1], at.z) + normal * w.half_thickness;
             let rel = car.velocity_at(point);
             let closing = -rel.dot(normal);
-            let push = (w.stiffness * depth * loading(closing, params.unload) + w.damping * closing * damping_in(depth)).max(0.0);
-            let slide = rel - normal * rel.dot(normal);
+            // The wall's numbers are its own and the bodywork's crush
+            // together; a wheel adds its spring in series.
+            let wall = Side { compliance: 1.0 / w.stiffness, unload: w.unload, travel: 0.0 };
+            let spring = Side::spring(wall, Side::of(c.part, f64::INFINITY, params), w.stiffness, w.unload, depth, closing);
+            let push = (spring + w.damping * closing * damping_in(depth)).max(0.0);
+            let slip = rel + car.spin_velocity(c, point);
+            let slide = slip - normal * slip.dot(normal);
             let speed = slide.length();
             let friction = if speed > 1e-9 { slide * (-w.friction * push * (speed / params.slip_speed).min(1.0) / speed) } else { Vec3::ZERO };
             let mut force = normal * push + friction;
@@ -378,7 +565,7 @@ pub fn wall_forces(shape: &ContactShape, car: &BodyState, walls: &[&Wall], param
             if size > params.max_force {
                 force = force * (params.max_force / size);
             }
-            out.push(Contact { point, normal, depth, force_on_a: force, part_a: c.part, part_b: Part::Tub, closing_speed: closing });
+            keep_deepest(out, from, Contact { point, normal, depth, force_on_a: force, part_a: c.part, part_b: Part::Tub, closing_speed: closing });
         }
     }
 }
@@ -558,11 +745,117 @@ mod tests {
     #[test]
     fn the_shape_covers_the_car() {
         let s = ContactShape::new(&def());
-        assert_eq!(s.capsules.len(), 9);
+        assert_eq!(s.capsules.len(), 25);
         assert!((1.8..2.6).contains(&s.reach), "reach {}", s.reach);
-        // Wheels stand outboard of the body.
-        let w = s.capsules.iter().find(|c| c.part == Part::Wheel(0)).unwrap();
+        // Wheels stand outboard of the body, capsule i wheel i.
+        for (i, c) in s.capsules[..4].iter().enumerate() {
+            assert_eq!(c.part, Part::Wheel(i));
+        }
+        let w = s.capsules[0];
         assert!(w.a.y > 0.6 && (w.b.x - w.a.x) > 0.25);
+        // Its arm runs at hub height from the body to the wheel's inner face.
+        let arm = s.capsules.iter().find(|c| c.part == Part::Arm(0)).unwrap();
+        assert!(arm.a.y < 0.2 && (arm.b.y - (w.a.y - w.r)).abs() < 1e-9 && arm.a.z == w.a.z);
+    }
+
+    /// Two cars' states: `a` at the origin heading +x, `b` at `b_at`,
+    /// both rolling at `speed` with their wheels turning to match.
+    fn rolling(b_at: Vec3, speed: f64) -> (BodyState, BodyState) {
+        let d = def();
+        let spin = |front: bool| speed / if front { d.front_tire.mf.unloaded_radius } else { d.rear_tire.mf.unloaded_radius };
+        let s = |p: Vec3| BodyState { position: p, velocity: Vec3::X * speed, wheel_spin: [spin(true), spin(true), spin(false), spin(false)], ..BodyState::default() };
+        (s(Vec3::ZERO), s(b_at))
+    }
+
+    /// The front of one car's front left tread just into the back of the
+    /// other's right rear, both at 30 m/s, the one behind drifting across
+    /// at 0.5 m/s: the treads slide past each other at twice the road
+    /// speed, so the friction lifts the wheel behind and presses the one
+    /// ahead down, and hardly holds the drift (APE-179: a car's wheel on
+    /// another's used to lock them together across).
+    #[test]
+    fn touching_treads_slide_with_the_spin() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        let (fl, rr) = (shape.capsules[0], shape.capsules[3]);
+        // B's rear right wheel just ahead of A's front left, in line.
+        let gap = fl.b.x + fl.r - (rr.a.x - rr.r);
+        let (mut a, b) = rolling(Vec3::new(gap - 0.01, fl.a.y - rr.a.y, 0.0), 30.0);
+        a.velocity.y = 0.5;
+        let mut on = Vec::new();
+        pair_forces(&shape, &a, &shape, &b, &params, &mut on);
+        assert_eq!(on.len(), 1, "{on:?}");
+        let c = on[0];
+        assert!((c.part_a, c.part_b) == (Part::Wheel(0), Part::Wheel(3)));
+        let push = c.force_on_a.dot(c.normal);
+        let friction = c.force_on_a - c.normal * push;
+        assert!(friction.z > 0.9 * params.friction * push, "lifted: {friction:?} at {push:.0} N");
+        assert!(friction.y.abs() < 0.05 * params.friction * push, "drift held by {:.0} N of {push:.0}", friction.y);
+    }
+
+    /// Side by side, one car's wheels drifting into the other's at 2 m/s
+    /// across: the wheels spring back, so the cars part at a third of
+    /// that or more (they used to part at a seventh and stay touching
+    /// close, as if glued; APE-179), soon, and upright.
+    #[test]
+    fn touching_wheels_bounce_apart() {
+        let shape = ContactShape::new(&def());
+        let (fl, fr) = (shape.capsules[0], shape.capsules[1]);
+        let mut a = car(0.0, 0.0, 0.0, 30.0);
+        a.velocity.y = 2.0;
+        let mut cars = [a, car(0.0, fl.a.y - fr.a.y + fl.r + fr.r + 0.02, 0.0, 30.0)];
+        let (_, touching, first) = run(&mut cars, 1.0, 0.0);
+        assert!(first.iter().all(|c| matches!((c.part_a, c.part_b), (Part::Wheel(0), Part::Wheel(1)) | (Part::Wheel(2), Part::Wheel(3)))), "{first:?}");
+        assert!((5..80).contains(&touching), "touched {touching} ms");
+        let parting = cars[1].velocity.y - cars[0].velocity.y;
+        assert!(parting > 0.6, "part at {parting:.2} m/s");
+        assert!(cars.iter().all(upright));
+    }
+
+    /// A wheel 20 cm up (riding over something) with the bottom of its
+    /// tire 3 cm into the side of another car's sidepod: the disc touches
+    /// and pushes it out sideways, as one contact (APE-181: the wheel's
+    /// shape was a bar at hub height, and the tire's lower part went into
+    /// the sidepod untouched). Lifted 40 cm, clear over it, nothing.
+    #[test]
+    fn a_tires_lower_part_meets_a_sidepod() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        let (fr, pod) = (shape.capsules[1], shape.capsules.iter().find(|c| c.part == Part::Sidepod(1)).unwrap());
+        // A's front right wheel's inner face 3 cm inside B's left sidepod's
+        // outer face, over its middle.
+        let y = pod.a.y + pod.r - 0.03 + fr.r - fr.a.y;
+        let x = (pod.a.x + pod.b.x) * 0.5 - (fr.a.x + fr.b.x) * 0.5;
+        let b = BodyState::default();
+        let touches = |lift: f64| {
+            let a = BodyState { position: Vec3::new(x, y, lift), ..BodyState::default() };
+            let mut on = Vec::new();
+            pair_forces(&shape, &a, &shape, &b, &params, &mut on);
+            on
+        };
+        let on = touches(0.20);
+        let hits: Vec<_> = on.iter().filter(|c| (c.part_a, c.part_b) == (Part::Wheel(1), Part::Sidepod(1))).collect();
+        assert_eq!(hits.len(), 1, "{on:?}");
+        assert!(hits[0].normal.y > 0.5 && hits[0].force_on_a.y > 0.0, "{:?}", hits[0]);
+        assert!(touches(0.40).is_empty(), "clear above the sidepod");
+    }
+
+    /// A wheel pushed in beside another car's rear wheel, between it and
+    /// the gearbox, meets that wheel's suspension and is pushed back out
+    /// of the gap the way it came, not held in it.
+    #[test]
+    fn a_wheel_cannot_lodge_inside_another() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        let (fl, rr) = (shape.capsules[0], shape.capsules[3]);
+        // A's front left wheel 0.2 m inboard of B's right rear, its centre
+        // 0.1 m behind the axle line.
+        let at = Vec3::new((fl.a.x + fl.b.x) * 0.5 - (rr.a.x + rr.b.x) * 0.5 + 0.1, fl.a.y - rr.a.y - 0.2, 0.0);
+        let (a, b) = rolling(at, 30.0);
+        let mut on = Vec::new();
+        pair_forces(&shape, &a, &shape, &b, &params, &mut on);
+        let arm = on.iter().find(|c| c.part_a == Part::Wheel(0) && c.part_b == Part::Arm(3));
+        assert!(arm.is_some_and(|c| c.force_on_a.x < 0.0), "{on:?}");
     }
 
     /// Head on at 10 m/s each: they meet nose first, stop and part slowly
@@ -662,8 +955,8 @@ mod tests {
 
     /// A wall across x = `x`, `half` thick, as hard as `k` and damped by
     /// `c` [N/m, N s/m].
-    fn wall_across(x: f64, half: f64, k: f64, c: f64) -> WallMap {
-        WallMap::new(vec![Wall { a: [x, -20.0], b: [x, 20.0], bottom: -1.0, top: 1.0, half_thickness: half, stiffness: k, damping: c, friction: 0.4 }])
+    fn wall_across(x: f64, half: f64, k: f64, c: f64, unload: f64) -> WallMap {
+        WallMap::new(vec![Wall { a: [x, -20.0], b: [x, 20.0], bottom: -1.0, top: 1.0, half_thickness: half, stiffness: k, damping: c, friction: 0.4, unload }])
     }
 
     /// One car into `walls` for `seconds`: the deepest overlap and the
@@ -692,7 +985,7 @@ mod tests {
     #[test]
     fn head_on_into_a_concrete_wall() {
         let mut c = car(0.0, 0.0, 0.0, 20.0);
-        let walls = wall_across(6.0, 0.15, 1.5e6, 5.0e3);
+        let walls = wall_across(6.0, 0.15, 1.5e6, 5.0e3, 0.05);
         let (deepest, hardest) = into_walls(&mut c, &walls, 1.0, 0.0);
         assert!(c.velocity.x < 0.5 && c.velocity.x > -4.0, "came back at {:.2} m/s", c.velocity.x);
         assert!(deepest < 0.45, "overlap {deepest:.3} m");
@@ -706,8 +999,8 @@ mod tests {
     fn a_tyre_wall_is_softer_than_concrete() {
         let mut a = car(0.0, 0.0, 0.0, 20.0);
         let mut b = a.clone();
-        let (d_concrete, g_concrete) = into_walls(&mut a, &wall_across(6.0, 0.15, 1.5e6, 5.0e3), 1.0, 0.0);
-        let (d_tyres, g_tyres) = into_walls(&mut b, &wall_across(6.0, 0.6, 2.0e5, 3.0e3), 1.5, 0.0);
+        let (d_concrete, g_concrete) = into_walls(&mut a, &wall_across(6.0, 0.15, 1.5e6, 5.0e3, 0.05), 1.0, 0.0);
+        let (d_tyres, g_tyres) = into_walls(&mut b, &wall_across(6.0, 0.6, 2.0e5, 3.0e3, 0.25), 1.5, 0.0);
         assert!(d_tyres > 1.6 * d_concrete, "tyres {d_tyres:.2} m vs concrete {d_concrete:.2} m");
         assert!(g_tyres < 0.6 * g_concrete, "tyres {:.0} g vs concrete {:.0} g", g_tyres / 9.81, g_concrete / 9.81);
         assert!(b.velocity.x.abs() < 4.0 && upright(&b));
@@ -720,7 +1013,7 @@ mod tests {
         let yaw = 10f64.to_radians();
         let mut c = car(0.0, 0.0, yaw, 30.0);
         let free = alone(c.clone(), 1.5);
-        let walls = WallMap::new(vec![Wall { a: [-50.0, 3.0], b: [200.0, 3.0], bottom: -1.0, top: 0.5, half_thickness: 0.15, stiffness: 1.0e6, damping: 4.0e3, friction: 0.4 }]);
+        let walls = WallMap::new(vec![Wall { a: [-50.0, 3.0], b: [200.0, 3.0], bottom: -1.0, top: 0.5, half_thickness: 0.15, stiffness: 1.0e6, damping: 4.0e3, friction: 0.4, unload: 0.15 }]);
         let (deepest, _) = into_walls(&mut c, &walls, 1.5, 0.0);
         assert!(deepest > 0.0, "never reached the rail");
         assert!(c.position.y < 3.0, "went through: y {:.2}", c.position.y);
@@ -728,6 +1021,77 @@ mod tests {
         let lost = free.velocity.length() - c.velocity.length();
         assert!(lost < 10.0, "lost {lost:.1} m/s more than rolling free");
         assert!(upright(&c));
+    }
+
+    /// A capsule already past a wall's centre line, on the far side from
+    /// the car's CG, is pushed back towards the CG, harder the further it
+    /// went (APE-178: it used to be pulled on through, and the car hung
+    /// in the barrier); so is one whose axis crosses the wall.
+    #[test]
+    fn a_wall_pushes_back_the_way_the_car_came() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        let fence = |a: [f64; 2], b: [f64; 2]| Wall { a, b, bottom: -1.0, top: 1.0, half_thickness: 0.05, stiffness: 1.5e5, damping: 5.0e3, friction: 0.5, unload: 0.2 };
+        let at = BodyState { position: Vec3::ZERO, ..BodyState::default() };
+        let (fl, nose) = (shape.capsules[0], shape.capsules.iter().rfind(|c| c.part == Part::Nose).unwrap());
+        // Along x, its left wheels' axes 5 and 10 cm past the line.
+        for past in [0.05, 0.10] {
+            let mut on = Vec::new();
+            wall_forces(&shape, &at, &[&fence([-10.0, fl.a.y - past], [10.0, fl.a.y - past])], &params, &mut on);
+            let wheels: Vec<_> = on.iter().filter(|c| matches!(c.part_a, Part::Wheel(0 | 2))).collect();
+            assert_eq!(wheels.len(), 2, "{on:?}");
+            for c in wheels {
+                assert!(c.normal.y < -0.99 && c.force_on_a.y < 0.0, "{c:?}");
+                assert!((c.depth - (fl.r + 0.05 + past)).abs() < 0.03, "{c:?}");
+            }
+        }
+        // Across x, through the nose's tip.
+        let x = nose.b.x - 0.05;
+        let mut on = Vec::new();
+        wall_forces(&shape, &at, &[&fence([x, -10.0], [x, 10.0])], &params, &mut on);
+        let tip = on.iter().find(|c| c.part_a == Part::Nose).unwrap();
+        assert!(tip.normal.x < -0.99, "{tip:?}");
+    }
+
+    /// Hard hits into a guard rail and a catch fence, nose first and
+    /// sliding sideways, at 25 and 40 m/s: however deep the hit goes, the
+    /// car ends on its own side, at rest or coming off, nothing of it past
+    /// the barrier's centre line, and at most a wheel squashed against it
+    /// (under 10 cm), pushed out. APE-178: parts of it used to end 0.5 m through
+    /// the barrier, pulled in, the car hooked there, and at 40 m/s it went
+    /// through a fence. APE-191: with the barrier unloading at 5 % the car
+    /// sat 0.2-0.3 m in a rail or fence for seconds, held by its own
+    /// tires' grip.
+    #[test]
+    fn hard_hits_leave_no_part_of_the_car_through_a_barrier() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        for (half, k, c, mu, unload) in [(0.15, 1.0e6, 4.0e3, 0.35, 0.15), (0.05, 1.5e5, 5.0e3, 0.5, 0.2)] {
+            let walls = WallMap::new(vec![Wall { a: [-100.0, 4.0], b: [100.0, 4.0], bottom: -1.0, top: 1.0, half_thickness: half, stiffness: k, damping: c, friction: mu, unload }]);
+            for heading in [0.0f64, 90.0] {
+                for speed in [25.0, 40.0] {
+                    // Travelling +y into the wall along y = 4, heading
+                    // `heading` from +y.
+                    let mut car = car(0.0, 0.0, (90.0 - heading).to_radians(), 0.0);
+                    car.velocity = Vec3::new(0.0, speed, 0.0);
+                    let mut ids = Vec::new();
+                    for _ in 0..2000 {
+                        let mut on = Vec::new();
+                        walls.forces(&shape, &BodyState::of(&car), &params, &mut ids, &mut on);
+                        apply(&mut car, &shape, &on, 1e-3);
+                        car.step(&Controls::default(), 1e-3);
+                    }
+                    let furthest = shape.capsules.iter().flat_map(|k| [k.a, k.b]).map(|p| (car.position + car.orientation.rotate(p)).y).fold(f64::MIN, f64::max);
+                    let at = format!("half {half} at {heading} deg, {speed} m/s");
+                    assert!(furthest < 4.0, "{at}: a part {:.2} m through", furthest - 4.0);
+                    assert!(car.velocity.y < 0.05, "{at}: still going in at {:.2} m/s", car.velocity.y);
+                    let mut on = Vec::new();
+                    walls.forces(&shape, &BodyState::of(&car), &params, &mut ids, &mut on);
+                    assert!(on.iter().all(|c| c.depth < 0.1 && matches!(c.part_a, Part::Wheel(_))), "{at}: held in: {on:?}");
+                    assert!(on.iter().all(|c| c.normal.y < -0.99 && c.force_on_a.y <= 0.0), "{at}: a part pulled in: {on:?}");
+                }
+            }
+        }
     }
 
     /// With damage on, a front wheel run into a wall at 15 m/s comes
@@ -742,7 +1106,7 @@ mod tests {
             c.set_damage(damage);
             // A wall square across the left front wheel's path only.
             let fl = shape.capsules[0];
-            let walls = WallMap::new(vec![Wall { a: [5.0, fl.a.y - 0.15], b: [5.0, fl.a.y + 0.6], bottom: -1.0, top: 1.0, half_thickness: 0.15, stiffness: 1.5e6, damping: 5.0e3, friction: 0.3 }]);
+            let walls = WallMap::new(vec![Wall { a: [5.0, fl.a.y - 0.15], b: [5.0, fl.a.y + 0.6], bottom: -1.0, top: 1.0, half_thickness: 0.15, stiffness: 1.5e6, damping: 5.0e3, friction: 0.3, unload: 0.05 }]);
             let mut ids = Vec::new();
             for _ in 0..800 {
                 let mut on = Vec::new();

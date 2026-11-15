@@ -5,33 +5,47 @@
 //! `apex_vehicle::contact::Wall`s, one per segment of its polyline, as
 //! thick, tall, hard and damped as what it is made of.
 //!
-//! Stiffness is per metre of overlap for one capsule against the slab; the
-//! car's body crumples on the way in and gives little back (the contact
-//! unloads at 5 %), so these set how far a hit goes in and how hard it
-//! peaks: into concrete at 20 m/s, ~0.3 m and ~100 g; into tyres, about
-//! twice as deep at two-thirds of the peak (`contact.rs`' tests).
+//! Stiffness is per metre of overlap for one capsule against the slab, so
+//! these set how far a hit goes in and how hard it peaks: into concrete
+//! at 20 m/s, ~0.3 m and ~100 g; into tyres, about twice as deep at
+//! two-thirds of the peak (`contact.rs`' tests). Against concrete the
+//! overlap is the car crumpling and little comes back (it unloads at
+//! 5 %); a rail, tyres and a fence give themselves and spring back more
+//! (APE-191).
 
 use apex_track::scenery::BarrierKind;
 use apex_track::{Scenery, Track};
 use apex_vehicle::contact::{Wall, WallMap};
 use std::path::Path;
 
-/// (half thickness [m], stiffness [N/m], damping [N s/m], friction).
-fn answer(kind: BarrierKind) -> (f64, f64, f64, f64) {
+/// (half thickness [m], stiffness [N/m], damping [N s/m], friction,
+/// unload): concrete's give is the car's crush and stays crushed; a rail,
+/// tyres and a fence give themselves and spring back (APE-191).
+fn answer(kind: BarrierKind) -> (f64, f64, f64, f64, f64) {
     match kind {
-        BarrierKind::GuardRail => (0.15, 1.0e6, 4.0e3, 0.35),
-        BarrierKind::TyreWall => (0.6, 2.0e5, 3.0e3, 0.6),
-        BarrierKind::Wall => (0.15, 1.5e6, 5.0e3, 0.3),
-        BarrierKind::PitWall => (0.2, 1.5e6, 5.0e3, 0.3),
-        BarrierKind::CatchFence | BarrierKind::Fence => (0.05, 1.5e5, 5.0e3, 0.5),
+        BarrierKind::GuardRail => (0.15, 1.0e6, 4.0e3, 0.35, RAIL_UNLOAD),
+        BarrierKind::TyreWall => (0.6, 2.0e5, 3.0e3, 0.6, TYRES_UNLOAD),
+        BarrierKind::Wall => (0.15, 1.5e6, 5.0e3, 0.3, CONCRETE_UNLOAD),
+        BarrierKind::PitWall => (0.2, 1.5e6, 5.0e3, 0.3, CONCRETE_UNLOAD),
+        BarrierKind::CatchFence | BarrierKind::Fence => (0.05, 1.5e5, 5.0e3, 0.5, FENCE_UNLOAD),
     }
 }
+
+/// Concrete: the car's crush, as car against car. A rail, tyres and a
+/// fence give back enough that a car is off them in 0.1-0.4 s, coming
+/// back at 0.03-0.22 of its speed (`contact.rs` scratch sweep, APE-191;
+/// the car used to sit in them up to 3 s); a rail less than its share,
+/// as a hard hit bends it for good.
+const CONCRETE_UNLOAD: f64 = 0.05;
+const RAIL_UNLOAD: f64 = 0.15;
+const TYRES_UNLOAD: f64 = 0.25;
+const FENCE_UNLOAD: f64 = 0.2;
 
 /// The walls of `scenery`'s barriers.
 pub fn of_scenery(scenery: &Scenery) -> WallMap {
     let mut walls = Vec::new();
     for b in &scenery.barriers {
-        let (half_thickness, stiffness, damping, friction) = answer(b.kind);
+        let (half_thickness, stiffness, damping, friction, unload) = answer(b.kind);
         for w in b.points.windows(2) {
             let (p, q) = (w[0], w[1]);
             walls.push(Wall {
@@ -45,6 +59,7 @@ pub fn of_scenery(scenery: &Scenery) -> WallMap {
                 stiffness,
                 damping,
                 friction,
+                unload,
             });
         }
     }
