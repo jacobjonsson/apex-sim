@@ -237,6 +237,90 @@ impl Raster {
         let (d, e) = (self.at(c, r1)?, self.at(c1, r1)?);
         Some((a * (1.0 - u) + b * u) * (1.0 - v) + (d * (1.0 - u) + e * u) * v)
     }
+
+    /// The raster as a GeoTIFF that `read` reads back: little-endian, one
+    /// uncompressed strip of 32-bit floats, a tie point and pixel scale,
+    /// PixelIsArea, the EPSG code (if any) and the no-data value (if any).
+    /// For terrain assembled from point samples (the Wallonia profiles).
+    pub fn write(&self) -> Vec<u8> {
+        // Out-of-line values first, then the pixels, then the IFD.
+        let mut out: Vec<u8> = b"II".to_vec();
+        out.extend(42u16.to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // IFD offset, patched below
+        let scale_at = out.len() as u32;
+        for v in [self.pixel.0, self.pixel.1, 0.0] {
+            out.extend(v.to_le_bytes());
+        }
+        let tie_at = out.len() as u32;
+        for v in [0.0, 0.0, 0.0, self.origin.0, self.origin.1, 0.0] {
+            out.extend(v.to_le_bytes());
+        }
+        // GeoKeys: version 1.1.0; projected model, PixelIsArea, the CRS.
+        let mut keys: Vec<u16> = vec![1, 1, 0, 0, 1024, 0, 1, 1, 1025, 0, 1, 1];
+        if let Some(e) = self.epsg {
+            keys.extend([3072, 0, 1, e as u16]);
+        }
+        keys[3] = (keys.len() / 4 - 1) as u16;
+        let keys_at = out.len() as u32;
+        for k in &keys {
+            out.extend(k.to_le_bytes());
+        }
+        let nodata = self.nodata.map(|v| format!("{v}\0"));
+        let nodata_at = out.len() as u32;
+        if let Some(t) = &nodata {
+            out.extend(t.as_bytes());
+        }
+        if out.len() % 2 == 1 {
+            out.push(0); // word-align the pixels
+        }
+        let data_at = out.len() as u32;
+        for v in &self.data {
+            out.extend(v.to_le_bytes());
+        }
+        let ifd_at = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd_at.to_le_bytes());
+        let short = |v: u16| {
+            let mut b = [0u8; 4];
+            b[..2].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        let long = |v: u32| v.to_le_bytes();
+        let (cols, rows) = (self.cols as u32, self.rows as u32);
+        let mut entries: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (TAG_WIDTH, 4, 1, long(cols)),
+            (TAG_HEIGHT, 4, 1, long(rows)),
+            (TAG_BITS, 3, 1, short(32)),
+            (TAG_COMPRESSION, 3, 1, short(1)),
+            (262, 3, 1, short(1)), // photometric: black is zero
+            (TAG_STRIP_OFFSETS, 4, 1, long(data_at)),
+            (TAG_SAMPLES, 3, 1, short(1)),
+            (TAG_ROWS_PER_STRIP, 4, 1, long(rows)),
+            (TAG_STRIP_BYTES, 4, 1, long(4 * cols * rows)),
+            (TAG_SAMPLE_FORMAT, 3, 1, short(3)),
+            (TAG_PIXEL_SCALE, 12, 3, long(scale_at)),
+            (TAG_TIEPOINT, 12, 6, long(tie_at)),
+            (TAG_GEOKEYS, 3, keys.len() as u32, long(keys_at)),
+        ];
+        if let Some(t) = &nodata {
+            let n = t.len() as u32;
+            let mut v = [0u8; 4];
+            if n <= 4 {
+                v[..t.len()].copy_from_slice(t.as_bytes());
+            } else {
+                v = long(nodata_at);
+            }
+            entries.push((TAG_NODATA, 2, n, v));
+        }
+        out.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in &entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value);
+        }
+        out.extend(0u32.to_le_bytes());
+        out
+    }
 }
 
 
@@ -493,5 +577,28 @@ mod tests {
         let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
         t[ifd + 2 + 12 * 3 + 8] = 8;
         assert!(Raster::read(&t).unwrap_err().contains("uncompressed or LZW"));
+    }
+
+    /// `write` round-trips through `read`: size, values, place, CRS and
+    /// no-data, with and without the optional parts.
+    #[test]
+    fn writes_what_it_reads() {
+        let r = Raster {
+            cols: 3,
+            rows: 2,
+            origin: (712_000.0, 5_590_000.0),
+            pixel: (2.0, 2.0),
+            data: vec![371.25, 371.5, -9999.0, 380.0, 381.0, 382.0],
+            nodata: Some(-9999.0),
+            epsg: Some(32631),
+        };
+        let back = Raster::read(&r.write()).unwrap();
+        assert_eq!((back.cols, back.rows, back.origin, back.pixel, back.epsg, back.nodata), (3, 2, r.origin, r.pixel, Some(32631), Some(-9999.0)));
+        assert_eq!(back.data, r.data);
+        assert_eq!(back.at(2, 0), None);
+        assert_eq!(back.sample(712_001.0, 5_589_999.0), Some(371.25));
+        let bare = Raster { nodata: None, epsg: None, ..r };
+        let back = Raster::read(&bare.write()).unwrap();
+        assert_eq!((back.epsg, back.nodata, back.data.len()), (None, None, 6));
     }
 }

@@ -56,19 +56,19 @@ pub enum TimeZone {
     /// The UK: GMT, and BST (one hour on) from 01:00 UTC on the last
     /// Sunday of March to 01:00 UTC on the last Sunday of October.
     EuropeLondon,
-    /// Italy (and the rest of central Europe): CET, one hour ahead of UTC,
-    /// and CEST (two) over the same EU summer time as the UK's.
-    EuropeRome,
+    /// Central Europe (Italy, Belgium): CET, one hour ahead of UTC, and
+    /// CEST (two) over the same EU summer time as the UK's.
+    CentralEurope,
 }
 
 impl TimeZone {
-    /// The IANA name (`Europe/London`, `Europe/Rome`, `UTC`).
+    /// The IANA name (`Europe/London`, `Europe/Rome`, `Europe/Brussels`, `UTC`).
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
             "UTC" | "Etc/UTC" => Ok(Self::Utc),
             "Europe/London" => Ok(Self::EuropeLondon),
-            "Europe/Rome" => Ok(Self::EuropeRome),
-            _ => Err(format!("time zone {name:?}: only Europe/London, Europe/Rome and UTC are known")),
+            "Europe/Rome" | "Europe/Brussels" => Ok(Self::CentralEurope),
+            _ => Err(format!("time zone {name:?}: only Europe/London, Europe/Rome, Europe/Brussels and UTC are known")),
         }
     }
 
@@ -77,7 +77,7 @@ impl TimeZone {
         let standard = match self {
             Self::Utc => return 0,
             Self::EuropeLondon => 0,
-            Self::EuropeRome => 1,
+            Self::CentralEurope => 1,
         };
         // EU summer time: from 01:00 UTC on the last Sunday of March to
         // 01:00 UTC on the last Sunday of October. In minutes since 1970,
@@ -193,10 +193,11 @@ mod tests {
         assert_eq!(TimeZone::Utc.offset_hours(&at("2026-06-20", "14:00")), 0);
         assert_eq!(TimeZone::from_name("Europe/London"), Ok(TimeZone::EuropeLondon));
         assert!(TimeZone::from_name("Europe/Stockholm").is_err());
-        // Italy: CET, CEST from 03:00 local on 29 March to 03:00 local
-        // (02:00 CET) on 25 October.
-        let it = TimeZone::EuropeRome;
+        // Italy and Belgium: CET, CEST from 03:00 local on 29 March to
+        // 03:00 local (02:00 CET) on 25 October.
+        let it = TimeZone::CentralEurope;
         assert_eq!(TimeZone::from_name("Europe/Rome"), Ok(it));
+        assert_eq!(TimeZone::from_name("Europe/Brussels"), Ok(it));
         assert_eq!(it.offset_hours(&at("2026-03-29", "01:30")), 1);
         assert_eq!(it.offset_hours(&at("2026-03-29", "04:00")), 2);
         assert_eq!(it.offset_hours(&at("2026-09-06", "15:00")), 2);
