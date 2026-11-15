@@ -255,6 +255,7 @@ impl Field {
         let (traffic, first) = self.contact.as_ref().map_or((&[][..], 0), |c| (c.traffic.as_slice(), c.first));
         for (i, r) in self.rivals.iter_mut().enumerate() {
             r.controls = r.pilot.controls_in_traffic(track, &mut r.car, &r.out, traffic, first + i, dt);
+            r.car.set_drag_share(crate::autopilot::drag_share(traffic, first + i, track.length()));
             r.out = r.car.step(&r.controls, dt);
             r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
         }
@@ -492,6 +493,87 @@ impl Stepper {
     }
 }
 
+/// Positions in a race (APE-33): every car's progress round the laps, the
+/// passes between them (two cars within 20 m swapping places), and whether
+/// each was clean (neither car touched anything within 1.5 s of it).
+#[derive(Debug, Default)]
+pub struct RaceWatch {
+    /// Per car (0 the car in focus, then the robots): distance covered
+    /// [m], where on the lap it was, its hint; when it touched [s].
+    progress: Vec<f64>,
+    last_s: Vec<f64>,
+    hints: Vec<Option<usize>>,
+    touched: Vec<Vec<f64>>,
+    /// (time [s], car, car) of each pass, the first now ahead.
+    passes: Vec<(f64, usize, usize)>,
+    started: bool,
+}
+
+/// Cars this close [m] swapping places is a pass (not a lapping glitch);
+/// a touch this near a pass in time [s] makes it unclean.
+const PASS_NEAR: f64 = 20.0;
+const CLEAN_WINDOW: f64 = 1.5;
+
+impl RaceWatch {
+    /// One step at time `t`: the car in focus (and whether it touched
+    /// anything), the field.
+    pub fn update(&mut self, track: &Track, t: f64, focus: &Car, focus_touched: bool, field: &Field) {
+        let n = 1 + field.len();
+        let len = track.length();
+        if !self.started {
+            self.progress = vec![0.0; n];
+            self.last_s = vec![f64::NAN; n];
+            self.hints = vec![None; n];
+            self.touched = vec![Vec::new(); n];
+        }
+        let before = self.progress.clone();
+        let cars = std::iter::once((focus, focus_touched)).chain(field.rivals.iter().map(|r| (&r.car, !r.contacts.is_empty())));
+        for (k, (car, touched)) in cars.enumerate() {
+            let loc = track.locate(car.position, self.hints[k]);
+            self.hints[k] = Some(loc.index);
+            if self.last_s[k].is_nan() {
+                // From the grid: behind the line, so the lap starts there.
+                self.progress[k] = loc.s - if loc.s > 0.5 * len { len } else { 0.0 };
+            } else {
+                let d = (loc.s - self.last_s[k] + 0.5 * len).rem_euclid(len) - 0.5 * len;
+                self.progress[k] += d;
+            }
+            self.last_s[k] = loc.s;
+            if touched {
+                self.touched[k].push(t);
+            }
+        }
+        if !self.started {
+            self.started = true;
+            return;
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let (was, now) = (before[i] - before[j], self.progress[i] - self.progress[j]);
+                if i != j && was < 0.0 && now >= 0.0 && now.abs() < PASS_NEAR {
+                    self.passes.push((t, i, j));
+                }
+            }
+        }
+    }
+
+    /// The passes, how many were clean, how many the robots tried and gave
+    /// up, and the order now.
+    pub fn summary(&self, field: &Field) -> String {
+        let near = |car: usize, t: f64| self.touched[car].iter().any(|&x| (x - t).abs() < CLEAN_WINDOW);
+        let clean = self.passes.iter().filter(|&&(t, i, j)| !near(i, t) && !near(j, t)).count();
+        let made_room: u32 = field.rivals.iter().map(|r| r.pilot.made_room).sum();
+        let mut order: Vec<usize> = (0..self.progress.len()).collect();
+        order.sort_by(|&a, &b| self.progress[b].total_cmp(&self.progress[a]));
+        let number = |k: usize| if k == 0 { "focus".to_string() } else { format!("#{}", field.rivals[k - 1].number) };
+        format!(
+            "passes: {} ({clean} clean: no touch within {CLEAN_WINDOW} s); the robots made room {made_room} times; order now: {}",
+            self.passes.len(),
+            order.iter().map(|&k| number(k)).collect::<Vec<_>>().join(" ")
+        )
+    }
+}
+
 /// What a field leaves when it stops: its timing and health (a line per
 /// thread), its digest (None if a thread was lost), its best valid lap.
 #[derive(Debug, Clone, Default)]
@@ -621,6 +703,56 @@ mod tests {
         let (a, b) = (track.locate(slow.car.position, None), track.locate(follower.car.position, None));
         let gap = (a.s - b.s).rem_euclid(track.length());
         assert!(gap < 40.0, "fell {gap:.0} m behind");
+    }
+
+    /// Overtaking (APE-33): a robot behind a slower one (1.0 g against
+    /// 1.1) presses it until it makes room, gets past cleanly within four
+    /// minutes and pulls away.
+    #[test]
+    fn a_faster_robot_passes_a_slower_one_cleanly() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let mut field = Field::new(&track, 3, 0, new_car, &pilot);
+        field.rivals[0].pilot = Autopilot::racing(&track, &def, 1.0);
+        let mut focus = new_car();
+        focus.place(0.0, 400.0, 0.0);
+        let mut contact = touching(&focus, &mut field, &def, &track, None);
+        let dt = 1e-3;
+        let mut passed_at = None;
+        let mut hints = [None, None];
+        let mut progress = [0.0f64; 2];
+        let mut last = [f64::NAN; 2];
+        for k in 0..240_000 {
+            contact.before_step(&mut focus);
+            focus.step(&Controls { brake: 1.0, ..Controls::default() }, dt);
+            contact.after_step(&focus);
+            field.step(&track, dt);
+            for i in 0..2 {
+                let loc = track.locate(field.rivals[i].car.position, hints[i]);
+                hints[i] = Some(loc.index);
+                let len = track.length();
+                if last[i].is_nan() {
+                    // From the grid, behind the line.
+                    progress[i] = loc.s - if loc.s > 0.5 * len { len } else { 0.0 };
+                } else {
+                    progress[i] += (loc.s - last[i] + 0.5 * len).rem_euclid(len) - 0.5 * len;
+                }
+                last[i] = loc.s;
+            }
+            if passed_at.is_none() && progress[1] > progress[0] + 1.0 && k > 1000 {
+                passed_at = Some(k as f64 * dt);
+            }
+        }
+        let (slow, fast) = (&field.rivals[0], &field.rivals[1]);
+        assert!(passed_at.is_some(), "never got past; the slow car made room {} times", slow.pilot.made_room);
+        assert_eq!((slow.touched, fast.touched), (0, 0), "touched");
+        assert!(progress[1] > progress[0] + 20.0, "pulled away: {:.0} m", progress[1] - progress[0]);
     }
 
     /// Stepped on its own thread, told the steps in uneven bursts, the

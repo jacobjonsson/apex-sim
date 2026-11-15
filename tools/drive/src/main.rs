@@ -2457,6 +2457,7 @@ tools/drive/src/main.rs for all of them.";
         // touching it and each other.
         let mut field = venue.new_field(&pilot);
         let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
+        let mut race = field::RaceWatch::default();
         // Largest distance from the line the robot follows once the first
         // lap is done (lap 1 includes joining the line from the grid) [m].
         let mut worst_line: f64 = 0.0;
@@ -2521,6 +2522,9 @@ tools/drive/src/main.rs for all of them.";
                 println!("  track limits at s = {:.0} m: lap {} invalid", i.s, timer.laps.len() + 1);
             }
             field.step(track, dt);
+            if !field.is_empty() {
+                race.update(track, t, &car, contact.as_ref().is_some_and(|c| !c.contacts.is_empty()), &field);
+            }
             if let Some(lap) = ev.lap {
                 println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap.time), tires.take());
                 println!(
@@ -2559,6 +2563,7 @@ tools/drive/src/main.rs for all of them.";
         );
         if !field.is_empty() {
             print_field_laps(&field);
+            println!("{}", race.summary(&field));
         }
         print_contact(&contact);
         save_replay(tape, &car, (!field.is_empty()).then(|| field.digest()), record);

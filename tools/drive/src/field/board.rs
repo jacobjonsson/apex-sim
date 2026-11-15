@@ -183,6 +183,7 @@ impl FocusContact {
         {
             self.touch.on(0, &self.states, &mut self.contacts);
             Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
+            car.set_drag_share(crate::autopilot::drag_share(&self.traffic, 0, self.track.length()));
         }
         self.touch.walls(&BodyState::of(car), &mut self.ids, &mut self.contacts);
         self.touch.apply(car, &self.contacts);

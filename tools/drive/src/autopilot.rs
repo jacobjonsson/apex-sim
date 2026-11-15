@@ -32,6 +32,30 @@
 //!
 //! It does not overtake yet (APE-33): stuck behind a slower car, it follows.
 //!
+//! And to let a faster car by (APE-33):
+//!
+//! - **Make room**: a car sitting within [`PRESSURE_GAP`] behind it for
+//!   [`PRESSURE_TIME`] is at least as fast, so on the next straight (at
+//!   least [`ROOM_STRAIGHT`] before a braking zone) it moves a car's width
+//!   and [`ROOM`] off its line, to the side with the room, and lifts to
+//!   [`ROOM_LIFT`] of its speed. The car behind, out of its path now,
+//!   drives its own line past (the slipstream, [`drag_share`], helps). It
+//!   keeps the room (into the bend if need be, beside its line, lifting)
+//!   until that car is [`ROOM_CLEAR`] ahead or [`ROOM_TIME`] has passed,
+//!   then goes back to its line, and does not give way again for
+//!   [`ROOM_AGAIN`] (so
+//!   evenly matched cars do not swap for ever). Positions change with one
+//!   car off its line on a straight, never two cars fighting over the
+//!   same bit of track in a bend: attacking dives down the inside were
+//!   tried first and wrecked cars when the other car's line swept across
+//!   the bend (APE-33).
+//! - **Defend**: a car closing from behind in its path, not yet alongside
+//!   and not yet pressing long, makes it move towards the inside of the
+//!   next bend (at most [`DEFEND_SHIFT`]), on a straight, once per
+//!   [`DEFEND_EVERY`], back by the braking zone.
+//!
+//! The line moves across at most [`SHIFT_RATE`].
+//!
 //! Each robot in a field is its own driver (APE-34, [`Driver`]): its pace
 //! (a share of the field's), its consistency (how much its speed wanders
 //! from its plan, sector by sector and lap by lap), its aggression (the
@@ -162,6 +186,33 @@ impl Traffic {
     }
 }
 
+/// The slipstream (APE-33): a car up to [`TOW_REACH`] behind another, and
+/// within [`TOW_WIDTH`] across of it, meets less drag, down to
+/// 1 - [`TOW_MAX`] right behind it, fading linearly with the distance
+/// back and across (measured slipstreams behind open-wheelers take about
+/// a third of the drag a few car lengths back).
+pub const TOW_REACH: f64 = 40.0;
+pub const TOW_WIDTH: f64 = 1.2;
+pub const TOW_MAX: f64 = 0.35;
+
+/// The share of its drag car `me` of `traffic` meets (1: clean air).
+pub fn drag_share(traffic: &[Traffic], me: usize, length: f64) -> f64 {
+    let Some(mine) = traffic.get(me) else { return 1.0 };
+    let mut share: f64 = 1.0;
+    for (j, t) in traffic.iter().enumerate() {
+        if j == me {
+            continue;
+        }
+        let gap = (t.s - mine.s + 0.5 * length).rem_euclid(length) - 0.5 * length;
+        let across = (t.offset - mine.offset).abs();
+        if gap > CAR_LENGTH && gap < TOW_REACH && across < TOW_WIDTH {
+            let tow = TOW_MAX * (1.0 - (gap - CAR_LENGTH) / (TOW_REACH - CAR_LENGTH)) * (1.0 - across / TOW_WIDTH);
+            share = share.min(1.0 - tow);
+        }
+    }
+    share
+}
+
 /// Bumper to bumper and across, with a little room [m] (the FF1600's
 /// contact shape is 4.2 m long and 1.72 m wide over its wheels).
 const CAR_LENGTH: f64 = 4.3;
@@ -175,8 +226,55 @@ const FOLLOW_BRAKING: f64 = 0.85;
 const FOLLOW_CLOSE: f64 = 0.5;
 /// A car alongside is kept this far beyond a car's width across [m].
 const SIDE_ROOM: f64 = 0.5;
-/// The line moves across with this time constant [s].
+/// The line moves across with this time constant [s], and never faster
+/// than this [m/s] (a big step at speed would spin the car).
 const SHIFT_TIME: f64 = 0.5;
+const SHIFT_RATE: f64 = 3.0;
+/// Pressure: a car this close behind (centre to centre, [s] at its
+/// speed) for this long [s] gets room made for it.
+const PRESSURE_GAP: f64 = 1.0;
+const PRESSURE_TIME: f64 = 10.0;
+/// Making room: this far beyond a car's width off its line [m], at least
+/// this far from the next braking zone [m], lifting to this share of its
+/// speed; done when the other car is this far ahead (centre to centre)
+/// [m] or after this long [s]; not again for this long [s]; none until it
+/// has driven this far [m] (the start's pack).
+const ROOM: f64 = 0.6;
+const ROOM_STRAIGHT: f64 = 200.0;
+const ROOM_LIFT: f64 = 0.8;
+const ROOM_CLEAR: f64 = CAR_LENGTH + 4.0;
+const ROOM_TIME: f64 = 8.0;
+const ROOM_AGAIN: f64 = 60.0;
+/// Squeezed out of room by the edge, it tries again after this long [s].
+const ROOM_SQUEEZED: f64 = 10.0;
+const ROOM_FROM: f64 = 1500.0;
+/// Defending: at most once in this distance [m], against a car within
+/// this distance behind [m] closing faster than this [m/s]; at most this
+/// far across towards the inside [m], for at most this far [m].
+const DEFEND_EVERY: f64 = 400.0;
+const DEFEND_REACH: f64 = 25.0;
+const DEFEND_CLOSING: f64 = 0.3;
+const DEFEND_SHIFT: f64 = 2.0;
+const DEFEND_FOR: f64 = 250.0;
+
+/// Making room for a faster car behind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Room {
+    /// The car it makes room for (its index in the traffic).
+    car: usize,
+    /// How far across from its line it drives meanwhile [m].
+    shift: f64,
+    /// When it began [s of its clock].
+    since: f64,
+}
+
+/// Covering the inside against a car behind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Defence {
+    shift: f64,
+    /// Until the robot has travelled this far [m].
+    until: f64,
+}
 
 /// Who a robot is behind the wheel (APE-34).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -284,11 +382,24 @@ pub struct Autopilot {
     /// Laps begun (for the driver's wander), and where it was on the lap.
     lap: u64,
     last_s: Option<f64>,
+    /// Racing in traffic (APE-33): its clock [s], the distance it has
+    /// travelled [m], how long a car has pressed it [s]; room it is making
+    /// or a defence, where it last defended [m travelled], when it may
+    /// make room again [s].
+    clock: f64,
+    travelled: f64,
+    pressure: f64,
+    room: Option<Room>,
+    defence: Option<Defence>,
+    defended_at: f64,
+    room_after: f64,
+    /// Times it made room.
+    pub made_room: u32,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0 }
     }
 
     /// Default pace of the racing-line robot [g].
@@ -324,6 +435,9 @@ impl Autopilot {
         self.steer = 0.0;
         self.integral = 0.0;
         self.shift = 0.0;
+        self.pressure = 0.0;
+        self.room = None;
+        self.defence = None;
     }
 
     /// Controls for the next step of length `dt` [s]. Starter and shifts
@@ -445,7 +559,9 @@ impl Autopilot {
         let ahead = u + PEDAL_LEAD * speed / ds;
         let a_plan = interp(&plan.profile.accel, ahead);
         let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5);
-        let target = (interp(&plan.profile.speed, ahead) * factor).min(limit);
+        // Making room, it lifts.
+        let lift = if self.room.is_some() { ROOM_LIFT } else { 1.0 };
+        let target = (interp(&plan.profile.speed, ahead) * factor * lift).min(limit);
         let a_ff = a_plan.min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
@@ -490,8 +606,13 @@ impl Autopilot {
         let ds = len / n as f64;
         let line_at = |s: f64| interp(&plan.line.offsets, s / ds);
         let horizon = 40.0 + 3.0 * speed;
-        // Where across it wants to be for cars alongside (None: the line).
+        self.clock += dt;
+        self.travelled += speed * dt;
+        // Where across it wants to be for cars alongside (None: the line);
+        // the car pressing it from behind, a car closing on it.
         let mut wanted: Option<f64> = None;
+        let mut presser: Option<(usize, f64)> = None;
+        let mut closing = false;
         for (j, t) in traffic.iter().enumerate() {
             if j == me {
                 continue;
@@ -523,12 +644,90 @@ impl Autopilot {
                     });
                 }
             }
+            // Behind in its path: pressing (close), or closing fast.
+            let behind_across = t.offset - loc.offset;
+            if gap_s < -CAR_LENGTH && behind_across.abs() < CAR_WIDTH + 0.3 {
+                if -gap_s < CAR_LENGTH + PRESSURE_GAP * speed.max(10.0) && presser.is_none_or(|p| gap_s > p.1) {
+                    presser = Some((j, gap_s));
+                }
+                if gap_s > -DEFEND_REACH && t.speed > speed + DEFEND_CLOSING {
+                    closing = true;
+                }
+            }
+        }
+        let gap_to = |t: &Traffic| (t.s - loc.s + 0.5 * len).rem_euclid(len) - 0.5 * len;
+        // How far to the next braking zone (where the plan slows) [m], and
+        // the inside of the next bend (where it first turns tighter than
+        // 200 m, 30 to 250 m ahead).
+        let to_brake = (1..80).map(|k| 5.0 * f64::from(k)).find(|&d| interp(&plan.profile.accel, (loc.s + d) / ds) < -0.5).unwrap_or(400.0);
+        let next_bend = (6..50)
+            .map(|k| loc.s + 5.0 * f64::from(k))
+            .map(|s| interp(&plan.line.curvature, s / ds))
+            .find(|k| k.abs() > 1.0 / 200.0)
+            .map_or(0.0, f64::signum);
+        // Pressure from the car behind builds while it stays close.
+        if presser.is_some() {
+            self.pressure += dt;
+        } else {
+            self.pressure = (self.pressure - 2.0 * dt).max(0.0);
         }
         // Within the track: as far across as the line itself keeps inside.
         let half = stations[loc.index].half_width - plan.inset;
         let here = line_at(loc.s);
-        let target = wanted.map_or(0.0, |w| (here + w).clamp(-half, half) - here);
-        self.shift += (target - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
+        // Making room: carry on or finish; or begin, on a straight.
+        if let Some(r) = self.room {
+            let gap = traffic.get(r.car).map_or(f64::INFINITY, gap_to);
+            // Squeezed against the edge (its line runs along it here), it
+            // cannot be out of the way: back to its line at full speed at
+            // once (the car behind follows it), and try again soon.
+            let room = ((here + r.shift).clamp(-half, half) - here).abs();
+            if gap > ROOM_CLEAR || self.clock - r.since > ROOM_TIME {
+                self.room = None;
+                self.room_after = self.clock + ROOM_AGAIN;
+                self.pressure = 0.0;
+            } else if room < CAR_WIDTH + 0.3 && gap < -15.0 {
+                self.room = None;
+                self.room_after = self.clock + ROOM_SQUEEZED;
+            }
+        } else if let Some((j, _)) = presser
+            && self.pressure > PRESSURE_TIME
+            && self.travelled > ROOM_FROM
+            && to_brake > ROOM_STRAIGHT
+            && self.clock > self.room_after
+            && wanted.is_none()
+        {
+            // To the side with the room, a car's width and some off its
+            // line, within the track.
+            let off = CAR_WIDTH + ROOM;
+            let shift = if here + off <= half { off } else { -off };
+            if (here + shift).abs() <= half + 1e-9 {
+                self.room = Some(Room { car: j, shift, since: self.clock });
+                self.made_room += 1;
+                self.defence = None;
+            }
+        }
+        // The defence: begin (once a straight, never against a car already
+        // alongside or pressing long), hold, end by the braking zone.
+        if self.defence.is_some_and(|d| self.travelled > d.until || to_brake < 35.0) {
+            self.defence = None;
+        }
+        if self.defence.is_none()
+            && self.room.is_none()
+            && closing
+            && self.pressure < 0.5 * PRESSURE_TIME
+            && wanted.is_none()
+            && next_bend != 0.0
+            && self.travelled > ROOM_FROM
+            && to_brake > ROOM_STRAIGHT
+            && self.travelled - self.defended_at > DEFEND_EVERY
+        {
+            self.defence = Some(Defence { shift: next_bend * DEFEND_SHIFT, until: self.travelled + DEFEND_FOR });
+            self.defended_at = self.travelled;
+        }
+        let want = wanted.or(self.room.map(|r| r.shift)).or(self.defence.map(|d| d.shift));
+        let target = want.map_or(0.0, |w| (here + w).clamp(-half, half) - here);
+        let step = (target - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
+        self.shift += step.clamp(-SHIFT_RATE * dt, SHIFT_RATE * dt);
         (limit, decel)
     }
 }

@@ -194,6 +194,9 @@ pub struct Car {
     /// Bent suspension and steering from big hits (APE-31; only when
     /// damage is on).
     damage: Damage,
+    /// The share of its drag the air leaves it for the next step only (a
+    /// car ahead's wake, APE-33); 1 in clean air.
+    drag_share: f64,
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -281,6 +284,7 @@ impl Car {
             enveloping: true,
             external: (Vec3::ZERO, Vec3::ZERO),
             damage: Damage::default(),
+            drag_share: 1.0,
             def,
         }
     }
@@ -341,6 +345,12 @@ impl Car {
             self.enveloping,
             self.damage,
         ))
+    }
+
+    /// The share of its drag it meets over its next step only (another
+    /// car's wake: under 1), clamped to 0.3 .. 1.
+    pub fn set_drag_share(&mut self, share: f64) {
+        self.drag_share = share.clamp(0.3, 1.0);
     }
 
     /// Damage on or off (off by default: hits bend nothing).
@@ -701,7 +711,8 @@ impl Car {
 
         // Aero at the CG (no wind).
         let speed = self.velocity.length();
-        force -= self.velocity * (0.5 * AIR_DENSITY * p.aero.drag_area * speed);
+        let share = std::mem::replace(&mut self.drag_share, 1.0);
+        force -= self.velocity * (0.5 * AIR_DENSITY * p.aero.drag_area * share * speed);
         force.z -= 0.5 * AIR_DENSITY * p.aero.downforce_area * speed * speed;
 
         // Contact from outside, for this step only.
