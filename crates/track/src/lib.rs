@@ -276,8 +276,19 @@ const VERGE_FLAT: f64 = 3.0;
 const TERRAIN_UNDER_TRACK: f64 = 0.15;
 /// Render-only: terrain finer than this is drawn at about this spacing [m].
 const RENDER_TERRAIN_CELL: f64 = 4.0;
+/// Grass albedo [linear RGB] (APE-193): a mown verge, and the longer grass
+/// of the outer verge and the terrain (they match). An olive green, the
+/// hue of the circuits' grass in summer photographs (about 63 deg; the
+/// emerald it had, 110 deg, read as computer-made); the renderer varies
+/// it from drier to lusher and stripes the mown grass.
+const GRASS_COLOR: [f32; 3] = [0.078, 0.105, 0.03];
+const ROUGH_GRASS_COLOR: [f32; 3] = [0.066, 0.09, 0.026];
 /// Terrain colour (matches the outer verge strip).
-const TERRAIN_COLOR: [f32; 3] = [0.035, 0.09, 0.02];
+const TERRAIN_COLOR: [f32; 3] = ROUGH_GRASS_COLOR;
+/// Grass worn thin to dusty soil where cars put a wheel off: the strips
+/// beside the asphalt where there is no kerb, and the inner edge of the
+/// flat verge, fading to [`GRASS_COLOR`] across it.
+const WORN_COLOR: [f32; 3] = [0.10, 0.092, 0.058];
 /// Kerb stripe length [m].
 const STRIPE: f64 = 1.5;
 /// Fraction of a bend's radius the inside of the cross-section may use, so
@@ -1113,7 +1124,6 @@ impl Track {
             let s = self.stations[i].s;
             for j in 0..RING - 1 {
                 let material = strip_material(j, self.kerbs[i], i == 0);
-                let color = strip_color(j, material, s);
                 let k = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j];
                 let q = k.map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
@@ -1125,6 +1135,9 @@ impl Track {
                     let station = &self.stations[(i + usize::from(c >= 2)) % n];
                     let d = q[c] - station.centre;
                     let offset = d.x * station.left.x + d.y * station.left.y;
+                    // The kerb stripes by the station's s; the wear by the
+                    // node's, so neighbouring quads meet in the same colour.
+                    let color = if material == Material::Grass { vertex_color(j, material, self.nodes[k[c]].s, c) } else { strip_color(j, material, s) };
                     RenderVertex { position: q[c], normal, color, material, offset, s: self.nodes[k[c]].s }
                 }));
                 indices.extend(order.map(|k| base + k));
@@ -1261,10 +1274,37 @@ fn strip_material(j: usize, kerb: [bool; 2], start: bool) -> Material {
     }
 }
 
+/// How worn the grass beside the track is at `s` [m], 0.35 .. 1: varying
+/// smoothly along the lap (some stretches run over more than others).
+fn wear_at(s: f64) -> f32 {
+    let w = 0.5 + 0.25 * (s * 0.071).sin() + 0.25 * (s * 0.023 + 1.3).sin();
+    (0.35 + 0.65 * w.clamp(0.0, 1.0)) as f32
+}
+
+/// Strip `j`'s colour at vertex `corner` (0, 1: its edge towards ring
+/// node j and j + 1 at the first station; 2, 3 at the next), `s` along
+/// the lap at that station: grass worn beside the asphalt (`WORN_COLOR`).
+fn vertex_color(j: usize, material: Material, s: f64, corner: usize) -> [f32; 3] {
+    let base = strip_color(j, material, s);
+    if material != Material::Grass {
+        return base;
+    }
+    // How worn: the narrow strips beside the asphalt (no kerb there) all
+    // over; the flat verge at its inner edge (node 2 on the right, the
+    // strip's j + 1 side; node 9 on the left, its j side).
+    let inner = matches!((j, corner), (1, 1 | 2) | (9, 0 | 3));
+    let wear = match j {
+        2 | 3 | 7 | 8 => wear_at(s),
+        1 | 9 if inner => 0.75 * wear_at(s),
+        _ => 0.0,
+    };
+    std::array::from_fn(|k| base[k] + (WORN_COLOR[k] - base[k]) * wear)
+}
+
 fn strip_color(j: usize, material: Material, s: f64) -> [f32; 3] {
     match material {
-        Material::Grass if j == 0 || j == 10 => [0.035, 0.09, 0.02],
-        Material::Grass => [0.04, 0.11, 0.025],
+        Material::Grass if j == 0 || j == 10 => ROUGH_GRASS_COLOR,
+        Material::Grass => GRASS_COLOR,
         Material::Kerb => {
             if (s / STRIPE).floor() as i64 % 2 == 0 {
                 [0.55, 0.03, 0.02]
@@ -1506,6 +1546,22 @@ mod tests {
         assert_eq!(Material::Line.roughness_scale(), Material::Asphalt.roughness_scale());
         assert_eq!(strip_color(4, Material::Line, 7.0), [0.6, 0.6, 0.58]);
         assert_eq!(strip_color(5, Material::Asphalt, 7.0), [0.045, 0.045, 0.05]);
+        // Grass (APE-193): olive, not emerald (red at least two thirds of
+        // green); worn towards dusty soil beside the asphalt, at the flat
+        // verge's inner edge only, not at all on the outer verge.
+        const { assert!(GRASS_COLOR[0] > 0.66 * GRASS_COLOR[1] && TERRAIN_COLOR[0] > 0.66 * TERRAIN_COLOR[1]) };
+        let red_share = |c: [f32; 3]| c[0] / c[1];
+        for s in [0.0, 37.0, 120.0, 503.0] {
+            let w = wear_at(s);
+            assert!((0.35..=1.0).contains(&w), "wear {w} at {s}");
+            for j in [2, 3, 7, 8] {
+                assert!(red_share(vertex_color(j, Material::Grass, s, 0)) > red_share(GRASS_COLOR), "strip {j} beside the asphalt not worn");
+            }
+            assert!(red_share(vertex_color(1, Material::Grass, s, 1)) > red_share(vertex_color(1, Material::Grass, s, 0)), "right verge: inner edge worn, outer not");
+            assert!(red_share(vertex_color(9, Material::Grass, s, 0)) > red_share(vertex_color(9, Material::Grass, s, 1)), "left verge: inner edge worn, outer not");
+            assert_eq!(vertex_color(0, Material::Grass, s, 0), ROUGH_GRASS_COLOR);
+            assert_eq!(vertex_color(5, Material::Asphalt, s, 0), strip_color(5, Material::Asphalt, s));
+        }
         assert_eq!(t.material_at(Vec3::new(5000.0, 5000.0, 0.0)), Material::Grass);
     }
 

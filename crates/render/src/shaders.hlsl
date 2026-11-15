@@ -83,6 +83,7 @@ cbuffer Frame : register(b1)
     float4 motion;                     // xyz: the camera's velocity [m/s], w: its speed [m/s]
     float4 rain_box;                   // xyz: the rain's offset in its box [m], w: the box's side [m]
     float4 visor;                      // x: drops on the visor this frame (`visor_cells`)
+    float4 grade;                      // x: contrast, y: saturation (`Grade`)
 };
 
 Texture2DArray<float> shadow_map : register(t0);
@@ -881,6 +882,48 @@ bool of_kinds(uint left, uint kind, uint set)
     return (left & set) != 0 && ((left & ~set) == 0 || (KIND(kind) & set) != 0);
 }
 
+// Mowing stripes (APE-193): bands a mower's width across, every other one
+// laid the other way, so a band looks lighter seen along its lay and
+// darker against it, and the pattern turns over as the view does. Along
+// the track on its verges (their track coordinates: the offset across),
+// in straight runs across the infield elsewhere (world xy `p`). Strongest
+// seen low, as from a car; faded out where a band is under a couple of
+// pixels, so it never shimmers. A factor on the grass's albedo.
+static const float MOW_WIDTH = 1.6;
+static const float MOW_STRENGTH = 0.2;
+static const float2 MOW_LAWN = float2(0.927, 0.375);
+
+float mowing(float2 track, float2 p, float3 wpos, float patch)
+{
+    // The track's direction on the ground: across the gradient of the
+    // offset, solved from the screen derivatives of the position and the
+    // offset (taken before any branch on the pixel).
+    float2 dpx = ddx(wpos.xy);
+    float2 dpy = ddy(wpos.xy);
+    float ox = ddx(track.x);
+    float oy = ddy(track.x);
+    float det = dpx.x * dpy.y - dpx.y * dpy.x;
+    float2 grad = float2(ox * dpy.y - oy * dpx.y, oy * dpx.x - ox * dpy.x) / (abs(det) > 1e-12 ? det : 1e-12);
+    float2 along = float2(-grad.y, grad.x);
+    along /= max(length(along), 1e-6);
+    bool verge = abs(track.x) > 1e-3;
+    float2 dir = verge ? along : MOW_LAWN;
+    float coord = verge ? track.x : dot(p, float2(-MOW_LAWN.y, MOW_LAWN.x));
+    float x = coord / MOW_WIDTH;
+    float fw = max(fwidth(x), 1e-4);
+    // +-1 band by band (a triangle wave's sign), its edges a pixel soft.
+    float tri = abs(frac(0.5 * x) * 2.0 - 1.0) * 2.0 - 1.0;
+    float band = clamp(tri / (2.0 * fw), -1.0, 1.0);
+    float fade = saturate(1.5 - 2.0 * fw);
+    float3 v = -wpos / max(length(wpos), 1e-6);
+    float2 look = -v.xy / max(length(v.xy), 1e-4);
+    float low = saturate(1.0 - v.z);
+    // Away from the verges, mown in places only (`patch`: the macro
+    // noise, so whole stretches are left rough), and more softly.
+    float mown = verge ? 1.0 : 0.6 * smoothstep(0.4, 0.6, patch);
+    return 1.0 + MOW_STRENGTH * mown * fade * low * band * dot(look, dir);
+}
+
 // Shade a surface with procedural detail `kind`, one of `kinds` (a
 // constant: the entry point's). `col` is the vertex colour times the
 // material's, `track` the vertex's track coordinates.
@@ -964,8 +1007,12 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
             g.roughness = lerp(g.roughness, wide.roughness, far_weight);
         }
         float4 mean = layer_mean[LAYER_GRASS];
-        float3 tint = lerp(float3(1.12, 1.0, 0.8), float3(0.85, 1.05, 1.1), m.z) * lerp(0.82, 1.12, m.w);
+        // Over tens of metres from drier and yellower to lusher, never
+        // bluer (APE-193: the blue end read as emerald).
+        float3 tint = lerp(float3(1.15, 1.02, 0.72), float3(0.88, 1.03, 0.98), m.z) * lerp(0.82, 1.12, m.w);
         g.albedo = col * g.albedo / mean.rgb * tint;
+        if (of_kinds(kinds, kind, KIND(DETAIL_TERRAIN)))
+            g.albedo *= mowing(track, f.p, wpos, m.y);
         g.roughness = roughness * g.roughness / mean.a;
         t = g;
         float3 base_n = ng;
@@ -2043,7 +2090,7 @@ float4 ps_ground(PSIn i) : SV_Target
 {
     float3 up = float3(0.0, 0.0, 1.0);
     if (camera.w < 0.5)
-        return shade_surface(KIND(DETAIL_GRASS), DETAIL_GRASS, float3(0.04, 0.097, 0.023), 0.95, float2(0.0, 0.0), i.wpos, up);
+        return shade_surface(KIND(DETAIL_GRASS), DETAIL_GRASS, float3(0.066, 0.09, 0.026), 0.95, float2(0.0, 0.0), i.wpos, up);
     Footprint f;
     f.p = world_xy(i.wpos);
     f.dx = ddx(f.p);
@@ -3118,6 +3165,19 @@ float3 linear_to_srgb(float3 c)
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
+// The grade (APE-193, `Grade` in lib.rs), on the tone-mapped image as
+// displayed (sRGB-encoded): an S-curve on the luma about its middle
+// (`grade.x` of the way to a smoothstep: deeper shadows, brighter lights,
+// black and white where they were), moving every channel alike so the
+// hues hold; then the colour about the new luma by `grade.y`.
+float3 grade_image(float3 s)
+{
+    float y = dot(s, float3(0.2126, 0.7152, 0.0722));
+    float curved = lerp(y, y * y * (3.0 - 2.0 * y), grade.x);
+    float3 c = s + (curved - y);
+    return saturate(curved + (c - curved) * grade.y);
+}
+
 // Drops of rain on the helmet's visor (effects.rs): a few centimetres from
 // the eye they are far out of focus, so each is a blurred lens over the
 // scene, showing it upside down and smaller, darker at its rim. Screen
@@ -3292,7 +3352,7 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
         c += tone(float4(h.rgb, wet.y), ao);
     }
     c /= MSAA_SAMPLES;
-    c = linear_to_srgb(c);
+    c = grade_image(linear_to_srgb(c));
     // Dither: triangular noise of +-1 step (two uniform numbers summed).
     // Uniform noise of +-half a step left values on a whole step clean and
     // the rest noisy, and a slow gradient (the glow round the sun) showed
