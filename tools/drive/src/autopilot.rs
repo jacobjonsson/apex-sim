@@ -15,10 +15,27 @@
 //!   kerb, enveloping and near-limit tests depend on it.
 //!
 //! Both shift by rpm and press the starter when stalled.
+//!
+//! In traffic (APE-32, [`Autopilot::controls_in_traffic`]) the racing robot
+//! sees every other car as [`Traffic`] (where on the lap, how far across,
+//! how fast along the track, from the cars' states after the last step):
+//!
+//! - **Follow**: the nearest car ahead in its path (across, where that car
+//!   is, within a car's width and a margin of where it means to be) caps
+//!   its speed at the safe-distance speed: both braking as hard as the
+//!   plan does (less 15 %), it would stop short of that car with a gap of
+//!   1.5 m and 0.25 s to spare. Over that speed it brakes, closing the
+//!   difference in half a second (fed forward like a braking zone).
+//! - **Avoid**: a car alongside (overlapping lengthwise) pushes its line
+//!   across, away from that car, to a car's width and a margin, within the
+//!   track; it eases back onto the racing line once clear.
+//!
+//! It does not overtake yet (APE-33): stuck behind a slower car, it follows.
 
 use crate::replay::CarInputs;
 use apex_core::math::Vec3;
 use apex_track::{GripLimits, RacingLine, SpeedProfile, Track};
+use apex_vehicle::contact::BodyState;
 use apex_vehicle::{CarDefinition, CarOutput, Controls, GRAVITY};
 use std::sync::Arc;
 
@@ -107,6 +124,47 @@ fn torque_at(curve: &[[f64; 2]], rpm: f64) -> f64 {
     curve[curve.len() - 1][1]
 }
 
+/// Another car as a robot sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Traffic {
+    /// Along the lap [m] and across, left of the centreline [m].
+    pub s: f64,
+    pub offset: f64,
+    /// Along the track [m/s].
+    pub speed: f64,
+}
+
+impl Traffic {
+    /// Every car in `states` on `track`, into `out`; `hints` (one per car,
+    /// kept between calls) make each lookup local.
+    pub fn locate_all(track: &Track, states: &[BodyState], hints: &mut Vec<Option<usize>>, out: &mut Vec<Traffic>) {
+        hints.resize(states.len(), None);
+        out.clear();
+        for (st, hint) in states.iter().zip(hints.iter_mut()) {
+            let loc = track.locate(st.position, *hint);
+            *hint = Some(loc.index);
+            let t = track.stations()[loc.index].tangent;
+            out.push(Traffic { s: loc.s, offset: loc.offset, speed: st.velocity.x * t.x + st.velocity.y * t.y });
+        }
+    }
+}
+
+/// Bumper to bumper and across, with a little room [m] (the FF1600's
+/// contact shape is 4.2 m long and 1.72 m wide over its wheels).
+const CAR_LENGTH: f64 = 4.3;
+const CAR_WIDTH: f64 = 1.75;
+/// Following: the gap kept to the car ahead [m] and its growth with
+/// speed [s]; the share of the plan's braking the safe distance allows
+/// for; how fast it closes an excess over the safe speed [s].
+const FOLLOW_GAP: f64 = 1.5;
+const FOLLOW_TIME: f64 = 0.25;
+const FOLLOW_BRAKING: f64 = 0.85;
+const FOLLOW_CLOSE: f64 = 0.5;
+/// A car alongside is kept this far beyond a car's width across [m].
+const SIDE_ROOM: f64 = 0.5;
+/// The line moves across with this time constant [s].
+const SHIFT_TIME: f64 = 0.5;
+
 #[derive(Debug, Clone, Default)]
 pub struct Autopilot {
     hint: Option<usize>,
@@ -122,11 +180,14 @@ pub struct Autopilot {
     plan: Option<Arc<Plan>>,
     /// Racing-line mode: integrated lateral error [m].
     integral: f64,
+    /// Racing-line mode: how far across from the line it drives now, to
+    /// keep clear of a car alongside [m] (left positive).
+    shift: f64,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0 }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0 }
     }
 
     /// Default pace of the racing-line robot [g].
@@ -161,13 +222,22 @@ impl Autopilot {
         self.hint = None;
         self.steer = 0.0;
         self.integral = 0.0;
+        self.shift = 0.0;
     }
 
     /// Controls for the next step of length `dt` [s]. Starter and shifts
     /// go to the car through `inputs` (a plain `Car`, or a recording one).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn controls(&mut self, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+        self.controls_in_traffic(track, inputs, last, &[], usize::MAX, dt)
+    }
+
+    /// [`Self::controls`] among the cars of `traffic`, this one at `me`
+    /// in it (the racing robot follows and keeps clear; the centreline
+    /// robot ignores them).
+    pub fn controls_in_traffic(&mut self, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, traffic: &[Traffic], me: usize, dt: f64) -> Controls {
         if let Some(plan) = self.plan.clone() {
-            return self.racing_controls(&plan, track, inputs, last, dt);
+            return self.racing_controls(&plan, track, inputs, last, traffic, me, dt);
         }
         let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
@@ -221,7 +291,8 @@ impl Autopilot {
     /// hairpin on cold tires. Pedals: the
     /// profile's speed a little ahead, with its deceleration fed forward
     /// to the brake.
-    fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+    #[allow(clippy::too_many_arguments)]
+    fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, traffic: &[Traffic], me: usize, dt: f64) -> Controls {
         let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
         let loc = track.locate(car.position, self.hint);
@@ -230,11 +301,12 @@ impl Autopilot {
         let ds = track.length() / n as f64;
         let u = loc.s / ds;
         let line = &plan.line;
+        let (limit, decel) = self.traffic(plan, track, loc, speed, traffic, me, dt);
 
-        // Errors against the line at the car's station: lateral (car left
-        // of the line positive) and heading of the velocity against the
-        // line (left positive).
-        let e = loc.offset - interp(&line.offsets, u);
+        // Errors against the line (moved across for traffic) at the car's
+        // station: lateral (car left of the line positive) and heading of
+        // the velocity against the line (left positive).
+        let e = loc.offset - (interp(&line.offsets, u) + self.shift);
         let t = line.tangents[(u.round() as usize) % n];
         let course = if speed > 3.0 {
             Vec3::new(car.velocity.x, car.velocity.y, 0.0)
@@ -264,10 +336,10 @@ impl Autopilot {
         self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / HAND).exp());
         let steering_wheel_angle = self.steer;
 
-        // Pedals.
+        // Pedals: the profile, under the speed the car ahead allows.
         let ahead = u + PEDAL_LEAD * speed / ds;
-        let target = interp(&plan.profile.speed, ahead);
-        let a_ff = interp(&plan.profile.accel, ahead);
+        let target = interp(&plan.profile.speed, ahead).min(limit);
+        let a_ff = interp(&plan.profile.accel, ahead).min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
         // plans there: standing on a grid slot inside one, it must drive.
@@ -294,6 +366,63 @@ impl Autopilot {
         }
         shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
+    }
+}
+
+impl Autopilot {
+    /// What the cars round it ask of the robot at `loc`, going `speed`:
+    /// the speed it may carry (the car ahead in its path) and the
+    /// deceleration it needs for that car [m/s^2]; and it moves its line
+    /// across for a car alongside.
+    #[allow(clippy::too_many_arguments)]
+    fn traffic(&mut self, plan: &Plan, track: &Track, loc: apex_track::Location, speed: f64, traffic: &[Traffic], me: usize, dt: f64) -> (f64, f64) {
+        let (mut limit, mut decel) = (f64::INFINITY, 0.0f64);
+        let len = track.length();
+        let stations = track.stations();
+        let n = stations.len();
+        let ds = len / n as f64;
+        let line_at = |s: f64| interp(&plan.line.offsets, s / ds);
+        let horizon = 40.0 + 3.0 * speed;
+        // Where across it wants to be for cars alongside (None: the line).
+        let mut wanted: Option<f64> = None;
+        for (j, t) in traffic.iter().enumerate() {
+            if j == me {
+                continue;
+            }
+            let gap_s = (t.s - loc.s + 0.5 * len).rem_euclid(len) - 0.5 * len;
+            // Ahead, in the path it means to take where that car is.
+            let across = t.offset - (line_at(t.s) + self.shift);
+            if gap_s > 0.0 && gap_s < horizon && across.abs() < CAR_WIDTH + 0.3 {
+                let gap = gap_s - CAR_LENGTH;
+                let keep = FOLLOW_GAP + FOLLOW_TIME * speed;
+                let theirs = t.speed.max(0.0);
+                let room = gap - keep;
+                let braking = FOLLOW_BRAKING * plan.grip.braking;
+                let lim = if room > 0.0 { (theirs * theirs + 2.0 * braking * room).sqrt() } else { (theirs + 0.8 * room).max(0.0) };
+                limit = limit.min(lim);
+                if speed > lim {
+                    decel = decel.max(((speed - lim) / FOLLOW_CLOSE).min(braking));
+                }
+            }
+            // Alongside: keep a car's width and some room across.
+            if gap_s.abs() < CAR_LENGTH + 1.0 {
+                let side = t.offset - loc.offset;
+                if side.abs() < CAR_WIDTH + SIDE_ROOM {
+                    let away = if side >= 0.0 { -1.0 } else { 1.0 };
+                    let want = t.offset + away * (CAR_WIDTH + SIDE_ROOM) - line_at(loc.s);
+                    wanted = Some(match wanted {
+                        Some(w) if w.abs() > want.abs() => w,
+                        _ => want,
+                    });
+                }
+            }
+        }
+        // Within the track: as far across as the line itself keeps inside.
+        let half = stations[loc.index].half_width - plan.inset;
+        let here = line_at(loc.s);
+        let target = wanted.map_or(0.0, |w| (here + w).clamp(-half, half) - here);
+        self.shift += (target - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
+        (limit, decel)
     }
 }
 

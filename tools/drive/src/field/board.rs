@@ -16,6 +16,8 @@
 //! long before the physics thread's next step (1 ms on); it waits only
 //! when it catches up several steps at once. [`Board::waits`] counts.
 
+use crate::autopilot::Traffic;
+use apex_track::Track;
 use apex_vehicle::Car;
 use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, pair_forces, resultant};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +44,8 @@ pub struct Board {
     waited: AtomicU64,
     wait_ns: AtomicU64,
     gave_up: AtomicU64,
+    /// [`GIVE_UP`], or longer in a test on a busy machine.
+    give_up: Duration,
 }
 
 impl Board {
@@ -54,6 +58,7 @@ impl Board {
             waited: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
             gave_up: AtomicU64::new(0),
+            give_up: GIVE_UP,
         }
     }
 
@@ -77,7 +82,7 @@ impl Board {
         if !ready(&s) {
             let start = Instant::now();
             while !ready(&s) {
-                let left = GIVE_UP.saturating_sub(start.elapsed());
+                let left = self.give_up.saturating_sub(start.elapsed());
                 if left.is_zero() {
                     self.gave_up.fetch_add(1, Ordering::Relaxed);
                     return false;
@@ -138,26 +143,34 @@ impl Touch {
 pub struct FocusContact {
     pub board: Arc<Board>,
     touch: Touch,
+    track: Arc<Track>,
     states: Vec<BodyState>,
     /// The contacts on it for the step just taken.
     pub contacts: Vec<Contact>,
+    /// Every car where it was after the last step (a robot in focus
+    /// drives among them; it is car 0).
+    pub traffic: Vec<Traffic>,
+    hints: Vec<Option<usize>>,
     /// Steps it has published.
     step: u64,
 }
 
 impl FocusContact {
-    pub fn new(board: Arc<Board>, touch: Touch) -> Self {
-        Self { board, touch, states: Vec::new(), contacts: Vec::new(), step: 0 }
+    pub fn new(board: Arc<Board>, touch: Touch, track: Arc<Track>) -> Self {
+        Self { board, touch, track, states: Vec::new(), contacts: Vec::new(), traffic: Vec::new(), hints: Vec::new(), step: 0 }
     }
 
     /// Before its next step: the other cars' contacts on it, from the
-    /// states after this step (waiting for the field if it is behind).
+    /// states after this step (waiting for the field if it is behind), and
+    /// where every car is.
     pub fn before_step(&mut self, car: &mut Car) {
         if self.board.read(self.step, &mut self.states) {
             self.touch.on(0, &self.states, &mut self.contacts);
             Touch::apply(car, &self.contacts);
+            Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
         } else {
             self.contacts.clear();
+            self.traffic.clear();
         }
     }
 
@@ -179,7 +192,7 @@ mod tests {
 
     #[test]
     fn reads_wait_for_every_car_and_keep_two_steps() {
-        let board = Arc::new(Board::new(vec![at(0.0), at(10.0), at(20.0)]));
+        let board = Arc::new(Board { give_up: Duration::from_secs(30), ..Board::new(vec![at(0.0), at(10.0), at(20.0)]) });
         let mut out = Vec::new();
         assert!(board.read(0, &mut out));
         assert_eq!(out[1].position.x, 10.0);

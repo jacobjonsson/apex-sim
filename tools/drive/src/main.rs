@@ -178,8 +178,10 @@
 //!                        robots step on threads of their own (12 each),
 //!                        so your force feedback's timing is unchanged.
 //!                        The cars touch (APE-28: wheels, nose, tub and
-//!                        sidepods; field/board.rs), but the robots do
-//!                        not yet see each other
+//!                        sidepods; field/board.rs); the robots see the
+//!                        others (APE-32): they follow at a safe gap and
+//!                        keep clear of a car alongside, but do not yet
+//!                        overtake
 //!          --gpu-budget MS   preview/bench: the GPU's budget per frame at
 //!                        the 99th percentile [ms] (default 2.083: half a
 //!                        240 Hz frame); each pass gets its share
@@ -2389,7 +2391,7 @@ tools/drive/src/main.rs for all of them.";
         // The other robots (`--field`), from the grid behind this one,
         // touching it and each other.
         let mut field = venue.new_field(&pilot);
-        let mut contact = field::touching(&car, &mut field, &venue.def);
+        let mut contact = venue.track.as_ref().and_then(|t| field::touching(&car, &mut field, &venue.def, t));
         // Largest distance from the line the robot follows once the first
         // lap is done (lap 1 includes joining the line from the grid) [m].
         let mut worst_line: f64 = 0.0;
@@ -2432,9 +2434,9 @@ tools/drive/src/main.rs for all of them.";
         }
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
-            let controls = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
-            tape.step(&controls);
             touch_before(&mut contact, &mut car);
+            let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
+            tape.step(&controls);
             out = car.step(&controls, dt);
             touch_after(&mut contact, &car);
             t += dt;
@@ -2505,6 +2507,11 @@ tools/drive/src/main.rs for all of them.";
         }
     }
 
+    /// Every car where it was after the last step, for a robot in focus.
+    fn traffic(contact: &Option<FocusContact>) -> &[crate::autopilot::Traffic] {
+        contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
+    }
+
     /// Its state for the others after its step.
     fn touch_after(contact: &mut Option<FocusContact>, car: &Car) {
         if let Some(c) = contact {
@@ -2523,7 +2530,7 @@ tools/drive/src/main.rs for all of them.";
     /// `drive lap --field N`: each robot's laps, best and valid count, and
     /// what the field cost the physics thread.
     fn print_field_laps(field: &Field) {
-        println!("field (car number = grid slot; the robots touch but do not see each other yet):");
+        println!("field (car number = grid slot; the robots follow and keep clear of each other, no overtaking yet):");
         for r in &field.rivals {
             let valid = r.timer.laps.iter().filter(|l| l.valid()).count();
             let laps: Vec<String> = r.timer.laps.iter().map(|l| format_lap(l.time)).collect();
@@ -2691,7 +2698,7 @@ tools/drive/src/main.rs for all of them.";
                 let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));
                 let mut pilot = robot.pilot(&venue);
                 let mut field = venue.new_field(&pilot);
-                let mut contact = field::touching(&car, &mut field, &venue.def);
+                let mut contact = venue.track.as_ref().and_then(|t| field::touching(&car, &mut field, &venue.def, t));
                 let mut field_shots = Vec::with_capacity(field.len());
                 let mut field_sounds = Vec::with_capacity(field.len());
                 field.snapshots(&mut field_shots);
@@ -2754,15 +2761,15 @@ tools/drive/src/main.rs for all of them.";
                     };
                     let busy = Instant::now();
                     while steps < target {
+                        touch_before(&mut contact, &mut car);
                         c = match &venue.track {
-                            Some(track) => pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt),
+                            Some(track) => pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt),
                             None => {
                                 let err = 15.0 - car.body_velocity().x;
                                 Controls { steering_wheel_angle: 0.6, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None }
                             }
                         };
                         tape.step(&c);
-                        touch_before(&mut contact, &mut car);
                         out = car.step(&c, dt);
                         touch_after(&mut contact, &car);
                         shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
@@ -3297,7 +3304,7 @@ tools/drive/src/main.rs for all of them.";
         fn new(tape: &'a Tape, venue: &'a Venue) -> Self {
             let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
             let car = venue.new_car();
-            let contact = field::touching(&car, &mut field, &venue.def);
+            let contact = venue.track.as_ref().and_then(|t| field::touching(&car, &mut field, &venue.def, t));
             Self {
                 player: tape.player(),
                 venue,
@@ -3402,7 +3409,7 @@ tools/drive/src/main.rs for all of them.";
         let mut tape = TapeWriter::new(&venue.replay_header("robot (drive audio)"));
         let mut pilot = robot.pilot(venue);
         let mut field = venue.new_field(&pilot);
-        let mut contact = field::touching(&car, &mut field, &venue.def);
+        let mut contact = venue.track.as_ref().and_then(|t| field::touching(&car, &mut field, &venue.def, t));
         let mut tap = SoundTap::new(&car);
         let dt = 1.0 / f64::from(PHYSICS_HZ);
         let block = sound::block_steps(dt);
@@ -3426,9 +3433,9 @@ tools/drive/src/main.rs for all of them.";
         let peak = sound::peak_torque(&car);
         let mut timer = LapTimer::new();
         for step in 0..(seconds / dt) as u64 {
-            let c = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
-            tape.step(&c);
             touch_before(&mut contact, &mut car);
+            let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
+            tape.step(&c);
             out = car.step(&c, dt);
             touch_after(&mut contact, &car);
             let mut frame = *tap.update(&car, &out, &c, Some(track), dt);
@@ -4777,11 +4784,11 @@ tools/drive/src/main.rs for all of them.";
         // Robots on the grid ahead (`--field`, APE-24): stepped after the
         // player's car each step, once its force has gone to the wheel.
         let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
-        let mut contact = field::touching(&car, &mut field, &venue.def);
+        let mut contact = venue.track.as_ref().and_then(|t| field::touching(&car, &mut field, &venue.def, t));
         let mut field_shots = Vec::with_capacity(field.len());
         let mut field_sounds = Vec::with_capacity(field.len());
         if !field.is_empty() {
-            println!("field:  {} robots on the grid ahead of you (they touch, but do not see you yet)", field.len());
+            println!("field:  {} robots on the grid ahead of you (they follow and keep clear, but do not overtake yet)", field.len());
         }
         let mut field = {
             let shared = Arc::clone(shared);
@@ -5297,13 +5304,13 @@ tools/drive/src/main.rs for all of them.";
             let mut car = v.new_car();
             let mut pilot = robots.pilot(&v);
             let mut field = v.new_field(&pilot);
-            let mut contact = field::touching(&car, &mut field, &v.def);
+            let mut contact = field::touching(&car, &mut field, &v.def, &track);
             let mut tape = TapeWriter::new(&h);
             let mut out = CarOutput::default();
             for _ in 0..4000 {
-                let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
-                tape.step(&c);
                 touch_before(&mut contact, &mut car);
+                let c = pilot.controls_in_traffic(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, 1e-3);
+                tape.step(&c);
                 out = car.step(&c, 1e-3);
                 touch_after(&mut contact, &car);
                 field.step(&track, 1e-3);

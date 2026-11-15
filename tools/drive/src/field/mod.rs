@@ -19,15 +19,16 @@
 //! focus in its own slot. They touch each other and the car in focus
 //! (APE-28, [`board`]): each step's contacts come from every car's state
 //! after the step before, so the threads agree and a replay plays them
-//! again to the bit. They do not see each other yet (APE-32): each robot
-//! drives its line as if alone. All of them share one racing line and
+//! again to the bit. Each robot sees the others from the same states
+//! (APE-32, `autopilot::Traffic`): it follows the car ahead in its path and
+//! keeps clear of one alongside. All of them share one racing line and
 //! speed profile (planned once, `autopilot::Plan`).
 
 pub mod board;
 #[cfg(test)]
 pub mod pack;
 
-use crate::autopilot::Autopilot;
+use crate::autopilot::{Autopilot, Traffic};
 use board::{Board, FocusContact, Touch};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape};
@@ -89,12 +90,15 @@ struct FieldContact {
     first: usize,
     touch: Touch,
     states: Vec<BodyState>,
+    /// Every car on the track, for the robots' eyes.
+    traffic: Vec<Traffic>,
+    hints: Vec<Option<usize>>,
 }
 
 /// Attach `field` to a new board with the car in focus `focus` (car 0,
 /// a `def` like the robots'): the contacts between all of them. None (and
 /// the field untouched) when it is empty.
-pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition) -> Option<FocusContact> {
+pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>) -> Option<FocusContact> {
     if field.is_empty() {
         return None;
     }
@@ -102,8 +106,8 @@ pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition) -> Option<F
     states.extend(field.rivals.iter().map(|r| BodyState::of(&r.car)));
     let board = Arc::new(Board::new(states));
     let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default() };
-    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new() });
-    Some(FocusContact::new(board, touch))
+    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new(), traffic: Vec::new(), hints: Vec::new() });
+    Some(FocusContact::new(board, touch, Arc::clone(track)))
 }
 
 /// [`Field::step`]'s timing histogram runs to this many microseconds.
@@ -204,6 +208,11 @@ impl Field {
         // Contacts from every car's state after the last step.
         if let Some(c) = &mut self.contact {
             let read = c.board.read(self.steps, &mut c.states);
+            if read {
+                Traffic::locate_all(track, &c.states, &mut c.hints, &mut c.traffic);
+            } else {
+                c.traffic.clear();
+            }
             for (i, r) in self.rivals.iter_mut().enumerate() {
                 if read {
                     c.touch.on(c.first + i, &c.states, &mut r.contacts);
@@ -221,8 +230,9 @@ impl Field {
             }
         }
         self.steps += 1;
-        for r in &mut self.rivals {
-            r.controls = r.pilot.controls(track, &mut r.car, &r.out, dt);
+        let (traffic, first) = self.contact.as_ref().map_or((&[][..], 0), |c| (c.traffic.as_slice(), c.first));
+        for (i, r) in self.rivals.iter_mut().enumerate() {
+            r.controls = r.pilot.controls_in_traffic(track, &mut r.car, &r.out, traffic, first + i, dt);
             r.out = r.car.step(&r.controls, dt);
             r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
         }
@@ -464,7 +474,7 @@ impl Stepper {
 mod tests {
     use super::*;
     use apex_track::TrackLibrary;
-    use apex_vehicle::CarDefinition;
+    use apex_vehicle::{CarDefinition, Controls};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -536,6 +546,50 @@ mod tests {
             assert!(r.timer.in_progress().is_some(), "car {} has not crossed the line", r.number);
             assert_eq!(s.position, r.car.position);
         }
+    }
+
+    /// Traffic (APE-32): a robot behind a slower one (0.8 g against 1.1)
+    /// follows it for a minute, round Apex Park's corners, at a safe gap,
+    /// and never touches it; the car in focus parked off the track takes
+    /// part in the board as it would.
+    #[test]
+    fn a_robot_follows_a_slower_one_without_touching() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        // Slots 1 and 2 (left and right, 8 m apart): the car in focus,
+        // slot 0, is parked 200 m off the track.
+        let mut field = Field::new(&track, 3, 0, new_car, &pilot);
+        field.rivals[0].pilot = Autopilot::racing(&track, &def, 0.8);
+        let mut focus = new_car();
+        focus.place(0.0, 400.0, 0.0);
+        let mut contact = touching(&focus, &mut field, &def, &track).unwrap();
+        let dt = 1e-3;
+        let mut closest = f64::INFINITY;
+        for k in 0..60_000 {
+            contact.before_step(&mut focus);
+            focus.step(&Controls { brake: 1.0, ..Controls::default() }, dt);
+            contact.after_step(&focus);
+            field.step(&track, dt);
+            if k > 5_000 {
+                let (a, b) = (track.locate(field.rivals[0].car.position, None), track.locate(field.rivals[1].car.position, None));
+                let gap = (a.s - b.s).rem_euclid(track.length());
+                closest = closest.min(gap);
+            }
+        }
+        let (slow, follower) = (&field.rivals[0], &field.rivals[1]);
+        assert_eq!(follower.touched, 0, "touched for {} ms", follower.touched);
+        assert_eq!(slow.touched, 0);
+        assert!(closest > 4.3 + 1.0, "closest {closest:.1} m between centres");
+        // It kept up: still close behind after the minute.
+        let (a, b) = (track.locate(slow.car.position, None), track.locate(follower.car.position, None));
+        let gap = (a.s - b.s).rem_euclid(track.length());
+        assert!(gap < 40.0, "fell {gap:.0} m behind");
     }
 
     /// Stepped on its own thread, told the steps in uneven bursts, the
