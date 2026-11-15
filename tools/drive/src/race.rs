@@ -34,6 +34,18 @@ pub const JUMP_DISTANCE: f64 = 0.5;
 /// A robot that has finished drives its cool-down lap at this share of
 /// its pace.
 pub const COOL_DOWN: f64 = 0.6;
+/// Timing marks along the lap this far apart [m]: when each car last
+/// passed each, for the time gaps between cars.
+pub const MARK: f64 = 10.0;
+/// A car is alongside when its centre is within this distance along the
+/// track [m] and between these distances across [m] (a car's length and
+/// more; beside, not behind).
+pub const ALONGSIDE_ALONG: f64 = 5.5;
+pub const ALONGSIDE_ACROSS: [f64; 2] = [0.8, 4.5];
+/// Rows of the standings tower: everyone in a field this size, else the
+/// first [`TOWER_TOP`] and the cars round you.
+pub const TOWER_ROWS: usize = 12;
+pub const TOWER_TOP: usize = 3;
 
 /// What race is run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,8 +99,13 @@ pub struct Entry {
     pub number: u32,
     /// Distance covered since the grid [m] (the line is at 0).
     pub progress: f64,
-    /// Where it was on the lap at the last step [m].
+    /// Where it was on the lap at the last step [m], and across [m, left
+    /// positive].
     last_s: Option<f64>,
+    offset: f64,
+    /// When it last passed each timing mark [s] (`MARK` apart from the
+    /// line; -inf: not yet).
+    marks: Vec<f64>,
     /// Where it stood on the grid [m].
     grid: Option<f64>,
     pub jumped: bool,
@@ -135,7 +152,7 @@ impl Director {
             dt,
             steps: 0,
             phase: Phase::Grid,
-            entries: numbers.iter().map(|&number| Entry { number, ..Entry::default() }).collect(),
+            entries: numbers.iter().map(|&number| Entry { number, marks: vec![f64::NEG_INFINITY; (length / MARK).floor().max(1.0) as usize], ..Entry::default() }).collect(),
             time: 0.0,
             chequered: None,
             events: Vec::new(),
@@ -162,6 +179,21 @@ impl Director {
                 Some(last) => e.progress + ((tr.s - last + 0.5 * length).rem_euclid(length) - 0.5 * length),
             };
             e.last_s = Some(tr.s);
+            e.offset = tr.offset;
+            // Timing marks passed (forwards) this step.
+            if e.progress > before {
+                let n = e.marks.len();
+                let from = before.rem_euclid(length);
+                let span = e.progress - before;
+                for k in 0..n.min(8) {
+                    let i = ((from / MARK).floor() as usize + 1 + k) % n;
+                    let d = (i as f64 * MARK - from).rem_euclid(length);
+                    if d > span {
+                        break;
+                    }
+                    e.marks[i] = t;
+                }
+            }
             let grid = *e.grid.get_or_insert(e.progress);
             if t < go && (e.progress - grid).abs() > JUMP_DISTANCE && !e.jumped {
                 e.jumped = true;
@@ -229,20 +261,100 @@ impl Director {
         }
     }
 
-    /// The order now: finished cars by when they finished, then the rest
-    /// by distance covered; indices into the entries.
+    /// The order now: by distance covered, a finished car counted at the
+    /// line it finished on (a lapped car that has finished stays behind
+    /// one on the lead lap that has yet to), cars level there by when
+    /// they got there; indices into the entries.
     pub fn order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        let at = |e: &Entry| match e.finished {
+            Some(f) => (e.laps.len() as f64 * self.length, f),
+            None => (e.progress, f64::INFINITY),
+        };
         order.sort_by(|&a, &b| {
-            let (ea, eb) = (&self.entries[a], &self.entries[b]);
-            match (ea.finished, eb.finished) {
-                (Some(x), Some(y)) => x.total_cmp(&y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => eb.progress.total_cmp(&ea.progress),
-            }
+            let ((pa, ta), (pb, tb)) = (at(&self.entries[a]), at(&self.entries[b]));
+            pb.total_cmp(&pa).then(ta.total_cmp(&tb))
         });
         order
+    }
+
+    /// The gap from car `ahead` back to car `chaser`: the time since
+    /// `ahead` was where `chaser` is now (from the timing marks), or laps
+    /// when it is a lap or more ahead; both finished, between their
+    /// finishes. None until `ahead` has been there.
+    pub fn gap(&self, chaser: usize, ahead: usize) -> Gap {
+        let (c, a) = (&self.entries[chaser], &self.entries[ahead]);
+        let laps = |d: f64| Gap::Laps((d / self.length).floor() as u32);
+        if let (Some(fc), Some(fa)) = (c.finished, a.finished) {
+            return match a.laps.len().saturating_sub(c.laps.len()) {
+                0 => Gap::Time(fc - fa),
+                n => Gap::Laps(n as u32),
+            };
+        }
+        let lead = match a.finished {
+            Some(_) => a.laps.len() as f64 * self.length,
+            None => a.progress,
+        };
+        if lead - c.progress >= self.length {
+            return laps(lead - c.progress);
+        }
+        let n = a.marks.len();
+        let s = c.progress.rem_euclid(self.length);
+        let b = ((s / MARK).floor() as usize).min(n - 1);
+        let t0 = a.marks[b];
+        if !t0.is_finite() || lead < c.progress {
+            return Gap::None;
+        }
+        // Between this mark and the next (or now, if it is not there yet).
+        let next = a.marks[(b + 1) % n];
+        let t1 = if next >= t0 { next } else { self.time };
+        let frac = ((s - b as f64 * MARK) / MARK).clamp(0.0, 1.0);
+        Gap::Time((self.time - (t0 + frac * (t1 - t0))).max(0.0))
+    }
+
+    /// The standings tower for car `me`: everyone in a small field, else
+    /// the first few and the cars round `me`.
+    pub fn tower(&self, me: usize) -> ([TowerRow; TOWER_ROWS], usize) {
+        let order = self.order();
+        let mut rows = [TowerRow::default(); TOWER_ROWS];
+        let n = order.len();
+        let mine = order.iter().position(|&k| k == me).unwrap_or(0);
+        let shown: Vec<usize> = if n <= TOWER_ROWS {
+            (0..n).collect()
+        } else {
+            let rest = TOWER_ROWS - TOWER_TOP;
+            let from = mine.saturating_sub(rest / 2).clamp(TOWER_TOP, n - rest);
+            (0..TOWER_TOP).chain(from..from + rest).collect()
+        };
+        for (row, &p) in rows.iter_mut().zip(&shown) {
+            let k = order[p];
+            let e = &self.entries[k];
+            *row = TowerRow {
+                position: p as u16 + 1,
+                number: e.number,
+                gap: if p == 0 { Gap::Leader } else { self.gap(k, order[0]) },
+                me: k == me,
+                finished: e.finished.is_some(),
+            };
+        }
+        (rows, shown.len())
+    }
+
+    /// Whether a car is alongside car `k`, on its left and on its right.
+    pub fn alongside(&self, k: usize) -> [bool; 2] {
+        let mut sides = [false; 2];
+        let Some(me) = self.entries.get(k) else { return sides };
+        let Some(s) = me.last_s else { return sides };
+        let len = self.length;
+        for (j, e) in self.entries.iter().enumerate() {
+            let Some(o) = e.last_s else { continue };
+            let along = (o - s + 0.5 * len).rem_euclid(len) - 0.5 * len;
+            let across = e.offset - me.offset;
+            if j != k && along.abs() < ALONGSIDE_ALONG && (ALONGSIDE_ACROSS[0]..ALONGSIDE_ACROSS[1]).contains(&across.abs()) {
+                sides[usize::from(across < 0.0)] = true;
+            }
+        }
+        sides
     }
 
     /// The robot driving car `k`: on its brakes until the lights go out,
@@ -254,6 +366,7 @@ impl Director {
 
     /// The race as car `k` sees it now.
     pub fn view(&self, k: usize) -> RaceView {
+        let (tower, tower_len) = self.tower(k);
         RaceView {
             phase: self.phase,
             time: self.time,
@@ -261,6 +374,9 @@ impl Director {
             lights: self.setup.lights(self.time),
             standing: self.standing(k),
             jumped: self.entries.get(k).is_some_and(|e| e.jumped),
+            tower,
+            tower_len,
+            alongside: self.alongside(k),
         }
     }
 
@@ -296,21 +412,22 @@ impl Director {
             .collect()
     }
 
-    /// Car `k`'s race now: position (from 1), laps begun (0 before the
-    /// line), the gap to the car ahead and behind [m of track], and
+    /// Car `k`'s race now: position (from 1), the lap it is on (0 before
+    /// the line), the car ahead and behind and the gaps to them, and
     /// whether the flag is out for it.
     pub fn standing(&self, k: usize) -> Standing {
         let order = self.order();
         let pos = order.iter().position(|&i| i == k).unwrap_or(0);
         let e = &self.entries[k];
-        let gap = |other: Option<&usize>| other.map(|&i| (self.entries[i].progress - e.progress).abs());
+        let ahead = pos.checked_sub(1).map(|p| order[p]);
+        let behind = order.get(pos + 1).copied();
         Standing {
             position: pos + 1,
             cars: self.entries.len(),
-            lap: ((e.progress / self.length).floor() as i64 + 1).clamp(0, i64::from(self.setup.laps)) as u32,
+            lap: if e.finished.is_some() { self.setup.laps } else { ((e.progress / self.length).floor() as i64 + 1).clamp(0, i64::from(self.setup.laps)) as u32 },
             laps: self.setup.laps,
-            ahead: if pos > 0 { gap(order.get(pos - 1)) } else { None },
-            behind: gap(order.get(pos + 1)),
+            ahead: ahead.map(|a| (self.entries[a].number, self.gap(k, a))),
+            behind: behind.map(|b| (self.entries[b].number, self.gap(b, k))),
             finished: e.finished.is_some(),
             chequered: self.chequered.is_some(),
         }
@@ -327,6 +444,48 @@ pub struct RaceView {
     pub lights: StartLights,
     pub standing: Standing,
     pub jumped: bool,
+    /// The standings tower: its first `tower_len` rows.
+    pub tower: [TowerRow; TOWER_ROWS],
+    pub tower_len: usize,
+    /// A car alongside on the left, on the right.
+    pub alongside: [bool; 2],
+}
+
+/// A gap between two cars.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Gap {
+    /// Not known yet.
+    #[default]
+    None,
+    /// This is the leader.
+    Leader,
+    /// [s]
+    Time(f64),
+    Laps(u32),
+}
+
+impl Gap {
+    /// "+1.234", "+1 LAP", "LEADER", "--".
+    pub fn text(self) -> String {
+        match self {
+            Gap::None => "--".into(),
+            Gap::Leader => "LEADER".into(),
+            Gap::Time(t) => format!("+{t:.3}"),
+            Gap::Laps(n) => format!("+{n} LAP{}", if n == 1 { "" } else { "S" }),
+        }
+    }
+}
+
+/// A row of the standings tower.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TowerRow {
+    pub position: u16,
+    pub number: u32,
+    /// To the leader.
+    pub gap: Gap,
+    /// The car you are in.
+    pub me: bool,
+    pub finished: bool,
 }
 
 /// One car's race at a glance (the HUD's).
@@ -337,9 +496,9 @@ pub struct Standing {
     /// The lap it is on (1 ..= laps; 0 on the grid).
     pub lap: u32,
     pub laps: u32,
-    /// Track distance to the car ahead and behind [m].
-    pub ahead: Option<f64>,
-    pub behind: Option<f64>,
+    /// The car ahead and behind (number) and the gaps to them.
+    pub ahead: Option<(u32, Gap)>,
+    pub behind: Option<(u32, Gap)>,
     pub finished: bool,
     pub chequered: bool,
 }
@@ -409,5 +568,70 @@ mod tests {
         assert_eq!((s.position, s.cars, s.finished), (2, 3, true));
         let r = d.results();
         assert!(r[0].starts_with("P1  #1   2 laps") && r[2].contains("+1 lap") && r[2].ends_with("jump start"), "{r:#?}");
+    }
+
+    /// Cars at steady speeds on a 1000 m lap.
+    fn run(speeds: &[f64], grid: &[f64], offsets: &[f64], until: f64) -> Director {
+        let setup = RaceSetup { laps: 50, seed: 1 };
+        let numbers: Vec<u32> = (1..=speeds.len() as u32).collect();
+        let mut d = Director::new(setup, 1000.0, &numbers, 0.001);
+        let go = setup.go();
+        let mut p = grid.to_vec();
+        for k in 0..(until * 1000.0) as usize {
+            let t = (k + 1) as f64 * 0.001;
+            for (x, v) in p.iter_mut().zip(speeds) {
+                if t > go {
+                    *x += v * 0.001;
+                }
+            }
+            let traffic: Vec<Traffic> = p.iter().zip(offsets).map(|(&x, &o)| Traffic { s: x.rem_euclid(1000.0), offset: o, speed: 0.0 }).collect();
+            d.step(&traffic);
+        }
+        d
+    }
+
+    /// The gap is the time since the car ahead was where the chaser is:
+    /// 40 m/s and 38 m/s from 10 m apart, after 60 s of racing, the
+    /// leader 130 m ahead was there 3.25 s ago; a car lapped shows laps.
+    #[test]
+    fn gaps_are_times_from_the_timing_marks_or_laps() {
+        let d = run(&[40.0, 38.0, 20.0], &[-15.0, -25.0, -35.0], &[0.0; 3], 70.0);
+        let go = d.setup.go();
+        let racing = 70.0 - go;
+        let (p1, p2) = (-15.0 + 40.0 * racing, -25.0 + 38.0 * racing);
+        let want = (p1 - p2) / 40.0;
+        match d.gap(1, 0) {
+            Gap::Time(g) => assert!((g - want).abs() < 0.01, "gap {g:.3} s, want {want:.3}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.gap(2, 0), Gap::Laps(1));
+        let s = d.standing(1);
+        assert_eq!((s.position, s.ahead.map(|a| a.0), s.behind.map(|b| b.0)), (2, Some(1), Some(3)));
+        assert_eq!(Gap::Time(1.2344).text(), "+1.234");
+        assert_eq!(Gap::Laps(2).text(), "+2 LAPS");
+    }
+
+    /// The tower shows everyone in a small field; in a big one the first
+    /// three and the cars round you, you marked. A car level and 2 m to
+    /// the left is alongside on the left; one 10 m behind is not.
+    #[test]
+    fn the_tower_and_who_is_alongside() {
+        let speeds: Vec<f64> = (0..20).map(|k| 40.0 - k as f64 * 0.5).collect();
+        let grid: Vec<f64> = (0..20).map(|k| -10.0 - 8.0 * k as f64).collect();
+        let d = run(&speeds, &grid, &[0.0; 20], 20.0);
+        let (rows, n) = d.tower(14);
+        assert_eq!(n, TOWER_ROWS);
+        let positions: Vec<u16> = rows.iter().map(|r| r.position).collect();
+        assert_eq!(positions, vec![1, 2, 3, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        assert!(rows[7].me && rows[7].number == 15 && rows[0].gap == Gap::Leader);
+        let (_, n) = d.tower(0);
+        assert_eq!(n, TOWER_ROWS);
+        let small = run(&[40.0, 39.0], &[-10.0, -18.0], &[0.0; 2], 5.0);
+        assert_eq!(small.tower(1).1, 2);
+
+        let side = run(&[30.0, 30.0, 30.0], &[-10.0, -10.0, -20.0], &[0.0, 2.0, 0.0], 15.0);
+        assert_eq!(side.alongside(0), [true, false]);
+        assert_eq!(side.alongside(1), [false, true]);
+        assert_eq!(side.alongside(2), [false, false]);
     }
 }

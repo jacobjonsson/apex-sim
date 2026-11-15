@@ -1,11 +1,15 @@
 //! On-screen HUD: speed, gear, rpm, driver inputs, force-feedback level and
-//! clipping, lap and sector times, lap validity. Laid out in pixels on the
-//! centre screen (laps top left, car and inputs bottom right; `Layout`),
+//! clipping, lap and sector times, lap validity; in a race (APE-38) the
+//! position, lap, gaps ahead and behind, a standings tower and markers for
+//! a car alongside. Laid out in pixels on the centre screen (laps top
+//! left, the race top right, the standings under the laps, car and inputs
+//! bottom right; `Layout`),
 //! scaled with its height (designed at 1080 px). Drawn like the front end
 //! (`menu::draw`): the vector font (`apex_render::font`), dark glass panels
 //! with soft corners, the menus' greys and accent.
 
 use crate::menu::draw::{ACCENT, INK, PANEL, PANEL_EDGE, RULE, SOFT};
+use crate::race::{Gap, Phase, RaceView, TOWER_ROWS};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
@@ -179,7 +183,16 @@ pub struct Layout {
     /// Where the gear and the speed are drawn (the box their capitals fill).
     pub gear: Rect,
     pub speed: Rect,
+    /// In a race: its panel (position, lap, gaps), the standings tower at
+    /// its tallest, and the markers for a car alongside, left and right.
+    pub race: Rect,
+    pub tower: Rect,
+    pub alongside: [Rect; 2],
 }
+
+/// The standings tower: its title and its rows [reference px].
+const TOWER_HEAD: f32 = 46.0;
+const TOWER_ROW: f32 = 26.0;
 
 impl Layout {
     /// The HUD on the screen region starting at pixel column `x0`, `width`
@@ -201,6 +214,9 @@ impl Layout {
             bars: [bar(330.0, 26.0), bar(370.0, 26.0), bar(410.0, 26.0), bar(460.0, 40.0)],
             gear: at(o, [24.0, 76.0, 84.0, GEAR_SIZE]),
             speed: at(o, [130.0, 76.0, 170.0, SPEED_SIZE]),
+            race: [x0 + width - 390.0 * k, 30.0 * k, 360.0 * k, 206.0 * k],
+            tower: [lap[0], lap[1] + lap[3] + 20.0 * k, lap[2], (TOWER_HEAD + TOWER_ROWS as f32 * TOWER_ROW + 12.0) * k],
+            alongside: [-1.0, 1.0].map(|side: f32| [x0 + 0.5 * width + side * 330.0 * k - 6.0 * k, 0.5 * height - 90.0 * k, 12.0 * k, 180.0 * k]),
         }
     }
 }
@@ -240,6 +256,15 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     let l = Layout::new(x0, width, height);
     let k = l.k;
     lap_panel(o, d, &l);
+    if let Some(r) = &d.race {
+        race_panel(o, r, &l);
+        tower(o, r, &l);
+        for (on, at) in r.alongside.iter().zip(l.alongside) {
+            if *on {
+                o.round_rect(at[0], at[1], at[2], at[3], 0.5 * at[2], AMBER);
+            }
+        }
+    }
 
     // The car panel, bottom right (clear of the car's own dash and nose).
     panel(o, l.car, k);
@@ -357,6 +382,83 @@ fn lap_panel(o: &mut Overlay, d: &HudData, l: &Layout) {
 /// Capital height of the sector times [reference px].
 const SECTOR_SIZE: f32 = 16.0;
 
+/// The race, top right: where it is (the lights, racing, the last lap,
+/// the flag), the position of the field, the lap of the race, the cars
+/// ahead and behind and the time to them.
+fn race_panel(o: &mut Overlay, r: &RaceView, l: &Layout) {
+    let k = l.k;
+    panel(o, l.race, k);
+    let [x, y, w, _] = l.race;
+    let (left, right) = (x + 22.0 * k, x + w - 22.0 * k);
+    let st = &r.standing;
+    let (title, color) = match r.phase {
+        // A jump start is said for the first seconds of the race (the
+        // results keep it).
+        _ if r.jumped && r.time < r.go + JUMP_SHOWN => ("JUMP START", RED),
+        Phase::Grid => ("GRID", ACCENT),
+        Phase::Lights => ("LIGHTS", RED),
+        _ if st.finished => ("FINISHED", GREEN),
+        Phase::Chequered | Phase::Over => ("CHEQUERED FLAG", INK),
+        Phase::Racing if st.lap == st.laps => ("FINAL LAP", YELLOW),
+        Phase::Racing => ("RACE", ACCENT),
+    };
+    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), title, color);
+    let big = number(POSITION_SIZE, k);
+    let tw = font::draw_text(o, left, y + 48.0 * k, big, &format!("P{}", st.position), INK);
+    font::draw_text(o, left + tw + 6.0 * k, y + (48.0 + POSITION_SIZE - 18.0) * k, number(18.0, k), &format!("/{}", st.cars), SOFT);
+    font::draw_text(o, left, y + 112.0 * k, label(k), "LAP", SOFT);
+    font::draw_text_right(o, right, y + 108.0 * k, number(GAP_SIZE, k), &format!("{}/{}", st.lap.max(1), st.laps), INK);
+    o.rect(left, y + 138.0 * k, right - left, k.max(1.0), RULE);
+    for (i, (name, other)) in [("AHEAD", st.ahead), ("BEHIND", st.behind)].into_iter().enumerate() {
+        let ry = y + (152.0 + 26.0 * i as f32) * k;
+        let Some((number_of, gap)) = other else { continue };
+        font::draw_text(o, left, ry + 4.0 * k, label(k), &format!("{name} #{number_of}"), SOFT);
+        let text = match gap {
+            Gap::Time(t) if i == 0 => format!("-{t:.3}"),
+            g => g.text(),
+        };
+        font::draw_text_right(o, right, ry, number(GAP_SIZE, k), &text, INK);
+    }
+}
+
+/// "JUMP START" is shown this long after the lights went out [s].
+const JUMP_SHOWN: f64 = 20.0;
+
+/// Capital heights of the position and of the gaps [reference px].
+const POSITION_SIZE: f32 = 44.0;
+const GAP_SIZE: f32 = 16.0;
+
+/// The standings under the laps: position, car number and the gap to the
+/// leader, your row lit.
+fn tower(o: &mut Overlay, r: &RaceView, l: &Layout) {
+    let k = l.k;
+    let n = r.tower_len.min(TOWER_ROWS);
+    let [x, y, w, _] = l.tower;
+    let h = (TOWER_HEAD + n as f32 * TOWER_ROW + 12.0) * k;
+    panel(o, [x, y, w, h], k);
+    let (left, right) = (x + 22.0 * k, x + w - 22.0 * k);
+    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), "STANDINGS", ACCENT);
+    let style = number(GAP_SIZE, k);
+    for (i, row) in r.tower[..n].iter().enumerate() {
+        let ry = y + (TOWER_HEAD + i as f32 * TOWER_ROW) * k;
+        if row.me {
+            o.round_rect(x + 10.0 * k, ry - 5.0 * k, w - 20.0 * k, (GAP_SIZE + 10.0) * k, 6.0 * k, ME);
+        }
+        // A break where rows are skipped (the top three, then yours).
+        if i > 0 && row.position != r.tower[i - 1].position + 1 {
+            o.rect(left, ry - 7.0 * k, right - left, k.max(1.0), RULE);
+        }
+        let color = if row.me { INK } else { SOFT };
+        font::draw_text_right(o, left + 30.0 * k, ry, style, &row.position.to_string(), color);
+        font::draw_text(o, left + 44.0 * k, ry, style, &format!("#{}", row.number), INK);
+        let gap = if row.position == 1 { "LEADER".to_string() } else { row.gap.text() };
+        font::draw_text_right(o, right, ry, style, &gap, if row.finished { GREEN } else { color });
+    }
+}
+
+/// Your row in the tower: the accent, faint.
+const ME: [f32; 4] = [ACCENT[0], ACCENT[1], ACCENT[2], 0.28];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +568,62 @@ mod tests {
             assert!((l.car[2] - one.car[2] * s).abs() < 1e-3 && (l.lap[0] - x0 - one.lap[0] * s).abs() < 1e-3);
             assert!((x0 + w - (l.car[0] + l.car[2]) - 30.0 * s).abs() < 1e-3, "car panel 30 px from the right");
         }
+    }
+
+    fn race_view() -> RaceView {
+        use crate::race::{Standing, TowerRow};
+        let mut tower = [TowerRow::default(); TOWER_ROWS];
+        for (i, row) in tower.iter_mut().enumerate() {
+            let position = if i < 3 { i + 1 } else { i + 40 };
+            *row = TowerRow { position: position as u16, number: 10 + i as u32, gap: if i == 0 { Gap::Leader } else { Gap::Time(88.888) }, me: i == 7, finished: false };
+        }
+        tower[11].gap = Gap::Laps(88);
+        RaceView {
+            phase: Phase::Racing,
+            standing: Standing { position: 48, cars: 60, lap: 188, laps: 200, ahead: Some((58, Gap::Time(88.888))), behind: Some((60, Gap::Laps(88))), finished: false, chequered: false },
+            jumped: true,
+            tower,
+            tower_len: TOWER_ROWS,
+            alongside: [true, true],
+            ..RaceView::default()
+        }
+    }
+
+    /// In a race (APE-38): the race panel, the tower and the markers for
+    /// a car alongside are drawn, inside the screen, each part in its
+    /// place and clear of the others; the widest text fits.
+    #[test]
+    fn race_parts_stay_in_their_places() {
+        let mut d = sample();
+        d.race = Some(race_view());
+        for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 1600.0, 900.0), (0.0, 800.0, 450.0)] {
+            let mut o = Overlay::new();
+            build(&mut o, &d, x0, w, h);
+            let l = Layout::new(x0, w, h);
+            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1]];
+            for (i, a) in parts.iter().enumerate() {
+                assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
+                for b in &parts[i + 1..] {
+                    assert!(disjoint(*a, *b), "{a:?} {b:?}");
+                }
+            }
+            for q in o.quads() {
+                let p = centre(q);
+                assert!(parts.iter().any(|r| within(p, *r)), "{p:?} in no part");
+            }
+            assert!(quads_in(&o, AMBER, l.alongside[0]).len() == 1 && quads_in(&o, AMBER, l.alongside[1]).len() == 1);
+        }
+        let l = Layout::new(0.0, 1920.0, 1080.0);
+        let k = l.k;
+        let inner = l.race[2] - 44.0 * k;
+        let head = font::text_width("P60", number(POSITION_SIZE, k)) + 6.0 * k + font::text_width("/60", number(18.0, k));
+        assert!(head < inner, "the position fits: {head} in {inner}");
+        assert!(font::text_width("LAP", label(k)) + 16.0 * k + font::text_width("200/200", number(GAP_SIZE, k)) < inner);
+        assert!(font::text_width("CHEQUERED FLAG", label(k).weight(0.15)) < inner);
+        assert!(font::text_width("BEHIND #60", label(k)) + 16.0 * k + font::text_width("+88 LAPS", number(GAP_SIZE, k)) < inner);
+        let row = 44.0 * k + font::text_width("#60", number(GAP_SIZE, k)) + 16.0 * k + font::text_width("+888.888", number(GAP_SIZE, k));
+        assert!(row < l.tower[2] - 44.0 * k, "tower row fits");
+        assert!(l.tower[1] + l.tower[3] < l.car[1], "the tower above the car panel");
     }
 
     /// The text fits its place at its widest: lap times past ten minutes,
