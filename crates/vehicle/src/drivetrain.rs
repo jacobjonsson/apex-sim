@@ -149,6 +149,10 @@
 //! turns the car on the starter, as a real one does. A dead engine also
 //! bump-starts if the wheels drag it back above half idle.
 //!
+//! Without fuel ([`Drivetrain::set_fuel_supply`], the car's tank run dry)
+//! the engine dies at once and neither the starter nor a bump start brings
+//! it back; auto-start does not crank it.
+//!
 //! Known simplifications: no compression pulses while cranking; the input
 //! shaft's inertia in gear is reflected without the mesh losses; the two
 //! half-shafts are equal (no unequal-length shafts, so no torque steer from
@@ -508,7 +512,8 @@ impl DrivetrainParams {
         c[c.len() - 1][1]
     }
 
-    fn friction_torque(&self, rpm: f64) -> f64 {
+    /// Closed-throttle friction and pumping torque at `rpm` [N m].
+    pub fn friction_torque(&self, rpm: f64) -> f64 {
         let [a, b] = self.engine.friction;
         a + b * rpm.max(0.0)
     }
@@ -565,6 +570,11 @@ pub struct DrivetrainOutput {
     /// Combustion (or, dead, friction) torque at the crank [N m], without
     /// the starter's.
     pub engine_torque: f64,
+    /// Power the combustion alone puts on the crank [W]: `engine_torque`
+    /// plus the friction and pumping it overcomes, times the engine speed
+    /// (0 when dead, on the overrun or cut). Fuel burns in proportion to
+    /// it (`CarParams::indicated_sfc`).
+    pub indicated_power: f64,
     /// Starter motor torque at the crank [N m]; 0 when not cranking.
     pub starter_torque: f64,
     pub clutch_torque: f64,
@@ -671,6 +681,8 @@ pub struct Drivetrain {
     starter: bool,
     /// Crank a dead engine by itself once the clutch is free or in neutral.
     auto_start: bool,
+    /// Fuel reaches the engine (false: the tank is dry, it cannot run).
+    fuel: bool,
 }
 
 impl Drivetrain {
@@ -692,6 +704,7 @@ impl Drivetrain {
             engine: EngineState::Running,
             starter: false,
             auto_start: true,
+            fuel: true,
         }
     }
 
@@ -748,9 +761,16 @@ impl Drivetrain {
         self.auto_start
     }
 
+    /// Whether fuel reaches the engine (default true). Without it the
+    /// engine dies on the next step and stays dead (no start, no bump
+    /// start, no auto-start cranking) until the supply is back.
+    pub fn set_fuel_supply(&mut self, on: bool) {
+        self.fuel = on;
+    }
+
     /// Place the engine in the gear that suits `carrier_omega` (as if the car
     /// had been driving): highest gear above ~3500 rpm, else first. Relaxes
-    /// the driveline and runs the engine. Keeps the H-pattern lever mode,
+    /// the driveline and runs the engine (dead without fuel). Keeps the H-pattern lever mode,
     /// with the lever moved to that gear.
     pub fn match_speed(&mut self, carrier_omega: f64) {
         let n = self.params.forward_gears();
@@ -765,7 +785,7 @@ impl Drivetrain {
         self.input_omega = carrier_omega * self.params.overall_ratio(gear);
         self.axles = [AxleState::default(); 2];
         self.last_clutch_torque = 0.0;
-        self.engine = EngineState::Running;
+        self.engine = if self.fuel { EngineState::Running } else { EngineState::Stalled };
         if self.lever.is_some() {
             self.lever = Some(gear);
         }
@@ -899,6 +919,9 @@ impl Drivetrain {
         self.since_engage += dt;
         let dog_impulse = if self.gear != NEUTRAL && self.gear != before { self.engage_dogs() } else { 0.0 };
 
+        if !self.fuel {
+            self.engine = EngineState::Stalled; // starved: no combustion
+        }
         let p = &self.params;
         let idle = p.engine.idle_rpm * RPM_TO_RAD_S;
         let in_gear = self.gear != NEUTRAL;
@@ -919,7 +942,7 @@ impl Drivetrain {
 
         // Starter: held, or by itself (auto-start) while the engine is not
         // running and nothing holds it.
-        let cranking = self.starter || (self.auto_start && self.engine != EngineState::Running && clutch_free);
+        let cranking = self.starter || (self.auto_start && self.fuel && self.engine != EngineState::Running && clutch_free);
         let st = &p.engine.starter;
         let starter_torque =
             if cranking { st.torque * (1.0 - self.omega / (st.free_rpm * RPM_TO_RAD_S)).clamp(0.0, 1.0) } else { 0.0 };
@@ -937,11 +960,12 @@ impl Drivetrain {
             th = 0.0;
         }
         let friction = p.friction_torque(rpm);
-        let engine_torque = if self.engine == EngineState::Stalled {
+        let (engine_torque, indicated) = if self.engine == EngineState::Stalled {
             // Dead engine: friction only, smoothed through zero speed.
-            -friction * (self.omega / DRAG_SMOOTHING).tanh()
+            (-friction * (self.omega / DRAG_SMOOTHING).tanh(), 0.0)
         } else {
-            th * (p.full_throttle_torque(rpm) + friction) - friction
+            let indicated = th * (p.full_throttle_torque(rpm) + friction);
+            (indicated - friction, indicated)
         };
         let crank_torque = engine_torque + starter_torque;
 
@@ -1083,6 +1107,7 @@ impl Drivetrain {
         let mut out = DrivetrainOutput {
             gear: self.gear,
             engine_torque,
+            indicated_power: indicated * self.omega.max(0.0),
             starter_torque,
             dog_impulse,
             limiter,
@@ -1149,6 +1174,9 @@ impl Drivetrain {
             EngineState::Starting if !cranking && w < fire => EngineState::Stalled,
             state => state,
         };
+        if !self.fuel {
+            self.engine = EngineState::Stalled;
+        }
         out.stalled = self.engine == EngineState::Stalled;
         out.rpm = self.rpm();
         out.input_rpm = self.input_rpm();
@@ -1546,6 +1574,45 @@ mod tests {
             rig.step(0.0, Some(1.0), [0.0; 2], 1e-3);
         }
         assert!(rig.dt.stalled() && rig.dt.rpm() < 1.0, "{} rpm", rig.dt.rpm());
+    }
+
+    /// Without fuel (APE-189) a running engine dies at once and stays dead:
+    /// auto-start does not crank it, the starter cranks it but it never
+    /// catches, and a bump start does not take. With the supply back
+    /// auto-start brings it to idle.
+    #[test]
+    fn starved_engine_dies_and_starts_only_with_fuel() {
+        let mut rig = Rig::new(params(), 1e9);
+        rig.dt.set_lever(Some(NEUTRAL));
+        rig.step(0.0, None, [0.0; 2], 1e-3);
+        rig.dt.set_fuel_supply(false);
+        let out = rig.step(1.0, None, [0.0; 2], 1e-3);
+        assert!(out.stalled && out.indicated_power == 0.0 && out.engine_torque < 0.0, "{out:?}");
+        for _ in 0..2000 {
+            let out = rig.step(1.0, None, [0.0; 2], 1e-3);
+            assert!(out.stalled && !out.cranking, "{out:?}");
+        }
+        rig.dt.set_starter(true);
+        for _ in 0..2000 {
+            let out = rig.step(1.0, None, [0.0; 2], 1e-3);
+            assert!(out.stalled && out.cranking && out.indicated_power == 0.0, "{out:?}");
+        }
+        rig.dt.set_starter(false);
+        // Pushed in gear well above idle: no bump start.
+        let mut pushed = Rig::new(params(), 1e9);
+        pushed.omegas = [60.0; 2];
+        pushed.dt.match_speed(60.0);
+        pushed.dt.set_fuel_supply(false);
+        for _ in 0..500 {
+            let out = pushed.step(1.0, None, [0.0; 2], 1e-3);
+            assert!(out.stalled && out.rpm > 2000.0, "{out:?}");
+        }
+        rig.dt.set_fuel_supply(true);
+        let idle = rig.dt.params().engine.idle_rpm;
+        for _ in 0..1500 {
+            rig.step(0.0, None, [0.0; 2], 1e-3);
+        }
+        assert!(!rig.dt.stalled() && (rig.dt.rpm() / idle - 1.0).abs() < 0.04, "{} rpm", rig.dt.rpm());
     }
 
     #[test]

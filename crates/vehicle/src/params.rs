@@ -6,6 +6,7 @@ use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
+use apex_core::math::Vec3;
 use apex_tire::Tire;
 use serde::Deserialize;
 use std::fs;
@@ -40,6 +41,10 @@ pub struct CarParams {
     #[serde(default)]
     pub centre_diff: Option<CentreDiffParams>,
     pub aero: AeroParams,
+    /// The fuel tank (APE-189); absent = none: the car always weighs what
+    /// `[mass]` says and the engine never runs dry.
+    #[serde(default)]
+    pub fuel: Option<FuelParams>,
     /// How the drive tool's robot drives this car; absent = its defaults.
     #[serde(default)]
     pub robot: Option<RobotParams>,
@@ -56,14 +61,69 @@ pub struct RobotParams {
     pub pace_g: f64,
 }
 
+/// The car as weighed: with its driver (if it has one) and, when the file
+/// has a `[fuel]` tank, with that tank empty. Its CG is the car's reference
+/// point (`Car::position`, the body frame's origin): fixed in the chassis,
+/// so the fuel aboard moves the real CG away from it (see
+/// [`MassProperties`]). Without a `[fuel]` table the car weighs this always.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MassParams {
+    /// [kg], unsprung masses included.
     pub mass: f64,
+    /// CG above the ground at design ride height [m].
     pub cg_height: f64,
+    /// Share of the weight on the front axle at rest.
     pub weight_front: f64,
     /// Principal moments about the CG [kg m^2]: roll, pitch, yaw.
     pub inertia: [f64; 3],
+}
+
+/// A fuel tank (APE-189). The fuel aboard is a point mass at the tank's
+/// centre of mass, sprung, moving with the chassis (no slosh), its own
+/// moments about that point left out (a few kg m^2 of liquid in a baffled
+/// bag). It burns as the engine works: a Willans line, fuel in proportion
+/// to the work the combustion does on the pistons (the brake work plus the
+/// engine's friction and pumping, `[engine] friction`), so at part load and
+/// idle the engine burns more per unit of brake work, and nothing on the
+/// overrun (fuel cut). See [`CarParams::indicated_sfc`].
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuelParams {
+    /// Usable capacity [l].
+    pub capacity_l: f64,
+    /// [kg/l]
+    pub density_kg_per_l: f64,
+    /// The fuel's centre of mass at design ride height: behind the front
+    /// axle [m], above the ground [m] and left of the centreline [m]
+    /// (absent: on it).
+    pub from_front_axle: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub left: f64,
+    /// Brake specific fuel consumption at full throttle at peak power
+    /// [g/kWh]: what an engine dyno sheet quotes.
+    pub bsfc_g_per_kwh: f64,
+}
+
+impl FuelParams {
+    /// A full tank [kg].
+    pub fn capacity(&self) -> f64 {
+        self.capacity_l * self.density_kg_per_l
+    }
+}
+
+/// The rigid body's mass properties with some fuel aboard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassProperties {
+    /// [kg]
+    pub mass: f64,
+    /// The CG relative to the reference point (the `[mass]` car's CG),
+    /// body frame [m]. Zero with an empty tank.
+    pub cg: Vec3,
+    /// Principal moments about the CG [kg m^2]: roll, pitch, yaw (the
+    /// fuel adds no product of inertia: the axes stay the body's).
+    pub inertia: Vec3,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -330,6 +390,56 @@ impl CarParams {
         self.driveline.layout
     }
 
+    /// Where the fuel's centre of mass is relative to the reference point
+    /// (the `[mass]` car's CG), body frame [m]; None without a tank.
+    pub fn fuel_position(&self) -> Option<Vec3> {
+        let f = self.fuel.as_ref()?;
+        let front_axle = self.geometry.wheelbase * (1.0 - self.mass.weight_front);
+        Some(Vec3::new(front_axle - f.from_front_axle, f.left, f.height - self.mass.cg_height))
+    }
+
+    /// The car's mass properties with `fuel` kg in the tank: the `[mass]`
+    /// car and a point mass `fuel` at the tank. The CG moves `fuel / (m +
+    /// fuel)` of the way to the tank and each moment grows by the reduced
+    /// mass `m fuel / (m + fuel)` times the tank's squared distance from
+    /// that axis (parallel axes for both bodies). With no fuel (or no tank)
+    /// exactly the `[mass]` values.
+    pub fn mass_properties(&self, fuel: f64) -> MassProperties {
+        let m = &self.mass;
+        let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
+        match self.fuel_position() {
+            Some(r) if fuel > 0.0 => {
+                let total = m.mass + fuel;
+                let reduced = m.mass * fuel / total;
+                MassProperties {
+                    mass: total,
+                    cg: r * (fuel / total),
+                    inertia: inertia + Vec3::new(r.y * r.y + r.z * r.z, r.x * r.x + r.z * r.z, r.x * r.x + r.y * r.y) * reduced,
+                }
+            }
+            _ => MassProperties { mass: m.mass, cg: Vec3::ZERO, inertia },
+        }
+    }
+
+    /// Fuel burned per joule of indicated work (the combustion's on the
+    /// pistons: brake work plus the engine's friction and pumping) [kg/J];
+    /// None without a tank. From the tank's BSFC at full throttle at peak
+    /// power, where the indicated torque is the curve's plus the friction:
+    /// isfc = bsfc T / (T + friction). One value for every speed and load
+    /// (the Willans line).
+    pub fn indicated_sfc(&self) -> Option<f64> {
+        let f = self.fuel.as_ref()?;
+        let d = self.drivetrain();
+        let (lo, hi) = (d.engine.torque_curve[0][0], d.engine.torque_curve[d.engine.torque_curve.len() - 1][0]);
+        let rpm = (0..=400)
+            .map(|k| lo + (hi - lo) * f64::from(k) / 400.0)
+            .max_by(|a, b| (a * d.full_throttle_torque(*a)).total_cmp(&(b * d.full_throttle_torque(*b))))
+            .unwrap_or(hi);
+        let torque = d.full_throttle_torque(rpm);
+        // g/kWh -> kg/J: 1e-3 kg per 3.6e6 J.
+        Some(f.bsfc_g_per_kwh / 3.6e9 * torque / (torque + d.friction_torque(rpm)))
+    }
+
     /// Whether each wheel [FL, FR, RL, RR] is driven.
     pub fn driven_wheels(&self) -> [bool; 4] {
         self.driveline.layout.driven()
@@ -354,6 +464,23 @@ impl CarParams {
         }
         if let Some(map) = &self.aero.map {
             map.validate()?;
+        }
+        if let Some(f) = &self.fuel {
+            let g = &self.geometry;
+            let checks = [
+                (f.capacity_l > 0.0, "fuel.capacity_l must be > 0"),
+                (f.density_kg_per_l > 0.0 && f.density_kg_per_l < 2.0, "fuel.density_kg_per_l must be in (0, 2)"),
+                (f.bsfc_g_per_kwh > 0.0, "fuel.bsfc_g_per_kwh must be > 0"),
+                (f.height > 0.0 && f.height < 2.0, "fuel.height must be in (0, 2) m above the ground"),
+                (
+                    (-1.0..=g.wheelbase + 1.0).contains(&f.from_front_axle),
+                    "fuel.from_front_axle must be within 1 m of the axles",
+                ),
+                (f.left.abs() < 0.5 * g.track_front.min(g.track_rear), "fuel.left must be inside the track"),
+            ];
+            if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
+                return Err((*msg).to_owned());
+            }
         }
         let m = &self.mass;
         let checks = [

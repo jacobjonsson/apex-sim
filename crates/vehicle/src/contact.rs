@@ -118,7 +118,8 @@ impl ContactShape {
         let m = &p.mass;
         let a = p.geometry.wheelbase * (1.0 - m.weight_front);
         let b = p.geometry.wheelbase * m.weight_front;
-        // Heights from the ground to body frame (origin at the CG).
+        // Heights from the ground to body frame (origin at the reference
+        // point, the `[mass]` car's CG).
         let z = |h: f64| h - m.cg_height;
         // The wheels' horizontal capsules first (capsule i is wheel i), then
         // their arms, then the rest of each wheel's disc.
@@ -168,10 +169,11 @@ impl ContactShape {
 /// What contact needs of a car: where it is and how it moves.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BodyState {
-    /// CG, world [m].
+    /// Reference point (`Car::position`: the CG with no fuel aboard),
+    /// world [m].
     pub position: Vec3,
     pub orientation: Quat,
-    /// CG velocity, world [m/s].
+    /// The reference point's velocity, world [m/s].
     pub velocity: Vec3,
     /// World frame [rad/s].
     pub angular_velocity: Vec3,

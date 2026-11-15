@@ -8,13 +8,31 @@
 #   [est]   our estimate: plausible for the class, NOT measured
 # Untagged numbers are estimates. Paths are relative to data/.
 
+# The car as weighed, tank empty; the fuel in [fuel] adds to it
+# (crates/vehicle/src/params.rs, MassParams).
 [mass]
-mass = 815.11                 # kg [AWSIM], the driverless car (no driver aboard)
+mass = 815.11                 # kg [AWSIM], the driverless car (no driver aboard); read as without fuel [est: the page does not say]
 cg_height = 0.30              # m [est]: not on the page
 weight_front = 0.43520        # [AWSIM] lr / l = 1.2933 / 2.9718
 # Ix, Iy, Iz [AWSIM: "265, 550, 800"]. Yaw is uncertain: Berkeley's AV-21
 # table (arXiv 2306.06096) has Iz 1200, also an estimate.
 inertia = [265.0, 550.0, 800.0]
+
+# Fuel tank (APE-189) [est]: AWSIM gives none, and no IL-15 figure is at
+# hand. A safety cell behind the cockpit (where the computer sits), a
+# little smaller than an IndyCar's 70 l. E85, as IndyCar and Indy Lights
+# ran until 2022 (this file assumed no fuel before): 0.78 kg/l [pub, E85
+# 0.78-0.79]. A full tank (46.8 kg) moves the CG 1 mm back and 3 mm down.
+# The robot burns ~74 l/h (0.96 l a lap of Apex Park, 1.83 of Cadwell).
+[fuel]
+capacity_l = 60.0       # [est]
+density_kg_per_l = 0.78
+from_front_axle = 1.70  # m, fuel CG [est]: the car's CG is 1.68 m behind the front axle
+height = 0.25           # m above the ground [est]
+# Full-throttle BSFC at peak power [est]: ~270 g/kWh for a turbo petrol
+# engine at full load, times ~1.35 for E85's lower energy per kg (~29
+# against ~43 MJ/kg).
+bsfc_g_per_kwh = 360.0
 
 [geometry]
 wheelbase = 2.9718  # m [AWSIM]

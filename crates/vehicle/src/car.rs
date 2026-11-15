@@ -55,6 +55,30 @@
 //! by the unsprung masses lags one step, and their rotational coupling is
 //! ignored (both small: 14-16 kg against 500 kg).
 //!
+//! # Fuel and mass properties (APE-189)
+//!
+//! The body frame's origin, [`Car::position`], is the reference point: the
+//! CG of the car as its `[mass]` weighs it (with an empty tank), fixed in
+//! the chassis. Every geometric point (contact patches, aero, collision
+//! shapes, the drawn car) hangs off it. A car runs as weighed until it is
+//! given fuel ([`Car::set_fuel`]); from then on the fuel aboard is a point
+//! mass at the tank (`[fuel]`, [`crate::params::FuelParams`]): the mass,
+//! the CG's offset from the reference point and the moments about the CG
+//! ([`MassProperties`]) follow it, recomputed from the fuel left after
+//! every step (a dozen flops, and a pure function of the state, so a
+//! replay and [`Car::state_digest`] stay exact). The body's equations are
+//! written about the real CG: the forces' moments about the reference
+//! point less the CG lever's (`r_cg x F`, gravity left out), the CG's
+//! velocity the reference point's plus `omega x r_cg`. With an empty tank
+//! (or none) the lever is exactly zero and that path is skipped: a car
+//! without fuel runs bit-identically to one without a tank. The springs'
+//! preloads are set for the `[mass]` car, so fuel sits the car lower.
+//!
+//! Fuel burns in proportion to the combustion's (indicated) work, the
+//! Willans line ([`crate::params::CarParams::indicated_sfc`]); the burned
+//! fuel leaves the car with its velocity (no thrust). With the tank dry the
+//! engine starves and dies ([`Drivetrain::set_fuel_supply`]).
+//!
 //! # Deliberate simplifications
 //!
 //! - Side view: the upright rotates about a fixed instant centre (no
@@ -71,7 +95,7 @@ use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
-use crate::params::CarDefinition;
+use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{KingpinAxis, KingpinGeometry};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
@@ -139,6 +163,11 @@ pub struct CarOutput {
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
     pub aero: AeroOutput,
+    /// Fuel in the tank after the step [kg]; 0 for a car not given any
+    /// ([`Car::set_fuel`]).
+    pub fuel: f64,
+    /// Fuel the engine burned over the step [kg/s].
+    pub fuel_flow: f64,
 }
 
 /// The air on the car over the step.
@@ -191,13 +220,19 @@ pub struct Car {
     corners: [Corner; 4],
     wheels: [Wheel; 4],
     drivetrain: Drivetrain,
-    /// Principal moments of inertia (roll, pitch, yaw) [kg m^2].
-    inertia: Vec3,
-    /// CG position, world [m].
+    /// Mass, CG offset and inertia with the fuel aboard.
+    mass: MassProperties,
+    /// Fuel aboard [kg]; None: the car as `[mass]` weighs it, burning
+    /// nothing.
+    fuel: Option<f64>,
+    /// Fuel per joule of indicated work [kg/J] (0 without a tank).
+    isfc: f64,
+    /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
+    /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
     /// Body-to-world rotation.
     pub orientation: Quat,
-    /// CG velocity, world [m/s].
+    /// Velocity of the reference point, world [m/s].
     pub velocity: Vec3,
     /// Angular velocity, body frame [rad/s].
     pub angular_velocity: Vec3,
@@ -289,14 +324,15 @@ impl Car {
             let tire = if i < 2 { &def.front_tire } else { &def.rear_tire };
             TireEnvelope::for_tire(tire, corners[i].static_load)
         });
-        let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
         let drivetrain = Drivetrain::new(p.drivetrain());
 
         Self {
             corners,
             wheels,
             drivetrain,
-            inertia,
+            mass: p.mass_properties(0.0),
+            fuel: None,
+            isfc: p.indicated_sfc().unwrap_or(0.0),
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -350,7 +386,7 @@ impl Car {
 
     /// A 64-bit digest of the car's whole simulated state: body pose and
     /// velocities, every corner, wheel and tire (slip, temperatures), the
-    /// drivetrain, and the step-to-step memory (previous steer and
+    /// drivetrain, the fuel aboard, and the step-to-step memory (previous steer and
     /// acceleration). The definition and the surface are left out (they do
     /// not evolve). Equal digests mean bit-identical states with
     /// overwhelming probability (`apex_core::digest`): what a replay checks
@@ -360,6 +396,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
+            (self.fuel, self.mass),
             self.position,
             self.orientation,
             self.velocity,
@@ -369,6 +406,34 @@ impl Car {
             self.enveloping,
             self.damage,
         ))
+    }
+
+    /// Put `fuel` kg in the tank (up to its capacity) and burn it from now
+    /// on; None: no fuel modelled, the car as `[mass]` weighs it, never
+    /// running dry (how [`Self::new`] starts). An error for a car file
+    /// without a `[fuel]` tank, or a negative load.
+    pub fn set_fuel(&mut self, fuel: Option<f64>) -> Result<(), String> {
+        let p = &self.def.params;
+        self.fuel = match (fuel, &p.fuel) {
+            (None, _) => None,
+            (Some(_), None) => return Err("the car file has no [fuel] tank".into()),
+            (Some(kg), Some(tank)) if kg >= 0.0 => Some(kg.min(tank.capacity())),
+            (Some(kg), _) => return Err(format!("fuel load {kg} kg: expected 0 or more")),
+        };
+        self.mass = p.mass_properties(self.fuel.unwrap_or(0.0));
+        self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
+        Ok(())
+    }
+
+    /// Fuel aboard [kg]; None when the car is not given any (see
+    /// [`Self::set_fuel`]).
+    pub fn fuel(&self) -> Option<f64> {
+        self.fuel
+    }
+
+    /// Mass, CG and inertia now (with the fuel aboard).
+    pub fn mass_properties(&self) -> &MassProperties {
+        &self.mass
     }
 
     /// The share of its drag it meets over its next step only (another
@@ -443,7 +508,7 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model.
+    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the fuel stays aboard.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -457,6 +522,7 @@ impl Car {
         let auto_start = self.drivetrain.auto_start();
         self.drivetrain = fresh.drivetrain;
         self.drivetrain.set_auto_start(auto_start);
+        self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
         self.velocity = Vec3::ZERO;
@@ -594,9 +660,10 @@ impl Car {
         })
     }
 
-    /// Add a force and a moment about the CG (world frame [N, N m]) from
-    /// outside the car for the next [`Self::step`] only: contact with
-    /// another car or a barrier (`crate::contact`).
+    /// Add a force and a moment about the reference point [`Self::position`]
+    /// (world frame [N, N m]) from outside the car for the next
+    /// [`Self::step`] only: contact with another car or a barrier
+    /// (`crate::contact`).
     pub fn apply_external(&mut self, force: Vec3, moment: Vec3) {
         self.external.0 += force;
         self.external.1 += moment;
@@ -634,7 +701,7 @@ impl Car {
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
         let p = &self.def.params;
-        let mass = p.mass.mass;
+        let mass = self.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);
         let rot = self.orientation.to_mat3();
         let omega_world = rot.mul_vec(self.angular_velocity);
@@ -645,7 +712,7 @@ impl Car {
 
         let mut out = CarOutput::default();
         let mut force = gravity * mass;
-        let mut torque = Vec3::ZERO; // about the CG, world frame
+        let mut torque = Vec3::ZERO; // about the reference point, world frame
         let mut brakes = [0.0; 4];
         let mut steer = [0.0; 4];
         let mut tire_force = [Vec3::ZERO; 4];
@@ -769,6 +836,16 @@ impl Car {
             }
         }
         self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
+        // Fuel: burned in proportion to the indicated work; dry, the engine
+        // starves from the next step.
+        if let Some(fuel) = &mut self.fuel {
+            out.fuel_flow = self.isfc * out.drivetrain.indicated_power;
+            *fuel = (*fuel - out.fuel_flow * dt).max(0.0);
+            out.fuel = *fuel;
+            if *fuel == 0.0 {
+                self.drivetrain.set_fuel_supply(false);
+            }
+        }
         // Rack: each kingpin moment through its own gear (virtual work).
         out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
 
@@ -842,7 +919,17 @@ impl Car {
         force += outside;
         torque += moment;
 
-        // Integrate: linear in world, angular in body (Euler's equations).
+        // Integrate: linear in world, angular in body (Euler's equations),
+        // about the CG. With fuel aboard the CG is `lever` from the
+        // reference point: the moments move to it (gravity, which acts
+        // there, was never in them), and the reference point follows the
+        // CG's motion. No fuel: the lever is zero and skipped (exact).
+        let lever = (self.mass.cg != Vec3::ZERO).then(|| rot.mul_vec(self.mass.cg));
+        if let Some(l) = lever {
+            torque -= l.cross(force - gravity * mass);
+            self.velocity += omega_world.cross(l); // the CG's
+            self.position += l;
+        }
         self.prev_accel = force / mass;
         out.acceleration = rot.transpose().mul_vec(self.prev_accel - gravity);
         self.velocity += self.prev_accel * dt;
@@ -850,11 +937,22 @@ impl Car {
 
         let tau = rot.transpose().mul_vec(torque);
         let w = self.angular_velocity;
-        let i = self.inertia;
+        let i = self.mass.inertia;
         let iw = Vec3::new(i.x * w.x, i.y * w.y, i.z * w.z);
         let net = tau - w.cross(iw);
         self.angular_velocity += Vec3::new(net.x / i.x, net.y / i.y, net.z / i.z) * dt;
         self.orientation = self.orientation.integrate(self.angular_velocity, dt);
+        if lever.is_some() {
+            // Back from the CG to the reference point, at the new attitude.
+            let l = self.orientation.rotate(self.mass.cg);
+            self.position -= l;
+            self.velocity -= self.orientation.rotate(self.angular_velocity).cross(l);
+        }
+        // The mass properties for the fuel left (the burned fuel leaves
+        // with the car's velocity).
+        if let Some(fuel) = self.fuel {
+            self.mass = p.mass_properties(fuel);
+        }
 
         out
     }
@@ -2121,6 +2219,176 @@ mod tests {
         assert!(free > gap + 0.005, "springs alone {free} m");
         assert!(held > gap && held < free - 0.0005, "{held} vs {free}");
         assert!(stop > 300.0, "stop force {stop}");
+    }
+
+    /// A tank in the car file changes nothing until the car is given fuel
+    /// (APE-189): bit for bit the states of the car without one; and back
+    /// to that with `set_fuel(None)`.
+    #[test]
+    fn a_tank_without_fuel_changes_nothing() {
+        let mut with = new_car();
+        let mut without = car_with(|p| p.fuel = None);
+        assert!(with.definition().params.fuel.is_some());
+        let c = Controls { steering_wheel_angle: 0.3, throttle: 0.7, ..Default::default() };
+        for _ in 0..3000 {
+            assert_eq!(with.step(&c, 1e-3), without.step(&c, 1e-3));
+        }
+        assert_eq!(with.state_digest(), without.state_digest());
+        assert!(without.set_fuel(Some(1.0)).is_err(), "no tank to fill");
+        with.set_fuel(Some(5.0)).unwrap();
+        assert_ne!(with.state_digest(), without.state_digest());
+        with.set_fuel(None).unwrap();
+        assert_eq!(with.state_digest(), without.state_digest());
+        assert!(with.set_fuel(Some(-1.0)).is_err());
+        with.set_fuel(Some(1e3)).unwrap();
+        assert_eq!(with.fuel(), Some(with.definition().params.fuel.unwrap().capacity()), "filled to the brim");
+    }
+
+    /// The car with fuel is the `[mass]` car and a point mass at the tank
+    /// (APE-189): mass, CG and moments as the two bodies composed directly
+    /// (each body's moments moved to the common CG), and at rest the axle
+    /// and side loads follow the moved CG, the car still and level enough.
+    /// The tank here is exaggerated (40 kg at the front axle, high and to
+    /// the left) to make the shifts large.
+    #[test]
+    fn fuel_moves_the_cg_and_the_inertia() {
+        let mut car = car_with(|p| {
+            let f = p.fuel.as_mut().unwrap();
+            (f.capacity_l, f.from_front_axle, f.height, f.left) = (60.0, 0.2, 0.45, 0.25);
+        });
+        let p = car.definition().params.clone();
+        let empty = p.mass_properties(0.0);
+        assert_eq!((empty.mass, empty.cg, empty.inertia), (500.0, Vec3::ZERO, Vec3::new(55.0, 330.0, 350.0)));
+        let fuel = 40.0;
+        car.set_fuel(Some(fuel)).unwrap();
+        let m = *car.mass_properties();
+        let r = p.fuel_position().unwrap();
+        let cg = r * (fuel / (p.mass.mass + fuel));
+        let about = |mass: f64, at: Vec3| {
+            let d = at - cg;
+            Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y) * mass
+        };
+        let inertia = empty.inertia + about(p.mass.mass, Vec3::ZERO) + about(fuel, r);
+        assert!((m.mass - 540.0).abs() < 1e-12 && (m.cg - cg).length() < 1e-12, "{m:?}");
+        assert!((m.inertia - inertia).length() < 1e-9, "{:?} against {inertia:?}", m.inertia);
+        assert!(m.cg.x > 0.08 && m.cg.z > 0.01 && m.cg.y > 0.01, "{:?}", m.cg);
+        // At rest, engine off (it would burn the fuel and shift the CG).
+        car.drivetrain.set_fuel_supply(false);
+        let mut out = CarOutput::default();
+        for _ in 0..4000 {
+            out = car.step(&Controls::default(), 1e-3);
+        }
+        let f = fz(&out);
+        let total: f64 = f.iter().sum();
+        let wb = p.geometry.wheelbase;
+        let rear_axle = wb * p.mass.weight_front; // behind the reference point
+        let front_share = (rear_axle + m.cg.x) / wb;
+        assert!((total / (m.mass * GRAVITY) - 1.0).abs() < 1e-3, "total load {total}");
+        assert!(((f[FL] + f[FR]) / total - front_share).abs() < 1e-3, "front {} against {front_share}", (f[FL] + f[FR]) / total);
+        let left = (f[FL] + f[RL]) / total;
+        let track = 0.5 * (p.geometry.track_front + p.geometry.track_rear);
+        assert!((left - (0.5 + m.cg.y / track)).abs() < 2e-3, "left {left}");
+        assert!(car.velocity.length() < 1e-4 && car.angular_velocity.length() < 1e-4, "creeping at {:?}", car.velocity);
+        assert_eq!(out.fuel, fuel, "the engine is off");
+    }
+
+    /// Consumption (APE-189): at full throttle at peak power the engine
+    /// burns the tank's BSFC on its brake power; it burns a little at idle
+    /// and nothing on the overrun; the digest follows the fuel.
+    #[test]
+    fn burns_its_bsfc_at_full_throttle_a_little_at_idle_and_none_on_the_overrun() {
+        let mut car = new_car();
+        car.set_fuel(Some(15.0)).unwrap();
+        let bsfc = car.definition().params.fuel.unwrap().bsfc_g_per_kwh;
+        let mut idle = CarOutput::default();
+        for _ in 0..1000 {
+            idle = car.step(&Controls::default(), 1e-3);
+        }
+        let kg_per_hour = idle.fuel_flow * 3600.0;
+        assert!((0.1..1.5).contains(&kg_per_hour), "idle {kg_per_hour:.2} kg/h");
+        let mut at_peak = None;
+        let mut rpm = car.drivetrain().rpm();
+        for _ in 0..10_000 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            let d = out.drivetrain;
+            if (6450.0..6550.0).contains(&rpm) && !d.limiter && d.clutch_slip_rpm.abs() < 1.0 {
+                let brake_power = d.engine_torque * rpm * std::f64::consts::TAU / 60.0;
+                at_peak = Some(out.fuel_flow / brake_power * 3.6e9);
+                break;
+            }
+            rpm = d.rpm;
+        }
+        let at_peak = at_peak.expect("never at peak power");
+        assert!((at_peak / bsfc - 1.0).abs() < 0.01, "{at_peak:.1} g/kWh against {bsfc}");
+        let mut coasting = car.clone();
+        coasting.set_speed(30.0);
+        for _ in 0..200 {
+            let out = coasting.step(&Controls::default(), 1e-3);
+            assert_eq!(out.fuel_flow, 0.0, "{} rpm", out.drivetrain.rpm);
+        }
+        // Deterministic, and the fuel is part of the state.
+        let mut twin = car.clone();
+        let c = Controls { throttle: 0.6, steering_wheel_angle: 0.2, ..Default::default() };
+        for _ in 0..500 {
+            assert_eq!(car.step(&c, 1e-3), twin.step(&c, 1e-3));
+        }
+        assert_eq!(car.state_digest(), twin.state_digest());
+        twin.set_fuel(twin.fuel().map(|f| f - 1e-9)).unwrap();
+        assert_ne!(car.state_digest(), twin.state_digest());
+    }
+
+    /// A full tank slows a power-limited run (100 to 140 km/h at full
+    /// throttle in one gear) by most of its share of the mass: the
+    /// spinning parts (wheels, engine) and drag do not grow with it.
+    #[test]
+    fn a_full_tank_slows_acceleration_by_most_of_its_mass_share() {
+        let run = |fuel: f64| {
+            let mut car = new_car();
+            car.set_fuel(Some(fuel)).unwrap();
+            car.set_speed(100.0 / 3.6);
+            let mut t = 0.0;
+            while car.body_velocity().x < 140.0 / 3.6 {
+                car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+                t += 1e-3;
+                assert!(t < 20.0, "never got there");
+            }
+            (t, car.mass_properties().mass)
+        };
+        let (empty, m) = run(1.0);
+        let (full, m_full) = run(18.6);
+        let ratio = (full / empty - 1.0) / (m_full / m - 1.0);
+        println!("100-140 km/h: {empty:.3} s at {m:.1} kg, {full:.3} s at {m_full:.1} kg: {ratio:.2} of the mass share");
+        assert!((0.6..1.0).contains(&ratio), "{ratio:.2}");
+    }
+
+    /// Run dry (APE-189), the engine starves and dies at full throttle,
+    /// and neither auto-start nor the starter brings it back; refuelled,
+    /// auto-start does.
+    #[test]
+    fn runs_dry_and_restarts_when_refuelled() {
+        let mut car = new_car();
+        car.set_fuel(Some(0.01)).unwrap();
+        let mut dry_at = None;
+        for i in 0..8000 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            if out.fuel == 0.0 && dry_at.is_none() {
+                dry_at = Some(i);
+            }
+        }
+        let dry_at = dry_at.expect("never ran dry");
+        assert!((500..6000).contains(&dry_at), "dry after {dry_at} ms");
+        assert!(car.drivetrain().stalled());
+        car.set_starter(true);
+        for _ in 0..3000 {
+            let out = car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+            assert!(out.drivetrain.stalled && out.fuel_flow == 0.0);
+        }
+        car.set_starter(false);
+        car.set_fuel(Some(2.0)).unwrap();
+        for _ in 0..2000 {
+            car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+        }
+        assert!(!car.drivetrain().stalled(), "{} rpm", car.drivetrain().rpm());
     }
 
     /// The steering axis rides with the upright: in front bump (anti-dive

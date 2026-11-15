@@ -55,6 +55,8 @@ pub struct Frame {
     pub tyre_surface_c: [f64; 4],
     /// Gauge inflation pressures [Pa].
     pub tyre_pressure_pa: [f64; 4],
+    /// Fuel left [l] (0 when none is carried).
+    pub fuel_l: f64,
     pub laps: LapFrame,
 }
 
@@ -84,6 +86,8 @@ pub struct Session {
     pub rev_limit_rpm: f64,
     /// Lap length [m], 0 without a track.
     pub track_length: f64,
+    /// The tank [l], 0 without one.
+    pub max_fuel_l: f64,
 }
 
 /// Writes fields in `#pragma pack(4)` order: 4-byte fields aligned to 4.
@@ -161,7 +165,7 @@ pub fn encode_physics(buf: &mut [u8], packet: i32, f: &Frame) {
     p.int(packet);
     p.float(f.throttle); // gas
     p.float(f.brake);
-    p.float(0.0); // fuel [l]: not modelled
+    p.float(f.fuel_l); // fuel [l]
     p.int(f.gear + 1);
     p.int(f.rpm.round() as i32); // rpms
     p.float(0.0); // steerAngle
@@ -227,12 +231,13 @@ pub fn encode_static(buf: &mut [u8], s: &Session) {
     p.float(0.0); // maxTorque
     p.float(0.0); // maxPower
     p.int(s.rev_limit_rpm.round() as i32); // maxRpm
-    // maxFuel, suspensionMaxTravel[4], tyreRadius[4], maxTurboBoost,
+    p.float(s.max_fuel_l); // maxFuel
+    // suspensionMaxTravel[4], tyreRadius[4], maxTurboBoost,
     // deprecated_1, deprecated_2, penaltiesEnabled, aidFuelRate,
     // aidTireRate, aidMechanicalDamage, aidAllowTyreBlankets, aidStability,
     // aidAutoClutch, aidAutoBlip, hasDRS, hasERS, hasKERS, kersMaxJ,
     // engineBrakeSettingsCount, ersPowerControllerCount
-    p.skip4(1 + 4 + 4 + 3 + 1 + 7 + 3 + 1 + 2);
+    p.skip4(4 + 4 + 3 + 1 + 7 + 3 + 1 + 2);
     p.float(s.track_length); // trackSPlineLength
 }
 
@@ -378,12 +383,14 @@ mod tests {
             tyre_core_c: [70.0, 71.0, 72.0, 73.0],
             tyre_surface_c: [80.0, 81.0, 82.0, 83.0],
             tyre_pressure_pa: [20.0 * PSI; 4],
+            fuel_l: 18.5,
             laps: LapFrame::default(),
         };
         encode_physics(&mut b, 42, &f);
         assert_eq!(i32_at(&b, 0), 42);
         assert_eq!(f32_at(&b, 4), 0.75); // gas
         assert_eq!(f32_at(&b, 8), 0.25); // brake
+        assert_eq!(f32_at(&b, 12), 18.5); // fuel [l]
         assert_eq!(i32_at(&b, 16), 4); // gear: 3rd
         assert_eq!(i32_at(&b, 20), 6543); // rpms
         assert_eq!(f32_at(&b, 28), 123.5); // speedKmh
@@ -438,7 +445,7 @@ mod tests {
     #[test]
     fn static_fields_land_at_acs_offsets() {
         let mut b = [0u8; PAGE_BYTES];
-        let s = Session { car: "ff1600_placeholder".into(), track: "brands_hatch_indy".into(), rev_limit_rpm: 6800.0, track_length: 1944.0 };
+        let s = Session { car: "ff1600_placeholder".into(), track: "brands_hatch_indy".into(), rev_limit_rpm: 6800.0, track_length: 1944.0, max_fuel_l: 25.0 };
         encode_static(&mut b, &s);
         assert_eq!(wstr_at(&b, 0, 15), "1.7");
         assert_eq!(i32_at(&b, 60), 1); // numberOfSessions
@@ -446,13 +453,14 @@ mod tests {
         assert_eq!(wstr_at(&b, 134, 33), "brands_hatch_indy"); // track
         assert_eq!(i32_at(&b, 400), 3); // sectorCount
         assert_eq!(i32_at(&b, 412), 6800); // maxRpm
+        assert_eq!(f32_at(&b, 416), 25.0); // maxFuel
         assert_eq!(f32_at(&b, 520), 1944.0); // trackSPlineLength
     }
 
     #[test]
     fn long_names_are_cut_and_terminated() {
         let mut b = [0u8; PAGE_BYTES];
-        let s = Session { car: "x".repeat(40), track: "t".into(), rev_limit_rpm: 1.0, track_length: 0.0 };
+        let s = Session { car: "x".repeat(40), track: "t".into(), rev_limit_rpm: 1.0, track_length: 0.0, max_fuel_l: 0.0 };
         encode_static(&mut b, &s);
         assert_eq!(wstr_at(&b, 68, 33), "x".repeat(32));
         assert_eq!(wstr_at(&b, 134, 33), "t");

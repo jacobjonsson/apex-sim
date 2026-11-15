@@ -4,11 +4,28 @@
 #   [est]  our estimate: plausible for the class, NOT measured
 # Untagged numbers are estimates. Paths are relative to data/.
 
+# The car as weighed: with its driver, the tank empty. The fuel in [fuel]
+# adds to it (crates/vehicle/src/params.rs, MassParams).
 [mass]
-mass = 500.0                   # kg, car + driver + fuel [reg: minimum 500 kg; cars are ballasted to it]
+mass = 500.0                   # kg, car + driver, tank empty [reg: minimum 500 kg with driver and fuel, checked at any time (S2): ballasted to it on the scales after a race, the tank near empty]
 cg_height = 0.30               # m [est]
 weight_front = 0.40            # static fraction on the front axle [est]
 inertia = [55.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z) [est]
+
+# Fuel tank (APE-189) [est]: no FF1600 tank is published. Club races are
+# 15-20 minutes, 5-6 l at the ~17 l/h this engine burns at racing pace
+# (0.28 l a lap of Apex Park, `drive lap 3 --fuel full`); chassis carry a
+# small safety bag behind the seat back, ahead of the engine. Pump petrol (super
+# unleaded): 0.745 kg/l, mid EN 228's 0.720-0.775 [pub]. A full tank
+# (18.6 kg) moves the CG 3 mm back and 2 mm down.
+[fuel]
+capacity_l = 25.0       # [est]
+density_kg_per_l = 0.745
+from_front_axle = 1.55  # m, fuel CG [est]: the car's CG is 1.47 m behind the front axle
+height = 0.25           # m above the ground [est]: low in the tub
+# Full-throttle BSFC at peak power [est]: a carburetted two-valve engine
+# runs rich at full load (modern injected ones ~250-270 g/kWh).
+bsfc_g_per_kwh = 300.0
 
 [geometry]
 wheelbase = 2.45   # m [pub: Ray FF1600, 96.5 in]

@@ -77,6 +77,10 @@ pressures is enough for MF 5.2.
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-12):
 
+The car is measured as its `[mass]` weighs it: with driver, the fuel tank
+(APE-189) empty, as ballasted to the minimum after a race. The rig gives
+it no fuel, so the table is the same with the tank in the file.
+
 | Target | Band | Basis | Result |
 |--------|------|-------|--------|
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |

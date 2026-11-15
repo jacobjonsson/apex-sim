@@ -18,14 +18,15 @@
 //! alongside, and an op before the end holds a digest of all of them, so
 //! playback proves the whole field ended where it did.
 //!
-//! # File format (version 7, little-endian)
+//! # File format (version 8, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
 //! version      u16      5 (1 to 4 are read too: 1 has no track id or
 //!                       digest, 1 and 2 no grid slot, 1 to 3 no field;
 //!                       bit 3 of the flags and the recover op are new in
-//!                       5, the race in 6, qualifying and the grid in 7)
+//!                       5, the race in 6, qualifying and the grid in 7,
+//!                       the fuel in 8)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
@@ -49,6 +50,9 @@
 //! qualifying   u32      its length [s] (0: none) (v7)
 //! grid         u16 + n x u32   the car numbers slot by slot (0: car k+1
 //!                       in slot k) (v7)
+//! fuel         u8 + f64 1 and every car's fuel at the start [kg]
+//!                       (`Car::set_fuel`), or 0 and 0: none carried, the
+//!                       cars as their `[mass]` weighs them (v8, APE-189)
 //! body         ops until the end op (or the end of the file, if cut short)
 //! ```
 //!
@@ -92,7 +96,7 @@ use apex_vehicle::{Car, Controls};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
@@ -159,6 +163,9 @@ pub struct Header {
     /// The grid by car number, slot by slot (APE-39; None: car k + 1 in
     /// slot k).
     pub grid: Option<Vec<u32>>,
+    /// Every car's fuel at the start [kg] (APE-189); None: none carried
+    /// (and every file before version 8).
+    pub fuel: Option<f64>,
 }
 
 /// Something the car was told between steps.
@@ -284,6 +291,8 @@ impl TapeWriter {
         for n in grid {
             h.extend_from_slice(&n.to_le_bytes());
         }
+        h.push(u8::from(header.fuel.is_some()));
+        h.extend_from_slice(&header.fuel.unwrap_or(0.0).to_le_bytes());
         w.put(&h);
         w
     }
@@ -641,6 +650,14 @@ impl Tape {
                 (n > 0).then_some(grid)
             }
         };
+        let fuel = match version {
+            1..=7 => None,
+            _ => {
+                let flag = c.u8()?;
+                let kg = c.f64()?;
+                (flag != 0).then_some(kg)
+            }
+        };
         Ok(Header {
             dt,
             car,
@@ -663,6 +680,7 @@ impl Tape {
             robots_pace,
             race,
             grid,
+            fuel,
         })
     }
 
@@ -770,6 +788,7 @@ mod tests {
             robots_pace: Some(1.05),
             race: Some(crate::race::RaceSetup::race(5, 0xFEED)),
             grid: Some(vec![3, 1, 2, 12, 5, 6, 7, 8, 9, 10, 11, 4]),
+            fuel: Some(12.5),
         }
     }
 
@@ -997,6 +1016,15 @@ mod tests {
         assert_eq!(tape.header.race, Some(crate::race::RaceSetup::race(5, 0xFEED)));
 
         assert_eq!(tape.header.grid.as_ref().map(Vec::len), Some(12));
+        assert_eq!(tape.header.fuel, Some(12.5));
+
+        // Version 7: without the fuel (u8 and f64 close the header).
+        let mut v7 = v4[..header_len - 9].to_vec();
+        v7.extend_from_slice(&v4[header_len..]);
+        v7[8] = 7;
+        let h = Header { fuel: None, ..h };
+        assert_eq!(Tape::parse(v7.clone()).expect("version 7 reads").header, h);
+        let (v4, header_len) = (v7, header_len - 9);
 
         // Version 6: without qualifying and the grid (u32, u16 and the
         // numbers close the header).
@@ -1073,9 +1101,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v8 = full.clone();
-        v8[8] = 8;
-        assert!(Tape::parse(v8).unwrap_err().contains("version 8"));
+        let mut v9 = full.clone();
+        v9[8] = 9;
+        assert!(Tape::parse(v9).unwrap_err().contains("version 9"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");

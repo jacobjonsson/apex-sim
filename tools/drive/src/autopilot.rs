@@ -109,6 +109,12 @@ impl Plan {
         Self::new(track, def, Autopilot::RACING_PACE, RACING_MARGIN)
     }
 
+    /// The reference robot's plan in this car: at its own pace
+    /// ([`Autopilot::reference_pace`]).
+    pub fn reference(track: &Track, def: &CarDefinition) -> Self {
+        Self::new(track, def, Autopilot::reference_pace(def), RACING_MARGIN)
+    }
+
     /// The same speed planning on the centreline (for comparison).
     pub fn centreline(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
         let inset = track.edge_offset_range().1;
@@ -142,8 +148,7 @@ impl Plan {
             })
             .fold(0.0, f64::max);
         let power = move |v: f64| 0.9 * peak_power / (m * v.max(5.0));
-        let drag_area = p.aero.drag_area;
-        let drag = move |v: f64| 0.5 * AIR_DENSITY * drag_area * v * v / m + 0.015 * GRAVITY;
+        let drag = |v: f64| resistance(def, v);
         // The speed cap: where power meets drag, but at least the 60 m/s
         // the FF1600 was always planned under (it never reaches it).
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
@@ -158,6 +163,41 @@ impl Plan {
     pub fn predicted_lap(&self) -> f64 {
         self.profile.lap_time(&self.line)
     }
+
+    /// Fuel a flying lap of the profile burns in the car of `def` [kg]
+    /// (APE-189; None for a car without a `[fuel]` tank): an estimate to
+    /// fuel a session with. Wherever the profile needs drive (to speed up,
+    /// climb, or hold its speed against drag and rolling resistance) the
+    /// engine makes that power through the driveline (0.9, as the
+    /// profile's power limit) and overcomes its own friction and pumping
+    /// at 85 % of the limiter (the robot shifts near it); on the brakes
+    /// and the overrun it burns nothing. Times the tank's indicated
+    /// consumption (`CarParams::indicated_sfc`).
+    pub fn fuel_per_lap(&self, def: &CarDefinition) -> Option<f64> {
+        let p = &def.params;
+        let isfc = p.indicated_sfc()?;
+        let rpm = 0.85 * p.engine.rev_limit_rpm;
+        let friction = p.drivetrain().friction_torque(rpm) * rpm * std::f64::consts::TAU / 60.0;
+        let (v, a) = (&self.profile.speed, &self.profile.accel);
+        let n = v.len();
+        let work: f64 = (0..n)
+            .map(|i| {
+                let speed = (0.5 * (v[i] + v[(i + 1) % n])).max(0.1);
+                let g = self.line.grade[i];
+                let need = a[i] + resistance(def, speed) + GRAVITY * g / (1.0 + g * g).sqrt();
+                let ds = self.line.segment(i);
+                if need > 0.0 { p.mass.mass * need * ds / 0.9 + friction * ds / speed } else { 0.0 }
+            })
+            .sum();
+        Some(isfc * work)
+    }
+}
+
+/// Drag and rolling resistance on the car of `def` at speed `v`, per unit
+/// mass [m/s^2]: the robot's estimate.
+fn resistance(def: &CarDefinition, v: f64) -> f64 {
+    let p = &def.params;
+    0.5 * AIR_DENSITY * p.aero.drag_area * v * v / p.mass.mass + 0.015 * GRAVITY
 }
 
 /// Full-throttle torque, linear between curve points.
@@ -930,6 +970,24 @@ mod tests {
     use apex_vehicle::CarDefinition;
     use std::path::Path;
     use std::sync::Arc;
+
+    /// The fuel estimate a session is fuelled with (APE-189) is a little
+    /// over what the reference robot burns on a flying lap of Apex Park
+    /// (`drive lap 3 --fuel full`, lap 3: 0.207 kg in the FF1600, 0.746 kg
+    /// in the AV-21), never under it.
+    #[test]
+    fn fuel_estimate_is_a_little_over_the_robots_use() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        for (car, used) in [("cars/ff1600_placeholder.toml", 0.207), ("cars/av21.toml", 0.746)] {
+            let def = CarDefinition::load(&data, car).expect("car");
+            let estimate = Plan::reference(&track, &def).fuel_per_lap(&def).expect("a tank");
+            assert!((1.0..1.15).contains(&(estimate / used)), "{car}: {estimate:.3} kg against {used}");
+            let mut bare = def.clone();
+            bare.params.fuel = None;
+            assert_eq!(Plan::reference(&track, &bare).fuel_per_lap(&bare), None);
+        }
+    }
 
     /// The robot laps the bundled track: the car, surface queries, kerbs,
     /// elevation and banking all work together without leaving the road.
