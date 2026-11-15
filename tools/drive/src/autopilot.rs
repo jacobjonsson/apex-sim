@@ -373,10 +373,13 @@ impl Driver {
     }
 }
 
-/// Launch control: the driven wheels' slip ratio it lets the throttle
-/// spin them to, up to this speed [m/s].
-const LAUNCH_SLIP: f64 = 0.1;
-const LAUNCH_SPEED: f64 = 25.0;
+/// Traction: the driven wheels' slip ratio it lets the throttle spin them
+/// to, at any speed (just past the tires' peak, 7-10 %; at 0.15 the
+/// AV-21 still spins over Cadwell's Mountain at 1.5 g, APE-176), and the
+/// time constant [s] over which its foot comes back after a lift for
+/// wheelspin (0.2 s cost ~0.1 s a lap on corner exits against 0.05 s).
+const TRACTION_SLIP: f64 = 0.1;
+const TRACTION_SQUEEZE: f64 = 0.05;
 
 /// The wander changes over this distance [m].
 const WANDER_SECTOR: f64 = 150.0;
@@ -398,6 +401,9 @@ pub struct Autopilot {
     plan: Option<Arc<Plan>>,
     /// Racing-line mode: integrated lateral error [m].
     integral: f64,
+    /// Racing-line mode: the share of the throttle it has lifted for
+    /// wheelspin, coming back as the tires grip again (0: none).
+    lift: f64,
     /// Racing-line mode: how far across from the line it drives now, to
     /// keep clear of a car alongside [m] (left positive).
     shift: f64,
@@ -432,7 +438,7 @@ pub struct Autopilot {
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
     }
 
     /// Default pace of the racing-line robot [g], for a car whose file
@@ -474,6 +480,7 @@ impl Autopilot {
         self.hint = None;
         self.steer = 0.0;
         self.integral = 0.0;
+        self.lift = 0.0;
         self.shift = 0.0;
         self.pressure = 0.0;
         self.room = None;
@@ -544,7 +551,7 @@ impl Autopilot {
     /// speed. Gains tuned on `drive lap`: tighter ones spin the car at the
     /// hairpin on cold tires. Pedals: the
     /// profile's speed a little ahead, with its deceleration fed forward
-    /// to the brake.
+    /// to the brake; the throttle lifts for wheelspin at any speed.
     #[allow(clippy::too_many_arguments)]
     fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, traffic: &[Traffic], me: usize, dt: f64) -> Controls {
         let car = inputs.car();
@@ -627,12 +634,8 @@ impl Autopilot {
             brake *= 0.5;
             throttle *= 0.5;
         }
-        // Launching (APE-35): ease the throttle as the driven wheels spin
-        // up, more the more they spin.
-        let spin = c[2].wheel.slip_ratio.max(c[3].wheel.slip_ratio);
-        if spin > LAUNCH_SLIP && speed < LAUNCH_SPEED {
-            throttle *= (LAUNCH_SLIP / spin).powi(2);
-        }
+        // And the throttle when the driven wheels spin, at any speed.
+        throttle *= self.traction(c[2].wheel.slip_ratio.max(c[3].wheel.slip_ratio), dt);
         // On the grid: on the brake until the lights go out.
         if self.hold {
             (throttle, brake) = (0.0, 1.0);
@@ -643,6 +646,19 @@ impl Autopilot {
 }
 
 impl Autopilot {
+    /// The share of the throttle it wants that it gives, with the driven
+    /// wheels spinning at slip ratio `spin` after the last step. Wheelspin,
+    /// at any speed (APE-35 launches; APE-176 a crest, or a corner exit on
+    /// a light rear): past `TRACTION_SLIP` it lifts at once to
+    /// (TRACTION_SLIP / spin)^2, more the more they spin; once they grip
+    /// again the foot comes back over `TRACTION_SQUEEZE`, rather than
+    /// stabbing the throttle straight back into the spin the next step.
+    fn traction(&mut self, spin: f64, dt: f64) -> f64 {
+        let lift = if spin > TRACTION_SLIP { 1.0 - (TRACTION_SLIP / spin).powi(2) } else { 0.0 };
+        self.lift = if lift > self.lift { lift } else { self.lift + (lift - self.lift) * (1.0 - (-dt / TRACTION_SQUEEZE).exp()) };
+        1.0 - self.lift
+    }
+
     /// What the cars round it ask of the robot at `loc`, going `speed`:
     /// the speed it may carry (the car ahead in its path) and the
     /// deceleration it needs for that car [m/s^2]; and it moves its line
@@ -868,6 +884,33 @@ mod driver_tests {
         assert!((late / m.mistakes - 1.0).abs() < 0.2, "{late} vs {}", m.mistakes);
         assert!((0..2000).all(|lap| m.speed_factor(75.0, lap, false) == 1.0));
         assert_eq!(Driver::default().speed_factor(123.0, 4, true), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod traction_tests {
+    use super::*;
+
+    /// Wheelspin lifts the throttle at once, more the more the wheels
+    /// spin; once they grip the foot comes back within a few
+    /// `TRACTION_SQUEEZE`, the same at any step.
+    #[test]
+    fn wheelspin_lifts_at_once_and_the_foot_comes_back() {
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut pilot = Autopilot::new();
+            assert_eq!(pilot.traction(0.05, dt), 1.0, "gripping: all of it");
+            assert!((pilot.traction(0.2, dt) - 0.25).abs() < 1e-12, "twice the slip: a quarter");
+            assert!(pilot.traction(0.4, dt) < pilot.traction(0.2, dt) + 1e-12, "more spin, more lift at once");
+            let mut t = 0.0;
+            let mut share = 0.0;
+            while t < 3.0 * TRACTION_SQUEEZE {
+                share = pilot.traction(0.0, dt);
+                t += dt;
+            }
+            assert!((0.94..0.97).contains(&share), "dt {dt}: {share} after 3 time constants");
+            pilot.reset();
+            assert_eq!(pilot.traction(0.0, dt), 1.0);
+        }
     }
 }
 
