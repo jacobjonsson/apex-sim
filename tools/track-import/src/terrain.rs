@@ -16,6 +16,11 @@
 //! no surface model, so no measured scenery. The national ministry's 1 m
 //! LiDAR (DTM and first-return DSM, CC BY 4.0) covers Monza too, but only
 //! through a queued download job, not a plain request.
+//!
+//! Belgium (Spa-Francorchamps, APE-199): the Service public de Wallonie's
+//! 1 m LiDAR terrain (Relief de la Wallonie, MNT 2013-2014), fetched as
+//! rows of heights from its profile service (see `profile`) on WGS84 /
+//! UTM 31N. Heights only, like Lombardy's: no surface model is served.
 
 use crate::grid::Grid;
 use serde::Deserialize;
@@ -31,6 +36,10 @@ pub enum Source {
     /// Lombardy: Regione Lombardia DTM 5x5 (2015 edition), 5 m, from the
     /// region's ImageServer, on WGS84 / UTM 32N (EPSG:32632). CC BY 4.0.
     LombardiaDtm5,
+    /// Wallonia: the Service public de Wallonie's MNT 2013-2014, 1 m, as
+    /// rows of heights every 2 m from its profile service, on WGS84 / UTM
+    /// 31N (EPSG:32631). CC BY 4.0.
+    WalloniaMnt,
 }
 
 /// Regione Lombardia's ImageServer for its DTM 5 m.
@@ -63,6 +72,7 @@ impl Source {
         match self {
             Self::EnvironmentAgency => Grid::Osgb,
             Self::LombardiaDtm5 => Grid::Utm(32),
+            Self::WalloniaMnt => Grid::Utm(31),
         }
     }
 
@@ -72,6 +82,7 @@ impl Source {
         match self {
             Self::EnvironmentAgency => ([49.0, -9.0, 61.0, 2.5], "Great Britain"),
             Self::LombardiaDtm5 => ([44.6, 8.4, 46.7, 11.5], "Lombardy"),
+            Self::WalloniaMnt => ([49.45, 2.8, 50.85, 6.45], "Wallonia"),
         }
     }
 
@@ -90,6 +101,13 @@ impl Source {
                 url: lombardia_url(g),
                 estimate: (cells / (LOMBARDIA_CELL * LOMBARDIA_CELL) * 4.5) as u64,
             },
+            // Rows of heights as JSON, ~59 bytes a sample; written out as
+            // a 4-byte-a-sample GeoTIFF.
+            Self::WalloniaMnt => Coverage {
+                what: "terrain (SPW MNT 2013-2014 1 m, rows of heights every 2 m from the Profil service, written as a GeoTIFF)",
+                url: crate::profile::PROFIL.into(),
+                estimate: (cells / (crate::profile::CELL * crate::profile::CELL) * crate::profile::ANSWER_BYTES) as u64,
+            },
         }
     }
 
@@ -103,8 +121,14 @@ impl Source {
                 url: crate::fetch::dsm_url(g),
                 estimate: (cells * 5.0) as u64,
             }),
-            Self::LombardiaDtm5 => None,
+            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
         }
+    }
+
+    /// Whether the terrain comes as rows from a profile service (many
+    /// requests, assembled into a GeoTIFF) rather than as one GeoTIFF.
+    pub fn by_profiles(self) -> bool {
+        self == Self::WalloniaMnt
     }
 
     /// What its heights are measured from.
@@ -114,6 +138,9 @@ impl Source {
             // Italy's levelling datum (Genova 1942); the region's heights
             // are orthometric.
             Self::LombardiaDtm5 => "mean sea level",
+            // Belgium's DNG/TAW levelling datum: about 2.3 m below mean
+            // sea level (Amsterdam Ordnance Datum).
+            Self::WalloniaMnt => "the Ostend datum (DNG/TAW)",
         }
     }
 
@@ -122,6 +149,7 @@ impl Source {
         match self {
             Self::EnvironmentAgency => "Environment Agency LiDAR under the Open Government Licence v3.0",
             Self::LombardiaDtm5 => "Regione Lombardia DTM 5 m under CC BY 4.0 (credit: Regione Lombardia)",
+            Self::WalloniaMnt => "SPW Relief de la Wallonie MNT 2013-2014 under CC BY 4.0 (credit: Service public de Wallonie)",
         }
     }
 
@@ -132,6 +160,7 @@ impl Source {
                 "Terrain: Environment Agency LIDAR Composite DTM {EA_DTM_YEAR}, 1 m (c) Environment Agency copyright and/or database right {EA_DTM_YEAR}."
             ),
             Self::LombardiaDtm5 => "Terrain: Regione Lombardia DTM 5x5 (2015 edition), 5 m (c) Regione Lombardia, CC BY 4.0.".into(),
+            Self::WalloniaMnt => "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0.".into(),
         }
     }
 
@@ -140,6 +169,7 @@ impl Source {
         match self {
             Self::EnvironmentAgency => "Open Government Licence v3.0",
             Self::LombardiaDtm5 => "Creative Commons Attribution 4.0 (Regione Lombardia)",
+            Self::WalloniaMnt => "Creative Commons Attribution 4.0 (Service public de Wallonie)",
         }
     }
 
@@ -148,6 +178,7 @@ impl Source {
         match self {
             Self::EnvironmentAgency => "Europe/London",
             Self::LombardiaDtm5 => "Europe/Rome",
+            Self::WalloniaMnt => "Europe/Brussels",
         }
     }
 
@@ -188,5 +219,27 @@ mod tests {
             terrain: Source,
         }
         assert_eq!(toml::from_str::<T>("terrain = \"lombardia_dtm5\"").unwrap().terrain, src);
+    }
+
+    /// Spa: rows from the profile service on UTM 31N, inside Wallonia,
+    /// sized by the JSON the answers take.
+    #[test]
+    fn wallonia_profiles_over_a_box() {
+        let src = Source::WalloniaMnt;
+        assert_eq!(src.grid(), Grid::Utm(31));
+        assert!(src.by_profiles() && !Source::LombardiaDtm5.by_profiles());
+        // 2 x 2.8 km at 2 m: 1.4 M samples, ~83 MB of answers.
+        let c = src.dtm([711_000.0, 5_588_000.0, 713_000.0, 5_590_800.0]);
+        assert_eq!(c.url, crate::profile::PROFIL);
+        assert!((75_000_000..90_000_000).contains(&c.estimate), "{}", c.estimate);
+        assert!(src.dsm([0.0; 4]).is_none() && !src.has_intensity_and_far());
+        assert_eq!(src.time_zone(), "Europe/Brussels");
+        assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_ok());
+        assert!(crate::fetch::check_bbox(src, [45.604, 9.270, 45.636, 9.299]).is_err());
+        #[derive(serde::Deserialize)]
+        struct T {
+            terrain: Source,
+        }
+        assert_eq!(toml::from_str::<T>("terrain = \"wallonia_mnt\"").unwrap().terrain, src);
     }
 }

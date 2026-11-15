@@ -39,6 +39,7 @@ mod json;
 mod lap;
 mod library;
 mod osm;
+mod profile;
 mod scenery;
 mod terrain;
 

@@ -29,6 +29,10 @@
 //!   trunk, primary, secondary and their links) over the same box, capped
 //!   alike. `--far` fetches only these.
 //!
+//! A terrain source that serves rows of heights rather than a GeoTIFF
+//! (Wallonia's profile service, APE-199) is fetched in batches of rows
+//! and written as a GeoTIFF over the same grid box (see `profile`).
+//!
 //! It prints each file's name, URL and estimated size and asks before
 //! downloading anything (`--dry-run` only prints). Files already on disk
 //! are kept unless `--force`. Downloads go through the system `curl` (part
@@ -37,7 +41,7 @@
 //! with exponential backoff. Each answer is checked (a readable GeoTIFF on
 //! EPSG:27700, Overpass JSON with elements) before it replaces the file.
 
-use crate::{geotiff, grid::Grid, json::Json, osm, terrain};
+use crate::{geotiff, grid::Grid, json::Json, osm, profile, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,6 +113,9 @@ pub enum Kind {
     OverpassMaybeEmpty,
     /// A zip holding one GeoTIFF on the British National Grid (an intensity tile).
     Zip,
+    /// Terrain as rows of heights from Wallonia's profile service, over a
+    /// grid box [e0, n0, e1, n1] in whole metres, written as a GeoTIFF.
+    Profiles { grid: Grid, area: [i32; 4] },
 }
 
 /// One file to download.
@@ -306,17 +313,17 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     let [s, we, n, e] = src.bbox;
     let ll = format!("lat {s}..{n}, lon {we}..{e} ({km2:.2} km^2)");
     let dtm = src.terrain.dtm(g);
+    let mut area = format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0);
+    let kind = if src.terrain.by_profiles() {
+        let (cols, rows) = profile::size(g, profile::CELL);
+        let n = profile::batches(cols, rows, profile::MAX_SAMPLES).len();
+        area += &format!("; {rows} rows of {cols} heights, {} m apart, in {n} requests", profile::CELL);
+        Kind::Profiles { grid, area: g.map(|v| v.round() as i32) }
+    } else {
+        Kind::Terrain(grid)
+    };
     let mut p = vec![
-        Download {
-            what: dtm.what,
-            kind: Kind::Terrain(grid),
-            path: src.dtm.clone(),
-            url: dtm.url,
-            query: None,
-            estimate: dtm.estimate,
-            area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0),
-            cap: None,
-        },
+        Download { what: dtm.what, kind, path: src.dtm.clone(), url: dtm.url, query: None, estimate: dtm.estimate, area, cap: None },
         Download {
             what: "outline (OSM highway=raceway, Overpass JSON)",
             kind: Kind::Overpass,
@@ -538,6 +545,8 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
             }
         },
+        // Checked row by row as it comes (`profile::place`).
+        Kind::Profiles { .. } => Attempt::Ok,
         Kind::Zip if bytes.starts_with(b"PK\x03\x04") => Attempt::Ok,
         Kind::Zip => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
@@ -602,7 +611,12 @@ pub fn curl_args(d: &Download, out: &Path) -> Vec<String> {
 }
 
 fn curl_once(d: &Download, part: &Path) -> Attempt {
-    let out = match std::process::Command::new("curl").args(curl_args(d, part)).output() {
+    curl_run(curl_args(d, part), d.kind, part)
+}
+
+/// Runs curl with `args` (which write to `part`) and checks the answer.
+fn curl_run(args: Vec<String>, kind: Kind, part: &Path) -> Attempt {
+    let out = match std::process::Command::new("curl").args(args).output() {
         Ok(o) => o,
         Err(e) => return Attempt::Fail(format!("could not run curl: {e}")),
     };
@@ -617,9 +631,62 @@ fn curl_once(d: &Download, part: &Path) -> Attempt {
         };
     }
     match std::fs::read(part) {
-        Ok(bytes) => check(d.kind, &bytes),
+        Ok(bytes) => check(kind, &bytes),
         Err(e) => Attempt::Fail(format!("{}: {e}", part.display())),
     }
+}
+
+/// The curl arguments for one profile request: the lines from the file
+/// `lines` as `InputLineFeatures`, the other fields, the answer into `out`.
+pub fn profile_args(lines: &Path, out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["--silent", "--show-error", "--connect-timeout", "30", "--max-time", "600", "--user-agent", USER_AGENT].map(String::from).into();
+    a.extend(["--output".into(), out.display().to_string(), "--write-out".into(), "%{http_code}".into()]);
+    a.extend(["--data-urlencode".into(), format!("InputLineFeatures@{}", lines.display())]);
+    for f in profile::form(profile::CELL) {
+        a.extend(["--data-urlencode".into(), f]);
+    }
+    a.push(profile::PROFIL.into());
+    a
+}
+
+/// Fetches the terrain over grid box `g` as rows of heights, batch by
+/// batch (each retried like a download), and writes it to `part` as a
+/// GeoTIFF.
+fn fetch_profiles(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
+    let cell = profile::CELL;
+    let (cols, rows) = profile::size(g, cell);
+    let mut data = vec![profile::NODATA; cols * rows];
+    let lines = part.with_extension("lines.json");
+    let answer = part.with_extension("answer.json");
+    let batches = profile::batches(cols, rows, profile::MAX_SAMPLES);
+    let mut result = Ok(());
+    for (k, b) in batches.iter().enumerate() {
+        if let Err(e) = std::fs::write(&lines, profile::request(grid, g, cell, b.clone())) {
+            result = Err(format!("{}: {e}", lines.display()));
+            break;
+        }
+        let attempt = |_| match curl_run(profile_args(&lines, &answer), Kind::Profiles { grid, area: [0; 4] }, &answer) {
+            Attempt::Ok => match std::fs::read_to_string(&answer) {
+                Ok(text) => profile::place(&text, g, cell, b.clone(), &mut data).map_or_else(|a| a, |_| Attempt::Ok),
+                Err(e) => Attempt::Fail(format!("{}: {e}", answer.display())),
+            },
+            other => other,
+        };
+        let got = with_backoff(ATTEMPTS, FIRST_WAIT, attempt, |wait, why| {
+            println!("  {why}; trying again in {} s", wait.as_secs());
+            std::thread::sleep(wait);
+        });
+        if let Err(e) = got {
+            result = Err(format!("rows {}..{}: {e}", b.start, b.end));
+            break;
+        }
+        println!("  rows {}..{} of {rows} ({}/{})", b.start, b.end, k + 1, batches.len());
+    }
+    let _ = std::fs::remove_file(&lines);
+    let _ = std::fs::remove_file(&answer);
+    result?;
+    let r = profile::raster(grid, g, cell, data)?;
+    std::fs::write(part, r.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
 /// Command-line options of `fetch`.
@@ -697,15 +764,18 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         }
         let part = d.path.with_extension("part");
         println!("fetching {} ...", d.path.display());
-        let result = with_backoff(
-            ATTEMPTS,
-            FIRST_WAIT,
-            |_| curl_once(d, &part),
-            |wait, why| {
-                println!("  {why}; trying again in {} s", wait.as_secs());
-                std::thread::sleep(wait);
-            },
-        );
+        let result = match d.kind {
+            Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
+            _ => with_backoff(
+                ATTEMPTS,
+                FIRST_WAIT,
+                |_| curl_once(d, &part),
+                |wait, why| {
+                    println!("  {why}; trying again in {} s", wait.as_secs());
+                    std::thread::sleep(wait);
+                },
+            ),
+        };
         match result {
             Ok(_) if d.kind == Kind::Zip => {
                 let unzipped = unzip_tiff(&part, &d.path);
