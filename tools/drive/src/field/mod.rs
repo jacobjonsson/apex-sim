@@ -159,6 +159,17 @@ impl Field {
         self.step_us[us] += 1;
     }
 
+    /// Every robot's state digest (`Car::state_digest`) folded in order
+    /// into `h`, for a replay to prove the field ended where it did.
+    pub fn fold_digest(&self, h: u64) -> u64 {
+        self.rivals.iter().fold(h, |h, r| (h ^ r.car.state_digest()).wrapping_mul(0x0000_0100_0000_01B3))
+    }
+
+    /// [`Self::fold_digest`] from the start.
+    pub fn digest(&self) -> u64 {
+        self.fold_digest(0xCBF2_9CE4_8422_2325)
+    }
+
     /// The field's wall time per physics step: "11 robots: 230 us per step
     /// at p50 (21 us a car), p99 260 us, max 410 us". None before a step.
     pub fn timing(&self) -> Option<String> {
@@ -337,13 +348,17 @@ impl Stepper {
         }
     }
 
-    /// Stop stepping; the field's timing (a line per thread), if it ran.
-    pub fn finish(self) -> Option<String> {
+    /// Stop stepping (a thread catches up first): the field's timing (a
+    /// line per thread) if it ran, and its digest ([`Field::digest`]) if
+    /// it has any cars (None too if a thread was lost).
+    pub fn finish(self) -> (Option<String>, Option<u64>) {
         match self {
-            Self::Inline(f) => f.timing(),
+            Self::Inline(f) => (f.timing(), (!f.is_empty()).then(|| f.digest())),
             Self::Threads(t) => {
-                let lines: Vec<String> = t.into_iter().filter_map(|t| t.stop().and_then(|f| f.timing())).collect();
-                (!lines.is_empty()).then(|| lines.join("; "))
+                let parts: Vec<Option<Field>> = t.into_iter().map(FieldThread::stop).collect();
+                let lines: Vec<String> = parts.iter().flatten().filter_map(Field::timing).collect();
+                let digest = parts.iter().try_fold(0xCBF2_9CE4_8422_2325, |h, p| p.as_ref().map(|f| f.fold_digest(h)));
+                ((!lines.is_empty()).then(|| lines.join("; ")), digest)
             }
         }
     }
@@ -462,5 +477,14 @@ mod tests {
         for (a, b) in inline.rivals.iter().zip(&field.rivals) {
             assert_eq!(a.car.state_digest(), b.car.state_digest(), "car {}", a.number);
         }
+        assert_eq!(inline.digest(), field.digest());
+        // Split across threads, the digest folds the same.
+        let mut parts = Field::new(&track, 4, 1, new_car, &pilot).split(2);
+        for p in &mut parts {
+            for _ in 0..steps {
+                p.step(&track, dt);
+            }
+        }
+        assert_eq!(parts.iter().fold(0xCBF2_9CE4_8422_2325, |h, p| p.fold_digest(h)), inline.digest());
     }
 }

@@ -74,7 +74,11 @@
 //!                              Checks that it ends bit-identical to the
 //!                              recording (`--headless`: no window, as fast
 //!                              as the CPU allows; `--speed X`: X times real
-//!                              time)
+//!                              time). A session with a field (`--field`)
+//!                              drives its robots again from their setup
+//!                              and checks they end where they did too;
+//!                              Left/Right arrows follow the previous/next
+//!                              car (`--follow N`: car N from the start)
 //!
 //! The command comes first, then the options. Anything else on the command
 //! line (an unknown command or option, a stray argument, an option's
@@ -832,6 +836,8 @@ mod app {
         test_library: bool,
         /// Cars on the track, the robot's included (`field.rs`).
         field: Option<usize>,
+        /// `drive replay`: follow this car number from the start (APE-27).
+        follow: Option<u32>,
         /// The GPU's budget per frame [ms] instead of the default.
         gpu_budget: Option<f64>,
         /// preview/bench: the pixels each of the scene pass's draw groups
@@ -1067,6 +1073,10 @@ mod app {
         snapshot: Mutex<Snapshot>,
         /// The other cars (`field::Field`), published with the snapshot.
         field: Mutex<Vec<Snapshot>>,
+        /// The view may follow another car (`drive replay` of a field), and
+        /// the car number it follows (0: the recorded car's own view).
+        can_follow: AtomicBool,
+        follow: AtomicU32,
         stop: AtomicBool,
         reset: AtomicBool,
         /// Keyboard shift requests, counted on the render thread.
@@ -1406,6 +1416,7 @@ tools/drive/src/main.rs for all of them.";
                     }
                     display.field = Some(n);
                 }
+                "--follow" => display.follow = Some(parsed(flag, value(&mut it, flag, "a car number")?, "a car number 1 .. 60")?),
                 "--gpu-budget" => display.gpu_budget = Some(real(flag, value(&mut it, flag, "milliseconds")?, "a positive time in ms", |ms| ms > 0.0)?),
                 "--shots" => display.shots = Some(PathBuf::from(value(&mut it, flag, "a directory")?)),
                 "--test-scene" => display.test_scene = true,
@@ -1536,13 +1547,13 @@ tools/drive/src/main.rs for all of them.";
                 budget_verdict(&checks)
             }
             Mode::Bench { seconds } => bench(&venue()?, seconds, display, &record_to("bench.replay"), o.robot),
-            Mode::Lap { laps } => headless_laps(&venue()?.with_field(display.field.unwrap_or(1), Focus::Pole), laps, o.robot, &record_to("lap.replay")),
+            Mode::Lap { laps } => headless_laps(&venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, o.robot), laps, o.robot, &record_to("lap.replay")),
             Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
                     Some(file) => render_replay_audio(&file, seconds, &out, display.sound.volume),
-                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
+                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle, o.robot), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
                 }
             }
             Mode::CalibrateMenu => calibrate_menu(),
@@ -1554,12 +1565,12 @@ tools/drive/src/main.rs for all of them.";
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)?.with_field(display.field.unwrap_or(1), Focus::Back);
+                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)?.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default());
                     drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
                 }
                 None => Ok(()),
             },
-            Mode::Drive => drive(&venue()?.with_field(display.field.unwrap_or(1), Focus::Back), &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
+            Mode::Drive => drive(&venue()?.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default()), &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
         }
     }
 
@@ -1715,7 +1726,7 @@ tools/drive/src/main.rs for all of them.";
     }
 
     /// Which robot drives `drive preview` / `drive lap`.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
     struct Robot {
         /// The old centreline robot instead of the racing line.
         centreline: bool,
@@ -1760,6 +1771,8 @@ tools/drive/src/main.rs for all of them.";
         /// This car's grid slot when it shares the grid (`Track::grid_slot`);
         /// None: the track's start position.
         grid_slot: Option<usize>,
+        /// Who drives the other cars.
+        robots: Robot,
     }
 
     /// Weather and the tires' state at the start of a session.
@@ -1796,15 +1809,17 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default() })
         }
 
-        /// `n` cars on the grid, this one in `focus`'s slot (APE-24). One
-        /// car, or the proving ground: this car alone, at the start.
-        fn with_field(mut self, n: usize, focus: Focus) -> Self {
+        /// `n` cars on the grid, this one in `focus`'s slot, the others
+        /// driven by `robots` (APE-24). One car, or the proving ground:
+        /// this car alone, at the start.
+        fn with_field(mut self, n: usize, focus: Focus, robots: Robot) -> Self {
             if self.track.is_some() && n > 1 {
                 self.field = n;
                 self.grid_slot = Some(focus.slot(n));
+                self.robots = robots;
             }
             self
         }
@@ -1864,6 +1879,9 @@ tools/drive/src/main.rs for all of them.";
                 source: source.into(),
                 start_digest: self.new_car().state_digest(),
                 grid_slot: self.grid_slot.map(|k| k as u32),
+                field: self.field as u32,
+                robots_centreline: self.robots.centreline,
+                robots_pace: self.robots.pace,
             }
         }
 
@@ -1883,16 +1901,20 @@ tools/drive/src/main.rs for all of them.";
                 track_file: h.track.clone(),
                 track_id: h.track_id.clone(),
                 wet: h.wetness,
-                // The other cars are not in the replay (yet): the car
-                // alone, where it started.
-                field: 1,
+                // The other cars drive again, from their setup.
+                field: h.field as usize,
                 grid_slot: h.grid_slot.map(|k| k as usize),
+                robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace },
             })
         }
     }
 
-    /// Finish a recording and say where it went.
-    fn save_replay(tape: TapeWriter, car: &Car, path: &Path) {
+    /// Finish a recording (with the other cars' digest, if any) and say
+    /// where it went.
+    fn save_replay(mut tape: TapeWriter, car: &Car, field: Option<u64>, path: &Path) {
+        if let Some(d) = field {
+            tape.field_end(d);
+        }
         let steps = tape.steps();
         match tape.save(car, path) {
             Ok(bytes) => println!(
@@ -2464,7 +2486,7 @@ tools/drive/src/main.rs for all of them.";
         if !field.is_empty() {
             print_field_laps(&field);
         }
-        save_replay(tape, &car, record);
+        save_replay(tape, &car, (!field.is_empty()).then(|| field.digest()), record);
         Ok(())
     }
 
@@ -2604,7 +2626,7 @@ tools/drive/src/main.rs for all of them.";
 
     fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
         // The robot mid-grid, cars ahead of it and behind (APE-24).
-        let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle);
+        let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle, robot);
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         // The FFB meter shows what the configured wheel would get (nothing
         // is sent to any device).
@@ -2750,14 +2772,15 @@ tools/drive/src/main.rs for all of them.";
                     }
                 }
                 step_time.print(streamer.is_some());
-                if let Some(t) = field.finish() {
+                let (timing, field_digest) = field.finish();
+                if let Some(t) = timing {
                     println!("field: {t}");
                 }
                 print_stream_stats(streamer.as_ref());
                 if streamer.is_some() && steps > 0 {
                     println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
                 }
-                save_replay(tape, &car, &record);
+                save_replay(tape, &car, field_digest, &record);
                 Ok(())
             })?
         };
@@ -3228,10 +3251,13 @@ tools/drive/src/main.rs for all of them.";
         out: CarOutput,
         controls: Controls,
         timer: LapTimer,
+        /// The other cars, driven again from their setup (APE-27).
+        field: Field,
     }
 
     impl<'a> Playback<'a> {
         fn new(tape: &'a Tape, venue: &'a Venue) -> Self {
+            let field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
             Self {
                 player: tape.player(),
                 venue,
@@ -3240,6 +3266,7 @@ tools/drive/src/main.rs for all of them.";
                 out: CarOutput::default(),
                 controls: Controls::default(),
                 timer: LapTimer::new(),
+                field,
             }
         }
 
@@ -3270,12 +3297,32 @@ tools/drive/src/main.rs for all of them.";
                 let t = self.time();
                 let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
                 lines.extend(laps::event_lines(&ev, &self.timer));
+                self.field.step(track, self.dt);
             }
             true
         }
 
-        /// Whether the car ended where the recording did. Err if it did not.
+        /// Whether the car, and the other cars, ended where the recording
+        /// did. Err if not.
         fn verdict(&self, tape: &Tape) -> AnyResult<String> {
+            let car = self.car_verdict(tape)?;
+            let ended = tape.end.is_some_and(|e| self.steps() >= e.steps);
+            match (tape.field_digest, self.field.is_empty()) {
+                (Some(want), false) if ended => {
+                    let got = self.field.digest();
+                    if got == want {
+                        Ok(format!("{car}; the {} other cars too (field digest {got:016x})", self.field.len()))
+                    } else {
+                        Err(format!("replay DIVERGED: the other cars' digest {got:016x}, recording ended at {want:016x} (the car itself: {car})").into())
+                    }
+                }
+                (None, false) if ended => Ok(format!("{car}; the {} other cars were not recorded at the end (nothing to compare)", self.field.len())),
+                _ => Ok(car),
+            }
+        }
+
+        /// The recorded car's part of [`Self::verdict`].
+        fn car_verdict(&self, tape: &Tape) -> AnyResult<String> {
             let digest = self.car.state_digest();
             match tape.end {
                 Some(e) if self.steps() < e.steps => {
@@ -3561,6 +3608,14 @@ tools/drive/src/main.rs for all of them.";
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
         let shared = Arc::new(Shared::default());
+        if venue.field > 1 {
+            // Any car in the field can be followed (APE-27).
+            shared.can_follow.store(true, Ordering::SeqCst);
+            println!("  {} cars: Left/Right arrows follow the previous/next car", venue.field);
+            if let Some(n) = display.follow {
+                shared.follow.store(n, Ordering::SeqCst);
+            }
+        }
         let lock_deg = steering_lock_deg(&venue.def);
         let physics_thread = {
             let (venue, shared) = (venue.clone(), Arc::clone(&shared));
@@ -3568,6 +3623,7 @@ tools/drive/src/main.rs for all of them.";
                 profile::thread_name("physics");
                 let sleeper = PreciseSleeper::new()?;
                 let mut pb = Playback::new(&tape, &venue);
+                let (mut field_shots, mut field_sounds) = (Vec::new(), Vec::new());
                 let mut sound_tap = SoundTap::new(&pb.car);
                 let streamer = start_stream(stream_port, false);
                 let mut row = Vec::with_capacity(telemetry_channels().len());
@@ -3605,6 +3661,11 @@ tools/drive/src/main.rs for all of them.";
                         *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
                         s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
                         s.input_stamp = latency::stamp(now);
+                    }
+                    if !pb.field.is_empty() {
+                        pb.field.snapshots(&mut field_shots);
+                        pb.field.sounds(&mut field_sounds);
+                        publish_field(&shared, 0, &field_shots, &field_sounds);
                     }
                     sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
                 }
@@ -3802,6 +3863,37 @@ tools/drive/src/main.rs for all of them.";
     /// are timed on. The physics clock starts about a second earlier (the
     /// scenery and track maps build in between), so a switch timed there
     /// beat the cockpit shot due just before it (APE-112).
+    /// The numbers of the cars in the field as last published.
+    fn field_numbers(shared: &Shared) -> Vec<u32> {
+        shared.field.lock().map(|f| f.iter().map(|s| s.number).collect()).unwrap_or_default()
+    }
+
+    /// The car to follow after `now` (by number), next up or down the
+    /// numbers of `own` and `others`, round the ends.
+    fn next_followed(own: u32, others: Vec<u32>, now: u32, up: bool) -> u32 {
+        let mut all = others;
+        all.push(own);
+        all.sort_unstable();
+        all.dedup();
+        let now = if now == 0 { own } else { now };
+        let i = all.iter().position(|&n| n == now).unwrap_or(0);
+        let n = all.len();
+        all[if up { (i + 1) % n } else { (i + n - 1) % n }]
+    }
+
+    /// The HUD for a followed car: what its snapshot tells (no lap
+    /// times or pedals: those are the recorded car's).
+    fn followed_hud(s: &Snapshot) -> HudData {
+        HudData {
+            speed_kmh: s.orientation.inverse_rotate(s.velocity).x * 3.6,
+            gear: s.gear,
+            rpm: s.rpm,
+            rev_limit: s.rev_limit,
+            steering_deg: s.steering_wheel_angle.to_degrees(),
+            ..HudData::default()
+        }
+    }
+
     fn render_loop(
         cfg: &ControlsConfig,
         venue: &Venue,
@@ -4098,6 +4190,11 @@ tools/drive/src/main.rs for all of them.";
                     keys::DOWN => {
                         shared.shift_down.fetch_add(1, Ordering::SeqCst);
                     }
+                    keys::LEFT | keys::RIGHT if shared.can_follow.load(Ordering::SeqCst) => {
+                        let follow = next_followed(venue.number(), field_numbers(shared), shared.follow.load(Ordering::SeqCst), key == keys::RIGHT);
+                        shared.follow.store(follow, Ordering::SeqCst);
+                        println!("following #{follow}");
+                    }
                     _ => {}
                 }
             }
@@ -4138,7 +4235,22 @@ tools/drive/src/main.rs for all of them.";
                 track_maps = None;
                 println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
             }
-            let snap = Snapshot { number: venue.number(), ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
+            let mut snap = Snapshot { number: venue.number(), ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
+            // The other cars; following one of them (a replay), it is the
+            // car in view and the recorded car one of the others.
+            if field_cars > 1 {
+                if let Ok(f) = shared.field.lock() {
+                    ghosts.clear();
+                    ghosts.extend_from_slice(&f);
+                }
+                let follow = shared.follow.load(Ordering::SeqCst);
+                if let Some(k) = ghosts.iter().position(|g| g.number == follow && follow != snap.number) {
+                    let own = snap;
+                    snap = ghosts[k];
+                    snap.hud = followed_hud(&snap);
+                    ghosts[k] = own;
+                }
+            }
             if let (Some(marks), Some(track)) = (&mut skid_marks, &venue.track) {
                 new_marks.clear();
                 marks.update(track, &snap.wheels, &mut new_marks);
@@ -4215,10 +4327,6 @@ tools/drive/src/main.rs for all of them.";
             // this frame's camera calls for (the view's pixels per radian:
             // the centre screen's on triple screens).
             if field_cars > 1 {
-                if let Ok(f) = shared.field.lock() {
-                    ghosts.clear();
-                    ghosts.extend_from_slice(&f);
-                }
                 let pixels_per_radian = match &screens {
                     Some(s) => 0.5 * f64::from(h) * s[1].eye_distance() / s[1].half_height,
                     None => 0.5 * f64::from(h) / (0.5 * camera.vertical_fov).tan(),
@@ -4622,7 +4730,7 @@ tools/drive/src/main.rs for all of them.";
         let mut sound_tap = SoundTap::new(&car);
         // Robots on the grid ahead (`--field`, APE-24): stepped after the
         // player's car each step, once its force has gone to the wheel.
-        let field = if venue.field > 1 { venue.new_field(&Robot { centreline: false, pace: None }.pilot(venue)) } else { Field::default() };
+        let field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
         let mut field_shots = Vec::with_capacity(field.len());
         let mut field_sounds = Vec::with_capacity(field.len());
         if !field.is_empty() {
@@ -4824,7 +4932,8 @@ tools/drive/src/main.rs for all of them.";
         fs::create_dir_all("out/drive")?;
         let path = "out/drive/session.csv";
         rec.write_csv(BufWriter::new(File::create(path)?))?;
-        save_replay(tape, &car, record);
+        let (field_timing, field_digest) = field.finish();
+        save_replay(tape, &car, field_digest, record);
         println!(
             "\nsession: {:.0} s, {resets} resets, {:.0} ms of physics dropped (hitches)",
             (Instant::now() - start).as_secs_f64(),
@@ -4834,7 +4943,7 @@ tools/drive/src/main.rs for all of them.";
             let valid = timer.laps.iter().filter(|l| l.valid()).count();
             println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
         }
-        if let Some(t) = field.finish() {
+        if let Some(t) = field_timing {
             println!("field: {t}");
         }
         print_ffb_stats(&stats);
@@ -4916,6 +5025,7 @@ tools/drive/src/main.rs for all of them.";
                 wet: None,
                 field: 1,
                 grid_slot: None,
+                robots: Robot::default(),
             }
         }
 
@@ -5118,6 +5228,59 @@ tools/drive/src/main.rs for all of them.";
             assert!(lines.iter().any(|l| l == "-- reset --"));
             assert!(pb.verdict(&tape).unwrap().starts_with("ends bit-identical"));
             assert_eq!(pb.car.state_digest(), car.state_digest());
+        }
+
+        /// A session with a field (APE-27): the header brings back the
+        /// field, the car's grid slot and the robots; playback drives the
+        /// robots again and ends with the field's digest. A field that ends
+        /// elsewhere is caught.
+        #[test]
+        fn a_field_replays_bit_identical_and_a_changed_one_is_caught() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+            let robots = Robot { centreline: false, pace: Some(1.0) };
+            let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Middle, robots);
+            assert_eq!((v.field, v.grid_slot, v.number()), (4, Some(2), 3));
+            let h = v.replay_header("test");
+            assert_eq!((h.field, h.grid_slot, h.robots_centreline, h.robots_pace), (4, Some(2), false, Some(1.0)));
+            let track = v.track.clone().unwrap();
+            let mut car = v.new_car();
+            let mut pilot = robots.pilot(&v);
+            let mut field = v.new_field(&pilot);
+            let mut tape = TapeWriter::new(&h);
+            let mut out = CarOutput::default();
+            for _ in 0..4000 {
+                let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
+                tape.step(&c);
+                out = car.step(&c, 1e-3);
+                field.step(&track, 1e-3);
+            }
+            tape.field_end(field.digest());
+            let bytes = tape.finish(&car);
+            let parsed = Tape::parse(bytes.clone()).unwrap();
+            assert_eq!(parsed.field_digest, Some(field.digest()));
+            let back = Venue::from_replay(&parsed.header, &data).unwrap();
+            assert_eq!((back.field, back.grid_slot, back.robots), (4, Some(2), robots));
+            let mut pb = Playback::new(&parsed, &back);
+            while pb.step(&mut Vec::new()) {}
+            let verdict = pb.verdict(&parsed).unwrap();
+            assert!(verdict.contains("the 3 other cars too"), "{verdict}");
+            // The same file with another field digest: diverged.
+            let mut bad = bytes;
+            let at = bad.len() - 17 - 8;
+            bad[at] ^= 1;
+            let parsed = Tape::parse(bad).unwrap();
+            let mut pb = Playback::new(&parsed, &back);
+            while pb.step(&mut Vec::new()) {}
+            assert!(pb.verdict(&parsed).is_err());
+        }
+
+        #[test]
+        fn the_followed_car_steps_round_the_numbers() {
+            assert_eq!(next_followed(3, vec![1, 2, 4], 0, true), 4);
+            assert_eq!(next_followed(3, vec![1, 2, 4], 4, true), 1);
+            assert_eq!(next_followed(3, vec![1, 2, 4], 1, false), 4);
+            assert_eq!(next_followed(3, vec![1, 2, 4], 0, false), 2);
         }
 
         #[test]

@@ -30,6 +30,8 @@ pub mod keys {
     pub const S: u32 = 0x53;
     pub const UP: u32 = 0x26;
     pub const DOWN: u32 = 0x28;
+    pub const LEFT: u32 = 0x25;
+    pub const RIGHT: u32 = 0x27;
     pub const SPACE: u32 = 0x20;
 }
 
