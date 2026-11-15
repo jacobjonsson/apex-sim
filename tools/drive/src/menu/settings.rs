@@ -8,6 +8,8 @@
 //! file (comments, order, keys this screen does not know) is untouched.
 //! Every edit is read back before it is kept.
 
+use super::calibrate::{Axis, Pedal};
+use super::input::MenuButtons;
 use crate::quality::Quality;
 use toml::{Table, Value};
 
@@ -243,8 +245,9 @@ impl Settings {
     }
 }
 
-/// The wheel and pedals the config names, for the settings screen (read
-/// only: `drive calibrate*` sets them).
+/// The controls the config names, for the settings and controls screens
+/// (the calibrations on the controls screen set them, as `drive
+/// calibrate*` does).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ControlsInfo {
     pub wheel: Option<String>,
@@ -254,6 +257,8 @@ pub struct ControlsInfo {
     pub shifter: bool,
     /// Upshift, downshift, reset, starter.
     pub buttons: [Option<i64>; 4],
+    /// The config as read (empty if it does not read).
+    table: Table,
 }
 
 impl ControlsInfo {
@@ -270,7 +275,34 @@ impl ControlsInfo {
             clutch: t.contains_key("clutch"),
             shifter: t.contains_key("shifter"),
             buttons: [button("upshift"), button("downshift"), button("reset"), button("starter")],
+            table: t,
         }
+    }
+
+    /// The button `key` in `table` maps (0-based), if any.
+    pub fn button(&self, table: &str, key: &str) -> Option<u32> {
+        get(&self.table, table, key).and_then(Value::as_integer).and_then(|b| u32::try_from(b).ok())
+    }
+
+    /// A pedal's axis and travel, if the config has it.
+    pub fn pedal(&self, pedal: Pedal) -> Option<Axis> {
+        let number = |key| get(&self.table, pedal.table(), key).and_then(as_f64);
+        let axis = get(&self.table, pedal.table(), "axis").and_then(Value::as_integer).and_then(|a| usize::try_from(a).ok())?;
+        Some(Axis { axis, released: number("released")?, pressed: number("pressed")? })
+    }
+
+    /// The wheel buttons for the menus (`[menu_buttons]`), the shift
+    /// paddles stepping values where left and right are not set.
+    pub fn menu_buttons(&self) -> MenuButtons {
+        let set = self.table.get("menu_buttons").cloned().and_then(|v| v.try_into::<MenuButtons>().ok()).unwrap_or_default();
+        set.or_paddles(self.button("buttons", "upshift"), self.button("buttons", "downshift"))
+    }
+
+    /// The H-pattern shifter's device and its gear slots, if there is one.
+    pub fn shifter_slots(&self) -> Option<(String, usize, bool)> {
+        let device = get(&self.table, "shifter", "device").and_then(Value::as_str)?;
+        let gears = get(&self.table, "shifter", "gears").and_then(Value::as_array).map_or(0, Vec::len);
+        Some((device.to_string(), gears, get(&self.table, "shifter", "reverse").is_some()))
     }
 }
 
@@ -443,16 +475,40 @@ pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
     join(&out, text)
 }
 
-/// `text` without the line that sets `key` in `table` (if any).
+/// `text` without the line that sets `key` in `table` (if any), and the
+/// lines its value runs on to.
 pub fn remove_key(text: &str, table: &str, key: &str) -> String {
     let parsed = lines(text);
-    match parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) {
-        Some(i) if bracket_depth(parsed[i].text) == 0 => {
-            let out: Vec<String> = parsed.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.text.to_string()).collect();
-            join(&out, text)
-        }
-        _ => text.to_string(),
+    let Some(i) = parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) else {
+        return text.to_string();
+    };
+    let mut depth = bracket_depth(parsed[i].text);
+    let mut end = i + 1;
+    while depth > 0 && end < parsed.len() {
+        depth += bracket_depth(parsed[end].text);
+        end += 1;
     }
+    let out: Vec<String> = parsed.iter().enumerate().filter(|(j, _)| *j < i || *j >= end).map(|(_, l)| l.text.to_string()).collect();
+    join(&out, text)
+}
+
+/// `text` without the table `table` (its header and keys, and a blank line
+/// after them); comments after its last key stay, as they may be the next
+/// table's. Unchanged if it has no such table.
+pub fn remove_table(text: &str, table: &str) -> String {
+    let parsed = lines(text);
+    let Some(h) = parsed.iter().position(|l| header(l.text).as_deref() == Some(table)) else {
+        return text.to_string();
+    };
+    let content = |l: &Line| !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#');
+    let last = parsed.iter().rposition(|l| l.table == table && content(l)).unwrap_or(h).max(h);
+    // The blank after it, unless that is the file's final newline.
+    let end = if last + 2 < parsed.len() && parsed[last + 1].text.trim().is_empty() { last + 2 } else { last + 1 };
+    // The last table: the blank before it goes instead.
+    let at_end = parsed[end..].iter().all(|l| l.text.trim().is_empty());
+    let h = if at_end && h > 0 && parsed[h - 1].text.trim().is_empty() { h - 1 } else { h };
+    let out: Vec<String> = parsed.iter().enumerate().filter(|(j, _)| *j < h || *j >= end).map(|(_, l)| l.text.to_string()).collect();
+    join(&out, text)
 }
 
 #[cfg(test)]
@@ -569,6 +625,29 @@ screen_width_mm = 598.0\n";
         let t = set_value("[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = true\n", "display", "hud", "false");
         assert_eq!(t, "[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = false\n");
         assert_eq!(remove_key("[display]\nmsaa_samples = 4\nhud = true\n", "display", "msaa_samples"), "[display]\nhud = true\n");
+    }
+
+    #[test]
+    fn tables_are_removed_whole_and_nothing_else() {
+        let t = "a = 1\n\n[clutch]\naxis = 3\nreleased = 1.0\n\n# The buttons.\n[buttons]\nreset = 2\n\n[clutch.extra]\nx = 1\n";
+        assert_eq!(remove_table(t, "clutch"), "a = 1\n\n# The buttons.\n[buttons]\nreset = 2\n\n[clutch.extra]\nx = 1\n");
+        // The last table, and its blank before.
+        assert_eq!(remove_table("a = 1\n\n[shifter]\ngears = [\n  1,\n  2,\n]\n", "shifter"), "a = 1\n");
+        assert_eq!(remove_table("[shifter]\ngears = [1]\n", "shifter"), "");
+        assert_eq!(remove_table(t, "nothing"), t);
+        // A key whose value runs over lines goes whole.
+        assert_eq!(remove_key("[shifter]\ngears = [\n  1,\n  2,\n]\nreverse = 6\n", "shifter", "gears"), "[shifter]\nreverse = 6\n");
+        let crlf = t.replace('\n', "\r\n");
+        assert_eq!(remove_table(&crlf, "buttons"), "a = 1\r\n\r\n[clutch]\r\naxis = 3\r\nreleased = 1.0\r\n\r\n# The buttons.\r\n[clutch.extra]\r\nx = 1\r\n");
+        let info = ControlsInfo::from_toml(CONFIG);
+        assert_eq!(info.button("buttons", "reset"), Some(19));
+        assert_eq!(info.pedal(Pedal::Throttle), Some(Axis { axis: 2, released: -1.0, pressed: 1.0 }));
+        assert_eq!(info.pedal(Pedal::Clutch), None);
+        let mb = info.menu_buttons();
+        assert_eq!((mb.left, mb.right, mb.select), (Some(13), Some(12), None), "the paddles step values");
+        let info = ControlsInfo::from_toml("[menu_buttons]\nleft = 4\nselect = 1\n[shifter]\ndevice = \"H\"\ngears = [1, 2, 3, 4]\n");
+        assert_eq!((info.menu_buttons().left, info.menu_buttons().select), (Some(4), Some(1)));
+        assert_eq!(info.shifter_slots(), Some(("H".to_string(), 4, false)));
     }
 
     #[test]

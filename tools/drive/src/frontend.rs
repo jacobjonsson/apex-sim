@@ -1,10 +1,12 @@
 //! The front end in a window: the menus (`menu`) drawn over the chosen
 //! track, with the car parked on the grid and a camera drifting round it.
 //!
-//! Touches no input device unless it is handed a wheel to read buttons
-//! from (`FrontEnd::wheel`), and never force feedback: `drive menu-preview`
-//! runs it with the keyboard only, and with `--shots` walks through every
-//! screen on its own and photographs each.
+//! Touches no input device unless it is handed some to read
+//! (`FrontEnd::devices`: the wheel's buttons and hat drive the menus, and
+//! the controls screen calibrates from all of them, APE-200), and never
+//! force feedback: `drive menu-preview` runs it with the keyboard only, and
+//! with `--shots` walks through every screen on its own and photographs
+//! each, calibrating stand-in devices it moves itself (`StandIns`).
 //!
 //! The backdrop is the scene the driving mode draws (track, scenery, the
 //! car), following the highlighted track and car live, on every screen:
@@ -25,8 +27,9 @@
 //! (APE-150).
 
 use crate::car_model::{CarMeshes, CarModel, PreparedCar};
+use crate::menu::calibrate::{self, DeviceSample};
 use crate::menu::draw::{self, Extras, Region};
-use crate::menu::input::{self, Input, MenuButtons, WheelNav};
+use crate::menu::input::{self, Input, WheelNav};
 use crate::menu::{Menu, Outcome, Screen, Selection};
 use crate::scene::{self, CarShape, Snapshot};
 use crate::scenery::{SceneryMeshes, Season, StartLights};
@@ -41,16 +44,42 @@ use apex_render::{
 use apex_track::Track;
 use apex_vehicle::{Car, CarDefinition, Controls};
 use std::error::Error;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-/// Reads the wheel: its button mask and hat, or None if it stopped
-/// answering.
-pub type WheelPoll = Box<dyn FnMut() -> Option<(u128, Option<u32>)>>;
+/// The input devices the front end reads (shared, never force feedback).
+pub trait Devices {
+    /// A poll of each device that answers.
+    fn poll(&mut self) -> Vec<DeviceSample>;
+    /// Open any device plugged in since.
+    fn rescan(&mut self) {}
+}
+
+/// Devices that are not there: a wheel, pedals and a shifter the
+/// scripted walk (`--shots`) moves itself, to photograph a calibration.
+#[derive(Clone)]
+pub struct StandIns(Rc<RefCell<Vec<DeviceSample>>>);
+
+impl StandIns {
+    pub fn new() -> Self {
+        let mut pedals = DeviceSample::new("Stand-in pedals");
+        pedals.axes[2] = -1.0;
+        pedals.axes[5] = -1.0;
+        Self(Rc::new(RefCell::new(vec![DeviceSample::new("SIMAGIC stand-in wheel"), pedals, DeviceSample::new("Stand-in shifter")])))
+    }
+}
+
+impl Devices for StandIns {
+    fn poll(&mut self) -> Vec<DeviceSample> {
+        self.0.borrow().clone()
+    }
+}
 
 /// How to run the front end.
 pub struct FrontEnd {
@@ -71,8 +100,12 @@ pub struct FrontEnd {
     /// directory (file names start with `shot_prefix`), then close.
     pub shots: Option<PathBuf>,
     pub shot_prefix: String,
-    /// The wheel's buttons and hat, if the menu may read them.
-    pub wheel: Option<(WheelPoll, MenuButtons)>,
+    /// The input devices, if the menu may read them: the wheel's buttons
+    /// and hat drive it, and the controls screen calibrates them.
+    pub devices: Option<Box<dyn Devices>>,
+    /// Checks a config's text against the schema driving reads it with,
+    /// before a calibration is written.
+    pub check_config: fn(&str) -> Result<(), String>,
     /// Long lists made from the library (`test_library`), for
     /// `menu-preview` to page through and change car on.
     pub test_library: bool,
@@ -95,6 +128,10 @@ enum Step {
     Wait(f64),
     /// Wait for the backdrop to be built and its exposure to settle.
     Settle,
+    /// Move a stand-in device's axis: (device, axis, value).
+    Axis(usize, usize, f64),
+    /// Hold a stand-in device's buttons: (device, mask).
+    Buttons(usize, u128),
     /// Photograph the frame as `<prefix><name>.png`, `{track}` in the
     /// name standing for the chosen track's id.
     Shot(&'static str),
@@ -125,7 +162,17 @@ fn walk(long: bool) -> Vec<Step> {
     s.extend([Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
     s.extend([Press(Select), Wait(1.0), Shot("10_settings")]);
     s.extend([Press(Down), Press(Down), Press(Down), Press(Down), Press(Right), Press(Right), Wait(0.3), Shot("11_settings_ffb_gain")]);
-    s.extend([Press(Back), Wait(0.5), Shot("12_main_saved"), Press(Up), Press(Up), Press(Up), Wait(1.0), Shot("13_main_drive"), Press(Select)]);
+    s.extend([Press(Back), Wait(0.5), Shot("12_main_saved")]);
+    // The controls (APE-200), on the stand-ins: the wheel found by turning
+    // it, the pedals (throttle on Z, brake on Rz to 65 %, no clutch), then
+    // the wheel's buttons started and left.
+    s.extend([Press(Down), Press(Select), Wait(1.0), Shot("13_controls")]);
+    s.extend([Press(Select), Wait(0.3), Shot("14_calibrate_wheel"), Axis(0, 0, 0.25), Wait(0.3), Shot("15_calibrate_wheel_found"), Press(Select), Wait(0.3)]);
+    s.extend([Press(Down), Press(Select), Wait(0.6), Press(Select), Axis(1, 2, 0.2), Wait(0.3), Shot("16_calibrate_throttle")]);
+    s.extend([Axis(1, 2, 1.0), Wait(0.2), Axis(1, 2, -1.0), Press(Select), Axis(1, 5, 0.3), Wait(0.2), Axis(1, 5, -1.0), Press(Select), Press(Select)]);
+    s.extend([Axis(1, 2, 0.0), Axis(1, 5, -0.5), Wait(0.3), Shot("17_calibrate_pedals_review"), Axis(1, 2, -1.0), Axis(1, 5, -1.0), Press(Select), Wait(0.5), Shot("18_controls_saved")]);
+    s.extend([Press(Down), Press(Select), Buttons(0, 1 << 12), Wait(0.1), Buttons(0, 0), Wait(0.3), Shot("19_calibrate_buttons"), Press(Back), Press(Back)]);
+    s.extend([Press(Up), Press(Up), Press(Up), Press(Up), Wait(1.0), Shot("20_main_drive"), Press(Select)]);
     s
 }
 
@@ -326,7 +373,7 @@ impl Backdrop {
         let (bearing, sway, distance, height, fx, fy) = match screen {
             Screen::Main => (0.85, 0.30, 6.4, 0.85, 0.66, 0.50),
             Screen::Car => (0.70, 0.30, 6.2, 0.55, 0.69, 0.30),
-            Screen::Settings => (1.6, 0.25, 6.5, 1.1, 0.75, 0.45),
+            Screen::Settings | Screen::Controls | Screen::Calibrate => (1.6, 0.25, 6.5, 1.1, 0.75, 0.45),
             Screen::Track => match self.overview {
                 Some(mut c) => {
                     c.orientation = Quat::from_axis_angle(Vec3::Z, 0.06 * (0.05 * t).sin()) * c.orientation;
@@ -400,11 +447,11 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     // The choice the backdrop is to follow, and since when.
     let mut chosen = (menu.track, menu.car);
     let mut chosen_at = Instant::now();
-    let (mut wheel, mut nav) = match fe.wheel.take() {
-        Some((poll, buttons)) => (Some(poll), Some(WheelNav::new(buttons))),
-        None => (None, None),
-    };
     let script = fe.shots.as_ref().map(|_| walk(fe.test_library));
+    // The scripted walk calibrates stand-ins when it has no devices.
+    let stand_ins = (script.is_some() && fe.devices.is_none()).then(StandIns::new);
+    let mut devices: Option<Box<dyn Devices>> = fe.devices.take().or_else(|| stand_ins.clone().map(|s| Box::new(s) as Box<dyn Devices>));
+    let mut nav = WheelNav::new(menu.controls.menu_buttons());
     let mut step = 0;
     let mut step_from = Instant::now();
     if let Some(dir) = &fe.shots {
@@ -438,10 +485,24 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 inputs.push(i);
             }
         }
-        if let (Some(poll), Some(nav)) = (wheel.as_mut(), nav.as_mut())
-            && let Some((mask, pov)) = poll()
-        {
-            inputs.extend(nav.update(mask, pov, t));
+        // Every device, polled: the calibration under way sees them first.
+        // The wheel's buttons and hat then drive the menus, unless a
+        // calibration is waiting for a button (before or after this poll:
+        // the press that answers it must not also choose on the screen it
+        // leads to). The wheel is read every frame regardless, so a button
+        // still held when the menu has it back is not a new press.
+        if let Some(d) = devices.as_mut() {
+            let taken = menu.wheel_buttons_taken();
+            menu.poll(d.poll(), t);
+            let taken = taken || menu.wheel_buttons_taken();
+            let wheel = menu.controls.wheel.as_deref().and_then(|w| calibrate::find(&menu.devices, w));
+            let (mask, pov) = wheel.map_or((0, None), |w| (w.buttons, w.pov));
+            // A calibration may have changed the menu's buttons.
+            nav.set_buttons(menu.controls.menu_buttons(), mask, pov, t);
+            let pressed = nav.update(mask, pov, t);
+            if !taken {
+                inputs.extend(pressed);
+            }
         }
         if let Some(steps) = &script
             && pending_shot.is_none()
@@ -454,6 +515,18 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                     true
                 }
                 Step::Wait(secs) => waited >= secs,
+                Step::Axis(d, a, v) => {
+                    if let Some(s) = &stand_ins {
+                        s.0.borrow_mut()[d].axes[a] = v;
+                    }
+                    true
+                }
+                Step::Buttons(d, mask) => {
+                    if let Some(s) = &stand_ins {
+                        s.0.borrow_mut()[d].buttons = mask;
+                    }
+                    true
+                }
                 Step::Settle => backdrop.as_ref().is_some_and(|b| b.settled() && b.key == (menu.track, menu.car)),
                 Step::Shot(name) => {
                     let dir = fe.shots.as_ref().expect("a script has a directory");
@@ -477,6 +550,21 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 }
                 Outcome::SaveSettings => {
                     let message = save_settings(&mut menu, &fe.config);
+                    println!("menu: {message}");
+                    toast = Some((message, Instant::now()));
+                }
+                Outcome::SaveCalibration => {
+                    let message = save_calibration(&mut menu, &fe.config, fe.check_config);
+                    println!("menu: {message}");
+                    toast = Some((message, Instant::now()));
+                }
+                Outcome::ScanDevices => {
+                    if let Some(d) = devices.as_mut() {
+                        d.rescan();
+                        menu.poll(d.poll(), t);
+                    }
+                }
+                Outcome::Notice(message) => {
                     println!("menu: {message}");
                     toast = Some((message, Instant::now()));
                 }
@@ -773,6 +861,36 @@ fn test_library(tracks: &mut Vec<crate::menu::TrackInfo>, cars: &mut Vec<crate::
 
 /// The car the menu starts on.
 pub const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+
+/// Write the calibration under way into the config (a new one if there
+/// is none), keeping the rest of it, once `check` (driving's schema)
+/// passes it; what happened, for the toast. Unsaved, the calibration stays
+/// on its review.
+fn save_calibration(menu: &mut Menu, config: &Path, check: fn(&str) -> Result<(), String>) -> String {
+    let Some(c) = &menu.calibration else {
+        return "Nothing to save".into();
+    };
+    let label = c.kind.label();
+    let old = std::fs::read_to_string(config).ok();
+    let written = c.write_into(old.as_deref()).and_then(|text| {
+        check(&text).map_err(|e| format!("the config would not load: {e}"))?;
+        if let Some(dir) = config.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        // Next to it, then over it: never half a config.
+        let tmp = config.with_extension("toml.tmp");
+        std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, config).map_err(|e| e.to_string())?;
+        Ok(text)
+    });
+    match written {
+        Ok(text) => {
+            menu.calibration_saved(&text);
+            format!("{label} saved to {}", config.display().to_string().replace('\\', "/"))
+        }
+        Err(e) => format!("{label} not saved: {e}"),
+    }
+}
 
 /// Write the changed settings into the config, keeping the rest of it;
 /// what happened, for the toast. Without a config (`drive calibrate` makes

@@ -9,6 +9,7 @@
 //! row, `‹ ›` round a value that can be changed, and hints for the keys at
 //! the bottom.
 
+use super::calibrate::{self, AXIS_NAMES, Kind, Pedal, Step};
 use super::settings::Field;
 use super::{CAR_ROWS_SHOWN, CarInfo, MainItem, Menu, Screen, TRACK_ROWS_SHOWN, TrackInfo, TrackOption};
 use apex_render::Overlay;
@@ -123,6 +124,8 @@ pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
         Screen::Track => track_screen(&mut ui, menu),
         Screen::Car => car_screen(&mut ui, menu),
         Screen::Settings => settings_screen(&mut ui, menu),
+        Screen::Controls => controls_screen(&mut ui, menu),
+        Screen::Calibrate => calibrate_screen(&mut ui, menu),
     }
     footer(&mut ui, menu);
     if let Some((text, alpha)) = &extras.toast {
@@ -146,7 +149,7 @@ fn shade(o: &mut Overlay, screen: Screen, r: Region) {
     let (left, right) = match screen {
         Screen::Main => (0.88, 0.08),
         Screen::Car => (0.80, 0.10),
-        Screen::Track | Screen::Settings => (0.86, 0.55),
+        Screen::Track | Screen::Settings | Screen::Controls | Screen::Calibrate => (0.86, 0.55),
     };
     let black = |a: f32| [0.0, 0.0, 0.0, a];
     if r.x0 > 0.0 {
@@ -215,6 +218,7 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
             MainItem::Track => format!("{} \u{b7} {:.2} km", track.title(), track.length_m / 1e3),
             MainItem::Car => car.name.clone(),
             MainItem::Settings => "Graphics, force feedback, audio".into(),
+            MainItem::Controls => "Calibrate the wheel, pedals, buttons and shifter".into(),
             MainItem::Quit => "Back to the desktop".into(),
         };
         if selected {
@@ -508,7 +512,7 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
     let note = if m.has_config {
         "Saved to config/controls.toml when you leave this screen"
     } else {
-        "No config/controls.toml yet (drive calibrate writes it): changes last until you quit"
+        "No config/controls.toml yet (calibrating on the Controls screen makes it): changes last until you quit"
     };
     let fine = ui.style(12.5, 0.11);
     for (j, line) in wrapped(ui, fine, note, lw - 80.0, 2).iter().enumerate() {
@@ -545,8 +549,247 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         ui.text(x + 40.0, ry, small, l, SOFT);
         ui.text(x + 300.0, ry, small, v, INK);
     }
-    for (j, line) in wrapped(ui, fine, "Set by drive calibrate, calibrate-buttons, calibrate-shifter and calibrate-menu (wheel buttons for these menus).", w - 80.0, 2).iter().enumerate() {
+    for (j, line) in wrapped(ui, fine, "Calibrated on the Controls screen (or with drive calibrate, calibrate-buttons, calibrate-shifter and calibrate-menu).", w - 80.0, 2).iter().enumerate() {
         ui.text(x + 40.0, y + h - 54.0 + j as f32 * 20.0, fine, line, SOFT);
+    }
+}
+
+/// A calibration's state as the config has it now, in a few words.
+fn control_status(m: &Menu, kind: Kind) -> String {
+    let c = &m.controls;
+    let device = |name: &Option<String>, none: &str| match name.as_deref() {
+        Some("") => none.to_string(),
+        Some(n) if calibrate::find(&m.devices, n).is_some() => n.to_string(),
+        Some(n) => format!("{n} (not connected)"),
+        None => none.to_string(),
+    };
+    let set = |kind: Kind| kind.slots().iter().filter(|s| c.button(s.table, s.key).is_some()).count();
+    match kind {
+        Kind::Wheel => device(&c.wheel, "Not set"),
+        Kind::Pedals => {
+            let d = device(&c.pedals, "Not calibrated");
+            if c.pedals.as_deref().is_some_and(|p| !p.is_empty()) { format!("{d}{}", if c.clutch { ", clutch" } else { "" }) } else { d }
+        }
+        Kind::Buttons => format!("{} of {} set", set(kind), kind.slots().len()),
+        Kind::Shifter => match c.shifter_slots() {
+            Some((_, gears, reverse)) => format!("{gears} gears{}", if reverse { " and reverse" } else { "" }),
+            None => "None: sequential".into(),
+        },
+        Kind::MenuButtons => match set(kind) {
+            0 => "None: D-pad and paddles".into(),
+            n => format!("{n} of {} set", kind.slots().len()),
+        },
+    }
+}
+
+/// A labelled level, 0..1 filled from the left, its value at the right.
+fn level(ui: &mut Ui, [x, y, w]: [f32; 3], label: &str, v: f64, value: &str) {
+    let small = ui.style(14.0, 0.11);
+    ui.text(x, y, small, label, SOFT);
+    ui.text_right(x + w, y, small, value, INK);
+    ui.round(x, y + 26.0, w, 8.0, 4.0, RULE);
+    let f = v.clamp(0.0, 1.0) as f32;
+    if f > 0.0 {
+        ui.round(x, y + 26.0, (w * f).max(8.0), 8.0, 4.0, INK);
+    }
+}
+
+/// The steering (`axis` -1..=1 of `rotation_deg` lock to lock): a bar
+/// from the centre, and the angle.
+fn steering(ui: &mut Ui, [x, y, w]: [f32; 3], name: &str, axis: f64, rotation_deg: f64) {
+    let deg = axis * 0.5 * rotation_deg;
+    let angle = if deg.abs() < 0.5 { "0\u{b0}".to_string() } else { format!("{:.0}\u{b0} {}", deg.abs(), if deg > 0.0 { "right" } else { "left" }) };
+    let small = ui.style(14.0, 0.11);
+    ui.text(x, y, small, &format!("Steering on {name}"), SOFT);
+    ui.text_right(x + w, y, small, &angle, INK);
+    ui.round(x, y + 26.0, w, 8.0, 4.0, RULE);
+    let mid = x + 0.5 * w;
+    let to = mid + 0.5 * w * axis.clamp(-1.0, 1.0) as f32;
+    ui.round(mid.min(to), y + 26.0, (to - mid).abs().max(4.0), 8.0, 4.0, INK);
+    ui.rect(mid - 1.0, y + 20.0, 2.0, 20.0, ACCENT);
+}
+
+/// The wheel's steering and the pedals as the config reads them now.
+fn live_controls(ui: &mut Ui, m: &Menu, [x, y, w]: [f32; 3]) {
+    let c = &m.controls;
+    let mut ry = y;
+    if let Some(d) = c.wheel.as_deref().and_then(|n| calibrate::find(&m.devices, n)) {
+        steering(ui, [x, ry, w], &d.name, d.axes[0], m.settings.wheel_rotation_deg);
+        ry += 58.0;
+    }
+    if let Some(d) = c.pedals.as_deref().and_then(|n| calibrate::find(&m.devices, n)) {
+        for p in Pedal::ALL {
+            if let Some(a) = c.pedal(p) {
+                let v = a.read(&d.axes);
+                level(ui, [x, ry, w], p.label(), v, &format!("{:.0} %", v * 100.0));
+                ry += 58.0;
+            }
+        }
+    }
+    if ry == y {
+        let style = ui.style(14.0, 0.11);
+        for (j, line) in wrapped(ui, style, "Nothing to show: the wheel and pedals the config names are not connected, or not calibrated yet.", w, 2).iter().enumerate() {
+            ui.text(x, ry + j as f32 * 22.0, style, line, SOFT);
+        }
+    }
+}
+
+fn controls_screen(ui: &mut Ui, m: &Menu) {
+    header(ui, "OPTIONS", "Controls");
+    let (lx, ly, lw, lh) = (96.0, 200.0, 880.0, 768.0);
+    ui.panel(lx, ly, lw, lh);
+    let label = ui.style(18.0, 0.12);
+    ui.kicker(lx + 40.0, ly + 32.0, "CALIBRATE", ACCENT);
+    let mut y = ly + 60.0;
+    for (i, kind) in Kind::ALL.into_iter().enumerate() {
+        let cursor = m.controls_row == i;
+        if cursor {
+            ui.highlight(lx + 12.0, y, lw - 24.0, 56.0);
+        }
+        ui.text(lx + 40.0, y + 19.0, label, kind.label(), if cursor { INK } else { SOFT });
+        let status = control_status(m, kind);
+        let small = ui.style(15.0, 0.11);
+        let line = wrapped(ui, small, &status, lw - 360.0, 1).into_iter().next().unwrap_or_default();
+        ui.text_right(lx + lw - 36.0, y + 21.0, small, &line, if cursor { INK } else { SOFT });
+        y += 60.0;
+    }
+    // The devices it can read.
+    y += 30.0;
+    ui.rect(lx + 28.0, y, lw - 56.0, 1.0, RULE);
+    ui.kicker(lx + 40.0, y + 24.0, "CONNECTED", ACCENT);
+    let small = ui.style(14.0, 0.11);
+    if m.devices.is_empty() {
+        ui.text(lx + 40.0, y + 60.0, small, "No input devices", SOFT);
+    }
+    for (j, d) in m.devices.iter().take(6).enumerate() {
+        ui.text(lx + 40.0, y + 60.0 + j as f32 * 30.0, small, &d.name, INK);
+    }
+    // Above where the toast comes up.
+    let fine = ui.style(12.5, 0.11);
+    let note = "Read only: no force feedback runs while you calibrate. Saved to config/controls.toml.";
+    for (j, line) in wrapped(ui, fine, note, lw - 80.0, 2).iter().enumerate() {
+        ui.text(lx + 40.0, ly + lh - 124.0 + j as f32 * 20.0, fine, line, SOFT);
+    }
+
+    // What the highlighted calibration does, and the controls live.
+    let kind = Kind::ALL[m.controls_row];
+    let (x, y, w, h) = (1016.0, 200.0, 808.0, 768.0);
+    ui.panel(x, y, w, h);
+    ui.kicker(x + 40.0, y + 34.0, "CALIBRATE", ACCENT);
+    ui.text(x + 40.0, y + 62.0, ui.style(30.0, 0.14), kind.label(), INK);
+    let body = ui.style(15.0, 0.11);
+    for (j, line) in wrapped(ui, body, kind.help(), w - 80.0, 8).iter().enumerate() {
+        ui.text(x + 40.0, y + 122.0 + j as f32 * 26.0, body, line, INK);
+    }
+    let cy = y + 400.0;
+    ui.rect(x + 40.0, cy, w - 80.0, 1.0, RULE);
+    ui.kicker(x + 40.0, cy + 24.0, "LIVE", ACCENT);
+    live_controls(ui, m, [x + 40.0, cy + 60.0, w - 80.0]);
+}
+
+fn calibrate_screen(ui: &mut Ui, m: &Menu) {
+    let Some(c) = &m.calibration else { return };
+    let (i, n) = c.progress();
+    header(ui, &format!("CALIBRATE \u{b7} STEP {i} OF {n}"), c.kind.label());
+    let (lx, ly, lw, lh) = (96.0, 200.0, 880.0, 768.0);
+    ui.panel(lx, ly, lw, lh);
+    // The steps as segments: done, this one, to come.
+    let gap = 6.0;
+    let seg = (lw - 80.0 - gap * (n - 1) as f32) / n as f32;
+    for k in 0..n {
+        let col = match (k + 1).cmp(&i) {
+            std::cmp::Ordering::Less => SOFT,
+            std::cmp::Ordering::Equal => ACCENT,
+            std::cmp::Ordering::Greater => RULE,
+        };
+        ui.round(lx + 40.0 + k as f32 * (seg + gap), ly + 34.0, seg, 4.0, 2.0, col);
+    }
+    let (title, body) = c.prompt();
+    ui.text(lx + 40.0, ly + 72.0, ui.style(30.0, 0.14), &title, INK);
+    let style = ui.style(17.0, 0.11);
+    let lines = wrapped(ui, style, &body, lw - 80.0, 5);
+    for (j, line) in lines.iter().enumerate() {
+        ui.text(lx + 40.0, ly + 132.0 + j as f32 * 30.0, style, line, INK);
+    }
+    let mut y = ly + 150.0 + lines.len() as f32 * 30.0;
+    let small = ui.style(15.0, 0.11);
+    if let Some(left) = c.wait_left() {
+        ui.text(lx + 40.0, y, small, &format!("Skips in {:.0} s", left.ceil()), SOFT);
+        y += 36.0;
+    }
+    if let Some(note) = &c.note {
+        let (px, py) = (ui.x(lx + 46.0), ui.y(y + 9.0));
+        ui.o.disc(px, py, 4.0 * ui.k, ACCENT);
+        let line = wrapped(ui, small, note, lw - 110.0, 1).into_iter().next().unwrap_or_default();
+        ui.text(lx + 64.0, y, small, &line, INK);
+    }
+    // The move being watched for.
+    let wy = ly + 470.0;
+    ui.rect(lx + 28.0, wy, lw - 56.0, 1.0, RULE);
+    ui.kicker(lx + 40.0, wy + 24.0, "WATCHING", ACCENT);
+    let row = [lx + 40.0, wy + 60.0, lw - 80.0];
+    match c.step {
+        Step::Pedal(_) => match c.pedal_live() {
+            Some((dev, axis, v)) => level(ui, row, &format!("Axis {} on {dev}", AXIS_NAMES[axis.axis]), v, &format!("{:.0} %", v * 100.0)),
+            None => {
+                ui.text(row[0], row[1], small, "No pedal has moved far enough yet", SOFT);
+            }
+        },
+        Step::Steer => {
+            ui.text(row[0], row[1], small, "No wheel has turned yet", SOFT);
+        }
+        Step::Rest => {
+            ui.text(row[0], row[1], small, &format!("{} device(s)", c.devices.len()), SOFT);
+        }
+        Step::Button(_) | Step::Gear(_) | Step::Review => {
+            let held: Vec<String> = c
+                .devices
+                .iter()
+                .filter(|d| d.buttons != 0)
+                .map(|d| format!("{}: {}", d.name, (0..128).filter(|b| d.buttons >> b & 1 == 1).map(|b: u32| b.to_string()).collect::<Vec<_>>().join(", ")))
+                .collect();
+            if held.is_empty() {
+                ui.text(row[0], row[1], small, "No buttons held", SOFT);
+            }
+            for (j, h) in held.iter().take(4).enumerate() {
+                let line = wrapped(ui, small, &format!("Held on {h}"), row[2], 1).into_iter().next().unwrap_or_default();
+                ui.text(row[0], row[1] + j as f32 * 30.0, small, &line, INK);
+            }
+        }
+    }
+
+    // What was found, and the result live.
+    let (x, y, w, h) = (1016.0, 200.0, 808.0, 768.0);
+    ui.panel(x, y, w, h);
+    ui.kicker(x + 40.0, y + 34.0, if c.step == Step::Review { "TO BE SAVED" } else { "FOUND SO FAR" }, ACCENT);
+    let rows = c.summary(&m.controls);
+    for (j, (l, v)) in rows.iter().take(10).enumerate() {
+        let ry = y + 74.0 + j as f32 * 32.0;
+        ui.text(x + 40.0, ry, small, l, SOFT);
+        let line = wrapped(ui, small, v, w - 300.0, 1).into_iter().next().unwrap_or_default();
+        ui.text(x + 260.0, ry, small, &line, INK);
+    }
+    let cy = y + 440.0;
+    ui.rect(x + 40.0, cy, w - 80.0, 1.0, RULE);
+    ui.kicker(x + 40.0, cy + 24.0, "LIVE", ACCENT);
+    let row = [x + 40.0, cy + 60.0, w - 80.0];
+    match c.kind {
+        Kind::Wheel => {
+            if let Some((name, axis)) = c.steering() {
+                steering(ui, row, &name, axis, m.settings.wheel_rotation_deg);
+                let fine = ui.style(13.0, 0.11);
+                let check = "Turn the rim to a quarter turn: this should read 90\u{b0}. If not, set Wheel rotation in Settings to the wheelbase software's.";
+                for (j, line) in wrapped(ui, fine, check, w - 80.0, 3).iter().enumerate() {
+                    ui.text(row[0], row[1] + 70.0 + j as f32 * 21.0, fine, line, SOFT);
+                }
+            }
+        }
+        Kind::Pedals => {
+            for (j, (p, v)) in c.pedals_live().into_iter().enumerate() {
+                level(ui, [row[0], row[1] + j as f32 * 58.0, row[2]], p.label(), v, &format!("{:.0} %", v * 100.0));
+            }
+        }
+        _ => live_controls(ui, m, row),
     }
 }
 
@@ -558,6 +801,13 @@ fn footer(ui: &mut Ui, m: &Menu) {
         Screen::Track => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Enter", "Done"), ("Esc", "Back")],
         Screen::Car => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Done"), ("Esc", "Back")],
         Screen::Settings => vec![("\u{2191}\u{2193}", "Select"), ("\u{2190}\u{2192}", "Change"), ("Esc", "Save and back")],
+        Screen::Controls => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Calibrate"), ("Esc", "Back")],
+        Screen::Calibrate => match m.calibration.as_ref().map(|c| c.step) {
+            Some(Step::Review) => vec![("Enter", "Save"), ("Esc", "Discard")],
+            Some(Step::Button(_) | Step::Gear(_)) => vec![("Enter", "Skip"), ("Esc", "Cancel")],
+            Some(Step::Steer) | None => vec![("Esc", "Cancel")],
+            Some(Step::Rest | Step::Pedal(_)) => vec![("Enter", "Next"), ("Esc", "Cancel")],
+        },
     };
     let long = match m.screen {
         Screen::Track => m.tracks.len() > TRACK_ROWS_SHOWN,
@@ -579,7 +829,8 @@ fn footer(ui: &mut Ui, m: &Menu) {
         let lw = ui.text(x + kw + 32.0, y, label, l, SOFT);
         x += kw + 32.0 + lw + 40.0;
     }
-    ui.text_right(1800.0, y, label, "Wheel: D-pad and the buttons from drive calibrate-menu", SOFT);
+    let wheel = if m.wheel_buttons_taken() { "Wheel buttons: being calibrated" } else { "Wheel: D-pad and the menu buttons (Controls)" };
+    ui.text_right(1800.0, y, label, wheel, SOFT);
 }
 
 fn toast(ui: &mut Ui, text: &str, alpha: f32) {
@@ -613,13 +864,38 @@ mod tests {
     #[test]
     fn every_screen_fits_its_screen_and_the_overlay_budget() {
         let mut m = menu();
-        let walk: [&[Input]; 4] = [&[], &[Input::Down, Input::Select], &[Input::Back, Input::Down, Input::Select], &[Input::Back, Input::Down, Input::Select]];
+        // A rig to calibrate: a wheel, and pedals with long names.
+        let wheel = calibrate::DeviceSample::new("SIMAGIC Alpha EVO direct drive wheelbase");
+        let mut pedals = calibrate::DeviceSample::new("PurrPRO FORMULA PEDALS with a very long product name");
+        pedals.axes[2] = -1.0;
+        m.poll(vec![wheel.clone(), pedals.clone()], 0.0);
+        let walk: [&[Input]; 9] = [
+            &[],
+            &[Input::Down, Input::Select],
+            &[Input::Back, Input::Down, Input::Select],
+            &[Input::Back, Input::Down, Input::Select],
+            &[Input::Back, Input::Down, Input::Select],
+            // The pedals: feet off, the throttle (pressed below), review.
+            &[Input::Down, Input::Select],
+            &[Input::Select],
+            &[Input::Select, Input::Select, Input::Select],
+            // The wheel's buttons, waiting for one.
+            &[Input::Back, Input::Down, Input::Select],
+        ];
+        let screens = [Screen::Main, Screen::Track, Screen::Car, Screen::Settings, Screen::Controls, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate];
         let extras = Extras { toast: Some(("Settings saved to config/controls.toml".into(), 1.0)), loading: Some("LOADING TRACK".into()) };
         for (i, inputs) in walk.into_iter().enumerate() {
             for &input in inputs {
                 m.input(input);
+                // The throttle and brake pressed between the steps.
+                pedals.axes[2] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Throttle)) { 0.8 } else { -1.0 };
+                pedals.axes[5] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Brake)) { 0.8 } else { 0.0 };
+                m.poll(vec![wheel.clone(), pedals.clone()], 0.1 * i as f64);
             }
-            assert_eq!(m.screen, [Screen::Main, Screen::Track, Screen::Car, Screen::Settings][i]);
+            assert_eq!(m.screen, screens[i]);
+            if i == 7 {
+                assert_eq!(m.calibration.as_ref().map(|c| c.step), Some(Step::Review));
+            }
             for region in [
                 Region { window_width: 1600.0, x0: 0.0, width: 1600.0, height: 900.0 },
                 Region { window_width: 1920.0, x0: 0.0, width: 1920.0, height: 1080.0 },

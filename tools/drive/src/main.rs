@@ -54,11 +54,15 @@
 //!                              standin [DIR]` writes stand-ins made from
 //!                              the procedural textures (textures.rs)
 //!   drive menu                the front end (`frontend.rs`, `menu/`):
-//!                              main menu, track, car and settings, over
-//!                              the chosen track; Drive starts `drive` on
-//!                              the chosen track and car. Reads the wheel's
-//!                              buttons and hat (shared, no force feedback)
-//!                              while the menus are up
+//!                              main menu, track, car, settings and
+//!                              controls, over the chosen track; Drive
+//!                              starts `drive` on the chosen track and car.
+//!                              Reads every game controller (shared, no
+//!                              force feedback) while the menus are up: the
+//!                              wheel's buttons and hat drive them, and the
+//!                              Controls screen calibrates the wheel,
+//!                              pedals, buttons, shifter and menu buttons
+//!                              as the calibrate commands below do
 //!   drive menu-preview         the front end with no devices; settings
 //!                              go to a copy, out/menu-preview/
 //!                              controls.toml. `--shots DIR`: walks through
@@ -1757,32 +1761,71 @@ tools/drive/src/main.rs for all of them.";
             config,
             shots: None,
             shot_prefix: String::new(),
-            wheel: None,
+            devices: None,
+            check_config,
             test_library: false,
             textures: display.textures.clone(),
         })
     }
 
-    /// `drive menu`: the front end, with the wheel's buttons and hat
-    /// (read shared, never force feedback) when the config names a wheel.
+    /// A config's text loads as driving reads it (the front end checks a
+    /// calibration against it before writing).
+    fn check_config(text: &str) -> Result<(), String> {
+        toml::from_str::<ControlsConfig>(text).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Every game controller (wheel, pedals, shifter, button box), read
+    /// shared: never force feedback. The front end's menus and
+    /// calibrations read them (APE-200).
+    struct InputDevices {
+        /// Before `di`: the devices go first.
+        open: Vec<(apex_platform::dinput::DeviceInfo, Device)>,
+        di: DirectInput,
+    }
+
+    impl InputDevices {
+        fn new() -> AnyResult<Self> {
+            let mut d = Self { open: Vec::new(), di: DirectInput::new()? };
+            frontend::Devices::rescan(&mut d);
+            Ok(d)
+        }
+    }
+
+    impl frontend::Devices for InputDevices {
+        fn poll(&mut self) -> Vec<crate::menu::calibrate::DeviceSample> {
+            // One that does not answer (unplugged) is left out until it does.
+            self.open
+                .iter_mut()
+                .filter_map(|(info, dev)| {
+                    dev.poll().ok().map(|s| crate::menu::calibrate::DeviceSample { name: info.product_name.clone(), axes: s.axes, buttons: s.button_mask(), pov: s.pov })
+                })
+                .collect()
+        }
+
+        fn rescan(&mut self) {
+            let Ok(list) = self.di.devices() else { return };
+            for info in list {
+                if !self.open.iter().any(|(o, _)| o.instance == info.instance) {
+                    match self.di.open(&info, Access::Shared) {
+                        Ok(dev) => self.open.push((info, dev)),
+                        Err(e) => println!("menu: {} not opened: {e}", info.product_name),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `drive menu`: the front end, reading every game controller (shared,
+    /// never force feedback): the wheel's buttons and hat drive the menus,
+    /// and the controls screen calibrates them all.
     fn front_end(display: &DisplayArgs, track: Option<&str>) -> AnyResult<Option<crate::menu::Selection>> {
         let mut fe = front_end_settings(display, track, PathBuf::from(CONFIG_PATH))?;
-        let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
-        if let Some(cfg) = cfg {
-            let di = DirectInput::new()?;
-            match di.devices()?.into_iter().find(|d| d.product_name.contains(&cfg.wheel_device)) {
-                Some(info) => {
-                    let mut dev = di.open(&info, Access::Shared)?;
-                    let buttons = cfg.menu_buttons.unwrap_or_default().or_paddles(cfg.buttons.upshift, cfg.buttons.downshift);
-                    // DirectInput lives as long as the device it opened.
-                    let poll: frontend::WheelPoll = Box::new(move || {
-                        let _ = &di;
-                        dev.poll().ok().map(|s| (s.button_mask(), s.pov))
-                    });
-                    fe.wheel = Some((poll, buttons));
-                }
-                None => println!("menu: wheel {:?} not found; keyboard only", cfg.wheel_device),
+        match InputDevices::new() {
+            Ok(d) => {
+                println!("menu: input devices: {:?}", d.open.iter().map(|(i, _)| &i.product_name).collect::<Vec<_>>());
+                fe.devices = Some(Box::new(d));
             }
+            Err(e) => println!("menu: no input devices ({e}); keyboard only"),
         }
         frontend::run(fe)
     }
