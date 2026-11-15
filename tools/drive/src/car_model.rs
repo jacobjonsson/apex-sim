@@ -54,7 +54,7 @@ use crate::skin::{self, Layout};
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, lathe_uv, loft, loft_uv, sphere, superellipse, tube, z_to};
-use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshPacker, MeshTextures, MeshVertex, Mirror, PackedMeshes, Renderer, UploadedMeshTextures};
+use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshPacker, MeshTextures, MeshVertex, Mirror, PackedMeshes, Renderer, TextureLayers, UploadedMeshTextures};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -598,7 +598,6 @@ pub fn nose_top(x: f64) -> f64 {
 }
 
 /// A loft's section at `x`, between its sections (clamped to its ends).
-#[cfg(test)]
 fn section_at(sections: &[Section], x: f64) -> Section {
     let i = sections.windows(2).position(|w| x <= w[1].x).unwrap_or(sections.len() - 2);
     let (a, b) = (sections[i], sections[i + 1]);
@@ -608,12 +607,17 @@ fn section_at(sections: &[Section], x: f64) -> Section {
 }
 
 /// Height of a loft's top at `x`, `y` across from its middle [m].
-#[cfg(test)]
 fn loft_top(sections: &[Section], x: f64, y: f64) -> f64 {
     let s = section_at(sections, x);
     let (a, b) = (s.half_width, 0.5 * (s.top - s.bottom));
     let t = (y.abs() / a).min(1.0);
     0.5 * (s.top + s.bottom) + b * (1.0 - t.powf(s.exponent)).max(0.0).powf(1.0 / s.exponent)
+}
+
+/// Height of the instrument cowl's top at `x`, `y` [m]: what the wind
+/// deflector stands on (`cockpit.rs`).
+pub fn cowl_top(x: f64, y: f64) -> f64 {
+    loft_top(&COWL, x, y)
 }
 
 /// How far a loft's side stands out from its middle at `x`, `z` above
@@ -1482,9 +1486,16 @@ impl CarMeshes {
         meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1]]);
         meshes.extend([&l.mid_paint, &l.mid_helmet, &l.mid_rest, &l.mid_wheels[0], &l.mid_wheels[1], &l.far_paint, &l.far]);
         let packed = packer.pack_meshes(&meshes)?;
-        // The paint and tires' images: a colour layer per number.
+        // The paint and tires' images: a colour layer per number; then the
+        // cockpit's (`cockpit::print_textures`): a layer of each kind after
+        // the car's (`cockpit_layers`).
         let numbers: Vec<u32> = (1..=numbers.max(1)).collect();
-        let textures = skin_textures(&model, &numbers).pack()?;
+        let mut textures = skin_textures(&model, &numbers);
+        let cockpit = crate::cockpit::print_textures();
+        textures.color.extend(cockpit.color);
+        textures.orm.extend(cockpit.orm);
+        textures.normal.extend(cockpit.normal);
+        let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
         Ok(PreparedCar { model, packed, textures, numbers })
     }
@@ -1579,6 +1590,12 @@ impl CarMeshes {
     /// number, or one past those prepared) the first.
     fn layer(&self, number: u32) -> u16 {
         self.numbers.iter().position(|&n| n == number).unwrap_or(0) as u16
+    }
+
+    /// The cockpit's texture layers, uploaded with the car's: the colour
+    /// after every livery's, the orm and normals after the car's one each.
+    pub fn cockpit_layers(&self) -> TextureLayers {
+        TextureLayers { color: Some(self.numbers.len() as u16), orm: Some(1), normal: Some(1) }
     }
 
     /// A car posed from `s` at level of detail `lod`, in the livery and

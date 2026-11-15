@@ -260,6 +260,27 @@ impl Strokes {
     }
 }
 
+/// A repeatable pseudo-random value in 0..1 for integer cell (`x`, `y`)
+/// and `seed`.
+pub fn hash(x: i64, y: i64, seed: u32) -> f64 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ u64::from(seed).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 29;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Smooth value noise in 0..1 over cells one unit across.
+pub fn noise(p: [f64; 2], seed: u32) -> f64 {
+    let (ix, iy) = (p[0].floor(), p[1].floor());
+    let (fx, fy) = (p[0] - ix, p[1] - iy);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (x, y) = (ix as i64, iy as i64);
+    let a = hash(x, y, seed) + (hash(x + 1, y, seed) - hash(x, y, seed)) * sx;
+    let b = hash(x, y + 1, seed) + (hash(x + 1, y + 1, seed) - hash(x, y + 1, seed)) * sx;
+    a + (b - a) * sy
+}
+
 /// Distance from `p` to the segment from `a` to `b`.
 pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
