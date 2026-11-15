@@ -65,6 +65,8 @@ pub struct Snapshot {
     /// Latency stamp of the oldest input behind this state
     /// (`apex_core::latency`), for input-to-photon measurement.
     pub input_stamp: u64,
+    /// Race number (`livery.rs`: its colours and decals); 0: none.
+    pub number: u32,
 }
 
 /// Time constant of [`Snapshot::acceleration`]'s smoothing [s].
@@ -120,6 +122,7 @@ impl Snapshot {
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
             hud: HudData::default(),
             input_stamp: apex_core::latency::NO_STAMP,
+            number: prev.number,
         }
     }
 

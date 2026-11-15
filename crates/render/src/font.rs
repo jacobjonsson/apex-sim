@@ -28,6 +28,9 @@ pub const BOLD: f32 = 0.155;
 const CAP: f32 = 10.0;
 /// Space between neighbouring strokes' edges [units].
 const GAP: f32 = 1.9;
+/// The same, for [`glyph_paths`]' users: two glyphs sit their widths, a
+/// stroke and this apart [units of a tenth of the capital height].
+pub const LETTER_GAP: f32 = GAP;
 /// A word space [units].
 const SPACE: f32 = 3.6;
 /// A dot's diameter, in stroke widths.
@@ -302,6 +305,38 @@ fn filleted(points: &[Vec<f32>], closed: bool, out: &mut Vec<Stroke>) {
         let to = ends[(i + 1) % n].0;
         out.push(Stroke::Line(from, to));
     }
+}
+
+/// A glyph as plain geometry, for drawing it outside the overlay (a race
+/// number painted on a car): its width between the centres of its
+/// outermost strokes, and each stroke's centreline as a polyline (arcs cut
+/// into pieces of at most `max_angle` [rad]; a dot is one point), in
+/// units of a tenth of the capital height, baseline at y 0, y up. Drawn
+/// with round caps and joins `weight` x 10 units wide, it is the overlay's
+/// glyph. None for a space or a character without a glyph.
+pub fn glyph_paths(ch: char, max_angle: f32) -> Option<(f32, Vec<Vec<[f32; 2]>>)> {
+    if !glyphs().contains_key(&ch) {
+        return None;
+    }
+    let g = glyph(ch)?;
+    let paths = g
+        .strokes
+        .iter()
+        .map(|s| match *s {
+            Stroke::Line(a, b) => vec![a, b],
+            Stroke::Dot(c) => vec![c],
+            Stroke::Arc(c, r, start, sweep) => {
+                let n = ((sweep.abs() / max_angle.max(1e-3)).ceil() as usize).max(1);
+                (0..=n)
+                    .map(|k| {
+                        let a = start + sweep * k as f32 / n as f32;
+                        [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                    })
+                    .collect()
+            }
+        })
+        .collect();
+    Some((g.width, paths))
 }
 
 /// How far the pen moves for `ch` [units], stroke width `stroke` [units].

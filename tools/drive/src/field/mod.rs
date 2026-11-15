@@ -112,7 +112,7 @@ impl Field {
                     out: CarOutput::default(),
                     controls: Controls::default(),
                     timer: LapTimer::new(),
-                    snapshot: Snapshot::default(),
+                    snapshot: Snapshot { number: slot as u32 + 1, ..Snapshot::default() },
                 }
             })
             .collect();

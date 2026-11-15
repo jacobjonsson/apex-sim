@@ -225,7 +225,7 @@ impl Build {
             out = car.step(&held, 1e-3);
         }
         let snap = Snapshot::of(&car, &out, &held, 0.0, &Snapshot::default());
-        let car = if r.new_car { Some(CarMeshes::prepare(&r.packer, CarModel::new(&def))?) } else { None };
+        let car = if r.new_car { Some(CarMeshes::prepare(&r.packer, CarModel::new(&def), 1)?) } else { None };
         Ok(Self { key: r.key, track: part, def, car, snap, took: started.elapsed() })
     }
 
@@ -299,7 +299,7 @@ impl Backdrop {
                 }
                 let prepared = match prepared {
                     Some(p) => p,
-                    None => CarMeshes::prepare(&renderer.packer(), CarModel::new(&b.def))?,
+                    None => CarMeshes::prepare(&renderer.packer(), CarModel::new(&b.def), 1)?,
                 };
                 let car = CarMeshes::upload(renderer, prepared);
                 step("car");

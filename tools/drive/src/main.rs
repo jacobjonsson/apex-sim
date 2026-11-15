@@ -302,6 +302,7 @@ mod replay;
 mod arms;
 #[cfg(windows)]
 mod car_model;
+mod livery;
 #[cfg(windows)]
 mod cockpit;
 #[cfg(windows)]
@@ -1793,6 +1794,11 @@ tools/drive/src/main.rs for all of them.";
                 self.grid_slot = Some(focus.slot(n));
             }
             self
+        }
+
+        /// This car's race number: its grid slot's (1 alone).
+        fn number(&self) -> u32 {
+            self.grid_slot.map_or(1, |k| k as u32 + 1)
         }
 
         /// The robots round this car (empty with one car).
@@ -3870,7 +3876,8 @@ tools/drive/src/main.rs for all of them.";
         let car_started = Instant::now();
         let model = CarModel::new(&venue.def);
         let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
-        let mut car = CarMeshes::new(&mut renderer, model)?;
+        // Every car's race number in the field (APE-25).
+        let mut car = CarMeshes::new(&mut renderer, model, venue.field as u32)?;
         // Rain lights on in the wet.
         car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height)?;
@@ -4018,7 +4025,7 @@ tools/drive/src/main.rs for all of them.";
                 track_maps = None;
                 println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
             }
-            let snap = *shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")?;
+            let snap = Snapshot { number: venue.number(), ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
             if let (Some(marks), Some(track)) = (&mut skid_marks, &venue.track) {
                 new_marks.clear();
                 marks.update(track, &snap.wheels, &mut new_marks);
