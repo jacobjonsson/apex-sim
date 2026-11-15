@@ -16,14 +16,21 @@
 //! lap` and `preview --repeatable` step them inline.
 //!
 //! The cars start from the track's grid (`Track::grid_slot`), the car in
-//! focus in its own slot. They do not see or touch each other yet (APE-28,
-//! APE-32): each robot drives its line as if alone. All of them share one
-//! racing line and speed profile (planned once, `autopilot::Plan`).
+//! focus in its own slot. They touch each other and the car in focus
+//! (APE-28, [`board`]): each step's contacts come from every car's state
+//! after the step before, so the threads agree and a replay plays them
+//! again to the bit. They do not see each other yet (APE-32): each robot
+//! drives its line as if alone. All of them share one racing line and
+//! speed profile (planned once, `autopilot::Plan`).
 
+pub mod board;
 #[cfg(test)]
 pub mod pack;
 
 use crate::autopilot::Autopilot;
+use board::{Board, FocusContact, Touch};
+use apex_vehicle::CarDefinition;
+use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape};
 use crate::laps::wheel_contacts;
 use crate::scene::Snapshot;
 use crate::sound;
@@ -48,6 +55,13 @@ pub struct Rival {
     pub out: CarOutput,
     pub controls: Controls,
     pub timer: LapTimer,
+    /// The contacts on it in the last step.
+    pub contacts: Vec<Contact>,
+    /// Over the session: steps in contact, the deepest overlap [m] and the
+    /// hardest single contact [N].
+    pub touched: u64,
+    pub deepest: f64,
+    pub hardest: f64,
     /// As last handed to the renderer (the wheels' spin carries on from it).
     snapshot: Snapshot,
 }
@@ -62,6 +76,34 @@ pub struct Field {
     /// microsecond, the last bucket [`TIMED_US`] and over (no allocation on
     /// the physics thread).
     step_us: Vec<u64>,
+    /// Steps taken.
+    steps: u64,
+    /// Contact with the others, through the board.
+    contact: Option<FieldContact>,
+}
+
+/// A field's side of the [`Board`]: its robots are cars `first..` on it.
+#[derive(Debug, Clone)]
+struct FieldContact {
+    board: Arc<Board>,
+    first: usize,
+    touch: Touch,
+    states: Vec<BodyState>,
+}
+
+/// Attach `field` to a new board with the car in focus `focus` (car 0,
+/// a `def` like the robots'): the contacts between all of them. None (and
+/// the field untouched) when it is empty.
+pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition) -> Option<FocusContact> {
+    if field.is_empty() {
+        return None;
+    }
+    let mut states = vec![BodyState::of(focus)];
+    states.extend(field.rivals.iter().map(|r| BodyState::of(&r.car)));
+    let board = Arc::new(Board::new(states));
+    let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default() };
+    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new() });
+    Some(FocusContact::new(board, touch))
 }
 
 /// [`Field::step`]'s timing histogram runs to this many microseconds.
@@ -114,11 +156,15 @@ impl Field {
                     out: CarOutput::default(),
                     controls: Controls::default(),
                     timer: LapTimer::new(),
+                    contacts: Vec::new(),
+                    touched: 0,
+                    deepest: 0.0,
+                    hardest: 0.0,
                     snapshot: Snapshot { number: slot as u32 + 1, ..Snapshot::default() },
                 }
             })
             .collect();
-        Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1] }
+        Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1], steps: 0, contact: None }
     }
 
     pub fn len(&self) -> usize {
@@ -132,11 +178,16 @@ impl Field {
     /// The field in parts of at most `n` robots, in order, each from the
     /// same time (their timings start afresh).
     fn split(self, n: usize) -> Vec<Field> {
-        let time = self.time;
+        let (time, steps) = (self.time, self.steps);
         let mut rivals = self.rivals.into_iter().peekable();
         let mut parts = Vec::new();
+        let mut first = 0;
         while rivals.peek().is_some() {
-            parts.push(Field { rivals: rivals.by_ref().take(n.max(1)).collect(), time, step_us: vec![0; TIMED_US + 1] });
+            let part: Vec<Rival> = rivals.by_ref().take(n.max(1)).collect();
+            // Each part's robots keep their places on the board.
+            let contact = self.contact.as_ref().map(|c| FieldContact { first: c.first + first, ..c.clone() });
+            first += part.len();
+            parts.push(Field { rivals: part, time, step_us: vec![0; TIMED_US + 1], steps, contact });
         }
         parts
     }
@@ -150,10 +201,35 @@ impl Field {
         apex_core::profile_scope!("field step");
         let start = Instant::now();
         self.time += dt;
+        // Contacts from every car's state after the last step.
+        if let Some(c) = &mut self.contact {
+            let read = c.board.read(self.steps, &mut c.states);
+            for (i, r) in self.rivals.iter_mut().enumerate() {
+                if read {
+                    c.touch.on(c.first + i, &c.states, &mut r.contacts);
+                    Touch::apply(&mut r.car, &r.contacts);
+                    if !r.contacts.is_empty() {
+                        r.touched += 1;
+                        for k in &r.contacts {
+                            r.deepest = r.deepest.max(k.depth);
+                            r.hardest = r.hardest.max(k.force_on_a.length());
+                        }
+                    }
+                } else {
+                    r.contacts.clear();
+                }
+            }
+        }
+        self.steps += 1;
         for r in &mut self.rivals {
             r.controls = r.pilot.controls(track, &mut r.car, &r.out, dt);
             r.out = r.car.step(&r.controls, dt);
             r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
+        }
+        if let Some(c) = &mut self.contact {
+            c.states.clear();
+            c.states.extend(self.rivals.iter().map(|r| BodyState::of(&r.car)));
+            c.board.publish(c.first, self.steps, &c.states);
         }
         let us = start.elapsed().as_micros().min(TIMED_US as u128) as usize;
         self.step_us[us] += 1;
@@ -168,6 +244,24 @@ impl Field {
     /// [`Self::fold_digest`] from the start.
     pub fn digest(&self) -> u64 {
         self.fold_digest(0xCBF2_9CE4_8422_2325)
+    }
+
+    /// How the robots came through: "11 robots: 11 upright, fastest 52
+    /// m/s; 4 touched another car, deepest overlap 12 mm, hardest 9.1 kN".
+    pub fn health(&self) -> String {
+        let upright = self.rivals.iter().filter(|r| r.car.orientation.rotate(apex_core::math::Vec3::Z).z > 0.5).count();
+        let fastest = self.rivals.iter().map(|r| r.car.velocity.length()).fold(0.0, f64::max);
+        let finite = self.rivals.iter().all(|r| r.car.position.x.is_finite() && r.car.velocity.x.is_finite());
+        let touched = self.rivals.iter().filter(|r| r.touched > 0).count();
+        let deepest = self.rivals.iter().map(|r| r.deepest).fold(0.0, f64::max);
+        let hardest = self.rivals.iter().map(|r| r.hardest).fold(0.0, f64::max);
+        format!(
+            "{} robots: {upright} upright, fastest now {fastest:.0} m/s{}; {touched} touched another car, deepest overlap {:.0} mm, hardest {:.1} kN",
+            self.rivals.len(),
+            if finite { "" } else { ", NOT FINITE" },
+            deepest * 1e3,
+            hardest / 1e3
+        )
     }
 
     /// The field's wall time per physics step: "11 robots: 230 us per step
@@ -352,11 +446,13 @@ impl Stepper {
     /// line per thread) if it ran, and its digest ([`Field::digest`]) if
     /// it has any cars (None too if a thread was lost).
     pub fn finish(self) -> (Option<String>, Option<u64>) {
+        let line = |f: &Field| f.timing().map(|t| format!("{t}
+       {}", f.health()));
         match self {
-            Self::Inline(f) => (f.timing(), (!f.is_empty()).then(|| f.digest())),
+            Self::Inline(f) => (line(&f), (!f.is_empty()).then(|| f.digest())),
             Self::Threads(t) => {
                 let parts: Vec<Option<Field>> = t.into_iter().map(FieldThread::stop).collect();
-                let lines: Vec<String> = parts.iter().flatten().filter_map(Field::timing).collect();
+                let lines: Vec<String> = parts.iter().flatten().filter_map(line).collect();
                 let digest = parts.iter().try_fold(0xCBF2_9CE4_8422_2325, |h, p| p.as_ref().map(|f| f.fold_digest(h)));
                 ((!lines.is_empty()).then(|| lines.join("; ")), digest)
             }

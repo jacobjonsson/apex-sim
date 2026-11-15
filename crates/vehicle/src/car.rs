@@ -188,6 +188,9 @@ pub struct Car {
     envelopes: [TireEnvelope; 4],
     /// Tires envelop the road (default); false for point contact.
     enveloping: bool,
+    /// Force and moment about the CG from outside (another car, a barrier:
+    /// `crate::contact`) for the next step only, world [N, N m].
+    external: (Vec3, Vec3),
 }
 
 impl Car {
@@ -255,6 +258,7 @@ impl Car {
             surface: Arc::new(FlatGround),
             envelopes,
             enveloping: true,
+            external: (Vec3::ZERO, Vec3::ZERO),
             def,
         }
     }
@@ -483,6 +487,14 @@ impl Car {
         })
     }
 
+    /// Add a force and a moment about the CG (world frame [N, N m]) from
+    /// outside the car for the next [`Self::step`] only: contact with
+    /// another car or a barrier (`crate::contact`).
+    pub fn apply_external(&mut self, force: Vec3, moment: Vec3) {
+        self.external.0 += force;
+        self.external.1 += moment;
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
         let p = &self.def.params;
@@ -650,6 +662,11 @@ impl Car {
         let speed = self.velocity.length();
         force -= self.velocity * (0.5 * AIR_DENSITY * p.aero.drag_area * speed);
         force.z -= 0.5 * AIR_DENSITY * p.aero.downforce_area * speed * speed;
+
+        // Contact from outside, for this step only.
+        let (outside, moment) = std::mem::replace(&mut self.external, (Vec3::ZERO, Vec3::ZERO));
+        force += outside;
+        torque += moment;
 
         // Integrate: linear in world, angular in body (Euler's equations).
         self.prev_accel = force / mass;

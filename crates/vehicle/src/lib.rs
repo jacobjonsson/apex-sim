@@ -7,6 +7,7 @@
 //! `validation` runs the standard manoeuvres against targets for the class.
 
 pub mod car;
+pub mod contact;
 pub mod drivetrain;
 pub mod envelope;
 pub mod params;

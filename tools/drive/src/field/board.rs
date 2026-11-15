@@ -1,0 +1,204 @@
+//! Every car's body state after each step, shared by the threads that step
+//! them (APE-28): the contacts of step k come from the states after step
+//! k - 1, so each thread steps its own cars and works out the same forces
+//! as the others, whatever their timing (`apex_vehicle::contact`).
+//!
+//! Car 0 is the car in focus (yours, stepped on the physics thread), cars
+//! 1.. the field's robots in order. A thread about to take its cars to
+//! step k waits until every car has published step k - 1, reads those
+//! states, applies the contacts and steps, then publishes step k. Two
+//! slots by the step's parity suffice: nobody can publish step k + 1
+//! before everyone has published k, so the k - 1 slot is never
+//! overwritten while someone still reads it.
+//!
+//! The physics thread rarely waits: the field is told to step as soon as
+//! the car in focus has, and its step takes ~250 us, so it has published
+//! long before the physics thread's next step (1 ms on); it waits only
+//! when it catches up several steps at once. [`Board::waits`] counts.
+
+use apex_vehicle::Car;
+use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, pair_forces, resultant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// A wait longer than this gives up (no contact that step; counted): a
+/// field thread that died must not hang the physics thread.
+const GIVE_UP: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct Slots {
+    /// [parity][car].
+    states: [Vec<BodyState>; 2],
+    /// The last step each car published.
+    published: Vec<u64>,
+}
+
+#[derive(Debug)]
+pub struct Board {
+    slots: Mutex<Slots>,
+    moved: Condvar,
+    /// Reads that had to wait, their total wait [ns], reads given up.
+    waited: AtomicU64,
+    wait_ns: AtomicU64,
+    gave_up: AtomicU64,
+}
+
+impl Board {
+    /// A board for cars starting from `initial` (step 0).
+    pub fn new(initial: Vec<BodyState>) -> Self {
+        let n = initial.len();
+        Self {
+            slots: Mutex::new(Slots { states: [initial.clone(), initial], published: vec![0; n] }),
+            moved: Condvar::new(),
+            waited: AtomicU64::new(0),
+            wait_ns: AtomicU64::new(0),
+            gave_up: AtomicU64::new(0),
+        }
+    }
+
+    /// Cars `first..` are at step `step` in `states`.
+    pub fn publish(&self, first: usize, step: u64, states: &[BodyState]) {
+        if let Ok(mut s) = self.slots.lock() {
+            let parity = (step % 2) as usize;
+            s.states[parity][first..first + states.len()].copy_from_slice(states);
+            for p in &mut s.published[first..first + states.len()] {
+                *p = step;
+            }
+        }
+        self.moved.notify_all();
+    }
+
+    /// Every car's state after step `step`, into `out`, waiting for any car
+    /// not there yet. False if that took longer than [`GIVE_UP`].
+    pub fn read(&self, step: u64, out: &mut Vec<BodyState>) -> bool {
+        let Ok(mut s) = self.slots.lock() else { return false };
+        let ready = |s: &Slots| s.published.iter().all(|&p| p >= step);
+        if !ready(&s) {
+            let start = Instant::now();
+            while !ready(&s) {
+                let left = GIVE_UP.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    self.gave_up.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                s = match self.moved.wait_timeout(s, left) {
+                    Ok((s, _)) => s,
+                    Err(_) => return false,
+                };
+            }
+            self.waited.fetch_add(1, Ordering::Relaxed);
+            self.wait_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        out.clear();
+        out.extend_from_slice(&s.states[(step % 2) as usize]);
+        true
+    }
+
+    /// (reads that waited, their mean wait [us], reads given up).
+    pub fn waits(&self) -> (u64, f64, u64) {
+        let n = self.waited.load(Ordering::Relaxed);
+        let ns = self.wait_ns.load(Ordering::Relaxed);
+        (n, ns as f64 / n.max(1) as f64 / 1e3, self.gave_up.load(Ordering::Relaxed))
+    }
+}
+
+/// How cars touch: one shape (every car is the same model) and the
+/// contact constants.
+#[derive(Debug, Clone)]
+pub struct Touch {
+    pub shape: Arc<ContactShape>,
+    pub params: ContactParams,
+}
+
+impl Touch {
+    /// The contacts on car `me` from every other car, all in `states`,
+    /// into `out` (cleared first).
+    pub fn on(&self, me: usize, states: &[BodyState], out: &mut Vec<Contact>) {
+        out.clear();
+        let s = &*self.shape;
+        for (j, other) in states.iter().enumerate() {
+            if j != me {
+                pair_forces(s, &states[me], s, other, &self.params, out);
+            }
+        }
+    }
+
+    /// Apply `contacts` (on `car`) for its next step.
+    pub fn apply(car: &mut Car, contacts: &[Contact]) {
+        if !contacts.is_empty() {
+            let (f, m) = resultant(contacts, car.position);
+            car.apply_external(f, m);
+        }
+    }
+}
+
+/// The car in focus's side of the board (car 0).
+#[derive(Debug)]
+pub struct FocusContact {
+    pub board: Arc<Board>,
+    touch: Touch,
+    states: Vec<BodyState>,
+    /// The contacts on it for the step just taken.
+    pub contacts: Vec<Contact>,
+    /// Steps it has published.
+    step: u64,
+}
+
+impl FocusContact {
+    pub fn new(board: Arc<Board>, touch: Touch) -> Self {
+        Self { board, touch, states: Vec::new(), contacts: Vec::new(), step: 0 }
+    }
+
+    /// Before its next step: the other cars' contacts on it, from the
+    /// states after this step (waiting for the field if it is behind).
+    pub fn before_step(&mut self, car: &mut Car) {
+        if self.board.read(self.step, &mut self.states) {
+            self.touch.on(0, &self.states, &mut self.contacts);
+            Touch::apply(car, &self.contacts);
+        } else {
+            self.contacts.clear();
+        }
+    }
+
+    /// After its step: its state for the others.
+    pub fn after_step(&mut self, car: &Car) {
+        self.step += 1;
+        self.board.publish(0, self.step, &[BodyState::of(car)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_core::math::Vec3;
+
+    fn at(x: f64) -> BodyState {
+        BodyState { position: Vec3::new(x, 0.0, 0.0), ..BodyState::default() }
+    }
+
+    #[test]
+    fn reads_wait_for_every_car_and_keep_two_steps() {
+        let board = Arc::new(Board::new(vec![at(0.0), at(10.0), at(20.0)]));
+        let mut out = Vec::new();
+        assert!(board.read(0, &mut out));
+        assert_eq!(out[1].position.x, 10.0);
+        // Car 0 at step 1; the field publishes it from another thread a
+        // little later: the read waits for it.
+        board.publish(0, 1, &[at(1.0)]);
+        let b = Arc::clone(&board);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            b.publish(1, 1, &[at(11.0), at(21.0)]);
+        });
+        assert!(board.read(1, &mut out));
+        t.join().unwrap();
+        assert_eq!(out.iter().map(|s| s.position.x).collect::<Vec<_>>(), vec![1.0, 11.0, 21.0]);
+        assert_eq!(board.waits().0, 1);
+        // Step 0's slot is step 2's: step 1 still reads after step 2 lands
+        // for some cars.
+        board.publish(0, 2, &[at(2.0)]);
+        assert!(board.read(1, &mut out));
+        assert_eq!(out[0].position.x, 1.0);
+    }
+}
