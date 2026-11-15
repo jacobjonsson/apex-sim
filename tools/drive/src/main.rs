@@ -207,6 +207,14 @@
 //!                        next cross the line, then a cool-down lap.
 //!                        Moving before the lights go out is a jump start.
 //!                        `lap --race N` prints the results
+//!          --qualify M   qualifying for M minutes (APE-39) before the
+//!                        race (`drive` and `lap`; alone in the other
+//!                        modes): the cars leave the grid 2 s apart and
+//!                        lap; at the time the flag is out and each car
+//!                        finishes its lap. The best lap within the track
+//!                        limits sets the grid. Results go to
+//!                        out/drive/qualifying.csv (the race's to
+//!                        out/drive/results.csv) and on the screen
 //!          --damage      hits bend the cars (APE-31): a wheel hit harder
 //!                        than 60 kN bends its toe (up to 4.6 deg); off
 //!                        by default. R (or the wheel's reset button)
@@ -1121,6 +1129,8 @@ mod app {
         sound: Arc<sound::SoundLink>,
         /// The other cars' sound, field threads to the audio thread.
         field_sound: Arc<sound::FieldSoundLink>,
+        /// How the session (race or qualifying) ended, from physics.
+        session: Mutex<Option<race::Director>>,
     }
 
     /// `drive preview --repeatable` (APE-148): instead of keeping up with
@@ -1318,6 +1328,8 @@ tools/drive/src/main.rs for all of them.";
         damage: bool,
         /// `--race N`: a race of N laps.
         race: Option<u32>,
+        /// `--qualify M`: qualifying for M minutes first.
+        qualify: Option<f64>,
         /// The robots' pace, percent of the reference robot's.
         ai_level: Option<f64>,
     }
@@ -1397,6 +1409,7 @@ tools/drive/src/main.rs for all of them.";
         let mut listen_at = None;
         let mut damage = false;
         let mut race = None;
+        let mut qualify = None;
         let mut ai_level = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
@@ -1494,6 +1507,7 @@ tools/drive/src/main.rs for all of them.";
                     }
                     race = Some(n);
                 }
+                "--qualify" => qualify = Some(real(flag, value(&mut it, flag, "minutes")?, "minutes, 0.5 .. 60", |m| (0.5..=60.0).contains(&m))?),
                 "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
@@ -1557,6 +1571,7 @@ tools/drive/src/main.rs for all of them.";
                 listen_at,
                 damage,
                 race,
+                qualify,
                 ai_level,
             }),
         ))
@@ -1588,8 +1603,11 @@ tools/drive/src/main.rs for all of them.";
             Mode::Drive | Mode::Menu => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64),
             _ => 1,
         };
-        let race = o.race.map(|laps| RaceSetup { laps, seed });
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, race, ..v });
+        let race = o.race.map(|laps| RaceSetup::race(laps, seed));
+        let qualifying = o.qualify.map(|m| RaceSetup::qualifying((m * 60.0).round() as u32));
+        // One session (the race, else qualifying); `drive` and `lap` run
+        // qualifying, then the race on the grid it set (`sessions`).
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, race: race.or(qualifying), ..v });
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
@@ -1605,7 +1623,10 @@ tools/drive/src/main.rs for all of them.";
                 budget_verdict(&checks)
             }
             Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot),
-            Mode::Lap { laps } => headless_laps(&venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot)), laps, o.robot, &record_to("lap.replay")),
+            Mode::Lap { laps } => {
+                let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot));
+                sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" })))
+            }
             Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
@@ -1623,13 +1644,37 @@ tools/drive/src/main.rs for all of them.";
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue { damage: o.damage, race, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
-                    drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
+                    let venue = Venue { damage: o.damage, race: race.or(qualifying), ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
+                    sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),
             },
-            Mode::Drive => drive(&venue()?.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default())), &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
+            Mode::Drive => {
+                let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
+                sessions(&venue, qualifying, race, |v, q| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
+            }
         }
+    }
+
+    /// The sessions of a weekend in `venue`: qualifying (if any), then the
+    /// race (if any; else, without qualifying, practice) on the grid
+    /// qualifying set. `run(venue, qualifying?)` runs one and hands back
+    /// how it ended.
+    fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Option<race::Director>>) -> AnyResult<()> {
+        let mut venue = venue.clone();
+        if let Some(q) = qualifying {
+            venue.race = Some(q);
+            let session = run(&venue, true)?;
+            if race.is_none() {
+                return Ok(());
+            }
+            if let Some(grid) = session.map(|d| d.grid()) {
+                println!("grid: {}", grid.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" "));
+                venue = venue.with_grid(grid);
+            }
+        }
+        venue.race = race;
+        run(&venue, false).map(|_| ())
     }
 
     /// The front end's settings for a run: the config's display (with the
@@ -1833,8 +1878,11 @@ tools/drive/src/main.rs for all of them.";
         robots: Robot,
         /// Hits bend the cars (`--damage`, APE-31).
         damage: bool,
-        /// A race (`--race`, APE-37).
+        /// A race (`--race`, APE-37), or qualifying (`--qualify`, APE-39).
         race: Option<RaceSetup>,
+        /// The grid qualifying set: the car number in each slot (None: car
+        /// k + 1 in slot k).
+        grid: Option<Vec<u32>>,
         /// The track's barriers as walls (APE-29), built on first use.
         walls: Arc<std::sync::OnceLock<Option<Arc<apex_vehicle::contact::WallMap>>>>,
     }
@@ -1873,7 +1921,7 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, walls: Arc::default() })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default() })
         }
 
         /// `n` cars on the grid, this one in `focus`'s slot, the others
@@ -1905,16 +1953,31 @@ tools/drive/src/main.rs for all of them.";
                 .clone()
         }
 
-        /// This car's race number: its grid slot's (1 alone).
+        /// This car's race number: its grid slot's (1 alone), or the one
+        /// qualifying put in its slot.
         fn number(&self) -> u32 {
-            self.grid_slot.map_or(1, |k| k as u32 + 1)
+            match (&self.grid, self.grid_slot) {
+                (Some(g), Some(k)) => g.get(k).copied().unwrap_or(k as u32 + 1),
+                (_, k) => k.map_or(1, |k| k as u32 + 1),
+            }
+        }
+
+        /// The cars in the order of `grid` (car numbers, pole first): this
+        /// car to the slot of its number.
+        fn with_grid(mut self, grid: Vec<u32>) -> Self {
+            let me = self.number();
+            if let Some(slot) = grid.iter().position(|&n| n == me) {
+                self.grid_slot = Some(slot);
+                self.grid = Some(grid);
+            }
+            self
         }
 
         /// The robots round this car (empty with one car).
         fn new_field(&self, pilot: &Autopilot) -> Field {
             match (&self.track, self.grid_slot) {
                 // Each robot its own driver, round the field's pace.
-                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).with_drivers(pilot, &self.def, self.robots.pace.unwrap_or(Autopilot::RACING_PACE)),
+                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace.unwrap_or(Autopilot::RACING_PACE)),
                 _ => Field::default(),
             }
             .racing(self.race, self.number())
@@ -1982,6 +2045,7 @@ tools/drive/src/main.rs for all of them.";
                 robots_centreline: self.robots.centreline,
                 robots_pace: self.robots.pace,
                 race: self.race,
+                grid: self.grid.clone(),
             }
         }
 
@@ -2007,6 +2071,7 @@ tools/drive/src/main.rs for all of them.";
                 robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace },
                 damage: h.damage,
                 race: h.race,
+                grid: h.grid.clone(),
                 walls: Arc::default(),
             })
         }
@@ -2479,7 +2544,7 @@ tools/drive/src/main.rs for all of them.";
 
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
-    fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<()> {
+    fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<Option<race::Director>> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
         let mut tape = TapeWriter::new(&venue.replay_header("robot (drive lap)"));
@@ -2513,7 +2578,8 @@ tools/drive/src/main.rs for all of them.";
         println!(
             "robot driving {} of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}",
             match venue.race {
-                Some(r) => format!("a {}-lap race from slot {}", r.laps, venue.number()),
+                Some(r) if r.is_qualifying() => format!("{:.0} minutes of qualifying as #{}", f64::from(r.qualifying) / 60.0, venue.number()),
+            Some(r) => format!("a {}-lap race from slot {} as #{}", r.laps, venue.grid_slot.map_or(1, |k| k + 1), venue.number()),
                 None => format!("{laps} timed laps"),
             },
             track.name(),
@@ -2541,10 +2607,14 @@ tools/drive/src/main.rs for all of them.";
         // minute after the flag), whatever `laps` says.
         let racing = venue.race;
         let running = |timer: &LapTimer, contact: &Option<FocusContact>| match contact.as_ref().and_then(|c| c.race.as_ref()) {
-            Some(r) => !r.done(60.0),
+            Some(r) => !r.done(if r.is_qualifying() { QUALIFYING_GRACE } else { 60.0 }),
             None => timer.laps.len() < laps,
         };
-        let limit = 600.0 * racing.map_or(laps, |r| r.laps as usize + 1) as f64;
+        let limit = match racing {
+            Some(r) if r.is_qualifying() => f64::from(r.qualifying) + 600.0,
+            Some(r) => 600.0 * f64::from(r.laps + 1),
+            None => 600.0 * laps as f64,
+        };
         while running(&timer, &contact) {
             touch_before(&mut contact, &mut car);
             race_step(&mut contact, Some(&mut pilot));
@@ -2613,10 +2683,10 @@ tools/drive/src/main.rs for all of them.";
             print_field_laps(&field);
             println!("{}", race.summary(&field));
         }
-        print_results(&contact);
+        finish_session(&contact)?;
         print_contact(&contact);
         save_replay(tape, &car, (!field.is_empty()).then(|| field.digest()), record);
-        Ok(())
+        Ok(contact.and_then(|c| c.race))
     }
 
     /// The other cars' contacts on the car in focus before its step.
@@ -2776,7 +2846,7 @@ tools/drive/src/main.rs for all of them.";
         display: &DisplayArgs,
         stream_port: Option<u16>,
         record: &Path,
-    ) -> AnyResult<()> {
+    ) -> AnyResult<Option<race::Director>> {
         let cfg_text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
         let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
@@ -2814,7 +2884,8 @@ tools/drive/src/main.rs for all of them.";
         };
         let mut rows = physics_result?;
         rows.extend(photon);
-        write_latency_summary(Path::new(SESSION_LATENCY_PATH), &rows)
+        write_latency_summary(Path::new(SESSION_LATENCY_PATH), &rows)?;
+        Ok(shared.session.lock().ok().and_then(|mut s| s.take()))
     }
 
     /// The session's latency summary, next to session.csv.
@@ -4838,15 +4909,28 @@ tools/drive/src/main.rs for all of them.";
         Some(race.view(0))
     }
 
-    /// The race's finishing order, for the console.
-    fn print_results(contact: &Option<FocusContact>) {
-        if let Some(race) = contact.as_ref().and_then(|c| c.race.as_ref()) {
+    /// The session's classification to the console and to
+    /// out/drive/qualifying.csv or results.csv.
+    fn finish_session(contact: &Option<FocusContact>) -> AnyResult<()> {
+        let Some(race) = contact.as_ref().and_then(|c| c.race.as_ref()) else { return Ok(()) };
+        if race.is_qualifying() {
+            println!("qualifying, {:.0} minutes:", f64::from(race.setup.qualifying) / 60.0);
+        } else {
             println!("a {}-lap race, lights out at {:.2} s:", race.setup.laps, race.setup.go());
-            for line in race.results() {
-                println!("  {line}");
-            }
         }
+        for line in race.results() {
+            println!("  {line}");
+        }
+        fs::create_dir_all("out/drive")?;
+        let path = if race.is_qualifying() { "out/drive/qualifying.csv" } else { "out/drive/results.csv" };
+        fs::write(path, race.csv())?;
+        println!("results: {path}");
+        Ok(())
     }
+
+    /// Qualifying is over once every car is in, or this long after the
+    /// flag [s].
+    const QUALIFYING_GRACE: f64 = 150.0;
 
     /// Physics steps between dash updates (100 Hz).
     const DASH_EVERY: u64 = 10;
@@ -5053,6 +5137,15 @@ tools/drive/src/main.rs for all of them.";
             if console::stop_requested() || shared.stop.load(Ordering::SeqCst) {
                 break Ok(());
             }
+            // Qualifying ends by itself once every car is in (the race
+            // stays: its results are on the screen until you leave).
+            if let Some(r) = contact.as_ref().and_then(|c| c.race.as_ref())
+                && r.is_qualifying()
+                && r.done(QUALIFYING_GRACE)
+            {
+                println!("qualifying is over");
+                break Ok(());
+            }
             if !ffb.is_running() {
                 break Err("force-feedback thread stopped".into());
             }
@@ -5222,6 +5315,10 @@ tools/drive/src/main.rs for all of them.";
         rec.write_csv(BufWriter::new(File::create(path)?))?;
         let finished = field.finish();
         save_replay(tape, &car, finished.digest, record);
+        finish_session(&contact)?;
+        if let Ok(mut s) = shared.session.lock() {
+            *s = contact.as_ref().and_then(|c| c.race.clone());
+        }
         println!(
             "\nsession: {:.0} s, {resets} resets, {:.0} ms of physics dropped (hitches)",
             (Instant::now() - start).as_secs_f64(),
@@ -5328,6 +5425,7 @@ tools/drive/src/main.rs for all of them.";
                 robots: Robot::default(),
                 damage: false,
                 race: None,
+                grid: None,
                 walls: Arc::default(),
             }
         }
@@ -5535,6 +5633,30 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(lines.iter().filter(|l| *l == "-- reset --").count(), 2, "the reset and the recovery");
             assert!(pb.verdict(&tape).unwrap().starts_with("ends bit-identical"));
             assert_eq!(pb.car.state_digest(), car.state_digest());
+        }
+
+        /// A grid from qualifying (APE-39): this car to the slot of its
+        /// number, every robot to its number's slot with its own driver;
+        /// the replay header keeps the grid.
+        #[test]
+        fn qualifying_sets_the_grid() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+            let robots = Robot { centreline: false, pace: Some(1.0) };
+            let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
+            assert_eq!((v.grid_slot, v.number()), (Some(3), 4));
+            let v = v.with_grid(vec![4, 2, 1, 3]);
+            assert_eq!((v.grid_slot, v.number()), (Some(0), 4));
+            let field = v.new_field(&robots.pilot(&v));
+            let slots: Vec<(usize, u32)> = field.rivals.iter().map(|r| (r.slot, r.number)).collect();
+            assert_eq!(slots, vec![(1, 2), (2, 1), (3, 3)]);
+            assert!(field.rivals.iter().all(|r| r.pilot.driver.number == r.number));
+            let track = v.track.clone().unwrap();
+            let (x, y, _) = track.grid_slot(2);
+            assert!((field.rivals[1].car.position - Vec3::new(x, y, field.rivals[1].car.position.z)).length() < 1e-9);
+            let h = v.replay_header("test");
+            assert_eq!(h.grid.as_deref(), Some(&[4, 2, 1, 3][..]));
+            assert_eq!(Venue::from_replay(&h, &data).unwrap().number(), 4);
         }
 
         /// A session with a field (APE-27): the header brings back the

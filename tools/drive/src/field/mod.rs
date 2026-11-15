@@ -115,7 +115,8 @@ pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc
     let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default(), walls };
     let mut numbers = vec![field.focus_number];
     numbers.extend(field.rivals.iter().map(|r| r.number));
-    let race = field.race.map(|setup| Director::new(setup, track.length(), &numbers, STEP));
+    let widths = Arc::new(track.stations().iter().map(|s| s.half_width).collect::<Vec<_>>());
+    let race = field.race.map(|setup| Director::new(setup, track.length(), &numbers, STEP).with_limits(widths));
     if field.is_empty() {
         return FocusContact::new(None, touch, Arc::clone(track)).racing(race);
     }
@@ -191,6 +192,21 @@ impl Field {
             })
             .collect();
         Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1], steps: 0, contact: None, race: None, focus_number: focus as u32 + 1 }
+    }
+
+    /// Car numbers from `grid` (the number in each slot; APE-39) instead
+    /// of slot + 1 (before [`Self::with_drivers`]: a driver goes with the
+    /// number).
+    pub fn numbered(mut self, grid: Option<&[u32]>) -> Self {
+        if let Some(g) = grid {
+            for r in &mut self.rivals {
+                if let Some(&n) = g.get(r.slot) {
+                    r.number = n;
+                    r.snapshot.number = n;
+                }
+            }
+        }
+        self
     }
 
     /// The field races `setup` (None: free running), the car in focus
@@ -767,7 +783,7 @@ mod tests {
             car
         };
         let mut pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
-        let setup = RaceSetup { laps: 1, seed: 3 };
+        let setup = RaceSetup::race(1, 3);
         let mut field = Field::new(&track, 8, 0, || new_car(0), &pilot).with_drivers(&pilot, &def, Autopilot::RACING_PACE).racing(Some(setup), 1);
         let mut focus = new_car(0);
         let mut contact = touching(&focus, &mut field, &def, &track, None);

@@ -9,7 +9,7 @@
 //! with soft corners, the menus' greys and accent.
 
 use crate::menu::draw::{ACCENT, INK, PANEL, PANEL_EDGE, RULE, SOFT};
-use crate::race::{Gap, Phase, RaceView, TOWER_ROWS};
+use crate::race::{Gap, Phase, RaceView, RESULT_ROWS, TOWER_ROWS};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
@@ -188,7 +188,15 @@ pub struct Layout {
     pub race: Rect,
     pub tower: Rect,
     pub alongside: [Rect; 2],
+    /// The results screen (APE-39), centred, at its tallest.
+    pub results: Rect,
 }
+
+/// The results screen: its title and its rows, and its width
+/// [reference px].
+const RESULTS_HEAD: f32 = 74.0;
+const RESULTS_ROW: f32 = 24.0;
+const RESULTS_WIDTH: f32 = 720.0;
 
 /// The standings tower: its title and its rows [reference px].
 const TOWER_HEAD: f32 = 46.0;
@@ -217,6 +225,10 @@ impl Layout {
             race: [x0 + width - 390.0 * k, 30.0 * k, 360.0 * k, 206.0 * k],
             tower: [lap[0], lap[1] + lap[3] + 20.0 * k, lap[2], (TOWER_HEAD + TOWER_ROWS as f32 * TOWER_ROW + 12.0) * k],
             alongside: [-1.0, 1.0].map(|side: f32| [x0 + 0.5 * width + side * 330.0 * k - 6.0 * k, 0.5 * height - 90.0 * k, 12.0 * k, 180.0 * k]),
+            results: {
+                let h = (RESULTS_HEAD + RESULT_ROWS as f32 * RESULTS_ROW + 16.0) * k;
+                [x0 + 0.5 * width - 0.5 * RESULTS_WIDTH * k, 0.5 * height - 0.5 * h, RESULTS_WIDTH * k, h]
+            },
         }
     }
 }
@@ -259,9 +271,14 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     if let Some(r) = &d.race {
         race_panel(o, r, &l);
         tower(o, r, &l);
-        for (on, at) in r.alongside.iter().zip(l.alongside) {
-            if *on {
-                o.round_rect(at[0], at[1], at[2], at[3], 0.5 * at[2], AMBER);
+        // Finished: the results; else whoever is alongside.
+        if r.standing.finished {
+            results(o, r, &l);
+        } else {
+            for (on, at) in r.alongside.iter().zip(l.alongside) {
+                if *on {
+                    o.round_rect(at[0], at[1], at[2], at[3], 0.5 * at[2], AMBER);
+                }
             }
         }
     }
@@ -398,6 +415,8 @@ fn race_panel(o: &mut Overlay, r: &RaceView, l: &Layout) {
         Phase::Grid => ("GRID", ACCENT),
         Phase::Lights => ("LIGHTS", RED),
         _ if st.finished => ("FINISHED", GREEN),
+        Phase::Racing if r.qualifying => ("QUALIFYING", ACCENT),
+        _ if r.qualifying => ("LAST LAP", YELLOW),
         Phase::Chequered | Phase::Over => ("CHEQUERED FLAG", INK),
         Phase::Racing if st.lap == st.laps => ("FINAL LAP", YELLOW),
         Phase::Racing => ("RACE", ACCENT),
@@ -406,8 +425,12 @@ fn race_panel(o: &mut Overlay, r: &RaceView, l: &Layout) {
     let big = number(POSITION_SIZE, k);
     let tw = font::draw_text(o, left, y + 48.0 * k, big, &format!("P{}", st.position), INK);
     font::draw_text(o, left + tw + 6.0 * k, y + (48.0 + POSITION_SIZE - 18.0) * k, number(18.0, k), &format!("/{}", st.cars), SOFT);
-    font::draw_text(o, left, y + 112.0 * k, label(k), "LAP", SOFT);
-    font::draw_text_right(o, right, y + 108.0 * k, number(GAP_SIZE, k), &format!("{}/{}", st.lap.max(1), st.laps), INK);
+    let (name, value) = match r.remaining {
+        Some(left) => ("TIME LEFT", format!("{}:{:02}", (left / 60.0).floor(), (left % 60.0).floor())),
+        None => ("LAP", format!("{}/{}", st.lap.max(1), st.laps)),
+    };
+    font::draw_text(o, left, y + 112.0 * k, label(k), name, SOFT);
+    font::draw_text_right(o, right, y + 108.0 * k, number(GAP_SIZE, k), &value, INK);
     o.rect(left, y + 138.0 * k, right - left, k.max(1.0), RULE);
     for (i, (name, other)) in [("AHEAD", st.ahead), ("BEHIND", st.behind)].into_iter().enumerate() {
         let ry = y + (152.0 + 26.0 * i as f32) * k;
@@ -418,6 +441,53 @@ fn race_panel(o: &mut Overlay, r: &RaceView, l: &Layout) {
             g => g.text(),
         };
         font::draw_text_right(o, right, ry, number(GAP_SIZE, k), &text, INK);
+    }
+}
+
+/// The results screen, once you have finished: the classification (up to
+/// [`RESULT_ROWS`] cars, you last if you would fall off), laps, the race
+/// time or best lap, the gap to the winner or pole, the best lap; your
+/// row lit.
+fn results(o: &mut Overlay, r: &RaceView, l: &Layout) {
+    let k = l.k;
+    let n = r.results_len.min(RESULT_ROWS);
+    let [x, _, w, full] = l.results;
+    let h = (RESULTS_HEAD + n as f32 * RESULTS_ROW + 16.0) * k;
+    let y = l.results[1] + 0.5 * (full - h);
+    panel(o, [x, y, w, h], k);
+    let (left, right) = (x + 22.0 * k, x + w - 22.0 * k);
+    let title = if r.qualifying { "QUALIFYING RESULTS" } else { "RACE RESULTS" };
+    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), title, ACCENT);
+    // Columns: their right edges (the car number's left), from the left.
+    let col = |c: f32| left + c * k;
+    let heads: [(&str, f32); 5] = [("CAR", 56.0), ("LAPS", 190.0), (if r.qualifying { "BEST" } else { "TIME" }, 350.0), ("GAP", 500.0), (if r.qualifying { "FASTEST" } else { "BEST" }, 676.0)];
+    for (i, (name, at)) in heads.into_iter().enumerate() {
+        if i == 0 {
+            font::draw_text(o, col(at), y + 50.0 * k, label(k), name, SOFT);
+        } else {
+            font::draw_text_right(o, col(at), y + 50.0 * k, label(k), name, SOFT);
+        }
+    }
+    let style = number(GAP_SIZE, k);
+    let time = |t: Option<f64>| t.map_or("--".to_string(), |t| lap_text(Some(t)));
+    for (i, row) in r.results[..n].iter().enumerate() {
+        let ry = y + (RESULTS_HEAD + i as f32 * RESULTS_ROW) * k;
+        if row.me {
+            o.round_rect(x + 10.0 * k, ry - 4.0 * k, w - 20.0 * k, (GAP_SIZE + 8.0) * k, 6.0 * k, ME);
+        }
+        let color = if row.me { INK } else { SOFT };
+        font::draw_text_right(o, col(40.0), ry, style, &row.position.to_string(), color);
+        font::draw_text(o, col(56.0), ry, style, &format!("#{}", row.number), INK);
+        font::draw_text_right(o, col(190.0), ry, style, &row.laps.to_string(), color);
+        let t = if row.finished || r.qualifying { time(row.time) } else { "RUNNING".into() };
+        font::draw_text_right(o, col(350.0), ry, style, &t, INK);
+        let gap = match row.gap {
+            Gap::Leader => String::new(),
+            g => g.text(),
+        };
+        font::draw_text_right(o, col(500.0), ry, style, &gap, color);
+        let best = if row.jumped { "JUMP".to_string() } else { time(row.best) };
+        font::draw_text_right(o, right, ry, style, &best, if row.jumped { RED } else { color });
     }
 }
 
@@ -613,6 +683,38 @@ mod tests {
             }
             assert!(quads_in(&o, AMBER, l.alongside[0]).len() == 1 && quads_in(&o, AMBER, l.alongside[1]).len() == 1);
         }
+        // Finished: the results screen instead of the markers, inside the
+        // screen and clear of the panels round it; its widest row fits.
+        let mut r = race_view();
+        r.standing.finished = true;
+        r.results_len = RESULT_ROWS;
+        for (i, row) in r.results.iter_mut().enumerate() {
+            *row = crate::race::ResultRow { position: i as u16 + 50, number: 60, laps: 200, time: Some(5999.0), gap: Gap::Laps(88), best: Some(599.0), me: i == 19, jumped: false, finished: true };
+        }
+        d.race = Some(r);
+        for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 1600.0, 900.0), (0.0, 800.0, 450.0)] {
+            let mut o = Overlay::new();
+            build(&mut o, &d, x0, w, h);
+            let l = Layout::new(x0, w, h);
+            let parts = [l.lap, l.car, l.race, l.tower, l.results];
+            for (i, a) in parts.iter().enumerate() {
+                assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
+                for b in &parts[i + 1..] {
+                    assert!(disjoint(*a, *b), "{a:?} {b:?}");
+                }
+            }
+            assert!(quads_in(&o, AMBER, l.alongside[0]).is_empty());
+            for q in o.quads() {
+                assert!(parts.iter().any(|r| within(centre(q), *r)), "{:?} in no part", centre(q));
+            }
+        }
+        let k = Layout::new(0.0, 1920.0, 1080.0).k;
+        let style = number(GAP_SIZE, k);
+        assert!(font::text_width("#60", style) + font::text_width("200", style) + 12.0 * k < (190.0 - 56.0) * k);
+        for (text, from, to) in [("99:59.000", 190.0, 350.0), ("+88 LAPS", 350.0, 500.0), ("9:59.000", 500.0, 676.0)] {
+            assert!(font::text_width(text, style) + 12.0 * k < (to - from) * k, "{text} in {from}..{to}");
+        }
+        assert!(font::text_width("QUALIFYING RESULTS", label(k).weight(0.15)) < 676.0 * k);
         let l = Layout::new(0.0, 1920.0, 1080.0);
         let k = l.k;
         let inner = l.race[2] - 44.0 * k;

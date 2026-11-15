@@ -15,6 +15,14 @@
 //!   is out: every car finishes as it next crosses the line, then drives a
 //!   cool-down lap (the robots at a cruise).
 //!
+//! **Qualifying** (APE-39) runs on the same director: no lights, the cars
+//! leave the grid one by one ([`RELEASE_GAP`] apart, the front first) and
+//! lap for [`RaceSetup::qualifying`] seconds; then the flag is out and each
+//! car finishes as it next crosses the line. A lap counts when the car's
+//! centre stayed within [`LIMITS`] of the track's edge (all four wheels
+//! off is beyond it); the best lap that counts orders the field, and
+//! [`Director::grid`] is the grid it sets for the race.
+//!
 //! Where every car is comes from the cars' states after each step
 //! (`autopilot::Traffic`, the board's), the same on every thread that
 //! steps cars: each runs its own [`Director`] and they agree, so the race
@@ -22,6 +30,7 @@
 
 use crate::autopilot::{Autopilot, Traffic};
 use crate::scenery::StartLights;
+use std::sync::Arc;
 
 /// On the grid before the lights begin [s].
 pub const GRID_TIME: f64 = 3.0;
@@ -46,18 +55,45 @@ pub const ALONGSIDE_ACROSS: [f64; 2] = [0.8, 4.5];
 /// first [`TOWER_TOP`] and the cars round you.
 pub const TOWER_ROWS: usize = 12;
 pub const TOWER_TOP: usize = 3;
+/// Rows of the results screen.
+pub const RESULT_ROWS: usize = 20;
+/// Qualifying: the cars leave the grid this far apart [s].
+pub const RELEASE_GAP: f64 = 2.0;
+/// A lap does not count once the car's centre is this far beyond the
+/// track's edge [m]: half a car's track and a little more, all four wheels
+/// off.
+pub const LIMITS: f64 = 0.9;
 
-/// What race is run.
+/// What session is run: a race, or qualifying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaceSetup {
     pub laps: u32,
     /// Varies the lights' hold.
     pub seed: u64,
+    /// Qualifying: its length [s] (0: a race).
+    pub qualifying: u32,
 }
 
 impl RaceSetup {
-    /// When the lights go out [s of the session].
+    /// A race of `laps` laps.
+    pub fn race(laps: u32, seed: u64) -> Self {
+        Self { laps, seed, qualifying: 0 }
+    }
+
+    /// Qualifying for `seconds`.
+    pub fn qualifying(seconds: u32) -> Self {
+        Self { laps: 0, seed: 0, qualifying: seconds }
+    }
+
+    pub fn is_qualifying(&self) -> bool {
+        self.qualifying > 0
+    }
+
+    /// When the lights go out [s of the session] (qualifying: at once).
     pub fn go(&self) -> f64 {
+        if self.is_qualifying() {
+            return 0.0;
+        }
         let mut x = self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED;
         x ^= x >> 31;
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -68,7 +104,7 @@ impl RaceSetup {
 
     /// What the lights show at `t` [s of the session].
     pub fn lights(&self, t: f64) -> StartLights {
-        if t < GRID_TIME || t >= self.go() {
+        if self.is_qualifying() || t < GRID_TIME || t >= self.go() {
             return StartLights::default();
         }
         StartLights { reds: (((t - GRID_TIME) / 1.0).floor() as usize + 1).min(5), green: false }
@@ -109,9 +145,14 @@ pub struct Entry {
     /// Where it stood on the grid [m].
     grid: Option<f64>,
     pub jumped: bool,
-    /// Laps completed and their times [s].
+    /// Laps completed, their times [s] and whether each counts (within
+    /// the track limits).
     pub laps: Vec<f64>,
+    pub valid: Vec<bool>,
     lap_start: Option<f64>,
+    lap_ok: bool,
+    /// Qualifying: when it may leave the grid [s].
+    release: f64,
     /// When it finished [s of the session] (at the line after the flag).
     pub finished: Option<f64>,
     /// The line it must reach to finish [m of progress] (set at the flag).
@@ -121,6 +162,11 @@ pub struct Entry {
 impl Entry {
     pub fn best(&self) -> Option<f64> {
         self.laps.iter().copied().reduce(f64::min)
+    }
+
+    /// Its best lap that counts.
+    pub fn best_valid(&self) -> Option<f64> {
+        self.laps.iter().zip(&self.valid).filter(|(_, v)| **v).map(|(t, _)| *t).reduce(f64::min)
     }
 }
 
@@ -140,6 +186,9 @@ pub struct Director {
     pub chequered: Option<f64>,
     /// Events since last asked ("lights out", "#3 finished P2", ...).
     pub events: Vec<String>,
+    /// The track's half width at each station [m], for the limits (None:
+    /// every lap counts).
+    limits: Option<Arc<Vec<f64>>>,
 }
 
 impl Director {
@@ -156,7 +205,19 @@ impl Director {
             time: 0.0,
             chequered: None,
             events: Vec::new(),
+            limits: None,
         }
+    }
+
+    /// Laps count only within the track limits: `half_widths`, the track's
+    /// half width at stations spread evenly round the lap [m].
+    pub fn with_limits(mut self, half_widths: Arc<Vec<f64>>) -> Self {
+        self.limits = Some(half_widths);
+        self
+    }
+
+    pub fn is_qualifying(&self) -> bool {
+        self.setup.is_qualifying()
     }
 
     /// One step, every car where `traffic` has it (none: the step's
@@ -167,8 +228,9 @@ impl Director {
         let t = self.time;
         let length = self.length;
         let go = self.setup.go();
-        let total = self.setup.distance(self.length);
+        let total = if self.is_qualifying() { f64::INFINITY } else { self.setup.distance(self.length) };
         let was = self.phase;
+        let limits = self.limits.clone();
         for (e, tr) in self.entries.iter_mut().zip(traffic) {
             // Distance covered: the grid behind the line (negative), then
             // every move along the lap.
@@ -194,6 +256,12 @@ impl Director {
                     e.marks[i] = t;
                 }
             }
+            if let Some(w) = &limits {
+                let i = ((tr.s / length * w.len() as f64) as usize).min(w.len() - 1);
+                if tr.offset.abs() > w[i] + LIMITS {
+                    e.lap_ok = false;
+                }
+            }
             let grid = *e.grid.get_or_insert(e.progress);
             if t < go && (e.progress - grid).abs() > JUMP_DISTANCE && !e.jumped {
                 e.jumped = true;
@@ -207,8 +275,10 @@ impl Director {
             if line(e.progress) > line(before) && t > go {
                 if let Some(start) = e.lap_start {
                     e.laps.push(t - start);
+                    e.valid.push(e.lap_ok);
                 }
                 e.lap_start = Some(t);
+                e.lap_ok = true;
             }
             if let Some(f) = e.finish_line
                 && e.progress >= f
@@ -218,9 +288,18 @@ impl Director {
                 e.finished = Some(t);
             }
         }
-        // The leader across the finish: the flag; everyone else finishes
-        // at their next crossing of the line.
-        if self.chequered.is_none() && self.entries.iter().any(|e| e.finished.is_some()) {
+        // Qualifying: the cars leave the grid one by one, the front first.
+        if self.is_qualifying() && self.steps == 1 {
+            let mut by_grid: Vec<usize> = (0..self.entries.len()).collect();
+            by_grid.sort_by(|&a, &b| self.entries[b].progress.total_cmp(&self.entries[a].progress));
+            for (rank, &k) in by_grid.iter().enumerate() {
+                self.entries[k].release = rank as f64 * RELEASE_GAP;
+            }
+        }
+        // The leader across the finish (qualifying: the time up): the
+        // flag; everyone else finishes at their next crossing of the line.
+        let flag = if self.is_qualifying() { t >= f64::from(self.setup.qualifying) } else { self.entries.iter().any(|e| e.finished.is_some()) };
+        if self.chequered.is_none() && flag {
             self.chequered = Some(t);
             for e in &mut self.entries {
                 if e.finished.is_none() {
@@ -231,7 +310,7 @@ impl Director {
         // Finishers in order, as they cross.
         let mut done: Vec<(f64, u32)> = self.entries.iter().filter_map(|e| e.finished.map(|f| (f, e.number))).collect();
         done.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.phase = if t < GRID_TIME {
+        self.phase = if t < GRID_TIME && !self.is_qualifying() {
             Phase::Grid
         } else if t < go {
             Phase::Lights
@@ -245,15 +324,22 @@ impl Director {
         // News in the order it happened: the lights, the flag, who
         // finished, everyone home.
         if self.phase != was && self.phase == Phase::Racing {
-            self.events.push("lights out".into());
+            self.events.push(if self.is_qualifying() { format!("qualifying: {:.0} minutes", f64::from(self.setup.qualifying) / 60.0) } else { "lights out".into() });
         }
         if self.chequered == Some(t) {
-            self.events.push(format!("chequered flag: #{} wins", done[0].1));
+            match done.first() {
+                Some(d) => self.events.push(format!("chequered flag: #{} wins", d.1)),
+                None => self.events.push("chequered flag: the session is over, finish your lap".into()),
+            }
         }
         for e in &self.entries {
-            if e.finished == Some(t) && self.chequered != Some(t) {
-                let pos = done.iter().position(|d| d.1 == e.number).map_or(0, |p| p + 1);
-                self.events.push(format!("#{} finished P{pos}", e.number));
+            if e.finished == Some(t) && (self.chequered != Some(t) || self.is_qualifying()) {
+                if self.is_qualifying() {
+                    self.events.push(format!("#{} in, best {}", e.number, e.best_valid().map_or("--".into(), lap_text)));
+                } else {
+                    let pos = done.iter().position(|d| d.1 == e.number).map_or(0, |p| p + 1);
+                    self.events.push(format!("#{} finished P{pos}", e.number));
+                }
             }
         }
         if self.phase != was && self.phase == Phase::Over {
@@ -267,6 +353,19 @@ impl Director {
     /// they got there; indices into the entries.
     pub fn order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        if self.is_qualifying() {
+            // By the best lap that counts; without one, by grid order.
+            order.sort_by(|&a, &b| {
+                let (ea, eb) = (&self.entries[a], &self.entries[b]);
+                match (ea.best_valid(), eb.best_valid()) {
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => eb.grid.unwrap_or(0.0).total_cmp(&ea.grid.unwrap_or(0.0)),
+                }
+            });
+            return order;
+        }
         let at = |e: &Entry| match e.finished {
             Some(f) => (e.laps.len() as f64 * self.length, f),
             None => (e.progress, f64::INFINITY),
@@ -284,6 +383,13 @@ impl Director {
     /// finishes. None until `ahead` has been there.
     pub fn gap(&self, chaser: usize, ahead: usize) -> Gap {
         let (c, a) = (&self.entries[chaser], &self.entries[ahead]);
+        if self.is_qualifying() {
+            // Between their best laps.
+            return match (c.best_valid(), a.best_valid()) {
+                (Some(x), Some(y)) => Gap::Time(x - y),
+                _ => Gap::None,
+            };
+        }
         let laps = |d: f64| Gap::Laps((d / self.length).floor() as u32);
         if let (Some(fc), Some(fa)) = (c.finished, a.finished) {
             return match a.laps.len().saturating_sub(c.laps.len()) {
@@ -360,7 +466,8 @@ impl Director {
     /// The robot driving car `k`: on its brakes until the lights go out,
     /// at a cruise once it has finished.
     pub fn drive(&self, k: usize, pilot: &mut Autopilot) {
-        pilot.hold = self.time < self.setup.go();
+        let release = self.entries.get(k).map_or(0.0, |e| e.release);
+        pilot.hold = self.time < self.setup.go().max(release);
         pilot.cruise = self.entries.get(k).and_then(|e| e.finished).map(|_| COOL_DOWN);
     }
 
@@ -377,7 +484,77 @@ impl Director {
             tower,
             tower_len,
             alongside: self.alongside(k),
+            qualifying: self.is_qualifying(),
+            remaining: self.is_qualifying().then(|| (f64::from(self.setup.qualifying) - self.time).max(0.0)),
+            results: self.result_rows(k),
+            results_len: self.entries.len().min(RESULT_ROWS),
         }
+    }
+
+    /// The classification for the results screen, car `me` marked: up to
+    /// [`RESULT_ROWS`], the last row `me` if it would fall off.
+    pub fn result_rows(&self, me: usize) -> [ResultRow; RESULT_ROWS] {
+        let order = self.order();
+        let mut rows = [ResultRow::default(); RESULT_ROWS];
+        let mine = order.iter().position(|&k| k == me).unwrap_or(0);
+        let mut shown: Vec<usize> = (0..order.len().min(RESULT_ROWS)).collect();
+        if mine >= RESULT_ROWS {
+            shown[RESULT_ROWS - 1] = mine;
+        }
+        let go = self.setup.go();
+        for (row, &p) in rows.iter_mut().zip(&shown) {
+            let k = order[p];
+            let e = &self.entries[k];
+            *row = ResultRow {
+                position: p as u16 + 1,
+                number: e.number,
+                laps: e.laps.len() as u16,
+                time: if self.is_qualifying() { e.best_valid() } else { e.finished.map(|f| f - go) },
+                gap: if p == 0 { Gap::Leader } else { self.gap(k, order[0]) },
+                best: if self.is_qualifying() { e.best() } else { e.best_valid() },
+                me: k == me,
+                jumped: e.jumped,
+                finished: e.finished.is_some(),
+            };
+        }
+        rows
+    }
+
+    /// The grid qualifying sets: car numbers, pole first.
+    pub fn grid(&self) -> Vec<u32> {
+        self.order().iter().map(|&k| self.entries[k].number).collect()
+    }
+
+    /// The classification as CSV: a header, then a row a car.
+    pub fn csv(&self) -> String {
+        let order = self.order();
+        let go = self.setup.go();
+        let mut out = String::new();
+        let t = |x: Option<f64>| x.map_or(String::new(), |x| format!("{x:.3}"));
+        if self.is_qualifying() {
+            out.push_str("position,number,best_lap_s,gap_s,laps,valid_laps\n");
+            for (p, &k) in order.iter().enumerate() {
+                let e = &self.entries[k];
+                let gap = match self.gap(k, order[0]) {
+                    Gap::Time(g) if p > 0 => format!("{g:.3}"),
+                    _ => String::new(),
+                };
+                out.push_str(&format!("{},{},{},{gap},{},{}\n", p + 1, e.number, t(e.best_valid()), e.laps.len(), e.valid.iter().filter(|v| **v).count()));
+            }
+        } else {
+            out.push_str("position,number,laps,time_s,gap_s,laps_down,best_lap_s,jump_start\n");
+            for (p, &k) in order.iter().enumerate() {
+                let e = &self.entries[k];
+                let (gap, down) = match (p, self.gap(k, order[0])) {
+                    (0, _) => (String::new(), 0),
+                    (_, Gap::Time(g)) => (format!("{g:.3}"), 0),
+                    (_, Gap::Laps(n)) => (String::new(), n),
+                    _ => (String::new(), 0),
+                };
+                out.push_str(&format!("{},{},{},{},{gap},{down},{},{}\n", p + 1, e.number, e.laps.len(), t(e.finished.map(|f| f - go)), t(e.best_valid()), e.jumped));
+            }
+        }
+        out
     }
 
     /// Done: every car has finished, or the flag has been out `grace` [s].
@@ -390,6 +567,23 @@ impl Director {
     /// laps down), "jump start" where it jumped.
     pub fn results(&self) -> Vec<String> {
         let order = self.order();
+        if self.is_qualifying() {
+            let pole = order.first().and_then(|&k| self.entries[k].best_valid());
+            return order
+                .iter()
+                .enumerate()
+                .map(|(p, &k)| {
+                    let e = &self.entries[k];
+                    let best = e.best_valid().map_or("no time".into(), lap_text);
+                    let gap = match (e.best_valid(), pole) {
+                        (Some(b), Some(pole)) if p > 0 => format!("+{:.3}", b - pole),
+                        _ => String::new(),
+                    };
+                    let counted = e.valid.iter().filter(|v| **v).count();
+                    format!("P{:<2} #{:<2} {best:>9} {gap:>8}  {} laps, {counted} within the limits", p + 1, e.number, e.laps.len())
+                })
+                .collect();
+        }
         let go = self.setup.go();
         let winner = order.first().and_then(|&k| self.entries[k].finished);
         let leader_laps = order.first().map_or(0, |&k| self.entries[k].laps.len());
@@ -449,6 +643,30 @@ pub struct RaceView {
     pub tower_len: usize,
     /// A car alongside on the left, on the right.
     pub alongside: [bool; 2],
+    /// Qualifying, and its time left [s].
+    pub qualifying: bool,
+    pub remaining: Option<f64>,
+    /// The results screen: its first `results_len` rows.
+    pub results: [ResultRow; RESULT_ROWS],
+    pub results_len: usize,
+}
+
+/// A row of the results screen.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ResultRow {
+    pub position: u16,
+    pub number: u32,
+    pub laps: u16,
+    /// The race time (from lights out to the flag), or the best lap that
+    /// counts in qualifying [s].
+    pub time: Option<f64>,
+    /// To the winner (pole).
+    pub gap: Gap,
+    /// Best lap [s] (qualifying: counted or not).
+    pub best: Option<f64>,
+    pub me: bool,
+    pub jumped: bool,
+    pub finished: bool,
 }
 
 /// A gap between two cars.
@@ -504,7 +722,7 @@ pub struct Standing {
 }
 
 /// "1:28.901".
-fn lap_text(t: f64) -> String {
+pub fn lap_text(t: f64) -> String {
     format!("{}:{:06.3}", (t / 60.0).floor(), t % 60.0)
 }
 
@@ -514,7 +732,7 @@ mod tests {
 
     #[test]
     fn the_lights_come_on_one_a_second_and_go_out_after_a_hold() {
-        let r = RaceSetup { laps: 3, seed: 7 };
+        let r = RaceSetup::race(3, 7);
         let go = r.go();
         assert!((GRID_TIME + 4.0 + HOLD_MIN..=GRID_TIME + 4.0 + HOLD_MAX).contains(&go));
         assert_eq!(r.lights(GRID_TIME - 0.1).reds, 0);
@@ -524,8 +742,8 @@ mod tests {
         assert_eq!(r.lights(go - 1e-6).reds, 5);
         assert_eq!(r.lights(go).reds, 0);
         // The hold varies with the seed, the same for the same seed.
-        assert_eq!(RaceSetup { laps: 3, seed: 7 }.go(), go);
-        assert!((1..20).map(|s| RaceSetup { laps: 3, seed: s }.go()).any(|g| (g - go).abs() > 0.2));
+        assert_eq!(RaceSetup::race(3, 7).go(), go);
+        assert!((1..20).map(|s| RaceSetup::race(3, s).go()).any(|g| (g - go).abs() > 0.2));
     }
 
     /// Three cars round a 1000 m lap: positions follow distance, the
@@ -534,7 +752,7 @@ mod tests {
     /// jumped the start.
     #[test]
     fn a_race_runs_from_lights_to_flag() {
-        let setup = RaceSetup { laps: 2, seed: 1 };
+        let setup = RaceSetup::race(2, 1);
         let mut d = Director::new(setup, 1000.0, &[1, 2, 3], 0.01);
         let go = setup.go();
         let dt = 0.01;
@@ -572,7 +790,7 @@ mod tests {
 
     /// Cars at steady speeds on a 1000 m lap.
     fn run(speeds: &[f64], grid: &[f64], offsets: &[f64], until: f64) -> Director {
-        let setup = RaceSetup { laps: 50, seed: 1 };
+        let setup = RaceSetup::race(50, 1);
         let numbers: Vec<u32> = (1..=speeds.len() as u32).collect();
         let mut d = Director::new(setup, 1000.0, &numbers, 0.001);
         let go = setup.go();
@@ -633,5 +851,55 @@ mod tests {
         assert_eq!(side.alongside(0), [true, false]);
         assert_eq!(side.alongside(1), [false, true]);
         assert_eq!(side.alongside(2), [false, false]);
+    }
+
+    /// Qualifying (APE-39) on a 1000 m lap: the cars leave the grid 2 s
+    /// apart, the front first; a lap with a trip over the limits does not
+    /// count; at the time the flag is out and each car finishes its lap;
+    /// the order and the grid go by the best lap that counts.
+    #[test]
+    fn qualifying_orders_by_the_best_lap_that_counts() {
+        let setup = RaceSetup::qualifying(100);
+        let mut d = Director::new(setup, 1000.0, &[1, 2, 3], 0.01).with_limits(Arc::new(vec![5.0; 100]));
+        let mut p: [f64; 3] = [-10.0, -18.0, -26.0];
+        // Car 1 fastest but wide on every lap but its first flying one
+        // after 600 m; car 3 faster than car 2.
+        let speeds = [40.0, 30.0, 35.0];
+        let mut pilot = Autopilot::new();
+        let mut released = [None; 3];
+        let mut k = 0;
+        while d.phase != Phase::Over && k < 100_000 {
+            k += 1;
+            let t = k as f64 * 0.01;
+            // As in the sim: the director sees where the cars are, then
+            // they drive.
+            let traffic: Vec<Traffic> = (0..3)
+                .map(|c| {
+                    let wide = c == 0 && (p[c] / 1000.0).floor() >= 1.0 && p[c].rem_euclid(1000.0) > 600.0;
+                    Traffic { s: p[c].rem_euclid(1000.0), offset: if wide { 6.5 } else { 0.0 }, speed: 0.0 }
+                })
+                .collect();
+            d.step(&traffic);
+            for c in 0..3 {
+                d.drive(c, &mut pilot);
+                if !pilot.hold {
+                    released[c].get_or_insert(t);
+                    p[c] += speeds[c] * 0.01;
+                }
+            }
+        }
+        assert_eq!(d.phase, Phase::Over);
+        let r: Vec<f64> = released.iter().map(|r| r.unwrap()).collect();
+        assert!(r[0] < 0.05 && (r[1] - 2.0).abs() < 0.05 && (r[2] - 4.0).abs() < 0.05, "released at {r:?}");
+        let e = &d.entries[0];
+        assert_eq!(e.valid.iter().filter(|v| **v).count(), 1, "{:?}", e.valid);
+        assert!(e.best_valid().is_some_and(|b| (b - 25.0).abs() < 0.05));
+        // Every car's laps end after the flag: none still running at 100 s.
+        assert!(d.entries.iter().all(|e| e.finished.is_some_and(|f| f >= 100.0)));
+        assert_eq!(d.grid(), vec![1, 3, 2]);
+        let csv = d.csv();
+        assert!(csv.starts_with("position,number,best_lap_s,gap_s,laps,valid_laps\n1,1,25.0"), "{csv}");
+        assert!(d.results()[2].contains("#2"));
+        assert_eq!(d.view(1).remaining, Some(0.0));
     }
 }
