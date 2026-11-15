@@ -67,7 +67,7 @@ use crate::replay::CarInputs;
 use apex_core::math::Vec3;
 use apex_track::{GripLimits, RacingLine, SpeedProfile, Track};
 use apex_vehicle::contact::BodyState;
-use apex_vehicle::{CarDefinition, CarOutput, Controls, GRAVITY};
+use apex_vehicle::{CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
 use std::sync::Arc;
 
 /// Air density for the robot's drag estimate [kg/m^3].
@@ -119,11 +119,16 @@ impl Plan {
         let p = &def.params;
         let m = p.mass.mass;
         let mu = pace_g * GRAVITY;
-        // Rear-drive traction: rear axle load with longitudinal transfer,
-        // a = mu g (1 - wf) / (1 - mu h / L).
+        // Traction: the driven axle's load with longitudinal transfer x =
+        // mu h / L: rear drive a = mu g (1 - wf) / (1 - x), front drive
+        // a = mu g wf / (1 + x), all-wheel drive all of it, mu g.
         let rear = 1.0 - p.mass.weight_front;
         let transfer = (pace_g * p.mass.cg_height / p.geometry.wheelbase).min(0.5);
-        let traction = mu * rear / (1.0 - transfer);
+        let traction = match p.layout() {
+            DriveLayout::Rear => mu * rear / (1.0 - transfer),
+            DriveLayout::Front => mu * p.mass.weight_front / (1.0 + transfer),
+            DriveLayout::All => mu,
+        };
         // Downforce presses the tires down by this much per (m/s)^2.
         let downforce = 0.5 * AIR_DENSITY * p.aero.downforce_area() / m;
         // Peak engine power on the full-throttle curve, less ~10 % for the
@@ -634,8 +639,11 @@ impl Autopilot {
             brake *= 0.5;
             throttle *= 0.5;
         }
-        // And the throttle when the driven wheels spin, at any speed.
-        throttle *= self.traction(c[2].wheel.slip_ratio.max(c[3].wheel.slip_ratio), dt);
+        // And the throttle when the driven wheels spin, at any speed
+        // (whichever the car drives: rear, front or all four).
+        let driven = p.driven_wheels();
+        let spin = (0..4).filter(|&i| driven[i]).map(|i| c[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
+        throttle *= self.traction(spin, dt);
         // On the grid: on the brake until the lights go out.
         if self.hold {
             (throttle, brake) = (0.0, 1.0);

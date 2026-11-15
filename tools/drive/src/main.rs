@@ -2486,7 +2486,8 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("slip_angle_{c}"), "deg"));
         }
-        for c in ["rl", "rr"] {
+        // Every wheel's: front- and all-wheel-drive cars spin the fronts.
+        for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("slip_ratio_{c}"), "-"));
         }
         ch.push(Channel::new("rpm", "rpm"));
@@ -2533,7 +2534,7 @@ tools/drive/src/main.rs for all of them.";
         ]);
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
-        row.extend([RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
         row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
         let (s, offset) = match track {
             Some(track) => {
@@ -5765,8 +5766,9 @@ tools/drive/src/main.rs for all of them.";
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
             let channels = telemetry_channels();
-            // The channel count of the log and stream (26 before tire temperatures).
-            assert_eq!(channels.len(), 34);
+            // The channel count of the log and stream (26 before tire
+            // temperatures, 34 before every wheel's slip ratio, APE-209).
+            assert_eq!(channels.len(), 36);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);

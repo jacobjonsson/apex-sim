@@ -4,7 +4,7 @@ use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
-use crate::drivetrain::{ClutchParams, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
+use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
 use apex_tire::Tire;
 use serde::Deserialize;
@@ -24,10 +24,21 @@ pub struct CarParams {
     pub engine: EngineParams,
     pub clutch: ClutchParams,
     pub gearbox: GearboxParams,
+    /// Gearbox output to the wheels; `layout` picks the driven axle(s)
+    /// (rear by default).
     pub driveline: DrivelineParams,
-    /// Limited-slip differential; absent = open differential.
+    /// The rear axle's limited-slip differential (front-wheel drive: the
+    /// front's, the only driven axle); absent = open differential.
     #[serde(default)]
     pub lsd: Option<LsdParams>,
+    /// All-wheel drive: the front axle's limited-slip differential; absent
+    /// = open.
+    #[serde(default)]
+    pub front_lsd: Option<LsdParams>,
+    /// All-wheel drive: the centre differential or coupling (required
+    /// there, see [`crate::drivetrain`]).
+    #[serde(default)]
+    pub centre_diff: Option<CentreDiffParams>,
     pub aero: AeroParams,
     /// How the drive tool's robot drives this car; absent = its defaults.
     #[serde(default)]
@@ -259,6 +270,14 @@ impl CarDefinition {
         Ok(def)
     }
 
+    /// The `[centre_diff]` front_ratio that turns both axles together at
+    /// the same road speed: the front tire's effective rolling radius over
+    /// the rear's, each at its static load.
+    pub fn matched_front_ratio(&self) -> f64 {
+        self.front_tire.effective_rolling_radius(self.static_load(true))
+            / self.rear_tire.effective_rolling_radius(self.static_load(false))
+    }
+
     /// Static vertical load on one tire of the axle [N].
     pub fn static_load(&self, front: bool) -> f64 {
         let m = &self.params.mass;
@@ -301,7 +320,19 @@ impl CarParams {
             gearbox: self.gearbox.clone(),
             driveline: self.driveline.clone(),
             lsd: self.lsd.clone(),
+            front_lsd: self.front_lsd.clone(),
+            centre_diff: self.centre_diff.clone(),
         }
+    }
+
+    /// Driven axle(s).
+    pub fn layout(&self) -> DriveLayout {
+        self.driveline.layout
+    }
+
+    /// Whether each wheel [FL, FR, RL, RR] is driven.
+    pub fn driven_wheels(&self) -> [bool; 4] {
+        self.driveline.layout.driven()
     }
 
     fn validate(&self) -> Result<(), String> {

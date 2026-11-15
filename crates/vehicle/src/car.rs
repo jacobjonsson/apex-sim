@@ -26,8 +26,13 @@
 //!   two kingpin moments (tire Mz, Fx, Fy and Fz about the axis), each
 //!   through its own gear ratio d(kingpin angle)/d(steering-wheel angle).
 //! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
-//!   compliant driveline with losses, open or limited-slip differential (see
-//!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag
+//!   compliant driveline with losses, open or limited-slip differential,
+//!   driving the rear, the front or all four wheels (through a centre
+//!   differential; see [`crate::drivetrain`]). A driven front wheel's
+//!   half-shaft torque acts about its steering axis as well as its tire's
+//!   drive force, so the column feels drive about the wheel-centre offset
+//!   (the shaft's torque is reacted in the differential, not the upright,
+//!   unlike the outboard brakes'). Brakes with fixed front bias. Aero drag
 //!   through the CG or at a set height (pitching the car), downforce per
 //!   axle along the body's -z; with an aero map all three follow the ride
 //!   height (measured at the map's reference points each step), yaw and
@@ -64,7 +69,7 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients};
-use crate::drivetrain::{Drivetrain, DrivetrainOutput};
+use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
 use crate::steering::{KingpinAxis, KingpinGeometry};
@@ -113,7 +118,8 @@ pub struct CornerOutput {
     pub stop_force: f64,
     /// ISO inclination relative to the ground [rad] (includes body roll).
     pub camber: f64,
-    /// Moment about the steering axis [N m], front corners only.
+    /// Moment about the steering axis [N m], front corners only: the tire's
+    /// forces and, on a driven front, the half-shaft's torque.
     pub kingpin_moment: f64,
     /// Steering gear seen from this wheel: d(rotation about its steering
     /// axis)/d(steering-wheel angle). Fronts only.
@@ -492,6 +498,12 @@ impl Car {
         &self.drivetrain
     }
 
+    /// Whether each wheel [FL, FR, RL, RR] is driven (the car file's
+    /// `driveline.layout`).
+    pub fn driven_wheels(&self) -> [bool; 4] {
+        self.def.params.driven_wheels()
+    }
+
     /// Sequential shift requests (ignored while a shift is in progress or
     /// in H-pattern mode).
     pub fn shift_up(&mut self) {
@@ -529,7 +541,15 @@ impl Car {
         for (wheel, corner) in self.wheels.iter_mut().zip(&self.corners) {
             wheel.set_rolling(speed, corner.static_load);
         }
-        let carrier = 0.5 * (self.wheels[RL].omega() + self.wheels[RR].omega());
+        // The carrier: the driven axle's mean wheel speed (all-wheel drive:
+        // the centre differential's split of the two).
+        let axle = |l: usize, r: usize| 0.5 * (self.wheels[l].omega() + self.wheels[r].omega());
+        let p = &self.def.params;
+        let carrier = match (p.layout(), &p.centre_diff) {
+            (DriveLayout::Front, _) => axle(FL, FR),
+            (DriveLayout::All, Some(c)) => c.front_share * c.front_ratio * axle(FL, FR) + (1.0 - c.front_share) * axle(RL, RR),
+            _ => axle(RL, RR),
+        };
         self.drivetrain.match_speed(carrier);
     }
 
@@ -634,6 +654,7 @@ impl Car {
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
         let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
         let mut pitch_rate = [0.0; 4]; // upright pitch per metre of travel
+        let mut spin_on_axis = [0.0; 2]; // steering axis . spin axis, fronts
 
         for i in 0..4 {
             let c = self.corners[i];
@@ -674,7 +695,9 @@ impl Car {
                 let axis = KingpinAxis::new(&g.moved(c.left, c.camber, c.radius, &pose), c.left, travel_camber, c.radius);
                 let (delta, rate) = axis.solve(steer[i]);
                 column_gear[i] = rate * front_steer[i].1;
-                (axis, axis.steer(delta))
+                let wheel = axis.steer(delta);
+                spin_on_axis[i] = axis.drive_lever(&wheel);
+                (axis, wheel)
             });
             self.corners[i].axis = kingpin.map(|(axis, _)| axis);
             let body_camber = kingpin.map_or(travel_camber, |(_, w)| w.camber);
@@ -691,7 +714,7 @@ impl Car {
                 vx: vel.dot(hx),
                 vy: vel.dot(hy),
                 camber,
-                drive_torque: 0.0, // rear: applied below, after the drivetrain solve
+                drive_torque: 0.0, // driven: applied below, after the drivetrain solve
                 brake_torque: brake_total * brake_share,
                 yaw_rate: omega_world.dot(n) + self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt),
                 surface: g.properties,
@@ -719,23 +742,33 @@ impl Car {
         }
         self.prev_steer = Some(steer);
 
-        // Spin: fronts are free; rears are coupled through the drivetrain.
-        for i in [FL, FR] {
+        // Spin: undriven wheels are free; driven ones are coupled through the
+        // drivetrain.
+        let driven = p.driven_wheels();
+        for i in (0..4).filter(|&i| !driven[i]) {
             self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
         }
-        let loads = [RL, RR].map(|i| self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz));
+        let loads = std::array::from_fn(|i| {
+            if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
+        });
         out.drivetrain = self.drivetrain.step(
             controls.throttle,
             controls.clutch,
-            [self.wheels[RL].omega(), self.wheels[RR].omega()],
+            self.wheels.each_ref().map(Wheel::omega),
             loads,
-            self.wheels[RL].inertia(),
+            self.wheels.each_ref().map(Wheel::inertia),
             dt,
         );
-        for (i, torque) in [RL, RR].into_iter().zip(out.drivetrain.wheel_torques) {
+        for i in (0..4).filter(|&i| driven[i]) {
+            let torque = out.drivetrain.wheel_torques[i];
             self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
+            // A driven front: the half-shaft's torque on the hub, about the
+            // steering axis (its reaction is in the differential).
+            if i < RL {
+                out.corners[i].kingpin_moment += torque * spin_on_axis[i];
+            }
         }
-        self.drivetrain.integrate_twist([self.wheels[RL].omega(), self.wheels[RR].omega()], dt);
+        self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
         // Rack: each kingpin moment through its own gear (virtual work).
         out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
 
@@ -753,7 +786,8 @@ impl Car {
 
         // Unsprung masses along their travel. Generalised force: the tire
         // force through the contact patch's motion, the half-shaft torque
-        // through the upright's pitch (rear drive; the brakes are outboard,
+        // through the upright's pitch (driven wheels: anti-squat at the
+        // rear, anti-lift on power at the front; the brakes are outboard,
         // so their torque stays inside the corner), and gravity less the
         // body's acceleration on the unsprung mass. The body gets the tire
         // force at the contact patch less the unsprung masses' relative
@@ -761,7 +795,7 @@ impl Car {
         for i in 0..4 {
             let c = &mut self.corners[i];
             let j = travel_dir[i];
-            let shaft = if i >= RL { out.drivetrain.wheel_torques[i - RL] } else { 0.0 };
+            let shaft = out.drivetrain.wheel_torques[i];
             let generalised = tire_force[i].dot(j)
                 + shaft * pitch_rate[i]
                 + c.unsprung_mass * (gravity - self.prev_accel).dot(j);
@@ -1125,6 +1159,145 @@ mod tests {
             }
         }
         (None, max_rpm)
+    }
+
+    /// The FF1600 driving its fronts, or all four wheels through a
+    /// clutch-pack centre differential (40 % front, the front final drive
+    /// matched to its smaller tires).
+    fn layout_car(layout: DriveLayout) -> Car {
+        let mut def = new_car().definition().clone();
+        let front_ratio = def.matched_front_ratio();
+        let p = &mut def.params;
+        p.driveline.layout = layout;
+        if layout == DriveLayout::All {
+            p.centre_diff = Some(crate::drivetrain::CentreDiffParams {
+                preload: 50.0,
+                power_ramp: 0.3,
+                coast_ramp: 0.1,
+                front_ratio,
+                ..crate::drivetrain::CentreDiffParams::open(0.4)
+            });
+        }
+        Car::new(def)
+    }
+
+    /// APE-209: front- and all-wheel drive idle without creeping, pull away
+    /// and upshift to 100 km/h, cruise without the driveline chattering,
+    /// and brake to a stop in gear (stalling, not creeping), at 1 kHz and
+    /// at 360 Hz.
+    #[test]
+    fn front_and_all_wheel_drive_accelerate_brake_and_idle_without_creep() {
+        for layout in [DriveLayout::Front, DriveLayout::All] {
+            for dt in [1e-3, 1.0 / 360.0] {
+                let steps = |s: f64| (s / dt).round() as usize;
+                let driven = layout.driven();
+                // Idle in first, automatic clutch open.
+                let mut car = layout_car(layout);
+                let mut out = CarOutput::default();
+                for _ in 0..steps(3.0) {
+                    out = car.step(&Controls::default(), dt);
+                }
+                assert!((out.drivetrain.rpm - 1000.0).abs() < 100.0, "{layout:?} dt {dt}: idle {} rpm", out.drivetrain.rpm);
+                assert!(car.velocity.length() < 0.01, "{layout:?} dt {dt}: creeping at {:?}", car.velocity);
+
+                // Full throttle, upshifts at 6500 rpm.
+                let mut t = 0.0;
+                while car.body_velocity().x < 100.0 / 3.6 && t < 15.0 {
+                    let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt);
+                    for (i, (driven, torque)) in driven.iter().zip(out.drivetrain.wheel_torques).enumerate() {
+                        assert!(*driven || torque == 0.0, "{layout:?}: undriven wheel {i} driven");
+                    }
+                    if out.drivetrain.rpm > 6500.0 {
+                        car.shift_up();
+                    }
+                    t += dt;
+                }
+                // Front drive on 40 % of the weight spins its wheels at full
+                // throttle (~10 s); all-wheel drive is as quick as the
+                // rear-driven FF1600 (5.2 s; power-limited after first).
+                println!("{layout:?} dt {dt}: 0-100 km/h {t:.2} s");
+                let band = if layout == DriveLayout::Front { 7.0..12.0 } else { 4.0..5.5 };
+                assert!(band.contains(&t), "{layout:?} dt {dt}: 0-100 km/h in {t:.2} s");
+
+                // Cruise at 25 m/s: shaft and centre torques steady step to
+                // step (no chatter).
+                drive(&mut car, 25.0, 0.0, 4.0, dt);
+                let (mut prev, mut jump): (Option<CarOutput>, f64) = (None, 0.0);
+                for _ in 0..steps(0.5) {
+                    let out = drive(&mut car, 25.0, 0.0, dt, dt);
+                    if let Some(p) = prev {
+                        let d = &out.drivetrain;
+                        jump = jump
+                            .max((d.shaft_torque - p.drivetrain.shaft_torque).abs())
+                            .max((d.centre_torque - p.drivetrain.centre_torque).abs());
+                        assert_eq!(d.centre_locked, p.drivetrain.centre_locked, "{layout:?} dt {dt}: centre toggles");
+                    }
+                    prev = Some(out);
+                }
+                assert!(jump < 2.0, "{layout:?} dt {dt}: driveline torque jumps {jump:.1} N m a step");
+
+                // In second at 17 m/s, brakes on, clutch never pressed.
+                let mut car = layout_car(layout);
+                car.set_lever(Some(2));
+                car.set_speed(17.0);
+                for _ in 0..steps(6.0) {
+                    out = car.step(&Controls { brake: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
+                }
+                assert!(out.drivetrain.stalled, "{layout:?} dt {dt}: {:?}", out.drivetrain);
+                assert!(car.body_velocity().x.abs() < 0.05, "{layout:?} dt {dt}: creeping at {} m/s", car.body_velocity().x);
+                assert!(out.drivetrain.shaft_torque.abs() < 50.0, "{layout:?} dt {dt}: shaft {}", out.drivetrain.shaft_torque);
+            }
+        }
+    }
+
+    /// Front drive: the front half-shafts' torque reaches the column (each
+    /// wheel's about its own kingpin; the two cancel in a straight line with
+    /// an open diff), and its links carry the textbook anti-lift share of
+    /// the front's unloading on power: negative (pro-lift) for the FF1600's
+    /// side-view IC below the hub, positive with it raised above.
+    #[test]
+    fn front_drive_torque_acts_about_the_kingpins_and_anti_lifts_the_front() {
+        let accelerate = |layout: DriveLayout, sv_ic_height: Option<f64>| {
+            let mut car = layout_car(layout);
+            let mut def = car.definition().clone();
+            if let Some(h) = sv_ic_height {
+                def.params.front.sv_ic_height = h;
+                car = Car::new(def.clone());
+            }
+            let mut rest = CarOutput::default();
+            for _ in 0..2000 {
+                rest = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            let mut car = Car::new(def.clone());
+            let mut out = CarOutput::default();
+            for _ in 0..1500 {
+                out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            }
+            // The links' share of the front's change in load.
+            let pair = |o: &CarOutput, f: fn(&CornerOutput) -> f64| f(&o.corners[FL]) + f(&o.corners[FR]);
+            let dfz = pair(&out, |c| c.fz) - pair(&rest, |c| c.fz);
+            let ds = pair(&out, |c| c.suspension_force) - pair(&rest, |c| c.suspension_force);
+            let p = &def.params;
+            let radius = def.front_tire.loaded_radius(rest.corners[FL].fz);
+            let geometry = def.axle_geometry(true).anti_squat(radius, p.mass.cg_height, p.geometry.wheelbase);
+            (out, 1.0 - ds / dfz, geometry)
+        };
+        let (fwd, measured, geometry) = accelerate(DriveLayout::Front, None);
+        let torque = fwd.drivetrain.wheel_torques[FL];
+        assert!(torque > 100.0, "{:?}", fwd.drivetrain);
+        // Equal and opposite on the two sides: toe-in for positive
+        // wheel-centre offset; nothing net at the rim.
+        let [l, r] = [fwd.corners[FL].kingpin_moment, fwd.corners[FR].kingpin_moment];
+        assert!(l < -1.0 && (l + r).abs() < 1e-6 * l.abs(), "kingpin moments {l} {r}");
+        assert!(fwd.steering_torque.abs() < 1e-6 * l.abs(), "rim {}", fwd.steering_torque);
+        // Rear drive at the same time puts much less on the fronts.
+        let (rwd, ..) = accelerate(DriveLayout::Rear, None);
+        assert!(rwd.corners[FL].kingpin_moment.abs() < 0.2 * l.abs(), "{}", rwd.corners[FL].kingpin_moment);
+        // Anti-lift on power: links' share against the geometry (which
+        // leaves out the unsprung masses' inertia), as built and raised.
+        assert!(geometry < -0.3 && (measured - geometry).abs() < 0.1, "as built: {measured:.2} vs {geometry:.2}");
+        let (_, measured, geometry) = accelerate(DriveLayout::Front, Some(0.45));
+        assert!(geometry > 0.3 && (measured - geometry).abs() < 0.1, "raised IC: {measured:.2} vs {geometry:.2}");
     }
 
     #[test]

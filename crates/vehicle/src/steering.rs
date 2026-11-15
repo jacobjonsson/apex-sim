@@ -195,6 +195,15 @@ impl KingpinAxis {
         (delta, 1.0 / self.heading_rate(delta))
     }
 
+    /// Moment about the steering axis per N m of drive torque on the hub
+    /// [-]: the axis's component along the spin axis. A half-shaft's torque
+    /// is reacted in the differential, not in the upright, so on a driven
+    /// wheel it adds this to [`Self::moment`]: together the drive force
+    /// acts about the wheel-centre offset rather than the scrub radius.
+    pub fn drive_lever(&self, w: &SteeredWheel) -> f64 {
+        self.e.dot(w.spin)
+    }
+
     /// Moment about the steering axis [N m] (positive = turning the wheel
     /// left) from the tire's ground forces: `fx`, `fy` along the wheel's
     /// heading and across it, `fz` up, and aligning moment `mz` about the
@@ -245,6 +254,29 @@ impl ColumnParams {
 
 #[cfg(test)]
 mod tests {
+
+    /// A drive torque on the hub (tire force Fx = T / r at the ground, the
+    /// shaft's T reacted elsewhere) turns the wheel about its kingpin as the
+    /// same force at the wheel centre would: about the wheel-centre offset.
+    #[test]
+    fn drive_torque_acts_at_the_wheel_centre() {
+        let g = KingpinGeometry { caster: 7f64.to_radians(), kpi: 9f64.to_radians(), trail: 0.02, scrub: 0.025 };
+        for left in [true, false] {
+            let axis = KingpinAxis::new(&g, left, -1.5f64.to_radians(), 0.27);
+            for steer in [0.0, 0.2, -0.3] {
+                let (delta, _) = axis.solve(steer);
+                let w = axis.steer(delta);
+                let (fx, r) = (1200.0, axis.radius);
+                let centre = axis.p + rotate(axis.centre - axis.p, axis.e, delta);
+                let (s, c) = w.heading.sin_cos();
+                let at_centre = axis.e.dot((centre - axis.p).cross(Vec3::new(c, s, 0.0) * fx));
+                let total = axis.moment(&w, fx, 0.0, 0.0, 0.0) + fx * r * axis.drive_lever(&w);
+                assert!((total - at_centre).abs() < 1e-9, "left {left} steer {steer}: {total} vs {at_centre}");
+                // Positive wheel-centre offset: drive toes the wheel in.
+                assert!(if left { total < 0.0 } else { total > 0.0 }, "left {left}: {total}");
+            }
+        }
+    }
     use super::*;
 
     const R: f64 = 0.26;

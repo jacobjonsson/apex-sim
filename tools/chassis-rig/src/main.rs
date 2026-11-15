@@ -1,7 +1,17 @@
 //! Headless vehicle test scenarios, the standard handling tests run on a
 //! proving ground.
 //!
-//! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR]
+//! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR] [--layout rwd|fwd|awd]
+//!
+//! `--layout` drives the car file's car through other wheels, built in code
+//! (APE-209): `fwd` the fronts (its `[lsd]` on the front axle), `awd` all
+//! four through a clutch-pack centre differential, 40 % to the front
+//! (preload 50 N m, ramps 0.3 on power / 0.1 on the overrun), open axle
+//! differentials but the car's `[lsd]` at the rear, the front final drive
+//! matched to the tire sizes (`CarDefinition::matched_front_ratio`). Its
+//! CSVs go to
+//! `out/chassis-rig-fwd` (or `-awd`) unless OUT_DIR is given, and it has no
+//! validation table.
 //!
 //! Prints the suspension kinematics (roll centres, camber gain, anti
 //! geometry, wheel-hop frequencies; then per axle camber, roll centre,
@@ -30,6 +40,12 @@
 //! warm tires (as `Car::new`, what the validation uses) and with tires at
 //! 20 and 5 degC (a first lap), and a sustained skidpad that warms them up.
 //!
+//! Understeer gradient off and on power: the ramp steer again with the
+//! speed held by a PI throttle, freely and against a pull of 0.25 g at the
+//! CG (a 25 % grade's worth: the driven wheels carry 0.25 g of drive at a
+//! steady speed, with an acceleration's load transfer). All-wheel drive
+//! also prints how the centre differential splits the torque.
+//!
 //! Ends with the validation table (`apex_vehicle::validation`): each target,
 //! its band and basis (reg = class rules, pub = published, est = our
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
@@ -43,7 +59,7 @@ use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
-use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
+use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -55,10 +71,32 @@ const DEFAULT_OUT: &str = "out/chassis-rig";
 const PHYSICS_HZ: u32 = 1000;
 
 fn main() -> ExitCode {
+    let mut positional = Vec::new();
+    let mut layout = None;
     let mut args = std::env::args().skip(1);
-    let car_file = args.next().unwrap_or_else(|| DEFAULT_CAR.into());
-    let out_dir = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_OUT.into()));
-    match run(&car_file, &out_dir) {
+    while let Some(a) = args.next() {
+        if a == "--layout" {
+            layout = match args.next().as_deref() {
+                Some("rwd" | "rear") => Some(DriveLayout::Rear),
+                Some("fwd" | "front") => Some(DriveLayout::Front),
+                Some("awd" | "all") => Some(DriveLayout::All),
+                other => {
+                    eprintln!("chassis-rig: --layout takes rwd, fwd or awd, not {other:?}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        } else {
+            positional.push(a);
+        }
+    }
+    let mut positional = positional.into_iter();
+    let car_file = positional.next().unwrap_or_else(|| DEFAULT_CAR.into());
+    let default_out = match layout {
+        Some(l @ (DriveLayout::Front | DriveLayout::All)) => format!("{DEFAULT_OUT}-{}", if l == DriveLayout::Front { "fwd" } else { "awd" }),
+        _ => DEFAULT_OUT.into(),
+    };
+    let out_dir = PathBuf::from(positional.next().unwrap_or(default_out));
+    match run(&car_file, layout, &out_dir) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("chassis-rig: {e}");
@@ -67,10 +105,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let def = CarDefinition::load(Path::new("data"), car_file)?;
+/// The car driving `layout`'s wheels (see the module docs).
+fn with_layout(mut def: CarDefinition, layout: DriveLayout) -> CarDefinition {
+    let p = &mut def.params;
+    p.driveline.layout = layout;
+    p.front_lsd = None;
+    let front_ratio = def.matched_front_ratio();
+    let p = &mut def.params;
+    p.centre_diff = (layout == DriveLayout::All).then(|| CentreDiffParams {
+        preload: 50.0,
+        power_ramp: 0.3,
+        coast_ramp: 0.1,
+        front_ratio,
+        ..CentreDiffParams::open(0.4)
+    });
+    def
+}
+
+fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let mut def = CarDefinition::load(Path::new("data"), car_file)?;
+    let variant = layout.is_some_and(|l| l != def.params.layout());
+    if let Some(l) = layout {
+        def = with_layout(def, l);
+    }
     fs::create_dir_all(out_dir)?;
-    println!("car: {car_file}\n");
+    if variant {
+        println!("car: {car_file}, driving {} (--layout, built in code)\n", layout_name(def.params.layout()));
+    } else {
+        println!("car: {car_file}\n");
+    }
 
     kinematics(&def);
     save(&skidpad(Car::new(def.clone())), out_dir, "skidpad.csv")?;
@@ -82,9 +145,15 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
     save(&acceleration(Car::new(def.clone())), out_dir, "acceleration.csv")?;
     save(&driveline(&def), out_dir, "shunt.csv")?;
+    power_understeer(&def);
+    centre_split(&def);
     tire_temperatures(&def);
 
     println!("\nwrote CSVs to {}", out_dir.display());
+    if variant {
+        println!("\nvalidation: the targets are the FF1600's as built; none for a --layout variant");
+        return Ok(());
+    }
     if car_file != DEFAULT_CAR {
         println!("\nvalidation: the targets are the FF1600's ({DEFAULT_CAR}); none for {car_file}");
         return Ok(());
@@ -238,6 +307,26 @@ fn hold_speed(car: &Car, target: f64) -> (f64, f64) {
     ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0))
 }
 
+/// What the driven wheels are called in the printout.
+fn layout_name(layout: DriveLayout) -> &'static str {
+    match layout {
+        DriveLayout::Rear => "rear",
+        DriveLayout::Front => "front",
+        DriveLayout::All => "all-wheel",
+    }
+}
+
+/// The driven axles' left wheels (RL for rear drive): what the slip ratios
+/// are read from.
+fn driven_left(def: &CarDefinition) -> Vec<usize> {
+    def.params.layout().corners().iter().copied().filter(|&i| i % 2 == 0).collect()
+}
+
+/// Highest slip ratio among the driven axles' left wheels.
+fn driven_slip(def: &CarDefinition, out: &CarOutput) -> f64 {
+    driven_left(def).into_iter().map(|i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max)
+}
+
 fn col(rec: &Recorder, name: &str) -> Vec<f64> {
     rec.column(rec.channel_index(name).expect("channel exists")).collect()
 }
@@ -336,6 +425,89 @@ fn ramp_steer(mut car: Car) -> Recorder {
     rec
 }
 
+/// Understeer gradient [deg/g] from a ramp steer at 20 m/s (8 deg/s at the
+/// wheel), the speed held by a PI throttle against a pull of `pull_g` at
+/// the CG, opposite the motion. From the 0.1-0.4 g range, against the
+/// kinematic angle at the speed it is doing.
+fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
+    const SPEED: f64 = 20.0;
+    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let p = &def.params;
+    let weight = p.mass.mass * GRAVITY;
+    let mut integral = 0.0;
+    let mut pts = Vec::new();
+    for i in 0..(20.0 / dt) as usize {
+        let t = i as f64 * dt;
+        let v = car.body_velocity().x;
+        let err = SPEED - v;
+        integral = (integral + err * dt).clamp(0.0, 4.0);
+        let throttle = (0.5 * err + 0.5 * integral).clamp(0.0, 1.0);
+        let sw = (8.0 * (t - 3.0).max(0.0)).to_radians();
+        if let Some(back) = (-car.velocity).try_normalize() {
+            car.apply_external(back * (pull_g * weight), Vec3::ZERO);
+        }
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, ..Default::default() }, dt);
+        let ay = out.acceleration.y / GRAVITY;
+        if (0.1..0.4).contains(&ay) {
+            let kin = (p.geometry.wheelbase * ay * GRAVITY / (v * v)).to_degrees();
+            pts.push((ay, sw.to_degrees() / p.steering.ratio - kin));
+        }
+        if car.body_velocity().y.abs() > 5.0 || ay > 0.5 {
+            break;
+        }
+    }
+    if pts.len() < 3 {
+        return f64::NAN;
+    }
+    let ((a0, d0), (a1, d1)) = (pts[0], pts[pts.len() - 1]);
+    (d1 - d0) / (a1 - a0)
+}
+
+/// Understeer gradient off power (speed held) and on power (0.25 g of
+/// drive at a steady 20 m/s, against a pull at the CG).
+fn power_understeer(def: &CarDefinition) {
+    let (off, on) = (ramp_gradient(def, 0.0), ramp_gradient(def, 0.25));
+    println!("understeer gradient on power (ramp steer at 20 m/s, 0.1-0.4 g): {off:+.2} deg/g speed held, {on:+.2} deg/g driving 0.25 g (pulled at the CG)");
+}
+
+/// All-wheel drive: the share of the drive torque on the front axle and
+/// how often the centre's clutch holds, pulling away (full throttle, 2 s,
+/// no upshift) and cruising at 100 km/h.
+fn centre_split(def: &CarDefinition) {
+    let p = &def.params;
+    let Some(c) = &p.centre_diff else { return };
+    let measure = |car: &mut Car, seconds: f64, controls: &dyn Fn(&Car) -> Controls| {
+        let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+        let (mut torque, mut held, mut n) = ([0.0; 2], 0.0, 0.0);
+        for i in 0..(seconds / dt) as usize {
+            let out = car.step(&controls(car), dt);
+            if i as f64 * dt >= 0.5 * seconds {
+                torque = [torque[0] + out.drivetrain.axle_torques[0], torque[1] + out.drivetrain.axle_torques[1]];
+                held += f64::from(u8::from(out.drivetrain.centre_locked));
+                n += 1.0;
+            }
+        }
+        // The front's share at the centre (its torque less its own ratio).
+        let front = torque[0] / c.front_ratio;
+        (100.0 * front / (front + torque[1]), 100.0 * held / n)
+    };
+    let mut car = Car::new(def.clone());
+    let (launch, launch_held) = measure(&mut car, 2.0, &|_| Controls { throttle: 1.0, ..Default::default() });
+    let mut car = Car::new(def.clone());
+    car.set_speed(100.0 / 3.6);
+    let (cruise, cruise_held) = measure(&mut car, 3.0, &|car| {
+        let (throttle, brake) = hold_speed(car, 100.0 / 3.6);
+        Controls { throttle, brake, ..Default::default() }
+    });
+    println!(
+        "centre differential ({:.0}% front open, front ratio {:.4}): front share of the drive {launch:.1}% pulling away in first (held {launch_held:.0}% of steps), {cruise:.1}% cruising at 100 km/h (held {cruise_held:.0}%)",
+        c.front_share * 100.0,
+        c.front_ratio
+    );
+}
+
 fn braking(mut car: Car) -> Recorder {
     const SPEED: f64 = 30.0;
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
@@ -365,16 +537,20 @@ fn braking(mut car: Car) -> Recorder {
 
 fn acceleration(mut car: Car) -> Recorder {
     // Up a gear 300 rpm short of the limiter (6500 in the FF1600), once
-    // the rears hook up (a spinning wheel's rpm is not the car's speed).
+    // the driven wheels hook up (a spinning wheel's rpm is not the car's
+    // speed).
     let shift_rpm = car.definition().params.engine.rev_limit_rpm - 300.0;
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
+    let layout = car.definition().params.layout();
+    let driven = layout.corners();
+    let lead = if layout == DriveLayout::Front { FL } else { RL };
     let mut rec = Recorder::new(vec![
         Channel::new("time", "s"),
         Channel::new("speed", "km/h"),
         Channel::new("rpm", "rpm"),
         Channel::new("gear", "-"),
         Channel::new("long_accel", "g"),
-        Channel::new("slip_ratio_rl", "-"),
+        Channel::new(format!("slip_ratio_{}", ["fl", "fr", "rl", "rr"][lead]), "-"),
     ]);
     let mut marks: Vec<String> = Vec::new();
     let mut next_mark = [50.0, 100.0, 160.0].into_iter().peekable();
@@ -382,7 +558,7 @@ fn acceleration(mut car: Car) -> Recorder {
     let mut t = 0.0;
     while t < 40.0 {
         let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt);
-        let spin = out.corners[RL].wheel.slip_ratio.max(out.corners[RR].wheel.slip_ratio);
+        let spin = driven.iter().map(|&i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
         if out.drivetrain.rpm > shift_rpm && spin < 0.2 {
             car.shift_up();
         }
@@ -397,7 +573,7 @@ fn acceleration(mut car: Car) -> Recorder {
             marks.push(format!("0-{m:.0} km/h {t:.2} s"));
             next_mark.next();
         }
-        rec.record(&[t, kmh, out.drivetrain.rpm, out.drivetrain.gear as f64, out.acceleration.x / GRAVITY, out.corners[RL].wheel.slip_ratio]);
+        rec.record(&[t, kmh, out.drivetrain.rpm, out.drivetrain.gear as f64, out.acceleration.x / GRAVITY, out.corners[lead].wheel.slip_ratio]);
         t += dt;
     }
     println!("acceleration: {}; top speed after 40 s {:.0} km/h", marks.join(", "), car.body_velocity().x * 3.6);
@@ -433,15 +609,23 @@ fn kinematics(def: &CarDefinition) {
     ] {
         let g = def.axle_geometry(front);
         let hop = ((axle.wheel_rate + tire.structure.vertical_stiffness) / axle.unsprung_mass).sqrt() / std::f64::consts::TAU;
+        let driven = p.layout().drives(usize::from(!front));
         let anti = if front {
-            format!("anti-dive {:.0}%", 100.0 * g.anti_brake(bias, h, l))
-        } else {
+            let mut a = format!("anti-dive {:.0}%", 100.0 * g.anti_brake(bias, h, l));
+            if driven {
+                let radius = tire.loaded_radius(rest.corners[FL].fz);
+                a += &format!(", anti-lift on power {:.0}%", 100.0 * g.anti_squat(radius, h, l));
+            }
+            a
+        } else if driven {
             let radius = tire.loaded_radius(rest.corners[RL].fz);
             format!(
                 "anti-lift {:.0}%, anti-squat {:.0}%",
                 100.0 * g.anti_brake(1.0 - bias, h, l),
                 100.0 * g.anti_squat(radius, h, l)
             )
+        } else {
+            format!("anti-lift {:.0}%", 100.0 * g.anti_brake(1.0 - bias, h, l))
         };
         println!(
             "  {} roll centre {:.0} mm, camber gain {:+.2} deg/10 mm, bump steer {:+.2} deg/10 mm, {anti}; wheel hop {hop:.1} Hz",
@@ -766,14 +950,30 @@ fn anti_pitch(def: &CarDefinition) {
     for _ in 0..1500 {
         out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
     }
-    let radius = def.rear_tire.loaded_radius(rest.corners[RL].fz);
-    println!(
-        "accelerating {:.2} g: anti-squat {:.0}% (geometry {:.0}%); travel rear {:+.1} mm",
-        out.acceleration.x / GRAVITY,
-        100.0 * share(&out, RL, RR),
-        100.0 * rear.anti_squat(radius, h, l),
-        out.corners[RL].travel * 1e3
-    );
+    // Each driven axle's links carry its share of the drive's transfer
+    // (the geometry figure is for an axle taking all the drive).
+    let [tf, tr] = out.drivetrain.axle_torques;
+    let mut parts = Vec::new();
+    let mut travel = Vec::new();
+    if p.layout().drives(1) {
+        let radius = def.rear_tire.loaded_radius(rest.corners[RL].fz);
+        parts.push(format!(
+            "anti-squat {:.0}% (geometry {:.0}%)",
+            100.0 * share(&out, RL, RR),
+            100.0 * rear.anti_squat(radius, h, l) * (tr / (tf + tr))
+        ));
+        travel.push(format!("rear {:+.1} mm", out.corners[RL].travel * 1e3));
+    }
+    if p.layout().drives(0) {
+        let radius = def.front_tire.loaded_radius(rest.corners[FL].fz);
+        parts.push(format!(
+            "anti-lift on power {:.0}% (geometry {:.0}%)",
+            100.0 * share(&out, FL, FR),
+            100.0 * front.anti_squat(radius, h, l) * (tf / (tf + tr))
+        ));
+        travel.push(format!("front {:+.1} mm", out.corners[FL].travel * 1e3));
+    }
+    println!("accelerating {:.2} g: {}; travel {}", out.acceleration.x / GRAVITY, parts.join(", "), travel.join(", "));
     println!("  (geometry: the textbook figure, which leaves out the unsprung masses' own inertia)\n");
 }
 
@@ -819,8 +1019,23 @@ fn driveline(def: &CarDefinition) -> Recorder {
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let p = def.params.drivetrain();
     let d = &p.driveline;
+    let diffs = match (p.layout(), &p.centre_diff) {
+        (DriveLayout::All, Some(c)) => format!(
+            "all-wheel drive: centre {:.0}% front (front ratio {:.4}){}{}{}, front {}, rear {}",
+            c.front_share * 100.0,
+            c.front_ratio,
+            if c.locked { ", locked" } else { "" },
+            if c.preload > 0.0 || c.power_ramp > 0.0 { format!(", clutch {:.0} N m + {:.2}/{:.2} |Tin|", c.preload, c.power_ramp, c.coast_ramp) } else { String::new() },
+            if c.viscous > 0.0 { format!(", viscous {:.0} N m s/rad", c.viscous) } else { String::new() },
+            if p.front_lsd.is_some() { "LSD" } else { "open" },
+            if p.lsd.is_some() { "LSD" } else { "open" },
+        ),
+        (DriveLayout::Front, _) => format!("front drive, {}", if p.lsd.is_some() { "LSD" } else { "open diff" }),
+        _ => (if p.lsd.is_some() { "LSD" } else { "open diff" }).to_string(),
+    };
     println!("
-driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 100.0, if p.lsd.is_some() { ", LSD" } else { ", open diff" });
+driveline: k {:.0} N m/rad, efficiency {:.0}%, {diffs}", d.stiffness, d.efficiency * 100.0);
+    let driven = layout_name(p.layout());
     let mut rec = Recorder::new(vec![
         Channel::new("time", "s"),
         Channel::new("shaft_torque", "N m"),
@@ -834,7 +1049,8 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         if car.drivetrain().gear() == gear {
             return ff;
         }
-        let r = def.rear_tire.loaded_radius(def.static_load(false));
+        let front = p.layout() == DriveLayout::Front;
+        let r = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
         4000.0 * std::f64::consts::TAU / 60.0 / p.overall_ratio(gear) * r
     };
     for (gear, ff) in [(2, 17.0), (3, 24.0)] {
@@ -876,7 +1092,7 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         }
         let out = car.step(&Controls { throttle, clutch: Some(pedal), ..Default::default() }, dt);
         if released.is_some() {
-            peak_kappa = peak_kappa.max(out.corners[RL].wheel.slip_ratio);
+            peak_kappa = peak_kappa.max(driven_slip(def, &out));
             min_rpm = min_rpm.min(out.drivetrain.rpm);
         }
         if car.body_velocity().x >= 50.0 / 3.6 {
@@ -885,7 +1101,7 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         t += dt;
     }
     println!(
-        "  clutch-pedal start at 4000 rpm: 0-50 km/h {}, rpm dips to {min_rpm:.0}, peak rear slip ratio {peak_kappa:.2}",
+        "  clutch-pedal start at 4000 rpm: 0-50 km/h {}, rpm dips to {min_rpm:.0}, peak {driven} slip ratio {peak_kappa:.2}",
         t50.map_or("not reached".into(), |t| format!("{t:.2} s")),
     );
 
@@ -901,14 +1117,14 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         let throttle = if dumped { 1.0 } else { (0.002 * (6500.0 - rpm)).clamp(0.0, 1.0) };
         let out = car.step(&Controls { throttle, clutch: Some(if dumped { 0.0 } else { 1.0 }), ..Default::default() }, dt);
         if dumped {
-            peak_kappa = peak_kappa.max(out.corners[RL].wheel.slip_ratio);
+            peak_kappa = peak_kappa.max(driven_slip(def, &out));
         }
         t += dt;
         if (t - 2.0).abs() < dt / 2.0 {
             kmh_1s = car.body_velocity().x * 3.6;
         }
     }
-    println!("  clutch dump at 6500 rpm: peak rear slip ratio {peak_kappa:.1}, {kmh_1s:.0} km/h after 1 s");
+    println!("  clutch dump at 6500 rpm: peak {driven} slip ratio {peak_kappa:.1}, {kmh_1s:.0} km/h after 1 s");
 
     // Reverse: from rest, sequential down twice (1 -> N -> R), part throttle.
     let mut car = Car::new(def.clone());
@@ -941,17 +1157,20 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
     rec
 }
 
-/// Peak |shaft torque| [N m] and the most extreme rear slip ratio over
-/// `seconds` of steps from `step`.
+/// Peak |shaft torque| [N m] and the most extreme slip ratio of the driven
+/// axles' left wheels over `seconds` of steps from `step`.
 fn shock(car: &mut Car, seconds: f64, dt: f64, mut step: impl FnMut(&mut Car, f64) -> CarOutput) -> (f64, f64) {
     let (mut peak, mut kappa): (f64, f64) = (0.0, 0.0);
     let mut t = 0.0;
+    let left = driven_left(car.definition());
     while t < seconds {
         let out = step(car, t);
         peak = peak.max(out.drivetrain.shaft_torque.abs());
-        let k = out.corners[RL].wheel.slip_ratio;
-        if k.abs() > kappa.abs() {
-            kappa = k;
+        for &i in &left {
+            let k = out.corners[i].wheel.slip_ratio;
+            if k.abs() > kappa.abs() {
+                kappa = k;
+            }
         }
         t += dt;
     }
@@ -960,6 +1179,7 @@ fn shock(car: &mut Car, seconds: f64, dt: f64, mut step: impl FnMut(&mut Car, f6
 
 /// Gear changes through the dogs (input-shaft inertia) and a stall restart.
 fn shifts_and_restart(def: &CarDefinition, dt: f64) {
+    let driven = layout_name(def.params.layout());
     // Sequential upshifts at full throttle from a standing start at 6300 rpm
     // (the robot's shift point), auto clutch: shaft torque just before vs
     // the 0.3 s after.
@@ -972,7 +1192,7 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         car.shift_up();
         let (peak, kappa) = shock(&mut car, 0.3, dt, |c, _| c.step(&Controls { throttle: 1.0, ..Default::default() }, dt));
         println!(
-            "  upshift {gear}->{} at 6300 rpm, full throttle: shaft torque {before:.0} N m before, peak {peak:.0} N m after, rear slip ratio {kappa:+.3}",
+            "  upshift {gear}->{} at 6300 rpm, full throttle: shaft torque {before:.0} N m before, peak {peak:.0} N m after, {driven} slip ratio {kappa:+.3}",
             gear + 1
         );
     }
@@ -998,7 +1218,7 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         c.step(&Controls { clutch: Some(pedal), ..Default::default() }, dt)
     });
     println!(
-        "  H-pattern 3->2 at 90 km/h ({rpm:.0} rpm), clutch floored, no blip: shaft torque {steady:.0} N m before, peak {dogs:.0} N m as the dogs go in, {peak:.0} N m as the clutch takes up, rear slip ratio {kappa:+.3}"
+        "  H-pattern 3->2 at 90 km/h ({rpm:.0} rpm), clutch floored, no blip: shaft torque {steady:.0} N m before, peak {dogs:.0} N m as the dogs go in, {peak:.0} N m as the clutch takes up, {driven} slip ratio {kappa:+.3}"
     );
 
     // Stall at rest in first (pedal let straight out), then the clutch

@@ -15,8 +15,9 @@
 //!   the car at `sv_ic_height`. In bump the upright pitches about it and the
 //!   contact patch moves fore-aft. That gives anti-dive (front) and anti-lift
 //!   (rear) from brake forces reacted on the upright (outboard brakes), and
-//!   anti-squat from drive torque arriving through the half-shafts (a
-//!   chassis-mounted differential).
+//!   anti-squat (rear) and anti-lift on power (front) from drive torque
+//!   arriving through a driven axle's half-shafts (a chassis-mounted
+//!   differential).
 //! - **Bump steer:** a constant toe change per metre of travel.
 //!
 //! # Non-linear: the linkage
@@ -204,9 +205,13 @@ impl AxleGeometry {
         self.sv_ic_height / self.sv_swing_arm_length * wheelbase / cg_height * brake_share
     }
 
-    /// Anti-squat fraction for a rear axle driven through half-shafts from a
+    /// Anti-squat fraction for an axle driven through half-shafts from a
     /// chassis-mounted differential (the drive force acts at the wheel
-    /// centre, `wheel_radius` above the ground), carrying all the drive.
+    /// centre, `wheel_radius` above the ground), carrying all the drive:
+    /// the share of the drive's load transfer its links carry. At the rear
+    /// it holds the rear up (anti-squat); at the front, with the side-view
+    /// IC behind the wheel, it pulls the front down (anti-lift on power).
+    /// With all-wheel drive scale it by the axle's share of the drive.
     pub fn anti_squat(&self, wheel_radius: f64, cg_height: f64, wheelbase: f64) -> f64 {
         (self.sv_ic_height - wheel_radius) / self.sv_swing_arm_length * wheelbase / cg_height
     }

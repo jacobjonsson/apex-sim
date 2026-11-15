@@ -131,6 +131,25 @@ reference robot plans for in that car (default 1.1); `--ai-level` and the
 menu's AI level are shares of it, and the robot's speed plan counts the
 downforce (at the design ride height).
 
+A car drives its rear wheels unless `[driveline]` says `layout = "front"`
+or `layout = "all"` (`crates/vehicle/src/drivetrain.rs`). `[lsd]` is the
+driven axle's limited-slip differential (with all-wheel drive the rear's;
+the front's is `[front_lsd]`), and all-wheel drive needs a centre
+differential or coupling:
+
+```toml
+[centre_diff]
+front_share = 0.4    # open split to the front (0 = rear, front on demand)
+preload = 50.0       # clutch pack across the two axles [N m], optional
+power_ramp = 0.3     # plus this share of the input torque (coast_ramp off power)
+viscous = 0.0        # viscous coupling [N m s/rad], optional
+front_ratio = 0.957  # front final drive / rear's: matches smaller front tires
+# locked = true      # a solid centre; front_stiffness / front_damping: front shafts
+```
+
+`chassis-rig FILE --layout fwd` (or `awd`) runs a car's tests driving
+other wheels, built in code; `Car::driven_wheels` tells callers which.
+
 - `apex_park` (the default): an original 1.9 km club circuit.
 - `brands_hatch_indy`: the Brands Hatch Indy circuit, built by
   `track-import` from public data: Environment Agency 1 m LiDAR terrain

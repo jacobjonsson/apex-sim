@@ -1,6 +1,8 @@
 //! Engine with starter motor, clutch, gearbox (sequential or H-pattern, with
 //! reverse) with its own input-shaft inertia, compliant driveline with
-//! losses, and an open or limited-slip differential on two half-shafts.
+//! losses, and an open or limited-slip differential on two half-shafts per
+//! driven axle: rear-, front- or all-wheel drive, the last through a centre
+//! differential or coupling.
 //!
 //! # Layout and state
 //!
@@ -18,6 +20,36 @@
 //! shaft torque `Ts = k theta + c (wg - wm)` into the differential (`k`, `c`
 //! are both shafts together, as before the split). The gear node is the
 //! gearbox output, crown wheel, differential and the shafts' own inertia.
+//!
+//! # Drive layouts
+//!
+//! `driveline.layout` ([`DriveLayout`]) picks the driven axle: the rear (the
+//! default) or the front, each as above with `[driveline]`'s shafts and
+//! `[lsd]`; or both (all-wheel drive):
+//!
+//! ```text
+//!   gear node (Ig) -- centre differential, front share s, locking clutch
+//!       and/or viscous coupling across its outputs
+//!       -- front output (kf, cf) -- front differential ([front_lsd]) -- FL, FR
+//!       -- rear output  (k, c)   -- rear differential ([lsd])        -- RL, RR
+//! ```
+//!
+//! The centre differential ([`CentreDiffParams`]) is massless, like the side
+//! gears: open, it puts `s Tin` on the front output and `(1 - s) Tin` on the
+//! rear, with its carrier at `wg = s uf + (1 - s) ur` (power balance), where
+//! `uf`, `ur` are its output speeds; each output drives its axle's
+//! differential through that axle's spring-damper (propshaft and both
+//! half-shafts lumped, as `k` above), so the two outputs wind up
+//! independently. A clutch pack (`preload + ramp |Tin|`) and/or a viscous
+//! coupling (`viscous (ur - uf)`) across the outputs move a torque `X` to
+//! the slower axle: front `s Tin + X`, rear `(1 - s) Tin - X`. `s = 0` with
+//! a coupling is a rear-driven car whose front axle joins in only through
+//! it (a Haldex-type on-demand coupling); `locked` is a solid centre. The
+//! front axle's final drive can differ from the rear's by `front_ratio`
+//! (front / rear), so that axles on different tire sizes turn together:
+//! its speeds, torques and inertias are referred through it to the rear's
+//! carrier for the solve (`u = front_ratio * u_front`), its own
+//! differential and shafts work in its own frame.
 //!
 //! # Solving a step
 //!
@@ -43,6 +75,19 @@
 //!    transfer that holds them, through the shafts' springs, clamped to the
 //!    locking capacity `preload + ramp |Ts|`) and the shafts wind up against
 //!    each other when the wheels turn at different speeds.
+//!
+//! All-wheel drive adds the centre differential between steps 1 and 3. Each
+//! axle's end-of-step output speed is linear in its torque (`u = alpha +
+//! beta T`, from its wheels' inertia and its spring), so the centre's
+//! input torque `Tin` is again `A + B Gf Tc` for a given state of its
+//! locking clutch: held (the outputs turning together, `X` whatever that
+//! takes) or slipping (`X` at the clutch's capacity, plus the viscous
+//! coupling's share, implicit in the speed difference). The step first
+//! solves it held; if the transfer that takes exceeds the capacity
+//! (evaluated at that `Tin`) it solves again slipping, with `X` at the
+//! capacity towards the slower axle. Massless outputs have no speed to
+//! overshoot, so the choice is exact each step: no chatter. Each axle's
+//! differential then splits its own torque as in step 3.
 //!
 //! Road loads and brakes are the wheels' own business: the solve uses the
 //! road load torques from this step's contact, and the brake clamp acts when
@@ -106,8 +151,10 @@
 //!
 //! Known simplifications: no compression pulses while cranking; the input
 //! shaft's inertia in gear is reflected without the mesh losses; the two
-//! half-shafts are equal (no unequal-length shafts), and the side gears and
-//! spider gears have no inertia.
+//! half-shafts are equal (no unequal-length shafts, so no torque steer from
+//! unequal shaft angles), and the side gears, spider gears and the centre
+//! differential have no inertia; the two wheels on an axle have equal
+//! inertia.
 
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -174,6 +221,10 @@ pub struct ClutchParams {
     pub pedal_travel: [f64; 2],
 }
 
+fn one() -> f64 {
+    1.0
+}
+
 fn default_pedal_travel() -> [f64; 2] {
     [0.3, 0.7]
 }
@@ -199,18 +250,70 @@ pub struct GearboxParams {
     pub input_drag: [f64; 2],
 }
 
+/// Which axles the gearbox drives (`driveline.layout` in a car file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveLayout {
+    /// Rear-wheel drive (the default).
+    #[default]
+    Rear,
+    /// Front-wheel drive: the steered wheels.
+    Front,
+    /// All-wheel drive through a centre differential or coupling
+    /// (`[centre_diff]`, [`CentreDiffParams`]).
+    All,
+}
+
+impl DriveLayout {
+    /// Whether each corner is driven, [FL, FR, RL, RR] (`crate::car::FL`..).
+    pub fn driven(self) -> [bool; 4] {
+        [0, 1, 2, 3].map(|i| self.drives(i / 2))
+    }
+
+    /// The driven corners, in [FL, FR, RL, RR] order.
+    pub fn corners(self) -> &'static [usize] {
+        match self {
+            Self::Rear => &[2, 3],
+            Self::Front => &[0, 1],
+            Self::All => &[0, 1, 2, 3],
+        }
+    }
+
+    /// Whether `axle` (0 front, 1 rear) is driven.
+    pub fn drives(self, axle: usize) -> bool {
+        match self {
+            Self::Rear => axle == 1,
+            Self::Front => axle == 0,
+            Self::All => true,
+        }
+    }
+
+    /// As in a car file: "rear", "front" or "all".
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rear => "rear",
+            Self::Front => "front",
+            Self::All => "all",
+        }
+    }
+}
+
 /// Gearbox output to the wheels, referred to the differential carrier.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrivelineParams {
-    /// Gearbox output, crown wheel, differential and shafts [kg m^2].
+    /// Driven axle(s); absent = rear.
+    #[serde(default)]
+    pub layout: DriveLayout,
+    /// Gearbox output, crown wheel, differential(s) and shafts [kg m^2].
     pub inertia: f64,
-    /// Torsional stiffness of the two half-shafts together, with their
-    /// joints and the gearbox shafts' compliance [N m/rad]; each shaft has
-    /// half.
+    /// Torsional stiffness of the driven axle's two half-shafts together,
+    /// with their joints and the gearbox shafts' compliance [N m/rad]; each
+    /// shaft has half. All-wheel drive: the rear axle's, propshaft included
+    /// (the front's is in `[centre_diff]`).
     pub stiffness: f64,
-    /// Torsional damping of the two half-shafts together [N m s/rad]; each
-    /// shaft has half.
+    /// Torsional damping of the same two half-shafts together [N m s/rad];
+    /// each shaft has half.
     pub damping: f64,
     /// Gearbox + final drive mesh efficiency [-], either power direction.
     pub efficiency: f64,
@@ -228,14 +331,103 @@ pub struct LsdParams {
     pub coast_ramp: f64,
 }
 
+/// All-wheel drive's centre differential (`[centre_diff]`): open with a
+/// torque split, a clutch-pack lock across its outputs (as `[lsd]`, its
+/// ramps on the input torque), a viscous coupling, or locked solid; any
+/// combination. See the module docs.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CentreDiffParams {
+    /// Share of the input torque the open differential sends to the front
+    /// axle [-]: 0.5 even, 0.3-0.4 rear-biased; 0 drives only the rear
+    /// unless the coupling moves torque forward (on-demand AWD).
+    pub front_share: f64,
+    /// Clutch-pack locking capacity `preload + ramp * |input torque|`
+    /// [N m, -], ramps on power and on the overrun; absent = 0.
+    #[serde(default)]
+    pub preload: f64,
+    #[serde(default)]
+    pub power_ramp: f64,
+    #[serde(default)]
+    pub coast_ramp: f64,
+    /// Viscous coupling across the outputs: torque per rad/s of speed
+    /// difference between the axles [N m s/rad]; absent = none.
+    #[serde(default)]
+    pub viscous: f64,
+    /// A solid centre: both axles always turn together.
+    #[serde(default)]
+    pub locked: bool,
+    /// The front axle's final drive over the rear's [-]: its overall ratio
+    /// is this times the rear's. Below 1 for smaller front tires, so that
+    /// both axles turn the centre's outputs together at the same road
+    /// speed (front loaded rolling radius over the rear's); absent = 1.
+    #[serde(default = "one")]
+    pub front_ratio: f64,
+    /// Torsional stiffness and damping from the centre differential to the
+    /// front wheels: propshaft and both front half-shafts together
+    /// [N m/rad, N m s/rad]; absent = as `[driveline]`'s.
+    #[serde(default)]
+    pub front_stiffness: Option<f64>,
+    #[serde(default)]
+    pub front_damping: Option<f64>,
+}
+
+impl CentreDiffParams {
+    /// An open centre differential sending `front_share` of the torque to
+    /// the front, its front shafts as `[driveline]`'s.
+    pub fn open(front_share: f64) -> Self {
+        Self {
+            front_share,
+            preload: 0.0,
+            power_ramp: 0.0,
+            coast_ramp: 0.0,
+            viscous: 0.0,
+            locked: false,
+            front_ratio: 1.0,
+            front_stiffness: None,
+            front_damping: None,
+        }
+    }
+
+    /// Whether a clutch (or a solid centre) can hold the outputs together.
+    fn has_clutch(&self) -> bool {
+        self.locked || self.preload > 0.0 || self.power_ramp > 0.0 || self.coast_ramp > 0.0
+    }
+
+    /// Locking capacity at input torque `tin` [N m].
+    fn capacity(&self, tin: f64) -> f64 {
+        if self.locked {
+            return f64::INFINITY;
+        }
+        let ramp = if tin >= 0.0 { self.power_ramp } else { self.coast_ramp };
+        self.preload + ramp * tin.abs()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct DrivetrainParams {
     pub engine: EngineParams,
     pub clutch: ClutchParams,
     pub gearbox: GearboxParams,
     pub driveline: DrivelineParams,
-    /// None = open differential.
+    /// The rear axle's differential (front-wheel drive: the front's, the
+    /// only driven one); None = open.
     pub lsd: Option<LsdParams>,
+    /// All-wheel drive: the front axle's differential; None = open.
+    #[serde(default)]
+    pub front_lsd: Option<LsdParams>,
+    /// All-wheel drive: the centre differential (required there).
+    #[serde(default)]
+    pub centre_diff: Option<CentreDiffParams>,
+}
+
+/// One driven axle's half-shafts and differential.
+#[derive(Debug, Clone, Copy)]
+struct AxleDrive<'a> {
+    /// Both half-shafts together [N m/rad, N m s/rad].
+    stiffness: f64,
+    damping: f64,
+    lsd: Option<&'a LsdParams>,
 }
 
 impl DrivetrainParams {
@@ -245,7 +437,19 @@ impl DrivetrainParams {
         let d = &self.driveline;
         let c = &self.clutch;
         let curve_ok = e.torque_curve.len() >= 2 && e.torque_curve.windows(2).all(|w| w[1][0] > w[0][0]);
-        let lsd_ok = self.lsd.as_ref().is_none_or(|l| l.preload >= 0.0 && l.power_ramp >= 0.0 && l.coast_ramp >= 0.0);
+        let lsd_valid = |l: &Option<LsdParams>| l.as_ref().is_none_or(|l| l.preload >= 0.0 && l.power_ramp >= 0.0 && l.coast_ramp >= 0.0);
+        let lsd_ok = lsd_valid(&self.lsd) && lsd_valid(&self.front_lsd);
+        let awd = d.layout == DriveLayout::All;
+        let centre_ok = self.centre_diff.as_ref().is_none_or(|c| {
+            (0.0..=1.0).contains(&c.front_share)
+                && c.preload >= 0.0
+                && c.power_ramp >= 0.0
+                && c.coast_ramp >= 0.0
+                && c.viscous >= 0.0
+                && c.front_ratio > 0.0
+                && c.front_stiffness.is_none_or(|k| k > 0.0)
+                && c.front_damping.is_none_or(|c| c >= 0.0)
+        });
         let checks = [
             (e.inertia > 0.0, "engine.inertia must be > 0"),
             (e.idle_rpm > 0.0 && e.rev_limit_rpm > e.idle_rpm, "engine rpm range invalid"),
@@ -271,6 +475,16 @@ impl DrivetrainParams {
             (d.efficiency > 0.0 && d.efficiency <= 1.0, "driveline.efficiency must be in (0, 1]"),
             (d.drag[0] >= 0.0 && d.drag[1] >= 0.0, "driveline.drag must be >= 0"),
             (lsd_ok, "lsd preload and ramps must be >= 0"),
+            (!awd || self.centre_diff.is_some(), "driveline.layout = \"all\" needs a [centre_diff]"),
+            (awd || self.centre_diff.is_none(), "[centre_diff] is only for driveline.layout = \"all\""),
+            (
+                awd || self.front_lsd.is_none(),
+                "[front_lsd] is only for driveline.layout = \"all\" ([lsd] is the driven axle's)",
+            ),
+            (
+                centre_ok,
+                "centre_diff: front_share must be in [0, 1], preload, ramps and viscous >= 0, front_ratio and front_stiffness > 0, front_damping >= 0",
+            ),
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, msg)) => Err((*msg).to_owned()),
@@ -297,6 +511,27 @@ impl DrivetrainParams {
     fn friction_torque(&self, rpm: f64) -> f64 {
         let [a, b] = self.engine.friction;
         a + b * rpm.max(0.0)
+    }
+
+    /// Driven axle(s).
+    pub fn layout(&self) -> DriveLayout {
+        self.driveline.layout
+    }
+
+    /// The half-shafts and differential of `axle` (0 front, 1 rear) when it
+    /// is driven: `[driveline]` and `[lsd]` for the driven axle (all-wheel
+    /// drive: the rear), `[centre_diff]`'s front shafts and `[front_lsd]`
+    /// for all-wheel drive's front.
+    fn axle(&self, axle: usize) -> AxleDrive<'_> {
+        let d = &self.driveline;
+        match (d.layout, &self.centre_diff) {
+            (DriveLayout::All, Some(c)) if axle == 0 => AxleDrive {
+                stiffness: c.front_stiffness.unwrap_or(d.stiffness),
+                damping: c.front_damping.unwrap_or(d.damping),
+                lsd: self.front_lsd.as_ref(),
+            },
+            _ => AxleDrive { stiffness: d.stiffness, damping: d.damping, lsd: self.lsd.as_ref() },
+        }
     }
 
     /// Number of forward gears.
@@ -341,13 +576,26 @@ pub struct DrivetrainOutput {
     /// this step [N m s at the carrier]: positive when the input shaft was
     /// faster than the new gear wanted. 0 on other steps.
     pub dog_impulse: f64,
-    /// Driveline (shaft) torque into the differential [N m at the carrier].
+    /// Driveline (shaft) torque into the differential [N m at the carrier];
+    /// all-wheel drive: into the centre differential.
     pub shaft_torque: f64,
-    /// Drive torque to the left and right driven wheels [N m]: each
-    /// half-shaft's torque.
-    pub wheel_torques: [f64; 2],
-    /// Torque the limited-slip differential moves from right to left [N m].
-    pub lsd_torque: f64,
+    /// Torque into the front and rear axles' differentials [N m]; 0 for an
+    /// axle that is not driven. All-wheel drive with a `front_ratio`: the
+    /// front's is `front_ratio` times its share at the centre.
+    pub axle_torques: [f64; 2],
+    /// Drive torque to each wheel [FL, FR, RL, RR] [N m]: each half-shaft's
+    /// torque, 0 for the wheels that are not driven.
+    pub wheel_torques: [f64; 4],
+    /// Torque each axle's limited-slip differential moves from right to
+    /// left [N m], front and rear.
+    pub lsd_torque: [f64; 2],
+    /// All-wheel drive: torque the centre differential's clutch and
+    /// coupling move from the rear axle to the front [N m] (on top of the
+    /// open split).
+    pub centre_torque: f64,
+    /// All-wheel drive: the centre's clutch held both axles together this
+    /// step (always, locked solid).
+    pub centre_locked: bool,
     /// Power lost in the gearbox (mesh and drag) [W].
     pub loss_power: f64,
     /// True while the rev limiter is cutting.
@@ -381,6 +629,23 @@ enum EngineState {
     Stalled,
 }
 
+/// One driven axle's shafts and differential.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct AxleState {
+    /// Common-mode half-shaft twist at the carrier, (left + right) / 2 [rad].
+    twist: f64,
+    /// Differential-mode half-shaft twist, (left - right) / 2 [rad].
+    twist_diff: f64,
+    /// Limited-slip transfer last step and whether it held the side gears
+    /// together, for the differential-mode twist.
+    lsd_torque: f64,
+    lsd_locked: bool,
+    /// Speed of what drives this axle's shafts at the end of the step
+    /// [rad/s, at the carrier]: the gear node, or with all-wheel drive the
+    /// centre differential's output; for the common-mode twist.
+    input_omega: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Drivetrain {
     params: DrivetrainParams,
@@ -390,14 +655,8 @@ pub struct Drivetrain {
     input_omega: f64,
     /// Gear node (gearbox output) speed, referred to the carrier [rad/s].
     gear_node_omega: f64,
-    /// Common-mode half-shaft twist at the carrier, (left + right) / 2 [rad].
-    twist: f64,
-    /// Differential-mode half-shaft twist, (left - right) / 2 [rad].
-    twist_diff: f64,
-    /// Limited-slip transfer last step and whether it held the side gears
-    /// together, for the differential-mode twist.
-    lsd_torque: f64,
-    lsd_locked: bool,
+    /// Front and rear axle; only the driven ones move.
+    axles: [AxleState; 2],
     /// Engaged gear: -1 reverse, 0 neutral.
     gear: i32,
     shift: Option<Shift>,
@@ -424,10 +683,7 @@ impl Drivetrain {
             omega,
             input_omega: 0.0,
             gear_node_omega: 0.0,
-            twist: 0.0,
-            twist_diff: 0.0,
-            lsd_torque: 0.0,
-            lsd_locked: false,
+            axles: [AxleState::default(); 2],
             gear: 1,
             shift: None,
             since_engage: f64::INFINITY,
@@ -456,15 +712,19 @@ impl Drivetrain {
         self.input_omega / RPM_TO_RAD_S
     }
 
-    /// Common-mode driveline twist at the carrier [rad]: the mean of the two
-    /// half-shafts'.
-    pub fn twist(&self) -> f64 {
-        self.twist
+    /// Common-mode twist of `axle`'s shafts at the carrier (0 front, 1
+    /// rear) [rad]: the mean of its two half-shafts'; 0 when not driven.
+    pub fn twist(&self, axle: usize) -> f64 {
+        self.axles[axle].twist
     }
 
-    /// Twist of the left and right half-shafts [rad].
-    pub fn twists(&self) -> [f64; 2] {
-        [self.twist + self.twist_diff, self.twist - self.twist_diff]
+    /// Twist of each half-shaft [FL, FR, RL, RR] [rad]; 0 for the wheels
+    /// that are not driven.
+    pub fn twists(&self) -> [f64; 4] {
+        std::array::from_fn(|i| {
+            let a = &self.axles[i / 2];
+            if i % 2 == 0 { a.twist + a.twist_diff } else { a.twist - a.twist_diff }
+        })
     }
 
     /// The engine is dead (see [`DrivetrainOutput::stalled`]).
@@ -503,10 +763,7 @@ impl Drivetrain {
         self.since_engage = f64::INFINITY;
         self.gear_node_omega = carrier_omega;
         self.input_omega = carrier_omega * self.params.overall_ratio(gear);
-        self.twist = 0.0;
-        self.twist_diff = 0.0;
-        self.lsd_torque = 0.0;
-        self.lsd_locked = false;
+        self.axles = [AxleState::default(); 2];
         self.last_clutch_torque = 0.0;
         self.engine = EngineState::Running;
         if self.lever.is_some() {
@@ -590,18 +847,20 @@ impl Drivetrain {
         impulse
     }
 
-    /// Advance one step. `wheel_omegas` and `load_torques` are the two driven
-    /// wheels' (left, right) spin rates and road load torques (from
-    /// [`crate::Wheel::load_torque`]); `wheel_inertia` is one wheel's. Returns
-    /// the drive torque to apply to each wheel this step. Call
-    /// [`Self::integrate_twist`] once the wheels have integrated.
+    /// Advance one step. `wheel_omegas`, `load_torques` and
+    /// `wheel_inertias` are each wheel's [FL, FR, RL, RR] spin rate, road
+    /// load torque (from [`crate::Wheel::load_torque`]) and spin inertia;
+    /// only the driven wheels' are read (the two on an axle taken as equal
+    /// in inertia, the left one's). Returns the drive torque to apply to each
+    /// wheel this step. Call [`Self::integrate_twist`] once the wheels have
+    /// integrated.
     pub fn step(
         &mut self,
         throttle: f64,
         clutch_pedal: Option<f64>,
-        wheel_omegas: [f64; 2],
-        load_torques: [f64; 2],
-        wheel_inertia: f64,
+        wheel_omegas: [f64; 4],
+        load_torques: [f64; 4],
+        wheel_inertias: [f64; 4],
         dt: f64,
     ) -> DrivetrainOutput {
         apex_core::profile_scope!("drivetrain step");
@@ -686,22 +945,140 @@ impl Drivetrain {
         };
         let crank_torque = engine_torque + starter_torque;
 
-        // Driveline, implicit in the spring: with the gearbox torque at the
-        // gear node Tg, the end-of-step shaft torque is Ts = a + b Tg. In
-        // gear the input shaft rides on the gear node.
+        // Driveline, implicit in the springs: with the gearbox torque at the
+        // gear node Tg, the end-of-step torque into the differential(s) is
+        // Ts = a + b Tg. In gear the input shaft rides on the gear node.
         let d = &p.driveline;
         let ie = p.engine.inertia;
         let ii = p.gearbox.input_inertia;
         let ig = if in_gear { d.inertia + g * g * ii } else { d.inertia };
-        let iw2 = 2.0 * wheel_inertia;
         let wg = self.gear_node_omega;
-        let wm = 0.5 * (wheel_omegas[0] + wheel_omegas[1]);
-        let lsum = load_torques[0] + load_torques[1];
         let drag = (d.drag[0] + d.drag[1] * wg.abs()) * (wg / DRAG_SMOOTHING).tanh();
-        let kk = d.stiffness * dt + d.damping;
-        let den = 1.0 + kk * dt * (1.0 / ig + 1.0 / iw2);
-        let a = (d.stiffness * self.twist + kk * (wg - wm) + kk * dt * (lsum / iw2 - drag / ig)) / den;
-        let b = kk * dt / (ig * den);
+
+        // The clutch for a load side Ts = a + b Tg: its torque, the
+        // gearbox's at the gear node, and the free input shaft's drag.
+        let (omega, input_omega, last_clutch) = (self.omega, self.input_omega, self.last_clutch_torque);
+        let clutch_for = |a: f64, b: f64| -> (f64, f64, f64) {
+            if in_gear {
+                // Torque that brings the clutch slip to exactly zero this
+                // step, for a torque ratio gf:
+                //   s0/dt + Te/Ie + G (a + drag)/Ig = Tc [1/Ie + G gf (1 - b)/Ig]
+                let slip = omega - g * wg;
+                let lock = |gf: f64| {
+                    (slip / dt + crank_torque / ie + g * (a + drag) / ig) / (1.0 / ie + g * gf * (1.0 - b) / ig)
+                };
+                // Efficiency depends on which way power flows (sign of Tc):
+                // try last step's direction, then the other; if neither is
+                // consistent the clutch torque is ~0 and so is the loss.
+                let eta = d.efficiency;
+                // (The engine drives when Tc has the sign of its speed; it
+                // only turns backwards when stalled.)
+                let forward = omega >= 0.0;
+                let gf_for = |tc: f64| if (tc >= 0.0) == forward { g * eta } else { g / eta };
+                let first = gf_for(last_clutch);
+                let mut gf = first;
+                let mut tc = lock(gf);
+                if gf_for(tc) != first {
+                    gf = gf_for(tc);
+                    tc = lock(gf);
+                    if gf_for(tc) != gf {
+                        gf = g;
+                        tc = lock(gf);
+                    }
+                }
+                let tc = tc.clamp(-capacity, capacity);
+                (tc, gf * tc, 0.0)
+            } else {
+                // Neutral: the clutch couples the engine to the free input
+                // shaft, which only has its own drag.
+                let wi = input_omega;
+                let [da, db] = p.gearbox.input_drag;
+                let input_drag = (da + db * wi.abs()) * (wi / DRAG_SMOOTHING).tanh();
+                let lock = ((omega - wi) / dt + crank_torque / ie + input_drag / ii) / (1.0 / ie + 1.0 / ii);
+                (lock.clamp(-capacity, capacity), 0.0, input_drag)
+            }
+        };
+
+        // Per axle: mean wheel speed, summed road load, the two wheels'
+        // inertia, and its shafts.
+        let axle_in = |x: usize| {
+            let (l, r) = (2 * x, 2 * x + 1);
+            let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
+            (wm, load_torques[l] + load_torques[r], 2.0 * wheel_inertias[l], p.axle(x))
+        };
+        let mut axle_torques = [0.0; 2];
+        let mut axle_omegas = [0.0; 2];
+        let mut centre = (0.0, false);
+        let (clutch, tg, input_drag, shaft) = match (d.layout, &p.centre_diff) {
+            (DriveLayout::All, Some(cd)) => {
+                // Each axle's output speed at the end of the step is linear
+                // in its torque: u = alpha + beta T (its wheels' inertia,
+                // then its spring, implicit). The front's referred to the
+                // centre through its ratio rho: u = rho u_front, T_front =
+                // rho T, so alpha and beta scale by rho and rho^2.
+                let lin = |x: usize| {
+                    let (wm, lsum, iw2, ax) = axle_in(x);
+                    let kk = ax.stiffness * dt + ax.damping;
+                    (wm - lsum * dt / iw2 - ax.stiffness * self.axles[x].twist / kk, dt / iw2 + 1.0 / kk)
+                };
+                let rho = cd.front_ratio;
+                let ((alpha_f, beta_f), (alpha_r, beta_r)) = (lin(0), lin(1));
+                let (alpha_f, beta_f) = (rho * alpha_f, rho * rho * beta_f);
+                // Front torque s Tin + X, rear (1 - s) Tin - X, and the
+                // carrier s uf + (1 - s) ur on the gear node:
+                //   dd Tin + e X = r0 + Tg dt/Ig,  uf - ur = da + e Tin + f X.
+                let sf = cd.front_share;
+                let sr = 1.0 - sf;
+                let dd = sf * sf * beta_f + sr * sr * beta_r + dt / ig;
+                let e = sf * beta_f - sr * beta_r;
+                let f = beta_f + beta_r;
+                let r0 = wg - drag * dt / ig - sf * alpha_f - sr * alpha_r;
+                let da = alpha_f - alpha_r;
+                // Held (uf = ur): X = -(da + e Tin) / f.
+                let held = || {
+                    let m = dd - e * e / f;
+                    let (a, b) = ((r0 + e * da / f) / m, dt / (ig * m));
+                    let (clutch, tg, input_drag) = clutch_for(a, b);
+                    let tin = a + b * tg;
+                    (clutch, tg, input_drag, tin, -(da + e * tin) / f)
+                };
+                // Slipping: X = xc - viscous (uf - ur), xc the clutch's.
+                let slipping = |xc: f64| {
+                    let cv = cd.viscous;
+                    let (pp, q) = ((xc - cv * da) / (1.0 + cv * f), -cv * e / (1.0 + cv * f));
+                    let m = dd + e * q;
+                    let (a, b) = ((r0 - e * pp) / m, dt / (ig * m));
+                    let (clutch, tg, input_drag) = clutch_for(a, b);
+                    let tin = a + b * tg;
+                    (clutch, tg, input_drag, tin, pp + q * tin)
+                };
+                let (solution, locked) = if cd.has_clutch() {
+                    let h = held();
+                    let capacity = cd.capacity(h.3);
+                    if h.4.abs() <= capacity { (h, true) } else { (slipping(h.4.clamp(-capacity, capacity)), false) }
+                } else {
+                    (slipping(0.0), false)
+                };
+                let (clutch, tg, input_drag, tin, x) = solution;
+                let (front, rear) = (sf * tin + x, sr * tin - x);
+                axle_torques = [rho * front, rear];
+                axle_omegas = [(alpha_f + beta_f * front) / rho, alpha_r + beta_r * rear];
+                centre = (x, locked);
+                (clutch, tg, input_drag, tin)
+            }
+            _ => {
+                let x = usize::from(d.layout != DriveLayout::Front);
+                let (wm, lsum, iw2, ax) = axle_in(x);
+                let kk = ax.stiffness * dt + ax.damping;
+                let den = 1.0 + kk * dt * (1.0 / ig + 1.0 / iw2);
+                let a = (ax.stiffness * self.axles[x].twist + kk * (wg - wm) + kk * dt * (lsum / iw2 - drag / ig)) / den;
+                let b = kk * dt / (ig * den);
+                let (clutch, tg, input_drag) = clutch_for(a, b);
+                let shaft = a + b * tg;
+                axle_torques[x] = shaft;
+                (clutch, tg, input_drag, shaft)
+            }
+        };
 
         let mut out = DrivetrainOutput {
             gear: self.gear,
@@ -713,46 +1090,6 @@ impl Drivetrain {
             cranking,
             ..Default::default()
         };
-        let mut input_drag = 0.0;
-        let (clutch, tg) = if in_gear {
-            // Torque that brings the clutch slip to exactly zero this step,
-            // for a torque ratio gf:
-            //   s0/dt + Te/Ie + G (a + drag)/Ig = Tc [1/Ie + G gf (1 - b)/Ig]
-            let slip = self.omega - g * wg;
-            let lock = |gf: f64| {
-                (slip / dt + crank_torque / ie + g * (a + drag) / ig) / (1.0 / ie + g * gf * (1.0 - b) / ig)
-            };
-            // Efficiency depends on which way power flows (sign of Tc):
-            // try last step's direction, then the other; if neither is
-            // consistent the clutch torque is ~0 and so is the loss.
-            let eta = d.efficiency;
-            // (The engine drives when Tc has the sign of its speed; it only
-            // turns backwards when stalled.)
-            let forward = self.omega >= 0.0;
-            let gf_for = |tc: f64| if (tc >= 0.0) == forward { g * eta } else { g / eta };
-            let first = gf_for(self.last_clutch_torque);
-            let mut gf = first;
-            let mut tc = lock(gf);
-            if gf_for(tc) != first {
-                gf = gf_for(tc);
-                tc = lock(gf);
-                if gf_for(tc) != gf {
-                    gf = g;
-                    tc = lock(gf);
-                }
-            }
-            let tc = tc.clamp(-capacity, capacity);
-            (tc, gf * tc)
-        } else {
-            // Neutral: the clutch couples the engine to the free input
-            // shaft, which only has its own drag.
-            let wi = self.input_omega;
-            let [da, db] = p.gearbox.input_drag;
-            input_drag = (da + db * wi.abs()) * (wi / DRAG_SMOOTHING).tanh();
-            let lock = ((self.omega - wi) / dt + crank_torque / ie + input_drag / ii) / (1.0 / ie + 1.0 / ii);
-            (lock.clamp(-capacity, capacity), 0.0)
-        };
-        let shaft = a + b * tg;
         self.gear_node_omega = wg + (tg - shaft - drag) / ig * dt;
         self.omega += (crank_torque - clutch) / ie * dt;
         self.input_omega = if in_gear { g * self.gear_node_omega } else { self.input_omega + (clutch - input_drag) / ii * dt };
@@ -763,27 +1100,42 @@ impl Drivetrain {
         }
         out.loss_power += drag * self.gear_node_omega + input_drag * self.input_omega;
 
-        // Differential: equal split, plus a limited-slip transfer that holds
-        // the side gears together through the half-shafts' springs this
-        // step, up to its capacity. Per shaft: stiffness k/2, damping c/2.
-        let (ks, cs) = (0.5 * d.stiffness, 0.5 * d.damping);
-        let kks = ks * dt + cs;
-        let (lsd, locked) = p.lsd.as_ref().map_or((0.0, false), |l| {
-            let ramp = if shaft >= 0.0 { l.power_ramp } else { l.coast_ramp };
-            let capacity = l.preload + ramp * shaft.abs();
-            let half_speed = 0.5 * (wheel_omegas[0] - wheel_omegas[1]);
-            let half_load = 0.5 * (load_torques[0] - load_torques[1]);
-            let hold = (ks * self.twist_diff + kks * (dt * half_load / wheel_inertia - half_speed))
-                / (1.0 + kks * dt / wheel_inertia);
-            (hold.clamp(-capacity, capacity), hold.abs() <= capacity)
-        });
-        self.lsd_torque = lsd;
-        self.lsd_locked = locked;
+        // Each driven axle's differential: equal split, plus a limited-slip
+        // transfer that holds the side gears together through the
+        // half-shafts' springs this step, up to its capacity. Per shaft:
+        // stiffness k/2, damping c/2.
+        for x in 0..2 {
+            if !d.layout.drives(x) {
+                continue;
+            }
+            let ax = p.axle(x);
+            let state = &mut self.axles[x];
+            state.input_omega = if d.layout == DriveLayout::All { axle_omegas[x] } else { self.gear_node_omega };
+            let shaft = axle_torques[x];
+            let (l, r) = (2 * x, 2 * x + 1);
+            let (ks, cs) = (0.5 * ax.stiffness, 0.5 * ax.damping);
+            let kks = ks * dt + cs;
+            let wheel_inertia = wheel_inertias[l];
+            let (lsd, locked) = ax.lsd.map_or((0.0, false), |lp| {
+                let ramp = if shaft >= 0.0 { lp.power_ramp } else { lp.coast_ramp };
+                let capacity = lp.preload + ramp * shaft.abs();
+                let half_speed = 0.5 * (wheel_omegas[l] - wheel_omegas[r]);
+                let half_load = 0.5 * (load_torques[l] - load_torques[r]);
+                let hold = (ks * state.twist_diff + kks * (dt * half_load / wheel_inertia - half_speed))
+                    / (1.0 + kks * dt / wheel_inertia);
+                (hold.clamp(-capacity, capacity), hold.abs() <= capacity)
+            });
+            state.lsd_torque = lsd;
+            state.lsd_locked = locked;
+            out.lsd_torque[x] = lsd;
+            out.wheel_torques[l] = 0.5 * shaft + lsd;
+            out.wheel_torques[r] = 0.5 * shaft - lsd;
+        }
 
         out.clutch_torque = clutch;
         out.shaft_torque = shaft;
-        out.lsd_torque = lsd;
-        out.wheel_torques = [0.5 * shaft + lsd, 0.5 * shaft - lsd];
+        out.axle_torques = axle_torques;
+        (out.centre_torque, out.centre_locked) = centre;
 
         // Engine state. Dies when dragged below 30 % of idle; a dead engine
         // being cranked catches above the firing speed and runs once it is
@@ -803,23 +1155,32 @@ impl Drivetrain {
         out
     }
 
-    /// Advance the half-shaft twists with the driven wheels' speeds after
-    /// they have integrated this step (implicit: the gear node is already at
-    /// its end-of-step speed).
-    pub fn integrate_twist(&mut self, wheel_omegas: [f64; 2], dt: f64) {
+    /// Advance the half-shaft twists with the wheels' speeds [FL, FR, RL,
+    /// RR] after they have integrated this step (implicit: the gear node,
+    /// and the centre differential's outputs, are already at their
+    /// end-of-step speeds).
+    pub fn integrate_twist(&mut self, wheel_omegas: [f64; 4], dt: f64) {
         apex_core::profile_scope!("drivetrain twist");
-        let wm = 0.5 * (wheel_omegas[0] + wheel_omegas[1]);
-        self.twist += (self.gear_node_omega - wm) * dt;
-        // Differential mode: side gears held together by the LSD, or the
-        // shafts carrying exactly the transfer (an open differential: none,
-        // so the two shafts stay equally wound).
-        let d = &self.params.driveline;
-        let (ks, cs) = (0.5 * d.stiffness, 0.5 * d.damping);
-        self.twist_diff = if self.lsd_locked {
-            self.twist_diff - 0.5 * (wheel_omegas[0] - wheel_omegas[1]) * dt
-        } else {
-            (self.lsd_torque * dt + cs * self.twist_diff) / (ks * dt + cs)
-        };
+        let layout = self.params.driveline.layout;
+        for x in 0..2 {
+            if !layout.drives(x) {
+                continue;
+            }
+            let (l, r) = (2 * x, 2 * x + 1);
+            let ax = self.params.axle(x);
+            let a = &mut self.axles[x];
+            let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
+            a.twist += (a.input_omega - wm) * dt;
+            // Differential mode: side gears held together by the LSD, or
+            // the shafts carrying exactly the transfer (an open
+            // differential: none, so the two shafts stay equally wound).
+            let (ks, cs) = (0.5 * ax.stiffness, 0.5 * ax.damping);
+            a.twist_diff = if a.lsd_locked {
+                a.twist_diff - 0.5 * (wheel_omegas[l] - wheel_omegas[r]) * dt
+            } else {
+                (a.lsd_torque * dt + cs * a.twist_diff) / (ks * dt + cs)
+            };
+        }
     }
 }
 
@@ -839,8 +1200,9 @@ mod tests {
         car.drivetrain()
     }
 
-    /// Two driven wheels as plain inertias with given road load torques; the
-    /// load can be a linear "road" spring-damper to the wheel speed.
+    /// Two driven (rear) wheels as plain inertias with given road load
+    /// torques; the load can be a linear "road" spring-damper to the wheel
+    /// speed.
     struct Rig {
         dt: Drivetrain,
         omegas: [f64; 2],
@@ -853,11 +1215,13 @@ mod tests {
         }
 
         fn step(&mut self, throttle: f64, clutch: Option<f64>, loads: [f64; 2], h: f64) -> DrivetrainOutput {
-            let out = self.dt.step(throttle, clutch, self.omegas, loads, self.inertia, h);
-            for ((omega, torque), load) in self.omegas.iter_mut().zip(out.wheel_torques).zip(loads) {
+            let [l, r] = self.omegas;
+            let out = self.dt.step(throttle, clutch, [0.0, 0.0, l, r], [0.0, 0.0, loads[0], loads[1]], [self.inertia; 4], h);
+            for ((omega, torque), load) in self.omegas.iter_mut().zip(&out.wheel_torques[2..]).zip(loads) {
                 *omega += (torque - load) / self.inertia * h;
             }
-            self.dt.integrate_twist(self.omegas, h);
+            let [l, r] = self.omegas;
+            self.dt.integrate_twist([0.0, 0.0, l, r], h);
             out
         }
     }
@@ -984,7 +1348,7 @@ mod tests {
         }
         assert_eq!(out.gear, REVERSE);
         assert!(rig.omegas[0] < -5.0, "wheels at {} rad/s", rig.omegas[0]);
-        assert!(out.wheel_torques[0] < 0.0);
+        assert!(out.wheel_torques[2] < 0.0);
     }
 
     #[test]
@@ -1267,8 +1631,8 @@ mod tests {
     #[test]
     fn open_diff_spins_the_unloaded_wheel() {
         let (out, w) = one_wheel_off(None);
-        assert_eq!(out.lsd_torque, 0.0);
-        assert_eq!(out.wheel_torques[0], out.wheel_torques[1]);
+        assert_eq!(out.lsd_torque[1], 0.0);
+        assert_eq!(out.wheel_torques[2], out.wheel_torques[3]);
         assert!(w[0] > 10.0 * w[1].abs().max(0.1), "left {} vs right {}", w[0], w[1]);
     }
 
@@ -1279,8 +1643,8 @@ mod tests {
         let capacity = lsd.preload + lsd.power_ramp * out.shaft_torque.abs();
         assert!(out.shaft_torque > 0.0);
         // Slipping: transfer at capacity, towards the slower (right) wheel.
-        assert!((out.lsd_torque + capacity).abs() < 1e-9, "{} vs {capacity}", out.lsd_torque);
-        assert!(out.wheel_torques[1] - out.wheel_torques[0] > 0.99 * 2.0 * capacity);
+        assert!((out.lsd_torque[1] + capacity).abs() < 1e-9, "{} vs {capacity}", out.lsd_torque[1]);
+        assert!(out.wheel_torques[3] - out.wheel_torques[2] > 0.99 * 2.0 * capacity);
         // A locked LSD with unequal loads keeps both wheels together once
         // the half-shafts have wound up against each other by the load
         // difference (each shaft k/2).
@@ -1293,9 +1657,9 @@ mod tests {
             out = rig.step(0.5, None, [0.0, 50.0], 1e-3);
         }
         assert!((rig.omegas[0] - rig.omegas[1]).abs() < 1e-3, "{:?}", rig.omegas);
-        assert!((out.lsd_torque + 25.0).abs() < 0.1, "transfer {}", out.lsd_torque);
-        let [l, r] = rig.dt.twists();
-        assert!(((l - r) * ks - 2.0 * out.lsd_torque).abs() < 0.5, "twists {l} {r}: {} N m", (l - r) * ks);
+        assert!((out.lsd_torque[1] + 25.0).abs() < 0.1, "transfer {}", out.lsd_torque[1]);
+        let [.., l, r] = rig.dt.twists();
+        assert!(((l - r) * ks - 2.0 * out.lsd_torque[1]).abs() < 0.5, "twists {l} {r}: {} N m", (l - r) * ks);
     }
 
     #[test]
@@ -1306,12 +1670,12 @@ mod tests {
         for _ in 0..300 {
             let road = 200.0 * rig.omegas[1];
             let out = rig.step(0.5, None, [0.0, road], 1e-3);
-            assert_eq!(out.wheel_torques[0], out.wheel_torques[1]);
-            let [l, r] = rig.dt.twists();
+            assert_eq!(out.wheel_torques[2], out.wheel_torques[3]);
+            let [.., l, r] = rig.dt.twists();
             assert_eq!(l, r);
-            assert_eq!(l, rig.dt.twist());
+            assert_eq!(l, rig.dt.twist(1));
         }
-        assert!(rig.dt.twist() > 0.0);
+        assert!(rig.dt.twist(1) > 0.0);
     }
 
     #[test]
@@ -1335,8 +1699,8 @@ mod tests {
             for i in 0..(1.0 / h) as usize {
                 out = rig.step(0.0, None, [0.0; 2], h);
                 // Inner (left) wheel slower: torque moves to it.
-                assert!(out.lsd_torque >= -1e-9, "{out:?}");
-                if out.lsd_torque >= lsd.preload - 1e-9 && first_slip.is_none() {
+                assert!(out.lsd_torque[1] >= -1e-9, "{out:?}");
+                if out.lsd_torque[1] >= lsd.preload - 1e-9 && first_slip.is_none() {
                     first_slip = Some(i as f64 * h);
                 }
             }
@@ -1344,8 +1708,8 @@ mod tests {
             let expected = 2.0 * lsd.preload / (ks * 0.3);
             let t = first_slip.expect("never slipped");
             assert!((t / expected - 1.0).abs() < 0.05, "h {h}: slipped at {t:.4} s vs {expected:.4}");
-            assert!((out.lsd_torque - lsd.preload).abs() < 1e-9);
-            let [l, r] = rig.dt.twists();
+            assert!((out.lsd_torque[1] - lsd.preload).abs() < 1e-9);
+            let [.., l, r] = rig.dt.twists();
             assert!(l > 0.0 && r < 0.0, "opposite wind-up: {l} {r}");
             assert!((ks * (l - r) / 2.0 - lsd.preload).abs() < 1.0, "h {h}: {} N m", ks * (l - r) / 2.0);
         }
@@ -1429,5 +1793,227 @@ mod tests {
             out = rig.step(0.2, Some(0.0), [0.0; 2], 1e-3);
         }
         assert!(out.clutch_slip_rpm.abs() < 1.0, "{out:?}");
+    }
+
+    /// Four wheels as plain inertias with road load torques, any layout.
+    struct Rig4 {
+        dt: Drivetrain,
+        omegas: [f64; 4],
+        inertia: [f64; 4],
+    }
+
+    impl Rig4 {
+        fn new(params: DrivetrainParams, inertia: f64) -> Self {
+            Self { dt: Drivetrain::new(params), omegas: [0.0; 4], inertia: [inertia; 4] }
+        }
+
+        fn step(&mut self, throttle: f64, clutch: Option<f64>, loads: [f64; 4], h: f64) -> DrivetrainOutput {
+            let out = self.dt.step(throttle, clutch, self.omegas, loads, self.inertia, h);
+            for (i, load) in loads.iter().enumerate() {
+                self.omegas[i] += (out.wheel_torques[i] - load) / self.inertia[i] * h;
+            }
+            self.dt.integrate_twist(self.omegas, h);
+            out
+        }
+    }
+
+    fn awd(centre: CentreDiffParams) -> DrivetrainParams {
+        let mut p = params();
+        p.driveline.layout = DriveLayout::All;
+        p.centre_diff = Some(centre);
+        p
+    }
+
+    #[test]
+    fn layouts_drive_their_own_wheels() {
+        assert_eq!(DriveLayout::default(), DriveLayout::Rear);
+        assert_eq!(DriveLayout::Rear.driven(), [false, false, true, true]);
+        assert_eq!(DriveLayout::Front.driven(), [true, true, false, false]);
+        assert_eq!(DriveLayout::All.driven(), [true; 4]);
+        for l in [DriveLayout::Rear, DriveLayout::Front, DriveLayout::All] {
+            let from_corners: Vec<usize> = (0..4).filter(|&i| l.driven()[i]).collect();
+            assert_eq!(l.corners(), &from_corners[..]);
+        }
+        // Front drive from rest: the fronts turn, the rears get nothing,
+        // and `[lsd]` is the front axle's.
+        let mut p = params();
+        p.driveline.layout = DriveLayout::Front;
+        p.lsd = Some(LsdParams { preload: 40.0, power_ramp: 0.3, coast_ramp: 0.2 });
+        let mut rig = Rig4::new(p, 0.6);
+        let mut out = DrivetrainOutput::default();
+        for _ in 0..300 {
+            let road = 200.0 * rig.omegas[1];
+            out = rig.step(0.5, None, [0.0, road, 0.0, 0.0], 1e-3);
+            assert_eq!(&out.wheel_torques[2..], &[0.0, 0.0]);
+        }
+        assert!(rig.omegas[0] > 1.0 && rig.omegas[2] == 0.0, "{:?}", rig.omegas);
+        assert!(out.lsd_torque[0] < -1.0 && out.lsd_torque[1] == 0.0, "{:?}", out.lsd_torque);
+        assert_eq!(out.axle_torques, [out.shaft_torque, 0.0]);
+    }
+
+    #[test]
+    fn car_file_checks_the_layout_tables() {
+        let p = params();
+        let mut awd_without_centre = p.clone();
+        awd_without_centre.driveline.layout = DriveLayout::All;
+        assert!(awd_without_centre.validate().unwrap_err().contains("centre_diff"));
+        let mut centre_on_rwd = p.clone();
+        centre_on_rwd.centre_diff = Some(CentreDiffParams::open(0.5));
+        assert!(centre_on_rwd.validate().is_err());
+        let mut front_lsd_on_fwd = p.clone();
+        front_lsd_on_fwd.driveline.layout = DriveLayout::Front;
+        front_lsd_on_fwd.front_lsd = Some(LsdParams { preload: 1.0, power_ramp: 0.0, coast_ramp: 0.0 });
+        assert!(front_lsd_on_fwd.validate().is_err());
+        assert!(awd(CentreDiffParams::open(1.2)).validate().is_err());
+        assert!(awd(CentreDiffParams::open(0.4)).validate().is_ok());
+        // From TOML: the layout is lowercase, and the centre's unknown
+        // fields are refused.
+        let car = CAR.replace("[driveline]", "[driveline]\nlayout = \"all\"") + "\n[centre_diff]\nfront_share = 0.4\npreload = 50.0\n";
+        let parsed: CarParams = toml::from_str(&car).unwrap();
+        assert_eq!(parsed.driveline.layout, DriveLayout::All);
+        assert_eq!(parsed.centre_diff.as_ref().map(|c| (c.front_share, c.preload, c.viscous)), Some((0.4, 50.0, 0.0)));
+        assert!(toml::from_str::<CarParams>(&(car + "split = 1.0\n")).is_err());
+    }
+
+    #[test]
+    fn open_centre_diff_splits_torque_as_set() {
+        // Road-held wheels in second gear: the front gets exactly its share
+        // whatever the two axles' shafts do, even with a softer front.
+        let share = 0.35;
+        let centre = CentreDiffParams { front_stiffness: Some(7000.0), ..CentreDiffParams::open(share) };
+        for h in [1e-3, 1.0 / 360.0] {
+            let p = awd(centre.clone());
+            let w = 4000.0 * RPM_TO_RAD_S / p.overall_ratio(2);
+            let mut rig = Rig4::new(p, 1e9);
+            rig.dt.match_speed(w);
+            rig.omegas = [w; 4];
+            let mut out = DrivetrainOutput::default();
+            for _ in 0..(3.0 / h) as usize {
+                out = rig.step(0.6, None, [0.0; 4], h);
+                let [f, r] = out.axle_torques;
+                assert!((f - share * out.shaft_torque).abs() < 1e-9 * out.shaft_torque.abs().max(1.0), "{out:?}");
+                assert!((f + r - out.shaft_torque).abs() < 1e-9 * out.shaft_torque.abs().max(1.0));
+                assert_eq!(out.centre_torque, 0.0);
+            }
+            assert!(out.shaft_torque > 300.0 && out.clutch_slip_rpm.abs() < 1.0, "{out:?}");
+            assert_eq!(out.wheel_torques[0], 0.5 * out.axle_torques[0]);
+        }
+        // Front wheels in the air: they spin up and the open centre can only
+        // put on the rear what the light front axle takes, in proportion.
+        let mut rig = Rig4::new(awd(CentreDiffParams::open(share)), 0.6);
+        let mut out = DrivetrainOutput::default();
+        for _ in 0..300 {
+            let road = 400.0 * rig.omegas[2];
+            out = rig.step(0.5, None, [0.0, 0.0, road, road], 1e-3);
+        }
+        let [f, r] = out.axle_torques;
+        assert!((r / f - (1.0 - share) / share).abs() < 1e-6, "{f} {r}");
+        assert!(rig.omegas[0] > 5.0 * rig.omegas[2].abs().max(0.1), "{:?}", rig.omegas);
+    }
+
+    #[test]
+    fn locked_centre_keeps_the_axles_together() {
+        // Light road on the front, heavy on the rear: a locked centre turns
+        // both axles at one speed and moves torque to the rear (X < 0).
+        for h in [1e-3, 1.0 / 360.0] {
+            let mut rig = Rig4::new(awd(CentreDiffParams { locked: true, ..CentreDiffParams::open(0.5) }), 0.6);
+            let mut out = DrivetrainOutput::default();
+            for _ in 0..(3.0 / h) as usize {
+                let (wf, wr) = (rig.omegas[0], rig.omegas[2]);
+                out = rig.step(0.4, None, [2.0 * wf, 2.0 * wf, 15.0 * wr, 15.0 * wr], h);
+                assert!(out.centre_locked);
+            }
+            let w = rig.omegas;
+            assert!(w[0] > 5.0 && (w[0] - w[2]).abs() < 1e-3 * w[0], "h {h}: {w:?}");
+            assert!(out.centre_torque < -0.2 * out.shaft_torque, "h {h}: {out:?}");
+            // Steady: each axle carries its own road load.
+            let [f, r] = out.axle_torques;
+            assert!((r / f - 7.5).abs() < 0.05 * 7.5, "h {h}: {f} {r}");
+        }
+    }
+
+    #[test]
+    fn centre_clutch_winds_up_then_slips_at_its_capacity_without_chatter() {
+        // Neutral, front wheels held at 30.0 rad/s and the rears at 30.3
+        // (say a smaller rear tire): the clutch holds the outputs together
+        // and both shafts wind up against each other, the transfer to the
+        // slower (front) axle growing as k Dw / 2 from the dampers' c Dw / 2
+        // (equal shafts, gear node at the mean), until it reaches the
+        // preload. Then it slips there, every step, at both step sizes.
+        let centre = CentreDiffParams { preload: 150.0, ..CentreDiffParams::open(0.5) };
+        let p = awd(centre);
+        let (k, c) = (p.driveline.stiffness, p.driveline.damping);
+        let dw = 0.3;
+        let expected = (2.0 * 150.0 / dw - c) / k;
+        for h in [1e-3, 1.0 / 360.0] {
+            let mut rig = Rig4::new(p.clone(), 1e9);
+            rig.dt.set_lever(Some(NEUTRAL));
+            rig.omegas = [30.0, 30.0, 30.0 + dw, 30.0 + dw];
+            rig.dt.gear_node_omega = 30.0 + 0.5 * dw;
+            let mut first_slip = None;
+            let mut last = 0.0;
+            for i in 0..(1.0 / h) as usize {
+                let out = rig.step(0.0, None, [0.0; 4], h);
+                let x = out.centre_torque;
+                assert!((-1e-9..=150.0 + 1e-9).contains(&x), "h {h}: {out:?}");
+                match first_slip {
+                    None if !out.centre_locked => first_slip = Some(i as f64 * h),
+                    None => assert!(x >= last - 1e-9, "h {h}: transfer fell while held"),
+                    // Once slipping it stays at capacity: no chatter.
+                    Some(_) => assert!(!out.centre_locked && (x - 150.0).abs() < 1e-9, "h {h} step {i}: {out:?}"),
+                }
+                last = x;
+            }
+            let t = first_slip.expect("never slipped");
+            assert!((t / expected - 1.0).abs() < 0.05, "h {h}: slipped at {t:.4} s vs {expected:.4}");
+        }
+    }
+
+    #[test]
+    fn viscous_coupling_drives_the_front_by_the_speed_difference() {
+        // On-demand: all to the rear (share 0) and a viscous coupling. Rear
+        // wheels held 1 rad/s faster than the fronts: the coupling moves
+        // viscous * 1 rad/s forward, smoothly, at either step size.
+        let centre = CentreDiffParams { viscous: 50.0, ..CentreDiffParams::open(0.0) };
+        for h in [1e-3, 1.0 / 360.0] {
+            let mut rig = Rig4::new(awd(centre.clone()), 1e9);
+            rig.dt.set_lever(Some(NEUTRAL));
+            rig.omegas = [30.0, 30.0, 31.0, 31.0];
+            rig.dt.gear_node_omega = 31.0;
+            let mut out = DrivetrainOutput::default();
+            let mut prev: Option<f64> = None;
+            for _ in 0..(1.0 / h) as usize {
+                out = rig.step(0.0, None, [0.0; 4], h);
+                if let Some(p) = prev {
+                    assert!(out.centre_torque >= p - 1e-6, "h {h}: not monotonic {p} -> {}", out.centre_torque);
+                }
+                prev = Some(out.centre_torque);
+            }
+            assert!((out.centre_torque / 50.0 - 1.0).abs() < 0.02, "h {h}: {out:?}");
+            assert!((out.axle_torques[0] - out.centre_torque).abs() < 1e-9 && !out.centre_locked);
+        }
+    }
+
+    #[test]
+    fn front_ratio_matches_axles_on_different_tires() {
+        // Fronts on smaller tires turn 4 % faster at the same road speed. A
+        // locked centre with the front final drive matched (0.96) holds them
+        // without winding up; with equal final drives it winds both axles
+        // up against each other.
+        let wind_up = |front_ratio: f64| {
+            let centre = CentreDiffParams { locked: true, front_ratio, ..CentreDiffParams::open(0.5) };
+            let mut rig = Rig4::new(awd(centre), 1e9);
+            rig.dt.set_lever(Some(NEUTRAL));
+            rig.omegas = [30.0 / 0.96, 30.0 / 0.96, 30.0, 30.0];
+            rig.dt.gear_node_omega = 30.0;
+            let mut out = DrivetrainOutput::default();
+            for _ in 0..500 {
+                out = rig.step(0.0, None, [0.0; 4], 1e-3);
+            }
+            out.centre_torque
+        };
+        let (matched, unmatched) = (wind_up(0.96), wind_up(1.0));
+        assert!(matched.abs() < 1.0, "matched: {matched} N m");
+        assert!(unmatched < -500.0, "unmatched: {unmatched} N m");
     }
 }

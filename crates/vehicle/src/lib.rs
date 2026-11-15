@@ -1,7 +1,8 @@
 //! Vehicle dynamics.
 //!
 //! Built bottom-up: the wheel (spin dynamics + transient tire), the drivetrain
-//! (engine, clutch, gearbox, compliant driveline, differential), the suspension kinematics, the
+//! (engine, clutch, gearbox, compliant driveline, differentials; rear-, front-
+//! or all-wheel drive), the suspension kinematics, the
 //! steering (kingpin geometry, column), then the
 //! car (6-DOF chassis on four corners, each with its own unsprung mass) and
 //! its aero map.
@@ -20,7 +21,7 @@ pub mod validation;
 pub mod wheel;
 
 pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput};
-pub use drivetrain::{Drivetrain, DrivetrainOutput, DrivetrainParams};
+pub use drivetrain::{CentreDiffParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams};
 pub use params::{CarDefinition, CarParams};
 pub use wheel::{TireModel, Wheel, WheelInput, WheelOutput, WheelParams};
 
