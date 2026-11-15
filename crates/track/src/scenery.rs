@@ -1151,7 +1151,7 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
     let st = track.stations();
     let n = st.len();
     let line = RacingLine::centreline(track);
-    let grip = GripLimits { lateral: 13.0, braking: 13.0, traction: 7.0, top_speed: 62.0 };
+    let grip = GripLimits { lateral: 13.0, braking: 13.0, traction: 7.0, top_speed: 62.0, downforce: 0.0 };
     let profile = line.speed_profile(&grip, |v| 150.0 / v.max(5.0), |v| 0.0005 * v * v + 0.15);
     let ds = track.length() / n as f64;
     let braking: Vec<bool> = profile.accel.iter().map(|&a| a < -3.0).collect();

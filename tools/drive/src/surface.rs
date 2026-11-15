@@ -287,7 +287,7 @@ mod tests {
     fn rubber_follows_the_racing_line() {
         let track = apex_park();
         let line = RacingLine::minimum_curvature(&track, 1.2);
-        let grip = apex_track::GripLimits { lateral: 11.0, braking: 11.0, traction: 6.0, top_speed: 60.0 };
+        let grip = apex_track::GripLimits { lateral: 11.0, braking: 11.0, traction: 6.0, top_speed: 60.0, downforce: 0.0 };
         let speeds = line.speed_profile(&grip, |v| 300.0 / v.max(5.0), |v| 0.0004 * v * v);
         let map = rubber_map(&track, &line, &speeds, 11.0, 0.68);
         assert_eq!(map.rubber.len(), map.columns * map.rows);

@@ -28,6 +28,20 @@ pub struct CarParams {
     #[serde(default)]
     pub lsd: Option<LsdParams>,
     pub aero: AeroParams,
+    /// How the drive tool's robot drives this car; absent = its defaults.
+    #[serde(default)]
+    pub robot: Option<RobotParams>,
+}
+
+/// What the reference robot driver (tools/drive, `autopilot`) plans for in
+/// this car: a tuning value, not physics.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RobotParams {
+    /// Lateral (and braking) acceleration the reference robot plans for
+    /// on the racing line, without the downforce [g]; `--ai-level` and the
+    /// menu's AI level are shares of it.
+    pub pace_g: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,8 +168,34 @@ pub struct BrakeParams {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AeroParams {
+    /// Drag coefficient times frontal area [m^2].
     pub drag_area: f64,
-    pub downforce_area: f64,
+    /// Downforce (-lift) coefficient times area at each axle [m^2]:
+    /// `0.5 rho v^2 downforce_front` pushes down on the body above the
+    /// front axle, along the body's -z. Absent = no downforce.
+    #[serde(default)]
+    pub downforce_front: f64,
+    #[serde(default)]
+    pub downforce_rear: f64,
+    /// Height above the ground where the drag acts [m] (its line through
+    /// the centre of pressure); above the CG it lifts the nose and loads
+    /// the rear.
+    /// Absent = at the CG (no moment).
+    #[serde(default)]
+    pub drag_height: Option<f64>,
+}
+
+impl AeroParams {
+    /// Total downforce coefficient times area [m^2].
+    pub fn downforce_area(&self) -> f64 {
+        self.downforce_front + self.downforce_rear
+    }
+
+    /// Share of the downforce on the front axle (0 with none).
+    pub fn front_share(&self) -> f64 {
+        let total = self.downforce_area();
+        if total > 0.0 { self.downforce_front / total } else { 0.0 }
+    }
 }
 
 /// Everything needed to build a [`crate::Car`]: the car file plus the tire
@@ -289,6 +329,13 @@ impl CarParams {
                 "steering.caster_deg and kpi_deg must be within +-30",
             ),
             ((0.0..=1.0).contains(&self.brakes.front_bias), "brakes.front_bias must be in [0, 1]"),
+            (self.aero.drag_area >= 0.0, "aero.drag_area must be >= 0"),
+            (
+                self.aero.downforce_front >= 0.0 && self.aero.downforce_rear >= 0.0,
+                "aero.downforce_front and downforce_rear must be >= 0 (no lift)",
+            ),
+            (self.aero.drag_height.is_none_or(|h| h >= 0.0), "aero.drag_height must be >= 0"),
+            (self.robot.is_none_or(|r| r.pace_g > 0.0), "robot.pace_g must be > 0"),
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, msg)) => Err((*msg).to_owned()),

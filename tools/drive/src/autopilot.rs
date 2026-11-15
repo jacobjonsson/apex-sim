@@ -124,7 +124,8 @@ impl Plan {
         let rear = 1.0 - p.mass.weight_front;
         let transfer = (pace_g * p.mass.cg_height / p.geometry.wheelbase).min(0.5);
         let traction = mu * rear / (1.0 - transfer);
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed: 60.0 };
+        // Downforce presses the tires down by this much per (m/s)^2.
+        let downforce = 0.5 * AIR_DENSITY * p.aero.downforce_area() / m;
         // Peak engine power on the full-throttle curve, less ~10 % for the
         // driveline and the time spent shifting.
         let curve = &p.engine.torque_curve;
@@ -138,6 +139,10 @@ impl Plan {
         let power = move |v: f64| 0.9 * peak_power / (m * v.max(5.0));
         let drag_area = p.aero.drag_area;
         let drag = move |v: f64| 0.5 * AIR_DENSITY * drag_area * v * v / m + 0.015 * GRAVITY;
+        // The speed cap: where power meets drag, but at least the 60 m/s
+        // the FF1600 was always planned under (it never reaches it).
+        let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, downforce };
         let profile = line.speed_profile(&grip, power, drag);
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
         let brake_full = p.brakes.max_torque / (r * m);
@@ -430,8 +435,15 @@ impl Autopilot {
         Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
     }
 
-    /// Default pace of the racing-line robot [g].
+    /// Default pace of the racing-line robot [g], for a car whose file
+    /// sets none (the FF1600's).
     pub const RACING_PACE: f64 = 1.1;
+
+    /// The reference robot's pace in the car of `def` [g]: its `[robot]
+    /// pace_g`, else [`Self::RACING_PACE`].
+    pub fn reference_pace(def: &CarDefinition) -> f64 {
+        def.params.robot.map_or(Self::RACING_PACE, |r| r.pace_g)
+    }
 
     /// A robot on a minimum-curvature racing line, cornering and braking
     /// at `pace_g` g.

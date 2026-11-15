@@ -18,8 +18,10 @@
 //!   ramp_steer.csv   20 m/s, slow steering ramp to the limit: understeer,
 //!                    and whether steering torque peaks before grip does
 //!   braking.csv      30 m/s, full brakes to a stop
-//!   acceleration.csv standing start, full throttle, upshifts at 6500 rpm
-//!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s, driveline
+//!   acceleration.csv standing start, full throttle, upshifts 300 rpm short
+//!                    of the limiter (6500 rpm in the FF1600)
+//!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s (another
+//!                    car's gearing: 4000 rpm in 2nd), driveline
 //!                    torque ringing (shunt) and how fast the tires damp it
 //!
 //! Tire temperatures: the ramp steer and full braking from 100 km/h with
@@ -29,6 +31,7 @@
 //! Ends with the validation table (`apex_vehicle::validation`): each target,
 //! its band and basis (reg = class rules, pub = published, est = our
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
+//! The targets are the FF1600's: another car skips the table.
 
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
@@ -78,6 +81,10 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     tire_temperatures(&def);
 
     println!("\nwrote CSVs to {}", out_dir.display());
+    if car_file != DEFAULT_CAR {
+        println!("\nvalidation: the targets are the FF1600's ({DEFAULT_CAR}); none for {car_file}");
+        return Ok(());
+    }
     validate(&def)
 }
 
@@ -353,7 +360,9 @@ fn braking(mut car: Car) -> Recorder {
 }
 
 fn acceleration(mut car: Car) -> Recorder {
-    const SHIFT_RPM: f64 = 6500.0;
+    // Up a gear 300 rpm short of the limiter (6500 in the FF1600), once
+    // the rears hook up (a spinning wheel's rpm is not the car's speed).
+    let shift_rpm = car.definition().params.engine.rev_limit_rpm - 300.0;
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let mut rec = Recorder::new(vec![
         Channel::new("time", "s"),
@@ -369,7 +378,8 @@ fn acceleration(mut car: Car) -> Recorder {
     let mut t = 0.0;
     while t < 40.0 {
         let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt);
-        if out.drivetrain.rpm > SHIFT_RPM {
+        let spin = out.corners[RL].wheel.slip_ratio.max(out.corners[RR].wheel.slip_ratio);
+        if out.drivetrain.rpm > shift_rpm && spin < 0.2 {
             car.shift_up();
         }
         let kmh = car.body_velocity().x * 3.6;
@@ -812,7 +822,19 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%{}", d.stiffness, d.efficiency * 10
         Channel::new("shaft_torque", "N m"),
         Channel::new("long_accel", "g"),
     ]);
-    for (gear, speed) in [(2, 17.0), (3, 24.0)] {
+    // The FF1600's test speeds where they put the car in that gear; else
+    // 4000 rpm in it (`set_speed` takes the highest gear at 3500 rpm or more).
+    let speed_in = |gear: i32, ff: f64| {
+        let mut car = Car::new(def.clone());
+        car.set_speed(ff);
+        if car.drivetrain().gear() == gear {
+            return ff;
+        }
+        let r = def.rear_tire.loaded_radius(def.static_load(false));
+        4000.0 * std::f64::consts::TAU / 60.0 / p.overall_ratio(gear) * r
+    };
+    for (gear, ff) in [(2, 17.0), (3, 24.0)] {
+        let speed = speed_in(gear, ff);
         let (shaft, accel, h) = tip_in(def, gear, speed);
         let skip = (0.1 / h) as usize;
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);

@@ -245,8 +245,9 @@
 //!                        it cranks by itself once the clutch is pressed
 //!                        or the box is in neutral
 //!          --pace G      preview/lap: the robot plans corners (and, on
-//!                        the racing line, braking) at G (default 1.1 on
-//!                        the racing line, 0.8 on the centreline)
+//!                        the racing line, braking) at G (default on the
+//!                        racing line: the car's [robot] pace_g, else 1.1;
+//!                        0.8 on the centreline)
 //!          --centreline  preview/lap: the old robot, pure pursuit on the
 //!                        centreline (default: a minimum-curvature racing
 //!                        line with a speed profile from the car's grip)
@@ -1592,7 +1593,7 @@ tools/drive/src/main.rs for all of them.";
                 stream_port,
                 tires,
                 auto_start,
-                robot: Robot { centreline, pace },
+                robot: Robot { centreline, pace, level: None },
                 wet,
                 record,
                 headless,
@@ -1641,7 +1642,7 @@ tools/drive/src/main.rs for all of them.";
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
-            Some(level) => Robot { pace: Some(Autopilot::RACING_PACE * level / 100.0), ..base },
+            Some(level) => Robot { pace: None, level: Some(level / 100.0), ..base },
             None => base,
         };
         match mode {
@@ -1676,7 +1677,7 @@ tools/drive/src/main.rs for all of them.";
                 Some(sel) => {
                     let race = sel.laps.map(|laps| RaceSetup::race(laps, seed)).or(race);
                     let qualifying = sel.qualifying.map(|m| RaceSetup::qualifying(m * 60)).or(qualifying);
-                    let robots = Robot { pace: Some(Autopilot::RACING_PACE * f64::from(sel.ai_level) / 100.0), ..Robot::default() };
+                    let robots = Robot { level: Some(f64::from(sel.ai_level) / 100.0), ..Robot::default() };
                     let venue = Venue { damage: o.damage, race: race.or(qualifying), ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots);
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
@@ -1880,12 +1881,20 @@ tools/drive/src/main.rs for all of them.";
         centreline: bool,
         /// Planned lateral (and racing-line braking) acceleration [g].
         pace: Option<f64>,
+        /// Without a `pace`: a share of the car's reference pace
+        /// (`--ai-level`, the menu's AI level; 1 when absent).
+        level: Option<f64>,
     }
 
     impl Robot {
+        /// The racing-line pace in the car of `def` [g].
+        fn pace_for(self, def: &CarDefinition) -> f64 {
+            self.pace.unwrap_or_else(|| Autopilot::reference_pace(def) * self.level.unwrap_or(1.0))
+        }
+
         fn pilot(self, venue: &Venue) -> Autopilot {
             match (&venue.track, self.centreline) {
-                (Some(track), false) => Autopilot::racing(track, &venue.def, self.pace.unwrap_or(Autopilot::RACING_PACE)),
+                (Some(track), false) => Autopilot::racing(track, &venue.def, self.pace_for(&venue.def)),
                 _ => {
                     let mut pilot = Autopilot::new();
                     if let Some(g) = self.pace {
@@ -2022,7 +2031,7 @@ tools/drive/src/main.rs for all of them.";
         fn new_field(&self, pilot: &Autopilot) -> Field {
             match (&self.track, self.grid_slot) {
                 // Each robot its own driver, round the field's pace.
-                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace.unwrap_or(Autopilot::RACING_PACE)),
+                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
                 _ => Field::default(),
             }
             .racing(self.race, self.number())
@@ -2088,7 +2097,8 @@ tools/drive/src/main.rs for all of them.";
                 grid_slot: self.grid_slot.map(|k| k as u32),
                 field: self.field as u32,
                 robots_centreline: self.robots.centreline,
-                robots_pace: self.robots.pace,
+                // A level is stored as the pace it gave in this car.
+                robots_pace: self.robots.pace.or(self.robots.level.map(|_| self.robots.pace_for(&self.def))),
                 race: self.race,
                 grid: self.grid.clone(),
             }
@@ -2113,7 +2123,7 @@ tools/drive/src/main.rs for all of them.";
                 // The other cars drive again, from their setup.
                 field: h.field as usize,
                 grid_slot: h.grid_slot.map(|k| k as usize),
-                robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace },
+                robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace, level: None },
                 damage: h.damage,
                 race: h.race,
                 grid: h.grid.clone(),
@@ -5440,7 +5450,7 @@ tools/drive/src/main.rs for all of them.";
         }
         // The robots' level against yours (APE-34).
         if let (Some(yours), Some(theirs)) = (timer.best(), finished.best) {
-            let level = venue.robots.pace.unwrap_or(Autopilot::RACING_PACE) / Autopilot::RACING_PACE * 100.0;
+            let level = venue.robots.pace_for(&venue.def) / Autopilot::reference_pace(&venue.def) * 100.0;
             println!(
                 "robots: best lap {} at level {level:.0}; yours {} ({:+.3} s): to race them evenly, try --ai-level {:.0}",
                 format_lap(theirs),
@@ -5547,28 +5557,30 @@ tools/drive/src/main.rs for all of them.";
         }
 
         /// The per-track robot check (APE-62): on every track in the library,
-        /// as `drive lap 3 --track ID` runs it (default car, racing robot at
-        /// the default pace, 20 degC air, tires at ambient), all three laps
-        /// are valid and the flying laps (2 and 3) land in the track's
-        /// `robot_lap` window in data/tracks/library.toml. The tracks run in
-        /// parallel; the track crate checks the rest (loads, no self-overlap,
-        /// centreline on asphalt).
+        /// as `drive lap 3 --track ID` runs it (racing robot at the car's
+        /// default pace, 20 degC air, tires at ambient), all three laps are
+        /// valid. In the default car the flying laps (2 and 3) land in the
+        /// track's `robot_lap` window in data/tracks/library.toml; in the
+        /// AV-21 (APE-171) they agree within 0.1 s and beat the FF1600's
+        /// fastest. The runs go in parallel; the track crate checks the rest
+        /// (loads, no self-overlap, centreline on asphalt).
         #[test]
         fn every_library_track_has_a_valid_robot_lap() {
             const LAPS: usize = 3;
+            const AV21: &str = "cars/av21.toml";
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
             let library = TrackLibrary::load(&data).expect("library");
             let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
-            let robot = Robot { centreline: false, pace: None };
+            let robot = Robot { centreline: false, pace: None, level: None };
             let wall = Instant::now();
             let results: Vec<_> = thread::scope(|s| {
-                let runs: Vec<_> = library
-                    .tracks
-                    .iter()
-                    .map(|entry| {
+                let runs: Vec<_> = [DEFAULT_CAR, AV21]
+                    .into_iter()
+                    .flat_map(|car_file| library.tracks.iter().map(move |entry| (car_file, entry)))
+                    .map(|(car_file, entry)| {
                         let data = &data;
                         s.spawn(move || {
-                            let venue = Venue::open(data, DEFAULT_CAR, Some(Some(&entry.id)), tires, true, None).expect("venue");
+                            let venue = Venue::open(data, car_file, Some(Some(&entry.id)), tires, true, None).expect("venue");
                             let track = venue.track.clone().expect("track");
                             let mut car = venue.new_car();
                             let mut pilot = robot.pilot(&venue);
@@ -5582,34 +5594,41 @@ tools/drive/src/main.rs for all of them.";
                                 t += dt;
                                 timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
                             }
-                            (entry, timer.laps)
+                            (car_file, entry, timer.laps)
                         })
                     })
                     .collect();
                 runs.into_iter().map(|r| r.join().expect("robot thread")).collect()
             });
             let mut failures = Vec::new();
-            for (entry, laps) in &results {
+            for (car_file, entry, laps) in &results {
+                let id = format!("{} in {car_file}", entry.id);
                 let times: Vec<String> = laps.iter().map(|l| format!("{} {}", format_lap(l.time), laps::validity_text(l))).collect();
-                println!("{}: {}", entry.id, times.join(", "));
+                println!("{id}: {}", times.join(", "));
                 let Some([fastest, slowest]) = entry.robot_lap else {
                     failures.push(format!("{}: no robot_lap window in library.toml", entry.id));
                     continue;
                 };
                 if laps.len() < LAPS {
-                    failures.push(format!("{}: only {} of {LAPS} laps finished", entry.id, laps.len()));
+                    failures.push(format!("{id}: only {} of {LAPS} laps finished", laps.len()));
                     continue;
                 }
                 for (k, lap) in laps.iter().enumerate() {
                     if !lap.valid() {
-                        failures.push(format!("{}: lap {} {}", entry.id, k + 1, laps::validity_text(lap)));
+                        failures.push(format!("{id}: lap {} {}", k + 1, laps::validity_text(lap)));
                     }
-                    if k > 0 && !(fastest..=slowest).contains(&lap.time) {
-                        failures.push(format!("{}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", entry.id, k + 1, format_lap(lap.time)));
+                    if k == 0 {
+                        continue;
+                    }
+                    if *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
+                        failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", k + 1, format_lap(lap.time)));
+                    }
+                    if *car_file == AV21 && (lap.time >= fastest || (lap.time - laps[1].time).abs() > 0.1) {
+                        failures.push(format!("{id}: lap {} {} (lap 2 {}; the FF1600's fastest {fastest:.3} s)", k + 1, format_lap(lap.time), format_lap(laps[1].time)));
                     }
                 }
             }
-            println!("{} tracks, {LAPS} laps each, in {:.1} s", results.len(), wall.elapsed().as_secs_f64());
+            println!("{} runs, {LAPS} laps each, in {:.1} s", results.len(), wall.elapsed().as_secs_f64());
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
@@ -5758,7 +5777,7 @@ tools/drive/src/main.rs for all of them.";
         fn qualifying_sets_the_grid() {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
             let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
-            let robots = Robot { centreline: false, pace: Some(1.0) };
+            let robots = Robot { centreline: false, pace: Some(1.0), level: None };
             let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
             assert_eq!((v.grid_slot, v.number()), (Some(3), 4));
             let v = v.with_grid(vec![4, 2, 1, 3]);
@@ -5783,7 +5802,7 @@ tools/drive/src/main.rs for all of them.";
         fn a_field_replays_bit_identical_and_a_changed_one_is_caught() {
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
             let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
-            let robots = Robot { centreline: false, pace: Some(1.0) };
+            let robots = Robot { centreline: false, pace: Some(1.0), level: None };
             let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Middle, robots);
             assert_eq!((v.field, v.grid_slot, v.number()), (4, Some(2), 3));
             let h = v.replay_header("test");
@@ -5941,7 +5960,7 @@ msaa_samples = 4
             let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
             let venue = Venue::open(&data, DEFAULT_CAR, Some(None), tires, true, None).expect("venue");
             let track = venue.track.clone().expect("track");
-            let robot = Robot { centreline: false, pace: None };
+            let robot = Robot { centreline: false, pace: None, level: None };
             let dt = 1.0 / f64::from(PHYSICS_HZ);
             let total = repeatable_steps(0.8);
             assert_eq!(total, 800);

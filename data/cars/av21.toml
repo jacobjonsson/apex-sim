@@ -1,0 +1,151 @@
+# Dallara AV-21 (Indy Lights IL-15) car. The chassis the Indy Autonomous
+# Challenge races, with a 2.0 l turbo four (4Piston, Honda K20 based).
+# The first car with downforce (APE-171). Each value is tagged:
+#   [AWSIM] from the AWSIM "Vehicle Dynamics" page for the AV-21R
+#           (https://autonomalabs.github.io/AWSIM/RacingSim/VehicleDynamics/;
+#           AWSIM code Apache-2.0, assets CC BY-NC; Autonoma Labs). The page
+#           does not say where its numbers come from.
+#   [est]   our estimate: plausible for the class, NOT measured
+# Untagged numbers are estimates. Paths are relative to data/.
+
+[mass]
+mass = 815.11                 # kg [AWSIM], the driverless car (no driver aboard)
+cg_height = 0.30              # m [est]: not on the page
+weight_front = 0.43520        # [AWSIM] lr / l = 1.2933 / 2.9718
+# Ix, Iy, Iz [AWSIM: "265, 550, 800"]. Yaw is uncertain: Berkeley's AV-21
+# table (arXiv 2306.06096) has Iz 1200, also an estimate.
+inertia = [265.0, 550.0, 800.0]
+
+[geometry]
+wheelbase = 2.9718  # m [AWSIM]
+track_front = 1.639 # m [AWSIM 1.638762, labelled "half track"; only plausible as the full track]
+track_rear = 1.524  # m [AWSIM 1.523969, likewise]
+
+# Suspension [est]: no IL-15 values are published. Rates for ride
+# frequencies of ~4.0 Hz front and ~3.6 Hz rear on the sprung corner mass;
+# dampers at ~0.35 of critical in bump, 1.5x that in rebound; kinematics
+# linearised about ride height (no linkage hardpoints).
+[front]
+tire = "tires/av21_front.toml"
+wheel = "wheels/av21_front.toml"
+wheel_rate = 100000.0     # N/m at the wheel [est]
+bump_damping = 2800.0     # N s/m [est]
+rebound_damping = 4200.0  # N s/m [est]
+anti_roll_rate = 30000.0  # N/m per wheel of left-right travel difference [est]
+static_camber_deg = -2.5  # [est]
+unsprung_mass = 20.0      # kg per corner [est]
+roll_centre_height = 0.03 # m [est]
+fv_swing_arm_length = 3.0 # m [est]
+sv_swing_arm_length = 3.0 # m [est]
+sv_ic_height = 0.09       # m [est] -> anti-dive ~18 % at 54 % front brakes
+bump_steer_deg_per_m = 0.0
+# Aero load at 75 m/s squashes the front ~11 mm (1.1 kN per wheel); the
+# rubber touches at 25 mm. The damper tops out before the spring comes
+# loose (1544 N preload / 100 kN/m = 15 mm).
+bump_stop = { gap = 0.025, rate = 50000.0, progression = 0.008 } # [est]
+droop_limit = 0.014 # [est]
+
+[rear]
+tire = "tires/av21_rear.toml"
+wheel = "wheels/av21_rear.toml"
+wheel_rate = 110000.0
+bump_damping = 3300.0
+rebound_damping = 5000.0
+anti_roll_rate = 15000.0
+static_camber_deg = -1.5
+unsprung_mass = 22.0
+roll_centre_height = 0.06 # m [est]
+fv_swing_arm_length = 2.5 # m [est]
+sv_swing_arm_length = 3.0 # m [est]
+sv_ic_height = 0.38       # m [est] -> anti-squat ~25 %
+bump_steer_deg_per_m = 0.0
+bump_stop = { gap = 0.030, rate = 50000.0, progression = 0.008 } # [est]
+droop_limit = 0.017 # [est], spring loose at 2043 N / 110 kN/m = 19 mm
+
+[steering]
+ratio = 15.0               # [AWSIM] steering motor (wheel) angle / road-wheel angle
+max_wheel_angle_deg = 16.0 # [AWSIM] +-240 deg at the motor / 15
+ackermann = 0.3            # [est]
+mechanical_trail = 0.025   # m [est]
+caster_deg = 8.0           # [est]
+kpi_deg = 8.0              # [est]
+scrub_radius = 0.03        # m [est]
+
+[steering.column] # [est], as the FF1600's
+inertia = 0.03
+friction = 0.3
+damping = 0.5
+friction_speed = 0.3
+
+# AWSIM: up to 6000 kPa, 1.0 N m per kPa, 54 % front. The page does not say
+# whether the torque is per wheel; read here as all four wheels together, it
+# locks the fronts below full pedal at low speed and near it at 75 m/s.
+[brakes]
+max_torque = 6000.0 # N m, all four wheels [AWSIM, read as total]
+front_bias = 0.54   # [AWSIM]
+
+# 2.0 l turbo four [AWSIM]: 473.25 hp (352.9 kW) at 6110 rpm, 566.91 N m at
+# 5860 rpm, red line 7500 rpm. Other sources say 390 or 449 hp (unresolved).
+# The curve's shape is [est], drawn through those two points: the boost
+# builds from 1500 rpm and power falls off past 6110.
+[engine]
+inertia = 0.10   # kg m^2 [est]
+idle_rpm = 1800.0
+rev_limit_rpm = 7500.0
+torque_curve = [
+  [1500.0, 250.0], [2500.0, 380.0], [3500.0, 480.0], [4500.0, 540.0], [5000.0, 556.0],
+  [5860.0, 566.91], [6110.0, 551.5], [6500.0, 505.0], [7000.0, 450.0], [7500.0, 395.0],
+]
+friction = [12.0, 0.006] # N m: 12 + 0.006 * rpm [est]
+
+[engine.starter] # [est]
+torque = 80.0
+free_rpm = 500.0
+fire_rpm = 150.0
+
+[clutch] # [est]
+max_torque = 1100.0
+auto_engage_rpm = [2500.0, 4000.0]
+pedal_travel = [0.3, 0.7]
+
+# Six-speed sequential [AWSIM ratios and final drive].
+[gearbox]
+ratios = [2.9167, 1.8750, 1.3809, 1.1154, 0.9600, 0.8889]
+reverse_ratio = 3.0 # [est]
+final_drive = 3.0   # overall 8.75 ... 2.67 -> ~88 m/s at the limiter in 6th on 0.3 m
+shift_time = 0.03   # s [est]
+engage_time = 0.05  # s [est]
+input_inertia = 0.008      # kg m^2 [est]
+input_drag = [0.3, 0.0015] # [est]
+
+[driveline] # [est]
+inertia = 0.10
+stiffness = 30000.0
+damping = 40.0
+efficiency = 0.95
+drag = [1.5, 0.015]
+
+# AWSIM: "LSD/Spool". A stiff clutch-pack LSD here [est].
+[lsd]
+preload = 100.0
+power_ramp = 0.5
+coast_ramp = 0.4
+
+# AWSIM on 1 m^2: Cd 0.8581, Cl front -0.65, rear -1.18, applied at each
+# axle. At 75 m/s (rho 1.225): ~2.2 kN front + ~4.1 kN rear of downforce,
+# ~3.0 kN of drag; 36 % of the downforce on the front against 43.5 % of the
+# weight, so the car understeers more with speed (oval trim). No ride-height
+# or pitch sensitivity yet.
+[aero]
+drag_area = 0.8581      # [AWSIM]
+downforce_front = 0.65  # [AWSIM]
+downforce_rear = 1.18   # [AWSIM]
+drag_height = 0.40      # m [est]: wings, wheels and body together
+
+# The drive tool's reference robot in this car [tuned, not physics]. At
+# Monza its robot laps cleanly up to 1.6 g; the limit is Cadwell Park's
+# Mountain, where the crest after the climb from the hairpin leaves the car
+# a third of its weight and it spins from 1.30 g (APE-171). 1.20 keeps a
+# step below that on every library track.
+[robot]
+pace_g = 1.20

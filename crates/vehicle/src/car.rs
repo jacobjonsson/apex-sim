@@ -27,8 +27,9 @@
 //!   through its own gear ratio d(kingpin angle)/d(steering-wheel angle).
 //! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
 //!   compliant driveline with losses, open or limited-slip differential (see
-//!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag and
-//!   downforce at the CG.
+//!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag
+//!   through the CG or at a set height (pitching the car), downforce per
+//!   axle along the body's -z (no ride-height or pitch sensitivity yet).
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
 //!   the ground plane. The tire envelops the road along its heading
@@ -709,11 +710,25 @@ impl Car {
             out.corners[i].stop_force = stops[i];
         }
 
-        // Aero at the CG (no wind).
+        // Aero (no wind). Drag against the motion, through the CG or at
+        // `drag_height`; downforce along the body's -z above each axle.
         let speed = self.velocity.length();
         let share = std::mem::replace(&mut self.drag_share, 1.0);
-        force -= self.velocity * (0.5 * AIR_DENSITY * p.aero.drag_area * share * speed);
-        force.z -= 0.5 * AIR_DENSITY * p.aero.downforce_area * speed * speed;
+        let drag = self.velocity * (-0.5 * AIR_DENSITY * p.aero.drag_area * share * speed);
+        force += drag;
+        if let Some(h) = p.aero.drag_height {
+            torque += rot.mul_vec(Vec3::new(0.0, 0.0, h - p.mass.cg_height)).cross(drag);
+        }
+        if p.aero.downforce_area() > 0.0 {
+            let q = 0.5 * AIR_DENSITY * speed * speed;
+            let wb = p.geometry.wheelbase;
+            let wf = p.mass.weight_front;
+            for (area, x) in [(p.aero.downforce_front, wb * (1.0 - wf)), (p.aero.downforce_rear, -wb * wf)] {
+                let f = body_up * (-q * area);
+                force += f;
+                torque += rot.mul_vec(Vec3::new(x, 0.0, 0.0)).cross(f);
+            }
+        }
 
         // Contact from outside, for this step only.
         let (outside, moment) = std::mem::replace(&mut self.external, (Vec3::ZERO, Vec3::ZERO));
@@ -822,6 +837,85 @@ mod tests {
         assert!(((f[FL] + f[FR]) / total - 0.40).abs() < 1e-3);
         assert!(car.velocity.length() < 1e-4, "creeping at {:?}", car.velocity);
         assert!((car.position.z - 0.30).abs() < 1e-3, "ride height {}", car.position.z);
+    }
+
+    /// The AV-21 (APE-171): static corner loads from its weight split, and
+    /// at 75 m/s each axle carries its own downforce plus the drag's
+    /// pitching moment (drag above the CG lifts the nose, loading the rear).
+    #[test]
+    fn av21_downforce_loads_each_axle() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        let p = car.definition().params.clone();
+        let w = weight(&car);
+        let mut out = CarOutput::default();
+        for _ in 0..3000 {
+            out = car.step(&Controls::default(), 1e-3);
+        }
+        let f = fz(&out);
+        let (front, rear) = (f[FL] + f[FR], f[RL] + f[RR]);
+        println!("static per wheel: front {:.0} N, rear {:.0} N", front / 2.0, rear / 2.0);
+        assert!((front / (w * p.mass.weight_front) - 1.0).abs() < 2e-3, "front {front}");
+        assert!((rear / (w * (1.0 - p.mass.weight_front)) - 1.0).abs() < 2e-3, "rear {rear}");
+
+        // Coast at 75 m/s, clutch down, and average the last 100 ms.
+        car.set_speed(75.0);
+        let coast = Controls { clutch: Some(1.0), ..Default::default() };
+        let (mut sum, mut speed, mut n) = ([0.0; 2], 0.0, 0.0);
+        for i in 0..600 {
+            let o = car.step(&coast, 1e-3);
+            if i >= 500 {
+                sum[0] += o.corners[FL].fz + o.corners[FR].fz;
+                sum[1] += o.corners[RL].fz + o.corners[RR].fz;
+                speed += car.body_velocity().x;
+                n += 1.0;
+            }
+        }
+        let (front, rear, v) = (sum[0] / n, sum[1] / n, speed / n);
+        let q = 0.5 * AIR_DENSITY * v * v;
+        let drag = q * p.aero.drag_area;
+        let pitch = drag * (p.aero.drag_height.unwrap() - p.mass.cg_height) / p.geometry.wheelbase;
+        let want_front = w * p.mass.weight_front + q * p.aero.downforce_front - pitch;
+        let want_rear = w * (1.0 - p.mass.weight_front) + q * p.aero.downforce_rear + pitch;
+        println!(
+            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N",
+            front / 2.0,
+            want_front / 2.0,
+            rear / 2.0,
+            want_rear / 2.0
+        );
+        assert!((front / want_front - 1.0).abs() < 0.02, "front {front} want {want_front}");
+        assert!((rear / want_rear - 1.0).abs() < 0.02, "rear {rear} want {want_rear}");
+    }
+
+    /// The AV-21 brakes harder at speed than slow, on its downforce: full
+    /// pedal from 250 km/h, the first 50 km/h lost against the last 50.
+    #[test]
+    fn av21_brakes_harder_at_speed() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        car.set_speed(250.0 / 3.6);
+        let (mut t, mut distance, mut fast, mut slow) = (0.0, 0.0, None, None);
+        while car.body_velocity().x > 0.05 && t < 10.0 {
+            car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+            let kmh = car.body_velocity().x * 3.6;
+            distance += car.body_velocity().x * 1e-3;
+            t += 1e-3;
+            if fast.is_none() && kmh <= 200.0 {
+                fast = Some(t);
+            }
+            if slow.is_none() && kmh <= 60.0 {
+                slow = Some(t);
+            }
+            if kmh <= 10.0 {
+                slow = slow.map(|s| -(t - s));
+                break;
+            }
+        }
+        let decel = |dt: f64| 50.0 / 3.6 / dt / GRAVITY;
+        let (fast, slow) = (decel(fast.unwrap()), decel(-slow.unwrap()));
+        println!("250 km/h -> 10 km/h in {distance:.0} m, {t:.2} s; 250-200 km/h at {fast:.2} g, 60-10 km/h at {slow:.2} g");
+        assert!(fast > 1.3 * slow, "250-200 km/h {fast:.2} g against 60-10 km/h {slow:.2} g");
     }
 
     #[test]

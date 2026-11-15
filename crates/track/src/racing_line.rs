@@ -25,6 +25,10 @@
 //! `g` (a crest at speed leaves less grip to turn and brake with; the load
 //! never drops below 5 % here). Banking into the corner adds `g sin(bank)`
 //! of lateral grip, banking away takes it off.
+//!
+//! **Downforce** ([`GripLimits::downforce`]) presses the tires down by
+//! `downforce v^2` on top of that, exactly as a dip's vertical curvature
+//! does, so it enters every limit the same way: more grip with speed.
 
 use crate::Track;
 use apex_core::math::Vec3;
@@ -70,6 +74,10 @@ pub struct GripLimits {
     pub traction: f64,
     /// Speed cap [m/s].
     pub top_speed: f64,
+    /// Aerodynamic downforce per unit mass over speed squared [1/m]: at
+    /// speed v the tires are pressed down by an extra `downforce v^2`
+    /// [m/s^2] (0 for a car without wings).
+    pub downforce: f64,
 }
 
 /// Target speed [m/s] at each station of a line.
@@ -195,7 +203,9 @@ impl RacingLine {
         let n = self.curvature.len();
         let cos = |i: usize| 1.0 / (1.0 + self.grade[i] * self.grade[i]).sqrt();
         // Normal load at speed v over g (1 on level ground), at least 5 %.
-        let load = |i: usize, v: f64| (cos(i) + v * v * self.vertical_curvature[i] / GRAVITY).max(MIN_LOAD);
+        // Downforce presses down like a dip: v^2 (k_v + downforce).
+        let press = |i: usize| self.vertical_curvature[i] + grip.downforce;
+        let load = |i: usize, v: f64| (cos(i) + v * v * press(i) / GRAVITY).max(MIN_LOAD);
         // Banking into the corner: a left-hand bend has k > 0, and a
         // positive bank raises the left edge, leaning away from it.
         let into = |i: usize| (-self.bank[i] * self.curvature[i].signum()).sin();
@@ -203,9 +213,10 @@ impl RacingLine {
         let corner: Vec<f64> = (0..n)
             .map(|i| {
                 // v^2 |k| = lateral grip at v, solved for v (unless the
-                // dip's load grows faster than the corner's demand).
+                // dip's or the downforce's load grows faster than the
+                // corner's demand).
                 let k = self.curvature[i].abs().max(1e-6);
-                let denom = k - grip.lateral * self.vertical_curvature[i] / GRAVITY;
+                let denom = k - grip.lateral * press(i) / GRAVITY;
                 let rhs = grip.lateral * cos(i) + GRAVITY * into(i);
                 let v = if denom > 0.0 && rhs > 0.0 { (rhs / denom).sqrt() } else { grip.top_speed };
                 // Where the load floor applies, the floor sets the limit.
@@ -314,7 +325,7 @@ mod tests {
     }
 
     fn grip(g: f64) -> GripLimits {
-        GripLimits { lateral: g * 9.81, braking: g * 9.81, traction: 0.6 * g * 9.81, top_speed: 60.0 }
+        GripLimits { lateral: g * 9.81, braking: g * 9.81, traction: 0.6 * g * 9.81, top_speed: 60.0, downforce: 0.0 }
     }
 
     /// The optimised line stays inside its band, uses it (touches both

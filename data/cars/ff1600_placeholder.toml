@@ -153,4 +153,4 @@ drag = [1.0, 0.01]  # spin losses: 1 + 0.01 * omega N m (~500 W at 180 km/h)
 
 [aero]
 drag_area = 0.55     # m^2, Cd * frontal area [est]
-downforce_area = 0.0 # m^2, Cl * area (no wings: aerofoils prohibited [reg])
+# No downforce_front / downforce_rear: aerofoils are prohibited [reg].

@@ -1,0 +1,139 @@
+# Dallara AV-21 FRONT tire: a hand-fitted Magic Formula racing slick, ESTIMATES.
+#
+# Stand-in until the brush slick fitted on the tire rig exists (APE-169).
+# Radius from the AWSIM AV-21R vehicle page (0.3 m front and rear); width
+# and every coefficient below are [est], picked to be plausible for a
+# 15 in racing slick, NOT fitted to any measurement. See data/cars/av21.toml.
+#
+# Target characteristics at nominal load:
+#   peak lateral mu ~1.75 at ~4.5 deg slip angle (falls faster with load
+#   than the FF1600's cross-ply)
+#   peak longitudinal mu ~1.8 at ~7 % slip ratio
+#   pneumatic trail ~24 mm at zero slip
+#
+# Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
+
+nominal_load = 2300.0 # N [est]: between the static ~1740 N and the load at 75 m/s
+unloaded_radius = 0.30 # m [AWSIM]
+
+[structure]
+vertical_stiffness = 280000.0             # N/m [est] radial slick
+longitudinal_carcass_stiffness = 500000.0 # N/m [est]
+lateral_carcass_stiffness = 200000.0      # N/m [est]
+rolling_resistance = 0.010
+torsional_stiffness = 2500.0  # N m/rad, contact patch twist [est]
+torsional_damping = 80.0      # N m s/rad [est]
+patch_radius = 0.05           # m [est]
+tread_width = 0.25           # m [est] (track limits only)
+
+[enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
+# values, not fitted to this tire (needs a cleat or step test)
+length = 1.0          # cam half-length / R0
+height = 1.0          # cam height / R0
+order = 1.8           # super-ellipse exponent
+shift = 0.8           # cam spacing / static contact length (not fitted to this tire)
+max_step = 0.05       # m, tallest step searched for (sets the sample window)
+sample_spacing = 0.02 # m, road samples along the patch
+
+[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
+# the FF1600 rear's values scaled to the slick's tread area (~1.7x) and
+# moved to a slick's higher working temperature. Not measured.
+surface_heat_capacity = 480.0 # J/K: scaled by tread area from the FF1600 rear [est]
+carcass_heat_capacity = 13000.0 # [est]
+gas_heat_capacity = 75.0 # [est]
+slip_heat_share = 0.8
+slip_heat_to_carcass = 0.3
+surface_to_carcass = 30.0
+carcass_to_gas = 10.0
+gas_to_rim = 3.5
+road_conductance = 12.0
+surface_convection = [1.8, 1.0]
+carcass_convection = [1.8, 1.0]
+optimum_temperature_c = 90.0 # degC, surface; racing slick [est]
+cold_window = 60.0 # K below the optimum [est]
+hot_window = 30.0 # K above it [est]
+window_grip_loss = 0.05
+max_grip_loss = 0.08
+cold_pressure_kpa = 150.0 # [est]
+set_temperature_c = 20.0
+optimum_pressure_kpa = 175.0 # [est]
+pressure_grip_loss = 0.02
+
+[lateral]
+pcy1 = 1.40 # shape
+pdy1 = 1.75 # peak friction: racing slick [est]
+pdy2 = -0.12 # stronger load sensitivity than the cross-ply [est]
+pdy3 = 2.0 # friction camber sensitivity [1/rad^2]
+pey1 = -0.6 # curvature
+pey2 = -0.2
+pey3 = 0.0
+pey4 = 0.0
+pky1 = 68.0 # stiffer: peak near 4.5 deg against ~6.5 [est]
+pky2 = 2.0    # load at which Ky peaks / Fz0
+pky3 = 0.0
+phy1 = 0.0    # horizontal shifts (conicity, ply steer)
+phy2 = 0.0
+phy3 = 0.0
+pvy1 = 0.0    # vertical shifts
+pvy2 = 0.0
+pvy3 = 0.15   # camber thrust
+pvy4 = 0.0
+
+[longitudinal]
+pcx1 = 1.60
+pdx1 = 1.80 # [est]
+pdx2 = -0.12
+pdx3 = 0.0
+pex1 = 0.30
+pex2 = 0.0
+pex3 = 0.0
+pex4 = 0.0
+pkx1 = 55.0 # peak near 7 % slip [est]
+pkx2 = 0.0
+pkx3 = -0.2
+phx1 = 0.0
+phx2 = 0.0
+pvx1 = 0.0
+pvx2 = 0.0
+
+[aligning]
+qbz1 = 14.0 # trail collapses earlier than the cross-ply's [est]
+qbz2 = -2.0   # ...earlier at light load, later at heavy load
+qbz3 = 0.0
+qbz4 = 0.0
+qbz5 = 0.0
+qbz9 = 10.0   # residual moment stiffness
+qbz10 = 0.0
+qcz1 = 1.2    # trail curve shape
+qdz1 = 0.08 # trail at zero slip / R0 (24 mm) [est]
+qdz2 = -0.035 # trail grows sub-linearly with load (contact length)
+qdz3 = 0.0
+qdz4 = 0.0
+qdz6 = 0.0    # residual moment (conicity, camber moment): none yet
+qdz7 = 0.0
+qdz8 = 0.0
+qdz9 = 0.0
+qez1 = -2.0   # trail curvature
+qez2 = 0.0
+qez3 = 0.0
+qez4 = 0.0
+qez5 = 0.0
+qhz1 = 0.0    # trail horizontal shifts
+qhz2 = 0.0
+qhz3 = 0.0
+qhz4 = 0.0
+
+[combined]
+rbx1 = 12.0
+rbx2 = 10.0
+rcx1 = 1.0
+rhx1 = 0.0
+rby1 = 10.0
+rby2 = 8.0
+rby3 = 0.0
+rcy1 = 1.0
+rhy1 = 0.0
+ssz1 = 0.0    # Fx moment arm (as a fraction of R0)
+ssz2 = 0.02
+ssz3 = 0.0
+ssz4 = 0.0

@@ -88,6 +88,31 @@ valid, with the flying laps inside the entry's `robot_lap` window
 `tools/drive`, a few seconds per track). A new track needs a `robot_lap`
 window: run `drive lap 3 --track ID` and put about +-0.5 s around lap 2.
 A change that is meant to alter the robot's laps updates the windows.
+The windows are the FF1600's; the same test also drives the AV-21 round
+every track (all laps valid, the flying laps within 0.1 s of each other
+and faster than the FF1600's window).
+
+## Cars
+
+Each file in `data/cars` is a car; `drive`, `drive preview`, `drive lap`,
+`drive bench` and `drive audio` take `--car FILE` (relative to `data/`),
+the menu's car screen lists them all, and `chassis-rig FILE` runs its
+handling tests on one (the validation table is the FF1600's alone).
+
+- `cars/ff1600_placeholder.toml`, the default: a Formula Ford 1600, no
+  wings (sources in docs/VALIDATION.md).
+- `cars/av21.toml`: the Dallara AV-21 (Indy Lights IL-15) of the Indy
+  Autonomous Challenge, the first car with downforce (APE-171): mass,
+  geometry, aero per axle, engine peaks and gearing from the AWSIM
+  vehicle page, the rest estimates (each value is tagged in the file),
+  on hand-fitted Magic Formula slicks until the fitted slick (APE-169).
+
+A car's aero is `drag_area` (drag through the CG, or at `drag_height`),
+and `downforce_front` / `downforce_rear` (C_L A at each axle, pressing
+along the body's -z). An optional `[robot] pace_g` sets the lateral g the
+reference robot plans for in that car (default 1.1); `--ai-level` and the
+menu's AI level are shares of it, and the robot's speed plan counts the
+downforce.
 
 - `apex_park` (the default): an original 1.9 km club circuit.
 - `brands_hatch_indy`: the Brands Hatch Indy circuit, built by
