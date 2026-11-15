@@ -222,7 +222,7 @@ impl Field {
                     r.contacts.clear();
                     c.touch.on(c.first + i, &c.states, &mut r.contacts);
                     c.touch.walls(&c.states[c.first + i], &mut c.ids, &mut r.contacts);
-                    Touch::apply(&mut r.car, &r.contacts);
+                    c.touch.apply(&mut r.car, &r.contacts);
                     if !r.contacts.is_empty() {
                         r.touched += 1;
                         for k in &r.contacts {

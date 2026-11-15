@@ -18,12 +18,14 @@
 //! alongside, and an op before the end holds a digest of all of them, so
 //! playback proves the whole field ended where it did.
 //!
-//! # File format (version 4, little-endian)
+//! # File format (version 5, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
-//! version      u16      4 (1 to 3 are read too: 1 has no track id or
-//!                       digest, 1 and 2 no grid slot, 1 to 3 no field)
+//! version      u16      5 (1 to 4 are read too: 1 has no track id or
+//!                       digest, 1 and 2 no grid slot, 1 to 3 no field;
+//!                       bit 3 of the flags and the recover op are new in
+//!                       5)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
@@ -31,7 +33,8 @@
 //! track digest u8 + u64 1 and Track::data_digest, or 0 and 0 (v2 only)
 //! wetness      u8 + f64 1 and the --wet override, or 0 and 0.0 (track's own)
 //! air, road    f64 f64  ambient temperatures [K]
-//! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start
+//! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start,
+//!                       3 damage (v5)
 //! source       str      who drove ("driver", "robot", ...), informational
 //! start digest u64      Car::state_digest of the car as set up, before step 1
 //! grid slot    u8 + u32 1 and the car's slot on a multi-car grid
@@ -60,6 +63,8 @@
 //! 0x07 i32     H lever position (-1 R, 0 N, 1.. gears)
 //! 0x08 u64     the other cars' combined state digest at the end (v4, with
 //!              a field; just before the end op)
+//! 0x09 3 x f64 back on the track (v5): placed at x, y [m] heading yaw
+//!              [rad], at rest, tires and damage kept
 //! 0x7F         end: u64 steps, u64 final Car::state_digest
 //! ```
 //!
@@ -81,7 +86,7 @@ use apex_vehicle::{Car, Controls};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
@@ -94,6 +99,7 @@ const TAG_STARTER_ON: u8 = 0x05;
 const TAG_LEVER_NONE: u8 = 0x06;
 const TAG_LEVER: u8 = 0x07;
 const TAG_FIELD: u8 = 0x08;
+const TAG_RECOVER: u8 = 0x09;
 const TAG_END: u8 = 0x7F;
 
 const STEER: u8 = 1;
@@ -124,6 +130,8 @@ pub struct Header {
     pub warm_tires: bool,
     pub thermal_grip: bool,
     pub auto_start: bool,
+    /// Hits bend the cars (APE-31).
+    pub damage: bool,
     /// Who drove: informational.
     pub source: String,
     /// The car's state digest before the first step: playback with changed
@@ -143,6 +151,8 @@ pub struct Header {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Reset,
+    /// Back on the track at (x, y) heading yaw.
+    Recover(f64, f64, f64),
     ShiftUp,
     ShiftDown,
     Starter(bool),
@@ -244,7 +254,7 @@ impl TapeWriter {
         h.extend_from_slice(&header.wetness.unwrap_or(0.0).to_le_bytes());
         h.extend_from_slice(&header.air.to_le_bytes());
         h.extend_from_slice(&header.road.to_le_bytes());
-        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2);
+        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2 | u8::from(header.damage) << 3);
         put_str(&mut h, &header.source);
         h.extend_from_slice(&header.start_digest.to_le_bytes());
         h.push(u8::from(header.grid_slot.is_some()));
@@ -305,6 +315,18 @@ impl TapeWriter {
                 self.starter = None;
                 self.lever = None;
                 self.put(&[TAG_RESET]);
+            }
+            Command::Recover(x, y, yaw) => {
+                // A fresh drivetrain, as after a reset: the setters write
+                // again.
+                self.starter = None;
+                self.lever = None;
+                let mut op = [0u8; 25];
+                op[0] = TAG_RECOVER;
+                for (k, v) in [x, y, yaw].into_iter().enumerate() {
+                    op[1 + 8 * k..9 + 8 * k].copy_from_slice(&v.to_le_bytes());
+                }
+                self.put(&op);
             }
             Command::ShiftUp => self.put(&[TAG_SHIFT_UP]),
             Command::ShiftDown => self.put(&[TAG_SHIFT_DOWN]),
@@ -486,6 +508,7 @@ impl Decoder {
                 Op::Command(Command::Lever(Some(i32::from_le_bytes(s.try_into().expect("4 bytes")))))
             }
             TAG_FIELD => Op::Field(c.u64()?),
+            TAG_RECOVER => Op::Command(Command::Recover(c.f64()?, c.f64()?, c.f64()?)),
             TAG_END => Op::End(End { steps: c.u64()?, digest: c.u64()? }),
             _ => return Err(Bad::Invalid),
         })
@@ -591,6 +614,7 @@ impl Tape {
             warm_tires: flags & 1 != 0,
             thermal_grip: flags & 2 != 0,
             auto_start: flags & 4 != 0,
+            damage: flags & 8 != 0,
             source,
             start_digest,
             grid_slot,
@@ -645,6 +669,10 @@ impl Player<'_> {
                         *car = reset(car);
                         self.resets += 1;
                     }
+                    Command::Recover(x, y, yaw) => {
+                        car.place(x, y, yaw);
+                        self.resets += 1;
+                    }
                     Command::ShiftUp => car.shift_up(),
                     Command::ShiftDown => car.shift_down(),
                     Command::Starter(on) => car.set_starter(on),
@@ -690,6 +718,7 @@ mod tests {
             warm_tires: true,
             thermal_grip: true,
             auto_start: true,
+            damage: true,
             source: "robot".into(),
             start_digest: 0,
             grid_slot: Some(5),
@@ -978,9 +1007,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v5 = full.clone();
-        v5[8] = 5;
-        assert!(Tape::parse(v5).unwrap_err().contains("version 5"));
+        let mut v6 = full.clone();
+        v6[8] = 6;
+        assert!(Tape::parse(v6).unwrap_err().contains("version 6"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");

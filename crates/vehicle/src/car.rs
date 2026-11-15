@@ -191,6 +191,27 @@ pub struct Car {
     /// Force and moment about the CG from outside (another car, a barrier:
     /// `crate::contact`) for the next step only, world [N, N m].
     external: (Vec3, Vec3),
+    /// Bent suspension and steering from big hits (APE-31; only when
+    /// damage is on).
+    damage: Damage,
+}
+
+/// Mechanical damage: each wheel's toe bent from where it was set [rad],
+/// ISO (positive turns the wheel's front to the left).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Damage {
+    pub enabled: bool,
+    pub toe: [f64; 4],
+}
+
+impl Damage {
+    /// A wheel's toe bends at most this far [rad] (4.6 deg).
+    pub const MAX_TOE: f64 = 0.08;
+
+    /// Whether anything is bent.
+    pub fn any(&self) -> bool {
+        self.toe.iter().any(|t| *t != 0.0)
+    }
 }
 
 impl Car {
@@ -259,6 +280,7 @@ impl Car {
             envelopes,
             enveloping: true,
             external: (Vec3::ZERO, Vec3::ZERO),
+            damage: Damage::default(),
             def,
         }
     }
@@ -317,7 +339,26 @@ impl Car {
             self.prev_steer,
             self.prev_accel,
             self.enveloping,
+            self.damage,
         ))
+    }
+
+    /// Damage on or off (off by default: hits bend nothing).
+    pub fn set_damage(&mut self, on: bool) {
+        self.damage.enabled = on;
+    }
+
+    pub fn damage(&self) -> &Damage {
+        &self.damage
+    }
+
+    /// Bend wheel `corner`'s toe by `by` [rad] (only with damage on; up to
+    /// [`Damage::MAX_TOE`]).
+    pub fn bend(&mut self, corner: usize, by: f64) {
+        if self.damage.enabled {
+            let t = &mut self.damage.toe[corner];
+            *t = (*t + by).clamp(-Damage::MAX_TOE, Damage::MAX_TOE);
+        }
     }
 
     /// Every tire's temperatures [FL, FR, RL, RR].
@@ -532,7 +573,7 @@ impl Car {
             // Wheel orientation: steer (driver + bump steer) and camber
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
-            steer[i] = driver_steer[i] + pose.steer;
+            steer[i] = driver_steer[i] + pose.steer + self.damage.toe[i];
 
             // Ask from a little above: the patch dips below the ground as
             // the tire deflects. The tire envelops the road over its patch

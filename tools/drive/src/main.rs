@@ -195,6 +195,11 @@
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
 //!                        at 5 % and 8 % of the run)
+//!          --damage      hits bend the cars (APE-31): a wheel hit harder
+//!                        than 60 kN bends its toe (up to 4.6 deg); off
+//!                        by default. R (or the wheel's reset button)
+//!                        puts the car back on the track where it is,
+//!                        clear of other cars, damage and tires kept
 //!          --ambient C   air temperature [degC], default 20; the tires
 //!                        start at it (cold), pressures as set cold
 //!          --track-temp C   road temperature [degC], default air + 5
@@ -246,7 +251,7 @@
 //!
 //! Threads: render (main: window, D3D12, keys), physics (1 kHz: inputs, car,
 //! telemetry), force feedback (~1 kHz, apex_platform::ffb). Physics hands the
-//! renderer only the latest car pose. Keys: Up/Down arrows shift, R resets,
+//! renderer only the latest car pose. Keys: Up/Down arrows shift, R back on the track,
 //! S starter, C toggles cockpit/chase camera, F11 fullscreen, Esc or Ctrl+C
 //! quits. Wheel buttons for shifting and reset come from drive
 //! calibrate-buttons; a starter button is optional (`starter = N` under
@@ -1295,6 +1300,8 @@ tools/drive/src/main.rs for all of them.";
         no_dash: bool,
         /// `drive audio`: listen from trackside here [m along the lap].
         listen_at: Option<f64>,
+        /// Hits bend the cars.
+        damage: bool,
     }
 
     /// The value after option `flag`. Missing, or another option, is an
@@ -1370,6 +1377,7 @@ tools/drive/src/main.rs for all of them.";
         let mut speed = 1.0;
         let mut no_dash = false;
         let mut listen_at = None;
+        let mut damage = false;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -1458,6 +1466,7 @@ tools/drive/src/main.rs for all of them.";
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
+                "--damage" => damage = true,
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
                 other if !other.starts_with('-') || other.parse::<f64>().is_ok() => positional.push(other),
@@ -1518,6 +1527,7 @@ tools/drive/src/main.rs for all of them.";
                 speed,
                 no_dash,
                 listen_at,
+                damage,
             }),
         ))
     }
@@ -1542,7 +1552,7 @@ tools/drive/src/main.rs for all of them.";
             Cli::Run(mode, options) => (mode, options),
         };
         let display = &o.display;
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet);
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, ..v });
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         match mode {
             Mode::Calibrate { device } => calibrate(device.as_deref()),
@@ -1571,7 +1581,7 @@ tools/drive/src/main.rs for all of them.";
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)?.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default());
+                    let venue = Venue { damage: o.damage, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default());
                     drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
                 }
                 None => Ok(()),
@@ -1779,6 +1789,8 @@ tools/drive/src/main.rs for all of them.";
         grid_slot: Option<usize>,
         /// Who drives the other cars.
         robots: Robot,
+        /// Hits bend the cars (`--damage`, APE-31).
+        damage: bool,
         /// The track's barriers as walls (APE-29), built on first use.
         walls: Arc<std::sync::OnceLock<Option<Arc<apex_vehicle::contact::WallMap>>>>,
     }
@@ -1817,7 +1829,7 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), walls: Arc::default() })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, walls: Arc::default() })
         }
 
         /// `n` cars on the grid, this one in `focus`'s slot, the others
@@ -1874,6 +1886,7 @@ tools/drive/src/main.rs for all of them.";
             car.set_ambient(self.tires.ambient);
             car.set_thermal_grip(self.tires.thermal_grip);
             car.set_auto_start(self.auto_start);
+            car.set_damage(self.damage);
             if !self.tires.warm {
                 car.set_tire_temperatures(self.tires.ambient.air);
             }
@@ -1885,6 +1898,20 @@ tools/drive/src/main.rs for all of them.";
             let mut car = self.new_car();
             car.set_tire_states(old.tire_temperatures());
             car
+        }
+
+        /// Where a car that left the track goes back on it (APE-31): the
+        /// centreline where it is, facing along the lap, moved back 10 m
+        /// at a time (up to 150 m) while another car of `traffic` is
+        /// within 12 m of the spot. None off a track.
+        fn recovery_pose(&self, car: &Car, traffic: &[crate::autopilot::Traffic]) -> Option<(f64, f64, f64)> {
+            let track = self.track.as_ref()?;
+            let len = track.length();
+            let here = track.locate(car.position, None).s;
+            let clear = |s: f64| traffic.iter().skip(1).all(|t| ((t.s - s + 0.5 * len).rem_euclid(len) - 0.5 * len).abs() > 12.0 || t.offset.abs() > 6.0);
+            let s = (0..=15).map(|k| (here - 10.0 * f64::from(k)).rem_euclid(len)).find(|&s| clear(s)).unwrap_or(here);
+            let st = track.stations()[track.station_index(s)];
+            Some((st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x)))
         }
 
         /// A replay header for a session in this venue, driven by `source`.
@@ -1901,6 +1928,7 @@ tools/drive/src/main.rs for all of them.";
                 warm_tires: self.tires.warm,
                 thermal_grip: self.tires.thermal_grip,
                 auto_start: self.auto_start,
+                damage: self.damage,
                 source: source.into(),
                 start_digest: self.new_car().state_digest(),
                 grid_slot: self.grid_slot.map(|k| k as u32),
@@ -1930,6 +1958,7 @@ tools/drive/src/main.rs for all of them.";
                 field: h.field as usize,
                 grid_slot: h.grid_slot.map(|k| k as usize),
                 robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace },
+                damage: h.damage,
                 walls: Arc::default(),
             })
         }
@@ -2528,6 +2557,25 @@ tools/drive/src/main.rs for all of them.";
         }
     }
 
+    /// R or the wheel's reset button (APE-31): back on the track where the
+    /// car is (clear of the other cars), at rest, tires and damage kept;
+    /// on the proving ground, back to the start. Recorded for the replay.
+    fn recover(venue: &Venue, car: &mut Car, tape: &mut TapeWriter, contact: &Option<FocusContact>) {
+        match venue.recovery_pose(car, traffic(contact)) {
+            Some((x, y, yaw)) => {
+                tape.command(Command::Recover(x, y, yaw));
+                car.place(x, y, yaw);
+                let s = venue.track.as_ref().map_or(0.0, |t| t.locate(car.position, None).s);
+                println!("-- back on the track at s = {s:.0} m --");
+            }
+            None => {
+                tape.command(Command::Reset);
+                *car = venue.reset_car(car);
+                println!("-- reset --");
+            }
+        }
+    }
+
     /// Every car where it was after the last step, for a robot in focus.
     fn traffic(contact: &Option<FocusContact>) -> &[crate::autopilot::Traffic] {
         contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
@@ -2775,8 +2823,7 @@ tools/drive/src/main.rs for all of them.";
                     let (_, wheel_stamp) = ffb.wheel_position_stamped();
                     let input_stamp = latency::oldest(wheel_stamp, latency::stamp(now));
                     if shared.reset.swap(false, Ordering::SeqCst) {
-                        tape.command(Command::Reset);
-                        car = venue.reset_car(&car);
+                        recover(&venue, &mut car, &mut tape, &contact);
                         pilot.reset();
                         timer.abort();
                     }
@@ -4891,11 +4938,9 @@ tools/drive/src/main.rs for all of them.";
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
             if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
-                tape.command(Command::Reset);
-                car = venue.reset_car(&car);
+                recover(venue, &mut car, &mut tape, &contact);
                 timer.abort();
                 resets += 1;
-                println!("-- reset --");
             }
             // Commands go to the car through the tape, so the replay has them.
             let mut inputs = Taped { car: &mut car, tape: &mut tape };
@@ -5123,6 +5168,7 @@ tools/drive/src/main.rs for all of them.";
                 field: 1,
                 grid_slot: None,
                 robots: Robot::default(),
+                damage: false,
                 walls: Arc::default(),
             }
         }
@@ -5314,6 +5360,10 @@ tools/drive/src/main.rs for all of them.";
                     car = v.reset_car(&car);
                     pilot.reset();
                 }
+                if k == 6500 {
+                    recover(&v, &mut car, &mut tape, &None);
+                    pilot.reset();
+                }
                 let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
                 tape.step(&c);
                 out = car.step(&c, 1e-3);
@@ -5323,7 +5373,7 @@ tools/drive/src/main.rs for all of them.";
             let mut lines = Vec::new();
             while pb.step(&mut lines) {}
             assert_eq!(pb.steps(), 8000);
-            assert!(lines.iter().any(|l| l == "-- reset --"));
+            assert_eq!(lines.iter().filter(|l| *l == "-- reset --").count(), 2, "the reset and the recovery");
             assert!(pb.verdict(&tape).unwrap().starts_with("ends bit-identical"));
             assert_eq!(pb.car.state_digest(), car.state_digest());
         }
@@ -5753,7 +5803,7 @@ msaa_samples = 4
                 "--no-shadows", "--no-ao", "--no-auto-exposure", "--head-movement", "--date", "2026-01-15", "--time", "18:30", "--sun", "-5,270",
                 "--clouds", "0.5", "--visibility", "12", "--rain", "0.3", "--test-scene", "--ambient", "-5", "--track-temp", "10",
                 "--warm-tires", "--no-thermal-grip", "--wet", "0.5", "--no-auto-start", "--record", "out/x.replay", "--stream-port", "5000",
-                "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300",
+                "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300", "--damage",
             ]);
             assert_eq!(mode, Mode::Drive);
             assert!(o.car_file == "cars/x.toml" && o.track.as_deref() == Some("t") && o.proving_ground && o.gain == Some(0.8));
@@ -5764,6 +5814,7 @@ msaa_samples = 4
             assert!(o.tires.warm && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
             assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
             assert_eq!(o.listen_at, Some(300.0));
+            assert!(o.damage);
             // The road defaults to the air plus 5; --no-stream; --track
             // after --proving-ground wins, as before.
             let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);

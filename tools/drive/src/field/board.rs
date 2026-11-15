@@ -20,7 +20,7 @@ use crate::autopilot::Traffic;
 use apex_track::Track;
 use apex_vehicle::Car;
 use apex_core::math::Vec3;
-use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, WallMap, pair_forces, resultant};
+use apex_vehicle::contact::{self, BodyState, Contact, ContactParams, ContactShape, WallMap, pair_forces};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -141,12 +141,10 @@ impl Touch {
         }
     }
 
-    /// Apply `contacts` (on `car`) for its next step.
-    pub fn apply(car: &mut Car, contacts: &[Contact]) {
-        if !contacts.is_empty() {
-            let (f, m) = resultant(contacts, car.position);
-            car.apply_external(f, m);
-        }
+    /// Apply `contacts` (on `car`) for its next step (1 ms): their force,
+    /// and bent toe if the car has damage on (APE-31).
+    pub fn apply(&self, car: &mut Car, contacts: &[Contact]) {
+        contact::apply(car, &self.shape, contacts, 1e-3);
     }
 }
 
@@ -187,7 +185,7 @@ impl FocusContact {
             Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
         }
         self.touch.walls(&BodyState::of(car), &mut self.ids, &mut self.contacts);
-        Touch::apply(car, &self.contacts);
+        self.touch.apply(car, &self.contacts);
     }
 
     /// After its step: its state for the others.

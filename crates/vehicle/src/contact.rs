@@ -439,6 +439,39 @@ impl WallMap {
     }
 }
 
+/// A wheel hit harder than this [N] bends it (with damage on).
+pub const BEND_FROM: f64 = 60_000.0;
+/// How fast it bends per unit of force over [`BEND_FROM`] [rad/s].
+const BEND_RATE: f64 = 0.3;
+
+/// Apply `contacts` (on `car`, of `shape`) over its next step of `dt`:
+/// their force and moment, and, with damage on, bent toe where a wheel is
+/// hit hard (APE-31), the way the hit turns the wheel about its upright.
+pub fn apply(car: &mut Car, shape: &ContactShape, contacts: &[Contact], dt: f64) {
+    if contacts.is_empty() {
+        return;
+    }
+    let (f, m) = resultant(contacts, car.position);
+    car.apply_external(f, m);
+    if !car.damage().enabled {
+        return;
+    }
+    let up = car.orientation.rotate(Vec3::Z);
+    for c in contacts {
+        let Part::Wheel(i) = c.part_a else { continue };
+        let force = c.force_on_a.length();
+        if force <= BEND_FROM {
+            continue;
+        }
+        let Some(cap) = shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
+        let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
+        let turn = (c.point - centre).cross(c.force_on_a).dot(up);
+        if turn != 0.0 {
+            car.bend(i, turn.signum() * BEND_RATE * (force / BEND_FROM - 1.0) * dt);
+        }
+    }
+}
+
 /// The force and moment about its CG [N, N m, world] that `contacts`
 /// (forces on it) put on a car whose CG is at `cg`.
 pub fn resultant(contacts: &[Contact], cg: Vec3) -> (Vec3, Vec3) {
@@ -695,6 +728,35 @@ mod tests {
         let lost = free.velocity.length() - c.velocity.length();
         assert!(lost < 10.0, "lost {lost:.1} m/s more than rolling free");
         assert!(upright(&c));
+    }
+
+    /// With damage on, a front wheel run into a wall at 15 m/s comes
+    /// away with its toe bent (and the car then pulls); with it off, or a
+    /// light touch, nothing bends.
+    #[test]
+    fn a_hard_wheel_hit_bends_the_toe() {
+        let shape = ContactShape::new(&def());
+        let params = ContactParams::default();
+        let run = |damage: bool, speed: f64| {
+            let mut c = car(0.0, 0.0, 0.0, speed);
+            c.set_damage(damage);
+            // A wall square across the left front wheel's path only.
+            let fl = shape.capsules[0];
+            let walls = WallMap::new(vec![Wall { a: [5.0, fl.a.y - 0.15], b: [5.0, fl.a.y + 0.6], bottom: -1.0, top: 1.0, half_thickness: 0.15, stiffness: 1.5e6, damping: 5.0e3, friction: 0.3 }]);
+            let mut ids = Vec::new();
+            for _ in 0..800 {
+                let mut on = Vec::new();
+                walls.forces(&shape, &BodyState::of(&c), &params, &mut ids, &mut on);
+                apply(&mut c, &shape, &on, 1e-3);
+                c.step(&Controls::default(), 1e-3);
+            }
+            c.damage().toe
+        };
+        let bent = run(true, 15.0);
+        assert!(bent[0].abs() > 0.005, "toe {:?}", bent);
+        assert!(bent[1..].iter().all(|t| *t == 0.0), "only the wheel hit: {bent:?}");
+        assert_eq!(run(false, 15.0), [0.0; 4]);
+        assert_eq!(run(true, 1.0), [0.0; 4]);
     }
 
     #[test]
