@@ -20,6 +20,10 @@
 //!   ridge-passing frequency; a swish on grass; a thump on sharp load
 //!   spikes. Left tires pan left, right tires right.
 //! - **Wind**: filtered noise, quadratic in speed (open cockpit).
+//! - **Contact** (APE-30): a hit (another car, a barrier) is a crunch, a
+//!   low thump with a burst of noise, as loud as the impulse it took; a car
+//!   sliding along a barrier or another car scrapes, a band of noise
+//!   rising with the friction power.
 //! - **Other cars** ([`field`], APE-26): a cheaper engine and squeal voice
 //!   each, placed round the [`Listener`] (the player's seat): level and
 //!   air absorption with distance, pan, Doppler. Mixed in before the
@@ -100,6 +104,10 @@ pub struct AudioFrame {
     pub tires: [TireFrame; 4],
     /// Where the other cars are heard from (the player's seat).
     pub listener: Listener,
+    /// Running total of contact impulse (cars, barriers) [N s].
+    pub impacts: f64,
+    /// Friction power of contacts sliding now [W].
+    pub scrape: f64,
 }
 
 impl AudioFrame {
@@ -112,6 +120,7 @@ impl AudioFrame {
         f.input_rpm = l(self.input_rpm, other.input_rpm);
         f.shaft_load = l(self.shaft_load, other.shaft_load);
         f.speed = l(self.speed, other.speed);
+        f.scrape = l(self.scrape, other.scrape);
         for (o, (a, b)) in f.tires.iter_mut().zip(self.tires.iter().zip(&other.tires)) {
             o.slip_power = l(a.slip_power, b.slip_power);
             o.load = l(a.load, b.load);
@@ -210,6 +219,12 @@ pub struct Synth {
     dogs_seen: f64,
     grind: Bandpass,
     grind_mod: Phase,
+    // Contact.
+    impacts_seen: f64,
+    crash: Decay,
+    crash_lp: OnePole,
+    crash_body: Bandpass,
+    scrape: Bandpass,
     // Tires and wind.
     tires: [TireVoice; 4],
     wind: OnePole,
@@ -248,6 +263,11 @@ impl Synth {
             dogs_seen: 0.0,
             grind: Bandpass::new(2200.0, 2.0, sr),
             grind_mod: Phase::default(),
+            impacts_seen: 0.0,
+            crash: Decay::default(),
+            crash_lp: OnePole::default(),
+            crash_body: Bandpass::new(140.0, 1.2, sr),
+            scrape: Bandpass::new(2300.0, 3.0, sr),
             tires: std::array::from_fn(|_| TireVoice::new(sr)),
             wind: OnePole::default(),
             wind_hp: DcBlock::default(),
@@ -278,6 +298,7 @@ impl Synth {
         if self.first {
             self.prev = *frame;
             self.dogs_seen = frame.dog_impulses;
+            self.impacts_seen = frame.impacts;
             for (v, t) in self.tires.iter_mut().zip(&frame.tires) {
                 v.bumps_seen = t.bumps;
             }
@@ -310,6 +331,12 @@ impl Synth {
             self.clunk.trigger(level, 0.035, sr);
             self.clunk_tone.0 = 0.0;
         }
+        let hit = f.impacts - self.impacts_seen;
+        self.impacts_seen = f.impacts;
+        if hit > 0.5 {
+            // ~2 kN s (a firm knock) is half scale; a crash is full.
+            self.crash.trigger((hit / 8000.0).sqrt().clamp(0.08, 1.0) as f32, 0.09, sr);
+        }
         for (v, t) in self.tires.iter_mut().zip(&f.tires) {
             let b = t.bumps - v.bumps_seen;
             v.bumps_seen = t.bumps;
@@ -323,9 +350,10 @@ impl Synth {
         let engine = self.engine(f) * self.mix.engine;
         let gearbox = self.gearbox(f) * self.mix.gearbox;
         let wind = self.wind(f) * self.mix.wind;
+        let contact = self.contact(f) * self.mix.road;
         // The engine sits behind the driver: centred. Gearbox likewise.
-        let mut l = engine + gearbox + wind + others.0 * self.mix.others;
-        let mut r = engine + gearbox + wind + others.1 * self.mix.others;
+        let mut l = engine + gearbox + wind + contact + others.0 * self.mix.others;
+        let mut r = engine + gearbox + wind + contact + others.1 * self.mix.others;
         let speed = f.speed as f32;
         for i in 0..4 {
             let (tl, tr) = self.tire(i, f, speed);
@@ -465,6 +493,27 @@ impl Synth {
         // Left tires (FL, RL) left, right tires right; not hard-panned.
         let (gl, gr) = pan(if i.is_multiple_of(2) { -0.6 } else { 0.6 });
         (mono * gl, mono * gr)
+    }
+
+    /// Crunch and scrape.
+    fn contact(&mut self, f: &AudioFrame) -> f32 {
+        let sr = self.sample_rate;
+        let env = self.crash.next();
+        let mut y = 0.0;
+        if env > 0.0 {
+            // Noise only while something sounds: the rest of the car's
+            // noise stays as it was without contact.
+            let n = self.noise.sample();
+            self.crash_lp.set_cutoff(900.0, sr);
+            y += (self.crash_lp.process(n) * 1.4 + self.crash_body.process(n) * 3.0) * env;
+        } else {
+            self.crash_body.process(0.0);
+        }
+        let s = smoothstep(500.0, 30_000.0, f.scrape as f32);
+        if s > 0.0 {
+            y += self.scrape.process(self.noise.sample()) * s * 0.5;
+        }
+        y
     }
 
     fn wind(&mut self, f: &AudioFrame) -> f32 {
@@ -610,6 +659,28 @@ mod tests {
         assert!(block(1) < 1e-4);
         assert!(block(2) > 0.02, "{}", block(2));
         assert!(block(9) < 0.2 * block(2));
+    }
+
+    /// A hit crunches, as loud as the impulse, once; a slide along a
+    /// barrier scrapes while it lasts.
+    #[test]
+    fn contact_crunches_and_scrapes() {
+        let quiet = AudioFrame { stalled: true, ..Default::default() };
+        let knock = AudioFrame { impacts: 200.0, ..quiet };
+        let crash = AudioFrame { impacts: 10_000.0, ..quiet };
+        let level = |hit: AudioFrame| {
+            let mut frames = vec![quiet, quiet];
+            frames.extend(std::iter::repeat_n(hit, 60));
+            let x = render(&frames, 480);
+            (rms(&x[2 * 960..3 * 960]), rms(&x[61 * 960..]))
+        };
+        let (k, k_late) = (level(knock), level(knock).1);
+        let c = level(crash);
+        assert!(k.0 > 0.005 && c.0 > 2.0 * k.0, "knock {} crash {}", k.0, c.0);
+        assert!(k_late < 0.05 * k.0, "rings on: {k_late} half a second after {}", k.0);
+        let scraping = rms(&hold(AudioFrame { scrape: 20_000.0, ..quiet }, 0.3));
+        assert!(scraping > 0.02, "scrape {scraping}");
+        assert!(rms(&hold(quiet, 0.3)) < 1e-4);
     }
 
     #[test]

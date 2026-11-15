@@ -54,6 +54,9 @@ pub struct OtherCar {
     /// World frame [m], [m/s].
     pub position: [f64; 3],
     pub velocity: [f64; 3],
+    /// Running total of its contact impulse [N s] (APE-30: its hits are
+    /// heard too).
+    pub impacts: f64,
 }
 
 /// What a car's place does to its sound, at one instant.
@@ -111,6 +114,9 @@ struct Voice {
     squeal: Bandpass,
     air: [OnePole; 2],
     noise: Noise,
+    crash: Decay,
+    crash_lp: OnePole,
+    impacts_seen: Option<f64>,
     /// Last block's placement (None before its first).
     last: Option<Placement>,
 }
@@ -125,6 +131,9 @@ impl Voice {
             squeal: Bandpass::new(1100.0, 10.0, sr),
             air: [OnePole::default(), OnePole::default()],
             noise: Noise::new(0xC0FFEE ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            crash: Decay::default(),
+            crash_lp: OnePole::default(),
+            impacts_seen: None,
             last: None,
         }
     }
@@ -159,6 +168,11 @@ impl Voice {
         y += 0.9 * self.thump.process(excite);
         let level = 0.35 + 0.65 * (rpm / 6500.0).min(1.15);
         let mut out = y * 2.2 * level;
+        let hit = self.crash.next();
+        if hit > 0.0 {
+            self.crash_lp.set_cutoff(900.0 * doppler, sr);
+            out += self.crash_lp.process(self.noise.sample()) * hit * 2.0;
+        }
         // Squeal from all four tires' friction power together.
         let p = car.slip_power as f32;
         let amount = smoothstep(4.0 * crate::SQUEAL_START, 4.0 * crate::SQUEAL_FULL, p);
@@ -195,6 +209,11 @@ impl FieldVoices {
         for (voice, car) in self.voices.iter_mut().zip(cars) {
             let now = Placement::of(listener, car);
             let then = voice.last.unwrap_or(now);
+            let hit = car.impacts - voice.impacts_seen.unwrap_or(car.impacts);
+            voice.impacts_seen = Some(car.impacts);
+            if hit > 0.5 {
+                voice.crash.trigger((hit / 8000.0).sqrt().clamp(0.08, 1.0) as f32, 0.09, sr);
+            }
             voice.last = Some(now);
             if now.distance > AUDIBLE_DISTANCE && then.distance > AUDIBLE_DISTANCE {
                 continue;

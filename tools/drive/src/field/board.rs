@@ -19,10 +19,14 @@
 use crate::autopilot::Traffic;
 use apex_track::Track;
 use apex_vehicle::Car;
-use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, pair_forces, resultant};
+use apex_core::math::Vec3;
+use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, WallMap, pair_forces, resultant};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// The contact steering kick's cap at the column [N m] (APE-30).
+pub const MAX_KICK: f64 = 8.0;
 
 /// A wait longer than this gives up (no contact that step; counted): a
 /// field thread that died must not hang the physics thread.
@@ -108,19 +112,27 @@ impl Board {
     }
 }
 
-/// How cars touch: one shape (every car is the same model) and the
-/// contact constants.
+/// How cars touch: one shape (every car is the same model), the contact
+/// constants, and the barriers (APE-29).
 #[derive(Debug, Clone)]
 pub struct Touch {
     pub shape: Arc<ContactShape>,
     pub params: ContactParams,
+    pub walls: Option<Arc<WallMap>>,
 }
 
 impl Touch {
+    /// The barriers' contacts on a car at `state`, appended to `out`
+    /// (`ids`: scratch).
+    pub fn walls(&self, state: &BodyState, ids: &mut Vec<u32>, out: &mut Vec<Contact>) {
+        if let Some(w) = &self.walls {
+            w.forces(&self.shape, state, &self.params, ids, out);
+        }
+    }
+
     /// The contacts on car `me` from every other car, all in `states`,
-    /// into `out` (cleared first).
+    /// appended to `out`.
     pub fn on(&self, me: usize, states: &[BodyState], out: &mut Vec<Contact>) {
-        out.clear();
         let s = &*self.shape;
         for (j, other) in states.iter().enumerate() {
             if j != me {
@@ -138,10 +150,11 @@ impl Touch {
     }
 }
 
-/// The car in focus's side of the board (car 0).
+/// The car in focus's contacts: the barriers, and the other cars through
+/// the board (car 0 on it) when there are any.
 #[derive(Debug)]
 pub struct FocusContact {
-    pub board: Arc<Board>,
+    pub board: Option<Arc<Board>>,
     touch: Touch,
     track: Arc<Track>,
     states: Vec<BodyState>,
@@ -151,33 +164,71 @@ pub struct FocusContact {
     /// drives among them; it is car 0).
     pub traffic: Vec<Traffic>,
     hints: Vec<Option<usize>>,
+    ids: Vec<u32>,
     /// Steps it has published.
     step: u64,
 }
 
 impl FocusContact {
-    pub fn new(board: Arc<Board>, touch: Touch, track: Arc<Track>) -> Self {
-        Self { board, touch, track, states: Vec::new(), contacts: Vec::new(), traffic: Vec::new(), hints: Vec::new(), step: 0 }
+    pub fn new(board: Option<Arc<Board>>, touch: Touch, track: Arc<Track>) -> Self {
+        Self { board, touch, track, states: Vec::new(), contacts: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new(), step: 0 }
     }
 
-    /// Before its next step: the other cars' contacts on it, from the
-    /// states after this step (waiting for the field if it is behind), and
-    /// where every car is.
+    /// Before its next step: the barriers' and the other cars' contacts on
+    /// it, from the states after this step (waiting for the field if it is
+    /// behind), and where every car is.
     pub fn before_step(&mut self, car: &mut Car) {
-        if self.board.read(self.step, &mut self.states) {
+        self.contacts.clear();
+        self.traffic.clear();
+        if let Some(board) = &self.board
+            && board.read(self.step, &mut self.states)
+        {
             self.touch.on(0, &self.states, &mut self.contacts);
-            Touch::apply(car, &self.contacts);
             Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
-        } else {
-            self.contacts.clear();
-            self.traffic.clear();
         }
+        self.touch.walls(&BodyState::of(car), &mut self.ids, &mut self.contacts);
+        Touch::apply(car, &self.contacts);
     }
 
     /// After its step: its state for the others.
     pub fn after_step(&mut self, car: &Car) {
         self.step += 1;
-        self.board.publish(0, self.step, &[BodyState::of(car)]);
+        if let Some(board) = &self.board {
+            board.publish(0, self.step, &[BodyState::of(car)]);
+        }
+    }
+
+    /// The steering-column torque the last contacts put on the rim [N m,
+    /// ISO: positive turns it left]: each force on a front wheel turns it
+    /// about its upright (the moment about the body's vertical through the
+    /// wheel's centre), through the steering ratio; capped at
+    /// [`MAX_KICK`] so a big hit cannot spin a direct-drive wheel hard
+    /// (APE-30).
+    pub fn steering_kick(&self, car: &Car) -> f64 {
+        let up = car.orientation.rotate(Vec3::Z);
+        let mut moment = 0.0;
+        for c in self.contacts.iter().filter(|c| c.part_a.is_front_wheel()) {
+            let Some(cap) = self.touch.shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
+            let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
+            moment += (c.point - centre).cross(c.force_on_a).dot(up);
+        }
+        (moment / car.definition().params.steering.ratio).clamp(-MAX_KICK, MAX_KICK)
+    }
+
+    /// The impulse of the last contacts [N s] (normal force times the
+    /// step) and their friction power [W], for the sound.
+    pub fn impulse_and_scrape(&self, car: &Car, dt: f64) -> (f64, f64) {
+        let speed = car.velocity.length();
+        self.contacts.iter().fold((0.0, 0.0), |(i, p), c| {
+            let n = c.force_on_a.dot(c.normal).max(0.0);
+            let t = (c.force_on_a - c.normal * n).length();
+            (i + n * dt, p + t * speed)
+        })
+    }
+
+    /// The board's waits, if there is one.
+    pub fn waits(&self) -> Option<(u64, f64, u64)> {
+        self.board.as_ref().map(|b| b.waits())
     }
 }
 

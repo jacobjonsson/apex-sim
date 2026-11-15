@@ -31,7 +31,7 @@ pub mod pack;
 use crate::autopilot::{Autopilot, Traffic};
 use board::{Board, FocusContact, Touch};
 use apex_vehicle::CarDefinition;
-use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape};
+use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, WallMap};
 use crate::laps::wheel_contacts;
 use crate::scene::Snapshot;
 use crate::sound;
@@ -63,6 +63,8 @@ pub struct Rival {
     pub touched: u64,
     pub deepest: f64,
     pub hardest: f64,
+    /// Running total of its contact impulse [N s] (its crashes' sound).
+    pub impacts: f64,
     /// As last handed to the renderer (the wheels' spin carries on from it).
     snapshot: Snapshot,
 }
@@ -93,21 +95,22 @@ struct FieldContact {
     /// Every car on the track, for the robots' eyes.
     traffic: Vec<Traffic>,
     hints: Vec<Option<usize>>,
+    ids: Vec<u32>,
 }
 
-/// Attach `field` to a new board with the car in focus `focus` (car 0,
-/// a `def` like the robots'): the contacts between all of them. None (and
-/// the field untouched) when it is empty.
-pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>) -> Option<FocusContact> {
+/// The contacts of the car in focus `focus` (a `def` like the robots'):
+/// with `walls`, and, when `field` has robots, with them through a new
+/// board they share (the field is attached to it).
+pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>, walls: Option<Arc<WallMap>>) -> FocusContact {
+    let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default(), walls };
     if field.is_empty() {
-        return None;
+        return FocusContact::new(None, touch, Arc::clone(track));
     }
     let mut states = vec![BodyState::of(focus)];
     states.extend(field.rivals.iter().map(|r| BodyState::of(&r.car)));
     let board = Arc::new(Board::new(states));
-    let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default() };
-    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new(), traffic: Vec::new(), hints: Vec::new() });
-    Some(FocusContact::new(board, touch, Arc::clone(track)))
+    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new() });
+    FocusContact::new(Some(board), touch, Arc::clone(track))
 }
 
 /// [`Field::step`]'s timing histogram runs to this many microseconds.
@@ -164,6 +167,7 @@ impl Field {
                     touched: 0,
                     deepest: 0.0,
                     hardest: 0.0,
+                    impacts: 0.0,
                     snapshot: Snapshot { number: slot as u32 + 1, ..Snapshot::default() },
                 }
             })
@@ -215,13 +219,16 @@ impl Field {
             }
             for (i, r) in self.rivals.iter_mut().enumerate() {
                 if read {
+                    r.contacts.clear();
                     c.touch.on(c.first + i, &c.states, &mut r.contacts);
+                    c.touch.walls(&c.states[c.first + i], &mut c.ids, &mut r.contacts);
                     Touch::apply(&mut r.car, &r.contacts);
                     if !r.contacts.is_empty() {
                         r.touched += 1;
                         for k in &r.contacts {
                             r.deepest = r.deepest.max(k.depth);
                             r.hardest = r.hardest.max(k.force_on_a.length());
+                            r.impacts += k.force_on_a.dot(k.normal).max(0.0) * dt;
                         }
                     }
                 } else {
@@ -307,7 +314,7 @@ impl Field {
     pub fn sounds(&self, out: &mut Vec<OtherCar>) {
         out.clear();
         for r in &self.rivals {
-            out.push(sound::other_car(&r.car, &r.out, &r.controls, sound::peak_torque(&r.car)));
+            out.push(sound::other_car(&r.car, &r.out, &r.controls, sound::peak_torque(&r.car), r.impacts));
         }
     }
 
@@ -405,7 +412,7 @@ impl Drop for FieldThread {
 /// timing) or on threads of its own.
 #[derive(Debug)]
 pub enum Stepper {
-    Inline(Field),
+    Inline(Box<Field>),
     Threads(Vec<FieldThread>),
 }
 
@@ -425,7 +432,7 @@ impl Stepper {
                 }
                 Ok(Self::Threads(threads))
             }
-            _ => Ok(Self::Inline(field)),
+            _ => Ok(Self::Inline(Box::new(field))),
         }
     }
 
@@ -568,7 +575,7 @@ mod tests {
         field.rivals[0].pilot = Autopilot::racing(&track, &def, 0.8);
         let mut focus = new_car();
         focus.place(0.0, 400.0, 0.0);
-        let mut contact = touching(&focus, &mut field, &def, &track).unwrap();
+        let mut contact = touching(&focus, &mut field, &def, &track, None);
         let dt = 1e-3;
         let mut closest = f64::INFINITY;
         for k in 0..60_000 {

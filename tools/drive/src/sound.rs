@@ -74,8 +74,9 @@ impl FieldSoundLink {
 }
 
 /// `car`'s sound state for another car's listener (`peak_torque` [N m]:
-/// its engine's, for the load).
-pub fn other_car(car: &Car, out: &CarOutput, controls: &Controls, peak_torque: f64) -> OtherCar {
+/// its engine's, for the load; `impacts` [N s]: its running total of
+/// contact impulse).
+pub fn other_car(car: &Car, out: &CarOutput, controls: &Controls, peak_torque: f64, impacts: f64) -> OtherCar {
     let d = &out.drivetrain;
     let v = |x: apex_core::math::Vec3| [x.x, x.y, x.z];
     OtherCar {
@@ -87,6 +88,7 @@ pub fn other_car(car: &Car, out: &CarOutput, controls: &Controls, peak_torque: f
         slip_power: out.corners.iter().map(|c| c.wheel.slip_power).sum(),
         position: v(car.position),
         velocity: v(car.velocity),
+        impacts,
     }
 }
 
@@ -124,6 +126,13 @@ impl SoundTap {
         let peak_torque = p.engine.torque_curve.iter().map(|c| c[1]).fold(1.0, f64::max);
         let first = p.gearbox.ratios.first().copied().unwrap_or(1.0);
         Self { frame: AudioFrame::default(), peak_torque, shaft_ref: peak_torque * first, fast: [0.0; 4], slow: [0.0; 4], steps: 0 }
+    }
+
+    /// The step's contacts (APE-30): their impulse [N s] adds to the
+    /// running total, their friction power [W] is the scrape now.
+    pub fn touch(&mut self, impulse: f64, scrape: f64) {
+        self.frame.impacts += impulse;
+        self.frame.scrape = scrape;
     }
 
     /// Fold in one physics step of `dt` and return the frame.

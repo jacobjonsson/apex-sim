@@ -1,0 +1,186 @@
+//! The track's barriers as walls a car can hit (APE-29): every barrier of
+//! the scenery (`apex_track::Scenery`: mapped from OpenStreetMap where the
+//! track has a scenery file, and the guard rails, tyre walls, pit wall and
+//! catch fences placed from the track itself) cut into
+//! `apex_vehicle::contact::Wall`s, one per segment of its polyline, as
+//! thick, tall, hard and damped as what it is made of.
+//!
+//! Stiffness is per metre of overlap for one capsule against the slab; the
+//! car's body crumples on the way in and gives little back (the contact
+//! unloads at 5 %), so these set how far a hit goes in and how hard it
+//! peaks: into concrete at 20 m/s, ~0.3 m and ~100 g; into tyres, about
+//! twice as deep at two-thirds of the peak (`contact.rs`' tests).
+
+use apex_track::scenery::BarrierKind;
+use apex_track::{Scenery, Track};
+use apex_vehicle::contact::{Wall, WallMap};
+use std::path::Path;
+
+/// (half thickness [m], stiffness [N/m], damping [N s/m], friction).
+fn answer(kind: BarrierKind) -> (f64, f64, f64, f64) {
+    match kind {
+        BarrierKind::GuardRail => (0.15, 1.0e6, 4.0e3, 0.35),
+        BarrierKind::TyreWall => (0.6, 2.0e5, 3.0e3, 0.6),
+        BarrierKind::Wall => (0.15, 1.5e6, 5.0e3, 0.3),
+        BarrierKind::PitWall => (0.2, 1.5e6, 5.0e3, 0.3),
+        BarrierKind::CatchFence | BarrierKind::Fence => (0.05, 1.5e5, 5.0e3, 0.5),
+    }
+}
+
+/// The walls of `scenery`'s barriers.
+pub fn of_scenery(scenery: &Scenery) -> WallMap {
+    let mut walls = Vec::new();
+    for b in &scenery.barriers {
+        let (half_thickness, stiffness, damping, friction) = answer(b.kind);
+        for w in b.points.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            walls.push(Wall {
+                a: [p.x, p.y],
+                b: [q.x, q.y],
+                // From below the ground (a car's capsule can dip a little
+                // into a dip) to the barrier's top.
+                bottom: p.z.min(q.z) - 0.5,
+                top: p.z.max(q.z) + b.kind.height(),
+                half_thickness,
+                stiffness,
+                damping,
+                friction,
+            });
+        }
+    }
+    WallMap::new(walls)
+}
+
+/// The walls of the track `track_file` (relative to `data`), from its
+/// scenery file if it has one and what is placed from the track itself.
+pub fn of_track(data: &Path, track_file: &str, track: &Track) -> Result<WallMap, apex_track::TrackError> {
+    let file = Scenery::load_file(data, track_file)?;
+    Ok(of_scenery(&Scenery::build(track, &file)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_core::math::Vec3;
+    use apex_track::TrackLibrary;
+    use apex_vehicle::contact::{BodyState, ContactParams, ContactShape};
+    use apex_vehicle::{Car, CarDefinition, Controls};
+
+    fn data() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    /// Every library track has barriers round it, none of them on the
+    /// racing surface: a car on the centreline touches no wall anywhere
+    /// round the lap.
+    #[test]
+    fn every_track_has_barriers_clear_of_the_track() {
+        let lib = TrackLibrary::load(&data()).unwrap();
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let shape = ContactShape::new(&def);
+        let params = ContactParams::default();
+        for t in &lib.tracks {
+            let track = Track::load(&data(), &t.file).unwrap();
+            let walls = of_track(&data(), &t.file, &track).unwrap();
+            assert!(walls.walls.len() > 100, "{}: {} walls", t.id, walls.walls.len());
+            let mut ids = Vec::new();
+            let mut on = Vec::new();
+            for st in track.stations().iter().step_by(4) {
+                let yaw = st.tangent.y.atan2(st.tangent.x);
+                let body = BodyState { position: st.centre + Vec3::Z * 0.3, orientation: apex_core::math::Quat::from_axis_angle(Vec3::Z, yaw), ..BodyState::default() };
+                on.clear();
+                walls.forces(&shape, &body, &params, &mut ids, &mut on);
+                assert!(on.is_empty(), "{}: a wall on the track at s = {:.0} m", t.id, st.s);
+            }
+        }
+    }
+
+    /// The whole chain as the physics loop runs it (APE-29, APE-30): a
+    /// car run off Apex Park's tightest bend at 25 m/s into the barrier,
+    /// through `FocusContact`, stops; the hit kicks the steering (within
+    /// its cap) and its impulse crunches in the car's sound.
+    #[test]
+    fn a_barrier_hit_shows_in_the_steering_and_the_sound() {
+        use crate::field::board::{FocusContact, MAX_KICK, Touch};
+        let data = data();
+        let track = std::sync::Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
+        let walls = std::sync::Arc::new(of_track(&data, "tracks/apex_park.toml", &track).unwrap());
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
+        let mut contact = FocusContact::new(None, touch, track.clone());
+        let st = track.stations();
+        let k = (0..st.len()).max_by(|&a, &b| st[a].curvature.abs().total_cmp(&st[b].curvature.abs())).unwrap();
+        let entry = st[(k + st.len() - 15) % st.len()];
+        let mut car = Car::new(def);
+        car.set_surface(track.clone());
+        let yaw = entry.tangent.y.atan2(entry.tangent.x);
+        car.place(entry.centre.x, entry.centre.y, yaw);
+        car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
+        let mut frame = apex_audio::AudioFrame { stalled: true, ..Default::default() };
+        for step in 0..5000 {
+            contact.before_step(&mut car);
+            car.step(&Controls::default(), 1e-3);
+            contact.after_step(&car);
+            kick = kick.max(contact.steering_kick(&car).abs());
+            let (i, scrape) = contact.impulse_and_scrape(&car, 1e-3);
+            impulse += i;
+            frame.impacts += i;
+            frame.scrape = scrape;
+            if step % 10 == 9 {
+                frames.push(frame);
+            }
+        }
+        assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
+        assert!(impulse > 2000.0, "impulse {impulse:.0} N s");
+        assert!(kick > 0.5 && kick <= MAX_KICK + 1e-9, "steering kick {kick:.2} N m");
+        // The hit is the loudest moment of the run's sound.
+        let mut synth = apex_audio::Synth::new(48_000.0);
+        let mut blocks = Vec::new();
+        let mut buf = vec![0.0f32; 960];
+        for f in &frames {
+            synth.render(f, &mut buf);
+            blocks.push((buf.iter().map(|v| v * v).sum::<f32>() / buf.len() as f32).sqrt());
+        }
+        let (loudest, first) = blocks.iter().enumerate().fold((0.0f32, 0), |(m, i), (k, &v)| if v > m { (v, k) } else { (m, i) });
+        let quiet = blocks[..20].iter().copied().fold(0.0f32, f32::max);
+        assert!(loudest > 10.0 * quiet.max(1e-4) && loudest > 0.02, "crunch {loudest} vs before {quiet}");
+        eprintln!("barrier hit: impulse {impulse:.0} N s, steering kick {kick:.2} N m, crunch at {:.2} s ({loudest:.3} rms)", first as f64 * 0.01);
+    }
+
+    /// A car leaving Apex Park at speed where it bends ends against a
+    /// barrier, stopped, upright, not through it.
+    #[test]
+    fn a_car_off_the_track_is_stopped_by_a_barrier() {
+        let data = data();
+        let track = std::sync::Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
+        let walls = of_track(&data, "tracks/apex_park.toml", &track).unwrap();
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        let shape = ContactShape::new(&def);
+        let params = ContactParams::default();
+        // The tightest bend: straight on at 25 m/s from its entry.
+        let st = track.stations();
+        let k = (0..st.len()).max_by(|&a, &b| st[a].curvature.abs().total_cmp(&st[b].curvature.abs())).unwrap();
+        let entry = st[(k + st.len() - 15) % st.len()];
+        let mut car = Car::new(def.clone());
+        car.set_surface(track.clone());
+        let yaw = entry.tangent.y.atan2(entry.tangent.x);
+        car.place(entry.centre.x, entry.centre.y, yaw);
+        car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        let (mut ids, mut on) = (Vec::new(), Vec::new());
+        let mut hit = false;
+        for _ in 0..6000 {
+            on.clear();
+            walls.forces(&shape, &BodyState::of(&car), &params, &mut ids, &mut on);
+            hit |= !on.is_empty();
+            let (f, m) = apex_vehicle::contact::resultant(&on, car.position);
+            car.apply_external(f, m);
+            car.step(&Controls { brake: 0.0, ..Controls::default() }, 1e-3);
+        }
+        assert!(hit, "never reached a barrier");
+        assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
+        assert!(car.orientation.rotate(Vec3::Z).z > 0.5, "upside down");
+        let loc = track.locate(car.position, None);
+        assert!(loc.offset.abs() < 60.0, "went through: {:.0} m off", loc.offset);
+    }
+}
