@@ -29,7 +29,9 @@
 //!   compliant driveline with losses, open or limited-slip differential (see
 //!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag
 //!   through the CG or at a set height (pitching the car), downforce per
-//!   axle along the body's -z (no ride-height or pitch sensitivity yet).
+//!   axle along the body's -z; with an aero map all three follow the ride
+//!   height (measured at the map's reference points each step), yaw and
+//!   roll, and the balance moves with them (see [`crate::aero`]).
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
 //!   the ground plane. The tire envelops the road along its heading
@@ -61,6 +63,7 @@
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
 use crate::GRAVITY;
+use crate::aero::{AeroAttitude, AeroCoefficients};
 use crate::drivetrain::{Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
@@ -129,6 +132,20 @@ pub struct CarOutput {
     /// Acceleration felt by the driver (specific force), body frame [m/s^2].
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
+    pub aero: AeroOutput,
+}
+
+/// The air on the car over the step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AeroOutput {
+    /// What the aero map was looked up with (all 0 for a car without a
+    /// map: nothing is measured).
+    pub attitude: AeroAttitude,
+    /// Downforce areas and drag area in use [m^2].
+    pub coefficients: AeroCoefficients,
+    /// Downforce on the front and rear axle [N] and the drag [N].
+    pub downforce: [f64; 2],
+    pub drag: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -565,6 +582,35 @@ impl Car {
         self.external.1 += moment;
     }
 
+    /// What the aero map sees now, from this step's contact patches (world
+    /// points on the ground) and ground normals: the ride height at each
+    /// reference point along the mean normal, over the line through the
+    /// front and rear axles' patch midpoints; yaw of the air; roll relative
+    /// to the ground. See [`crate::aero`].
+    fn aero_attitude(&self, contact: &[Vec3; 4], normal: &[Vec3; 4]) -> AeroAttitude {
+        let p = &self.def.params;
+        let Some(map) = &p.aero.map else { return AeroAttitude::default() };
+        let rot = self.orientation.to_mat3();
+        let wb = p.geometry.wheelbase;
+        let front_axle = wb * (1.0 - p.mass.weight_front); // ahead of the CG
+        let n = (normal[FL] + normal[FR] + normal[RL] + normal[RR]).try_normalize().unwrap_or(Vec3::Z);
+        let (mid_front, mid_rear) = ((contact[FL] + contact[FR]) * 0.5, (contact[RL] + contact[RR]) * 0.5);
+        let xs = map.reference_x(wb);
+        let ride_height = std::array::from_fn(|k| {
+            let floor = Vec3::new(front_axle - xs[k], 0.0, map.ride_height[k] - p.mass.cg_height);
+            let point = self.position + rot.mul_vec(floor);
+            let ground = mid_front + (mid_rear - mid_front) * (xs[k] / wb);
+            (point - ground).dot(n)
+        });
+        // Yaw: none at a standstill (where it has no direction and no air).
+        let v = self.body_velocity();
+        AeroAttitude {
+            ride_height,
+            yaw: if v.x.abs() + v.y.abs() < 0.5 { 0.0 } else { v.y.abs().atan2(v.x) },
+            roll: rot.column(1).dot(n).clamp(-1.0, 1.0).asin().abs(),
+        }
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
         let p = &self.def.params;
@@ -584,6 +630,7 @@ impl Car {
         let mut steer = [0.0; 4];
         let mut tire_force = [Vec3::ZERO; 4];
         let mut contact = [Vec3::ZERO; 4];
+        let mut normal = [Vec3::ZERO; 4]; // ground normal under each patch, world
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
         let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
         let mut pitch_rate = [0.0; 4]; // upright pitch per metre of travel
@@ -654,6 +701,7 @@ impl Car {
 
             tire_force[i] = hx * w.forces.fx + hy * w.forces.fy + n * fz;
             contact[i] = point - n * n.dot(point - g.point);
+            normal[i] = n;
             torque += n * w.forces.mz;
 
             out.corners[i] = CornerOutput {
@@ -729,20 +777,27 @@ impl Car {
         }
 
         // Aero (no wind). Drag against the motion, through the CG or at
-        // `drag_height`; downforce along the body's -z above each axle.
+        // `drag_height`; downforce along the body's -z above each axle. The
+        // map (if any) sets the coefficients from this step's attitude.
         let speed = self.velocity.length();
         let share = std::mem::replace(&mut self.drag_share, 1.0);
-        let drag = self.velocity * (-0.5 * AIR_DENSITY * p.aero.drag_area * share * speed);
+        let attitude = if p.aero.map.is_some() { self.aero_attitude(&contact, &normal) } else { AeroAttitude::default() };
+        let coefficients = p.aero.coefficients(&attitude);
+        out.aero.attitude = attitude;
+        out.aero.coefficients = coefficients;
+        let drag = self.velocity * (-0.5 * AIR_DENSITY * coefficients.drag * share * speed);
+        out.aero.drag = drag.length();
         force += drag;
         if let Some(h) = p.aero.drag_height {
             torque += rot.mul_vec(Vec3::new(0.0, 0.0, h - p.mass.cg_height)).cross(drag);
         }
-        if p.aero.downforce_area() > 0.0 {
+        if coefficients.total() > 0.0 {
             let q = 0.5 * AIR_DENSITY * speed * speed;
             let wb = p.geometry.wheelbase;
             let wf = p.mass.weight_front;
-            for (area, x) in [(p.aero.downforce_front, wb * (1.0 - wf)), (p.aero.downforce_rear, -wb * wf)] {
+            for (k, (area, x)) in [(coefficients.front, wb * (1.0 - wf)), (coefficients.rear, -wb * wf)].into_iter().enumerate() {
                 let f = body_up * (-q * area);
+                out.aero.downforce[k] = q * area;
                 force += f;
                 torque += rot.mul_vec(Vec3::new(x, 0.0, 0.0)).cross(f);
             }
@@ -857,13 +912,18 @@ mod tests {
         assert!((car.position.z - 0.30).abs() < 1e-3, "ride height {}", car.position.z);
     }
 
+    fn av21() -> Car {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"))
+    }
+
     /// The AV-21 (APE-171): static corner loads from its weight split, and
     /// at 75 m/s each axle carries its own downforce plus the drag's
     /// pitching moment (drag above the CG lifts the nose, loading the rear).
+    /// The downforce is the aero map's at the ride height the car measured.
     #[test]
     fn av21_downforce_loads_each_axle() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        let mut car = av21();
         let p = car.definition().params.clone();
         let w = weight(&car);
         let mut out = CarOutput::default();
@@ -879,39 +939,122 @@ mod tests {
         // Coast at 75 m/s, clutch down, and average the last 100 ms.
         car.set_speed(75.0);
         let coast = Controls { clutch: Some(1.0), ..Default::default() };
-        let (mut sum, mut speed, mut n) = ([0.0; 2], 0.0, 0.0);
+        let (mut sum, mut speed, mut area, mut n) = ([0.0; 2], 0.0, [0.0; 3], 0.0);
         for i in 0..600 {
             let o = car.step(&coast, 1e-3);
             if i >= 500 {
                 sum[0] += o.corners[FL].fz + o.corners[FR].fz;
                 sum[1] += o.corners[RL].fz + o.corners[RR].fz;
                 speed += car.body_velocity().x;
+                let c = o.aero.coefficients;
+                area = [area[0] + c.front, area[1] + c.rear, area[2] + c.drag];
                 n += 1.0;
             }
         }
         let (front, rear, v) = (sum[0] / n, sum[1] / n, speed / n);
+        let area = area.map(|c| c / n);
         let q = 0.5 * AIR_DENSITY * v * v;
-        let drag = q * p.aero.drag_area;
+        let drag = q * area[2];
         let pitch = drag * (p.aero.drag_height.unwrap() - p.mass.cg_height) / p.geometry.wheelbase;
-        let want_front = w * p.mass.weight_front + q * p.aero.downforce_front - pitch;
-        let want_rear = w * (1.0 - p.mass.weight_front) + q * p.aero.downforce_rear + pitch;
+        let want_front = w * p.mass.weight_front + q * area[0] - pitch;
+        let want_rear = w * (1.0 - p.mass.weight_front) + q * area[1] + pitch;
         println!(
-            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N",
+            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N; ClA {:.3} / {:.3}",
             front / 2.0,
             want_front / 2.0,
             rear / 2.0,
-            want_rear / 2.0
+            want_rear / 2.0,
+            area[0],
+            area[1]
         );
         assert!((front / want_front - 1.0).abs() < 0.02, "front {front} want {want_front}");
         assert!((rear / want_rear - 1.0).abs() < 0.02, "rear {rear} want {want_rear}");
+    }
+
+    /// APE-187: at rest the AV-21 measures its design ride heights and sees
+    /// the car file's coefficients; at 75 m/s the downforce squashes it, so
+    /// it rides lower with more downforce; full braking from there pitches
+    /// it nose down and moves the balance forward.
+    #[test]
+    fn av21_aero_follows_ride_height_and_pitch() {
+        let mut car = av21();
+        let p = car.definition().params.clone();
+        let map = p.aero.map.clone().expect("the AV-21 has an aero map");
+        let mut out = CarOutput::default();
+        for _ in 0..3000 {
+            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        let a = out.aero.attitude;
+        println!("at rest: ride height {:.2} / {:.2} mm", a.ride_height[0] * 1e3, a.ride_height[1] * 1e3);
+        for k in 0..2 {
+            assert!((a.ride_height[k] - map.ride_height[k]).abs() < 2e-4, "ride height {:?}", a.ride_height);
+        }
+        assert!(a.yaw < 1e-3 && a.roll < 1e-6, "{a:?}");
+        let rest = out.aero.coefficients;
+        assert!((rest.total() / p.aero.downforce_area() - 1.0).abs() < 0.01, "{rest:?}");
+
+        car.set_speed(75.0);
+        for _ in 0..600 {
+            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        let (fast, c) = (out.aero.attitude, out.aero.coefficients);
+        println!(
+            "75 m/s: ride height {:.1} / {:.1} mm, ClA {:.3} ({:.1} % front)",
+            fast.ride_height[0] * 1e3,
+            fast.ride_height[1] * 1e3,
+            c.total(),
+            c.front_share() * 100.0
+        );
+        assert!(fast.ride_height[0] < a.ride_height[0] - 0.005 && fast.ride_height[1] < a.ride_height[1] - 0.005);
+        assert!(c.total() > 1.03 * rest.total(), "{c:?}");
+
+        let mut balance: f64 = 0.0;
+        for _ in 0..500 {
+            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            balance = balance.max(out.aero.coefficients.front_share());
+        }
+        let b = out.aero.attitude;
+        println!(
+            "braking: ride height {:.1} / {:.1} mm, balance up to {:.1} % front",
+            b.ride_height[0] * 1e3,
+            b.ride_height[1] * 1e3,
+            balance * 100.0
+        );
+        assert!(b.ride_height[0] < fast.ride_height[0] && b.ride_height[1] > fast.ride_height[1], "pitches nose down");
+        assert!(balance > c.front_share() + 0.01, "balance {balance}");
+    }
+
+    /// A map of ones is the degenerate map: the car moves bit for bit as
+    /// with the fixed coefficients.
+    #[test]
+    fn aero_map_of_ones_changes_nothing() {
+        let fixed = {
+            let mut def = av21().definition().clone();
+            def.params.aero.map = None;
+            def
+        };
+        let mut ones = fixed.clone();
+        let mut map = av21().definition().params.aero.map.clone().expect("map");
+        for t in [&mut map.front, &mut map.rear] {
+            t.iter_mut().flatten().for_each(|f| *f = 1.0);
+        }
+        (map.drag, map.yaw, map.roll) = (None, None, None);
+        ones.params.aero.map = Some(map);
+        let (mut a, mut b) = (Car::new(fixed), Car::new(ones));
+        let c = Controls { steering_wheel_angle: 0.6, throttle: 1.0, ..Default::default() };
+        for _ in 0..3000 {
+            a.step(&c, 1e-3);
+            b.step(&c, 1e-3);
+        }
+        assert!(a.velocity.length() > 5.0, "{:?}", a.velocity);
+        assert_eq!(a.state_digest(), b.state_digest());
     }
 
     /// The AV-21 brakes harder at speed than slow, on its downforce: full
     /// pedal from 250 km/h, the first 50 km/h lost against the last 50.
     #[test]
     fn av21_brakes_harder_at_speed() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        let mut car = av21();
         car.set_speed(250.0 / 3.6);
         let (mut t, mut distance, mut fast, mut slow) = (0.0, 0.0, None, None);
         while car.body_velocity().x > 0.05 && t < 10.0 {

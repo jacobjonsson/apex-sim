@@ -122,10 +122,14 @@ handling tests on one (the validation table is the FF1600's alone).
 
 A car's aero is `drag_area` (drag through the CG, or at `drag_height`),
 and `downforce_front` / `downforce_rear` (C_L A at each axle, pressing
-along the body's -z). An optional `[robot] pace_g` sets the lateral g the
+along the body's -z), all three at the design ride height. An optional
+`[aero.map]` scales them with the front and rear ride height the car
+measures each step, and with yaw and roll, so the balance moves too
+(`crates/vehicle/src/aero.rs`; the AV-21 has an estimated one,
+`chassis-rig` prints it). An optional `[robot] pace_g` sets the lateral g the
 reference robot plans for in that car (default 1.1); `--ai-level` and the
 menu's AI level are shares of it, and the robot's speed plan counts the
-downforce.
+downforce (at the design ride height).
 
 - `apex_park` (the default): an original 1.9 km club circuit.
 - `brands_hatch_indy`: the Brands Hatch Indy circuit, built by

@@ -10,7 +10,9 @@
 //! them: lateral load transfer and its geometric/elastic split, camber,
 //! and the anti effects in braking and acceleration; and bump rubbers and
 //! droop limits in use (full braking, a kerb strip rolling and braking,
-//! each against the linear suspension).
+//! each against the linear suspension); then the aero map: downforce and
+//! balance against heave, pitch, yaw and roll, and as the running car
+//! measures them.
 //!
 //! Writes into OUT_DIR (default `out/chassis-rig`):
 //!   skidpad.csv      20 m/s, constant 2 deg road-wheel steer, steady state
@@ -38,6 +40,7 @@ use apex_core::math::Vec3;
 use apex_core::telemetry::{Channel, Recorder};
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
+use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
@@ -73,6 +76,7 @@ fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     save(&skidpad(Car::new(def.clone())), out_dir, "skidpad.csv")?;
     anti_pitch(&def);
     travel_limits(&def);
+    aero(&def);
     save(&step_steer(Car::new(def.clone())), out_dir, "step_steer.csv")?;
     save(&ramp_steer(Car::new(def.clone())), out_dir, "ramp_steer.csv")?;
     save(&braking(Car::new(def.clone())), out_dir, "braking.csv")?;
@@ -1012,4 +1016,115 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         t += dt;
     }
     println!("  stalled in first ({stalled}), clutch pressed: idling ({:.0} rpm) after {:.2} s", car.drivetrain().rpm(), t);
+}
+
+/// The aero map (APE-187): downforce and balance against heave and pitch
+/// at the reference points, against yaw and roll, then what the running
+/// car measures: coasting at speed and full braking from 75 m/s.
+fn aero(def: &CarDefinition) {
+    let a = &def.params.aero;
+    let Some(map) = &a.map else {
+        if a.downforce_area() > 0.0 {
+            println!(
+                "aero: fixed coefficients (no map): ClA {:.3} m^2 ({:.1} % front), CdA {:.3} m^2\n",
+                a.downforce_area(),
+                a.front_share() * 100.0,
+                a.drag_area
+            );
+        } else {
+            println!("aero: drag only (CdA {:.3} m^2), no downforce\n", a.drag_area);
+        }
+        return;
+    };
+    let wb = def.params.geometry.wheelbase;
+    let xs = map.reference_x(wb);
+    let half = 0.5 * (xs[1] - xs[0]);
+    let [hf0, hr0] = map.ride_height;
+    let r = a.reference();
+    println!(
+        "aero map: ride height {:.0} / {:.0} mm (front / rear) at rest, measured {:.2} / {:.2} m behind the front axle; there ClA {:.3} m^2 ({:.1} % front), CdA {:.3} m^2",
+        hf0 * 1e3,
+        hr0 * 1e3,
+        xs[0],
+        xs[1],
+        r.total(),
+        r.front_share() * 100.0,
+        r.drag
+    );
+    let at = |hf: f64, hr: f64, yaw_deg: f64, roll_deg: f64| {
+        a.coefficients(&AeroAttitude { ride_height: [hf, hr], yaw: yaw_deg.to_radians(), roll: roll_deg.to_radians() })
+    };
+    // Heave moves both reference points; pitch (ISO, + nose down) turns the
+    // body about the point midway between them.
+    let pitches = [-0.6, -0.3, 0.0, 0.3, 0.6];
+    println!("  ClA total m^2 / balance % front, against heave (rows) and pitch (columns):");
+    print!("    {:>10}", "heave mm");
+    for p in pitches {
+        print!(" {:>13}", format!("{p:+.1} deg"));
+    }
+    println!();
+    for heave in [-25.0, -15.0, -5.0, 0.0, 5.0, 15.0] {
+        print!("    {heave:>+10.0}");
+        for p in pitches {
+            let dz = half * f64::tan(f64::to_radians(p));
+            let c = at(hf0 + heave * 1e-3 - dz, hr0 + heave * 1e-3 + dz, 0.0, 0.0);
+            print!(" {:>13}", format!("{:.3} / {:.1}", c.total(), c.front_share() * 100.0));
+        }
+        println!();
+    }
+    println!(
+        "    (0.3 deg of pitch is {:.1} mm at each reference point)",
+        half * 0.3_f64.to_radians().tan() * 1e3
+    );
+    for (name, curve, yaw) in [("yaw", &map.yaw, true), ("roll", &map.roll, false)] {
+        let Some(c) = curve else { continue };
+        let cells: Vec<String> = c
+            .angles_deg
+            .iter()
+            .map(|&d| {
+                let k = if yaw { at(hf0, hr0, d, 0.0) } else { at(hf0, hr0, 0.0, d) };
+                format!("{d:.0} deg {:.3} / {:.1} % / {:.3}", k.total(), k.front_share() * 100.0, k.drag)
+            })
+            .collect();
+        println!("  {name} (ClA / balance / CdA): {}", cells.join(", "));
+    }
+
+    // The running car: ride heights measured each step.
+    println!("  running car: {:>16} {:>15} {:>9} {:>15}", "ride height mm", "ClA F / R m^2", "balance", "downforce N");
+    let line = |name: &str, out: &CarOutput| {
+        let (h, c) = (out.aero.attitude.ride_height, out.aero.coefficients);
+        println!(
+            "    {name:<25} {:>6.1} / {:<6.1} {:>6.3} / {:<6.3} {:>7.1} % {:>15.0}",
+            h[0] * 1e3,
+            h[1] * 1e3,
+            c.front,
+            c.rear,
+            c.front_share() * 100.0,
+            out.aero.downforce[0] + out.aero.downforce[1]
+        );
+    };
+    line("at rest", &settled(def));
+    for speed in [50.0, 75.0] {
+        let mut car = Car::new(def.clone());
+        car.set_speed(speed);
+        let mut out = CarOutput::default();
+        for _ in 0..1500 {
+            let (throttle, brake) = hold_speed(&car, speed);
+            out = car.step(&Controls { throttle, brake, ..Default::default() }, 1e-3);
+        }
+        line(&format!("holding {speed:.0} m/s"), &out);
+    }
+    // Full braking from 75 m/s: the moment the balance is furthest forward.
+    let mut car = Car::new(def.clone());
+    car.set_speed(75.0);
+    let (mut worst, mut t_worst, mut t) = (CarOutput::default(), 0.0, 0.0);
+    while car.body_velocity().x > 30.0 {
+        let out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+        t += 1e-3;
+        if out.aero.coefficients.front_share() > worst.aero.coefficients.front_share() {
+            (worst, t_worst) = (out, t);
+        }
+    }
+    line(&format!("braking from 75, {:.0} ms in", t_worst * 1e3), &worst);
+    println!();
 }

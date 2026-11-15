@@ -1,5 +1,6 @@
 //! Car definition files.
 
+use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
@@ -183,18 +184,41 @@ pub struct AeroParams {
     /// Absent = at the CG (no moment).
     #[serde(default)]
     pub drag_height: Option<f64>,
+    /// How the three coefficients above change with ride height, yaw and
+    /// roll (see [`crate::aero`]); they are the car at its design ride
+    /// height in straight air. Absent = fixed coefficients.
+    #[serde(default)]
+    pub map: Option<AeroMap>,
 }
 
 impl AeroParams {
-    /// Total downforce coefficient times area [m^2].
+    /// Total downforce coefficient times area at the design ride height
+    /// [m^2].
     pub fn downforce_area(&self) -> f64 {
         self.downforce_front + self.downforce_rear
     }
 
-    /// Share of the downforce on the front axle (0 with none).
+    /// Share of the downforce on the front axle at the design ride height
+    /// (0 with none).
     pub fn front_share(&self) -> f64 {
-        let total = self.downforce_area();
-        if total > 0.0 { self.downforce_front / total } else { 0.0 }
+        self.reference().front_share()
+    }
+
+    /// The coefficients at the design ride height in straight air.
+    pub fn reference(&self) -> AeroCoefficients {
+        AeroCoefficients { front: self.downforce_front, rear: self.downforce_rear, drag: self.drag_area }
+    }
+
+    /// The coefficients at `attitude` (the reference ones without a map).
+    pub fn coefficients(&self, attitude: &AeroAttitude) -> AeroCoefficients {
+        let r = self.reference();
+        match &self.map {
+            None => r,
+            Some(m) => {
+                let [f, b, d] = m.factors(attitude);
+                AeroCoefficients { front: r.front * f, rear: r.rear * b, drag: r.drag * d }
+            }
+        }
     }
 }
 
@@ -296,6 +320,9 @@ impl CarParams {
             {
                 return Err("front.linkage: kpi_deg and scrub_radius come from [steering]".into());
             }
+        }
+        if let Some(map) = &self.aero.map {
+            map.validate()?;
         }
         let m = &self.mass;
         let checks = [

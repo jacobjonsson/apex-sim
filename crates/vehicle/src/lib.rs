@@ -3,9 +3,11 @@
 //! Built bottom-up: the wheel (spin dynamics + transient tire), the drivetrain
 //! (engine, clutch, gearbox, compliant driveline, differential), the suspension kinematics, the
 //! steering (kingpin geometry, column), then the
-//! car (6-DOF chassis on four corners, each with its own unsprung mass).
+//! car (6-DOF chassis on four corners, each with its own unsprung mass) and
+//! its aero map.
 //! `validation` runs the standard manoeuvres against targets for the class.
 
+pub mod aero;
 pub mod car;
 pub mod contact;
 pub mod drivetrain;
@@ -17,7 +19,7 @@ pub mod suspension;
 pub mod validation;
 pub mod wheel;
 
-pub use car::{Car, CarOutput, Controls, CornerOutput};
+pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput};
 pub use drivetrain::{Drivetrain, DrivetrainOutput, DrivetrainParams};
 pub use params::{CarDefinition, CarParams};
 pub use wheel::{TireModel, Wheel, WheelInput, WheelOutput, WheelParams};

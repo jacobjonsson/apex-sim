@@ -134,13 +134,94 @@ coast_ramp = 0.4
 # AWSIM on 1 m^2: Cd 0.8581, Cl front -0.65, rear -1.18, applied at each
 # axle. At 75 m/s (rho 1.225): ~2.2 kN front + ~4.1 kN rear of downforce,
 # ~3.0 kN of drag; 36 % of the downforce on the front against 43.5 % of the
-# weight, so the car understeers more with speed (oval trim). No ride-height
-# or pitch sensitivity yet.
+# weight, so the car understeers more with speed (oval trim). These are the
+# car at its design ride height in straight air; the map below moves them.
 [aero]
 drag_area = 0.8581      # [AWSIM]
 downforce_front = 0.65  # [AWSIM]
 downforce_rear = 1.18   # [AWSIM]
 drag_height = 0.40      # m [est]: wings, wheels and body together
+
+# Aero map (APE-187), all [est]: no IL-15 / AV-21 map is published, so this
+# is a smooth model with the shape of the published ground-effect curves
+# for a front wing and a flat floor with a diffuser (downforce rising as
+# the gap closes, then stalling near the ground; e.g. J. Katz, "Race Car
+# Aerodynamics", 1995) and our guess at their size for a lights-class car,
+# a little under the ~1 %/mm often quoted for the front of a winged
+# single-seater. Ride heights at the axles, measured from the ground to the
+# floor; factors on the [aero] coefficients.
+#   Design: 30 mm front, 50 mm rear at rest, a single-seater's rake (our
+#     guess: no IL-15 set-up sheet is public).
+#   Front (wing + front floor): (125 mm) / (hf + 95 mm), i.e. +0.8 %/mm as
+#     the nose comes down, tailing off with height; stalls below 8 mm (the
+#     wing and floor choke near the ground: -20 % by 0 mm); +0.2 %/mm of
+#     rear ride height (rake loads the front of the floor).
+#   Rear (wing + diffuser): (285 mm) / (hr + 235 mm), +0.35 %/mm as the
+#     tail comes down (the wing is out of ground effect, only the diffuser
+#     feels it); diffuser stalls below 12 mm (-15 % by 0); +0.15 %/mm as
+#     the nose comes down (more floor suction).
+#   Drag: induced, +0.15 m^2 of CdA per m^2 of ClA gained.
+# So heave changes the total and pitch the balance: 10 mm nose down and
+# 10 mm tail up (braking) moves the balance from 35.5 % to 38.4 % front
+# (+0.15 % per mm of pitch at the axles), the car looser on the brakes;
+# 10 mm up at both ends (over a crest) loses 5 % of the downforce.
+# Regenerate with the formulas above at the grid points.
+[aero.map]
+ride_height = [0.030, 0.050] # m at rest, front / rear [est]
+front_heights = [0.000, 0.004, 0.008, 0.015, 0.022, 0.030, 0.040, 0.055, 0.075] # m, rows
+rear_heights = [0.000, 0.012, 0.025, 0.038, 0.050, 0.065, 0.085, 0.110]         # m, columns
+front = [
+  [0.947, 0.973, 1.000, 1.027, 1.053, 1.084, 1.126, 1.179], # front  0 mm
+  [1.023, 1.050, 1.080, 1.109, 1.136, 1.170, 1.216, 1.273], #  4 mm
+  [1.092, 1.121, 1.153, 1.184, 1.214, 1.250, 1.299, 1.359], #  8 mm
+  [1.023, 1.050, 1.080, 1.109, 1.136, 1.170, 1.216, 1.273], # 15 mm
+  [0.962, 0.987, 1.015, 1.043, 1.068, 1.100, 1.143, 1.197], # 22 mm
+  [0.900, 0.924, 0.950, 0.976, 1.000, 1.030, 1.070, 1.120], # 30 mm
+  [0.833, 0.856, 0.880, 0.904, 0.926, 0.954, 0.991, 1.037], # 40 mm
+  [0.750, 0.770, 0.792, 0.813, 0.833, 0.858, 0.892, 0.933], # 55 mm
+  [0.662, 0.679, 0.699, 0.718, 0.735, 0.757, 0.787, 0.824], # 75 mm
+]
+rear = [
+  [1.077, 1.206, 1.145, 1.091, 1.045, 0.993, 0.931, 0.863], # front  0 mm
+  [1.071, 1.199, 1.139, 1.085, 1.039, 0.987, 0.925, 0.858], #  4 mm
+  [1.065, 1.192, 1.132, 1.078, 1.033, 0.981, 0.920, 0.853], #  8 mm
+  [1.054, 1.180, 1.121, 1.067, 1.022, 0.971, 0.911, 0.845], # 15 mm
+  [1.043, 1.168, 1.109, 1.056, 1.012, 0.961, 0.901, 0.836], # 22 mm
+  [1.031, 1.154, 1.096, 1.044, 1.000, 0.950, 0.891, 0.826], # 30 mm
+  [1.015, 1.137, 1.080, 1.028, 0.985, 0.936, 0.877, 0.814], # 40 mm
+  [0.992, 1.111, 1.055, 1.005, 0.963, 0.914, 0.857, 0.795], # 55 mm
+  [0.961, 1.076, 1.022, 0.973, 0.932, 0.886, 0.831, 0.770], # 75 mm
+]
+drag = [
+  [1.010, 1.039, 1.030, 1.022, 1.015, 1.008, 1.000, 0.992], # front  0 mm
+  [1.017, 1.047, 1.038, 1.030, 1.024, 1.017, 1.009, 1.002], #  4 mm
+  [1.024, 1.053, 1.045, 1.037, 1.031, 1.025, 1.017, 1.011], #  8 mm
+  [1.014, 1.043, 1.034, 1.026, 1.020, 1.013, 1.006, 0.999], # 15 mm
+  [1.005, 1.033, 1.024, 1.017, 1.010, 1.003, 0.996, 0.989], # 22 mm
+  [0.995, 1.023, 1.014, 1.006, 1.000, 0.993, 0.985, 0.978], # 30 mm
+  [0.984, 1.012, 1.003, 0.995, 0.988, 0.981, 0.974, 0.966], # 40 mm
+  [0.970, 0.997, 0.988, 0.980, 0.973, 0.966, 0.958, 0.950], # 55 mm
+  [0.954, 0.979, 0.970, 0.962, 0.956, 0.949, 0.941, 0.933], # 75 mm
+]
+
+# Yaw [est]: an open-wheel car loses downforce as it slides, the wheels'
+# wakes and the crossflow unsealing the floor and the endplates no longer
+# shielding the wings; the rear (wing in the body's wake, diffuser) more
+# than the front, so the balance moves forward and a sliding car gets
+# looser. Drag rises with the side area. Past 20 deg the car is spinning:
+# most of the downforce gone by 90.
+[aero.map.yaw]
+angles_deg = [0.0, 2.0, 5.0, 10.0, 20.0, 90.0]
+front = [1.0, 0.99, 0.96, 0.89, 0.72, 0.20]
+rear = [1.0, 0.98, 0.93, 0.82, 0.62, 0.15]
+drag = [1.0, 1.01, 1.04, 1.12, 1.40, 3.00]
+
+# Roll relative to the ground [est]: one side of the floor nearer the
+# ground than the other loses a little of its seal (~0.8 deg at 1.5 g).
+[aero.map.roll]
+angles_deg = [0.0, 1.0, 2.0, 4.0]
+front = [1.0, 0.995, 0.98, 0.94]
+rear = [1.0, 0.995, 0.98, 0.94]
 
 # The drive tool's reference robot in this car [tuned, not physics]. At
 # Monza its robot laps cleanly up to 1.6 g; the limit is Cadwell Park's
