@@ -34,7 +34,8 @@
 //! wetness      u8 + f64 1 and the --wet override, or 0 and 0.0 (track's own)
 //! air, road    f64 f64  ambient temperatures [K]
 //! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start,
-//!                       3 damage (v5)
+//!                       3 damage (v5), 4 brush tire model (APE-167;
+//!                       0 in older files: Magic Formula)
 //! source       str      who drove ("driver", "robot", ...), informational
 //! start digest u64      Car::state_digest of the car as set up, before step 1
 //! grid slot    u8 + u32 1 and the car's slot on a multi-car grid
@@ -137,6 +138,8 @@ pub struct Header {
     pub auto_start: bool,
     /// Hits bend the cars (APE-31).
     pub damage: bool,
+    /// The tires ran on the brush model (`--tire-model brush`).
+    pub brush_tires: bool,
     /// Who drove: informational.
     pub source: String,
     /// The car's state digest before the first step: playback with changed
@@ -265,7 +268,7 @@ impl TapeWriter {
         h.extend_from_slice(&header.wetness.unwrap_or(0.0).to_le_bytes());
         h.extend_from_slice(&header.air.to_le_bytes());
         h.extend_from_slice(&header.road.to_le_bytes());
-        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2 | u8::from(header.damage) << 3);
+        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2 | u8::from(header.damage) << 3 | u8::from(header.brush_tires) << 4);
         put_str(&mut h, &header.source);
         h.extend_from_slice(&header.start_digest.to_le_bytes());
         h.push(u8::from(header.grid_slot.is_some()));
@@ -651,6 +654,7 @@ impl Tape {
             thermal_grip: flags & 2 != 0,
             auto_start: flags & 4 != 0,
             damage: flags & 8 != 0,
+            brush_tires: flags & 16 != 0,
             source,
             start_digest,
             grid_slot,
@@ -757,6 +761,7 @@ mod tests {
             thermal_grip: true,
             auto_start: true,
             damage: true,
+            brush_tires: true,
             source: "robot".into(),
             start_digest: 0,
             grid_slot: Some(5),

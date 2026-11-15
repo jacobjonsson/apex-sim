@@ -1,6 +1,7 @@
 //! A complete tire: steady-state force model plus the structural properties
 //! (stiffnesses, radii) that the transient and wheel models need.
 
+use crate::brush::Brush;
 use crate::mf::{MagicFormula, ParamError};
 use crate::thermal::Thermal;
 use serde::Deserialize;
@@ -74,6 +75,9 @@ pub struct Tire {
     /// Temperatures and pressure (`[thermal]`, optional: defaults are the
     /// FF1600 front tire's estimates).
     pub thermal: Thermal,
+    /// Brush model parameters (`[brush]`, optional): tires without it run
+    /// on the Magic Formula only.
+    pub brush: Option<Brush>,
 }
 
 /// Floor for relaxation lengths, so zero load never divides by zero.
@@ -96,9 +100,17 @@ impl Tire {
             None => Thermal::default(),
         };
         thermal.validate().map_err(ParamError::Invalid)?;
+        let brush: Option<Brush> = match table.remove("brush") {
+            Some(b) => {
+                let b: Brush = b.try_into().map_err(ParamError::Parse)?;
+                b.validate().map_err(ParamError::Invalid)?;
+                Some(b)
+            }
+            None => None,
+        };
         let mf: MagicFormula = toml::Value::Table(table).try_into().map_err(ParamError::Parse)?;
         mf.validate()?;
-        let tire = Self { mf, structure, enveloping, thermal };
+        let tire = Self { mf, structure, enveloping, thermal, brush };
         tire.validate()?;
         Ok(tire)
     }
@@ -154,6 +166,13 @@ impl Tire {
     pub fn contact_half_length(&self, fz: f64) -> f64 {
         let r0 = self.mf.unloaded_radius;
         (r0 * (r0 - self.loaded_radius(fz))).max(0.0).sqrt()
+    }
+
+    /// Brush contact-patch half-length [m]: a = c sqrt(R0 delta) with the
+    /// `[brush]` patch length factor c (the geometric half-length when the
+    /// tire has no brush).
+    pub fn brush_half_length(&self, fz: f64) -> f64 {
+        self.brush.map_or(1.0, |b| b.patch_length_factor) * self.contact_half_length(fz)
     }
 
     /// Rolling distance over which contact-patch twist relaxes [m].

@@ -66,7 +66,7 @@ use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
 use crate::steering::{KingpinAxis, KingpinGeometry};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
-use crate::wheel::{Wheel, WheelInput, WheelOutput};
+use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_core::surface::{FlatGround, Surface};
 use apex_tire::{Ambient, ThermalState};
@@ -392,6 +392,23 @@ impl Car {
         }
     }
 
+    /// Run every tire on `model` (default the Magic Formula). The brush
+    /// needs a `[brush]` section in each tire file; on an error no wheel
+    /// changes.
+    pub fn set_tire_model(&mut self, model: TireModel) -> Result<(), String> {
+        if model == TireModel::Brush && self.wheels.iter().any(|w| w.tire().brush.is_none()) {
+            return Err("a tire file of this car has no [brush] section".into());
+        }
+        for w in &mut self.wheels {
+            w.set_tire_model(model)?;
+        }
+        Ok(())
+    }
+
+    pub fn tire_model(&self) -> TireModel {
+        self.wheels[0].tire_model()
+    }
+
     pub fn tire_enveloping(&self) -> bool {
         self.enveloping
     }
@@ -403,13 +420,14 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient and thermal-grip setting.
+    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
             new.set_thermal(*old.thermal());
             new.set_ambient(*old.ambient());
             new.set_thermal_grip(old.thermal_grip_enabled());
+            new.set_tire_model(old.tire_model()).expect("same tire as before");
             *old = new;
         }
         self.corners = fresh.corners;

@@ -424,6 +424,32 @@ mod tests {
         assert!((b.distance / ideal - 1.0).abs() < 0.12, "{b:?} vs {ideal:.1} m");
     }
 
+    /// On the brush (APE-167) the FF1600 corners like it does on the MF it
+    /// is fitted to: ramp-steer grip limit 1.309 vs 1.321 g, understeer
+    /// 0.45 vs 0.36 deg/g. It brakes harder (1.43 vs 1.17 g): constant
+    /// friction keeps mu at its peak on a locked wheel, where the MF falls.
+    /// Its steering is lighter (5.6 vs 8.7 N m at 1 g): the brush's trail is
+    /// a/3 = 16 mm, the MF's 27 mm.
+    #[test]
+    fn the_ff1600_on_brush_tires_corners_like_on_the_magic_formula() {
+        let def = ff1600();
+        let car = |model| {
+            let mut c = Car::new(def.clone());
+            c.set_tire_model(model).unwrap();
+            c.set_thermal_grip(false);
+            c
+        };
+        let (mf, brush) = (ramp_steer_with(car(crate::TireModel::MagicFormula)), ramp_steer_with(car(crate::TireModel::Brush)));
+        assert!((brush.max_ay / mf.max_ay - 1.0).abs() < 0.02, "brush {brush:?} vs MF {mf:?}");
+        assert!((brush.understeer_gradient - mf.understeer_gradient).abs() < 0.2, "brush {brush:?} vs MF {mf:?}");
+        let b = braking_with(car(crate::TireModel::Brush), 100.0);
+        assert!(b.mean_decel > braking_with(car(crate::TireModel::MagicFormula), 100.0).mean_decel, "{b:?}");
+        // A placed car keeps its tire model.
+        let mut c = car(crate::TireModel::Brush);
+        c.place(1.0, 2.0, 0.5);
+        assert_eq!(c.tire_model(), crate::TireModel::Brush);
+    }
+
     #[test]
     fn a_heavier_car_fails_the_mass_target() {
         let mut def = ff1600();
