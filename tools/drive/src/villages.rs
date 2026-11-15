@@ -581,7 +581,7 @@ mod tests {
             let p = m.vertices[k as usize].position;
             Vec3::new(m.origin.x + f64::from(p[0]), m.origin.y + f64::from(p[1]), f64::from(p[2]))
         };
-        m.indices.chunks_exact(3).map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect()
+        m.indices.as_chunks::<3>().0.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect()
     }
 
     /// On every measured far land (APE-154, APE-155): each building, at

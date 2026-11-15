@@ -65,7 +65,7 @@ fn mean(shot: &Screenshot, x0: u32, x1: u32, y0: u32, y1: u32) -> f64 {
 
 /// Pixels that differ by more than `by` levels in any channel.
 fn differing(a: &Screenshot, b: &Screenshot, by: u8) -> usize {
-    a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > by)).count()
+    a.rgba.as_chunks::<4>().0.iter().zip(b.rgba.as_chunks::<4>().0).filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > by)).count()
 }
 
 /// An 80 m asphalt square at z = 0 round the origin, with track coordinates.

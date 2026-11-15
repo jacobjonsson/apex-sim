@@ -218,7 +218,7 @@ impl FieldVoices {
             if now.distance > AUDIBLE_DISTANCE && then.distance > AUDIBLE_DISTANCE {
                 continue;
             }
-            for (i, s) in out.chunks_exact_mut(2).enumerate() {
+            for (i, s) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let t = (i + 1) as f32 / n as f32;
                 let mix = |a: f32, b: f32| a + (b - a) * t;
                 let (gain, side, doppler, cutoff) = (mix(then.gain, now.gain), mix(then.pan, now.pan), mix(then.doppler, now.doppler), mix(then.cutoff, now.cutoff));

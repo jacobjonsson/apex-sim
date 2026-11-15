@@ -203,7 +203,7 @@ impl Raster {
         } else {
             return Err("TIFF: no georeferencing (not a GeoTIFF)".into());
         };
-        let geokey = |key: f64| get(TAG_GEOKEYS).and_then(|g| g.chunks_exact(4).skip(1).find(|k| k[0] == key).map(|k| k[3]));
+        let geokey = |key: f64| get(TAG_GEOKEYS).and_then(|g| g.as_chunks::<4>().0.iter().skip(1).find(|k| k[0] == key).map(|k| k[3]));
         if geokey(GEOKEY_RASTER_TYPE) == Some(2.0) {
             return Err("TIFF: PixelIsPoint rasters are not supported".into());
         }

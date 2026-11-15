@@ -182,7 +182,7 @@ mod tests {
     /// The caster's surface at (x, y), if a tile has a triangle there.
     fn caster_height(tiles: &[CasterTile], x: f64, y: f64) -> Option<f64> {
         for t in tiles {
-            for tri in t.indices.chunks_exact(3) {
+            for tri in t.indices.as_chunks::<3>().0 {
                 let p = [tri[0], tri[1], tri[2]].map(|k| {
                     let q = t.positions[k as usize];
                     t.origin + Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
@@ -286,7 +286,7 @@ mod tests {
         let (track, horizon) = library_track("apex_park");
         let tiles = ground_caster(&track, &horizon);
         for t in &tiles {
-            for tri in t.indices.chunks_exact(3) {
+            for tri in t.indices.as_chunks::<3>().0 {
                 let p = [tri[0], tri[1], tri[2]].map(|k| {
                     let q = t.positions[k as usize];
                     Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))

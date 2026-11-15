@@ -434,8 +434,8 @@ mod tests {
     fn matrix_products_and_transpose() {
         let r = Quat::from_axis_angle(Vec3::new(0.2, 1.0, 0.3), 0.9).to_mat3();
         let i = r.mul_mat(&r.transpose());
-        for k in 0..3 {
-            assert!(close(i.rows[k], Mat3::IDENTITY.rows[k]));
+        for (row, id) in i.rows.iter().zip(Mat3::IDENTITY.rows) {
+            assert!(close(*row, id));
         }
     }
 

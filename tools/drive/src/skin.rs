@@ -146,7 +146,7 @@ pub fn bake(layout: &Layout, parts: &[(usize, &Mesh)]) -> Bake {
     let n = layout.size;
     let mut b = Bake { size: n, part: vec![EMPTY; n * n], pos: vec![[0.0; 3]; n * n], nrm: vec![[0.0; 3]; n * n] };
     for &(region, mesh) in parts {
-        for t in mesh.indices.chunks_exact(3) {
+        for t in mesh.indices.as_chunks::<3>().0 {
             let v = [0, 1, 2].map(|k| &mesh.vertices[t[k] as usize]);
             let p = v.map(|v| [f64::from(v.uv[0]) * n as f64, f64::from(v.uv[1]) * n as f64]);
             let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -323,7 +323,7 @@ mod tests {
         cube.vertices.retain(|_| true);
         let mut face = Mesh::new();
         // The cube's -y face (normal (0, -1, 0)): its own uv [m].
-        for t in cube.indices.chunks_exact(3) {
+        for t in cube.indices.as_chunks::<3>().0 {
             let v = [0, 1, 2].map(|k| cube.vertices[t[k] as usize]);
             if v.iter().all(|v| v.normal[1] < -0.9) {
                 let base = face.vertices.len() as u32;

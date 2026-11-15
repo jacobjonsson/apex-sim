@@ -89,8 +89,8 @@ fn decode_blocks<T: Copy + Default>(bytes: &[u8], side: usize, decode: impl Fn(&
     let n = side.div_ceil(4);
     assert_eq!(bytes.len(), n * n * 16);
     let mut out = vec![T::default(); side * side];
-    for (i, b) in bytes.chunks_exact(16).enumerate() {
-        let texels = decode(b.try_into().expect("16 bytes"));
+    for (i, b) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        let texels = decode(b);
         let (bx, by) = (i % n, i / n);
         for (k, t) in texels.into_iter().enumerate() {
             let (x, y) = (4 * bx + k % 4, 4 * by + k / 4);

@@ -307,7 +307,7 @@ impl Synth {
         self.events(frame);
         let n = out.len() / 2;
         let prev = self.prev;
-        for (i, s) in out.chunks_exact_mut(2).enumerate() {
+        for (i, s) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let f = prev.lerp(frame, (i + 1) as f64 / n as f64);
             let others = match self.scratch.get(2 * i..2 * i + 2) {
                 Some(o) => (o[0], o[1]),
