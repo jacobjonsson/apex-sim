@@ -195,6 +195,10 @@
 //!                        of the start line (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
 //!                        at 5 % and 8 % of the run)
+//!          --ai-level P  the robots' pace, P % of the reference robot's
+//!                        (50 .. 110; default 100): each robot drives at
+//!                        96-100 % of it, with its own consistency, gap
+//!                        and mistakes (APE-34, autopilot::Driver)
 //!          --damage      hits bend the cars (APE-31): a wheel hit harder
 //!                        than 60 kN bends its toe (up to 4.6 deg); off
 //!                        by default. R (or the wheel's reset button)
@@ -1302,6 +1306,8 @@ tools/drive/src/main.rs for all of them.";
         listen_at: Option<f64>,
         /// Hits bend the cars.
         damage: bool,
+        /// The robots' pace, percent of the reference robot's.
+        ai_level: Option<f64>,
     }
 
     /// The value after option `flag`. Missing, or another option, is an
@@ -1378,6 +1384,7 @@ tools/drive/src/main.rs for all of them.";
         let mut no_dash = false;
         let mut listen_at = None;
         let mut damage = false;
+        let mut ai_level = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -1467,6 +1474,7 @@ tools/drive/src/main.rs for all of them.";
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
                 "--damage" => damage = true,
+                "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
                 other if !other.starts_with('-') || other.parse::<f64>().is_ok() => positional.push(other),
@@ -1528,6 +1536,7 @@ tools/drive/src/main.rs for all of them.";
                 no_dash,
                 listen_at,
                 damage,
+                ai_level,
             }),
         ))
     }
@@ -1554,22 +1563,27 @@ tools/drive/src/main.rs for all of them.";
         let display = &o.display;
         let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, ..v });
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
+        // Who drives the field: `--ai-level` sets their pace (APE-34).
+        let field_robots = |base: Robot| match o.ai_level {
+            Some(level) => Robot { pace: Some(Autopilot::RACING_PACE * level / 100.0), ..base },
+            None => base,
+        };
         match mode {
             Mode::Calibrate { device } => calibrate(device.as_deref()),
             Mode::CalibrateButtons => calibrate_buttons(),
             Mode::CalibrateShifter => calibrate_shifter(&venue()?),
             Mode::Preview { seconds } => {
-                let (_, checks) = preview(&venue()?, seconds, display, o.stream_port, &record_to("preview.replay"), o.robot)?;
+                let (_, checks) = preview(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, o.stream_port, &record_to("preview.replay"), o.robot)?;
                 budget_verdict(&checks)
             }
-            Mode::Bench { seconds } => bench(&venue()?, seconds, display, &record_to("bench.replay"), o.robot),
-            Mode::Lap { laps } => headless_laps(&venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, o.robot), laps, o.robot, &record_to("lap.replay")),
+            Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot),
+            Mode::Lap { laps } => headless_laps(&venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot)), laps, o.robot, &record_to("lap.replay")),
             Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
                     Some(file) => render_replay_audio(&file, seconds, &out, display.sound.volume),
-                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle, o.robot), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
+                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle, field_robots(o.robot)), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
                 }
             }
             Mode::CalibrateMenu => calibrate_menu(),
@@ -1581,12 +1595,12 @@ tools/drive/src/main.rs for all of them.";
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue { damage: o.damage, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default());
+                    let venue = Venue { damage: o.damage, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
                     drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
                 }
                 None => Ok(()),
             },
-            Mode::Drive => drive(&venue()?.with_field(display.field.unwrap_or(1), Focus::Back, Robot::default()), &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
+            Mode::Drive => drive(&venue()?.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default())), &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")),
         }
     }
 
@@ -1869,7 +1883,8 @@ tools/drive/src/main.rs for all of them.";
         /// The robots round this car (empty with one car).
         fn new_field(&self, pilot: &Autopilot) -> Field {
             match (&self.track, self.grid_slot) {
-                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot),
+                // Each robot its own driver, round the field's pace.
+                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).with_drivers(pilot, &self.def, self.robots.pace.unwrap_or(Autopilot::RACING_PACE)),
                 _ => Field::default(),
             }
         }
@@ -2576,6 +2591,13 @@ tools/drive/src/main.rs for all of them.";
         }
     }
 
+    /// The `--ai-level` whose robots lap like `yours` [s], theirs being
+    /// `theirs` at `level` [%]: lap time goes about as pace^-0.3 (measured
+    /// at Brands Hatch Indy, levels 90 to 105), clamped to 50 .. 110.
+    fn suggested_level(level: f64, theirs: f64, yours: f64) -> f64 {
+        (level * (theirs / yours).powf(1.0 / 0.3)).clamp(50.0, 110.0)
+    }
+
     /// Every car where it was after the last step, for a robot in focus.
     fn traffic(contact: &Option<FocusContact>) -> &[crate::autopilot::Traffic] {
         contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
@@ -2742,7 +2764,7 @@ tools/drive/src/main.rs for all of them.";
 
     fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
         // The robot mid-grid, cars ahead of it and behind (APE-24).
-        let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle, robot);
+        let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle, venue.robots);
         let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
         // The FFB meter shows what the configured wheel would get (nothing
         // is sent to any device).
@@ -2891,8 +2913,9 @@ tools/drive/src/main.rs for all of them.";
                     }
                 }
                 step_time.print(streamer.is_some());
-                let (timing, field_digest) = field.finish();
-                if let Some(t) = timing {
+                let finished = field.finish();
+                let field_digest = finished.digest;
+                if let Some(t) = finished.timing {
                     println!("field: {t}");
                 }
                 print_contact(&contact);
@@ -5073,8 +5096,8 @@ tools/drive/src/main.rs for all of them.";
         fs::create_dir_all("out/drive")?;
         let path = "out/drive/session.csv";
         rec.write_csv(BufWriter::new(File::create(path)?))?;
-        let (field_timing, field_digest) = field.finish();
-        save_replay(tape, &car, field_digest, record);
+        let finished = field.finish();
+        save_replay(tape, &car, finished.digest, record);
         println!(
             "\nsession: {:.0} s, {resets} resets, {:.0} ms of physics dropped (hitches)",
             (Instant::now() - start).as_secs_f64(),
@@ -5084,8 +5107,19 @@ tools/drive/src/main.rs for all of them.";
             let valid = timer.laps.iter().filter(|l| l.valid()).count();
             println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
         }
-        if let Some(t) = field_timing {
+        if let Some(t) = &finished.timing {
             println!("field: {t}");
+        }
+        // The robots' level against yours (APE-34).
+        if let (Some(yours), Some(theirs)) = (timer.best(), finished.best) {
+            let level = venue.robots.pace.unwrap_or(Autopilot::RACING_PACE) / Autopilot::RACING_PACE * 100.0;
+            println!(
+                "robots: best lap {} at level {level:.0}; yours {} ({:+.3} s): to race them evenly, try --ai-level {:.0}",
+                format_lap(theirs),
+                format_lap(yours),
+                yours - theirs,
+                suggested_level(level, theirs, yours)
+            );
         }
         print_contact(&contact);
         print_ffb_stats(&stats);
@@ -5424,6 +5458,15 @@ tools/drive/src/main.rs for all of them.";
             let mut pb = Playback::new(&parsed, &back);
             while pb.step(&mut Vec::new()) {}
             assert!(pb.verdict(&parsed).is_err());
+        }
+
+        #[test]
+        fn the_suggested_level_matches_your_pace() {
+            assert!((suggested_level(100.0, 58.0, 58.0) - 100.0).abs() < 1e-9);
+            let slower = suggested_level(100.0, 58.0, 59.5);
+            assert!((90.0..94.0).contains(&slower), "{slower}");
+            assert!(suggested_level(100.0, 58.0, 57.5) > 100.0);
+            assert_eq!(suggested_level(100.0, 58.0, 90.0), 50.0);
         }
 
         #[test]
@@ -5803,7 +5846,7 @@ msaa_samples = 4
                 "--no-shadows", "--no-ao", "--no-auto-exposure", "--head-movement", "--date", "2026-01-15", "--time", "18:30", "--sun", "-5,270",
                 "--clouds", "0.5", "--visibility", "12", "--rain", "0.3", "--test-scene", "--ambient", "-5", "--track-temp", "10",
                 "--warm-tires", "--no-thermal-grip", "--wet", "0.5", "--no-auto-start", "--record", "out/x.replay", "--stream-port", "5000",
-                "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300", "--damage",
+                "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300", "--damage", "--ai-level", "92",
             ]);
             assert_eq!(mode, Mode::Drive);
             assert!(o.car_file == "cars/x.toml" && o.track.as_deref() == Some("t") && o.proving_ground && o.gain == Some(0.8));
@@ -5814,7 +5857,7 @@ msaa_samples = 4
             assert!(o.tires.warm && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
             assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
             assert_eq!(o.listen_at, Some(300.0));
-            assert!(o.damage);
+            assert!(o.damage && o.ai_level == Some(92.0));
             // The road defaults to the air plus 5; --no-stream; --track
             // after --proving-ground wins, as before.
             let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);

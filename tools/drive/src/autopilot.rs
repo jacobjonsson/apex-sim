@@ -31,6 +31,13 @@
 //!   track; it eases back onto the racing line once clear.
 //!
 //! It does not overtake yet (APE-33): stuck behind a slower car, it follows.
+//!
+//! Each robot in a field is its own driver (APE-34, [`Driver`]): its pace
+//! (a share of the field's), its consistency (how much its speed wanders
+//! from its plan, sector by sector and lap by lap), its aggression (the
+//! gap it follows at) and now and then a mistake (a braking zone taken
+//! too fast). All of it comes from its race number, so a replay drives it
+//! the same way.
 
 use crate::replay::CarInputs;
 use apex_core::math::Vec3;
@@ -65,6 +72,12 @@ impl Plan {
         let inset = half_car + margin;
         let line = RacingLine::minimum_curvature(track, inset);
         Self::on_line(line, def, pace_g, inset)
+    }
+
+    /// The same line with the speeds planned at `pace_g` instead (the
+    /// line does not depend on the pace; only the speed profile does).
+    pub fn repaced(&self, def: &CarDefinition, pace_g: f64) -> Self {
+        Self::on_line(self.line.clone(), def, pace_g, self.inset)
     }
 
     /// The racing robot's plan ([`Autopilot::racing`] at its default pace).
@@ -165,6 +178,89 @@ const SIDE_ROOM: f64 = 0.5;
 /// The line moves across with this time constant [s].
 const SHIFT_TIME: f64 = 0.5;
 
+/// Who a robot is behind the wheel (APE-34).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Driver {
+    /// Its race number: the seed of everything random about it.
+    pub number: u32,
+    /// Its pace as a share of the field's (planned at that many g).
+    pub pace: f64,
+    /// How far its speed wanders from the plan, sector to sector and lap
+    /// to lap (one standard deviation, a share).
+    pub wander: f64,
+    /// The time gap it follows at, over the default [-] (less: closer).
+    pub gap: f64,
+    /// The chance, per braking zone, that it brakes too late.
+    pub mistakes: f64,
+}
+
+impl Default for Driver {
+    /// The reference robot: the plan exactly, every lap.
+    fn default() -> Self {
+        Self { number: 0, pace: 1.0, wander: 0.0, gap: 1.0, mistakes: 0.0 }
+    }
+}
+
+/// A number from `a`, `b`, `c` hashed, uniform in [0, 1).
+fn hash01(a: u64, b: u64, c: u64) -> f64 {
+    let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c.wrapping_mul(0x1656_67B1_9E37_79F9);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl Driver {
+    /// Car `number`'s driver in a field: pace 96 to 100 % of the field's,
+    /// wander 0.3 to 1.2 %, a follow gap 0.7 to 1.3 of the default, a
+    /// mistake in 0.5 to 2 % of braking zones; each drawn from the number.
+    pub fn of(number: u32) -> Self {
+        let n = u64::from(number);
+        let draw = |k: u64| hash01(n, 0x5EED, k);
+        Self {
+            number,
+            pace: 0.96 + 0.04 * draw(1),
+            wander: 0.003 + 0.009 * draw(2),
+            gap: 0.7 + 0.6 * draw(3),
+            mistakes: 0.005 + 0.015 * draw(4),
+        }
+    }
+
+    /// A share of normal noise for (lap, sector), mean 0, sd 1 (the sum of
+    /// four uniforms, scaled).
+    fn noise(&self, lap: u64, sector: u64) -> f64 {
+        let n = u64::from(self.number);
+        let sum: f64 = (0..4).map(|k| hash01(n, lap * 4096 + sector, 100 + k)).sum();
+        (sum - 2.0) * (3.0f64).sqrt()
+    }
+
+    /// Its speed over the plan's at `s` on lap `lap` [share]: the wander,
+    /// smoothly from sector to sector (every [`WANDER_SECTOR`] m), and a
+    /// late braking zone now and then (`braking`: the plan slows here).
+    fn speed_factor(&self, s: f64, lap: u64, braking: bool) -> f64 {
+        if self.wander == 0.0 && self.mistakes == 0.0 {
+            return 1.0;
+        }
+        let u = s / WANDER_SECTOR;
+        let (k, f) = (u.floor(), u - u.floor());
+        let at = |k: f64| self.noise(lap, k as u64);
+        let t = f * f * (3.0 - 2.0 * f);
+        let mut factor = 1.0 + self.wander * (at(k) * (1.0 - t) + at(k + 1.0) * t);
+        // A mistake: this braking zone (the sector it is in) taken late.
+        if braking && hash01(u64::from(self.number), lap * 4096 + k as u64, 7) < self.mistakes {
+            factor += MISTAKE;
+        }
+        factor
+    }
+}
+
+/// The wander changes over this distance [m].
+const WANDER_SECTOR: f64 = 150.0;
+/// A late braking zone carries this much more speed [share].
+const MISTAKE: f64 = 0.04;
+
 #[derive(Debug, Clone, Default)]
 pub struct Autopilot {
     hint: Option<usize>,
@@ -183,11 +279,16 @@ pub struct Autopilot {
     /// Racing-line mode: how far across from the line it drives now, to
     /// keep clear of a car alongside [m] (left positive).
     shift: f64,
+    /// Who drives (APE-34; the reference robot by default).
+    pub driver: Driver,
+    /// Laps begun (for the driver's wander), and where it was on the lap.
+    lap: u64,
+    last_s: Option<f64>,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0 }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None }
     }
 
     /// Default pace of the racing-line robot [g].
@@ -302,6 +403,10 @@ impl Autopilot {
         let u = loc.s / ds;
         let line = &plan.line;
         let (limit, decel) = self.traffic(plan, track, loc, speed, traffic, me, dt);
+        if self.last_s.is_some_and(|l| loc.s < l - 0.5 * track.length()) {
+            self.lap += 1;
+        }
+        self.last_s = Some(loc.s);
 
         // Errors against the line (moved across for traffic) at the car's
         // station: lateral (car left of the line positive) and heading of
@@ -338,8 +443,10 @@ impl Autopilot {
 
         // Pedals: the profile, under the speed the car ahead allows.
         let ahead = u + PEDAL_LEAD * speed / ds;
-        let target = interp(&plan.profile.speed, ahead).min(limit);
-        let a_ff = interp(&plan.profile.accel, ahead).min(-decel);
+        let a_plan = interp(&plan.profile.accel, ahead);
+        let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5);
+        let target = (interp(&plan.profile.speed, ahead) * factor).min(limit);
+        let a_ff = a_plan.min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
         // plans there: standing on a grid slot inside one, it must drive.
@@ -394,7 +501,7 @@ impl Autopilot {
             let across = t.offset - (line_at(t.s) + self.shift);
             if gap_s > 0.0 && gap_s < horizon && across.abs() < CAR_WIDTH + 0.3 {
                 let gap = gap_s - CAR_LENGTH;
-                let keep = FOLLOW_GAP + FOLLOW_TIME * speed;
+                let keep = FOLLOW_GAP + FOLLOW_TIME * self.driver.gap * speed;
                 let theirs = t.speed.max(0.0);
                 let room = gap - keep;
                 let braking = FOLLOW_BRAKING * plan.grip.braking;
@@ -470,6 +577,45 @@ fn interp(v: &[f64], u: f64) -> f64 {
     let f = u - i;
     let i = i as usize % n;
     v[i] * (1.0 - f) + v[(i + 1) % n] * f
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    /// Drivers come from their numbers: the same every time, different
+    /// from each other, inside their ranges.
+    #[test]
+    fn drivers_are_their_numbers() {
+        assert_eq!(Driver::of(7), Driver::of(7));
+        let all: Vec<Driver> = (1..=24).map(Driver::of).collect();
+        for d in &all {
+            assert!((0.96..=1.0).contains(&d.pace) && (0.003..=0.012).contains(&d.wander));
+            assert!((0.7..=1.3).contains(&d.gap) && (0.005..=0.02).contains(&d.mistakes));
+        }
+        let paces: Vec<f64> = all.iter().map(|d| d.pace).collect();
+        let spread = paces.iter().cloned().fold(0.0, f64::max) - paces.iter().cloned().fold(1.0, f64::min);
+        assert!(spread > 0.025, "pace spread {spread}");
+    }
+
+    /// The wander averages out to the plan, as wide as the driver's, and
+    /// the same lap again is the same; mistakes come at the driver's rate,
+    /// only in braking zones.
+    #[test]
+    fn the_wander_and_the_mistakes_are_as_set() {
+        let d = Driver { mistakes: 0.0, ..Driver::of(3) };
+        let xs: Vec<f64> = (0..2000).flat_map(|lap| (0..12).map(move |k| (lap, k))).map(|(lap, k)| d.speed_factor(k as f64 * WANDER_SECTOR, lap, false) - 1.0).collect();
+        let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+        let sd = (xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / xs.len() as f64).sqrt();
+        assert!(mean.abs() < 0.1 * d.wander, "mean {mean}");
+        assert!((sd / d.wander - 1.0).abs() < 0.1, "sd {sd} for {}", d.wander);
+        assert_eq!(d.speed_factor(400.0, 5, true), d.speed_factor(400.0, 5, true));
+        let m = Driver { wander: 0.0, ..Driver::of(3) };
+        let late = (0..20_000).filter(|&lap| m.speed_factor(75.0, lap, true) > 1.0).count() as f64 / 20_000.0;
+        assert!((late / m.mistakes - 1.0).abs() < 0.2, "{late} vs {}", m.mistakes);
+        assert!((0..2000).all(|lap| m.speed_factor(75.0, lap, false) == 1.0));
+        assert_eq!(Driver::default().speed_factor(123.0, 4, true), 1.0);
+    }
 }
 
 #[cfg(test)]

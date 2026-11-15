@@ -28,7 +28,7 @@ pub mod board;
 #[cfg(test)]
 pub mod pack;
 
-use crate::autopilot::{Autopilot, Traffic};
+use crate::autopilot::{Autopilot, Driver, Traffic};
 use board::{Board, FocusContact, Touch};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, WallMap};
@@ -145,7 +145,8 @@ impl Focus {
 impl Field {
     /// Robots in every slot of an `n`-car grid but `focus`'s, each in a
     /// car from `new_car` placed in its slot, driven by a copy of `pilot`
-    /// (sharing its plan). Empty for `n` < 2.
+    /// (sharing its plan). Empty for `n` < 2. Every robot is the same
+    /// driver; [`Self::with_drivers`] makes them each their own.
     pub fn new(track: &Track, n: usize, focus: usize, new_car: impl Fn() -> Car, pilot: &Autopilot) -> Self {
         let rivals = (0..n)
             .filter(|&k| k != focus)
@@ -173,6 +174,20 @@ impl Field {
             })
             .collect();
         Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1], steps: 0, contact: None }
+    }
+
+    /// Each robot its own driver (APE-34, `Driver::of` its number): its
+    /// share of the field's `pace` [g] (the speeds planned again on
+    /// `pilot`'s line, for the car `def`), its wander, gap and mistakes.
+    pub fn with_drivers(mut self, pilot: &Autopilot, def: &CarDefinition, pace: f64) -> Self {
+        let Some(plan) = pilot.plan() else { return self };
+        for r in &mut self.rivals {
+            let driver = Driver::of(r.number);
+            let mut p = Autopilot::with_plan(Arc::new(plan.repaced(def, pace * driver.pace)));
+            p.driver = driver;
+            r.pilot = p;
+        }
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -459,22 +474,31 @@ impl Stepper {
         }
     }
 
-    /// Stop stepping (a thread catches up first): the field's timing (a
-    /// line per thread) if it ran, and its digest ([`Field::digest`]) if
-    /// it has any cars (None too if a thread was lost).
-    pub fn finish(self) -> (Option<String>, Option<u64>) {
+    /// Stop stepping (a thread catches up first): what the field leaves.
+    pub fn finish(self) -> Finished {
         let line = |f: &Field| f.timing().map(|t| format!("{t}
        {}", f.health()));
+        let best = |f: &Field| f.rivals.iter().filter_map(|r| r.timer.best()).reduce(f64::min);
         match self {
-            Self::Inline(f) => (line(&f), (!f.is_empty()).then(|| f.digest())),
+            Self::Inline(f) => Finished { timing: line(&f), digest: (!f.is_empty()).then(|| f.digest()), best: best(&f) },
             Self::Threads(t) => {
                 let parts: Vec<Option<Field>> = t.into_iter().map(FieldThread::stop).collect();
                 let lines: Vec<String> = parts.iter().flatten().filter_map(line).collect();
                 let digest = parts.iter().try_fold(0xCBF2_9CE4_8422_2325, |h, p| p.as_ref().map(|f| f.fold_digest(h)));
-                ((!lines.is_empty()).then(|| lines.join("; ")), digest)
+                let best = parts.iter().flatten().filter_map(best).reduce(f64::min);
+                Finished { timing: (!lines.is_empty()).then(|| lines.join("; ")), digest, best }
             }
         }
     }
+}
+
+/// What a field leaves when it stops: its timing and health (a line per
+/// thread), its digest (None if a thread was lost), its best valid lap.
+#[derive(Debug, Clone, Default)]
+pub struct Finished {
+    pub timing: Option<String>,
+    pub digest: Option<u64>,
+    pub best: Option<f64>,
 }
 
 #[cfg(test)]
