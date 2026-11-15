@@ -4,3 +4,6 @@
 
 # Raw downloaded source data (LiDAR, OpenStreetMap): large, and fetched again by the track tools
 /data/raw
+
+# Python bytecode (Blender imports tools/blender/kit.py)
+__pycache__/
