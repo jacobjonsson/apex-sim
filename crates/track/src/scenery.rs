@@ -1459,7 +1459,9 @@ mod tests {
             assert!(sc.barriers.len() >= 4, "{}", t.id);
             assert!(sc.gantry.is_some(), "{}: no start gantry", t.id);
             assert!(!sc.trees.is_empty(), "{}", t.id);
-            if t.country != "--" {
+            // Imported from a source with a surface model: measured. (Monza's
+            // 5 m terrain has none, so no scenery file: all placed, APE-174.)
+            if t.country != "--" && data().join(scenery_path(&t.file)).exists() {
                 assert!(sc.measured_trees && !file.trees.is_empty(), "{}: imported, but no measured trees (run track-import)", t.id);
                 assert!(!sc.buildings.is_empty(), "{}", t.id);
             }

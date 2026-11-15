@@ -44,6 +44,8 @@ pub struct TrackFacts {
 pub struct Inputs<'a> {
     pub name: &'a str,
     pub dtm: &'a Raster,
+    /// What the terrain's heights are measured from (e.g. Ordnance Datum).
+    pub datum: &'a str,
     /// LiDAR intensity tiles (empty when the recipe does not use them).
     pub intensity: &'a [Raster],
     /// The raw OpenStreetMap lap, grid coordinates.
@@ -120,7 +122,7 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     add(if diff.abs() <= 0.03 { Ok } else { Warn }, format!("length {built_len:.0} m built, {raw:.0} m mapped ({:+.1} %)", 100.0 * diff));
     let col = |k: usize| b.stations.iter().map(|s| s[k]).collect::<Vec<_>>();
     let (z_lo, z_hi) = min_max(&col(2));
-    add(Ok, format!("elevation range {:.1} m ({:.1} .. {:.1} m above Ordnance Datum)", z_hi - z_lo, z_lo, z_hi));
+    add(Ok, format!("elevation range {:.1} m ({:.1} .. {:.1} m above {})", z_hi - z_lo, z_lo, z_hi, i.datum));
     add(if b.max_grade <= 0.25 { Ok } else { Warn }, format!("steepest grade {:.1} %", 100.0 * b.max_grade));
     let (bank_lo, bank_hi) = min_max(&col(3));
     add(if bank_lo.abs().max(bank_hi.abs()) <= 12.0 { Ok } else { Warn }, format!("bank {bank_lo:+.1} .. {bank_hi:+.1} deg"));
@@ -553,7 +555,7 @@ mod tests {
         let outline: Vec<P> = built.stations.iter().map(|s| (s[0], s[1])).collect();
         let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0 });
         let grass = vec![inner.clone()];
-        let mut i = Inputs { name: "square", dtm: &dtm,
+        let mut i = Inputs { name: "square", dtm: &dtm, datum: "Ordnance Datum",
             intensity: &[], outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts };
         let checks = checklist(&i);
         assert!(checks.iter().all(|(s, _)| *s == Status::Ok), "{checks:?}");

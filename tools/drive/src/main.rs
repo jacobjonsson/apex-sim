@@ -5472,7 +5472,8 @@ tools/drive/src/main.rs for all of them.";
             for t in &library.tracks {
                 let place = Place::of(&data, Some(&t.id)).unwrap_or_else(|e| panic!("{}: {e}", t.id));
                 let [lat, lon] = place.location;
-                assert!((49.5..61.0).contains(&lat) && (-8.0..2.0).contains(&lon), "{}: {lat} {lon}", t.id);
+                // Great Britain and Italy so far: Europe.
+                assert!((35.0..61.0).contains(&lat) && (-10.0..20.0).contains(&lon), "{}: {lat} {lon}", t.id);
                 assert!(place.true_north_deg.abs() < 5.0, "{}", t.id);
             }
             // The proving ground and unlisted files: the default track's.
@@ -5487,6 +5488,14 @@ tools/drive/src/main.rs for all of them.";
             let (e, b) = (sky.sun_elevation.to_degrees(), (sky.sun_bearing.to_degrees() - brands.true_north_deg).rem_euclid(360.0));
             assert!((56.0..61.0).contains(&e) && (200.0..225.0).contains(&b), "{e} up at {b}");
             assert!(from.starts_with("2026-06-20 14:00 local at brands_hatch_gp (51.36 N, 0.26 E)"), "{from}");
+            // Monza (APE-174) keeps Italy's clocks: 14:00 CEST is ~36 min
+            // past the sun's highest there (90 - 45.6 + 23.4 = 67.8 deg, at
+            // about 13:24 CEST at 9.28 E), so just below it, west of south.
+            let monza = Place::of(&data, Some("monza")).unwrap();
+            let (it_sky, it_from) = SkyConfig::default().settings(&monza).unwrap();
+            let (it_e, it_b) = (it_sky.sun_elevation.to_degrees(), (it_sky.sun_bearing.to_degrees() - monza.true_north_deg).rem_euclid(360.0));
+            assert!((64.0..68.0).contains(&it_e) && (190.0..225.0).contains(&it_b), "{it_e} up at {it_b}");
+            assert!(it_from.starts_with("2026-06-20 14:00 local at monza (45.62 N, 9.28 E)"), "{it_from}");
             // In the track's frame the bearing is turned by true north's.
             assert!((sky.sun_bearing.to_degrees() - (b + brands.true_north_deg)).abs() < 1e-9);
             // The evening is lower and to the west; by hand overrides it.

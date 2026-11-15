@@ -22,9 +22,10 @@
 //! check fails. How each build step works: `build`.
 //!
 //! Inputs it understands:
-//! - terrain: a GeoTIFF of one band of uncompressed 32-bit floats on the
-//!   British National Grid (EPSG:27700), e.g. the Environment Agency's
-//!   LIDAR Composite DTM from its WCS;
+//! - terrain: a GeoTIFF of one band of 32-bit floats on the recipe's
+//!   terrain source's grid (`terrain`; the default is the Environment
+//!   Agency's LIDAR Composite DTM from its WCS, on the British National
+//!   Grid, EPSG:27700);
 //! - outline and edges: Overpass API answers in JSON with `out geom;`.
 //!   Edges are the `landuse=grass` ways (the asphalt's mapped border).
 
@@ -33,12 +34,13 @@ mod diagnostics;
 mod far;
 mod fetch;
 mod geotiff;
+mod grid;
 mod json;
 mod lap;
 mod library;
-mod osgb;
 mod osm;
 mod scenery;
+mod terrain;
 
 use apex_track::{Material, Track};
 use serde::Deserialize;
@@ -53,6 +55,10 @@ struct Recipe {
     output: String,
     /// Area to fetch: [south, west, north, east], WGS84 degrees.
     bbox: [f64; 4],
+    /// Who serves the terrain (default: the Environment Agency; see
+    /// `terrain`).
+    #[serde(default)]
+    terrain: terrain::Source,
     /// Folder of the raw inputs, relative to `data/`.
     raw: String,
     /// Input file names inside `raw` (defaults: `dtm_1m.tif`,
@@ -130,7 +136,7 @@ const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] [--far] REC
 
 
 /// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
-/// British National Grid.
+/// British National Grid (the Environment Agency's).
 fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>, Vec<String>), Box<dyn std::error::Error>> {
     let mut names: Vec<_> = std::fs::read_dir(raw)?
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -159,7 +165,10 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>
 
 fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
-    fetch::check_bbox(recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
+    fetch::check_bbox(recipe.terrain, recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
+    if !recipe.terrain.has_intensity_and_far() && (recipe.intensity || recipe.far.is_some()) {
+        return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity or far-land grids yet; drop `intensity` and `[far]`", recipe.terrain).into());
+    }
     Ok(recipe)
 }
 
@@ -183,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let raw = data.join(&recipe.raw);
         let sources = fetch::Sources {
             bbox: recipe.bbox,
+            terrain: recipe.terrain,
             dtm_margin: recipe.dtm_margin.unwrap_or(2.0 * recipe.margin),
             dtm: raw.join(&recipe.dtm),
             outline: raw.join(&recipe.outline),
@@ -204,9 +214,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::read(raw.join(name)).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", raw.join(name).display()))
     };
 
+    let grid = recipe.terrain.grid();
+    let datum = recipe.terrain.datum();
     let dtm = geotiff::Raster::read(&read(&recipe.dtm)?)?;
-    if dtm.epsg != Some(27700) {
-        return Err(format!("{}: expected British National Grid (EPSG:27700), found {:?}", raw.join(&recipe.dtm).display(), dtm.epsg).into());
+    if !dtm.epsg.is_some_and(|e| grid.is_epsg(e)) {
+        return Err(format!("{}: expected {}, found EPSG {:?}", raw.join(&recipe.dtm).display(), grid.name(), dtm.epsg).into());
     }
     println!(
         "terrain: {} x {} at {} m, grid ({:.0}, {:.0}) .. ({:.0}, {:.0})",
@@ -218,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dtm.origin.0 + dtm.cols as f64 * dtm.pixel.0,
         dtm.origin.1
     );
-    let to_grid = |&(lat, lon): &(f64, f64)| osgb::wgs84_to_grid(lat, lon);
+    let to_grid = |&(lat, lon): &(f64, f64)| grid.to_grid(lat, lon);
     let ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.outline)?))?;
     let FoundLap { points: lap, lines: lap_lines, start } = find_lap(&recipe, &ways)?;
     for l in &lap_lines {
@@ -358,6 +370,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match (&loaded, std::fs::read(raw.join(&recipe.dsm)), std::fs::read(raw.join(&recipe.features))) {
         (Ok(track), Ok(dsm), Ok(features)) => {
             let dsm = geotiff::Raster::read(&dsm).map_err(|e| format!("{}: {e}", recipe.dsm))?;
+            if !dsm.epsg.is_some_and(|e| grid.is_epsg(e)) {
+                return Err(format!("{}: expected {}, found EPSG {:?}", recipe.dsm, grid.name(), dsm.epsg).into());
+            }
             let features = osm::parse(&String::from_utf8_lossy(&features))?;
             let h = &built.heightmap;
             let extent = [h.origin.0, h.origin.1, h.origin.0 + (h.cols - 1) as f64 * h.cell, h.origin.1 + (h.rows - 1) as f64 * h.cell];
@@ -404,6 +419,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dir.display()
             );
         }
+        (Ok(_), _, _) if recipe.terrain.dsm([0.0; 4]).is_none() => {
+            println!("scenery: not built, the terrain source ({:?}) has no surface model", recipe.terrain);
+        }
         (Ok(_), dsm, features) => {
             let missing: Vec<&str> = [(dsm.is_err(), recipe.dsm.as_str()), (features.is_err(), recipe.features.as_str())].iter().filter(|m| m.0).map(|m| m.1).collect();
             println!("scenery: not built, {} missing (fetch with: track-import fetch {recipe_path})", missing.join(" and "));
@@ -411,7 +429,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Err(_), _, _) => {}
     }
 
-    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, intensity: &intensity, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
+    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, datum, intensity: &intensity, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
     println!("checks (diagnostics in {}):", dir.display());
     for (status, line) in &checks {
@@ -427,7 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(info), Ok(f)) => {
             let path = data.join(apex_track::TrackLibrary::FILE);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { intensity_years }, (built.origin.0, built.origin.1));
+            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { terrain: recipe.terrain, intensity_years }, (built.origin.0, built.origin.1));
             let (new_text, change) = library::upsert(&text, &entry)?;
             if change != library::Change::Unchanged {
                 std::fs::write(&path, new_text)?;
@@ -491,10 +509,17 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
     }
     let _ = writeln!(t, "#");
     let _ = writeln!(t, "# Generated by track-import from {recipe_path}; edit the recipe, not this file.");
+    let grid = match recipe.terrain.grid() {
+        grid::Grid::Osgb => "National Grid".to_string(),
+        grid::Grid::Utm(z) => format!("ETRS89 / UTM {z}N"),
+    };
     let _ = writeln!(
         t,
-        "# Frame: x east, y north from the start/finish line at National Grid E {:.1}, N {:.1}; z up from the lowest ground around, {:.2} m above Ordnance Datum.",
-        b.origin.0, b.origin.1, b.origin.2
+        "# Frame: x east, y north from the start/finish line at {grid} E {:.1}, N {:.1}; z up from the lowest ground around, {:.2} m above {}.",
+        b.origin.0,
+        b.origin.1,
+        b.origin.2,
+        recipe.terrain.datum()
     );
     let _ = writeln!(t, "# Points: [x, y, z, bank_deg, width], every 4 m.\n");
     let _ = writeln!(t, "name = {:?}", recipe.name);

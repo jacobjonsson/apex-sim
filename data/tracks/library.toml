@@ -108,3 +108,17 @@ time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
 robot_lap = [137.33, 138.33] # measured 2:17.830 (APE-91 widths)
+
+[[track]]
+id = "monza"
+file = "tracks/monza.toml"
+name = "Monza"
+layout = "Grand Prix"
+length_m = 5786
+country = "IT"
+location = [45.61896, 9.28121]
+true_north_deg = -0.20
+time_zone = "Europe/Rome"
+credits = "Terrain: Regione Lombardia DTM 5x5 (2015 edition), 5 m (c) Regione Lombardia, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Creative Commons Attribution 4.0 (Regione Lombardia)."
+robot_lap = [143.14, 144.14] # measured 2:23.635

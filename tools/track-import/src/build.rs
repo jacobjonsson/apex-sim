@@ -22,7 +22,18 @@
 //!    redone on the samples on the dominant plane (`robust_line`). Heights are smoothed with sigma
 //!    3 m and banks with 8 m: the 1 m composite is accurate to ~0.15 m,
 //!    so shorter features are noise (the track file adds its own fine
-//!    roughness).
+//!    roughness). On **coarse terrain** (cells over a third of the asphalt's
+//!    width, e.g. a 5 m DTM under an 11 m track: APE-174) the cross slope
+//!    is mostly the ground beside the road, so the bank is not measured
+//!    (left level), and the heights are first despiked: a station more
+//!    than [`DESPIKE_LIMIT`] off the median of the [`DESPIKE_HALF`] either
+//!    side is a spike, and each run of spikes, widened by [`DESPIKE_PAD`],
+//!    is bridged by a straight line. Such grids, made from topographic surveys,
+//!    keep underpasses cut into a road and bridge decks over it (Monza's
+//!    main straight and its old banking); a circuit has no 2 m dip over
+//!    30 m. Heights are then smoothed with sigma [`COARSE_SIGMA_CELLS`]
+//!    cells: such a grid is stitched from surveys, with steps of a metre
+//!    or so at the seams.
 //! 4. **Knots** every 4 m: [x, y, z, bank, width] in a frame with its
 //!    horizontal origin on the start/finish line (x east, y north) and z
 //!    up from the lowest ground in the heightmap.
@@ -84,6 +95,21 @@ const ROBUST_ABOVE: f64 = 0.2;
 /// Height and bank smoothing [m].
 const HEIGHT_SIGMA: f64 = 3.0;
 const BANK_SIGMA: f64 = 8.0;
+/// Terrain is coarse when its cell is over this fraction of the typical width.
+const COARSE_CELL: f64 = 1.0 / 3.0;
+/// Coarse terrain's height despike: the window either side [m] and how far
+/// a station may stand off its median [m].
+/// The window is over twice the artefacts' 30 m, so they never make its
+/// median; a crest or dip of radius R stands c = 1/R off it by about
+/// (half/2)^2 / (2R), so curves tighter than ~400 m (none on such a flat
+/// circuit) would be clipped too.
+const DESPIKE_HALF: f64 = 40.0;
+const DESPIKE_LIMIT: f64 = 0.5;
+/// A spike's flanks lie under the limit; each run is widened by this
+/// either side before it is bridged [m].
+const DESPIKE_PAD: f64 = 10.0;
+/// Coarse terrain's height smoothing, in cells (sigma).
+const COARSE_SIGMA_CELLS: f64 = 2.0;
 /// One knot every this many stations.
 const KNOT_EVERY: usize = 4;
 /// Ground fades to z = 0 over this distance inside its border [m]: the
@@ -246,8 +272,18 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster
     if refitted > 0 {
         report.push(format!("surface fit: {refitted} stations refitted without outlying ground (residual over {:.0} mm)", 1e3 * ROBUST_ABOVE));
     }
-    let height = smooth_closed(&height, HEIGHT_SIGMA / DS);
-    let bank: Vec<f64> = smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect();
+    let coarse = dtm.pixel.0.max(dtm.pixel.1) > COARSE_CELL * typical;
+    let (height, bank) = if coarse {
+        let (height, replaced) = despike_closed(&height, (DESPIKE_HALF / DS).round() as usize, DESPIKE_LIMIT, (DESPIKE_PAD / DS).round() as usize);
+        report.push(format!(
+            "coarse terrain ({:.0} m cells under {typical:.1} m of asphalt): bank not measured (level); {replaced} stations bridged (spikes over {DESPIKE_LIMIT} m off the median of {DESPIKE_HALF:.0} m either side, and {DESPIKE_PAD:.0} m round them); heights smoothed over {:.0} m",
+            dtm.pixel.0,
+            COARSE_SIGMA_CELLS * dtm.pixel.0
+        ));
+        (smooth_closed(&height, HEIGHT_SIGMA.max(COARSE_SIGMA_CELLS * dtm.pixel.0) / DS), vec![0.0; m])
+    } else {
+        (smooth_closed(&height, HEIGHT_SIGMA / DS), smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect())
+    };
 
     // Ground box and its raw heights; the lowest is the frame's z = 0.
     let (x_lo, x_hi) = min_max(&centre.iter().map(|p| p.0).collect::<Vec<_>>());
@@ -298,6 +334,47 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
     Ok(Built { knots, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
+}
+
+/// A closed series with the values more than `limit` off the median of
+/// the `half` values either side found as spikes, each run of them widened
+/// by `pad` either side and replaced by the straight line between its good
+/// neighbours (the median itself leans toward a spike that fills part of
+/// its window); and how many were replaced.
+fn despike_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> (Vec<f64>, usize) {
+    let n = v.len();
+    let mut window = Vec::with_capacity(2 * half + 1);
+    let spike: Vec<bool> = (0..n)
+        .map(|i| {
+            window.clear();
+            window.extend((0..=2 * half).map(|k| v[(i + n * (half / n + 1) + k - half) % n]));
+            window.sort_by(f64::total_cmp);
+            (v[i] - window[half]).abs() > limit
+        })
+        .collect();
+    let spike: Vec<bool> = (0..n).map(|i| (0..=2 * pad).any(|k| spike[(i + n * (pad / n + 1) + k - pad) % n])).collect();
+    let replaced = spike.iter().filter(|&&s| s).count();
+    let mut out = v.to_vec();
+    if replaced == 0 || replaced == n {
+        return (out, replaced);
+    }
+    // Walk from a good value round the loop, filling each run of spikes.
+    let first = spike.iter().position(|&s| !s).unwrap_or(0);
+    let mut last_good = first;
+    for step in 1..=n {
+        let i = (first + step) % n;
+        if spike[i] {
+            continue;
+        }
+        let gap = (i + n - last_good) % n;
+        let gap = if gap == 0 { n } else { gap };
+        for k in 1..gap {
+            let t = k as f64 / gap as f64;
+            out[(last_good + k) % n] = v[last_good] + t * (v[i] - v[last_good]);
+        }
+        last_good = i;
+    }
+    (out, replaced)
 }
 
 fn dist(a: P, b: P) -> f64 {
@@ -585,6 +662,27 @@ fn robust_line(samples: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn despike_takes_out_a_dip_and_keeps_a_slope() {
+        // Rolling ground round a 2 km loop (grades to 3 %, crests of
+        // ~2 km radius), with a 2 m deep, 30 m long dip cut into it (an
+        // underpass under the road) and a 3 m deck over it.
+        let n = 2000;
+        let base: Vec<f64> = (0..n).map(|i| 10.0 * (std::f64::consts::TAU * i as f64 / n as f64).sin()).collect();
+        let mut v = base.clone();
+        for z in &mut v[400..430] {
+            *z -= 2.0;
+        }
+        for z in &mut v[1500..1508] {
+            *z += 3.0;
+        }
+        let (out, replaced) = despike_closed(&v, 40, 0.5, 5);
+        assert_eq!(replaced, 38 + 4 * 5);
+        assert!(out.iter().zip(&base).all(|(a, b)| (a - b).abs() < 0.05), "{:?}", &out[395..435]);
+        // The plain rolling ground is left alone.
+        assert_eq!(despike_closed(&base, 40, 0.5, 5), (base.clone(), 0));
+    }
 
     #[test]
     fn robust_line_ignores_a_bank_beside_the_road() {

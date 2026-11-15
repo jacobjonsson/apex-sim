@@ -37,7 +37,7 @@
 //! with exponential backoff. Each answer is checked (a readable GeoTIFF on
 //! EPSG:27700, Overpass JSON with elements) before it replaces the file.
 
-use crate::{geotiff, json::Json, osgb, osm};
+use crate::{geotiff, grid::Grid, json::Json, osm, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,6 +67,8 @@ pub const FIRST_WAIT: Duration = Duration::from_secs(10);
 pub struct Sources {
     /// [south, west, north, east], WGS84 degrees.
     pub bbox: [f64; 4],
+    /// Who serves the terrain (and surface).
+    pub terrain: terrain::Source,
     /// Terrain beyond the bbox on each side [m].
     pub dtm_margin: f64,
     pub dtm: PathBuf,
@@ -98,7 +100,8 @@ pub struct FarSources {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Terrain,
+    /// A GeoTIFF on this grid.
+    Terrain(Grid),
     /// Overpass JSON that must hold ways (the raceway outline).
     Overpass,
     /// Overpass JSON that may be empty (grass edges: some circuits map
@@ -124,14 +127,15 @@ pub struct Download {
     pub cap: Option<u64>,
 }
 
-/// Checks a bbox: finite, south < north, west < east, and inside Great
-/// Britain's grid, where the Environment Agency LiDAR lives.
-pub fn check_bbox([s, w, n, e]: [f64; 4]) -> Result<(), String> {
+/// Checks a bbox: finite, south < north, west < east, and inside the
+/// region the terrain source covers.
+pub fn check_bbox(terrain: terrain::Source, [s, w, n, e]: [f64; 4]) -> Result<(), String> {
     if ![s, w, n, e].iter().all(|v| v.is_finite()) || s >= n || w >= e {
         return Err(format!("bbox must be [south, west, north, east] with south < north and west < east, got {:?}", [s, w, n, e]));
     }
-    if !(49.0..=61.0).contains(&s) || !(49.0..=61.0).contains(&n) || !(-9.0..=2.5).contains(&w) || !(-9.0..=2.5).contains(&e) {
-        return Err(format!("bbox {:?} is outside Great Britain", [s, w, n, e]));
+    let ([rs, rw, rn, re], region) = terrain.region();
+    if !(rs..=rn).contains(&s) || !(rs..=rn).contains(&n) || !(rw..=re).contains(&w) || !(rw..=re).contains(&e) {
+        return Err(format!("bbox {:?} is outside {region}, where the terrain source ({terrain:?}) has data", [s, w, n, e]));
     }
     if (n - s) > 0.2 || (e - w) > 0.3 {
         return Err(format!("bbox {:?} is larger than a circuit needs (> ~20 km)", [s, w, n, e]));
@@ -139,11 +143,11 @@ pub fn check_bbox([s, w, n, e]: [f64; 4]) -> Result<(), String> {
     Ok(())
 }
 
-/// The National Grid box [e0, n0, e1, n1] holding the bbox (all four
+/// The grid box [e0, n0, e1, n1] holding the bbox (all four
 /// corners, as the grid is not aligned with lat/lon) plus `margin`,
 /// rounded out to 100 m.
-pub fn grid_box([s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
-    let corners = [(s, w), (s, e), (n, w), (n, e)].map(|(lat, lon)| osgb::wgs84_to_grid(lat, lon));
+pub fn grid_box(grid: Grid, [s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
+    let corners = [(s, w), (s, e), (n, w), (n, e)].map(|(lat, lon)| grid.to_grid(lat, lon));
     let lo = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
     let hi = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
     let down = |v: f64| ((v - margin) / 100.0).floor() * 100.0;
@@ -179,8 +183,8 @@ pub fn scaled_url(wcs: &str, coverage: &str, g: [f64; 4], cell: f64) -> String {
 
 /// The WGS84 bbox [south, west, north, east] holding a grid box (all four
 /// corners, rounded out to 1e-4 degrees).
-pub fn grid_to_bbox([e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
-    let c = [(e0, n0), (e1, n0), (e0, n1), (e1, n1)].map(|(e, n)| osgb::grid_to_wgs84(e, n));
+pub fn grid_to_bbox(grid: Grid, [e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
+    let c = [(e0, n0), (e1, n0), (e0, n1), (e1, n1)].map(|(e, n)| grid.to_wgs84(e, n));
     let lo = |k: fn(&(f64, f64)) -> f64| (c.iter().map(k).fold(f64::INFINITY, f64::min) * 1e4).floor() / 1e4;
     let hi = |k: fn(&(f64, f64)) -> f64| (c.iter().map(k).fold(f64::NEG_INFINITY, f64::max) * 1e4).ceil() / 1e4;
     [lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1)]
@@ -212,7 +216,7 @@ pub fn built_query(bbox: [f64; 4]) -> String {
 /// villages and Swanley's edge) about 80 KB/km^2.
 pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let (w, h) = far_size(f.grid, f.cell);
-    let bbox = grid_to_bbox(f.grid);
+    let bbox = grid_to_bbox(Grid::Osgb, f.grid);
     let km2 = area_km2(bbox);
     let [s, we, n, e] = bbox;
     let grid = |what: &str| format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} at {} m ({w} x {h}){what}", f.grid[0], f.grid[2], f.grid[1], f.grid[3], f.cell);
@@ -222,7 +226,7 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
     vec![
         Download {
             what: "far terrain (EA LIDAR DTM, scaled down, GeoTIFF)",
-            kind: Kind::Terrain,
+            kind: Kind::Terrain(Grid::Osgb),
             path: f.dtm.clone(),
             url: scaled_url(WCS, COVERAGE, f.grid, f.cell),
             query: None,
@@ -232,7 +236,7 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
         },
         Download {
             what: "far surface (EA LIDAR first return DSM, scaled down, GeoTIFF)",
-            kind: Kind::Terrain,
+            kind: Kind::Terrain(Grid::Osgb),
             path: f.dsm.clone(),
             url: scaled_url(DSM_WCS, DSM_COVERAGE, f.grid, f.cell),
             query: None,
@@ -289,24 +293,27 @@ fn area_km2([s, w, n, e]: [f64; 4]) -> f64 {
     (n - s) * 111.2 * (e - w) * 111.2 * lat.cos()
 }
 
-/// The downloads for a recipe. Size estimates: the DTM is about 5 bytes a
-/// pixel as the WCS serves it (the 2100 x 2000 Brands Hatch tile is 21 MB);
-/// Overpass answers scale roughly with area (Brands Hatch: ~60 KB/km^2 of
-/// raceway, ~180 KB/km^2 of grass and barriers), so those are rough.
+/// The downloads for a recipe. Size estimates: the terrain's from its
+/// source (`terrain`); Overpass answers scale roughly with area (Brands
+/// Hatch: ~60 KB/km^2 of raceway, ~180 KB/km^2 of grass and barriers), so
+/// those are rough. A source without a surface model leaves it out (the
+/// build then makes no scenery).
 pub fn plan(src: &Sources) -> Vec<Download> {
-    let g = grid_box(src.bbox, src.dtm_margin);
+    let grid = src.terrain.grid();
+    let g = grid_box(grid, src.bbox, src.dtm_margin);
     let (w, h) = (g[2] - g[0], g[3] - g[1]);
     let km2 = area_km2(src.bbox);
     let [s, we, n, e] = src.bbox;
     let ll = format!("lat {s}..{n}, lon {we}..{e} ({km2:.2} km^2)");
-    vec![
+    let dtm = src.terrain.dtm(g);
+    let mut p = vec![
         Download {
-            what: "terrain (EA LIDAR DTM 1 m, GeoTIFF)",
-            kind: Kind::Terrain,
+            what: dtm.what,
+            kind: Kind::Terrain(grid),
             path: src.dtm.clone(),
-            url: dtm_url(g),
+            url: dtm.url,
             query: None,
-            estimate: (w * h * 5.0) as u64,
+            estimate: dtm.estimate,
             area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0),
             cap: None,
         },
@@ -330,27 +337,35 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             area: ll.clone(),
             cap: None,
         },
-        Download {
-            what: "surface (EA LIDAR first return DSM 1 m, GeoTIFF)",
-            kind: Kind::Terrain,
+    ];
+    if let Some(dsm) = src.terrain.dsm(g) {
+        p.push(Download {
+            what: dsm.what,
+            kind: Kind::Terrain(grid),
             path: src.dsm.clone(),
-            url: dsm_url(g),
+            url: dsm.url,
             query: None,
-            estimate: (w * h * 5.0) as u64,
+            estimate: dsm.estimate,
             area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} (as the terrain)", g[0], g[2], g[1], g[3]),
             cap: None,
-        },
-        Download {
-            what: "features (OSM barrier and building ways, Overpass JSON)",
-            kind: Kind::OverpassMaybeEmpty,
-            path: src.features.clone(),
-            url: OVERPASS.into(),
-            query: Some(features_query(src.bbox)),
-            estimate: ((km2 * 300e3) as u64).max(20_000),
-            area: ll,
-            cap: None,
-        },
-    ]
+        });
+    }
+    // The barriers and buildings are only for the scenery, which needs
+    // the surface model.
+    if src.terrain.dsm(g).is_none() {
+        return p;
+    }
+    p.push(Download {
+        what: "features (OSM barrier and building ways, Overpass JSON)",
+        kind: Kind::OverpassMaybeEmpty,
+        path: src.features.clone(),
+        url: OVERPASS.into(),
+        query: Some(features_query(src.bbox)),
+        estimate: ((km2 * 300e3) as u64).max(20_000),
+        area: ll,
+        cap: None,
+    });
+    p
 }
 
 /// The survey catalogue's search body: the bbox as a GeoJSON polygon.
@@ -515,9 +530,9 @@ pub fn classify(curl_exit: i32, http: u16) -> Attempt {
 /// `remark`; that is retried.
 pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
     match kind {
-        Kind::Terrain => match geotiff::Raster::read(bytes) {
-            Ok(r) if r.epsg == Some(27700) => Attempt::Ok,
-            Ok(r) => Attempt::Fail(format!("terrain is not on the British National Grid (EPSG {:?})", r.epsg)),
+        Kind::Terrain(grid) => match geotiff::Raster::read(bytes) {
+            Ok(r) if r.epsg.is_some_and(|e| grid.is_epsg(e)) => Attempt::Ok,
+            Ok(r) => Attempt::Fail(format!("terrain is not on {} (EPSG {:?})", grid.name(), r.epsg)),
             Err(e) => {
                 let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
@@ -619,11 +634,14 @@ pub struct Options {
 /// Prints the plan, asks, and downloads. `data` is the folder the paths
 /// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
-    check_bbox(src.bbox)?;
+    check_bbox(src.terrain, src.bbox)?;
+    if !src.terrain.has_intensity_and_far() && (src.far.is_some() || src.intensity.is_some()) {
+        return Err(format!("the terrain source {:?} has no LiDAR intensity or far-land grids yet: drop `intensity` and `[far]` from the recipe", src.terrain).into());
+    }
     let mut all = if opts.far_only { Vec::new() } else { plan(src) };
     match &src.far {
         Some(f) => {
-            check_bbox(grid_to_bbox(f.grid))?;
+            check_bbox(src.terrain, grid_to_bbox(Grid::Osgb, f.grid))?;
             all.extend(far_plan(f));
         }
         None if opts.far_only => return Err("--far: the recipe has no [far] table".into()),
@@ -653,7 +671,8 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("  action: {state}");
     }
     println!(
-        "Licences: Environment Agency LiDAR under the Open Government Licence v3.0; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0."
+        "Licences: {}; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0.",
+        src.terrain.licence_line()
     );
     if todo.is_empty() {
         println!("Nothing to download.");
@@ -714,15 +733,15 @@ mod tests {
     const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
 
     fn sources() -> Sources {
-        Sources { bbox: BRANDS, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None, far: None }
+        Sources { bbox: BRANDS, terrain: terrain::Source::EnvironmentAgency, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None, far: None }
     }
 
     #[test]
     fn grid_box_holds_the_bbox_and_margin() {
-        let g = grid_box(BRANDS, 600.0);
+        let g = grid_box(Grid::Osgb, BRANDS, 600.0);
         assert!(g.iter().all(|v| v % 100.0 == 0.0), "{g:?}");
         for (lat, lon) in [(51.3560, 0.2550), (51.3615, 0.2660), (51.3560, 0.2660), (51.3615, 0.2550)] {
-            let (e, n) = osgb::wgs84_to_grid(lat, lon);
+            let (e, n) = Grid::Osgb.to_grid(lat, lon);
             assert!(e - g[0] >= 600.0 && g[2] - e >= 600.0 && n - g[1] >= 600.0 && g[3] - n >= 600.0, "{g:?} {e} {n}");
         }
         // Close to the tile Brands Hatch was imported from by hand.
@@ -745,14 +764,14 @@ mod tests {
     fn plan_names_five_files_with_sizes() {
         let p = plan(&sources());
         assert_eq!(p.len(), 5);
-        assert_eq!(p[0].kind, Kind::Terrain);
+        assert_eq!(p[0].kind, Kind::Terrain(Grid::Osgb));
         assert!(p[0].query.is_none() && p[0].url.starts_with(WCS));
         // ~2.1 x 2 km at ~5 B/pixel: about 20 MB.
         assert!((15_000_000..30_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
         assert!(p[1].query.as_deref().unwrap().contains("raceway") && p[2].query.as_deref().unwrap().contains("grass"));
         assert!(p[1..3].iter().chain(&p[4..]).all(|d| d.url == OVERPASS && d.estimate < 2_000_000));
         // The surface model over the same grid box as the terrain.
-        assert_eq!(p[3].kind, Kind::Terrain);
+        assert_eq!(p[3].kind, Kind::Terrain(Grid::Osgb));
         assert_eq!(p[3].url, p[0].url.replace(WCS, DSM_WCS).replace(COVERAGE, DSM_COVERAGE));
         assert!(p[4].query.as_deref().unwrap().contains("barrier") && p[4].query.as_deref().unwrap().contains("building"));
         assert_eq!(human_size(20_972_099), "21.0 MB");
@@ -761,10 +780,11 @@ mod tests {
 
     #[test]
     fn bbox_checks() {
-        assert!(check_bbox(BRANDS).is_ok());
-        assert!(check_bbox([51.36, 0.26, 51.35, 0.27]).is_err());
-        assert!(check_bbox([48.0, 2.0, 48.1, 2.1]).is_err());
-        assert!(check_bbox([51.0, 0.0, 52.0, 1.0]).is_err());
+        let ea = terrain::Source::EnvironmentAgency;
+        assert!(check_bbox(ea, BRANDS).is_ok());
+        assert!(check_bbox(ea, [51.36, 0.26, 51.35, 0.27]).is_err());
+        assert!(check_bbox(ea, [48.0, 2.0, 48.1, 2.1]).is_err());
+        assert!(check_bbox(ea, [51.0, 0.0, 52.0, 1.0]).is_err());
     }
 
     #[test]
@@ -800,7 +820,7 @@ mod tests {
         assert!(matches!(check(Kind::OverpassMaybeEmpty, busy), Attempt::Retry(_)));
         let way = br#"{"elements": [{"type": "way", "id": 1, "nodes": [1, 2], "geometry": [{"lat": 51.0, "lon": 0.1}, {"lat": 51.1, "lon": 0.1}]}]}"#;
         assert_eq!(check(Kind::Overpass, way), Attempt::Ok);
-        assert!(matches!(check(Kind::Terrain, b"<ows:ExceptionReport/>"), Attempt::Fail(_)));
+        assert!(matches!(check(Kind::Terrain(Grid::Osgb), b"<ows:ExceptionReport/>"), Attempt::Fail(_)));
     }
 
     #[test]
@@ -864,12 +884,12 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--max-filesize" && w[1] == (FAR_CAP * p[0].estimate).to_string()));
         assert!(!curl_args(&plan(&sources())[0], Path::new("x.part")).iter().any(|s| s == "--max-filesize"));
         // The lat/lon bounds hold every corner of the box.
-        let b = grid_to_bbox(f.grid);
+        let b = grid_to_bbox(Grid::Osgb, f.grid);
         for (e, n) in [(551_400.0, 158_600.0), (563_500.0, 158_600.0), (551_400.0, 170_600.0), (563_500.0, 170_600.0)] {
-            let (lat, lon) = osgb::grid_to_wgs84(e, n);
+            let (lat, lon) = Grid::Osgb.to_wgs84(e, n);
             assert!(lat >= b[0] && lat <= b[2] && lon >= b[1] && lon <= b[3], "{b:?} {lat} {lon}");
         }
-        assert!(check_bbox(b).is_ok());
+        assert!(check_bbox(terrain::Source::EnvironmentAgency, b).is_ok());
         let q = p[2].query.as_deref().unwrap();
         for part in ["way[\"landuse\"]", "relation[\"landuse\"]", "way[\"natural\"=\"wood\"]", "relation[\"natural\"=\"wood\"]", "way[\"barrier\"=\"hedge\"]", "out geom;"] {
             assert!(q.contains(part), "{part}: {q}");

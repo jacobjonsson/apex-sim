@@ -33,6 +33,8 @@ fn default_country() -> String {
 /// What the build used, for the credits and licence.
 #[derive(Debug, Clone, Default)]
 pub struct Sources {
+    /// Who served the terrain.
+    pub terrain: crate::terrain::Source,
     /// Survey years of the LiDAR intensity tiles (empty: not used).
     pub intensity_years: Vec<String>,
 }
@@ -52,22 +54,16 @@ pub struct Entry {
     pub location: [f64; 2],
     /// Bearing of true north in the track's frame [deg].
     pub true_north_deg: f64,
+    /// The local clocks' time zone (IANA name).
+    pub time_zone: &'static str,
 }
-
-/// Every imported track is in Great Britain.
-const TIME_ZONE: &str = "Europe/London";
-
-/// Year of the Environment Agency LIDAR Composite DTM the WCS serves.
-pub const DTM_YEAR: &str = "2022";
 
 impl Entry {
     /// `origin`: the track frame's origin (the start/finish line) on the
-    /// National Grid [m].
+    /// terrain source's grid [m].
     pub fn new(id: &str, file: &str, info: &Info, length_m: f64, sources: &Sources, origin: (f64, f64)) -> Self {
-        let (location, true_north_deg) = crate::osgb::place(origin.0, origin.1);
-        let mut credits = format!(
-            "Terrain: Environment Agency LIDAR Composite DTM {DTM_YEAR}, 1 m (c) Environment Agency copyright and/or database right {DTM_YEAR}."
-        );
+        let (location, true_north_deg) = sources.terrain.grid().place(origin.0, origin.1);
+        let mut credits = sources.terrain.credits();
         let years = &sources.intensity_years;
         if !years.is_empty() {
             credits.push_str(&format!(
@@ -91,9 +87,10 @@ impl Entry {
             length_m: length_m.round() as u64,
             country: info.country.clone(),
             credits,
-            licence: format!("Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). {data}: Open Government Licence v3.0."),
+            licence: format!("Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). {data}: {}.", sources.terrain.licence()),
             location,
             true_north_deg,
+            time_zone: sources.terrain.time_zone(),
         }
     }
 
@@ -110,7 +107,7 @@ impl Entry {
             self.location[0],
             self.location[1],
             self.true_north_deg,
-            quote(TIME_ZONE),
+            quote(self.time_zone),
             quote(&self.credits),
             quote(&self.licence)
         );
@@ -216,7 +213,7 @@ mod tests {
         assert_eq!(plain.length_m, 1931);
         assert!(plain.credits.starts_with("Terrain: Environment Agency LIDAR Composite DTM 2022"));
         assert!(!plain.credits.contains("intensity") && plain.licence.contains("Terrain data: Open Government Licence"));
-        let sources = Sources { intensity_years: vec!["2021".into(), "2018".into(), "2021".into()] };
+        let sources = Sources { intensity_years: vec!["2021".into(), "2018".into(), "2021".into()], ..Sources::default() };
         let both = Entry::new("x", "tracks/x.toml", &info(Some("start/finish line placed by hand")), 1930.0, &sources, BRANDS);
         assert!(both.credits.contains("intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021."), "{}", both.credits);
         assert!(both.credits.ends_with("not a survey; start/finish line placed by hand."), "{}", both.credits);
@@ -229,7 +226,7 @@ mod tests {
 
     #[test]
     fn upsert_replaces_one_block_and_keeps_the_rest() {
-        let e = Entry::new("brands_hatch_indy", "tracks/brands_hatch_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()] }, BRANDS);
+        let e = Entry::new("brands_hatch_indy", "tracks/brands_hatch_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()], ..Sources::default() }, BRANDS);
         let (out, change) = upsert(LIB, &e).unwrap();
         assert_eq!(change, Change::Updated);
         // Header and the other entry untouched; robot_lap and its comment kept.

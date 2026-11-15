@@ -84,7 +84,10 @@ fn excluded(w: &Way, first: u64, hint: &Hint) -> Option<&'static str> {
     let unpaved = w.tag("surface").is_some_and(|s| matches!(s, "unpaved" | "gravel" | "dirt" | "grass" | "ground" | "sand" | "compacted"));
     if pit {
         Some("pit lane")
-    } else if w.tag("disused") == Some("yes") || w.tag("abandoned") == Some("yes") || w.tag("access") == Some("no") {
+    } else if w.tag("disused") == Some("yes") || w.tag("abandoned") == Some("yes") || w.tag("historic").is_some() {
+        // Not `access=no`: on a circuit that means no public entry (all
+        // of Monza's lap is tagged so), not that it is out of use; its old
+        // banked oval is `historic=ruins`.
         Some("not in use")
     } else if unpaved {
         Some("unpaved")
@@ -298,6 +301,22 @@ mod tests {
         let cut: Vec<Way> = ways.iter().filter(|w| w.id != 25805072).cloned().collect();
         let err = find(&cut, 766, &Hint { via: vec!["Pilgrims Drop".into()], ..Hint::default() }).unwrap_err();
         assert!(err.contains("no closed loop"), "{err}");
+    }
+
+    /// Monza in miniature: the lap is `access=no` (no public entry) and
+    /// is found; the ruined oval (`historic=ruins`), which offers a longer
+    /// loop from the same straight, is not.
+    #[test]
+    fn closed_to_the_public_is_in_use_and_ruins_are_not() {
+        let text = r#"{"elements": [
+          {"type":"way","id":1,"nodes":[1,2,3],"tags":{"highway":"raceway","access":"no","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.0},{"lat":0.0,"lon":0.001},{"lat":0.0,"lon":0.002}]},
+          {"type":"way","id":2,"nodes":[3,4,1],"tags":{"highway":"raceway","access":"no","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.002},{"lat":-0.001,"lon":0.001},{"lat":0.0,"lon":0.0}]},
+          {"type":"way","id":3,"nodes":[3,5,1],"tags":{"highway":"raceway","historic":"ruins","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.002},{"lat":0.005,"lon":0.001},{"lat":0.0,"lon":0.0}]}
+        ]}"#;
+        let ways = parse(text).unwrap();
+        let lap = find(&ways, 2, &Hint { pick: Pick::Longest, ..Hint::default() }).unwrap();
+        assert_eq!(ids(&lap), [1, 2]);
+        assert_eq!(lap.candidates.len(), 1, "{:?}", lap.candidates);
     }
 
     #[test]

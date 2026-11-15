@@ -56,34 +56,39 @@ pub enum TimeZone {
     /// The UK: GMT, and BST (one hour on) from 01:00 UTC on the last
     /// Sunday of March to 01:00 UTC on the last Sunday of October.
     EuropeLondon,
+    /// Italy (and the rest of central Europe): CET, one hour ahead of UTC,
+    /// and CEST (two) over the same EU summer time as the UK's.
+    EuropeRome,
 }
 
 impl TimeZone {
-    /// The IANA name (`Europe/London`, `UTC`).
+    /// The IANA name (`Europe/London`, `Europe/Rome`, `UTC`).
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
             "UTC" | "Etc/UTC" => Ok(Self::Utc),
             "Europe/London" => Ok(Self::EuropeLondon),
-            _ => Err(format!("time zone {name:?}: only Europe/London and UTC are known")),
+            "Europe/Rome" => Ok(Self::EuropeRome),
+            _ => Err(format!("time zone {name:?}: only Europe/London, Europe/Rome and UTC are known")),
         }
     }
 
     /// Hours the clocks are ahead of UTC at local time `t`.
     pub fn offset_hours(&self, t: &DateTime) -> i64 {
-        match self {
-            Self::Utc => 0,
-            Self::EuropeLondon => {
-                // In minutes since 1970, UTC, assuming GMT: summer time
-                // starts at 01:00 GMT and ends at 01:00 GMT (02:00 BST).
-                let at = |date: i64| date * 1440 + 60;
-                let start = at(last_sunday(t.year, 3));
-                let end = at(last_sunday(t.year, 10));
-                let gmt = t.days() * 1440 + i64::from(t.minute);
-                // Local times in the hour that does not exist or repeats
-                // fall either side; it does not matter for the sun.
-                if gmt >= start && gmt - 60 < end { 1 } else { 0 }
-            }
-        }
+        let standard = match self {
+            Self::Utc => return 0,
+            Self::EuropeLondon => 0,
+            Self::EuropeRome => 1,
+        };
+        // EU summer time: from 01:00 UTC on the last Sunday of March to
+        // 01:00 UTC on the last Sunday of October. In minutes since 1970,
+        // UTC, assuming standard time.
+        let at = |date: i64| date * 1440 + 60;
+        let start = at(last_sunday(t.year, 3));
+        let end = at(last_sunday(t.year, 10));
+        let utc = t.days() * 1440 + i64::from(t.minute) - 60 * standard;
+        // Local times in the hour that does not exist or repeats fall
+        // either side; it does not matter for the sun.
+        standard + i64::from(utc >= start && utc - 60 < end)
     }
 }
 
@@ -188,6 +193,16 @@ mod tests {
         assert_eq!(TimeZone::Utc.offset_hours(&at("2026-06-20", "14:00")), 0);
         assert_eq!(TimeZone::from_name("Europe/London"), Ok(TimeZone::EuropeLondon));
         assert!(TimeZone::from_name("Europe/Stockholm").is_err());
+        // Italy: CET, CEST from 03:00 local on 29 March to 03:00 local
+        // (02:00 CET) on 25 October.
+        let it = TimeZone::EuropeRome;
+        assert_eq!(TimeZone::from_name("Europe/Rome"), Ok(it));
+        assert_eq!(it.offset_hours(&at("2026-03-29", "01:30")), 1);
+        assert_eq!(it.offset_hours(&at("2026-03-29", "04:00")), 2);
+        assert_eq!(it.offset_hours(&at("2026-09-06", "15:00")), 2);
+        assert_eq!(it.offset_hours(&at("2026-10-25", "01:30")), 2);
+        assert_eq!(it.offset_hours(&at("2026-10-25", "04:00")), 1);
+        assert_eq!(it.offset_hours(&at("2026-12-01", "12:00")), 1);
     }
 
     /// The highest the sun gets on a day, and when (local time, minutes).
