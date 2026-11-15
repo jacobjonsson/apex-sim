@@ -33,6 +33,8 @@ pub mod keys {
     pub const LEFT: u32 = 0x25;
     pub const RIGHT: u32 = 0x27;
     pub const SPACE: u32 = 0x20;
+    pub const P: u32 = 0x50;
+    pub const F5: u32 = 0x74;
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

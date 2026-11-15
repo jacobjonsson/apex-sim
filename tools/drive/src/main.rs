@@ -78,7 +78,11 @@
 //!                              drives its robots again from their setup
 //!                              and checks they end where they did too;
 //!                              Left/Right arrows follow the previous/next
-//!                              car (`--follow N`: car N from the start)
+//!                              car (`--follow N`: car N from the start;
+//!                              `--camera tv` starts on the TV cameras,
+//!                              `chase` behind the car, any mode);
+//!                              C cycles cockpit, chase and TV cameras, P
+//!                              pauses, F5 plays it again from the start
 //!
 //! The command comes first, then the options. Anything else on the command
 //! line (an unknown command or option, a stray argument, an option's
@@ -278,8 +282,11 @@
 //! Threads: render (main: window, D3D12, keys), physics (1 kHz: inputs, car,
 //! telemetry), force feedback (~1 kHz, apex_platform::ffb). Physics hands the
 //! renderer only the latest car pose. Keys: Up/Down arrows shift, R back on the track,
-//! S starter, C toggles cockpit/chase camera, F11 fullscreen, Esc or Ctrl+C
-//! quits. Wheel buttons for shifting and reset come from drive
+//! S starter, C cycles the camera (cockpit, chase, TV: posts along the
+//! track that follow and zoom on the car, `tv.rs`), P pauses (the force
+//! at zero, the field held; `pause = N` under `[buttons]` for a wheel
+//! button), F5 restarts the session (in a replay: plays it from the
+//! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
 //! calibrate-buttons; a starter button is optional (`starter = N` under
 //! `[buttons]` in config/controls.toml, added by hand).
 //! Starter: a press (S or the button) cranks until the engine runs (past
@@ -358,6 +365,7 @@ mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod field;
 mod race;
+mod tv;
 mod horizon;
 mod villages;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -877,6 +885,8 @@ mod app {
         field: Option<usize>,
         /// `drive replay`: follow this car number from the start (APE-27).
         follow: Option<u32>,
+        /// The view to start in (`--camera`): cockpit, chase or tv.
+        camera: Option<String>,
         /// The GPU's budget per frame [ms] instead of the default.
         gpu_budget: Option<f64>,
         /// preview/bench: the pixels each of the scene pass's draw groups
@@ -1088,6 +1098,9 @@ mod app {
         /// Starter (optional; the S key always works).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         starter: Option<u32>,
+        /// Pause (optional; the P key always works; APE-42).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause: Option<u32>,
     }
 
     impl ButtonMap {
@@ -1137,6 +1150,10 @@ mod app {
         field_sound: Arc<sound::FieldSoundLink>,
         /// How the session (race or qualifying) ended, from physics.
         session: Mutex<Option<race::Director>>,
+        /// Paused (P, APE-42): no physics steps; and a restart asked for
+        /// (F5).
+        paused: AtomicBool,
+        restart: AtomicBool,
     }
 
     /// `drive preview --repeatable` (APE-148): instead of keeping up with
@@ -1470,6 +1487,13 @@ tools/drive/src/main.rs for all of them.";
                     display.field = Some(n);
                 }
                 "--follow" => display.follow = Some(parsed(flag, value(&mut it, flag, "a car number")?, "a car number 1 .. 60")?),
+                "--camera" => {
+                    let v = value(&mut it, flag, "cockpit, chase or tv")?;
+                    if !["cockpit", "chase", "tv"].contains(&v) {
+                        return Err(format!("--camera {v:?}: expected cockpit, chase or tv"));
+                    }
+                    display.camera = Some(v.to_string());
+                }
                 "--gpu-budget" => display.gpu_budget = Some(real(flag, value(&mut it, flag, "milliseconds")?, "a positive time in ms", |ms| ms > 0.0)?),
                 "--shots" => display.shots = Some(PathBuf::from(value(&mut it, flag, "a directory")?)),
                 "--test-scene" => display.test_scene = true,
@@ -1631,7 +1655,7 @@ tools/drive/src/main.rs for all of them.";
             Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot),
             Mode::Lap { laps } => {
                 let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot));
-                sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" })))
+                sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" })).map(|race| Ended { race, restart: false }))
             }
             Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
@@ -1669,21 +1693,33 @@ tools/drive/src/main.rs for all of them.";
     /// race (if any; else, without qualifying, practice) on the grid
     /// qualifying set. `run(venue, qualifying?)` runs one and hands back
     /// how it ended.
-    fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Option<race::Director>>) -> AnyResult<()> {
+    /// A session restarted (F5) runs again from the start: the race from
+    /// the same grid (its lights held a different while).
+    fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Ended>) -> AnyResult<()> {
         let mut venue = venue.clone();
         if let Some(q) = qualifying {
             venue.race = Some(q);
-            let session = run(&venue, true)?;
+            let ended = loop {
+                let ended = run(&venue, true)?;
+                if !ended.restart {
+                    break ended;
+                }
+            };
             if race.is_none() {
                 return Ok(());
             }
-            if let Some(grid) = session.map(|d| d.grid()) {
+            if let Some(grid) = ended.race.map(|d| d.grid()) {
                 println!("grid: {}", grid.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" "));
                 venue = venue.with_grid(grid);
             }
         }
         venue.race = race;
-        run(&venue, false).map(|_| ())
+        while run(&venue, false)?.restart {
+            if let Some(r) = &mut venue.race {
+                r.seed = r.seed.wrapping_add(1);
+            }
+        }
+        Ok(())
     }
 
     /// The front end's settings for a run: the config's display (with the
@@ -2855,7 +2891,7 @@ tools/drive/src/main.rs for all of them.";
         display: &DisplayArgs,
         stream_port: Option<u16>,
         record: &Path,
-    ) -> AnyResult<Option<race::Director>> {
+    ) -> AnyResult<Ended> {
         let cfg_text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
         let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
@@ -2894,7 +2930,14 @@ tools/drive/src/main.rs for all of them.";
         let mut rows = physics_result?;
         rows.extend(photon);
         write_latency_summary(Path::new(SESSION_LATENCY_PATH), &rows)?;
-        Ok(shared.session.lock().ok().and_then(|mut s| s.take()))
+        Ok(Ended { race: shared.session.lock().ok().and_then(|mut s| s.take()), restart: shared.restart.load(Ordering::SeqCst) })
+    }
+
+    /// How a session ended: its race (or qualifying), and whether a
+    /// restart was asked for (F5).
+    struct Ended {
+        race: Option<race::Director>,
+        restart: bool,
     }
 
     /// The session's latency summary, next to session.csv.
@@ -3960,17 +4003,29 @@ tools/drive/src/main.rs for all of them.";
                 let mut row = Vec::with_capacity(telemetry_channels().len());
                 let mut track_hint = None;
                 let mut lines = Vec::new();
-                let start = Instant::now();
                 let mut ended: Option<Instant> = None;
+                // The replay's clock [s]: it stands while paused (P), and
+                // F5 plays the session again from the start (APE-42).
+                let (mut played, mut last) = (0.0, Instant::now());
                 while !shared.stop.load(Ordering::SeqCst) {
                     let now = Instant::now();
+                    if !shared.paused.load(Ordering::SeqCst) {
+                        played += (now - last).as_secs_f64() * speed;
+                    }
+                    last = now;
+                    if shared.restart.swap(false, Ordering::SeqCst) {
+                        println!("replay: from the start");
+                        pb = Playback::new(&tape, &venue);
+                        sound_tap = SoundTap::new(&pb.car);
+                        (played, ended) = (0.0, None);
+                    }
                     if let Some(at) = ended {
                         // Hold the last frame a moment, then close.
                         if at.elapsed() > Duration::from_secs(1) {
                             break;
                         }
                     } else {
-                        let target = (start.elapsed().as_secs_f64() * speed / pb.dt) as u64;
+                        let target = (played / pb.dt) as u64;
                         while pb.steps() < target {
                             if !pb.step(&mut lines) {
                                 ended = Some(now);
@@ -3993,6 +4048,7 @@ tools/drive/src/main.rs for all of them.";
                         *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
                         s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
                         s.hud.race = pb.race;
+                        s.hud.paused = shared.paused.load(Ordering::SeqCst);
                         s.input_stamp = latency::stamp(now);
                     }
                     if !pb.field.is_empty() {
@@ -4454,7 +4510,13 @@ tools/drive/src/main.rs for all of them.";
         let mut cpu_ms: Vec<f32> = Vec::new();
         let mut shot_cpu_ms: Vec<f32> = Vec::new();
         let fov = cfg.vertical_fov_deg.to_radians();
-        let mut chase = false;
+        // The TV cameras (APE-42): an outside view, so `chase` stays set.
+        let (mut chase, mut tv) = match args.camera.as_deref() {
+            Some("chase") => (true, false),
+            Some("tv") => (true, true),
+            _ => (false, false),
+        };
+        let mut tv_cameras = venue.track.as_ref().map(|t| crate::tv::TvCameras::new(t));
         let mut chase_from = preview_seconds.map(|s| 0.5 * s);
         let mut head = Head::new(display.head_movement);
         let start = Instant::now();
@@ -4514,7 +4576,19 @@ tools/drive/src/main.rs for all of them.";
                 match key {
                     keys::ESCAPE => break 'frames,
                     keys::F11 => window.toggle_fullscreen()?,
-                    keys::C => chase = !chase,
+                    // Cockpit, chase, TV (on a track), cockpit.
+                    keys::C => {
+                        (chase, tv) = match (chase, tv) {
+                            (false, _) => (true, false),
+                            (true, false) if tv_cameras.is_some() => (true, true),
+                            _ => (false, false),
+                        };
+                    }
+                    keys::P => {
+                        let paused = !shared.paused.fetch_xor(true, Ordering::SeqCst);
+                        println!("{}", if paused { "-- paused --" } else { "-- going on --" });
+                    }
+                    keys::F5 => shared.restart.store(true, Ordering::SeqCst),
                     keys::R => shared.reset.store(true, Ordering::SeqCst),
                     keys::S => shared.start.store(true, Ordering::SeqCst),
                     keys::UP => {
@@ -4597,7 +4671,11 @@ tools/drive/src/main.rs for all of them.";
                 shutter += 0.1 * ((now - t).as_secs_f64().clamp(1.0 / 480.0, 1.0 / 30.0) - shutter);
             }
             let head_pose = head.update(&snap);
-            let mut camera = if chase { shape.chase_camera(&snap, fov) } else { shape.cockpit_camera(&snap, fov, head_pose) };
+            let mut camera = match (&mut tv_cameras, tv) {
+                (Some(cams), true) => cams.camera(venue.track.as_deref().expect("TV cameras on a track"), snap.position),
+                _ if chase => shape.chase_camera(&snap, fov),
+                _ => shape.cockpit_camera(&snap, fov, head_pose),
+            };
             meshes.clear();
             if let Some(t) = &test_scene {
                 meshes.extend(t.instances(if lockstep.is_some() { elapsed } else { start.elapsed().as_secs_f64() }));
@@ -4901,6 +4979,7 @@ tools/drive/src/main.rs for all of them.";
             ffb,
             lap: laps::lap_info(timer, sim_time),
             race: None,
+            paused: false,
         }
     }
 
@@ -5094,7 +5173,7 @@ tools/drive/src/main.rs for all of them.";
         if b.upshift.is_none() {
             println!("(Run `drive calibrate-buttons` to use your paddles.)");
         }
-        println!("C: cockpit/chase camera. F11: fullscreen. Esc quits.\n");
+        println!("C: cockpit/chase/TV camera. P: pause. F5: restart. F11: fullscreen. Esc quits.\n");
 
         if let Err(e) = set_current_thread_time_critical() {
             eprintln!("warning: could not raise thread priority: {e}");
@@ -5146,6 +5225,11 @@ tools/drive/src/main.rs for all of them.";
             if console::stop_requested() || shared.stop.load(Ordering::SeqCst) {
                 break Ok(());
             }
+            // F5: this session again (`sessions` runs it anew).
+            if shared.restart.load(Ordering::SeqCst) {
+                println!("-- restart --");
+                break Ok(());
+            }
             // Qualifying ends by itself once every car is in (the race
             // stays: its results are on the screen until you leave).
             if let Some(r) = contact.as_ref().and_then(|c| c.race.as_ref())
@@ -5184,6 +5268,10 @@ tools/drive/src/main.rs for all of them.";
 
             let buttons = ffb.wheel_buttons();
             let b = &cfg.buttons;
+            if ButtonMap::pressed(b.pause, buttons, prev_buttons) {
+                let paused = !shared.paused.fetch_xor(true, Ordering::SeqCst);
+                println!("{}", if paused { "-- paused --" } else { "-- going on --" });
+            }
             if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
                 recover(venue, &mut car, &mut tape, &contact);
                 timer.abort();
@@ -5221,7 +5309,16 @@ tools/drive/src/main.rs for all of them.";
                 shifter = None;
             }
 
-            for _ in 0..plan.steps {
+            // Paused (APE-42): no steps (the time is let go, not caught up
+            // after), no force on the wheel, the engine quiet; the field
+            // waits on the step count.
+            let paused = shared.paused.load(Ordering::SeqCst);
+            if paused {
+                ffb_out = 0.0;
+                ffb.set_torque_stamped(0.0, input_stamp);
+                shared.sound.publish(&apex_audio::AudioFrame { stalled: true, listener: sound::listener(&car), ..Default::default() });
+            }
+            for _ in 0..if paused { 0 } else { plan.steps } {
                 tape.step(&controls);
                 touch_before(&mut contact, &mut car);
                 race_view = race_step(&mut contact, None);
@@ -5272,6 +5369,7 @@ tools/drive/src/main.rs for all of them.";
                 *s = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &s);
                 s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
                 s.hud.race = race_view;
+                s.hud.paused = paused;
                 s.input_stamp = input_stamp;
             }
             if field.snapshots(&mut field_shots, &mut field_sounds) {
@@ -6013,6 +6111,9 @@ msaa_samples = 4
                 &["--volume", "1.5"],
                 &["--msaa", "four"],
                 &["--field", "0"],
+                &["--camera", "drone"],
+                &["--race", "0"],
+                &["--qualify", "0.1"],
                 &["--field", "61"],
                 &["--gpu-budget", "0"],
                 &["--wet", "2"],
@@ -6054,6 +6155,8 @@ msaa_samples = 4
             assert_eq!(runs(&["bench", "--skies", "all"]).1.display.skies.as_deref(), Some("all"));
 
             assert_eq!(runs(&["lap"]).0, Mode::Lap { laps: 2 });
+            let (_, o) = runs(&["lap", "--race", "5", "--qualify", "10", "--camera", "tv"]);
+            assert!(o.race == Some(5) && o.qualify == Some(10.0) && o.display.camera.as_deref() == Some("tv"));
             let (mode, o) = runs(&["lap", "3", "--track", "cadwell_park"]);
             assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("cadwell_park"));
             let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);

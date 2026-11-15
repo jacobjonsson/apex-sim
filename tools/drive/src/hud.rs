@@ -38,6 +38,8 @@ pub struct HudData {
     pub lap: LapInfo,
     /// In a race (APE-37): where it stands, the lights.
     pub race: Option<crate::race::RaceView>,
+    /// The session is paused (APE-42).
+    pub paused: bool,
 }
 
 /// Force-feedback command against the FFB thread's full scale (a command
@@ -272,6 +274,13 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     let l = Layout::new(x0, width, height);
     let k = l.k;
     lap_panel(o, d, &l);
+    if d.paused {
+        let [x, y, w, h] = l.banner;
+        let y = y + h + 16.0 * k;
+        o.round_rect(x, y, w, h, 10.0 * k, PANEL);
+        o.round_rect_outline(x, y, w, h, 10.0 * k, k.max(1.0), PANEL_EDGE);
+        font::draw_text_centred(o, x + 0.5 * w, y + 0.5 * h - 0.5 * BANNER_SIZE * k, TextStyle::new(BANNER_SIZE * k).weight(0.15).spaced(0.2), "PAUSED: P TO GO ON, F5 TO RESTART", INK);
+    }
     if let Some(r) = &d.race {
         race_panel(o, r, &l);
         tower(o, r, &l);
