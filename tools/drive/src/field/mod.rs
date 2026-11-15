@@ -30,6 +30,7 @@ pub mod marshal;
 pub mod pack;
 
 use crate::autopilot::{Autopilot, Driver, Traffic};
+use crate::race::{Director, RaceSetup};
 use board::{Board, FocusContact, Touch};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::contact::{BodyState, Contact, ContactParams, ContactShape, WallMap};
@@ -86,6 +87,9 @@ pub struct Field {
     steps: u64,
     /// Contact with the others, through the board.
     contact: Option<FieldContact>,
+    /// A race (APE-37), and the car in focus's number in it.
+    pub race: Option<RaceSetup>,
+    pub focus_number: u32,
 }
 
 /// A field's side of the [`Board`]: its robots are cars `first..` on it.
@@ -99,6 +103,9 @@ struct FieldContact {
     traffic: Vec<Traffic>,
     hints: Vec<Option<usize>>,
     ids: Vec<u32>,
+    /// The race, as this field sees it (every field thread and the car in
+    /// focus run one each, from the same traffic: they agree).
+    race: Option<Director>,
 }
 
 /// The contacts of the car in focus `focus` (a `def` like the robots'):
@@ -106,15 +113,21 @@ struct FieldContact {
 /// board they share (the field is attached to it).
 pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>, walls: Option<Arc<WallMap>>) -> FocusContact {
     let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default(), walls };
+    let mut numbers = vec![field.focus_number];
+    numbers.extend(field.rivals.iter().map(|r| r.number));
+    let race = field.race.map(|setup| Director::new(setup, track.length(), &numbers, STEP));
     if field.is_empty() {
-        return FocusContact::new(None, touch, Arc::clone(track));
+        return FocusContact::new(None, touch, Arc::clone(track)).racing(race);
     }
     let mut states = vec![BodyState::of(focus)];
     states.extend(field.rivals.iter().map(|r| BodyState::of(&r.car)));
     let board = Arc::new(Board::new(states));
-    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new() });
-    FocusContact::new(Some(board), touch, Arc::clone(track))
+    field.contact = Some(FieldContact { board: Arc::clone(&board), first: 1, touch: touch.clone(), states: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new(), race: race.clone() });
+    FocusContact::new(Some(board), touch, Arc::clone(track)).racing(race)
 }
+
+/// The physics step a race is timed in [s] (the cars' 1 kHz).
+pub const STEP: f64 = 1e-3;
 
 /// [`Field::step`]'s timing histogram runs to this many microseconds.
 const TIMED_US: usize = 5000;
@@ -177,7 +190,15 @@ impl Field {
                 }
             })
             .collect();
-        Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1], steps: 0, contact: None }
+        Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1], steps: 0, contact: None, race: None, focus_number: focus as u32 + 1 }
+    }
+
+    /// The field races `setup` (None: free running), the car in focus
+    /// being number `focus_number` (before [`touching`]).
+    pub fn racing(mut self, setup: Option<RaceSetup>, focus_number: u32) -> Self {
+        self.race = setup;
+        self.focus_number = focus_number;
+        self
     }
 
     /// Each robot its own driver (APE-34, `Driver::of` its number): its
@@ -214,7 +235,7 @@ impl Field {
             // Each part's robots keep their places on the board.
             let contact = self.contact.as_ref().map(|c| FieldContact { first: c.first + first, ..c.clone() });
             first += part.len();
-            parts.push(Field { rivals: part, time, step_us: vec![0; TIMED_US + 1], steps, contact });
+            parts.push(Field { rivals: part, time, step_us: vec![0; TIMED_US + 1], steps, contact, race: self.race, focus_number: self.focus_number });
         }
         parts
     }
@@ -235,6 +256,12 @@ impl Field {
                 Traffic::locate_all(track, &c.states, &mut c.hints, &mut c.traffic);
             } else {
                 c.traffic.clear();
+            }
+            if let Some(race) = &mut c.race {
+                race.step(&c.traffic);
+                for (i, r) in self.rivals.iter_mut().enumerate() {
+                    race.drive(c.first + i, &mut r.pilot);
+                }
             }
             for (i, r) in self.rivals.iter_mut().enumerate() {
                 if read {
@@ -283,6 +310,12 @@ impl Field {
     /// into `h`, for a replay to prove the field ended where it did.
     pub fn fold_digest(&self, h: u64) -> u64 {
         self.rivals.iter().fold(h, |h, r| (h ^ r.car.state_digest()).wrapping_mul(0x0000_0100_0000_01B3))
+    }
+
+    /// The race as this field sees it (None: no race, or not touching).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn race(&self) -> Option<&Director> {
+        self.contact.as_ref()?.race.as_ref()
     }
 
     /// [`Self::fold_digest`] from the start.
@@ -716,6 +749,65 @@ mod tests {
         assert!(gap < 40.0, "fell {gap:.0} m behind");
     }
 
+    /// A race (APE-37, APE-35): eight robots (the car in focus one of
+    /// them) stand on their brakes through the lights, nobody jumps the
+    /// start, every one launches at lights out (the second car 80 m in 6
+    /// s, the last 45 m and more behind the others);
+    /// they race a lap to the flag and the car in focus's director and the
+    /// field's agree on every finish.
+    #[test]
+    fn a_race_starts_at_lights_out_and_runs_to_the_flag() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = |slot: usize| {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            let (x, y, yaw) = track.grid_slot(slot);
+            car.place(x, y, yaw);
+            car
+        };
+        let mut pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let setup = RaceSetup { laps: 1, seed: 3 };
+        let mut field = Field::new(&track, 8, 0, || new_car(0), &pilot).with_drivers(&pilot, &def, Autopilot::RACING_PACE).racing(Some(setup), 1);
+        let mut focus = new_car(0);
+        let mut contact = touching(&focus, &mut field, &def, &track, None);
+        let slots: Vec<_> = field.rivals.iter().map(|r| r.car.position).collect();
+        let dt = STEP;
+        let go = setup.go();
+        let mut out = apex_vehicle::CarOutput::default();
+        let mut launched = Vec::new();
+        let mut k = 0u64;
+        // (Done is checked after whole steps: every director then has
+        // seen as many.)
+        while !contact.race.as_ref().unwrap().done(30.0) && k < 200_000 {
+            k += 1;
+            contact.before_step(&mut focus);
+            contact.race.as_ref().unwrap().drive(0, &mut pilot);
+            let c = pilot.controls_in_traffic(&track, &mut focus, &out, &contact.traffic, 0, dt);
+            out = focus.step(&c, dt);
+            contact.after_step(&focus);
+            field.step(&track, dt);
+            let t = k as f64 * dt;
+            if t < go {
+                for (r, p) in field.rivals.iter().zip(&slots) {
+                    assert!((r.car.position - *p).length() < 0.2, "#{} rolled {:.2} m before the lights went out", r.number, (r.car.position - *p).length());
+                }
+            }
+            if launched.is_empty() && t >= go + 6.0 {
+                launched = field.rivals.iter().zip(&slots).map(|(r, p)| (r.car.position - *p).length()).collect();
+            }
+        }
+        let mean = launched.iter().sum::<f64>() / launched.len() as f64;
+        println!("6 s after lights out: {launched:.0?} m, mean {mean:.1} m");
+        // The front row's clear road, the back held up by the cars ahead.
+        assert!(launched[0] > 80.0 && launched.iter().all(|&d| d > 45.0), "{launched:.0?}");
+        let (mine, theirs) = (contact.race.as_ref().unwrap(), field.race().unwrap());
+        assert_eq!(mine.phase, crate::race::Phase::Over, "{:?}", mine.results());
+        assert!(mine.entries.iter().all(|e| !e.jumped && e.laps.len() == 1));
+        assert_eq!(mine.entries, theirs.entries);
+        println!("{}", mine.results().join("\n"));
+    }
+
     /// Overtaking (APE-33): a robot behind a slower one (1.0 g against
     /// 1.1) presses it until it makes room, gets past cleanly within four
     /// minutes and pulls away.
@@ -786,7 +878,11 @@ mod tests {
         let mut focus = new_car();
         focus.place(0.0, 400.0, 0.0);
         let mut contact = touching(&focus, &mut field, &def, &track, None);
+        // It stays put (on its brakes) until the marshal has turned it
+        // round: left to itself it may U-turn across the grass.
+        field.rivals[0].pilot.hold = true;
         for _ in 0..30_000 {
+            field.rivals[0].pilot.hold &= field.rivals[0].marshal.rescues == 0;
             contact.before_step(&mut focus);
             focus.step(&Controls { brake: 1.0, ..Controls::default() }, 1e-3);
             contact.after_step(&focus);

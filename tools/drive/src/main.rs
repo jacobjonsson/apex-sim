@@ -199,6 +199,14 @@
 //!                        (50 .. 110; default 100): each robot drives at
 //!                        96-100 % of it, with its own consistency, gap
 //!                        and mistakes (APE-34, autopilot::Driver)
+//!          --race N      a race of N laps (APE-37): the cars on the
+//!                        grid, the start lights (a red a second, then
+//!                        out after a random hold), the robots launch at
+//!                        lights out; the chequered flag when the leader
+//!                        has done N laps, everyone else finishing as they
+//!                        next cross the line, then a cool-down lap.
+//!                        Moving before the lights go out is a jump start.
+//!                        `lap --race N` prints the results
 //!          --damage      hits bend the cars (APE-31): a wheel hit harder
 //!                        than 60 kN bends its toe (up to 4.6 deg); off
 //!                        by default. R (or the wheel's reset button)
@@ -335,6 +343,7 @@ mod effects;
 mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod field;
+mod race;
 mod horizon;
 mod villages;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -368,6 +377,7 @@ mod app {
     use apex_platform::dinput::{Access, Device, DirectInput, InputState};
     use apex_platform::ffb::{self, ColumnFeel, DeviceSelector, FfbConfig, FfbLatency, FfbStats, ForceFeedback, SimulatedAxis, SoftLock};
     use crate::autopilot::{Autopilot, Plan};
+    use crate::race::{self, RaceSetup};
     use crate::dash;
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
@@ -1306,6 +1316,8 @@ tools/drive/src/main.rs for all of them.";
         listen_at: Option<f64>,
         /// Hits bend the cars.
         damage: bool,
+        /// `--race N`: a race of N laps.
+        race: Option<u32>,
         /// The robots' pace, percent of the reference robot's.
         ai_level: Option<f64>,
     }
@@ -1384,6 +1396,7 @@ tools/drive/src/main.rs for all of them.";
         let mut no_dash = false;
         let mut listen_at = None;
         let mut damage = false;
+        let mut race = None;
         let mut ai_level = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
@@ -1474,6 +1487,13 @@ tools/drive/src/main.rs for all of them.";
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
                 "--damage" => damage = true,
+                "--race" => {
+                    let n = parsed(flag, value(&mut it, flag, "a number of laps")?, "1 .. 200 laps")?;
+                    if !(1..=200).contains(&n) {
+                        return Err(format!("--race {n}: expected 1 .. 200 laps"));
+                    }
+                    race = Some(n);
+                }
                 "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
@@ -1536,6 +1556,7 @@ tools/drive/src/main.rs for all of them.";
                 no_dash,
                 listen_at,
                 damage,
+                race,
                 ai_level,
             }),
         ))
@@ -1561,7 +1582,14 @@ tools/drive/src/main.rs for all of them.";
             Cli::Run(mode, options) => (mode, options),
         };
         let display = &o.display;
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, ..v });
+        // A race's start differs every time you drive; the headless and
+        // preview runs keep one, so their measurements repeat.
+        let seed = match mode {
+            Mode::Drive | Mode::Menu => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64),
+            _ => 1,
+        };
+        let race = o.race.map(|laps| RaceSetup { laps, seed });
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, race, ..v });
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
@@ -1595,7 +1623,7 @@ tools/drive/src/main.rs for all of them.";
                     if let Some(laps) = sel.laps {
                         println!("menu: {laps} laps chosen; a session of set laps comes with APE-41, so this is practice");
                     }
-                    let venue = Venue { damage: o.damage, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
+                    let venue = Venue { damage: o.damage, race, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
                     drive(&venue, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay"))
                 }
                 None => Ok(()),
@@ -1805,6 +1833,8 @@ tools/drive/src/main.rs for all of them.";
         robots: Robot,
         /// Hits bend the cars (`--damage`, APE-31).
         damage: bool,
+        /// A race (`--race`, APE-37).
+        race: Option<RaceSetup>,
         /// The track's barriers as walls (APE-29), built on first use.
         walls: Arc<std::sync::OnceLock<Option<Arc<apex_vehicle::contact::WallMap>>>>,
     }
@@ -1843,7 +1873,7 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, walls: Arc::default() })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, walls: Arc::default() })
         }
 
         /// `n` cars on the grid, this one in `focus`'s slot, the others
@@ -1887,6 +1917,7 @@ tools/drive/src/main.rs for all of them.";
                 (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).with_drivers(pilot, &self.def, self.robots.pace.unwrap_or(Autopilot::RACING_PACE)),
                 _ => Field::default(),
             }
+            .racing(self.race, self.number())
         }
 
         /// A fresh car on the grid (or at the proving ground's origin),
@@ -1950,6 +1981,7 @@ tools/drive/src/main.rs for all of them.";
                 field: self.field as u32,
                 robots_centreline: self.robots.centreline,
                 robots_pace: self.robots.pace,
+                race: self.race,
             }
         }
 
@@ -1974,6 +2006,7 @@ tools/drive/src/main.rs for all of them.";
                 grid_slot: h.grid_slot.map(|k| k as usize),
                 robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace },
                 damage: h.damage,
+                race: h.race,
                 walls: Arc::default(),
             })
         }
@@ -2478,7 +2511,11 @@ tools/drive/src/main.rs for all of them.";
         let mut t = 0.0;
         let a = venue.tires.ambient;
         println!(
-            "robot driving {laps} timed laps of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}",
+            "robot driving {} of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}",
+            match venue.race {
+                Some(r) => format!("a {}-lap race from slot {}", r.laps, venue.number()),
+                None => format!("{laps} timed laps"),
+            },
             track.name(),
             track.length(),
             pilot.corner_accel / GRAVITY,
@@ -2500,8 +2537,17 @@ tools/drive/src/main.rs for all of them.";
             None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
         }
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
-        while timer.laps.len() < laps {
+        // A race (`--race`) runs to the flag and everyone home (or a
+        // minute after the flag), whatever `laps` says.
+        let racing = venue.race;
+        let running = |timer: &LapTimer, contact: &Option<FocusContact>| match contact.as_ref().and_then(|c| c.race.as_ref()) {
+            Some(r) => !r.done(60.0),
+            None => timer.laps.len() < laps,
+        };
+        let limit = 600.0 * racing.map_or(laps, |r| r.laps as usize + 1) as f64;
+        while running(&timer, &contact) {
             touch_before(&mut contact, &mut car);
+            race_step(&mut contact, Some(&mut pilot));
             marshal_focus(&mut marshal, venue, &mut car, &contact, &mut tape, &mut pilot, dt);
             let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&controls);
@@ -2538,7 +2584,7 @@ tools/drive/src/main.rs for all of them.";
                 margin = margin.max(lap_margin);
                 lap_margin = f64::NEG_INFINITY;
             }
-            if t > 600.0 * laps as f64 {
+            if t > limit {
                 return Err("robot stopped making progress".into());
             }
         }
@@ -2567,6 +2613,7 @@ tools/drive/src/main.rs for all of them.";
             print_field_laps(&field);
             println!("{}", race.summary(&field));
         }
+        print_results(&contact);
         print_contact(&contact);
         save_replay(tape, &car, (!field.is_empty()).then(|| field.digest()), record);
         Ok(())
@@ -2659,7 +2706,7 @@ tools/drive/src/main.rs for all of them.";
     /// `drive lap --field N`: each robot's laps, best and valid count, and
     /// what the field cost the physics thread.
     fn print_field_laps(field: &Field) {
-        println!("field (car number = grid slot; the robots follow and keep clear of each other, no overtaking yet):");
+        println!("field (car number = grid slot):");
         for r in &field.rivals {
             let valid = r.timer.laps.iter().filter(|l| l.valid()).count();
             let laps: Vec<String> = r.timer.laps.iter().map(|l| format_lap(l.time)).collect();
@@ -2844,6 +2891,7 @@ tools/drive/src/main.rs for all of them.";
                 let mut timer = LapTimer::new();
                 let mut clip = ClipMeter::new();
                 let mut meter = None;
+                let mut race_view = None;
                 let mut c = Controls::default();
                 let dt = 1.0 / f64::from(PHYSICS_HZ);
                 // The car where it stands, then wait for the render loop's
@@ -2892,6 +2940,7 @@ tools/drive/src/main.rs for all of them.";
                     let busy = Instant::now();
                     while steps < target {
                         touch_before(&mut contact, &mut car);
+                        race_view = race_step(&mut contact, Some(&mut pilot));
                         marshal_focus(&mut marshal, &venue, &mut car, &contact, &mut tape, &mut pilot, dt);
                         c = match &venue.track {
                             Some(track) => pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt),
@@ -2931,6 +2980,7 @@ tools/drive/src/main.rs for all of them.";
                     if let Ok(mut s) = shared.snapshot.lock() {
                         *s = Snapshot::of(&car, &out, &c, steps as f64 * dt, &s);
                         s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
+                        s.hud.race = race_view;
                         s.input_stamp = input_stamp;
                     }
                     if field.snapshots(&mut field_shots, &mut field_sounds) {
@@ -3434,11 +3484,13 @@ tools/drive/src/main.rs for all of them.";
         /// The last step's contact impulse and friction power, for the
         /// sound.
         touch: (f64, f64),
+        /// The race, as the recorded car saw it.
+        race: Option<race::RaceView>,
     }
 
     impl<'a> Playback<'a> {
         fn new(tape: &'a Tape, venue: &'a Venue) -> Self {
-            let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
+            let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default().racing(venue.race, venue.number()) };
             let car = venue.new_car();
             let contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
             Self {
@@ -3452,6 +3504,7 @@ tools/drive/src/main.rs for all of them.";
                 field,
                 contact,
                 touch: (0.0, 0.0),
+                race: None,
             }
         }
 
@@ -3478,6 +3531,7 @@ tools/drive/src/main.rs for all of them.";
             }
             self.controls = c;
             touch_before(&mut self.contact, &mut self.car);
+            self.race = race_step(&mut self.contact, None);
             self.out = self.car.step(&c, self.dt);
             self.touch = touch_after(&mut self.contact, &self.car, &mut self.out, self.dt);
             if let Some(track) = &self.venue.track {
@@ -3573,6 +3627,7 @@ tools/drive/src/main.rs for all of them.";
         let mut timer = LapTimer::new();
         for step in 0..(seconds / dt) as u64 {
             touch_before(&mut contact, &mut car);
+            race_step(&mut contact, Some(&mut pilot));
             marshal_focus(&mut marshal, venue, &mut car, &contact, &mut tape, &mut pilot, dt);
             let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&c);
@@ -3857,6 +3912,7 @@ tools/drive/src/main.rs for all of them.";
                     if let Ok(mut s) = shared.snapshot.lock() {
                         *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
                         s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
+                        s.hud.race = pb.race;
                         s.input_stamp = latency::stamp(now);
                     }
                     if !pb.field.is_empty() {
@@ -4467,8 +4523,13 @@ tools/drive/src/main.rs for all of them.";
                 meshes.extend(t.instances(if lockstep.is_some() { elapsed } else { start.elapsed().as_secs_f64() }));
             }
             if let Some((sc, lamp)) = &scenery {
-                // The preview runs the start sequence once, a second in.
-                let lights = if preview_seconds.is_some() { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
+                // A race's own lights; else the preview runs the start
+                // sequence once, a second in.
+                let lights = match snap.hud.race {
+                    Some(r) => r.lights,
+                    None if preview_seconds.is_some() => StartLights::sequence(elapsed - 1.0),
+                    None => StartLights::default(),
+                };
                 sc.light_instances(*lamp, lights, &mut meshes);
             }
             let car_from = meshes.len();
@@ -4759,6 +4820,31 @@ tools/drive/src/main.rs for all of them.";
             steering_lock_deg,
             ffb,
             lap: laps::lap_info(timer, sim_time),
+            race: None,
+        }
+    }
+
+    /// The race (APE-37) after the car in focus's contacts this step: a
+    /// robot in focus (`pilot`) drives to it, its news goes to the
+    /// console; where the car stands, for the HUD.
+    fn race_step(contact: &mut Option<FocusContact>, pilot: Option<&mut Autopilot>) -> Option<race::RaceView> {
+        let race = contact.as_mut()?.race.as_mut()?;
+        if let Some(p) = pilot {
+            race.drive(0, p);
+        }
+        for e in race.events.drain(..) {
+            println!("race {:.1} s: {e}", race.time);
+        }
+        Some(race.view(0))
+    }
+
+    /// The race's finishing order, for the console.
+    fn print_results(contact: &Option<FocusContact>) {
+        if let Some(race) = contact.as_ref().and_then(|c| c.race.as_ref()) {
+            println!("a {}-lap race, lights out at {:.2} s:", race.setup.laps, race.setup.go());
+            for line in race.results() {
+                println!("  {line}");
+            }
         }
     }
 
@@ -4927,7 +5013,7 @@ tools/drive/src/main.rs for all of them.";
         let mut sound_tap = SoundTap::new(&car);
         // Robots on the grid ahead (`--field`, APE-24): stepped after the
         // player's car each step, once its force has gone to the wheel.
-        let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default() };
+        let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default().racing(venue.race, venue.number()) };
         let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
         let mut field_shots = Vec::with_capacity(field.len());
         let mut field_sounds = Vec::with_capacity(field.len());
@@ -4941,6 +5027,7 @@ tools/drive/src/main.rs for all of them.";
         // Every input that reaches the car, for `drive replay`.
         let mut tape = TapeWriter::new(&venue.replay_header("driver"));
         let mut timer = LapTimer::new();
+        let mut race_view = None;
         let mut track_hint = None;
         let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
         let mut row = Vec::with_capacity(telemetry_channels().len());
@@ -5035,6 +5122,7 @@ tools/drive/src/main.rs for all of them.";
             for _ in 0..plan.steps {
                 tape.step(&controls);
                 touch_before(&mut contact, &mut car);
+                race_view = race_step(&mut contact, None);
                 out = car.step(&controls, dt);
                 let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
                 sound_tap.touch(impulse, scrape);
@@ -5081,6 +5169,7 @@ tools/drive/src/main.rs for all of them.";
             if let Ok(mut s) = shared.snapshot.lock() {
                 *s = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &s);
                 s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
+                s.hud.race = race_view;
                 s.input_stamp = input_stamp;
             }
             if field.snapshots(&mut field_shots, &mut field_sounds) {
@@ -5238,6 +5327,7 @@ tools/drive/src/main.rs for all of them.";
                 grid_slot: None,
                 robots: Robot::default(),
                 damage: false,
+                race: None,
                 walls: Arc::default(),
             }
         }

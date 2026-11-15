@@ -17,6 +17,7 @@
 //! when it catches up several steps at once. [`Board::waits`] counts.
 
 use crate::autopilot::Traffic;
+use crate::race::Director;
 use apex_track::Track;
 use apex_vehicle::Car;
 use apex_core::math::Vec3;
@@ -165,11 +166,19 @@ pub struct FocusContact {
     ids: Vec<u32>,
     /// Steps it has published.
     step: u64,
+    /// The race (APE-37) as the car in focus sees it: it is car 0.
+    pub race: Option<Director>,
 }
 
 impl FocusContact {
     pub fn new(board: Option<Arc<Board>>, touch: Touch, track: Arc<Track>) -> Self {
-        Self { board, touch, track, states: Vec::new(), contacts: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new(), step: 0 }
+        Self { board, touch, track, states: Vec::new(), contacts: Vec::new(), traffic: Vec::new(), hints: Vec::new(), ids: Vec::new(), step: 0, race: None }
+    }
+
+    /// In the race `race` (None: free running).
+    pub fn racing(mut self, race: Option<Director>) -> Self {
+        self.race = race;
+        self
     }
 
     /// Before its next step: the barriers' and the other cars' contacts on
@@ -184,6 +193,15 @@ impl FocusContact {
             self.touch.on(0, &self.states, &mut self.contacts);
             Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
             car.set_drag_share(crate::autopilot::drag_share(&self.traffic, 0, self.track.length()));
+        }
+        if let Some(race) = &mut self.race {
+            // Racing alone: the car itself is the traffic.
+            if self.board.is_none() {
+                self.states.clear();
+                self.states.push(BodyState::of(car));
+                Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
+            }
+            race.step(&self.traffic);
         }
         self.touch.walls(&BodyState::of(car), &mut self.ids, &mut self.contacts);
         self.touch.apply(car, &self.contacts);

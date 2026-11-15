@@ -18,14 +18,14 @@
 //! alongside, and an op before the end holds a digest of all of them, so
 //! playback proves the whole field ended where it did.
 //!
-//! # File format (version 5, little-endian)
+//! # File format (version 6, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
 //! version      u16      5 (1 to 4 are read too: 1 has no track id or
 //!                       digest, 1 and 2 no grid slot, 1 to 3 no field;
 //!                       bit 3 of the flags and the recover op are new in
-//!                       5)
+//!                       5, the race in 6)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
@@ -43,6 +43,8 @@
 //! field        u32      cars on the track, this one included (v4)
 //! robots       u8 + f64 bit 0 centreline robots, bit 1 a pace given, and
 //!                       the pace [g] (or 0) (v4)
+//! race         u32 u64  laps (0: no race) and the seed of the lights'
+//!                       hold (race::RaceSetup) (v6)
 //! body         ops until the end op (or the end of the file, if cut short)
 //! ```
 //!
@@ -86,7 +88,7 @@ use apex_vehicle::{Car, Controls};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
@@ -145,6 +147,8 @@ pub struct Header {
     /// The other cars' robots: on the centreline, and their pace [g].
     pub robots_centreline: bool,
     pub robots_pace: Option<f64>,
+    /// A race (APE-37): its laps and the seed of its start.
+    pub race: Option<crate::race::RaceSetup>,
 }
 
 /// Something the car was told between steps.
@@ -262,6 +266,8 @@ impl TapeWriter {
         h.extend_from_slice(&header.field.to_le_bytes());
         h.push(u8::from(header.robots_centreline) | u8::from(header.robots_pace.is_some()) << 1);
         h.extend_from_slice(&header.robots_pace.unwrap_or(0.0).to_le_bytes());
+        h.extend_from_slice(&header.race.map_or(0, |r| r.laps).to_le_bytes());
+        h.extend_from_slice(&header.race.map_or(0, |r| r.seed).to_le_bytes());
         w.put(&h);
         w
     }
@@ -602,6 +608,14 @@ impl Tape {
                 (field.max(1), flags & 1 != 0, (flags & 2 != 0).then_some(pace))
             }
         };
+        let race = match version {
+            1..=5 => None,
+            _ => {
+                let laps = c.u32()?;
+                let seed = c.u64()?;
+                (laps > 0).then_some(crate::race::RaceSetup { laps, seed })
+            }
+        };
         Ok(Header {
             dt,
             car,
@@ -621,6 +635,7 @@ impl Tape {
             field,
             robots_centreline,
             robots_pace,
+            race,
         })
     }
 
@@ -725,6 +740,7 @@ mod tests {
             field: 12,
             robots_centreline: false,
             robots_pace: Some(1.05),
+            race: Some(crate::race::RaceSetup { laps: 5, seed: 0xFEED }),
         }
     }
 
@@ -949,13 +965,23 @@ mod tests {
         assert_eq!(tape.header.grid_slot, Some(5));
         assert_eq!((tape.header.field, tape.header.robots_pace, tape.field_digest), (12, Some(1.05), Some(0xFEED)));
 
+        assert_eq!(tape.header.race, Some(crate::race::RaceSetup { laps: 5, seed: 0xFEED }));
+
+        // Version 5: without the race (u32 laps and u64 seed close the
+        // header).
+        let mut v5 = v4[..header_len - 12].to_vec();
+        v5.extend_from_slice(&v4[header_len..]);
+        v5[8] = 5;
+        assert_eq!(Tape::parse(v5.clone()).expect("version 5 reads").header, Header { race: None, ..h.clone() });
+        let (v4, header_len) = (v5, header_len - 12);
+
         // Version 3: without the field (u32, flags and pace close the
         // header) and its op.
         let mut v3 = v4[..header_len - 13].to_vec();
         v3.extend_from_slice(&v4[header_len..]);
         v3[8] = 3;
         let three = Tape::parse(v3.clone()).expect("version 3 reads");
-        assert_eq!(three.header, Header { field: 1, robots_pace: None, ..h.clone() });
+        assert_eq!(three.header, Header { field: 1, robots_pace: None, race: None, ..h.clone() });
         let header_len = header_len - 13;
 
         // Version 2: the same file without the grid slot (its flag and u32
@@ -964,7 +990,7 @@ mod tests {
         v2.extend_from_slice(&v3[header_len..]);
         v2[8] = 2;
         let two = Tape::parse(v2.clone()).expect("version 2 reads");
-        assert_eq!(two.header, Header { grid_slot: None, field: 1, robots_pace: None, ..h.clone() });
+        assert_eq!(two.header, Header { grid_slot: None, field: 1, robots_pace: None, race: None, ..h.clone() });
         assert_eq!((two.steps(), two.end), (tape.steps(), tape.end));
 
         // Version 1: the same file without the id and digest fields.
@@ -973,7 +999,7 @@ mod tests {
         v1.extend_from_slice(&v2[at + 2 + "apex_park".len() + 1 + 8..]);
         v1[8] = 1;
         let old = Tape::parse(v1).expect("version 1 reads");
-        assert_eq!(old.header, Header { track_id: None, track_digest: None, grid_slot: None, field: 1, robots_pace: None, ..h });
+        assert_eq!(old.header, Header { track_id: None, track_digest: None, grid_slot: None, field: 1, robots_pace: None, race: None, ..h });
         assert_eq!((old.steps(), old.end), (tape.steps(), tape.end));
     }
 
@@ -1007,9 +1033,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v6 = full.clone();
-        v6[8] = 6;
-        assert!(Tape::parse(v6).unwrap_err().contains("version 6"));
+        let mut v7 = full.clone();
+        v7[8] = 7;
+        assert!(Tape::parse(v7).unwrap_err().contains("version 7"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");

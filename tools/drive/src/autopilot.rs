@@ -354,6 +354,11 @@ impl Driver {
     }
 }
 
+/// Launch control: the driven wheels' slip ratio it lets the throttle
+/// spin them to, up to this speed [m/s].
+const LAUNCH_SLIP: f64 = 0.1;
+const LAUNCH_SPEED: f64 = 25.0;
+
 /// The wander changes over this distance [m].
 const WANDER_SECTOR: f64 = 150.0;
 /// A late braking zone carries this much more speed [share].
@@ -395,11 +400,16 @@ pub struct Autopilot {
     room_after: f64,
     /// Times it made room.
     pub made_room: u32,
+    /// On the grid (APE-35): standing on the brake until the lights go
+    /// out.
+    pub hold: bool,
+    /// Finished (the cool-down lap): this share of its pace.
+    pub cruise: Option<f64>,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0 }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None }
     }
 
     /// Default pace of the racing-line robot [g].
@@ -491,8 +501,7 @@ impl Autopilot {
             d += 2.0;
         }
         let err = target_speed - speed;
-        let throttle = (0.4 * err).clamp(0.0, 1.0);
-        let brake = (-0.25 * err).clamp(0.0, 1.0);
+        let (throttle, brake) = if self.hold { (0.0, 1.0) } else { ((0.4 * err).clamp(0.0, 1.0), (-0.25 * err).clamp(0.0, 1.0)) };
 
         shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
@@ -558,7 +567,7 @@ impl Autopilot {
         // Pedals: the profile, under the speed the car ahead allows.
         let ahead = u + PEDAL_LEAD * speed / ds;
         let a_plan = interp(&plan.profile.accel, ahead);
-        let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5);
+        let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5) * self.cruise.unwrap_or(1.0);
         // Making room, it lifts.
         let lift = if self.room.is_some() { ROOM_LIFT } else { 1.0 };
         let target = (interp(&plan.profile.speed, ahead) * factor * lift).min(limit);
@@ -586,6 +595,16 @@ impl Autopilot {
         if rear > front + 0.02 && speed > 5.0 {
             brake *= 0.5;
             throttle *= 0.5;
+        }
+        // Launching (APE-35): ease the throttle as the driven wheels spin
+        // up, more the more they spin.
+        let spin = c[2].wheel.slip_ratio.max(c[3].wheel.slip_ratio);
+        if spin > LAUNCH_SLIP && speed < LAUNCH_SPEED {
+            throttle *= (LAUNCH_SLIP / spin).powi(2);
+        }
+        // On the grid: on the brake until the lights go out.
+        if self.hold {
+            (throttle, brake) = (0.0, 1.0);
         }
         shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }

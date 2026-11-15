@@ -31,6 +31,8 @@ pub struct HudData {
     /// None when no force feedback runs (preview without a config).
     pub ffb: Option<FfbMeter>,
     pub lap: LapInfo,
+    /// In a race (APE-37): where it stands, the lights.
+    pub race: Option<crate::race::RaceView>,
 }
 
 /// Force-feedback command against the FFB thread's full scale (a command
