@@ -2458,6 +2458,7 @@ tools/drive/src/main.rs for all of them.";
         let mut field = venue.new_field(&pilot);
         let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
         let mut race = field::RaceWatch::default();
+        let mut marshal = field::marshal::Marshal::default();
         // Largest distance from the line the robot follows once the first
         // lap is done (lap 1 includes joining the line from the grid) [m].
         let mut worst_line: f64 = 0.0;
@@ -2501,6 +2502,7 @@ tools/drive/src/main.rs for all of them.";
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         while timer.laps.len() < laps {
             touch_before(&mut contact, &mut car);
+            marshal_focus(&mut marshal, venue, &mut car, &contact, &mut tape, &mut pilot, dt);
             let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&controls);
             out = car.step(&controls, dt);
@@ -2603,6 +2605,29 @@ tools/drive/src/main.rs for all of them.";
         (level * (theirs / yours).powf(1.0 / 0.3)).clamp(50.0, 110.0)
     }
 
+    /// The robot in focus stuck, beached or spun round (APE-36): back on
+    /// the track in a gap, as the field's robots are; recorded for the
+    /// replay. Only on a track.
+    fn marshal_focus(m: &mut field::marshal::Marshal, venue: &Venue, car: &mut Car, contact: &Option<FocusContact>, tape: &mut TapeWriter, pilot: &mut Autopilot, dt: f64) {
+        let Some(track) = &venue.track else { return };
+        let others = traffic(contact);
+        let here = match others.first() {
+            Some(t) => *t,
+            None => {
+                let loc = track.locate(car.position, None);
+                let t = track.stations()[loc.index].tangent;
+                crate::autopilot::Traffic { s: loc.s, offset: loc.offset, speed: car.velocity.x * t.x + car.velocity.y * t.y }
+            }
+        };
+        let alone = [here];
+        let traffic = if others.is_empty() { &alone[..] } else { others };
+        if let Some((x, y, yaw)) = m.step(track, car, &here, traffic, 0, dt) {
+            tape.command(Command::Recover(x, y, yaw));
+            car.place(x, y, yaw);
+            pilot.reset();
+        }
+    }
+
     /// Every car where it was after the last step, for a robot in focus.
     fn traffic(contact: &Option<FocusContact>) -> &[crate::autopilot::Traffic] {
         contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
@@ -2640,7 +2665,8 @@ tools/drive/src/main.rs for all of them.";
             let laps: Vec<String> = r.timer.laps.iter().map(|l| format_lap(l.time)).collect();
             let contact = if r.touched > 0 { format!("; {:.2} s in contact, deepest {:.0} mm, hardest {:.1} kN", r.touched as f64 * 1e-3, r.deepest * 1e3, r.hardest / 1e3) } else { String::new() };
             let upright = if r.car.orientation.rotate(Vec3::Z).z > 0.5 { "" } else { ", UPSIDE DOWN" };
-            println!("  #{:<2} slot {:>2}: {}/{} laps valid, best {}  [{}]{contact}{upright}", r.number, r.slot + 1, valid, r.timer.laps.len(), hud::lap_text(r.timer.best()), laps.join(", "));
+            let rescued = if r.marshal.rescues > 0 { format!(", put back on the track {} times", r.marshal.rescues) } else { String::new() };
+            println!("  #{:<2} slot {:>2}: {}/{} laps valid, best {}  [{}]{contact}{rescued}{upright}", r.number, r.slot + 1, valid, r.timer.laps.len(), hud::lap_text(r.timer.best()), laps.join(", "));
         }
         if let Some(t) = field.timing() {
             println!("  physics: {t}");
@@ -2803,6 +2829,7 @@ tools/drive/src/main.rs for all of them.";
                 let mut pilot = robot.pilot(&venue);
                 let mut field = venue.new_field(&pilot);
                 let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
+                let mut marshal = field::marshal::Marshal::default();
                 let mut field_shots = Vec::with_capacity(field.len());
                 let mut field_sounds = Vec::with_capacity(field.len());
                 field.snapshots(&mut field_shots);
@@ -2865,6 +2892,7 @@ tools/drive/src/main.rs for all of them.";
                     let busy = Instant::now();
                     while steps < target {
                         touch_before(&mut contact, &mut car);
+                        marshal_focus(&mut marshal, &venue, &mut car, &contact, &mut tape, &mut pilot, dt);
                         c = match &venue.track {
                             Some(track) => pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt),
                             None => {
@@ -3541,9 +3569,11 @@ tools/drive/src/main.rs for all of them.";
         }
         let peak = sound::peak_torque(&car);
         let mut focus_impacts = 0.0;
+        let mut marshal = field::marshal::Marshal::default();
         let mut timer = LapTimer::new();
         for step in 0..(seconds / dt) as u64 {
             touch_before(&mut contact, &mut car);
+            marshal_focus(&mut marshal, venue, &mut car, &contact, &mut tape, &mut pilot, dt);
             let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&c);
             out = car.step(&c, dt);

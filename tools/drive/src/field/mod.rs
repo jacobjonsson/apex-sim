@@ -25,6 +25,7 @@
 //! speed profile (planned once, `autopilot::Plan`).
 
 pub mod board;
+pub mod marshal;
 #[cfg(test)]
 pub mod pack;
 
@@ -65,6 +66,8 @@ pub struct Rival {
     pub hardest: f64,
     /// Running total of its contact impulse [N s] (its crashes' sound).
     pub impacts: f64,
+    /// Gets it going again after a spin or an off (APE-36).
+    pub marshal: marshal::Marshal,
     /// As last handed to the renderer (the wheels' spin carries on from it).
     snapshot: Snapshot,
 }
@@ -169,6 +172,7 @@ impl Field {
                     deepest: 0.0,
                     hardest: 0.0,
                     impacts: 0.0,
+                    marshal: marshal::Marshal::default(),
                     snapshot: Snapshot { number: slot as u32 + 1, ..Snapshot::default() },
                 }
             })
@@ -254,6 +258,13 @@ impl Field {
         self.steps += 1;
         let (traffic, first) = self.contact.as_ref().map_or((&[][..], 0), |c| (c.traffic.as_slice(), c.first));
         for (i, r) in self.rivals.iter_mut().enumerate() {
+            // Stuck, beached or spun round: back on the track in a gap.
+            if let Some(here) = traffic.get(first + i)
+                && let Some((x, y, yaw)) = r.marshal.step(track, &r.car, here, traffic, first + i, dt)
+            {
+                r.car.place(x, y, yaw);
+                r.pilot.reset();
+            }
             r.controls = r.pilot.controls_in_traffic(track, &mut r.car, &r.out, traffic, first + i, dt);
             r.car.set_drag_share(crate::autopilot::drag_share(traffic, first + i, track.length()));
             r.out = r.car.step(&r.controls, dt);
@@ -753,6 +764,42 @@ mod tests {
         assert!(passed_at.is_some(), "never got past; the slow car made room {} times", slow.pilot.made_room);
         assert_eq!((slow.touched, fast.touched), (0, 0), "touched");
         assert!(progress[1] > progress[0] + 20.0, "pulled away: {:.0} m", progress[1] - progress[0]);
+    }
+
+    /// Recovery (APE-36): a robot left facing the wrong way on the track
+    /// is put back by its marshal once the start has settled, then drives
+    /// off along the lap with the other.
+    #[test]
+    fn a_robot_facing_the_wrong_way_is_put_back_and_drives_on() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let mut field = Field::new(&track, 3, 0, new_car, &pilot);
+        // The first robot turned round on its slot.
+        let (x, y, yaw) = track.grid_slot(1);
+        field.rivals[0].car.place(x, y, yaw + std::f64::consts::PI);
+        let mut focus = new_car();
+        focus.place(0.0, 400.0, 0.0);
+        let mut contact = touching(&focus, &mut field, &def, &track, None);
+        for _ in 0..30_000 {
+            contact.before_step(&mut focus);
+            focus.step(&Controls { brake: 1.0, ..Controls::default() }, 1e-3);
+            contact.after_step(&focus);
+            field.step(&track, 1e-3);
+        }
+        let r = &field.rivals[0];
+        assert!(r.marshal.rescues >= 1, "never put back");
+        let loc = track.locate(r.car.position, None);
+        let t = track.stations()[loc.index].tangent;
+        let along = r.car.velocity.x * t.x + r.car.velocity.y * t.y;
+        assert!(along > 10.0, "not driving along the lap: {along:.1} m/s");
+        assert!(loc.offset.abs() < track.stations()[loc.index].half_width, "off the track");
+        assert_eq!(field.rivals[1].touched, 0, "the other robot was hit");
     }
 
     /// Stepped on its own thread, told the steps in uneven bursts, the
