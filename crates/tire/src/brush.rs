@@ -129,8 +129,19 @@
 //! speed), and the sliding distance is the one the material carried in plus
 //! the slide this step would make at the cold limit (so the history is that
 //! at the end of the step, as for the deflections, whatever the step
-//! length). Each cell's friction work (force times its slide) is the
-//! brush's friction power, for the heat.
+//! length).
+//!
+//! # Heat
+//!
+//! The bristles are elastic, so all the work the slip does on them that
+//! they don't store is friction at the road: in a steady state the friction
+//! power is the slip power |Fx Vsx| + |Fy Vy|, which the wheel heats the
+//! tire with (APE-208). The cells' own force times slide is not a measure of
+//! it: at speed the material crosses much of the patch in one step, and the
+//! cells hold only the material in the patch at the end of the step, not
+//! what slid through the trailing (sliding) part and left during it (on
+//! the tests' parabolic brush at 20 m/s and 2 deg that sum is 0.86 of the
+//! slip power at 10 kHz, 0.38 at 1 kHz and 0.14 at 360 Hz).
 //!
 //! # Not yet here
 //!
@@ -488,15 +499,14 @@ impl Brush {
         let e = [0, 1].map(|axis| if active[axis] { e0[axis] + z[axis] } else { 0.0 });
         let mut shape = [0.0; MODES];
         shape.copy_from_slice(&z[2..]);
-        let (mut mz, mut work) = (0.0, 0.0);
+        let mut mz = 0.0;
         for (i, cell) in cells.iter().enumerate().take(n) {
             let (fx, fy) = (out.fx[i], out.fy[i]);
             let (u, v) = (fx / k[0], fy / k[1]);
             // The tip's slide this step: the trial deflection (the base's
             // motion, shape included, with the tip stuck) less the final.
-            let (slide_x, slide_y) = (cell.u0 + s[0] * cell.tau - u, cell.v0 + s[1] * cell.tau - v);
-            work += fx * slide_x + fy * slide_y;
             if law.is_some() {
+                let (slide_x, slide_y) = (cell.u0 + s[0] * cell.tau - u, cell.v0 + s[1] * cell.tau - v);
                 let slide = (slide_x * slide_x + slide_y * slide_y).sqrt();
                 state.slid[i] = cell.slid0 + if slide > MIN_SLIDE { slide } else { 0.0 };
             }
@@ -516,7 +526,6 @@ impl Brush {
             carcass_deflection: e,
             carcass_shape: shape,
             iterations,
-            friction_power: work.max(0.0) / dt,
         }
     }
 
@@ -835,9 +844,6 @@ pub struct BrushOutput {
     pub carcass_shape: [f64; 4],
     /// Carcass/brush solver iterations this step.
     pub iterations: usize,
-    /// Friction power of the sliding cells [W]: each cell's force times its
-    /// slide this step, over the step.
-    pub friction_power: f64,
 }
 
 /// Bristle deflections and the carcass deflection, carried between steps.
@@ -1349,8 +1355,8 @@ mod tests {
 
     /// Slid sideways from rest at `speed` [m/s] (standstill, rigid carcass)
     /// at surface temperature `tc` [degC]: (distance slid by the middle
-    /// cell [m], Fy / Fz, friction power [W]) every step.
-    fn slide(b: &Brush, speed: f64, tc: f64, dt: f64, steps: usize) -> Vec<(f64, f64, f64)> {
+    /// cell [m], Fy / Fz) every step.
+    fn slide(b: &Brush, speed: f64, tc: f64, dt: f64, steps: usize) -> Vec<(f64, f64)> {
         let mut s = BrushState::default();
         let input = BrushInput {
             fz: FZ,
@@ -1367,7 +1373,7 @@ mod tests {
         (0..steps)
             .map(|_| {
                 let o = b.step(&mut s, &input, dt);
-                (s.slid(b.elements)[b.elements / 2], o.forces.fy / FZ, o.friction_power)
+                (s.slid(b.elements)[b.elements / 2], o.forces.fy / FZ)
             })
             .collect()
     }
@@ -1377,8 +1383,7 @@ mod tests {
     /// of sliding (63 % of the way at s_0). Above the window the flash
     /// temperature lowers the friction, below it raises it (there the
     /// lighter edges, sliding first, are already hot when the middle starts:
-    /// the patch settles above the cold curve). Once the whole patch slides,
-    /// every newton of friction does work at the sliding speed.
+    /// the patch settles above the cold curve).
     #[test]
     fn friction_turns_from_cold_to_hot_as_the_element_slides() {
         let b = with_law();
@@ -1400,17 +1405,13 @@ mod tests {
                 let cold = b.friction_y * law.at(speed, tc + crate::thermal::ZERO_CELSIUS, mean_pressure, b.friction_y).cold_cell();
                 assert!(end > 1.2 * cold, "{tc} degC: {end} vs cold {cold}");
             }
-            // Full sliding: friction power = |Fy| v.
-            let last = run.last().unwrap();
-            assert!((last.2 / (last.1 * FZ * speed) - 1.0).abs() < 1e-3, "power {} vs {}", last.2, last.1 * FZ * speed);
         }
     }
 
     /// With a friction law the brush's steady state at speed matches what
     /// stepping it at 1 kHz or 360 Hz settles to (the history carried
-    /// through the patch, the slide within a step counted), and its friction
-    /// power is below the slip power |Fy Vy| in partial sliding: on a rigid
-    /// base, and with the base's shape modes, a carcass and camber.
+    /// through the patch, the slide within a step counted): on a rigid base,
+    /// and with the base's shape modes, a carcass and camber.
     #[test]
     fn friction_law_steady_state_and_step_size() {
         let carcass = Carcass { stiffness_x: 3.5e5, stiffness_y: 1.2e5, damping_x: 0.0, damping_y: 0.0 };
@@ -1427,8 +1428,6 @@ mod tests {
                     let input = BrushInput { temperature: t, camber, radius, ..rolling_at(speed, 0.0, alpha.tan(), carcass) };
                     let out = (0..600).map(|_| b.step(&mut s, &input, dt)).last().unwrap();
                     assert!((out.forces.fy / steady - 1.0).abs() < 0.02, "{alpha_deg} deg, dt {dt}: {} vs {steady}", out.forces.fy);
-                    let work = out.forces.fy * speed * alpha.tan();
-                    assert!(out.friction_power < work && out.friction_power > 0.0, "{alpha_deg} deg: {} W of {work} W", out.friction_power);
                     assert!(out.iterations < MAX_CARCASS_ITERATIONS, "{alpha_deg} deg, dt {dt}: {} iterations", out.iterations);
                 }
             }

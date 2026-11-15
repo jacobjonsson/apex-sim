@@ -56,9 +56,9 @@
 //! A brush with a rubber friction law (`[brush.friction]`, APE-168) takes
 //! the surface temperature itself (the reference temperature with the
 //! thermal grip off) and so drops the thermal window from its grip factor
-//! (only the pressure factor stays); its slip heat is the brush's own
-//! friction power (the rest of |Fx Vsx| + |Fy Vy|, the bristles' elastic
-//! work, heats the carcass), and the road cools the tread through the
+//! (only the pressure factor stays); its slip heat is |Fx Vsx| + |Fy Vy| as
+//! for the MF (the bristles are elastic: what the slip does not store in
+//! them is friction at the road), and the road cools the tread through the
 //! adhering part of the patch.
 
 use apex_core::surface::SurfaceProperties;
@@ -216,9 +216,8 @@ pub struct WheelOutput {
     /// Grip factor from tire temperature and pressure this step [-]
     /// (1 with the thermal model off).
     pub thermal_grip: f64,
-    /// Contact-patch friction power [W] (part of it heats the tire): with a
-    /// brush friction law the sliding elements' own, otherwise
-    /// |Fx Vsx| + |Fy Vy|.
+    /// Contact-patch friction power |Fx Vsx| + |Fy Vy| [W] (part of it heats
+    /// the tire).
     pub slip_power: f64,
 }
 
@@ -396,15 +395,14 @@ impl Wheel {
             ..Default::default()
         };
 
-        // Friction power and road contact, when the brush's friction law
-        // gives them.
-        let mut brush_heat = None;
+        // Road contact, when the brush's friction law gives it.
+        let mut road_contact = None;
         if fz > 0.0 {
             out.forces = match self.model {
                 TireModel::MagicFormula => self.magic_formula_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
                 TireModel::Brush => {
-                    let (forces, heat) = self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out);
-                    brush_heat = heat;
+                    let (forces, contact) = self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out);
+                    road_contact = contact;
                     forces
                 }
             };
@@ -421,17 +419,18 @@ impl Wheel {
 
         // Heat: friction in the patch and hysteresis in the carcass (the
         // tire's own rolling resistance; a soft surface's extra drag works
-        // the ground, not the tire).
+        // the ground, not the tire). The slip power for both models: the
+        // brush's bristles are elastic, so what the slip puts into them and
+        // they don't store is friction at the road (APE-208).
         let work = (out.forces.fx * slip_velocity_x).abs() + (out.forces.fy * input.vy).abs();
-        out.slip_power = brush_heat.map_or(work, |(power, _)| power);
+        out.slip_power = work;
         let heat = HeatInput {
-            slip_power: out.slip_power,
-            bulk_power: (work - out.slip_power).max(0.0),
+            slip_power: work,
             rolling_power: tire.structure.rolling_resistance * fz * speed,
             speed,
             fz,
             nominal_load: tire.mf.nominal_load,
-            road_contact: brush_heat.map(|(_, contact)| contact),
+            road_contact,
         };
         tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
         out
@@ -490,9 +489,9 @@ impl Wheel {
 
     /// Brush on the carcass springs (`apex_tire::brush`), with the low-speed
     /// dampers as carcass damping. Reports kinematic slip. With a friction
-    /// law also returns the friction power [W] and the road contact relative
-    /// to the nominal patch (adhering share times patch length) for the heat.
-    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> (TireForces, Option<(f64, f64)>) {
+    /// law also returns the road contact relative to the nominal patch
+    /// (adhering share times patch length) for the heat.
+    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> (TireForces, Option<f64>) {
         let tire = &*self.tire;
         let p = &self.params;
         let brush = tire.brush.as_ref().expect("set_tire_model checks for [brush]");
@@ -525,11 +524,8 @@ impl Wheel {
             radius: tire.mf.unloaded_radius,
         };
         let o = brush.step(&mut self.brush, &brush_input, dt);
-        let heat = brush.friction.map(|_| {
-            let nominal = tire.brush_half_length(tire.mf.nominal_load);
-            (o.friction_power, (1.0 - o.sliding) * half_length / nominal)
-        });
-        (o.forces, heat)
+        let contact = brush.friction.map(|_| (1.0 - o.sliding) * half_length / tire.brush_half_length(tire.mf.nominal_load));
+        (o.forces, contact)
     }
 
     /// Bore torque: turning the wheel against the ground twists the contact
@@ -825,8 +821,7 @@ mod tests {
     /// warm (at the law's reference temperature, pressures at the optimum)
     /// it gives the isothermal forces; cold it grips less through the law
     /// alone, more than the thermal window would take (that window is not
-    /// applied on top). Its slip heat is the sliding elements' friction
-    /// power, less than |Fy Vy| in partial sliding.
+    /// applied on top).
     #[test]
     fn brush_friction_law_takes_the_temperature_itself() {
         let (fz, vx) = (1500.0, 25.0);
@@ -851,9 +846,31 @@ mod tests {
         let window = cold.tire().thermal.grip(cold.thermal());
         assert!(c.forces.fy < 0.9 * window * b.forces.fy, "cold Fy {} vs warm {} (window {window})", c.forces.fy, b.forces.fy);
         assert!(c.thermal_grip < 0.9, "cold grip {}", c.thermal_grip);
-        let small = run(&mut warm, 2.0);
-        let work = (small.forces.fy * vx * 2f64.to_radians().tan()).abs();
-        assert!(small.slip_power > 0.0 && small.slip_power < 0.8 * work, "{} W of {work} W", small.slip_power);
+    }
+
+    /// The brush heats its tire with the slip power |Fy Vy| (APE-208): a
+    /// cold tire cornering at 2.5 deg warms the same at 1 kHz and 360 Hz. It
+    /// used to heat with the cells' force times slide, which at speed misses
+    /// what slid through the patch and left within a step: a share of the
+    /// slip power that fell with speed and step length (0.38 at 1 kHz, 0.14
+    /// at 360 Hz at 20 m/s, 2 deg; `apex_tire::brush`, Heat).
+    #[test]
+    fn brush_heats_with_the_slip_power_at_any_step() {
+        let (fz, vx, seconds) = (1500.0, 25.0, 20.0);
+        let vy = -vx * 2.5f64.to_radians().tan();
+        let warm = |rate: f64| {
+            let mut w = thermal_wheel();
+            w.set_tire_model(TireModel::Brush).unwrap();
+            w.set_thermal(apex_tire::ThermalState::uniform(w.ambient().air));
+            w.set_rolling(vx, fz);
+            let steps = (seconds * rate).round() as usize;
+            let out = (0..steps).map(|_| w.step(&WheelInput { fz, vx, vy, ..Default::default() }, 1.0 / rate)).last().unwrap();
+            assert!((out.slip_power / (out.forces.fy * vy).abs() - 1.0).abs() < 0.02, "{} W vs Fy vy at {rate} Hz", out.slip_power);
+            w.thermal().surface - w.ambient().air
+        };
+        let (fast, slow) = (warm(1000.0), warm(360.0));
+        assert!(fast > 15.0, "surface +{fast:.1} K in {seconds} s");
+        assert!((slow / fast - 1.0).abs() < 0.02, "surface +{fast:.1} K at 1 kHz, +{slow:.1} K at 360 Hz");
     }
 
     #[test]

@@ -35,10 +35,13 @@
 //! gets its temperature dependence from the law instead: it uses only the
 //! pressure factor ([`Thermal::pressure_grip_of`]), and the window stays as
 //! the regression target the law is compared with. Its slip heat is the
-//! brush's own friction power (the rest of the slip power, the bristles'
-//! elastic work, heats the carcass: [`HeatInput::bulk_power`]), and its road
-//! conduction acts on the share of the patch that adheres
-//! ([`HeatInput::road_contact`]).
+//! slip power, as the MF's (APE-208): the brush's bristles are elastic, so
+//! all the work the slip does on them that they don't store is friction at
+//! the road; West & Limebeer (2022) put 0.49 - 0.68 of the slip power into
+//! a 0.5 mm surface skin (here `slip_heat_share` x (1 -
+//! `slip_heat_to_carcass`) = 0.56). Its road conduction acts on the share of
+//! the patch that adheres ([`HeatInput::road_contact`]), their h_tt on the
+//! adhering patch.
 //!
 //! **Every number is an estimate** ([est]): rubber heat capacity and
 //! conductivity from handbook values, convection from flat-plate
@@ -171,11 +174,6 @@ pub struct HeatInput {
     pub fz: f64,
     /// Load at which `road_conductance` applies [N].
     pub nominal_load: f64,
-    /// Power dissipated in the tread bulk on top of `slip_power` [W]: all of
-    /// it heats the carcass node. The brush's elastic work that its sliding
-    /// friction doesn't account for (the bristles' deflection released as
-    /// they leave the patch); 0 for the MF, whose `slip_power` is all of it.
-    pub bulk_power: f64,
     /// Road contact relative to the nominal patch [-], when the force model
     /// knows it (the brush: adhering share of the patch times its length
     /// over the nominal length). `None`: sqrt(fz / nominal_load), the patch
@@ -329,7 +327,7 @@ impl Thermal {
         s.carcass = relax(
             s.carcass,
             self.carcass_heat_capacity,
-            to_carcass + heat.bulk_power.max(0.0) + heat.rolling_power.max(0.0),
+            to_carcass + heat.rolling_power.max(0.0),
             &[(self.surface_to_carcass, s.surface), (self.carcass_to_gas, s.gas), (h_carcass, ambient.air)],
             dt,
         );
@@ -350,7 +348,7 @@ impl Thermal {
         let (a_s, b_s) = (gsc / gs, (ps + h_surface * ambient.air + road * ambient.road) / gs);
         // Carcass: (gsc + gcg + hc) T_c = P_r + gsc T_s + gcg T_g + hc T_a.
         let lhs = gsc + gcg + h_carcass - gsc * a_s - gcg * a_g;
-        let carcass = (pc + heat.bulk_power.max(0.0) + heat.rolling_power.max(0.0) + gsc * b_s + gcg * b_g + h_carcass * ambient.air) / lhs;
+        let carcass = (pc + heat.rolling_power.max(0.0) + gsc * b_s + gcg * b_g + h_carcass * ambient.air) / lhs;
         ThermalState { surface: a_s * carcass + b_s, carcass, gas: a_g * carcass + b_g }
     }
 }
@@ -360,7 +358,7 @@ mod tests {
     use super::*;
 
     fn cornering() -> HeatInput {
-        HeatInput { slip_power: 3000.0, rolling_power: 400.0, speed: 25.0, fz: 1500.0, nominal_load: 1500.0, bulk_power: 0.0, road_contact: None }
+        HeatInput { slip_power: 3000.0, rolling_power: 400.0, speed: 25.0, fz: 1500.0, nominal_load: 1500.0, road_contact: None }
     }
 
     fn run(t: &Thermal, mut s: ThermalState, heat: &HeatInput, seconds: f64, dt: f64) -> ThermalState {
@@ -398,13 +396,11 @@ mod tests {
             + t.gas_to_rim * (s.gas - amb.air);
         let inp = t.slip_heat_share * heat.slip_power + heat.rolling_power;
         assert!((out - inp).abs() < 1e-6 * inp, "{out} vs {inp}");
-        // The brush's bulk power all stays in the tire; its road contact
-        // replaces the sqrt(load) patch.
-        let brush = HeatInput { bulk_power: 500.0, road_contact: Some(0.4), ..heat };
+        // The brush's road contact replaces the sqrt(load) patch.
+        let brush = HeatInput { road_contact: Some(0.4), ..heat };
         let s = t.steady_state(&brush, &amb);
         assert_eq!(t.road(&brush), 0.4 * t.road_conductance);
         let out = hs * (s.surface - amb.air) + t.road(&brush) * (s.surface - amb.road) + hc * (s.carcass - amb.air) + t.gas_to_rim * (s.gas - amb.air);
-        let inp = inp + 500.0;
         assert!((out - inp).abs() < 1e-6 * inp, "{out} vs {inp}");
         // Less road contact: a hotter surface.
         assert!(s.surface > t.steady_state(&HeatInput { road_contact: Some(1.0), ..brush }, &amb).surface);
