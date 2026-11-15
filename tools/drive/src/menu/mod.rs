@@ -5,14 +5,18 @@
 //! drawn into the overlay by `draw.rs` in the vector font
 //! (`apex_render::font`); `frontend.rs` puts it in a window over the
 //! chosen track. Choosing Drive hands back a `Selection`. The settings
-//! screen edits config/controls.toml (`settings.rs`).
+//! screen edits config/controls.toml (`settings.rs`), and the controls
+//! screen calibrates the wheel, pedals, buttons and shifter into it
+//! (`calibrate.rs`, APE-200).
 
+pub mod calibrate;
 pub mod draw;
 pub mod input;
 pub mod settings;
 
 use apex_track::TrackLibrary;
 use apex_vehicle::CarDefinition;
+use calibrate::{Calibration, DeviceSample, Kind, Reply};
 use input::Input;
 use settings::{ControlsInfo, Field, Settings};
 use std::path::Path;
@@ -24,6 +28,10 @@ pub enum Screen {
     Track,
     Car,
     Settings,
+    /// The calibrations, and the controls as they are set.
+    Controls,
+    /// A calibration under way (`Menu::calibration`).
+    Calibrate,
 }
 
 /// The main menu's rows.
@@ -33,11 +41,12 @@ pub enum MainItem {
     Track,
     Car,
     Settings,
+    Controls,
     Quit,
 }
 
 impl MainItem {
-    pub const ALL: [MainItem; 5] = [MainItem::Drive, MainItem::Track, MainItem::Car, MainItem::Settings, MainItem::Quit];
+    pub const ALL: [MainItem; 6] = [MainItem::Drive, MainItem::Track, MainItem::Car, MainItem::Settings, MainItem::Controls, MainItem::Quit];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -45,6 +54,7 @@ impl MainItem {
             MainItem::Track => "Track",
             MainItem::Car => "Car",
             MainItem::Settings => "Settings",
+            MainItem::Controls => "Controls",
             MainItem::Quit => "Quit",
         }
     }
@@ -277,6 +287,9 @@ pub struct CarInfo {
     /// The engine's torque curve, [rpm, N m].
     pub torque_curve: Vec<[f64; 2]>,
     pub rev_limit_rpm: f64,
+    /// Forward gears (an H-pattern shifter is calibrated for the most any
+    /// car has).
+    pub gears: usize,
 }
 
 impl CarInfo {
@@ -325,7 +338,7 @@ impl CarInfo {
         if let Some(top) = top {
             specs.push(("Top speed".into(), format!("{top:.0} km/h at the limiter")));
         }
-        CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm }
+        CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm, gears: g.ratios.len() }
     }
 }
 
@@ -355,6 +368,13 @@ pub enum Outcome {
     /// The settings were left changed: write them (then
     /// `Menu::settings_written`).
     SaveSettings,
+    /// A calibration is to be saved: write it (`Menu::calibration`'s
+    /// `write_into`, then `Menu::calibration_saved`).
+    SaveCalibration,
+    /// The controls screen opened: look for devices plugged in since.
+    ScanDevices,
+    /// Something to tell the player (why a calibration cannot start).
+    Notice(String),
 }
 
 /// The front end's state.
@@ -374,6 +394,7 @@ pub struct Menu {
     pub track_row: usize,
     pub car_row: usize,
     pub settings_row: usize,
+    pub controls_row: usize,
     /// The first row the track and car lists show (`TRACK_ROWS_SHOWN` and
     /// `CAR_ROWS_SHOWN` at a time), moved to keep the highlight in view.
     pub track_scroll: usize,
@@ -386,6 +407,12 @@ pub struct Menu {
     pub qualifying: u32,
     pub opponents: u32,
     pub ai_level: u32,
+    /// The latest poll of every input device (none without devices).
+    pub devices: Vec<DeviceSample>,
+    /// When they were polled [s].
+    polled_at: f64,
+    /// The calibration on the calibrate screen.
+    pub calibration: Option<Calibration>,
 }
 
 impl Menu {
@@ -409,6 +436,7 @@ impl Menu {
             track_row: track,
             car_row: 0,
             settings_row: 0,
+            controls_row: 0,
             track_scroll: 0,
             car_scroll: 0,
             track,
@@ -417,6 +445,9 @@ impl Menu {
             qualifying: 0,
             opponents: 11,
             ai_level: 100,
+            devices: Vec::new(),
+            polled_at: 0.0,
+            calibration: None,
         };
         menu.follow();
         Ok(menu)
@@ -497,6 +528,54 @@ impl Menu {
         outcome
     }
 
+    /// A poll of every input device at `time` [s]: kept for the live
+    /// readouts, and fed to the calibration under way.
+    pub fn poll(&mut self, devices: Vec<DeviceSample>, time: f64) {
+        if let Some(c) = &mut self.calibration {
+            c.update(&devices, time);
+        }
+        self.devices = devices;
+        self.polled_at = time;
+    }
+
+    /// A calibration is waiting for a button: the wheel's buttons are not
+    /// the menu's meanwhile.
+    pub fn wheel_buttons_taken(&self) -> bool {
+        self.screen == Screen::Calibrate && self.calibration.as_ref().is_some_and(Calibration::listens_to_buttons)
+    }
+
+    /// The calibration was written into the config, now `text`: back to
+    /// the controls screen, showing it.
+    pub fn calibration_saved(&mut self, text: &str) {
+        self.controls = ControlsInfo::from_toml(text);
+        self.has_config = true;
+        self.calibration = None;
+        self.screen = Screen::Controls;
+    }
+
+    /// The forward gears an H-pattern shifter is asked for: the most any
+    /// car has.
+    pub fn max_gears(&self) -> u32 {
+        self.cars.iter().map(|c| c.gears).max().unwrap_or(1) as u32
+    }
+
+    /// Start calibrating `kind`, if the devices it needs are there; the
+    /// latest poll at `time` [s] starts it off.
+    fn calibrate(&mut self, kind: Kind, time: f64) -> Outcome {
+        let wheel = self.controls.wheel.clone().unwrap_or_default();
+        if self.devices.is_empty() {
+            return Outcome::Notice("No wheel, pedals or shifter connected".into());
+        }
+        if kind.needs_wheel() && calibrate::find(&self.devices, &wheel).is_none() {
+            return Outcome::Notice(format!("Wheel \"{wheel}\" not connected: calibrate the wheel first"));
+        }
+        let mut c = Calibration::new(kind, &wheel, self.max_gears());
+        c.update(&self.devices, time);
+        self.calibration = Some(c);
+        self.screen = Screen::Calibrate;
+        Outcome::Stay
+    }
+
     fn step(&mut self, input: Input) -> Outcome {
         let step = |row: usize, len: usize, dir: i32| (row as i32 + dir).clamp(0, len as i32 - 1) as usize;
         match self.screen {
@@ -516,6 +595,10 @@ impl Menu {
                             self.screen = Screen::Car;
                         }
                         MainItem::Settings => self.screen = Screen::Settings,
+                        MainItem::Controls => {
+                            self.screen = Screen::Controls;
+                            return Outcome::ScanDevices;
+                        }
                         MainItem::Quit => return Outcome::Quit,
                     },
                     // Back on the main menu goes to Quit; again quits.
@@ -583,6 +666,31 @@ impl Menu {
                     }
                 }
             }
+            Screen::Controls => match input {
+                Input::Up | Input::Down => self.controls_row = step(self.controls_row, Kind::ALL.len(), if input == Input::Up { -1 } else { 1 }),
+                Input::PageUp | Input::PageDown | Input::Home | Input::End => {
+                    self.controls_row = page(self.controls_row, Kind::ALL.len(), Kind::ALL.len(), input).unwrap_or(self.controls_row);
+                }
+                Input::Select => {
+                    return self.calibrate(Kind::ALL[self.controls_row], self.polled_at);
+                }
+                Input::Back => self.screen = Screen::Main,
+                Input::Left | Input::Right => {}
+            },
+            Screen::Calibrate => {
+                let Some(c) = &mut self.calibration else {
+                    self.screen = Screen::Controls;
+                    return Outcome::Stay;
+                };
+                match c.input(input) {
+                    Reply::Stay => {}
+                    Reply::Save => return Outcome::SaveCalibration,
+                    Reply::Cancel => {
+                        self.calibration = None;
+                        self.screen = Screen::Controls;
+                    }
+                }
+            }
         }
         Outcome::Stay
     }
@@ -608,7 +716,7 @@ mod tests {
     }
 
     pub(crate) fn car(file: &str) -> CarInfo {
-        CarInfo { file: file.into(), name: file.into(), specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0 }
+        CarInfo { file: file.into(), name: file.into(), specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0, gears: 4 }
     }
 
     fn menu() -> Menu {
@@ -741,6 +849,40 @@ mod tests {
             m.input(Down);
         }
         assert_eq!(Field::ALL[m.settings_row], Field::Volume);
+    }
+
+    /// The controls screen (APE-200): it asks for a device scan, says why a
+    /// calibration cannot start, runs one on the devices polled, and a
+    /// saved one shows; Back cancels one.
+    #[test]
+    fn controls_screen_runs_a_calibration() {
+        let mut m = menu();
+        m.main_row = MainItem::ALL.iter().position(|i| *i == MainItem::Controls).unwrap();
+        assert_eq!(m.input(Select), Outcome::ScanDevices);
+        assert_eq!(m.screen, Screen::Controls);
+        assert!(matches!(m.input(Select), Outcome::Notice(n) if n.contains("No wheel")));
+        let mut wheel = DeviceSample::new("SIMAGIC Alpha");
+        m.poll(vec![wheel.clone()], 0.0);
+        // No wheel in this config: the buttons need one.
+        press(&mut m, &[Down, Down]);
+        assert!(matches!(m.input(Select), Outcome::Notice(n) if n.contains("calibrate the wheel first")));
+        press(&mut m, &[Home, Select]);
+        assert_eq!((m.screen, m.calibration.as_ref().map(|c| c.kind)), (Screen::Calibrate, Some(Kind::Wheel)));
+        assert!(!m.wheel_buttons_taken());
+        wheel.axes[0] = 0.3;
+        m.poll(vec![wheel.clone()], 0.1);
+        assert_eq!(m.input(Select), Outcome::SaveCalibration);
+        let text = m.calibration.as_ref().unwrap().write_into(Some("ffb_gain = 0.5\n")).unwrap();
+        m.calibration_saved(&text);
+        assert_eq!((m.screen, m.controls.wheel.as_deref()), (Screen::Controls, Some("SIMAGIC Alpha")));
+        // Now the buttons start, and take the wheel's buttons; Back leaves.
+        press(&mut m, &[Down, Down, Select]);
+        assert!(m.wheel_buttons_taken());
+        press(&mut m, &[Back]);
+        assert_eq!((m.screen, m.calibration.is_none()), (Screen::Controls, true));
+        press(&mut m, &[Back]);
+        assert_eq!(m.screen, Screen::Main);
+        assert_eq!(m.max_gears(), 4);
     }
 
     /// A library of 20 tracks and 10 cars.

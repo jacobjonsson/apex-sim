@@ -156,6 +156,16 @@ impl WheelNav {
         Self { buttons, held: [None; Input::ALL.len()] }
     }
 
+    /// Use `buttons` from now on (a calibration changed them), the wheel
+    /// as it is at `time` (`mask`, `pov`): what is held then counts as held
+    /// already, not as a press. Nothing changes if they are the same.
+    pub fn set_buttons(&mut self, buttons: MenuButtons, mask: u128, pov: Option<u32>, time: f64) {
+        if buttons != self.buttons {
+            self.buttons = buttons;
+            self.update(mask, pov, time);
+        }
+    }
+
     /// One poll at `time` [s]: the button mask and the hat. Returns the
     /// inputs this poll gives, in `Input::ALL` order.
     pub fn update(&mut self, mask: u128, pov: Option<u32>, time: f64) -> Vec<Input> {
@@ -249,5 +259,13 @@ mod tests {
         // Without buttons configured the hat still works.
         let mut bare = WheelNav::new(MenuButtons::default());
         assert_eq!(bare.update(u128::MAX, Some(27_000), 0.0), [Input::Left]);
+        // Buttons calibrated while one is held: it is not a press until
+        // pressed again.
+        let mut nav = WheelNav::new(MenuButtons::default());
+        assert!(nav.update(1 << 9, None, 0.0).is_empty());
+        nav.set_buttons(MenuButtons { select: Some(9), ..MenuButtons::default() }, 1 << 9, None, 0.01);
+        assert!(nav.update(1 << 9, None, 0.02).is_empty());
+        nav.update(0, None, 0.03);
+        assert_eq!(nav.update(1 << 9, None, 0.04), [Input::Select]);
     }
 }
