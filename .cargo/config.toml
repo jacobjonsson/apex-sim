@@ -1,0 +1,4 @@
+[alias]
+# `cargo drive`: the sim from its front end, `drive menu` (APE-177).
+# Anything after it goes to `drive menu`, e.g. `cargo drive --gain 0.35`.
+drive = "run --release -p apex-drive -- menu"

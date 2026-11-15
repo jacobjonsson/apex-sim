@@ -43,6 +43,16 @@ cargo run --release -p apex-tire-rig
 
 The rig prints peak forces and writes CSVs to `out/tire-rig/`.
 
+To drive, start the sim at its front end (`drive menu`):
+
+```bash
+cargo drive
+```
+
+`make drive` does the same where GNU make is installed (`choco install
+make` on Windows). Options go after it (`cargo drive --gain 0.35`,
+`make drive ARGS="--gain 0.35"`).
+
 Wheel and pedals are set in `config/controls.toml` (`drive calibrate`
 writes it). Two keys set the steering force:
 
