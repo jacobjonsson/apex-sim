@@ -39,7 +39,7 @@ use crate::pipeline_cache::{self, Pipelines};
 use crate::shader_cache;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
@@ -223,6 +223,9 @@ pub struct RenderOptions {
     /// (`shader_cache.rs`): read when they are there, written when not.
     /// None: compiled every time.
     pub shader_cache: Option<&'static str>,
+    /// The image's grade after the tone curve ([`Grade`]); changed later
+    /// with [`Renderer::set_grade`].
+    pub grade: Grade,
 }
 
 impl Default for RenderOptions {
@@ -238,6 +241,7 @@ impl Default for RenderOptions {
             detail_distance: 1.0,
             count_scene_pixels: false,
             shader_cache: None,
+            grade: Grade::default(),
         }
     }
 }
@@ -481,10 +485,12 @@ struct EffectConstants {
     rain_box: [f32; 4],
     /// The visor's drops this frame (`visor_drops`): how many.
     visor: [f32; 4],
+    /// The image's grade: contrast, saturation (`Grade`).
+    grade: [f32; 4],
 }
 
 impl EffectConstants {
-    fn new(e: &Effects, camera: Vec3, visor_drops: u32) -> Self {
+    fn new(e: &Effects, camera: Vec3, visor_drops: u32, grade: Grade) -> Self {
         let v = e.camera_velocity;
         let o = rain_offset(camera, e.time);
         let w = e.weather;
@@ -493,6 +499,7 @@ impl EffectConstants {
             motion: [v.x as f32, v.y as f32, v.z as f32, v.length() as f32],
             rain_box: [o[0], o[1], o[2], RAIN_BOX as f32],
             visor: [visor_drops as f32, 0.0, 0.0, 0.0],
+            grade: [grade.contrast.clamp(0.0, 1.0), grade.saturation.clamp(0.0, 2.0), 0.0, 0.0],
         }
     }
 }
@@ -1184,6 +1191,8 @@ pub struct Renderer {
     _clouds: Option<ID3D12Resource>,
     ambient_occlusion: bool,
     reflections: bool,
+    /// The image's grade (`set_grade`).
+    grade: Grade,
     ssr_history: SsrHistory,
     /// The SRV table (`SRV_*`): the shadow map (a 1-texel stand-in when
     /// shadows are off, so the table is always valid), the environment,
@@ -1717,6 +1726,7 @@ impl Renderer {
                 _clouds: None,
                 ambient_occlusion: options.ambient_occlusion,
                 reflections: options.reflections,
+                grade: options.grade,
                 ssr_history: SsrHistory::default(),
                 srv_cpu_heap,
 
@@ -1846,6 +1856,16 @@ impl Renderer {
     /// Whether screen-space ambient occlusion is drawn.
     pub fn ambient_occlusion(&self) -> bool {
         self.ambient_occlusion
+    }
+
+    /// Grade the image with `grade` from the next frame.
+    pub fn set_grade(&mut self, grade: Grade) {
+        self.grade = grade;
+    }
+
+    /// The image's grade.
+    pub fn grade(&self) -> Grade {
+        self.grade
     }
 
     /// Whether screen-space reflections are drawn (while the track is wet).
@@ -2597,7 +2617,7 @@ impl Renderer {
             lighting: self.lighting,
             surfaces,
             atmosphere: self.atmosphere.at(camera, self.sky.clouds.offset),
-            effects: EffectConstants::new(effects, camera, visor_drops),
+            effects: EffectConstants::new(effects, camera, visor_drops, self.grade),
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;

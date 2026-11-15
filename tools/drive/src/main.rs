@@ -426,7 +426,7 @@ mod app {
     use apex_track::{LapTimer, Material, Track, TrackLibrary};
     use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
     use apex_platform::window::{Window, keys};
-    use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
+    use apex_render::{DrawStats, Effects, GpuTimes, Grade, Overlay, RenderOptions, Renderer, SCENE_GROUPS, Scene, SceneProfile, TripleScreen, Weather, encode_png};
     use apex_render::PresentTiming;
     use apex_render::sky::SkySettings;
     use apex_render::sun::{DateTime, TimeZone, sun_position};
@@ -619,9 +619,18 @@ mod app {
         /// The driver's head moves a little with the g-forces (`head.rs`):
         /// off by default.
         head_movement: bool,
+        /// The picture's grade after the tone curve (APE-193,
+        /// `apex_render::Grade`): contrast about the middle tones, 0 (none)
+        /// .. 1; saturation, 1 as it is.
+        contrast: f32,
+        saturation: f32,
         triple_screen: TripleScreenConfig,
         sky: SkyConfig,
     }
+
+    /// The grade the sim looks right with (APE-193): matched to photographs
+    /// of the circuits from the same spots.
+    const LOOK: Grade = Grade { contrast: 0.25, saturation: 1.0 };
 
     impl Default for DisplayConfig {
         fn default() -> Self {
@@ -633,6 +642,8 @@ mod app {
                 ambient_occlusion: None,
                 auto_exposure: true,
                 head_movement: false,
+                contrast: LOOK.contrast,
+                saturation: LOOK.saturation,
                 triple_screen: TripleScreenConfig::default(),
                 sky: SkyConfig::default(),
             }
@@ -668,6 +679,7 @@ mod app {
                 detail_distance: p.scenery_detail,
                 count_scene_pixels: false,
                 shader_cache: Some(SHADER_CACHE),
+                grade: Grade { contrast: self.contrast, saturation: self.saturation },
             }
         }
     }

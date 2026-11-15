@@ -103,7 +103,9 @@ fn ground(h: &Horizon, x: f64, y: f64) -> (f64, Vec3) {
 fn pasture(seed: u32, season: Season) -> [f64; 3] {
     let v = 0.85 + 0.3 * rand(seed, 1);
     let winter = 0.6 * (1.0 - season.leaf());
-    let g = [0.04 + 0.01 * winter, 0.1 - 0.015 * winter, 0.024 + 0.006 * winter];
+    // The verges' olive (`apex_track`'s grass, APE-193), a little duller in
+    // winter.
+    let g = [0.068 + 0.006 * winter, 0.092 - 0.014 * winter, 0.026 + 0.005 * winter];
     g.map(|c| c * v)
 }
 
@@ -756,11 +758,12 @@ mod tests {
 
     /// Without measured far land (APE-130), the procedural far land's
     /// meshes and its shadow caster are exactly as before (digests from
-    /// the build before it), in June and January.
+    /// the build before it), in June and January; the colours of APE-193's
+    /// olive pasture (the shadow caster, colourless, as before).
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        for (file, want) in [("tracks/cadwell_park.toml", [0x5e17_c69d_fe4b_474fu64, 0x9416_e83a_593c_2e97, 0xca7c_039d_d062_ffb9]), ("tracks/apex_park.toml", [0xc093_cae4_5efd_bd29, 0x2f92_ae42_d6cf_3492, 0xc306_b0ee_bec7_936d])] {
+        for (file, want) in [("tracks/cadwell_park.toml", [0x24a6_0518_8f6b_8610u64, 0xac10_e16a_1a4f_fc3e, 0xca7c_039d_d062_ffb9]), ("tracks/apex_park.toml", [0xadff_f179_f6bd_208d, 0x126e_57bd_b3a7_6689, 0xc306_b0ee_bec7_936d])] {
             let track = apex_track::Track::load(&data, file).unwrap();
             let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
             // Cadwell Park's far land is measured now (APE-155): without it,

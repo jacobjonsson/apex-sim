@@ -76,6 +76,32 @@ pub struct Camera {
     pub vertical_fov: f64,
 }
 
+/// The image's grade after the tone curve (APE-193): applied to the
+/// displayed (sRGB-encoded) image, not the light, so it never changes
+/// what a surface reflects, only how the picture reads. The HUD is drawn
+/// after it, untouched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grade {
+    /// How far the luma bends towards an S-curve about its middle: 0
+    /// none, 1 a full smoothstep (shadows deeper, lights brighter; black
+    /// and white stay put, and every channel moves alike, so hues hold).
+    pub contrast: f32,
+    /// The colour about the luma: 1 as it is, 0 grey, above 1 stronger.
+    pub saturation: f32,
+}
+
+impl Grade {
+    /// No grade: the tone curve's image as it is (the default: a program
+    /// chooses its look, `drive`'s `[display] contrast` and `saturation`).
+    pub const NONE: Grade = Grade { contrast: 0.0, saturation: 1.0 };
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Grade::NONE
+    }
+}
+
 /// An oriented, coloured box: the one primitive of the first renderer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxInstance {
