@@ -37,9 +37,9 @@ use crate::sky::{
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
 use crate::pipeline_cache::{self, Pipelines};
 use crate::shader_cache;
-use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part};
+use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
@@ -132,8 +132,9 @@ const BLACK: [f32; 4] = [0.0; 4];
 /// AO, surface albedo and detail, track map, ground map, clear sky table,
 /// aerial perspective table, cloud map, mirror images, the AO's depth,
 /// the reflections, the reflections as marched, the other frames'
-/// reflections (t0 .. t16).
-const SRV_COUNT: u32 = 17;
+/// reflections, the textured meshes' colour, orm and normal arrays
+/// (t0 .. t19).
+const SRV_COUNT: u32 = 20;
 /// Copies of the SRV table in the shader-visible heap (`publish_srvs`):
 /// one per frame in flight and one to write the next into.
 const SRV_VERSIONS: usize = FRAME_COUNT + 1;
@@ -154,6 +155,9 @@ const SRV_AO_DEPTH: usize = 13;
 const SRV_SSR: usize = 14;
 const SRV_SSR_RAW: usize = 15;
 const SRV_SSR_B: usize = 16;
+const SRV_MESH_COLOR: usize = 17;
+const SRV_MESH_ORM: usize = 18;
+const SRV_MESH_NORMAL: usize = 19;
 /// RTV heap slots after the back buffers' two views each.
 const HDR_RTV: usize = 2 * FRAME_COUNT;
 const AO_RTV: usize = 2 * FRAME_COUNT + 1;
@@ -625,6 +629,7 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Brushed => 12.0,
         Detail::Turned => 13.0,
         Detail::Leaves => 14.0,
+        Detail::Textured => 15.0,
     }
 }
 
@@ -795,7 +800,7 @@ impl Lit {
     /// The group whose entry point shades `detail` (plain: the cars').
     fn of(detail: Detail) -> Lit {
         match detail {
-            Detail::None | Detail::Mirror | Detail::Carbon | Detail::Brushed | Detail::Turned => Lit::Car,
+            Detail::None | Detail::Mirror | Detail::Carbon | Detail::Brushed | Detail::Turned | Detail::Textured => Lit::Car,
             Detail::Foliage => Lit::Scenery,
             Detail::Asphalt | Detail::Line | Detail::Kerb => Lit::Track,
             Detail::Terrain => Lit::Terrain,
@@ -1214,6 +1219,9 @@ pub struct Renderer {
     /// Surface textures (albedo and detail arrays), the track map and the
     /// ground map (1-texel stand-ins until they are set).
     _surface_textures: Vec<ID3D12Resource>,
+    /// The textured meshes' arrays (`set_mesh_textures`; 4 x 4 stand-ins
+    /// until then).
+    _mesh_textures: Option<UploadedMeshTextures>,
     _track_map: Option<ID3D12Resource>,
     _ground_map: Option<ID3D12Resource>,
     surfaces: SurfaceConstants,
@@ -1723,6 +1731,7 @@ impl Renderer {
                 _env: None,
                 lighting: Lighting::default(),
                 _surface_textures: Vec::new(),
+                _mesh_textures: None,
                 _track_map: None,
                 _ground_map: None,
                 surfaces,
@@ -1765,6 +1774,7 @@ impl Renderer {
                 r.metering = Some(r.create_metering(luminance_pso)?);
             }
             r.upload_surface_textures(textures)?;
+            r.set_mesh_textures(&MeshTextures { size: 4, ..Default::default() })?;
             steps.step("surface upload");
             // Until a track map and a ground map are set: no rubber, level
             // open ground.
@@ -2188,6 +2198,41 @@ impl Renderer {
         self.surfaces.layer_mean = textures.means;
         self.surfaces.detail_params[3] = textures.ground_gradient_scale();
         Ok(())
+    }
+
+    /// Shade textured materials ([`Material::textured`]) with `textures`
+    /// from the next frame, in place of any set before (kept until the
+    /// frames in flight are done with them). Packs them here (mips and
+    /// block compression on as many threads as layers) and waits for the
+    /// upload; `MeshTextures::pack` and `MeshPacker::upload_mesh_textures`
+    /// do both on another thread for `set_uploaded_mesh_textures`.
+    pub fn set_mesh_textures(&mut self, textures: &MeshTextures) -> Result<()> {
+        let packed = textures.pack().map_err(|e| Error::new(HRESULT(-1), e.as_str()))?;
+        let uploaded = self.packer.upload_mesh_textures(&packed)?;
+        self.set_uploaded_mesh_textures(uploaded);
+        Ok(())
+    }
+
+    /// The same with the textures uploaded already: no upload and no wait.
+    pub fn set_uploaded_mesh_textures(&mut self, textures: UploadedMeshTextures) {
+        for ((texture, format, layers, mips), slot) in textures.arrays.iter().zip([SRV_MESH_COLOR, SRV_MESH_ORM, SRV_MESH_NORMAL]) {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: *format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: *mips, ArraySize: *layers, ..Default::default() },
+                },
+            };
+            // SAFETY: a descriptor write into the CPU-only table (`srv`).
+            unsafe { self.device.CreateShaderResourceView(texture, Some(&srv), self.srv(slot)) };
+            self.fresh_textures.push(texture.clone());
+        }
+        if let Some(old) = self._mesh_textures.replace(textures) {
+            for (texture, ..) in old.arrays {
+                self.retire_texture(Some(texture));
+            }
+        }
     }
 
     /// Lay a track map along the track: surfaces with asphalt, line or kerb
@@ -4071,7 +4116,7 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
-        // The visor's drops this frame (t17).
+        // The visor's drops this frame (t20, after the table).
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: SRV_COUNT, RegisterSpace: 0 } },

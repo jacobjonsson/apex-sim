@@ -7,15 +7,29 @@
 //! and the quick-release boss turned aluminium; the driver's hands on the
 //! rim are `arms.rs`.
 //!
+//! Around them (APE-184): toggle switches and a starter button at the
+//! dash's two ends, each named on a strip of embossed label tape; a small
+//! smoked wind deflector on the cowl, in the driver's line of sight to the
+//! road; a suede grip with stitching on the steering wheel's rim. Further
+//! down, out of the driver's view but seen from the chase, TV and replay
+//! cameras: a six-point harness over the driver's shoulders and lap, and
+//! the gear lever on the right, in the gate of the gear selected. The
+//! grip, the webbing and the labels are printed into the cockpit's own
+//! texture layer ([`print_textures`]), which the car uploads with its
+//! liveries (`CarMeshes::cockpit_layers`).
+//!
 //! Built in the car's *ground frame* (body axes, origin on the ground under
 //! the CG at ride height) and posed from a [`Snapshot`] each frame.
 //! Rendering only: nothing here feeds back into physics.
 
+use crate::car_model::{SKIN_SIZE, cowl_top};
 use crate::scene::{Snapshot, shift_light_rpm};
+use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
 use apex_core::math::{Quat, Transform, Vec3};
-use apex_render::mesh::{LoftSection, cuboid, lathe, loft, superellipse, z_to};
-use apex_render::{Material, Mesh, MeshId, MeshInstance, Renderer};
-use std::f64::consts::PI;
+use apex_render::mesh::{LoftSection, cuboid, lathe, lathe_uv, loft, sphere, superellipse, tube, z_to};
+use apex_render::mesh_textures::encode_normal;
+use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, Renderer, TextureLayers, font};
+use std::f64::consts::{PI, TAU};
 
 /// The driver's eye (ground frame): a little ahead of the helmet's centre
 /// (`car_model::HELMET`), level with the top of the roll hoop's stays.
@@ -250,6 +264,21 @@ pub struct Parts {
     pub lens: Mesh,
     /// Unit cube for the digit's segments.
     pub segment: Mesh,
+    /// The switches' metal, the starter's cap, the label tapes (uv in the
+    /// cockpit's layer), ground frame.
+    pub switches: Mesh,
+    pub caps: Mesh,
+    pub labels: Mesh,
+    /// The wind deflector and its top's trim, ground frame.
+    pub deflector: Mesh,
+    pub deflector_trim: Mesh,
+    /// The harness's straps (uv in the cockpit's layer) and its buckle,
+    /// ground frame.
+    pub straps: Mesh,
+    pub buckle: Mesh,
+    /// The gear lever's rod and knob, up +z from its pivot.
+    pub lever: Mesh,
+    pub knob: Mesh,
 }
 
 impl Parts {
@@ -269,6 +298,15 @@ impl Parts {
             ("needle", &self.needle),
             ("lens", &self.lens),
             ("segment", &self.segment),
+            ("switches", &self.switches),
+            ("caps", &self.caps),
+            ("labels", &self.labels),
+            ("deflector", &self.deflector),
+            ("deflector trim", &self.deflector_trim),
+            ("straps", &self.straps),
+            ("buckle", &self.buckle),
+            ("lever", &self.lever),
+            ("knob", &self.knob),
         ]
     }
 }
@@ -280,15 +318,21 @@ fn disc(radius: f64, thickness: f64, segments: usize) -> Mesh {
 }
 
 /// A ring (torus) of centreline radius `radius` and tube radius `tube_r`
-/// about the x axis.
+/// about the x axis. Its uv [m]: along the centreline (from angle 0), and
+/// round the tube from its outer edge (towards +x, the front, first: the
+/// inner edge at pi `tube_r`, the face towards -x at 1.5 pi `tube_r`).
 fn ring(radius: f64, tube_r: f64, segments: usize, around: usize) -> Mesh {
     let profile: Vec<[f64; 2]> = (0..around)
         .map(|k| {
-            let a = std::f64::consts::TAU * k as f64 / around as f64;
+            let a = TAU * k as f64 / around as f64;
             [radius + tube_r * a.cos(), tube_r * a.sin()]
         })
         .collect();
-    lathe(&profile, segments, true).transformed(z_to(Vec3::X), Vec3::ZERO)
+    let mut m = lathe_uv(&profile, segments, true);
+    for v in &mut m.vertices {
+        v.uv[0] = (f64::from(v.uv[0]) * TAU * radius) as f32;
+    }
+    m.transformed(z_to(Vec3::X), Vec3::ZERO)
 }
 
 /// The column's frame in the steering wheel's (straight ahead): z along
@@ -354,7 +398,18 @@ pub fn box_uv(mut mesh: Mesh) -> Mesh {
 
 /// Builds every part. `rev_limit` sets the dial's scale and its red line.
 pub fn parts(rev_limit: f64) -> Parts {
-    let (rim, spokes, marker) = wheel_parts(64, 14);
+    let (_, spokes, marker) = wheel_parts(64, 14);
+    // The printed parts, their uv in the cockpit's layer.
+    let layout = print_layout();
+    let mut printed = print_meshes().into_iter().enumerate().map(|(k, (_, m))| layout.map(k, &m));
+    let rim = printed.next().expect("the rim");
+    let straps = printed.next().expect("the webbing");
+    let mut labels = Mesh::new();
+    for tape in printed {
+        labels.append(&tape);
+    }
+    let (deflector, deflector_trim) = deflector();
+    let (lever, knob) = lever();
 
     // Dash panel: a thin superellipse plate on the cowl's rear face.
     let plate = |x0: f64, x1: f64, y: f64, z: f64, a: f64, b: f64, e: f64| {
@@ -405,7 +460,480 @@ pub fn parts(rev_limit: f64) -> Parts {
     let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false)
         .transformed(z_to(-Vec3::X), Vec3::ZERO);
 
-    Parts { rim, spokes, boss: boss(), marker, panel, dial, glass, trim, column, needle, lens, segment: cuboid(Vec3::new(1.0, 1.0, 1.0)) }
+    Parts {
+        rim,
+        spokes,
+        boss: boss(),
+        marker,
+        panel,
+        dial,
+        glass,
+        trim,
+        column,
+        needle,
+        lens,
+        segment: cuboid(Vec3::new(1.0, 1.0, 1.0)),
+        switches: switch_metal(),
+        caps: button_caps(),
+        labels,
+        deflector,
+        deflector_trim,
+        straps,
+        buckle: buckle(),
+        lever,
+        knob,
+    }
+}
+
+// ------------------------------------------- switches and labels (APE-184)
+
+/// A switch on the dash's face at (`y`, `z`) (ground frame), a toggle or a
+/// push button, named on a strip of label tape just below it.
+struct Switch {
+    y: f64,
+    z: f64,
+    button: bool,
+    label: &'static str,
+}
+
+/// Ignition and the starter on the driver's left, the fuel pump and the
+/// rain light on the right: at the panel's ends, clear of the warning
+/// lamps and the gear digit, and over the rim's top in the driver's view.
+const SWITCHES: [Switch; 4] = [
+    Switch { y: 0.113, z: 0.705, button: false, label: "IGN" },
+    Switch { y: 0.113, z: 0.655, button: true, label: "START" },
+    Switch { y: -0.118, z: 0.705, button: false, label: "FUEL" },
+    Switch { y: -0.118, z: 0.655, button: false, label: "RAIN" },
+];
+/// The label tape: its height [m], its letters' capital height [m], how
+/// far below its switch's centre its middle is [m], its thickness [m] and
+/// the bare tape either side of the name [m].
+const TAPE_HEIGHT: f64 = 0.009;
+const TAPE_TEXT: f64 = 0.0052;
+const TAPE_BELOW: f64 = 0.0155;
+const TAPE_THICKNESS: f64 = 0.0008;
+const TAPE_MARGIN: f64 = 0.003;
+
+fn label_strokes(text: &str) -> Strokes {
+    Strokes::text(text, TAPE_TEXT, f64::from(font::BOLD))
+}
+
+/// The tape's width for `text` [m].
+fn tape_width(text: &str) -> f64 {
+    let s = label_strokes(text);
+    s.width() + 2.0 * (s.half + TAPE_MARGIN)
+}
+
+/// Switch `s`'s label tape on the dash's face, uv over its face [m]: u to
+/// the right as the driver reads it (-y) from its left edge, v down from
+/// its top.
+fn label_tape(s: &Switch) -> Mesh {
+    let w = tape_width(s.label);
+    let (yc, zc) = (s.y, s.z - TAPE_BELOW);
+    let mut m = cuboid(Vec3::new(TAPE_THICKNESS, w, TAPE_HEIGHT)).transformed(Quat::IDENTITY, Vec3::new(DASH_FACE - 0.5 * TAPE_THICKNESS, yc, zc));
+    for v in &mut m.vertices {
+        let (y, z) = (f64::from(v.position[1]), f64::from(v.position[2]));
+        v.uv = [(yc + 0.5 * w - y) as f32, (zc + 0.5 * TAPE_HEIGHT - z) as f32];
+    }
+    m
+}
+
+/// The switches' metal: a toggle's hexagon nut, threaded bush and bat
+/// lever (up: on), a button's bezel. Ground frame.
+fn switch_metal() -> Mesh {
+    let out = z_to(-Vec3::X);
+    let mut m = Mesh::new();
+    for s in &SWITCHES {
+        let at = Vec3::new(DASH_FACE, s.y, s.z);
+        if s.button {
+            m.append(&lathe(&[[0.0, 0.0], [0.0075, 0.0], [0.0075, 0.002], [0.0062, 0.003], [0.0, 0.003]], 24, false).transformed(out, at));
+            continue;
+        }
+        m.append(&lathe(&[[0.0, 0.0], [0.0058, 0.0], [0.0058, 0.0028], [0.0, 0.0028]], 6, false).transformed(out, at));
+        m.append(&lathe(&[[0.0, 0.0], [0.0032, 0.0], [0.0032, 0.0075], [0.0, 0.0075]], 12, false).transformed(out, at));
+        let (base, tip) = (at - Vec3::new(0.007, 0.0, 0.0), at + Vec3::new(-0.022, 0.0, 0.0075));
+        m.append(&tube(base, tip, 0.0015, 10));
+        m.append(&sphere(0.0022, 10).transformed(Quat::IDENTITY, tip));
+    }
+    m
+}
+
+/// The starter's cap, in its bezel.
+fn button_caps() -> Mesh {
+    let mut m = Mesh::new();
+    for s in SWITCHES.iter().filter(|s| s.button) {
+        m.append(&lathe(&[[0.0, 0.0], [0.0055, 0.0], [0.0055, 0.0045], [0.0045, 0.006], [0.0, 0.006]], 24, false).transformed(z_to(-Vec3::X), Vec3::new(DASH_FACE - 0.002, s.y, s.z)));
+    }
+    m
+}
+
+const SWITCH_METAL: Material = Material::metal([0.80, 0.80, 0.82], 0.15);
+const STARTER_CAP: Material = Material::glossy([0.45, 0.02, 0.02], 0.3);
+/// Untextured stand-ins (no cockpit layer: the GPU tests).
+const LABEL_PLAIN: Material = Material::glossy([0.02, 0.02, 0.022], 0.3);
+const WEBBING_PLAIN: Material = Material::glossy([0.30, 0.025, 0.025], 0.8);
+
+/// A white vertex of `m` at `p` facing `n`; its index.
+fn push_vertex(m: &mut Mesh, p: Vec3, n: Vec3) -> u32 {
+    m.vertices.push(MeshVertex { position: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], color: [1.0; 3], uv: [0.0; 2] });
+    (m.vertices.len() - 1) as u32
+}
+
+/// A closed prism through `rings` of four corners each (in order round the
+/// section): a thin sheet or a strap. Its faces are flat across and smooth
+/// along (a loft would round the corners of so thin a section into its
+/// faces' normals); every triangle is wound outward. uv [m]: along the
+/// rings' centres, and across each face from its first corner.
+fn prism(rings: &[[Vec3; 4]]) -> Mesh {
+    let n = rings.len();
+    let centre = |k: usize| (rings[k][0] + rings[k][1] + rings[k][2] + rings[k][3]) * 0.25;
+    let mut along = vec![0.0; n];
+    for k in 1..n {
+        along[k] = along[k - 1] + (centre(k) - centre(k - 1)).length();
+    }
+    let tangent = |k: usize| (centre((k + 1).min(n - 1)) - centre(k.saturating_sub(1))).try_normalize().unwrap_or(Vec3::X);
+    let mut m = Mesh::new();
+    // Wind triangle (a, b, c) to face `out`.
+    let tri = |m: &mut Mesh, a: u32, b: u32, c: u32, out: Vec3| {
+        let p = |i: u32| {
+            let v = m.vertices[i as usize].position;
+            Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+        };
+        let face = (p(b) - p(a)).cross(p(c) - p(a));
+        if face.dot(out) >= 0.0 {
+            m.indices.extend([a, b, c]);
+        } else {
+            m.indices.extend([a, c, b]);
+        }
+    };
+    for f in 0..4 {
+        let (a, b) = (f, (f + 1) % 4);
+        let base = m.vertices.len() as u32;
+        let mut outs = Vec::with_capacity(n);
+        for (k, ring) in rings.iter().enumerate() {
+            let across = ring[b] - ring[a];
+            let mut out = across.cross(tangent(k)).try_normalize().unwrap_or(Vec3::Z);
+            if out.dot((ring[a] + ring[b]) * 0.5 - centre(k)) < 0.0 {
+                out = -out;
+            }
+            for (corner, v) in [(ring[a], 0.0), (ring[b], across.length())] {
+                let i = push_vertex(&mut m, corner, out);
+                m.vertices[i as usize].uv = [along[k] as f32, v as f32];
+            }
+            outs.push(out);
+        }
+        for k in 0..n - 1 {
+            let (a0, b0, a1, b1) = (base + 2 * k as u32, base + 2 * k as u32 + 1, base + 2 * k as u32 + 2, base + 2 * k as u32 + 3);
+            let out = outs[k] + outs[k + 1];
+            tri(&mut m, a0, a1, b1, out);
+            tri(&mut m, a0, b1, b0, out);
+        }
+    }
+    for (k, out) in [(0, -tangent(0)), (n - 1, tangent(n - 1))] {
+        let base = m.vertices.len() as u32;
+        for &corner in &rings[k] {
+            let i = push_vertex(&mut m, corner, out);
+            m.vertices[i as usize].uv = [along[k] as f32, 0.0];
+        }
+        tri(&mut m, base, base + 1, base + 2, out);
+        tri(&mut m, base, base + 2, base + 3, out);
+    }
+    m
+}
+
+// ---------------------------------------------------------- wind deflector
+
+/// A small smoked screen on the cowl ahead of the dash: half its width,
+/// its height at the middle (less towards its ends), how far it leans back
+/// towards the driver, its thickness [m, rad].
+const DEFLECTOR_HALF_WIDTH: f64 = 0.13;
+const DEFLECTOR_HEIGHT: f64 = 0.05;
+const DEFLECTOR_LEAN: f64 = 32.0 * PI / 180.0;
+const DEFLECTOR_THICKNESS: f64 = 0.003;
+const DEFLECTOR: Material = Material::glass(0.04);
+/// Its top edge's rubber trim.
+const DEFLECTOR_TRIM: Material = Material::glossy([0.02, 0.02, 0.022], 0.6);
+
+/// Where the deflector's foot meets the cowl at `y` (it curves forward
+/// towards its ends), a few millimetres into it; and its height there.
+fn deflector_foot(y: f64) -> (Vec3, f64) {
+    let x = 0.45 + 0.5 * y * y;
+    let t = y / DEFLECTOR_HALF_WIDTH;
+    (Vec3::new(x, y, cowl_top(x, y) - 0.004), DEFLECTOR_HEIGHT * (1.0 - 0.45 * t * t) + 0.004)
+}
+
+/// The deflector (a thin bent sheet, closed) and the trim along its top.
+fn deflector() -> (Mesh, Mesh) {
+    const N: usize = 13;
+    let ys: Vec<f64> = (0..N).map(|k| -DEFLECTOR_HALF_WIDTH + 2.0 * DEFLECTOR_HALF_WIDTH * k as f64 / (N - 1) as f64).collect();
+    let lean = DEFLECTOR_LEAN.tan();
+    // Its foot's front and back edges, its top's back and front, leaning
+    // back towards the driver (-x).
+    let rings: Vec<[Vec3; 4]> = ys
+        .iter()
+        .map(|&y| {
+            let (foot, h) = deflector_foot(y);
+            let (t, back) = (DEFLECTOR_THICKNESS, -Vec3::X);
+            let top = foot + back * (h * lean) + Vec3::Z * h;
+            [foot, foot + back * t, top + back * t, top]
+        })
+        .collect();
+    let screen = prism(&rings);
+    let top: Vec<Vec3> = ys
+        .iter()
+        .map(|&y| {
+            let (foot, h) = deflector_foot(y);
+            foot + Vec3::new(-(h * lean + 0.5 * DEFLECTOR_THICKNESS), 0.0, h)
+        })
+        .collect();
+    let mut trim = Mesh::new();
+    for w in top.windows(2) {
+        trim.append(&tube(w[0], w[1], 0.0022, 8));
+    }
+    for &p in &top {
+        trim.append(&sphere(0.0022, 8).transformed(Quat::IDENTITY, p));
+    }
+    (screen, trim)
+}
+
+// ----------------------------------------------------------------- harness
+
+/// The straps' webbing: 3 in wide, 3 mm thick [m].
+const STRAP_WIDTH: f64 = 0.075;
+const STRAP_THICKNESS: f64 = 0.003;
+/// The webbing's coordinates in the cockpit's layer are its own times
+/// this: the weave is fine and the same along every strap, so a coarse
+/// print of it does.
+const WEBBING_SCALE: f64 = 0.3;
+/// Where the straps meet: the cam-lock buckle on the driver's belly.
+const BUCKLE: Vec3 = Vec3::new(-0.262, 0.0, 0.425);
+
+/// The straps' paths (ground frame), over the driver's torso (the suit,
+/// `car_model`'s `DRIVER` sections) and below the helmet: each shoulder
+/// strap from the harness bar behind the seat over the shoulder and down
+/// the chest to the buckle; each lap strap from the buckle round the hip
+/// to its anchor by the seat.
+fn strap_paths() -> Vec<Vec<Vec3>> {
+    let mut paths = Vec::new();
+    for side in [1.0, -1.0] {
+        let y = side * 0.072;
+        paths.push(vec![
+            Vec3::new(-0.66, side * 0.085, 0.655),
+            Vec3::new(-0.57, y, 0.672),
+            Vec3::new(-0.49, y, 0.727),
+            Vec3::new(-0.40, y, 0.712),
+            Vec3::new(-0.315, y, 0.648),
+            Vec3::new(-0.272, side * 0.062, 0.57),
+            Vec3::new(-0.270, side * 0.04, 0.475),
+            BUCKLE + Vec3::new(-0.004, side * 0.018, 0.02),
+        ]);
+        paths.push(vec![
+            BUCKLE + Vec3::new(-0.004, side * 0.03, -0.012),
+            Vec3::new(-0.285, side * 0.11, 0.405),
+            Vec3::new(-0.33, side * 0.175, 0.395),
+            Vec3::new(-0.40, side * 0.218, 0.37),
+        ]);
+    }
+    paths
+}
+
+/// A strap along `path`: flat, its width across the path and level where
+/// it can be (up the body where the path runs down it); uv [m] along it
+/// and across each face.
+fn strap(path: &[Vec3]) -> Mesh {
+    let (hw, ht) = (0.5 * STRAP_WIDTH, 0.5 * STRAP_THICKNESS);
+    let n = path.len();
+    let rings: Vec<[Vec3; 4]> = (0..n)
+        .map(|k| {
+            let t = (path[(k + 1).min(n - 1)] - path[k.saturating_sub(1)]).try_normalize().unwrap_or(Vec3::X);
+            let side = Vec3::Z.cross(t).try_normalize().unwrap_or(Vec3::Y);
+            let up = t.cross(side);
+            let p = path[k];
+            [p - side * hw - up * ht, p + side * hw - up * ht, p + side * hw + up * ht, p - side * hw + up * ht]
+        })
+        .collect();
+    prism(&rings)
+}
+
+/// Every strap in one mesh, its uv scaled to the webbing's print.
+fn straps() -> Mesh {
+    let mut m = Mesh::new();
+    for path in strap_paths() {
+        let mut s = strap(&path);
+        for v in &mut s.vertices {
+            v.uv = v.uv.map(|c| (f64::from(c) * WEBBING_SCALE) as f32);
+        }
+        m.append(&s);
+    }
+    m
+}
+
+/// The buckle: a round cam lock facing forward.
+fn buckle() -> Mesh {
+    lathe(&[[0.0, 0.0], [0.033, 0.0], [0.033, 0.006], [0.026, 0.011], [0.0, 0.011]], 32, false).transformed(z_to(Vec3::X), BUCKLE)
+}
+
+// --------------------------------------------------------------- gear lever
+
+/// The gear lever on the right of the cockpit: its pivot in the tunnel
+/// (ground frame), its length to the knob's centre, the knob's radius, and
+/// how far it tilts into a gear (forward or back) and from one plane of the
+/// gate to the next [m, rad]. Inside the cockpit's wall (0.235 m out)
+/// whatever the gear.
+const LEVER_PIVOT: Vec3 = Vec3::new(-0.10, -0.185, 0.30);
+const LEVER_LENGTH: f64 = 0.215;
+const KNOB_RADIUS: f64 = 0.019;
+const LEVER_THROW: f64 = 12.0 * PI / 180.0;
+const LEVER_PLANE: f64 = 5.0 * PI / 180.0;
+const KNOB: Material = Material::glossy([0.015, 0.015, 0.017], 0.25);
+
+/// The lever's tilt for `gear` of `gears` in an H gate: first to the
+/// driver's left and forward, second back, and so on across; reverse a
+/// plane beyond first, forward; neutral upright between the middle
+/// planes.
+fn lever_tilt(gear: i32, gears: usize) -> Quat {
+    let planes = gears.div_ceil(2).max(1) as f64;
+    let (plane, forward) = match gear {
+        0 => return Quat::IDENTITY,
+        g if g < 0 => (-1.0, true),
+        g => (f64::from((g - 1) / 2), (g - 1) % 2 == 0),
+    };
+    // The driver's left is +y: the first plane furthest that way.
+    let left = (0.5 * (planes - 1.0) - plane) * LEVER_PLANE;
+    let fore = if forward { LEVER_THROW } else { -LEVER_THROW };
+    // About y: +z towards +x (forward); about x: +z towards -y, so minus
+    // to lean left.
+    Quat::from_axis_angle(Vec3::Y, fore) * Quat::from_axis_angle(Vec3::X, -left)
+}
+
+/// The lever (a rod up +z from the pivot) and its knob.
+fn lever() -> (Mesh, Mesh) {
+    let rod = tube(Vec3::ZERO, Vec3::new(0.0, 0.0, LEVER_LENGTH), 0.006, 12);
+    let knob = sphere(KNOB_RADIUS, 20).transformed(Quat::IDENTITY, Vec3::new(0.0, 0.0, LEVER_LENGTH));
+    (rod, knob)
+}
+
+// ------------------------------------------------------- the cockpit's print
+
+/// What the cockpit's texture layer holds, a region each: the rim's
+/// suede, the harness's webbing, each switch's label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Print {
+    Rim,
+    Webbing,
+    Label(usize),
+}
+
+/// The parts the cockpit prints on, their uv in metres (the webbing's
+/// scaled): the rim as the driver's own wheel is built.
+fn print_meshes() -> Vec<(Print, Mesh)> {
+    let mut m = vec![(Print::Rim, wheel_parts(64, 14).0), (Print::Webbing, straps())];
+    m.extend(SWITCHES.iter().enumerate().map(|(k, s)| (Print::Label(k), label_tape(s))));
+    m
+}
+
+/// Where the printed parts lie in the cockpit's layer (as large as the
+/// car's, `car_model::SKIN_SIZE`; the most texels per metre that fit).
+fn print_layout() -> Layout {
+    let extents: Vec<_> = print_meshes().iter().map(|(_, m)| uv_extent(m)).collect();
+    Layout::pack(&extents, SKIN_SIZE, 3000.0)
+}
+
+/// The suede's colour [linear] and the stitching's.
+const SUEDE_COLOR: [f32; 3] = [0.035, 0.035, 0.04];
+const THREAD_COLOR: [f32; 3] = [0.20, 0.20, 0.21];
+const WEBBING_COLOR: [f32; 3] = [0.30, 0.025, 0.025];
+const TAPE_COLOR: [f32; 3] = [0.018, 0.018, 0.02];
+const TAPE_LETTERS: [f32; 3] = [0.75, 0.75, 0.74];
+
+/// The cockpit's texture images: one colour, one orm and one normal layer
+/// (`SKIN_SIZE` across), uploaded after the car's (`CarMeshes`).
+pub fn print_textures() -> MeshTextures {
+    let layout = print_layout();
+    let kinds: Vec<Print> = print_meshes().into_iter().map(|(p, _)| p).collect();
+    let n = layout.size;
+    let mut color = vec![[255u8; 4]; n * n];
+    let mut orm = vec![MeshTextures::NEUTRAL_ORM; n * n];
+    let mut height = vec![0.0f32; n * n];
+    let aa = 1.0 / layout.density;
+    let srgb = |c: [f32; 3]| -> [u8; 4] {
+        let e = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (s * 255.0).round() as u8
+        };
+        [e(c[0]), e(c[1]), e(c[2]), 255]
+    };
+    let mix = |a: [f32; 3], b: [f32; 3], t: f64| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t as f32) };
+    for (region, kind) in kinds.iter().enumerate() {
+        let r = layout.regions[region];
+        let labels = if let Print::Label(k) = kind { Some((label_strokes(SWITCHES[*k].label), tape_width(SWITCHES[*k].label))) } else { None };
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                let k = y * n + x;
+                let [u, v] = layout.part_uv(region, x, y);
+                let (c, rough, h) = match kind {
+                    Print::Rim => {
+                        // Suede: its nap in fine flecks and broader patches,
+                        // a stitched seam round the inner edge (v = pi r).
+                        let fleck = noise([u / 0.0006, v / 0.0006], 1);
+                        let patch = noise([u / 0.006, v / 0.006], 2);
+                        let shade = 0.82 + 0.22 * fleck + 0.12 * patch;
+                        let mut c = SUEDE_COLOR.map(|s| s * shade as f32);
+                        let seam = PI * GRIP_RADIUS;
+                        let mut h = 0.00012 * (fleck - 0.5) - 0.0004 * (1.0 - ((v - seam).abs() / 0.0008).min(1.0));
+                        let mut rough = 0.9 + 0.06 * (fleck - 0.5);
+                        // Stitches each side of the seam, slanted, every 4 mm.
+                        for row in [-1.0, 1.0] {
+                            let along = u.rem_euclid(0.004);
+                            let a = [0.0005, seam + row * 0.0008];
+                            let b = [0.0030, seam + row * 0.0022];
+                            let d = crate::skin::segment_distance([along, v], a, b);
+                            let ink = coverage(0.00045 - d, aa);
+                            if ink > 0.0 {
+                                c = mix(c, THREAD_COLOR, ink);
+                                h += 0.00025 * ink;
+                                rough = rough + (0.65 - rough) * ink;
+                            }
+                        }
+                        (c, rough, h)
+                    }
+                    Print::Webbing => {
+                        // A twill's diagonal ribs (the print's own scale).
+                        let rib = (TAU * (u + v) / (0.0012 * WEBBING_SCALE)).sin();
+                        let shade = 0.9 + 0.08 * rib + 0.06 * (noise([u / 0.004, v / 0.004], 3) - 0.5);
+                        (WEBBING_COLOR.map(|s| s * shade as f32), 0.75, 0.00008 * rib * WEBBING_SCALE)
+                    }
+                    Print::Label(_) => {
+                        // Glossy black tape, the name embossed white.
+                        let (strokes, w) = labels.as_ref().expect("a label's strokes");
+                        let q = [u - 0.5 * w, 0.5 * TAPE_HEIGHT - v];
+                        let ink = coverage(strokes.inside(q), aa);
+                        (mix(TAPE_COLOR, TAPE_LETTERS, ink), 0.3 + 0.15 * ink, 0.0003 * ink)
+                    }
+                };
+                color[k] = srgb(c);
+                orm[k] = [255, (rough.clamp(0.0, 1.0) * 255.0).round() as u8, 0, 255];
+                height[k] = h as f32;
+            }
+        }
+    }
+    // The relief's normals: slopes over the print's texel size (the
+    // webbing's at its scale).
+    let mut normal = vec![MeshTextures::FLAT; n * n];
+    for (region, kind) in kinds.iter().enumerate() {
+        let r = layout.regions[region];
+        let step = 2.0 / layout.density * if *kind == Print::Webbing { 1.0 / WEBBING_SCALE } else { 1.0 };
+        for y in r.y + 1..r.y + r.h - 1 {
+            for x in r.x + 1..r.x + r.w - 1 {
+                let k = y * n + x;
+                let su = f64::from(height[k + 1] - height[k - 1]) / step;
+                let sv = f64::from(height[k + n] - height[k - n]) / step;
+                normal[k] = encode_normal([-su as f32, sv as f32, 1.0]);
+            }
+        }
+    }
+    MeshTextures { size: n, color: vec![color], orm: vec![orm], normal: vec![normal] }
 }
 
 // ----------------------------------------------------------- on the GPU
@@ -424,17 +952,90 @@ pub struct CockpitMeshes {
     needle: MeshId,
     lens: MeshId,
     segment: MeshId,
+    switches: MeshId,
+    caps: MeshId,
+    labels: MeshId,
+    deflector: MeshId,
+    deflector_trim: MeshId,
+    straps: MeshId,
+    buckle: MeshId,
+    lever: MeshId,
+    knob: MeshId,
     cg_height: f64,
+    /// The gearbox's forward gears (the lever's gate).
+    gears: usize,
+    /// The rim, the webbing and the labels: textured with the cockpit's
+    /// layer, or plain without it.
+    suede: Material,
+    webbing: Material,
+    label: Material,
 }
 
 impl CockpitMeshes {
-    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    /// The cockpit for an engine revving to `rev_limit` [rpm] (the dial's
+    /// scale), a body `cg_height` up [m], a gearbox of `gears`, printed
+    /// with `textures` (the cockpit's layer the car uploaded,
+    /// `CarMeshes::cockpit_layers`; None: plain).
+    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let p = parts(rev_limit);
-        let ids = renderer.add_meshes(&[&p.rim, &p.spokes, &p.boss, &p.marker, &p.panel, &p.dial, &p.glass, &p.trim, &p.column, &p.needle, &p.lens, &p.segment])?;
-        let [rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment] = ids[..] else {
+        let ids = renderer.add_meshes(&[
+            &p.rim,
+            &p.spokes,
+            &p.boss,
+            &p.marker,
+            &p.panel,
+            &p.dial,
+            &p.glass,
+            &p.trim,
+            &p.column,
+            &p.needle,
+            &p.lens,
+            &p.segment,
+            &p.switches,
+            &p.caps,
+            &p.labels,
+            &p.deflector,
+            &p.deflector_trim,
+            &p.straps,
+            &p.buckle,
+            &p.lever,
+            &p.knob,
+        ])?;
+        let [rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment, switches, caps, labels, deflector, deflector_trim, straps, buckle, lever, knob] = ids[..] else {
             return Err("cockpit: an id per mesh".into());
         };
-        Ok(Self { rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment, cg_height })
+        let printed = |plain: Material| match textures {
+            Some(t) => Material::glossy([1.0; 3], 1.0).textured(t),
+            None => plain,
+        };
+        Ok(Self {
+            rim,
+            spokes,
+            boss,
+            marker,
+            panel,
+            dial,
+            glass,
+            trim,
+            column,
+            needle,
+            lens,
+            segment,
+            switches,
+            caps,
+            labels,
+            deflector,
+            deflector_trim,
+            straps,
+            buckle,
+            lever,
+            knob,
+            cg_height,
+            gears,
+            suede: printed(SUEDE),
+            webbing: printed(WEBBING_PLAIN),
+            label: printed(LABEL_PLAIN),
+        })
     }
 
     /// The cockpit posed from `s`, appended to `out`.
@@ -447,12 +1048,21 @@ impl CockpitMeshes {
         out.push(fixed(self.panel, PANEL));
         out.push(fixed(self.dial, DIAL));
         out.push(fixed(self.trim, TRIM));
+        out.push(fixed(self.switches, SWITCH_METAL));
+        out.push(fixed(self.caps, STARTER_CAP));
+        out.push(fixed(self.labels, self.label));
+        out.push(fixed(self.deflector_trim, DEFLECTOR_TRIM));
+        out.push(fixed(self.straps, self.webbing));
+        out.push(fixed(self.buckle, SWITCH_METAL));
+        let tilt = q * lever_tilt(s.gear, self.gears);
+        out.push(MeshInstance::new(self.lever, world(LEVER_PIVOT), tilt, SWITCH_METAL));
+        out.push(MeshInstance::new(self.knob, world(LEVER_PIVOT), tilt, KNOB));
 
         let wheel = wheel_pose(s.steering_wheel_angle);
         let (at, rot) = (world(wheel.translation), q * wheel.rotation);
         out.push(MeshInstance::new(self.column, at, q * column_frame(), COLUMN));
         out.push(MeshInstance::new(self.boss, at, q * column_frame(), BOSS));
-        out.push(MeshInstance::new(self.rim, at, rot, SUEDE));
+        out.push(MeshInstance::new(self.rim, at, rot, self.suede));
         out.push(MeshInstance::new(self.spokes, at, rot, ANODISED));
         out.push(MeshInstance::new(self.marker, at, rot, MARKER));
 
@@ -475,6 +1085,7 @@ impl CockpitMeshes {
             out.push(inst);
         }
         out.push(fixed(self.glass, GAUGE_GLASS));
+        out.push(fixed(self.deflector, DEFLECTOR));
     }
 }
 
@@ -670,6 +1281,89 @@ mod tests {
         assert!(s[1].0.y < s[5].0.y && s[0].0.z > s[6].0.z && s[6].0.z > s[3].0.z);
     }
 
+    /// The lever moves through an H gate: first forward on the driver's
+    /// left, second back from it, third forward one plane right; reverse
+    /// a plane left of first; neutral upright. Its knob stays inside the
+    /// cockpit's wall (inner face 0.235 m out) and below its top in every
+    /// gear, for four forward gears or six.
+    #[test]
+    fn gear_lever_follows_an_h_gate() {
+        let knob = |g: i32, gears: usize| LEVER_PIVOT + lever_tilt(g, gears).rotate(Vec3::new(0.0, 0.0, LEVER_LENGTH));
+        let n = knob(0, 4);
+        assert!(close(n.x, LEVER_PIVOT.x, 1e-12) && close(n.y, LEVER_PIVOT.y, 1e-12));
+        let (g1, g2, g3, g4, r) = (knob(1, 4), knob(2, 4), knob(3, 4), knob(4, 4), knob(-1, 4));
+        assert!(g1.x > n.x + 0.03 && g2.x < n.x - 0.03, "first forward, second back");
+        assert!(close(g1.y, g2.y, 1e-9) && close(g3.y, g4.y, 1e-9), "a plane each");
+        assert!(g1.y > n.y && g3.y < n.y && r.y > g1.y && r.x > n.x, "first left of third, reverse beyond first");
+        for gears in [4, 6] {
+            for g in -1..=gears as i32 {
+                let k = knob(g, gears);
+                assert!(k.y - KNOB_RADIUS > -0.235, "gear {g} of {gears}: knob through the wall at {k:?}");
+                assert!(k.z + KNOB_RADIUS < 0.57, "gear {g} of {gears}: knob over the cockpit's side");
+            }
+        }
+    }
+
+    /// The switches and their labels lie on the dash panel, clear of the
+    /// warning lamps and the gear digit, and the driver sees them over the
+    /// rim; each label is the width of its name.
+    #[test]
+    fn switches_and_labels_fit_the_dash_and_the_view() {
+        let p = parts(6800.0);
+        let (plo, phi) = p.panel.bounds();
+        for s in &SWITCHES {
+            let w = tape_width(s.label);
+            assert!((0.015..0.04).contains(&w), "{}: tape {w:.3} m", s.label);
+            for (y, z) in [(s.y + 0.5 * w, s.z - TAPE_BELOW - 0.5 * TAPE_HEIGHT), (s.y - 0.5 * w, s.z + 0.008)] {
+                // Inside the panel's superellipse (half sizes 0.14, 0.075).
+                let (u, v) = ((y / 0.14).abs(), ((z - 0.67) / 0.075).abs());
+                assert!(u.powi(4) + v.powi(4) < 0.95, "{}: ({y:.3}, {z:.3}) off the panel", s.label);
+                assert!(y < phi.y && y > plo.y && z < phi.z && z > plo.z);
+            }
+            assert!(s.y.abs() - 0.5 * w > DIGIT.0.abs() + DIGIT.2 + 0.008 || s.y > 0.0, "{} over the digit", s.label);
+            assert!(s.y.abs() - 0.5 * w > WARNINGS[0].0 + LENS_RADIUS || s.y < 0.0, "{} over the warning lamps", s.label);
+        }
+        let pose = wheel_pose(0.0);
+        for s in &SWITCHES {
+            let target = Vec3::new(DASH_FACE - 0.003, s.y, s.z - TAPE_BELOW);
+            assert!(
+                (0..=400).all(|k| {
+                    let q = EYE + (target - EYE) * (f64::from(k) / 400.0);
+                    let local = pose.inverse_transform_point(q);
+                    (local.y.hypot(local.z) - RIM_RADIUS).hypot(local.x) > GRIP_RADIUS
+                }),
+                "{} hidden by the rim",
+                s.label
+            );
+        }
+    }
+
+    /// The labels' tape carries its name: some of each label's texels are
+    /// the letters' white, most the tape's black. The rim's suede is dark
+    /// all over, the webbing red.
+    #[test]
+    fn the_cockpit_print_shows_names_suede_and_webbing() {
+        let t = print_textures();
+        t.check().unwrap();
+        let layout = print_layout();
+        let kinds: Vec<Print> = print_meshes().into_iter().map(|(p, _)| p).collect();
+        for (region, kind) in kinds.iter().enumerate() {
+            let r = layout.regions[region];
+            let texels: Vec<[u8; 4]> = (r.y..r.y + r.h).flat_map(|y| (r.x..r.x + r.w).map(move |x| (x, y))).map(|(x, y)| t.color[0][y * layout.size + x]).collect();
+            let light = texels.iter().filter(|c| c[0] > 150).count() as f64 / texels.len() as f64;
+            match kind {
+                Print::Label(k) => assert!((0.05..0.5).contains(&light), "{}: {light:.2} of the tape light", SWITCHES[*k].label),
+                Print::Rim => assert!(light < 0.01, "suede {light:.3} light"),
+                Print::Webbing => assert!(texels.iter().all(|c| c[0] > 2 * c[1]), "webbing not red"),
+            }
+        }
+        // The deflector stands on the cowl and its trim tops it.
+        let p = parts(6800.0);
+        let (lo, hi) = p.deflector.bounds();
+        assert!(lo.z < crate::car_model::cowl_top(0.45, 0.0) && hi.z > 0.77 && hi.z < 0.80, "deflector {lo:?} .. {hi:?}");
+        assert!(lo.x > DASH_FACE && hi.y < 0.135 && lo.y > -0.135);
+    }
+
     /// GPU smoke test: the wheel drawn from behind along its column, turned
     /// a quarter left and right: the marker is where the angle says.
     /// Needs a Direct3D 12 device and a desktop; without them it passes.
@@ -687,7 +1381,7 @@ mod tests {
         };
         window.pump();
         let cg = 0.3;
-        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg).unwrap();
+        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg, 4, None).unwrap();
         let origin = Vec3::new(-2100.0, 3300.0, 12.0 + cg);
         // Looking down the column from 0.4 m behind the hub; vertical FOV
         // 0.9 rad over 240 px.

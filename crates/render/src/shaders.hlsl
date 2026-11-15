@@ -111,7 +111,10 @@ Texture2D<float> ao_depth_tex : register(t13);    // depth at half resolution (e
 Texture2D<float4> ssr_tex : register(t14);        // screen-space reflections, half resolution's columns and half its rows: what they change (rgb), view depth (a; < 0: none)
 Texture2D<float4> ssr_raw_tex : register(t15);    // the same as marched, before the streaks and the last frame's (`ps_ssr_streak`)
 Texture2D<float4> ssr_b_tex : register(t16);      // as `ssr_tex`: the frames take turns writing the one and reading the other (`ssr_frame`)
-StructuredBuffer<float4> visor_cells : register(t17); // the visor's drops this frame (`effects::visor_drops`): centre [cells], radius [cells], age
+Texture2DArray<float4> mesh_color_tex : register(t17);  // textured meshes (`MeshTextures`): sRGB base colour, alpha
+Texture2DArray<float4> mesh_orm_tex : register(t18);    // occlusion, roughness, metalness
+Texture2DArray<float2> mesh_normal_tex : register(t19); // tangent-space normal x, y (+y up the image)
+StructuredBuffer<float4> visor_cells : register(t20); // the visor's drops this frame (`effects::visor_drops`): centre [cells], radius [cells], age
 SamplerComparisonState shadow_sampler : register(s0);
 SamplerState linear_clamp : register(s1);
 SamplerState aniso_wrap : register(s2);
@@ -142,6 +145,7 @@ static const uint DETAIL_GLASS = 11;
 static const uint DETAIL_BRUSHED = 12;
 static const uint DETAIL_TURNED = 13;
 static const uint DETAIL_LEAVES = 14;
+static const uint DETAIL_TEXTURED = 15;
 // A set of detail kinds: a bit per kind.
 #define KIND(k) (1u << (k))
 // The kinds each lit entry point (`ps_lit_*`, one per draw group: `Lit`
@@ -151,7 +155,7 @@ static const uint DETAIL_LEAVES = 14;
 // specialised as before (APE-156). The grass's also takes the kinds with
 // no lit shading of their own, which the one entry point shaded as grass.
 static const uint LIT_PLAIN = KIND(DETAIL_NONE);
-static const uint LIT_CAR = KIND(DETAIL_NONE) | KIND(DETAIL_MIRROR) | KIND(DETAIL_CARBON) | KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED);
+static const uint LIT_CAR = KIND(DETAIL_NONE) | KIND(DETAIL_MIRROR) | KIND(DETAIL_CARBON) | KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED) | KIND(DETAIL_TEXTURED);
 static const uint LIT_SCENERY = KIND(DETAIL_NONE) | KIND(DETAIL_FOLIAGE);
 static const uint LIT_TRACK = KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE) | KIND(DETAIL_KERB);
 static const uint LIT_TERRAIN = KIND(DETAIL_TERRAIN);
@@ -1941,6 +1945,52 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     return float4(c, saturate(luminance(ambient * tr) / max(luminance(c), 1e-6)));
 }
 
+// Textured meshes (APE-183, `MeshTextures` in mesh_textures.rs): glTF's
+// metallic-roughness images by the vertex uv, the layer of each slot in
+// `surface.yzw` (-1: none). The base colour multiplies the material's and
+// the vertex colour, the orm image's roughness (g) and metalness (b) the
+// material's, its occlusion (r) the sky's light; the normal image is in
+// the tangent frame the uv draw on the surface (x along +u, y up the
+// image, i.e. along -v, as glTF and Blender have it), so the vertices
+// carry no tangents. The clearcoat stays the material's.
+float4 shade_textured(float3 col, float roughness, float metallic, float clearcoat, float3 emitted, float2 uv, float3 wpos, float3 nrm)
+{
+    float3 ng = normalize(nrm);
+    float3 albedo = col;
+    float occlusion = 1.0;
+    float3 ns = ng;
+    if (surface.y >= 0.0)
+        albedo *= mesh_color_tex.Sample(aniso_wrap, float3(uv, surface.y)).rgb;
+    if (surface.z >= 0.0)
+    {
+        float3 orm = mesh_orm_tex.Sample(aniso_wrap, float3(uv, surface.z)).rgb;
+        occlusion = orm.r;
+        roughness *= orm.g;
+        metallic *= orm.b;
+    }
+    if (surface.w >= 0.0)
+    {
+        float2 t = mesh_normal_tex.Sample(aniso_wrap, float3(uv, surface.w)) * 2.0 - 1.0;
+        // The uv's directions on the surface (cotangent frame, as for the
+        // carbon's weave).
+        float3 dp1 = ddx(wpos);
+        float3 dp2 = ddy(wpos);
+        float2 duv1 = ddx(uv);
+        float2 duv2 = ddy(uv);
+        float3 dp2perp = cross(dp2, ng);
+        float3 dp1perp = cross(ng, dp1);
+        float3 tu = dp2perp * duv1.x + dp1perp * duv2.x;
+        float3 tv = dp2perp * duv1.y + dp1perp * duv2.y;
+        // These are the uv's gradients times dot(ng, dp1 x dp2), which is
+        // negative for a face towards the eye (Direct3D's screen y runs
+        // down): undo that sign, or every tilt comes out reversed.
+        float s = rsqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-30)) * (dot(ng, cross(dp1, dp2)) < 0.0 ? -1.0 : 1.0);
+        float z = sqrt(saturate(1.0 - dot(t, t)));
+        ns = normalize(tu * (s * t.x) - tv * (s * t.y) + ng * z);
+    }
+    return shade_detailed(albedo, roughness, metallic, clearcoat, emitted, wpos, ng, ns, occlusion);
+}
+
 // A lit mesh or box of one of `kinds` (a constant: `LIT_*`), by its
 // material's detail kind.
 float4 shade_lit(PSIn i, uint kinds)
@@ -1956,6 +2006,9 @@ float4 shade_lit(PSIn i, uint kinds)
     if (of_kinds(left, kind, KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED)))
         return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, i.wpos, i.nrm);
     left &= ~(KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED));
+    if (of_kinds(left, kind, KIND(DETAIL_TEXTURED)))
+        return shade_textured(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.uv, i.wpos, i.nrm);
+    left &= ~KIND(DETAIL_TEXTURED);
     if (of_kinds(left, kind, KIND(DETAIL_FOLIAGE)))
         return shade_foliage(base.rgb * i.col, base.w, i.wpos, i.nrm, i.uv);
     left &= ~KIND(DETAIL_FOLIAGE);

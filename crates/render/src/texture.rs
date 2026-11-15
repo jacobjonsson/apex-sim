@@ -375,7 +375,7 @@ impl Surface {
 }
 
 /// 2x2 box average of a `side` x `side` level.
-fn downsample<const N: usize>(level: &[[f32; N]], side: usize) -> Vec<[f32; N]> {
+pub(crate) fn downsample<const N: usize>(level: &[[f32; N]], side: usize) -> Vec<[f32; N]> {
     let half = side / 2;
     let mut out = Vec::with_capacity(half * half);
     for y in 0..half {
@@ -406,7 +406,7 @@ fn mip_chain(size: usize, texels: Vec<[f32; 4]>, encode: impl Fn([f32; 4]) -> Rg
     out
 }
 
-fn unorm8(v: f32) -> u8 {
+pub(crate) fn unorm8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -415,7 +415,7 @@ fn snorm8(v: f32) -> u8 {
     unorm8(0.5 * v + 0.5)
 }
 
-fn srgb8(linear: f32) -> u8 {
+pub(crate) fn srgb8(linear: f32) -> u8 {
     let c = linear.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
     unorm8(s)
