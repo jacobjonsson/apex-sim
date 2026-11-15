@@ -316,6 +316,20 @@ mod tests {
             // Paint only at the start/finish line, not along the lap.
             assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);
             assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
+            // A 60-car grid (`--field` at most): every slot on the asphalt with a car's width
+            // clear to either side, behind the line, apart from the others.
+            let slots: Vec<_> = (0..60).map(|k| track.grid_slot(k)).collect();
+            for (k, &(x, y, yaw)) in slots.iter().enumerate() {
+                let side = Vec3::new(-yaw.sin(), yaw.cos(), 0.0) * 1.0;
+                for p in [Vec3::new(x, y, 0.0) + side, Vec3::new(x, y, 0.0) - side] {
+                    let z = track.stations()[track.locate(p, None).index].centre.z;
+                    let c = track.contact(Vec3::new(p.x, p.y, z + 0.3));
+                    assert!(paint.contains(&c.properties), "{}: grid slot {k} off the asphalt", t.id);
+                }
+                for (j, &(x2, y2, _)) in slots[..k].iter().enumerate() {
+                    assert!((x - x2).hypot(y - y2) > 4.0, "{}: grid slots {j} and {k} overlap", t.id);
+                }
+            }
             println!("{}: {} stations on asphalt ({lines} on the start line), no self-overlap", t.id, track.stations().len());
         }
     }

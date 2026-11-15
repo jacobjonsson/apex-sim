@@ -381,6 +381,12 @@ pub struct Location {
     pub index: usize,
 }
 
+/// Grid slots are this far apart along the track [m]: rows of two 16 m
+/// apart, the second car of a row half a row behind the first.
+pub const GRID_SLOT_GAP: f64 = 8.0;
+/// Each column of the grid runs this far from the centreline [m].
+pub const GRID_ABREAST: f64 = 2.0;
+
 #[derive(Debug)]
 pub struct Track {
     pub definition: TrackDefinition,
@@ -972,6 +978,20 @@ impl Track {
         let back = (self.definition.grid_offset / (self.length / n as f64)).round() as usize % n;
         let st = self.stations[(n - back) % n];
         (st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x))
+    }
+
+    /// Grid slot `k` (0 = pole) of a staggered two-by-two grid: slot k is
+    /// `grid_offset` + k x [`GRID_SLOT_GAP`] behind the line, pole on the
+    /// left, then alternately right and left, each [`GRID_ABREAST`] from
+    /// the centreline (or 1.5 m inside a narrower track's edge), facing
+    /// along the track. Returns (x, y, yaw), like [`Self::start_position`].
+    pub fn grid_slot(&self, k: usize) -> (f64, f64, f64) {
+        let s = -self.definition.grid_offset - k as f64 * GRID_SLOT_GAP;
+        let st = self.stations[self.station_index(s)];
+        let side = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let offset = side * GRID_ABREAST.min(st.half_width - 1.5).max(0.0);
+        let p = st.centre + st.left * offset;
+        (p.x, p.y, st.tangent.y.atan2(st.tangent.x))
     }
 
     /// Non-adjacent parts of the track whose verges overlap: (s1, s2,

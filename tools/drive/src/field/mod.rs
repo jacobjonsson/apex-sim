@@ -1,0 +1,451 @@
+//! The other cars on the track (APE-24): robot drivers in cars of their
+//! own, stepped on the physics thread with the player's car (or, in the
+//! preview and `drive lap`, the robot the camera follows), each with its
+//! own controls, tires and lap timer.
+//!
+//! The car in focus stays outside the field: its inputs, force feedback,
+//! sound, replay and HUD are its own, as they were with one car. In `drive`
+//! and the preview the field steps on a thread of its own
+//! ([`FieldThread`]), up to the step the physics thread has reached: on the
+//! physics thread, 11 robots' ~240 us a step moved the force feedback's
+//! set_torque -> write p99 from 2.2 to 2.9-3.4 ms (over its 3 ms target);
+//! the same load on another thread left it at 2.2 ms. A thread takes up to
+//! [`ROBOTS_PER_THREAD`] robots (~22 us each a step), so a big field keeps
+//! up with real time on several. The robots do not depend on the car in
+//! focus, so they come out the same however the threads are timed. `drive
+//! lap` and `preview --repeatable` step them inline.
+//!
+//! The cars start from the track's grid (`Track::grid_slot`), the car in
+//! focus in its own slot. They do not see or touch each other yet (APE-28,
+//! APE-32): each robot drives its line as if alone. All of them share one
+//! racing line and speed profile (planned once, `autopilot::Plan`).
+
+#[cfg(test)]
+pub mod pack;
+
+use crate::autopilot::Autopilot;
+use crate::laps::wheel_contacts;
+use crate::scene::Snapshot;
+use apex_track::{LapTimer, Track};
+use apex_vehicle::{Car, CarOutput, Controls};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// A robot in the field.
+#[derive(Debug)]
+pub struct Rival {
+    /// Race number.
+    pub number: u32,
+    /// Grid slot it started from (0 = pole).
+    pub slot: usize,
+    pub car: Car,
+    pub pilot: Autopilot,
+    /// The last step's output and controls.
+    pub out: CarOutput,
+    pub controls: Controls,
+    pub timer: LapTimer,
+    /// As last handed to the renderer (the wheels' spin carries on from it).
+    snapshot: Snapshot,
+}
+
+/// The robots on the track besides the car in focus.
+#[derive(Debug, Default)]
+pub struct Field {
+    pub rivals: Vec<Rival>,
+    /// Simulated time [s], from the first step.
+    time: f64,
+    /// Wall time of each step of the whole field: a count per whole
+    /// microsecond, the last bucket [`TIMED_US`] and over (no allocation on
+    /// the physics thread).
+    step_us: Vec<u64>,
+}
+
+/// [`Field::step`]'s timing histogram runs to this many microseconds.
+const TIMED_US: usize = 5000;
+
+/// Robots a field thread steps: ~270 us a step at ~22 us a robot, a
+/// quarter of the 1 ms step, so a thread keeps up even at its p99.
+pub const ROBOTS_PER_THREAD: usize = 12;
+
+/// Grid slots of an `n`-car field: the focus car's, and the others'.
+/// `Focus::Back` puts the focus car last (the player chasing the field),
+/// `Middle` mid-grid (cars ahead and behind in view: the preview and the
+/// bench), `Pole` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Pole,
+    Middle,
+    Back,
+}
+
+impl Focus {
+    /// The focus car's slot in an `n`-car field.
+    pub fn slot(self, n: usize) -> usize {
+        match self {
+            Self::Pole => 0,
+            Self::Middle => n / 2,
+            Self::Back => n.saturating_sub(1),
+        }
+    }
+}
+
+impl Field {
+    /// Robots in every slot of an `n`-car grid but `focus`'s, each in a
+    /// car from `new_car` placed in its slot, driven by a copy of `pilot`
+    /// (sharing its plan). Empty for `n` < 2.
+    pub fn new(track: &Track, n: usize, focus: usize, new_car: impl Fn() -> Car, pilot: &Autopilot) -> Self {
+        let rivals = (0..n)
+            .filter(|&k| k != focus)
+            .map(|slot| {
+                let mut car = new_car();
+                let (x, y, yaw) = track.grid_slot(slot);
+                car.place(x, y, yaw);
+                let mut pilot = pilot.clone();
+                pilot.reset();
+                Rival {
+                    number: slot as u32 + 1,
+                    slot,
+                    car,
+                    pilot,
+                    out: CarOutput::default(),
+                    controls: Controls::default(),
+                    timer: LapTimer::new(),
+                    snapshot: Snapshot::default(),
+                }
+            })
+            .collect();
+        Self { rivals, time: 0.0, step_us: vec![0; TIMED_US + 1] }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rivals.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rivals.is_empty()
+    }
+
+    /// The field in parts of at most `n` robots, in order, each from the
+    /// same time (their timings start afresh).
+    fn split(self, n: usize) -> Vec<Field> {
+        let time = self.time;
+        let mut rivals = self.rivals.into_iter().peekable();
+        let mut parts = Vec::new();
+        while rivals.peek().is_some() {
+            parts.push(Field { rivals: rivals.by_ref().take(n.max(1)).collect(), time, step_us: vec![0; TIMED_US + 1] });
+        }
+        parts
+    }
+
+    /// One physics step of `dt` for every robot: its controls from its
+    /// last state, the step, its lap timer.
+    pub fn step(&mut self, track: &Track, dt: f64) {
+        if self.rivals.is_empty() {
+            return;
+        }
+        apex_core::profile_scope!("field step");
+        let start = Instant::now();
+        self.time += dt;
+        for r in &mut self.rivals {
+            r.controls = r.pilot.controls(track, &mut r.car, &r.out, dt);
+            r.out = r.car.step(&r.controls, dt);
+            r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
+        }
+        let us = start.elapsed().as_micros().min(TIMED_US as u128) as usize;
+        self.step_us[us] += 1;
+    }
+
+    /// The field's wall time per physics step: "11 robots: 230 us per step
+    /// at p50 (21 us a car), p99 260 us, max 410 us". None before a step.
+    pub fn timing(&self) -> Option<String> {
+        let steps: u64 = self.step_us.iter().sum();
+        if steps == 0 || self.rivals.is_empty() {
+            return None;
+        }
+        // The microsecond bucket holding quantile p.
+        let q = |p: f64| {
+            let want = (p * steps as f64).ceil().max(1.0) as u64;
+            let mut seen = 0;
+            self.step_us.iter().position(|&c| {
+                seen += c;
+                seen >= want
+            })
+        };
+        let at = |p: f64| q(p).map_or("?".into(), |us| if us >= TIMED_US { format!(">={TIMED_US}") } else { us.to_string() });
+        let p50 = q(0.5).unwrap_or(0) as f64;
+        Some(format!(
+            "{} robots: {} us per step at p50 ({:.1} us a car), p99 {} us, max {} us over {steps} steps",
+            self.rivals.len(),
+            at(0.5),
+            p50 / self.rivals.len() as f64,
+            at(0.99),
+            at(1.0),
+        ))
+    }
+
+    /// The robots as the renderer draws them, into `out` (cleared first).
+    pub fn snapshots(&mut self, out: &mut Vec<Snapshot>) {
+        out.clear();
+        for r in &mut self.rivals {
+            r.snapshot = Snapshot::of(&r.car, &r.out, &r.controls, self.time, &r.snapshot);
+            out.push(r.snapshot);
+        }
+    }
+}
+
+/// A [`Field`] stepped on its own thread ("field", normal priority), up
+/// to the step count the physics thread hands it ([`Self::advance_to`]).
+/// It publishes the cars' snapshots each time it has caught up. The physics
+/// thread never waits for it.
+#[derive(Debug)]
+pub struct FieldThread {
+    sync: Arc<FieldSync>,
+    handle: Option<JoinHandle<Field>>,
+}
+
+#[derive(Debug, Default)]
+struct FieldSync {
+    /// Steps the car in focus has done.
+    target: AtomicU64,
+    stop: AtomicBool,
+}
+
+impl FieldThread {
+    /// Start stepping `field` on `track` by `dt`; `publish` gets the
+    /// snapshots whenever the field has caught up.
+    pub fn start(mut field: Field, track: Arc<Track>, dt: f64, publish: impl Fn(&[Snapshot]) + Send + 'static) -> std::io::Result<Self> {
+        let robots = field.len();
+        let sync = Arc::new(FieldSync::default());
+        let s = Arc::clone(&sync);
+        let handle = thread::Builder::new().name(format!("field ({robots} robots)")).spawn(move || {
+            apex_core::profile::thread_name("field");
+            let mut done = 0u64;
+            let mut shots = Vec::with_capacity(field.len());
+            loop {
+                let target = s.target.load(Ordering::Acquire);
+                if done < target {
+                    while done < target {
+                        field.step(&track, dt);
+                        done += 1;
+                    }
+                    field.snapshots(&mut shots);
+                    publish(&shots);
+                    continue;
+                }
+                // Stopped only once caught up with the last target.
+                if s.stop.load(Ordering::Acquire) {
+                    break field;
+                }
+                thread::park_timeout(Duration::from_millis(5));
+            }
+        })?;
+        Ok(Self { sync, handle: Some(handle) })
+    }
+
+    /// The car in focus has done `steps` steps: the field catches up.
+    pub fn advance_to(&self, steps: u64) {
+        self.sync.target.store(steps, Ordering::Release);
+        if let Some(h) = &self.handle {
+            h.thread().unpark();
+        }
+    }
+
+    /// Catch up with the last [`Self::advance_to`], then stop; the field
+    /// (None if its thread panicked).
+    pub fn stop(mut self) -> Option<Field> {
+        self.sync.stop.store(true, Ordering::Release);
+        let h = self.handle.take()?;
+        h.thread().unpark();
+        h.join().ok()
+    }
+}
+
+impl Drop for FieldThread {
+    fn drop(&mut self) {
+        self.sync.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
+/// Where the field steps: on the physics thread (`drive lap`, and the
+/// preview under `--repeatable`, whose frames must not depend on thread
+/// timing) or on threads of its own.
+#[derive(Debug)]
+pub enum Stepper {
+    Inline(Field),
+    Threads(Vec<FieldThread>),
+}
+
+impl Stepper {
+    /// `field` on threads of its own, [`ROBOTS_PER_THREAD`] robots each,
+    /// unless `inline` (or it is empty). `publish(first, cars)`: a
+    /// thread's cars, `first` the index of its first in the field.
+    pub fn new(field: Field, track: Option<&Arc<Track>>, dt: f64, inline: bool, publish: impl Fn(usize, &[Snapshot]) + Clone + Send + 'static) -> std::io::Result<Self> {
+        match track {
+            Some(track) if !inline && !field.is_empty() => {
+                let mut threads = Vec::new();
+                let mut first = 0;
+                for part in field.split(ROBOTS_PER_THREAD) {
+                    let (at, publish) = (first, publish.clone());
+                    first += part.len();
+                    threads.push(FieldThread::start(part, track.clone(), dt, move |s| publish(at, s))?);
+                }
+                Ok(Self::Threads(threads))
+            }
+            _ => Ok(Self::Inline(field)),
+        }
+    }
+
+    /// The car in focus has just done step number `steps`: an inline
+    /// field steps once, a threaded one is told.
+    pub fn stepped(&mut self, track: &Track, steps: u64, dt: f64) {
+        match self {
+            Self::Inline(f) => f.step(track, dt),
+            Self::Threads(t) => t.iter().for_each(|t| t.advance_to(steps)),
+        }
+    }
+
+    /// An inline field's snapshots, into `out` (a threaded field publishes
+    /// its own); false if there is nothing to publish.
+    pub fn snapshots(&mut self, out: &mut Vec<Snapshot>) -> bool {
+        match self {
+            Self::Inline(f) if !f.is_empty() => {
+                f.snapshots(out);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stop stepping; the field's timing (a line per thread), if it ran.
+    pub fn finish(self) -> Option<String> {
+        match self {
+            Self::Inline(f) => f.timing(),
+            Self::Threads(t) => {
+                let lines: Vec<String> = t.into_iter().filter_map(|t| t.stop().and_then(|f| f.timing())).collect();
+                (!lines.is_empty()).then(|| lines.join("; "))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_track::TrackLibrary;
+    use apex_vehicle::CarDefinition;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn data() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    fn track(id: &str) -> Arc<Track> {
+        let lib = TrackLibrary::load(&data()).unwrap();
+        let entry = lib.tracks.iter().find(|t| t.id == id).unwrap();
+        Arc::new(Track::load(&data(), &entry.file).unwrap())
+    }
+
+    #[test]
+    fn a_field_splits_in_order_into_parts_of_at_most_n() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let field = Field::new(&track, 30, 4, || Car::new(def.clone()), &pilot);
+        let numbers: Vec<u32> = field.rivals.iter().map(|r| r.number).collect();
+        let parts = field.split(ROBOTS_PER_THREAD);
+        assert_eq!(parts.iter().map(Field::len).collect::<Vec<_>>(), vec![12, 12, 5]);
+        assert_eq!(parts.iter().flat_map(|p| p.rivals.iter().map(|r| r.number)).collect::<Vec<_>>(), numbers);
+    }
+
+    #[test]
+    fn focus_slots() {
+        assert_eq!(Focus::Pole.slot(12), 0);
+        assert_eq!(Focus::Middle.slot(12), 6);
+        assert_eq!(Focus::Back.slot(12), 11);
+        assert_eq!(Focus::Back.slot(1), 0);
+    }
+
+    /// Eleven robots from the grid round Apex Park for 20 s: each on its
+    /// own slot to start with, all of them away and lapping (no car
+    /// stopped or off the track), every one moving on its own.
+    #[test]
+    fn a_field_of_robots_drives_off_the_grid() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let mut field = Field::new(&track, 12, 0, new_car, &pilot);
+        assert_eq!(field.len(), 11);
+        assert!(field.rivals.iter().all(|r| r.slot != 0));
+        let starts: Vec<_> = field.rivals.iter().map(|r| r.car.position).collect();
+        for (i, a) in starts.iter().enumerate() {
+            for b in &starts[..i] {
+                assert!((*a - *b).length() > 4.0, "two robots on one slot");
+            }
+        }
+        let dt = 1e-3;
+        for _ in 0..20_000 {
+            field.step(&track, dt);
+        }
+        assert!((field.time - 20.0).abs() < 1e-6);
+        let mut shots = Vec::new();
+        field.snapshots(&mut shots);
+        assert_eq!(shots.len(), 11);
+        for (r, s) in field.rivals.iter().zip(&shots) {
+            let speed = r.car.body_velocity().x;
+            let loc = track.locate(r.car.position, None);
+            assert!(speed > 10.0, "car {} at {speed:.1} m/s after 20 s", r.number);
+            assert!(loc.offset.abs() < track.stations()[loc.index].half_width + 0.5, "car {} off the track", r.number);
+            assert!(r.timer.in_progress().is_some(), "car {} has not crossed the line", r.number);
+            assert_eq!(s.position, r.car.position);
+        }
+    }
+
+    /// Stepped on its own thread, told the steps in uneven bursts, the
+    /// field ends exactly where it does stepped inline.
+    #[test]
+    fn a_field_on_its_own_thread_ends_where_an_inline_one_does() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let dt = 1e-3;
+        let steps = 3000u64;
+        let mut inline = Field::new(&track, 4, 1, new_car, &pilot);
+        for _ in 0..steps {
+            inline.step(&track, dt);
+        }
+        let published = Arc::new(AtomicU64::new(0));
+        let p = Arc::clone(&published);
+        let threaded = FieldThread::start(Field::new(&track, 4, 1, new_car, &pilot), track.clone(), dt, move |s| {
+            p.fetch_add(s.len() as u64, Ordering::Relaxed);
+        })
+        .unwrap();
+        let mut k = 0;
+        while k < steps {
+            k = (k + 1 + k % 7).min(steps);
+            threaded.advance_to(k);
+        }
+        let field = threaded.stop().expect("field thread");
+        assert!((field.time - steps as f64 * dt).abs() < 1e-9, "stopped at {} s", field.time);
+        assert!(published.load(Ordering::Relaxed) >= 3);
+        for (a, b) in inline.rivals.iter().zip(&field.rivals) {
+            assert_eq!(a.car.state_digest(), b.car.state_digest(), "car {}", a.number);
+        }
+    }
+}

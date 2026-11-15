@@ -613,7 +613,7 @@ mod tests {
             let mut most = 0;
             for k in 0..480 {
                 s = car_at(&track, f64::from(k) / 240.0);
-                crate::field::place(&track, &s, n, &mut hint, &mut field);
+                crate::field::pack::place(&track, &s, n, &mut hint, &mut field);
                 let fwd = s.orientation.rotate(Vec3::X);
                 fx.update(Some(&track), 1.0, std::iter::once(&s).chain(&field), s.position + Vec3::Z * 0.5, fwd);
                 most = most.max(fx.particles().len());

@@ -269,7 +269,10 @@ impl Autopilot {
         let target = interp(&plan.profile.speed, ahead);
         let a_ff = interp(&plan.profile.accel, ahead);
         let err = target - speed;
-        let (mut throttle, mut brake) = if a_ff < -0.5 || err < -1.0 {
+        // A braking zone brakes, unless the car is far below the speed it
+        // plans there: standing on a grid slot inside one, it must drive.
+        let braking = (a_ff < -0.5 && err < SLOW_IN_BRAKING) || err < -1.0;
+        let (mut throttle, mut brake) = if braking {
             let ff = (-a_ff).max(0.0) / plan.brake_full;
             (0.0, (ff + 0.15 * (-err)).clamp(0.0, 1.0))
         } else {
@@ -313,6 +316,9 @@ const LEAD: f64 = 0.12;
 const HAND: f64 = 0.03;
 /// Racing mode: pedals look this far ahead on the profile [s].
 const PEDAL_LEAD: f64 = 0.15;
+/// Racing mode: in a braking zone, a car this much slower than the profile
+/// [m/s] accelerates instead (off the grid, after a spin).
+const SLOW_IN_BRAKING: f64 = 5.0;
 
 /// Starter when stalled; shifts by rpm.
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64) {

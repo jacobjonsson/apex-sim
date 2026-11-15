@@ -11,11 +11,12 @@
 //! car's final [`Car::state_digest`], so playback can prove it ended where
 //! the recording did.
 //!
-//! # File format (version 2, little-endian)
+//! # File format (version 3, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
-//! version      u16      2 (1 is read too: it has no track id or digest)
+//! version      u16      3 (1 and 2 are read too: 1 has no track id or
+//!                       digest, neither has the grid slot)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
@@ -26,6 +27,9 @@
 //! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start
 //! source       str      who drove ("driver", "robot", ...), informational
 //! start digest u64      Car::state_digest of the car as set up, before step 1
+//! grid slot    u8 + u32 1 and the car's slot on a multi-car grid
+//!                       (Track::grid_slot), or 0 and 0: the track's start
+//!                       position (v3 only)
 //! body         ops until the end op (or the end of the file, if cut short)
 //! ```
 //!
@@ -65,7 +69,7 @@ use apex_vehicle::{Car, Controls};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
@@ -112,6 +116,9 @@ pub struct Header {
     /// The car's state digest before the first step: playback with changed
     /// car or tire data (or a different start) shows up here.
     pub start_digest: u64,
+    /// The car's slot on a multi-car grid (`Track::grid_slot`); None: the
+    /// track's start position (one car, and every file before version 3).
+    pub grid_slot: Option<u32>,
 }
 
 /// Something the car was told between steps.
@@ -222,6 +229,8 @@ impl TapeWriter {
         h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2);
         put_str(&mut h, &header.source);
         h.extend_from_slice(&header.start_digest.to_le_bytes());
+        h.push(u8::from(header.grid_slot.is_some()));
+        h.extend_from_slice(&header.grid_slot.unwrap_or(0).to_le_bytes());
         w.put(&h);
         w
     }
@@ -366,6 +375,9 @@ impl Cursor<'_> {
     }
     fn u16(&mut self) -> Result<u16, Bad> {
         self.take(2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32(&mut self) -> Result<u32, Bad> {
+        self.take(4).map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")))
     }
     fn u64(&mut self) -> Result<u64, Bad> {
         self.take(8).map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes")))
@@ -514,6 +526,14 @@ impl Tape {
         let flags = c.u8()?;
         let source = c.str()?;
         let start_digest = c.u64()?;
+        let grid_slot = match version {
+            1 | 2 => None,
+            _ => {
+                let flag = c.u8()?;
+                let slot = c.u32()?;
+                (flag != 0).then_some(slot)
+            }
+        };
         Ok(Header {
             dt,
             car,
@@ -528,6 +548,7 @@ impl Tape {
             auto_start: flags & 4 != 0,
             source,
             start_digest,
+            grid_slot,
         })
     }
 
@@ -622,6 +643,7 @@ mod tests {
             auto_start: true,
             source: "robot".into(),
             start_digest: 0,
+            grid_slot: Some(5),
         }
     }
 
@@ -828,17 +850,29 @@ mod tests {
         assert_eq!(bits(&got), bits(&expected));
     }
 
-    /// The header round-trips the track id and digest; a version 1 file
-    /// (no id, no digest) still reads, with neither.
+    /// The header round-trips the track id and digest and the grid slot;
+    /// a version 2 file (no grid slot) and a version 1 file (no id, no
+    /// digest either) still read, without them.
     #[test]
     fn track_id_and_digest_round_trip_and_version_1_still_reads() {
         let h = header();
+        let header_len = TapeWriter::new(&h).blocks[0].len();
         let mut w = TapeWriter::new(&h);
         w.step(&Controls { throttle: 0.5, ..Default::default() });
-        let v2 = w.finish(&Car::new(setup_def()));
-        let tape = Tape::parse(v2.clone()).unwrap();
+        let v3 = w.finish(&Car::new(setup_def()));
+        let tape = Tape::parse(v3.clone()).unwrap();
         assert_eq!(tape.header, h);
         assert_eq!((tape.header.track_id.as_deref(), tape.header.track_digest), (Some("apex_park"), Some(0x0123_4567_89ab_cdef)));
+        assert_eq!(tape.header.grid_slot, Some(5));
+
+        // Version 2: the same file without the grid slot (its flag and u32
+        // close the header).
+        let mut v2 = v3[..header_len - 5].to_vec();
+        v2.extend_from_slice(&v3[header_len..]);
+        v2[8] = 2;
+        let two = Tape::parse(v2.clone()).expect("version 2 reads");
+        assert_eq!(two.header, Header { grid_slot: None, ..h.clone() });
+        assert_eq!((two.steps(), two.end), (tape.steps(), tape.end));
 
         // Version 1: the same file without the id and digest fields.
         let at = 8 + 2 + 8 + (2 + h.car.len()) + (2 + h.track.as_ref().unwrap().len());
@@ -846,7 +880,7 @@ mod tests {
         v1.extend_from_slice(&v2[at + 2 + "apex_park".len() + 1 + 8..]);
         v1[8] = 1;
         let old = Tape::parse(v1).expect("version 1 reads");
-        assert_eq!(old.header, Header { track_id: None, track_digest: None, ..h });
+        assert_eq!(old.header, Header { track_id: None, track_digest: None, grid_slot: None, ..h });
         assert_eq!((old.steps(), old.end), (tape.steps(), tape.end));
     }
 
@@ -880,9 +914,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v3 = full.clone();
-        v3[8] = 3;
-        assert!(Tape::parse(v3).unwrap_err().contains("version 3"));
+        let mut v4 = full.clone();
+        v4[8] = 4;
+        assert!(Tape::parse(v4).unwrap_err().contains("version 4"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");

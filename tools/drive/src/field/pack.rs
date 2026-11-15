@@ -1,12 +1,9 @@
-//! A field of cars round the robot, for checking the renderer with a full
-//! grid (`--field N`, and `drive bench`): until other cars race
-//! (APE-25), each of the others is the robot's own car moved along the
-//! track to a place in a two-abreast pack, rows ahead and behind it. Each
-//! keeps the robot's attitude to the track (pitch, roll, ride height,
-//! wheels), so it sits on the surface and leans into the bends as the
-//! robot does, and its wheels' contacts and speeds go with it (what they
-//! throw in the wet, `effects.rs`). Rendering only: they are not simulated
-//! and nothing collides.
+//! A pack of copies of one car round it, for tests of what a full field
+//! looks like (`effects.rs`): each of the others is the car moved along the
+//! track to a place in a two-abreast pack, rows ahead and behind it,
+//! keeping its attitude to the track (pitch, roll, ride height, wheels).
+//! Drawing only: since APE-24 the preview's field is simulated
+//! (`field::Field`).
 
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Quat, Vec3};
