@@ -66,6 +66,10 @@
 //! waits for a gap and rejoins from where it stands. Its marshal
 //! (`field::marshal`) steps in only if it gives up.
 //!
+//! And it learns its speeds lap to lap (APE-233, [`crate::learn`]): a
+//! factor on the profile per 50 m, up where it fell behind the plan or
+//! had grip and room to spare, down where it got into trouble.
+//!
 //! Each robot in a field is its own driver (APE-34, [`Driver`]): its pace
 //! (a share of the field's), its consistency (how much its speed wanders
 //! from its plan, sector by sector and lap by lap), its aggression (the
@@ -73,6 +77,7 @@
 //! too fast). All of it comes from its race number, so a replay drives it
 //! the same way.
 
+use crate::learn::{Learning, Sight};
 use crate::replay::CarInputs;
 use apex_core::math::Vec3;
 use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, SpeedProfile, Track};
@@ -770,11 +775,13 @@ pub struct Autopilot {
     /// the throttle it gave last step.
     stuck: f64,
     last_throttle: f64,
+    /// Its speed factors along the lap, learned lap to lap (APE-233).
+    pub learning: Learning,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None, recovery: None, stuck: 0.0, last_throttle: 0.0 }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None, recovery: None, stuck: 0.0, last_throttle: 0.0, learning: Learning::default() }
     }
 
     /// Default pace of the racing-line robot [g], for a car whose file
@@ -910,6 +917,9 @@ impl Autopilot {
         let (limit, decel) = self.traffic(plan, track, loc, speed, traffic, me, dt);
         if self.last_s.is_some_and(|l| loc.s < l - 0.5 * track.length()) {
             self.lap += 1;
+            // Learn from the lap just done (APE-233), unless it was the
+            // first from rest.
+            self.learning.end_lap(self.travelled > LEARN_AFTER * track.length());
         }
         self.last_s = Some(loc.s);
         if let Some(c) = self.recover(plan, track, inputs, last, loc, traffic, me, dt) {
@@ -938,6 +948,7 @@ impl Autopilot {
         // standing error (understeer the feedforward misses, banking);
         // clamped, and only while moving.
         self.integral = (self.integral + e * speed * dt / INTEGRAL_DISTANCE).clamp(-1.5, 1.5);
+        let e_line = e;
         let e = e + self.integral;
         // Yaw-rate damping: a car rotating faster than the line asks for
         // (oversteer) gets less lock, or opposite lock, at once, before the
@@ -957,7 +968,10 @@ impl Autopilot {
         let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5) * self.cruise.unwrap_or(1.0) * yellow;
         // Making room, it lifts.
         let lift = if self.room.is_some() { ROOM_LIFT } else { 1.0 };
-        let target = (v_plan * factor * lift).min(limit);
+        // What it has learned of the stretch ahead (APE-233).
+        let learned = self.learning.factor_at(ahead * ds);
+        let unlimited = v_plan * factor * learned * lift;
+        let target = unlimited.min(limit);
         let a_ff = a_plan.min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
@@ -1025,6 +1039,21 @@ impl Autopilot {
         // takes load off it; lifting puts load back and slows the car into
         // what grip there is. All of it off by `PUSH_LIFT` past the peak.
         let peak = plan.feel.front_peak_slip;
+        // What it saw here, to learn from at the end of the lap (APE-233):
+        // nothing to learn where traffic, a flag, the grid or the
+        // cool-down changed its driving.
+        let half_car = 0.5 * p.geometry.track_front.max(p.geometry.track_rear);
+        let sight = Sight {
+            front: front / peak,
+            rear_out: rear - front,
+            lock: -lock,
+            error: e_line.abs(),
+            edge: track.stations()[loc.index].half_width - loc.offset.abs() - half_car,
+            planned: interp(&plan.profile.speed, u),
+            speed,
+            disturbed: limit < unlimited || self.shift.abs() > 0.05 || self.room.is_some() || self.defence.is_some() || self.flag != Flag::None || self.cruise.is_some() || self.hold || speed < 5.0,
+        };
+        self.learning.see(loc.s, track.length(), sight);
         if front > peak && speed > 5.0 {
             throttle *= (1.0 - (front / peak - 1.0) / PUSH_LIFT).max(0.0);
         }
@@ -1415,6 +1444,9 @@ impl Autopilot {
     }
 }
 
+/// It learns from a lap once it has driven this many laps' length (not
+/// from the first lap from rest).
+const LEARN_AFTER: f64 = 1.5;
 /// Racing mode: the planned line keeps the outer tires' centres this far
 /// inside the track edge [m]; tracking error (up to ~0.6 m) eats into it.
 const RACING_MARGIN: f64 = 0.45;

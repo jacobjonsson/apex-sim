@@ -96,7 +96,8 @@ when the track has changed since.
 it loads, its asphalt never meets another part of the lap, its centreline
 is asphalt all the way round (`every_library_track_is_sound` in
 `crates/track`), and the robot drives `drive lap 3`'s three laps on it, all
-valid, with the flying laps inside the entry's `robot_lap` window
+valid, with lap 2 inside the entry's `robot_lap` window and lap 3 no
+slower (the robot learns its speeds lap to lap)
 ([fastest, slowest] s; `every_library_track_has_a_valid_robot_lap` in
 `tools/drive`, a few seconds per track). A new track needs a `robot_lap`
 window: run `drive lap 3 --track ID` and put about +-0.5 s around lap 2.

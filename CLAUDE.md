@@ -56,8 +56,9 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,
-    centreline on asphalt, 3 valid robot laps with the flying laps inside
-    its `robot_lap` window); a new track needs a `robot_lap` entry
+    centreline on asphalt, 3 valid robot laps with lap 2 inside its
+    `robot_lap` window and lap 3 no slower, as the robot learns); a new
+    track needs a `robot_lap` entry
   - `cargo run --release -p apex-drive -- textures`: lists the
     photo-scanned texture sets (`data/textures/manifest.toml`) and
     whether they are in `data/raw/textures`; `textures standin` writes
