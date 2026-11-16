@@ -380,6 +380,8 @@ mod replay;
 mod arms;
 #[cfg(windows)]
 mod car_model;
+#[cfg(windows)]
+mod visual;
 mod livery;
 mod skin;
 mod walls;
@@ -1028,8 +1030,7 @@ mod app {
                 ShotView::Scenery(_) => None,
                 ShotView::Mirror(zoom) => {
                     let eye = shape.cockpit_camera(s, fov, head).position;
-                    let (face, ..) = crate::car_model::mirror_frame(1.0);
-                    let look = s.pose().transform_point(face - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
+                    let look = s.pose().transform_point(shape.mirror() - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
                     let heading = look.y.atan2(look.x);
                     let pitch = -look.z.atan2(look.x.hypot(look.y));
                     let orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading) * apex_core::math::Quat::from_axis_angle(Vec3::Y, pitch);
@@ -5028,12 +5029,13 @@ tools/drive/src/main.rs for all of them.";
         } else {
             None
         };
-        let shape = CarShape::new(&venue.def);
         let car_started = Instant::now();
         let model = CarModel::new(&venue.def);
         let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
         // Every car's race number in the field (APE-25).
         let mut car = CarMeshes::new(&mut renderer, model, venue.field as u32)?;
+        // Seen from the eye the car is drawn with (a model's own, APE-192).
+        let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
         // Rain lights on in the wet.
         car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
         let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), Some(car.cockpit_layers()))?;
@@ -5255,7 +5257,9 @@ tools/drive/src/main.rs for all of them.";
             let car_from = meshes.len();
             car.instances(&snap, shutter, &mut meshes);
             let mirrors = car.mirrors(&snap);
-            cockpit.instances(&snap, &mut meshes);
+            if car.draws_cockpit() {
+                cockpit.instances(&snap, &mut meshes);
+            }
             let (w, h) = renderer.size();
             overlay.clear();
             if display.hud {
@@ -5303,7 +5307,9 @@ tools/drive/src/main.rs for all of them.";
                 meshes.truncate(car_from);
                 let posed = Snapshot { steering_wheel_angle: angle, ..snap };
                 car.instances(&posed, shutter, &mut meshes);
-                cockpit.instances(&posed, &mut meshes);
+                if car.draws_cockpit() {
+                    cockpit.instances(&posed, &mut meshes);
+                }
             }
             // The other cars, each at the level of detail its distance from
             // this frame's camera calls for (the view's pixels per radian:
