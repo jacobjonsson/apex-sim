@@ -1059,13 +1059,15 @@ impl Car {
             return [FL, FR].map(|i| {
                 let c = &self.corners[i];
                 let pose = c.kinematics.pose_with_rack(c.travel, x);
-                (pose.steer - c.kinematics.pose(c.travel).steer, pose.steer_per_rack * rack.per_rad)
+                (pose.steer - c.kinematics.pose(c.travel).steer, pose.steer_per_rack * rack.rate(steering_wheel_angle))
             });
         }
         let p = &self.def.params;
         let s = &p.steering;
         let lock = s.max_wheel_angle_deg.to_radians();
-        let d = (steering_wheel_angle / s.ratio).clamp(-lock, lock);
+        let d = s.road_wheel(steering_wheel_angle).clamp(-lock, lock);
+        // A progressive rack's pitch (APE-274), held at the lock.
+        let pitch = s.pitch(steering_wheel_angle.clamp(-s.lock(), s.lock()));
         // Turn radius of the front-axle centre r = L / tan(d); the wheels
         // aim at a centre `half` nearer (inner, left for d > 0) or farther,
         // for the chosen fraction of ideal Ackermann:
@@ -1076,7 +1078,7 @@ impl Car {
         [half, -half].map(|h| {
             let den = l - h * t;
             let u = l * t / den;
-            let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio;
+            let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio * pitch;
             (u.atan(), rate)
         })
     }
@@ -1226,7 +1228,7 @@ impl Car {
         let body_up = rot.column(2);
         // Through a rack the linkage gives the whole steer (the rack's and
         // the bump steer together) and its gear at each corner's travel.
-        let rack = self.rack.map(|r| (r.position(controls.steering_wheel_angle), r.per_rad));
+        let rack = self.rack.as_ref().map(|r| (r.position(controls.steering_wheel_angle), r.rate(controls.steering_wheel_angle)));
         let front_steer = if rack.is_some() { [(0.0, 0.0); 2] } else { self.front_steer(controls.steering_wheel_angle) };
         let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
         let pedal = controls.brake.clamp(0.0, 1.0);
@@ -1539,12 +1541,21 @@ impl Car {
         // own; the yield follows with the compliance's lag, which keeps it
         // stable at rest against the tire's sticky bristles as it does
         // there. Massless: the column still feels the moments' work.
-        if let (Some((shared, rod)), Some(r)) = (self.steer_compliance, self.rack) {
-            let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
+        if let (Some((mut shared, rod)), Some(r)) = (self.steer_compliance, &self.rack) {
+            // The rack's travel per radian of rim at this angle (APE-274):
+            // the column's compliance referred to the rack goes with its
+            // square.
+            let per_rad = r.rate(controls.steering_wheel_angle);
+            let mut column = self.column_compliance;
+            if r.progressive.is_some() {
+                let k = p.steering.stiffness.expect("a compliance");
+                (shared, column) = (k.compliance(per_rad).0, k.column_compliance(per_rad));
+            }
+            let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / per_rad);
             let a = dt / (COMPLIANCE_LAG + dt);
             // The assist pushes the rack below the column (APE-265): the
             // column twists under the driver's share only.
-            let assisted = self.column_compliance * out.assist_torque / r.per_rad;
+            let assisted = column * out.assist_torque / per_rad;
             for (k, i) in [FL, FR].into_iter().enumerate() {
                 let target = shared * (force[0] + force[1]) - assisted + rod * force[k];
                 let y = &mut self.corners[i].rack_yield;
@@ -2382,7 +2393,7 @@ mod tests {
         ] {
             car.set_surface(ice());
             let s = &car.definition().params.steering;
-            let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+            let lock = s.lock();
             let mut out = CarOutput::default();
             for _ in 0..3000 {
                 out = car.step(&Controls::default(), 1e-3);
@@ -2435,7 +2446,7 @@ mod tests {
     /// its brake [s].
     fn lock_to_lock(car: &mut Car, brake: f64, cycles: usize) -> (Vec<f64>, Vec3, [f64; 4]) {
         let s = &car.definition().params.steering;
-        let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+        let lock = s.lock();
         let held = Controls { brake, ..Default::default() };
         for _ in 0..2000 {
             car.step(&held, 1e-3);
@@ -2979,7 +2990,7 @@ mod tests {
         let mut soft = new_car();
         let k = soft.definition().params.steering.stiffness.expect("the FF1600 gives one");
         let (or, os) = (run(&mut rigid), run(&mut soft));
-        let r = *soft.rack().unwrap();
+        let r = soft.rack().unwrap().clone();
         let (shared, rod) = k.compliance(r.per_rad);
         let force = [FL, FR].map(|i| os.corners[i].kingpin_moment * os.corners[i].kingpin_gear / r.per_rad);
         for (j, i) in [FL, FR].into_iter().enumerate() {
@@ -3013,7 +3024,7 @@ mod tests {
             out = car.step(&Controls { brake: 0.6, ..Controls::default() }, 1e-3);
         }
         let k = car.definition().params.steering.stiffness.unwrap();
-        let r = *car.rack().unwrap();
+        let r = car.rack().unwrap().clone();
         let (shared, rod) = k.compliance(r.per_rad);
         let [l, rr] = [FL, FR].map(|i| out.corners[i].rack_yield);
         let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
@@ -3329,6 +3340,64 @@ mod tests {
         assert_eq!(car.front_steer(lock + 0.5)[1].1, car.front_steer(lock)[1].1);
     }
 
+    /// A progressive rack (APE-274) on the FF1600, quickening from 8:1 on
+    /// centre to 6:1 at 120 deg of rim.
+    fn progressive_ff1600(p: &mut crate::CarParams) {
+        p.steering.progressive = Some(crate::steering::ProgressiveRack { steering_wheel_deg: vec![0.0, 20.0, 120.0], ratio: vec![8.0, 8.0, 6.0] });
+    }
+
+    /// A progressive rack, through the rack and by `ratio` (APE-274): the
+    /// same on centre, the loader's checks still hold (the on-centre ratio,
+    /// and the Ackermann at the same rack travel to the stops, so at the
+    /// same road-wheel lock), the lock comes sooner at the rim with the
+    /// gear quicker there by the pitch, and each wheel's gear is its
+    /// angle's derivative everywhere.
+    #[test]
+    fn progressive_rack_quickens_towards_the_lock() {
+        for through_rack in [true, false] {
+            let without = |p: &mut crate::CarParams| {
+                if !through_rack {
+                    p.steering.rack_travel_per_rev = None;
+                    p.steering.stiffness = None;
+                }
+            };
+            let plain = car_with(without);
+            let car = car_with(|p| {
+                without(p);
+                progressive_ff1600(p);
+            });
+            assert_eq!(car.rack().is_some(), through_rack);
+            let (def, s) = (car.definition(), &car.definition().params.steering);
+            def.check_rack().expect("the rack gives the file's ratio and Ackermann");
+            if through_rack {
+                let ((r, a), (r0, a0)) = (def.rack_values().unwrap(), plain.definition().rack_values().unwrap());
+                assert!((r - r0).abs() < 1e-12 && (a - a0).abs() < 1e-9, "{r} {a} vs {r0} {a0}");
+                assert_eq!(car.rack().unwrap().lock, s.lock());
+            }
+            let (lock, plain_lock) = (s.lock(), plain.definition().params.steering.lock());
+            // 20 deg at 8:1, 100 at the mean of the pitches (8/7 of the
+            // centre's), the rest at 4/3: 240 deg x 8 / 8 of travel to 25 deg.
+            let expected = 20.0 + 100.0 + (8.0 * 25.0 - 20.0 - 100.0 * 7.0 / 6.0) * 0.75;
+            assert!((lock.to_degrees() - expected).abs() < 1e-9 && plain_lock.to_degrees() == 200.0, "{} {}", lock.to_degrees(), plain_lock.to_degrees());
+            assert_eq!(car.front_steer(0.0), plain.front_steer(0.0));
+            let (at, plain_at) = (car.front_steer(lock), plain.front_steer(plain_lock));
+            for i in 0..2 {
+                assert!((at[i].0 - plain_at[i].0).abs() < 1e-9, "wheel {i}: {} vs {}", at[i].0, plain_at[i].0);
+                assert!((at[i].1 / plain_at[i].1 - 4.0 / 3.0).abs() < 1e-6, "wheel {i}: gear {} vs {}", at[i].1, plain_at[i].1);
+            }
+            for sw in [-2.8, -1.0, -0.2, 0.1, 0.34, 0.36, 0.7, 2.0, 2.5] {
+                let h = 1e-6;
+                let (lo, hi) = (car.front_steer(sw - h), car.front_steer(sw + h));
+                for (i, st) in car.front_steer(sw).iter().enumerate() {
+                    let fd = (hi[i].0 - lo[i].0) / (2.0 * h);
+                    assert!((st.1 - fd).abs() < 1e-6, "rack {through_rack}, sw {sw} wheel {i}: {} vs {fd}", st.1);
+                }
+            }
+            assert_eq!(car.front_steer(lock + 0.5)[0].0, at[0].0);
+            assert_eq!(car.front_steer(lock + 0.5)[1].1, at[1].1);
+        }
+    }
+
     /// The column torque is the virtual work of the two kingpin moments:
     /// sum of M_i d(kingpin angle_i)/d(steering-wheel angle), here with the
     /// gear found by finite differences through Ackermann and the axis tilt.
@@ -3336,6 +3405,13 @@ mod tests {
     fn column_torque_is_the_virtual_work_of_the_kingpin_moments() {
         for assist in [None, Some(crate::steering::tests::test_assist())] {
             let mut car = car_with(|p| p.steering.assist = assist.clone());
+            rack_torque_is_the_virtual_work(&mut car);
+            // Through a progressive rack (APE-274), 0.8 rad past its
+            // straight-ahead zone: the gear at the present angle.
+            let mut car = car_with(|p| {
+                p.steering.assist = assist.clone();
+                progressive_ff1600(p);
+            });
             rack_torque_is_the_virtual_work(&mut car);
         }
     }
@@ -3348,7 +3424,7 @@ mod tests {
         let out = drive(car, 15.0, sw, 3.0, 1e-3);
         let h = 1e-6;
         let mut expected = 0.0;
-        let rack = *car.rack().expect("steered through the rack");
+        let rack = car.rack().expect("steered through the rack").clone();
         for i in [FL, FR] {
             let k = *car.kingpin(i).expect("front kingpin");
             // The steer at the step's travel: the rack's and the bump steer,

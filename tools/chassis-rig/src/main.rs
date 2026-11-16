@@ -495,7 +495,7 @@ fn tire_temperatures(def: &CarDefinition) {
     car.set_tire_temperatures(Ambient::default().air);
     const SPEED: f64 = 20.0;
     car.set_speed(SPEED);
-    let sw = 3.5_f64.to_radians() * def.params.steering.ratio;
+    let sw = def.params.steering.steering_wheel_for(3.5_f64.to_radians());
     println!("  skidpad 20 m/s, 3.5 deg road-wheel steer, tires from 20 degC (outside tires):");
     println!("    {:>5}  {:>6}  {:>7}  {:>17}  {:>11}  {:>7}", "t s", "lat g", "torque", "surface FR/RR C", "grip FR/RR", "FR kPa");
     for ms in 0..=300_000u32 {
@@ -649,7 +649,7 @@ fn step_steer(mut car: Car) -> Recorder {
     const SPEED: f64 = 25.0;
     const STEP_AT: f64 = 1.0;
     let road_deg: f64 = 3.0;
-    let sw = road_deg.to_radians() * car.definition().params.steering.ratio;
+    let sw = car.definition().params.steering.steering_wheel_for(road_deg.to_radians());
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     car.set_speed(SPEED);
     let mut rec = Recorder::new(channels());
@@ -713,7 +713,7 @@ fn ramp_steer(mut car: Car) -> Recorder {
         .iter()
         .zip(&ay)
         .filter(|(_, a)| (0.1..0.4).contains(*a))
-        .map(|(s, a)| (*a, s / p.steering.ratio - kin(*a)))
+        .map(|(s, a)| (*a, p.steering.rack_angle_deg(*s) / p.steering.ratio - kin(*a)))
         .collect();
     let gradient = if pts.len() > 2 {
         let (a0, d0) = pts[0];
@@ -944,6 +944,42 @@ fn compliance_table(axle: &apex_vehicle::params::AxleParams) {
     );
 }
 
+/// A progressive rack (APE-274): the gear against steering-wheel angle,
+/// each wheel's angle and gear at the car's ride height, and the turns from
+/// lock to lock against a constant on-centre gear's.
+fn progressive_gear(car: &Car) {
+    let s = &car.definition().params.steering;
+    if s.progressive.is_none() {
+        return;
+    }
+    let lock = s.lock();
+    let constant = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    println!(
+        "progressive rack: {:.0} deg to the lock, {:.2} turns lock to lock (a constant {:.1}:1 would need {:.0} deg, {:.2} turns)",
+        lock.to_degrees(),
+        lock / std::f64::consts::PI,
+        s.ratio,
+        constant.to_degrees(),
+        constant / std::f64::consts::PI
+    );
+    println!("  wheel deg   gear   mean road deg   left deg  right deg   gear left  gear right");
+    let every = (0..).map(|k| 40.0 * f64::from(k)).take_while(|d| *d < lock.to_degrees() - 10.0);
+    for deg in every.chain([lock.to_degrees()]) {
+        let sw = deg.to_radians();
+        let [(l, gl), (r, gr)] = car.front_steer(sw);
+        println!(
+            "  {:>9.0}   {:>5.2}   {:>13.2}   {:>8.2}  {:>9.2}   {:>9.2}  {:>10.2}",
+            deg,
+            s.ratio / s.pitch(sw),
+            s.road_wheel(sw).to_degrees(),
+            l.to_degrees(),
+            r.to_degrees(),
+            1.0 / gl,
+            1.0 / gr
+        );
+    }
+}
+
 /// The steering gear (APE-223). Through a rack: each front wheel's angle
 /// and gear (steering-wheel angle per road-wheel angle, at that angle)
 /// against the steering-wheel angle at ride height, the Ackermann % the
@@ -952,6 +988,7 @@ fn compliance_table(axle: &apex_vehicle::params::AxleParams) {
 /// lock; otherwise the file's ratio and Ackermann.
 fn steering_gear(def: &CarDefinition, car: &Car) {
     let s = &def.params.steering;
+    progressive_gear(car);
     let Some(rack) = car.rack() else {
         println!("steering: ratio {:.1}, {:.0} % Ackermann, lock {:.0} deg (car file)", s.ratio, 100.0 * s.ackermann, s.max_wheel_angle_deg);
         return;
@@ -1384,7 +1421,7 @@ fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbSta
 fn skidpad(mut car: Car) -> Recorder {
     const SPEED: f64 = 20.0;
     let p = car.definition().params.clone();
-    let sw = 2.0_f64.to_radians() * p.steering.ratio;
+    let sw = p.steering.steering_wheel_for(2.0_f64.to_radians());
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let rest = settled(car.definition());
     car.set_speed(SPEED);

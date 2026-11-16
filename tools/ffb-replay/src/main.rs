@@ -649,7 +649,7 @@ type Sweep = Vec<(f64, ParkingSample)>;
 fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, Car) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
-    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let lock = s.lock();
     let ramp = lock / rate;
     let (settle, pause) = (1.0, 0.5);
     // Sweep angle at time t.
@@ -708,7 +708,7 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let (out_ramp, back, car) = parking_sweep(def, rate, brake);
     let column = def.params.steering.felt_column().torque(rate);
     let s = &def.params.steering;
-    let lock_deg = s.max_wheel_angle_deg * s.ratio;
+    let lock_deg = s.lock().to_degrees();
     println!(
         "parking: at rest, brake pedal {brake}, wheel turned at {rate_deg_s:.0} deg/s to {lock_deg:.0} deg (left) and back; column losses {:.2} N m on top",
         column.abs()
@@ -778,7 +778,7 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
 fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: usize) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
-    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let lock = s.lock();
     let held = Controls { brake, ..Default::default() };
     for _ in 0..(2.0 / DT) as usize {
         car.step(&held, DT);
