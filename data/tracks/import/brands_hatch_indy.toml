@@ -82,3 +82,30 @@ output = "tracks/brands_hatch"
 # Land OpenStreetMap leaves unmapped (APE-160): West Kent's mixed farming
 # on the Downs, about half under crops, in middling fields.
 unmapped = { arable = 0.5, field = 250.0 }
+
+# Run-off (APE-296), passed through to the track file: gravel traps and
+# paved run-off where the real circuit has them, placed by hand from
+# what is published of it (approximate, not surveyed). `from` and `to`
+# are metres along the built lap (Brands Hatch Indy, clockwise; `track-info` lists the
+# corners), `side` in the direction of travel, `depth` beyond the kerb.
+# Paddock Hill Bend (T1, right): the gravel trap on the outside.
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 195.0
+to = 330.0
+depth = 30.0
+# Druids (T5, the right-hand hairpin): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 545.0
+to = 660.0
+depth = 20.0
+# Graham Hill Bend (T7, left): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "right"
+from = 835.0
+to = 935.0
+depth = 20.0

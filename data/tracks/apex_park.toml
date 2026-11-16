@@ -91,3 +91,37 @@ points = [
     [280.0, 3.5, 0.36, 9.0],
     [295.0, 0.8, 0.39, 6.0],
 ]
+
+# Run-off (APE-296): where a car runs out of road, gravel or paved run-off
+# in place of the verge's grass, `depth` m beyond the kerb (it widens from
+# the grass verge's 3 m at 45 degrees from each end). `from` and `to` in
+# metres from the start/finish line, `side` in the direction of travel.
+# Turn 1, the 90-degree left at the end of the straight: a deep gravel trap
+# on the outside.
+[[runoff]]
+surface = "gravel"
+side = "right"
+from = 385.0
+to = 560.0
+depth = 30.0
+# The downhill hairpin into the infield (T7, left): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "right"
+from = 975.0
+to = 1085.0
+depth = 20.0
+# The double right (T10): paved run-off on the outside.
+[[runoff]]
+surface = "asphalt"
+side = "left"
+from = 1250.0
+to = 1400.0
+depth = 15.0
+# The final left onto the straight (T14): paved run-off on the outside.
+[[runoff]]
+surface = "asphalt"
+side = "right"
+from = 1695.0
+to = 1790.0
+depth = 12.0

@@ -192,6 +192,9 @@ fn ground(m: Material) -> Ground {
         Material::Line => Ground::Line,
         Material::Kerb => Ground::Kerb,
         Material::Grass => Ground::Grass,
+        Material::Gravel => Ground::Gravel,
+        // Paved run-off sounds like the track.
+        Material::RunoffAsphalt => Ground::Asphalt,
     }
 }
 

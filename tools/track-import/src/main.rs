@@ -105,6 +105,11 @@ struct Recipe {
     kerb_width: f64,
     verge_width: f64,
     grid_offset: f64,
+    /// Run-off zones (`[[runoff]]`, APE-296), passed through to the track
+    /// file: gravel traps and paved run-off placed by hand along the built
+    /// lap (`from`, `to` in metres from its start/finish line).
+    #[serde(default)]
+    runoff: Vec<apex_track::RunoffDefinition>,
     /// Ground margin around the track [m] and its sample spacing [m].
     margin: f64,
     cell: f64,
@@ -604,6 +609,26 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
         }
         let _ = writeln!(t, "]");
     }
+    t.push_str(&runoff_toml(&recipe.runoff));
+    t
+}
+
+/// The track file's `[[runoff]]` tables for `zones` (nothing for none).
+fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
+    let mut t = String::new();
+    if zones.is_empty() {
+        return t;
+    }
+    let _ = writeln!(t, "\n# Run-off (APE-296): gravel traps and paved run-off from the recipe, placed by hand");
+    let _ = writeln!(t, "# where the real circuit has them (approximate, not surveyed).");
+    for z in zones {
+        let _ = writeln!(t, "[[runoff]]");
+        let _ = writeln!(t, "surface = {:?}", z.surface.name());
+        let _ = writeln!(t, "side = {:?}", z.side.name());
+        let _ = writeln!(t, "from = {:.1}", z.from);
+        let _ = writeln!(t, "to = {:.1}", z.to);
+        let _ = writeln!(t, "depth = {:.1}", z.depth);
+    }
     t
 }
 
@@ -620,5 +645,25 @@ mod tests {
         assert!(r.ways.is_none() && r.start.is_none());
         assert_eq!(r.layout.via, ["McLaren"]);
         assert_eq!(r.layout.pick, lap::Pick::Shortest);
+        assert!(!r.runoff.is_empty(), "Paddock Hill's gravel and the rest");
+    }
+
+    /// The recipe's run-off zones come out in the track file as they went
+    /// in, and the generated track files carry their recipes' zones.
+    #[test]
+    fn runoff_passes_through_to_the_track_file() {
+        #[derive(serde::Deserialize)]
+        struct Zones {
+            runoff: Vec<apex_track::RunoffDefinition>,
+        }
+        for name in ["brands_hatch_indy", "brands_hatch_gp", "monza"] {
+            let r = load_recipe(&format!("../../data/tracks/import/{name}.toml")).unwrap();
+            let text = runoff_toml(&r.runoff);
+            let back: Zones = toml::from_str(&text).unwrap();
+            assert_eq!(back.runoff, r.runoff, "{name}");
+            let file = std::fs::read_to_string(format!("../../data/tracks/{name}.toml")).unwrap().replace("\r\n", "\n");
+            assert!(file.ends_with(&text), "{name}: the track file's run-off is not its recipe's (rebuild it, or copy the recipe's)");
+        }
+        assert_eq!(runoff_toml(&[]), "");
     }
 }

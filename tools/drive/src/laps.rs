@@ -208,6 +208,79 @@ mod tests {
         assert!(outermost > 0.5 && closest < -0.3, "{outermost} {closest}");
     }
 
+    /// The FF1600 rolling into a gravel trap at 25 m/s (clutch in, no
+    /// brakes) loses speed several times faster than on the grass beside
+    /// it, and from a standstill in the trap it still drives out, slowly;
+    /// on paved run-off it rolls as on the track.
+    #[test]
+    fn gravel_trap_stops_a_car_that_can_still_drive_out() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        // A long straight along +x, gravel 25 m deep on its right, paved
+        // run-off 15 m on its left, from 50 m to 450 m.
+        let text = r#"
+            name = "gravel test"
+            width = 12.0
+            terrain = false
+            points = [[0, 0, 0], [250, 0, 0], [500, 0, 0], [600, 150, 0], [500, 300, 0], [0, 300, 0], [-100, 150, 0]]
+            [[runoff]]
+            surface = "gravel"
+            side = "right"
+            from = 50.0
+            to = 450.0
+            depth = 25.0
+            [[runoff]]
+            surface = "asphalt"
+            side = "left"
+            from = 50.0
+            to = 450.0
+            depth = 15.0
+        "#;
+        let track = Arc::new(Track::from_toml_str(text).expect("track"));
+        // The same without the zones: grass verges.
+        let plain = Arc::new(Track::from_toml_str(text.split("[[runoff]]").next().unwrap()).expect("track"));
+        // Speed along the car [m/s] after `seconds` from `v0`, rolling
+        // `offset` from the centreline at s = 150 m along the track, and
+        // what it started on.
+        let run = |track: &Arc<Track>, offset: f64, v0: f64, controls: apex_vehicle::Controls, seconds: f64| {
+            let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+            let mut car = Car::new(def);
+            car.set_surface(track.clone());
+            let st = track.stations()[track.station_index(150.0)];
+            let p = st.centre + st.left * offset;
+            car.place(p.x, p.y, st.tangent.y.atan2(st.tangent.x));
+            let settle = apex_vehicle::Controls { clutch: Some(1.0), ..Default::default() };
+            for _ in 0..500 {
+                car.step(&settle, 1e-3);
+            }
+            car.set_speed(v0);
+            let material = track.material_at(car.position);
+            for _ in 0..(seconds * 1e3) as usize {
+                car.step(&controls, 1e-3);
+            }
+            (car.body_velocity().x, material)
+        };
+        let coast = apex_vehicle::Controls { clutch: Some(1.0), ..Default::default() };
+        let decel = |track: &Arc<Track>, offset: f64| {
+            let (v, m) = run(track, offset, 25.0, coast, 1.0);
+            (25.0 - v, m)
+        };
+        let (gravel, m_gravel) = decel(&track, -16.0);
+        let (paved, m_paved) = decel(&track, 14.0);
+        let (track_decel, _) = decel(&track, 0.0);
+        let (grass, m_grass) = decel(&plain, -8.0);
+        assert_eq!(m_grass, apex_track::Material::Grass);
+        println!("rolling from 25 m/s, speed lost in 1 s: gravel {gravel:.2}, grass {grass:.2}, paved run-off {paved:.2}, track {track_decel:.2} m/s");
+        assert_eq!((m_gravel, m_paved), (apex_track::Material::Gravel, apex_track::Material::RunoffAsphalt));
+        assert!(gravel > 2.5 && gravel > 3.0 * grass, "gravel {gravel:.2} vs grass {grass:.2}");
+        assert!((paved - track_decel).abs() < 0.1, "paved run-off {paved:.2} vs track {track_decel:.2}");
+        // Stopped in the trap, full throttle (the automatic clutch, from
+        // the gear it starts in): out it crawls.
+        let full = apex_vehicle::Controls { throttle: 1.0, ..Default::default() };
+        let (v, _) = run(&track, -16.0, 0.0, full, 4.0);
+        println!("from a standstill in the gravel, 4 s of full throttle in first: {v:.2} m/s");
+        assert!(v > 1.0, "stuck: {v:.2} m/s");
+    }
+
     #[test]
     fn invalid_lap_line_says_why() {
         let lap = Lap {

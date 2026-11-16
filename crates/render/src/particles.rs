@@ -46,12 +46,15 @@ pub enum ParticleKind {
     /// A burning grain of titanium off a plank's skid (APE-236): glowing,
     /// streaking, bouncing off the road.
     Spark,
+    /// Stones thrown out of a gravel trap: small hard bits that fly far
+    /// and drop.
+    Stone,
 }
 
 impl ParticleKind {
-    pub const ALL: [Self; 6] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke, Self::Spark];
+    pub const ALL: [Self; 7] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke, Self::Spark, Self::Stone];
     /// What a wheel throws (`ALL` but sparks).
-    pub const WHEEL: [Self; 5] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke];
+    pub const WHEEL: [Self; 6] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke, Self::Stone];
 
     /// The shaders' number for it (`PARTICLE_*` in shaders.hlsl).
     pub fn id(self) -> u32 {
@@ -62,6 +65,7 @@ impl ParticleKind {
             Self::Grass => 3,
             Self::Smoke => 4,
             Self::Spark => 5,
+            Self::Stone => 6,
         }
     }
 
@@ -83,6 +87,10 @@ impl ParticleKind {
             // of m/s it slows within a few metres. Burning titanium lasts
             // a few tenths of a second [est] before it is out.
             Self::Spark => Behaviour { drag_length: 3.2, gravity: 1.0, life: 0.35, growth: 0.0, opacity: 1.0, dies_on_ground: false },
+            // A stone ~1 cm across (2600 kg/m^3, drag coefficient ~0.45):
+            // terminal velocity ~25 m/s, L = v_t^2 / g ~ 64 m. It flies
+            // ballistically and lands within the second.
+            Self::Stone => Behaviour { drag_length: 64.0, gravity: 1.0, life: 1.2, growth: 0.0, opacity: 1.0, dies_on_ground: false },
         }
     }
 }

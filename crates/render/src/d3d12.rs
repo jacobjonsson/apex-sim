@@ -567,17 +567,26 @@ impl AtmosphereConstants {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SurfaceConstants {
-    /// 1 / tile size per layer [1/m].
-    tiles: [f32; 4],
+    /// 1 / tile size per layer [1/m], four to a vector (the rest 0).
+    tiles: [[f32; 4]; 2],
     /// 1 / macro tile [1/m], ground map present, track map present, the
     /// ground layers' gradient scale.
     detail_params: [f32; 4],
     /// Mean linear albedo and roughness per layer.
-    layer_mean: [[f32; 4]; 4],
+    layer_mean: [[f32; 4]; crate::texture::LAYERS],
     /// 1 / lap length, 1 / map width, map half width.
     track_params: [f32; 4],
     /// Camera xy minus the ground map's origin, 1 / its extent (per frame).
     ground_params: [f32; 4],
+}
+
+/// 1 / each layer's tile [1/m], as `SurfaceConstants::tiles` packs them.
+fn tile_constants(tiles: &[f64; crate::texture::LAYERS]) -> [[f32; 4]; 2] {
+    let mut out = [[0.0; 4]; 2];
+    for (k, t) in tiles.iter().enumerate() {
+        out[k / 4][k % 4] = (1.0 / t) as f32;
+    }
+    out
 }
 
 /// The sun and sky as the shaders see them (fixed while the sky is).
@@ -637,6 +646,7 @@ fn detail_id(detail: Detail) -> f32 {
         Detail::Turned => 13.0,
         Detail::Leaves => 14.0,
         Detail::Textured => 15.0,
+        Detail::Gravel => 16.0,
     }
 }
 
@@ -813,7 +823,7 @@ impl Lit {
         match detail {
             Detail::None | Detail::Mirror | Detail::Carbon | Detail::Brushed | Detail::Turned | Detail::Textured => Lit::Car,
             Detail::Foliage => Lit::Scenery,
-            Detail::Asphalt | Detail::Line | Detail::Kerb => Lit::Track,
+            Detail::Asphalt | Detail::Line | Detail::Kerb | Detail::Gravel => Lit::Track,
             Detail::Terrain => Lit::Terrain,
             Detail::Grass | Detail::Fence | Detail::Spokes | Detail::Glass | Detail::Leaves => Lit::Grass,
         }
@@ -1676,7 +1686,7 @@ impl Renderer {
             let textures = textures_thread.join().map_err(|_| joined("surface textures"))?;
             steps.step("surface textures (wait)");
             let surfaces = SurfaceConstants {
-                tiles: textures.tiles.map(|t| (1.0 / t) as f32),
+                tiles: tile_constants(&textures.tiles),
                 detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, textures.ground_gradient_scale()],
                 layer_mean: textures.means,
                 ..Default::default()
@@ -2218,7 +2228,7 @@ impl Renderer {
         self.wait_idle()?;
         self._surface_textures.clear();
         self.upload_surface_textures(textures)?;
-        self.surfaces.tiles = textures.tiles.map(|t| (1.0 / t) as f32);
+        self.surfaces.tiles = tile_constants(&textures.tiles);
         self.surfaces.layer_mean = textures.means;
         self.surfaces.detail_params[3] = textures.ground_gradient_scale();
         Ok(())
@@ -4102,7 +4112,7 @@ pub(crate) fn card_reach(mesh: &StaticMesh) -> f32 {
 /// terrain's hills, and shaded first it was shaded for nothing (APE-101).
 fn draw_order(detail: Detail) -> u8 {
     match detail {
-        Detail::Asphalt | Detail::Line | Detail::Kerb => 1,
+        Detail::Asphalt | Detail::Line | Detail::Kerb | Detail::Gravel => 1,
         Detail::Terrain => 2,
         Detail::Grass => 3,
         _ => 0,
@@ -4679,7 +4689,7 @@ mod tests {
 
     #[test]
     fn every_kind_is_shaded_by_the_pipeline_it_is_drawn_with() {
-        const ALL: [Detail; 15] = [
+        const ALL: [Detail; 17] = [
             Detail::None,
             Detail::Asphalt,
             Detail::Line,
@@ -4695,6 +4705,8 @@ mod tests {
             Detail::Brushed,
             Detail::Turned,
             Detail::Leaves,
+            Detail::Textured,
+            Detail::Gravel,
         ];
         assert_eq!(ALL.map(|d| detail_id(d) as u32), std::array::from_fn(|k| k as u32), "every kind, once");
         for group in Lit::ALL {

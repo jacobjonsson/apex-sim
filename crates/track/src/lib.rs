@@ -6,10 +6,12 @@
 //! - **Surface geometry:** cross-sections every metre (asphalt with painted
 //!   edge lines, kerbs on the bends, a grass verge that slopes down to the
 //!   surrounding terrain, stopping short where another part of the lap
-//!   passes beside), triangulated and indexed in a uniform grid so a
+//!   passes beside; where the track file sets `[[runoff]]` zones, a gravel
+//!   trap or paved run-off in place of the verge's flat grass),
+//!   triangulated and indexed in a uniform grid so a
 //!   wheel's ground query costs a handful of triangle tests.
 //! - **Materials:** grip and rolling resistance per surface (asphalt, the
-//!   painted lines on it, kerbs, grass), scaled for a wet track by
+//!   painted lines on it, kerbs, grass, gravel, paved run-off), scaled for a wet track by
 //!   `[surface]` in the track file or [`Track::set_wetness`], plus small
 //!   height detail the geometry doesn't carry: kerb ridges and the
 //!   roughness of asphalt and grass (deterministic noise), which is what
@@ -102,6 +104,10 @@ pub struct TrackDefinition {
     /// from its entry on the lap to its exit.
     #[serde(default)]
     pub pit_lane: Option<PitLaneDefinition>,
+    /// Run-off zones (`[[runoff]]`, after `points`): gravel traps and paved
+    /// run-off in place of the verge's flat grass. None: grass all round.
+    #[serde(default)]
+    pub runoff: Vec<RunoffDefinition>,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width] (bank:
     /// positive raises the left edge; width: the asphalt width there,
@@ -143,6 +149,103 @@ pub struct PitLaneDefinition {
     /// there.
     pub points: Vec<Vec<f64>>,
 }
+
+/// A run-off zone (`[[runoff]]` in the track file): along one side (or
+/// both) of the lap from `from` to `to`, the flat verge beyond the kerb is
+/// `surface` rather than grass and reaches `depth` out from the kerb's outer
+/// edge, then slopes to the terrain as the verge does. A zone deeper than
+/// the verge's flat 3 m widens to its depth at 45 degrees from each end.
+/// Zones on one side may not overlap.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunoffDefinition {
+    pub surface: RunoffSurface,
+    pub side: RunoffSide,
+    /// Where it starts and ends along the lap [m from the start/finish
+    /// line], each in [0, lap length); `to` below `from` runs across the line.
+    pub from: f64,
+    pub to: f64,
+    /// How far it reaches beyond the kerb's outer edge [m], 1 .. 200.
+    pub depth: f64,
+}
+
+/// What a run-off zone is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunoffSurface {
+    /// A gravel trap: [`Material::Gravel`].
+    Gravel,
+    /// Paved run-off: [`Material::RunoffAsphalt`].
+    Asphalt,
+}
+
+impl RunoffSurface {
+    /// Its name in a track file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gravel => "gravel",
+            Self::Asphalt => "asphalt",
+        }
+    }
+
+    pub fn material(self) -> Material {
+        match self {
+            Self::Gravel => Material::Gravel,
+            Self::Asphalt => Material::RunoffAsphalt,
+        }
+    }
+}
+
+/// Which side of the lap a run-off zone is on, in the direction of travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunoffSide {
+    Left,
+    Right,
+    Both,
+}
+
+impl RunoffSide {
+    /// Its name in a track file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Both => "both",
+        }
+    }
+
+    /// The cross-section sides it covers (0 right, 1 left).
+    fn sides(self) -> &'static [usize] {
+        match self {
+            Self::Right => &[0],
+            Self::Left => &[1],
+            Self::Both => &[0, 1],
+        }
+    }
+}
+
+/// Run-off at one station and side: its material, how far its flat
+/// reaches beyond the kerb's outer edge there [m] (less towards the
+/// zone's ends), and how far its height has gone from the grass verge's
+/// to its own (0 at the zone's ends, 1 from [`RUNOFF_END_RAMP`] in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Runoff {
+    pub material: Material,
+    pub depth: f64,
+    pub height: f64,
+}
+
+/// Shallowest and deepest run-off zone [m].
+const RUNOFF_DEPTH: [f64; 2] = [1.0, 200.0];
+/// A run-off zone's surface goes from the grass verge's height to its own
+/// (paved run-off 3 cm up to the asphalt's, gravel 3 cm further down) over
+/// this far from each end [m], as a kerb ramps up at its ends: a step
+/// within one cross-section was a load spike in a wheel riding the edge.
+pub const RUNOFF_END_RAMP: f64 = 4.0;
+/// On measured ground, run-off deeper than the grass verge's flat reaches
+/// the ground's height over this much more depth [m].
+const RUNOFF_GROUND_BLEND: f64 = 10.0;
 
 mod defaults {
     pub fn pit_width() -> f64 {
@@ -219,10 +322,15 @@ pub enum Material {
     Line,
     Kerb,
     Grass,
+    /// A gravel trap's loose rounded stones (`[[runoff]]`).
+    Gravel,
+    /// Paved run-off beyond the track edge (`[[runoff]]`): asphalt, but
+    /// outside track limits and without the track's rubber.
+    RunoffAsphalt,
 }
 
 impl Material {
-    pub const ALL: [Self; 4] = [Self::Asphalt, Self::Line, Self::Kerb, Self::Grass];
+    pub const ALL: [Self; 6] = [Self::Asphalt, Self::Line, Self::Kerb, Self::Grass, Self::Gravel, Self::RunoffAsphalt];
 
     /// Dry properties, painted lines at [`DEFAULT_LINE_GRIP`] (a track file
     /// can set its own, and wetness changes all: [`Track::properties`]).
@@ -234,7 +342,26 @@ impl Material {
             Self::Kerb => SurfaceProperties { grip: 0.85, rolling_resistance: 0.0 },
             // Dry grass on soil: low grip, soft (drags).
             Self::Grass => SurfaceProperties { grip: 0.55, rolling_resistance: 0.04 },
+            // Loose rounded stones (5-16 mm) deep enough to sink into
+            // [est]: they roll under the tread (less grip than grass), and
+            // the tire ploughs and sinks, which is what stops a car. Car
+            // tires on loose sand and gravel see rolling-resistance
+            // coefficients of about 0.1-0.3 (Wong, Theory of Ground
+            // Vehicles); a trap is built to be the deep end, 0.25, so a car
+            // rolling in loses ~2.5 m/s^2 before its brakes. A rear-drive
+            // car still drives out, just: ~0.6 of its weight on the driven
+            // wheels x ~1.3 tire mu x 0.45 grip against 0.25 of all of it.
+            Self::Gravel => SurfaceProperties { grip: 0.45, rolling_resistance: 0.25 },
+            // Paved run-off: asphalt nothing has rubbered in, dusty from
+            // the cars that run wide [est].
+            Self::RunoffAsphalt => SurfaceProperties { grip: 0.95, rolling_resistance: 0.0 },
         }
+    }
+
+    /// Whether a sliding tire leaves rubber on it: the hard surfaces
+    /// (asphalt, paint, kerbs, paved run-off), not grass or gravel.
+    pub fn takes_marks(self) -> bool {
+        matches!(self, Self::Asphalt | Self::Line | Self::Kerb | Self::RunoffAsphalt)
     }
 
     /// Fully wet grip as a share of dry grip [est, no data for this tire].
@@ -242,13 +369,15 @@ impl Material {
     /// on a wet but not flooded track; road tires on wet asphalt keep about
     /// 0.6-0.75 of their dry friction. Paint (lines, kerbs) loses more, see
     /// [`LINE_WET_RATIO`] (kerbs 0.85 -> 0.50); wet grass is close to ice
-    /// (0.55 -> 0.30).
+    /// (0.55 -> 0.30). Gravel drains, and its stones roll wet or dry: it
+    /// loses little (0.45 -> 0.40).
     pub fn wet_ratio(self) -> f64 {
         match self {
-            Self::Asphalt => 0.70,
+            Self::Asphalt | Self::RunoffAsphalt => 0.70,
             Self::Line => LINE_WET_RATIO,
             Self::Kerb => 0.50 / 0.85,
             Self::Grass => 0.30 / 0.55,
+            Self::Gravel => 0.40 / 0.45,
         }
     }
 
@@ -256,16 +385,18 @@ impl Material {
     /// track's asphalt roughness.
     fn roughness_scale(self) -> f64 {
         match self {
-            Self::Asphalt | Self::Line => 1.0,
+            Self::Asphalt | Self::Line | Self::RunoffAsphalt => 1.0,
             Self::Kerb => 0.5,
             Self::Grass => 8.0,
+            // Stones a centimetre or so across.
+            Self::Gravel => 5.0,
         }
     }
 }
 
 /// Each material's properties under `conditions`, indexed by `Material as
 /// usize`. Rolling resistance does not change with water.
-fn material_table(conditions: &SurfaceConditions) -> [SurfaceProperties; 4] {
+fn material_table(conditions: &SurfaceConditions) -> [SurfaceProperties; Material::ALL.len()] {
     let blend = wet_blend(conditions.wetness);
     Material::ALL.map(|m| {
         let mut p = m.properties();
@@ -292,6 +423,16 @@ const KERB_EXIT: f64 = 12.0;
 const KERB_MERGE: f64 = 15.0;
 /// Grass sits a little below the asphalt.
 const GRASS_DROP: f64 = 0.03;
+/// A gravel trap's stones lie this far below the asphalt [m]: sunk a
+/// little more than grass, so the bed doesn't wash onto the track.
+const GRAVEL_DROP: f64 = 0.06;
+/// Gravel albedo [linear RGB]: a trap's washed, rounded buff-grey stones.
+const GRAVEL_COLOR: [f32; 3] = [0.25, 0.215, 0.16];
+/// Paved run-off albedo [linear RGB]: the track's asphalt a shade lighter.
+const RUNOFF_ASPHALT_COLOR: [f32; 3] = [0.06, 0.06, 0.064];
+/// The renderer's rubber map reaches this far beyond the widest asphalt's
+/// kerbs [m] ([`Track::track_map_half_width`]).
+const TRACK_MAP_MARGIN: f64 = 0.5;
 /// Width of the painted edge line [m].
 const LINE_WIDTH: f64 = 0.2;
 /// Flat grass beyond the kerb before the verge slopes to the terrain [m].
@@ -548,7 +689,9 @@ pub struct Track {
     sector_starts: [f64; SECTORS],
     /// Properties per material (`Material as usize`) under the current
     /// conditions.
-    materials: [SurfaceProperties; 4],
+    materials: [SurfaceProperties; Material::ALL.len()],
+    /// Run-off per station: [right, left] ([`Track::runoff_at`]).
+    runoff: Vec<[Option<Runoff>; 2]>,
     /// Digest of the data the track was built from: see [`Track::data_digest`].
     data_digest: u64,
     /// The pit lane, if the track has one. Its nodes follow the lap's in
@@ -790,6 +933,11 @@ impl Track {
             }
         }
 
+        // Run-off per station and side, and the flat verge's reach.
+        let runoff = runoff_stations(&def.runoff, &stations, length).map_err(TrackError::Invalid)?;
+        let verge_slope = def.verge_width - VERGE_FLAT;
+        let deepest = def.runoff.iter().map(|z| z.depth).fold(VERGE_FLAT, f64::max);
+
         // Kerb height factor per station, 0 at a kerb's ends rising to 1.
         let ramp = (KERB_END_RAMP / ds).ceil() as isize;
         let kerb_height: Vec<[f64; 2]> = (0..n as isize)
@@ -812,7 +960,7 @@ impl Track {
         // Inner limit: the tightest curvature within the cross-section's
         // reach along the track, on the side the track bends towards.
         let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
-        let outer = widest + def.kerb_width + def.verge_width;
+        let outer = widest + def.kerb_width + deepest + verge_slope;
         let span = (outer / ds).ceil() as isize;
         let mut inner_limit = vec![[f64::INFINITY; 2]; n];
         for i in 0..n as isize {
@@ -844,14 +992,15 @@ impl Track {
         // kerbs. Otherwise one part's verge lies over the other's asphalt,
         // and where it is a little higher the surface lookup (highest
         // surface wins) reads grass on the other part's racing line.
-        let mut neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, widest + def.kerb_width + def.verge_width);
+        let mut neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, outer);
         // Beside the pit lane the verge stops short of it, leaving room for
         // the pit wall.
         let mut pit_clipped = vec![[false; 2]; n];
         for i in 0..n {
             for side in 0..2 {
                 let limit = pit_near[i][side] - PIT_WALL_ROOM;
-                if limit < neighbour_limit[i][side] && limit < stations[i].half_width + def.kerb_width + def.verge_width {
+                let flat = runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
+                if limit < neighbour_limit[i][side] && limit < stations[i].half_width + def.kerb_width + flat + verge_slope {
                     neighbour_limit[i][side] = limit;
                     pit_clipped[i][side] = true;
                 }
@@ -865,11 +1014,24 @@ impl Track {
             let s = if i == n { length } else { st.s };
             let half = st.half_width;
             let kerb_end = half + def.kerb_width;
-            let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + VERGE_FLAT, kerb_end + def.verge_width];
             let banked_left = st.left * st.bank.cos() + Vec3::Z * st.bank.sin();
             let raise = kerb_height[i % n];
             let mut ring = [Vec3::ZERO; RING];
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
+                // The flat verge (grass, or the run-off) and how far below
+                // the asphalt it lies; the kerb strip, where there is no
+                // kerb, is grass or the paved run-off.
+                let zone = runoff[i % n][side];
+                let flat = zone.map_or(VERGE_FLAT, |r| r.depth);
+                let (own_flat, own_strip) = match zone.map(|r| r.material) {
+                    Some(Material::Gravel) => (GRAVEL_DROP, GRASS_DROP),
+                    Some(Material::RunoffAsphalt) => (0.0, 0.0),
+                    _ => (GRASS_DROP, GRASS_DROP),
+                };
+                let height = zone.map_or(0.0, |r| r.height);
+                let flat_drop = GRASS_DROP + (own_flat - GRASS_DROP) * height;
+                let strip_drop = GRASS_DROP + (own_strip - GRASS_DROP) * height;
+                let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + flat, kerb_end + flat + verge_slope];
                 // The verge ends where a neighbouring part's begins, keeping
                 // a short slope to the terrain (at least 0.1 m beyond the
                 // kerb, 0.5 m of it the slope). Beside the pit lane the kerb
@@ -888,8 +1050,25 @@ impl Track {
                     let d = d0.min(inner_limit[i % n][side]);
                     let mut p = st.centre + banked_left * (sign * d);
                     match j {
-                        2 | 3 => p.z += -GRASS_DROP + (KERB_HEIGHT + GRASS_DROP) * raise[side],
-                        4 => p.z -= GRASS_DROP,
+                        2 | 3 => p.z += -strip_drop + (KERB_HEIGHT + strip_drop) * raise[side],
+                        4 => {
+                            // Run-off deeper than the grass verge's flat
+                            // continues level beyond it (a banked plane
+                            // carried tens of metres out would climb or
+                            // fall metres) on blended terrain, which then
+                            // meets it. On measured ground it reaches that
+                            // instead, which a real trap's bed is part of
+                            // (over its first RUNOFF_GROUND_BLEND beyond
+                            // the grass verge's depth, so it starts as the
+                            // verge does).
+                            let banked = d.min(kerb_end + VERGE_FLAT);
+                            p = st.centre + banked_left * (sign * banked) + st.left * (sign * (d - banked));
+                            p.z -= flat_drop;
+                            if let Some(ground) = terrain.as_ref().filter(|_| d > banked) {
+                                let x = ((d - banked) / RUNOFF_GROUND_BLEND).clamp(0.0, 1.0);
+                                p.z += (ground.height(p.x, p.y) - p.z) * x * x * (3.0 - 2.0 * x);
+                            }
+                        }
                         // Outer edge: horizontal (unbanked); its height comes
                         // from the terrain below.
                         5 => p = Vec3::new(st.centre.x + st.left.x * sign * d, st.centre.y + st.left.y * sign * d, 0.0),
@@ -950,7 +1129,7 @@ impl Track {
         };
         for (i, &kerb) in kerbs.iter().enumerate() {
             for j in 0..RING - 1 {
-                let material = strip_material(j, kerb, i == 0);
+                let material = strip_material(j, kerb, runoff[i], i == 0);
                 let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
                 quad((i * RING + j) as u32, RING, material, false, rank, &nodes);
             }
@@ -1000,6 +1179,7 @@ impl Track {
             terrain,
             sector_starts,
             materials,
+            runoff,
             data_digest,
             pit,
             pit_base,
@@ -1077,6 +1257,19 @@ impl Track {
         &self.kerbs
     }
 
+    /// Run-off at station `index` [right, left] (None: the grass verge).
+    pub fn runoff_at(&self, index: usize) -> [Option<Runoff>; 2] {
+        self.runoff[index % self.stations.len()]
+    }
+
+    /// How far the renderer's rubber map (the track map) reaches either
+    /// side of the centreline [m]: past the widest asphalt's kerbs. Its
+    /// border rows hold no rubber.
+    pub fn track_map_half_width(&self) -> f64 {
+        let widest = self.stations.iter().map(|s| s.half_width).fold(0.0, f64::max);
+        widest + self.definition.kerb_width + TRACK_MAP_MARGIN
+    }
+
     /// How far the track mesh reaches from the centreline at station
     /// `index`, horizontally, on each side [right, left] [m]: the outer
     /// edge of the verge, where the terrain begins. Shorter than the
@@ -1099,13 +1292,14 @@ impl Track {
     pub fn verge_meets_neighbour(&self, index: usize) -> [bool; 2] {
         let i = index % self.stations.len();
         let st = &self.stations[i];
-        let full = st.half_width + self.definition.kerb_width + self.definition.verge_width;
+        let flat = |side: usize| self.runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
+        let full = |side: usize| st.half_width + self.definition.kerb_width + flat(side) + self.definition.verge_width - VERGE_FLAT;
         let outer = self.verge_outer(i);
         std::array::from_fn(|side| {
             // The bend's own limit: 0.8 of its radius on the inside.
             let inside = (st.curvature > 0.0) == (side == 1) && st.curvature.abs() > 1e-6;
             let bend = if inside { INNER_LIMIT / st.curvature.abs() } else { f64::INFINITY };
-            outer[side] < full - 0.01 && outer[side] < bend - 0.01 && !self.pit_clipped[i][side]
+            outer[side] < full(side) - 0.01 && outer[side] < bend - 0.01 && !self.pit_clipped[i][side]
         })
     }
 
@@ -1390,10 +1584,14 @@ impl Track {
         let n = self.stations.len();
         let mut vertices = Vec::with_capacity(n * (RING - 1) * 4);
         let mut indices = Vec::with_capacity(n * (RING - 1) * 6);
+        // Paved run-off is drawn as asphalt, which takes the rubber from the
+        // track map at the vertex's track coordinates, and the map wraps
+        // across: its vertices keep to the map's border (no rubber).
+        let map_edge = self.track_map_half_width();
         for i in 0..n {
             let s = self.stations[i].s;
             for j in 0..RING - 1 {
-                let material = strip_material(j, self.kerbs[i], i == 0);
+                let material = strip_material(j, self.kerbs[i], self.runoff[i], i == 0);
                 let k = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j];
                 let q = k.map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
@@ -1404,7 +1602,10 @@ impl Track {
                 vertices.extend((0..4).map(|c| {
                     let station = &self.stations[(i + usize::from(c >= 2)) % n];
                     let d = q[c] - station.centre;
-                    let offset = d.x * station.left.x + d.y * station.left.y;
+                    let mut offset = d.x * station.left.x + d.y * station.left.y;
+                    if material == Material::RunoffAsphalt {
+                        offset = map_edge.copysign(offset);
+                    }
                     // The kerb stripes by the station's s; the wear by the
                     // node's, so neighbouring quads meet in the same colour.
                     let color = if material == Material::Grass { vertex_color(j, material, self.nodes[k[c]].s, c) } else { strip_color(j, material, s) };
@@ -1565,11 +1766,22 @@ impl Surface for Track {
 /// Strip j of a cross-section (between ring nodes j and j+1). `start`: the
 /// first interval, where the start/finish line is painted across the
 /// asphalt.
-fn strip_material(j: usize, kerb: [bool; 2], start: bool) -> Material {
+/// `runoff`: the station's run-off [right, left], whose material takes the
+/// flat verge (strips 1 and 9), and where it is paved and there is no kerb,
+/// the kerb's strip too.
+fn strip_material(j: usize, kerb: [bool; 2], runoff: [Option<Runoff>; 2], start: bool) -> Material {
+    let zone = |side: usize| runoff[side].map(|r| r.material);
+    let kerb_strip = |side: usize| match (kerb[side], zone(side)) {
+        (true, _) => Material::Kerb,
+        (false, Some(Material::RunoffAsphalt)) => Material::RunoffAsphalt,
+        (false, _) => Material::Grass,
+    };
     match j {
-        0 | 1 | 9 | 10 => Material::Grass,
-        2 | 3 => if kerb[0] { Material::Kerb } else { Material::Grass },
-        7 | 8 => if kerb[1] { Material::Kerb } else { Material::Grass },
+        0 | 10 => Material::Grass,
+        1 => zone(0).unwrap_or(Material::Grass),
+        9 => zone(1).unwrap_or(Material::Grass),
+        2 | 3 => kerb_strip(0),
+        7 | 8 => kerb_strip(1),
         // The edge lines.
         4 | 6 => Material::Line,
         _ if start => Material::Line,
@@ -1783,7 +1995,45 @@ fn strip_color(j: usize, material: Material, s: f64) -> [f32; 3] {
         }
         Material::Line => [0.6, 0.6, 0.58],
         Material::Asphalt => [0.045, 0.045, 0.05],
+        Material::Gravel => GRAVEL_COLOR,
+        Material::RunoffAsphalt => RUNOFF_ASPHALT_COLOR,
     }
+}
+
+/// Run-off per station [right, left] from the track file's zones (see
+/// [`RunoffDefinition`]).
+fn runoff_stations(zones: &[RunoffDefinition], stations: &[Station], length: f64) -> Result<Vec<[Option<Runoff>; 2]>, String> {
+    let mut out = vec![[None; 2]; stations.len()];
+    for (k, z) in zones.iter().enumerate() {
+        let [shallowest, deepest] = RUNOFF_DEPTH;
+        if !((0.0..length).contains(&z.from) && (0.0..length).contains(&z.to) && z.from != z.to) {
+            return Err(format!("[[runoff]] {k}: from {} and to {} must differ, each in [0, {length:.0}) m", z.from, z.to));
+        }
+        if !(shallowest..=deepest).contains(&z.depth) {
+            return Err(format!("[[runoff]] {k}: depth {} must be in [{shallowest}, {deepest}] m", z.depth));
+        }
+        let span = (z.to - z.from).rem_euclid(length);
+        for (i, st) in stations.iter().enumerate() {
+            let into = (st.s - z.from).rem_euclid(length);
+            if into > span {
+                continue;
+            }
+            // Deeper than the grass verge's flat: widening at 45 degrees
+            // from its ends, which meet the grass verge at its own depth.
+            let end = into.min(span - into);
+            let depth = if z.depth <= VERGE_FLAT { z.depth } else { z.depth.min(VERGE_FLAT + end) };
+            let x = (end / RUNOFF_END_RAMP).min(1.0);
+            let height = x * x * (3.0 - 2.0 * x);
+            for &side in z.side.sides() {
+                if out[i][side].is_some() {
+                    let name = if side == 0 { "right" } else { "left" };
+                    return Err(format!("[[runoff]] {k}: overlaps another zone on the {name} at s = {:.0} m", st.s));
+                }
+                out[i][side] = Some(Runoff { material: z.surface.material(), depth, height });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Barycentric weights of p in the horizontal projection of (a, b, c), or
@@ -2034,6 +2284,108 @@ mod tests {
         assert_eq!(t.material_at(Vec3::new(5000.0, 5000.0, 0.0)), Material::Grass);
     }
 
+    /// The oval with run-off on the bottom straight (s 40 .. 160 m): a
+    /// gravel trap 20 m deep on the right, paved run-off 10 m deep on the
+    /// left.
+    fn oval_with_runoff() -> Track {
+        let text = format!(
+            "{OVAL}\n[[runoff]]\nsurface = \"gravel\"\nside = \"right\"\nfrom = 40.0\nto = 160.0\ndepth = 20.0\n\
+             [[runoff]]\nsurface = \"asphalt\"\nside = \"left\"\nfrom = 40.0\nto = 160.0\ndepth = 10.0\n"
+        );
+        Track::from_toml_str(&text).unwrap()
+    }
+
+    /// A gravel trap and paved run-off replace the flat grass verge out to
+    /// their depth, widening from the grass verge's 3 m at 45 degrees from
+    /// each end; beyond them the verge slopes to the terrain as before.
+    /// Gravel lies lower than the grass, the paved run-off flush with the
+    /// asphalt (and takes the kerb's strip where there is no kerb). Track
+    /// limits stay at the asphalt's edge.
+    #[test]
+    fn runoff_zones_replace_the_flat_verge() {
+        let (plain, t) = (Track::from_toml_str(OVAL).unwrap(), oval_with_runoff());
+        // Points across the track at distance s along it (offset positive
+        // left), halfway to the next cross-section.
+        let point = |t: &Track, s: f64, offset: f64| {
+            let st = t.stations()[t.station_index(s)];
+            st.centre + st.left * offset + st.tangent * 0.5 + Vec3::Z * 0.5
+        };
+        let at = |s: f64, offset: f64| t.contact(point(&t, s, offset));
+        let (kerb_end, gravel, paved) = (6.2, Material::Gravel.properties(), Material::RunoffAsphalt.properties());
+        // Mid-zone: the full depth.
+        for y in [-(kerb_end + 0.5), -15.0, -(kerb_end + 19.5)] {
+            let c = at(100.0, y);
+            assert_eq!(c.properties, gravel, "offset {y}");
+            let below = point(&t, 100.0, y).z - 0.5 - c.point.z;
+            assert!((GRASS_DROP - 0.01..=GRAVEL_DROP + 0.01).contains(&below), "gravel at offset {y}: {below} m below the track's plane");
+        }
+        assert_eq!(at(100.0, -5.5).properties, Material::Grass.properties(), "the kerb's strip stays grass beside gravel");
+        assert_eq!(at(100.0, -(kerb_end + 20.5)).properties, Material::Grass.properties(), "the slope beyond");
+        for y in [5.5, kerb_end + 0.5, kerb_end + 9.5] {
+            let c = at(100.0, y);
+            assert_eq!(c.properties, paved, "offset {y}");
+            let below = point(&t, 100.0, y).z - 0.5 - c.point.z;
+            assert!(below.abs() < 0.01, "flush: {below} m below at offset {y}");
+        }
+        assert_eq!(at(100.0, kerb_end + 10.5).properties, Material::Grass.properties());
+        // 5 m into the zone it has widened to 3 + 5 m.
+        assert_eq!(at(45.0, -(kerb_end + 7.5)).properties, gravel);
+        assert_eq!(at(45.0, -(kerb_end + 9.5)).properties, Material::Grass.properties());
+        let i = t.station_index(45.0);
+        assert!((t.runoff_at(i)[0].unwrap().depth - 8.0).abs() < 0.1, "{:?}", t.runoff_at(i));
+        // Outside the zones: the grass verge as without them (to a
+        // millimetre: the terrain blended from the verge ends, which the
+        // outer slope meets, sees the zone's deeper ends).
+        for (s, y) in [(20.0, -8.0), (20.0, 8.0), (180.0, -12.0), (300.0, 9.0)] {
+            let (a, b) = (at(s, y), plain.contact(point(&plain, s, y)));
+            assert!(a.properties == b.properties && (a.point - b.point).length() < 1e-3, "s {s} offset {y}: {a:?} vs {b:?}");
+        }
+        assert_eq!(t.runoff_at(t.station_index(20.0)), [None, None]);
+        // The mesh reaches the run-off's depth plus the verge's slope.
+        let outer = t.verge_outer(t.station_index(100.0));
+        assert!((outer[0] - (kerb_end + 20.0 + 11.0)).abs() < 1e-6 && (outer[1] - (kerb_end + 10.0 + 11.0)).abs() < 1e-6, "{outer:?}");
+        assert_eq!(t.verge_meets_neighbour(t.station_index(100.0)), [false, false]);
+        assert_eq!(t.edge_offset_at(t.station_index(100.0)), 5.0);
+        // Gravel slows a tire: less grip than grass and a heavy drag; paved
+        // run-off is asphalt without rubber. Only the hard ones take marks.
+        assert!(gravel.grip < Material::Grass.properties().grip && gravel.rolling_resistance > 5.0 * Material::Grass.properties().rolling_resistance);
+        assert!(paved.grip > 0.9 && paved.rolling_resistance == 0.0);
+        assert!(!Material::Gravel.takes_marks() && !Material::Grass.takes_marks() && Material::RunoffAsphalt.takes_marks());
+        // Drawn in their own colours; the paved run-off kept off the rubber
+        // map (its border, which holds none).
+        let (vertices, _) = t.track_render_mesh();
+        let paved_vertices: Vec<_> = vertices.iter().filter(|v| v.material == Material::RunoffAsphalt).collect();
+        assert!(paved_vertices.len() > 400);
+        assert!(paved_vertices.iter().all(|v| (v.offset.abs() - t.track_map_half_width()).abs() < 1e-9 && v.color == RUNOFF_ASPHALT_COLOR));
+        assert!(vertices.iter().filter(|v| v.material == Material::Gravel).all(|v| v.color == GRAVEL_COLOR));
+    }
+
+    /// Zones are checked: inside the lap, from and to apart, a sensible
+    /// depth, no two on one side; a zone may run across the line.
+    #[test]
+    fn runoff_zones_are_checked() {
+        let with = |zones: &str| Track::from_toml_str(&format!("{OVAL}\n{zones}"));
+        let zone = |side: &str, from: f64, to: f64, depth: f64| {
+            format!("[[runoff]]\nsurface = \"gravel\"\nside = \"{side}\"\nfrom = {from:?}\nto = {to:?}\ndepth = {depth:?}\n")
+        };
+        let err = |r: Result<Track, TrackError>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err(with(&zone("right", 40.0, 40.0, 10.0))).contains("must differ"));
+        assert!(err(with(&zone("right", 40.0, 9000.0, 10.0))).contains("must differ, each in [0"));
+        assert!(err(with(&zone("right", 40.0, 80.0, 0.5))).contains("depth 0.5"));
+        let overlap = with(&format!("{}{}", zone("both", 40.0, 80.0, 10.0), zone("left", 70.0, 120.0, 10.0)));
+        assert!(err(overlap).contains("overlaps another zone on the left"));
+        assert!(with(&format!("{}{}", zone("right", 40.0, 80.0, 10.0), zone("left", 70.0, 120.0, 10.0))).is_ok());
+        assert!(err(with("[[runoff]]\nsurface = \"sand\"\nside = \"left\"\nfrom = 1.0\nto = 2.0\ndepth = 5.0\n")).contains("sand"));
+        // Across the line: from 20 m before it to 30 m after.
+        let lap = Track::from_toml_str(OVAL).unwrap().length();
+        let t = with(&zone("both", lap - 20.0, 30.0, 6.0)).unwrap();
+        for s in [lap - 10.0, 0.0, 25.0] {
+            assert!(t.runoff_at(t.station_index(s)).iter().all(|r| r.is_some_and(|r| r.material == Material::Gravel)), "s {s}");
+        }
+        assert_eq!(t.runoff_at(t.station_index(40.0)), [None, None]);
+        assert_eq!(t.runoff_at(t.station_index(lap - 30.0)), [None, None]);
+    }
+
     /// `[surface]` in the track file: line grip and wetness; wet grip by
     /// material along `wet_blend`; `set_wetness` matches the file.
     #[test]
@@ -2207,12 +2559,13 @@ mod tests {
     /// Render vertices carry their track coordinates: the distance along
     /// matches the nearest station's, running up to the lap length on the
     /// last cross-section, and the offset puts the asphalt edges at the
-    /// half width.
+    /// half width. (Not the pit lane's or the paved run-off's: those are
+    /// kept off the rubber map.)
     #[test]
     fn render_vertices_carry_track_coordinates() {
         let t = Track::load(&data(), "tracks/apex_park.toml").unwrap();
         let (v, _) = t.track_render_mesh();
-        for w in v.iter().filter(|w| w.offset != PIT_RENDER_OFFSET).step_by(7) {
+        for w in v.iter().filter(|w| w.offset != PIT_RENDER_OFFSET && w.material != Material::RunoffAsphalt).step_by(7) {
             let loc = t.locate(w.position, None);
             let ds = (w.s - loc.s).abs().min((w.s - loc.s - t.length()).abs()).min((w.s - loc.s + t.length()).abs());
             assert!(ds < 0.6, "s {} vs {}", w.s, loc.s);

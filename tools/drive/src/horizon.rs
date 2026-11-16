@@ -761,11 +761,13 @@ mod tests {
     /// the build before it), in June and January; the colours of APE-193's
     /// olive pasture (the shadow caster, colourless, as before). The
     /// caster follows the track mesh, so it changed with the pit lanes
-    /// (APE-100) and their heights along the lap's grade (APE-243).
+    /// (APE-100) and their heights along the lap's grade (APE-243). Apex
+    /// Park's changed with its run-off (APE-296): its terrain is blended
+    /// from the verge ends, which the zones moved.
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        for (file, want) in [("tracks/cadwell_park.toml", [0x24a6_0518_8f6b_8610u64, 0xac10_e16a_1a4f_fc3e, 0xb029_ba88_163b_48fe]), ("tracks/apex_park.toml", [0xadff_f179_f6bd_208d, 0x126e_57bd_b3a7_6689, 0xd535_ea19_9b0c_db99])] {
+        for (file, want) in [("tracks/cadwell_park.toml", [0x24a6_0518_8f6b_8610u64, 0xac10_e16a_1a4f_fc3e, 0xb029_ba88_163b_48fe]), ("tracks/apex_park.toml", [0x6172_2d4f_38d4_249c, 0x43fb_151a_65ab_c440, 0x6f4c_9eec_a964_b5f1])] {
             let track = apex_track::Track::load(&data, file).unwrap();
             let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
             // Cadwell Park's far land is measured now (APE-155): without it,

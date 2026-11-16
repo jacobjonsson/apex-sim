@@ -68,3 +68,51 @@ notes = [
 name = "Monza"
 layout = "Grand Prix"
 country = "IT"
+
+# Run-off (APE-296), passed through to the track file: gravel traps and
+# paved run-off where the real circuit has them, placed by hand from
+# what is published of it (approximate, not surveyed). `from` and `to`
+# are metres along the built lap (Monza, clockwise; `track-info` lists the
+# corners), `side` in the direction of travel, `depth` beyond the kerb.
+# Variante del Rettifilo (T1-T2): the paved escape beyond the first chicane.
+[[runoff]]
+surface = "asphalt"
+side = "left"
+from = 560.0
+to = 700.0
+depth = 30.0
+# Curva Grande (right, s ~760-1470 m): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 900.0
+to = 1420.0
+depth = 25.0
+# Lesmo 1 (T5, right): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 2140.0
+to = 2270.0
+depth = 25.0
+# Lesmo 2 (T7, right): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 2510.0
+to = 2630.0
+depth = 25.0
+# Variante Ascari (T8, left): gravel on the outside.
+[[runoff]]
+surface = "gravel"
+side = "right"
+from = 3600.0
+to = 3700.0
+depth = 20.0
+# Parabolica (T14 on, right): paved run-off on the outside.
+[[runoff]]
+surface = "asphalt"
+side = "left"
+from = 4790.0
+to = 5110.0
+depth = 30.0

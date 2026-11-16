@@ -1160,3 +1160,24 @@ points = [
     [166.32, 72.76, 32.044, 8.25],
     [171.03, 74.28, 32.003, 8.25],
 ]
+
+# Run-off (APE-296): gravel traps and paved run-off from the recipe, placed by hand
+# where the real circuit has them (approximate, not surveyed).
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 215.0
+to = 350.0
+depth = 30.0
+[[runoff]]
+surface = "gravel"
+side = "left"
+from = 545.0
+to = 660.0
+depth = 20.0
+[[runoff]]
+surface = "gravel"
+side = "right"
+from = 835.0
+to = 935.0
+depth = 20.0
