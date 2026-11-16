@@ -17,6 +17,7 @@ fn pixel(shot: &Screenshot, x: u32, y: u32) -> [u8; 3] {
 
 #[test]
 fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render mesh test", 320, 200) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

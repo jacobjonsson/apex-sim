@@ -42,6 +42,7 @@ fn sky_share(shot: &Screenshot, half: f64, r0: f64, r1: f64) -> f64 {
 
 #[test]
 fn the_sky_shows_between_the_leaves() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render leaves test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

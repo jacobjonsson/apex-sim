@@ -107,6 +107,7 @@ fn renderer(window: &mut Window) -> Option<Renderer> {
 
 #[test]
 fn surface_detail_rubber_decals_and_ground_map() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render surface test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
@@ -206,6 +207,7 @@ fn surface_detail_rubber_decals_and_ground_map() {
 /// replaces its look and keeps its tone.
 #[test]
 fn scanned_sets_replace_a_layer() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     use apex_render::texture::{Layer, NormalY, ScannedSet, SurfaceTextures, scanned_size, stand_in};
     let mut window = match Window::new("apex-render scanned set test", W, H) {
         Ok(w) => w,

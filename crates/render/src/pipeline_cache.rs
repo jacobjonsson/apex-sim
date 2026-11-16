@@ -255,6 +255,7 @@ mod tests {
 
     #[test]
     fn a_kept_pipeline_is_taken_back_and_a_refused_blob_is_only_a_miss() {
+        let _gpu = apex_platform::gpu_lock::for_test();
         let Some((device, root, vs, ps)) = gpu() else {
             eprintln!("no D3D12 device: skipped");
             return;

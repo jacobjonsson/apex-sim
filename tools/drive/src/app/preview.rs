@@ -37,6 +37,8 @@ use super::venue::{Robot, Venue, save_replay};
 const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 
 pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
+    // Other runs on this machine's GPU wait for this one (`gpu_lock`).
+    let gpu = apex_platform::gpu_lock::acquire("drive preview")?;
     // The robot mid-grid, cars ahead of it and behind (APE-24).
     let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle, venue.robots);
     let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
@@ -304,6 +306,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     drop(ffb);
     let report = render_result?;
     println!("preview ok: {:.0} fps average", report.fps);
+    println!("{}", gpu.summary());
     print_ffb_stats(&ffb_stats);
     println!("latency, input to force (simulated wheel, {} ms writes):", SIMULATED_WRITE_TIME.as_millis());
     print_ffb_latency(&ffb_latency);

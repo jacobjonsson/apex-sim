@@ -40,6 +40,7 @@ fn collect(window: &mut Window, renderer: &mut Renderer, overlay: &Overlay, fram
 /// the resize comes back at the old size, and the next shot at the new one.
 #[test]
 fn screenshot_survives_a_resize() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render screenshot test", 320, 200) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
@@ -84,6 +85,7 @@ fn screenshot_survives_a_resize() {
 /// sees it, and the frames around it carry on without a stall.
 #[test]
 fn screenshot_frame_is_not_presented() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render hidden screenshot test", 320, 200) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

@@ -96,6 +96,7 @@ pub(crate) fn front_end(display: &DisplayArgs, track: Option<&str>) -> AnyResult
 /// settings screen writes to a copy of the config,
 /// out/menu-preview/controls.toml, never the config itself.
 pub(crate) fn menu_preview(display: &DisplayArgs, track: Option<&str>) -> AnyResult<()> {
+    let _gpu = apex_platform::gpu_lock::acquire("drive menu-preview")?;
     let copy = PathBuf::from("out/menu-preview/controls.toml");
     let fresh_copy = || -> AnyResult<()> {
         fs::create_dir_all("out/menu-preview")?;

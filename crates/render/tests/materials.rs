@@ -44,6 +44,7 @@ fn plate(size: f64) -> Mesh {
 
 #[test]
 fn carbon_shows_its_weave_and_glass_shows_through() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render material test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
@@ -156,6 +157,7 @@ fn highlight(shot: &Screenshot) -> (u32, u32) {
 /// brushed metal's is; brushed along y, as turned metal's. (APE-126)
 #[test]
 fn brushed_metal_draws_the_highlight_out_across_its_grain() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render brushed metal test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

@@ -810,6 +810,9 @@ mod app {
             Some(level) => Robot { pace: None, level: Some(level / 100.0), ..base },
             None => base,
         };
+        // A person driving never waits for the GPU lock; their mark tells
+        // a preview or bench beside them its timings are off (`gpu_lock`).
+        let _live = matches!(mode, Mode::Drive | Mode::Menu).then(apex_platform::gpu_lock::DriveLive::hold);
         match mode {
             Mode::Calibrate { device } => calibrate(device.as_deref()),
             Mode::CalibrateButtons => calibrate_buttons(),

@@ -150,6 +150,8 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
         return Err("drive bench needs a track (the field drives on it)".into());
     }
     let seconds = if display.lap { lap_seconds(venue)? } else { seconds };
+    // Held over every preset (the previews nest in it, `gpu_lock`).
+    let gpu = apex_platform::gpu_lock::acquire("drive bench")?;
     // (the sky's name, its display args): the command line's own sky
     // alone when it set one.
     let skies: Vec<(&str, DisplayArgs)> = match bench_skies(display)? {
@@ -256,6 +258,7 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
     fs::create_dir_all("out/drive")?;
     fs::write(BENCH_PATH, csv)?;
     println!("bench table: {BENCH_PATH}");
+    println!("{}", gpu.summary());
     if display.lap {
         print_lap_stretches(&runs)?;
     }

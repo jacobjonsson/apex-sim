@@ -124,6 +124,7 @@ fn ring(r0: f64, r1: f64) -> Mesh {
 
 #[test]
 fn wet_track_particles_mirrors_spokes_rain_and_visor() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render effects test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

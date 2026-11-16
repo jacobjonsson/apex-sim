@@ -40,6 +40,7 @@ fn shoot(renderer: &mut Renderer) -> Screenshot {
 
 #[test]
 fn the_grade_bends_contrast_and_saturation_and_holds_hues() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render grade test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
