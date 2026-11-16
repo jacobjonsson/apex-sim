@@ -120,6 +120,7 @@ use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_core::surface::{FlatGround, Surface};
+use apex_core::telemetry::Channel;
 use apex_tire::{Ambient, ThermalState};
 use std::sync::Arc;
 
@@ -202,6 +203,51 @@ pub struct AeroOutput {
     /// Downforce on the front and rear axle [N] and the drag [N].
     pub downforce: [f64; 2],
     pub drag: f64,
+}
+
+impl AeroOutput {
+    /// Number of telemetry channels ([`Self::telemetry_channels`]).
+    pub const TELEMETRY_WIDTH: usize = 11;
+
+    /// The aero channels of a telemetry log or stream (APE-212), in the
+    /// order of [`Self::telemetry_row`]: ride height front and rear [mm]
+    /// (0 for a car without a map: nothing is measured), |yaw| and |roll|
+    /// [deg], the downforce areas front and rear and the drag area in use
+    /// [m^2], the balance (front share of the downforce) [%], downforce
+    /// front and rear [N] and drag [N].
+    pub fn telemetry_channels() -> Vec<Channel> {
+        vec![
+            Channel::new("ride_height_front", "mm"),
+            Channel::new("ride_height_rear", "mm"),
+            Channel::new("aero_yaw", "deg"),
+            Channel::new("aero_roll", "deg"),
+            Channel::new("cla_front", "m^2"),
+            Channel::new("cla_rear", "m^2"),
+            Channel::new("cda", "m^2"),
+            Channel::new("aero_balance", "%"),
+            Channel::new("downforce_front", "N"),
+            Channel::new("downforce_rear", "N"),
+            Channel::new("drag", "N"),
+        ]
+    }
+
+    /// This step's values of [`Self::telemetry_channels`].
+    pub fn telemetry_row(&self) -> [f64; Self::TELEMETRY_WIDTH] {
+        let (a, c) = (&self.attitude, &self.coefficients);
+        [
+            a.ride_height[0] * 1e3,
+            a.ride_height[1] * 1e3,
+            a.yaw.to_degrees(),
+            a.roll.to_degrees(),
+            c.front,
+            c.rear,
+            c.drag,
+            c.front_share() * 100.0,
+            self.downforce[0],
+            self.downforce[1],
+            self.drag,
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

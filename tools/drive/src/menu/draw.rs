@@ -418,13 +418,22 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     ui.kicker(x + 36.0, y + 30.0, "SPECIFICATION", ACCENT);
     ui.text(x + 36.0, y + 58.0, ui.style(28.0, 0.14), &car.name, INK);
     let value = ui.style(15.0, 0.115);
+    let note = ui.style(12.0, 0.11);
     for (i, (label, v)) in car.specs.iter().enumerate() {
         let (col, row) = (i % 2, i / 2);
         let sx = x + 36.0 + col as f32 * 360.0;
         let sy = y + 118.0 + row as f32 * 66.0;
         ui.kicker(sx, sy, &label.to_uppercase(), SOFT);
-        for (j, line) in wrapped(ui, value, v, 340.0, 1).iter().enumerate() {
-            ui.text(sx, sy + 22.0 + j as f32 * 21.0, value, line, INK);
+        // The value, then a muted note under it if it has one (the aero
+        // values at design ride height, APE-212).
+        let (v, n) = v.split_once('\n').map_or((v.as_str(), None), |(v, n)| (v, Some(n)));
+        for line in wrapped(ui, value, v, 340.0, 1) {
+            ui.text(sx, sy + 22.0, value, &line, INK);
+        }
+        if let Some(n) = n {
+            for line in wrapped(ui, note, n, 340.0, 1) {
+                ui.text(sx, sy + 47.0, note, &line, SOFT);
+            }
         }
     }
 }
