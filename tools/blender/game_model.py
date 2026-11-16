@@ -4,6 +4,7 @@ materials baked into images, and written as glTF 2.0 (.glb) for the sim
 to draw (tools/drive/src/car_model.rs, `[visual] model` in the car file).
 
     blender -b --factory-startup -P tools/blender/av21_render.py -- --export [--quick]
+    blender -b --factory-startup -P tools/blender/golf_gti_render.py -- --export [--quick]
 
 What the file holds (the naming rules the sim reads, `apex_render::gltf`
 and `car_model::ModelParts`):
@@ -106,6 +107,22 @@ def _reduce(objs, target):
     for o, c in zip(objs, counts):
         if c >= KEEP_BELOW:
             _decimate(o, max(KEEP_BELOW / c, lo))
+
+
+def _rewrap(decals):
+    """Lay decals again on their targets after those were reduced: the
+    reduction moves a curved surface by millimetres, which would bury a
+    decal laid on the full one."""
+    for o in decals:
+        target = bpy.data.objects.get(o["decal_target"])
+        if target is None:
+            continue
+        sw = o.modifiers.new("rewrap", "SHRINKWRAP")
+        sw.target = target
+        sw.wrap_method = "NEAREST_SURFACEPOINT"
+        sw.wrap_mode = "OUTSIDE_SURFACE"
+        sw.offset = o["decal_lift"]
+        kit.bake(o)
 
 
 def _unwrap(objs):
@@ -445,10 +462,21 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         parts.setdefault(part(o), []).append(o)
     before = {k: sum(_tris(o) for o in v) for k, v in parts.items()}
 
-    # Full level: the body and each wheel down to their budgets.
-    _reduce(parts["body"], TARGETS["body"][0] - sum(before.get(k, 0) for k in ("steering_wheel", "mirror_left", "mirror_right")))
+    # Full level: the body and each wheel down to their budgets. Decals keep
+    # every triangle (reduced, their long faces would sag into the curved
+    # paint under them) and are laid again on the reduced paint.
+    # (Up to a quarter of the budget: text runs to many triangles; past that
+    # the decals are reduced too, before they are laid again.)
+    def reduce_part(objs, budget):
+        decals = [o for o in objs if o.get("decal_target")]
+        if sum(_tris(o) for o in decals) > budget // 4:
+            _reduce(decals, budget // 4)
+        _reduce([o for o in objs if not o.get("decal_target")], budget - sum(_tris(o) for o in decals))
+        _rewrap(decals)
+
+    reduce_part(parts["body"], TARGETS["body"][0] - sum(before.get(k, 0) for k in ("steering_wheel", "mirror_left", "mirror_right")))
     for w in ("wheel_front", "wheel_rear"):
-        _reduce(parts[w], TARGETS["wheel"][0])
+        reduce_part(parts[w], TARGETS["wheel"][0])
 
     atlases = {
         "body": parts["body"] + parts.get("steering_wheel", []) + parts.get("mirror_left", []) + parts.get("mirror_right", []),

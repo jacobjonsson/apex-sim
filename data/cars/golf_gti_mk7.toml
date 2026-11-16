@@ -424,3 +424,13 @@ drag_height = 0.55 # m [est]
 # Monza, whose Roggia chicane it overruns (APE-268).
 [robot]
 pace_g = 0.86
+
+# How the car is drawn (APE-267): an original five-door hatchback on the
+# car's published dimensions (4.268 x 1.799 x 1.442 m, 18 in wheels), not a
+# copy of the Golf's styling, scripted in Blender
+# (tools/blender/golf_gti_render.py) and written with `blender -b
+# --factory-startup -P tools/blender/golf_gti_render.py -- --export`. Its
+# body, cabin, wheels, steering wheel, mirrors and eye (left-hand drive)
+# replace the procedural FF1600's.
+[visual]
+model = "cars/models/golf_gti_mk7.glb"

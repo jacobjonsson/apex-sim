@@ -415,8 +415,11 @@ def decal(name, me, mat, matrix, target, lift, par=None):
     me = ob.data
     for p in me.polygons:
         p.use_smooth = True
-    # The export's coarser levels of detail leave decals out (export_glb).
+    # The export's coarser levels of detail leave decals out, and it lays
+    # them again on their target once that is reduced (export_glb).
     ob["decal"] = True
+    ob["decal_target"] = target.name
+    ob["decal_lift"] = lift
     return ob
 
 def ring_text(text, radius, size, start_deg):
