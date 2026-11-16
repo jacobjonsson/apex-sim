@@ -288,8 +288,12 @@
 //! the mean is exactly the curve's. The step applies the pulse averaged
 //! over the angle the crank sweeps, as the compression above, so they are
 //! right in energy at 360 Hz too, where a step sweeps up to half a firing
-//! interval. They shake the engine against the driveline at the firing
-//! frequency (twice a revolution on a four: ~33 Hz at a 1000 rpm idle).
+//! interval. The crank's angle advances by its mean speed over the step
+//! (the trapezoid of start and end), the angle its kinetic energy takes
+//! the torque over; on the end-of-step speed the pulses lost energy, ~T^2
+//! dt / 2 Ie (APE-253: the AV-21 0.1 s a lap at Spa). They shake the
+//! engine against the driveline at the firing frequency (twice a
+//! revolution on a four: ~33 Hz at a 1000 rpm idle).
 //! Peak cylinder pressure at full load ([`CompressionParams::firing_pressure`],
 //! chassis-rig): FF1600 ~60 bar ~18 degrees after top dead centre; AV-21
 //! ~150 bar at 2.7 bar boost with its spark retarded (185 at 15 degrees).
@@ -2371,6 +2375,7 @@ impl Drivetrain {
             ..Default::default()
         };
         self.gear_node_omega = wg + (tg - shaft - drag) / ig * dt;
+        let start_omega = self.omega;
         self.omega += (crank_torque - clutch) / ie * dt;
         self.input_omega = if in_gear { g * self.gear_node_omega } else { self.input_omega + (clutch - input_drag) / ii * dt };
         self.last_clutch_torque = clutch;
@@ -2407,8 +2412,18 @@ impl Drivetrain {
         (out.centre_torque, out.centre_locked) = centre;
 
         // The crank turns; a cylinder reaching its compression top dead
-        // centre this step can fire.
-        let swept = self.omega * dt;
+        // centre this step can fire. Running, it sweeps its mean speed over
+        // the step, the trapezoid of the start and end speeds: the angle
+        // its kinetic energy took the step's torque over. On the end speed
+        // (APE-253) the firing pulses' work, zero over the angle swept, put
+        // in less than nothing: they accelerate the crank, so its end speed
+        // ran ahead of its mean while they pushed and lagged while they
+        // pulled, losing ~T^2 dt / 2 Ie (AV-21: 1.3 kW at 1 kHz, 24 ms from
+        // 37 to 55 m/s in fourth). Dead, it sweeps on its end speed: rocking
+        // on a cylinder's compression, the gas torque at the start of the
+        // step is a stiff spring, and only the end speed (symplectic) keeps
+        // that from gaining energy.
+        let swept = if self.engine == EngineState::Stalled { self.omega * dt } else { 0.5 * (start_omega + self.omega) * dt };
         let tdc = p.engine.compression.as_ref().map(|c| {
             let every = CYCLE / f64::from(c.cylinders);
             ((self.crank_angle + swept) / every).floor() > (self.crank_angle / every).floor()
@@ -2945,7 +2960,8 @@ mod tests {
         for _ in 0..1500 {
             rig.step(0.0, None, [0.0; 2], 1e-3);
         }
-        assert!(!rig.dt.stalled() && (rig.dt.rpm() / idle - 1.0).abs() < 0.04, "{} rpm", rig.dt.rpm());
+        // (The ECU's mean: the crank swings ~16 rpm either way with the firing pulses.)
+        assert!(!rig.dt.stalled() && (rig.dt.mean_rpm() / idle - 1.0).abs() < 0.04, "{} rpm", rig.dt.mean_rpm());
     }
 
     #[test]
@@ -4124,6 +4140,48 @@ mod tests {
         let (lo, hi, mean) = idle(true, &mut p);
         let (lo0, hi0, mean0) = idle(false, &mut p);
         assert!(hi - lo > 10.0 && hi0 - lo0 < 1.0 && (mean - mean0).abs() < 5.0, "{lo:.0}-{hi:.0} ({mean:.0}) vs {lo0:.0}-{hi0:.0} ({mean0:.0})");
+    }
+
+    /// APE-253: the firing pulses cost no drive. Full throttle in fourth
+    /// from 4000 to 6000 rpm against wheels with a car's inertia, the same
+    /// time pulses on and off, at 1 kHz and 360 Hz. With the crank's angle
+    /// on its end-of-step speed the AV-21 took 0.58 % longer at 1 kHz (now
+    /// 0.12 %, the half-shafts' damping of the ripple).
+    #[test]
+    fn firing_pulses_cost_no_drive() {
+        for (file, mass) in [(CAR, 560.0), (include_str!("../../../data/cars/av21.toml"), 780.0)] {
+            let car: CarParams = toml::from_str(file).unwrap();
+            for h in [1e-3, 1.0 / 360.0] {
+                let time = |pulses: bool| {
+                    let mut p = car.drivetrain();
+                    p.engine.compression.as_mut().unwrap().firing_pulses = pulses;
+                    let g = p.overall_ratio(4);
+                    // Each driven wheel carries half the car (radius 0.3 m).
+                    let mut rig = Rig::new(p, 0.5 * mass * 0.3 * 0.3);
+                    let w = 3800.0 * RPM_TO_RAD_S / g;
+                    rig.dt.match_speed(w);
+                    rig.dt.gear = 4;
+                    rig.dt.omega = w * g;
+                    rig.omegas = [w; 2];
+                    let (mut t, mut from) = (0.0, None);
+                    // The wheels' speed: the ECU's swings with the pulses.
+                    let rpm = |rig: &Rig| 0.5 * (rig.omegas[0] + rig.omegas[1]) * g / RPM_TO_RAD_S;
+                    while rpm(&rig) < 6000.0 && t < 30.0 {
+                        rig.step(1.0, None, [0.0; 2], h);
+                        t += h;
+                        if from.is_none() && rpm(&rig) >= 4000.0 {
+                            from = Some(t);
+                        }
+                    }
+                    t - from.unwrap()
+                };
+                let (on, off) = (time(true), time(false));
+                // 360 Hz sweeps half a firing interval a step: a few
+                // tenths of a percent either way.
+                let within = if h < 2e-3 { 2e-3 } else { 5e-3 };
+                assert!((on / off - 1.0).abs() < within, "{h}: {on:.4} s on, {off:.4} s off");
+            }
+        }
     }
 
     /// APE-245: the ECU's speed, the crank's mean over the last firing
