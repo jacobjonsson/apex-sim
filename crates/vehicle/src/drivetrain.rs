@@ -225,7 +225,8 @@
 //! idle governor). The starter motor ([`Drivetrain::set_starter`], held)
 //! cranks it with a DC-motor torque falling linearly to zero at its free
 //! speed (an overrunning clutch above that); above the firing speed the
-//! engine catches and its idle governor takes it up to idle. With
+//! engine catches and its idle governor takes it up to idle (a cold one
+//! to a fast idle, see Oil temperature). With
 //! auto-start (on by default, [`Drivetrain::set_auto_start`]) the starter
 //! cranks by itself while the engine is dead and the clutch is free or the
 //! box is in neutral, so a driver who stalls only has to press the clutch
@@ -253,10 +254,15 @@
 //! right at any step size. Turning very slowly the charge leaks away past
 //! the rings and valves, so the gas forces fade out below ~10 rpm: an
 //! engine stopped in gear holds no compression against the gearbox. A
-//! cranked engine catches as a cylinder reaches top dead centre at or above
-//! `starter.fire_rpm` (without `[engine.compression]`: as soon as the crank
-//! turns that fast), so a starter that only just drags it through the
-//! compressions never catches.
+//! cranked engine catches as a cylinder reaches top dead centre if the crank
+//! turned at `starter.fire_rpm` or more on average over the firing interval
+//! before it, the stroke that drew in and compressed its charge (without
+//! `[engine.compression]`: as soon as the crank turns that fast). A petrol
+//! engine needs ~70-120 rpm (MAHLE's starter brochure RE 1 326), so 100
+//! rpm, not the slowest point of the swing at top dead centre (APE-259:
+//! that kept the FF1600 from starting at 0 degC). A starter that only just
+//! drags it through the compressions (40 N m on the FF1600, a mean of ~77
+//! rpm) never catches, nor does the first compression from rest.
 //!
 //! # Oil temperature
 //!
@@ -267,9 +273,22 @@
 //! friction at 20 degC (Sandoval and Heywood, SAE 2003-01-0725, predict
 //! about twice for a cold engine) and five times at -20 degC, so the
 //! starter cranks slower (FF1600 mean 288 rpm warm, 253 at 20 degC, 136 at
-//! -20 degC, chassis-rig). The engine warms on its indicated power
-//! (~45 min idling from 20 degC) [est]. A warm engine stays exactly warm:
-//! the losses below the thermostat are left out.
+//! -20 degC, chassis-rig). Both cars start down to -20 degC (time to
+//! catch 0.14 s warm, 0.48 s at -20 on the FF1600) and not at -30 (mean 59
+//! rpm), as passenger cars' published limits of about -18 to -25 degC.
+//! Cold, the ECU fast-idles (+0.5 % of idle per kelvin below the
+//! thermostat, up to +60 %) and lets its idle air valve open wider, up to
+//! the friction's factor times the warm limit [est]: the FF1600 idles at
+//! ~1300 rpm at 20 degC, the AV-21 at ~2400 (before, it never reached idle
+//! at -10 degC).
+//!
+//! The engine warms on its indicated power, or its friction's work when
+//! the wheels drive it, and loses heat to the air (8 W/K, a ~2 h time
+//! constant) [est]: idling from 20 degC the FF1600 reaches the thermostat
+//! in ~48 min, and on a lap in ~65 s; switched off warm it is at ~47 degC
+//! two hours later. A running engine makes more heat than it loses there,
+//! so a warm one stays exactly warm (`drive --cold-engine` starts the
+//! driver's engine off at the air's temperature).
 //!
 //! # Firing pulses
 //!
@@ -407,11 +426,15 @@ pub struct EngineParams {
 /// The engine's oil and coolant as one lumped temperature (APE-244). The
 /// friction (`friction`, measured warm) scales with the oil's viscosity,
 /// `(nu(T) / nu(warm))^friction_exponent`, the viscosity from a Vogel fit
-/// through its 40 and 100 degC values. Below the thermostat the engine
-/// warms on `heat_share` of its indicated power into `heat_capacity`; the
-/// thermostat holds it at `warm`. Its losses to the air are left out (a
-/// session is short beside a warm engine cooling down), so a warm engine
-/// stays exactly warm.
+/// through its 40 and 100 degC values. The engine warms on `heat_share` of
+/// its indicated power, or on its friction's work when that is more (the
+/// wheels driving it on a closed throttle), into `heat_capacity`, and
+/// loses `cooling` per kelvin above the air (APE-259); the thermostat holds
+/// it at `warm`. A running engine makes more heat than it loses there (the
+/// FF1600 idling: ~1.3 kW against ~0.6 kW), so it stays exactly warm; a
+/// stopped one cools towards the air. Cold, the ECU raises the idle speed
+/// (`fast_idle`) and opens the idle air valve wider against the thicker
+/// oil.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OilParams {
@@ -432,11 +455,29 @@ pub struct OilParams {
     /// coolant and oil take about as much heat as the indicated work at
     /// part load) [est].
     pub heat_share: f64,
+    /// Heat lost to the air per kelvin above it [W/K] (default 8: a
+    /// stopped engine's ~2 h time constant with the default heat
+    /// capacity, ~50 degC two hours after a hot stop in 20 degC air)
+    /// [est]. Still air: the car's speed does not change it.
+    pub cooling: f64,
+    /// Cold fast idle: the idle governor's target rises by this share of
+    /// `idle_rpm` per kelvin below `warm`, up to +60 % (default 0.005: +35 %
+    /// at 20 degC, +50 % at -10 degC; road ECUs fast-idle a cold engine at
+    /// ~1200-1500 rpm against ~800 warm) [est].
+    pub fast_idle: f64,
 }
 
 impl Default for OilParams {
     fn default() -> Self {
-        Self { warm: ZERO_CELSIUS + 90.0, viscosity: [95.0, 14.0], friction_exponent: 0.25, heat_capacity: 60e3, heat_share: 1.0 }
+        Self {
+            warm: ZERO_CELSIUS + 90.0,
+            viscosity: [95.0, 14.0],
+            friction_exponent: 0.25,
+            heat_capacity: 60e3,
+            heat_share: 1.0,
+            cooling: 8.0,
+            fast_idle: 0.005,
+        }
     }
 }
 
@@ -457,6 +498,15 @@ impl OilParams {
             return 1.0;
         }
         (self.viscosity(temperature) / self.viscosity(self.warm)).powf(self.friction_exponent)
+    }
+
+    /// The idle governor's target at `temperature` [K] over the warm
+    /// `idle_rpm`: 1 warm, up to 1.6 cold (the fast idle).
+    pub fn idle_factor(&self, temperature: f64) -> f64 {
+        if temperature >= self.warm {
+            return 1.0;
+        }
+        1.0 + (self.fast_idle * (self.warm - temperature)).min(0.6)
     }
 }
 
@@ -750,7 +800,13 @@ pub struct StarterParams {
     /// Crank speed where the motor's torque has fallen to zero [rpm]; its
     /// overrunning clutch lets the engine run away from it above.
     pub free_rpm: f64,
-    /// Crank speed above which a cranked engine catches and runs [rpm].
+    /// The slowest cranking speed a cranked engine catches at [rpm]: with
+    /// `[engine.compression]`, its mean over the firing interval that ends
+    /// at a cylinder's compression top dead centre (the speed the charge
+    /// was drawn in and compressed at, not the slowest point of the swing,
+    /// APE-259); without, the crank's speed. A petrol engine needs ~70-120
+    /// rpm (MAHLE, "Starters & Alternators: Design and Function", RE 1 326),
+    /// ~100 rpm as the usual rule.
     pub fire_rpm: f64,
 }
 
@@ -1199,8 +1255,10 @@ impl DrivetrainParams {
                         && o.friction_exponent >= 0.0
                         && o.heat_capacity > 0.0
                         && o.heat_share >= 0.0
+                        && o.cooling >= 0.0
+                        && o.fast_idle >= 0.0
                 },
-                "engine.oil needs warm above 0 degC, viscosity [at 40, at 100 degC] falling and > 0, friction_exponent and heat_share >= 0 and heat_capacity > 0",
+                "engine.oil needs warm above 0 degC, viscosity [at 40, at 100 degC] falling and > 0, friction_exponent, heat_share, cooling and fast_idle >= 0 and heat_capacity > 0",
             ),
             (
                 d.inertia > 0.0 && d.stiffness.all(|k| k > 0.0) && d.damping.all(|c| c >= 0.0),
@@ -1519,6 +1577,11 @@ pub struct Drivetrain {
     sweeps: Sweeps,
     /// Oil and coolant temperature [K] (see [`OilParams`]).
     oil_temperature: f64,
+    /// The air the engine loses its heat to [K].
+    ambient: f64,
+    /// Time since the last cylinder's compression top dead centre [s], for
+    /// the cranking speed over a firing interval.
+    since_tdc: f64,
 }
 
 /// The crank's last steps: angle swept [rad] and time [s] of each, newest
@@ -1711,6 +1774,8 @@ impl Drivetrain {
             dog_ratchets: 0,
             sweeps: Sweeps::new(),
             oil_temperature,
+            ambient: ZERO_CELSIUS + 20.0,
+            since_tdc: 0.0,
         }
     }
 
@@ -1724,6 +1789,25 @@ impl Drivetrain {
     /// [`OilParams::warm`].
     pub fn set_oil_temperature(&mut self, temperature: f64) {
         self.oil_temperature = temperature.min(self.params.engine.oil.warm);
+    }
+
+    /// The air the engine loses its heat to [K] (default 20 degC): a
+    /// stopped engine cools towards it.
+    pub fn set_ambient_temperature(&mut self, temperature: f64) {
+        self.ambient = temperature;
+    }
+
+    /// The air the engine loses its heat to [K].
+    pub fn ambient_temperature(&self) -> f64 {
+        self.ambient
+    }
+
+    /// Stop the engine (switched off: dead and still, as parked). The
+    /// starter, or auto-start, brings it back.
+    pub fn stop_engine(&mut self) {
+        self.engine = EngineState::Stalled;
+        self.omega = 0.0;
+        self.sweeps = Sweeps::new();
     }
 
     pub fn params(&self) -> &DrivetrainParams {
@@ -2089,7 +2173,13 @@ impl Drivetrain {
         let ecu_rpm = self.mean_rpm();
         let limiter = ecu_rpm >= p.engine.rev_limit_rpm;
         // Idle governor: proportional, ~25 rpm droop, ~30 ms time constant.
-        let idle_assist = ((p.engine.idle_rpm - ecu_rpm) / 100.0).clamp(0.0, 1.0) * 0.5;
+        // Cold, the ECU fast-idles and lets the idle air valve open wider
+        // (same gain, up to the thicker oil's friction times the warm
+        // limit), both exactly as warm at the thermostat.
+        let oil = &p.engine.oil;
+        let idle_target = p.engine.idle_rpm * oil.idle_factor(self.oil_temperature);
+        let authority = (0.5 * oil.friction_factor(self.oil_temperature)).min(1.0);
+        let idle_assist = ((idle_target - ecu_rpm) / 100.0 * 0.5).clamp(0.0, authority);
         let mut th = throttle.clamp(0.0, 1.0).max(idle_assist);
         if blipping {
             // Through a barrel the blip is rev-matched (an auto-blipper:
@@ -2423,10 +2513,21 @@ impl Drivetrain {
         // on a cylinder's compression, the gas torque at the start of the
         // step is a stiff spring, and only the end speed (symplectic) keeps
         // that from gaining energy.
+        // With it, the mean speed over the firing interval it ends [rad/s].
         let swept = if self.engine == EngineState::Stalled { self.omega * dt } else { 0.5 * (start_omega + self.omega) * dt };
         let tdc = p.engine.compression.as_ref().map(|c| {
             let every = CYCLE / f64::from(c.cylinders);
-            ((self.crank_angle + swept) / every).floor() > (self.crank_angle / every).floor()
+            let before = (self.crank_angle / every).floor();
+            if ((self.crank_angle + swept) / every).floor() > before {
+                // The share of the step before top dead centre.
+                let share = ((before + 1.0) * every - self.crank_angle) / swept;
+                let interval = self.since_tdc + share * dt;
+                self.since_tdc = (1.0 - share) * dt;
+                Some(every / interval)
+            } else {
+                self.since_tdc += dt;
+                None
+            }
         });
         self.crank_angle = (self.crank_angle + swept).rem_euclid(CYCLE);
         out.crank_angle = self.crank_angle;
@@ -2437,23 +2538,34 @@ impl Drivetrain {
         // past half idle (or bump-starts there).
         let w = self.omega;
         let fire = st.fire_rpm * RPM_TO_RAD_S;
-        // With compression a cylinder fires at its top dead centre, the
-        // slowest point of the cranking speed's swing.
-        let fires = w >= fire && tdc.unwrap_or(true);
+        // With compression a cylinder fires at its top dead centre if the
+        // crank turned fast enough over the interval it drew in and
+        // compressed its charge (APE-259; at the slowest point of the
+        // swing before, which kept the FF1600 from starting at 0 degC). The
+        // first compression from rest is slow over its interval: it does
+        // not fire. Caught, it dies again (the starter let go) if the next
+        // interval is slower than that, or it stops.
+        let (fires, slow) = match tdc {
+            Some(interval) => (interval.is_some_and(|mean| mean >= fire), interval.is_some_and(|mean| mean < fire) || w <= 0.0),
+            None => (w >= fire, w < fire),
+        };
         self.engine = match self.engine {
             EngineState::Running if w < 0.3 * idle => EngineState::Stalled,
             EngineState::Stalled | EngineState::Starting if w > 0.5 * idle => EngineState::Running,
             EngineState::Stalled if cranking && fires => EngineState::Starting,
-            EngineState::Starting if !cranking && w < fire => EngineState::Stalled,
+            EngineState::Starting if !cranking && slow => EngineState::Stalled,
             state => state,
         };
         if !self.fuel {
             self.engine = EngineState::Stalled;
         }
-        // The engine's heat warms the oil and coolant up to the thermostat.
+        // The engine's heat (its friction's work, when the wheels drive it)
+        // warms the oil and coolant up to the thermostat; they lose heat to
+        // the air. Warm and making more than it loses, it stays exactly warm.
         let oil = &p.engine.oil;
-        if self.oil_temperature < oil.warm {
-            let heat = oil.heat_share * out.indicated_power;
+        let heat = (oil.heat_share * out.indicated_power).max(friction * self.omega.max(0.0))
+            - oil.cooling * (self.oil_temperature - self.ambient);
+        if self.oil_temperature < oil.warm || heat < 0.0 {
             self.oil_temperature = (self.oil_temperature + heat * dt / oil.heat_capacity).min(oil.warm);
         }
         out.stalled = self.engine == EngineState::Stalled;
@@ -2555,7 +2667,7 @@ mod tests {
     const CAR: &str = include_str!("../../../data/cars/ff1600_placeholder.toml");
 
     fn params() -> DrivetrainParams {
-        let car: CarParams = toml::from_str(CAR).unwrap();
+        let car: crate::CarParams = toml::from_str(CAR).unwrap();
         car.drivetrain()
     }
 
@@ -2882,10 +2994,12 @@ mod tests {
         let (early, late) = (peak(&shaft[..500]), peak(&shaft[shaft.len() - 500..]));
         assert!(late < 0.3 * early, "not decaying: {early:.0} then {late:.0} N m");
         // Clutch pressed: auto-start cranks it on the starter (no longer an
-        // instant jump to idle): fires within ~0.1 s, idles within ~0.5 s.
+        // instant jump to idle): fires within ~0.25 s (not on the first
+        // compression from rest, slow over its interval),
+        // idles within ~0.5 s.
         let (cranked, fired, idling) = restart(&mut rig, 1.0);
         assert_eq!(cranked, 0, "auto-start cranks at once");
-        assert!((5..150).contains(&fired), "fired after {fired} ms");
+        assert!((5..250).contains(&fired), "fired after {fired} ms");
         assert!((150..1000).contains(&idling), "idling after {idling} ms");
     }
 
@@ -3872,6 +3986,95 @@ mod tests {
         }
     }
 
+    /// Cranks `p` with the oil and coolant at `oil` [K], fuel on, the
+    /// starter let go once it catches: when it caught [s], and the ECU's
+    /// mean speed over the last of `seconds` [rpm] (0 if it died).
+    fn cold_start(p: DrivetrainParams, oil: f64, seconds: f64) -> (Option<f64>, f64) {
+        let h = 1e-3;
+        let mut d = Drivetrain::new(p);
+        d.set_oil_temperature(oil);
+        d.set_lever(Some(NEUTRAL));
+        d.set_auto_start(false);
+        d.stop_engine();
+        d.set_starter(true);
+        let mut fired = None;
+        let mut rpm = 0.0;
+        for i in 0..(seconds / h) as usize {
+            let out = d.step(0.0, Some(1.0), [0.0; 4], [0.0; 4], [1.0; 4], h);
+            if fired.is_none() && !out.stalled {
+                fired = Some((i + 1) as f64 * h);
+                d.set_starter(false);
+            }
+            rpm = if out.stalled { 0.0 } else { out.mean_rpm };
+        }
+        (fired, rpm)
+    }
+
+    #[test]
+    fn cold_engines_catch_down_to_about_minus_20_and_fast_idle() {
+        // The firing check goes by the mean cranking speed over a firing
+        // interval against the ~100 rpm a petrol engine needs (APE-259):
+        // both cars start down to -20 degC (FF1600 mean 136 rpm cranking
+        // there) and not at -30 (59 rpm), as passenger cars' published
+        // limits of about -18 to -25 degC. Before, the FF1600 never caught
+        // at 0 degC and the AV-21 never reached idle at -10. Started cold
+        // they fast-idle above the warm idle; warm, exactly at it.
+        let c = |t: f64| t + ZERO_CELSIUS;
+        let av21: crate::CarParams = toml::from_str(include_str!("../../../data/cars/av21.toml")).unwrap();
+        for p in [params(), av21.drivetrain()] {
+            let (idle, oil) = (p.engine.idle_rpm, p.engine.oil.clone());
+            assert_eq!(oil.idle_factor(oil.warm), 1.0);
+            let (fired, warm) = cold_start(p.clone(), oil.warm, 3.0);
+            assert!(fired.is_some_and(|t| t < 0.3) && (warm / idle - 1.0).abs() < 0.04, "warm: {fired:?}, {warm:.0} rpm");
+            for t in [0.0, -10.0, -20.0] {
+                let (fired, rpm) = cold_start(p.clone(), c(t), 3.0);
+                let target = idle * oil.idle_factor(c(t));
+                assert!(fired.is_some_and(|f| f < 0.6), "{t} degC: {fired:?}");
+                assert!(rpm > 1.3 * idle && rpm > 0.9 * target && rpm < target, "{t} degC: idles at {rpm:.0} rpm, target {target:.0}");
+            }
+            let (fired, rpm) = cold_start(p, c(-30.0), 3.0);
+            assert!(fired.is_none() && rpm == 0.0, "-30 degC: {fired:?}, {rpm:.0} rpm");
+        }
+    }
+
+    #[test]
+    fn a_stopped_engine_cools_to_the_air_and_a_running_one_stays_warm() {
+        // Switched off warm in 5 degC air: the oil and coolant fall
+        // exponentially to the air with the time constant C / cooling
+        // (~2 h by default).
+        let p = params();
+        let oil = p.engine.oil.clone();
+        let air = 5.0 + ZERO_CELSIUS;
+        let mut d = Drivetrain::new(p.clone());
+        d.set_lever(Some(NEUTRAL));
+        d.set_ambient_temperature(air);
+        // Idling warm in that air (and at -20 degC): it makes more heat
+        // than it loses and stays exactly at the thermostat.
+        for _ in 0..10_000 {
+            d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], 1e-3);
+            assert_eq!(d.oil_temperature(), oil.warm);
+        }
+        let mut cold_air = d.clone();
+        cold_air.set_ambient_temperature(-20.0 + ZERO_CELSIUS);
+        for _ in 0..10_000 {
+            cold_air.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], 1e-3);
+            assert_eq!(cold_air.oil_temperature(), oil.warm);
+        }
+        d.set_auto_start(false);
+        d.stop_engine();
+        let h = 0.01;
+        let tau = oil.heat_capacity / oil.cooling;
+        assert!((6000.0..9000.0).contains(&tau), "{tau:.0} s");
+        for hour in 1..=3 {
+            for _ in 0..(3600.0 / h) as usize {
+                d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+            }
+            let expected = air + (oil.warm - air) * (-f64::from(hour) * 3600.0 / tau).exp();
+            assert!((d.oil_temperature() - expected).abs() < 0.2, "after {hour} h: {:.2} K, expected {expected:.2}", d.oil_temperature());
+            assert!(d.stalled());
+        }
+    }
+
     #[test]
     fn cranking_speed_swings_with_the_compressions_and_catches_at_top_dead_centre() {
         let p = params();
@@ -3908,23 +4111,31 @@ mod tests {
 
     #[test]
     fn a_weak_starter_is_too_slow_through_the_compressions_to_catch() {
-        // The old 60 N m estimate against the Kent's ~90 N m peak: it
-        // stalls on each compression until the charge leaks past the
-        // rings, then the expansion flings it on. Between compressions it
-        // turns past the firing speed, but never at a top dead centre.
+        // Less than half the Kent's ~90 N m compression peak: it crawls
+        // over each top dead centre (~7 rpm) and is flung on by the
+        // expansion, a mean below the 100 rpm a petrol engine needs to
+        // catch, so it never does. The old 60 N m estimate cranks at a
+        // mean of ~200 rpm, swinging down to ~80 at each top dead centre:
+        // it catches over its interval (APE-259; the check at the slowest
+        // point used to keep it from catching).
         let mut p = params();
-        p.engine.starter.torque = 60.0;
         let fire = p.engine.starter.fire_rpm;
-        let (rpm, fired) = crank(p, true, 3.0, 1e-3);
-        let steady = &rpm[1000..];
-        let (lo, hi) = steady.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(r), hi.max(r)));
-        assert!(fired.is_none() && lo < fire && hi > 1.5 * fire, "{fired:?}, {lo:.0}-{hi:.0} rpm");
+        for (torque, catches) in [(40.0, false), (60.0, true)] {
+            p.engine.starter.torque = torque;
+            let (rpm, _) = crank(p.clone(), false, 3.0, 1e-3);
+            let steady = &rpm[1500..];
+            let lo = steady.iter().copied().fold(f64::MAX, f64::min);
+            let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+            assert!(lo < fire && (mean >= fire) == catches, "{torque} N m: {lo:.0} rpm low, {mean:.0} mean");
+            let (_, fired) = crank(p.clone(), true, 3.0, 1e-3);
+            assert_eq!(fired.is_some(), catches, "{torque} N m: {fired:?}, {lo:.0} rpm low, {mean:.0} mean");
+        }
     }
 
     #[test]
     fn the_car_files_starters_beat_their_compression() {
         for file in [CAR, include_str!("../../../data/cars/av21.toml")] {
-            let car: CarParams = toml::from_str(file).unwrap();
+            let car: crate::CarParams = toml::from_str(file).unwrap();
             let e = car.drivetrain().engine;
             let c = e.compression.expect("both cars have [engine.compression]");
             let peak = (0..7200).map(|i| -c.torque(f64::from(i) * CYCLE / 7200.0)).fold(f64::MIN, f64::max);
@@ -4249,14 +4460,14 @@ mod tests {
     #[test]
     fn car_file_checks_shafts_compression_and_dogs() {
         let parse = |edit: &dyn Fn(String) -> String| -> Result<(), String> {
-            let car: CarParams = toml::from_str(&edit(CAR.to_owned())).map_err(|e| e.to_string())?;
+            let car: crate::CarParams = toml::from_str(&edit(CAR.to_owned())).map_err(|e| e.to_string())?;
             car.drivetrain().validate()
         };
         assert!(parse(&|s| s).is_ok());
         // [left, right] stiffness and damping.
         let each = |s: String| s.replace("stiffness = 12000.0", "stiffness = [7000.0, 5000.0]");
         assert!(parse(&each).is_ok());
-        let car: CarParams = toml::from_str(&each(CAR.to_owned())).unwrap();
+        let car: crate::CarParams = toml::from_str(&each(CAR.to_owned())).unwrap();
         assert_eq!(car.drivetrain().shaft_stiffness()[2..], [7000.0, 5000.0]);
         // Lengths split a stiffness for both together only; diameters need
         // lengths; sizes positive.

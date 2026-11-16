@@ -334,12 +334,14 @@ friction = [8.0, 0.004] # closed-throttle drag: 8 + 0.004 * rpm N m (32 N m at 6
 # 120 N m stalled to 0 at 350 rpm, the battery's sag included (~1.1 kW peak
 # at 175 rpm). It must beat the compression's 90 N m peak (below) to turn the
 # engine over from rest. Against the friction and compression it cranks at
-# 190-370 rpm (mean ~290); a cylinder fires at top dead centre at 150 rpm or
-# more.
+# 190-370 rpm (mean ~290). A cylinder fires at its top dead centre if the
+# crank turned at 100 rpm or more on average over the stroke before it
+# (APE-259; a petrol engine needs ~70-120 rpm, MAHLE's starter brochure
+# RE 1 326): cold oil slows it to that at about -20 degC.
 [engine.starter]
 torque = 120.0
 free_rpm = 350.0
-fire_rpm = 150.0
+fire_rpm = 100.0
 
 # Compression while not firing (APE-75): the Kent crossflow is a 1599 cc
 # (81.0 x 77.6 mm) inline four [pub]; its road versions ran 9.0-9.2:1, so
