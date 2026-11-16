@@ -1000,6 +1000,9 @@ mod app {
         /// The driver's eye looking at the left mirror, zoomed in to this
         /// vertical field of view [rad].
         Mirror(f64),
+        /// Like `Orbit`, waiting (until the shot's `until`) for the car's
+        /// plank to throw sparks (APE-236).
+        Sparks { bearing: f64, distance: f64, height: f64, target: Vec3 },
     }
 
     impl ShotView {
@@ -1011,7 +1014,9 @@ mod app {
                 ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov, head)),
                 ShotView::HandsPosed(_) => Some(shape.orbit_camera(s, fov, 0.5, 0.8, 0.75, Vec3::new(0.10, 0.0, 0.58 - shape.cg_height()))),
                 ShotView::Fixed(c) => Some(c),
-                ShotView::Orbit { bearing, distance, height, target } => Some(shape.orbit_camera(s, fov, bearing, distance, height, target)),
+                ShotView::Orbit { bearing, distance, height, target } | ShotView::Sparks { bearing, distance, height, target } => {
+                    Some(shape.orbit_camera(s, fov, bearing, distance, height, target))
+                }
                 ShotView::SunOrbit { bearing, distance, height, target } => {
                     let fwd = s.orientation.rotate(Vec3::X);
                     let from_sun = sun.y.atan2(sun.x) - fwd.y.atan2(fwd.x);
@@ -1056,6 +1061,11 @@ mod app {
             !matches!(self, ShotView::Live | ShotView::Cockpit | ShotView::CockpitPosed(_))
         }
     }
+
+    /// Sparks in the air (the last frame's) a sparks shot waits for, out
+    /// from under the car: this far behind its CG [m].
+    const SPARKS_SHOT: usize = 15;
+    const SPARKS_BEHIND: f64 = 1.5;
 
     /// The screens a frame is split into (`aspect`: one screen's width over
     /// its height). A shot with its own camera is drawn with that camera's
@@ -2229,12 +2239,13 @@ tools/drive/src/main.rs for all of them.";
         }
 
         /// Back to the grid; the tires and brakes keep their temperatures,
-        /// the pads their wear.
+        /// the pads and the plank their wear.
         fn reset_car(&self, old: &Car) -> Car {
             let mut car = self.new_car();
             car.set_tire_states(old.tire_temperatures());
             car.set_brake_states(old.brake_temperatures());
             car.set_pad_thickness(old.pad_thickness());
+            car.set_plank_wear(old.plank_wear());
             car
         }
 
@@ -2700,6 +2711,10 @@ tools/drive/src/main.rs for all of them.";
         ch.push(Channel::new("dog_ratchets", "-"));
         ch.push(Channel::new("knocked_out", "-"));
         ch.push(Channel::new("firing_torque", "N m"));
+        // Plank (APE-236), appended: the skids' friction power (what
+        // scrapes and sparks) and the deepest any skid has worn.
+        ch.push(Channel::new("plank_power", "kW"));
+        ch.push(Channel::new("plank_wear", "um"));
         ch
     }
 
@@ -2758,6 +2773,7 @@ tools/drive/src/main.rs for all of them.";
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.pad_left.unwrap_or(0.0) * 1e3));
         row.extend([out.corners[FL].brake.pedal_travel, out.corners[RL].brake.pedal_travel]);
         row.extend([f64::from(d.dog_ratchets()), f64::from(u8::from(d.knocked_out())), out.drivetrain.firing_torque]);
+        row.extend([out.aero.plank_power / 1e3, out.aero.plank_wear * 1e6]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -2924,6 +2940,27 @@ tools/drive/src/main.rs for all of them.";
         }
     }
 
+    /// What the plank's skids wore since `start` (each skid's wear then
+    /// [m]), front to back [um], and the deepest against the car file's
+    /// limit, with how many more of `per` (laps, runs) reach it at this
+    /// rate (APE-236); None for a car whose plank does not wear.
+    fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
+        let plank = car.definition().params.plank.as_ref()?;
+        plank.wear_depth_per_n_m()?;
+        let now = car.plank_wear();
+        let worn: Vec<String> = now.iter().zip(start.iter().chain(std::iter::repeat(&0.0))).map(|(n, s)| format!("{:.2}", (n - s) * 1e6)).collect();
+        let deepest = now.iter().copied().fold(0.0, f64::max);
+        let most = now.iter().zip(start.iter().chain(std::iter::repeat(&0.0))).map(|(n, s)| n - s).fold(0.0, f64::max);
+        let limit = match plank.wear_limit_mm.map(|l| l * 1e-3) {
+            Some(l) if deepest > l => format!(" of {:.1} mm allowed: OVER THE LIMIT", l * 1e3),
+            // How long the plank lasts at this rate (a lap's, or the run's).
+            Some(l) if most > 0.0 => format!(" of {:.1} mm allowed, reached in {:.0} more {per} at this rate", l * 1e3, (l - deepest) / most),
+            Some(l) => format!(" of {:.1} mm allowed", l * 1e3),
+            None => String::new(),
+        };
+        Some(format!("skids worn {} um (front to back), deepest {:.2} um all told{limit}", worn.join(" / "), deepest * 1e6))
+    }
+
     fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<Option<race::Director>> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
@@ -3085,6 +3122,9 @@ tools/drive/src/main.rs for all of them.";
         if let Some(text) = floor.text() {
             println!("{text}");
         }
+        if let Some(text) = plank_wear_text(&car, &[], "runs") {
+            println!("plank over the run: {text}; {:.2} mm^3 lost", car.plank_lost() * 1e9);
+        }
         if !field.is_empty() {
             print_field_laps(&field);
             println!("{}", race.summary(&field));
@@ -3208,6 +3248,9 @@ tools/drive/src/main.rs for all of them.";
         /// disc [K], lowest pad friction relative to the window's; None for
         /// constant-friction brakes.
         brakes: Option<BrakeLapStats>,
+        /// Each plank skid's wear at the lap's start [m] (APE-236; empty
+        /// without a plank).
+        plank_at_start: Vec<f64>,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -3231,6 +3274,8 @@ tools/drive/src/main.rs for all of them.";
         fn add(&mut self, car: &Car, out: &CarOutput) {
             if self.steps == 0.0 {
                 self.lowest = [f64::INFINITY; 2];
+                // Before this step's wear: near enough.
+                self.plank_at_start = car.plank_wear().to_vec();
             }
             self.steps += 1.0;
             for i in [FL, FR, RL, RR] {
@@ -3319,6 +3364,9 @@ tools/drive/src/main.rs for all of them.";
                     )
                 };
                 line += &format!("\n         brakes {} | {}", axle(0), axle(1));
+            }
+            if let Some(text) = plank_wear_text(car, &self.plank_at_start, "laps") {
+                line += &format!("\n         plank {text}");
             }
             *self = Self::default();
             line
@@ -3613,6 +3661,12 @@ tools/drive/src/main.rs for all of them.";
                     // The left mirror from the driver's eye, zoomed in: what
                     // is behind the car, mirrored.
                     (0.35, 0.35, 0.0, "preview_mirror.png", ShotView::Mirror(0.25)),
+                    // The plank's sparks (APE-236), low from behind and from
+                    // the side, the first times they fly (a car that
+                    // bottoms out: the AV-21 over Cadwell's Mountain); at
+                    // the end of the run if they never do.
+                    (0.0, 0.99, 0.0, "preview_sparks.png", ShotView::Sparks { bearing: PI - 0.35, distance: 3.4, height: 0.25, target: Vec3::new(-0.6, 0.0, -0.25) }),
+                    (0.0, 0.99, 0.0, "preview_sparks_side.png", ShotView::Sparks { bearing: FRAC_PI_2 + 0.5, distance: 3.0, height: 0.1, target: Vec3::new(-0.8, 0.0, -0.25) }),
                 ];
                 for (at, until, min_steer, name, view) in views {
                     shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
@@ -4222,6 +4276,9 @@ tools/drive/src/main.rs for all of them.";
             }
         }
         let samples = write_audio(&frames, &others, dt, volume, out_path)?;
+        if trackside.is_none() {
+            print_plank_scrapes(&frames, &others, &samples, dt, volume);
+        }
         if trackside.is_some() {
             print_passes(&frames, &others, &numbers, &samples, block as f64 * dt);
         } else if !field.is_empty() {
@@ -4234,6 +4291,45 @@ tools/drive/src/main.rs for all of them.";
             println!("field physics: {t}");
         }
         Ok(())
+    }
+
+    /// The plank scraping in `drive audio` (APE-236): each scrape (blocks
+    /// of the sound in which the skids' friction energy grew; a gap under
+    /// 0.1 s joins two) with its time, length and friction energy, and how
+    /// much louder the sound is over it than the same run rendered without
+    /// the plank. Nothing for a car that never touched.
+    fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], others: &[Vec<apex_audio::OtherCar>], samples: &[f32], dt: f64, volume: f32) {
+        let block = sound::block_steps(dt);
+        let energy: Vec<f64> = frames.chunks(block).map(|c| c.last().map_or(0.0, |f| f.plank_energy)).collect();
+        if energy.last().is_none_or(|&e| e <= 0.0) {
+            return;
+        }
+        let quiet: Vec<apex_audio::AudioFrame> = frames.iter().map(|f| apex_audio::AudioFrame { plank_energy: 0.0, ..*f }).collect();
+        let without = sound::render(&quiet, others, dt, volume);
+        let per_block = samples.len() / energy.len().max(1);
+        let rms = |x: &[f32], from: usize, to: usize| {
+            let x = &x[from * per_block..(to * per_block).min(x.len())];
+            (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+        };
+        let block_time = block as f64 * dt;
+        let gap = (0.1 / block_time).ceil() as usize;
+        let mut scrapes: Vec<(usize, usize)> = Vec::new();
+        for k in 0..energy.len() {
+            if energy[k] > if k == 0 { 0.0 } else { energy[k - 1] } {
+                match scrapes.last_mut() {
+                    Some(s) if k <= s.1 + gap => s.1 = k + 1,
+                    _ => scrapes.push((k, k + 1)),
+                }
+            }
+        }
+        println!("plank: scraped {} times, {:.1} kJ of friction all told", scrapes.len(), energy.last().unwrap_or(&0.0) / 1e3);
+        for &(a, b) in &scrapes {
+            let e = energy[b - 1] - if a == 0 { 0.0 } else { energy[a - 1] };
+            // Over the scrape and the touchdown's thud after it.
+            let to = (b + 2).min(energy.len());
+            let louder = 20.0 * (rms(samples, a, to) / rms(&without, a, to).max(1e-9)).log10();
+            println!("  at {:.2} s for {:.0} ms: {:.0} J, the sound {louder:+.1} dB over the run without the plank", a as f64 * block_time, (b - a) as f64 * block_time * 1e3, e);
+        }
     }
 
     /// The other cars as heard in `drive audio --field`: for each time a car
@@ -5155,7 +5251,11 @@ tools/drive/src/main.rs for all of them.";
             if pending_shot.is_none()
                 && let Some(i) = (0..shots.len()).find(|&i| {
                     let s = &shots[i];
-                    !taken[i] && (finished || (elapsed >= s.at && (s.steered(&snap) || elapsed >= s.until)))
+                    let ready = match s.view {
+                        ShotView::Sparks { .. } => wheel_effects.sparks_behind(&snap, SPARKS_BEHIND) >= SPARKS_SHOT,
+                        _ => s.steered(&snap),
+                    };
+                    !taken[i] && (finished || (elapsed >= s.at && (ready || elapsed >= s.until)))
                 })
             {
                 renderer.request_screenshot();
@@ -5200,6 +5300,7 @@ tools/drive/src/main.rs for all of them.";
             // What every car's wheels throw, the budget split by distance
             // from this frame's camera.
             wheel_effects.update(venue.track.as_deref(), wetness, std::iter::once(&snap).chain(&ghosts), camera.position, camera.orientation.rotate(Vec3::X));
+
             // The view: through the visor in the cockpit, riding with the car
             // unless a fixed camera took over.
             let view = pending_shot.map(|s| s.view);
@@ -5347,6 +5448,9 @@ tools/drive/src/main.rs for all of them.";
         }
         if wheel_effects.peak() > 0 {
             println!("particles: at most {} alive at once ({} cars; budget {:.0}: the player's {:.0}, the others' {:.0})", wheel_effects.peak(), field_cars, wheel_effects.budget().total(), wheel_effects.budget().own, wheel_effects.budget().others);
+            if wheel_effects.peak_sparks() > 0 {
+                println!("sparks (APE-236): at most {} in the air at once", wheel_effects.peak_sparks());
+            }
         }
         match renderer.auto_exposure() {
             Some(a) => match (a.mean_key(), a.range()) {
@@ -6194,8 +6298,9 @@ tools/drive/src/main.rs for all of them.";
             // before the driveline's, APE-75, 51 before the aero's, APE-212,
             // with the plank's, APE-211; 64 before the calipers, pads and
             // pedal travel, APE-222; 74 before the barrel's and firing
-            // pulses, APE-230).
-            assert_eq!(channels.len(), 77);
+            // pulses, APE-230; 77 before the plank's power and wear,
+            // APE-236).
+            assert_eq!(channels.len(), 79);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);

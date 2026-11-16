@@ -119,7 +119,7 @@
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
 use crate::GRAVITY;
-use crate::aero::{AeroAttitude, AeroCoefficients};
+use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
 use crate::brakes::{BrakeOutput, BrakeTemperatures};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
@@ -236,6 +236,16 @@ pub struct AeroOutput {
     pub plank_friction: f64,
     /// How many skids touch the ground.
     pub plank_skids: u8,
+    /// The skids' friction power: friction times sliding speed, summed
+    /// [W] (APE-236). What scrapes (sound) and throws sparks (graphics).
+    pub plank_power: f64,
+    /// Where the skids touch: the ground under them, weighted by their
+    /// friction power (world [m]), and how fast they slide over it there
+    /// (world [m/s]). Zero with none touching.
+    pub plank_point: Vec3,
+    pub plank_slide: Vec3,
+    /// The deepest any skid has worn [m] (APE-236; 0 without wear).
+    pub plank_wear: f64,
 }
 
 impl AeroOutput {
@@ -343,6 +353,9 @@ pub struct Car {
     /// Friction material left on each corner's pads [m]; None without
     /// pad wear in the car file (APE-222).
     pads: Option<[f64; 4]>,
+    /// Depth each plank skid has worn [m] (APE-236), one per skid of
+    /// `[plank]` (empty without one): the skid stands that much higher.
+    plank_wear: Vec<f64>,
     /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
     /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
@@ -462,6 +475,7 @@ impl Car {
             isfc: p.indicated_sfc().unwrap_or(0.0),
             brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             pads: Self::new_pads(&def),
+            plank_wear: vec![0.0; def.params.plank.as_ref().map_or(0, |pl| pl.skids.len())],
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -541,6 +555,28 @@ impl Car {
         }
     }
 
+    /// Depth each plank skid has worn [m], in `[plank]`'s order (APE-236);
+    /// empty without a plank, zeros for a plank that does not wear.
+    pub fn plank_wear(&self) -> &[f64] {
+        &self.plank_wear
+    }
+
+    /// Restore what [`Self::plank_wear`] gave (e.g. across a reset to the
+    /// grid: the skids keep their wear); a list of another length (another
+    /// car's) changes nothing.
+    pub fn set_plank_wear(&mut self, wear: &[f64]) {
+        if wear.len() == self.plank_wear.len() {
+            self.plank_wear.copy_from_slice(wear);
+        }
+    }
+
+    /// Volume the skids have lost [m^3] (wear times face area, summed); 0
+    /// without wear. Grows only: the graphics throw sparks by it.
+    pub fn plank_lost(&self) -> f64 {
+        let area = self.def.params.plank.as_ref().and_then(|pl| pl.skid_area_mm2).unwrap_or(0.0) * 1e-6;
+        self.plank_wear.iter().sum::<f64>() * area
+    }
+
     /// Every disc, pad and caliper at `temperature` [K], the fluid
     /// condensed: brakes that have stood in the paddock. The pads keep
     /// their wear. No effect on a car with constant-friction brakes.
@@ -586,7 +622,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass, self.brakes, self.pads),
+            (self.fuel, self.mass, self.brakes, self.pads, &self.plank_wear),
             self.position,
             self.orientation,
             self.velocity,
@@ -939,15 +975,19 @@ impl Car {
     /// below the ground under it is pushed out along the ground normal by a
     /// spring-damper (pushing only) and slides with Coulomb friction
     /// (smoothed below ~5 cm/s, so a car resting on its plank creeps rather
-    /// than chatters). Force and moment about the reference point, world.
-    fn plank_force(&self, out: &mut AeroOutput) -> (Vec3, Vec3) {
+    /// than chatters). A worn skid stands its wear higher (APE-236). Force
+    /// and moment about the reference point, world, and each skid's load
+    /// times sliding speed [N m/s] (what wears it).
+    fn plank_force(&self, out: &mut AeroOutput) -> (Vec3, Vec3, [f64; PlankParams::MAX_SKIDS]) {
         const CREEP: f64 = 0.05; // m/s
-        let Some(plank) = &self.def.params.plank else { return (Vec3::ZERO, Vec3::ZERO) };
+        let mut work = [0.0; PlankParams::MAX_SKIDS];
+        let Some(plank) = &self.def.params.plank else { return (Vec3::ZERO, Vec3::ZERO, work) };
         let rot = self.orientation.to_mat3();
         let omega = rot.mul_vec(self.angular_velocity);
         let (mut force, mut torque) = (Vec3::ZERO, Vec3::ZERO);
-        for &[x, y, height] in &plank.skids {
-            let r = self.floor_point(&rot, x, y, height);
+        let (mut centre, mut slid) = (Vec3::ZERO, Vec3::ZERO);
+        for (k, &[x, y, height]) in plank.skids.iter().enumerate() {
+            let r = self.floor_point(&rot, x, y, height + self.plank_wear[k]);
             let point = self.position + r;
             let g = self.ground_under(point);
             let n = g.normal;
@@ -966,8 +1006,23 @@ impl Car {
             out.plank_force += push;
             out.plank_friction += friction.length();
             out.plank_skids += 1;
+            let speed = slide.length();
+            let power = friction.length() * speed;
+            out.plank_power += power;
+            // Weighted by friction power, and by a share of the push so a
+            // skid resting on the ground still says where it is (and a
+            // little more: one lifting out of it pushes nothing).
+            let weight = power + 1e-3 * push + 1e-9;
+            centre += (g.point - self.position) * weight;
+            slid += slide * weight;
+            work[k] = push * speed;
         }
-        (force, torque)
+        if out.plank_skids > 0 {
+            let total = out.plank_power + 1e-3 * out.plank_force + 1e-9 * f64::from(out.plank_skids);
+            out.plank_point = self.position + centre * (1.0 / total);
+            out.plank_slide = slid * (1.0 / total);
+        }
+        (force, torque, work)
     }
 
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
@@ -1313,9 +1368,16 @@ impl Car {
         }
 
         // The floor on the ground (a `[plank]` only).
-        let (plank, moment) = self.plank_force(&mut out.aero);
+        let (plank, moment, work) = self.plank_force(&mut out.aero);
         force += plank;
         torque += moment;
+        // The skids wear by their load times sliding speed (APE-236).
+        if let Some(rate) = p.plank.as_ref().and_then(PlankParams::wear_depth_per_n_m) {
+            for (w, work) in self.plank_wear.iter_mut().zip(work) {
+                *w += rate * work * dt;
+            }
+        }
+        out.aero.plank_wear = self.plank_wear.iter().copied().fold(0.0, f64::max);
 
         // Contact from outside, for this step only.
         let (outside, moment) = std::mem::replace(&mut self.external, (Vec3::ZERO, Vec3::ZERO));
@@ -1721,6 +1783,76 @@ mod tests {
         let mu = car.definition().params.plank.as_ref().unwrap().friction;
         assert!(a.plank_force > 5000.0, "{a:?}");
         assert!((a.plank_friction / (mu * a.plank_force) - 1.0).abs() < 0.01, "{} against {}", a.plank_friction, mu * a.plank_force);
+    }
+
+    /// A scraping plank wears by Archard's law (APE-236): the volume lost
+    /// is k times the load times the distance slid, the friction power
+    /// over mu; the scrape is reported where the skids touch the ground,
+    /// sliding the way the car goes. A worn skid stands higher: pushed
+    /// onto its plank, a car with 2 mm worn off every skid sits ~2 mm
+    /// lower. The wear is state (in the digest) and survives a restore.
+    #[test]
+    fn a_scraping_plank_wears_and_stands_higher() {
+        let mut car = av21();
+        let plank = car.definition().params.plank.clone().unwrap();
+        let coast = Controls { clutch: Some(1.0), ..Default::default() };
+        for _ in 0..1000 {
+            car.step(&coast, 1e-3);
+        }
+        assert_eq!(car.plank_wear(), &[0.0; 3]);
+        let digest = car.state_digest();
+        car.set_speed(30.0);
+        let (mut slid_work, mut steps_touching) = (0.0, 0);
+        let mut out = CarOutput::default();
+        for _ in 0..300 {
+            car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
+            out = car.step(&coast, 1e-3);
+            // Load times sliding speed: friction power over mu (the creep
+            // smoothing is ~1e-6 of it at these speeds).
+            slid_work += out.aero.plank_power / plank.friction * 1e-3;
+            steps_touching += usize::from(out.aero.plank_skids > 0);
+        }
+        let lost = car.plank_lost();
+        let expected = plank.wear_mm3_per_n_m.unwrap() * 1e-9 * slid_work;
+        println!("scraped {steps_touching} ms: lost {:.2} mm^3 (expected {:.2}), wear {:?} um", lost * 1e9, expected * 1e9, car.plank_wear().iter().map(|w| w * 1e6).collect::<Vec<_>>());
+        assert!(steps_touching > 200 && lost > 0.0, "{steps_touching} {lost}");
+        assert!((lost / expected - 1.0).abs() < 0.01, "{lost} against {expected}");
+        let a = &out.aero;
+        assert!((a.plank_wear - car.plank_wear().iter().copied().fold(0.0, f64::max)).abs() < 1e-15);
+        assert!(a.plank_point.z.abs() < 0.005, "the scrape is on the ground: {:?}", a.plank_point);
+        let along = (a.plank_point - car.position).dot(car.orientation.rotate(Vec3::X));
+        assert!(along.abs() < 2.0, "between the skids: {along}");
+        assert!(a.plank_slide.x > 20.0 && a.plank_slide.y.abs() < 1.0, "slides the way the car goes: {:?}", a.plank_slide);
+        assert_ne!(car.state_digest(), digest);
+        // A restore of another car's (length) changes nothing; its own does.
+        let worn = car.plank_wear().to_vec();
+        let mut fresh = av21();
+        fresh.set_plank_wear(&[1.0]);
+        assert_eq!(fresh.plank_wear(), &[0.0; 3]);
+        fresh.set_plank_wear(&worn);
+        assert_eq!(fresh.plank_wear(), &worn[..]);
+
+        // Worn skids stand higher: resting on them, the car sits lower.
+        let rest = |wear: f64| {
+            let mut car = av21();
+            car.set_plank_wear(&[wear; 3]);
+            let mut out = CarOutput::default();
+            for _ in 0..1000 {
+                out = car.step(&coast, 1e-3);
+            }
+            for _ in 0..2000 {
+                car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
+                out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            assert!(out.aero.plank_skids > 0);
+            out.aero.attitude.ride_height
+        };
+        let (new, worn) = (rest(0.0), rest(0.002));
+        println!("resting on the plank: new {:.2} / {:.2} mm, 2 mm worn {:.2} / {:.2} mm", new[0] * 1e3, new[1] * 1e3, worn[0] * 1e3, worn[1] * 1e3);
+        // Not the whole 2 mm: lower, the tires take more of the push.
+        for k in 0..2 {
+            assert!((0.75..1.05).contains(&((new[k] - worn[k]) / 0.002)), "{new:?} {worn:?}");
+        }
     }
 
     /// A map of ones is the degenerate map: the car moves bit for bit as

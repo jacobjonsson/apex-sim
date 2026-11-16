@@ -417,6 +417,15 @@ skids = [[0.10, 0.0, 0.0307], [1.30, 0.0, 0.0387], [2.50, 0.0, 0.0468]] # m: beh
 stiffness = 1.5e6 # N/m per skid [est]
 damping = 1.0e4   # N s/m per skid [est]
 friction = 0.4    # [est]
+# Wear (APE-236), by Archard's law: volume lost = k x load x distance slid.
+# Ti-6Al-4V wears fast for a metal sliding dry (k ~ 1e-4 .. 6e-4 mm^3/N m
+# on steel); asphalt's aggregate is rougher, so 5e-4 [est]. Each skid's
+# face ~60 x 40 mm [est]: 1 kN sliding at 50 m/s wears it 10 um/s.
+wear_mm3_per_n_m = 5.0e-4 # [est]
+skid_area_mm2 = 2400.0    # per skid [est]
+# Rule-style check, as F1 measures its plank after a session (10 mm new,
+# 9 mm at least: 1 mm of wear) [est: no AV-21 plank rule is public].
+wear_limit_mm = 1.0
 
 [robot]
 pace_g = 1.40

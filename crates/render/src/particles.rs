@@ -1,5 +1,5 @@
 //! Particles: spray and mist off a wet track, dust and grass clippings off
-//! it, tire smoke from a sliding tire.
+//! it, tire smoke from a sliding tire, sparks off a scraping plank.
 //!
 //! Simulated here on the CPU and drawn by the renderer as lit, soft,
 //! camera-facing billboards (`Effects::particles`). A few thousand
@@ -14,6 +14,13 @@
 //! length that sets its terminal velocity (`sqrt(g L)`: millimetre droplets
 //! fall at ~4 m/s, mist and dust hang), gravity less any buoyancy, and the
 //! ground it was thrown from, which stops (or swallows) it.
+//!
+//! Sparks (APE-236) are the titanium a plank's skids lose, torn off as
+//! fine grains that burn in the air: each particle is one grain, a
+//! fraction of a millimetre, white hot as it leaves and cooling as it
+//! flies. It glows as a black body at its temperature
+//! ([`crate::blackbody::glow`]), and is drawn as the streak it makes over
+//! a 1/60 s exposure.
 
 use apex_core::math::Vec3;
 
@@ -36,10 +43,15 @@ pub enum ParticleKind {
     Grass,
     /// Tire smoke: white-grey, billowing, rising a little.
     Smoke,
+    /// A burning grain of titanium off a plank's skid (APE-236): glowing,
+    /// streaking, bouncing off the road.
+    Spark,
 }
 
 impl ParticleKind {
-    pub const ALL: [Self; 5] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke];
+    pub const ALL: [Self; 6] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke, Self::Spark];
+    /// What a wheel throws (`ALL` but sparks).
+    pub const WHEEL: [Self; 5] = [Self::Spray, Self::Mist, Self::Dust, Self::Grass, Self::Smoke];
 
     /// The shaders' number for it (`PARTICLE_*` in shaders.hlsl).
     pub fn id(self) -> u32 {
@@ -49,6 +61,7 @@ impl ParticleKind {
             Self::Dust => 2,
             Self::Grass => 3,
             Self::Smoke => 4,
+            Self::Spark => 5,
         }
     }
 
@@ -64,6 +77,12 @@ impl ParticleKind {
             Self::Grass => Behaviour { drag_length: 4.0, gravity: 1.0, life: 1.6, growth: 0.0, opacity: 1.0, dies_on_ground: false },
             // Hot smoke: lighter than the air round it, it rises slowly.
             Self::Smoke => Behaviour { drag_length: 0.02, gravity: -0.03, life: 3.2, growth: 0.9, opacity: 0.55, dies_on_ground: false },
+            // A titanium grain ~0.3 mm across (4500 kg/m^3; a sphere's drag
+            // coefficient ~0.45): terminal velocity sqrt(4 g d rho / (3 Cd
+            // rho_air)) ~ 5.6 m/s, so L = v_t^2 / g ~ 3.2 m. Thrown at tens
+            // of m/s it slows within a few metres. Burning titanium lasts
+            // a few tenths of a second [est] before it is out.
+            Self::Spark => Behaviour { drag_length: 3.2, gravity: 1.0, life: 0.35, growth: 0.0, opacity: 1.0, dies_on_ground: false },
         }
     }
 }
@@ -98,6 +117,37 @@ pub struct Particle {
     pub kind: ParticleKind,
     /// 0 .. 1, fixed for the particle: varies its shape and turns it.
     pub seed: f32,
+    /// Velocity, world [m/s]: a spark is drawn as the streak it makes.
+    pub velocity: Vec3,
+    /// Light it emits, linear sRGB in the renderer's units (a sunlit white
+    /// card = 1; [`crate::blackbody`]): a spark's glow, 0 for the rest.
+    pub glow: [f32; 3],
+}
+
+/// A spark's temperature at `t` (0 .. 1) of its life [K]: titanium burns
+/// at ~3000 K [est: its oxide's boiling point caps the flame], white; the
+/// grain cools as it burns out, through yellow and orange.
+pub fn spark_temperature(t: f64) -> f64 {
+    3000.0 - 1400.0 * t.clamp(0.0, 1.0).powf(0.7)
+}
+
+/// Emissivity of a burning titanium grain under its oxide [est].
+pub const SPARK_EMISSIVITY: f64 = 0.7;
+
+/// [`crate::blackbody::glow`] of a spark at temperature `t` [K], from a
+/// table (every 25 K from 1500 to 3100 K, built once): a few hundred
+/// sparks a frame would cost a few hundred spectral integrals.
+pub fn spark_glow(t: f64) -> [f32; 3] {
+    const FROM: f64 = 1500.0;
+    const STEP: f64 = 25.0;
+    const N: usize = 65;
+    static TABLE: std::sync::OnceLock<Vec<[f32; 3]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| (0..N).map(|k| crate::blackbody::glow(FROM + STEP * k as f64, SPARK_EMISSIVITY)).collect());
+    let x = ((t - FROM) / STEP).clamp(0.0, (N - 1) as f64);
+    let k = (x as usize).min(N - 2);
+    let f = (x - k as f64) as f32;
+    let (a, b) = (table[k], table[k + 1]);
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
 }
 
 /// What to emit: `count` particles of `kind` from `position` [m] (spread
@@ -249,13 +299,13 @@ impl ParticleSystem {
         out.clear();
         out.extend(self.live.iter().map(|p| {
             let b = p.kind.behaviour();
-            Particle {
-                position: p.position,
-                radius: p.radius as f32,
-                opacity: (b.opacity * p.opacity * fade(p.age / p.life)).min(1.0) as f32,
-                kind: p.kind,
-                seed: p.seed,
-            }
+            let t = p.age / p.life;
+            // A spark is as bright as it is hot, not faded.
+            let (opacity, glow) = match p.kind {
+                ParticleKind::Spark => (1.0, spark_glow(spark_temperature(t))),
+                _ => ((b.opacity * p.opacity * fade(t)).min(1.0) as f32, [0.0; 3]),
+            };
+            Particle { position: p.position, radius: p.radius as f32, opacity, kind: p.kind, seed: p.seed, velocity: p.velocity, glow }
         }));
     }
 }
@@ -400,6 +450,42 @@ mod tests {
         assert_eq!(sys.live.iter().filter(|p| p.position.x == -7.0).count(), 100);
         sys.clear();
         assert!(sys.is_empty());
+    }
+
+    /// A spark (APE-236) thrown at 50 m/s slows within metres (a 0.3 mm
+    /// titanium grain's drag) and bounces along the road; it leaves white
+    /// hot, brighter than a sunlit card, and cools to orange as it burns
+    /// out, its streak following its velocity.
+    #[test]
+    fn a_spark_flies_a_few_metres_and_cools_from_white_to_orange() {
+        let mut sys = ParticleSystem::new();
+        let mut e = Emission { radius: 3e-4, ..emission(ParticleKind::Spark, Vec3::new(50.0, 0.0, 1.0)) };
+        e.position.z = 0.05;
+        sys.emit(&e, 1);
+        sys.step(0.01);
+        let mut out = Vec::new();
+        sys.particles(&mut out);
+        let hot = out[0];
+        assert!(hot.velocity.x > 40.0 && hot.opacity == 1.0);
+        let lum = |g: [f32; 3]| 0.2126 * g[0] + 0.7152 * g[1] + 0.0722 * g[2];
+        assert!(lum(hot.glow) > 10.0, "white hot: {:?}", hot.glow);
+        // A warm white (3000 K, a halogen lamp's), white where it saturates.
+        assert!(hot.glow[1] > 0.4 * hot.glow[0] && hot.glow[2] > 0.08 * hot.glow[0], "white, not red: {:?}", hot.glow);
+        run(&mut sys, 0.2);
+        let p = only(&sys);
+        let travelled = p.position.x - e.position.x;
+        assert!((2.0..8.0).contains(&travelled), "{travelled:.2} m");
+        assert_eq!(p.position.z, 0.0, "on the road");
+        sys.particles(&mut out);
+        let cool = out[0];
+        assert!(lum(cool.glow) < 0.2 * lum(hot.glow) && cool.glow[1] < 0.3 * cool.glow[0], "orange: {:?}", cool.glow);
+        // The table follows the spectral integral.
+        for t in [1600.0, 2213.0, 2950.0] {
+            let (a, b) = (spark_glow(t), crate::blackbody::glow(t, SPARK_EMISSIVITY));
+            assert!((lum(a) / lum(b) - 1.0).abs() < 0.05, "{t}: {a:?} {b:?}");
+        }
+        run(&mut sys, 0.4);
+        assert!(sys.is_empty(), "burnt out");
     }
 
     /// Scatter and spread stay within their bounds, and the same seed

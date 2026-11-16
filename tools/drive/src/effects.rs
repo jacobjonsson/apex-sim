@@ -16,6 +16,13 @@
 //! of what its wheels would, each particle denser and bigger for the ones
 //! it stands in for, and shorter lived. A car far off, or behind the camera (in the mirrors at most),
 //! throws a few big puffs of mist only.
+//!
+//! A plank scraping the road throws sparks (APE-236): the titanium its
+//! skids lose, one particle per grain ([`SPARK_GRAIN`]), so their number
+//! follows the wear (load times sliding speed), from where the skids
+//! touch, at a share of their sliding speed. Titanium lights only when it
+//! is torn off fast ([`SPARK_IGNITION`]). Sparks are few and brief: they
+//! are outside the budget, but for the far cars (none).
 
 use crate::quality::Quality;
 use crate::scene::Snapshot;
@@ -32,7 +39,19 @@ pub enum Ground {
     Soft,
 }
 
-/// Particles per second a wheel throws, by kind (`ParticleKind::ALL`'s
+/// A spark is one grain of the titanium a skid loses: ~0.3 mm across
+/// [est: the fine end of grinding sparks], pi/6 d^3 [m^3].
+pub const SPARK_GRAIN: f64 = std::f64::consts::FRAC_PI_6 * 0.3e-3 * 0.3e-3 * 0.3e-3;
+/// Drawn this big [m]: the burning grain in its flame, ~0.6 mm across
+/// [est].
+pub const SPARK_RADIUS: f64 = 0.3e-3;
+/// The skids' sliding speed [m/s] at which torn-off titanium starts to
+/// burn / always does [est: grinding titanium sparks above a few m/s].
+pub const SPARK_IGNITION: [f64; 2] = [3.0, 12.0];
+/// The most sparks a car throws in one frame (a crash onto the floor).
+pub const MAX_SPARKS_PER_FRAME: f64 = 600.0;
+
+/// Particles per second a wheel throws, by kind (`ParticleKind::WHEEL`'s
 /// order: spray, mist, dust, grass, smoke), on `ground` with `water` on
 /// it (0 dry .. 1 wet), at `speed` over the ground [m/s], sliding with
 /// `skid` [J/m] of friction energy per metre; a rear wheel throws more
@@ -210,11 +229,26 @@ pub struct CarEmitter {
     left: Vec3,
     /// Mist only, in big puffs (far off).
     far: bool,
+    /// The plank's material lost as of the last frame [m^3] (None before
+    /// the first), and sparks owed this frame: where from, how fast.
+    plank_seen: Option<f64>,
+    sparks: f64,
+    plank: crate::scene::PlankScrape,
 }
 
 impl CarEmitter {
     pub fn new(radius: [f64; 4]) -> Self {
-        Self { owed: [[0.0; 5]; 4], radius, wheels: [WheelPlan::default(); 4], forward: Vec3::X, left: Vec3::Y, far: false }
+        Self {
+            owed: [[0.0; 5]; 4],
+            radius,
+            wheels: [WheelPlan::default(); 4],
+            forward: Vec3::X,
+            left: Vec3::Y,
+            far: false,
+            plank_seen: None,
+            sparks: 0.0,
+            plank: crate::scene::PlankScrape::default(),
+        }
     }
 
     /// Work out what the wheels of `s` throw now (mist only when `far`).
@@ -225,6 +259,19 @@ impl CarEmitter {
         self.forward = s.orientation.rotate(Vec3::X);
         self.left = s.orientation.rotate(Vec3::Y);
         self.far = far;
+        // Sparks: a grain each of what the skids lost since the last
+        // frame, if it was torn off fast enough to burn.
+        let lost = s.plank.lost - self.plank_seen.unwrap_or(s.plank.lost);
+        self.plank_seen = Some(s.plank.lost);
+        let speed = s.plank.slide.length();
+        if lost > 0.0 && !far {
+            self.sparks = (self.sparks + lost / SPARK_GRAIN * smoothstep(SPARK_IGNITION[0], SPARK_IGNITION[1], speed)).min(MAX_SPARKS_PER_FRAME);
+            self.plank = s.plank;
+            // They bounce on the road as drawn (its mesh can stand a few
+            // centimetres off the physics' surface).
+            let drawn = track.and_then(|t| t.render_surface(s.plank.point + Vec3::Z * 0.3)).map_or(s.plank.point.z, |(z, _)| z);
+            self.plank.point.z = drawn;
+        }
         let mut alive = 0.0;
         for (i, w) in s.wheels.iter().enumerate() {
             let v = w.velocity;
@@ -240,7 +287,7 @@ impl CarEmitter {
                 };
                 rates(ground, water, speed, w.skid, i >= 2)
             };
-            alive += ParticleKind::ALL.iter().zip(rate).map(|(k, r)| r * k.behaviour().life).sum::<f64>();
+            alive += ParticleKind::WHEEL.iter().zip(rate).map(|(k, r)| r * k.behaviour().life).sum::<f64>();
             self.wheels[i] = WheelPlan { contact: w.contact, velocity: v, tread: (w.omega * self.radius[i]).abs(), rate };
         }
         alive
@@ -259,7 +306,7 @@ impl CarEmitter {
             let tread = w.tread;
             let r = self.radius[i];
             let base = w.contact - along * 0.15;
-            for (k, kind) in ParticleKind::ALL.into_iter().enumerate() {
+            for (k, kind) in ParticleKind::WHEEL.into_iter().enumerate() {
                 self.owed[i][k] += w.rate[k] * share * dt;
                 let n = self.owed[i][k].floor();
                 if n < 1.0 {
@@ -319,7 +366,7 @@ impl CarEmitter {
                         grow,
                         life,
                     },
-                    ParticleKind::Smoke => Emission {
+                    ParticleKind::Smoke | ParticleKind::Spark => Emission {
                         kind,
                         position: base + Vec3::Z * 0.12,
                         scatter: 0.08,
@@ -344,6 +391,40 @@ impl CarEmitter {
     }
 }
 
+impl CarEmitter {
+    /// Throw the sparks owed (whole ones; the rest wait for the next
+    /// frame) over `dt` [s]: from where the skids touch, the grains leave
+    /// at a share of the skids' sliding speed (torn off between the skid's
+    /// speed and the road's), fanned out a little and bounced up off the
+    /// road, spread along the way the skids came.
+    pub fn throw_sparks(&mut self, particles: &mut ParticleSystem, dt: f64) {
+        let n = self.sparks.floor();
+        if n < 1.0 {
+            return;
+        }
+        self.sparks -= n;
+        let p = self.plank;
+        let speed = p.slide.length();
+        let e = Emission {
+            kind: ParticleKind::Spark,
+            position: p.point + Vec3::Z * 0.003,
+            scatter: 0.02,
+            velocity: p.slide * 0.6 + Vec3::Z * (0.05 * speed),
+            spread: Vec3::new(0.2 * speed, 0.2 * speed, 0.05 * speed),
+            radius: SPARK_RADIUS,
+            ground: p.point.z,
+            opacity: 1.0,
+            grow: 1.0,
+            life: 1.0,
+        };
+        let count = n as usize;
+        for j in 0..count {
+            let back = p.slide * (dt.min(0.02) * (j as f64 + 0.5) / count as f64);
+            particles.emit(&Emission { position: e.position - back, ..e }, 1);
+        }
+    }
+}
+
 /// The particles every car's wheels throw, stepped on the simulation's
 /// clock, inside the preset's budget.
 #[derive(Debug, Clone)]
@@ -361,8 +442,9 @@ pub struct WheelEffects {
     drawn: Vec<Particle>,
     demand: Vec<(f64, f64)>,
     share: Vec<f64>,
-    /// Most particles alive at once.
+    /// Most particles alive at once; most sparks among them (drawn).
     peak: usize,
+    peak_sparks: usize,
 }
 
 impl WheelEffects {
@@ -379,6 +461,7 @@ impl WheelEffects {
             demand: Vec::new(),
             share: Vec::new(),
             peak: 0,
+            peak_sparks: 0,
         }
     }
 
@@ -422,6 +505,7 @@ impl WheelEffects {
             if demand > 0.0 {
                 car.emit(&mut self.particles, dt, (share / demand).min(1.0));
             }
+            car.throw_sparks(&mut self.particles, dt);
         }
         self.particles.step(dt);
         self.peak = self.peak.max(self.particles.len());
@@ -430,7 +514,25 @@ impl WheelEffects {
     /// The particles to draw now.
     pub fn particles(&mut self) -> &[Particle] {
         self.particles.particles(&mut self.drawn);
+        self.peak_sparks = self.peak_sparks.max(self.sparks());
         &self.drawn
+    }
+
+    /// Sparks among the particles last drawn ([`Self::particles`]).
+    pub fn sparks(&self) -> usize {
+        self.drawn.iter().filter(|p| p.kind == ParticleKind::Spark).count()
+    }
+
+    /// Sparks among the particles last drawn more than `behind` [m] behind
+    /// the CG of `s` (out from under it).
+    pub fn sparks_behind(&self, s: &Snapshot, behind: f64) -> usize {
+        let fwd = s.orientation.rotate(Vec3::X);
+        self.drawn.iter().filter(|p| p.kind == ParticleKind::Spark && (p.position - s.position).dot(fwd) < -behind).count()
+    }
+
+    /// Most sparks drawn at once so far.
+    pub fn peak_sparks(&self) -> usize {
+        self.peak_sparks
     }
 
     /// Most particles alive at once so far.
@@ -597,6 +699,44 @@ mod tests {
         back.time = 1.0;
         wet.update(Some(&track), 1.0, [&back], back.position, fwd);
         assert!(wet.particles().is_empty());
+    }
+
+    /// A car scraping its plank (APE-236) throws sparks: one per grain of
+    /// what the skids lose, glowing, from where they touch and trailing
+    /// the car; none when the plank loses nothing, none when it slides
+    /// too slowly to light the titanium, and none from a far car.
+    #[test]
+    fn a_scraping_plank_throws_sparks_by_what_it_loses() {
+        let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        // 0.2 s of the car at 40 m/s; its plank losing `rate` [m^3/s]
+        // sliding at `slide` [m/s], seen from `eye` metres behind.
+        let run = |rate: f64, slide: f64, back: f64| {
+            let mut fx = WheelEffects::new([0.27; 4], Quality::High);
+            let mut s = car_at(&track, 0.0);
+            let mut most = 0;
+            for k in 0..48 {
+                s = car_at(&track, f64::from(k) / 240.0);
+                let fwd = s.orientation.rotate(Vec3::X);
+                s.plank = crate::scene::PlankScrape { lost: rate * f64::from(k) / 240.0, point: s.position - Vec3::Z * 0.3, slide: fwd * slide };
+                fx.update(Some(&track), 0.0, [&s], s.position - fwd * back + Vec3::Z * 1.5, fwd);
+                most = most.max(fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).count());
+            }
+            let sparks: Vec<Particle> = fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).copied().collect();
+            (sparks, s, most)
+        };
+        // 25 mm^3/s: a skid on 1 kN sliding at 50 m/s.
+        let rate = 25e-9;
+        let (sparks, s, most) = run(rate, 40.0, 5.0);
+        let thrown = rate * 47.0 / 240.0 / SPARK_GRAIN;
+        assert!((most as f64) > 0.6 * thrown && (most as f64) <= thrown + 1.0, "{most} alive of {thrown:.0} thrown");
+        let fwd = s.orientation.rotate(Vec3::X);
+        assert!(sparks.iter().all(|p| p.glow[0] > 0.0 && p.velocity.length() < 40.0));
+        let behind = sparks.iter().filter(|p| (p.position - s.position).dot(fwd) < 0.0).count();
+        assert!(behind > sparks.len() / 2, "{behind} of {} trail the car", sparks.len());
+        assert!(sparks.iter().all(|p| p.position.z < s.position.z + 1.5), "near the road");
+        assert_eq!(run(0.0, 40.0, 5.0).2, 0, "nothing lost, no sparks");
+        assert_eq!(run(rate, 1.0, 5.0).2, 0, "too slow to light");
+        assert_eq!(run(rate, 40.0, 100.0).2, 0, "far off");
     }
 
     /// A wet 24-car field for two seconds, seen from the robot's cockpit:

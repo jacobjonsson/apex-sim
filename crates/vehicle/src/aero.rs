@@ -42,7 +42,15 @@
 //! blocks under it ([`PlankParams`]), each a stiff spring-damper against
 //! the ground under it (one surface query each) with sliding friction, so
 //! a car that bottoms out rests and scrapes on them instead of sinking
-//! through the road with the map held at its edge. No wear yet (APE-236).
+//! through the road with the map held at its edge.
+//!
+//! The skids wear (APE-236) by Archard's law: the volume lost is the
+//! wear coefficient times the load times the distance slid, so each
+//! skid's face recedes at `k N v / A` (load `N`, sliding speed `v`, face
+//! area `A`). A worn skid stands that much higher above the ground: it
+//! touches later, and the floor runs that much lower before it does.
+//! What a skid has lost is measured as real planks are after a session,
+//! against a rule-style limit when the car file gives one.
 
 use serde::Deserialize;
 
@@ -105,12 +113,49 @@ pub struct PlankParams {
     pub damping: f64,
     /// Sliding friction coefficient against the road.
     pub friction: f64,
+    /// Archard wear coefficient of a skid on the road [mm^3/(N m)]:
+    /// volume lost per newton of load per metre slid (APE-236). Absent
+    /// (with `skid_area_mm2`): the skids do not wear.
+    #[serde(default)]
+    pub wear_mm3_per_n_m: Option<f64>,
+    /// Each skid's face on the road [mm^2]: the volume lost spread over it
+    /// is the depth worn.
+    #[serde(default)]
+    pub skid_area_mm2: Option<f64>,
+    /// Most a skid may lose before the car fails a plank check [mm]
+    /// (rule-style, as real planks are measured after a session). Absent:
+    /// none; wear is still reported.
+    #[serde(default)]
+    pub wear_limit_mm: Option<f64>,
 }
 
 impl PlankParams {
+    /// The most skids a plank may have (the car's step keeps each one's
+    /// sliding work in a fixed array).
+    pub const MAX_SKIDS: usize = 8;
+
+    /// Depth a skid's face recedes per newton of load per metre slid
+    /// [m/(N m)] (the wear coefficient over the face's area); None without
+    /// wear.
+    pub fn wear_depth_per_n_m(&self) -> Option<f64> {
+        Some(self.wear_mm3_per_n_m? * 1e-9 / (self.skid_area_mm2? * 1e-6))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.skids.is_empty() || self.skids.iter().flatten().any(|v| !v.is_finite()) {
             return Err("plank.skids must list at least one finite [x, y, height] (m)".into());
+        }
+        if self.skids.len() > Self::MAX_SKIDS {
+            return Err(format!("plank.skids: at most {} skids", Self::MAX_SKIDS));
+        }
+        if self.wear_mm3_per_n_m.is_some() != self.skid_area_mm2.is_some() {
+            return Err("plank: give wear_mm3_per_n_m and skid_area_mm2 together, or neither".into());
+        }
+        if self.wear_mm3_per_n_m.is_some_and(|k| !(k > 0.0 && k.is_finite())) || self.skid_area_mm2.is_some_and(|a| !(a > 0.0 && a.is_finite())) {
+            return Err("plank: wear_mm3_per_n_m and skid_area_mm2 must be > 0".into());
+        }
+        if self.wear_limit_mm.is_some_and(|l| !(l > 0.0 && l.is_finite())) {
+            return Err("plank.wear_limit_mm must be > 0 (mm)".into());
         }
         if self.skids.iter().any(|s| s[2] <= 0.0) {
             return Err("plank.skids: height must be > 0 (above the ground at rest, m)".into());

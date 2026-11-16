@@ -839,6 +839,7 @@ mod tests {
             c.set_tire_states(old.tire_temperatures());
             c.set_brake_states(old.brake_temperatures());
             c.set_pad_thickness(old.pad_thickness());
+            c.set_plank_wear(old.plank_wear());
             c
         };
         let mut car = new_car();
