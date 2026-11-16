@@ -2841,6 +2841,55 @@ tools/drive/src/main.rs for all of them.";
 
     /// The robot drives `laps` timed laps headless, as fast as the CPU
     /// allows: a check that the track and car work together.
+    /// The floor over a run (cars with an aero map or a plank, APE-211):
+    /// lowest ride heights, measured over the ground and against the axle
+    /// line; plank contact (touchdowns, time on it, peak force).
+    #[derive(Default)]
+    struct FloorWatch {
+        lowest: Option<[f64; 4]>,
+        touchdowns: usize,
+        steps_touching: usize,
+        steps: usize,
+        peak: f64,
+        touching: bool,
+    }
+
+    impl FloorWatch {
+        fn add(&mut self, out: &CarOutput) {
+            let a = &out.aero;
+            let [hf, hr] = a.attitude.ride_height;
+            let [lf, lr] = a.axle_line_height;
+            if [hf, hr] != [0.0; 2] {
+                let l = self.lowest.get_or_insert([hf, hr, lf, lr]);
+                *l = [l[0].min(hf), l[1].min(hr), l[2].min(lf), l[3].min(lr)];
+            }
+            self.steps += 1;
+            let touching = a.plank_skids > 0;
+            if touching {
+                self.steps_touching += 1;
+                self.peak = self.peak.max(a.plank_force);
+                if !self.touching {
+                    self.touchdowns += 1;
+                }
+            }
+            self.touching = touching;
+        }
+
+        fn text(&self) -> Option<String> {
+            let l = self.lowest?;
+            Some(format!(
+                "lowest ride height {:.1} mm front, {:.1} mm rear (against the axle line {:.1} / {:.1}); plank on the ground {} times, {:.2} % of the time, peak {:.0} N",
+                l[0] * 1e3,
+                l[1] * 1e3,
+                l[2] * 1e3,
+                l[3] * 1e3,
+                self.touchdowns,
+                100.0 * self.steps_touching as f64 / self.steps.max(1) as f64,
+                self.peak
+            ))
+        }
+    }
+
     fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<Option<race::Director>> {
         let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
         let mut car = venue.new_car();
@@ -2869,6 +2918,7 @@ tools/drive/src/main.rs for all of them.";
         // negative = every tire stayed on the track) [m].
         let mut outermost = f64::NEG_INFINITY;
         let mut hint = None;
+        let mut floor = FloorWatch::default();
         let wall = Instant::now();
         let mut t = 0.0;
         let a = venue.tires.ambient;
@@ -2938,6 +2988,7 @@ tools/drive/src/main.rs for all of them.";
                 worst_line = worst_line.max(pilot.line_error(track, loc).abs());
             }
             tires.add(&car, &out);
+            floor.add(&out);
             let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), t);
             if timer.in_progress().is_some() {
                 lap_margin = lap_margin.max(timer.limits().margin());
@@ -2997,6 +3048,9 @@ tools/drive/src/main.rs for all of them.";
             outermost.abs(),
             if outermost > 0.0 { "past" } else { "inside" }
         );
+        if let Some(text) = floor.text() {
+            println!("{text}");
+        }
         if !field.is_empty() {
             print_field_laps(&field);
             println!("{}", race.summary(&field));
@@ -6052,8 +6106,9 @@ tools/drive/src/main.rs for all of them.";
             // The channel count of the log and stream (26 before tire
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
             // before the fuel, APE-189, 38 before the brakes, APE-188, 46
-            // before the driveline's, APE-75, 51 before the aero's, APE-212).
-            assert_eq!(channels.len(), 62);
+            // before the driveline's, APE-75, 51 before the aero's, APE-212, 62
+            // before the plank's, APE-211).
+            assert_eq!(channels.len(), 64);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6061,6 +6116,54 @@ tools/drive/src/main.rs for all of them.";
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
             assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
+        }
+
+        /// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:
+        /// the Mountain, R ~ 104 m) the AV-21's
+        /// floor sees the ground under it (APE-211): with reference points
+        /// a third of the way in from each axle, the ride height over the
+        /// ground is below the one against the axle line by the crest's
+        /// sagitta there, x (wb - x) k / 2 with the profile's vertical
+        /// curvature k (the track's own, smoothed over ~10 stations).
+        #[test]
+        fn the_floor_sees_cadwells_mountain_crest() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let track = Arc::new(Track::load(&data, "tracks/cadwell_park.toml").unwrap());
+            let line = apex_track::RacingLine::centreline(&track);
+            let (i, k) = line.vertical_curvature.iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            let mut def = CarDefinition::load(&data, "cars/av21.toml").unwrap();
+            let p = &mut def.params;
+            let wb = p.geometry.wheelbase;
+            let front_axle = wb * (1.0 - p.mass.weight_front);
+            let xs = [wb / 3.0, 2.0 * wb / 3.0];
+            p.aero.map.as_mut().unwrap().reference_x = Some(xs);
+            let mut car = Car::new(def);
+            car.set_surface(track.clone());
+            // Midway between the axles over the crest.
+            let (at, ahead) = (line.points[i], line.tangents[i]);
+            let cg = at + ahead * (front_axle - 0.5 * wb);
+            car.place(cg.x, cg.y, ahead.y.atan2(ahead.x));
+            let mut out = CarOutput::default();
+            for _ in 0..2000 {
+                out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            let s = track.locate(car.position, None).s;
+            println!("sharpest crest at s = {s:.0} m: radius {:.0} m", -1.0 / k);
+            assert!((2500.0..2800.0).contains(&s), "the Mountain, after Mansfield: s = {s}");
+            for r in 0..2 {
+                let sagitta = -k * xs[r] * (wb - xs[r]) / 2.0;
+                let a = &out.aero;
+                let seen = a.axle_line_height[r] - a.attitude.ride_height[r];
+                println!(
+                    "  {} reference: {:.1} mm over the ground, {:.1} mm against the axle line, sagitta {:.1} mm",
+                    ["front", "rear"][r],
+                    a.attitude.ride_height[r] * 1e3,
+                    a.axle_line_height[r] * 1e3,
+                    sagitta * 1e3
+                );
+                // The road's roughness (~1.5 mm) is under the floor too.
+                assert!((seen - sagitta).abs() < 0.35 * sagitta + 1.5e-3, "{seen} against {sagitta}");
+            }
         }
 
         /// The aero channels (APE-212) reach session.csv: the AV-21 at

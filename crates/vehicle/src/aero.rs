@@ -28,11 +28,21 @@
 //! The car measures it each step from its own state ([`AeroAttitude`]): the
 //! reference point is a point of the body, `ride_height` above the ground
 //! with the car at rest at its design ride height. The ground under it is
-//! the line through the midpoints of the front and rear contact patches
-//! (interpolated, or extrapolated, along the wheelbase), and the height is
-//! taken along the mean ground normal of the four patches. So it includes
-//! the tires' squash as well as the suspension travel, and a crest or a dip
-//! between the axles is not seen (the axles' ground is).
+//! sampled there (APE-211: one surface query per reference point), and the
+//! height is taken along that ground's normal. So it includes the tires'
+//! squash as well as the suspension travel, and a crest between the axles
+//! brings the floor closer to the ground than the axles' contact patches
+//! say (a dip, further). The old measure, against the line through the
+//! front and rear contact-patch midpoints, is still reported
+//! ([`crate::AeroOutput::axle_line_height`]) to compare.
+//!
+//! # Plank
+//!
+//! The floor itself stops at the ground: an optional `[plank]` puts skid
+//! blocks under it ([`PlankParams`]), each a stiff spring-damper against
+//! the ground under it (one surface query each) with sliding friction, so
+//! a car that bottoms out rests and scrapes on them instead of sinking
+//! through the road with the map held at its edge. No wear yet (APE-236).
 
 use serde::Deserialize;
 
@@ -78,6 +88,43 @@ pub struct AngleCurve {
     /// Absent = 1.
     #[serde(default)]
     pub drag: Option<Vec<f64>>,
+}
+
+/// Skid blocks under the floor, `[plank]` in the car file (APE-211).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlankParams {
+    /// Each skid's contact point: [distance behind the front axle, left of
+    /// the centreline, height above the ground with the car at rest] [m].
+    pub skids: Vec<[f64; 3]>,
+    /// Each skid's stiffness against the ground [N/m] (the skid, the floor
+    /// and its mounts in series).
+    pub stiffness: f64,
+    /// Each skid's damping [N s/m]; it only pushes (the skid does not stick
+    /// to the ground as it lifts).
+    pub damping: f64,
+    /// Sliding friction coefficient against the road.
+    pub friction: f64,
+}
+
+impl PlankParams {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.skids.is_empty() || self.skids.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("plank.skids must list at least one finite [x, y, height] (m)".into());
+        }
+        if self.skids.iter().any(|s| s[2] <= 0.0) {
+            return Err("plank.skids: height must be > 0 (above the ground at rest, m)".into());
+        }
+        let checks = [
+            (self.stiffness > 0.0, "plank.stiffness must be > 0 (N/m)"),
+            (self.damping >= 0.0, "plank.damping must be >= 0 (N s/m)"),
+            ((0.0..=2.0).contains(&self.friction), "plank.friction must be in 0 ..= 2"),
+        ];
+        match checks.iter().find(|(ok, _)| !ok) {
+            Some((_, msg)) => Err((*msg).to_owned()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The chassis state the map is looked up with.

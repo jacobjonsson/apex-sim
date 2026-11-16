@@ -350,5 +350,19 @@ rear = [1.0, 0.995, 0.98, 0.94]
 # at 1.6 g until it planned each axle's grip with the aero balance and
 # lifted when the front slid (APE-215); it laps every library track
 # cleanly to 1.7 g now (the per-track test checks 1.6). 1.40 is kept.
+# Skid blocks under the floor (APE-211) [est: no IL-15 floor drawing is
+# public]. Three titanium skids on the centreline, flush with the floor's
+# underside (the [aero.map] ride heights, 30 mm at the front axle rising
+# to 50 mm at the rear), from the front of the tub's floor at the front
+# axle to ahead of the diffuser. Each is the skid, the floor and its
+# mounts in series: 1.5 MN/m lets a skid sink ~2 mm under a third of the
+# car's weight; damping ~0.3 of critical on the ~190 kg the nose carries
+# in pitch. Titanium on asphalt slides at ~0.4 [est].
+[plank]
+skids = [[0.10, 0.0, 0.0307], [1.30, 0.0, 0.0387], [2.50, 0.0, 0.0468]] # m: behind the front axle, left, above the ground at rest
+stiffness = 1.5e6 # N/m per skid [est]
+damping = 1.0e4   # N s/m per skid [est]
+friction = 0.4    # [est]
+
 [robot]
 pace_g = 1.40
