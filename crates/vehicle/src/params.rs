@@ -177,6 +177,70 @@ pub struct AxleParams {
     /// Rebound travel at which the damper tops out [m]; absent = no limit.
     #[serde(default)]
     pub droop_limit: Option<f64>,
+    /// Front only: where a driven front axle's half-shafts run, for the
+    /// constant-velocity joints' couple on the uprights (torque steer,
+    /// APE-218); absent = each shaft's torque along its wheel's spin axis.
+    #[serde(default)]
+    pub cv_joints: Option<CvJointParams>,
+}
+
+/// A driven front axle's half-shafts as their constant-velocity joints
+/// place them (`[front.cv_joints]`, APE-218, see [`crate::steering`]): the
+/// shafts run from the differential's joints, fixed in the body, to joints
+/// in the uprights, so their angles follow the suspension and the steer.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CvJointParams {
+    /// The inner (plunging) joints' centres, left and right, at design
+    /// ride height: [x ahead of the axle line, y left of the car's
+    /// centreline, z above the ground] [m]. A transverse engine's
+    /// differential sits to one side, so its shafts differ in length and
+    /// angle.
+    pub inner: [[f64; 3]; 2],
+    /// The outer joint's centre inboard of the wheel centre, on the spin
+    /// axis [m].
+    pub outer_inboard: f64,
+}
+
+impl CvJointParams {
+    /// Each shaft's length (joint to joint) at design ride height [m],
+    /// left and right, for wheels of `radius` on a front track `track`
+    /// (the static camber ignored).
+    pub fn lengths(&self, track: f64, radius: f64) -> [f64; 2] {
+        std::array::from_fn(|k| {
+            let side = if k == 0 { 1.0 } else { -1.0 };
+            let [x, y, z] = self.inner[k];
+            let outer = Vec3::new(0.0, side * (0.5 * track - self.outer_inboard), radius);
+            (outer - Vec3::new(x, y, z)).length()
+        })
+    }
+
+    /// Joints for shafts of `lengths` [m] (left, right) running level with
+    /// the wheel centres (`height` above the ground) on track `track`,
+    /// their inner joints `rise` [m] above them: e.g. a transverse engine's
+    /// differential, offset towards the short shaft.
+    pub fn for_lengths(lengths: [f64; 2], track: f64, height: f64, rise: f64, outer_inboard: f64) -> Self {
+        let half = 0.5 * track - outer_inboard;
+        let inner = |side: f64, l: f64| {
+            let across = (l * l - rise * rise).max(0.0).sqrt();
+            [0.0, side * (half - across), height + rise]
+        };
+        Self { inner: [inner(1.0, lengths[0]), inner(-1.0, lengths[1])], outer_inboard }
+    }
+
+    pub fn validate(&self, track: f64) -> Result<(), String> {
+        let [l, r] = self.inner;
+        if !(l.iter().chain(&r).all(|v| v.is_finite()) && l[2] > 0.0 && r[2] > 0.0) {
+            return Err("front.cv_joints.inner: each joint [x, y, z] finite, above the ground".into());
+        }
+        if !(l[1] > r[1] && l[1].abs() < 0.5 * track && r[1].abs() < 0.5 * track) {
+            return Err("front.cv_joints.inner: the left joint left of the right, both inside the track".into());
+        }
+        if !(0.0..0.3).contains(&self.outer_inboard) {
+            return Err("front.cv_joints.outer_inboard must be in [0, 0.3) m".into());
+        }
+        Ok(())
+    }
 }
 
 /// Front-view hardpoints of one side, see [`crate::suspension`]. The
@@ -636,6 +700,12 @@ impl CarParams {
             {
                 return Err("front.linkage: kpi_deg and scrub_radius come from [steering]".into());
             }
+            if let Some(cv) = &axle.cv_joints {
+                if name == "rear" {
+                    return Err("rear.cv_joints: only a front axle's joints are modelled (their couple steers)".into());
+                }
+                cv.validate(self.geometry.track_front)?;
+            }
             if axle.linkage.is_some() && axle.hardpoints.is_some() {
                 return Err(format!("{name}: give either [{name}.linkage] or [{name}.hardpoints], not both"));
             }
@@ -706,5 +776,30 @@ impl CarParams {
             Some((_, msg)) => Err((*msg).to_owned()),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FF1600: &str = include_str!("../../../data/cars/ff1600_placeholder.toml");
+
+    /// `[front.cv_joints]` loads and is checked (APE-218); the rear's is
+    /// refused, and the joints sit where `for_lengths` puts them.
+    #[test]
+    fn cv_joints_load_and_are_checked() {
+        let parse = |extra: &str| toml::from_str::<CarParams>(&format!("{FF1600}\n{extra}")).map_err(|e| e.to_string()).and_then(|p| p.validate().map(|()| p));
+        let ok = "[front.cv_joints]\ninner = [[0.0, 0.33, 0.30], [0.0, -0.03, 0.30]]\nouter_inboard = 0.03\n";
+        let p = parse(ok).unwrap();
+        let cv = p.front.cv_joints.unwrap();
+        let lengths = cv.lengths(p.geometry.track_front, 0.26);
+        assert!((lengths[0] - 0.40).abs() < 0.01 && (lengths[1] - 0.70).abs() < 0.01, "{lengths:?}");
+        let built = CvJointParams::for_lengths([0.40, 0.70], p.geometry.track_front, 0.26, 0.04, 0.03);
+        let back = built.lengths(p.geometry.track_front, 0.26);
+        assert!((back[0] - 0.40).abs() < 1e-12 && (back[1] - 0.70).abs() < 1e-12, "{back:?}");
+        assert!(parse(&ok.replace("front.", "rear.")).is_err());
+        assert!(parse(&ok.replace("0.03\n", "0.5\n")).is_err());
+        assert!(parse(&ok.replace("[0.0, 0.33, 0.30], [0.0, -0.03, 0.30]", "[0.0, -0.03, 0.30], [0.0, 0.33, 0.30]")).is_err());
     }
 }

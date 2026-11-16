@@ -8,10 +8,21 @@
 //!
 //! Used by `tools/chassis-rig` (prints the table) and by this module's tests
 //! (fail the build when the bundled FF1600 drifts out of a band).
+//!
+//! No front- or all-wheel-drive car is in the data yet. Until one is, the
+//! FF1600 driven through its front wheels or all four ([`layout_variant`],
+//! built in code; APE-209) is checked against targets of its own
+//! ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the change of
+//! understeer on power and the torque steer at the rim. No real car is
+//! behind them, so every band is our estimate, derived in its source line;
+//! replace them with published figures when a real FWD or AWD car is
+//! added.
 
 use crate::car::{Car, CarOutput, Controls};
-use crate::params::CarDefinition;
+use crate::drivetrain::{CentreDiffParams, DriveLayout};
+use crate::params::{CarDefinition, CvJointParams};
 use crate::GRAVITY;
+use apex_core::math::Vec3;
 
 /// Where a target's band comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +70,11 @@ pub enum Metric {
     StepSteerOvershoot,
     BrakingDistance100,
     MeanBrakingDecel,
+    /// Understeer gradient driving 0.25 g less with the speed held [deg/g].
+    OnPowerUndersteer,
+    /// Mean steering-wheel torque holding the wheel straight, full
+    /// throttle 0-100 km/h, magnitude [N m].
+    TorqueSteer,
 }
 
 /// Validation targets for the Formula Ford 1600 (Kent).
@@ -146,6 +162,145 @@ pub const FF1600_TARGETS: &[Target] = &[
     },
 ];
 
+/// The FF1600 driven through its front wheels ([`layout_variant`]): no
+/// real car, so every band is an estimate.
+pub const FWD_TARGETS: &[Target] = &[
+    Target {
+        key: Metric::ZeroTo100,
+        name: "0-100 km/h",
+        unit: "s",
+        min: 6.5,
+        max: 10.5,
+        basis: Basis::Estimate,
+        source: "traction-limited: mu g Wf / (1 + mu h / L) ~ 0.45 g on 40 % front weight, then spin and shifts",
+    },
+    Target {
+        key: Metric::OnPowerUndersteer,
+        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
+        unit: "deg/g",
+        min: 0.05,
+        max: 0.8,
+        basis: Basis::Estimate,
+        source: "the driven fronts spend grip on drive: understeer grows on power",
+    },
+    Target {
+        key: Metric::TorqueSteer,
+        name: "torque steer at the rim (full throttle 0-100)",
+        unit: "N m",
+        min: 0.2,
+        max: 3.0,
+        basis: Basis::Estimate,
+        source: "T tan(beta/2) left less right at the traction limit (~300 N m a wheel, 3-6 deg) through the steering gear; felt, held one-handed",
+    },
+];
+
+/// The FF1600 driven through all four wheels ([`layout_variant`]): no real
+/// car, so every band is an estimate.
+pub const AWD_TARGETS: &[Target] = &[
+    Target {
+        key: Metric::ZeroTo100,
+        name: "0-100 km/h",
+        unit: "s",
+        min: 4.4,
+        max: 6.5,
+        basis: Basis::Estimate,
+        source: "power-limited past the first metres: the RWD car's band, a little quicker off the line",
+    },
+    Target {
+        key: Metric::OnPowerUndersteer,
+        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
+        unit: "deg/g",
+        min: 0.0,
+        max: 0.8,
+        basis: Basis::Estimate,
+        source: "40 % of the drive on the fronts: understeer grows on power",
+    },
+    Target {
+        key: Metric::TorqueSteer,
+        name: "torque steer at the rim (full throttle 0-100)",
+        unit: "N m",
+        min: 0.05,
+        max: 2.0,
+        basis: Basis::Estimate,
+        source: "the FWD band scaled by the front's ~40 % share of the drive",
+    },
+];
+
+/// The targets for the FF1600 driving `layout`'s wheels (its own as built
+/// for rear drive).
+pub fn targets(layout: DriveLayout) -> &'static [Target] {
+    match layout {
+        DriveLayout::Rear => FF1600_TARGETS,
+        DriveLayout::Front => FWD_TARGETS,
+        DriveLayout::All => AWD_TARGETS,
+    }
+}
+
+/// The front half-shafts of a transverse engine whose differential sits
+/// to the left (APE-75's lengths): 0.40 m left, 0.70 m right [m].
+pub const TRANSVERSE_SHAFTS: [f64; 2] = [0.40, 0.70];
+
+/// The inner joints this far above the wheel centres [m] (the shafts climb
+/// to the differential: 5.7 deg short, 3.3 deg long at ride height), the
+/// outer ones this far inboard of them [m].
+const SHAFT_RISE: f64 = 0.04;
+const OUTER_INBOARD: f64 = 0.03;
+
+/// `def` driving `layout`'s wheels, built in code (APE-209, APE-218).
+/// Front drive: its `[lsd]` on the front axle. All-wheel drive: a
+/// clutch-pack centre differential, 40 % to the front (preload 50 N m,
+/// ramps 0.3 on power / 0.1 on the overrun), its `[lsd]` at the rear, an
+/// open front, the front final drive matched to the tire sizes. A driven
+/// front runs on a transverse engine's unequal half-shafts
+/// ([`TRANSVERSE_SHAFTS`], through CV joints, [`with_half_shafts`]).
+/// `def`'s own layout: `def` unchanged.
+pub fn layout_variant(def: &CarDefinition, layout: DriveLayout) -> CarDefinition {
+    let mut def = def.clone();
+    if layout == def.params.layout() {
+        return def;
+    }
+    let p = &mut def.params;
+    p.driveline.layout = layout;
+    p.front_lsd = None;
+    let front_ratio = def.matched_front_ratio();
+    let p = &mut def.params;
+    p.centre_diff = (layout == DriveLayout::All).then(|| CentreDiffParams {
+        preload: 50.0,
+        power_ramp: 0.3,
+        coast_ramp: 0.1,
+        front_ratio,
+        ..CentreDiffParams::open(0.4)
+    });
+    if layout == DriveLayout::Rear {
+        def
+    } else {
+        with_half_shafts(def, TRANSVERSE_SHAFTS)
+    }
+}
+
+/// `def`'s driven front on half-shafts of `lengths` [m] (left, right):
+/// CV joints placed for them ([`half_shafts`]), the shafts' stiffness
+/// split by length (equal lengths: equal halves).
+pub fn with_half_shafts(mut def: CarDefinition, lengths: [f64; 2]) -> CarDefinition {
+    let cv = half_shafts(&def, lengths);
+    let p = &mut def.params;
+    let split = (lengths[0] != lengths[1]).then_some(lengths);
+    match &mut p.centre_diff {
+        Some(c) => c.front_shaft_lengths = split,
+        None => p.driveline.shaft_lengths = split,
+    }
+    p.front.cv_joints = Some(cv);
+    def
+}
+
+/// CV joints for front half-shafts of `lengths` [m] (left, right): the
+/// inner joints 40 mm above the wheel centres (the front tire's loaded
+/// radius), the outer ones 30 mm inboard of them.
+pub fn half_shafts(def: &CarDefinition, lengths: [f64; 2]) -> CvJointParams {
+    let radius = def.front_tire.loaded_radius(def.static_load(true));
+    CvJointParams::for_lengths(lengths, def.params.geometry.track_front, radius, SHAFT_RISE, OUTER_INBOARD)
+}
+
 const DT: f64 = 1e-3;
 
 /// Results of the standard manoeuvres.
@@ -163,6 +318,27 @@ pub struct Measurements {
     pub step: StepSteer,
     /// Full pedal from 100 km/h.
     pub braking: Braking,
+    /// Understeer gradient off and on power.
+    pub on_power: OnPower,
+    /// Steering-wheel torque holding the wheel straight, full throttle.
+    pub torque_steer: TorqueSteer,
+}
+
+/// Understeer gradient from a ramp steer at 20 m/s [deg/g] with the speed
+/// held, and driving 0.25 g against a pull at the CG ([`ramp_gradient`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnPower {
+    pub held: f64,
+    pub pulled: f64,
+}
+
+/// Steering-wheel torque [N m] (positive = pulling left) with the wheel
+/// held straight, full throttle from rest to 100 km/h ([`torque_steer`]):
+/// its mean and its largest magnitude.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TorqueSteer {
+    pub mean: f64,
+    pub peak: f64,
 }
 
 impl Measurements {
@@ -177,6 +353,8 @@ impl Measurements {
             Metric::StepSteerOvershoot => self.step.overshoot * 100.0,
             Metric::BrakingDistance100 => self.braking.distance,
             Metric::MeanBrakingDecel => self.braking.mean_decel,
+            Metric::OnPowerUndersteer => self.on_power.pulled - self.on_power.held,
+            Metric::TorqueSteer => self.torque_steer.mean.abs(),
         }
     }
 }
@@ -251,6 +429,66 @@ pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
         }
     }
     f64::NAN
+}
+
+/// Full throttle from rest to `kmh` with the steering wheel held straight
+/// (upshifts at `shift_rpm`): the torque the driver's hands hold.
+pub fn torque_steer(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> TorqueSteer {
+    let mut car = Car::new(def.clone());
+    let (mut sum, mut n, mut peak) = (0.0, 0.0_f64, 0.0_f64);
+    let mut t = 0.0;
+    while t < 30.0 && car.body_velocity().x * 3.6 < kmh {
+        let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+        if out.drivetrain.rpm > shift_rpm {
+            car.shift_up();
+        }
+        sum += out.steering_torque;
+        n += 1.0;
+        peak = peak.max(out.steering_torque.abs());
+        t += DT;
+    }
+    TorqueSteer { mean: sum / n.max(1.0), peak }
+}
+
+/// Understeer gradient [deg/g] from a ramp steer at 20 m/s (8 deg/s at the
+/// wheel from 3 s), the speed held by a PI throttle against a pull of
+/// `pull_g` at the CG, opposite the motion (0.25 g: a 25 % grade's worth,
+/// the driven wheels carrying 0.25 g of drive at a steady speed, with an
+/// acceleration's load transfer). From the 0.1-0.4 g range, against the
+/// kinematic angle at the speed it is doing.
+pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
+    const SPEED: f64 = 20.0;
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let p = &def.params;
+    let weight = p.mass.mass * GRAVITY;
+    let mut integral = 0.0;
+    let mut pts = Vec::new();
+    for i in 0..(20.0 / DT) as usize {
+        let t = i as f64 * DT;
+        let v = car.body_velocity().x;
+        let err = SPEED - v;
+        integral = (integral + err * DT).clamp(0.0, 4.0);
+        let throttle = (0.5 * err + 0.5 * integral).clamp(0.0, 1.0);
+        let sw = (8.0 * (t - 3.0).max(0.0)).to_radians();
+        if let Some(back) = (-car.velocity).try_normalize() {
+            car.apply_external(back * (pull_g * weight), Vec3::ZERO);
+        }
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, ..Default::default() }, DT);
+        let ay = out.acceleration.y / GRAVITY;
+        if (0.1..0.4).contains(&ay) {
+            let kin = (p.geometry.wheelbase * ay * GRAVITY / (v * v)).to_degrees();
+            pts.push((ay, sw.to_degrees() / p.steering.ratio - kin));
+        }
+        if car.body_velocity().y.abs() > 5.0 || ay > 0.5 {
+            break;
+        }
+    }
+    if pts.len() < 3 {
+        return f64::NAN;
+    }
+    let ((a0, d0), (a1, d1)) = (pts[0], pts[pts.len() - 1]);
+    (d1 - d0) / (a1 - a0)
 }
 
 /// Slow steering ramp (8 deg/s at the wheel) at 20 m/s until the car is past
@@ -485,6 +723,8 @@ pub fn measure(def: &CarDefinition) -> Measurements {
         ramp: ramp_steer(def),
         step: step_steer(def),
         braking: braking(def, 100.0),
+        on_power: OnPower { held: ramp_gradient(def, 0.0), pulled: ramp_gradient(def, 0.25) },
+        torque_steer: torque_steer(def, 100.0, 6500.0),
     }
 }
 
@@ -518,6 +758,63 @@ mod tests {
             .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+    }
+
+    /// The FF1600 driven through its fronts or all four wheels meets its
+    /// layout's estimated targets (APE-218).
+    #[test]
+    fn layout_variants_meet_their_targets() {
+        let def = ff1600();
+        for layout in [DriveLayout::Front, DriveLayout::All] {
+            let m = measure(&layout_variant(&def, layout));
+            let failed: Vec<String> = check(targets(layout), &m)
+                .into_iter()
+                .filter(|(_, _, ok)| !ok)
+                .map(|(t, v, _)| format!("{layout:?}: {} = {v:.3} {} not in [{}, {}]", t.name, t.unit, t.min, t.max))
+                .collect();
+            assert!(failed.is_empty(), "{failed:#?}\n{:?} {:?}", m.on_power, m.torque_steer);
+        }
+    }
+
+    /// Torque steer is the shafts' doing: equal half-shafts (0.55 m each,
+    /// mirror images) hardly pull, unequal ones do, and the RWD car not at
+    /// all (its fronts carry no drive).
+    #[test]
+    fn equal_half_shafts_do_not_steer_on_power() {
+        let def = ff1600();
+        let fwd = layout_variant(&def, DriveLayout::Front);
+        let unequal = torque_steer(&fwd, 100.0, 6500.0);
+        let equal = torque_steer(&with_half_shafts(fwd, [0.55, 0.55]), 100.0, 6500.0);
+        let rwd = torque_steer(&def, 100.0, 6500.0);
+        println!("torque steer: unequal {unequal:?}, equal {equal:?}, rwd {rwd:?}");
+        assert!(equal.mean.abs() < 0.1 * unequal.mean.abs(), "equal {equal:?} vs unequal {unequal:?}");
+        assert!(rwd.mean.abs() < 0.1 * unequal.mean.abs(), "rwd {rwd:?}");
+    }
+
+    /// The joints' angles follow the suspension and the steer: the hub
+    /// rises towards the inner joints (40 mm above it) in bump, flattening
+    /// the shafts, and turns away from them with the steer.
+    #[test]
+    fn cv_joint_angles_follow_the_travel_and_the_steer() {
+        let fwd = layout_variant(&ff1600(), DriveLayout::Front);
+        let angles = |steering_wheel_angle: f64, push: f64| {
+            let mut car = Car::new(fwd.clone());
+            let mut out = CarOutput::default();
+            for _ in 0..1500 {
+                car.apply_external(Vec3::new(0.0, 0.0, -push), Vec3::ZERO);
+                out = car.step(&Controls { steering_wheel_angle, clutch: Some(1.0), ..Default::default() }, DT);
+            }
+            let s = out.corners.map(|c| c.half_shaft);
+            assert!(s[2].is_none() && s[3].is_none());
+            (s[0].unwrap(), s[1].unwrap(), out.corners[0].travel)
+        };
+        let (l, r, _) = angles(0.0, 0.0);
+        assert!(l.inner_angle > r.inner_angle && l.length < r.length, "the short shaft is the steep one: {l:?} {r:?}");
+        let (lb, rb, travel) = angles(0.0, 3000.0);
+        assert!(travel > 0.005, "{travel}");
+        assert!(lb.inner_angle < l.inner_angle - 0.01 && rb.inner_angle < r.inner_angle, "bump: {lb:?} vs {l:?}");
+        let (ls, rs, _) = angles(1.0, 0.0);
+        assert!(ls.outer_angle > l.outer_angle + 0.02 && rs.outer_angle > r.outer_angle + 0.02, "steered: {ls:?} {rs:?}");
     }
 
     #[test]

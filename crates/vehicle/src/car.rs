@@ -124,7 +124,7 @@ use crate::brakes::{BrakeOutput, BrakeTemperatures};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::{CarDefinition, MassProperties};
-use crate::steering::{KingpinAxis, KingpinGeometry, Rack};
+use crate::steering::{HalfShaft, KingpinAxis, KingpinGeometry, Rack, ShaftLever};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
@@ -189,6 +189,10 @@ pub struct CornerOutput {
     pub surface_normal: Vec3,
     /// The brake: its torque, heat and temperatures.
     pub brake: BrakeOutput,
+    /// A driven front's half-shaft through its CV joints (APE-218): the
+    /// joint angles, length and the moment about the kingpin per N m of
+    /// drive; None without `[front.cv_joints]` or undriven.
+    pub half_shaft: Option<ShaftLever>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -310,6 +314,9 @@ struct Corner {
     kingpin: Option<KingpinGeometry>,
     /// The steering axis at the travel of the last step.
     axis: Option<KingpinAxis>,
+    /// A driven front's half-shaft through CV joints, its inner joint
+    /// relative to `anchor` (APE-218).
+    shaft: Option<HalfShaft>,
     /// Suspension travel [m] (positive = bump) and its rate [m/s].
     travel: f64,
     travel_rate: f64,
@@ -406,6 +413,12 @@ impl Car {
             let camber = axle.static_camber_deg.to_radians() * if left { 1.0 } else { -1.0 };
             let radius = tire.loaded_radius(static_load);
             let kingpin = front.then(|| p.steering.kingpin());
+            // Driven fronts through CV joints: the inner joint from the
+            // axle line and the centreline to the design contact patch.
+            let shaft = axle.cv_joints.filter(|_| front && p.layout().drives(0)).map(|cv| {
+                let [jx, jy, jz] = cv.inner[usize::from(!left)];
+                HalfShaft { inner: Vec3::new(jx, jy - y, jz), outer_inboard: cv.outer_inboard }
+            });
             Corner {
                 anchor: Vec3::new(x, y, -m.cg_height),
                 left,
@@ -424,6 +437,7 @@ impl Car {
                 radius,
                 kingpin,
                 axis: kingpin.map(|g| KingpinAxis::new(&g, left, camber, radius)),
+                shaft,
                 travel: 0.0,
                 travel_rate: 0.0,
                 rubber: 0.0,
@@ -989,7 +1003,8 @@ impl Car {
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
         let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
         let mut pitch_rate = [0.0; 4]; // upright pitch per metre of travel
-        let mut spin_on_axis = [0.0; 2]; // steering axis . spin axis, fronts
+        let mut spin_on_axis = [0.0; 2]; // half-shaft's kingpin moment per N m, fronts
+        let mut half_shaft = [None; 2];
 
         for i in 0..4 {
             let c = self.corners[i];
@@ -1012,7 +1027,10 @@ impl Car {
                 let (delta, rate) = axis.solve(steer[i]);
                 column_gear[i] = rate * (front_steer[i].1 + pose.steer_per_rack * rack_gear);
                 let wheel = axis.steer(delta);
-                spin_on_axis[i] = axis.drive_lever(&wheel);
+                // Through CV joints the shaft's angles follow the travel
+                // (the inner joint stays with the body) and the steer.
+                half_shaft[i] = c.shaft.map(|s| axis.shaft_lever(&wheel, c.left, &HalfShaft { inner: s.inner - pose.contact, ..s }));
+                spin_on_axis[i] = half_shaft[i].map_or_else(|| axis.drive_lever(&wheel), |s| s.lever);
                 (axis, wheel, rate)
             });
             self.corners[i].axis = kingpin.map(|(axis, ..)| axis);
@@ -1157,6 +1175,7 @@ impl Car {
                 normal: to_body.mul_vec(n),
                 surface_normal: to_body.mul_vec(ground),
                 brake: BrakeOutput { capacity: brake_torque, friction, pedal_travel: travel, pad_left: self.pads.map(|pads| pads[i]), ..BrakeOutput::default() },
+                half_shaft: half_shaft.get(i).copied().flatten(),
             };
         }
         self.prev_steer = Some(steer);
