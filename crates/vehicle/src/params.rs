@@ -56,6 +56,22 @@ pub struct CarParams {
     /// How the drive tool's robot drives this car; absent = its defaults.
     #[serde(default)]
     pub robot: Option<RobotParams>,
+    /// How the drive tool draws this car; absent = the procedural car.
+    #[serde(default)]
+    pub visual: VisualParams,
+}
+
+/// How the car is drawn (APE-192): rendering only, the physics never reads
+/// it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualParams {
+    /// A glTF model (`.glb`, relative to data/) whose parts replace the
+    /// procedural car's: its body, wheels and steering wheel, each where
+    /// the file has it (the naming rules are tools/blender/game_model.py's
+    /// and the drive tool's `visual.rs`). Absent: the procedural car.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// What the reference robot driver (tools/drive, `autopilot`) plans for in
@@ -454,6 +470,8 @@ pub struct CarDefinition {
     pub rear_tire: Arc<Tire>,
     pub front_wheel: WheelParams,
     pub rear_wheel: WheelParams,
+    /// `[visual] model` found in the data directory, if the file names one.
+    pub visual_model: Option<std::path::PathBuf>,
 }
 
 impl CarDefinition {
@@ -474,6 +492,7 @@ impl CarDefinition {
             rear_tire: tire(&params.rear.tire)?,
             front_wheel: wheel(&params.front.wheel)?,
             rear_wheel: wheel(&params.rear.wheel)?,
+            visual_model: params.visual.model.as_ref().map(|m| data_dir.join(m)),
             params,
         };
         for (front, name) in [(true, "front"), (false, "rear")] {

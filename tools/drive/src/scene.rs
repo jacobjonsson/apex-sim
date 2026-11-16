@@ -280,11 +280,27 @@ pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
 #[derive(Debug, Clone, Copy)]
 pub struct CarShape {
     cg_height: f64,
+    /// The driver's eye and the left mirror's glass, ground frame.
+    eye: Vec3,
+    mirror: Vec3,
 }
 
 impl CarShape {
+    /// The procedural car's eye and mirror (`cockpit::EYE`,
+    /// `car_model::mirror_frame`); [`Self::with_view`] for a model's.
     pub fn new(def: &CarDefinition) -> Self {
-        Self { cg_height: def.params.mass.cg_height }
+        Self { cg_height: def.params.mass.cg_height, eye: crate::cockpit::EYE, mirror: crate::car_model::mirror_frame(1.0).0 }
+    }
+
+    /// With the eye and left mirror the car is drawn with
+    /// (`CarMeshes::eye`, `CarMeshes::mirror_face`: a model's own).
+    pub fn with_view(self, eye: Vec3, mirror: Vec3) -> Self {
+        Self { eye, mirror, ..self }
+    }
+
+    /// The left mirror's glass, ground frame.
+    pub fn mirror(&self) -> Vec3 {
+        self.mirror
     }
 
     /// Height of the CG above the ground at design ride height [m].
@@ -292,12 +308,12 @@ impl CarShape {
         self.cg_height
     }
 
-    /// Driver's eye (`cockpit::EYE`): just behind the CG, 0.85 m above the
-    /// ground, looking along the car; moved and tilted by `head` (the
-    /// head's motion, `head.rs`; [`HeadPose::default`]: none).
+    /// Driver's eye (`cockpit::EYE`: just behind the CG, 0.85 m above the
+    /// ground; a model's own), looking along the car; moved and tilted by
+    /// `head` (the head's motion, `head.rs`; [`HeadPose::default`]: none).
     pub fn cockpit_camera(&self, s: &Snapshot, vertical_fov: f64, head: HeadPose) -> Camera {
         Camera {
-            position: s.pose().transform_point(crate::cockpit::EYE + head.offset - Vec3::new(0.0, 0.0, self.cg_height)),
+            position: s.pose().transform_point(self.eye + head.offset - Vec3::new(0.0, 0.0, self.cg_height)),
             orientation: s.orientation * head.tilt,
             vertical_fov,
         }

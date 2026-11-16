@@ -5,3 +5,6 @@
 # Track files and import recipes: always LF, as track-import writes them,
 # so a rebuild with unchanged content leaves git clean (APE-98).
 data/tracks/**/*.toml text eol=lf
+
+# Car models (APE-192): glTF binaries, never convert line endings.
+*.glb binary

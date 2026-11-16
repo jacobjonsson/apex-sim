@@ -147,8 +147,7 @@ impl ShotView {
             ShotView::Scenery(_) => None,
             ShotView::Mirror(zoom) => {
                 let eye = shape.cockpit_camera(s, fov, head).position;
-                let (face, ..) = crate::car_model::mirror_frame(1.0);
-                let look = s.pose().transform_point(face - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
+                let look = s.pose().transform_point(shape.mirror() - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
                 let heading = look.y.atan2(look.x);
                 let pitch = -look.z.atan2(look.x.hypot(look.y));
                 let orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading) * apex_core::math::Quat::from_axis_angle(Vec3::Y, pitch);

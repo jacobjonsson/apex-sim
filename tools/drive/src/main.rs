@@ -395,6 +395,8 @@ mod replay;
 mod arms;
 #[cfg(windows)]
 mod car_model;
+#[cfg(windows)]
+mod visual;
 mod livery;
 mod skin;
 #[cfg_attr(not(windows), allow(dead_code))]
