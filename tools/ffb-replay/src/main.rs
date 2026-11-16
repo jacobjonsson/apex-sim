@@ -191,8 +191,14 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
     for i in [FL, FR] {
         let (c, w) = (&out.corners[i], &out.corners[i].wheel);
         let Some(axis) = car.kingpin(i) else { continue };
-        let steered = axis.steer(axis.solve(c.steer_angle).0);
-        let m = |fx, fy, fz, mz| axis.moment(&steered, fx, fy, fz, mz) * c.kingpin_gear;
+        // As the car takes them: the ground normal in the body frame, the
+        // wheel on its lowest point towards the surface (APE-227).
+        let n = c.normal;
+        let steered = axis.steer(axis.solve(c.steer_angle).0).on_ground(c.surface_normal);
+        let ((ss, cs), (sc, cc)) = (c.steer_angle.sin_cos(), steered.camber.sin_cos());
+        let hx = Vec3::new(-ss * cc, cs * cc, -sc).cross(n).try_normalize().unwrap_or(Vec3::X);
+        let hy = n.cross(hx);
+        let m = |fx: f64, fy: f64, fz: f64, mz: f64| axis.moment_of(&steered, hx * fx + hy * fy + n * fz, n, mz) * c.kingpin_gear;
         s.aligning += m(0.0, 0.0, 0.0, w.forces.mz - w.bore_torque);
         s.bore += m(0.0, 0.0, 0.0, w.bore_torque);
         s.lateral += m(0.0, w.forces.fy, 0.0, 0.0);
@@ -655,8 +661,9 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
 /// Saws the wheel lock to lock and back `cycles` times at rest (at `rate`
 /// [rad/s], 2 s at centre after each) on the brake pedal `brake` and prints
 /// how far the car moves each cycle, where it ends, and per wheel how long
-/// it turned under its brake against the brake's capacity and the most the
-/// tire asked of it (APE-235: a brake that slips lets the car shuffle).
+/// it turned (under its brake, if any) and the most torque the tire asked
+/// of the brake against its capacity (APE-235: a brake that slips lets
+/// the car shuffle).
 fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: usize) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
@@ -669,7 +676,7 @@ fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: us
     let n = (lock / rate_deg_s.to_radians() / DT).round() as usize;
     println!("
 lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {brake}");
-    println!("  {:>5} {:>8} | {:>27} | {:>23}", "cycle", "moved mm", "brake slipping s (FL FR RL RR)", "tire / brake torque max");
+    println!("  {:>5} {:>8} | {:>27} | {:>23}", "cycle", "moved mm", "wheel turning s (FL FR RL RR)", "tire / brake torque max");
     let mut capacity = [0.0; 4];
     for c in 1..=cycles {
         let before = car.position;
@@ -687,9 +694,9 @@ lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {bra
                 capacity[i] = w.brake.capacity;
             }
         }
-        let ratio = std::array::from_fn::<f64, 4, _>(|i| if capacity[i] > 0.0 { asked[i] / capacity[i] } else { f64::INFINITY });
+        let ratio = std::array::from_fn::<String, 4, _>(|i| if capacity[i] > 0.0 { format!("{:.2}", asked[i] / capacity[i]) } else { "-".into() });
         println!(
-            "  {c:>5} {:>8.3} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>5.2} {:>5.2} {:>5.2} {:>5.2}",
+            "  {c:>5} {:>8.3} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>5} {:>5} {:>5} {:>5}",
             (car.position - before).length() * 1e3,
             slipping[0],
             slipping[1],

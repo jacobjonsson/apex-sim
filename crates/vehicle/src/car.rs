@@ -170,6 +170,13 @@ pub struct CornerOutput {
     /// Contact point on the ground under the patch centre, world frame [m]
     /// (where the tire force acts; for track limits).
     pub contact: Vec3,
+    /// Ground normal under the patch in the body frame (its attitude as
+    /// the step began): the direction of `fz` (the enveloped road's with
+    /// enveloping tires).
+    pub normal: Vec3,
+    /// The surface's own normal there, body frame: a steered wheel's
+    /// contact point is its lowest point towards it (APE-227).
+    pub surface_normal: Vec3,
     /// The brake: its torque, heat and temperatures.
     pub brake: BrakeOutput,
 }
@@ -770,6 +777,7 @@ impl Car {
         let mass = self.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);
         let rot = self.orientation.to_mat3();
+        let to_body = rot.transpose();
         let omega_world = rot.mul_vec(self.angular_velocity);
         let body_up = rot.column(2);
         let front_steer = self.front_steer(controls.steering_wheel_angle);
@@ -816,6 +824,36 @@ impl Car {
             });
             self.corners[i].axis = kingpin.map(|(axis, ..)| axis);
 
+            // The wheel turned with the upright (camber change, pitch) about
+            // the design contact patch: its centre, relative to where that
+            // patch's material point has moved (`pose.contact`), and the
+            // disc's lowest point along the body's z, where the kingpin
+            // geometry measures from (`KingpinGeometry::moved`).
+            let upright = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
+            let (sg, cg) = c.camber.sin_cos();
+            let hub = upright.rotate(Vec3::new(0.0, sg, cg) * c.radius);
+            let (st, ct) = travel_camber.sin_cos();
+            let lowest = hub - Vec3::new(0.0, st, ct) * c.radius;
+
+            // Ask from a little above: the patch dips below the ground as
+            // the tire deflects. The tire envelops the road over its patch
+            // along its heading (see `crate::envelope`).
+            let query = self.position + rot.mul_vec(c.anchor + pose.contact + lowest + kingpin.map_or(Vec3::ZERO, |(_, w, _)| w.contact)) + body_up * 0.3;
+            let mut g = self.surface.contact(query);
+            let ground = g.normal;
+            if self.enveloping {
+                let (ss, cs) = steer[i].sin_cos();
+                let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
+                if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
+                    g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
+                }
+            }
+            // A steered wheel stands on its lowest point towards the ground
+            // (with the body pitched or rolled, not along the body's z): the
+            // surface's own normal, not the enveloped road's, whose slope
+            // over a kerb ridge is the envelope's to take.
+            let kingpin = kingpin.map(|(axis, wheel, rate)| (axis, wheel.on_ground(to_body.mul_vec(ground)), rate));
+
             // Where the wheel is: the contact patch moves with the travel
             // and, at the front, swings with the steer (and goes up or down:
             // the tire squeezes and the car rises; `crate::steering`).
@@ -825,33 +863,38 @@ impl Car {
             // rack (exact virtual work for the tire force at the patch); the
             // rack itself turns it about the axis at the rest of the
             // heading's rate.
-            let (shift, j, swing) = kingpin.map_or((Vec3::ZERO, pose.contact_rate, Vec3::ZERO), |(axis, wheel, rate)| {
-                let turn = pose.turn_rate();
-                let patch = axis.patch_velocity(&wheel);
-                // d(delta)/d(travel) at a fixed rack: the heading must follow
-                // the bump steer, less what the upright's own turn gives it.
-                let bump_turn = rate * (pose.steer_rate - wheel.heading_rate(turn));
-                let j = pose.contact_rate + turn.cross(wheel.contact) + patch * bump_turn;
-                let rack_turn = rate * (heading_rate - pose.steer_rate * c.travel_rate);
-                (wheel.contact, j, patch * rack_turn)
-            });
+            //
+            // The wheel stands on its lowest point, not on the material
+            // point that was there at design: with the upright pitched by
+            // the anti geometry they are R sin(pitch) apart (~1.5 mm at
+            // 20 mm of travel, APE-227). Unsteered wheels: the lowest point
+            // towards the ground; steered ones: `on_ground` above.
+            let turn = pose.turn_rate();
+            let (shift, j, swing) = match kingpin {
+                Some((axis, wheel, rate)) => {
+                    let patch = axis.patch_velocity(&wheel);
+                    // d(delta)/d(travel) at a fixed rack: the heading must
+                    // follow the bump steer, less what the upright's own
+                    // turn gives it.
+                    let bump_turn = rate * (pose.steer_rate - wheel.heading_rate(turn));
+                    let shift = lowest + wheel.contact;
+                    let j = pose.contact_rate + turn.cross(shift) + patch * bump_turn;
+                    let rack_turn = rate * (heading_rate - pose.steer_rate * c.travel_rate);
+                    (shift, j, patch * rack_turn)
+                }
+                None => {
+                    let spin = upright.rotate(Vec3::new(0.0, cg, -sg));
+                    let n = to_body.mul_vec(ground);
+                    let down = -(n - spin * spin.dot(n)).try_normalize().unwrap_or(Vec3::Z);
+                    let shift = hub + down * c.radius;
+                    (shift, pose.contact_rate + turn.cross(shift), Vec3::ZERO)
+                }
+            };
             let r = rot.mul_vec(c.anchor + pose.contact + shift);
             let point = self.position + r;
             travel_dir[i] = rot.mul_vec(j);
             let vel = self.velocity + omega_world.cross(r) + travel_dir[i] * c.travel_rate + rot.mul_vec(swing);
 
-            // Ask from a little above: the patch dips below the ground as
-            // the tire deflects. The tire envelops the road over its patch
-            // along its heading (see `crate::envelope`).
-            let query = point + body_up * 0.3;
-            let mut g = self.surface.contact(query);
-            if self.enveloping {
-                let (ss, cs) = steer[i].sin_cos();
-                let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
-                if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
-                    g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
-                }
-            }
             let n = g.normal;
             let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
             let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
@@ -894,9 +937,11 @@ impl Car {
                 suspension_force: 0.0, // below
                 stop_force: 0.0,
                 camber,
-                kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
+                kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment_of(&s, to_body.mul_vec(tire_force[i]), to_body.mul_vec(n), w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
                 contact: contact[i],
+                normal: to_body.mul_vec(n),
+                surface_normal: to_body.mul_vec(ground),
                 brake: BrakeOutput { capacity: brake_torque, friction, ..BrakeOutput::default() },
             };
         }
@@ -1352,10 +1397,11 @@ mod tests {
     fn parked_car_barely_moves_when_steered_to_lock() {
         // Steering at a stationary car twists the contact patches (bore
         // torque) and drags them across the road as they swing about the
-        // steering axes (APE-72); with no brakes the car may roll some cm
-        // along its turning circle until rolling relaxes that wind-up, as a
-        // real one does (here 9 cm over 25 s: rolling resistance fades out
-        // at a standstill instead of holding it). It must not drift away.
+        // steering axes (APE-72); with no brakes the car rolls a little
+        // along its turning circle until the leftover carcass wind-up is
+        // less than the rolling resistance holds (a tire at rest needs
+        // Crr Fz R to start rolling, APE-227): 2.8 mm over 25 s (9 cm when
+        // rolling resistance faded out at a standstill).
         let mut car = new_car();
         let start = car.position;
         for i in 0..25_000 {
@@ -1363,8 +1409,39 @@ mod tests {
             car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, 1e-3);
         }
         let moved = (car.position - start).length();
-        assert!(moved < 0.12, "moved {moved} m");
+        assert!(moved < 6e-3, "moved {moved} m");
         assert!(car.velocity.length() < 1e-3, "still moving at {:?}", car.velocity);
+    }
+
+    /// Each wheel stands on its lowest point (APE-227): braking, the anti
+    /// geometry pitches the uprights, and the point the tire force acts at
+    /// stays under the hub fore and aft. Before, it was the upright's
+    /// material point that was lowest at design, R sin(pitch) away
+    /// (1.5 mm at 20 mm of travel).
+    #[test]
+    fn wheels_stand_on_their_lowest_point() {
+        let mut car = new_car();
+        car.set_speed(25.0);
+        for k in 0..400 {
+            let pose = car.pose();
+            let out = car.step(&Controls { brake: 0.8, ..Default::default() }, 1e-3);
+            if k < 399 {
+                continue;
+            }
+            for i in 0..4 {
+                let c = &car.corners[i];
+                let kp = c.kinematics.pose(out.corners[i].travel);
+                let upright = Quat::from_axis_angle(Vec3::Y, kp.pitch) * Quat::from_axis_angle(Vec3::X, -kp.camber);
+                let hub = c.anchor + kp.contact + upright.rotate(Vec3::new(0.0, c.camber.sin(), c.camber.cos()) * c.radius);
+                // Ahead along the ground (the body pitches on the brakes).
+                let ahead = upright.rotate(Vec3::Y).cross(pose.inverse_transform_vector(Vec3::Z)).try_normalize().unwrap();
+                let patch = pose.inverse_transform_point(out.corners[i].contact) - hub;
+                let material = c.radius * kp.pitch.sin();
+                println!("corner {i}: travel {:.1} mm, patch {:.3} mm ahead of the hub (material point {:.3} mm)", kp.travel * 1e3, patch.dot(ahead) * 1e3, -material * 1e3);
+                assert!(material.abs() > 2e-4, "corner {i}: upright pitched {} rad", kp.pitch);
+                assert!(patch.dot(ahead).abs() < 0.1 * material.abs(), "corner {i}: patch {patch:?} from the hub");
+            }
+        }
     }
 
     /// Flat ground with next to no grip: only vertical forces act.
@@ -1396,7 +1473,10 @@ mod tests {
     /// the lift was not: the work went nowhere. Back at centre it all
     /// returns. Any car: the FF1600 in 3D, linear and front-driven; the
     /// AV-21. The contact point the car reports swings as the kingpin
-    /// geometry puts it.
+    /// geometry puts it. With the moment on the ground normal and the
+    /// wheel standing on its lowest point towards the ground (APE-227) the
+    /// work and the energy agree to 0.03 % (0.8 % with the ground taken
+    /// level in the body frame).
     #[test]
     fn steering_at_rest_lifts_the_car_by_the_work_it_takes() {
         for (name, mut car) in [
@@ -1420,16 +1500,21 @@ mod tests {
             for k in 0..16_000 {
                 let sw = lock * (f64::from(k) / 6000.0).min(1.0) * (1.0 - (f64::from(k - 8000) / 6000.0).clamp(0.0, 1.0));
                 out = car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, 1e-3);
+                // The vertical load's moment, as the car takes it: on the
+                // ground normal, through the wheel's lowest point towards
+                // the ground (on ice the tire's camber Mz is left over, APE-228).
+                let ground = car.pose().inverse_transform_vector(Vec3::Z);
                 for i in [FL, FR] {
                     let axis = car.kingpin(i).expect("front kingpin");
-                    let wheel = axis.steer(axis.solve(out.corners[i].steer_angle).0);
-                    work -= axis.moment(&wheel, 0.0, 0.0, out.corners[i].fz, 0.0) * out.corners[i].kingpin_gear * (sw - prev);
+                    let wheel = axis.steer(axis.solve(out.corners[i].steer_angle).0).on_ground(ground);
+                    work -= axis.moment_of(&wheel, ground * out.corners[i].fz, ground, 0.0) * out.corners[i].kingpin_gear * (sw - prev);
                 }
                 prev = sw;
                 if k == 7999 {
                     peak = (potential_energy(&car, &out) - e0, work, car.position.z - z0);
                     let axis = car.kingpin(FL).unwrap();
-                    let shift = axis.steer(axis.solve(out.corners[FL].steer_angle).0).contact;
+                    let ground = car.pose().inverse_transform_vector(Vec3::Z);
+                    let shift = axis.steer(axis.solve(out.corners[FL].steer_angle).0).on_ground(ground).contact;
                     let patch = car.pose().inverse_transform_point(out.corners[FL].contact) - patch0;
                     let pose = car.corners[FL].kinematics.pose(out.corners[FL].travel);
                     let moved = patch - pose.contact - shift;
@@ -1439,7 +1524,7 @@ mod tests {
             let (stored, done, rose) = peak;
             println!("{name}: rack work {done:.3} J to lock, stored {stored:.3} J, CG rose {:.3} mm", rose * 1e3);
             assert!(rose > 1e-4, "{name}: rose {} mm", rose * 1e3);
-            assert!(stored > 0.3 && (done / stored - 1.0).abs() < 0.02, "{name}: work {done} J, stored {stored} J");
+            assert!(stored > 0.3 && (done / stored - 1.0).abs() < 0.003, "{name}: work {done} J, stored {stored} J");
             let back = potential_energy(&car, &out) - e0;
             assert!(back.abs() < 0.01 * stored && work.abs() < 0.01 * stored, "{name}: back at centre {back} J, net work {work} J");
             for (i, (t, t0)) in out.corners.map(|c| c.travel).iter().zip(travel0).enumerate() {
@@ -1506,12 +1591,14 @@ mod tests {
     /// grip) is more than the brakes hold (193 N m front, 129 N m rear), so
     /// the wheels turn under them and the car shuffles along: an inchworm,
     /// stick and slip on the pads' Coulomb friction, at any step size. It
-    /// moves the FF1600 ~0.7 mm a cycle, mostly backwards (both patches move
-    /// forward at lock with the trail, t (1 - cos delta)), the AV-21 ~0.1
-    /// mm; less each time, and a few mm in all.
+    /// moves the FF1600 0.61 mm the first cycle, 0.36 mm the tenth, mostly
+    /// backwards (both patches move forward at lock with the trail,
+    /// t (1 - cos delta)), the AV-21 ~0.04 mm; less each time, and a few mm
+    /// in all (0.71 / 0.53 and 0.1 mm before the rolling resistance held a
+    /// tire at rest, APE-227).
     #[test]
     fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
-        for (name, mut car, most) in [("FF1600", new_car(), 7.5e-4), ("AV-21", av21(), 1.5e-4)] {
+        for (name, mut car, most) in [("FF1600", new_car(), 6.5e-4), ("AV-21", av21(), 6e-5)] {
             let (steps, d, slipping) = lock_to_lock(&mut car, 0.3, 10);
             println!("{name}: {:?} mm a cycle, {:?} mm net, brakes slipped {slipping:?} s", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
             assert!(slipping[FL] > 1.0 && slipping[FR] > 1.0, "{name}: brakes slipped {slipping:?} s");
