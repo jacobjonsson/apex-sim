@@ -16,7 +16,8 @@ pub mod settings;
 
 use apex_track::TrackLibrary;
 use apex_vehicle::CarDefinition;
-use apex_vehicle::params::AeroParams;
+use apex_vehicle::drivetrain::DriveLayout;
+use apex_vehicle::params::{AeroParams, CarParams};
 use calibrate::{Calibration, DeviceSample, Kind, Reply};
 use input::Input;
 use settings::{ControlsInfo, Field, Settings};
@@ -375,7 +376,7 @@ impl CarInfo {
             ("Rev limit".into(), format!("{:.0} rpm", e.rev_limit_rpm)),
             ("Mass".into(), format!("{:.0} kg with driver", p.mass.mass)),
             ("Weight on the front".into(), format!("{:.0} %", p.mass.weight_front * 100.0)),
-            ("Gearbox".into(), format!("{}-speed dog box", g.ratios.len())),
+            ("Gearbox".into(), gearbox_spec(p)),
             ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
             ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias() * 100.0)),
             aero_spec(&p.aero),
@@ -385,6 +386,20 @@ impl CarInfo {
         }
         CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm, gears: g.ratios.len() }
     }
+}
+
+/// The spec sheet's gearbox entry: a dog box (dogs that can bounce, or a
+/// sequential barrel) or a road car's manual, whose shifts always go in
+/// (APE-250); a car not driving its rear wheels says which it drives.
+fn gearbox_spec(p: &CarParams) -> String {
+    let g = &p.gearbox;
+    let kind = if g.dog_bounce_energy.is_some() || g.barrel.is_some() { "dog box" } else { "manual" };
+    let drive = match p.layout() {
+        DriveLayout::Rear => "",
+        DriveLayout::Front => "\nFront-wheel drive",
+        DriveLayout::All => "\nAll-wheel drive",
+    };
+    format!("{}-speed {kind}{drive}", g.ratios.len())
 }
 
 /// The spec sheet's aero entry: the `[aero]` coefficients, the car at its
@@ -1178,6 +1193,14 @@ mod tests {
         assert_eq!(spec("Weight on the front"), "40 %");
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
         assert_eq!(spec("Aero"), "No wings\nCdA 0.55 m\u{b2}");
+        assert_eq!(spec("Gearbox"), "4-speed dog box");
+        // The front-drive road car (APE-250): a manual, its driven wheels
+        // on the note line.
+        let golf = cars.iter().find(|c| c.file == "cars/golf_gti_mk7.toml").unwrap();
+        assert_eq!(golf.name, "VW Golf VII GTI Performance");
+        let golf_spec = |label: &str| golf.specs.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap();
+        assert_eq!(golf_spec("Gearbox"), "6-speed manual\nFront-wheel drive");
+        assert_eq!(golf_spec("Power"), "169 kW (230 PS) at 4700 rpm");
         // The AV-21's aero map: the design-height values and a note that
         // they vary (APE-212).
         let av21 = cars.iter().find(|c| c.file == "cars/av21.toml").unwrap();

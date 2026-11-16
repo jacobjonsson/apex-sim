@@ -9,14 +9,14 @@
 //! Used by `tools/chassis-rig` (prints the table) and by this module's tests
 //! (fail the build when the bundled FF1600 drifts out of a band).
 //!
-//! No front- or all-wheel-drive car is in the data yet. Until one is, the
-//! FF1600 driven through its front wheels or all four ([`layout_variant`],
-//! built in code; APE-209) is checked against targets of its own
-//! ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the change of
-//! understeer on power and the torque steer at the rim. No real car is
-//! behind them, so every band is our estimate, derived in its source line;
-//! replace them with published figures when a real FWD or AWD car is
-//! added.
+//! The FF1600 driven through its front wheels or all four
+//! ([`layout_variant`], built in code; APE-209) is checked against targets
+//! of its own ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the
+//! change of understeer on power and the torque steer at the rim. No real
+//! car is behind them, so every band is our estimate. The real front-drive
+//! car is the VW Golf VII GTI Performance ([`GOLF_GTI_TARGETS`], APE-250),
+//! checked against published road tests where they exist. [`car_targets`]
+//! finds a car file's targets.
 
 use crate::car::{Car, CarOutput, Controls};
 use crate::drivetrain::{CentreDiffParams, DriveLayout};
@@ -75,6 +75,14 @@ pub enum Metric {
     /// Mean steering-wheel torque holding the wheel straight, full
     /// throttle 0-100 km/h, magnitude [N m].
     TorqueSteer,
+    /// 0-100 km/h with the throttle held at the driven tires' peak slip
+    /// ([`launched_acceleration`]): what a driver, or traction control,
+    /// does in a magazine's launch [s].
+    ZeroTo100Launched,
+    /// 100-0 km/h at the constant pedal that stops shortest
+    /// ([`threshold_braking`]): a stand-in for the ABS a road car's
+    /// published stops are made with [m].
+    ThresholdBraking100,
 }
 
 /// Validation targets for the Formula Ford 1600 (Kent).
@@ -161,6 +169,115 @@ pub const FF1600_TARGETS: &[Target] = &[
         source: "tire mu, no downforce",
     },
 ];
+
+/// Validation targets for the VW Golf VII GTI Performance
+/// (`data/cars/golf_gti_mk7.toml`, APE-250): the published figures from
+/// road tests (sources G1-G6 in docs/VALIDATION.md), and estimates where
+/// none exist. The sim has no ABS or traction control, so the stop and
+/// the launch are measured with the best constant pedal and the throttle
+/// held at the tires' peak slip.
+pub const GOLF_GTI_TARGETS: &[Target] = &[
+    Target {
+        key: Metric::Mass,
+        name: "mass with driver, tank empty",
+        unit: "kg",
+        min: 1400.0,
+        max: 1470.0,
+        basis: Basis::Published,
+        source: "C&D: 1413 kg with a full tank (2017 GTI Sport manual) less 37 kg of fuel, plus a 75 kg driver; VW EU kerb 1302-1351 kg",
+    },
+    Target {
+        key: Metric::PeakPower,
+        name: "peak engine power",
+        unit: "kW",
+        min: 165.0,
+        max: 173.0,
+        basis: Basis::Published,
+        source: "VW: 169 kW (230 PS) at 4700-6200 rpm",
+    },
+    Target {
+        key: Metric::ZeroTo100Launched,
+        name: "0-100 km/h (throttle at peak slip)",
+        unit: "s",
+        min: 5.9,
+        max: 7.0,
+        basis: Basis::Published,
+        source: "AMS 04/2013 measured 6.2 s (manual, S001 18 in); VW 6.4 s; C&D 0-60 mph 5.9 s (2017 GTI Sport manual)",
+    },
+    Target {
+        key: Metric::MaxLateral,
+        name: "max steady lateral (ramp steer, 72 km/h)",
+        unit: "g",
+        min: 0.88,
+        max: 1.00,
+        basis: Basis::Published,
+        source: "C&D 300 ft skidpad (~20 m/s, as the ramp): 0.93 g (2015 GTI), 0.94 g (2017 GTI Sport)",
+    },
+    Target {
+        key: Metric::UndersteerGradient,
+        name: "understeer gradient (0.1-0.4 g)",
+        unit: "deg/g",
+        min: 0.5,
+        max: 3.0,
+        basis: Basis::Estimate,
+        source: "a road car set up to understeer, ~1-3 deg/g (none published for the GTI)",
+    },
+    Target {
+        key: Metric::StepSteerRise,
+        name: "step steer yaw rate 90% rise (90 km/h)",
+        unit: "ms",
+        min: 80.0,
+        max: 250.0,
+        basis: Basis::Estimate,
+        source: "a heavier car on road tires: slower than the FF1600",
+    },
+    Target {
+        key: Metric::StepSteerOvershoot,
+        name: "step steer yaw rate overshoot",
+        unit: "%",
+        min: 0.0,
+        max: 30.0,
+        basis: Basis::Estimate,
+        source: "well-damped yaw mode",
+    },
+    Target {
+        key: Metric::ThresholdBraking100,
+        name: "100-0 km/h, best constant pedal (for ABS)",
+        unit: "m",
+        min: 33.0,
+        max: 39.0,
+        basis: Basis::Published,
+        source: "AMS 04/2013 35.3 m (S001 18 in); C&D 70-0 mph 154-156 ft (47 m: ~37.5 m from 100 km/h)",
+    },
+    Target {
+        key: Metric::OnPowerUndersteer,
+        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
+        unit: "deg/g",
+        min: 0.2,
+        max: 2.0,
+        basis: Basis::Estimate,
+        source: "the driven fronts spend grip on drive: understeer grows on power (none published)",
+    },
+    Target {
+        key: Metric::TorqueSteer,
+        name: "torque steer at the rim (full throttle 0-100)",
+        unit: "N m",
+        min: 0.3,
+        max: 4.0,
+        basis: Basis::Estimate,
+        source: "T tan(beta/2) on 0.44 / 0.73 m shafts through an unassisted rack; no logged trace found",
+    },
+];
+
+/// The targets of a car file (relative to data/), if it has any: the
+/// FF1600's and the Golf GTI's.
+pub fn car_targets(file: &str) -> Option<&'static [Target]> {
+    match file.replace('\\', "/").as_str() {
+        "cars/ff1600_placeholder.toml" => Some(FF1600_TARGETS),
+        "cars/golf_gti_mk7.toml" => Some(GOLF_GTI_TARGETS),
+        _ => None,
+    }
+}
 
 /// The FF1600 driven through its front wheels ([`layout_variant`]): no
 /// real car, so every band is an estimate.
@@ -322,6 +439,11 @@ pub struct Measurements {
     pub on_power: OnPower,
     /// Steering-wheel torque holding the wheel straight, full throttle.
     pub torque_steer: TorqueSteer,
+    /// 0-100 km/h, the throttle held at the driven tires' peak slip [s].
+    pub zero_to_100_launched: f64,
+    /// 100-0 km/h at the best constant pedal, and that pedal.
+    pub threshold_braking: Braking,
+    pub threshold_pedal: f64,
 }
 
 /// Understeer gradient from a ramp steer at 20 m/s [deg/g] with the speed
@@ -355,6 +477,8 @@ impl Measurements {
             Metric::MeanBrakingDecel => self.braking.mean_decel,
             Metric::OnPowerUndersteer => self.on_power.pulled - self.on_power.held,
             Metric::TorqueSteer => self.torque_steer.mean.abs(),
+            Metric::ZeroTo100Launched => self.zero_to_100_launched,
+            Metric::ThresholdBraking100 => self.threshold_braking.distance,
         }
     }
 }
@@ -420,6 +544,33 @@ pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
     let mut t = 0.0;
     while t < 30.0 {
         let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+        if out.drivetrain.rpm > shift_rpm {
+            car.shift_up();
+        }
+        t += DT;
+        if car.body_velocity().x * 3.6 >= kmh {
+            return t;
+        }
+    }
+    f64::NAN
+}
+
+/// Standing start, automatic clutch, upshifts at `shift_rpm`, the throttle
+/// held where the driven tires are near their peak slip, as a driver or
+/// traction control does: full while the fastest driven wheel slips less
+/// than 12 % (plus 0.5 m/s at walking pace, where a slip ratio means
+/// little), closing by 4 per unit of slip past it (shut at 37 %). Time to
+/// `kmh` [s] (NaN if not reached in 30 s).
+pub fn launched_acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
+    const SLIP: f64 = 0.12;
+    let mut car = Car::new(def.clone());
+    let driven = def.params.driven_wheels();
+    let (mut t, mut slip) = (0.0, 0.0_f64);
+    while t < 30.0 {
+        let target = SLIP + 0.5 / car.body_velocity().x.max(0.5);
+        let throttle = (1.0 - 4.0 * (slip - target)).clamp(0.0, 1.0);
+        let out = car.step(&Controls { throttle, ..Default::default() }, DT);
+        slip = (0..4).filter(|&i| driven[i]).map(|i| out.corners[i].wheel.slip_ratio).fold(0.0, f64::max);
         if out.drivetrain.rpm > shift_rpm {
             car.shift_up();
         }
@@ -578,11 +729,26 @@ pub fn braking(def: &CarDefinition, kmh: f64) -> Braking {
 }
 
 /// [`braking`] with a prepared car.
-pub fn braking_with(mut car: Car, kmh: f64) -> Braking {
+pub fn braking_with(car: Car, kmh: f64) -> Braking {
+    braking_at(car, kmh, 1.0)
+}
+
+/// The stop from `kmh` at the constant pedal (0.30 to 1 in steps of 0.05)
+/// that is shortest, and that pedal: with no ABS in the sim, a stand-in
+/// for a road car's published stops.
+pub fn threshold_braking(def: &CarDefinition, kmh: f64) -> (Braking, f64) {
+    (6..=20)
+        .map(|k| f64::from(k) * 0.05)
+        .map(|pedal| (braking_at(Car::new(def.clone()), kmh, pedal), pedal))
+        .fold((Braking { distance: f64::INFINITY, ..Default::default() }, 0.0), |best, x| if x.0.distance < best.0.distance { x } else { best })
+}
+
+/// A stop from `kmh` with the brake pedal held at `pedal` [0..=1].
+pub fn braking_at(mut car: Car, kmh: f64, pedal: f64) -> Braking {
     car.set_speed(kmh / 3.6);
     let (mut b, mut t90, mut t20) = (Braking::default(), None, None);
     while car.body_velocity().x > 0.05 && b.time < 10.0 {
-        car.step(&Controls { brake: 1.0, ..Default::default() }, DT);
+        car.step(&Controls { brake: pedal, ..Default::default() }, DT);
         let v = car.body_velocity().x;
         b.distance += v * DT;
         b.time += DT;
@@ -715,6 +881,7 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
 /// Runs every manoeuvre.
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
+    let (threshold_braking, threshold_pedal) = threshold_braking(def, 100.0);
     Measurements {
         mass: def.params.mass.mass,
         peak_power,
@@ -725,6 +892,9 @@ pub fn measure(def: &CarDefinition) -> Measurements {
         braking: braking(def, 100.0),
         on_power: OnPower { held: ramp_gradient(def, 0.0), pulled: ramp_gradient(def, 0.25) },
         torque_steer: torque_steer(def, 100.0, 6500.0),
+        zero_to_100_launched: launched_acceleration(def, 100.0, 6500.0),
+        threshold_braking,
+        threshold_pedal,
     }
 }
 
@@ -758,6 +928,30 @@ mod tests {
             .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+    }
+
+    /// The VW Golf VII GTI Performance, the real front-drive car (APE-250),
+    /// meets its published and estimated targets.
+    #[test]
+    fn golf_gti_meets_every_validation_target() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        assert_eq!(def.params.layout(), DriveLayout::Front);
+        let m = measure(&def);
+        let targets = car_targets("cars/golf_gti_mk7.toml").expect("the Golf has targets");
+        let failed: Vec<String> = check(targets, &m)
+            .into_iter()
+            .filter(|(_, _, ok)| !ok)
+            .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+        // Without ABS full pedal locks the fronts: the stop is longer than
+        // the threshold one the targets use, and the launch at full throttle
+        // slower than at the tires' peak slip.
+        assert!(m.braking.distance > m.threshold_braking.distance && m.threshold_pedal < 1.0, "{:?} {:?}", m.braking, m.threshold_braking);
+        assert!(m.zero_to_100 > m.zero_to_100_launched, "{} {}", m.zero_to_100, m.zero_to_100_launched);
+        assert_eq!(car_targets("cars/ff1600_placeholder.toml").map(<[Target]>::len), Some(FF1600_TARGETS.len()));
+        assert!(car_targets("cars/av21.toml").is_none());
     }
 
     /// The FF1600 driven through its fronts or all four wheels meets its
@@ -936,3 +1130,4 @@ mod tests {
         assert!(wet.last().unwrap().distance < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
     }
 }
+

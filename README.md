@@ -110,7 +110,8 @@ and faster than the FF1600's window).
 Each file in `data/cars` is a car; `drive`, `drive preview`, `drive lap`,
 `drive bench` and `drive audio` take `--car FILE` (relative to `data/`),
 the menu's car screen lists them all, and `chassis-rig FILE` runs its
-handling tests on one (the validation table is the FF1600's alone).
+handling tests on one (validation tables for the FF1600 and the Golf GTI,
+`validation::car_targets`).
 
 - `cars/ff1600_placeholder.toml`, the default: a Formula Ford 1600, no
   wings (sources in docs/VALIDATION.md).
@@ -119,6 +120,13 @@ handling tests on one (the validation table is the FF1600's alone).
   geometry, aero per axle, engine peaks and gearing from the AWSIM
   vehicle page, the rest estimates (each value is tagged in the file),
   on hand-fitted Magic Formula slicks until the fitted slick (APE-169).
+- `cars/golf_gti_mk7.toml`: a VW Golf VII GTI Performance (230 PS,
+  six-speed manual), the first front-drive car (APE-250): its front
+  differential lock as a clutch-pack LSD, unequal half-shafts through CV
+  joints (torque steer), validated against published road tests (auto
+  motor und sport, Car and Driver). No ABS, traction control or power
+  steering yet: its stop and launch targets use the best constant pedal
+  and a throttle held at the tires' peak slip.
 
 A car's aero is `drag_area` (drag through the CG, or at `drag_height`),
 and `downforce_front` / `downforce_rear` (C_L A at each axle, pressing

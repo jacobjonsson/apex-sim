@@ -191,7 +191,79 @@ torque under full throttle for a real FWD car was not found.
 
 What would replace them: a real FWD or AWD car's 0-100 km/h, its
 manufacturer's half-shaft geometry, and a logged steering-torque trace at
-full throttle in a straight line.
+full throttle in a straight line. The first two now exist for one car, the
+Golf GTI below (APE-250); the variants keep their estimated bands, which
+check the code path on the FF1600.
+
+## A real front-drive car: VW Golf VII GTI Performance (APE-250)
+
+`data/cars/golf_gti_mk7.toml`: the 2013-2016 Golf GTI Performance (230
+PS) with the six-speed manual, as auto motor und sport tested it in
+04/2013, on the 225/40 R18 Bridgestone Potenza S001. Its targets are
+`validation::GOLF_GTI_TARGETS`; `chassis-rig cars/golf_gti_mk7.toml`
+prints the table, and `golf_gti_meets_every_validation_target` holds it.
+Tags in the file: **[pub]** from the sources below, **[est]** ours.
+
+| # | Source | Used for |
+|---|--------|----------|
+| G1 | auto motor und sport, technical data of its GTI Performance tests: "Supertest" ([page](https://www.auto-motor-und-sport.de/test/vw-golf-gti-performance-im-supertest-der-beste-golf-gti-aller-zeiten/technische-daten/)) and the 04/2013 test ([page](https://www.auto-motor-und-sport.de/test/vw-golf-gti-performance-gebrauchtwagen-check/technische-daten/)) | Six-speed manual 3.77 / 2.09 / 1.47 / 1.15 / 1.17 / 0.97, R 4.55, final drives 3.45 / 2.76; 1984 cc, 9.6:1; track 1538 / 1516 mm; 225/40 R 18 Y Potenza S001 on 7.5J x 18; Cd x A 0.32 x 2.21 m^2; lift 24 kg front and rear at 200 km/h; 2.50 turns lock to lock. Measured 0-100 km/h 6.2 s and 100-0 km/h 35.3 m: the pages' measurement tables did not load for us, these two figures are AMS's as quoted by fastestlaps.com ([test](https://fastestlaps.com/tests/f9lgnru1e8l1)), **secondary** |
+| G2 | Volkswagen press kit, "New Golf GTI: overview" (2013, [page](https://www.volkswagen-newsroom.com/en/new-golf-gti-international-press-presentation-2976/new-golf-gti-overview-facts-in-key-words-3015)) | 169 kW / 230 PS; Cd 0.318; wheelbase 2631 mm; 50 l tank; turning circle 10.9 m; 0-100 km/h 6.4 s (manufacturer) |
+| G3 | Volkswagen press kit, "Running gear: layout and electronics" (2013, [page](https://www.volkswagen-newsroom.com/en/new-golf-gti-international-press-presentation-2976/new-golf-gti-running-gear-layout-and-electronics-2988)) | Performance brakes 340 x 30 mm front, 310 x 22 mm rear, both vented; electronically controlled multi-plate front lock, up to 1600 N m; progressive steering 2.1 turns lock to lock (standard 2.75); MacPherson front, multi-link rear, 15 mm lower than a Golf |
+| G4 | Car and Driver instrumented tests, read through search summaries of syndicated copies (the pages refused our fetches): 2017 GTI Sport manual ([page](https://autos.yahoo.com/2017-volkswagen-golf-gti-manual-224500478.html)) and the 2015 long-term GTI ([page](https://autos.yahoo.com/2015-volkswagen-gti-223500648.html)) | 2017: 0-60 mph 5.9 s, curb weight 3116 lb, 300 ft skidpad 0.94 g, 70-0 mph 154 ft. 2015: skidpad 0.93 g, 70-0 mph 156 ft. **Secondary** until read in full |
+| G5 | auto-data.net, Golf VII GTI 230 hp (2017, [page](https://www.auto-data.net/en/volkswagen-golf-vii-facelift-2017-gti-2.0-tsi-230hp-27832)) | 350 N m at 1500-4600 rpm, 230 hp at 4700-6200 rpm. **Secondary listing** |
+| G6 | Parts catalogues: left driveshaft 5Q0407271DD, 523 mm ([listing](https://partstall.ee/en/listing/vw-5q0407271dd-drive-shaft)); right driveshafts for the Golf VII at 816-817 mm ([listings](https://www.der-ersatzteile-profi.de/vw/golf/antriebswellen-g15)) | The half-shafts' overall lengths: a short left and a long right shaft, no intermediate shaft. Not for the GTI's own part numbers; joint centres are **[est]** from them |
+
+**Estimates** (each tagged in the file): the CG height (0.52 m), the
+weight split (61 % front), the inertias, every suspension rate and the
+hardpoints (the strut drawn as a wishbone pair: the top mount on a long
+notional arm), the steering ratio (14.0 constant, a 32 deg lock for
+AMS's 2.50 turns), the calipers and booster (set for ~79 % front at equal
+pressure), the pads, the engine curve between VW's two points, the
+limiter (6700 rpm), the clutch, the front lock as a clutch-pack LSD
+(preload 20 N m, ramp 0.35 on power, open on the overrun), the CV joints'
+centres (inner joints 30 mm above the wheel centres, outer ones 90 mm
+inboard of them: 0.44 / 0.73 m shafts at 5.0 / 3.0 deg at rest), and the
+tire's Magic Formula (`tires/golf_gti_225_40r18.toml`: peak mu 1.08
+lateral, 1.20 longitudinal at 4 kN; no data for the S001 is public).
+
+**Not modelled, so measured another way**: the car has ABS, traction
+control and ESC with XDS+ (APE-264). Its published stops and launches are
+made with them; the sim's full pedal locks the fronts (100-0 km/h 47.65
+m) and full throttle spins them (0-100 km/h 7.39 s). So the targets use
+`validation::threshold_braking` (the best constant pedal, 0.30-1.0 in
+0.05 steps: 0.80 here) and `launched_acceleration` (the throttle closing
+by 4 per unit of slip past 12 %, as a driver or ASR would). Also missing:
+the electric power steering's assist (APE-265; the rim carries the rack's
+whole torque, 18.7 N m at 0.5 g), synchromesh (APE-266), the body's lift
+(the loader takes none), and a body of its own (APE-267).
+
+Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig,
+2026-11-16), the car with driver and an empty tank:
+
+| Target | Band | Basis | Result |
+|--------|------|-------|--------|
+| Mass with driver, tank empty | 1400-1470 kg | pub (G4 1413 kg full, less fuel, plus 75 kg) | 1451 kg |
+| Peak engine power | 165-173 kW | pub (G2 169 kW) | 169.8 kW |
+| 0-100 km/h, throttle at peak slip | 5.9-7.0 s | pub (G1 6.2 s, G2 6.4 s, G4 0-60 mph 5.9 s) | 6.38 s |
+| Max steady lateral, ramp steer at 72 km/h | 0.88-1.00 g | pub (G4 0.93 / 0.94 g on a 300 ft skidpad, ~20 m/s) | 0.95 g |
+| Understeer gradient, 0.1-0.4 g | 0.5-3.0 deg/g | est | +1.10 deg/g |
+| Step steer yaw rate 90 % rise | 80-250 ms | est | 135 ms |
+| Step steer overshoot | 0-30 % | est | 16.9 % |
+| 100-0 km/h, best constant pedal | 33-39 m | pub (G1 35.3 m; G4 70-0 mph 154-156 ft, ~37.5 m from 100) | 35.77 m (1.10 g, pedal 0.80) |
+| Understeer change driving 0.25 g | 0.2-2.0 deg/g | est | +1.32 deg/g |
+| Torque steer at the rim, full throttle 0-100 | 0.3-4.0 N m | est (no logged trace found) | 1.75 N m, pulling right (towards the long shaft); peak 23.8 N m at the launch; 0.00 on equal shafts |
+
+What would replace the estimates: a K&C or hardpoint sheet for the MQB
+front strut and rear multi-link, an axle-load weighing of a GTI
+Performance, a flat-track test of the S001 (or any 225/40 R18 summer
+tire) for the MF, VW's half-shaft drawing (joint centres), and a logged
+steering-torque trace at full throttle in a straight line.
+
+The robot (`[robot] pace_g = 0.86`) laps every library track with all
+three laps valid except Monza (APE-268). `drive lap 3`, lap 2: Apex Park
+1:04.76 (the FF1600's window 0:57.2-0:58.2), Brands Hatch Indy 1:02.41,
+Brands Hatch GP 1:59.78, Cadwell Park 1:54.87, Oulton Park Island
+1:50.84, Snetterton 300 2:30.53, Spa 3:14.22.
 
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 

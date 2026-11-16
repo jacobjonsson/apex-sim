@@ -1,0 +1,10 @@
+# VW Golf VII GTI Performance rear wheel: 7.5J x 18 alloy [pub] + 225/40 R18
+# tire + hub + the Performance's 310 x 22 mm vented disc [pub].
+# Inertia and damping are estimates, not measured.
+
+inertia = 1.15 # kg m^2 [est]
+
+# As the front's, for a ~280 kg corner [est].
+low_speed_damping_x = 6000.0 # N s/m
+low_speed_damping_y = 12000.0 # N s/m
+low_speed_threshold = 3.0    # m/s
