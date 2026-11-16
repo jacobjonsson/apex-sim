@@ -265,6 +265,14 @@ Before -> after (unassisted -> assisted, chassis-rig and `ffb-replay`):
 The rim never carries more than the rack would alone: the assist is held
 between 0 and the rack's torque.
 
+The progressive rack (below) raises the rack's torque at the rim towards
+the lock when parking (46.5 -> 60.6 N m at the lock), so the 0 and 20 km/h
+rows rise steeply past 3 N m of driver's torque (APE-278; VW paired the
+rack with a stronger motor, G3). Parking, turning out at 100 / 200 deg /
+the lock (375 deg): 3.10 / 3.47 / 4.06 -> 3.02 / 3.15 / 3.36 N m
+(`golf_parking_stays_light_to_the_lock`). Nothing at 60 km/h and above
+changed.
+
 **Progressive rack (APE-274)**: the GTI's rack has a variable tooth
 spacing, so its gear quickens towards the lock: 2.1 turns (380 deg) to the
 end stop against 2.75 (500 deg) for the lesser Golfs' standard rack (G3).

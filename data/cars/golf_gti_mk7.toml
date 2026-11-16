@@ -168,12 +168,18 @@ friction_speed = 0.3
 # inertia and friction compensation [est]; the damping includes the active
 # damping EPS controllers add at speed so a released wheel returns without
 # swinging (G8) [est].
+# The 0 and 20 km/h rows rise steeply past 3 N m (APE-278): the progressive
+# rack's quicker gear near the lock raises the rack's torque at the rim
+# when parking (46.5 -> 60.6 N m at the lock), and VW paired that rack with
+# a stronger motor that lightens low-speed effort [G3]. Parking stays at
+# ~3.0-3.4 N m to the lock; at 20 km/h the top is scaled by the lock's
+# gear (14/11) [est].
 [steering.assist]
 speeds_kmh = [0.0, 20.0, 60.0, 100.0, 160.0]
 driver_torque = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0] # N m at the rim
 assist = [ # N m at the rim, a row per speed
-    [0.0, 0.0, 2.0, 6.0, 13.0, 32.0, 55.0, 110.0],
-    [0.0, 0.0, 1.2, 4.0, 8.0, 20.0, 36.0, 75.0],
+    [0.0, 0.0, 2.0, 6.0, 13.0, 33.0, 100.0, 120.0],
+    [0.0, 0.0, 1.2, 4.0, 8.0, 20.0, 46.0, 95.0],
     [0.0, 0.0, 0.6, 2.5, 5.0, 13.0, 24.0, 50.0],
     [0.0, 0.0, 0.4, 1.5, 3.5, 9.0, 16.0, 34.0],
     [0.0, 0.0, 0.3, 1.0, 2.5, 6.0, 11.0, 24.0],
