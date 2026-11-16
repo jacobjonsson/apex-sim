@@ -214,6 +214,9 @@ Tags in the file: **[pub]** from the sources below, **[est]** ours.
 | G6 | Parts catalogues: left driveshaft 5Q0407271DD, 523 mm ([listing](https://partstall.ee/en/listing/vw-5q0407271dd-drive-shaft)); right driveshafts for the Golf VII at 816-817 mm ([listings](https://www.der-ersatzteile-profi.de/vw/golf/antriebswellen-g15)) | The half-shafts' overall lengths: a short left and a long right shaft, no intermediate shaft. Not for the GTI's own part numbers; joint centres are **[est]** from them |
 | G7 | Supplier pages on dual-pinion electric power steering: ZF ([page](https://www.zf.com/products/en/cars/products_64259.html)), thyssenkrupp ([page](https://www.thyssenkrupp-automotive-technology.com/en/products-and-services/steering/steering-gears/)), Bosch Servolectric on a second pinion ([page](https://bosch-mobility.com/en/solutions/steering/electric-power-steering-servo-unit-on-a-second-pinion/)); a parts listing ties a Bosch EPSdp unit to the 2015-2019 Golf | Dual-pinion EPS: the motor drives the rack through a second pinion, rated to 13-15 kN at the rack. Which supplier built the GTI's is not confirmed |
 | G8 | EPS literature: Zaremba, Liubakka and Stuntz, "Control and steering feel issues in the design of an electric power steering system", SAE 980255 (1998); Badawy, Zuraski, Bolourchi and Chandy, "Modeling and analysis of an electric power steering system", SAE 1999-01-0399; boost-curve patents US 6,282,472 and US 5,568,389 | The boost curve's form (a deadband narrower at speed, a gain rising with the driver's torque, falling with speed, capped at the motor's limit); the assist loop closing at its bandwidth times one plus the curve's slope; active damping for the return to centre. No production car's curve is published: the Golf's table is **[est]** |
+| G9 | Robert Bosch GmbH, *Bosch Automotive Handbook*, the chapters on the antilock braking system, traction control and the electronic stability program (as we know them; **not re-read for APE-264**) | ABS: the control cycle on a high-friction surface (thresholds `-a`, `+a`, `+A` on the wheel's circumferential acceleration and `lambda1` on its slip; hold, dump, stepped rebuild), 4-10 control cycles a second, the reference speed built from the wheel speeds, select-low at the rear, the yaw moment build-up delay on split friction. ASR: engine intervention (throttle, ignition) and brake intervention on a spinning driven wheel. ESP: the reference yaw rate from a single-track model held to the road's friction; the outside front braked against oversteer, the inside rear against understeer. The method only: every threshold and rate in the Golf's tables is **[est]** |
+| G10 | NHTSA, FMVSS No. 126, Electronic Stability Control Systems (49 CFR 571.126) | The sine-with-dwell test: 80 km/h, a 0.7 Hz sine of the steering wheel held 500 ms at its second peak, at 5 to 6.5 times (then up to 270 deg) the angle for 0.3 g in a slow ramp (13.5 deg/s); the yaw rate 1.00 s after the steer at most 35 % of its peak, 1.75 s after at most 20 %; 1.83 m sideways 1.07 s after the steer begins (cars up to 3500 kg) |
+| G11 | ISO 14512, Passenger cars: straight-ahead braking on surfaces with split coefficient of friction, open-loop test method | The split-friction stop, held straight or with the driver's steering correction measured (the sim's driver: 12 deg of steering wheel per degree of heading, 1.2 per deg/s, after 0.2 s) |
 
 **Estimates** (each tagged in the file): the CG height (0.52 m), the
 weight split (61 % front), the inertias, every suspension rate and the
@@ -228,13 +231,51 @@ inboard of them: 0.44 / 0.73 m shafts at 5.0 / 3.0 deg at rest), and the
 tire's Magic Formula (`tires/golf_gti_225_40r18.toml`: peak mu 1.08
 lateral, 1.20 longitudinal at 4 kN; no data for the S001 is public).
 
-**Not modelled, so measured another way**: the car has ABS, traction
-control and ESC with XDS+ (APE-264). Its published stops and launches are
-made with them; the sim's full pedal locks the fronts (100-0 km/h 47.65
-m) and full throttle spins them (0-100 km/h 7.39 s). So the targets use
-`validation::threshold_braking` (the best constant pedal, 0.30-1.0 in
-0.05 steps: 0.80 here) and `launched_acceleration` (the throttle closing
-by 4 per unit of slip past 12 %, as a driver or ASR would). Also missing:
+**Driver aids (APE-264)**: the car's published stop and launch were made
+with its ABS and traction control, so the sim has them too, with ESC
+(`crates/vehicle/src/aids.rs`; `[brakes.abs]`, `[traction_control]` and
+`[stability_control]` in the car file). They are a control unit sampling
+its sensors every 10 ms and a hydraulic unit whose valves and pump move
+the pressure only so fast, not ideal slip controllers: the ABS cycles each
+wheel round its peak slip on G9's logic, against a reference speed built
+from the wheel speeds (bounded by the accelerometer), the rears
+select-low, with G9's yaw moment build-up delay on split friction;
+traction control cuts the engine's torque past 10 % slip of the fronts
+over the rears (ignition at once, the throttle through an 80 ms lag,
+never below what the engine needs to idle) and below 40 km/h brakes a
+front wheel spinning past its partner; ESC brakes the outside front or
+the inside rear when the yaw rate leaves a single-track reference (the
+car's 1.1 deg/g, held to 0.95 g, lagged 60 ms), and on a braked
+split-friction stop takes pressure off the side the car turns to. Every
+threshold, rate and gain is [est] (G9 gives the method, no maker its
+numbers). The driver switches each in the drive tool's settings (all on
+by default; the robots drive with all on), and a lamp each on the HUD
+lights amber while it acts. Cars without the tables (the FF1600, the
+AV-21) step bit for bit as before. Measured by `chassis-rig` (the driver
+aids section) and held by the `golf_*` tests in `validation.rs`:
+
+| | Aids on | Aids off |
+|---|---|---|
+| 100-0 km/h, full pedal | 37.30 m, 1.06 g 90-20 km/h; ABS 7.9 cycles/s on the front left, its pressure 0-100 % of full pedal, mean front slip 9.6 % (at 360 Hz physics: 37.43 m, 8.9 cycles/s) | 47.65 m: the fronts lock |
+| 100-0 km/h, best constant pedal (`threshold_braking`) | 35.51 m (pedal 0.80, 1.14 g) | 35.77 m |
+| 0-100 km/h, full throttle | 6.29 s | 7.39 s: the fronts spin |
+| 0-100 km/h, the throttle at peak slip (`launched_acceleration`) | 6.27 s | 6.38 s |
+| Split friction (1.0 left, 0.3 right) from 100 km/h, full pedal, wheel held straight | 58.4 m, heading +4.1 deg, 2.7 m sideways, peak yaw rate 5.9 deg/s | 98.0 m, spun (-99.5 deg, 197 deg/s) |
+| The same, a driver steering against the yaw (G11) | 57.1 m, +0.3 deg, up to 102 deg of steering; ABS alone 57.3 m, -0.3 deg, up to 84 deg (held straight, ABS alone spins: +91 deg) | spun |
+| Sine with dwell (G10), 0.3 g at 19.6 deg of steering wheel: yaw rate 1.00 / 1.75 s after, % of peak | 0 / 0 % at every amplitude from 5x (98 deg) to 13x (254 deg); 3.0-3.4 m sideways at 1.07 s | 76 / 48 % at 5x, 80 / 68 % at 6.5x, 55 / 41 % at 13x: fails |
+
+The 4-10 cycles a second G9 gives came out once the wheel-speed signals
+were filtered (15 ms, [est]): unfiltered, a tire's carcass ringing
+against its rim at walking pace lifted the reference speed and the ABS
+dumped the fronts to nothing for the last 20 km/h (40.4 m). Two changes to
+G9's cycle were measured better on this tire and kept: only the slip
+dumps (a deceleration past `-a` alone holds: as the pressure steps up
+the wheel decelerates at several g until the tire's force has built over
+its relaxation length, and dumping on that cycled at 22 Hz), and the
+rebuild starts once the wheel is back under `lambda1` rather than when
+its acceleration falls under `+a` (38.6 -> 37.3 m).
+
+Also missing: XDS+ (ESC braking the inside front to sharpen the turn-in),
 synchromesh (APE-266), the body's lift (the loader takes none), and a body
 of its own (APE-267).
 
@@ -293,20 +334,22 @@ gear and both wheels' angles against rim angle. Before -> after:
 | Robot, `drive lap 3` (Apex Park), laps 2 / 3 | 1:04.768 / 1:04.769, 3/3 valid | 1:04.768 / 1:04.768, 3/3 valid |
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig,
-2026-11-16), the car with driver and an empty tank:
+2026-11-16), the car with driver and an empty tank, its aids on (APE-264;
+before it, the stop and the launch were the best constant pedal and the
+throttle at peak slip: 35.77 m and 6.38 s):
 
 | Target | Band | Basis | Result |
 |--------|------|-------|--------|
 | Mass with driver, tank empty | 1400-1470 kg | pub (G4 1413 kg full, less fuel, plus 75 kg) | 1451 kg |
 | Peak engine power | 165-173 kW | pub (G2 169 kW) | 169.8 kW |
-| 0-100 km/h, throttle at peak slip | 5.9-7.0 s | pub (G1 6.2 s, G2 6.4 s, G4 0-60 mph 5.9 s) | 6.38 s |
+| 0-100 km/h, full throttle (traction control) | 5.9-7.0 s | pub (G1 6.2 s, G2 6.4 s, G4 0-60 mph 5.9 s) | 6.29 s |
 | Max steady lateral, ramp steer at 72 km/h | 0.88-1.00 g | pub (G4 0.93 / 0.94 g on a 300 ft skidpad, ~20 m/s) | 0.95 g |
-| Understeer gradient, 0.1-0.4 g | 0.5-3.0 deg/g | est | +1.10 deg/g |
-| Step steer yaw rate 90 % rise | 80-250 ms | est | 135 ms |
-| Step steer overshoot | 0-30 % | est | 16.9 % |
-| 100-0 km/h, best constant pedal | 33-39 m | pub (G1 35.3 m; G4 70-0 mph 154-156 ft, ~37.5 m from 100) | 35.77 m (1.10 g, pedal 0.80) |
-| Understeer change driving 0.25 g | 0.2-2.0 deg/g | est | +1.32 deg/g |
-| Torque steer at the rim, full throttle 0-100 | 0.3-4.0 N m | est (no logged trace found) | 0.88 N m with the power steering (1.75 without), pulling right (towards the long shaft); peak 6.9 N m during the launch in first (23.8 without, as the clutch takes up); 0.00 on equal shafts |
+| Understeer gradient, 0.1-0.4 g | 0.5-3.0 deg/g | est | +1.08 deg/g |
+| Step steer yaw rate 90 % rise | 80-250 ms | est | 132 ms (135 without ESC: it trims the yaw overshoot) |
+| Step steer overshoot | 0-30 % | est | 16.7 % |
+| 100-0 km/h, full pedal (ABS) | 33-39 m | pub (G1 35.3 m; G4 70-0 mph 154-156 ft, ~37.5 m from 100) | 37.30 m (1.06 g 90-20 km/h) |
+| Understeer change driving 0.25 g | 0.2-2.0 deg/g | est | +1.31 deg/g |
+| Torque steer at the rim, full throttle 0-100 | 0.3-4.0 N m | est (no logged trace found) | 0.99 N m with the power steering and traction control (0.88 without traction control, 1.75 without either), pulling right (towards the long shaft); peak 4.9 N m during the launch (6.9 without traction control, 23.8 without either); 0.00 on equal shafts |
 
 What would replace the estimates: a K&C or hardpoint sheet for the MQB
 front strut and rear multi-link, an axle-load weighing of a GTI
@@ -315,10 +358,13 @@ tire) for the MF, VW's half-shaft drawing (joint centres), and a logged
 steering-torque trace at full throttle in a straight line.
 
 The robot (`[robot] pace_g = 0.86`) laps every library track with all
-three laps valid except Monza (APE-268). `drive lap 3`, lap 2: Apex Park
-1:04.76 (the FF1600's window 0:57.2-0:58.2), Brands Hatch Indy 1:02.41,
-Brands Hatch GP 1:59.78, Cadwell Park 1:54.87, Oulton Park Island
-1:50.84, Snetterton 300 2:30.53, Spa 3:14.22.
+three laps valid, Monza now too (APE-268: with the ABS it makes the
+Roggia chicane). `drive lap 3`, lap 3 with the aids (APE-264; without,
+APE-265's build): Apex Park 1:04.93 (1:04.77), Brands Hatch Indy 1:02.47
+(1:02.40), Brands Hatch GP 1:59.93 (1:59.77), Cadwell Park 1:55.43
+(1:54.91), Oulton Park Island 1:51.12 (1:50.59), Snetterton 300 2:31.25
+(2:30.35), Monza 2:32.14 (invalid), Spa 3:14.43 (3:14.21): traction
+control trims the exits.
 
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 

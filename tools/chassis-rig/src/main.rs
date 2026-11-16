@@ -102,6 +102,15 @@
 //! steady speed, with an acceleration's load transfer). All-wheel drive
 //! also prints how the centre differential splits the torque.
 //!
+//! Driver aids (APE-264), for a car with `[brakes.abs]`,
+//! `[traction_control]` or `[stability_control]`: a full-pedal stop from
+//! 100 km/h with and without them (the ABS's cycles a second on the
+//! front-left wheel, its pressure range and the fronts' mean slip, and at
+//! 360 Hz), 0-100 km/h at full throttle with and without, a full stop on a
+//! split-friction road (1.0 left, 0.3 right) with the wheel held straight
+//! and with a driver steering against the yaw, and FMVSS 126's sine with
+//! dwell at 5 to 13 times the angle for 0.3 g, with and without ESC.
+//!
 //! The fuel tank (APE-220): the fuel's and the car's CG as the tank
 //! empties, the sloshing frequencies, the steady g at which the pickup
 //! sucks air at each level, and a steady circle on a low tank.
@@ -196,6 +205,7 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     power_understeer(&def);
     torque_steer(&def);
     power_steering(&def);
+    driver_aids(&def);
     centre_split(&def);
     tire_temperatures(&def);
     brake_fade(&def, out_dir)?;
@@ -212,6 +222,68 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
         }
     };
     validate(&def, car_file, targets, variant)
+}
+
+/// Driver aids (APE-264): ABS, traction control and ESC, each against the
+/// car without them. Nothing for a car without the tables.
+fn driver_aids(def: &CarDefinition) {
+    use apex_vehicle::DriverAids;
+    let Some((fitted, _)) = Car::new(def.clone()).aids() else { return };
+    let with = |on: DriverAids| {
+        let mut car = Car::new(def.clone());
+        car.set_aids(on);
+        car
+    };
+    let off = DriverAids::OFF;
+    println!("\ndriver aids (APE-264): ABS {}, traction control {}, ESC {}", fitted.abs, fitted.tc, fitted.esc);
+    for (name, car) in [("aids on", with(DriverAids::default())), ("aids off", with(off))] {
+        let s = validation::abs_braking(car, 100.0, 1.0);
+        let abs = if s.controlled > 0.0 {
+            format!(
+                "ABS {:.1} cycles/s over {:.2} s, FL pressure {:.2}..{:.2} of full pedal, front slip {:.1} % mean",
+                s.cycle_hz,
+                s.controlled,
+                s.pressure_range[0],
+                s.pressure_range[1],
+                s.mean_front_slip * 100.0
+            )
+        } else {
+            "no ABS".into()
+        };
+        println!("  100-0 km/h, full pedal, {name}: {:.2} m / {:.2} s, {:.2} g (90-20 km/h); {abs}", s.braking.distance, s.braking.time, s.braking.mean_decel);
+    }
+    let slow = validation::abs_braking_at(with(DriverAids::default()), 100.0, 1.0, 1.0 / 360.0);
+    println!("  the same at 360 Hz: {:.2} m, ABS {:.1} cycles/s", slow.braking.distance, slow.cycle_hz);
+    println!(
+        "  0-100 km/h, full throttle: {:.2} s aids on, {:.2} s off",
+        validation::acceleration_with(with(DriverAids::default()), 100.0, 6500.0),
+        validation::acceleration_with(with(off), 100.0, 6500.0)
+    );
+    println!("  split-friction stop from 100 km/h, 1.0 left / 0.3 right:");
+    let abs_only = DriverAids { abs: true, tc: false, esc: false };
+    for (name, on, steer) in [
+        ("all aids, wheel held", DriverAids::default(), false),
+        ("all aids, driver steering", DriverAids::default(), true),
+        ("ABS alone, wheel held", abs_only, false),
+        ("ABS alone, driver steering", abs_only, true),
+        ("no aids, wheel held", off, false),
+    ] {
+        let s = validation::split_mu_braking(with(on), 100.0, 1.0, 0.3, steer);
+        println!(
+            "    {name:28} {:6.1} m, heading {:+7.1} deg, sideways {:+6.1} m, peak yaw rate {:5.1} deg/s, steering up to {:5.1} deg",
+            s.distance, s.heading, s.lateral, s.peak_yaw_rate, s.correction
+        );
+    }
+    let unit = validation::swa_for_03g(def);
+    println!("  sine with dwell at 80 km/h (FMVSS 126; 0.3 g at {:.1} deg): yaw rate 1.00 s / 1.75 s after, % of peak (<= 35 / 20), sideways at 1.07 s (>= 1.83 m)", unit.to_degrees());
+    for k in [5.0, 6.5, 8.0, 10.0, 13.0] {
+        let amplitude = (k * unit).min(270.0_f64.to_radians());
+        let row = |on: DriverAids| {
+            let r = validation::sine_with_dwell(with(on), amplitude);
+            format!("{:6.1} / {:6.1} %, {:.2} m, peak {:5.1} deg/s", r.yaw_after_1s, r.yaw_after_175s, r.lateral_107, r.peak_yaw_rate)
+        };
+        println!("    x{k:<4} {:5.0} deg: ESC on {}; off {}", amplitude.to_degrees(), row(DriverAids::default()), row(off));
+    }
 }
 
 /// Torque steer (APE-218): a car driving its fronts through CV joints,

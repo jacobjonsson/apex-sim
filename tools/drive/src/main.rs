@@ -476,7 +476,7 @@ mod app {
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
     use apex_tire::thermal::ZERO_CELSIUS;
-    use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, PedalSensor, TireModel, GRAVITY};
+    use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, DriverAids, PedalSensor, TireModel, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -599,6 +599,14 @@ mod app {
         /// pedal the pedal's stop goes [-] (0.25: full pressure at 80 %).
         #[serde(default = "default_pedal_reserve")]
         brake_pedal_reserve: f64,
+        /// The driver aids of a car that has them (APE-264): ABS, traction
+        /// control, stability control. On unless switched off.
+        #[serde(default = "default_on")]
+        abs: bool,
+        #[serde(default = "default_on")]
+        traction_control: bool,
+        #[serde(default = "default_on")]
+        stability_control: bool,
         throttle: PedalAxis,
         brake: PedalAxis,
         clutch: Option<PedalAxis>,
@@ -1202,10 +1210,19 @@ mod app {
         apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE
     }
 
+    fn default_on() -> bool {
+        true
+    }
+
     impl ControlsConfig {
         /// What the driver's brake pedal measures (APE-238).
         fn brake_pedal(&self) -> PedalSensor {
             if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
+        }
+
+        /// The driver aids switched on (APE-264).
+        fn driver_aids(&self) -> DriverAids {
+            DriverAids { abs: self.abs, tc: self.traction_control, esc: self.stability_control }
         }
     }
 
@@ -2149,6 +2166,10 @@ tools/drive/src/main.rs for all of them.";
         /// What the driver's brake pedal measures (the config's
         /// `brake_long_pedal`); the robots' is force.
         brake_pedal: PedalSensor,
+        /// The driver's aids switched on (the config's `abs`,
+        /// `traction_control` and `stability_control`, APE-264); the robots
+        /// drive with every aid their car has.
+        aids: DriverAids,
         /// Water in every car's brake fluid [%] (`--fluid-age`), set into
         /// `def`; None: the car file's.
         fluid_water: Option<f64>,
@@ -2200,7 +2221,7 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, fluid_water: None })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None })
         }
 
         /// The reference robot's fuel per lap [kg] and its predicted lap
@@ -2311,7 +2332,12 @@ tools/drive/src/main.rs for all of them.";
                 PedalSensor::Force => String::new(),
                 PedalSensor::Travel { reserve } => format!("; brake pedal read as travel, its stop {:.0} % past full", reserve * 100.0),
             };
-            format!("{pads}{fluid}{pedal}")
+            // The driver aids the car has (APE-264), and whether each is on.
+            let p = &self.def.params;
+            let fitted = [("ABS", p.brakes.abs.is_some(), self.aids.abs), ("TC", p.traction_control.is_some(), self.aids.tc), ("ESC", p.stability_control.is_some(), self.aids.esc)];
+            let aids: Vec<String> = fitted.iter().filter(|a| a.1).map(|(name, _, on)| format!("{name} {}", if *on { "on" } else { "off" })).collect();
+            let aids = if aids.is_empty() { String::new() } else { format!("; aids {}", aids.join(", ")) };
+            format!("{pads}{fluid}{pedal}{aids}")
         }
 
         /// The fuel at the start, for the console.
@@ -2402,6 +2428,7 @@ tools/drive/src/main.rs for all of them.";
             let mut car = self.robot_car();
             car.set_pad_thickness(self.pads);
             car.set_brake_pedal(self.brake_pedal);
+            car.set_aids(self.aids);
             car
         }
 
@@ -2487,6 +2514,7 @@ tools/drive/src/main.rs for all of them.";
                 pads: self.pads,
                 fluid_water: self.fluid_water,
                 brake_pedal: self.brake_pedal,
+                aids: self.aids,
             }
         }
 
@@ -2526,6 +2554,7 @@ tools/drive/src/main.rs for all of them.";
                 pads_arg: None,
                 pads: h.pads,
                 brake_pedal: h.brake_pedal,
+                aids: h.aids,
                 fluid_water: None,
             }
             .with_fluid_water(h.fluid_water))
@@ -2673,6 +2702,9 @@ tools/drive/src/main.rs for all of them.";
                 vertical_fov_deg: default_fov(),
                 brake_long_pedal: false,
                 brake_pedal_reserve: default_pedal_reserve(),
+                abs: true,
+                traction_control: true,
+                stability_control: true,
                 throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 clutch: None,
@@ -2941,6 +2973,16 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("brake_vapour_{c}"), "cm3"));
         }
+        // The driver aids (APE-264; all 0 for a car without them): each
+        // wheel's pressure through the hydraulic unit as a share of full
+        // pedal, the ABS acting on any wheel, the torque traction control
+        // lets the engine give, ESC braking a wheel.
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_pressure_{c}"), "-"));
+        }
+        ch.push(Channel::new("abs_active", "-"));
+        ch.push(Channel::new("tc_torque_cap", "-"));
+        ch.push(Channel::new("esc_active", "-"));
         // The steering (APE-275), appended: the rack's torque at the rim
         // (tires and contacts) and the power steering's share of it;
         // `steering_torque` is the driver's, the rest. 0 assist without
@@ -3009,6 +3051,9 @@ tools/drive/src/main.rs for all of them.";
         row.extend([t.slosh[0] * 1e3, t.slosh[1] * 1e3, t.pickup_depth * 1e3, t.collector, f64::from(u8::from(t.starved))]);
         row.extend([out.aero.plank_power / 1e3, out.aero.plank_wear * 1e6]);
         row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].vapour * 1e6)));
+        let a = &out.aids;
+        row.extend(a.pressure);
+        row.extend([f64::from(u8::from(a.abs_active())), a.torque_cap, f64::from(u8::from(a.esc_active))]);
         row.extend([out.rack_torque, out.assist_torque]);
     }
 
@@ -3648,7 +3693,8 @@ tools/drive/src/main.rs for all of them.";
         }
         console::install_ctrl_c_handler()?;
         // The driver's brake pedal as the config reads it (APE-238).
-        let venue = &Venue { brake_pedal: cfg.brake_pedal(), ..venue.clone() };
+        // And the aids it switches on (APE-264).
+        let venue = &Venue { brake_pedal: cfg.brake_pedal(), aids: cfg.driver_aids(), ..venue.clone() };
 
         let shared = Arc::new(Shared::default());
         let physics_thread = {
@@ -4334,6 +4380,9 @@ tools/drive/src/main.rs for all of them.";
             vertical_fov_deg: cfg.map_or(default_fov(), |c| c.vertical_fov_deg),
             brake_long_pedal: false,
             brake_pedal_reserve: default_pedal_reserve(),
+            abs: true,
+            traction_control: true,
+            stability_control: true,
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             clutch: None,
@@ -5793,6 +5842,7 @@ tools/drive/src/main.rs for all of them.";
             paused: false,
             fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
             brakes: brake_hud(car, out),
+            aids: car.aids().map(|(fitted, on)| hud::AidsHud { fitted, on, acting: DriverAids { abs: out.aids.abs_active(), tc: out.aids.tc_active, esc: out.aids.esc_active } }),
         }
     }
 
@@ -6404,6 +6454,7 @@ tools/drive/src/main.rs for all of them.";
                 pads_arg: None,
                 pads: None,
                 brake_pedal: PedalSensor::Force,
+                aids: DriverAids::default(),
                 fluid_water: None,
             }
         }
@@ -6620,9 +6671,9 @@ tools/drive/src/main.rs for all of them.";
             // pedal travel, APE-222; 74 before the barrel's and firing
             // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220,
             // 82 before the plank's power and wear, APE-236, 84 before the
-            // calipers' vapour, APE-238, 88 before the rack's and the
-            // assist's torque, APE-275).
-            assert_eq!(channels.len(), 90);
+            // calipers' vapour, APE-238, 88 before the aids', APE-264, 95
+            // before the rack's and the assist's torque, APE-275).
+            assert_eq!(channels.len(), 97);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6632,6 +6683,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
             assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
             assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
+            assert_eq!((at("brake_pressure_fl"), at("abs_active"), at("tc_torque_cap"), at("esc_active")), (0.0, 0.0, 0.0, 0.0));
             // The steering's split (APE-275), the last two.
             let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
             telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
