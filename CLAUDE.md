@@ -17,12 +17,19 @@ We track the project in Linear, team **APE**
 (<https://linear.app/apex-sim/team/APE/overview>). Use the Linear tools.
 
 - **Start new work from an issue.** Before starting a task, find its
-  issue in APE. If it has none, create one first, then work from it. Keep
-  its status current: In Progress when you start, Done when it lands.
+  issue in APE. If it has none, create one first (`/file-issue`), then
+  work from it. Keep its status current: In Progress when you start, Done
+  when it lands.
+- **Always begin issue work with `/start APE-N`**, whenever a task
+  changes the repo (code, data, docs, tooling). Do this even when the
+  user only says "work on APE-N" or "do the next issue". Don't set the
+  status, branch or worktree up by hand. Finish with `/land APE-N` when
+  the user asks to land. Only questions, reviews and read-only
+  investigation need no `/start`.
 - **File new work when you find it.** If you spot a bug, a follow-up or
   missing work that is outside the current task, create an APE issue for it
-  rather than fixing it in passing or only mentioning it. Check for an
-  existing issue first so you don't add a duplicate.
+  with `/file-issue` rather than fixing it in passing or only mentioning
+  it. Check for an existing issue first so you don't add a duplicate.
 - Mention the issue ID (for example `APE-12`) in commit messages and PRs.
 - **Record results in Linear, not in markdown files.** When an issue is
   done, put what was built and measured (numbers, before -> after) in a
@@ -35,7 +42,8 @@ We track the project in Linear, team **APE**
   Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
   [branch]` merges the branch, runs `cargo xtask verify`, then posts the
   closing comment, sets the issue Done and appends one Roadmap history
-  line. `/file-issue` files found work in the house style.
+  line. `/file-issue` files found work in the house style. Always use
+  these skills for their jobs instead of doing the steps by hand.
 
 ## Rules
 
