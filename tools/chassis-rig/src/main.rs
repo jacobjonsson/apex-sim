@@ -54,6 +54,16 @@
 //! friction, the distance and the mean deceleration; and the first stop
 //! again with warm brakes. A car with constant-friction brakes says so.
 //!
+//! Driveline (APE-75), after the shunt, launches, shifts and the stall
+//! restart: H-pattern downshifts with the clutch floored, the energy each
+//! dog engagement takes against `gearbox.dog_bounce_energy` and whether it
+//! goes in or bounces out, and a clutchless one blipped to the revs;
+//! cranking with the tank dry (how far the speed swings with the
+//! compressions) and then with fuel (when it catches, when it idles); the
+//! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
+//! the shunt, each wheel's torque and twist after a tip-in, open and with
+//! a limited-slip differential.
+//!
 //! Understeer gradient off and on power: the ramp steer again with the
 //! speed held by a PI throttle, freely and against a pull of 0.25 g at the
 //! CG (a 25 % grade's worth: the driven wheels carry 0.25 g of drive at a
@@ -72,8 +82,9 @@ use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
+use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
-use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY};
+use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY, PerShaft};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -1265,8 +1276,17 @@ fn driveline(def: &CarDefinition) -> Recorder {
         (DriveLayout::Front, _) => format!("front drive, {}", if p.lsd.is_some() { "LSD" } else { "open diff" }),
         _ => (if p.lsd.is_some() { "LSD" } else { "open diff" }).to_string(),
     };
+    let shafts = match (d.stiffness, d.shaft_lengths) {
+        (PerShaft::Both(k), None) => format!("k {k:.0} N m/rad"),
+        _ => {
+            let k = p.shaft_stiffness();
+            let x = if p.layout() == DriveLayout::Front { 0 } else { 2 };
+            format!("k {:.0} / {:.0} N m/rad left / right ({:.0} in series)", k[x], k[x + 1], p.common_stiffness())
+        }
+    };
+    let spiders = if d.spider_inertia > 0.0 { format!(", spider gears {:.4} kg m^2", d.spider_inertia) } else { String::new() };
     println!("
-driveline: k {:.0} N m/rad, efficiency {:.0}%, {diffs}", d.stiffness, d.efficiency * 100.0);
+driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0);
     let driven = layout_name(p.layout());
     let mut rec = Recorder::new(vec![
         Channel::new("time", "s"),
@@ -1292,7 +1312,7 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%, {diffs}", d.stiffness, d.efficien
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);
         let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
         let g = p.overall_ratio(gear);
-        let held = (d.stiffness / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        let held = (p.common_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
         println!(
             "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
             speed * 3.6,
@@ -1386,6 +1406,9 @@ driveline: k {:.0} N m/rad, efficiency {:.0}%, {diffs}", d.stiffness, d.efficien
         100.0 * out.drivetrain.loss_power / engine_power
     );
     shifts_and_restart(def, dt);
+    dog_limits(def, dt);
+    cranking(def, dt);
+    unequal_shafts(def, dt);
     rec
 }
 
@@ -1468,6 +1491,197 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         t += dt;
     }
     println!("  stalled in first ({stalled}), clutch pressed: idling ({:.0} rpm) after {:.2} s", car.drivetrain().rpm(), t);
+}
+
+/// The dog faces' limit (APE-75): H-pattern downshifts with the clutch
+/// floored and no blip, the energy each engagement's impact takes, and
+/// whether it went in or bounced out; then a clutchless one with the revs
+/// matched.
+fn dog_limits(def: &CarDefinition, dt: f64) {
+    let Some(limit) = def.params.gearbox.dog_bounce_energy else {
+        println!("  dogs: no gearbox.dog_bounce_energy, every engagement goes in");
+        return;
+    };
+    let shift = |kmh: f64, from: i32, to: i32| {
+        let mut car = Car::new(def.clone());
+        car.set_speed(kmh / 3.6);
+        car.set_lever(Some(from));
+        let pedal = |car: &mut Car, pedal: f64, steps: usize| {
+            for _ in 0..steps {
+                car.step(&Controls { clutch: Some(pedal), ..Default::default() }, dt);
+            }
+        };
+        pedal(&mut car, 1.0, 50);
+        pedal(&mut car, 0.0, 300);
+        pedal(&mut car, 1.0, 50);
+        let rpm = car.drivetrain().rpm();
+        car.set_lever(Some(to));
+        let d = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt).drivetrain;
+        let went = if d.dog_bounce { "bounces out" } else { "in" };
+        format!("{from}->{to} at {kmh:.0} km/h ({rpm:.0} rpm) {:.0} J {went}", d.dog_energy)
+    };
+    let mut lines = vec![shift(90.0, 3, 2), shift(90.0, 3, 1)];
+    let top = def.params.drivetrain().forward_gears().min(4);
+    for to in (1..top).rev() {
+        lines.push(shift(150.0, top, to));
+    }
+    println!("  dogs (faces take {limit:.0} J), clutch floored, no blip: {}", lines.join("; "));
+
+    // Clutchless: 3 -> 2 at 90 km/h, pedal up, lever through neutral with
+    // a blip to second's revs.
+    let mut car = Car::new(def.clone());
+    car.set_speed(25.0);
+    car.set_lever(Some(3));
+    for _ in 0..300 {
+        car.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt);
+    }
+    car.set_lever(Some(NEUTRAL));
+    let p = def.params.drivetrain();
+    let front = p.layout() == DriveLayout::Front;
+    let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+    let target = p.overall_ratio(2) * car.body_velocity().x / radius * 60.0 / std::f64::consts::TAU;
+    let mut t = 0.0;
+    while car.drivetrain().rpm() < target - 150.0 && t < 1.0 {
+        car.step(&Controls { throttle: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
+        t += dt;
+    }
+    car.set_lever(Some(2));
+    let d = car.step(&Controls { clutch: Some(0.0), ..Default::default() }, dt).drivetrain;
+    println!(
+        "  clutchless 3->2 at 90 km/h, blipped to {:.0} rpm (second wants {target:.0}): gear {}, {:.2} J, {:+.3} N m s",
+        d.rpm, d.gear, d.dog_energy, d.dog_impulse
+    );
+}
+
+/// Cranking (APE-75): the dead engine on the starter, clutch pressed, the
+/// tank dry so it cannot fire: how far the speed swings with the
+/// compressions. Then with fuel: when a cylinder catches, and idle.
+fn cranking(def: &CarDefinition, dt: f64) {
+    let mut car = Car::new(def.clone());
+    car.set_auto_start(false);
+    car.set_lever(Some(NEUTRAL));
+    if car.set_fuel(Some(0.0)).is_err() {
+        println!("  cranking: the car carries no fuel tank to run dry");
+        return;
+    }
+    let pressed = Controls { clutch: Some(1.0), ..Default::default() };
+    for _ in 0..(3.0 / dt) as usize {
+        car.step(&pressed, dt);
+    }
+    car.set_starter(true);
+    let (mut lo, mut hi, mut sum, mut n) = (f64::MAX, f64::MIN, 0.0, 0.0);
+    for i in 0..(2.0 / dt) as usize {
+        let rpm = car.step(&pressed, dt).drivetrain.rpm;
+        if i as f64 * dt >= 1.0 {
+            (lo, hi, sum, n) = (lo.min(rpm), hi.max(rpm), sum + rpm, n + 1.0);
+        }
+    }
+    // Stopped again, then fuel and the starter held until it runs.
+    car.set_starter(false);
+    for _ in 0..(3.0 / dt) as usize {
+        car.step(&pressed, dt);
+    }
+    car.set_fuel(Some(5.0)).expect("the tank takes 5 kg");
+    let idle = def.params.engine.idle_rpm;
+    let (mut t, mut fired, mut idling) = (0.0, None, None);
+    car.set_starter(true);
+    while t < 3.0 && idling.is_none() {
+        let d = car.step(&pressed, dt).drivetrain;
+        t += dt;
+        if fired.is_none() && !d.stalled {
+            fired = Some((t, d.rpm));
+            car.set_starter(false);
+        }
+        if fired.is_some() && d.rpm >= 0.96 * idle {
+            idling = Some(t);
+        }
+    }
+    let fired = fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
+    let idling = idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
+    let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
+    println!("  cranking{pulses}, clutch pressed, no fuel: {lo:.0}-{hi:.0} rpm, mean {:.0}; with fuel it {fired}, {idling}", sum / n);
+}
+
+/// Unequal half-shafts (APE-75), built in code: the driven axles' shafts
+/// 0.40 m left and 0.70 m right (a transverse engine's), the car's total
+/// stiffness. Tip-in in second: the shunt, each wheel's torque at the
+/// first peak and settled, and the shafts' twists; with an open
+/// differential, then a limited-slip one (the car's, or 40 N m + 0.3 /
+/// 0.2). Open, the wheels get equal torques and the long shaft
+/// winds up further; held, the stiff shaft takes more of a sudden change
+/// until its tire has slipped the difference out.
+fn unequal_shafts(def: &CarDefinition, dt: f64) {
+    let mut v = def.clone();
+    let p = &mut v.params;
+    p.driveline.shaft_lengths = Some([0.40, 0.70]);
+    if let Some(c) = &mut p.centre_diff {
+        c.front_shaft_lengths = Some([0.40, 0.70]);
+    }
+    let x = if p.layout() == DriveLayout::Front { FL } else { RL };
+    let d = v.params.drivetrain();
+    let k = d.shaft_stiffness();
+    let speed = {
+        let mut car = Car::new(v.clone());
+        car.set_speed(17.0);
+        if car.drivetrain().gear() == 2 {
+            17.0
+        } else {
+            let front = d.layout() == DriveLayout::Front;
+            let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+            4000.0 * std::f64::consts::TAU / 60.0 / d.overall_ratio(2) * radius
+        }
+    };
+    let run = |def: &CarDefinition| {
+        let mut car = Car::new(def.clone());
+        car.set_speed(speed);
+        car.set_lever(Some(2));
+        let mut shaft = Vec::new();
+        let mut t = 0.0;
+        let mut out = CarOutput::default();
+        // Wheel torques at the shaft torque's first peak after the step.
+        let mut first: Option<[f64; 2]> = None;
+        let mut prev = (f64::MIN, [0.0; 2]);
+        while t < 4.0 {
+            let throttle = if t < 3.0 { hold_speed(&car, speed).0.min(0.3) } else { 1.0 };
+            out = car.step(&Controls { throttle, clutch: Some(0.0), ..Default::default() }, dt);
+            let w = out.drivetrain.wheel_torques;
+            if t >= 3.0 - 0.1 {
+                shaft.push(out.drivetrain.shaft_torque);
+            }
+            if t >= 3.0 && first.is_none() {
+                if out.drivetrain.shaft_torque < prev.0 {
+                    first = Some(prev.1);
+                }
+                prev = (out.drivetrain.shaft_torque, [w[x], w[x + 1]]);
+            }
+            t += dt;
+        }
+        let (f, ..) = ringing(&shaft[(0.1 / dt) as usize..], dt);
+        let w = out.drivetrain.wheel_torques;
+        let tw = car.drivetrain().twists();
+        let [pl, pr] = first.unwrap_or_default();
+        format!(
+            "shunt {f:.1} Hz; wheel torques {pl:.0} / {pr:.0} N m at its first peak, {:.0} / {:.0} settled, twists {:.2} / {:.2} deg",
+            w[x],
+            w[x + 1],
+            tw[x].to_degrees(),
+            tw[x + 1].to_degrees()
+        )
+    };
+    let mut open = v.clone();
+    open.params.lsd = None;
+    let mut held = v;
+    let lsd = if held.params.lsd.is_some() { "the car's LSD" } else { "an LSD (40 N m + 0.3 / 0.2)" };
+    held.params.lsd.get_or_insert(LsdParams { preload: 40.0, power_ramp: 0.3, coast_ramp: 0.2 });
+    println!(
+        "  unequal half-shafts 0.40 / 0.70 m (built in code; k {:.0} / {:.0} N m/rad, {:.0} in series), tip-in in 2 at {:.0} km/h:\n    open: {}\n    {lsd}: {}",
+        k[x],
+        k[x + 1],
+        d.common_stiffness(),
+        speed * 3.6,
+        run(&open),
+        run(&held),
+    );
 }
 
 /// The aero map (APE-187): downforce and balance against heave and pitch

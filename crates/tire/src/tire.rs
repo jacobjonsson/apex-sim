@@ -3,6 +3,7 @@
 
 use crate::brush::Brush;
 use crate::mf::{MagicFormula, ParamError};
+use crate::targets::Targets;
 use crate::thermal::Thermal;
 use serde::Deserialize;
 
@@ -29,6 +30,37 @@ pub struct Structure {
     /// track?). Optional: 0 treats the tire as a point at the patch centre.
     #[serde(default)]
     pub tread_width: f64,
+}
+
+impl Structure {
+    pub fn validate(&self) -> Result<(), String> {
+        let checks = [
+            (self.vertical_stiffness > 0.0, "structure.vertical_stiffness must be > 0"),
+            (self.longitudinal_carcass_stiffness > 0.0, "structure.longitudinal_carcass_stiffness must be > 0"),
+            (self.lateral_carcass_stiffness > 0.0, "structure.lateral_carcass_stiffness must be > 0"),
+            (self.rolling_resistance >= 0.0, "structure.rolling_resistance must be >= 0"),
+            (self.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
+            (self.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
+            (self.patch_radius > 0.0, "structure.patch_radius must be > 0"),
+            (self.tread_width >= 0.0, "structure.tread_width must be >= 0"),
+        ];
+        match checks.iter().find(|(ok, _)| !ok) {
+            Some((_, msg)) => Err((*msg).to_owned()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Axle height above the road [m] of a tire of unloaded radius `r0` on a
+/// radial spring `vertical_stiffness` under load `fz`.
+pub fn loaded_radius(r0: f64, vertical_stiffness: f64, fz: f64) -> f64 {
+    (r0 - fz.max(0.0) / vertical_stiffness).max(0.5 * r0)
+}
+
+/// Half the contact-patch length [m] of that tire: a circle pressed flat by
+/// its radial deflection, a = sqrt(R0 * deflection).
+pub fn flat_half_length(r0: f64, vertical_stiffness: f64, fz: f64) -> f64 {
+    (r0 * (r0 - loaded_radius(r0, vertical_stiffness, fz))).max(0.0).sqrt()
 }
 
 /// How the tire envelops short road features, the optional `[enveloping]`
@@ -78,6 +110,9 @@ pub struct Tire {
     /// Brush model parameters (`[brush]`, optional): tires without it run
     /// on the Magic Formula only.
     pub brush: Option<Brush>,
+    /// What the tire is meant to do (`[targets]`, optional; `targets`
+    /// module): checked and fitted by the tire rig, not used in driving.
+    pub targets: Option<Targets>,
 }
 
 /// Floor for relaxation lengths, so zero load never divides by zero.
@@ -108,24 +143,17 @@ impl Tire {
             }
             None => None,
         };
+        let targets = table.remove("targets").map(Targets::from_value).transpose()?;
         let mf: MagicFormula = toml::Value::Table(table).try_into().map_err(ParamError::Parse)?;
         mf.validate()?;
-        let tire = Self { mf, structure, enveloping, thermal, brush };
+        let tire = Self { mf, structure, enveloping, thermal, brush, targets };
         tire.validate()?;
         Ok(tire)
     }
 
     fn validate(&self) -> Result<(), ParamError> {
-        let s = &self.structure;
+        self.structure.validate().map_err(ParamError::Invalid)?;
         let checks = [
-            (s.vertical_stiffness > 0.0, "structure.vertical_stiffness must be > 0"),
-            (s.longitudinal_carcass_stiffness > 0.0, "structure.longitudinal_carcass_stiffness must be > 0"),
-            (s.lateral_carcass_stiffness > 0.0, "structure.lateral_carcass_stiffness must be > 0"),
-            (s.rolling_resistance >= 0.0, "structure.rolling_resistance must be >= 0"),
-            (s.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
-            (s.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
-            (s.patch_radius > 0.0, "structure.patch_radius must be > 0"),
-            (s.tread_width >= 0.0, "structure.tread_width must be >= 0"),
             (self.enveloping.length > 0.0, "enveloping.length must be > 0"),
             (self.enveloping.height > 0.0, "enveloping.height must be > 0"),
             (self.enveloping.order >= 1.0, "enveloping.order must be >= 1"),
@@ -143,8 +171,7 @@ impl Tire {
 
     /// Axle height above the road [m]: unloaded radius minus deflection.
     pub fn loaded_radius(&self, fz: f64) -> f64 {
-        let r0 = self.mf.unloaded_radius;
-        (r0 - fz.max(0.0) / self.structure.vertical_stiffness).max(0.5 * r0)
+        loaded_radius(self.mf.unloaded_radius, self.structure.vertical_stiffness, fz)
     }
 
     /// Effective rolling radius [m]: v = omega * r_e when free rolling. For a
@@ -164,8 +191,7 @@ impl Tire {
     /// Half the contact-patch length [m], from the geometry of a circle
     /// pressed flat by the radial deflection: a = sqrt(R0 * deflection).
     pub fn contact_half_length(&self, fz: f64) -> f64 {
-        let r0 = self.mf.unloaded_radius;
-        (r0 * (r0 - self.loaded_radius(fz))).max(0.0).sqrt()
+        flat_half_length(self.mf.unloaded_radius, self.structure.vertical_stiffness, fz)
     }
 
     /// Brush contact-patch half-length [m]: a = c sqrt(R0 delta) with the

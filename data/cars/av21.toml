@@ -200,10 +200,22 @@ torque_curve = [
 ]
 friction = [12.0, 0.006] # N m: 12 + 0.006 * rpm [est]
 
-[engine.starter] # [est]
-torque = 80.0
-free_rpm = 500.0
+# Starter [est]: a gear-reduction racing starter, 180 N m at the crank
+# stalled (it must beat the compression's ~120 N m peak to turn the engine
+# over from rest), 0 at 400 rpm with the battery's sag.
+[engine.starter]
+torque = 180.0
+free_rpm = 400.0
 fire_rpm = 150.0
+
+# Compression while not firing (APE-75) [est]: a Honda K20C-type 1996 cc
+# (86 x 85.9 mm) inline four at the road engine's 9.8:1; no figures for the
+# race build. -122..+85 N m of gas torque on the crank.
+[engine.compression]
+cylinders = 4
+displacement = 1.996e-3 # m^3
+ratio = 9.8
+loss = 0.3
 
 [clutch] # [est]
 max_torque = 1100.0
@@ -219,6 +231,11 @@ shift_time = 0.03   # s [est]
 engage_time = 0.05  # s [est]
 input_inertia = 0.008      # kg m^2 [est]
 input_drag = [0.3, 0.0015] # [est]
+# Most a dog engagement may lose before the dogs bounce out, with an
+# H-pattern shifter [est]: about twice the hardest of the car's own shifts
+# (~180 J: a full-throttle 1 -> 2 near the limiter, the input shaft
+# 3800 rpm off). Its sequential shifts never bounce (an aided mode).
+dog_bounce_energy = 400.0 # J
 
 [driveline] # [est]
 inertia = 0.10
@@ -226,6 +243,7 @@ stiffness = 30000.0
 damping = 40.0
 efficiency = 0.95
 drag = [1.5, 0.015]
+spider_inertia = 0.004 # kg m^2: side gears with the LSD's plates, spiders, inner joints
 
 # AWSIM: "LSD/Spool". A stiff clutch-pack LSD here [est].
 [lsd]

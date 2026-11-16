@@ -177,11 +177,14 @@ mod tests {
         assert!(events[0].s < 1.0, "invalid from the line: {:?}", events[0]);
         assert_eq!(lap.excursions, 1);
 
-        // A robot lap on the left kerbs.
+        // A robot lap on the left kerbs. Gently: the left wheels run on the
+        // grass, and powering out of the right-handers on it at 0.5 g ran
+        // the car 0.27 m wider once the tires' combined grip stopped
+        // exceeding the friction ellipse (APE-204).
         let mut car = new_car(0.0);
         let mut pilot = Autopilot::new();
         pilot.offset = 4.6;
-        pilot.corner_accel = 0.5 * apex_vehicle::GRAVITY;
+        pilot.corner_accel = 0.4 * apex_vehicle::GRAVITY;
         let mut timer = LapTimer::new();
         let mut out = CarOutput::default();
         let (mut t, mut outermost, mut closest) = (0.0, f64::NEG_INFINITY, f64::NEG_INFINITY);
