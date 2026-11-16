@@ -37,7 +37,9 @@
 //! - **Make room**: a car sitting within [`PRESSURE_GAP`] behind it for
 //!   [`PRESSURE_TIME`] is at least as fast, so on the next straight (at
 //!   least [`ROOM_STRAIGHT`] before a braking zone) it moves a car's width
-//!   and [`ROOM`] off its line, to the side with the room, and lifts to
+//!   and [`ROOM`] off its line, to a side with that room all along the
+//!   next [`ROOM_AHEAD`] (not where its line is about to sweep across the
+//!   track out of a corner, APE-163), and lifts to
 //!   [`ROOM_LIFT`] of its speed. The car behind, out of its path now,
 //!   drives its own line past (the slipstream, [`drag_share`], helps). It
 //!   keeps the room (into the bend if need be, beside its line, lifting)
@@ -305,6 +307,8 @@ const PRESSURE_TIME: f64 = 10.0;
 /// has driven this far [m] (the start's pack).
 const ROOM: f64 = 0.6;
 const ROOM_STRAIGHT: f64 = 200.0;
+/// Making room: the side it moves to keeps that room this far ahead [m].
+const ROOM_AHEAD: f64 = 150.0;
 const ROOM_LIFT: f64 = 0.8;
 const ROOM_CLEAR: f64 = CAR_LENGTH + 4.0;
 const ROOM_TIME: f64 = 8.0;
@@ -814,10 +818,21 @@ impl Autopilot {
             && wanted.is_none()
         {
             // To the side with the room, a car's width and some off its
-            // line, within the track.
+            // line, within the track all the way along the next
+            // `ROOM_AHEAD` (APE-163): out of a corner the line sweeps
+            // across the track, and room taken on the side it sweeps to
+            // closes up (the car runs wide off the edge, or is squeezed
+            // back onto the faster car's line). No such side: not yet.
             let off = CAR_WIDTH + ROOM;
-            let shift = if here + off <= half { off } else { -off };
-            if (here + shift).abs() <= half + 1e-9 {
+            let fits = |shift: f64| {
+                (0..=(ROOM_AHEAD / 5.0) as usize).all(|k| {
+                    let s = loc.s + 5.0 * k as f64;
+                    let i = ((s / ds).round() as usize) % n;
+                    (line_at(s) + shift).abs() <= stations[i].half_width - plan.inset + 1e-9
+                })
+            };
+            let first = if here + off <= half { off } else { -off };
+            if let Some(shift) = [first, -first].into_iter().find(|&shift| fits(shift)) {
                 self.room = Some(Room { car: j, shift, since: self.clock });
                 self.made_room += 1;
                 self.defence = None;
