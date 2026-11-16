@@ -2636,13 +2636,33 @@ mod tests {
         assert!(helmet[0] > 150 && i32::from(helmet[2]) < i32::from(helmet[0]) - 70, "helmet {helmet:?}");
     }
 
-    // ------------------------------------------- a car drawn from a model
+    // ------------------------------------------- cars drawn from a model
 
-    /// The AV-21, drawn from its Blender model (APE-192).
-    fn av21() -> (CarDefinition, CarModel, VisualModel) {
-        let d = CarDefinition::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"), "cars/av21.toml").unwrap();
+    /// A car the sim draws from its Blender model (APE-192, APE-267), and
+    /// where its driver should be.
+    struct ModelCar {
+        file: &'static str,
+        /// The eye's height above the ground [m] and how far left of the
+        /// centreline (0: a single-seater; left-hand drive: positive).
+        eye_z: std::ops::Range<f64>,
+        eye_y: std::ops::Range<f64>,
+        /// Which way the column runs from the rim, forwards: up (a
+        /// single-seater's, towards the nose) or down (a road car's, into
+        /// the footwell).
+        column_up: bool,
+        /// A closed car: glass windows, its body over the wheels.
+        closed: bool,
+    }
+
+    const MODEL_CARS: [ModelCar; 2] = [
+        ModelCar { file: "cars/av21.toml", eye_z: 0.7..1.0, eye_y: -0.01..0.01, column_up: true, closed: false },
+        ModelCar { file: "cars/golf_gti_mk7.toml", eye_z: 1.05..1.25, eye_y: 0.30..0.45, column_up: false, closed: true },
+    ];
+
+    fn model_car(file: &str) -> (CarDefinition, CarModel, VisualModel) {
+        let d = CarDefinition::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"), file).unwrap();
         let m = CarModel::new(&d);
-        let v = VisualModel::load(m.visual.as_deref().expect("the AV-21 names its model")).unwrap();
+        let v = VisualModel::load(m.visual.as_deref().unwrap_or_else(|| panic!("{file} names its model"))).unwrap();
         (d, m, v)
     }
 
@@ -2662,103 +2682,160 @@ mod tests {
     /// is a fraction of the one before, the normals face the way the
     /// triangles wind, and the images are the car's size.
     #[test]
-    fn the_av21_model_has_every_part_within_its_budget() {
-        let (_, _, v) = av21();
-        assert!(v.warnings.is_empty(), "{:?}", v.warnings);
-        let (body, wheels) = (v.body.as_ref().unwrap(), v.wheels.as_ref().unwrap());
-        assert!(v.steering_wheel.is_some() && v.mirrors.is_some() && v.eye.is_some());
-        let [full, mid, far] = v.triangles();
-        eprintln!("AV-21 model triangles: full {full}, mid {mid}, far {far}");
-        assert!(full < 100_000, "full {full}");
-        assert!(4 * mid < full && 4 * far < mid, "{full} / {mid} / {far}");
-        for (name, pieces) in [("body", &body[0]), ("body mid", &body[1]), ("body far", &body[2]), ("front wheel", &wheels[0][0]), ("rear wheel", &wheels[0][1])] {
-            let m = pieces_mesh(pieces);
-            assert!(m.triangle_count() > 0, "{name}: empty");
-            assert!(m.max_normal_length_error() < 1e-3, "{name}: normals not unit");
-            // Smoothed normals lean off their faces at creases, but never
-            // past square to them, but on slivers the reduction leaves
-            // (whose own normals are noise): a few mm^2 in all.
-            let v3 = |i: u32| {
-                let q = m.vertices[i as usize].position;
-                Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
-            };
-            let mut against = 0.0;
-            for t in m.indices.as_chunks::<3>().0 {
-                let c = (v3(t[1]) - v3(t[0])).cross(v3(t[2]) - v3(t[0]));
-                let Some(n) = c.try_normalize() else { continue };
-                if t.iter().any(|&i| vec3_of(m.vertices[i as usize].normal).dot(n) < -0.1) {
-                    against += 0.5 * c.length();
+    fn each_model_has_every_part_within_its_budget() {
+        for car in &MODEL_CARS {
+            let (_, _, v) = model_car(car.file);
+            let file = car.file;
+            assert!(v.warnings.is_empty(), "{file}: {:?}", v.warnings);
+            let (body, wheels) = (v.body.as_ref().unwrap(), v.wheels.as_ref().unwrap());
+            assert!(v.steering_wheel.is_some() && v.mirrors.is_some() && v.eye.is_some(), "{file}");
+            let [full, mid, far] = v.triangles();
+            eprintln!("{file} model triangles: full {full}, mid {mid}, far {far}");
+            assert!(full < 100_000, "{file}: full {full}");
+            assert!(4 * mid < full && 4 * far < mid, "{file}: {full} / {mid} / {far}");
+            for (name, pieces) in [("body", &body[0]), ("body mid", &body[1]), ("body far", &body[2]), ("front wheel", &wheels[0][0]), ("rear wheel", &wheels[0][1])] {
+                let m = pieces_mesh(pieces);
+                assert!(m.triangle_count() > 0, "{file} {name}: empty");
+                assert!(m.max_normal_length_error() < 1e-3, "{file} {name}: normals not unit");
+                // Smoothed normals lean off their faces at creases, but never
+                // past square to them, but on slivers the reduction leaves
+                // (whose own normals are noise): a few mm^2 in all.
+                let v3 = |i: u32| vec3_of(m.vertices[i as usize].position);
+                let mut against = 0.0;
+                for t in m.indices.as_chunks::<3>().0 {
+                    let c = (v3(t[1]) - v3(t[0])).cross(v3(t[2]) - v3(t[0]));
+                    let Some(n) = c.try_normalize() else { continue };
+                    if t.iter().any(|&i| vec3_of(m.vertices[i as usize].normal).dot(n) < -0.1) {
+                        against += 0.5 * c.length();
+                    }
                 }
+                assert!(against < 1e-4, "{file} {name}: {against} m^2 with a normal against its triangle's winding");
             }
-            assert!(against < 1e-4, "{name}: {against} m^2 with a normal against its triangle's winding");
+            assert_eq!(v.textures.size, SKIN_SIZE);
+            assert!(v.textures.check().is_ok(), "{file}");
+            assert!(!v.textures.color.is_empty() && !v.textures.orm.is_empty() && !v.textures.normal.is_empty(), "{file}");
         }
-        assert_eq!(v.textures.size, SKIN_SIZE);
-        assert!(v.textures.check().is_ok());
-        assert!(!v.textures.color.is_empty() && !v.textures.orm.is_empty() && !v.textures.normal.is_empty());
     }
 
     /// The wheels are the car file's tires on their rims, and the body is
     /// clear of them at full lock either way, in bump and droop.
     #[test]
-    fn the_av21_model_fits_its_wheels() {
-        let (d, m, v) = av21();
-        let wheels = v.wheels.as_ref().unwrap();
-        for axle in 0..2 {
-            let w = pieces_mesh(&wheels[0][axle]);
-            let (lo, hi) = w.bounds();
-            let radius = w.vertices.iter().map(|p| f64::from(p.position[0]).hypot(f64::from(p.position[2]))).fold(0.0, f64::max);
-            let tire = &m.tires[axle];
-            assert!((radius - tire.outer_radius).abs() < 0.01, "axle {axle}: radius {radius} vs the tire's {}", tire.outer_radius);
-            assert!(hi.y - lo.y > 0.8 * tire.width && hi.y - lo.y < 1.3 * tire.width, "axle {axle}: {} wide vs {}", hi.y - lo.y, tire.width);
-        }
-        let lock = d.params.steering.max_wheel_angle_deg.to_radians();
-        let body = pieces_mesh(&v.body.as_ref().unwrap()[0]);
-        let mut hits = Vec::new();
-        for p in &body.vertices {
-            let q = Vec3::new(f64::from(p.position[0]), f64::from(p.position[1]), f64::from(p.position[2]));
-            for i in 0..4 {
-                let a = i / 2;
-                let steers: &[f64] = if a == 0 { &[0.0, lock, -lock] } else { &[0.0] };
-                for &steer in steers {
-                    for travel in [-0.03, 0.0, 0.03] {
-                        // The rubber: the tread and the sidewalls' outer
-                        // half, across the tire (the suspension reaches into
-                        // the rim).
-                        let local = m.wheel_pose(i, &wheel(travel, 0.0, steer, 0.0)).inverse_transform_point(q);
-                        let r = local.x.hypot(local.z);
-                        if r > m.tires[a].outer_radius - 0.06 && r < m.tires[a].outer_radius + 0.005 && local.y.abs() < 0.5 * m.tires[a].width {
-                            hits.push((q, i, steer, travel));
+    fn each_model_fits_its_wheels() {
+        for car in &MODEL_CARS {
+            let (d, m, v) = model_car(car.file);
+            let file = car.file;
+            let wheels = v.wheels.as_ref().unwrap();
+            for axle in 0..2 {
+                let w = pieces_mesh(&wheels[0][axle]);
+                let (lo, hi) = w.bounds();
+                let radius = w.vertices.iter().map(|p| f64::from(p.position[0]).hypot(f64::from(p.position[2]))).fold(0.0, f64::max);
+                let tire = &m.tires[axle];
+                assert!((radius - tire.outer_radius).abs() < 0.01, "{file} axle {axle}: radius {radius} vs the tire's {}", tire.outer_radius);
+                assert!(hi.y - lo.y > 0.8 * tire.width && hi.y - lo.y < 1.3 * tire.width, "{file} axle {axle}: {} wide vs {}", hi.y - lo.y, tire.width);
+            }
+            let lock = d.params.steering.max_wheel_angle_deg.to_radians();
+            let body = pieces_mesh(&v.body.as_ref().unwrap()[0]);
+            let mut hits = Vec::new();
+            for p in &body.vertices {
+                let q = vec3_of(p.position);
+                for i in 0..4 {
+                    let a = i / 2;
+                    let steers: &[f64] = if a == 0 { &[0.0, lock, -lock] } else { &[0.0] };
+                    for &steer in steers {
+                        for travel in [-0.03, 0.0, 0.03] {
+                            // The rubber: the tread and the sidewalls' outer
+                            // half, across the tire (the suspension reaches
+                            // into the rim).
+                            let local = m.wheel_pose(i, &wheel(travel, 0.0, steer, 0.0)).inverse_transform_point(q);
+                            let r = local.x.hypot(local.z);
+                            if r > m.tires[a].outer_radius - 0.06 && r < m.tires[a].outer_radius + 0.005 && local.y.abs() < 0.5 * m.tires[a].width {
+                                hits.push((q, i, steer, travel));
+                            }
                         }
                     }
                 }
             }
+            assert!(hits.is_empty(), "{file}: {} body vertices in a tire, first {:?}", hits.len(), hits.first());
         }
-        assert!(hits.is_empty(), "{} body vertices in a tire, first {:?}", hits.len(), hits.first());
+    }
+
+    /// A closed car's body covers its wheels: as wide as the tires' outer
+    /// faces, longer than the wheelbase and the tires, over each tire's top.
+    #[test]
+    fn a_closed_model_covers_its_wheels() {
+        for car in MODEL_CARS.iter().filter(|c| c.closed) {
+            let (_, m, v) = model_car(car.file);
+            let file = car.file;
+            let body = pieces_mesh(&v.body.as_ref().unwrap()[0]);
+            let (lo, hi) = body.bounds();
+            for a in 0..2 {
+                let outer = 0.5 * (m.track[a] + m.tires[a].width);
+                assert!(hi.y > outer && -lo.y > outer, "{file}: body {:.3} .. {:.3} across, tires to {outer:.3}", lo.y, hi.y);
+                // Straight up from the tire's top: the body (the wheel well's
+                // roof) within 15 cm.
+                for side in [1.0, -1.0] {
+                    let top = Vec3::new(m.axle_x[a], side * 0.5 * m.track[a], m.radius[a] + m.tires[a].outer_radius);
+                    let hit = body.indices.as_chunks::<3>().0.iter().filter_map(|t| {
+                        let [p, q, r] = t.map(|i| vec3_of(body.vertices[i as usize].position));
+                        ray_up(top, p, q, r)
+                    });
+                    let over = hit.fold(f64::INFINITY, f64::min);
+                    assert!(over < 0.15, "{file}: nothing over the tire at axle {a}, side {side} ({over} m)");
+                }
+            }
+            assert!(hi.x > m.axle_x[0] + m.tires[0].outer_radius + 0.3 && lo.x < m.axle_x[1] - m.tires[1].outer_radius - 0.3, "{file}: {:.2} .. {:.2} long", lo.x, hi.x);
+        }
+    }
+
+    /// How far straight up from `o` the ray meets the triangle `p q r`
+    /// (Moller-Trumbore), if it does.
+    fn ray_up(o: Vec3, p: Vec3, q: Vec3, r: Vec3) -> Option<f64> {
+        let (e1, e2) = (q - p, r - p);
+        let h = Vec3::Z.cross(e2);
+        let det = e1.dot(h);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let s = o - p;
+        let u = s.dot(h) / det;
+        let k = s.cross(e1);
+        let v = Vec3::Z.dot(k) / det;
+        let t = e2.dot(k) / det;
+        (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0).then_some(t)
     }
 
     /// The model's materials mean what the sim needs: the paint is
     /// lacquered, the rain light is dark until lit, the mirrors are glass,
-    /// and every textured material names layers that are there.
+    /// a closed car's windows are see-through glass, and every textured
+    /// material names layers that are there.
     #[test]
-    fn the_av21_model_materials_suit_the_parts() {
-        let (_, _, v) = av21();
-        let body = &v.body.as_ref().unwrap()[0];
-        let plain: Vec<Material> = body.iter().filter_map(|p| if let Shading::Plain(m) = p.shading { Some(m) } else { None }).collect();
-        assert!(plain.iter().any(|m| m.clearcoat > 0.5 && m.detail == apex_render::Detail::Textured), "no lacquered paint");
-        assert!(plain.iter().any(|m| m.clearcoat == 0.0 && m.detail == apex_render::Detail::Textured), "no bare parts");
-        let lamp = body.iter().find_map(|p| if let Shading::RainLight { unlit, lit } = p.shading { Some((unlit, lit)) } else { None });
-        let (unlit, lit) = lamp.expect("a rain light");
-        assert!(unlit.emissive == [0.0; 3] && lit.emissive[0] > 1.0 && lit.emissive[0] > 10.0 * lit.emissive[1], "rain light {lit:?}");
-        assert!(v.mirror_glass.iter().all(|p| p.shading == Shading::Mirror) && !v.mirror_glass.is_empty());
-        for p in v.body.iter().flatten().flatten().chain(v.wheels.iter().flatten().flatten().flatten()) {
-            let mats = match p.shading {
-                Shading::Plain(m) => vec![m],
-                Shading::RainLight { unlit, lit } => vec![unlit, lit],
-                Shading::Mirror => vec![],
-            };
-            for m in mats.iter().filter(|m| m.detail == apex_render::Detail::Textured) {
-                let [c, o, n] = m.detail_params;
-                assert!(c < v.textures.color.len() as f32 && o < v.textures.orm.len() as f32 && n < v.textures.normal.len() as f32, "{m:?}");
+    fn each_model_materials_suit_the_parts() {
+        for car in &MODEL_CARS {
+            let (_, _, v) = model_car(car.file);
+            let file = car.file;
+            for (level, body) in v.body.as_ref().unwrap().iter().enumerate() {
+                let plain: Vec<Material> = body.iter().filter_map(|p| if let Shading::Plain(m) = p.shading { Some(m) } else { None }).collect();
+                assert!(plain.iter().any(|m| m.clearcoat > 0.5 && m.detail == apex_render::Detail::Textured), "{file}: no lacquered paint");
+                assert!(plain.iter().any(|m| m.clearcoat == 0.0 && m.detail == apex_render::Detail::Textured), "{file}: no bare parts");
+                if car.closed {
+                    assert!(plain.iter().any(|m| m.detail == apex_render::Detail::Glass), "{file} level {level}: no window glass");
+                }
+                // The rain light shows at every distance.
+                let lamp = body.iter().find_map(|p| if let Shading::RainLight { unlit, lit } = p.shading { Some((unlit, lit)) } else { None });
+                let (unlit, lit) = lamp.unwrap_or_else(|| panic!("{file} level {level}: no rain light"));
+                assert!(unlit.emissive == [0.0; 3] && lit.emissive[0] > 1.0 && lit.emissive[0] > 10.0 * lit.emissive[1], "{file}: rain light {lit:?}");
+            }
+            assert!(v.mirror_glass.iter().all(|p| p.shading == Shading::Mirror) && !v.mirror_glass.is_empty(), "{file}");
+            for p in v.body.iter().flatten().flatten().chain(v.wheels.iter().flatten().flatten().flatten()) {
+                let mats = match p.shading {
+                    Shading::Plain(m) => vec![m],
+                    Shading::RainLight { unlit, lit } => vec![unlit, lit],
+                    Shading::Mirror => vec![],
+                };
+                for m in mats.iter().filter(|m| m.detail == apex_render::Detail::Textured) {
+                    let [c, o, n] = m.detail_params;
+                    assert!(c < v.textures.color.len() as f32 && o < v.textures.orm.len() as f32 && n < v.textures.normal.len() as f32, "{file}: {m:?}");
+                }
             }
         }
     }
@@ -2766,35 +2843,37 @@ mod tests {
     /// The mirrors face the eye and look back past the car's flanks, the
     /// eye is in the cockpit, and the steering wheel is in front of it.
     #[test]
-    fn the_av21_model_driver_sees_out() {
-        let (_, m, v) = av21();
-        let eye = v.eye.unwrap();
-        assert!(eye.x > m.axle_x[1] && eye.x < m.axle_x[0] && eye.y.abs() < 0.01 && eye.z > 0.7 && eye.z < 1.0, "eye {eye:?}");
-        let (pivot, _) = v.steering_wheel.as_ref().unwrap();
-        let ahead = pivot.translation - eye;
-        assert!(ahead.x > 0.25 && ahead.x < 0.6 && ahead.y.abs() < 0.01, "steering wheel {ahead:?} from the eye");
-        // The column points forward and up.
-        let column = pivot.rotation.rotate(Vec3::X);
-        assert!(column.x > 0.8 && column.z > 0.1, "column {column:?}");
-        for (k, face) in v.mirrors.unwrap().iter().enumerate() {
-            let side = if k == 0 { 1.0 } else { -1.0 };
-            assert!(face.centre.y * side > 0.3, "mirror {k} at {:?}", face.centre);
-            let n = face.normal();
-            assert!(n.dot((eye - face.centre).try_normalize().unwrap()) > 0.5, "mirror {k} faces away from the eye");
-            // What the eye sees in it: back along the car, a little out.
-            let to_glass = (face.centre - eye).try_normalize().unwrap();
-            let seen = to_glass - n * (2.0 * to_glass.dot(n));
-            assert!(seen.x < -0.9 && seen.y * side > 0.0, "mirror {k} shows {seen:?}");
-            assert!(face.half.0 > 0.05 && face.half.1 > 0.02, "mirror {k} {:?}", face.half);
+    fn each_model_driver_sees_out() {
+        for car in &MODEL_CARS {
+            let (_, m, v) = model_car(car.file);
+            let file = car.file;
+            let eye = v.eye.unwrap();
+            assert!(eye.x > m.axle_x[1] && eye.x < m.axle_x[0] && car.eye_y.contains(&eye.y) && car.eye_z.contains(&eye.z), "{file}: eye {eye:?}");
+            let (pivot, _) = v.steering_wheel.as_ref().unwrap();
+            let ahead = pivot.translation - eye;
+            assert!(ahead.x > 0.25 && ahead.x < 0.6 && ahead.y.abs() < 0.01 && ahead.z < 0.0, "{file}: steering wheel {ahead:?} from the eye");
+            let column = pivot.rotation.rotate(Vec3::X);
+            let rises = if car.column_up { column.z > 0.1 } else { column.z < -0.1 };
+            assert!(column.x > 0.8 && rises, "{file}: column {column:?}");
+            for (k, face) in v.mirrors.unwrap().iter().enumerate() {
+                let side = if k == 0 { 1.0 } else { -1.0 };
+                assert!(face.centre.y * side > 0.3, "{file}: mirror {k} at {:?}", face.centre);
+                let n = face.normal();
+                assert!(n.dot((eye - face.centre).try_normalize().unwrap()) > 0.5, "{file}: mirror {k} faces away from the eye");
+                // What the eye sees in it: back along the car, a little out.
+                let to_glass = (face.centre - eye).try_normalize().unwrap();
+                let seen = to_glass - n * (2.0 * to_glass.dot(n));
+                assert!(seen.x < -0.9 && seen.y * side > 0.0, "{file}: mirror {k} shows {seen:?}");
+                assert!(face.half.0 > 0.05 && face.half.1 > 0.02, "{file}: mirror {k} {:?}", face.half);
+            }
         }
     }
 
-    /// GPU: the AV-21 drawn from its model, mostly white, its coarser
-    /// levels covering the same pixels in the same colours as the full
-    /// one. Needs a Direct3D 12 device and a desktop; without them it
-    /// passes.
+    /// GPU: each car drawn from its model, its coarser levels covering the
+    /// same pixels in the same colours as the full one. Needs a Direct3D 12
+    /// device and a desktop; without them it passes.
     #[test]
-    fn the_av21_model_renders_on_the_gpu() {
+    fn each_model_renders_on_the_gpu() {
         use apex_platform::window::Window;
         use apex_render::{Camera, Overlay, RenderOptions, Scene};
         let (w, h) = (320u32, 200u32);
@@ -2808,54 +2887,57 @@ mod tests {
             Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
         };
         window.pump();
-        let (_, model, _) = av21();
-        let first = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
-        let ids = first.mesh_ids();
-        assert_eq!(renderer.resources().meshes, ids.len(), "mesh_ids lists every mesh the car uploaded");
-        renderer.remove_meshes(&ids).unwrap();
-        let car = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
-        assert!(!car.draws_cockpit());
-        let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, model.cg_height - 0.05), ..Default::default() };
-        snap.wheels[0].steer = 0.2;
-        snap.wheels[1].steer = 0.18;
-        let overlay = Overlay::new();
-        let mut shoot = |meshes: &[MeshInstance], distance: f64| {
-            let (yaw, up) = (0.6f64, 0.26f64);
-            let dir = Vec3::new(yaw.cos() * up.cos(), yaw.sin() * up.cos(), up.sin());
-            let orientation = Quat::from_axis_angle(Vec3::Z, yaw + PI) * Quat::from_axis_angle(Vec3::Y, up);
-            let camera = Camera { position: snap.position + dir * distance, orientation, vertical_fov: 2.0 * (2.9 / distance).atan() };
-            let scene = Scene { camera, boxes: &[], meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: Some(snap.position), effects: Default::default() };
-            renderer.request_screenshot();
-            renderer.render(&scene).unwrap();
-            renderer.take_screenshot().unwrap().expect("no screenshot")
-        };
-        for (lod, distance) in [(Lod::Mid, 25.0), (Lod::Far, 80.0)] {
-            let (mut full, mut coarse) = (Vec::new(), Vec::new());
-            car.instances_at(&snap, 1.0 / 240.0, Lod::Full, false, &mut full);
-            car.instances_at(&snap, 1.0 / 240.0, lod, false, &mut coarse);
-            let empty = shoot(&[], distance);
-            let (a, b) = (shoot(&full, distance), shoot(&coarse, distance));
-            let covered = |shot: &apex_render::Screenshot| -> (usize, [f64; 3]) {
-                let mut n = 0;
-                let mut sum = [0.0; 3];
-                for i in (0..shot.rgba.len()).step_by(4) {
-                    if (0..3).any(|k| shot.rgba[i + k].abs_diff(empty.rgba[i + k]) > 12) {
-                        n += 1;
-                        for (k, total) in sum.iter_mut().enumerate() {
-                            *total += f64::from(shot.rgba[i + k]);
+        for car_file in MODEL_CARS.map(|c| c.file) {
+            let (_, model, _) = model_car(car_file);
+            let first = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
+            let ids = first.mesh_ids();
+            assert_eq!(renderer.resources().meshes, ids.len(), "{car_file}: mesh_ids lists every mesh the car uploaded");
+            renderer.remove_meshes(&ids).unwrap();
+            let car = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
+            assert!(!car.draws_cockpit());
+            let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, model.cg_height - 0.05), ..Default::default() };
+            snap.wheels[0].steer = 0.2;
+            snap.wheels[1].steer = 0.18;
+            let overlay = Overlay::new();
+            let mut shoot = |meshes: &[MeshInstance], distance: f64| {
+                let (yaw, up) = (0.6f64, 0.26f64);
+                let dir = Vec3::new(yaw.cos() * up.cos(), yaw.sin() * up.cos(), up.sin());
+                let orientation = Quat::from_axis_angle(Vec3::Z, yaw + PI) * Quat::from_axis_angle(Vec3::Y, up);
+                let camera = Camera { position: snap.position + dir * distance, orientation, vertical_fov: 2.0 * (2.9 / distance).atan() };
+                let scene = Scene { camera, boxes: &[], meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: Some(snap.position), effects: Default::default() };
+                renderer.request_screenshot();
+                renderer.render(&scene).unwrap();
+                renderer.take_screenshot().unwrap().expect("no screenshot")
+            };
+            for (lod, distance) in [(Lod::Mid, 25.0), (Lod::Far, 80.0)] {
+                let (mut full, mut coarse) = (Vec::new(), Vec::new());
+                car.instances_at(&snap, 1.0 / 240.0, Lod::Full, false, &mut full);
+                car.instances_at(&snap, 1.0 / 240.0, lod, false, &mut coarse);
+                let empty = shoot(&[], distance);
+                let (a, b) = (shoot(&full, distance), shoot(&coarse, distance));
+                let covered = |shot: &apex_render::Screenshot| -> (usize, [f64; 3]) {
+                    let mut n = 0;
+                    let mut sum = [0.0; 3];
+                    for i in (0..shot.rgba.len()).step_by(4) {
+                        if (0..3).any(|k| shot.rgba[i + k].abs_diff(empty.rgba[i + k]) > 12) {
+                            n += 1;
+                            for (k, total) in sum.iter_mut().enumerate() {
+                                *total += f64::from(shot.rgba[i + k]);
+                            }
                         }
                     }
+                    (n, sum.map(|s| s / n.max(1) as f64))
+                };
+                let ((na, ca), (nb, cb)) = (covered(&a), covered(&b));
+                eprintln!("{car_file} model {lod:?} at {distance} m: {} draws in full cover {na} px, mean {ca:.0?}; {} coarse {nb} px, mean {cb:.0?}", full.len(), coarse.len());
+                assert!(na > 3000, "{car_file}: the car fills the picture: {na} px");
+                let ratio = nb as f64 / na as f64;
+                assert!((0.93..1.07).contains(&ratio), "{car_file} {lod:?}: covers {nb} px vs {na} in full");
+                for k in 0..3 {
+                    assert!((ca[k] - cb[k]).abs() < 12.0, "{car_file} {lod:?}: mean colour {cb:?} vs {ca:?} in full");
                 }
-                (n, sum.map(|s| s / n.max(1) as f64))
-            };
-            let ((na, ca), (nb, cb)) = (covered(&a), covered(&b));
-            eprintln!("AV-21 model {lod:?} at {distance} m: {} draws in full cover {na} px, mean {ca:.0?}; {} coarse {nb} px, mean {cb:.0?}", full.len(), coarse.len());
-            assert!(na > 3000, "the car fills the picture: {na} px");
-            let ratio = nb as f64 / na as f64;
-            assert!((0.93..1.07).contains(&ratio), "{lod:?}: covers {nb} px vs {na} in full");
-            for k in 0..3 {
-                assert!((ca[k] - cb[k]).abs() < 12.0, "{lod:?}: mean colour {cb:?} vs {ca:?} in full");
             }
+            renderer.remove_meshes(&car.mesh_ids()).unwrap();
         }
     }
 }
