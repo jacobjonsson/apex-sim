@@ -1837,16 +1837,57 @@ fn dog_limits(def: &CarDefinition, dt: f64) {
 /// tank dry so it cannot fire: how far the speed swings with the
 /// compressions. Then with fuel: when a cylinder catches, and idle.
 fn cranking(def: &CarDefinition, dt: f64) {
+    let Some(warm) = crank_at(def, None, dt) else {
+        println!("  cranking: the car carries no fuel tank to run dry");
+        return;
+    };
+    let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
+    println!("  cranking{pulses}, clutch pressed, no fuel: {}", warm.line());
+    // Cold starts (APE-244): the oil's viscosity raises the friction.
+    let oil = &def.params.engine.oil;
+    println!("  cold starts, oil and coolant at (friction x warm): cranking with no fuel; with fuel");
+    for c in [40.0, 20.0, 10.0, 0.0, -10.0, -20.0, -30.0] {
+        let t = c + 273.15;
+        if let Some(r) = crank_at(def, Some(t), dt) {
+            println!("    {c:+4.0} degC (x{:.2}, oil {:.0} mm^2/s): {}", oil.friction_factor(t), oil.viscosity(t), r.line());
+        }
+    }
+}
+
+/// One crank test's results ([`crank_at`]).
+struct Crank {
+    /// Cranking speed, no fuel: lowest, highest, mean [rpm].
+    speed: (f64, f64, f64),
+    /// With fuel: when it fired and at what speed [s, rpm]; when it idled [s].
+    fired: Option<(f64, f64)>,
+    idling: Option<f64>,
+}
+
+impl Crank {
+    fn line(&self) -> String {
+        let (lo, hi, mean) = self.speed;
+        let fired = self.fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
+        let idling = self.idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
+        format!("{lo:.0}-{hi:.0} rpm, mean {mean:.0}; with fuel it {fired}, {idling}")
+    }
+}
+
+/// Crank the engine in neutral with the clutch pressed, the oil and
+/// coolant at `oil` [K] (None: warm): 2 s with the tank dry (the speed
+/// after the first second), then with fuel and the starter held until it
+/// fires (3 s at most), and how long until it idles. None if the car has
+/// no tank to run dry.
+fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
     let mut car = Car::new(def.clone());
     car.set_auto_start(false);
     car.set_lever(Some(NEUTRAL));
-    if car.set_fuel(Some(0.0)).is_err() {
-        println!("  cranking: the car carries no fuel tank to run dry");
-        return;
-    }
+    car.set_fuel(Some(0.0)).ok()?;
     let pressed = Controls { clutch: Some(1.0), ..Default::default() };
     for _ in 0..(3.0 / dt) as usize {
         car.step(&pressed, dt);
+    }
+    if let Some(t) = oil {
+        car.set_engine_temperature(t);
     }
     car.set_starter(true);
     let (mut lo, mut hi, mut sum, mut n) = (f64::MAX, f64::MIN, 0.0, 0.0);
@@ -1865,21 +1906,21 @@ fn cranking(def: &CarDefinition, dt: f64) {
     let idle = def.params.engine.idle_rpm;
     let (mut t, mut fired, mut idling) = (0.0, None, None);
     car.set_starter(true);
-    while t < 3.0 && idling.is_none() {
+    while t < 6.0 && idling.is_none() {
         let d = car.step(&pressed, dt).drivetrain;
         t += dt;
         if fired.is_none() && !d.stalled {
             fired = Some((t, d.rpm));
             car.set_starter(false);
         }
+        if fired.is_none() && t >= 3.0 {
+            break;
+        }
         if fired.is_some() && d.rpm >= 0.96 * idle {
             idling = Some(t);
         }
     }
-    let fired = fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
-    let idling = idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
-    let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
-    println!("  cranking{pulses}, clutch pressed, no fuel: {lo:.0}-{hi:.0} rpm, mean {:.0}; with fuel it {fired}, {idling}", sum / n);
+    Some(Crank { speed: (lo, hi, sum / n), fired, idling })
 }
 
 /// Firing pulses (APE-230): idling in neutral, the engine speed's swing;

@@ -5,7 +5,8 @@
 //!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
 //!                              (DEVICE: part of the pedals' name, default
 //!                              "pedal")
-//!   drive calibrate-buttons    detect shift paddles, reset and starter buttons
+//!   drive calibrate-buttons    detect shift paddles, reset, starter and pause
+//!                              buttons
 //!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
 //!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
@@ -310,9 +311,9 @@
 //! at zero, the field held; `pause = N` under `[buttons]` for a wheel
 //! button), F5 restarts the session (in a replay: plays it from the
 //! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
-//! calibrate-buttons, which also asks for an optional starter button
-//! (`starter = N` under `[buttons]` in config/controls.toml; skipped, it
-//! keeps the one set now).
+//! calibrate-buttons, which also asks for optional starter and pause
+//! buttons (`starter = N`, `pause = N` under `[buttons]` in
+//! config/controls.toml; skipped, each keeps the one set now; APE-244).
 //! Starter: a press (S or the button) cranks until the engine runs (past
 //! half idle) or for at most 3 s; holding the button keeps it cranking. In
 //! gear with the clutch engaged it turns the car on the starter. With
@@ -1298,7 +1299,7 @@ mod app {
 
   (no command)               drive: wheel, pedals and force feedback
   calibrate [DEVICE]         detect pedal axes (DEVICE: part of its name)
-  calibrate-buttons          detect shift paddles, reset and starter buttons
+  calibrate-buttons          detect shift paddles, reset, starter and pause buttons
   calibrate-shifter          detect an H-pattern shifter's gear slots
   calibrate-menu             detect wheel buttons for the menus
   menu                       the front end; Drive starts driving
@@ -2476,8 +2477,8 @@ tools/drive/src/main.rs for all of them.";
         Ok(())
     }
 
-    /// Detect shift paddles, a reset button and (optional) a starter button
-    /// on the wheel: press each when asked (15 s each, or wait it out to
+    /// Detect shift paddles, a reset button and (optional) starter and
+    /// pause buttons on the wheel: press each when asked (15 s each, or wait it out to
     /// skip), [`BUTTON_PROMPTS`].
     fn calibrate_buttons() -> AnyResult<()> {
         let text = fs::read_to_string(CONFIG_PATH)
@@ -2543,14 +2544,20 @@ tools/drive/src/main.rs for all of them.";
     }
 
     /// `calibrate-buttons` asks for these, in order. The starter (APE-75)
-    /// is optional: S on the keyboard always works.
-    const BUTTON_PROMPTS: [ButtonPrompt; 4] = [
+    /// and pause (APE-244, as the front end's Controls screen) are
+    /// optional: S and P on the keyboard always work.
+    const BUTTON_PROMPTS: [ButtonPrompt; 5] = [
         ButtonPrompt { what: "UPSHIFT paddle", slot: |b| &mut b.upshift, optional: false },
         ButtonPrompt { what: "DOWNSHIFT paddle", slot: |b| &mut b.downshift, optional: false },
         ButtonPrompt { what: "button you want for RESET", slot: |b| &mut b.reset, optional: false },
         ButtonPrompt {
             what: "button you want as the STARTER (optional: S on the keyboard always works; skipping keeps the one set now)",
             slot: |b| &mut b.starter,
+            optional: true,
+        },
+        ButtonPrompt {
+            what: "button you want for PAUSE (optional: P on the keyboard always works; skipping keeps the one set now)",
+            slot: |b| &mut b.pause,
             optional: true,
         },
     ];
@@ -6096,25 +6103,30 @@ tools/drive/src/main.rs for all of them.";
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
-        /// `calibrate-buttons` asks for the starter last and writes it under
-        /// `[buttons]`; skipping it keeps the one set now, while a skipped
-        /// paddle or reset is cleared as before (APE-75).
+        /// `calibrate-buttons` asks for the starter and then pause last and
+        /// writes them under `[buttons]`; skipping either keeps the one set
+        /// now, while a skipped paddle or reset is cleared as before
+        /// (APE-75, APE-244).
         #[test]
-        fn calibrate_buttons_asks_for_the_starter() {
-            let found = [Some(12), Some(13), Some(19), Some(7)];
+        fn calibrate_buttons_asks_for_the_starter_and_pause() {
+            let found = [Some(12), Some(13), Some(19), Some(7), Some(8)];
             let mut buttons = ButtonMap { reset: Some(2), ..ButtonMap::default() };
             for (prompt, b) in BUTTON_PROMPTS.iter().zip(found) {
                 prompt.take(&mut buttons, b);
             }
             assert!(BUTTON_PROMPTS[3].what.contains("STARTER") && BUTTON_PROMPTS[3].optional);
-            assert_eq!((buttons.upshift, buttons.downshift, buttons.reset, buttons.starter), (Some(12), Some(13), Some(19), Some(7)));
+            assert!(BUTTON_PROMPTS[4].what.contains("PAUSE") && BUTTON_PROMPTS[4].optional);
+            assert_eq!(
+                (buttons.upshift, buttons.downshift, buttons.reset, buttons.starter, buttons.pause),
+                (Some(12), Some(13), Some(19), Some(7), Some(8))
+            );
             let text = toml::to_string(&buttons).unwrap();
-            assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\n");
-            // Run again, the starter and reset skipped.
-            for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None]) {
+            assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\npause = 8\n");
+            // Run again, reset, the starter and pause skipped.
+            for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None, None]) {
                 prompt.take(&mut buttons, b);
             }
-            assert_eq!((buttons.reset, buttons.starter), (None, Some(7)));
+            assert_eq!((buttons.reset, buttons.starter, buttons.pause), (None, Some(7), Some(8)));
         }
 
         /// One press of the starter (no auto-start) cranks a stalled engine
