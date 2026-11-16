@@ -344,8 +344,9 @@ pub struct AidsInput {
     pub pedal: [f64; 2],
     /// The driven wheels.
     pub driven: [bool; 4],
-    /// Road-wheel steer the driver asks for (the steering wheel over the
-    /// ratio) [rad], positive left.
+    /// Road-wheel steer the driver asks for (the steering wheel through
+    /// the rack's gear, [`crate::params::SteeringParams::road_wheel`],
+    /// held at the lock) [rad], positive left.
     pub steer: f64,
     /// Yaw rate from the sensor [rad/s].
     pub yaw_rate: f64,

@@ -1285,7 +1285,12 @@ impl Car {
                 wheel_speed: std::array::from_fn(|i| self.wheels[i].omega() * self.sensor_radius[i]),
                 pedal: [hydraulics[0].0, hydraulics[1].0],
                 driven: p.driven_wheels(),
-                steer: controls.steering_wheel_angle / p.steering.ratio,
+                // Through the rack's gear at this angle (a progressive
+                // rack quickens off centre, APE-274), held at the lock.
+                steer: {
+                    let lock = p.steering.max_wheel_angle_deg.to_radians();
+                    p.steering.road_wheel(controls.steering_wheel_angle).clamp(-lock, lock)
+                },
                 yaw_rate: self.angular_velocity.z,
                 accel_x: to_body.mul_vec(self.prev_accel - gravity).x,
                 engine_rpm: self.drivetrain.rpm(),
