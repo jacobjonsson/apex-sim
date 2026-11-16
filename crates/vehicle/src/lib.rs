@@ -22,7 +22,7 @@ pub mod suspension;
 pub mod validation;
 pub mod wheel;
 
-pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures};
+pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures, PedalSensor};
 pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput, FuelTankOutput};
 pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};
 pub use params::{CarDefinition, CarParams};

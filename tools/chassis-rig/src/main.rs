@@ -357,6 +357,27 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         for (n, s) in stops.iter().enumerate() {
             row(&format!("{}", n + 1), s);
         }
+        // APE-238: the same wet run on a pedal read as travel (a load-cell
+        // pedal's long pedal moved into force), pushed to the same pressure
+        // on a sound circuit: the vapour takes up the top of the pedal.
+        let reserve = apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE;
+        let mut wet = def.clone();
+        if let Some(f) = &mut wet.params.brakes.fluid {
+            f.water_percent = apex_vehicle::brakes::WET_WATER_PERCENT;
+        }
+        let mut car = Car::new(wet);
+        car.set_brake_temperatures(Ambient::default().air);
+        car.set_brake_pedal(apex_vehicle::PedalSensor::Travel { reserve });
+        if car.pad_thickness().is_some() {
+            car.set_pad_thickness(Some([2e-3; 4]));
+        }
+        let travel = validation::FadeTest { pedal: test.pedal / (1.0 + reserve), ..test };
+        let stops = validation::repeated_stops(car, &travel, |_, _, _, _| {});
+        println!("  the same on a pedal read as travel (its stop {:.0} % past full; pedal {:.2}, the same pressure sound):", reserve * 100.0, travel.pedal);
+        header();
+        for (n, s) in stops.iter().enumerate().skip(11) {
+            row(&format!("{}", n + 1), s);
+        }
         // Heat soak: after the dry run's 20 stops, parked (no airflow).
         let mut parked = Car::new(def.clone());
         parked.set_brake_temperatures(Ambient::default().air);

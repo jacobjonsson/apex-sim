@@ -253,6 +253,18 @@
 //!                        after an out-lap)
 //!          --warm-brakes start with the brakes in their pads' window
 //!                        instead (as after an out-lap; APE-222)
+//!          --pads P      your car's brake pads at the start (APE-238):
+//!                        `new` (the default), `carried` (what the last
+//!                        `drive` session with this car ended with, kept
+//!                        in out/drive/brakes.toml, `pads.rs`; new if
+//!                        none) or a thickness in mm, all four. `drive`
+//!                        writes the pads it ends with either way; the
+//!                        robots always start on new pads
+//!          --fluid-age M every car's brake fluid M months old (APE-238):
+//!                        it takes up water (2 % a year) and boils lower,
+//!                        from the dry boiling point to the wet one in
+//!                        under two years; default the car file's
+//!                        `[brakes.fluid] water_percent`
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
 //!          --tire-model M   mf (default) or brush: the brush tire model
 //!                        (apex_tire::brush, APE-167) on cars whose tire
@@ -409,6 +421,8 @@ mod test_scene;
 mod textures;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod menu;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pads;
 #[cfg(windows)]
 mod frontend;
 
@@ -426,6 +440,7 @@ mod app {
     use crate::autopilot::{Autopilot, Plan};
     use crate::race::{self, RaceSetup};
     use crate::dash;
+    use crate::pads;
     use crate::hud::{self, ClipMeter, FfbMeter, HudData};
     use crate::laps::{self, wheel_contacts};
     use crate::replay::{self, CarInputs, Command, Tape, TapeWriter, Taped};
@@ -454,7 +469,7 @@ mod app {
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
     use apex_tire::thermal::ZERO_CELSIUS;
-    use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, TireModel, GRAVITY};
+    use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, PedalSensor, TireModel, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -567,6 +582,16 @@ mod app {
         /// Vertical field of view of the 3D view [deg].
         #[serde(default = "default_fov")]
         vertical_fov_deg: f64,
+        /// The brake pedal's reading taken as its travel, not its force
+        /// (APE-238, `apex_vehicle::brakes`, the pedal's sensor): on a
+        /// load-cell pedal a long pedal (boiling fluid) is felt as brakes
+        /// that bite later and less, instead of not at all.
+        #[serde(default)]
+        brake_long_pedal: bool,
+        /// With `brake_long_pedal`: how far past a sound circuit's full
+        /// pedal the pedal's stop goes [-] (0.25: full pressure at 80 %).
+        #[serde(default = "default_pedal_reserve")]
+        brake_pedal_reserve: f64,
         throttle: PedalAxis,
         brake: PedalAxis,
         clutch: Option<PedalAxis>,
@@ -1156,6 +1181,17 @@ mod app {
         50.0
     }
 
+    fn default_pedal_reserve() -> f64 {
+        apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE
+    }
+
+    impl ControlsConfig {
+        /// What the driver's brake pedal measures (APE-238).
+        fn brake_pedal(&self) -> PedalSensor {
+            if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
+        }
+    }
+
     /// State shared between the physics and render threads.
     #[derive(Debug, Default)]
     struct Shared {
@@ -1394,6 +1430,21 @@ tools/drive/src/main.rs for all of them.";
         ai_level: Option<f64>,
         /// `--fuel`: every car's fuel at the start.
         fuel: Option<FuelArg>,
+        /// `--pads`: your car's brake pads at the start (APE-238).
+        pads: Option<PadsArg>,
+        /// `--fluid-age`: every car's brake fluid's age [months].
+        fluid_age: Option<f64>,
+    }
+
+    /// `--pads new|carried|MM` (APE-238), or the front end's Pads.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum PadsArg {
+        New,
+        /// What the last `drive` session with the car ended with
+        /// (`pads::PADS_PATH`).
+        Carried,
+        /// All four at this thickness [mm].
+        Millimetres(f64),
     }
 
     /// `--fuel L` or `--fuel full` (APE-189), or the front end's share of
@@ -1483,6 +1534,8 @@ tools/drive/src/main.rs for all of them.";
         let mut qualify = None;
         let mut ai_level = None;
         let mut fuel = None;
+        let mut pads = None;
+        let mut fluid_age = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -1595,6 +1648,14 @@ tools/drive/src/main.rs for all of them.";
                         v => FuelArg::Litres(real(flag, v, "litres (0 or more) or full", |l| l >= 0.0)?),
                     });
                 }
+                "--pads" => {
+                    pads = Some(match value(&mut it, flag, "new, carried or a thickness in mm")? {
+                        "new" => PadsArg::New,
+                        "carried" => PadsArg::Carried,
+                        v => PadsArg::Millimetres(real(flag, v, "new, carried or a thickness in mm (0 or more)", |mm| mm >= 0.0)?),
+                    });
+                }
+                "--fluid-age" => fluid_age = Some(real(flag, value(&mut it, flag, "months")?, "months, 0 .. 120", |m| (0.0..=120.0).contains(&m))?),
                 "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
@@ -1661,6 +1722,8 @@ tools/drive/src/main.rs for all of them.";
                 qualify,
                 ai_level,
                 fuel,
+                pads,
+                fluid_age,
             }),
         ))
     }
@@ -1695,7 +1758,7 @@ tools/drive/src/main.rs for all of them.";
         let qualifying = o.qualify.map(|m| RaceSetup::qualifying((m * 60.0).round() as u32));
         // One session (the race, else qualifying); `drive` and `lap` run
         // qualifying, then the race on the grid it set (`sessions`).
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel());
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel()).and_then(|v| v.with_brakes(o.pads, o.fluid_age));
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
@@ -1738,6 +1801,10 @@ tools/drive/src/main.rs for all of them.";
                     // The menu's fuel (APE-220) over --fuel, as the rest.
                     let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
                     let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
+                    // The menu's pads and fluid (APE-238), as the fuel.
+                    let pads = if sel.pads_carried { Some(PadsArg::Carried) } else { o.pads };
+                    let fluid_age = if sel.fluid_months > 0 { Some(f64::from(sel.fluid_months)) } else { o.fluid_age };
+                    let venue = venue.with_brakes(pads, fluid_age)?;
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),
@@ -1757,10 +1824,15 @@ tools/drive/src/main.rs for all of them.";
     /// the same grid (its lights held a different while).
     fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Ended>) -> AnyResult<()> {
         let mut venue = venue.clone();
+        // Carried pads as the session before left them (APE-238): read
+        // again once a session has run.
+        let mut ran = false;
+        let mut again = |venue: Venue| -> AnyResult<Venue> { if std::mem::replace(&mut ran, true) { venue.resolve_pads() } else { Ok(venue) } };
         if let Some(q) = qualifying {
             venue.race = Some(q);
             venue = venue.refuel()?;
             let ended = loop {
+                venue = again(venue)?;
                 let ended = run(&venue, true)?;
                 if !ended.restart {
                     break ended;
@@ -1776,12 +1848,15 @@ tools/drive/src/main.rs for all of them.";
         }
         venue.race = race;
         venue = venue.refuel()?;
-        while run(&venue, false)?.restart {
+        loop {
+            venue = again(venue)?;
+            if !run(&venue, false)?.restart {
+                return Ok(());
+            }
             if let Some(r) = &mut venue.race {
                 r.seed = r.seed.wrapping_add(1);
             }
         }
-        Ok(())
     }
 
     /// The front end's settings for a run: the config's display (with the
@@ -2047,6 +2122,18 @@ tools/drive/src/main.rs for all of them.";
         /// The reference robot's fuel per lap [kg] and predicted lap [s]
         /// here, planned on first use (None off a track or without a tank).
         fuel_plan: Arc<std::sync::OnceLock<Option<(f64, f64)>>>,
+        /// `--pads` (APE-238); resolved into [`Self::pads`] before each
+        /// session ([`Self::resolve_pads`]).
+        pads_arg: Option<PadsArg>,
+        /// The driver's pads at the start [m]; None: new. The robots
+        /// always start on new pads.
+        pads: Option<[f64; 4]>,
+        /// What the driver's brake pedal measures (the config's
+        /// `brake_long_pedal`); the robots' is force.
+        brake_pedal: PedalSensor,
+        /// Water in every car's brake fluid [%] (`--fluid-age`), set into
+        /// `def`; None: the car file's.
+        fluid_water: Option<f64>,
     }
 
     /// Weather and the tires' (and brakes') state at the start of a
@@ -2091,7 +2178,7 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default() })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, fluid_water: None })
         }
 
         /// The reference robot's fuel per lap [kg] and its predicted lap
@@ -2136,6 +2223,73 @@ tools/drive/src/main.rs for all of them.";
                 },
             };
             Ok(self)
+        }
+
+        /// The brakes as set up (APE-238): every car's fluid `fluid_age`
+        /// months old, and the driver's pads.
+        fn with_brakes(self, pads: Option<PadsArg>, fluid_age: Option<f64>) -> AnyResult<Self> {
+            let water = fluid_age.map(apex_vehicle::brakes::FluidParams::water_after_months);
+            Self { pads_arg: pads, ..self.with_fluid_water(water) }.resolve_pads()
+        }
+
+        /// Every car's brake fluid with `water` [%] in it (None: the car
+        /// file's).
+        fn with_fluid_water(mut self, water: Option<f64>) -> Self {
+            let Some(w) = water else { return self };
+            match &mut self.def.params.brakes.fluid {
+                Some(f) => {
+                    f.water_percent = w;
+                    self.fluid_water = Some(w);
+                }
+                None => eprintln!("warning: {} models no brake fluid ([brakes.fluid]): its age changes nothing", self.car_file),
+            }
+            self
+        }
+
+        /// The driver's pads for the next session from `--pads`: the
+        /// carried ones read again (a session before may have worn them).
+        fn resolve_pads(mut self) -> AnyResult<Self> {
+            let b = &self.def.params.brakes;
+            let new = b.front.as_ref().and_then(|f| f.pad.thickness()).zip(b.rear.as_ref().and_then(|r| r.pad.thickness()));
+            self.pads = match (self.pads_arg, new) {
+                (None | Some(PadsArg::New), _) => None,
+                (Some(_), None) => {
+                    eprintln!("warning: {} models no pad wear: --pads changes nothing", self.car_file);
+                    None
+                }
+                (Some(PadsArg::Millimetres(mm)), Some((f, r))) => {
+                    if mm * 1e-3 > f.max(r) + 1e-9 {
+                        return Err(format!("--pads {mm}: new pads on {} are {:.1} mm front, {:.1} mm rear", self.car_file, f * 1e3, r * 1e3).into());
+                    }
+                    Some([f, f, r, r].map(|new| (mm * 1e-3).min(new)))
+                }
+                (Some(PadsArg::Carried), Some((f, r))) => match pads::load(Path::new(pads::PADS_PATH), &self.car_file)? {
+                    Some(p) => Some(std::array::from_fn(|i| p[i].min(if i < RL { f } else { r }))),
+                    None => {
+                        println!("pads:   none kept for {} in {}: new pads", self.car_file, pads::PADS_PATH);
+                        None
+                    }
+                },
+            };
+            Ok(self)
+        }
+
+        /// The brakes at the start, for the console.
+        fn brakes_text(&self) -> String {
+            let pads = match self.pads {
+                Some(p) => format!("pads {:.2} / {:.2} / {:.2} / {:.2} mm", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3),
+                None => "new pads".into(),
+            };
+            let fluid = match (self.def.params.brakes.fluid, self.fluid_water) {
+                (Some(f), Some(w)) => format!("; fluid {w:.1} % water, boils at {:.0} degC", f.boiling_point() - ZERO_CELSIUS),
+                (Some(f), None) => format!("; fluid boils at {:.0} degC", f.boiling_point() - ZERO_CELSIUS),
+                (None, _) => String::new(),
+            };
+            let pedal = match self.brake_pedal {
+                PedalSensor::Force => String::new(),
+                PedalSensor::Travel { reserve } => format!("; brake pedal read as travel, its stop {:.0} % past full", reserve * 100.0),
+            };
+            format!("{pads}{fluid}{pedal}")
         }
 
         /// The fuel at the start, for the console.
@@ -2203,15 +2357,25 @@ tools/drive/src/main.rs for all of them.";
         fn new_field(&self, pilot: &Autopilot) -> Field {
             match (&self.track, self.grid_slot) {
                 // Each robot its own driver, round the field's pace.
-                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
+                (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.robot_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
                 _ => Field::default(),
             }
             .racing(self.race, self.number())
         }
 
-        /// A fresh car on the grid (or at the proving ground's origin),
-        /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`).
+        /// The driver's fresh car: [`Self::robot_car`] with the pads it
+        /// starts on and its brake pedal (APE-238).
         fn new_car(&self) -> Car {
+            let mut car = self.robot_car();
+            car.set_pad_thickness(self.pads);
+            car.set_brake_pedal(self.brake_pedal);
+            car
+        }
+
+        /// A fresh car on the grid (or at the proving ground's origin),
+        /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`),
+        /// new pads.
+        fn robot_car(&self) -> Car {
             let mut car = Car::new(self.def.clone());
             if let Some(track) = &self.track {
                 car.set_surface(track.clone());
@@ -2284,6 +2448,9 @@ tools/drive/src/main.rs for all of them.";
                 race: self.race,
                 grid: self.grid.clone(),
                 fuel: self.fuel,
+                pads: self.pads,
+                fluid_water: self.fluid_water,
+                brake_pedal: self.brake_pedal,
             }
         }
 
@@ -2292,6 +2459,9 @@ tools/drive/src/main.rs for all of them.";
             let def = CarDefinition::load(data, &h.car)?;
             if h.fuel.is_some() && def.params.fuel.is_none() {
                 return Err(format!("the recording carried fuel, but {} has no [fuel] tank now", h.car).into());
+            }
+            if h.fluid_water.is_some() && def.params.brakes.fluid.is_none() {
+                return Err(format!("the recording set the brake fluid's water, but {} has no [brakes.fluid] now", h.car).into());
             }
             let mut track = h.track.as_deref().map(|f| Track::load(data, f)).transpose()?;
             if let (Some(t), Some(w)) = (track.as_mut(), h.wetness) {
@@ -2317,7 +2487,12 @@ tools/drive/src/main.rs for all of them.";
                 fuel_arg: None,
                 fuel: h.fuel,
                 fuel_plan: Arc::default(),
-            })
+                pads_arg: None,
+                pads: h.pads,
+                brake_pedal: h.brake_pedal,
+                fluid_water: None,
+            }
+            .with_fluid_water(h.fluid_water))
         }
     }
 
@@ -2460,6 +2635,8 @@ tools/drive/src/main.rs for all of them.";
                 ffb_max_output: 0.8,
                 ffb_damping: None,
                 vertical_fov_deg: default_fov(),
+                brake_long_pedal: false,
+                brake_pedal_reserve: default_pedal_reserve(),
                 throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
                 clutch: None,
@@ -2713,6 +2890,11 @@ tools/drive/src/main.rs for all of them.";
         ch.push(Channel::new("fuel_pickup", "mm"));
         ch.push(Channel::new("fuel_collector", "l"));
         ch.push(Channel::new("fuel_starved", "-"));
+        // The brake fluid's vapour in each caliper (APE-238; 0 without the
+        // fluid modelled).
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_vapour_{c}"), "cm3"));
+        }
         ch
     }
 
@@ -2773,6 +2955,7 @@ tools/drive/src/main.rs for all of them.";
         row.extend([f64::from(d.dog_ratchets()), f64::from(u8::from(d.knocked_out())), out.drivetrain.firing_torque]);
         let t = &out.fuel_tank;
         row.extend([t.slosh[0] * 1e3, t.slosh[1] * 1e3, t.pickup_depth * 1e3, t.collector, f64::from(u8::from(t.starved))]);
+        row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].vapour * 1e6)));
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -3000,6 +3183,7 @@ tools/drive/src/main.rs for all of them.";
             None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
         }
         println!("  fuel: {}", venue.fuel_text());
+        println!("  brakes: {}", venue.brakes_text());
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         if car.brake_temperatures().is_some() {
             println!(
@@ -3359,6 +3543,8 @@ tools/drive/src/main.rs for all of them.";
             cfg.dash.enabled = false;
         }
         console::install_ctrl_c_handler()?;
+        // The driver's brake pedal as the config reads it (APE-238).
+        let venue = &Venue { brake_pedal: cfg.brake_pedal(), ..venue.clone() };
 
         let shared = Arc::new(Shared::default());
         let physics_thread = {
@@ -4036,6 +4222,8 @@ tools/drive/src/main.rs for all of them.";
             ffb_max_output: 0.0,
             ffb_damping: None,
             vertical_fov_deg: cfg.map_or(default_fov(), |c| c.vertical_fov_deg),
+            brake_long_pedal: false,
+            brake_pedal_reserve: default_pedal_reserve(),
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
             clutch: None,
@@ -5441,7 +5629,26 @@ tools/drive/src/main.rs for all of them.";
             race: None,
             paused: false,
             fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
+            brakes: brake_hud(car, out),
         }
+    }
+
+    /// The brakes for the HUD (APE-238): each axle's hotter caliper,
+    /// vapour and thinner pad, the longer pedal travel. None for
+    /// constant-friction brakes.
+    fn brake_hud(car: &Car, out: &CarOutput) -> Option<hud::BrakeHud> {
+        let t = car.brake_temperatures()?;
+        let b = &car.definition().params.brakes;
+        let axle = |i: usize| [i, i + 1];
+        let new = |a: &Option<apex_vehicle::brakes::AxleBrakeParams>| a.as_ref().and_then(|a| a.pad.thickness()).map_or(0.0, |m| m * 1e3);
+        Some(hud::BrakeHud {
+            caliper_c: [FL, RL].map(|i| axle(i).map(|j| t[j].caliper).into_iter().fold(f64::MIN, f64::max) - ZERO_CELSIUS),
+            boiling_c: b.boiling_point().map(|k| k - ZERO_CELSIUS),
+            vapour_cm3: [FL, RL].map(|i| axle(i).map(|j| t[j].vapour).iter().sum::<f64>() * 1e6),
+            pedal_travel: out.corners[FL].brake.pedal_travel.max(out.corners[RL].brake.pedal_travel),
+            pad_mm: car.pad_thickness().map(|p| [FL, RL].map(|i| p[i].min(p[i + 1]) * 1e3)),
+            pad_new_mm: [new(&b.front), new(&b.rear)],
+        })
     }
 
     /// The race (APE-37) after the car in focus's contacts this step: a
@@ -5523,6 +5730,16 @@ tools/drive/src/main.rs for all of them.";
             tyre_pressure_pa: corners.map(|i| car.wheel(i).pressure()),
             brake_disc_c: corners.map(|i| car.brake_temperatures().map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)),
             fuel_l: car.fuel().zip(car.definition().params.fuel).map_or(0.0, |(kg, t)| kg / t.density_kg_per_l),
+            brake_pressure: {
+                // What reaches the pads against what the pedal asks for.
+                let b = &car.definition().params.brakes;
+                let temps = car.brake_temperatures();
+                let vapour = |i: usize| temps.map_or(0.0, |t| t[i].vapour + t[i + 1].vapour);
+                let axle = |front: bool| b.hydraulics(front, controls.brake.clamp(0.0, 1.0), vapour(if front { FL } else { RL }), car.brake_pedal()).0;
+                let (f, r) = (axle(true), axle(false));
+                [f, f, r, r]
+            },
+            pad_life_mm: car.pad_thickness().map_or([0.0; 4], |p| p.map(|m| m * 1e3)),
             laps: dash::LapFrame {
                 completed: timer.laps.len(),
                 current: timer.current(time),
@@ -5569,6 +5786,7 @@ tools/drive/src/main.rs for all of them.";
             None => println!("track:  proving ground"),
         }
         println!("fuel:   {}", venue.fuel_text());
+        println!("brakes: {}", venue.brakes_text());
         println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
         println!("pedals: {}", pedal_info.product_name);
         match &cfg.clutch {
@@ -5889,6 +6107,13 @@ tools/drive/src/main.rs for all of them.";
         rec.write_csv(BufWriter::new(File::create(path)?))?;
         let finished = field.finish();
         save_replay(tape, &car, finished.digest, record);
+        // The pads this session ends with, for the next (APE-238).
+        if let Some(p) = car.pad_thickness() {
+            match pads::save(Path::new(pads::PADS_PATH), car_file, p) {
+                Ok(()) => println!("pads:   {:.2} / {:.2} / {:.2} / {:.2} mm left, kept in {} (--pads carried)", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3, pads::PADS_PATH),
+                Err(e) => eprintln!("warning: the pads were not kept: {e}"),
+            }
+        }
         finish_session(&contact)?;
         if let Ok(mut s) = shared.session.lock() {
             *s = contact.as_ref().and_then(|c| c.race.clone());
@@ -6013,6 +6238,10 @@ tools/drive/src/main.rs for all of them.";
                 fuel_arg: None,
                 fuel: None,
                 fuel_plan: Arc::default(),
+                pads_arg: None,
+                pads: None,
+                brake_pedal: PedalSensor::Force,
+                fluid_water: None,
             }
         }
 
@@ -6209,8 +6438,9 @@ tools/drive/src/main.rs for all of them.";
             // before the driveline's, APE-75, 51 before the aero's, APE-212,
             // with the plank's, APE-211; 64 before the calipers, pads and
             // pedal travel, APE-222; 74 before the barrel's and firing
-            // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220).
-            assert_eq!(channels.len(), 82);
+            // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220,
+            // 82 before the calipers' vapour, APE-238).
+            assert_eq!(channels.len(), 86);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6219,6 +6449,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
             assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
+            assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
         }
 
         /// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:
@@ -6362,6 +6593,16 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
             assert_eq!(back.new_car().state_digest(), h.start_digest);
             assert_eq!((back.fuel, back.new_car().fuel()), (Some(3.0), Some(3.0)));
+            // The brakes (APE-238): worn pads, old fluid and a travel pedal
+            // come back from the header.
+            let braked = Venue { brake_pedal: PedalSensor::Travel { reserve: 0.25 }, ..v.clone() }.with_brakes(Some(PadsArg::Millimetres(6.0)), Some(9.0)).unwrap();
+            let hb = braked.replay_header("test");
+            let tb = Tape::parse(TapeWriter::new(&hb).finish(&braked.new_car())).unwrap();
+            let bb = Venue::from_replay(&tb.header, &data).unwrap();
+            assert_eq!((bb.pads, bb.fluid_water, bb.brake_pedal), (Some([6e-3; 4]), Some(1.5), PedalSensor::Travel { reserve: 0.25 }));
+            assert_eq!(bb.def.params.brakes.fluid.unwrap().water_percent, 1.5);
+            assert_eq!(bb.new_car().state_digest(), hb.start_digest);
+            assert_ne!(hb.start_digest, h.start_digest);
 
             // Record a robot with a reset partway, play it back.
             let mut car = v.new_car();
@@ -6913,6 +7154,31 @@ msaa_samples = 4
             assert!(o.tires.ambient == Ambient::from_celsius(10.0, 15.0) && o.stream_port.is_none() && !o.proving_ground);
             let (_, o) = runs(&["--warm-brakes"]);
             assert!(o.tires.warm_brakes && !o.tires.warm, "--warm-brakes warms the brakes only (APE-222)");
+            // The brakes across sessions (APE-238).
+            let (_, o) = runs(&["--pads", "carried", "--fluid-age", "6"]);
+            assert_eq!((o.pads, o.fluid_age), (Some(PadsArg::Carried), Some(6.0)));
+            assert_eq!(runs(&["--pads", "4.5"]).1.pads, Some(PadsArg::Millimetres(4.5)));
+            assert_eq!(runs(&["--pads", "new"]).1.pads, Some(PadsArg::New));
+            assert!(refused(&["--pads", "worn"]).contains("--pads"));
+            assert!(refused(&["--fluid-age", "-1"]).contains("--fluid-age"));
+        }
+
+        /// The brakes as set up (APE-238): the fluid's age into every car,
+        /// pads of a thickness into the driver's car only, the robots on
+        /// new pads; too thick refused.
+        #[test]
+        fn fluid_age_and_pads_set_the_driver_s_brakes() {
+            let v = venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(4.0)), Some(12.0)).unwrap();
+            let f = v.def.params.brakes.fluid.unwrap();
+            assert!((f.water_percent - 2.0).abs() < 1e-12 && v.fluid_water == Some(f.water_percent));
+            assert!(f.boiling_point() < f.dry_boiling_point_c + ZERO_CELSIUS - 40.0, "{}", f.boiling_point());
+            assert_eq!(v.new_car().pad_thickness(), Some([4e-3; 4]));
+            assert_eq!(v.robot_car().pad_thickness(), Some([12e-3; 4]), "the robots start on new pads");
+            assert!(v.brakes_text().starts_with("pads 4.00 / 4.00"), "{}", v.brakes_text());
+            assert!(venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(30.0)), None).is_err());
+            let new = venue(TireStart::default()).with_brakes(Some(PadsArg::New), None).unwrap();
+            assert_eq!((new.pads, new.fluid_water), (None, None));
+            assert_eq!(new.new_car().state_digest(), venue(TireStart::default()).new_car().state_digest());
         }
 
         #[test]

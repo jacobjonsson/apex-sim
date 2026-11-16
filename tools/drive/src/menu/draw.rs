@@ -339,7 +339,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         let row = m.tracks.len() + j;
         let cursor = m.track_row == row;
         if cursor {
-            ui.highlight(lx + 12.0, y, lw - 24.0, 42.0);
+            ui.highlight(lx + 12.0, y, lw - 24.0, 38.0);
         }
         let (c, value) = match opt {
             TrackOption::Laps => (INK, laps_text(m.laps)),
@@ -351,6 +351,8 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
             TrackOption::AiLevel => (INK, format!("{} %", m.ai_level)),
             TrackOption::Fuel if m.fuel == 0 => (INK, "Auto".to_string()),
             TrackOption::Fuel => (INK, format!("{} % of the tank", m.fuel)),
+            TrackOption::Pads => (INK, if m.pads_carried { "Carried over" } else { "New" }.to_string()),
+            TrackOption::Fluid => (INK, super::fluid_text(m.fluid_months)),
         };
         ui.text(lx + 40.0, y + 12.0, label, opt.label(), c);
         if opt.enabled() {
@@ -358,7 +360,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         } else {
             ui.text_right(lx + lw - 36.0, y + 12.0, label, &value, FAINT);
         }
-        y += 44.0;
+        y += 40.0;
     }
 
     // The highlighted track: name, numbers, map, credits.
@@ -507,17 +509,17 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         }
         let cursor = m.settings_row == i;
         if cursor {
-            ui.highlight(lx + 12.0, y, lw - 24.0, 56.0);
+            ui.highlight(lx + 12.0, y, lw - 24.0, 46.0);
         }
-        ui.text(lx + 40.0, y + 19.0, label, f.label(), if cursor { INK } else { SOFT });
-        ui.chooser(lx + lw - 36.0, y + 19.0, label, &m.settings.value_text(f), cursor);
+        ui.text(lx + 40.0, y + 14.0, label, f.label(), if cursor { INK } else { SOFT });
+        ui.chooser(lx + lw - 36.0, y + 14.0, label, &m.settings.value_text(f), cursor);
         if m.settings.value_text(f) != m.saved.value_text(f) {
             // Changed since it was saved: a dot by the label.
             let lwid = ui.width(label, f.label());
-            let (px, py) = (ui.x(lx + 40.0 + lwid + 14.0), ui.y(y + 28.0));
+            let (px, py) = (ui.x(lx + 40.0 + lwid + 14.0), ui.y(y + 23.0));
             ui.o.disc(px, py, 3.5 * ui.k, ACCENT);
         }
-        y += 60.0;
+        y += 50.0;
     }
     // Where the settings go.
     let note = if m.has_config {
@@ -960,18 +962,18 @@ mod tests {
         let mut m = crate::menu::tests::long_menu();
         m.input(Input::Down);
         m.input(Input::Select);
-        let short = Menu::new(m.tracks[..6].to_vec(), m.cars[..4].to_vec(), None, None).unwrap();
+        let short = Menu::new(m.tracks[..TRACK_ROWS_SHOWN].to_vec(), m.cars[..4].to_vec(), None, None).unwrap();
         let mut short = short;
         short.input(Input::Down);
         short.input(Input::Select);
-        // The same rows drawn for 6 of 20 as for 6 of 6, but a scrollbar.
+        // The same rows drawn for 5 of 20 as for 5 of 5, but a scrollbar.
         let (long, few) = (draw(&m), draw(&short));
         let count = |o: &Overlay| o.quads().iter().filter(|q| in_list(q)).count();
         assert_eq!(count(&long), count(&few) + 2, "the scrollbar's track and thumb");
         for _ in 0..15 {
             m.input(Input::Down);
         }
-        assert_eq!((m.track, m.track_scroll), (15, 11));
+        assert_eq!((m.track, m.track_scroll), (15, 16 + 1 - TRACK_ROWS_SHOWN));
         let o = draw(&m);
         for q in o.quads().iter().filter(|q| in_list(q)) {
             for c in q.corners {
@@ -979,10 +981,10 @@ mod tests {
             }
         }
         // The highlight's band sits on the highlighted track's row: the
-        // fifth shown.
+        // last but one shown.
         let band = o.quads().iter().find(|q| q.colors[0] == HILITE).expect("a highlight");
         let top = band.corners[0][1] + 1.0;
-        assert!((top - (220.0 + 76.0 * (15 - 11) as f32)).abs() < 1e-3, "{top}");
+        assert!((top - (220.0 + 76.0 * (TRACK_ROWS_SHOWN - 2) as f32)).abs() < 1e-3, "{top}");
         // The car screen: 10 cars, 4 in view, the chart where it was.
         let mut m = crate::menu::tests::long_menu();
         for i in [Input::Down, Input::Down, Input::Select, Input::Down, Input::Down, Input::Down, Input::Down, Input::Down] {
