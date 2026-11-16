@@ -1937,17 +1937,17 @@ mod tests {
     /// scrub radius (up to ~370 N m a front wheel on the FF1600, its full
     /// grip) is more than the brakes hold (193 N m front, 129 N m rear), so
     /// the wheels turn under them and the car shuffles along: an inchworm,
-    /// stick and slip on the pads' Coulomb friction, at any step size. It
-    /// moves the FF1600 0.74 mm the first cycle, 0.52 mm the tenth
-    /// through the rack (APE-223: the inside wheel turns further at lock;
-    /// 0.61 / 0.36 mm with a fixed ratio and Ackermann), mostly
-    /// backwards (both patches move forward at lock with the trail,
-    /// t (1 - cos delta)), the AV-21 ~0.04 mm; less each time, and a few mm
-    /// in all (0.71 / 0.53 and 0.1 mm before the rolling resistance held a
-    /// tire at rest, APE-227).
+    /// stick and slip on the pads' Coulomb friction, at any step size.
+    /// Mostly backwards (both patches move forward at lock with the trail,
+    /// t (1 - cos delta)), and less each time: through the rack (APE-223,
+    /// the inside wheel turns further at lock) the FF1600 moves 0.74 mm the
+    /// first cycle and 0.52 mm the tenth, the AV-21 0.12 and 0.09 mm. With a
+    /// fixed ratio and Ackermann it was 0.61 / 0.36 mm and ~0.04 mm, and
+    /// 0.71 / 0.53 and 0.1 mm before the rolling resistance held a tire at
+    /// rest (APE-227).
     #[test]
     fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
-        for (name, mut car, most) in [("FF1600", new_car(), 8e-4), ("AV-21", av21(), 6e-5)] {
+        for (name, mut car, most) in [("FF1600", new_car(), 8e-4), ("AV-21", av21(), 1.5e-4)] {
             let (steps, d, slipping) = lock_to_lock(&mut car, 0.3, 10);
             println!("{name}: {:?} mm a cycle, {:?} mm net, brakes slipped {slipping:?} s", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
             assert!(slipping[FL] > 1.0 && slipping[FR] > 1.0, "{name}: brakes slipped {slipping:?} s");
