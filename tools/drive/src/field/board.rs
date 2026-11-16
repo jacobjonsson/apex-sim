@@ -218,9 +218,10 @@ impl FocusContact {
     /// The steering-column torque the last contacts put on the rim [N m,
     /// ISO: positive turns it left]: each force on a front wheel turns it
     /// about its upright (the moment about the body's vertical through the
-    /// wheel's centre), through the steering ratio; capped at
-    /// [`MAX_KICK`] so a big hit cannot spin a direct-drive wheel hard
-    /// (APE-30).
+    /// wheel's centre), through the steering gear at the rim's present
+    /// angle (a progressive rack's quicker gear near the lock, APE-279);
+    /// capped at [`MAX_KICK`] so a big hit cannot spin a direct-drive wheel
+    /// hard (APE-30).
     pub fn steering_kick(&self, car: &Car) -> f64 {
         let up = car.orientation.rotate(Vec3::Z);
         let mut moment = 0.0;
@@ -229,7 +230,7 @@ impl FocusContact {
             let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
             moment += (c.point - centre).cross(c.force_on_a).dot(up);
         }
-        (moment / car.definition().params.steering.ratio).clamp(-MAX_KICK, MAX_KICK)
+        (moment / car.definition().params.steering.gear(car.steering_wheel_angle())).clamp(-MAX_KICK, MAX_KICK)
     }
 
     /// The impulse of the last contacts [N s] (normal force times the

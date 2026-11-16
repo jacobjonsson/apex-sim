@@ -432,6 +432,15 @@ impl SteeringParams {
         self.progressive.as_ref().map_or(1.0, |p| p.gain(angle))
     }
 
+    /// The mean gear [steering-wheel angle per road-wheel angle] at
+    /// steering-wheel angle `angle` [rad], Ackermann aside: `ratio` on
+    /// centre, quicker towards the lock through a progressive rack
+    /// (APE-274), held at the lock.
+    pub fn gear(&self, angle: f64) -> f64 {
+        let lock = self.lock();
+        self.ratio / self.pitch(angle.clamp(-lock, lock))
+    }
+
     /// The steering-wheel angle at the lock [rad]: `max_wheel_angle_deg` x
     /// `ratio` without a progressive rack.
     pub fn lock(&self) -> f64 {

@@ -482,6 +482,9 @@ pub struct Car {
     /// step [s] it was stepped with (APE-275): [`Car::add_rack_torque`]
     /// steps it again with the outside torque on the rack.
     assist_before: (Option<f64>, f64, f64),
+    /// The steering-wheel angle the last step was driven with [rad]
+    /// (APE-279).
+    steering_wheel_angle: f64,
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -594,6 +597,7 @@ impl Car {
             column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
             assist: None,
             assist_before: (None, 0.0, 0.0),
+            steering_wheel_angle: 0.0,
             def,
         }
     }
@@ -1217,8 +1221,15 @@ impl Car {
         }
     }
 
+    /// The steering-wheel angle the last step was driven with [rad]; 0
+    /// before the first.
+    pub fn steering_wheel_angle(&self) -> f64 {
+        self.steering_wheel_angle
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
+        self.steering_wheel_angle = controls.steering_wheel_angle;
         let p = &self.def.params;
         let mass = self.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);

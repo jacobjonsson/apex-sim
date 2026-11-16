@@ -1021,11 +1021,28 @@ mod tests {
         };
         assert!((mean_gear(0.0) - 14.0).abs() < 1e-9, "{}", mean_gear(0.0));
         assert!((s.ratio / s.pitch(s.lock()) - 11.0).abs() < 1e-9);
+        // `gear` (APE-279): on centre, at the lock and held past it.
+        assert_eq!(s.gear(0.0), 14.0);
+        assert!((s.gear(-s.lock()) - 11.0).abs() < 1e-9 && (s.gear(2.0 * s.lock()) - 11.0).abs() < 1e-9);
         // Each wheel at the lock as before: the road-wheel lock is the file's.
         let mean_angle = car.front_steer(s.lock()).iter().map(|w| w.0).sum::<f64>() / 2.0;
         assert!((s.road_wheel(s.lock()).to_degrees() - s.max_wheel_angle_deg).abs() < 1e-9);
         assert!((mean_angle.to_degrees() - s.max_wheel_angle_deg).abs() < 0.5, "{}", mean_angle.to_degrees());
         assert!(mean_gear(s.lock()) < 11.5 && mean_gear(0.6) < 14.0, "{} {}", mean_gear(s.lock()), mean_gear(0.6));
+    }
+
+    /// Without a progressive rack the gear is the file's ratio at every
+    /// angle, exactly (APE-279: the contact kick through it is unchanged).
+    #[test]
+    fn constant_gear_cars_keep_their_ratio() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for file in ["cars/ff1600_placeholder.toml", "cars/av21.toml"] {
+            let def = CarDefinition::load(&data, file).expect("car data");
+            let s = &def.params.steering;
+            for k in -40..=40 {
+                assert_eq!(s.gear(f64::from(k) * 0.1), s.ratio, "{file}");
+            }
+        }
     }
 
     /// The Golf's power steering (APE-265): a road car's efforts at the
