@@ -425,11 +425,18 @@ mod tests {
     }
 
     /// On the brush (APE-167) the FF1600 corners like it does on the MF it
-    /// is fitted to: ramp-steer grip limit 1.309 vs 1.321 g, understeer
-    /// 0.45 vs 0.36 deg/g. It brakes harder (1.43 vs 1.17 g): constant
-    /// friction keeps mu at its peak on a locked wheel, where the MF falls.
-    /// Its steering is lighter (5.6 vs 8.7 N m at 1 g): the brush's trail is
-    /// a/3 = 16 mm, the MF's 27 mm.
+    /// is fitted to: ramp-steer grip limit 1.372 vs 1.322 g isothermally
+    /// (1.362 vs 1.320 g with the temperatures). The excess is the friction
+    /// law's deliberate load sensitivity (APE-168): mu falls ~11 % per
+    /// doubling of load against this MF's ~3 - 6 %, so tires below the
+    /// nominal load grip more (a corner carries ~1.4 kN static against 1.5 /
+    /// 2 kN nominal front / rear; on constant mu with the base's shape modes,
+    /// APE-195, it is 1.320 g). Understeer 0.33 vs 0.36 deg/g. It brakes a
+    /// little harder (1.23 vs 1.17 g isothermally, 1.18 vs 1.13 g with the
+    /// temperatures): the flash heating takes its sliding friction down past
+    /// the peak like the MF's (APE-207; it was 1.43 g when the law hardly
+    /// fell with sliding speed). Its steering is lighter (6.1 vs 8.7 N m at
+    /// 1 g): the brush's trail is 19 mm, the MF's 27 mm.
     #[test]
     fn the_ff1600_on_brush_tires_corners_like_on_the_magic_formula() {
         let def = ff1600();
@@ -440,10 +447,11 @@ mod tests {
             c
         };
         let (mf, brush) = (ramp_steer_with(car(crate::TireModel::MagicFormula)), ramp_steer_with(car(crate::TireModel::Brush)));
-        assert!((brush.max_ay / mf.max_ay - 1.0).abs() < 0.02, "brush {brush:?} vs MF {mf:?}");
+        assert!((brush.max_ay / mf.max_ay - 1.0).abs() < 0.04, "brush {brush:?} vs MF {mf:?}");
         assert!((brush.understeer_gradient - mf.understeer_gradient).abs() < 0.2, "brush {brush:?} vs MF {mf:?}");
         let b = braking_with(car(crate::TireModel::Brush), 100.0);
-        assert!(b.mean_decel > braking_with(car(crate::TireModel::MagicFormula), 100.0).mean_decel, "{b:?}");
+        let bm = braking_with(car(crate::TireModel::MagicFormula), 100.0);
+        assert!(b.mean_decel > bm.mean_decel, "{b:?}");
         // A placed car keeps its tire model.
         let mut c = car(crate::TireModel::Brush);
         c.place(1.0, 2.0, 0.5);
