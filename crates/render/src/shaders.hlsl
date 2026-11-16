@@ -2886,6 +2886,11 @@ static const uint PARTICLE_MIST = 1;
 static const uint PARTICLE_DUST = 2;
 static const uint PARTICLE_GRASS = 3;
 static const uint PARTICLE_SMOKE = 4;
+// A burning grain of titanium off a plank's skid (APE-236): its own light
+// (a black body's glow, from the CPU), drawn as the streak it makes over
+// an exposure, widened to a pixel and fainter by as much, as rain is.
+static const uint PARTICLE_SPARK = 5;
+static const float SPARK_SHUTTER = 1.0 / 60.0;
 
 // A puff fades out as its radius grows from FADE_SIZE to CULL_SIZE of the
 // view's half-height, at full spray opacity (SIZE_OPACITY); a fainter one
@@ -2921,6 +2926,8 @@ struct VSParticleIn
 {
     float4 pos_radius : POSITION; // camera-relative centre [m], radius [m]
     float4 params : PARAMS;       // opacity, kind, seed, unused
+    float4 velocity : VELOCITY;   // world [m/s] (sparks), unused
+    float4 glow : GLOW;           // emitted light (sparks), unused
     uint corner : SV_VertexID;
 };
 
@@ -2947,6 +2954,40 @@ PSParticleIn vs_particle(VSParticleIn i)
     float radius = i.pos_radius.w;
     uint kind = (uint)(i.params.y + 0.5);
     float seed = i.params.z;
+    if (kind == PARTICLE_SPARK)
+    {
+        // From where it was a shutter time ago (as the camera, moving,
+        // saw it) to where it is: x across -1 .. 1, y tail 0 .. head 1.
+        const float2 sc[6] = { float2(-1, 0), float2(1, 0), float2(1, 1), float2(-1, 0), float2(1, 1), float2(-1, 1) };
+        float2 k = sc[i.corner % 6];
+        float3 v_rel = i.velocity.xyz - motion.xyz;
+        float3 tail = c - v_rel * SPARK_SHUTTER;
+        float3 mid = 0.5 * (c + tail);
+        float dist = max(length(mid), 1e-3);
+        float3 across = cross(c - tail, mid / dist);
+        across = dot(across, across) > 1e-12 ? normalize(across) : cross(float3(0.0, 0.0, 1.0), mid / dist);
+        across = dot(across, across) > 1e-12 ? normalize(across) : float3(1.0, 0.0, 0.0);
+        float pixel = 2.0 * dist / (base.w * length(view_proj[1].xyz));
+        float width = max(2.0 * radius, pixel);
+        // A streak shorter than it is wide: a dot, as long as it is wide.
+        float3 along = c - tail;
+        float len = length(along);
+        if (len < width)
+            tail = c - (len > 1e-6 ? along / len : -across.yzx) * width;
+        float3 p = lerp(tail, c, k.y) + across * (k.x * 0.5 * width);
+        o.pos = mul(view_proj, float4(p, 1.0));
+        o.uv = k;
+        o.depth = o.pos.w;
+        o.info = float3(kind, seed, radius);
+        float3 t;
+        float3 col = aerial(i.glow.rgb, c, t);
+        // Its light averaged over the exposure and the streak drawn: the
+        // grain (2r across) covers 2r of the width, and each point along
+        // the streak for 2r of its length.
+        float cover = (2.0 * radius / width) * (2.0 * radius / max(len, width));
+        o.color = float4(min(col, MAX_RADIANCE), saturate(i.params.x * cover));
+        return o;
+    }
     // Two triangles: corners (-1, -1), (1, -1), (1, 1), (-1, -1), (1, 1), (-1, 1).
     const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
     float2 k = corners[i.corner % 6];
@@ -3023,6 +3064,12 @@ float4 ps_particle(PSParticleIn i) : SV_Target
     float radius = i.info.z;
     float d = length(i.uv);
     float alpha;
+    if (kind == PARTICLE_SPARK)
+    {
+        // A thin streak: brightest down its middle, no softening (it is
+        // smaller than the scene's depth steps).
+        return float4(i.color.rgb, saturate(i.color.a * (1.0 - abs(i.uv.x)) * 2.0));
+    }
     if (kind == PARTICLE_GRASS)
     {
         // A clipping: a hard-edged blade across the quad.

@@ -90,7 +90,10 @@ pub fn place(track: &Track, robot: &Snapshot, n: usize, hint: &mut Option<usize>
         // Robot's track frame to this car's.
         let moved = |v: Vec3| q.rotate(frame_r.inverse_rotate(v));
         let wheels = robot.wheels.map(|w| WheelState { contact: p + moved(w.contact - base), velocity: moved(w.velocity), ..w });
-        out.push(Snapshot { position: p + q.rotate(lift), orientation: q * attitude, velocity: moved(robot.velocity), wheels, ..*robot });
+        // The robot's plank stays its own: a copied scrape would throw
+        // the robot's sparks once per car.
+        let plank = crate::scene::PlankScrape::default();
+        out.push(Snapshot { position: p + q.rotate(lift), orientation: q * attitude, velocity: moved(robot.velocity), wheels, plank, ..*robot });
     }
 }
 

@@ -158,6 +158,11 @@ impl SoundTap {
         f.grinding = d.grinding;
         f.speed = car.velocity.length();
         f.listener = listener(car);
+        // The plank scraping (APE-236): its energy as a running total.
+        f.plank_energy += out.aero.plank_power * dt;
+        if out.aero.plank_skids > 0 {
+            f.plank_slide = out.aero.plank_slide.length();
+        }
         let (a_fast, a_slow) = (1.0 - (-dt * std::f64::consts::TAU * 15.0).exp(), 1.0 - (-dt * std::f64::consts::TAU * 0.5).exp());
         for (i, (t, c)) in f.tires.iter_mut().zip(&out.corners).enumerate() {
             t.slip_power = c.wheel.slip_power;

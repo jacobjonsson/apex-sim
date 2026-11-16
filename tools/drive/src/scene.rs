@@ -71,6 +71,19 @@ pub struct Snapshot {
     pub input_stamp: u64,
     /// Race number (`livery.rs`: its colours and decals); 0: none.
     pub number: u32,
+    /// The plank scraping the road (APE-236): what throws sparks.
+    pub plank: PlankScrape,
+}
+
+/// A car's plank against the road, for the sparks (`effects.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlankScrape {
+    /// Material the skids have lost all told [m^3] (grows only).
+    pub lost: f64,
+    /// Where the skids last touched the ground (world [m]) and how fast
+    /// they slid over it there (world [m/s]).
+    pub point: Vec3,
+    pub slide: Vec3,
 }
 
 /// Time constant of [`Snapshot::acceleration`]'s smoothing [s].
@@ -132,6 +145,10 @@ impl Snapshot {
             hud: HudData::default(),
             input_stamp: apex_core::latency::NO_STAMP,
             number: prev.number,
+            plank: match out.aero.plank_skids {
+                0 => PlankScrape { lost: car.plank_lost(), ..prev.plank },
+                _ => PlankScrape { lost: car.plank_lost(), point: out.aero.plank_point, slide: out.aero.plank_slide },
+            },
         }
     }
 

@@ -767,6 +767,10 @@ struct ParticleInstance {
     pos_radius: [f32; 4],
     /// Opacity, kind, seed, unused.
     params: [f32; 4],
+    /// Velocity, world [m/s] (a spark's streak), unused.
+    velocity: [f32; 4],
+    /// Emitted light (a spark's glow), unused.
+    glow: [f32; 4],
 }
 
 /// The draw groups of lit meshes, each with an entry point of its own
@@ -2881,6 +2885,8 @@ impl Renderer {
                 let i = ParticleInstance {
                     pos_radius: [r.x as f32, r.y as f32, r.z as f32, p.radius],
                     params: [p.opacity, p.kind.id() as f32, p.seed, 0.0],
+                    velocity: [p.velocity.x as f32, p.velocity.y as f32, p.velocity.z as f32, 0.0],
+                    glow: [p.glow[0], p.glow[1], p.glow[2], 0.0],
                 };
                 (r.length_squared(), i)
             })
@@ -4417,7 +4423,7 @@ fn particle_layout() -> Vec<D3D12_INPUT_ELEMENT_DESC> {
         InstanceDataStepRate: 1,
         ..element(name, DXGI_FORMAT_R32G32B32A32_FLOAT, offset)
     };
-    vec![per_instance(s!("POSITION"), 0), per_instance(s!("PARAMS"), 16)]
+    vec![per_instance(s!("POSITION"), 0), per_instance(s!("PARAMS"), 16), per_instance(s!("VELOCITY"), 32), per_instance(s!("GLOW"), 48)]
 }
 
 /// Overlay vertex layout: clip-space xy, RGBA, the shape's frame,

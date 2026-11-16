@@ -151,7 +151,7 @@ fn wet_track_particles_mirrors_spokes_rain_and_visor() {
 
     // A puff of smoke 2 m above the middle: lighter there, the rest as it
     // was.
-    let smoke = [Particle { position: origin() + Vec3::new(0.0, 0.0, 2.0), radius: 1.2, opacity: 1.0, kind: ParticleKind::Smoke, seed: 0.3 }];
+    let smoke = [Particle { position: origin() + Vec3::new(0.0, 0.0, 2.0), radius: 1.2, opacity: 1.0, kind: ParticleKind::Smoke, seed: 0.3, velocity: Vec3::ZERO, glow: [0.0; 3] }];
     let puffed = shoot(&mut r, down(5.0), &[], &[], Effects { particles: &smoke, ..wet(0.0, 0.0) });
     let (cx, cy) = pixel(0.0, 0.0, 3.0);
     let (before, after) = (mean(&dry, cx - 6, cx + 6, cy - 6, cy + 6), mean(&puffed, cx - 6, cx + 6, cy - 6, cy + 6));

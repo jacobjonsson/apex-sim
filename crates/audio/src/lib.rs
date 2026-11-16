@@ -28,6 +28,10 @@
 //!   low thump with a burst of noise, as loud as the impulse it took; a car
 //!   sliding along a barrier or another car scrapes, a band of noise
 //!   rising with the friction power.
+//! - **Plank** (APE-236): the skids under the floor scraping the road, as
+//!   loud as their friction power: a gritty hiss whose brightness follows
+//!   the sliding speed (the road's stones passing under the skid), the
+//!   floor's panels ringing, and a thud through the tub as it touches down.
 //! - **Other cars** ([`field`], APE-26): a cheaper engine and squeal voice
 //!   each, placed round the [`Listener`] (the player's seat): level and
 //!   air absorption with distance, pan, Doppler. Mixed in before the
@@ -121,6 +125,13 @@ pub struct AudioFrame {
     pub impacts: f64,
     /// Friction power of contacts sliding now [W].
     pub scrape: f64,
+    /// Running total of the plank's friction energy [J] (APE-236): a
+    /// touchdown lasts a few steps, so the synth takes the power from the
+    /// energy over each block and none is lost between them.
+    pub plank_energy: f64,
+    /// How fast the skids slide over the road [m/s], as of their last
+    /// contact.
+    pub plank_slide: f64,
 }
 
 impl AudioFrame {
@@ -179,6 +190,15 @@ const EXHAUST_FORMANTS: [(f32, f32, f32); 4] = [(130.0, 1.6, 1.0), (390.0, 2.5, 
 const MESH_TEETH: f32 = 23.0;
 /// Starter-to-crank gear ratio (pinion on the ring gear).
 const STARTER_RATIO: f32 = 11.0;
+/// The plank scrape is heard from / is full at this friction power [W]
+/// (its amplitude by the square root between): a light
+/// touch at 60 m/s with 0.4 friction is ~1 kW per 40 N, the AV-21 landing
+/// on its floor over Cadwell's Mountain ~50 kW.
+const PLANK_START: f32 = 500.0;
+const PLANK_FULL: f32 = 30_000.0;
+/// Spacing of the road's stones under a skid [m] [est: 6-14 mm surfacing
+/// aggregate]: the scrape's brightness is the sliding speed over it.
+const PLANK_STONES: f32 = 0.010;
 /// Squeal starts / is full at this friction power per tire [W]. The robot
 /// at the limit (1.1 g) runs 3.4 kW at p99 of steps; a real slide runs
 /// 15-55 kW (`drive audio` prints the spread).
@@ -254,6 +274,18 @@ pub struct Synth {
     crash_lp: OnePole,
     crash_body: Bandpass,
     scrape: Bandpass,
+    // Plank (APE-236): its own noise, so the rest of the car's is the
+    // same with or without it.
+    plank_noise: Noise,
+    plank_seen: f64,
+    /// This block's scrape level (0 .. 1) and the level now, eased to it.
+    plank_target: f32,
+    plank_level: OnePole,
+    plank_hiss: Bandpass,
+    plank_ring: Bandpass,
+    plank_grit: OnePole,
+    plank_thud: Decay,
+    plank_body: Bandpass,
     // Tires and wind.
     tires: [TireVoice; 4],
     wind: OnePole,
@@ -303,6 +335,15 @@ impl Synth {
             crash_lp: OnePole::default(),
             crash_body: Bandpass::new(140.0, 1.2, sr),
             scrape: Bandpass::new(2300.0, 3.0, sr),
+            plank_noise: Noise::new(0x51D_B10C),
+            plank_seen: 0.0,
+            plank_target: 0.0,
+            plank_level: OnePole::default(),
+            plank_hiss: Bandpass::new(3000.0, 1.2, sr),
+            plank_ring: Bandpass::new(720.0, 6.0, sr),
+            plank_grit: OnePole::default(),
+            plank_thud: Decay::default(),
+            plank_body: Bandpass::new(95.0, 1.5, sr),
             tires: std::array::from_fn(|_| TireVoice::new(sr)),
             wind: OnePole::default(),
             wind_hp: DcBlock::default(),
@@ -336,13 +377,14 @@ impl Synth {
             self.knocks_seen = frame.dog_knocks;
             self.crank_tdc = (frame.crank_angle / std::f64::consts::PI).floor();
             self.impacts_seen = frame.impacts;
+            self.plank_seen = frame.plank_energy;
             for (v, t) in self.tires.iter_mut().zip(&frame.tires) {
                 v.bumps_seen = t.bumps;
             }
             self.first = false;
         }
-        self.events(frame);
         let n = out.len() / 2;
+        self.events(frame, n);
         let prev = self.prev;
         for (i, s) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let f = prev.lerp(frame, (i + 1) as f64 / n as f64);
@@ -358,8 +400,19 @@ impl Synth {
     }
 
     /// Discrete events since the last block (running totals in the frame).
-    fn events(&mut self, f: &AudioFrame) {
+    fn events(&mut self, f: &AudioFrame, frames: usize) {
         let sr = self.sample_rate;
+        // The plank's power over this block; a touchdown thuds once.
+        let energy = f.plank_energy - self.plank_seen;
+        self.plank_seen = f.plank_energy;
+        let power = if frames > 0 { (energy.max(0.0) * f64::from(sr) / frames as f64) as f32 } else { 0.0 };
+        // The sound's power a share of the friction power: its amplitude
+        // by the square root, faded in over the lightest touches.
+        let level = (power / PLANK_FULL).sqrt().min(1.0) * smoothstep(0.5 * PLANK_START, PLANK_START, power);
+        if self.plank_target < 0.02 && level > 0.05 {
+            self.plank_thud.trigger(level.sqrt(), 0.06, sr);
+        }
+        self.plank_target = level;
         let dogs = f.dog_impulses - self.dogs_seen;
         self.dogs_seen = f.dog_impulses;
         if dogs > 0.0 {
@@ -396,7 +449,7 @@ impl Synth {
         let engine = self.engine(f) * self.mix.engine;
         let gearbox = self.gearbox(f) * self.mix.gearbox;
         let wind = self.wind(f) * self.mix.wind;
-        let contact = self.contact(f) * self.mix.road;
+        let contact = (self.contact(f) + self.plank(f)) * self.mix.road;
         // The engine sits behind the driver: centred. Gearbox likewise.
         let mut l = engine + gearbox + wind + contact + others.0 * self.mix.others;
         let mut r = engine + gearbox + wind + contact + others.1 * self.mix.others;
@@ -579,6 +632,34 @@ impl Synth {
             y += self.scrape.process(self.noise.sample()) * s * 0.5;
         }
         y
+    }
+
+    /// The plank scraping (APE-236): a gritty hiss, brighter the faster
+    /// the skids slide (the road's stones passing under them at
+    /// [`PLANK_STONES`] apart), the floor's panels ringing, and the thud
+    /// of the touchdown through the tub. Silent, and no noise drawn,
+    /// without contact.
+    fn plank(&mut self, f: &AudioFrame) -> f32 {
+        let sr = self.sample_rate;
+        // ~5 ms to reach the block's level: a touchdown starts sharp.
+        self.plank_level.set_cutoff(30.0, sr);
+        let level = self.plank_level.process(self.plank_target);
+        let thud = self.plank_thud.next();
+        if level < 1e-4 && thud <= 0.0 {
+            return 0.0;
+        }
+        let n = self.plank_noise.sample();
+        let slide = (f.plank_slide as f32).max(0.0);
+        self.plank_hiss.set((slide / PLANK_STONES).clamp(900.0, 6500.0), 1.2, sr);
+        // Grit: the hiss comes in bursts as the bigger stones strike.
+        self.plank_grit.set_cutoff(60.0 + 3.0 * slide, sr);
+        let g = self.plank_grit.process(self.plank_noise.sample()) * 3.0;
+        let grit = 0.35 + g * g;
+        let scrape = self.plank_hiss.process(n) * grit * 0.9 + self.plank_ring.process(n) * 1.2;
+        let body = self.plank_body.process(n) * thud * 4.0;
+        // Right under the seat, through the tub: as loud as a barrier
+        // scrape at its fullest.
+        scrape * level + body
     }
 
     fn wind(&mut self, f: &AudioFrame) -> f32 {
@@ -780,6 +861,56 @@ mod tests {
         let scraping = rms(&hold(AudioFrame { scrape: 20_000.0, ..quiet }, 0.3));
         assert!(scraping > 0.02, "scrape {scraping}");
         assert!(rms(&hold(quiet, 0.3)) < 1e-4);
+    }
+
+    /// The plank scrapes as loud as its friction power, from the energy
+    /// over each block (a touchdown between two blocks is heard), brighter
+    /// the faster it slides; silent without contact, and the car's other
+    /// noise is the same with or without one.
+    #[test]
+    fn the_plank_scrapes_by_its_power_and_speed() {
+        let quiet = AudioFrame { stalled: true, ..Default::default() };
+        assert!(rms(&hold(quiet, 0.3)) < 1e-4);
+        // `power` [W] for 30 blocks of 10 ms at `slide` [m/s].
+        let scrape = |power: f64, slide: f64| {
+            let mut frames = vec![quiet, quiet];
+            let mut e = 0.0;
+            for _ in 0..30 {
+                e += power * 0.01;
+                frames.push(AudioFrame { plank_energy: e, plank_slide: slide, ..quiet });
+            }
+            render(&frames, 480)[2 * 960..].to_vec()
+        };
+        let (light, hard) = (rms(&scrape(2_000.0, 50.0)), rms(&scrape(40_000.0, 50.0)));
+        assert!(light > 1e-3 && hard > 3.0 * light, "light {light} hard {hard}");
+        // Brighter at speed: more of it in 4-6 kHz.
+        let bright = |x: &[f32]| (4000..6000).step_by(250).map(|f| tone(x, f as f32)).sum::<f32>() / rms(x);
+        let (slow, fast) = (scrape(40_000.0, 12.0), scrape(40_000.0, 60.0));
+        assert!(bright(&fast) > 2.0 * bright(&slow), "slow {} fast {}", bright(&slow), bright(&fast));
+        // A touchdown inside one block (8 ms of it, then nothing) is heard.
+        let mut frames = vec![quiet, quiet, AudioFrame { plank_energy: 400.0, plank_slide: 50.0, ..quiet }];
+        frames.extend(std::iter::repeat_n(AudioFrame { plank_energy: 400.0, plank_slide: 50.0, ..quiet }, 30));
+        let x = render(&frames, 480);
+        assert!(rms(&x[2 * 960..4 * 960]) > 0.01, "touchdown {}", rms(&x[2 * 960..4 * 960]));
+        assert!(rms(&x[30 * 960..]) < 1e-3, "rings on {}", rms(&x[30 * 960..]));
+        // The engine's sound is untouched by a scrape before it.
+        let engine = AudioFrame { rpm: 5000.0, load: 0.8, throttle: 0.8, speed: 30.0, ..Default::default() };
+        let mut a = vec![engine; 40];
+        let b = a.clone();
+        for (k, f) in a.iter_mut().enumerate().take(10) {
+            f.plank_energy = 100.0 * k as f64;
+            f.plank_slide = 50.0;
+        }
+        for f in a.iter_mut().skip(10) {
+            f.plank_energy = 900.0;
+            f.plank_slide = 50.0;
+        }
+        let (xa, xb) = (render(&a, 480), render(&b, 480));
+        let late = 30 * 960;
+        let diff: f32 = xa[late..].iter().zip(&xb[late..]).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+        // (But for the output's DC blocker, slowly forgetting the scrape:
+        // drawn from the car's own noise, the two would differ by ~0.1.)
+        assert!(diff < 5e-3, "{diff}");
     }
 
     #[test]
