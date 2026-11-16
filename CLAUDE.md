@@ -31,6 +31,11 @@ We track the project in Linear, team **APE**
 - Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
   Tracks, Audio, Foundations and tooling, Local racing. Label hardware
   tests **Rig**; those are for Jacob on the wheel, never for Claude.
+- Skills (`.claude/skills/`): `/start APE-N` reads the issue, sets it In
+  Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
+  [branch]` merges the branch, runs `cargo xtask verify`, then posts the
+  closing comment, sets the issue Done and appends one Roadmap history
+  line. `/file-issue` files found work in the house style.
 
 ## Rules
 
