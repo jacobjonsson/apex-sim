@@ -67,6 +67,12 @@ notes = [
     "surveyed model.",
 ]
 
+# The pit lane (APE-243): found in the raceway ways. The build picks the
+# Grand Prix lane, way 323851541 ("Pit Lane", sport=motor), from the Bus
+# Stop chicane past the garages to the run down from La Source: the
+# Support Pit Lane (126807525) leaves it halfway along, so it is no chain
+# from lap to lap, and the kart track's is not on the lap.
+
 # The entry in data/tracks/library.toml (written by the build).
 [library]
 name = "Spa-Francorchamps"
