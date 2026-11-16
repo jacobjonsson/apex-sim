@@ -1028,7 +1028,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("apex-ffb-replay-rack-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let head = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-],steering_torque [N m]";
-        let body = |extra: &dyn Fn(f64) -> String| -> String { (0..=10).map(|i| f64::from(i)).map(|i| format!("{},50,{i},0,0,{}{}
+        let body = |extra: &dyn Fn(f64) -> String| -> String { (0..=10).map(f64::from).map(|i| format!("{},50,{i},0,0,{}{}
 ", i * 0.01, -i, extra(i))).collect() };
         fs::write(dir.join("old.csv"), format!("{head}
 {}", body(&|_| String::new()))).unwrap();
