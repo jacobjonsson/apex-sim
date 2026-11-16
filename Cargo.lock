@@ -82,6 +82,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-shots"
+version = "0.1.0"
+dependencies = [
+ "apex-render",
+]
+
+[[package]]
 name = "apex-telemetry-plot"
 version = "0.1.0"
 dependencies = [

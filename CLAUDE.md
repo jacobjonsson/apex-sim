@@ -67,6 +67,12 @@ We track the project in Linear, team **APE**
     --textures out/textures/standin`). `textures fetch --dry-run` lists
     the downloads; run `fetch` without it only after the user has OKed
     them in chat
+  - `cargo run --release -p apex-shots -- crop|side|diff|sheet`: look at
+    screenshots (`--shots DIR`) without Python, one PNG out (at most
+    2,000 px). `crop IN OUT --rect x,y,w,h [--zoom N]`; `side OUT IN1 IN2
+    [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
+    OUT [--side]` (heat map; mean / max difference, share changed, bbox);
+    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`)
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It

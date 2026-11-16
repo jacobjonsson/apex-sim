@@ -1,0 +1,18 @@
+[package]
+name = "apex-shots"
+description = "Headless screenshot tool: crop and zoom, side by side, diff heat maps and contact sheets of PNGs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shots"
+path = "src/main.rs"
+
+[dependencies]
+# Only for its PNG reader (`decode_png`, every colour type and bit depth).
+apex-render.workspace = true
+
+[lints]
+workspace = true
