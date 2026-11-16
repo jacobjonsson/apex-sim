@@ -63,7 +63,8 @@ impl MainItem {
 
 /// The track screen's rows after the tracks: the session's options
 /// (APE-41): the race's laps (0: practice), qualifying first, how many
-/// robots and how fast; the fuel at the start (APE-220).
+/// robots and how fast; the fuel at the start (APE-220); your brake pads
+/// and every car's brake fluid (APE-238).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackOption {
     Laps,
@@ -71,10 +72,13 @@ pub enum TrackOption {
     Opponents,
     AiLevel,
     Fuel,
+    Pads,
+    Fluid,
 }
 
 impl TrackOption {
-    pub const ALL: [TrackOption; 5] = [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel, TrackOption::Fuel];
+    pub const ALL: [TrackOption; 7] =
+        [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel, TrackOption::Fuel, TrackOption::Pads, TrackOption::Fluid];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -83,6 +87,8 @@ impl TrackOption {
             TrackOption::Opponents => "Opponents",
             TrackOption::AiLevel => "AI level",
             TrackOption::Fuel => "Fuel",
+            TrackOption::Pads => "Brake pads",
+            TrackOption::Fluid => "Brake fluid",
         }
     }
 
@@ -103,10 +109,24 @@ pub const AI_LEVELS: [u32; 3] = [50, 110, 5];
 /// Fuel at the start: auto (0: what the session needs, none in practice)
 /// or a share of every car's tank, percent in steps (APE-220).
 pub const FUEL_STEP: u32 = 10;
+/// The brake fluid's age: fresh (0) to this many months, in steps
+/// (APE-238; water taken up, `apex_vehicle::brakes::FluidParams`).
+pub const MAX_FLUID_MONTHS: u32 = 24;
+pub const FLUID_STEP: u32 = 3;
+
+/// The fluid's age as the track screen shows it.
+pub fn fluid_text(months: u32) -> String {
+    match months {
+        0 => "Fresh".into(),
+        12 => "1 year old".into(),
+        m if m % 12 == 0 => format!("{} years old", m / 12),
+        m => format!("{m} months old"),
+    }
+}
 
 /// Rows the track screen's list shows at once (the session's options go
 /// under it), and the car screen's (the engine chart under it).
-pub const TRACK_ROWS_SHOWN: usize = 6;
+pub const TRACK_ROWS_SHOWN: usize = 5;
 pub const CAR_ROWS_SHOWN: usize = 4;
 
 /// The first row to show of a list of `len` rows, `shown` at a time, when
@@ -161,6 +181,12 @@ pub struct Selection {
     /// Every car's fuel at the start [% of its tank]; None: what the
     /// session needs (none in practice).
     pub fuel: Option<u32>,
+    /// Your car's brake pads as the last `drive` session left them
+    /// (APE-238); false: new.
+    pub pads_carried: bool,
+    /// Every car's brake fluid's age [months]; 0: fresh, as the car file
+    /// gives it.
+    pub fluid_months: u32,
 }
 
 impl Selection {
@@ -176,6 +202,12 @@ impl Selection {
         }
         if let Some(f) = self.fuel {
             s.push_str(&format!(", tanks {f} % full"));
+        }
+        if self.pads_carried {
+            s.push_str(", pads carried over");
+        }
+        if self.fluid_months > 0 {
+            s.push_str(&format!(", brake fluid {}", fluid_text(self.fluid_months)));
         }
         s
     }
@@ -443,6 +475,9 @@ pub struct Menu {
     pub ai_level: u32,
     /// Fuel at the start [% of the tank, 0: auto].
     pub fuel: u32,
+    /// Brake pads carried over (else new), the fluid's age [months].
+    pub pads_carried: bool,
+    pub fluid_months: u32,
     /// The latest poll of every input device (none without devices).
     pub devices: Vec<DeviceSample>,
     /// When they were polled [s].
@@ -482,6 +517,8 @@ impl Menu {
             opponents: 11,
             ai_level: 100,
             fuel: 0,
+            pads_carried: false,
+            fluid_months: 0,
             devices: Vec::new(),
             polled_at: 0.0,
             calibration: None,
@@ -499,6 +536,8 @@ impl Menu {
             opponents: self.opponents,
             ai_level: self.ai_level,
             fuel: (self.fuel > 0).then_some(self.fuel),
+            pads_carried: self.pads_carried,
+            fluid_months: self.fluid_months,
         }
     }
 
@@ -517,6 +556,8 @@ impl Menu {
             TrackOption::Opponents => self.opponents = step(self.opponents, 0, MAX_OPPONENTS, 1),
             TrackOption::AiLevel => self.ai_level = step(self.ai_level, AI_LEVELS[0], AI_LEVELS[1], AI_LEVELS[2]),
             TrackOption::Fuel => self.fuel = step(self.fuel, 0, 100, FUEL_STEP),
+            TrackOption::Pads => self.pads_carried = !self.pads_carried,
+            TrackOption::Fluid => self.fluid_months = step(self.fluid_months, 0, MAX_FLUID_MONTHS, FLUID_STEP),
         }
     }
 
@@ -811,7 +852,7 @@ mod tests {
         assert_eq!(m.laps, 0, "0 is practice");
         press(&mut m, &[Right, Right, Right, Right, Right, Select, Back]);
         assert_eq!(m.screen, Screen::Main);
-        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100, fuel: None }));
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100, fuel: None, pads_carried: false, fluid_months: 0 }));
         // Reopened, the highlight starts on the chosen track.
         press(&mut m, &[Down, Select]);
         assert_eq!(m.track_row, 2);
@@ -876,6 +917,36 @@ mod tests {
         let Outcome::Drive(sel) = m.input(Select) else { panic!() };
         assert_eq!(sel.fuel, Some(20));
         assert!(sel.session().ends_with(", tanks 20 % full"), "{}", sel.session());
+    }
+
+    /// The brakes (APE-238): pads new or carried over, either way round;
+    /// the fluid fresh to two years old in three-month steps, select going
+    /// round to fresh.
+    #[test]
+    fn track_screen_sets_the_pads_and_the_fluid() {
+        let mut m = menu();
+        press(&mut m, &[Down, Select, End, Down, Down, Down, Down, Down, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Pads));
+        press(&mut m, &[Right]);
+        assert!(m.pads_carried);
+        press(&mut m, &[Left]);
+        assert!(!m.pads_carried, "a toggle either way");
+        press(&mut m, &[Select, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fluid));
+        press(&mut m, &[Right, Right]);
+        assert_eq!(m.fluid_months, 6);
+        for _ in 0..20 {
+            m.input(Right);
+        }
+        assert_eq!(m.fluid_months, MAX_FLUID_MONTHS);
+        press(&mut m, &[Select]);
+        assert_eq!(m.fluid_months, 0, "round to fresh");
+        press(&mut m, &[Right, Right, Right, Right, Back]);
+        m.main_row = 0;
+        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
+        assert_eq!((sel.pads_carried, sel.fluid_months), (true, 12));
+        assert!(sel.session().ends_with(", pads carried over, brake fluid 1 year old"), "{}", sel.session());
+        assert_eq!((fluid_text(0), fluid_text(3), fluid_text(24)), ("Fresh".into(), "3 months old".into(), "2 years old".into()));
     }
 
     #[test]
@@ -1003,7 +1074,7 @@ mod tests {
         // On to the laps: the list stays at its end.
         m.input(Down);
         assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
-        assert_eq!((m.track, m.track_scroll), (19, 14));
+        assert_eq!((m.track, m.track_scroll), (19, 20 - TRACK_ROWS_SHOWN));
         // Back up to the top.
         for _ in 0..25 {
             m.input(Up);
@@ -1048,9 +1119,9 @@ mod tests {
 
         let mut m = long_menu();
         press(&mut m, &[Down, Select, PageDown]);
-        assert_eq!((m.track_row, m.track), (5, 5));
-        assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&5));
-        press(&mut m, &[PageDown, PageDown, PageDown]);
+        assert_eq!((m.track_row, m.track), (TRACK_ROWS_SHOWN - 1, TRACK_ROWS_SHOWN - 1));
+        assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&(TRACK_ROWS_SHOWN - 1)));
+        press(&mut m, &[PageDown, PageDown, PageDown, PageDown]);
         assert_eq!(m.track, 19, "stops at the last track");
         assert_eq!(m.track_scroll, 20 - TRACK_ROWS_SHOWN);
         press(&mut m, &[Home]);
@@ -1060,7 +1131,7 @@ mod tests {
         press(&mut m, &[PageDown, End]);
         assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps), "down a page from the options stays");
         press(&mut m, &[PageUp]);
-        assert_eq!((m.track_row, m.track), (14, 14), "up a page from the options: from the last track");
+        assert_eq!((m.track_row, m.track), (20 - TRACK_ROWS_SHOWN, 20 - TRACK_ROWS_SHOWN), "up a page from the options: from the last track");
         press(&mut m, &[Back]);
 
         // The car list, 4 at a time: 3 rows a page.

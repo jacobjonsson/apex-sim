@@ -202,9 +202,20 @@ convection, fluid volume) and its circuit (`master_cylinder_stroke_mm`,
 `full_pedal_cm3`): boiling fluid lengthens the pedal and, once the stroke
 is used up, caps the line pressure; and pad wear (`pad.thickness_mm`,
 `pad.wear_mm_per_mj_by_temperature_c`), worn through to steel on iron.
-`drive lap` prints each lap's brake energy, hottest pads and calipers,
-longest pedal and wear; `chassis-rig` the fade test with the calipers,
-the same with wet fluid and worn pads, and a heat soak. The renderer
+Across sessions (APE-238): `drive` keeps the pads it ends with in
+`out/drive/brakes.toml` (`--pads carried`, or Brake pads "Carried over"
+on the track screen, starts on them; `--pads MM` on pads that thick), the
+fluid's age sets its water (`--fluid-age MONTHS`, Brake fluid on the track
+screen), boiling takes its latent heat from the caliper and worn pads hold
+less heat. The HUD shows each axle's caliper and pad, the pedal's travel
+and a warning (calipers hot, fluid boiling, pedal on the floor, pads low);
+the wheel dash gets `padLife` and `brakePressure`; telemetry adds
+`brake_vapour_*`. On a load-cell pedal, the setting Long brake pedal ("As
+travel", `brake_long_pedal` in the config) reads the pedal as its travel,
+so the vapour takes up the top of it. `drive lap` prints each lap's brake
+energy, hottest pads and calipers, longest pedal and wear; `chassis-rig`
+the fade test with the calipers, the same with wet fluid and worn pads (and
+on a travel pedal), and a heat soak. The renderer
 draws the discs glowing as hot iron does (`apex_render::blackbody`). The
 compact form, `max_torque` and `front_bias` alone, is constant friction
 without temperatures (the brakes before APE-188).

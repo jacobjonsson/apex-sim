@@ -1,9 +1,10 @@
 //! On-screen HUD: speed, gear, rpm, driver inputs, force-feedback level and
 //! clipping, lap and sector times, lap validity; in a race (APE-38) the
 //! position, lap, gaps ahead and behind, a standings tower and markers for
-//! a car alongside. Laid out in pixels on the centre screen (laps top
+//! a car alongside; the brakes (APE-238: calipers, pads, pedal travel and
+//! a boiling warning). Laid out in pixels on the centre screen (laps top
 //! left, the race top right, the standings under the laps, car and inputs
-//! bottom right; `Layout`),
+//! bottom right, the brakes over them; `Layout`),
 //! scaled with its height (designed at 1080 px). Drawn like the front end
 //! (`menu::draw`): the vector font (`apex_render::font`), dark glass panels
 //! with soft corners, the menus' greys and accent.
@@ -45,6 +46,63 @@ pub struct HudData {
     pub paused: bool,
     /// Fuel left [l] (APE-189); None when the car carries none.
     pub fuel_l: Option<f64>,
+    /// The brakes (APE-238); None for constant-friction brakes.
+    pub brakes: Option<BrakeHud>,
+}
+
+/// The brakes as the HUD shows them (APE-238), front then rear: what a
+/// driver would want before the pedal goes long.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BrakeHud {
+    /// The hotter caliper of the axle [degC].
+    pub caliper_c: [f64; 2],
+    /// The fluid's boiling point [degC]; None without the fluid modelled.
+    pub boiling_c: Option<f64>,
+    /// Vapour in the axle's calipers [cm^3].
+    pub vapour_cm3: [f64; 2],
+    /// The pedal's travel, share of the master cylinder's stroke: the
+    /// longer axle's (1: on the floor).
+    pub pedal_travel: f64,
+    /// Friction material on the axle's thinner pad, and on a new one
+    /// [mm]; None without pad wear.
+    pub pad_mm: Option<[f64; 2]>,
+    pub pad_new_mm: [f64; 2],
+}
+
+/// How far under the boiling point a caliper shows amber [K].
+pub const CALIPER_WARNING_K: f64 = 25.0;
+/// Vapour that counts as boiling [cm^3]: well under what lengthens the
+/// pedal noticeably.
+pub const BOILING_CM3: f64 = 0.05;
+/// Pads at or under this share of new show amber, and red at
+/// [`PAD_GONE_MM`].
+pub const PAD_LOW: f64 = 0.25;
+pub const PAD_GONE_MM: f64 = 1.0;
+
+impl BrakeHud {
+    /// The warning to show, most urgent first: the pedal on the floor,
+    /// the fluid boiling, a caliper near boiling, pads nearly gone.
+    pub fn warning(&self) -> Option<(&'static str, [f32; 4])> {
+        let pads = self.pad_mm.unwrap_or([f64::INFINITY; 2]);
+        if self.pedal_travel >= 0.999 {
+            Some(("PEDAL ON THE FLOOR", RED))
+        } else if self.vapour_cm3.iter().any(|&v| v >= BOILING_CM3) {
+            Some(("FLUID BOILING", RED))
+        } else if self.caliper_hot().iter().any(|&h| h) {
+            Some(("CALIPERS HOT", AMBER))
+        } else if pads.iter().any(|&p| p <= PAD_GONE_MM) {
+            Some(("PADS WORN THROUGH", RED))
+        } else if pads.iter().zip(self.pad_new_mm).any(|(&p, n)| p <= PAD_LOW * n) {
+            Some(("PADS LOW", AMBER))
+        } else {
+            None
+        }
+    }
+
+    /// Each axle's caliper within [`CALIPER_WARNING_K`] of boiling.
+    fn caliper_hot(&self) -> [bool; 2] {
+        self.caliper_c.map(|c| self.boiling_c.is_some_and(|b| c >= b - CALIPER_WARNING_K))
+    }
 }
 
 /// Force-feedback command against the FFB thread's full scale (a command
@@ -200,6 +258,10 @@ pub struct Layout {
     pub results: Rect,
     /// Flags and penalties (APE-40): a banner top centre.
     pub banner: Rect,
+    /// The brakes' panel (APE-238), over the car panel, and its pedal
+    /// travel bar.
+    pub brakes: Rect,
+    pub pedal_travel: Rect,
 }
 
 /// The results screen: its title and its rows, and its width
@@ -221,6 +283,7 @@ impl Layout {
         let lap = [x0 + 30.0 * k, 30.0 * k, 340.0 * k, 240.0 * k];
         let [cw, ch] = [520.0 * k, 200.0 * k];
         let car = [x0 + width - cw - 30.0 * k, height - ch - 30.0 * k, cw, ch];
+        let brakes = [car[0], car[1] - (BRAKES_HEIGHT + 16.0) * k, cw, BRAKES_HEIGHT * k];
         let o = [car[0], car[1]];
         let bar = |x: f32, w: f32| at(o, [x, 62.0, w, 104.0]);
         Self {
@@ -236,6 +299,8 @@ impl Layout {
             tower: [lap[0], lap[1] + lap[3] + 20.0 * k, lap[2], (TOWER_HEAD + TOWER_ROWS as f32 * TOWER_ROW + 12.0) * k],
             alongside: [-1.0, 1.0].map(|side: f32| [x0 + 0.5 * width + side * 330.0 * k - 6.0 * k, 0.5 * height - 90.0 * k, 12.0 * k, 180.0 * k]),
             banner: [x0 + 0.5 * width - 320.0 * k, 30.0 * k, 640.0 * k, 44.0 * k],
+            pedal_travel: [brakes[0] + 20.0 * k, brakes[1] + 94.0 * k, brakes[2] - 40.0 * k, 6.0 * k],
+            brakes,
             results: {
                 let h = (RESULTS_HEAD + RESULT_ROWS as f32 * RESULTS_ROW + 16.0) * k;
                 [x0 + 0.5 * width - 0.5 * RESULTS_WIDTH * k, 0.5 * height - 0.5 * h, RESULTS_WIDTH * k, h]
@@ -243,6 +308,14 @@ impl Layout {
         }
     }
 }
+
+/// The brakes' panel's height [reference px] (as wide as the car panel),
+/// each axle's block's width, and where in it the caliper's and the
+/// pad's columns end.
+const BRAKES_HEIGHT: f32 = 114.0;
+const BRAKE_BLOCK: f32 = 255.0;
+const BRAKE_CALIPER: f32 = 172.0;
+const BRAKE_PAD: f32 = 245.0;
 
 /// Capital heights of the gear and the speed [reference px].
 const GEAR_SIZE: f32 = 84.0;
@@ -300,6 +373,10 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
                 }
             }
         }
+    }
+
+    if let Some(b) = &d.brakes {
+        brake_panel(o, b, &l);
     }
 
     // The car panel, bottom right (clear of the car's own dash and nose).
@@ -389,6 +466,59 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
         }
         None => bar(o, l.bars[3], 0.0, AMBER, "FFB", SOFT),
     }
+}
+
+/// The brakes (APE-238), over the car panel: the most urgent warning
+/// (else BRAKES) and the pedal's travel; each axle's hotter caliper [degC]
+/// (amber near the fluid's boiling point, red boiling) and thinner pad
+/// [mm] (amber low, red worn through); the travel as a bar (amber with
+/// vapour, red on the floor). Grey otherwise: nothing to look at until
+/// something is wrong.
+fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
+    let k = l.k;
+    panel(o, l.brakes, k);
+    let [x, y, w, _] = l.brakes;
+    let at = |dx: f32| x + dx * k;
+    match b.warning() {
+        Some((text, color)) => font::draw_text(o, at(20.0), y + 16.0 * k, label(k), text, color),
+        None => font::draw_text(o, at(20.0), y + 16.0 * k, label(k), "BRAKES", SOFT),
+    };
+    font::draw_text_right(o, x + w - 20.0 * k, y + 16.0 * k, label(k), &format!("TRAVEL {:.0} %", b.pedal_travel * 100.0), SOFT);
+    let value = number(17.0, k);
+    let hot = b.caliper_hot();
+    for (axle, name) in ["FRONT", "REAR"].into_iter().enumerate() {
+        let dx = BRAKE_BLOCK * axle as f32;
+        font::draw_text_right(o, at(BRAKE_CALIPER + dx), y + 42.0 * k, label(k), "CAL", SOFT);
+        font::draw_text_right(o, at(BRAKE_PAD + dx), y + 42.0 * k, label(k), "PAD", SOFT);
+        // The axle's name on the values' baseline.
+        font::draw_text(o, at(20.0 + dx), y + (62.0 + 17.0 - 11.5) * k, label(k), name, SOFT);
+        let cal_color = if b.vapour_cm3[axle] >= BOILING_CM3 {
+            RED
+        } else if hot[axle] {
+            AMBER
+        } else {
+            INK
+        };
+        font::draw_text_right(o, at(BRAKE_CALIPER + dx), y + 62.0 * k, value, &format!("{:.0}", b.caliper_c[axle]), cal_color);
+        let (pad, pad_color) = match b.pad_mm {
+            Some(p) if p[axle] <= PAD_GONE_MM => (format!("{:.1}", p[axle]), RED),
+            Some(p) if p[axle] <= PAD_LOW * b.pad_new_mm[axle] => (format!("{:.1}", p[axle]), AMBER),
+            Some(p) => (format!("{:.1}", p[axle]), INK),
+            None => ("-".into(), SOFT),
+        };
+        font::draw_text_right(o, at(BRAKE_PAD + dx), y + 62.0 * k, value, &pad, pad_color);
+    }
+    let [tx, ty, tw, th] = l.pedal_travel;
+    track(o, l.pedal_travel, 0.5 * th);
+    let fill = b.pedal_travel.clamp(0.0, 1.0) as f32 * tw;
+    let color = if b.pedal_travel >= 0.999 {
+        RED
+    } else if b.vapour_cm3.iter().any(|&v| v >= BOILING_CM3) {
+        AMBER
+    } else {
+        SOFT
+    };
+    o.round_rect(tx, ty, fill, th, 0.5 * th, color);
 }
 
 /// Lap, its time, the last and best laps, then the sectors: this lap's so
@@ -625,6 +755,7 @@ mod tests {
                 ],
             },
             fuel_l: Some(18.4),
+            brakes: Some(BrakeHud { caliper_c: [182.0, 121.0], boiling_c: Some(312.0), vapour_cm3: [0.0; 2], pedal_travel: 0.31, pad_mm: Some([11.6, 11.8]), pad_new_mm: [12.0; 2] }),
             ..Default::default()
         }
     }
@@ -697,14 +828,15 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            assert!(disjoint(l.lap, l.car));
+            assert!(disjoint(l.lap, l.car) && disjoint(l.brakes, l.car) && disjoint(l.brakes, l.lap));
+            assert!(l.brakes[0] >= x0, "the brakes' panel on its screen");
             assert!(o.primitives() < 1000, "{} primitives", o.primitives());
             for q in o.quads() {
                 for c in q.corners {
                     assert!(c[0] >= x0 - 1.5 && c[0] <= x0 + w + 1.5 && c[1] >= -1.5 && c[1] <= h + 1.5, "{q:?} outside {x0} {w} {h}");
                 }
                 let p = centre(q);
-                assert!(within(p, l.lap) || within(p, l.car), "{p:?} in neither panel");
+                assert!(within(p, l.lap) || within(p, l.car) || within(p, l.brakes), "{p:?} in no panel");
             }
             for r in o.rects() {
                 assert!(within([r.x, r.y], l.lap) && within([r.x + r.w, r.y + r.h], l.lap), "{r:?}");
@@ -747,7 +879,7 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1], l.banner];
+            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1], l.banner, l.brakes];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -773,7 +905,7 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.results, l.banner];
+            let parts = [l.lap, l.car, l.race, l.tower, l.results, l.banner, l.brakes];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -1020,6 +1152,48 @@ mod tests {
         assert!(dark(at(2, 0.7)) && dark(at(2, 0.9)), "above the throttle: {:?}", at(2, 0.85));
         assert!(red(at(1, 0.25)) && dark(at(1, 0.75)), "brake {:?} / {:?}", at(1, 0.25), at(1, 0.75));
         assert!(dark(at(0, 0.5)), "clutch released: {:?}", at(0, 0.5));
+    }
+
+    /// The brakes' row: each label clear of the value after it, the
+    /// widest values in their places, inside the panel (APE-238).
+    #[test]
+    fn brake_labels_and_values_do_not_overlap() {
+        let k = 1.0;
+        let w = |t: &str, s: TextStyle| font::text_width(t, s);
+        let (lab, val) = (label(k), number(17.0, k));
+        // Values: the axle's name clear of the caliper's, the caliper's of
+        // the pad's; headings likewise; the rear block inside the panel.
+        assert!(20.0 + w("FRONT", lab) + 8.0 < BRAKE_CALIPER - w("888", val));
+        assert!(BRAKE_CALIPER + 8.0 < BRAKE_PAD - w("88.8", val));
+        assert!(BRAKE_CALIPER + 8.0 < BRAKE_PAD - w("PAD", lab));
+        const { assert!(BRAKE_PAD + 8.0 < BRAKE_BLOCK + 20.0 && BRAKE_BLOCK + BRAKE_PAD <= 520.0 - 20.0) };
+        assert!(20.0 + w("PEDAL ON THE FLOOR", lab) + 12.0 < 500.0 - w("TRAVEL 100 %", lab));
+    }
+
+    #[test]
+    fn brakes_warn_most_urgent_first_and_stay_grey_when_well() {
+        let ok = sample().brakes.unwrap();
+        assert_eq!(ok.warning(), None);
+        // Red and amber shapes in the brakes' panel.
+        let colours = |b: BrakeHud| {
+            let (o, l) = drawn(&HudData { brakes: Some(b), ..sample() });
+            (quads_in(&o, RED, l.brakes).len(), quads_in(&o, AMBER, l.brakes).len())
+        };
+        assert_eq!(colours(ok), (0, 0), "nothing coloured while all is well");
+        let hot = BrakeHud { caliper_c: [295.0, 121.0], ..ok };
+        assert_eq!(hot.warning(), Some(("CALIPERS HOT", AMBER)));
+        let boiling = BrakeHud { caliper_c: [318.0, 121.0], vapour_cm3: [0.9, 0.0], pedal_travel: 0.58, ..ok };
+        assert_eq!(boiling.warning(), Some(("FLUID BOILING", RED)));
+        let (h, b) = (colours(hot), colours(boiling));
+        assert!(h.0 == 0 && h.1 > 0 && b.0 > 0 && b.1 > 0, "hot {h:?}, boiling {b:?}");
+        let floor = BrakeHud { pedal_travel: 1.0, ..boiling };
+        assert_eq!(floor.warning(), Some(("PEDAL ON THE FLOOR", RED)));
+        assert_eq!(BrakeHud { pad_mm: Some([2.9, 11.8]), ..ok }.warning(), Some(("PADS LOW", AMBER)));
+        assert_eq!(BrakeHud { pad_mm: Some([0.4, 11.8]), ..ok }.warning(), Some(("PADS WORN THROUGH", RED)));
+        assert_eq!(BrakeHud { boiling_c: None, caliper_c: [600.0; 2], pad_mm: None, ..ok }.warning(), None, "no fluid, no wear: nothing to warn of");
+        // No brakes modelled: no panel.
+        let (o, l) = drawn(&HudData { brakes: None, ..sample() });
+        assert!(o.quads().iter().all(|q| !within(centre(q), l.brakes)));
     }
 
     #[test]

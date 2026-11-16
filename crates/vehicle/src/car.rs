@@ -134,7 +134,7 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
-use crate::brakes::{BrakeOutput, BrakeTemperatures};
+use crate::brakes::{BrakeOutput, BrakeTemperatures, PedalSensor};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::fuel::FuelInTank;
@@ -412,6 +412,9 @@ pub struct Car {
     /// Depth each plank skid has worn [m] (APE-236), one per skid of
     /// `[plank]` (empty without one): the skid stands that much higher.
     plank_wear: Vec<f64>,
+    /// What the driver's brake pedal measures (APE-238): `Controls::brake`
+    /// as force (the default) or as travel.
+    pedal_sensor: PedalSensor,
     /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
     /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
@@ -537,6 +540,7 @@ impl Car {
             brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             pads: Self::new_pads(&def),
             plank_wear: vec![0.0; def.params.plank.as_ref().map_or(0, |pl| pl.skids.len())],
+            pedal_sensor: PedalSensor::Force,
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -638,6 +642,16 @@ impl Car {
         self.plank_wear.iter().sum::<f64>() * area
     }
 
+    /// What the brake pedal measures (APE-238; `crate::brakes`, the
+    /// pedal's sensor): force by default, as the robots drive.
+    pub fn set_brake_pedal(&mut self, sensor: PedalSensor) {
+        self.pedal_sensor = sensor;
+    }
+
+    pub fn brake_pedal(&self) -> PedalSensor {
+        self.pedal_sensor
+    }
+
     /// Every disc, pad and caliper at `temperature` [K], the fluid
     /// condensed: brakes that have stood in the paddock. The pads keep
     /// their wear. No effect on a car with constant-friction brakes.
@@ -683,7 +697,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass, self.brakes, self.pads, self.tank, self.cg_rate, &self.plank_wear),
+            (self.fuel, self.mass, self.brakes, self.pads, self.pedal_sensor, self.tank, self.cg_rate, &self.plank_wear),
             self.position,
             self.orientation,
             self.velocity,
@@ -1133,7 +1147,7 @@ impl Car {
         // Each axle's circuit with the vapour in its calipers (APE-222): the
         // pedal that reaches the pads, and how far the pedal travels.
         let vapour = self.brakes.map_or([0.0; 2], |b| [b[FL].vapour + b[FR].vapour, b[RL].vapour + b[RR].vapour]);
-        let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0]), p.brakes.hydraulics(false, pedal, vapour[1])];
+        let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0], self.pedal_sensor), p.brakes.hydraulics(false, pedal, vapour[1], self.pedal_sensor)];
 
         let mut out = CarOutput::default();
         let mut force = gravity * mass;
@@ -3989,5 +4003,38 @@ mod tests {
         assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
         car.set_pad_thickness(None);
         assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
+    }
+
+    /// The pedal's sensor (APE-238) is a setting in the digest; with vapour
+    /// in the calipers a travel pedal bites less than a force pedal at the
+    /// same reading, and without vapour they agree but for the reserve.
+    #[test]
+    fn a_travel_pedal_loses_the_vapour_a_force_pedal_pushes_through() {
+        use crate::PedalSensor;
+        let mut car = new_car();
+        let d0 = car.state_digest();
+        car.set_brake_pedal(PedalSensor::Travel { reserve: 0.25 });
+        assert_ne!(car.state_digest(), d0);
+        assert_eq!(car.brake_pedal(), PedalSensor::Travel { reserve: 0.25 });
+        let capacity = |sensor: PedalSensor, vapour: f64| {
+            let mut c = new_car();
+            c.set_brake_pedal(sensor);
+            let mut s = c.brake_temperatures().unwrap();
+            for t in &mut s {
+                t.vapour = vapour;
+            }
+            c.set_brake_states(Some(s));
+            let out = c.step(&Controls { brake: 0.6, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            (out.corners[FL].brake.capacity, out.corners[FL].brake.pedal_travel)
+        };
+        let travel = PedalSensor::Travel { reserve: 0.25 };
+        let (force, _) = capacity(PedalSensor::Force, 0.0);
+        let (sound, _) = capacity(travel, 0.0);
+        assert!((sound / force - 1.25).abs() < 1e-3, "{sound} vs {force}");
+        // 0.5 cm^3 in each front caliper: the force pedal pushes through.
+        let (force_v, long) = capacity(PedalSensor::Force, 0.5e-6);
+        let (travel_v, short) = capacity(travel, 0.5e-6);
+        assert!((force_v - force).abs() < 1e-9 && long > short, "{force_v} {long} {short}");
+        assert!(travel_v < 0.8 * sound, "{travel_v} vs {sound}");
     }
 }
