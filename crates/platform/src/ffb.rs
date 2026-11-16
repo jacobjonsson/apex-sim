@@ -819,30 +819,48 @@ mod tests {
     /// Device-free regression check of the input-to-force chain: the real
     /// FFB thread on a simulated wheel whose writes block 1 ms (like the
     /// Alpha EVO), driven by a stand-in physics loop paced like `drive`'s
-    /// (0.5 ms sleeps), stamping each torque with the wheel poll it read.
+    /// (0.5 ms sleeps, time-critical priority), stamping each torque with
+    /// the wheel poll it read.
+    ///
+    /// The thread writes only when the torque changes, so the write count
+    /// follows the stand-in loop. At normal priority a loaded machine
+    /// starved it (APE-251: 646 steps in 600 ms instead of ~1130, 354
+    /// writes), so the loop runs at `drive`'s priority, and until it has
+    /// `WRITES` writes rather than for a fixed time.
     #[test]
     fn simulated_wheel_input_to_force_latency() {
+        const WRITES: u64 = 500;
         let axis = SimulatedAxis::default();
         let ffb = ForceFeedback::start_simulated(FfbConfig { ramp_in: Duration::ZERO, ..Default::default() }, axis.clone(), MS)
             .expect("simulated FFB thread");
-        let sleeper = PreciseSleeper::new().unwrap();
         let start = Instant::now();
-        let mut i = 0u32;
-        while start.elapsed() < Duration::from_millis(600) {
-            let now = Instant::now();
-            // The "driver" turns the wheel; the torque changes every step.
-            axis.set((f64::from(i) * 1e-3).sin());
-            let (pos, stamp) = ffb.wheel_position_stamped();
-            ffb.set_torque_stamped(0.3 * pos + 1e-3 * f64::from(i % 7), stamp);
-            i += 1;
-            sleeper.sleep_until(now + Duration::from_micros(500));
-        }
+        let steps = thread::scope(|s| {
+            s.spawn(|| {
+                let _ = set_current_thread_time_critical();
+                let sleeper = PreciseSleeper::new().unwrap();
+                let mut i = 0u32;
+                while ffb.stats().writes < WRITES && start.elapsed() < Duration::from_secs(10) {
+                    let now = Instant::now();
+                    // The "driver" turns the wheel; the torque changes every step.
+                    axis.set((f64::from(i) * 1e-3).sin());
+                    let (pos, stamp) = ffb.wheel_position_stamped();
+                    ffb.set_torque_stamped(0.3 * pos + 1e-3 * f64::from(i % 7), stamp);
+                    i += 1;
+                    sleeper.sleep_until(now + Duration::from_micros(500));
+                }
+                i
+            })
+            .join()
+            .unwrap()
+        });
+        let elapsed = start.elapsed();
         let lat = ffb.latency();
         let stats = ffb.stats();
         ffb.stop().unwrap();
-        assert!(stats.writes > 300, "{stats:?}");
+        assert!(stats.writes >= WRITES, "{steps} steps in {elapsed:?}: {stats:?}");
         let s = lat.input_to_write;
-        assert!(s.count > 300, "{s}");
+        // Nearly every write carries a new physics torque.
+        assert!(s.count >= WRITES * 9 / 10, "{s}");
         // A write takes 1 ms, so nothing can arrive sooner; the budget is
         // ~2-3.5 ms. Bounds are loose so a loaded test machine passes.
         assert!(s.p50 >= MS, "{s}");
