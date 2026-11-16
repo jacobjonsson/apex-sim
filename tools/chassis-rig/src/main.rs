@@ -67,9 +67,10 @@
 //! goes in or bounces out, and a clutchless one blipped to the revs;
 //! cranking with the tank dry (how far the speed swings with the
 //! compressions) and then with fuel (when it catches, when it idles); the
-//! firing pulses (APE-230, switched on for the test): the idle's speed
-//! swing, and at full throttle the gas torque about the mean, the peak
-//! combustion pressure and the shaft torque's ripple; the
+//! firing pulses (APE-230, on by default since APE-245; switched on for the test
+//! either way): the idle's speed swing and the ECU's mean, at full throttle the
+//! gas torque about the mean, the peak cylinder pressure (at 4500 rpm and
+//! peak torque) and the shaft torque's ripple by gear and speed; the
 //! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
 //! the shunt, each wheel's torque and twist after a tip-in, open and with
 //! a limited-slip differential.
@@ -1817,10 +1818,12 @@ fn firing(def: &CarDefinition, dt: f64) {
         let mut car = Car::new(def.clone());
         car.set_lever(Some(NEUTRAL));
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let (mut ecu_lo, mut ecu_hi) = (f64::MAX, f64::MIN);
         for i in 0..(2.0 / dt) as usize {
-            let rpm = car.step(&Controls::default(), dt).drivetrain.rpm;
+            let d = car.step(&Controls::default(), dt).drivetrain;
             if i as f64 * dt >= 1.0 {
-                (lo, hi) = (lo.min(rpm), hi.max(rpm));
+                (lo, hi) = (lo.min(d.rpm), hi.max(d.rpm));
+                (ecu_lo, ecu_hi) = (ecu_lo.min(d.mean_rpm), ecu_hi.max(d.mean_rpm));
             }
         }
         // The top gear (fourth at most) at full throttle from 3000 rpm,
@@ -1844,7 +1847,7 @@ fn firing(def: &CarDefinition, dt: f64) {
                 indicated = indicated.max(d.indicated_power / (d.rpm * std::f64::consts::TAU / 60.0));
             }
         }
-        (lo, hi, gas, shaft, sum / n.max(1.0), indicated)
+        (lo, hi, gas, shaft, sum / n.max(1.0), indicated, (ecu_lo, ecu_hi))
     };
     let with = |on: bool| {
         let mut v = def.clone();
@@ -1853,19 +1856,66 @@ fn firing(def: &CarDefinition, dt: f64) {
         }
         v
     };
-    let (lo, hi, gas, shaft, mean, indicated) = run(&with(true));
-    let (lo0, hi0, _, shaft0, mean0, _) = run(&with(false));
+    let (lo, hi, gas, shaft, mean, indicated, ecu) = run(&with(true));
+    let (lo0, hi0, _, shaft0, mean0, _, _) = run(&with(false));
     let state = if c.firing_pulses { "on" } else { "off in the car file, on here" };
+    // Peak cylinder pressure at full throttle: at 4500 rpm (as measured
+    // above) and at the torque curve's peak, with its boost.
+    let p = def.params.drivetrain();
+    let curve = &def.params.engine.torque_curve;
+    let peak = curve.iter().fold([0.0, 0.0], |b, q| if q[1] > b[1] { *q } else { b });
+    let (at, at_deg) = c.firing_pressure(indicated, c.intake(1.0, p.full_throttle_torque(4500.0) / peak[1]));
+    let (top, top_deg) = c.firing_pressure(peak[1] + p.friction_torque(peak[0]), c.intake(1.0, 1.0));
     println!(
-        "  firing pulses ({state}): idling in neutral {lo:.0}-{hi:.0} rpm (mean torque only {lo0:.0}-{hi0:.0}); full throttle in fourth at 4400-4600 rpm: gas torque {:+.0}..{:+.0} N m about the mean, peak combustion pressure {:.0} bar, shaft torque {:.0}-{:.0} N m (mean {mean:.0}; mean torque only {:.0}-{:.0}, mean {mean0:.0})",
+        "  firing pulses ({state}): idling in neutral {lo:.0}-{hi:.0} rpm, the ECU's mean {:.0}-{:.0} (mean torque only {lo0:.0}-{hi0:.0}); full throttle in fourth at 4400-4600 rpm: gas torque {:+.0}..{:+.0} N m about the mean, shaft torque {:.0}-{:.0} N m (mean {mean:.0}; mean torque only {:.0}-{:.0}, mean {mean0:.0})",
+        ecu.0,
+        ecu.1,
         gas[0],
         gas[1],
-        c.firing_pressure(indicated) / 1e5,
         shaft[0],
         shaft[1],
         shaft0[0],
         shaft0[1],
     );
+    println!(
+        "    peak cylinder pressure, full throttle: {:.0} bar at {:.0} deg after TDC at 4500 rpm; {:.0} bar at {:.0} deg at peak torque ({:.0} rpm, intake {:.2} bar)",
+        at / 1e5,
+        at_deg.to_degrees(),
+        top / 1e5,
+        top_deg.to_degrees(),
+        peak[0],
+        c.intake(1.0, 1.0) / 1e5,
+    );
+    // Shaft torque ripple (max - min within +-100 rpm) by gear and speed:
+    // full throttle, clutch pedal up, from 350 rpm below each mark, pulses
+    // on against off.
+    let ripple = |def: &CarDefinition, gear: i32| {
+        let front = p.layout() == DriveLayout::Front;
+        let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+        // (From above 3500 rpm, so `set_speed` puts it in this gear.)
+        [4000.0, 5000.0, 6000.0].map(|mark| {
+            let mut car = Car::new(def.clone());
+            car.set_speed((mark - 350.0) * std::f64::consts::TAU / 60.0 * radius / p.overall_ratio(gear));
+            car.set_lever(Some(gear));
+            let [mut a, mut b] = [f64::MAX, f64::MIN];
+            let mut t = 0.0;
+            while car.drivetrain().mean_rpm() < mark + 100.0 && t < 10.0 {
+                let d = car.step(&Controls { throttle: 1.0, clutch: Some(0.0), ..Default::default() }, dt).drivetrain;
+                t += dt;
+                if (d.mean_rpm - mark).abs() < 100.0 {
+                    (a, b) = (a.min(d.shaft_torque), b.max(d.shaft_torque));
+                }
+            }
+            if b >= a { b - a } else { f64::NAN }
+        })
+    };
+    let rows: Vec<String> = (2..=p.forward_gears().min(4))
+        .map(|g| {
+            let (on, off) = (ripple(&with(true), g), ripple(&with(false), g));
+            format!("{g}: {:.0}/{:.0}/{:.0} (off {:.0}/{:.0}/{:.0})", on[0], on[1], on[2], off[0], off[1], off[2])
+        })
+        .collect();
+    println!("    shaft torque ripple, full throttle at 4000/5000/6000 rpm, N m peak to peak, by gear: {}", rows.join("; "));
 }
 
 /// Unequal half-shafts (APE-75), built in code: the driven axles' shafts

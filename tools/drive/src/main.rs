@@ -5410,7 +5410,7 @@ tools/drive/src/main.rs for all of them.";
         HudData {
             speed_kmh: car.body_velocity().x * 3.6,
             gear: out.drivetrain.gear,
-            rpm: out.drivetrain.rpm,
+            rpm: out.drivetrain.mean_rpm, // as the ECU counts it (APE-245)
             rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
             stalled: out.drivetrain.stalled,
             cranking: out.drivetrain.cranking,
@@ -5497,7 +5497,7 @@ tools/drive/src/main.rs for all of them.";
         };
         dash::Frame {
             speed_kmh: car.body_velocity().x.abs() * 3.6,
-            rpm: out.drivetrain.rpm,
+            rpm: out.drivetrain.mean_rpm, // as the ECU counts it (APE-245)
             gear: out.drivetrain.gear,
             throttle: controls.throttle,
             brake: controls.brake,

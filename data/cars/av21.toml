@@ -257,11 +257,23 @@ fire_rpm = 150.0
 # Compression while not firing (APE-75) [est]: a Honda K20C-type 1996 cc
 # (86 x 85.9 mm) inline four at the road engine's 9.8:1; no figures for the
 # race build. -122..+85 N m of gas torque on the crank.
+#
+# Running, its firing pulses swing the torque about the curve (APE-245):
+# - Boost: 567 N m is ~36 bar BMEP, where an unboosted race 2.0 manages
+#   ~14; the charge needs ~2.5x the air, ~2.7 bar absolute in the intake
+#   with an intercooler [est].
+# - Spark: at that boost on 9.8:1 it is knock-limited, so the spark comes
+#   late, 5 deg before TDC [est]: half the charge burnt ~18 deg after TDC.
+# Peak cylinder pressure ~150 bar at peak torque (chassis-rig; 185 bar at
+# the best timing, 15 deg).
 [engine.compression]
 cylinders = 4
 displacement = 1.996e-3 # m^3
 ratio = 9.8
 loss = 0.3
+firing_pulses = true # (the default) about the mean torque
+intake_pressure = 2.7 # bar absolute, full throttle at peak torque [est]
+spark_advance = 5.0   # deg before TDC at full load [est]
 
 [clutch] # [est]
 max_torque = 1100.0 # sets a flat upshift's shaft torque peak (slips at it; APE-247)
