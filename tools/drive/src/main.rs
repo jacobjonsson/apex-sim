@@ -276,6 +276,11 @@
 //!                        speed profile from the car's grip)
 //!          --record FILE where the replay goes (default out/drive/
 //!                        session.replay, preview.replay or lap.replay)
+//!          --summary FILE   preview/bench/lap: also write what the run
+//!                        measured as JSON (pass/fail and why, fps, GPU ms
+//!                        per pass, FFB and physics timing, laps and their
+//!                        checks, shots and logs; see app/summary.rs), for
+//!                        `cargo xtask verify`
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
 //!          --no-stream   no live telemetry
 //!          --no-sound    no sound (default: the car's sound on the
@@ -433,6 +438,7 @@ mod app {
     mod racing;
     mod render_loop;
     mod shared;
+    mod summary;
     mod telemetry;
     mod venue;
     #[cfg(test)]
@@ -515,6 +521,8 @@ mod app {
         robot: Robot,
         wet: Option<f64>,
         record: Option<PathBuf>,
+        /// `--summary FILE`: preview, bench and lap write their JSON there.
+        summary: Option<PathBuf>,
         headless: bool,
         speed: f64,
         no_dash: bool,
@@ -582,6 +590,7 @@ mod app {
         let mut centreline = false;
         let mut wet = None;
         let mut record = None;
+        let mut summary = None;
         let mut headless = false;
         let mut speed = 1.0;
         let mut no_dash = false;
@@ -686,6 +695,7 @@ mod app {
                 "--centreline" => centreline = true,
                 "--gain" => gain = Some(real(flag, value(&mut it, flag, "a value")?, "a number", |_| true)?),
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
+                "--summary" => summary = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
                 "--damage" => damage = true,
@@ -760,6 +770,7 @@ mod app {
                 robot: Robot { centreline, pace, level: None },
                 wet,
                 record,
+                summary,
                 headless,
                 speed,
                 no_dash,
@@ -810,18 +821,48 @@ mod app {
             Some(level) => Robot { pace: None, level: Some(level / 100.0), ..base },
             None => base,
         };
+        // `--summary`: the JSON beside the console, written on failure
+        // too (a run that failed before measuring anything says why).
+        let summary_mode = match mode {
+            Mode::Preview { .. } => Some("preview"),
+            Mode::Bench { .. } => Some("bench"),
+            Mode::Lap { .. } => Some("lap"),
+            _ => None,
+        };
+        let summary = match (&o.summary, summary_mode) {
+            (Some(path), Some(_)) => Some(summary::Context::new(path, &args)),
+            (Some(_), None) => return Err("--summary is for preview, bench and lap".into()),
+            (None, _) => None,
+        };
+        let result = (|| -> AnyResult<()> {
         match mode {
             Mode::Calibrate { device } => calibrate(device.as_deref()),
             Mode::CalibrateButtons => calibrate_buttons(),
             Mode::CalibrateShifter => calibrate_shifter(&venue()?),
             Mode::Preview { seconds } => {
-                let (_, checks) = preview(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, o.stream_port, &record_to("preview.replay"), o.robot)?;
-                budget_verdict(&checks)
+                let venue = Venue { robots: field_robots(o.robot), ..venue()? };
+                let record = record_to("preview.replay");
+                let result = preview(&venue, seconds, display, o.stream_port, &record, o.robot);
+                let verdict = match &result {
+                    Ok((_, checks)) => budget_verdict(checks),
+                    Err(e) => Err(e.to_string().into()),
+                };
+                if let Some(s) = &summary {
+                    s.preview(&venue, display.shots.as_deref(), &record, &result, &verdict)?;
+                }
+                verdict
             }
-            Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot),
+            Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot, summary.as_ref()),
             Mode::Lap { laps } => {
                 let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot));
-                sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" })).map(|race| Ended { race, restart: false }))
+                let mut log = Vec::new();
+                let result = sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" }), &mut log).map(|race| Ended { race, restart: false }));
+                if let Some(s) = &summary {
+                    // The robot as `cargo test` checks its lap window.
+                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && venue.field <= 1 && venue.race.is_none() && !o.tires.warm && !o.tires.warm_brakes && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
+                    s.lap(&venue, laps, as_tested, &log, &record_to("lap.replay"), &result)?;
+                }
+                result
             }
             Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
@@ -855,5 +896,10 @@ mod app {
                 sessions(&venue, qualifying, race, |v, q| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
             }
         }
+        })();
+        if let (Some(s), Some(mode), Err(e)) = (&summary, summary_mode, &result) {
+            s.failed_unless_written(mode, &e.to_string())?;
+        }
+        result
     }
 }

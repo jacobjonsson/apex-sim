@@ -17,6 +17,7 @@ use std::time::Instant;
 use super::AnyResult;
 use super::racing::{QUALIFYING_GRACE, finish_session, format_lap, marshal_focus, print_contact, race_step, touch_after, touch_before, traffic};
 use super::shared::PHYSICS_HZ;
+use super::summary::LapSession;
 use super::venue::{Robot, Venue, save_replay, surface_text};
 
 /// The robot drives `laps` timed laps headless, as fast as the CPU
@@ -91,7 +92,7 @@ fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
     Some(format!("skids worn {} um (front to back), deepest {:.2} um all told{limit}", worn.join(" / "), deepest * 1e6))
 }
 
-pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path) -> AnyResult<Option<race::Director>> {
+pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path, log: &mut Vec<LapSession>) -> AnyResult<Option<race::Director>> {
     let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
     let mut car = venue.new_car();
     let mut tape = TapeWriter::new(&venue.replay_header("robot (drive lap)"));
@@ -169,6 +170,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     // A race (`--race`) runs to the flag and everyone home (or a
     // minute after the flag), whatever `laps` says.
     let racing = venue.race;
+    let qualifying = racing.is_some_and(|r| r.is_qualifying());
     let running = |timer: &LapTimer, contact: &Option<FocusContact>| match contact.as_ref().and_then(|c| c.race.as_ref()) {
         Some(r) => !r.done(if r.is_qualifying() { QUALIFYING_GRACE } else { 60.0 }),
         None => timer.laps.len() < laps,
@@ -230,6 +232,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
+            log.push(LapSession::of(qualifying, &timer, t, wall, worst_offset, worst_line, outermost));
             return Err("robot stopped making progress".into());
         }
     }
@@ -241,6 +244,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_offset,
         worst_line
     );
+    log.push(LapSession::of(qualifying, &timer, t, wall, worst_offset, worst_line, outermost));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(

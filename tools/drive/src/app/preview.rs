@@ -32,9 +32,10 @@ use super::render_loop::{RenderReport, render_loop};
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, hud_data, repeatable_steps, steering_lock_deg};
 use super::telemetry::{FFB_LANE, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Robot, Venue, save_replay};
+use super::summary::{BusyTime, RunTiming};
 
 /// `drive preview`'s latency summary.
-const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
+pub(crate) const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 
 pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
     // The robot mid-grid, cars ahead of it and behind (APE-24).
@@ -59,7 +60,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     let repeatable = display.repeatable;
     let physics_thread = {
         let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
-        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
+        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<(Option<BusyTime>, Option<String>)> {
             profile::thread_name("physics");
             if let Err(e) = set_current_thread_time_critical() {
                 eprintln!("warning: could not raise thread priority: {e}");
@@ -191,9 +192,11 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
                 }
             }
+            let busy = step_time.percentiles();
             step_time.print(streamer.is_some());
             let finished = field.finish();
             let field_digest = finished.digest;
+            let field_timing = finished.timing.clone();
             if let Some(t) = finished.timing {
                 println!("field: {t}");
             }
@@ -203,7 +206,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
             }
             save_replay(tape, &car, field_digest, &record);
-            Ok(())
+            Ok((busy, field_timing))
         })?
     };
     let cfg_for_render = render_only_config(cfg.as_ref());
@@ -298,11 +301,11 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     };
     let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, Some(seconds));
     shared.stop.store(true, Ordering::SeqCst);
-    physics_thread.join().map_err(|_| "physics thread panicked")??;
+    let (busy, field_timing) = physics_thread.join().map_err(|_| "physics thread panicked")??;
     let ffb_latency = ffb.latency();
     let ffb_stats = ffb.stats();
     drop(ffb);
-    let report = render_result?;
+    let mut report = render_result?;
     println!("preview ok: {:.0} fps average", report.fps);
     print_ffb_stats(&ffb_stats);
     println!("latency, input to force (simulated wheel, {} ms writes):", SIMULATED_WRITE_TIME.as_millis());
@@ -310,6 +313,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     report.photon.print();
     let mut rows = ffb_measured(&ffb_latency);
     rows.extend(report.photon.measured());
+    report.timing = RunTiming::new(&ffb_stats, &rows, busy, field_timing);
     write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)?;
     let budget = display.gpu_budget.map_or_else(Budget::default, |frame_ms| Budget { frame_ms });
     let checks = match &report.gpu {
@@ -330,7 +334,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
 
 /// Where the preview writes its GPU budget lines, and the bench its
 /// table.
-const PREVIEW_GPU_PATH: &str = "out/drive/preview_gpu.csv";
+pub(crate) const PREVIEW_GPU_PATH: &str = "out/drive/preview_gpu.csv";
 fn write_budget_csv(path: &Path, checks: &[Check]) -> AnyResult<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;

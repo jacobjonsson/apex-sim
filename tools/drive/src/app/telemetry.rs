@@ -252,21 +252,29 @@ impl PhysicsStepTime {
         }
     }
 
-    pub(crate) fn print(&mut self, streaming: bool) {
+    /// The busy time's p50, p99 and max [us] and the loops counted; None
+    /// before the first.
+    pub(crate) fn percentiles(&mut self) -> Option<super::summary::BusyTime> {
         let v = &mut self.samples_us;
         if v.is_empty() {
-            return;
+            return None;
         }
         v.sort_by(f64::total_cmp);
         let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-        println!(
-            "physics busy per loop ({}): p50 {:.1} us, p99 {:.1} us, max {:.0} us over {} loops",
-            if streaming { "streaming" } else { "not streaming" },
-            q(0.5),
-            q(0.99),
-            q(1.0),
-            v.len()
-        );
+        Some(super::summary::BusyTime { loops: v.len() as u64, p50: q(0.5), p99: q(0.99), max: q(1.0) })
+    }
+
+    pub(crate) fn print(&mut self, streaming: bool) {
+        if let Some(b) = self.percentiles() {
+            println!(
+                "physics busy per loop ({}): p50 {:.1} us, p99 {:.1} us, max {:.0} us over {} loops",
+                if streaming { "streaming" } else { "not streaming" },
+                b.p50,
+                b.p99,
+                b.max,
+                b.loops
+            );
+        }
     }
 }
 
