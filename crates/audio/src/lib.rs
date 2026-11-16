@@ -21,7 +21,8 @@
 //!   they bounce out or ratchet over each other instead.
 //! - **Tires**: squeal from each tire's contact-patch friction power,
 //!   pitched up with slip; rolling noise with speed; kerb rumble at the
-//!   ridge-passing frequency; a swish on grass; a thump on sharp load
+//!   ridge-passing frequency; a swish on grass; a crunch of stones in a
+//!   gravel trap, faster with speed; a thump on sharp load
 //!   spikes. Left tires pan left, right tires right.
 //! - **Wind**: filtered noise, quadratic in speed (open cockpit).
 //! - **Contact** (APE-30): a hit (another car, a barrier) is a crunch, a
@@ -60,6 +61,8 @@ pub enum Ground {
     /// Rumble strip: ridges every [`Synth::KERB_RIDGE_LENGTH`].
     Kerb,
     Grass,
+    /// A gravel trap's stones: they crunch under the tread and rattle off.
+    Gravel,
 }
 
 /// One tire's state, for sound.
@@ -210,6 +213,9 @@ struct TireVoice {
     squeal: [Bandpass; 2],
     road: OnePole,
     grass: OnePole,
+    /// Gravel: each stone's tick (its envelope, a band of bright noise).
+    stone: Decay,
+    stone_tone: Bandpass,
     kerb_phase: Phase,
     kerb_lp: OnePole,
     thump: Decay,
@@ -224,6 +230,8 @@ impl TireVoice {
             squeal: [Bandpass::new(1000.0, 14.0, sr), Bandpass::new(1600.0, 9.0, sr)],
             road: OnePole::default(),
             grass: OnePole::default(),
+            stone: Decay::default(),
+            stone_tone: Bandpass::new(2500.0, 1.5, sr),
             kerb_phase: Phase::default(),
             kerb_lp: OnePole::default(),
             thump: Decay::default(),
@@ -603,6 +611,23 @@ impl Synth {
                 v.grass.set_cutoff(700.0 + speed * 10.0, sr);
                 surface = v.grass.process(n2) * (speed / 25.0).min(1.3) * 0.35;
             }
+            Ground::Gravel => {
+                // Stones struck by the tread: ticks of bright noise at
+                // random, more of them the faster it rolls (a tread ~0.2 m
+                // long over ~1.5 cm stones: some hundreds a second at
+                // speed), each a few milliseconds; under them the duller
+                // rush of the bed shifting.
+                let rate = 30.0 + 18.0 * speed;
+                if self.noise.unit() < rate / sr {
+                    let strike = 0.4 + 0.6 * self.noise.unit();
+                    v.stone.trigger(strike, 0.003, sr);
+                }
+                v.stone_tone.set(1800.0 + 900.0 * (n1 * 0.5 + 0.5), 1.5, sr);
+                let tick = v.stone_tone.process(n1) * v.stone.next() * 6.0;
+                v.grass.set_cutoff(400.0 + speed * 8.0, sr);
+                let bed = v.grass.process(n2);
+                surface = (tick + 0.5 * bed) * (speed / 20.0).min(1.3) * rolling * 0.4;
+            }
         }
         let thump_env = v.thump.next();
         v.thump_lp.set_cutoff(140.0, sr);
@@ -793,6 +818,22 @@ mod tests {
         let x = hold(f, 1.0);
         // 25 m/s over 0.5 m ridges: 50 Hz.
         assert!(tone(&x, 50.0) > 3.0 * tone(&x, 35.0));
+    }
+
+    /// Gravel crunches: louder than grass at the same speed, brighter, and
+    /// it grows with speed.
+    #[test]
+    fn gravel_crunches_louder_and_brighter_than_grass() {
+        let on = |ground: Ground, speed: f32| {
+            let mut f = AudioFrame { stalled: true, speed: speed as f64, ..Default::default() };
+            f.tires.iter_mut().for_each(|t| t.ground = ground);
+            hold(f, 1.0)
+        };
+        let (gravel, grass) = (on(Ground::Gravel, 20.0), on(Ground::Grass, 20.0));
+        assert!(rms(&gravel) > 1.2 * rms(&grass), "gravel {} grass {}", rms(&gravel), rms(&grass));
+        assert!(tone(&gravel, 2200.0) > 2.0 * tone(&grass, 2200.0));
+        assert!(rms(&on(Ground::Gravel, 30.0)) > rms(&on(Ground::Gravel, 8.0)));
+        assert!(gravel.iter().all(|v| v.is_finite() && v.abs() < 1.0));
     }
 
     #[test]

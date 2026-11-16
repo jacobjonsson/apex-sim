@@ -1,8 +1,8 @@
 # Photo-scanned texture sets for the track's surfaces and the ground (APE-93).
 #
 # Each set replaces one procedural layer (crates/render/src/texture.rs):
-# asphalt, concrete (the kerbs' base), grass, soil (bare banks); gravel is
-# kept for gravel traps, which no surface has yet. Lines, kerb paint, rubber
+# asphalt, concrete (the kerbs' base), grass, soil (bare banks), gravel (the
+# gravel traps, APE-296). Lines, kerb paint, rubber
 # and skid marks stay procedural on top.
 #
 # The files are not in git: `drive textures fetch` downloads them (it lists
@@ -11,8 +11,8 @@
 # shows what is there; `drive textures standin` writes stand-ins made from
 # the procedural layers under the same names to out/textures/standin.
 #
-# Per set: `optional` (not in a default `fetch`; gravel, until gravel traps
-# exist, APE-19: `fetch --optional`, or name the set), `size_m` the ground the scan covers (as the source gives it),
+# Per set: `optional` (not in a default `fetch`; gravel, whose procedural
+# layer stands in: `fetch --optional`, or name the set), `size_m` the ground the scan covers (as the source gives it),
 # `tile_m` that rounded to a divisor of 200 m (the shaders' wrap),
 # `flatten_m` the scale beyond which the albedo's variation is taken out
 # (a scan's blotches repeat with every tile; the macro noise varies the
@@ -263,7 +263,7 @@ bytes = 244249
 md5 = "df23614707acdfece0d89aa7299e1fa3"
 sha256 = "b903d2b713606b6b5cb5c21628f40399f2be58b4a63ee7b87896138c7a486465"
 
-# For gravel traps: no track surface is gravel yet, so nothing shows it.
+# For the gravel traps (APE-296): optional, the procedural gravel stands in.
 [[set]]
 name = "ganges_river_pebbles"
 optional = true

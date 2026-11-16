@@ -62,9 +62,9 @@ cbuffer Frame : register(b1)
     float4 sun_light;                  // rgb: the sun's irradiance at normal incidence
     float4 sun_disc;                   // rgb: radiance of the disc, w: cos of its angular radius
     float4 sh[9];                      // sky irradiance / pi, order-2 spherical harmonics (rgb)
-    float4 tiles;                      // 1 / tile size [1/m]: asphalt, concrete, grass, soil
+    float4 tiles[2];                   // 1 / tile size [1/m]: asphalt, concrete, grass, soil; gravel
     float4 detail_params;              // x: 1 / macro noise tile [1/m], y: 1 = ground map, z: 1 = track map, w: the ground layers' gradient scale
-    float4 layer_mean[4];              // per layer: mean linear albedo (rgb), roughness (a)
+    float4 layer_mean[5];              // per layer: mean linear albedo (rgb), roughness (a)
     float4 track_params;               // x: 1 / lap length, y: 1 / map width, z: map half width [m]
     float4 ground_params;              // xy: camera xy minus the ground map's origin [m], zw: 1 / its extent [1/m]
     // The atmosphere (`Atmosphere::optical_depth`) and its tables.
@@ -147,6 +147,7 @@ static const uint DETAIL_BRUSHED = 12;
 static const uint DETAIL_TURNED = 13;
 static const uint DETAIL_LEAVES = 14;
 static const uint DETAIL_TEXTURED = 15;
+static const uint DETAIL_GRAVEL = 16;
 // A set of detail kinds: a bit per kind.
 #define KIND(k) (1u << (k))
 // The kinds each lit entry point (`ps_lit_*`, one per draw group: `Lit`
@@ -158,7 +159,7 @@ static const uint DETAIL_TEXTURED = 15;
 static const uint LIT_PLAIN = KIND(DETAIL_NONE);
 static const uint LIT_CAR = KIND(DETAIL_NONE) | KIND(DETAIL_MIRROR) | KIND(DETAIL_CARBON) | KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED) | KIND(DETAIL_TEXTURED);
 static const uint LIT_SCENERY = KIND(DETAIL_NONE) | KIND(DETAIL_FOLIAGE);
-static const uint LIT_TRACK = KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE) | KIND(DETAIL_KERB);
+static const uint LIT_TRACK = KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE) | KIND(DETAIL_KERB) | KIND(DETAIL_GRAVEL);
 static const uint LIT_TERRAIN = KIND(DETAIL_TERRAIN);
 static const uint LIT_GRASS = KIND(DETAIL_GRASS) | KIND(DETAIL_FENCE) | KIND(DETAIL_SPOKES) | KIND(DETAIL_GLASS) | KIND(DETAIL_LEAVES);
 // Mirrors (effects.rs): images drawn at most, and the glass's reflectance.
@@ -169,7 +170,14 @@ static const uint LAYER_ASPHALT = 0;
 static const uint LAYER_CONCRETE = 1;
 static const uint LAYER_GRASS = 2;
 static const uint LAYER_SOIL = 3;
-static const uint LAYER_MACRO = 4;
+static const uint LAYER_GRAVEL = 4;
+static const uint LAYER_MACRO = 5;
+
+// 1 / layer `layer`'s tile [1/m].
+float tile_inv(uint layer)
+{
+    return tiles[layer / 4][layer % 4];
+}
 
 struct VSIn
 {
@@ -615,7 +623,7 @@ Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
     // (`GROUND_ANISOTROPY`): `layer` is a constant at every call, so this
     // folds away.
     float4 a, d;
-    if (layer >= LAYER_GRASS)
+    if (layer == LAYER_GRASS || layer == LAYER_SOIL)
     {
         // A scanned ground set may be finer than the ground needs: its
         // gradients are widened to the density the grass is sampled at
@@ -626,7 +634,7 @@ Texel fetch_layer(uint layer, float2 uv, float2 dx, float2 dy)
         // under a texel of that density, widening with the footprint to
         // the full scale where it covers `g` of them.
         if (layer == LAYER_GRASS)
-            g = clamp(ground_texels(dx, dy) * (GROUND_TEXELS_PER_M / tiles[LAYER_GRASS]), 1.0, g);
+            g = clamp(ground_texels(dx, dy) * (GROUND_TEXELS_PER_M / tile_inv(LAYER_GRASS)), 1.0, g);
         dx *= g;
         dy *= g;
         a = albedo_tex.SampleGrad(ground_wrap, float3(uv, layer), dx, dy);
@@ -699,7 +707,7 @@ struct Footprint
 // on noisy asphalt and grass the narrower blend shows no seam (APE-135).
 Texel layer_at(uint layer, Footprint f, float select, float tile_scale)
 {
-    float inv = tiles[layer] * tile_scale;
+    float inv = tile_inv(layer) * tile_scale;
     float w = smoothstep(0.46, 0.54, select);
     Texel t = (Texel)0;
     [branch] if (w < 0.999)
@@ -981,6 +989,23 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
         {
             float2 water = water_at(m.w, rubber_at(track));
             wet_surface(t, ns, occlusion, ng, float2(water.x, 0.3 * water.y), lerp(0.4, 0.15, paint), lerp(0.25, 0.08, paint), f.p);
+        }
+    }
+    else if (of_kinds(kinds & ~(KIND(DETAIL_ASPHALT) | KIND(DETAIL_LINE) | KIND(DETAIL_KERB)), kind, KIND(DETAIL_GRAVEL)))
+    {
+        // A gravel trap's stones about the vertex colour, raked unevenly
+        // and thrown about by the cars: lighter and darker over metres.
+        t = layer_at(LAYER_GRAVEL, f, m.x, 1.0);
+        float4 mean = layer_mean[LAYER_GRAVEL];
+        t.albedo = col * t.albedo / mean.rgb * lerp(0.85, 1.12, m.y) * lerp(0.92, 1.05, m.z);
+        t.roughness = roughness * t.roughness / mean.a;
+        ns = detail_normal(ng, t.nxy, 1.0);
+        occlusion = lerp(1.0, t.cavity, 0.7);
+        // Wet stones darken and shine; the bed drains, so nothing stands.
+        [branch] if (weather.x > 0.0)
+        {
+            float2 water = water_at(m.w, 0.0);
+            wet_surface(t, ns, occlusion, ng, float2(water.x, 0.0), 0.45, 0.3, f.p);
         }
     }
     else
@@ -2890,6 +2915,15 @@ static const uint PARTICLE_SMOKE = 4;
 // (a black body's glow, from the CPU), drawn as the streak it makes over
 // an exposure, widened to a pixel and fainter by as much, as rain is.
 static const uint PARTICLE_SPARK = 5;
+// A stone out of a gravel trap: a small hard bit, like a grass clipping.
+static const uint PARTICLE_STONE = 6;
+
+// Whether a kind is solid bits (hard-edged, lit like a small leaf) rather
+// than a cloud.
+bool particle_solid(uint kind)
+{
+    return kind == PARTICLE_GRASS || kind == PARTICLE_STONE;
+}
 static const float SPARK_SHUTTER = 1.0 / 60.0;
 
 // A puff fades out as its radius grows from FADE_SIZE to CULL_SIZE of the
@@ -2996,7 +3030,7 @@ PSParticleIn vs_particle(VSParticleIn i)
     side = dot(side, side) > 1e-6 ? normalize(side) : float3(1.0, 0.0, 0.0);
     float3 up = cross(side, f);
     // Grass bits are small, longer than wide; the clouds round.
-    float2 shape = kind == PARTICLE_GRASS ? float2(1.0, 0.45) : float2(1.0, 1.0);
+    float2 shape = kind == PARTICLE_GRASS ? float2(1.0, 0.45) : (kind == PARTICLE_STONE ? float2(1.0, 0.75) : float2(1.0, 1.0));
     // A puff passing the eye covers much of the view while it fades
     // (`ps_particle`), and an old one has grown big and faint: their many
     // pixels cost most of the pass and spiked it as the spray swept past
@@ -3018,7 +3052,7 @@ PSParticleIn vs_particle(VSParticleIn i)
         o.pos = float4(2.0, 2.0, 0.5, 1.0);
         return o;
     }
-    float extent = kind == PARTICLE_GRASS ? 1.0 : particle_extent(opacity);
+    float extent = particle_solid(kind) ? 1.0 : particle_extent(opacity);
     float turn = seed * 2.0 * PI;
     float2 ks = k * shape * extent;
     float2 kr = float2(ks.x * cos(turn) - ks.y * sin(turn), ks.x * sin(turn) + ks.y * cos(turn));
@@ -3035,10 +3069,14 @@ PSParticleIn vs_particle(VSParticleIn i)
     float cos_t = dot(-v, sun_dir.xyz);
     float3 albedo;
     float3 scatter;
-    if (kind == PARTICLE_GRASS)
+    if (particle_solid(kind))
     {
         // Solid bits: lit like a small leaf, a random side to the sun.
-        albedo = seed > 0.7 ? float3(0.16, 0.12, 0.06) : float3(0.07, 0.15, 0.035) * (0.7 + 0.6 * frac(seed * 13.7));
+        // Clippings green (some clods of earth), stones buff to grey.
+        if (kind == PARTICLE_STONE)
+            albedo = lerp(float3(0.30, 0.26, 0.19), float3(0.48, 0.45, 0.40), frac(seed * 13.7));
+        else
+            albedo = seed > 0.7 ? float3(0.16, 0.12, 0.06) : float3(0.07, 0.15, 0.035) * (0.7 + 0.6 * frac(seed * 13.7));
         float facing = 0.25 + 0.5 * frac(seed * 7.3);
         scatter = sun_light.rgb * sun * facing / PI + sky_diffuse(float3(0.0, 0.0, 1.0));
     }
@@ -3070,9 +3108,9 @@ float4 ps_particle(PSParticleIn i) : SV_Target
         // smaller than the scene's depth steps).
         return float4(i.color.rgb, saturate(i.color.a * (1.0 - abs(i.uv.x)) * 2.0));
     }
-    if (kind == PARTICLE_GRASS)
+    if (particle_solid(kind))
     {
-        // A clipping: a hard-edged blade across the quad.
+        // A clipping or a stone: hard-edged across the quad.
         float edge = max(fwidth(d), 1e-3);
         alpha = saturate((0.85 - d) / edge);
     }

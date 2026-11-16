@@ -240,6 +240,9 @@ pub enum Detail {
     /// each slot ([`TextureLayers`]), -1 for none. See
     /// [`Material::textured`].
     Textured,
+    /// A gravel trap's loose stones about the vertex colour, varied over
+    /// metres.
+    Gravel,
 }
 
 /// Which of the mesh's own axes brushed metal's grain runs along, or

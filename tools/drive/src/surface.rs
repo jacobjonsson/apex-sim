@@ -10,13 +10,13 @@
 //!   exposed each point is (crest or hollow) and how much of the sky it
 //!   sees, from the measured heightmap.
 //! - **Skid marks** ([`SkidMarks`]): rubber left by tires sliding hard on
-//!   asphalt, lines and kerbs, from the friction energy their contact
+//!   asphalt, lines, kerbs and paved run-off, from the friction energy their contact
 //!   patches leave per metre, as decals laid along each tire's path.
 
 use crate::scene::WheelState;
 use apex_core::math::Vec3;
 use apex_render::{Decal, GroundMap, TrackMap};
-use apex_track::{Material as Surface, RacingLine, SpeedProfile, Track};
+use apex_track::{RacingLine, SpeedProfile, Track};
 
 /// Track map texel along the lap [m] (coarser on laps too long for a
 /// texture at this).
@@ -40,8 +40,7 @@ pub fn rubber_map(track: &Track, line: &RacingLine, speeds: &SpeedProfile, grip:
     let st = track.stations();
     let n = st.len();
     let length = track.length();
-    let max_half = st.iter().map(|s| s.half_width).fold(0.0, f64::max);
-    let half_width = max_half + track.definition.kerb_width + 0.5;
+    let half_width = track.track_map_half_width();
     let columns = ((length / RUBBER_TEXEL_ALONG).ceil() as usize).clamp(8, MAX_MAP_SIZE);
     let rows = ((2.0 * half_width / RUBBER_TEXEL_ACROSS).ceil() as usize).clamp(8, MAX_MAP_SIZE);
     // How hard the tires work at each station: lateral and longitudinal
@@ -213,7 +212,7 @@ impl SkidMarks {
     /// stops. New pieces go to `out`.
     pub fn update(&mut self, track: &Track, wheels: &[WheelState; 4], out: &mut Vec<Decal>) {
         for (i, w) in wheels.iter().enumerate() {
-            let hard = track.render_surface(w.contact + Vec3::new(0.0, 0.0, 0.3)).filter(|&(_, m)| m != Surface::Grass);
+            let hard = track.render_surface(w.contact + Vec3::new(0.0, 0.0, 0.3)).filter(|&(_, m)| m.takes_marks());
             let opacity = match hard {
                 Some(_) => MARK_OPACITY * smoothstep(MARK_START, MARK_FULL, w.skid),
                 None => 0.0,
@@ -399,7 +398,7 @@ mod tests {
             for c in d.corners {
                 let (z, m) = track.render_surface(c + Vec3::new(0.0, 0.0, 1.0)).unwrap();
                 assert!((c.z - z - MARK_LIFT).abs() < 1e-6, "{} vs {z}", c.z);
-                assert_ne!(m, Surface::Grass);
+                assert!(m.takes_marks(), "{m:?}");
             }
             // As wide as the tread, and pieces join end to start.
             assert!(((d.corners[0] - d.corners[1]).length() - 0.17).abs() < 0.01);

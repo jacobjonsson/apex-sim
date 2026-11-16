@@ -232,6 +232,10 @@ pub fn surface_material(surface: apex_track::Material) -> Material {
         Surface::Line => Material::glossy([1.0; 3], 0.55).with_detail(Detail::Line),
         Surface::Kerb => Material::glossy([1.0; 3], 0.55).with_detail(Detail::Kerb),
         Surface::Grass => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Terrain),
+        // Dusty stones: rough; their texture's own roughness varies it.
+        Surface::Gravel => Material::glossy([1.0; 3], 0.85).with_detail(Detail::Gravel),
+        // Asphalt without the rubber (its vertices sit off the track map).
+        Surface::RunoffAsphalt => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Asphalt),
     }
 }
 

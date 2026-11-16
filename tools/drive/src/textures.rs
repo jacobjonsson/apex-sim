@@ -3,8 +3,8 @@
 //! fetching them (after asking).
 //!
 //! `data/textures/manifest.toml` lists each set: which layer it replaces
-//! (`apex_render::texture::Layer`: asphalt, concrete, grass, soil; or
-//! gravel, kept for gravel traps, which no surface uses yet), where it
+//! (`apex_render::texture::Layer`: asphalt, concrete, grass, soil or
+//! gravel, the gravel traps' since APE-296), where it
 //! comes from (source, page, author, licence), the ground it covers, and
 //! its files: map (albedo, normal, roughness, ao, height), name, download
 //! URL, size, the MD5 the source publishes and the SHA-256 once fetched.
@@ -66,10 +66,11 @@ pub struct Manifest {
 pub struct Set {
     /// Also the set's folder.
     pub name: String,
-    /// asphalt, concrete, grass, soil, or gravel (not used yet).
+    /// asphalt, concrete, grass, soil or gravel.
     pub layer: String,
     /// Left out of a default `fetch` (`--optional` or naming the set brings
-    /// it): the gravel set, until gravel traps exist (APE-19).
+    /// it): the gravel set (the procedural gravel stands in, and few
+    /// surfaces are gravel).
     #[serde(default)]
     pub optional: bool,
     pub title: String,
@@ -160,7 +161,7 @@ impl Manifest {
             if self.sets[..k].iter().any(|o| o.name == *n) {
                 return Err(format!("set {n} listed twice"));
             }
-            if s.render_layer().is_none() && s.layer != "gravel" {
+            if s.render_layer().is_none() {
                 return Err(format!("{n}: layer {:?}: expected asphalt, concrete, grass, soil or gravel", s.layer));
             }
             if s.render_layer().is_some() && self.sets[..k].iter().any(|o| o.layer == s.layer) {
@@ -206,7 +207,7 @@ impl Manifest {
 }
 
 impl Set {
-    /// The renderer's layer, or None for gravel.
+    /// The renderer's layer (None: not one it knows).
     pub fn render_layer(&self) -> Option<Layer> {
         Layer::parse(&self.layer)
     }

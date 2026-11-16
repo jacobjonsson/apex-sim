@@ -1044,11 +1044,13 @@ mod tests {
     }
 
     /// Tracks without measured far land keep the procedural one exactly as
-    /// it was before APE-130 (digests taken from that build).
+    /// it was before APE-130 (digests taken from that build; Apex Park's
+    /// since APE-296, whose run-off moved the verge ends its terrain is
+    /// blended from).
     #[test]
     fn procedural_far_land_is_unchanged() {
         for (file, want) in [
-            ("tracks/apex_park.toml", 0x495e_d876_3356_2550u64),
+            ("tracks/apex_park.toml", 0xd43c_5485_3ba0_fd3fu64),
             ("tracks/cadwell_park.toml", 0x6729_947a_cb76_1f47),
             ("tracks/oulton_park_island.toml", 0x9a87_4b71_5a3a_14a8),
             ("tracks/snetterton_300.toml", 0xbc77_fda2_352b_f705),

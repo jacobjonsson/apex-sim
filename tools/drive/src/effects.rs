@@ -37,6 +37,20 @@ pub enum Ground {
     Hard,
     /// Grass and the soil under it, on the verges and off the track mesh.
     Soft,
+    /// A gravel trap: stones and their dust.
+    Gravel,
+}
+
+impl Ground {
+    /// What a wheel on `material` runs on (None: off every track mesh,
+    /// the terrain's grass).
+    pub fn of(material: Option<Surface>) -> Self {
+        match material {
+            None | Some(Surface::Grass) => Ground::Soft,
+            Some(Surface::Gravel) => Ground::Gravel,
+            Some(Surface::Asphalt | Surface::Line | Surface::Kerb | Surface::RunoffAsphalt) => Ground::Hard,
+        }
+    }
 }
 
 /// A spark is one grain of the titanium a skid loses: ~0.3 mm across
@@ -52,26 +66,35 @@ pub const SPARK_IGNITION: [f64; 2] = [3.0, 12.0];
 pub const MAX_SPARKS_PER_FRAME: f64 = 600.0;
 
 /// Particles per second a wheel throws, by kind (`ParticleKind::WHEEL`'s
-/// order: spray, mist, dust, grass, smoke), on `ground` with `water` on
+/// order: spray, mist, dust, grass, smoke, stones), on `ground` with `water` on
 /// it (0 dry .. 1 wet), at `speed` over the ground [m/s], sliding with
 /// `skid` [J/m] of friction energy per metre; a rear wheel throws more
 /// spray (it runs in the fronts' wake, through water they have stirred).
-pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [f64; 5] {
+pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [f64; 6] {
     let water = water.clamp(0.0, 1.0);
     let dry = (1.0 - water) * (1.0 - water);
     let spray = water * smoothstep(3.0, 15.0, speed) * (60.0 + 6.0 * speed) * if rear { 1.5 } else { 1.0 };
     let mist = water * smoothstep(8.0, 30.0, speed) * 0.8 * speed;
-    let (dust, grass, smoke) = match ground {
+    let (dust, grass, smoke, stones) = match ground {
         Ground::Soft => (
             dry * smoothstep(2.0, 10.0, speed) * (1.5 * speed + skid / 50.0),
             smoothstep(1.0, 6.0, speed) * (2.0 * speed + skid / 20.0) * (1.0 - 0.5 * water),
             0.0,
+            0.0,
         ),
         // Smoke from a tire sliding hard on a dry surface: a lockup or
         // wheelspin, past where the skid marks are already dark.
-        Ground::Hard => (0.0, 0.0, (1.0 - water) * smoothstep(600.0, 1500.0, skid) * 80.0),
+        Ground::Hard => (0.0, 0.0, (1.0 - water) * smoothstep(600.0, 1500.0, skid) * 80.0, 0.0),
+        // A gravel trap: dustier than grass (the fines between the
+        // stones), and stones thrown off the tread, more as it slides.
+        Ground::Gravel => (
+            dry * smoothstep(2.0, 10.0, speed) * (2.5 * speed + skid / 30.0),
+            0.0,
+            0.0,
+            smoothstep(1.0, 6.0, speed) * (1.5 * speed + skid / 25.0),
+        ),
     };
-    [spray, mist, dust, grass, smoke]
+    [spray, mist, dust, grass, smoke, stones]
 }
 
 /// Particles alive at most [particles], every car's together.
@@ -211,7 +234,7 @@ struct WheelPlan {
     /// The tread's speed [m/s]: what it throws things off at.
     tread: f64,
     /// Particles per second by kind.
-    rate: [f64; 5],
+    rate: [f64; 6],
 }
 
 /// What one car's four wheels throw: its tires' sizes and what it owes
@@ -220,7 +243,7 @@ struct WheelPlan {
 pub struct CarEmitter {
     /// Particles owed per wheel and kind: what the rates add up to, less
     /// what was emitted (rates times a frame are fractions).
-    owed: [[f64; 5]; 4],
+    owed: [[f64; 6]; 4],
     /// Each tire's loaded radius [m] (FL, FR, RL, RR).
     radius: [f64; 4],
     /// This frame's: per wheel, and the car's axes.
@@ -239,7 +262,7 @@ pub struct CarEmitter {
 impl CarEmitter {
     pub fn new(radius: [f64; 4]) -> Self {
         Self {
-            owed: [[0.0; 5]; 4],
+            owed: [[0.0; 6]; 4],
             radius,
             wheels: [WheelPlan::default(); 4],
             forward: Vec3::X,
@@ -278,12 +301,11 @@ impl CarEmitter {
             let speed = v.x.hypot(v.y);
             let rate = if far {
                 let mist = rates(Ground::Hard, water, speed, 0.0, i >= 2)[1] * FAR_MIST_SHARE;
-                [0.0, mist, 0.0, 0.0, 0.0]
+                [0.0, mist, 0.0, 0.0, 0.0, 0.0]
             } else {
-                let ground = match track.map(|t| t.render_surface(w.contact + Vec3::new(0.0, 0.0, 0.3))) {
+                let ground = match track {
                     None => Ground::Hard,
-                    Some(Some((_, Surface::Asphalt | Surface::Line | Surface::Kerb))) => Ground::Hard,
-                    Some(_) => Ground::Soft,
+                    Some(t) => Ground::of(t.render_surface(w.contact + Vec3::new(0.0, 0.0, 0.3)).map(|(_, m)| m)),
                 };
                 rates(ground, water, speed, w.skid, i >= 2)
             };
@@ -348,6 +370,19 @@ impl CarEmitter {
                         velocity: v * 0.5 + Vec3::Z * (1.0 + 0.1 * tread),
                         spread: Vec3::new(1.5, 1.5, 1.0),
                         radius: 0.15,
+                        ground: w.contact.z,
+                        opacity,
+                        grow,
+                        life,
+                    },
+                    // Stones off the tread: flung up and out, fast.
+                    ParticleKind::Stone => Emission {
+                        kind,
+                        position: base + Vec3::Z * 0.08,
+                        scatter: 0.06,
+                        velocity: v * 0.8 + Vec3::Z * (0.25 * tread) + out * (0.12 * tread),
+                        spread: Vec3::new(0.15, 0.15, 0.12) * tread + Vec3::new(1.0, 1.0, 0.5),
+                        radius: 0.012,
                         ground: w.contact.z,
                         opacity,
                         grow,

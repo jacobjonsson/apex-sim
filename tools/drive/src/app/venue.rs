@@ -615,17 +615,19 @@ pub(crate) fn track_mismatch(h: &replay::Header, venue: &Venue) -> Option<String
 // ---------------------------------------------------------------- calibrate
 
 /// Surface conditions and grip by material, e.g. "surface: dry; grip
-/// asphalt 1.00, painted lines 0.90, kerbs 0.85, grass 0.55".
+/// asphalt 1.00, painted lines 0.90, kerbs 0.85, grass 0.55, gravel
+/// 0.45".
 pub(crate) fn surface_text(track: &Track) -> String {
     let c = track.conditions();
     let grip = |m: Material| track.properties(m).grip;
     format!(
-        "surface: {}; grip asphalt {:.2}, painted lines {:.2}, kerbs {:.2}, grass {:.2}",
+        "surface: {}; grip asphalt {:.2}, painted lines {:.2}, kerbs {:.2}, grass {:.2}, gravel {:.2}",
         if c.wetness > 0.0 { format!("wetness {:.2}", c.wetness) } else { "dry".into() },
         grip(Material::Asphalt),
         grip(Material::Line),
         grip(Material::Kerb),
-        grip(Material::Grass)
+        grip(Material::Grass),
+        grip(Material::Gravel)
     )
 }
 

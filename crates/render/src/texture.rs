@@ -1,5 +1,5 @@
 //! Procedural surface textures, generated on the CPU once (like the sky):
-//! asphalt, concrete (the kerbs' base), grass and soil, and a layer of
+//! asphalt, concrete (the kerbs' base), grass, soil and gravel, and a layer of
 //! large-scale noise that breaks up their repetition.
 //!
 //! Two texture arrays with one layer per surface ([`Layer`]), square, with
@@ -66,10 +66,12 @@ pub enum Layer {
     Grass = 2,
     /// Bare earth with pebbles.
     Soil = 3,
+    /// A gravel trap: loose rounded stones (5-16 mm), dark gaps between.
+    Gravel = 4,
 }
 
 impl Layer {
-    pub const ALL: [Layer; 4] = [Layer::Asphalt, Layer::Concrete, Layer::Grass, Layer::Soil];
+    pub const ALL: [Layer; 5] = [Layer::Asphalt, Layer::Concrete, Layer::Grass, Layer::Soil, Layer::Gravel];
 
     /// The layer's name in texture manifests.
     pub fn name(self) -> &'static str {
@@ -78,6 +80,7 @@ impl Layer {
             Layer::Concrete => "concrete",
             Layer::Grass => "grass",
             Layer::Soil => "soil",
+            Layer::Gravel => "gravel",
         }
     }
 
@@ -91,14 +94,17 @@ impl Layer {
     /// taken modulo 1000 m, and rotated by a 3-4-5 triangle).
     pub fn tile(self) -> f64 {
         match self {
-            Layer::Asphalt => 1.0,
+            Layer::Asphalt | Layer::Gravel => 1.0,
             Layer::Concrete | Layer::Grass | Layer::Soil => 2.0,
         }
     }
 }
 
+/// Number of surface layers.
+pub const LAYERS: usize = Layer::ALL.len();
+
 /// The detail array's layer of large-scale noise.
-pub const MACRO_LAYER: usize = 4;
+pub const MACRO_LAYER: usize = LAYERS;
 
 /// The ground the macro noise tiles over [m] (a divisor of 200).
 pub const MACRO_TILE: f64 = 200.0;
@@ -175,10 +181,10 @@ pub struct SurfaceTextures {
     /// The albedo as the GPU gets it: BC3.
     pub albedo_bc: BlockArray,
     /// Mean linear albedo (rgb) and roughness (a) of each layer's mip 0.
-    pub means: [[f32; 4]; 4],
+    pub means: [[f32; 4]; LAYERS],
     /// The ground each layer's tile covers [m]: [`Layer::tile`], or a
     /// scanned set's own.
-    pub tiles: [f64; 4],
+    pub tiles: [f64; LAYERS],
 }
 
 impl SurfaceTextures {
@@ -227,8 +233,8 @@ impl SurfaceTextures {
         Ok(Self::assemble(size, &surfaces, macro_noise, tiles))
     }
 
-    fn assemble(size: usize, surfaces: &[Surface], macro_noise: Vec<[f32; 4]>, tiles: [f64; 4]) -> Self {
-        let mut means = [[0.0f32; 4]; 4];
+    fn assemble(size: usize, surfaces: &[Surface], macro_noise: Vec<[f32; 4]>, tiles: [f64; LAYERS]) -> Self {
+        let mut means = [[0.0f32; 4]; LAYERS];
         let mut albedo = Vec::new();
         let mut detail = Vec::new();
         for (k, s) in surfaces.iter().enumerate() {
@@ -433,6 +439,7 @@ fn generate_layer(layer: Layer, size: usize) -> Surface {
         Layer::Concrete => concrete(size),
         Layer::Grass => grass(size),
         Layer::Soil => soil(size),
+        Layer::Gravel => gravel(size),
     }
 }
 
@@ -572,6 +579,43 @@ fn soil(size: usize) -> Surface {
         s.albedo[i] = f32x3(lerp3(earth, stone, pebble));
         s.roughness[i] = (0.95 - 0.15 * pebble) as f32;
         s.cavity[i] = (0.6 + 0.4 * pebble.max(t - 0.5)) as f32;
+    }
+    s
+}
+
+/// A gravel trap's bed: loose rounded stones, the larger ~18 mm apart with
+/// smaller ones in the gaps between, no binder: the gaps are shadow. Each
+/// stone its own shade of buff (in brightness only: a block of four
+/// colours along a line, as BC3 keeps, holds that and not hue too; the
+/// shaders vary the tint over metres), dusty, so rough even on top.
+fn gravel(size: usize) -> Surface {
+    let mut s = Surface::new(size, Layer::Gravel.tile());
+    let pick = |r: f64| [0.42, 0.37, 0.28].map(|c| c * (0.75 + 0.6 * r * r));
+    for (i, u, v) in texels(size) {
+        // Stones: rounded (a dome from their edge), the gaps between their
+        // cells a few millimetres wide, wandering with noise.
+        let stone_at = |w: &Worley, gap: f64| {
+            let edge = w.f2 - w.f1;
+            (smoothstep(gap, gap + 0.12, edge), ((edge - gap) / 0.45).clamp(0.0, 1.0).sqrt())
+        };
+        let big = worley(u, v, 56, 51);
+        let small = worley(u, v, 110, 52);
+        let gap = 0.12 + 0.12 * value_noise(u * 50.0, v * 50.0, 50, 53);
+        let (b, b_dome) = stone_at(&big, gap);
+        let (sm, s_dome) = stone_at(&small, 0.2);
+        // A small stone shows only where no big one lies, lower down.
+        let small_here = sm * (1.0 - b);
+        let stone = b.max(0.85 * small_here);
+        let (id, dome, lift) = if b >= small_here { (big.id, b_dome, 1.0) } else { (small.id, s_dome, 0.5) };
+        let (r, r2) = (unit(id, 54), unit(id, 55));
+        s.height[i] = (0.005 * lift * stone * (0.35 + 0.65 * dome) * (0.7 + 0.3 * r2)) as f32;
+        let tone = 0.8 + 0.3 * r2;
+        let colour = pick(r).map(|c| c * tone * (0.85 + 0.15 * dome));
+        // Dust and fines in the gaps, in shadow.
+        let gap_colour = [0.42, 0.37, 0.28].map(|c| c * 0.17 * (0.8 + 0.4 * fbm(u, v, 32, 3, 56)));
+        s.albedo[i] = f32x3(lerp3(gap_colour, colour, stone));
+        s.roughness[i] = (1.0 - 0.22 * stone * dome) as f32;
+        s.cavity[i] = (0.25 + 0.75 * stone * (0.5 + 0.5 * dome)) as f32;
     }
     s
 }
@@ -997,8 +1041,9 @@ mod tests {
     #[test]
     fn every_layer_has_a_full_mip_chain() {
         let t = textures();
-        assert_eq!(t.albedo.layers.len(), 4);
-        assert_eq!(t.detail.layers.len(), 5);
+        assert_eq!(t.albedo.layers.len(), LAYERS);
+        assert_eq!(t.detail.layers.len(), LAYERS + 1);
+        assert_eq!(MACRO_LAYER, LAYERS);
         for array in [&t.albedo, &t.detail] {
             assert_eq!(array.mips(), 9, "256 .. 1");
             for layer in &array.layers {
@@ -1050,7 +1095,8 @@ mod tests {
     }
 
     /// The surfaces look like what they are: dark asphalt with lighter
-    /// stones, mostly painted lines and kerbs, green grass, brown soil.
+    /// stones, mostly painted lines and kerbs, green grass, brown soil,
+    /// buff gravel: light stones with dark gaps between them.
     #[test]
     fn surfaces_have_plausible_albedo_roughness_and_paint() {
         let t = textures();
@@ -1064,6 +1110,12 @@ mod tests {
         assert!(soil[0] > soil[1] && soil[1] > soil[2], "soil not brown: {soil:?}");
         let concrete = mean(Layer::Concrete);
         assert!((0.2..0.4).contains(&concrete[1]), "concrete {concrete:?}");
+        let gravel = mean(Layer::Gravel);
+        assert!(gravel[0] > gravel[2] && (0.2..0.45).contains(&gravel[1]) && gravel[3] > 0.75, "gravel {gravel:?}");
+        let g = &t.albedo.layers[Layer::Gravel as usize][0];
+        let lum: Vec<f64> = g.iter().map(|&p| luminance(p)).collect();
+        let gaps = lum.iter().filter(|&&l| l < 0.1).count() as f64 / lum.len() as f64;
+        assert!((0.05..0.35).contains(&gaps), "gravel gap share {gaps}");
         // Asphalt texels: the stones are lighter than the binder, and a
         // good part of the surface.
         let a = &t.albedo.layers[Layer::Asphalt as usize][0];
@@ -1163,7 +1215,7 @@ mod tests {
         let p = SurfaceTextures::generate(size);
         assert_eq!(t.albedo.layers[1..], p.albedo.layers[1..]);
         assert_eq!(t.detail.layers[1..], p.detail.layers[1..]);
-        assert_eq!(t.tiles, [1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(t.tiles, [1.0, 2.0, 2.0, 2.0, 1.0]);
         // The blotches are in the stand-in, about the same mean.
         assert!((t.means[0][1] / p.means[0][1] - 1.0).abs() < 0.1, "{:?} vs {:?}", t.means[0], p.means[0]);
         // Paint is worn off the high stones only, mostly left.
@@ -1249,10 +1301,10 @@ mod tests {
     fn compressed_albedo_decodes_close_to_the_texels() {
         let t = textures();
         let c = &t.albedo_bc;
-        assert_eq!((c.format, c.layers.len(), c.mips()), (BlockFormat::Bc3, 4, 9));
+        assert_eq!((c.format, c.layers.len(), c.mips()), (BlockFormat::Bc3, LAYERS, 9));
         // But for the 2 x 2 and 1 x 1 mips, a whole block each: 108 bytes
         // more per layer than a quarter.
-        assert_eq!(4 * c.bytes(), t.albedo.bytes() + 4 * 108);
+        assert_eq!(4 * c.bytes(), t.albedo.bytes() + LAYERS * 108);
         let rms = |pairs: &mut dyn Iterator<Item = (u8, u8)>| {
             let (sum, n) = pairs.fold((0.0, 0.0), |(s, n), (a, b)| (s + (f64::from(a) - f64::from(b)).powi(2), n + 1.0));
             (sum / n).sqrt()
