@@ -31,6 +31,8 @@ def smooth_by_angle(mesh, angle_deg=32.0):
             e.smooth = False
     bm.to_mesh(mesh)
     bm.free()
+    # Kept for the export (export_glb), which smooths again after reducing.
+    mesh["smooth_angle"] = angle_deg
 
 def obj_from_bm(name, bm, mat=None, angle=32.0):
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -413,6 +415,8 @@ def decal(name, me, mat, matrix, target, lift, par=None):
     me = ob.data
     for p in me.polygons:
         p.use_smooth = True
+    # The export's coarser levels of detail leave decals out (export_glb).
+    ob["decal"] = True
     return ob
 
 def ring_text(text, radius, size, start_deg):
@@ -621,6 +625,20 @@ def film(path):
     img.save()
 
 
+def cycles_on_gpu(scene):
+    """Cycles on the GPU (OptiX), or the CPU if there is none."""
+    scene.render.engine = "CYCLES"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    try:
+        prefs.compute_device_type = "OPTIX"
+        prefs.refresh_devices()
+        for dev in prefs.devices:
+            dev.use = dev.type == "OPTIX"
+        scene.cycles.device = "GPU"
+    except Exception as e:  # CPU fallback
+        print("GPU setup failed:", e)
+
+
 def stage(car, views, view, scene_kind, *, repo, out_dir, quick=False, exposure=0.0, sun_deg=75.0,
           tag="", focus=(0.2, 0.5, 0.35), fstop=4.0):
     """Light, frame and render the car built so far: the track (HDRI) or
@@ -657,16 +675,7 @@ def stage(car, views, view, scene_kind, *, repo, out_dir, quick=False, exposure=
     cam_data.dof.focus_distance = (Vector(focus) - Vector(v["loc"])).length
     scene.camera = cam
 
-    scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    try:
-        prefs.compute_device_type = "OPTIX"
-        prefs.refresh_devices()
-        for dev in prefs.devices:
-            dev.use = dev.type == "OPTIX"
-        scene.cycles.device = "GPU"
-    except Exception as e:  # CPU fallback
-        print("GPU setup failed:", e)
+    cycles_on_gpu(scene)
     scene.cycles.samples = 128 if quick else 1024
     scene.cycles.use_adaptive_sampling = True
     scene.cycles.adaptive_threshold = 0.01 if quick else 0.004

@@ -355,7 +355,8 @@ impl Backdrop {
                 car
             }
         };
-        let backdrop = Self { key: b.key, track, scenery, car, snap: b.snap, shape: CarShape::new(&b.def), overview, built: Instant::now() };
+        let shape = CarShape::new(&b.def).with_view(car.eye(), car.mirror_face());
+        let backdrop = Self { key: b.key, track, scenery, car, snap: b.snap, shape, overview, built: Instant::now() };
         Ok((backdrop, steps.join(", ")))
     }
 

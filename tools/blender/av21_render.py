@@ -20,7 +20,10 @@ Run headless:
         [--view front34|rear34|side|top] [--scene track|studio] [--sun DEG] [--exposure EV]
 
 Writes DIR/av21_<scene>_<view>.png and DIR/av21_<scene>.blend (DIR
-defaults to out/blender). The track scene needs the HDRI and asphalt scan
+defaults to out/blender). With `--export [--model FILE] [--quick]` it
+renders nothing and writes the game model instead (APE-192,
+tools/blender/game_model.py): data/cars/models/av21.glb, which
+data/cars/av21.toml's `[visual] model` names. The track scene needs the HDRI and asphalt scan
 in data/raw (tools/blender/kit.py, track_scene). Axes as the sim
 (docs/CONVENTIONS.md): x forward, y left, z up, metres; origin on the
 ground under the CG.
@@ -473,11 +476,22 @@ box("wheel_screen", (0.343, 0.0, 0.715), (0.004, 0.10, 0.05), SCREEN, rot=(0, ma
 for side in (1, -1):
     box(f"wheel_grip_{side}", (0.36, side * 0.14, 0.70), (0.045, 0.04, 0.13), SUEDE, bevel=0.015, rot=(0, math.radians(-20), 0))
 
-# Mirrors on stalks off the tub's shoulders.
+# Mirrors on stalks off the tub's shoulders, each turned about its pod so
+# the driver sees back along the car in it: the glass faces halfway
+# between the eye and a line back past the car's flank, as the sim aims
+# the procedural car's (car_model::mirror_frame).
+EYE = HEAD + Vector((0.05, 0.0, 0.01))
 for side in (1, -1):
     tube(f"mirror_stalk_{side}", [(0.52, side * 0.36, 0.70), (0.55, side * 0.46, 0.76), (0.56, side * 0.51, 0.78)], 0.009, CARBON, smooth=True)
-    ellipsoid(f"mirror_{side}", (0.565, side * 0.53, 0.785), (0.05, 0.085, 0.035), PAINT)
-    box(f"mirror_glass_{side}", (0.517, side * 0.53, 0.785), (0.003, 0.15, 0.055), MIRROR)
+    pod_c, glass_c = Vector((0.565, side * 0.53, 0.785)), Vector((0.517, side * 0.53, 0.785))
+    to_eye = (EYE - glass_c).normalized()
+    aim = Vector((-1.0, side * 0.06, -0.02)).normalized()
+    n = (to_eye + aim).normalized()
+    yaw = math.atan2(-n.y, -n.x)
+    turn = Matrix.Rotation(yaw, 3, "Z")
+    pod = ellipsoid(f"mirror_{side}", pod_c, (0.05, 0.085, 0.035), PAINT)
+    pod.rotation_euler = (0.0, 0.0, yaw)
+    box(f"mirror_glass_{side}", pod_c + turn @ (glass_c - pod_c), (0.003, 0.15, 0.055), MIRROR, rot=(0.0, 0.0, yaw))
 
 # Hybrid: status lights atop the airbox and on the rain light, a TV pod.
 box("ers_light_housing", (-0.40, 0.0, 1.072), (0.08, 0.06, 0.03), HOUSING, bevel=0.006)
@@ -693,5 +707,18 @@ VIEWS = {
     "side": dict(loc=(0.35, 9.2, 0.6), target=(0.35, 0.0, 0.45), lens=50),
     "top": dict(loc=(4.0, 3.0, 4.2), target=(0.3, 0.0, 0.3), lens=55),
 }
-kit.stage("av21", VIEWS, VIEW, SCENE, repo=REPO, out_dir=OUT, quick=QUICK, exposure=EXPOSURE,
-          sun_deg=SUN_DEG, tag=arg("--tag", ""), focus=(0.3, 0.75, 0.45), fstop=4.0)
+if "--export" in ARGS:
+    # The game model (APE-192): data/cars/models/av21.glb.
+    import game_model  # noqa: E402
+
+    game_model.export_glb(
+        os.path.abspath(arg("--model", os.path.join(REPO, "data", "cars", "models", "av21.glb"))),
+        steering=("wheel_body", "wheel_screen", "wheel_grip_1", "wheel_grip_-1"),
+        steering_pivot=((0.36, 0.0, 0.705), Euler((0.0, math.radians(-20.0), 0.0))),
+        eye=EYE,
+        rain_lights=("led_red",),
+        quick=QUICK,
+    )
+else:
+    kit.stage("av21", VIEWS, VIEW, SCENE, repo=REPO, out_dir=OUT, quick=QUICK, exposure=EXPOSURE,
+              sun_deg=SUN_DEG, tag=arg("--tag", ""), focus=(0.3, 0.75, 0.45), fstop=4.0)

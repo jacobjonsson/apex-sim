@@ -47,6 +47,8 @@ pub mod shadow;
 pub mod sun;
 pub mod sky;
 mod png;
+mod json;
+pub mod gltf;
 pub mod bc;
 mod jpeg;
 #[cfg(windows)]

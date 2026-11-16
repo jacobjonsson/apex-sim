@@ -475,3 +475,11 @@ wear_limit_mm = 1.0
 
 [robot]
 pace_g = 1.40
+
+# How the car is drawn (APE-192): the scripted Blender model (APE-197,
+# tools/blender/av21_render.py), its materials baked into images and
+# written with `blender -b --factory-startup -P tools/blender/av21_render.py
+# -- --export`. Its body, wheels, steering wheel, mirrors and eye replace
+# the procedural FF1600's (APE-182).
+[visual]
+model = "cars/models/av21.glb"
