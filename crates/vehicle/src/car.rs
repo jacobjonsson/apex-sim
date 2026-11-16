@@ -231,6 +231,9 @@ pub struct CarOutput {
     /// `rack_torque - steering_torque`, the same sign as the rack's; 0
     /// without `[steering.assist]`.
     pub assist_torque: f64,
+    /// The outside moments' share of `rack_torque` [N m] (a contact's
+    /// kick, [`Car::set_kingpin_kick`]; APE-277), after the cap.
+    pub kick_torque: f64,
     /// Acceleration felt by the driver (specific force), body frame [m/s^2].
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
@@ -478,10 +481,10 @@ pub struct Car {
     /// The power steering's assist at the rim after the last step [N m]
     /// (APE-265); None before the first.
     assist: Option<f64>,
-    /// The assist's state before the last step, and the speed [m/s] and
-    /// step [s] it was stepped with (APE-275): [`Car::add_rack_torque`]
-    /// steps it again with the outside torque on the rack.
-    assist_before: (Option<f64>, f64, f64),
+    /// Outside moments about the front kingpins for the next step [N m]
+    /// and the most torque they may put on the rim [N m] (APE-277):
+    /// [`Car::set_kingpin_kick`].
+    kingpin_kick: Option<([f64; 2], f64)>,
     /// The steering-wheel angle the last step was driven with [rad]
     /// (APE-279).
     steering_wheel_angle: f64,
@@ -596,7 +599,7 @@ impl Car {
             steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
             column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
             assist: None,
-            assist_before: (None, 0.0, 0.0),
+            kingpin_kick: None,
             steering_wheel_angle: 0.0,
             def,
         }
@@ -1198,27 +1201,17 @@ impl Car {
         (force, torque, work)
     }
 
-    /// A torque on the rack from outside the tires [N m at the rim, ISO:
-    /// positive turns it left] over the step that gave `out`, such as a
-    /// contact's kick on a front wheel (APE-275). It joins
-    /// `out.rack_torque`; with `[steering.assist]` the assist's last step
-    /// is taken again on the new rack torque, so the rim carries the
-    /// driver's share of it, never more than the rack's and never against
-    /// it, as for the tires' torque. Without the assist it is added to
-    /// `out.steering_torque` whole. Call it once per step, after
-    /// [`Car::step`]; the steering's compliance does not yield to it.
-    pub fn add_rack_torque(&mut self, out: &mut CarOutput, torque: f64) {
-        out.rack_torque += torque;
-        match &self.def.params.steering.assist {
-            Some(a) if torque != 0.0 => {
-                let (mut state, speed, dt) = self.assist_before;
-                out.assist_torque = a.step(&mut state, out.rack_torque, speed, dt);
-                self.assist = state;
-                out.steering_torque = out.rack_torque - out.assist_torque;
-            }
-            Some(_) => {}
-            None => out.steering_torque += torque,
-        }
+    /// Moments from outside the tires about the front kingpins [N m, FL
+    /// and FR, ISO: positive turns the wheel left] for the next step, such
+    /// as a contact's kick on a front wheel (APE-30, APE-277). They join
+    /// the tires' kingpin moments, so the rack's torque, the power
+    /// steering and the steering's compliance (`[steering.stiffness]`)
+    /// all answer them in the same step. Their torque at the rim (through
+    /// each wheel's gear) is held to `max_rim` [N m], both scaled together,
+    /// so a big hit cannot spin a direct-drive wheel hard; it is
+    /// `CarOutput::kick_torque`. The step uses them once.
+    pub fn set_kingpin_kick(&mut self, moments: [f64; 2], max_rim: f64) {
+        self.kingpin_kick = (moments != [0.0; 2]).then_some((moments, max_rim));
     }
 
     /// The steering-wheel angle the last step was driven with [rad]; 0
@@ -1535,6 +1528,15 @@ impl Car {
                 out.fuel_tank.pickup_depth = t.pickup_depth(box_, litres);
             }
         }
+        // Outside moments on the front uprights (APE-277): they join the
+        // tires', their torque at the rim held to the cap.
+        if let Some((m, max_rim)) = self.kingpin_kick.take() {
+            let rim = m[0] * out.corners[FL].kingpin_gear + m[1] * out.corners[FR].kingpin_gear;
+            let scale = if rim.abs() > max_rim { max_rim / rim.abs() } else { 1.0 };
+            out.kick_torque = rim * scale;
+            out.corners[FL].kingpin_moment += m[0] * scale;
+            out.corners[FR].kingpin_moment += m[1] * scale;
+        }
         // Rack: each kingpin moment through its own gear (virtual work).
         out.rack_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
         out.steering_torque = out.rack_torque;
@@ -1542,7 +1544,6 @@ impl Car {
         // feels the rest.
         if let Some(a) = &p.steering.assist {
             let speed = self.body_velocity().x;
-            self.assist_before = (self.assist, speed, dt);
             out.assist_torque = a.step(&mut self.assist, out.rack_torque, speed, dt);
             out.steering_torque -= out.assist_torque;
         }
@@ -3460,41 +3461,62 @@ mod tests {
         }
     }
 
-    /// A torque from outside on the rack, a contact's kick in `drive`
-    /// (APE-275). Without power steering the rim gets it whole on top of
-    /// the tires' torque, bit for bit as before. With it the assist steps
-    /// on the rack's torque with the kick, so the rim never carries more
-    /// than the rack's (the unassisted value, kick included) nor torque
-    /// against it, at any kick, sign or rate; a held kick settles on the
-    /// boost curve's split, and no kick leaves the step's output alone.
+    /// Outside moments on the front uprights, a contact's kick in `drive`
+    /// (APE-275, APE-277), step in with the tires': the rack's torque
+    /// gains their torque at the rim through each wheel's gear, held to the
+    /// cap, and the steering's compliance yields to them in the same step.
+    /// Without power steering the rim gets the rack's torque. With it the
+    /// rim never carries more than the rack's (the unassisted value, kick
+    /// included) nor torque against it, at any kick, sign or rate; a held
+    /// kick settles on the boost curve's split. No kick leaves the step
+    /// bit for bit as without.
     #[test]
     fn an_outside_rack_torque_is_assisted_within_the_rack() {
-        let kicks = [0.0, 8.0, 8.0, -8.0, 3.0, -0.5, 0.0, 40.0, -40.0, 1e-3];
+        // About the kingpins [N m]; through a ~1/8 gear 400 N m is ~50 N m
+        // at the rim, well past the cap.
+        let kicks = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [-60.0, 0.0], [0.0, 25.0], [-4.0, -4.0], [0.0, 0.0], [400.0, 300.0], [-400.0, 0.0], [8e-3, 0.0]];
+        const CAP: f64 = 8.0;
         for dt in [1e-3, 1.0 / 360.0] {
             for assist in [None, Some(crate::steering::tests::test_assist())] {
                 let mut car = car_with(|p| p.steering.assist = assist.clone());
+                assert!(car.steer_compliance.is_some());
                 drive(&mut car, 15.0, 0.8, 2.0, dt);
                 let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
-                let mut kicked = 0;
+                let (mut kicked, mut capped) = (0, 0);
                 for s in 0..2000 {
                     // Each kick held for a few steps, as a contact lasts.
-                    let kick = kicks[(s / 7) % kicks.len()] * if s % 3 == 0 { 1.0 } else { 0.7 };
-                    let tires = car.step(&c, dt);
-                    let mut out = tires;
-                    car.add_rack_torque(&mut out, kick);
-                    assert_eq!(out.rack_torque, tires.rack_torque + kick);
+                    let m = kicks[(s / 7) % kicks.len()].map(|k| k * if s % 3 == 0 { 1.0 } else { 0.7 });
+                    let mut bare = car.clone();
+                    let tires = bare.step(&c, dt);
+                    car.set_kingpin_kick(m, CAP);
+                    let out = car.step(&c, dt);
+                    if m == [0.0; 2] {
+                        assert_eq!(out, tires);
+                        continue;
+                    }
+                    kicked += 1;
+                    let rim = m[0] * tires.corners[FL].kingpin_gear + m[1] * tires.corners[FR].kingpin_gear;
+                    let k = out.kick_torque;
+                    assert!(k.abs() <= CAP + 1e-9 && k * rim > 0.0, "kick {k} for {rim}");
+                    if rim.abs() > CAP {
+                        capped += 1;
+                        assert!((k.abs() - CAP).abs() < 1e-9);
+                    } else {
+                        assert!((k - rim).abs() < 1e-12 * rim.abs().max(1.0));
+                    }
+                    assert!((out.rack_torque - (tires.rack_torque + k)).abs() < 1e-9 * out.rack_torque.abs().max(1.0));
+                    // The steering yields to it in the same step.
+                    assert_ne!(car.corners[FL].rack_yield, bare.corners[FL].rack_yield);
+                    let (rim, rack) = (out.steering_torque, out.rack_torque);
                     match &assist {
-                        None => assert_eq!((out.steering_torque, out.assist_torque), (tires.steering_torque + kick, 0.0)),
-                        Some(_) if kick == 0.0 => assert_eq!(out, tires),
+                        None => assert_eq!((rim, out.assist_torque), (rack, 0.0)),
                         Some(_) => {
-                            let (rim, rack) = (out.steering_torque, out.rack_torque);
-                            assert!(rim.abs() <= rack.abs() && rim * rack >= 0.0, "rim {rim} against rack {rack} (kick {kick})");
+                            assert!(rim.abs() <= rack.abs() && rim * rack >= 0.0, "rim {rim} against rack {rack} (kick {k})");
                             assert_eq!(rim, rack - out.assist_torque);
-                            kicked += 1;
                         }
                     }
                 }
-                assert!(assist.is_none() || kicked > 1000);
+                assert!(kicked > 1000 && capped > 100, "{kicked} kicked, {capped} capped");
             }
             // Held: the assist settles on the split of the rack's torque
             // with the kick, as for the tires' own.
@@ -3503,9 +3525,10 @@ mod tests {
             let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
             let mut out = CarOutput::default();
             for _ in 0..(0.5 / dt) as usize {
+                car.set_kingpin_kick([40.0, 0.0], CAP);
                 out = car.step(&c, dt);
-                car.add_rack_torque(&mut out, 6.0);
             }
+            assert!(out.kick_torque > 2.0);
             let split = car.definition().params.steering.assist.as_ref().unwrap().split(out.rack_torque, car.body_velocity().x);
             assert!((out.assist_torque - split).abs() < 0.02 * split.abs(), "{} vs {split}", out.assist_torque);
         }
