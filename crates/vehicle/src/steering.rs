@@ -95,6 +95,49 @@
 //! (on centre) and `ackermann` (at lock) are derived and the car file's
 //! values are checked against them at load ([`ackermann_fraction`]).
 //!
+//! # Half-shafts and torque steer (APE-218)
+//!
+//! A driven front wheel takes its torque through a half-shaft with a
+//! constant-velocity joint at each end: the inner one plunging, at the
+//! differential (fixed in the body), the outer one in the upright,
+//! `outer_inboard` from the wheel centre on its spin axis. Without the
+//! joints' positions the shaft's torque is taken along the spin axis
+//! ([`KingpinAxis::drive_lever`]). With them (`[front.cv_joints]`,
+//! [`KingpinAxis::shaft_lever`]) the shaft runs at an angle to the hub and
+//! to the differential's output, and the angles follow the suspension
+//! (the upright moves, the differential does not) and the steer (the
+//! upright turns about the kingpin).
+//!
+//! A homokinetic joint is symmetric about the plane bisecting its two
+//! shafts, so the torque it passes is a vector normal to that plane: along
+//! `a + h` for a shaft along `a` and a hub along `h` at angle `beta`.
+//! Turning both at the same speed it delivers the drive torque `T` along
+//! each, so the vector is `T (a + h) / (1 + cos beta)`: the hub gets `T`
+//! about its spin axis and a secondary couple `T tan(beta / 2)` across it,
+//! in the plane of the shafts (Seherr-Thoss, Schmelz and Aucktor,
+//! *Universal Joints and Driveshafts*, 2006). The shaft between the joints
+//! carries different couples across it at its two ends; a pair of forces
+//! at the joint centres, `(C_inner - C_outer) x u / L` with `u` the
+//! shaft's direction and `L` its length, balances them (the inner joint
+//! plunges, so neither carries an axial force). The hub's moment about the
+//! steering axis is the couple's component along it plus that force's
+//! moment from the outer joint's centre.
+//!
+//! On a straight shaft (`a = h = y`) this is exactly `T e . h`, the
+//! [`KingpinAxis::drive_lever`] moment. With mirror-image shafts the two
+//! sides' moments cancel at the rack; with unequal ones (a transverse
+//! engine's differential sits to one side, so one shaft is short and
+//! steep) they do not, and the column pulls on power: torque steer. The
+//! moment is the virtual work of the mechanism: with the differential
+//! held, steering the hub by `d delta` turns the wheel about its spin axis
+//! by `d phi` through the joints, and the moment is `-T d phi / d delta`
+//! (a test turns each joint's output as the mirror image of its input
+//! across the bisecting plane and checks it).
+//!
+//! The force pair and the couples' components across the spin axis pass
+//! from the upright to the body through the links; the suspension's
+//! generalised force does not count them (small beside the tire forces).
+//!
 //! # Column
 //!
 //! The column torque is the kingpin moments of both front wheels, each
@@ -179,6 +222,8 @@ pub struct SteeredWheel {
     pub contact: Vec3,
     /// Spin axis (unit).
     pub spin: Vec3,
+    /// Wheel centre relative to the design contact patch [m].
+    pub centre: Vec3,
 }
 
 impl SteeredWheel {
@@ -234,6 +279,7 @@ impl KingpinAxis {
             camber: (-spin.z).clamp(-1.0, 1.0).asin(),
             contact: centre + down * self.radius,
             spin,
+            centre,
         }
     }
 
@@ -271,6 +317,35 @@ impl KingpinAxis {
         self.e.dot(w.spin)
     }
 
+    /// The half-shaft's moment about the steering axis per N m of drive
+    /// torque through constant-velocity joints (APE-218, see the module
+    /// docs): what [`Self::drive_lever`] is for a shaft on the spin axis.
+    /// `left`: the wheel's side; `shaft.inner` relative to the same design
+    /// contact patch as the axis, body frame.
+    pub fn shaft_lever(&self, w: &SteeredWheel, left: bool, shaft: &HalfShaft) -> ShaftLever {
+        let outward = if left { w.spin } else { -w.spin };
+        let outer = w.centre - outward * shaft.outer_inboard;
+        let run = outer - shaft.inner;
+        let length = run.length();
+        let u = run / length; // inner joint to outer
+        // The shaft's torque sense: along +y on both sides, as the spin.
+        let a = if left { u } else { -u };
+        let (h, d) = (w.spin, Vec3::Y);
+        // Each joint passes its torque along the bisector of its shafts.
+        let hub = (a + h) / (1.0 + a.dot(h));
+        let diff = (a + d) / (1.0 + a.dot(d));
+        // The shaft's ends carry different couples across it; a pair of
+        // forces at its joints balances them. The hub takes this one at
+        // the outer joint.
+        let force = (diff - hub).cross(u) / length;
+        ShaftLever {
+            lever: self.e.dot(hub + (outer - self.p).cross(force)),
+            inner_angle: a.dot(d).clamp(-1.0, 1.0).acos(),
+            outer_angle: a.dot(h).clamp(-1.0, 1.0).acos(),
+            length,
+        }
+    }
+
     /// Moment about the steering axis [N m] (positive = turning the wheel
     /// left) from the tire's ground forces: `fx`, `fy` along the wheel's
     /// heading and across it, `fz` up, and aligning moment `mz` about the
@@ -280,6 +355,30 @@ impl KingpinAxis {
         let force = Vec3::new(c, s, 0.0) * fx + Vec3::new(-s, c, 0.0) * fy + Vec3::Z * fz;
         self.e.dot((w.contact - self.p).cross(force)) + self.e.z * mz
     }
+}
+
+/// A driven front wheel's half-shaft between its constant-velocity joints
+/// (APE-218).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HalfShaft {
+    /// Inner joint's centre (fixed in the body) relative to the design
+    /// contact patch, body frame [m].
+    pub inner: Vec3,
+    /// Outer joint's centre inboard of the wheel centre, on the spin axis [m].
+    pub outer_inboard: f64,
+}
+
+/// [`KingpinAxis::shaft_lever`]'s result.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ShaftLever {
+    /// Moment about the steering axis per N m of drive torque [-].
+    pub lever: f64,
+    /// Each joint's angle between its shafts [rad], at the differential
+    /// and at the hub.
+    pub inner_angle: f64,
+    pub outer_angle: f64,
+    /// Joint to joint [m].
+    pub length: f64,
 }
 
 /// The steering column and rack as the driver's hands feel them, at the
@@ -378,6 +477,97 @@ mod tests {
     use super::*;
 
     const R: f64 = 0.26;
+
+    /// Reflects `v` across the plane through the origin with normal `n`.
+    fn reflect(v: Vec3, n: Vec3) -> Vec3 {
+        let n = n.try_normalize().unwrap();
+        v - n * (2.0 * v.dot(n))
+    }
+
+    /// The inner joint `[ahead, towards the centreline, up]` from the patch.
+    fn shaft_for(left: bool, inner: [f64; 3]) -> HalfShaft {
+        let side = if left { 1.0 } else { -1.0 };
+        HalfShaft { inner: Vec3::new(inner[0], -side * inner[1], inner[2]), outer_inboard: 0.04 }
+    }
+
+    /// A straight shaft along the spin axis gives back the drive lever.
+    #[test]
+    fn a_straight_shaft_gives_the_drive_lever() {
+        for left in [true, false] {
+            let axis = KingpinAxis::new(&vertical_through_patch(), left, 0.0, R);
+            let w = axis.steer(0.0);
+            let s = axis.shaft_lever(&w, left, &shaft_for(left, [0.0, 0.5, R]));
+            assert_eq!(s.lever, axis.drive_lever(&w));
+            assert_eq!((s.inner_angle, s.outer_angle), (0.0, 0.0));
+            assert!((s.length - 0.46).abs() < 1e-12, "{s:?}");
+        }
+    }
+
+    /// The lever is the virtual work of the joints: with the differential
+    /// held, steering the hub turns the wheel about its spin axis through
+    /// the two joints (each turns its output as the mirror image of its
+    /// input across the plane bisecting its shafts), and the shaft's
+    /// moment about the kingpin is `-T d(phi)/d(delta)`.
+    #[test]
+    fn the_shaft_lever_is_the_virtual_work_of_the_joints() {
+        let g = geometry();
+        for left in [true, false] {
+            let side = if left { 1.0 } else { -1.0 };
+            let axis = KingpinAxis::new(&g, left, side * -0.02, R);
+            for inner in [[0.0, 0.40, R + 0.05], [0.03, 0.70, R - 0.04], [-0.02, 0.30, R + 0.12]] {
+                let shaft = shaft_for(left, inner);
+                // The hub's material frame with the differential's held at
+                // the identity: both joints' reflections applied to it.
+                let hub_frame = |delta: f64| {
+                    let w = axis.steer(delta);
+                    let outer = w.centre - (if left { w.spin } else { -w.spin }) * shaft.outer_inboard;
+                    let u = (outer - shaft.inner).try_normalize().unwrap();
+                    let a = if left { u } else { -u };
+                    let (n1, n2) = (a + Vec3::Y, a + w.spin);
+                    [Vec3::X, Vec3::Y, Vec3::Z].map(|c| reflect(reflect(c, n1), n2))
+                };
+                let at0 = hub_frame(0.0);
+                let h0 = axis.steer(0.0).spin;
+                // The spin about h0 that, after the steer, gives the frame:
+                // Q = Rot(e, -delta) R(delta) R(0)^T must turn about h0.
+                let phi = |delta: f64| {
+                    let f = hub_frame(delta);
+                    let apply = |v: Vec3| rotate(f[0] * at0[0].dot(v) + f[1] * at0[1].dot(v) + f[2] * at0[2].dot(v), axis.e, -delta);
+                    let q = apply(h0);
+                    assert!((q - h0).length() < 1e-9, "the hub's spin axis must follow the steer: {q:?} vs {h0:?}");
+                    let v = h0.cross(Vec3::X).try_normalize().unwrap();
+                    let w = apply(v);
+                    h0.dot(v.cross(w)).atan2(v.dot(w))
+                };
+                for delta in [0.0, 0.25, -0.35] {
+                    let h = 1e-5;
+                    let work = -(phi(delta + h) - phi(delta - h)) / (2.0 * h);
+                    let s = axis.shaft_lever(&axis.steer(delta), left, &shaft);
+                    assert!((s.lever - work).abs() < 1e-6, "left {left} {inner:?} delta {delta}: lever {} vs work {work}", s.lever);
+                }
+            }
+        }
+    }
+
+    /// Mirror-image shafts cancel at the rack; unequal ones pull.
+    #[test]
+    fn unequal_shafts_steer_on_power() {
+        let g = geometry();
+        let lever = |inner: [[f64; 3]; 2]| -> f64 {
+            [true, false]
+                .iter()
+                .zip(inner)
+                .map(|(&left, inner)| {
+                    let axis = KingpinAxis::new(&g, left, if left { -0.02 } else { 0.02 }, R);
+                    axis.shaft_lever(&axis.steer(0.0), left, &shaft_for(left, inner)).lever
+                })
+                .sum()
+        };
+        let equal = lever([[0.0, 0.55, R + 0.04], [0.0, 0.55, R + 0.04]]);
+        assert!(equal.abs() < 1e-12, "{equal}");
+        let unequal = lever([[0.0, 0.40, R + 0.04], [0.0, 0.70, R + 0.04]]);
+        assert!(unequal.abs() > 1e-3, "{unequal}");
+    }
 
     fn geometry() -> KingpinGeometry {
         KingpinGeometry { caster: 7f64.to_radians(), kpi: 9f64.to_radians(), trail: 0.02, scrub: 0.025 }

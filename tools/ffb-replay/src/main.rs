@@ -8,7 +8,8 @@
 //!   aligning   tire Mz from pneumatic trail (the "feel" of grip)
 //!   lateral    Fy about the steering axis (mechanical trail)
 //!   long       Fx about the steering axis (scrub radius; on a driven front with
-//!              its half-shaft torque, about the wheel-centre offset)
+//!              its half-shaft torque, about the wheel-centre offset, and
+//!              through CV joints their couple: torque steer)
 //!   vertical   Fz about the steering axis (KPI and caster jacking)
 //!   bore       contact-patch twist (parking-speed effort)
 //!   column     column friction and damping, from the recorded wheel speed
@@ -196,8 +197,10 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
         s.bore += m(0.0, 0.0, 0.0, w.bore_torque);
         s.lateral += m(0.0, w.forces.fy, 0.0, 0.0);
         // A driven front: plus its half-shaft's torque about the kingpin
-        // (with the drive force, about the wheel-centre offset).
-        let shaft = out.drivetrain.wheel_torques[i] * axis.drive_lever(&steered) * c.kingpin_gear;
+        // (with the drive force, about the wheel-centre offset; through CV
+        // joints with their couple, the torque steer, APE-218).
+        let lever = c.half_shaft.map_or_else(|| axis.drive_lever(&steered), |h| h.lever);
+        let shaft = out.drivetrain.wheel_torques[i] * lever * c.kingpin_gear;
         s.long += m(w.forces.fx, 0.0, 0.0, 0.0) + shaft;
         s.vertical += m(0.0, 0.0, c.fz, 0.0);
     }

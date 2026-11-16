@@ -4,14 +4,21 @@
 //! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR] [--layout rwd|fwd|awd]
 //!
 //! `--layout` drives the car file's car through other wheels, built in code
-//! (APE-209): `fwd` the fronts (its `[lsd]` on the front axle), `awd` all
-//! four through a clutch-pack centre differential, 40 % to the front
-//! (preload 50 N m, ramps 0.3 on power / 0.1 on the overrun), open axle
-//! differentials but the car's `[lsd]` at the rear, the front final drive
-//! matched to the tire sizes (`CarDefinition::matched_front_ratio`). Its
-//! CSVs go to
-//! `out/chassis-rig-fwd` (or `-awd`) unless OUT_DIR is given, and it has no
-//! validation table.
+//! (APE-209, `validation::layout_variant`): `fwd` the fronts (its `[lsd]`
+//! on the front axle), `awd` all four through a clutch-pack centre
+//! differential, 40 % to the front (preload 50 N m, ramps 0.3 on power /
+//! 0.1 on the overrun), open axle differentials but the car's `[lsd]` at
+//! the rear, the front final drive matched to the tire sizes
+//! (`CarDefinition::matched_front_ratio`); the driven front on a
+//! transverse engine's unequal half-shafts (0.40 / 0.70 m) through CV
+//! joints (APE-218). Its CSVs go to `out/chassis-rig-fwd` (or `-awd`)
+//! unless OUT_DIR is given; the FF1600's variants have validation tables
+//! of their own (estimates, `validation::FWD_TARGETS`, `AWD_TARGETS`).
+//!
+//! Torque steer (APE-218), for a car driving its fronts through CV joints:
+//! the joints' angles at ride height and the steering-wheel torque holding
+//! the wheel straight at full throttle 0-100 km/h, on the car's
+//! half-shafts and on equal ones of their mean length.
 //!
 //! Prints the suspension kinematics (roll centres, camber gain, anti
 //! geometry, wheel-hop frequencies; a 3D linkage's hardpoints; then per
@@ -86,8 +93,8 @@ use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
-use apex_vehicle::validation::{self, FF1600_TARGETS};
-use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY, PerShaft};
+use apex_vehicle::validation;
+use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY, PerShaft};
 
 /// The heat-soak run's step [s].
 const RIG_DT: f64 = 1e-3;
@@ -136,28 +143,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// The car driving `layout`'s wheels (see the module docs).
-fn with_layout(mut def: CarDefinition, layout: DriveLayout) -> CarDefinition {
-    let p = &mut def.params;
-    p.driveline.layout = layout;
-    p.front_lsd = None;
-    let front_ratio = def.matched_front_ratio();
-    let p = &mut def.params;
-    p.centre_diff = (layout == DriveLayout::All).then(|| CentreDiffParams {
-        preload: 50.0,
-        power_ramp: 0.3,
-        coast_ramp: 0.1,
-        front_ratio,
-        ..CentreDiffParams::open(0.4)
-    });
-    def
-}
-
 fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let mut def = CarDefinition::load(Path::new("data"), car_file)?;
     let variant = layout.is_some_and(|l| l != def.params.layout());
     if let Some(l) = layout {
-        def = with_layout(def, l);
+        def = validation::layout_variant(&def, l);
     }
     fs::create_dir_all(out_dir)?;
     if variant {
@@ -177,20 +167,50 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     save(&acceleration(Car::new(def.clone())), out_dir, "acceleration.csv")?;
     save(&driveline(&def), out_dir, "shunt.csv")?;
     power_understeer(&def);
+    torque_steer(&def);
     centre_split(&def);
     tire_temperatures(&def);
     brake_fade(&def, out_dir)?;
 
     println!("\nwrote CSVs to {}", out_dir.display());
-    if variant {
-        println!("\nvalidation: the targets are the FF1600's as built; none for a --layout variant");
-        return Ok(());
-    }
     if car_file != DEFAULT_CAR {
-        println!("\nvalidation: the targets are the FF1600's ({DEFAULT_CAR}); none for {car_file}");
+        println!("\nvalidation: the targets are the FF1600's ({DEFAULT_CAR}) and its --layout variants'; none for {car_file}");
         return Ok(());
     }
-    validate(&def)
+    validate(&def, variant)
+}
+
+/// Torque steer (APE-218): a car driving its fronts through CV joints,
+/// the joints' angles at ride height, then the steering-wheel torque
+/// holding the wheel straight at full throttle 0-100 km/h, on its own
+/// half-shafts and on equal ones of their mean length.
+fn torque_steer(def: &CarDefinition) {
+    let p = &def.params;
+    let Some(cv) = p.front.cv_joints.filter(|_| p.layout().drives(0)) else { return };
+    let shift = p.engine.rev_limit_rpm - 300.0;
+    let rest = settled(def);
+    let angles = [FL, FR].map(|i| rest.corners[i].half_shaft.unwrap_or_default());
+    let radius = def.front_tire.loaded_radius(def.static_load(true));
+    let lengths = cv.lengths(p.geometry.track_front, radius);
+    let own = validation::torque_steer(def, 100.0, shift);
+    let mean = 0.5 * (lengths[0] + lengths[1]);
+    let equal = validation::torque_steer(&validation::with_half_shafts(def.clone(), [mean; 2]), 100.0, shift);
+    println!(
+        "torque steer (CV joints, APE-218): inner joints {:.3?} / {:.3?} m, outer {:.3} m inboard; half-shafts {:.2} / {:.2} m, joint angles at rest {:.1} / {:.1} deg inner, {:.1} / {:.1} deg outer",
+        cv.inner[0],
+        cv.inner[1],
+        cv.outer_inboard,
+        angles[0].length,
+        angles[1].length,
+        angles[0].inner_angle.to_degrees(),
+        angles[1].inner_angle.to_degrees(),
+        angles[0].outer_angle.to_degrees(),
+        angles[1].outer_angle.to_degrees(),
+    );
+    println!(
+        "  steering-wheel torque holding it straight, full throttle 0-100 km/h (+ pulls left): mean {:+.2} N m, peak {:.2} N m; equal shafts ({mean:.2} m): mean {:+.2} N m, peak {:.2} N m",
+        own.mean, own.peak, equal.mean, equal.peak
+    );
 }
 
 /// The brakes (APE-188): the hardware's pressures and torques, then
@@ -405,11 +425,16 @@ fn tire_temperatures(def: &CarDefinition) {
 }
 
 /// Prints the validation table; an error if any target fails.
-fn validate(def: &CarDefinition) -> Result<(), Box<dyn Error>> {
+fn validate(def: &CarDefinition, variant: bool) -> Result<(), Box<dyn Error>> {
     let m = validation::measure(def);
-    println!("\nvalidation (FF1600 targets; sources in docs/VALIDATION.md):");
+    let layout = def.params.layout();
+    if variant {
+        println!("\nvalidation (the FF1600 driving its {} wheels, built in code: estimates only; docs/VALIDATION.md):", layout_name(layout));
+    } else {
+        println!("\nvalidation (FF1600 targets; sources in docs/VALIDATION.md):");
+    }
     let mut failed = 0;
-    for (t, v, ok) in validation::check(FF1600_TARGETS, &m) {
+    for (t, v, ok) in validation::check(validation::targets(layout), &m) {
         failed += usize::from(!ok);
         println!(
             "  {:<42} {v:>8.2} {:<6} [{:>6.2}, {:>6.2}] {}  {}",
@@ -429,6 +454,10 @@ fn validate(def: &CarDefinition) -> Result<(), Box<dyn Error>> {
     println!(
         "  braking 100-0: {:.2} s; step steer yaw rate {:.1} deg/s (neutral {:.1})",
         m.braking.time, s.yaw_rate, s.neutral_yaw_rate
+    );
+    println!(
+        "  understeer {:+.2} deg/g speed held, {:+.2} driving 0.25 g; rim torque holding it straight 0-100: mean {:+.2} N m, peak {:.2}",
+        m.on_power.held, m.on_power.pulled, m.torque_steer.mean, m.torque_steer.peak
     );
     if failed > 0 {
         return Err(format!("{failed} validation target(s) failed").into());
@@ -610,50 +639,10 @@ fn ramp_steer(mut car: Car) -> Recorder {
     rec
 }
 
-/// Understeer gradient [deg/g] from a ramp steer at 20 m/s (8 deg/s at the
-/// wheel), the speed held by a PI throttle against a pull of `pull_g` at
-/// the CG, opposite the motion. From the 0.1-0.4 g range, against the
-/// kinematic angle at the speed it is doing.
-fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
-    const SPEED: f64 = 20.0;
-    let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
-    let mut car = Car::new(def.clone());
-    car.set_speed(SPEED);
-    let p = &def.params;
-    let weight = p.mass.mass * GRAVITY;
-    let mut integral = 0.0;
-    let mut pts = Vec::new();
-    for i in 0..(20.0 / dt) as usize {
-        let t = i as f64 * dt;
-        let v = car.body_velocity().x;
-        let err = SPEED - v;
-        integral = (integral + err * dt).clamp(0.0, 4.0);
-        let throttle = (0.5 * err + 0.5 * integral).clamp(0.0, 1.0);
-        let sw = (8.0 * (t - 3.0).max(0.0)).to_radians();
-        if let Some(back) = (-car.velocity).try_normalize() {
-            car.apply_external(back * (pull_g * weight), Vec3::ZERO);
-        }
-        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, ..Default::default() }, dt);
-        let ay = out.acceleration.y / GRAVITY;
-        if (0.1..0.4).contains(&ay) {
-            let kin = (p.geometry.wheelbase * ay * GRAVITY / (v * v)).to_degrees();
-            pts.push((ay, sw.to_degrees() / p.steering.ratio - kin));
-        }
-        if car.body_velocity().y.abs() > 5.0 || ay > 0.5 {
-            break;
-        }
-    }
-    if pts.len() < 3 {
-        return f64::NAN;
-    }
-    let ((a0, d0), (a1, d1)) = (pts[0], pts[pts.len() - 1]);
-    (d1 - d0) / (a1 - a0)
-}
-
 /// Understeer gradient off power (speed held) and on power (0.25 g of
 /// drive at a steady 20 m/s, against a pull at the CG).
 fn power_understeer(def: &CarDefinition) {
-    let (off, on) = (ramp_gradient(def, 0.0), ramp_gradient(def, 0.25));
+    let (off, on) = (validation::ramp_gradient(def, 0.0), validation::ramp_gradient(def, 0.25));
     println!("understeer gradient on power (ramp steer at 20 m/s, 0.1-0.4 g): {off:+.2} deg/g speed held, {on:+.2} deg/g driving 0.25 g (pulled at the CG)");
 }
 

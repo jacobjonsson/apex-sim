@@ -126,6 +126,36 @@ What would replace them: a compression test and a starter current trace
 (cranking speed against time) from a real Kent, a Hewland's dog and
 differential drawings, and a logged clutchless shift.
 
+## Front and all-wheel drive: torque steer and their targets (APE-218)
+
+No front- or all-wheel-drive car is in the data. The FF1600 driven through
+its fronts or all four wheels (`validation::layout_variant`, chassis-rig
+`--layout fwd|awd`) is checked against targets of its own, **all [est]**:
+no real car is behind them. The variant's front runs on a transverse
+engine's half-shafts, 0.40 m left and 0.70 m right, through CV joints
+(`[front.cv_joints]`): the inner joints 40 mm above the wheel centres, the
+outer ones 30 mm inboard of them **[est]**. The joints' couple,
+`T tan(beta/2)` (Seherr-Thoss, Schmelz and Aucktor, *Universal Joints and
+Driveshafts*, 2006), is modelled exactly for ideal joints; the shaft
+geometry is the estimate.
+
+| Target | FWD band | AWD band | FWD | AWD |
+|--------|----------|----------|-----|-----|
+| 0-100 km/h (upshift 6500 rpm) | 6.5-10.5 s: traction-limited, ~0.45 g on 40 % front weight | 4.4-6.5 s: power-limited | 9.89 s | 5.23 s |
+| Understeer change driving 0.25 g (ramp at 20 m/s) | +0.05-0.8 deg/g | 0-0.8 deg/g | +0.55 | +0.20 |
+| Torque steer: mean rim torque holding the wheel straight, full throttle 0-100 km/h | 0.2-3 N m: `T tan(beta/2)` left less right at the traction limit, through the gear | 0.05-2 N m: the front's share of the drive | 0.68 N m | 0.48 N m |
+
+Joint angles at rest 6.0 / 3.4 deg at the differential and 7.5 / 4.9 deg
+at the hubs (static camber included), left / right. The column pulls right
+(towards the long shaft) at -0.68 N m on average, 2.39 N m at its peak
+(the launch); with equal shafts (0.55 m each) it is 0.00 N m: the two
+sides' moments mirror each other exactly. A searched-for published rim
+torque under full throttle for a real FWD car was not found.
+
+What would replace them: a real FWD or AWD car's 0-100 km/h, its
+manufacturer's half-shaft geometry, and a logged steering-torque trace at
+full throttle in a straight line.
+
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 
 The ticket asks for real Magic Formula coefficients. None could be found:
