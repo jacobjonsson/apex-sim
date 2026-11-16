@@ -895,7 +895,16 @@ fn add_grandstand(b: &mut Batches, stand: &Block) {
 }
 
 fn add_pits(b: &mut Batches, pits: &Pits) {
-    // The lane: asphalt cross-sections, a white line along the track side.
+    if !pits.in_track {
+        add_pit_lane(b, pits);
+    }
+    add_garages(b, pits);
+}
+
+/// The scenery's own pit lane (a track without one of its own): asphalt
+/// cross-sections, a white line along the track side. A track's pit lane
+/// is drawn with its surface (`scene::track_meshes`).
+fn add_pit_lane(b: &mut Batches, pits: &Pits) {
     let mut lane = Mesh::new();
     let mut line = Mesh::new();
     for (i, [a, c]) in pits.lane.iter().enumerate() {
@@ -918,6 +927,9 @@ fn add_pits(b: &mut Batches, pits: &Pits) {
     let mid = pits.lane[pits.lane.len() / 2][0];
     b.add(Look::Asphalt, Range::All, mid, &lane);
     b.add(Look::Matte, Range::All, mid, &line);
+}
+
+fn add_garages(b: &mut Batches, pits: &Pits) {
     if let Some(g) = &pits.garages {
         let (along, back) = frame(g);
         let yaw = yaw_of(along);

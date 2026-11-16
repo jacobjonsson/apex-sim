@@ -39,6 +39,7 @@ mod json;
 mod lap;
 mod library;
 mod osm;
+mod pit;
 mod profile;
 mod scenery;
 mod terrain;
@@ -89,6 +90,10 @@ struct Recipe {
     /// Start/finish line: the centreline point nearest this [lat, lon]
     /// (default: the start node).
     start: Option<[f64; 2]>,
+    /// The pit lane (APE-100): found in the outline's raceway ways unless
+    /// this says otherwise (`none`, `ways`, `width`; see `pit`).
+    #[serde(default)]
+    pit_lane: pit::Hint,
     /// Measure the asphalt edges in the Environment Agency's National LIDAR
     /// Programme intensity tiles (`intensity_*.tif` in `raw`, from `fetch`).
     #[serde(default)]
@@ -233,7 +238,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let to_grid = |&(lat, lon): &(f64, f64)| grid.to_grid(lat, lon);
     let ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.outline)?))?;
-    let FoundLap { points: lap, lines: lap_lines, start } = find_lap(&recipe, &ways)?;
+    let FoundLap { points: lap, lines: mut lap_lines, start, ways: lap_ways } = find_lap(&recipe, &ways)?;
+    let found_pit = if recipe.pit_lane.none { None } else { pit::find(&ways, &lap_ways, recipe.pit_lane.ways.as_deref())? };
+    match &found_pit {
+        Some(p) => lap_lines.extend(p.lines.iter().cloned()),
+        None if recipe.pit_lane.none => lap_lines.push("pit lane: left out (the recipe's [pit_lane] none)".into()),
+        None => lap_lines.push("pit lane: none found (no pit-lane raceway ways from the lap back to it)".into()),
+    }
     for l in &lap_lines {
         println!("{l}");
     }
@@ -258,7 +269,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (intensity, intensity_years) = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { (Vec::new(), Vec::new()) };
     let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
-    let built = build::build(&outline, &edges, &intensity, &dtm, &settings)?;
+    let mut built = build::build(&outline, &edges, &intensity, &dtm, &settings)?;
+    let pit_lane = match &found_pit {
+        Some(found) => {
+            let points: Vec<(f64, f64)> = found.points.iter().map(to_grid).collect();
+            // The mapped buildings (the garages), which it keeps clear of.
+            let buildings: Vec<Vec<(f64, f64)>> = match std::fs::read(raw.join(&recipe.features)) {
+                Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?
+                    .iter()
+                    .filter(|w| w.tag("building").is_some() && w.points.len() >= 4)
+                    .map(|w| w.points.iter().map(to_grid).collect())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            let lane = pit::build(&points, &dtm, &intensity, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings)?;
+            built.report.extend(lane.report.iter().cloned());
+            Some(lane)
+        }
+        None => None,
+    };
     for line in &built.report {
         println!("  {line}");
     }
@@ -271,7 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(out.with_extension("height"), built.heightmap.bytes())?;
-    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name))?;
+    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, found_pit.as_ref().zip(pit_lane.as_ref())))?;
     println!("wrote {} ({} points) and {height_name}", toml_path.display(), built.knots.len());
 
     // Check: load it as the sim will.
@@ -300,7 +329,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             2.0 * hi,
             if kerb_overlaps.is_empty() { String::new() } else { format!("; kerbs of separate parts overlap at {kerb_overlaps:.0?}") }
         );
-        diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min }
+        // The pit lane's centreline is asphalt from end to end.
+        let pit = track.pit_lane().map(|p| {
+            let off = p.stations().iter().filter(|ps| !matches!(track.material_at(apex_core::math::Vec3::new(ps.centre.x, ps.centre.y, 1e6)), Material::Asphalt | Material::Line)).count();
+            (p.length(), off)
+        });
+        diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min, pit }
     });
 
     let dir = Path::new("out").join("track-import").join(&stem);
@@ -430,7 +464,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Err(_), _, _) => {}
     }
 
-    let inputs = diagnostics::Inputs { name: &recipe.name, dtm: &dtm, datum, intensity: &intensity, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &lap_lines, outside_bbox: outside, track: &facts };
+    let inputs = diagnostics::Inputs {
+        name: &recipe.name,
+        dtm: &dtm,
+        datum,
+        intensity: &intensity,
+        outline: &outline,
+        edges: &edges,
+        grass: &grass,
+        built: &built,
+        lap: &lap_lines,
+        outside_bbox: outside,
+        track: &facts,
+        pit: pit_lane.as_ref(),
+        pit_wanted: !recipe.pit_lane.none,
+    };
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
     println!("checks (diagnostics in {}):", dir.display());
     for (status, line) in &checks {
@@ -464,13 +512,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The lap's outline (lat, lon), a description of its ways and the start
-/// point (lat, lon).
+/// The lap's outline (lat, lon), a description of its ways, the start
+/// point (lat, lon) and the ways' ids.
 #[derive(Debug)]
 struct FoundLap {
     points: Vec<(f64, f64)>,
     lines: Vec<String>,
     start: (f64, f64),
+    ways: Vec<u64>,
 }
 
 /// The lap: from `ways` if the recipe lists them, else found from the
@@ -489,7 +538,7 @@ fn find_lap(recipe: &Recipe, ways: &[osm::Way]) -> Result<FoundLap, String> {
         let points = osm::chain(ways, ids)?;
         let mut lines = vec![format!("lap: {} ways listed in the recipe", ids.len())];
         lines.extend(ids.iter().map(|&id| format!("  way {id} {}", name(id))));
-        return Ok(FoundLap { points, lines, start });
+        return Ok(FoundLap { points, lines, start, ways: ids.clone() });
     }
     let node = recipe.start_node.ok_or("the recipe needs start_node (or ways)")?;
     let lap = lap::find(ways, node, &recipe.layout)?;
@@ -500,10 +549,10 @@ fn find_lap(recipe: &Recipe, ways: &[osm::Way]) -> Result<FoundLap, String> {
         lines.push(format!("  picked the {:?} of the {} loops the layout hint allows:", recipe.layout.pick, lap.candidates.len()));
         lines.extend(lap.candidates.iter().map(|(len, names)| format!("    {len:.0} m: {names}")));
     }
-    Ok(FoundLap { points: lap.points, lines, start })
+    Ok(FoundLap { points: lap.points, lines, start, ways: lap.legs.iter().map(|l| l.id).collect() })
 }
 
-fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str) -> String {
+fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>) -> String {
     let mut t = String::new();
     for line in &recipe.notes {
         let _ = writeln!(t, "# {line}");
@@ -542,6 +591,19 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
     let _ = writeln!(t, "cols = {}", h.cols);
     let _ = writeln!(t, "rows = {}", h.rows);
     let _ = writeln!(t, "scale = {}", build::HEIGHT_SCALE);
+    if let Some((found, lane)) = pit {
+        let ids: Vec<String> = found.ways.iter().map(u64::to_string).collect();
+        let _ = writeln!(t, "\n# The pit lane (APE-100): OpenStreetMap way {}, from the entry on the lap to the exit.", ids.join(", "));
+        let _ = writeln!(t, "# Width {}; it narrows to fit on the lap's asphalt at either end.", lane.width_source);
+        let _ = writeln!(t, "# Points: [x, y, z, width], every 4 m.");
+        let _ = writeln!(t, "[pit_lane]");
+        let _ = writeln!(t, "width = {:.2}", lane.width);
+        let _ = writeln!(t, "points = [");
+        for k in &lane.knots {
+            let _ = writeln!(t, "    [{:.2}, {:.2}, {:.3}, {:.2}],", k[0], k[1], k[2], k[3]);
+        }
+        let _ = writeln!(t, "]");
+    }
     t
 }
 

@@ -96,6 +96,10 @@ pub struct TrackDefinition {
     /// knows where the file is.
     #[serde(default)]
     pub heightmap: Option<HeightmapDefinition>,
+    /// The pit lane (`[pit_lane]`), if the track has one: drivable asphalt
+    /// from its entry on the lap to its exit.
+    #[serde(default)]
+    pub pit_lane: Option<PitLaneDefinition>,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width] (bank:
     /// positive raises the left edge; width: the asphalt width there,
@@ -122,7 +126,26 @@ pub struct HeightmapDefinition {
     pub scale: f64,
 }
 
+/// The pit lane: an open centreline from the entry to the exit in driving
+/// order, its first and last cross-sections on the lap's asphalt
+/// (`[pit_lane]` in the track file).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PitLaneDefinition {
+    /// Asphalt width [m] where a point gives none.
+    #[serde(default = "defaults::pit_width")]
+    pub width: f64,
+    /// [x, y, z] or [x, y, z, width], like the lap's points without the
+    /// bank (the lane is level across). The first and last cross-sections
+    /// (the point and its width) lie on the lap's asphalt: narrow the lane
+    /// there.
+    pub points: Vec<Vec<f64>>,
+}
+
 mod defaults {
+    pub fn pit_width() -> f64 {
+        10.0
+    }
     pub fn kerb_width() -> f64 {
         1.2
     }
@@ -294,6 +317,38 @@ const STRIPE: f64 = 1.5;
 /// Fraction of a bend's radius the inside of the cross-section may use, so
 /// tight bends don't fold the mesh over itself.
 const INNER_LIMIT: f64 = 0.8;
+/// Pit lane (APE-100): grass from the lane's edges down to the terrain [m].
+/// A metre, so the coarser terrain the renderer draws meets grass rather
+/// than poking through at the asphalt's edge.
+pub(crate) const PIT_SKIRT: f64 = 1.0;
+/// Beside a pit lane the lap's verge stops at its skirt, with no terrain
+/// between (see [`Track::pit_wall_offset`]: the pit wall stands on the seam).
+const PIT_WALL_ROOM: f64 = PIT_SKIRT;
+/// Beside the pit lane the lap keeps at least this much grass beyond its
+/// asphalt edge [m] (its kerb strip narrows to it), so the lane can run
+/// as close as this plus [`PIT_WALL_ROOM`] to the lap's asphalt.
+const PIT_MIN_STRIP: f64 = 0.5;
+/// The lap's kerbs give way to the pit lane where it comes within this far
+/// of the kerb's outer edge [m] (at its entry and exit).
+const PIT_KERB_CLEAR: f64 = 1.0;
+/// The lane's height blends from the lap's (its banked plane, extended)
+/// to its own over this distance beyond the lap's asphalt edge [m], so the
+/// two meet without a step where the lane joins.
+const PIT_BLEND: f64 = 4.0;
+/// The pit lane's first and last cross-sections may reach this far past
+/// the lap's asphalt edge (onto its edge line's outer side) [m].
+const PIT_END_TOLERANCE: f64 = 0.3;
+/// Strips of asphalt across the lane (about a metre each).
+const PIT_STRIPS: usize = 12;
+/// Nodes per pit lane cross-section: the skirt's outer edge, the lane's
+/// edges and the nodes between, the other skirt's outer edge.
+const PIT_RING: usize = PIT_STRIPS + 3;
+/// Render-only: pit lane nodes on the lap's asphalt (where the lane joins
+/// it) are drawn this far down, under the lap's surface [m].
+const PIT_RENDER_SINK: f64 = 0.05;
+/// Render-only: pit lane vertices carry this lateral track coordinate, off
+/// the track map (no rubber from the racing line) [m].
+const PIT_RENDER_OFFSET: f64 = 1.0e4;
 
 #[derive(Debug)]
 pub enum TrackError {
@@ -370,15 +425,79 @@ struct Triangle {
     /// The quad's other half: `v` is [a, c, d] rather than [a, b, c] (a, b
     /// across the track on one cross-section; d, c on the next).
     second: bool,
+    /// Part of the pit lane's mesh rather than the lap's.
+    pit: bool,
+    /// Layering where surfaces overlap (see `Track::triangle_at`): the
+    /// lap's asphalt and lines rank 2, the pit lane 1, kerbs and grass 0,
+    /// so where the pit lane joins the lap the lap's asphalt wins and the
+    /// lane wins over the lap's kerbs and verge.
+    rank: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Node {
     position: Vec3,
-    /// Distance along the track [m] (for kerb ridges).
+    /// Distance along the track [m] (for kerb ridges); along the pit lane
+    /// from its entry for its nodes.
     s: f64,
     /// Area-weighted average of the adjacent triangles' normals.
     normal: Vec3,
+    /// Render-only: drawn this far below `position` [m] (pit lane nodes
+    /// on the lap's asphalt).
+    render_drop: f64,
+}
+
+/// A pit lane centreline sample.
+#[derive(Debug, Clone, Copy)]
+pub struct PitStation {
+    /// Distance from the pit entry [m].
+    pub s: f64,
+    pub centre: Vec3,
+    /// Unit direction of travel (horizontal).
+    pub tangent: Vec3,
+    /// Horizontal unit vector to the left.
+    pub left: Vec3,
+    /// Half the lane's asphalt width [m].
+    pub half_width: f64,
+    /// The lap's station nearest the centre.
+    pub lap_index: usize,
+    /// The centre's offset from the lap's centreline there, positive left [m].
+    pub lap_offset: f64,
+}
+
+/// The pit lane: drivable asphalt beside the lap, from its entry to its
+/// exit (APE-100).
+#[derive(Debug, Clone)]
+pub struct PitLane {
+    stations: Vec<PitStation>,
+    length: f64,
+    side: f64,
+}
+
+impl PitLane {
+    /// Cross-sections about a station spacing apart, entry to exit.
+    pub fn stations(&self) -> &[PitStation] {
+        &self.stations
+    }
+
+    /// Length along its centreline [m].
+    pub fn length(&self) -> f64 {
+        self.length
+    }
+
+    /// The side of the lap it runs on: +1 left, -1 right (where it is
+    /// farthest from the lap).
+    pub fn side(&self) -> f64 {
+        self.side
+    }
+
+    /// Distance of the lane's near edge (towards the lap) from the lap's
+    /// centreline at pit station `k`, on the lane's side [m]; negative
+    /// where the lane lies across the centreline.
+    pub fn near_edge(&self, k: usize) -> f64 {
+        let p = &self.stations[k];
+        p.lap_offset * self.side - p.half_width
+    }
 }
 
 /// Where a point is relative to the centreline.
@@ -418,6 +537,15 @@ pub struct Track {
     materials: [SurfaceProperties; 4],
     /// Digest of the data the track was built from: see [`Track::data_digest`].
     data_digest: u64,
+    /// The pit lane, if the track has one. Its nodes follow the lap's in
+    /// `nodes`, from `pit_base`, [`PIT_RING`] per cross-section.
+    pit: Option<PitLane>,
+    pit_base: usize,
+    /// Per station [right, left]: how far from the centreline the pit
+    /// lane's near edge passes beside it [m] (infinity where it does not),
+    /// and whether the verge stops short of it.
+    pit_near: Vec<[f64; 2]>,
+    pit_clipped: Vec<[bool; 2]>,
 }
 
 /// Steepest verge (the strip from the end of the flat grass out to the
@@ -553,6 +681,17 @@ impl Track {
             st.curvature = d / (2.0 * ds);
         }
 
+        // The pit lane, and where it runs beside the lap: its near edge's
+        // offset per station and side.
+        let pit = match &def.pit_lane {
+            Some(p) => Some(pit_lane(p, &stations, def.spacing).map_err(TrackError::Invalid)?),
+            None => None,
+        };
+        let pit_near = match &pit {
+            Some(p) => pit_beside(p, &stations),
+            None => vec![[f64::INFINITY; 2]; n],
+        };
+
         // Kerbs, apex and exit. A bend is where the curvature (averaged over
         // 6 m) is tighter than kerb_radius one way, carried on (hysteresis)
         // while it stays tighter than twice that radius the same way, so a
@@ -628,6 +767,14 @@ impl Track {
                 }
             }
         }
+        // No kerb where the pit lane joins the lap: it gives way to the lane.
+        for (i, near) in pit_near.iter().enumerate() {
+            for side in 0..2 {
+                if near[side] < stations[i].half_width + def.kerb_width + PIT_KERB_CLEAR {
+                    kerbs[i][side] = false;
+                }
+            }
+        }
 
         // Kerb height factor per station, 0 at a kerb's ends rising to 1.
         let ramp = (KERB_END_RAMP / ds).ceil() as isize;
@@ -683,7 +830,19 @@ impl Track {
         // kerbs. Otherwise one part's verge lies over the other's asphalt,
         // and where it is a little higher the surface lookup (highest
         // surface wins) reads grass on the other part's racing line.
-        let neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, widest + def.kerb_width + def.verge_width);
+        let mut neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, widest + def.kerb_width + def.verge_width);
+        // Beside the pit lane the verge stops short of it, leaving room for
+        // the pit wall.
+        let mut pit_clipped = vec![[false; 2]; n];
+        for i in 0..n {
+            for side in 0..2 {
+                let limit = pit_near[i][side] - PIT_WALL_ROOM;
+                if limit < neighbour_limit[i][side] && limit < stations[i].half_width + def.kerb_width + def.verge_width {
+                    neighbour_limit[i][side] = limit;
+                    pit_clipped[i][side] = true;
+                }
+            }
+        }
 
         // Cross-section nodes.
         let mut nodes = Vec::with_capacity((n + 1) * RING);
@@ -699,11 +858,16 @@ impl Track {
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
                 // The verge ends where a neighbouring part's begins, keeping
                 // a short slope to the terrain (at least 0.1 m beyond the
-                // kerb, 0.5 m of it the slope).
-                let near = neighbour_limit[i % n][side].max(kerb_end + 0.1);
+                // kerb, 0.5 m of it the slope). Beside the pit lane the kerb
+                // strip (grass there: no kerb) narrows too, down to
+                // PIT_MIN_STRIP, so the lane can run close beside the lap.
+                let floor = if pit_clipped[i % n][side] { half + PIT_MIN_STRIP } else { kerb_end + 0.1 };
+                let near = neighbour_limit[i % n][side].max(floor);
+                let strip_end = kerb_end.min(near - 0.1);
                 for (j, &d0) in offsets.iter().enumerate() {
                     let d0 = match j {
-                        4 => d0.min((near - 0.5).max(kerb_end)),
+                        3 => d0.min(strip_end),
+                        4 => d0.min((near - 0.5).max(strip_end)),
                         5 => d0.min(near),
                         _ => d0,
                     };
@@ -722,7 +886,7 @@ impl Track {
                     ring[idx] = p;
                 }
             }
-            nodes.extend(ring.iter().map(|&position| Node { position, s, normal: Vec3::Z }));
+            nodes.extend(ring.iter().map(|&position| Node { position, s, normal: Vec3::Z, render_drop: 0.0 }));
         }
 
         // Terrain from the grass heights at the ends of the flat verges
@@ -731,8 +895,16 @@ impl Track {
             measured
         } else if def.terrain {
             let stride = (2.0 / ds).round().max(1.0) as usize;
-            let samples: Vec<Vec3> =
+            let mut samples: Vec<Vec3> =
                 (0..n).step_by(stride).flat_map(|i| [nodes[i * RING + 1].position, nodes[i * RING + RING - 2].position]).collect();
+            // The pit lane's edges too, where it runs clear of the lap.
+            if let Some(p) = &pit {
+                for (k, ps) in p.stations.iter().enumerate().step_by(stride) {
+                    if p.near_edge(k) > stations[ps.lap_index].half_width + def.kerb_width {
+                        samples.extend([-1.0, 1.0].map(|sign| ps.centre + ps.left * (sign * (ps.half_width + PIT_SKIRT))));
+                    }
+                }
+            }
             Terrain::from_edges(&samples)
         } else {
             Terrain::flat()
@@ -744,21 +916,36 @@ impl Track {
             }
         }
 
+        // The pit lane's cross-sections, after the lap's.
+        let pit_base = nodes.len();
+        if let Some(p) = &pit {
+            nodes.extend(pit_nodes(p, &stations, &terrain));
+        }
+
         let mut triangles = Vec::with_capacity(n * (RING - 1) * 2);
+        let mut quad = |a: u32, ring: usize, material: Material, pit: bool, rank: u8, nodes: &[Node]| {
+            let (b, c, d) = (a + 1, a + 1 + ring as u32, a + ring as u32);
+            for (second, v) in [(false, [a, b, c]), (true, [a, c, d])] {
+                let [p0, p1, p2] = v.map(|k| nodes[k as usize].position);
+                let Some(mut normal) = (p1 - p0).cross(p2 - p0).try_normalize() else { continue };
+                if normal.z < 0.0 {
+                    normal = -normal;
+                }
+                triangles.push(Triangle { v, normal, material, second, pit, rank });
+            }
+        };
         for (i, &kerb) in kerbs.iter().enumerate() {
             for j in 0..RING - 1 {
                 let material = strip_material(j, kerb, i == 0);
-                let a = (i * RING + j) as u32;
-                let b = a + 1;
-                let c = b + RING as u32;
-                let d = a + RING as u32;
-                for (second, v) in [(false, [a, b, c]), (true, [a, c, d])] {
-                    let [p0, p1, p2] = v.map(|k| nodes[k as usize].position);
-                    let Some(mut normal) = (p1 - p0).cross(p2 - p0).try_normalize() else { continue };
-                    if normal.z < 0.0 {
-                        normal = -normal;
-                    }
-                    triangles.push(Triangle { v, normal, material, second });
+                let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
+                quad((i * RING + j) as u32, RING, material, false, rank, &nodes);
+            }
+        }
+        if let Some(p) = &pit {
+            for k in 0..p.stations.len() - 1 {
+                for j in 0..PIT_RING - 1 {
+                    let (material, rank) = pit_strip(j);
+                    quad((pit_base + k * PIT_RING + j) as u32, PIT_RING, material, true, rank, &nodes);
                 }
             }
         }
@@ -788,7 +975,23 @@ impl Track {
         let grid = Grid::build(&nodes, &triangles, 4.0);
         let materials = material_table(&def.surface);
         let data_digest = debug_digest(&def);
-        Ok(Self { definition: def, stations, length, nodes, triangles, kerbs, grid, terrain, sector_starts, materials, data_digest })
+        Ok(Self {
+            definition: def,
+            stations,
+            length,
+            nodes,
+            triangles,
+            kerbs,
+            grid,
+            terrain,
+            sector_starts,
+            materials,
+            data_digest,
+            pit,
+            pit_base,
+            pit_near,
+            pit_clipped,
+        })
     }
 
     /// Grip and rolling resistance of `material` on this track under its
@@ -888,7 +1091,26 @@ impl Track {
             // The bend's own limit: 0.8 of its radius on the inside.
             let inside = (st.curvature > 0.0) == (side == 1) && st.curvature.abs() > 1e-6;
             let bend = if inside { INNER_LIMIT / st.curvature.abs() } else { f64::INFINITY };
-            outer[side] < full - 0.01 && outer[side] < bend - 0.01
+            outer[side] < full - 0.01 && outer[side] < bend - 0.01 && !self.pit_clipped[i][side]
+        })
+    }
+
+    /// The pit lane, if the track has one.
+    pub fn pit_lane(&self) -> Option<&PitLane> {
+        self.pit.as_ref()
+    }
+
+    /// Where the pit wall stands at station `index` [right, left]: its
+    /// offset from the centreline [m], on the grass where the verge (which
+    /// stops short of the pit lane) meets the lane's skirt. None where no
+    /// pit lane runs beside, or where it is too close for a wall (where it
+    /// joins the lap, the verge kept to its narrowest under the lane).
+    pub fn pit_wall_offset(&self, index: usize) -> [Option<f64>; 2] {
+        let i = index % self.stations.len();
+        let outer = self.verge_outer(i);
+        std::array::from_fn(|side| {
+            let skirt = self.pit_near[i][side] - PIT_SKIRT;
+            (self.pit_clipped[i][side] && (skirt - outer[side]).abs() < 0.05).then_some(outer[side])
         })
     }
 
@@ -909,13 +1131,18 @@ impl Track {
         &self.terrain
     }
 
-    /// The steepest verge cross-section (flat grass end to terrain).
+    /// The steepest verge cross-section (flat grass end to terrain), except
+    /// where the verge stops short of the pit lane (its drop to the ground
+    /// is under the pit wall there, or under the lane where it joins).
     pub fn verge_slope(&self) -> VergeSlope {
         let n = self.stations.len();
         let mut all = Vec::with_capacity(2 * n);
         let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
         for i in 0..n {
             for (side, inner, outer) in [(-1.0, 1, 0), (1.0, RING - 2, RING - 1)] {
+                if self.pit_clipped[i][usize::from(side > 0.0)] {
+                    continue;
+                }
                 let (a, b) = (self.nodes[i * RING + inner].position, self.nodes[i * RING + outer].position);
                 let slope = (b.z - a.z).abs().atan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
                 all.push(slope);
@@ -939,11 +1166,17 @@ impl Track {
     /// smooth mesh height just inside the outer edge, halfway between
     /// cross-sections (where the two interpolations differ most), against
     /// the terrain at the same point. Zero by construction at the nodes.
+    /// Not where the verge stops short of the pit lane (see
+    /// [`Self::verge_slope`]) or next to it.
     pub fn verge_edge_step(&self) -> f64 {
         let n = self.stations.len();
         let mut worst: f64 = 0.0;
         for i in 0..n {
-            for (inner, outer) in [(1, 0), (RING - 2, RING - 1)] {
+            for (side, (inner, outer)) in [(1, 0), (RING - 2, RING - 1)].into_iter().enumerate() {
+                // (Nor next to it, where the verge narrows to it in a metre.)
+                if (0..4).any(|k| self.pit_clipped[(i + n + k - 1) % n][side]) {
+                    continue;
+                }
                 let at = |k: usize| self.nodes[(i + k) * RING + outer].position;
                 let edge = (at(0) + at(1)) * 0.5;
                 let inward = (self.nodes[i * RING + inner].position - at(0)).try_normalize().unwrap_or(Vec3::ZERO);
@@ -1143,6 +1376,27 @@ impl Track {
                 indices.extend(order.map(|k| base + k));
             }
         }
+        // The pit lane: asphalt, skirts of grass. Where it lies on the
+        // lap's asphalt (its entry and exit) it is drawn under it.
+        if let Some(p) = &self.pit {
+            for k in 0..p.stations.len() - 1 {
+                for j in 0..PIT_RING - 1 {
+                    let (material, _) = pit_strip(j);
+                    let a = self.pit_base + k * PIT_RING + j;
+                    let ids = [a, a + 1, a + 1 + PIT_RING, a + PIT_RING];
+                    let q = ids.map(|k| {
+                        let node = &self.nodes[k];
+                        node.position - Vec3::Z * node.render_drop
+                    });
+                    let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
+                    let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
+                    let color = if material == Material::Grass { GRASS_COLOR } else { strip_color(j, material, 0.0) };
+                    let base = vertices.len() as u32;
+                    vertices.extend((0..4).map(|c| RenderVertex { position: q[c], normal, color, material, offset: PIT_RENDER_OFFSET, s: self.nodes[ids[c]].s }));
+                    indices.extend(order.map(|k| base + k));
+                }
+            }
+        }
         (vertices, indices)
     }
 
@@ -1159,6 +1413,7 @@ impl Track {
     /// verge) stay sharp. Straight, level track gives the facets exactly.
     fn smooth_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3) -> f64 {
         let a = tri.v[0] as usize;
+        let (base, ring_len) = if tri.pit { (self.pit_base, PIT_RING) } else { (0, RING) };
         // Quad coordinates, u across (a -> b) and v along (a -> d): invert
         // the quad's bilinear map in plan view (Newton, from the triangle's
         // estimate, exact for a parallelogram). The estimate alone kinks
@@ -1167,7 +1422,7 @@ impl Track {
             let q = self.nodes[k].position;
             (q.x, q.y)
         };
-        let (qa, qb, qc, qd) = (corner(a), corner(a + 1), corner(a + 1 + RING), corner(a + RING));
+        let (qa, qb, qc, qd) = (corner(a), corner(a + 1), corner(a + 1 + ring_len), corner(a + ring_len));
         let e = (qb.0 - qa.0, qb.1 - qa.1);
         let f = (qd.0 - qa.0, qd.1 - qa.1);
         let g = (qa.0 - qb.0 + qc.0 - qd.0, qa.1 - qb.1 + qc.1 - qd.1);
@@ -1182,10 +1437,19 @@ impl Track {
             u -= (r.0 * jv.1 - jv.0 * r.1) / det;
             v -= (ju.0 * r.1 - r.0 * ju.1) / det;
         }
-        let rings = self.nodes.len() / RING - 1; // the closing ring repeats the first
-        let (ring, j) = (a / RING, a % RING);
+        let (ring, j) = ((a - base) / ring_len, (a - base) % ring_len);
+        // The lap's rings wrap (its closing ring repeats the first); the
+        // pit lane's end at its entry and exit.
+        let ring_at = |k: isize| {
+            let r = ring as isize + k;
+            if tri.pit {
+                r.clamp(0, ((self.nodes.len() - self.pit_base) / PIT_RING) as isize - 1) as usize
+            } else {
+                r.rem_euclid((self.pit_base / RING - 1) as isize) as usize
+            }
+        };
         let along = |j: usize| {
-            let z = |k: isize| self.nodes[(ring as isize + k).rem_euclid(rings as isize) as usize * RING + j].position.z;
+            let z = |k: isize| self.nodes[base + ring_at(k) * ring_len + j].position.z;
             catmull_rom(z(-1), z(0), z(1), z(2), v)
         };
         (1.0 - u) * along(j) + u * along(j + 1)
@@ -1208,15 +1472,17 @@ impl Track {
             let [a, b, c] = tri.v.map(|k| self.nodes[k as usize].position);
             let Some(w) = barycentric(p, a, b, c) else { continue };
             let z = w[0] * a.z + w[1] * b.z + w[2] * c.z;
-            // Highest surface not far above the query point; if every
-            // candidate is above it, the lowest.
+            // Of the surfaces not far above the query point the highest
+            // ranked (the lap's asphalt over the pit lane over grass where
+            // they overlap), then the highest; if every candidate is above
+            // it, the lowest.
             let better = match best {
                 None => true,
-                Some((_, _, bz)) => {
+                Some((bt, _, bz)) => {
                     let ok = z <= p.z + 0.5;
                     let best_ok = bz <= p.z + 0.5;
                     match (ok, best_ok) {
-                        (true, true) => z > bz,
+                        (true, true) => tri.rank > bt.rank || (tri.rank == bt.rank && z > bz),
                         (true, false) => true,
                         (false, true) => false,
                         (false, false) => z < bz,
@@ -1272,6 +1538,155 @@ fn strip_material(j: usize, kerb: [bool; 2], start: bool) -> Material {
         _ if start => Material::Line,
         _ => Material::Asphalt,
     }
+}
+
+/// Strip j of a pit lane cross-section: its material and layering rank
+/// (the skirts at either side are grass).
+fn pit_strip(j: usize) -> (Material, u8) {
+    if j == 0 || j == PIT_RING - 2 { (Material::Grass, 0) } else { (Material::Asphalt, 1) }
+}
+
+/// The station nearest `p` (horizontally): all of them, or with a hint
+/// only those within `reach` stations of it.
+fn nearest_station(stations: &[Station], p: Vec3, hint: Option<(usize, usize)>) -> usize {
+    let n = stations.len();
+    let d2 = |i: usize| (stations[i].centre.x - p.x).powi(2) + (stations[i].centre.y - p.y).powi(2);
+    match hint {
+        Some((h, reach)) => (-(reach as isize)..=reach as isize).map(|k| (h as isize + k).rem_euclid(n as isize) as usize).min_by(|&a, &b| d2(a).total_cmp(&d2(b))),
+        None => (0..n).min_by(|&a, &b| d2(a).total_cmp(&d2(b))),
+    }
+    .unwrap_or(0)
+}
+
+/// The pit lane's centreline every `spacing` (about), entry to exit, each
+/// sample placed against the lap.
+fn pit_lane(def: &PitLaneDefinition, stations: &[Station], spacing: f64) -> Result<PitLane, String> {
+    if def.points.len() < 2 || def.width <= 2.0 {
+        return Err("[pit_lane]: needs at least 2 points and a width over 2 m".into());
+    }
+    let mut knots: Vec<Knot> = Vec::with_capacity(def.points.len());
+    for (i, p) in def.points.iter().enumerate() {
+        match p.as_slice() {
+            [x, y, z] => knots.push([*x, *y, *z, 0.0, def.width]),
+            [x, y, z, w] if *w > 2.0 => knots.push([*x, *y, *z, 0.0, *w]),
+            _ => return Err(format!("[pit_lane] point {i}: expected [x, y, z] or [x, y, z, width > 2]")),
+        }
+    }
+    let (samples, length) = spline::resample_open(&knots, spacing);
+    let m = samples.len();
+    let at = |k: usize| Vec3::new(samples[k][0], samples[k][1], samples[k][2]);
+    let mut hint = None;
+    let mut out = Vec::with_capacity(m);
+    for (k, sample) in samples.iter().enumerate() {
+        let d = at((k + 1).min(m - 1)) - at(k.saturating_sub(1));
+        let tangent = Vec3::new(d.x, d.y, 0.0).try_normalize().unwrap_or(Vec3::X);
+        let centre = at(k);
+        let i = nearest_station(stations, centre, hint);
+        hint = Some((i, 60));
+        let st = stations[i];
+        out.push(PitStation {
+            s: k as f64 * length / (m - 1) as f64,
+            centre,
+            tangent,
+            left: Vec3::new(-tangent.y, tangent.x, 0.0),
+            half_width: 0.5 * sample[4],
+            lap_index: i,
+            lap_offset: (centre - st.centre).dot(st.left),
+        });
+    }
+    // The ends' cross-sections lie on the lap's asphalt, so a car leaves
+    // the lap onto the lane (and back) without crossing grass.
+    for (end, p) in [("entry", &out[0]), ("exit", &out[m - 1])] {
+        let half = stations[p.lap_index].half_width;
+        if p.lap_offset.abs() + p.half_width > half + PIT_END_TOLERANCE {
+            return Err(format!(
+                "[pit_lane]: the {end} at ({:.1}, {:.1}), {:.1} m wide and {:.1} m from the lap's centreline, reaches off its asphalt ({half:.1} m either side): move it onto the lap or narrow it there",
+                p.centre.x,
+                p.centre.y,
+                2.0 * p.half_width,
+                p.lap_offset.abs()
+            ));
+        }
+    }
+    let far = out.iter().max_by(|a, b| a.lap_offset.abs().total_cmp(&b.lap_offset.abs())).map_or(1.0, |p| p.lap_offset);
+    Ok(PitLane { stations: out, length, side: if far > 0.0 { 1.0 } else { -1.0 } })
+}
+
+/// Per lap station [right, left]: how far from its centreline the pit
+/// lane's near edge passes straight across (a lane cross-section within
+/// a station spacing of the line through the station's left vector) [m];
+/// infinity where it does not, negative where the lane lies across the
+/// centreline.
+fn pit_beside(p: &PitLane, stations: &[Station]) -> Vec<[f64; 2]> {
+    let cell = 30.0;
+    let key = |v: Vec3| ((v.x / cell).floor() as i64, (v.y / cell).floor() as i64);
+    let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+    for (k, ps) in p.stations.iter().enumerate() {
+        buckets.entry(key(ps.centre)).or_default().push(k);
+    }
+    let spacing = p.length / (p.stations.len() - 1).max(1) as f64;
+    let widest = p.stations.iter().map(|ps| ps.half_width).fold(0.0, f64::max);
+    stations
+        .iter()
+        .map(|st| {
+            let mut near = [f64::INFINITY; 2];
+            let forward = Vec3::new(st.tangent.x, st.tangent.y, 0.0).try_normalize().unwrap_or(Vec3::X);
+            let (kx, ky) = key(st.centre);
+            // Lanes farther than this make no difference to the verge.
+            let r = ((60.0 + widest) / cell).ceil() as i64;
+            for bx in kx - r..=kx + r {
+                for by in ky - r..=ky + r {
+                    for &k in buckets.get(&(bx, by)).into_iter().flatten() {
+                        let ps = &p.stations[k];
+                        let d = Vec3::new(ps.centre.x - st.centre.x, ps.centre.y - st.centre.y, 0.0);
+                        if d.dot(forward).abs() > 0.75 * spacing {
+                            continue;
+                        }
+                        let lateral = d.dot(st.left);
+                        let side = usize::from(lateral > 0.0);
+                        near[side] = near[side].min(lateral.abs() - ps.half_width);
+                    }
+                }
+            }
+            near
+        })
+        .collect()
+}
+
+/// The pit lane's cross-section nodes, [`PIT_RING`] per station, right
+/// outer edge to left: the skirts' outer edges on the terrain, the lane
+/// level across at its centreline's height, except near the lap's asphalt
+/// where it blends into the lap's banked plane (over [`PIT_BLEND`]).
+fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> {
+    let mut out = Vec::with_capacity(p.stations.len() * PIT_RING);
+    for ps in &p.stations {
+        let h = ps.half_width;
+        for j in 0..PIT_RING {
+            let d = match j {
+                0 => -(h + PIT_SKIRT),
+                j if j == PIT_RING - 1 => h + PIT_SKIRT,
+                j => -h + 2.0 * h * (j - 1) as f64 / PIT_STRIPS as f64,
+            };
+            let mut q = ps.centre + ps.left * d;
+            let st = stations[nearest_station(stations, q, Some((ps.lap_index, 40)))];
+            let lateral = (q - st.centre).dot(st.left);
+            let beyond = lateral.abs() - st.half_width;
+            let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
+            let w = t * t * (3.0 - 2.0 * t);
+            let lap_z = st.centre.z + lateral * st.bank.tan();
+            let lane_z = lap_z + (ps.centre.z - lap_z) * w;
+            let skirt = j == 0 || j == PIT_RING - 1;
+            q.z = if skirt {
+                let edge = lane_z - GRASS_DROP;
+                edge + (terrain.height(q.x, q.y) - edge) * w
+            } else {
+                lane_z
+            };
+            let render_drop = if !skirt && beyond < 0.0 { PIT_RENDER_SINK } else { 0.0 };
+            out.push(Node { position: q, s: ps.s, normal: Vec3::Z, render_drop });
+        }
+    }
+    out
 }
 
 /// How worn the grass beside the track is at `s` [m], 0.35 .. 1: varying
@@ -1743,7 +2158,7 @@ mod tests {
     fn render_vertices_carry_track_coordinates() {
         let t = Track::load(&data(), "tracks/apex_park.toml").unwrap();
         let (v, _) = t.track_render_mesh();
-        for w in v.iter().step_by(7) {
+        for w in v.iter().filter(|w| w.offset != PIT_RENDER_OFFSET).step_by(7) {
             let loc = t.locate(w.position, None);
             let ds = (w.s - loc.s).abs().min((w.s - loc.s - t.length()).abs()).min((w.s - loc.s + t.length()).abs());
             assert!(ds < 0.6, "s {} vs {}", w.s, loc.s);
@@ -1981,6 +2396,8 @@ mod terrain_tests {
         let mut def: TrackDefinition = toml::from_str(&text).unwrap();
         def.roughness = 0.0;
         def.terrain = terrain;
+        // The verges and terrain of the lap alone.
+        def.pit_lane = None;
         Track::build(def).unwrap()
     }
 
@@ -2114,5 +2531,157 @@ mod terrain_tests {
         }
         println!("{} terrain vertices, {under} under the track", terrain.len());
         assert!(under > 1000 && terrain.len() > 10_000);
+    }
+}
+
+#[cfg(test)]
+mod pit_tests {
+    use super::*;
+
+    fn apex_park() -> Track {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let text = std::fs::read_to_string(data.join("tracks/apex_park.toml")).unwrap();
+        let mut def: TrackDefinition = toml::from_str(&text).unwrap();
+        def.roughness = 0.0;
+        Track::build(def).unwrap()
+    }
+
+    /// Apex Park's pit lane is asphalt from its entry on the lap to its
+    /// exit, and its surface has no step anywhere along its centreline
+    /// (where it leaves the lap and where it joins it again too).
+    #[test]
+    fn pit_lane_is_drivable_from_entry_to_exit() {
+        let track = apex_park();
+        let pit = track.pit_lane().expect("Apex Park has a pit lane");
+        assert_eq!(pit.side(), 1.0, "inside the straight, on its left");
+        assert!((360.0..440.0).contains(&pit.length()), "length {:.0} m", pit.length());
+        let st = pit.stations();
+        let mut last: Option<f64> = None;
+        for w in st.windows(2) {
+            for k in 0..4 {
+                let c = w[0].centre + (w[1].centre - w[0].centre) * (f64::from(k) / 4.0);
+                let probe = Vec3::new(c.x, c.y, c.z + 0.3);
+                let m = track.material_at(probe);
+                assert!(matches!(m, Material::Asphalt | Material::Line), "{m:?} at ({:.1}, {:.1})", c.x, c.y);
+                let z = track.contact(probe).point.z;
+                if let Some(l) = last {
+                    assert!((z - l).abs() < 0.01, "step {:.3} m at ({:.1}, {:.1})", z - l, c.x, c.y);
+                }
+                last = Some(z);
+            }
+        }
+    }
+
+    /// Beside the lane the verge stops short of it, with ground for the
+    /// pit wall between; where the lane joins the lap there is no kerb and
+    /// no wall.
+    #[test]
+    fn verge_stops_at_the_pit_wall() {
+        let track = apex_park();
+        let i = track.locate(Vec3::new(140.0, 0.0, 0.0), None).index;
+        let outer = track.verge_outer(i)[1];
+        let wall = track.pit_wall_offset(i)[1].expect("a pit wall beside the lane");
+        // The lane's near edge is 19.5 - 6 = 13.5 m from the centreline.
+        assert!((outer - (13.5 - PIT_WALL_ROOM)).abs() < 0.05, "verge ends {outer:.2} m out");
+        assert!((wall - (13.5 - PIT_SKIRT)).abs() < 0.05, "wall at {wall:.2} m, on the lane's skirt's edge");
+        assert!(!track.verge_meets_neighbour(i)[1], "the pit lane is not another part of the lap");
+        assert_eq!(track.pit_wall_offset(i)[0], None, "no pit wall on the right");
+        for (x, y) in [(-46.0, 56.0), (290.0, 0.0)] {
+            let j = track.locate(Vec3::new(x, y, 0.0), None).index;
+            assert_eq!(track.pit_wall_offset(j)[1], None, "no wall where the lane joins at ({x}, {y})");
+            assert!(!track.kerbs()[j][1], "no kerb where the lane joins at ({x}, {y})");
+        }
+        // The lap's own asphalt wins where the lane lies on it.
+        let p = Vec3::new(292.0, 0.0, 1.0);
+        assert_eq!(track.material_at(p), Material::Asphalt);
+    }
+
+    /// Crossing from the lap onto the lane where it leaves, the surface is
+    /// asphalt all the way, without a step.
+    #[test]
+    fn no_step_from_the_lap_onto_the_lane() {
+        let track = apex_park();
+        let pit = track.pit_lane().unwrap();
+        let on_lane = |p: Vec3| pit.stations().iter().any(|ps| (p.x - ps.centre.x).hypot(p.y - ps.centre.y) < ps.half_width - 0.2);
+        let mut walked = 0;
+        for (i, st) in track.stations().iter().enumerate() {
+            // Where the lane lies across the lap's edge.
+            if track.pit_near[i][1] > st.half_width - 0.5 {
+                continue;
+            }
+            let mut last: Option<f64> = None;
+            let mut d = 0.0;
+            while d < 14.0 {
+                let p = st.centre + st.left * d + Vec3::Z;
+                if !on_lane(p) && d > st.half_width {
+                    break;
+                }
+                let m = track.material_at(p);
+                assert!(matches!(m, Material::Asphalt | Material::Line), "{m:?} at s = {:.0}, {d:.1} m left", st.s);
+                let z = track.contact(p).point.z;
+                if let Some(l) = last {
+                    assert!((z - l).abs() < 0.01, "step {:.3} m at s = {:.0}, {d:.1} m left", z - l, st.s);
+                }
+                last = Some(z);
+                d += 0.1;
+            }
+            walked += 1;
+        }
+        assert!(walked > 20, "{walked} cross-sections");
+    }
+
+    /// The pit lane's points must start and end on the lap's asphalt.
+    #[test]
+    fn pit_lane_ends_must_be_on_the_lap() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let text = std::fs::read_to_string(data.join("tracks/apex_park.toml")).unwrap();
+        let mut def: TrackDefinition = toml::from_str(&text).unwrap();
+        def.pit_lane.as_mut().unwrap().points[0] = vec![-41.0, 60.3, 0.13, 6.0];
+        let err = Track::build(def).unwrap_err().to_string();
+        assert!(err.contains("entry"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod library_pit_tests {
+    use super::*;
+
+    /// Every library track with a pit lane (all but Spa, which has no raw
+    /// data to import one from) can be driven down it: asphalt under its
+    /// centreline from the entry to the exit, with no step a wheel would
+    /// feel, and a pit wall beside it somewhere.
+    #[test]
+    fn library_pit_lanes_are_drivable() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let lib = TrackLibrary::load(&data).expect("library");
+        let mut lanes = 0;
+        for t in &lib.tracks {
+            let track = Track::load(&data, &t.file).unwrap();
+            let Some(pit) = track.pit_lane() else {
+                assert_eq!(t.id, "spa", "{} has no pit lane", t.id);
+                continue;
+            };
+            lanes += 1;
+            let mut last: Option<f64> = None;
+            let mut worst: f64 = 0.0;
+            for w in pit.stations().windows(2) {
+                for k in 0..4 {
+                    let c = w[0].centre + (w[1].centre - w[0].centre) * (f64::from(k) / 4.0);
+                    let probe = Vec3::new(c.x, c.y, 1e6);
+                    let m = track.material_at(probe);
+                    assert!(matches!(m, Material::Asphalt | Material::Line), "{}: {m:?} on the pit lane at ({:.1}, {:.1})", t.id, c.x, c.y);
+                    let z = track.contact(Vec3::new(c.x, c.y, c.z + 1.0)).point.z;
+                    if let Some(l) = last {
+                        worst = worst.max((z - l).abs());
+                    }
+                    last = Some(z);
+                }
+            }
+            // A quarter metre apart: under 3 cm (grades to 12 %, roughness).
+            assert!(worst < 0.03, "{}: the pit lane steps {worst:.3} m", t.id);
+            let walled = (0..track.stations().len()).filter(|&i| track.pit_wall_offset(i).iter().any(Option::is_some)).count();
+            assert!(walled as f64 > 0.25 * pit.length(), "{}: pit wall beside {walled} stations of a {:.0} m lane", t.id, pit.length());
+        }
+        assert_eq!(lanes, lib.tracks.len() - 1);
     }
 }

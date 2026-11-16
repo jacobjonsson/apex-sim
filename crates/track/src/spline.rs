@@ -65,6 +65,43 @@ pub fn resample_closed(knots: &[Knot], spacing: f64) -> (Vec<Knot>, f64) {
     (out, length)
 }
 
+/// Samples of the open curve through `knots` (ends extended straight),
+/// `spacing` apart (adjusted so a whole number fit), from the first knot to
+/// the last inclusive. Returns the samples and the length.
+pub fn resample_open(knots: &[Knot], spacing: f64) -> (Vec<Knot>, f64) {
+    const SUB: usize = 64;
+    let n = knots.len();
+    let mirror = |a: &Knot, b: &Knot| -> Knot { std::array::from_fn(|k| 2.0 * a[k] - b[k]) };
+    let (head, tail) = (mirror(&knots[0], &knots[1]), mirror(&knots[n - 1], &knots[n - 2]));
+    let at = |i: isize| if i < 0 { &head } else if i as usize >= n { &tail } else { &knots[i as usize] };
+    let mut dense = Vec::with_capacity((n - 1) * SUB + 1);
+    for i in 0..n as isize - 1 {
+        let p = [at(i - 1), at(i), at(i + 1), at(i + 2)];
+        for k in 0..SUB {
+            dense.push(segment(p, k as f64 / SUB as f64));
+        }
+    }
+    dense.push(knots[n - 1]);
+    let mut cumulative = vec![0.0; dense.len()];
+    for i in 1..dense.len() {
+        cumulative[i] = cumulative[i - 1] + dist(&dense[i - 1], &dense[i]);
+    }
+    let length = cumulative[dense.len() - 1];
+    let count = (length / spacing).round().max(1.0) as usize;
+    let ds = length / count as f64;
+    let mut out = Vec::with_capacity(count + 1);
+    let mut j = 0;
+    for k in 0..count {
+        let s = k as f64 * ds;
+        while cumulative[j + 1] < s {
+            j += 1;
+        }
+        out.push(lerp(&dense[j], &dense[j + 1], cumulative[j], cumulative[j + 1], s));
+    }
+    out.push(knots[n - 1]);
+    (out, length)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

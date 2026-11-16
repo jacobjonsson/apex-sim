@@ -37,6 +37,9 @@ pub struct TrackFacts {
     pub centre_off_mesh: usize,
     /// Lowest height of the track surface [m] (z = 0 is the ground plane).
     pub z_min: f64,
+    /// The pit lane: its length [m] and how many of its cross-sections'
+    /// centres are not on asphalt.
+    pub pit: Option<(f64, usize)>,
 }
 
 /// Everything the diagnostics look at.
@@ -60,6 +63,9 @@ pub struct Inputs<'a> {
     pub outside_bbox: usize,
     /// The loaded track, or why it did not load.
     pub track: &'a Result<TrackFacts, String>,
+    /// The pit lane as built, and whether the recipe wants one.
+    pub pit: Option<&'a crate::pit::Built>,
+    pub pit_wanted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,6 +104,17 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
             }
         }
         Err(e) => add(Fail, format!("loads: {e}")),
+    }
+    match (i.pit, i.track) {
+        (Some(p), Result::Ok(TrackFacts { pit: Some((length, off)), .. })) => {
+            let gap = p.min_gap.map_or(String::new(), |g| format!("; {g:.1} m or more from the lap's asphalt beside it"));
+            add(if *off == 0 { Ok } else { Fail }, format!("pit lane: {length:.0} m, {:.1} m wide, asphalt along its centreline {}{gap}", p.width, if *off == 0 { "all the way".to_string() } else { format!("except at {off} stations") }));
+            if p.min_gap.is_some_and(|g| g < crate::pit::WALL_ROOM - 0.05) {
+                add(Warn, format!("pit lane: runs within {:.1} m of the lap's asphalt (no room for a pit wall)", crate::pit::WALL_ROOM));
+            }
+        }
+        (None, _) if i.pit_wanted => add(Warn, "pit lane: none found in OpenStreetMap".into()),
+        _ => {}
     }
 
     // Centreline against the mapped grass.
@@ -171,7 +188,7 @@ pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Sta
         let _ = writeln!(t, "  {} {l}", tag(*s));
     }
     let _ = writeln!(t, "\noverlay.png: hillshade of the LiDAR; green mapped grass edges, yellow raw OpenStreetMap outline,");
-    let _ = writeln!(t, "cyan built asphalt edges, red centreline, magenta start/finish line. North up.");
+    let _ = writeln!(t, "cyan built asphalt edges, red centreline, magenta start/finish line, orange pit lane. North up.");
     if !i.intensity.is_empty() {
         let _ = writeln!(t, "intensity.png: the same lines on the LiDAR intensity (dark asphalt, bright grass, paint and kerbs).");
     }
@@ -341,6 +358,13 @@ fn overlay(i: &Inputs, intensity: bool) -> Vec<u8> {
     };
     c.polyline(&side(1.0), true, [40, 220, 240], 1);
     c.polyline(&side(-1.0), true, [40, 220, 240], 1);
+    if let Some(p) = i.pit {
+        for sign in [1.0, -1.0] {
+            let edge: Vec<P> = (0..p.centre.len()).map(|k| (p.centre[k].0 + sign * p.half[k] * p.lefts[k].0, p.centre[k].1 + sign * p.half[k] * p.lefts[k].1)).collect();
+            c.polyline(&edge, false, [250, 150, 30], 1);
+        }
+        c.polyline(&p.centre, false, [250, 150, 30], 2);
+    }
     let centre: Vec<P> = st.iter().map(|s| (s[0], s[1])).collect();
     c.polyline(&centre, true, [230, 40, 40], 2);
     if n > 0 {
@@ -553,10 +577,10 @@ mod tests {
         let (inner, outer) = (ring(45.0), ring(55.0));
         let edges: Vec<(P, P)> = [&inner, &outer].iter().flat_map(|r| (1..r.len()).map(|k| (r[k - 1], r[k])).collect::<Vec<_>>()).collect();
         let outline: Vec<P> = built.stations.iter().map(|s| (s[0], s[1])).collect();
-        let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0 });
+        let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0, pit: None });
         let grass = vec![inner.clone()];
         let mut i = Inputs { name: "square", dtm: &dtm, datum: "Ordnance Datum",
-            intensity: &[], outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts };
+            intensity: &[], outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false };
         let checks = checklist(&i);
         assert!(checks.iter().all(|(s, _)| *s == Status::Ok), "{checks:?}");
 
