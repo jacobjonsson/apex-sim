@@ -22,11 +22,13 @@
 //! about the axis is then exact statics:
 //!
 //! ```text
-//!   M = e . ((C - P) x F) + (e . z) Mz        F = Fx hx + Fy hy + Fz z
+//!   M = e . ((C - P) x F) + (e . n) Mz        F = Fx hx + Fy hy + Fz n
 //! ```
 //!
-//! with `e` the axis direction, `P` its ground point and `hx`, `hy` the
-//! wheel's heading in the ground plane. That one formula holds every
+//! with `e` the axis direction, `P` its ground point, `n` the ground normal
+//! and `hx`, `hy` the wheel's heading in the ground plane, all in the body
+//! frame: with the body pitched or rolled the ground is not level in it
+//! (APE-227). That one formula holds every
 //! steering-geometry effect the textbooks list separately (Gillespie, ch. 8):
 //! Fy x trail; Fx x scrub (torque steer, split-mu braking); and the
 //! vertical-load moments from the wheel lifting the car as it turns (KPI
@@ -60,7 +62,8 @@
 //! outer rises 1.7 mm: the car leans out, loading the inside front and
 //! outside rear, the diagonal that lifts a high-caster car's inside rear
 //! wheel). The car uses C, exactly as [`KingpinAxis::steer`] gives it at
-//! any angle, as the corner's contact point: the tire is squeezed by the
+//! any angle (the lowest point towards the ground under it,
+//! [`SteeredWheel::on_ground`]), as the corner's contact point: the tire is squeezed by the
 //! drop, so the body really rises, and the tire force acts where the patch
 //! is.
 //!
@@ -179,9 +182,25 @@ pub struct SteeredWheel {
     pub contact: Vec3,
     /// Spin axis (unit).
     pub spin: Vec3,
+    /// Wheel centre relative to the design contact patch [m].
+    pub centre: Vec3,
+    /// Loaded radius [m].
+    pub radius: f64,
 }
 
 impl SteeredWheel {
+    /// The same wheel standing on ground with normal `normal` (body frame,
+    /// unit): its contact point is the disc's lowest point towards that
+    /// ground, not along the body's z (APE-227). There a ground force along
+    /// the normal passes through the spin axis, so it does no work on the
+    /// wheel's spin and its moment about the steering axis is exactly the
+    /// work of lifting the car through the contact point.
+    pub fn on_ground(mut self, normal: Vec3) -> Self {
+        let down = -(normal - self.spin * self.spin.dot(normal)).try_normalize().unwrap_or(Vec3::Z);
+        self.contact = self.centre + down * self.radius;
+        self
+    }
+
     /// How fast the heading changes [rad per rad] when the whole wheel turns
     /// at angular velocity `omega` (body frame, per unit of whatever drives
     /// it): the spin axis moves at `omega x spin`.
@@ -234,6 +253,8 @@ impl KingpinAxis {
             camber: (-spin.z).clamp(-1.0, 1.0).asin(),
             contact: centre + down * self.radius,
             spin,
+            centre,
+            radius: self.radius,
         }
     }
 
@@ -274,11 +295,23 @@ impl KingpinAxis {
     /// Moment about the steering axis [N m] (positive = turning the wheel
     /// left) from the tire's ground forces: `fx`, `fy` along the wheel's
     /// heading and across it, `fz` up, and aligning moment `mz` about the
-    /// ground normal. Ground taken level in the body frame.
+    /// ground normal. Ground taken level in the body frame (see
+    /// [`Self::moment_of`] for the car on its real ground).
     pub fn moment(&self, w: &SteeredWheel, fx: f64, fy: f64, fz: f64, mz: f64) -> f64 {
         let (s, c) = w.heading.sin_cos();
         let force = Vec3::new(c, s, 0.0) * fx + Vec3::new(-s, c, 0.0) * fy + Vec3::Z * fz;
-        self.e.dot((w.contact - self.p).cross(force)) + self.e.z * mz
+        self.moment_of(w, force, Vec3::Z, mz)
+    }
+
+    /// Moment about the steering axis [N m] from the tire's whole ground
+    /// force `force` (body frame, acting at the contact point) and its
+    /// aligning moment `mz` about the ground normal `normal` (body frame,
+    /// unit): `e . ((C - P) x F) + (e . n) Mz`. With the body pitched or
+    /// rolled on its springs (steering at rest lifts and rolls it, APE-72)
+    /// the ground is not level in the body frame, and the vertical load
+    /// tilts with it (APE-227).
+    pub fn moment_of(&self, w: &SteeredWheel, force: Vec3, normal: Vec3, mz: f64) -> f64 {
+        self.e.dot((w.contact - self.p).cross(force)) + self.e.dot(normal) * mz
     }
 }
 

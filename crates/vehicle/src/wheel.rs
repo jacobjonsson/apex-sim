@@ -26,8 +26,9 @@
 //! # Spin dynamics and brakes
 //!
 //! `I domega/dt = T_drive - Fx * R_loaded - T_rolling - T_brake`. The brake
-//! is Coulomb friction, applied as an implicit clamp: if the brake can stop
-//! the wheel within this step, the wheel is held at exactly zero. That gives
+//! and the rolling resistance are Coulomb friction, applied as an implicit
+//! clamp: if they can stop the wheel within this step, the wheel is held at
+//! exactly zero (so a tire at rest needs `Crr Fz R` to start rolling). That gives
 //! clean lock-up and a chatter-free held wheel at any step size.
 //!
 //! # Temperatures
@@ -68,10 +69,6 @@ use std::f64::consts::PI;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-
-/// Slip velocity [m/s] over which rolling resistance fades in around
-/// zero wheel speed (avoids a sign discontinuity at rest).
-const ROLLING_RESISTANCE_SMOOTHING: f64 = 0.1;
 
 /// Transient slip caps at speed: far past the force peak, where the contact
 /// patch is fully sliding. The carcass deflection stops there, but the force
@@ -548,30 +545,40 @@ impl Wheel {
         -(s.torsional_stiffness * self.twist + s.torsional_damping * self.twist_rate).clamp(-max_bore, max_bore)
     }
 
-    /// Torque the road and rolling resistance put against forward spin [N m],
-    /// given this step's contact output. The drivetrain needs it to solve the
-    /// coupled driveline before the wheel integrates.
-    pub fn load_torque(&self, out: &WheelOutput, fz: f64) -> f64 {
-        let rolling = out.rolling_resistance
-            * fz.max(0.0)
-            * out.loaded_radius
-            * (self.omega * out.effective_radius / ROLLING_RESISTANCE_SMOOTHING).tanh();
-        out.forces.fx * out.loaded_radius + rolling
+    /// Torque the road puts against forward spin [N m], given this step's
+    /// contact output. The drivetrain needs it to solve the coupled
+    /// driveline before the wheel integrates. Rolling resistance is not in
+    /// it: like the brake it is Coulomb friction on the spin
+    /// ([`Self::integrate_spin`]).
+    pub fn load_torque(&self, out: &WheelOutput, _fz: f64) -> f64 {
+        out.forces.fx * out.loaded_radius
     }
 
-    /// Spin dynamics: `I domega/dt = drive - load`, with the brake as an
-    /// implicit Coulomb clamp (holds the wheel at exactly zero when it can).
-    /// Returns the friction power in the brake over the step [W]: the spin
-    /// energy it took, `I (omega_free^2 - omega^2) / (2 dt)` (zero on a
-    /// wheel already held, whose brake does not slip).
+    /// Rolling-resistance torque [N m]: `Crr Fz R`, against the spin.
+    pub fn rolling_torque(out: &WheelOutput, fz: f64) -> f64 {
+        out.rolling_resistance * fz.max(0.0) * out.loaded_radius
+    }
+
+    /// Spin dynamics: `I domega/dt = drive - load`, with the brake and the
+    /// rolling resistance as an implicit Coulomb clamp (holds the wheel at
+    /// exactly zero when they can). Rolling resistance is the same torque
+    /// at any speed, so a tire at rest needs it to start rolling
+    /// (break-away, APE-227); before, it faded out at a standstill and a
+    /// parked car crept on any leftover carcass wind-up.
+    /// Returns the friction power in the brake over the step [W]: its share
+    /// of the spin energy the clamp took, `I (omega_free^2 - omega^2) /
+    /// (2 dt)` (zero on a wheel already held, whose brake does not slip).
     pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) -> f64 {
         apex_core::profile_scope!("wheel spin");
         let inertia = self.params.inertia;
         let free_torque = drive_torque - self.load_torque(out, fz);
         let omega_free = self.omega + free_torque * dt / inertia;
-        let brake_dw = brake_torque.max(0.0) * dt / inertia;
-        self.omega = if omega_free.abs() <= brake_dw { 0.0 } else { omega_free - brake_dw * omega_free.signum() };
-        0.5 * inertia * (omega_free * omega_free - self.omega * self.omega) / dt
+        let brake = brake_torque.max(0.0);
+        let friction = brake + Self::rolling_torque(out, fz);
+        let friction_dw = friction * dt / inertia;
+        self.omega = if omega_free.abs() <= friction_dw { 0.0 } else { omega_free - friction_dw * omega_free.signum() };
+        let taken = 0.5 * inertia * (omega_free * omega_free - self.omega * self.omega) / dt;
+        if friction > 0.0 { taken * brake / friction } else { 0.0 }
     }
 
     pub fn inertia(&self) -> f64 {

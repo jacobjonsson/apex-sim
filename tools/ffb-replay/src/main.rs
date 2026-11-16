@@ -28,7 +28,9 @@
 //! ways and back; prints the rack torque against the
 //! steering-wheel angle turning out and coming back (centring and
 //! hysteresis), its sources, how far the body rises over the front axle,
-//! and where the contact patch goes.
+//! and where the contact patch goes. With `--cycles N`, then saws the
+//! wheel lock to lock N times and prints how far the car moves each cycle
+//! and how long each brake slipped.
 //!
 //! **Track** (`track`): the session's recorded line and speed driven on the
 //! track by a path follower, with point-contact and enveloping tires;
@@ -41,7 +43,7 @@
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
 //!        ffb-replay parking [--car FILE] [--rate DEG_PER_S] [--brake PEDAL]
-//!                           [--geometry old|new]
+//!                           [--cycles N] [--geometry old|new]
 //!        ffb-replay track [SESSION_CSV] [--car FILE] [--track TRACK]
 //!                         [--max-offset M] [--suspension | --lines]
 //!                         [--wet W]
@@ -190,8 +192,14 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
     for i in [FL, FR] {
         let (c, w) = (&out.corners[i], &out.corners[i].wheel);
         let Some(axis) = car.kingpin(i) else { continue };
-        let steered = axis.steer(axis.solve(c.steer_angle).0);
-        let m = |fx, fy, fz, mz| axis.moment(&steered, fx, fy, fz, mz) * c.kingpin_gear;
+        // As the car takes them: the ground normal in the body frame, the
+        // wheel on its lowest point towards the surface (APE-227).
+        let n = c.normal;
+        let steered = axis.steer(axis.solve(c.steer_angle).0).on_ground(c.surface_normal);
+        let ((ss, cs), (sc, cc)) = (c.steer_angle.sin_cos(), steered.camber.sin_cos());
+        let hx = Vec3::new(-ss * cc, cs * cc, -sc).cross(n).try_normalize().unwrap_or(Vec3::X);
+        let hy = n.cross(hx);
+        let m = |fx: f64, fy: f64, fz: f64, mz: f64| axis.moment_of(&steered, hx * fx + hy * fy + n * fz, n, mz) * c.kingpin_gear;
         s.aligning += m(0.0, 0.0, 0.0, w.forces.mz - w.bore_torque);
         s.bore += m(0.0, 0.0, 0.0, w.bore_torque);
         s.lateral += m(0.0, w.forces.fy, 0.0, 0.0);
@@ -675,6 +683,60 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     }
 }
 
+/// Saws the wheel lock to lock and back `cycles` times at rest (at `rate`
+/// [rad/s], 2 s at centre after each) on the brake pedal `brake` and prints
+/// how far the car moves each cycle, where it ends, and per wheel how long
+/// it turned (under its brake, if any) and the most torque the tire asked
+/// of the brake against its capacity (APE-235: a brake that slips lets
+/// the car shuffle).
+fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: usize) {
+    let mut car = Car::new(def.clone());
+    let s = &def.params.steering;
+    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let held = Controls { brake, ..Default::default() };
+    for _ in 0..(2.0 / DT) as usize {
+        car.step(&held, DT);
+    }
+    let start = car.position;
+    let n = (lock / rate_deg_s.to_radians() / DT).round() as usize;
+    println!("
+lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {brake}");
+    println!("  {:>5} {:>8} | {:>27} | {:>23}", "cycle", "moved mm", "wheel turning s (FL FR RL RR)", "tire / brake torque max");
+    let mut capacity = [0.0; 4];
+    for c in 1..=cycles {
+        let before = car.position;
+        let (mut slipping, mut asked) = ([0.0; 4], [0.0f64; 4]);
+        let out_and_across = (0..3 * n).map(|k| if k < n { k as f64 / n as f64 } else { 2.0 - k as f64 / n as f64 });
+        let back = (0..=n).map(|k| k as f64 / n as f64 - 1.0);
+        for f in out_and_across.chain(back).chain(std::iter::repeat_n(0.0, (2.0 / DT) as usize)) {
+            let out = car.step(&Controls { steering_wheel_angle: f * lock, ..held }, DT);
+            for i in 0..4 {
+                if car.wheel(i).omega() != 0.0 {
+                    slipping[i] += DT;
+                }
+                let w = &out.corners[i];
+                asked[i] = asked[i].max(w.wheel.forces.fx.abs() * w.wheel.loaded_radius);
+                capacity[i] = w.brake.capacity;
+            }
+        }
+        let ratio = std::array::from_fn::<String, 4, _>(|i| if capacity[i] > 0.0 { format!("{:.2}", asked[i] / capacity[i]) } else { "-".into() });
+        println!(
+            "  {c:>5} {:>8.3} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>5} {:>5} {:>5} {:>5}",
+            (car.position - before).length() * 1e3,
+            slipping[0],
+            slipping[1],
+            slipping[2],
+            slipping[3],
+            ratio[0],
+            ratio[1],
+            ratio[2],
+            ratio[3]
+        );
+    }
+    let d = (car.position - start) * 1e3;
+    println!("  net {:.3} mm forward, {:.3} left, {:.3} up; brake capacity {:.0} / {:.0} N m front / rear", d.x, d.y, d.z, capacity[0], capacity[2]);
+}
+
 fn main() -> ExitCode {
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -703,6 +765,7 @@ fn try_main() -> AnyResult<()> {
     let mut parking_mode = false;
     let mut parking_rate = 90.0;
     let mut parking_brake = 0.0;
+    let mut parking_cycles = 0;
     let mut track_mode = false;
     let mut linear = false;
     let mut track_compare = track::Compare::Contact;
@@ -720,6 +783,7 @@ fn try_main() -> AnyResult<()> {
             "parking" => parking_mode = true,
             "--rate" => parking_rate = value("--rate")?,
             "--brake" => parking_brake = value("--brake")?,
+            "--cycles" => parking_cycles = value("--cycles")? as usize,
             "track" => track_mode = true,
             "--linear" => linear = true,
             "--suspension" => track_compare = track::Compare::Suspension,
@@ -754,7 +818,11 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if parking_mode {
-        run_parking(&variant(&def, &geometry, ambient_c)?.0, parking_rate, parking_brake);
+        let def = variant(&def, &geometry, ambient_c)?.0;
+        run_parking(&def, parking_rate, parking_brake);
+        if parking_cycles > 0 {
+            run_lock_to_lock(&def, parking_rate, parking_brake, parking_cycles);
+        }
         return Ok(());
     }
     if track_mode {
