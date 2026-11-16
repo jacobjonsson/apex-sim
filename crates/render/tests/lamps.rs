@@ -34,6 +34,7 @@ fn around(shot: &Screenshot, x: u32, y: u32) -> [u8; 3] {
 
 #[test]
 fn lamps_keep_their_colour_through_the_tone_curve() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render lamp test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

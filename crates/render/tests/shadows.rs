@@ -117,6 +117,7 @@ fn render_with(window: &mut Window, options: RenderOptions) -> Option<Screenshot
 
 #[test]
 fn a_cube_casts_an_attached_shadow_and_does_not_shadow_its_lit_top() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render shadow test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
@@ -164,6 +165,7 @@ fn a_cube_casts_an_attached_shadow_and_does_not_shadow_its_lit_top() {
 /// never into the view.
 #[test]
 fn a_shadow_only_mesh_casts_but_is_never_drawn_in_the_view() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render shadow-only test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

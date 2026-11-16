@@ -45,6 +45,9 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- bench [SECONDS]`: the preview
     on triple screens (5760x1080) with a 24-car field, once per quality
     preset; GPU per pass against the budget, `out/drive/bench.csv`
+  - `preview`, `bench`, `menu-preview` and the GPU tests queue on a
+    machine-wide GPU lock (it prints who holds it and how long it waited;
+    `APEX_GPU_LOCK=0` skips it, `APEX_GPU_LOCK_TIMEOUT=S` bounds the wait)
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
     (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session

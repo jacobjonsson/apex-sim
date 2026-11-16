@@ -2283,6 +2283,7 @@ mod tests {
     /// a desktop; without them it passes.
     #[test]
     fn levels_of_detail_look_alike_on_the_gpu() {
+        let _gpu = apex_platform::gpu_lock::for_test();
         use apex_platform::window::Window;
         use apex_render::{Camera, Overlay, RenderOptions, Scene};
         let (w, h) = (320u32, 200u32);
@@ -2351,6 +2352,7 @@ mod tests {
     /// Needs a Direct3D 12 device and a desktop; without them it passes.
     #[test]
     fn car_renders_on_the_gpu() {
+        let _gpu = apex_platform::gpu_lock::for_test();
         use apex_platform::window::Window;
         use apex_render::{Camera, Overlay, RenderOptions, Scene};
         let mut window = match Window::new("apex car model test", 320, 200) {

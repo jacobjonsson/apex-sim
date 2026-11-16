@@ -88,6 +88,7 @@ fn red(p: [u8; 3]) -> bool {
 
 #[test]
 fn switching_tracks_leaves_nothing_behind() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let _alone = one_at_a_time();
     let (_window, mut renderer) = match setup("apex-render replace test") {
         Ok(r) => r,
@@ -158,6 +159,7 @@ fn switching_tracks_leaves_nothing_behind() {
 /// that ends just before it, is drawn whole.
 #[test]
 fn a_batch_larger_than_the_staging_buffer_arrives_whole() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let _alone = one_at_a_time();
     let (_window, mut renderer) = match setup("apex-render staging test") {
         Ok(r) => r,

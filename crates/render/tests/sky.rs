@@ -127,6 +127,7 @@ fn assert_close(what: &str, got: Rgb, want: Rgb, tolerance: f64) {
 
 #[test]
 fn the_shaders_draw_the_cpus_sky_clouds_and_haze() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render sky test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
