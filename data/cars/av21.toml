@@ -76,8 +76,21 @@ bump_steer_deg_per_m = 0.0
 # rubber touches at 25 mm. The damper tops out before the spring comes
 # loose (1544 N preload / 100 kN/m = 15 mm). The rubbers push 15 % harder
 # squashing than recovering (a squash loses ~24 % of its energy) [est].
-bump_stop = { gap = 0.025, rate = 50000.0, progression = 0.008, hysteresis = 0.15 } # [est]
+# They damp with their rate too (APE-237) [est]: a loss factor ~0.2 beyond
+# the hysteresis at the wheel hop (~19 Hz, 120 rad/s): 0.2 x 50 kN/m /
+# 120 = 80 N s/m as they touch, 800 N s/m solid.
+bump_stop = { gap = 0.025, rate = 50000.0, progression = 0.008, hysteresis = 0.15, damping = 80.0 } # [est]
 droop_limit = 0.014 # [est]
+
+# Compliance steer and camber (APE-237) [est: none published for the
+# IL-15]: rose joints, carbon wishbones and pushrods, the rack on the
+# tub; a few hundredths of a degree per kN (road cars on rubber bushes:
+# ~0.1-0.3 deg/kN of toe). The outside front toes out under cornering and
+# braking, the wheel leans out.
+[front.compliance]
+lateral_toe_deg_per_kn = 0.02
+braking_toe_deg_per_kn = 0.02
+lateral_camber_deg_per_kn = 0.03
 
 # Hardpoints of the left side (APE-73) [est: no IL-15 drawing or setup
 # sheet is published, nothing here is measured], m: [ahead of the axle
@@ -113,8 +126,15 @@ fv_swing_arm_length = 2.5 # m [est]
 sv_swing_arm_length = 3.0 # m [est]
 sv_ic_height = 0.38       # m [est] -> anti-squat ~25 %
 bump_steer_deg_per_m = 0.0
-bump_stop = { gap = 0.030, rate = 50000.0, progression = 0.008, hysteresis = 0.15 } # [est]
+bump_stop = { gap = 0.030, rate = 50000.0, progression = 0.008, hysteresis = 0.15, damping = 80.0 } # [est], as the front
 droop_limit = 0.017 # [est], spring loose at 2043 N / 110 kN/m = 19 mm
+
+# Compliance (APE-237) [est], as the front: the toe link off the gearbox
+# casing gives a trace of toe-out on the outside wheel.
+[rear.compliance]
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
+lateral_camber_deg_per_kn = 0.03
 
 # [est], as the front: ball joints 120 / 400 mm up on an upright axis with
 # 3 deg of inclination and 35 mm of scrub, wishbones 0.55 / 0.45 m, the

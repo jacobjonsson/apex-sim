@@ -4,7 +4,7 @@ use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
 use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack};
 use crate::GRAVITY;
-use crate::suspension::{AxleGeometry, BumpStop, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
+use crate::suspension::{AxleGeometry, BumpStop, Compliance, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
 use crate::fuel::TankParams;
@@ -198,6 +198,10 @@ pub struct AxleParams {
     /// Rebound travel at which the damper tops out [m]; absent = no limit.
     #[serde(default)]
     pub droop_limit: Option<f64>,
+    /// Compliance steer and camber under the tire's forces (APE-237);
+    /// absent = rigid.
+    #[serde(default)]
+    pub compliance: Option<Compliance>,
     /// Front only: where a driven front axle's half-shafts run, for the
     /// constant-velocity joints' couple on the uprights (torque steer,
     /// APE-218); absent = each shaft's torque along its wheel's spin axis.
@@ -286,6 +290,11 @@ pub struct LinkageParams {
     /// in 3D (APE-73, see [`crate::suspension`]).
     #[serde(default)]
     pub tie_rod: Option<TieRodParams>,
+    /// Plan-view sweep of the lower and upper wishbones' pivot axes [deg],
+    /// positive = the front pivot further inboard (APE-237); needs a
+    /// `tie_rod` (the 3D linkage). Absent = unswept.
+    #[serde(default)]
+    pub sweep_deg: Option<[f64; 2]>,
 }
 
 /// A tie rod or toe link for a `[linkage]`, the left side [m].
@@ -611,6 +620,7 @@ impl CarDefinition {
                     outer: Vec3::new(t.outer[0], -t.outer[1], t.outer[2]),
                     inner: (t.inner[0], -t.inner[1]),
                 }),
+                pivot_sweep: l.sweep_deg.unwrap_or([0.0; 2]).map(f64::to_radians),
             }
         });
         // Given hardpoints: from the axle line on the centreline to the
@@ -773,6 +783,12 @@ impl CarParams {
                     return Err("rear.cv_joints: only a front axle's joints are modelled (their couple steers)".into());
                 }
                 cv.validate(self.geometry.track_front)?;
+            }
+            if axle.linkage.is_some_and(|l| l.sweep_deg.is_some() && l.tie_rod.is_none()) {
+                return Err(format!("{name}.linkage: sweep_deg needs a tie_rod (the 3D linkage)"));
+            }
+            if let Some(c) = &axle.compliance {
+                c.validate().map_err(|e| format!("{name}.{e}"))?;
             }
             if axle.linkage.is_some() && axle.hardpoints.is_some() {
                 return Err(format!("{name}: give either [{name}.linkage] or [{name}.hardpoints], not both"));

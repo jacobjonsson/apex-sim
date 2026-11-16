@@ -68,8 +68,24 @@ bump_steer_deg_per_m = 0.0  # toe-in per metre of bump
 # just before the spring would come loose (844 N preload / 35 kN/m = 24 mm).
 # The rubbers (microcellular polyurethane) push 15 % harder squashing than
 # recovering [est, APE-73]: a squash and release loses ~24 % of its energy.
-bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008, hysteresis = 0.15 }
+# They also damp with their rate (APE-237) [est]: polyurethane's loss
+# factor ~0.2 beyond the hysteresis, at the wheel-hop frequency (~19 Hz),
+# is 0.2 x 30 kN/m / 120 rad/s = 50 N s/m as they touch, rising with
+# their rate to 500 N s/m solid (the dampers: 1800 / 2700).
+bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008, hysteresis = 0.15, damping = 50.0 }
 droop_limit = 0.022
+
+# Compliance steer and camber (APE-237) [est: not measured on any FF1600].
+# Rose joints throughout, steel tubular wishbones and tie rods, so the
+# give is in the rack's mounts, the uprights and the arms bending: a few
+# hundredths of a degree per kN (a road car on rubber bushes gives
+# ~0.1-0.3 deg/kN of toe). The outside front toes out under cornering
+# (understeer) and with the brakes (the tie rods ahead of the axle,
+# the scrub radius levering the patch back), the wheel leans out.
+[front.compliance]
+lateral_toe_deg_per_kn = 0.03
+braking_toe_deg_per_kn = 0.02
+lateral_camber_deg_per_kn = 0.04
 
 # Front-view wishbones [est: no FF1600 hardpoints published]. Ball joints on
 # the steering axis (KPI, scrub from [steering]) inside the 13 in rim; each
@@ -78,6 +94,12 @@ droop_limit = 0.022
 [front.linkage]
 ball_joint_heights = [0.12, 0.36] # m above ground, lower / upper
 arm_lengths = [0.48, 0.34]        # m in the front view, lower / upper
+# Plan-view sweep of the pivot axes (APE-237) [est]: the frame narrows
+# towards the footbox, so the front pivots sit a little further inboard
+# than the rear ones (3 deg). That bends the anti-dive curve: it falls in
+# bump and rises in droop (`chassis-rig` prints it) where unswept axes
+# hold it flat.
+sweep_deg = [3.0, 3.0]            # lower / upper, + = front pivot inboard
 
 # The tie rod (APE-73) [est: no FF1600 drawing or hardpoint sheet is
 # published, so nothing here is measured]: rack ahead of the axle on the
@@ -115,8 +137,16 @@ fv_swing_arm_length = 2.0   # m -> camber gain 0.29 deg per 10 mm
 sv_swing_arm_length = 3.0   # m, IC ahead of the rear wheels
 sv_ic_height = 0.36         # m -> anti-squat 26 %, anti-lift 37 %
 bump_steer_deg_per_m = 0.0
-bump_stop = { gap = 0.025, rate = 30000.0, progression = 0.008, hysteresis = 0.15 } # [est]
+bump_stop = { gap = 0.025, rate = 30000.0, progression = 0.008, hysteresis = 0.15, damping = 50.0 } # [est], as the front
 droop_limit = 0.030 # [est], spring loose at 1314 N / 40 kN/m = 33 mm
+
+# Compliance (APE-237) [est], as the front: the toe link and its
+# gearbox-casing bracket give a trace of toe-out on the outside wheel
+# (slight oversteer), the upright and arms a little camber.
+[rear.compliance]
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
+lateral_camber_deg_per_kn = 0.03
 
 [rear.linkage] # [est], as the front
 ball_joint_heights = [0.10, 0.34]
