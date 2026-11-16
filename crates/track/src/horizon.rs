@@ -1132,9 +1132,20 @@ mod tests {
             let h = Horizon::build(&track, &scenery);
             let m = h.measured.as_ref().unwrap();
             let c = h.core;
+            // The buildings by their centres' x, each with how far from its
+            // centre a tree can be on it: a footprint lies no nearer a tree
+            // than its centre less its half diagonal (1 m to spare). A tree
+            // is tried only against those that can reach it, not thousands.
+            let mut by_x: Vec<_> = m.land.buildings.iter().map(|b| (b.half[0].hypot(b.half[1]) + ROOF_REACH + 1.0, b)).collect();
+            by_x.sort_by(|a, b| a.1.centre[0].total_cmp(&b.1.centre[0]));
+            let widest = by_x.iter().map(|n| n.0).fold(0.0, f64::max);
             for t in &h.trees {
                 assert!(!(t.base.x > c[0] && t.base.x < c[2] && t.base.y > c[1] && t.base.y < c[3]), "{file}: {t:?} in the core");
-                for b in &m.land.buildings {
+                let from = by_x.partition_point(|n| n.1.centre[0] < t.base.x - widest);
+                for &(reach, b) in by_x[from..].iter().take_while(|n| n.1.centre[0] <= t.base.x + widest) {
+                    if (t.base.x - b.centre[0]).hypot(t.base.y - b.centre[1]) > reach {
+                        continue;
+                    }
                     let (sn, cs) = b.angle.sin_cos();
                     let (dx, dy) = (t.base.x - b.centre[0], t.base.y - b.centre[1]);
                     let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
