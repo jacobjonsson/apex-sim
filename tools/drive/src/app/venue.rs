@@ -159,6 +159,9 @@ pub(crate) struct Venue {
     /// Water in every car's brake fluid [%] (`--fluid-age`), set into
     /// `def`; None: the car file's.
     pub(crate) fluid_water: Option<f64>,
+    /// Practice starts the driver in the pit lane ([`Self::pit_box`]):
+    /// `drive` and the front end; the robot modes start on the grid.
+    pub(crate) pit_start: bool,
 }
 
 /// Weather and the tires' (and brakes') state at the start of a
@@ -207,7 +210,7 @@ impl Venue {
         }
         let track = track.map(Arc::new);
         let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None })
+        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None, pit_start: false })
     }
 
     /// The reference robot's fuel per lap [kg] and its predicted lap
@@ -408,10 +411,17 @@ impl Venue {
         car
     }
 
+    /// Where the driver starts a practice session (no race or
+    /// qualifying) with [`Self::pit_start`]: the track's pit box
+    /// (`Track::pit_start`); None: on the grid, or without a pit lane.
+    pub(crate) fn pit_box(&self) -> Option<(f64, f64, f64)> {
+        (self.pit_start && self.race.is_none()).then(|| self.track.as_ref()?.pit_start()).flatten()
+    }
+
     /// [`Self::robot_car`] with the pads the driver starts on and
-    /// their brake pedal (APE-238).
+    /// their brake pedal (APE-238), in the pit box in practice.
     pub(crate) fn driver_car(&self) -> Car {
-        let mut car = self.robot_car();
+        let mut car = self.car_at(self.pit_box());
         car.set_pad_thickness(self.pads);
         car.set_brake_pedal(self.brake_pedal);
         car.set_aids(self.aids);
@@ -422,10 +432,16 @@ impl Venue {
     /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`),
     /// new pads.
     pub(crate) fn robot_car(&self) -> Car {
+        self.car_at(None)
+    }
+
+    /// [`Self::robot_car`] at `pose` (x, y, yaw) on the track; None: on
+    /// the grid.
+    fn car_at(&self, pose: Option<(f64, f64, f64)>) -> Car {
         let mut car = Car::new(self.def.clone());
         if let Some(track) = &self.track {
             car.set_surface(track.clone());
-            let (x, y, yaw) = self.grid_slot.map_or_else(|| track.start_position(), |k| track.grid_slot(k));
+            let (x, y, yaw) = pose.unwrap_or_else(|| self.grid_slot.map_or_else(|| track.start_position(), |k| track.grid_slot(k)));
             car.place(x, y, yaw);
         }
         car.set_ambient(self.tires.ambient);
@@ -443,7 +459,8 @@ impl Venue {
         car
     }
 
-    /// Back to the grid, the engine idling; the tires, brakes and engine
+    /// Back to the start (the grid, or the pit box in practice), the
+    /// engine idling; the tires, brakes and engine
     /// keep their temperatures, the pads and the plank their wear.
     pub(crate) fn reset_car(&self, old: &Car) -> Car {
         let mut car = self.driver_car();
@@ -501,6 +518,7 @@ impl Venue {
             fluid_water: self.fluid_water,
             brake_pedal: self.brake_pedal,
             aids: self.aids,
+            pit_start: self.pit_box().is_some(),
         }
     }
 
@@ -542,6 +560,7 @@ impl Venue {
             brake_pedal: h.brake_pedal,
             aids: h.aids,
             fluid_water: None,
+            pit_start: h.pit_start,
         }
         .with_fluid_water(h.fluid_water))
     }

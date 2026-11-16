@@ -330,6 +330,32 @@ mod tests {
                     assert!((x - x2).hypot(y - y2) > 4.0, "{}: grid slots {j} and {k} overlap", t.id);
                 }
             }
+            // Practice starts in the pit lane: a car's footprint on its
+            // asphalt, off the lap's asphalt and kerbs, and past the
+            // start/finish line where the lane passes it.
+            match (track.pit_lane(), track.pit_start()) {
+                (None, None) => {}
+                (Some(pit), Some((x, y, yaw))) => {
+                    let (along, side) = (Vec3::new(yaw.cos(), yaw.sin(), 0.0), Vec3::new(-yaw.sin(), yaw.cos(), 0.0));
+                    let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).hypot(a.centre.y - y).total_cmp(&(b.centre.x - x).hypot(b.centre.y - y))).expect("a lane");
+                    assert!(along.dot(near.tangent) > 0.95, "{}: the pit box faces off down the lane", t.id);
+                    for (a, s) in [(2.0, 1.0), (2.0, -1.0), (-2.0, 1.0), (-2.0, -1.0)] {
+                        let p = Vec3::new(x, y, 0.0) + along * a + side * s;
+                        let c = track.contact(Vec3::new(p.x, p.y, near.centre.z + 0.5));
+                        assert_eq!(c.properties, paint[0], "{}: pit box corner off the lane's asphalt", t.id);
+                        assert!((c.point.z - near.centre.z).abs() < 0.3, "{}: pit box corner at {:.2} m, lane at {:.2} m", t.id, c.point.z, near.centre.z);
+                        let at = track.locate(p, None);
+                        assert!(at.offset.abs() > track.edge_offset_at(at.index) + kerb, "{}: pit box on the lap", t.id);
+                    }
+                    let st = pit.stations();
+                    let lap_s = |p: &crate::PitStation| track.stations()[p.lap_index].s;
+                    let passes = st.windows(2).any(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * track.length());
+                    let s = track.locate(Vec3::new(x, y, 0.0), None).s;
+                    assert!(!passes || s < 0.5 * track.length(), "{}: the pit box at s = {s:.0} m stands before the line", t.id);
+                    println!("{}: pit box {:.0} m down the {:.0} m lane, lap s = {s:.0} m", t.id, near.s, pit.length());
+                }
+                (lane, start) => panic!("{}: pit lane {} but pit start {start:?}", t.id, lane.is_some()),
+            }
             println!("{}: {} stations on asphalt ({lines} on the start line), no self-overlap", t.id, track.stations().len());
         }
     }

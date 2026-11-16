@@ -947,7 +947,7 @@ mod app {
                     let robots = Robot { level: Some(f64::from(sel.ai_level) / 100.0), ..Robot::default() };
                     // The menu's fuel (APE-220) over --fuel, as the rest.
                     let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
-                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
+                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, pit_start: true, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
                     // The menu's pads and fluid (APE-238), as the fuel.
                     let pads = if sel.pads_carried { Some(PadsArg::Carried) } else { o.pads };
                     let fluid_age = if sel.fluid_months > 0 { Some(f64::from(sel.fluid_months)) } else { o.fluid_age };
@@ -957,7 +957,8 @@ mod app {
                 None => Ok(()),
             },
             Mode::Drive => {
-                let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
+                // Practice from the pit box; the robot modes keep the grid.
+                let venue = Venue { pit_start: true, ..venue()? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
                 sessions(&venue, qualifying, race, |v, q| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
             }
         }

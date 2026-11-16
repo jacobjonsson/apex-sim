@@ -120,6 +120,7 @@ fn venue(tires: TireStart) -> Venue {
         brake_pedal: PedalSensor::Force,
         aids: DriverAids::default(),
         fluid_water: None,
+        pit_start: false,
     }
 }
 
@@ -601,6 +602,48 @@ fn qualifying_sets_the_grid() {
     let h = v.replay_header("test");
     assert_eq!(h.grid.as_deref(), Some(&[4, 2, 1, 3][..]));
     assert_eq!(Venue::from_replay(&h, &data).unwrap().number(), 4);
+}
+
+/// Practice in `drive` starts the driver in the pit box, and a reset
+/// goes back there; the robots keep the grid, a race or qualifying
+/// starts on it, and a replay starts where the session did. Parked
+/// there the car stays put, and no lap is timed before it reaches the
+/// start/finish line.
+#[test]
+fn practice_starts_in_the_pit_lane() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+    let track = Arc::new(track);
+    let robots = Robot { centreline: false, pace: Some(1.0), level: None };
+    let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
+    let (x, y, _) = track.pit_start().expect("apex_park has a pit lane");
+    let from = |car: &Car, (x, y): (f64, f64)| (car.position.x - x).hypot(car.position.y - y);
+    let at = |car: &Car| from(car, (x, y));
+    let mut car = v.new_car();
+    assert!(at(&car) < 1e-9, "the driver starts in the pit box");
+    let field = v.new_field(&robots.pilot(&v));
+    assert!(field.rivals.iter().all(|r| r.slot < 3), "the robots keep the grid ahead");
+    let mut timer = LapTimer::new();
+    for k in 0..2000 {
+        car.step(&Controls { brake: 0.3, ..Default::default() }, 1e-3);
+        let _ = timer.update(&track, car.position, None, f64::from(k) * 1e-3);
+    }
+    assert!(at(&car) < 0.05, "parked: moved {:.3} m", at(&car));
+    assert!(timer.in_progress().is_none(), "no lap from the pit box");
+    let reset = v.reset_car(&car);
+    assert!(at(&reset) < 1e-9, "a reset goes back to the pit box");
+    // The replay starts there too.
+    let h = v.replay_header("test");
+    assert!(h.pit_start);
+    let back = Venue::from_replay(&h, &data).unwrap();
+    assert_eq!(back.new_car().state_digest(), h.start_digest);
+    // A race starts on the grid; so does practice in the robot modes.
+    let (gx, gy, _) = track.grid_slot(3);
+    let raced = Venue { race: Some(RaceSetup::race(3, 1)), ..v.clone() };
+    assert!(from(&raced.new_car(), (gx, gy)) < 1e-9);
+    assert!(!raced.replay_header("test").pit_start);
+    let robot_mode = Venue { pit_start: false, ..v };
+    assert!(from(&robot_mode.new_car(), (gx, gy)) < 1e-9);
 }
 
 /// A session with a field (APE-27): the header brings back the
