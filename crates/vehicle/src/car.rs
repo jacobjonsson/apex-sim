@@ -111,10 +111,10 @@
 //!   centre and bump steer is a constant rate.
 //! - The spring is linear both ways down to the droop limit (set before it
 //!   would come loose).
-//! - The contact point is the upright's material point at the design patch
-//!   carried by the suspension (plus, at the front, the steered wheel's
-//!   swing about its axis), not the pitched wheel's lowest point: they part
-//!   fore-aft by R sin(pitch), ~1.5 mm at 20 mm of travel.
+//! - A rear wheel's toe (bump steer, a bent link) swings its contact point
+//!   about the ball joints only with a 3D linkage (APE-240); the linear
+//!   kinematics and the front-view linkage have no such axis, and there the
+//!   toe turns the wheel's heading but leaves its contact point.
 //!
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
@@ -1027,11 +1027,29 @@ impl Car {
             let hub = upright.rotate(Vec3::new(0.0, sg, cg) * c.radius);
             let (st, ct) = travel_camber.sin_cos();
             let lowest = hub - Vec3::new(0.0, st, ct) * c.radius;
+            let spin = upright.rotate(Vec3::new(0.0, cg, -sg));
+
+            // An unsteered wheel with a toe link (a 3D linkage) turns with
+            // its upright about the ball joints' axis by its toe, the bump
+            // steer and a bent link's (APE-240): its contact point swings
+            // as a front one does about its kingpin. Not at the front, where
+            // the kingpin axis already turns the wheel by the whole steer.
+            let toe = pose.toe_axis.filter(|_| kingpin.is_none()).map(|a| {
+                let axis = KingpinAxis::through(a.point, a.direction, hub, spin, c.radius);
+                let (delta, rate) = axis.solve(steer[i]);
+                (axis, axis.steer(delta), rate)
+            });
+            // The turned wheel (axis, wheel, d(delta)/d(heading)) and where
+            // its axis is measured from, relative to the upright's material
+            // point at the design patch: the kingpin from the unsteered
+            // wheel's lowest point (`KingpinGeometry::moved`), the toe axis
+            // from the material point itself.
+            let turned = kingpin.map(|k| (k, lowest)).or(toe.map(|t| (t, Vec3::ZERO)));
 
             // Ask from a little above: the patch dips below the ground as
             // the tire deflects. The tire envelops the road over its patch
             // along its heading (see `crate::envelope`).
-            let query = self.position + rot.mul_vec(c.anchor + pose.contact + lowest + kingpin.map_or(Vec3::ZERO, |(_, w, _)| w.contact)) + body_up * 0.3;
+            let query = self.position + rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body_up * 0.3;
             let mut g = self.surface.contact(query);
             let ground = g.normal;
             if self.enveloping {
@@ -1046,10 +1064,12 @@ impl Car {
             // surface's own normal, not the enveloped road's, whose slope
             // over a kerb ridge is the envelope's to take.
             let kingpin = kingpin.map(|(axis, wheel, rate)| (axis, wheel.on_ground(to_body.mul_vec(ground)), rate));
+            let turned = turned.map(|((axis, wheel, rate), o)| ((axis, wheel.on_ground(to_body.mul_vec(ground)), rate), o));
 
             // Where the wheel is: the contact patch moves with the travel
             // and, at the front, swings with the steer (and goes up or down:
-            // the tire squeezes and the car rises; `crate::steering`).
+            // the tire squeezes and the car rises; `crate::steering`); at
+            // the rear with the toe, about the ball joints (APE-240).
             // Motion relative to the body, body frame: per metre of bump the
             // upright's material point at the patch moves `j`, plus its turn
             // about the steering axis as the bump steer changes at a fixed
@@ -1063,20 +1083,19 @@ impl Car {
             // 20 mm of travel, APE-227). Unsteered wheels: the lowest point
             // towards the ground; steered ones: `on_ground` above.
             let turn = pose.turn_rate();
-            let (shift, j, swing) = match kingpin {
-                Some((axis, wheel, rate)) => {
+            let (shift, j, swing) = match turned {
+                Some(((axis, wheel, rate), origin)) => {
                     let patch = axis.patch_velocity(&wheel);
                     // d(delta)/d(travel) at a fixed rack: the heading must
                     // follow the bump steer, less what the upright's own
                     // turn gives it.
                     let bump_turn = rate * (pose.steer_rate - wheel.heading_rate(turn));
-                    let shift = lowest + wheel.contact;
+                    let shift = origin + wheel.contact;
                     let j = pose.contact_rate + turn.cross(shift) + patch * bump_turn;
                     let rack_turn = rate * (heading_rate - pose.steer_rate * c.travel_rate);
                     (shift, j, patch * rack_turn)
                 }
                 None => {
-                    let spin = upright.rotate(Vec3::new(0.0, cg, -sg));
                     let n = to_body.mul_vec(ground);
                     let down = -(n - spin * spin.dot(n)).try_normalize().unwrap_or(Vec3::Z);
                     let shift = hub + down * c.radius;
@@ -1092,7 +1111,7 @@ impl Car {
             let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
             let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
 
-            let body_camber = kingpin.map_or(travel_camber, |(_, w, _)| w.camber);
+            let body_camber = turned.map_or(travel_camber, |((_, w, _), _)| w.camber);
             let (ss, cs) = steer[i].sin_cos();
             let (sc, cc) = body_camber.sin_cos();
             let axis = rot.mul_vec(Vec3::new(-ss * cc, cs * cc, -sc));
@@ -1758,6 +1777,83 @@ mod tests {
         let moved = (car.position - start).length();
         assert!(moved < 6e-3, "moved {moved} m");
         assert!(car.velocity.length() < 1e-3, "still moving at {:?}", car.velocity);
+    }
+
+    /// Rear wheel `i` of `car` at `travel`, turned about its ball joints'
+    /// axis to `heading`, standing on level ground: its contact point
+    /// relative to the upright's material point at the design patch (as the
+    /// car places it, APE-240).
+    fn rear_contact(car: &Car, i: usize, travel: f64, heading: f64) -> Vec3 {
+        let c = &car.corners[i];
+        let pose = c.kinematics.pose(travel);
+        let a = pose.toe_axis.expect("3D rear");
+        let upright = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
+        let (sg, cg) = c.camber.sin_cos();
+        let axis = KingpinAxis::through(a.point, a.direction, upright.rotate(Vec3::new(0.0, sg, cg) * c.radius), upright.rotate(Vec3::new(0.0, cg, -sg)), c.radius);
+        axis.steer(axis.solve(heading).0).on_ground(Vec3::Z).contact
+    }
+
+    /// The rear patch moves with the bump steer (APE-240): the toe link
+    /// turns the upright about its ball joints, and the patch swings with
+    /// it. In normal running it is tiny: under 0.03 mm over +-30 mm of
+    /// travel on either car (FF1600 0.18 mrad of bump steer at 30 mm,
+    /// AV-21 0.03 mrad).
+    #[test]
+    fn rear_patch_moves_with_bump_steer() {
+        for (name, car) in [("FF1600", new_car()), ("AV-21", av21())] {
+            for i in [RL, RR] {
+                let mut worst: f64 = 0.0;
+                for k in -6..=6 {
+                    let q = f64::from(k) * 5e-3;
+                    let pose = car.corners[i].kinematics.pose(q);
+                    let unsteered = rear_contact(&car, i, q, 0.0);
+                    let d = rear_contact(&car, i, q, pose.steer) - unsteered;
+                    if i == RL && k % 2 == 0 {
+                        println!("{name} RL {:+3.0} mm: bump steer {:+.3} mrad, patch {:+.4} {:+.4} {:+.5} mm", q * 1e3, pose.steer * 1e3, d.x * 1e3, d.y * 1e3, d.z * 1e3);
+                    }
+                    worst = worst.max(d.length());
+                }
+                assert!(worst > 1e-8 && worst < 3e-5, "{name} corner {i}: patch moved {worst} m");
+            }
+        }
+    }
+
+    /// A bent rear toe link (damage) turns the rear wheel about its ball
+    /// joints, and its contact point swings with it (APE-240): 3 deg of toe
+    /// moves the FF1600's rear patch a few millimetres. Before, it stayed
+    /// where the straight wheel's was. The other rear wheel stays put (the
+    /// body settles on the moved patch by under 0.1 mm).
+    #[test]
+    fn rear_patch_swings_with_a_bent_toe_link() {
+        for (name, mut car) in [("FF1600", new_car()), ("AV-21", av21())] {
+            let held = Controls { brake: 0.5, ..Default::default() };
+            let mut out = CarOutput::default();
+            for _ in 0..2000 {
+                out = car.step(&held, 1e-3);
+            }
+            let patch = |car: &Car, out: &CarOutput, i: usize| {
+                car.pose().inverse_transform_point(out.corners[i].contact) - car.corners[i].kinematics.pose(out.corners[i].travel).contact
+            };
+            let before = [patch(&car, &out, RL), patch(&car, &out, RR)];
+            let toe = 3f64.to_radians();
+            car.set_damage(true);
+            car.bend(RL, toe);
+            for _ in 0..3000 {
+                out = car.step(&held, 1e-3);
+            }
+            let moved = patch(&car, &out, RL) - before[0];
+            let other = patch(&car, &out, RR) - before[1];
+            let q = out.corners[RL].travel;
+            let heading = car.corners[RL].kinematics.pose(q).steer;
+            let expected = rear_contact(&car, RL, q, heading + toe) - rear_contact(&car, RL, q, heading);
+            println!("{name}: 3 deg of toe moves the RL patch {:.3?} mm (axis {:.3?} mm); RR {:.4?} mm", moved * 1e3, expected * 1e3, other * 1e3);
+            assert!(expected.x.hypot(expected.y) > 1e-3, "{name}: {expected:?}");
+            // Along the ground: the body settles a little on the moved
+            // patch, and the contact point reported is on the ground.
+            let flat = |v: Vec3| v.x.hypot(v.y);
+            assert!(flat(moved - expected) < 0.05 * flat(expected), "{name}: moved {moved:?}, axis {expected:?}");
+            assert!(flat(other) < 0.02 * flat(expected), "{name}: RR moved {other:?}");
+        }
     }
 
     /// Each wheel stands on its lowest point (APE-227): braking, the anti

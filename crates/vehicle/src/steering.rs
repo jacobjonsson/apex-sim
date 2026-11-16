@@ -236,6 +236,14 @@ impl KingpinAxis {
         }
     }
 
+    /// An axis through `point` along unit `direction`, turning a wheel of
+    /// loaded radius `radius` whose centre is `centre` and spin axis `spin`
+    /// (unit) at zero turn; all in the body frame, from one origin. A rear
+    /// upright turning about its ball joints with its toe (APE-240).
+    pub fn through(point: Vec3, direction: Vec3, centre: Vec3, spin: Vec3, radius: f64) -> Self {
+        Self { e: direction, p: point, centre, spin, radius }
+    }
+
     /// Axis direction (unit), body frame.
     pub fn axis(&self) -> Vec3 {
         self.e
@@ -609,6 +617,7 @@ mod tests {
             steer_per_rack: 0.0,
             pitch,
             pitch_rate: 0.0,
+            toe_axis: None,
         }
     }
 
