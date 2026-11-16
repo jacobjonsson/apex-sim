@@ -60,6 +60,12 @@
 //!
 //! The line moves across at most [`SHIFT_RATE`].
 //!
+//! Spun round, or stuck against something, the racing robot gets going
+//! again under its own power (APE-234, `Autopilot::recover`): a few moves
+//! at full lock, forward and in reverse, while no car is near; then it
+//! waits for a gap and rejoins from where it stands. Its marshal
+//! (`field::marshal`) steps in only if it gives up.
+//!
 //! Each robot in a field is its own driver (APE-34, [`Driver`]): its pace
 //! (a share of the field's), its consistency (how much its speed wanders
 //! from its plan, sector by sector and lap by lap), its aggression (the
@@ -758,11 +764,17 @@ pub struct Autopilot {
     /// room for a pass; under blue it makes room for the car behind at
     /// once.
     pub flag: Flag,
+    /// Turning round under its own power after a spin (APE-234).
+    recovery: Option<Recovery>,
+    /// How long it has stood still with its foot on the throttle [s], and
+    /// the throttle it gave last step.
+    stuck: f64,
+    last_throttle: f64,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None, recovery: None, stuck: 0.0, last_throttle: 0.0 }
     }
 
     /// Default pace of the racing-line robot [g], for a car whose file
@@ -810,6 +822,14 @@ impl Autopilot {
         self.pressure = 0.0;
         self.room = None;
         self.defence = None;
+        self.recovery = None;
+        self.stuck = 0.0;
+    }
+
+    /// Recovering from a spin under its own power (APE-234), and not given
+    /// up: the marshal leaves it to it.
+    pub fn self_help(&self) -> bool {
+        self.recovery.is_some_and(|r| self.clock - r.since < RECOVER_GIVE_UP)
     }
 
     /// Controls for the next step of length `dt` [s]. Starter and shifts
@@ -892,6 +912,10 @@ impl Autopilot {
             self.lap += 1;
         }
         self.last_s = Some(loc.s);
+        if let Some(c) = self.recover(plan, track, inputs, last, loc, traffic, me, dt) {
+            return c;
+        }
+        let car = inputs.car();
 
         // Errors against the line (moved across for traffic) at the car's
         // station: lateral (car left of the line positive) and heading of
@@ -1014,9 +1038,199 @@ impl Autopilot {
             (throttle, brake) = (0.0, 1.0);
         }
         self.last_brake = brake;
+        self.last_throttle = throttle;
         shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
+
+    /// Spin recovery (APE-234): None while it races; else the controls
+    /// that turn it round. It begins when the car stands (or crawls)
+    /// facing more than [`RECOVER_ANGLE`] off the lap, or has stood still
+    /// for [`STUCK_TIME`] with its foot on the throttle (against a
+    /// barrier, beached). Then:
+    ///
+    /// - **Turn**: a few moves at a crawl at full lock, forward and in
+    ///   reverse, each rotating it the same way (forward turning towards
+    ///   the lap, reverse with the opposite lock). A move ends where the
+    ///   track's edge (less a margin) would be under its nose or its tail,
+    ///   after [`RECOVER_MOVE`], or where it stops moving (a barrier). It
+    ///   does not move while another car is near or coming
+    ///   ([`recover_clear`]). Stuck facing along the lap, it reverses one
+    ///   move straight out first.
+    /// - **Wait**: facing within [`RECOVER_DONE`] of the lap, in first, on
+    ///   the brake until no car is within [`REJOIN_CLEAR`] and none comes
+    ///   up from [`REJOIN_APPROACH`] behind (the marshal's gap).
+    /// - **Go**: racing again, its line moved across to where the car is
+    ///   and eased back at the usual rate, so it rejoins from where it
+    ///   stands (the edge, if that is where it turned).
+    ///
+    /// After [`RECOVER_GIVE_UP`] it stops trying and stands on the brake
+    /// for the marshal.
+    #[allow(clippy::too_many_arguments)]
+    fn recover(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, loc: apex_track::Location, traffic: &[Traffic], me: usize, dt: f64) -> Option<Controls> {
+        if self.hold || self.cruise.is_some() {
+            self.recovery = None;
+            self.stuck = 0.0;
+            return None;
+        }
+        let car = inputs.car();
+        let v = car.body_velocity().x;
+        let forward = car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0));
+        let st = track.stations()[loc.index];
+        // The car's heading against the lap (left positive).
+        let psi = (st.tangent.x * forward.y - st.tangent.y * forward.x).atan2(st.tangent.x * forward.x + st.tangent.y * forward.y);
+        self.stuck = if v.abs() < 0.5 && self.last_throttle > 0.3 { self.stuck + dt } else { 0.0 };
+        if self.recovery.is_none() {
+            let wrong = psi.abs() > RECOVER_ANGLE && car.velocity.length() < RECOVER_SPEED;
+            if !(wrong || self.stuck > STUCK_TIME) {
+                return None;
+            }
+            // Stuck facing along the lap: reverse straight out first.
+            let dir = if wrong { 1.0 } else { -1.0 };
+            self.recovery = Some(Recovery { since: self.clock, waiting: false, dir, moved: 0.0, still: 0.0, straight: !wrong });
+            self.stuck = 0.0;
+        }
+        let mut r = self.recovery.expect("recovering");
+        let p = &car.definition().params;
+        let lock = RECOVER_LOCK * p.steering.max_wheel_angle_deg.to_radians() * p.steering.ratio;
+        let gear = car.drivetrain().gear();
+        let mut steer = 0.0;
+        let (mut throttle, mut brake) = (0.0, 1.0);
+        let mut want_gear = 1;
+        let given_up = self.clock - r.since >= RECOVER_GIVE_UP;
+        if given_up {
+            // The marshal's turn: on the brake.
+        } else if r.waiting {
+            if psi.abs() > RECOVER_REDO {
+                r.waiting = false;
+            } else if gear == 1 && rejoin_clear(track, loc, traffic, me) {
+                // Go: race again from where it stands.
+                self.recovery = None;
+                let u = loc.s / (track.length() / track.stations().len() as f64);
+                self.shift = loc.offset - interp(&plan.line.offsets, u);
+                self.integral = 0.0;
+                self.steer = 0.0;
+                return None;
+            }
+        } else if psi.abs() < RECOVER_DONE && !r.straight {
+            r.waiting = true;
+        } else {
+            // Turn. Room for the nose (forward) or the tail (reverse)?
+            let room = |dir: f64| {
+                let probe = car.position + forward * (dir * RECOVER_REACH);
+                let at = track.locate(probe, Some(loc.index));
+                let edge = track.stations()[at.index].half_width - RECOVER_EDGE;
+                at.offset.abs() < edge || at.offset.abs() < loc.offset.abs() - 0.2
+            };
+            if r.moved > RECOVER_MOVE || r.still > RECOVER_STILL || !room(r.dir) {
+                // Stop, then the other way (a stuck car's straight move
+                // out done, it turns as any other).
+                if v.abs() < 0.3 {
+                    r = Recovery { dir: -r.dir, moved: 0.0, still: 0.0, straight: false, ..r };
+                }
+            } else if recover_clear(track, loc, traffic, me) {
+                want_gear = if r.dir > 0.0 { 1 } else { -1 };
+                if gear == want_gear {
+                    // Forward: turn towards the lap; reverse: the
+                    // opposite lock rotates it the same way.
+                    steer = if r.straight { 0.0 } else { -psi.signum() * r.dir * lock };
+                    let err = RECOVER_CRAWL - r.dir * v;
+                    throttle = (0.12 + 0.15 * err).clamp(0.0, 0.35);
+                    brake = if err < -1.0 { 0.3 } else { 0.0 };
+                    r.moved += v.abs() * dt;
+                    r.still = if v.abs() < 0.2 { r.still + dt } else { 0.0 };
+                }
+            }
+        }
+        // Into the gear it wants, standing still.
+        if gear != want_gear && v.abs() < 0.3 {
+            (throttle, brake) = (0.0, 1.0);
+            if gear > want_gear {
+                inputs.shift_down();
+            } else {
+                inputs.shift_up();
+            }
+        }
+        self.recovery = Some(r);
+        self.steer += (steer - self.steer) * (1.0 - (-dt / RECOVER_HAND).exp());
+        inputs.set_starter(last.drivetrain.stalled);
+        self.last_throttle = 0.0;
+        self.last_brake = brake;
+        Some(Controls { steering_wheel_angle: self.steer, throttle, brake, clutch: None })
+    }
+}
+
+/// Spin recovery (APE-234): where it is in turning round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Recovery {
+    /// When it began [s of its clock].
+    since: f64,
+    /// Turned round: waiting for a gap.
+    waiting: bool,
+    /// This move: forward (1) or reverse (-1); how far it has gone [m]
+    /// and how long it has not moved [s]; whether it is a stuck car's
+    /// first move (straight back out).
+    dir: f64,
+    moved: f64,
+    still: f64,
+    straight: bool,
+}
+
+/// Recovery begins facing more than this off the lap [rad] at under this
+/// speed [m/s], or stood still with the foot on the throttle this long [s].
+const RECOVER_ANGLE: f64 = 60.0 * std::f64::consts::PI / 180.0;
+const RECOVER_SPEED: f64 = 4.0;
+const STUCK_TIME: f64 = 3.0;
+/// Turned round within this of the lap [rad]; while waiting, turned this
+/// far off again (it rolled) it turns again [rad].
+const RECOVER_DONE: f64 = 35.0 * std::f64::consts::PI / 180.0;
+const RECOVER_REDO: f64 = 50.0 * std::f64::consts::PI / 180.0;
+/// A move: at this crawl [m/s], at most this far [m], ended by this long
+/// without moving [s]; room is looked for this far ahead of (or behind)
+/// the centre of the car [m], down to this far inside the edge [m]; at
+/// this share of full lock.
+const RECOVER_CRAWL: f64 = 2.0;
+const RECOVER_MOVE: f64 = 8.0;
+const RECOVER_STILL: f64 = 1.5;
+const RECOVER_REACH: f64 = 3.0;
+const RECOVER_EDGE: f64 = 0.3;
+const RECOVER_LOCK: f64 = 0.95;
+/// The hand at full lock is slower than racing [s].
+const RECOVER_HAND: f64 = 0.2;
+/// It gives up (for the marshal) after this long [s].
+pub const RECOVER_GIVE_UP: f64 = 40.0;
+/// Manoeuvring: no car within this far along the lap [m] and across
+/// [m], none coming from this far behind [m] faster than this [m/s].
+const MANOEUVRE_NEAR: f64 = 12.0;
+const MANOEUVRE_ACROSS: f64 = 5.0;
+const MANOEUVRE_APPROACH: f64 = 60.0;
+const MOVING: f64 = 2.0;
+/// Rejoining: the marshal's gap (no car within this [m], none coming
+/// from this far behind [m]).
+const REJOIN_CLEAR: f64 = 15.0;
+const REJOIN_APPROACH: f64 = 120.0;
+
+/// Where car `t` is from `loc` along the lap (ahead positive) [m].
+fn gap_along(track: &Track, loc: apex_track::Location, t: &Traffic) -> f64 {
+    let len = track.length();
+    (t.s - loc.s + 0.5 * len).rem_euclid(len) - 0.5 * len
+}
+
+/// Room to manoeuvre at `loc`: no other car of `traffic` near, none
+/// coming.
+fn recover_clear(track: &Track, loc: apex_track::Location, traffic: &[Traffic], me: usize) -> bool {
+    traffic.iter().enumerate().all(|(j, t)| {
+        let d = gap_along(track, loc, t);
+        j == me || !((d.abs() < MANOEUVRE_NEAR && (t.offset - loc.offset).abs() < MANOEUVRE_ACROSS) || (d < 0.0 && d > -MANOEUVRE_APPROACH && t.speed > MOVING))
+    })
+}
+
+/// A gap to rejoin at `loc`, as the marshal's (`field::marshal::rejoin`).
+fn rejoin_clear(track: &Track, loc: apex_track::Location, traffic: &[Traffic], me: usize) -> bool {
+    traffic.iter().enumerate().all(|(j, t)| {
+        let d = gap_along(track, loc, t);
+        j == me || (d.abs() > REJOIN_CLEAR && !(d < 0.0 && d > -REJOIN_APPROACH && t.speed > MOVING))
+    })
 }
 
 impl Autopilot {
@@ -1773,6 +1987,55 @@ mod racing_tests {
         // Measured: 59.83 / 58.42 s against the centreline robot's 71.41 s.
         assert!(new.laps[0].time < old.laps[0].time - 8.0, "{times:?} vs {}", old.laps[0].time);
         assert!(new.laps[1].time < 60.0 && new.laps[1].time < new.laps[0].time, "{times:?}");
+    }
+
+    /// Spin recovery (APE-234): a robot left at rest, facing the wrong
+    /// way or across the track with its nose at the edge, anywhere on two
+    /// tracks, turns round in a few moves (reversing where its nose has
+    /// no room) and drives on along the lap, on the track, within 20 s.
+    #[test]
+    fn a_spun_robot_turns_round_under_its_own_power() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+        for id in ["apex_park", "brands_hatch_indy"] {
+            let track = Arc::new(Track::load(&data, &format!("tracks/{id}.toml")).expect("track"));
+            let plan = Arc::new(Plan::reference(&track, &def));
+            let n = track.stations().len();
+            for k in 0..6 {
+                let st = track.stations()[(k * n / 6 + 37) % n];
+                let along = st.tangent.y.atan2(st.tangent.x);
+                // Even: backwards on the centreline; odd: facing the edge,
+                // its nose a metre from it.
+                let (yaw, offset) = if k % 2 == 0 { (along + std::f64::consts::PI, 0.0) } else { (along + std::f64::consts::FRAC_PI_2 * 1.2, st.half_width - 2.5) };
+                let mut car = Car::new(def.clone());
+                car.set_surface(track.clone());
+                let p = st.centre + st.left * offset;
+                car.place(p.x, p.y, yaw);
+                let mut pilot = Autopilot::with_plan(plan.clone());
+                let mut out = CarOutput::default();
+                let (mut reverses, mut last_gear, mut going) = (0, 1, None);
+                let mut hint = None;
+                for step in 0..30_000 {
+                    let c = pilot.controls(&track, &mut car, &out, 1e-3);
+                    out = car.step(&c, 1e-3);
+                    let gear = car.drivetrain().gear();
+                    if gear == -1 && last_gear != -1 {
+                        reverses += 1;
+                    }
+                    last_gear = gear;
+                    let loc = track.locate(car.position, hint);
+                    hint = Some(loc.index);
+                    let t = track.stations()[loc.index].tangent;
+                    if going.is_none() && car.velocity.x * t.x + car.velocity.y * t.y > 10.0 {
+                        going = Some(step as f64 * 1e-3);
+                    }
+                    assert!(loc.offset.abs() < track.stations()[loc.index].half_width + 1.0, "{id} start {k}: off the track at {step} ms");
+                }
+                println!("{id} start {k} (s = {:.0} m): along the lap at 10 m/s after {going:?} s, {reverses} reverse moves", st.s);
+                assert!(going.is_some_and(|t| t < 20.0), "{id} start {k}: not going after 20 s");
+                assert!(!pilot.self_help(), "{id} start {k}: still recovering");
+            }
+        }
     }
 
     /// `line_error` is measured against the line the robot follows: the

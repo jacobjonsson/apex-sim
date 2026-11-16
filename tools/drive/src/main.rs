@@ -3057,7 +3057,7 @@ tools/drive/src/main.rs for all of them.";
         };
         let alone = [here];
         let traffic = if others.is_empty() { &alone[..] } else { others };
-        if let Some((x, y, yaw)) = m.step(track, car, &here, traffic, 0, dt) {
+        if let Some((x, y, yaw)) = m.step(track, car, &here, traffic, 0, pilot.self_help(), dt) {
             tape.command(Command::Recover(x, y, yaw));
             car.place(x, y, yaw);
             pilot.reset();

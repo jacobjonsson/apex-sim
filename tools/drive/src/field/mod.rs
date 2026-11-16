@@ -303,7 +303,7 @@ impl Field {
         for (i, r) in self.rivals.iter_mut().enumerate() {
             // Stuck, beached or spun round: back on the track in a gap.
             if let Some(here) = traffic.get(first + i)
-                && let Some((x, y, yaw)) = r.marshal.step(track, &r.car, here, traffic, first + i, dt)
+                && let Some((x, y, yaw)) = r.marshal.step(track, &r.car, here, traffic, first + i, r.pilot.self_help(), dt)
             {
                 r.car.place(x, y, yaw);
                 r.pilot.reset();
@@ -927,6 +927,53 @@ mod tests {
         assert!(along > 10.0, "not driving along the lap: {along:.1} m/s");
         assert!(loc.offset.abs() < track.stations()[loc.index].half_width, "off the track");
         assert_eq!(field.rivals[1].touched, 0, "the other robot was hit");
+    }
+
+    /// Recovery under its own power (APE-234): a robot left facing the
+    /// wrong way on the track, beside another on the grid, waits for it to
+    /// go, turns round in a few moves and drives on along the lap; its
+    /// marshal never steps in and no car touches another.
+    #[test]
+    fn a_robot_facing_the_wrong_way_turns_round_by_itself() {
+        let track = track("apex_park");
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let new_car = || {
+            let mut car = Car::new(def.clone());
+            car.set_surface(track.clone());
+            car
+        };
+        let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
+        let mut field = Field::new(&track, 3, 0, new_car, &pilot);
+        let (x, y, yaw) = track.grid_slot(1);
+        field.rivals[0].car.place(x, y, yaw + std::f64::consts::PI);
+        let mut focus = new_car();
+        focus.place(0.0, 400.0, 0.0);
+        let mut contact = touching(&focus, &mut field, &def, &track, None);
+        let mut turned_at = None;
+        let mut hint = None;
+        for k in 0..40_000 {
+            contact.before_step(&mut focus);
+            focus.step(&Controls { brake: 1.0, ..Controls::default() }, 1e-3);
+            contact.after_step(&focus);
+            field.step(&track, 1e-3);
+            let r = &field.rivals[0];
+            let loc = track.locate(r.car.position, hint);
+            hint = Some(loc.index);
+            let t = track.stations()[loc.index].tangent;
+            let along = r.car.velocity.x * t.x + r.car.velocity.y * t.y;
+            if turned_at.is_none() && along > 5.0 {
+                turned_at = Some(k as f64 * 1e-3);
+            }
+        }
+        let r = &field.rivals[0];
+        let loc = track.locate(r.car.position, None);
+        let t = track.stations()[loc.index].tangent;
+        let along = r.car.velocity.x * t.x + r.car.velocity.y * t.y;
+        println!("driving along the lap from {turned_at:?} s; now {along:.1} m/s at s = {:.0} m, {:.1} m across; touched {} / {} ms", loc.s, loc.offset, r.touched, field.rivals[1].touched);
+        assert_eq!(r.marshal.rescues, 0, "the marshal put it back");
+        assert!(along > 10.0, "not driving along the lap: {along:.1} m/s");
+        assert!(loc.offset.abs() < track.stations()[loc.index].half_width, "off the track");
+        assert_eq!((r.touched, field.rivals[1].touched), (0, 0), "touched");
     }
 
     /// Stepped on its own thread, told the steps in uneven bursts, the
