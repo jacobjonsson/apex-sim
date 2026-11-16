@@ -2625,6 +2625,7 @@ mod tests {
                         worst = worst.max(out.drivetrain.shaft_torque.abs());
                     }
                 }
+                println!("{layout:?} dt {dt}: stopped in gear, shaft {:.2} N m at 6 s, worst {worst:.2} N m after 3 s", out.drivetrain.shaft_torque);
                 assert!(out.drivetrain.stalled, "{layout:?} dt {dt}: {:?}", out.drivetrain);
                 assert!(car.body_velocity().x.abs() < 0.05, "{layout:?} dt {dt}: creeping at {} m/s", car.body_velocity().x);
                 assert!(out.drivetrain.shaft_torque.abs() < 50.0, "{layout:?} dt {dt}: shaft {}", out.drivetrain.shaft_torque);

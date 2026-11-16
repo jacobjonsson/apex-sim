@@ -265,18 +265,28 @@
 //! compression top dead centre, over 720 degrees: [`Drivetrain::crank_angle`]),
 //! and the step applies the gas torque averaged over the angle the crank
 //! will sweep (the gas work over the step divided by it), so the work is
-//! right at any step size. Turning very slowly the charge leaks away past
-//! the rings and valves, so the gas forces fade out below ~10 rpm: an
-//! engine stopped in gear holds no compression against the gearbox. A
+//! right at any step size. Each closed cylinder carries its charge
+//! ([`Charge`], APE-273): its pressure leaks towards the air's at the
+//! piston's volume past the rings and valves (time constant 0.5 s [est]),
+//! so an engine stopped in gear holds its compression against the gearbox
+//! for a moment only, and a leaked cylinder turned from rest compresses or
+//! expands the air it holds from there. The loss past top dead centre and
+//! the leak only take energy out of the gas, so a dead crank's gas forces
+//! are passive: nudged at rest it stays put. (Before, the gas torque was a
+//! full charge's faded by the crank's speed, `w / (w + 1 rad/s)`; pushing
+//! a leaked charge's expansion along the motion it swung a free crank
+//! nudged to 0.1 rpm up to ~250-320 rpm, and near top dead centre it let a
+//! slowing crank through a compression it could not have passed.) A
 //! cranked engine catches as a cylinder reaches top dead centre if the crank
 //! turned at `starter.fire_rpm` or more on average over the firing interval
 //! before it, the stroke that drew in and compressed its charge (without
 //! `[engine.compression]`: as soon as the crank turns that fast). A petrol
 //! engine needs ~70-120 rpm (MAHLE's starter brochure RE 1 326), so 100
 //! rpm, not the slowest point of the swing at top dead centre (APE-259:
-//! that kept the FF1600 from starting at 0 degC). A starter that only just
-//! drags it through the compressions (40 N m on the FF1600, a mean of ~77
-//! rpm) never catches, nor does the first compression from rest.
+//! that kept the FF1600 from starting at 0 degC). A starter well under
+//! the compression's peak (50 N m on the FF1600's ~90) is thrown back by
+//! each compression and gets over only as it leaks, a mean of ~40 rpm: it
+//! never catches, nor does the first compression from rest.
 //!
 //! # Oil temperature
 //!
@@ -286,9 +296,9 @@
 //! scales with its viscosity to the power 0.25, about twice the warm
 //! friction at 20 degC (Sandoval and Heywood, SAE 2003-01-0725, predict
 //! about twice for a cold engine) and five times at -20 degC, so the
-//! starter cranks slower (FF1600 mean 288 rpm warm, 253 at 20 degC, 136 at
+//! starter cranks slower (FF1600 mean 272 rpm warm, 240 at 20 degC, 108 at
 //! -20 degC, chassis-rig). Both cars start down to -20 degC (time to
-//! catch 0.14 s warm, 0.48 s at -20 on the FF1600) and not at -30 (mean 59
+//! catch 0.21 s warm, 0.74 s at -20 on the FF1600) and not at -30 (mean 39
 //! rpm), as passenger cars' published limits of about -18 to -25 degC.
 //! Cold, the ECU fast-idles (+0.5 % of idle per kelvin below the
 //! thermostat, up to +60 %) and lets its idle air valve open wider, up to
@@ -390,11 +400,46 @@ const ATMOSPHERE: f64 = 101_325.0;
 /// below air's 1.4 for the heat it loses to the cold walls.
 const POLYTROPIC: f64 = 1.3;
 
-/// Crank speed below which a closed cylinder's charge has leaked away
-/// (past the rings and valves) before the stroke is done [rad/s]: a stroke
-/// takes ~3 s at 1 rad/s. The gas forces fade as `w / (w + this)`, so a
-/// dead engine at rest holds no pressure against the gearbox.
-const LEAK_SPEED: f64 = 1.0;
+/// Time constant of a closed cylinder's leak past the rings and valves
+/// [s] [est]: its pressure relaxes towards the air's at the piston's
+/// volume as `exp(-t / this)`, so a dead engine stopped in gear holds its
+/// compression against the gearbox for about a second (an engine turned
+/// slowly by hand bleeds its compression off in about that). At cranking
+/// speed (a compression stroke in ~0.1 s) it loses ~15 %, about what
+/// keeps both cars starting down to -20 degC and not at -30 as before
+/// (APE-273; the old fade `w / (w + 1 rad/s)` did that by the speed).
+const LEAK_TIME: f64 = 0.5;
+
+/// Most cylinders `[engine.compression]` may have.
+const MAX_CYLINDERS: usize = 16;
+
+/// A closed cylinder's charge while the engine is not firing (APE-273): its
+/// gauge pressure at volume `v` is `p0 (a (bdc / v)^n - b)`, constant `a`
+/// and `b` along a stroke, so the gas force is conservative there. The air
+/// drawn in at bottom dead centre is `a = b = 1`; past the compression's top
+/// dead centre both scale by `1 - loss` (heat to the cold walls, blow-by);
+/// and the leak past the rings and valves relaxes `a` towards `b (v /
+/// bdc)^n`, the air's pressure at the volume the piston is at. Each of
+/// these only takes energy out of the gas (as the opening valves do at
+/// bottom dead centre), so a dead crank's gas forces are passive: a leaked
+/// cylinder resists the piston either way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Charge {
+    a: f64,
+    b: f64,
+}
+
+impl Charge {
+    /// The air drawn in at bottom dead centre.
+    const FULL: Self = Self { a: 1.0, b: 1.0 };
+
+    fn scaled(self, k: f64) -> Self {
+        Self { a: k * self.a, b: k * self.b }
+    }
+}
+
+/// Each cylinder's [`Charge`].
+type Charges = [Charge; MAX_CYLINDERS];
 
 /// Crank angle the combustion takes, start to end of a Wiebe burn [rad]
 /// (45 degrees) [est]: 10-90 % takes ~25 degrees, typical of a fast-burning
@@ -599,21 +644,138 @@ impl CompressionParams {
     /// compression's pressure (0: a hot engine turning fast, whose
     /// compression costs nothing net).
     fn cylinder_work_losing(&self, phi: f64, loss: f64) -> f64 {
-        let (swept, clearance) = self.volumes();
-        let bdc = swept + clearance;
-        // Gas work from bottom dead centre to volume v along the
-        // compression polytrope p = p0 (bdc / v)^n, less the air's p0.
-        let work = |v: f64| {
-            ATMOSPHERE * (bdc.powf(POLYTROPIC) * (v.powf(1.0 - POLYTROPIC) - bdc.powf(1.0 - POLYTROPIC)) / (1.0 - POLYTROPIC) - (v - bdc))
-        };
-        let volume = |phi: f64| clearance + 0.5 * swept * (1.0 - phi.cos());
-        let tdc = work(clearance);
+        let (_, clearance) = self.volumes();
+        let bdc = self.volume(PI);
+        let (full, lost) = (Charge::FULL, Charge::FULL.scaled(1.0 - loss));
+        let tdc = self.closed_work(full, bdc, clearance);
         match phi {
             p if p < -PI => 0.0,
-            p if p < 0.0 => work(volume(p)),
-            p if p < PI => tdc + (1.0 - loss) * (work(volume(p)) - tdc),
+            p if p < 0.0 => self.closed_work(full, bdc, self.volume(p)),
+            p if p < PI => tdc + self.closed_work(lost, clearance, self.volume(p)),
             _ => loss * tdc,
         }
+    }
+
+    /// `(bdc / v)^n`: a full charge's pressure at volume `v` [m^3] over
+    /// the air's [-].
+    fn compressed(&self, v: f64) -> f64 {
+        (self.volume(PI) / v).powf(POLYTROPIC)
+    }
+
+    /// Gas work on the crank of a closed cylinder holding `charge` as its
+    /// volume goes from `from` to `to` [m^3] [J]: the integral of its gauge
+    /// pressure `p0 (a (bdc / v)^n - b)` over the volume.
+    fn closed_work(&self, charge: Charge, from: f64, to: f64) -> f64 {
+        let bdc = self.volume(PI);
+        let n = POLYTROPIC;
+        ATMOSPHERE * (charge.a * bdc.powf(n) * (to.powf(1.0 - n) - from.powf(1.0 - n)) / (1.0 - n) - charge.b * (to - from))
+    }
+
+    /// Cylinder `i`'s angle past its compression top dead centre at crank
+    /// angle `angle`, in [-2 pi, 2 pi) [rad].
+    fn phase(&self, i: usize, angle: f64) -> f64 {
+        (angle - i as f64 * CYCLE / f64::from(self.cylinders) + 0.5 * CYCLE).rem_euclid(CYCLE) - 0.5 * CYCLE
+    }
+
+    /// The cylinders' charges at crank angle `angle` for a crank turning
+    /// too fast to leak: full on the compression stroke, `1 - loss` of it
+    /// past top dead centre. (Open cylinders: full, unused.)
+    fn fresh_charges(&self, angle: f64) -> Charges {
+        let mut charges = [Charge::FULL; MAX_CYLINDERS];
+        for (i, c) in charges.iter_mut().enumerate().take(self.cylinders as usize) {
+            if (0.0..PI).contains(&self.phase(i, angle)) {
+                *c = Charge::FULL.scaled(1.0 - self.loss);
+            }
+        }
+        charges
+    }
+
+    /// The cylinders' charges at crank angle `angle` leaked down to the
+    /// air's pressure: an engine stood still. Turned from there, a closed
+    /// cylinder compresses or expands its air from the volume it stood at.
+    fn leaked_charges(&self, angle: f64) -> Charges {
+        let mut charges = [Charge::FULL; MAX_CYLINDERS];
+        for (i, c) in charges.iter_mut().enumerate().take(self.cylinders as usize) {
+            let phi = self.phase(i, angle);
+            if phi.abs() < PI {
+                c.a = 1.0 / self.compressed(self.volume(phi));
+            }
+        }
+        charges
+    }
+
+    /// The cylinders' gas work on the crank as it turns from `angle` by
+    /// `sweep` [rad] [J], each closed one at its charge, and the charges
+    /// after it: past a compression top dead centre (either way) `loss` of
+    /// its pressure lost; through a bottom dead centre the valves open or
+    /// close, a closed cylinder starting with a full charge there (at the
+    /// air's pressure, none of its energy).
+    fn sweep_charges(&self, angle: f64, sweep: f64, charges: &mut Charges) -> f64 {
+        let forward = sweep >= 0.0;
+        let mut work = 0.0;
+        for (i, charge) in charges.iter_mut().enumerate().take(self.cylinders as usize) {
+            let mut phi = self.phase(i, angle);
+            let end = phi + sweep;
+            let mut c = *charge;
+            // The stroke the crank is in, [k pi, (k + 1) pi]: 0 expansion,
+            // 1 exhaust, 2 intake, 3 compression (mod 4).
+            let mut k = if forward { (phi / PI).floor() } else { (phi / PI).ceil() - 1.0 } as i64;
+            loop {
+                let far = if forward { (k + 1) as f64 * PI } else { k as f64 * PI };
+                let to = if forward { far.min(end) } else { far.max(end) };
+                if matches!(k.rem_euclid(4), 0 | 3) {
+                    work += self.closed_work(c, self.volume(phi), self.volume(to));
+                }
+                if to != far {
+                    break;
+                }
+                match (if forward { k + 1 } else { k }).rem_euclid(4) {
+                    0 => c = c.scaled(1.0 - self.loss),
+                    1 | 3 => c = Charge::FULL,
+                    _ => {}
+                }
+                k += if forward { 1 } else { -1 };
+                phi = to;
+            }
+            *charge = c;
+        }
+        work
+    }
+
+    /// The charges' leak over `dt` [s] at crank angle `angle`: each closed
+    /// cylinder's pressure relaxes towards the air's at its volume with
+    /// [`LEAK_TIME`], never past it, so the leak only ever takes energy
+    /// out.
+    fn leak(&self, angle: f64, dt: f64, charges: &mut Charges) {
+        let keep = (-dt / LEAK_TIME).exp();
+        for (i, c) in charges.iter_mut().enumerate().take(self.cylinders as usize) {
+            let phi = self.phase(i, angle);
+            if phi.abs() < PI {
+                let air = c.b / self.compressed(self.volume(phi));
+                c.a = air + (c.a - air) * keep;
+            }
+        }
+    }
+
+    /// A dead engine's gas torque while the crank turns from `angle` by
+    /// `sweep` [rad], the cylinders holding `charges` [N m]: the work over
+    /// the sweep divided by it (at no sweep, the torque at `angle`).
+    fn gas_torque(&self, angle: f64, sweep: f64, charges: &Charges) -> f64 {
+        if sweep.abs() < 1e-9 {
+            let (swept, _) = self.volumes();
+            return (0..self.cylinders as usize)
+                .map(|i| {
+                    let phi = self.phase(i, angle);
+                    if phi.abs() >= PI {
+                        return 0.0; // exhaust or intake stroke: open to the air
+                    }
+                    let c = charges[i];
+                    ATMOSPHERE * (c.a * self.compressed(self.volume(phi)) - c.b) * 0.5 * swept * phi.sin()
+                })
+                .sum();
+        }
+        let mut after = *charges;
+        self.sweep_charges(angle, sweep, &mut after) / sweep
     }
 
     /// One cylinder's volume `phi` past its top dead centre [m^3].
@@ -761,40 +923,16 @@ impl CompressionParams {
     /// Gas work of all the cylinders on the crank up to crank angle
     /// `angle` (unwrapped: any angle, each cycle of each cylinder adding
     /// its net [`Self::cycle_work`]), from an arbitrary datum [J].
+    #[cfg(test)]
     fn work(&self, angle: f64) -> f64 {
         self.unwrapped(angle, self.cycle_work(), |phi| self.cylinder_work(phi))
     }
 
     /// Gas torque on the crank at `angle` [N m] (positive driving it
-    /// forward): `d work / d angle`.
+    /// forward), the cylinders charged with no leak (turning fast): `d work
+    /// / d angle`.
     pub fn torque(&self, angle: f64) -> f64 {
-        let (swept, clearance) = self.volumes();
-        let bdc = swept + clearance;
-        let n = f64::from(self.cylinders);
-        (0..self.cylinders)
-            .map(|i| {
-                let phi = (angle - f64::from(i) * CYCLE / n + 0.5 * CYCLE).rem_euclid(CYCLE) - 0.5 * CYCLE;
-                if phi.abs() >= PI {
-                    return 0.0; // exhaust or intake stroke: open to the air
-                }
-                let v = clearance + 0.5 * swept * (1.0 - phi.cos());
-                let gauge = ATMOSPHERE * ((bdc / v).powf(POLYTROPIC) - 1.0);
-                let gauge = if phi >= 0.0 { (1.0 - self.loss) * gauge } else { gauge };
-                gauge * 0.5 * swept * phi.sin()
-            })
-            .sum()
-    }
-
-    /// Mean gas torque while the crank turns from `angle` by `sweep` [rad]
-    /// in `dt` [N m]: the work over the sweep divided by it, faded by the
-    /// leakage at low crank speed (none at rest).
-    pub fn mean_torque(&self, angle: f64, sweep: f64, dt: f64) -> f64 {
-        let speed = sweep.abs() / dt;
-        let held = speed / (speed + LEAK_SPEED);
-        if sweep.abs() < 1e-9 {
-            return held * self.torque(angle);
-        }
-        held * (self.work(angle + sweep) - self.work(angle)) / sweep
+        self.gas_torque(angle, 0.0, &self.fresh_charges(angle))
     }
 
     /// Peak pressure at top dead centre [Pa absolute]: what a compression
@@ -1603,6 +1741,9 @@ pub struct Drivetrain {
     /// Coulomb friction on each wheel's spin this step [N m], [FL, FR, RL,
     /// RR]: what the wheels clamp with (see [`Self::set_wheel_friction`]).
     wheel_friction: [f64; 4],
+    /// The charge trapped in each cylinder (with `[engine.compression]`):
+    /// fresh while the engine fires, leaking once it is dead (APE-273).
+    charges: Charges,
 }
 
 /// How a driven axle's wheels end the step under their Coulomb friction
@@ -1815,6 +1956,7 @@ impl Drivetrain {
     pub fn new(params: DrivetrainParams) -> Self {
         let omega = params.engine.idle_rpm * RPM_TO_RAD_S;
         let oil_temperature = params.engine.oil.warm;
+        let charges = params.engine.compression.as_ref().map_or([Charge::FULL; MAX_CYLINDERS], |c| c.fresh_charges(0.0));
         Self {
             params,
             omega,
@@ -1841,6 +1983,7 @@ impl Drivetrain {
             ambient: ZERO_CELSIUS + 20.0,
             since_tdc: 0.0,
             wheel_friction: [0.0; 4],
+            charges,
         }
     }
 
@@ -1884,6 +2027,9 @@ impl Drivetrain {
         self.engine = EngineState::Stalled;
         self.omega = 0.0;
         self.sweeps = Sweeps::new();
+        if let Some(c) = &self.params.engine.compression {
+            self.charges = c.leaked_charges(self.crank_angle);
+        }
     }
 
     pub fn params(&self) -> &DrivetrainParams {
@@ -2281,7 +2427,7 @@ impl Drivetrain {
         // Not firing: the cylinders' gas forces, averaged over the angle the
         // crank sweeps this step.
         let compression = match &p.engine.compression {
-            Some(c) if self.engine == EngineState::Stalled => Some(c.mean_torque(self.crank_angle, self.omega * dt, dt)),
+            Some(c) if self.engine == EngineState::Stalled => Some(c.gas_torque(self.crank_angle, self.omega * dt, &self.charges)),
             _ => None,
         };
         // Firing: the gas torque about the mean, averaged over the sweep
@@ -2645,7 +2791,15 @@ impl Drivetrain {
                 None
             }
         });
+        // The cylinders' charges follow the crank: over top and bottom
+        // dead centres, then leaking towards the air's.
+        if let Some(c) = &p.engine.compression {
+            c.sweep_charges(self.crank_angle, swept, &mut self.charges);
+        }
         self.crank_angle = (self.crank_angle + swept).rem_euclid(CYCLE);
+        if let Some(c) = &p.engine.compression {
+            c.leak(self.crank_angle, dt, &mut self.charges);
+        }
         out.crank_angle = self.crank_angle;
         self.sweeps.push(swept, dt);
 
@@ -2674,6 +2828,13 @@ impl Drivetrain {
         };
         if !self.fuel {
             self.engine = EngineState::Stalled;
+        }
+        // Firing, the cylinders draw in a fresh charge each cycle: the dead
+        // engine's leak starts from there when it dies.
+        if let Some(c) = &p.engine.compression
+            && self.engine != EngineState::Stalled
+        {
+            self.charges = c.fresh_charges(self.crank_angle);
         }
         // The engine's heat (its friction's work, when the wheels drive it)
         // warms the oil and coolant up to the thermostat; they lose heat to
@@ -4080,13 +4241,23 @@ mod tests {
         }
         assert!((-35.0..-25.0).contains(&c.cycle_work()), "{}", c.cycle_work());
         assert!((17e5..18e5).contains(&c.peak_pressure()), "{} Pa", c.peak_pressure());
-        // The step's torque does the work over its sweep (at cranking
-        // speed, the leak barely counts); a crank at rest holds nothing.
-        let (a, sweep, h) = (1.0, 0.03, 1e-3);
-        let mean = c.mean_torque(a, sweep, h);
-        let exact = (c.work(a + sweep) - c.work(a)) / sweep;
-        assert!((mean / exact - 1.0).abs() < 0.04, "{mean} vs {exact}");
-        assert_eq!(c.mean_torque(a, 0.0, h), 0.0);
+        // The step's torque does the work over its sweep, fresh charges
+        // as the work's; the charges past it are the fresh ones there.
+        for (a, sweep) in [(1.0, 0.03), (0.4 * PI, 2.9), (1.0, -0.03), (3.0, 7.0)] {
+            let mut charges = c.fresh_charges(a);
+            let mean = c.gas_torque(a, sweep, &charges);
+            let exact = (c.work(a + sweep) - c.work(a)) / sweep;
+            assert!((mean / exact - 1.0).abs() < 1e-9, "{a} {sweep}: {mean} vs {exact}");
+            c.sweep_charges(a, sweep, &mut charges);
+            if sweep > 0.0 {
+                let fresh = c.fresh_charges(a + sweep);
+                assert!(charges.iter().zip(fresh).all(|(x, y)| (x.a - y.a).abs() < 1e-12 && (x.b - y.b).abs() < 1e-12), "{charges:?} vs {fresh:?}");
+            }
+        }
+        // Leaked down to the air's pressure, a crank at rest holds nothing.
+        for a in [0.3, 1.0, 2.5, 7.0] {
+            assert!(c.gas_torque(a, 0.0, &c.leaked_charges(a)).abs() < 1e-9);
+        }
     }
 
     /// Cranks the FF1600 from rest on the starter, clutch pressed, for
@@ -4100,9 +4271,8 @@ mod tests {
         d.set_lever(Some(NEUTRAL));
         d.set_auto_start(false);
         d.set_fuel_supply(fuel);
-        d.engine = EngineState::Stalled;
-        d.omega = 0.0;
         d.crank_angle = 0.4 * PI; // between compressions
+        d.stop_engine();
         d.set_starter(true);
         let mut rpm = Vec::new();
         let mut fired = None;
@@ -4215,11 +4385,12 @@ mod tests {
     fn cold_engines_catch_down_to_about_minus_20_and_fast_idle() {
         // The firing check goes by the mean cranking speed over a firing
         // interval against the ~100 rpm a petrol engine needs (APE-259):
-        // both cars start down to -20 degC (FF1600 mean 136 rpm cranking
-        // there) and not at -30 (59 rpm), as passenger cars' published
-        // limits of about -18 to -25 degC. Before, the FF1600 never caught
-        // at 0 degC and the AV-21 never reached idle at -10. Started cold
-        // they fast-idle above the warm idle; warm, exactly at it.
+        // both cars start down to -20 degC (FF1600 mean 108 rpm cranking
+        // there, ~0.7-1 s to catch) and not at -30 (39 rpm), as passenger
+        // cars' published limits of about -18 to -25 degC. Before, the
+        // FF1600 never caught at 0 degC and the AV-21 never reached idle at
+        // -10. Started cold they fast-idle above the warm idle; warm,
+        // exactly at it.
         let c = |t: f64| t + ZERO_CELSIUS;
         let av21: crate::CarParams = toml::from_str(include_str!("../../../data/cars/av21.toml")).unwrap();
         for p in [params(), av21.drivetrain()] {
@@ -4230,7 +4401,7 @@ mod tests {
             for t in [0.0, -10.0, -20.0] {
                 let (fired, rpm) = cold_start(p.clone(), c(t), 3.0);
                 let target = idle * oil.idle_factor(c(t));
-                assert!(fired.is_some_and(|f| f < 0.6), "{t} degC: {fired:?}");
+                assert!(fired.is_some_and(|f| f < if t < -15.0 { 1.2 } else { 0.6 }), "{t} degC: {fired:?}");
                 assert!(rpm > 1.3 * idle && rpm > 0.9 * target && rpm < target, "{t} degC: idles at {rpm:.0} rpm, target {target:.0}");
             }
             let (fired, rpm) = cold_start(p, c(-30.0), 3.0);
@@ -4310,18 +4481,68 @@ mod tests {
         assert!(fired.is_some_and(|(t, ..)| t < 0.05), "{fired:?}");
     }
 
+    /// A stopped engine, clutch pressed (the crank free), starter off,
+    /// nudged to 0.1 rpm at `angles` crank angles over the cycle: the most
+    /// its kinetic energy [J] and speed [rpm] reach over `seconds`, and the
+    /// most speed it is left with over the last second, worst over the
+    /// angles.
+    fn nudge(p: &DrivetrainParams, angles: usize, seconds: f64, h: f64) -> (f64, f64, f64) {
+        let ie = p.engine.inertia;
+        let (mut energy, mut peak, mut last) = (0.0f64, 0.0f64, 0.0f64);
+        for k in 0..angles {
+            let mut d = Drivetrain::new(p.clone());
+            d.set_auto_start(false);
+            d.crank_angle = (k as f64 + 0.5) * CYCLE / angles as f64;
+            d.stop_engine();
+            d.omega = 0.1 * RPM_TO_RAD_S;
+            let steps = (seconds / h) as usize;
+            for i in 0..steps {
+                let out = d.step(0.0, Some(1.0), [0.0; 4], [0.0; 4], [1.0; 4], h);
+                energy = energy.max(0.5 * ie * d.omega * d.omega);
+                peak = peak.max(out.rpm.abs());
+                if i + (1.0 / h) as usize >= steps {
+                    last = last.max(out.rpm.abs());
+                }
+            }
+        }
+        (energy, peak, last)
+    }
+
+    #[test]
+    fn a_free_dead_crank_nudged_stays_where_it_is() {
+        // The dead crank's gas forces are passive (APE-273): a cylinder's
+        // charge leaks towards the air's at its volume, so a crank at rest
+        // feels none, and nudged it can only lose energy. Before, the gas
+        // torque faded by the speed alone, w / (w + 1 rad/s) times a full
+        // charge's, and pushed along the motion expanding a charge that had
+        // leaked away: nudged to 0.1 rpm (1e-5 J) it swung to 248 rpm at 1
+        // kHz and 317 at 360 Hz.
+        let av21: crate::CarParams = toml::from_str(include_str!("../../../data/cars/av21.toml")).unwrap();
+        for p in [params(), av21.drivetrain()] {
+            let start = 0.5 * p.engine.inertia * (0.1 * RPM_TO_RAD_S).powi(2);
+            for h in [1e-3, 1.0 / 360.0] {
+                let (energy, peak, last) = nudge(&p, 200, 10.0, h);
+                println!("h {h:.5}: most energy {energy:.3e} J (nudge {start:.3e}), peak {peak:.3} rpm, last second {last:.4} rpm");
+                assert!(energy <= start * (1.0 + 1e-6) && last < 0.1, "h {h}: {energy:e} J, {peak} rpm, {last} rpm");
+            }
+        }
+    }
+
     #[test]
     fn a_weak_starter_is_too_slow_through_the_compressions_to_catch() {
-        // Less than half the Kent's ~90 N m compression peak: it crawls
-        // over each top dead centre (~7 rpm) and is flung on by the
-        // expansion, a mean below the 100 rpm a petrol engine needs to
-        // catch, so it never does. The old 60 N m estimate cranks at a
-        // mean of ~200 rpm, swinging down to ~80 at each top dead centre:
-        // it catches over its interval (APE-259; the check at the slowest
-        // point used to keep it from catching).
+        // Well under the Kent's ~90 N m compression peak: the compression
+        // throws it back (to ~-50 rpm), and it only gets over once the
+        // charge has leaked, a mean of ~40 rpm, below the 100 rpm a petrol
+        // engine needs to catch, so it never does. 70 N m cranks at a mean
+        // of ~200 rpm, swinging down to ~80 at each top dead centre: it
+        // catches over its interval (APE-259; the check at the slowest
+        // point used to keep it from catching). Before APE-273 the
+        // compression faded with the crank's speed as it nearly stopped
+        // near top dead centre, so 40 N m crawled over at ~7 rpm and the
+        // old 60 N m estimate cranked at ~200 rpm.
         let mut p = params();
         let fire = p.engine.starter.fire_rpm;
-        for (torque, catches) in [(40.0, false), (60.0, true)] {
+        for (torque, catches) in [(50.0, false), (70.0, true)] {
             p.engine.starter.torque = torque;
             let (rpm, _) = crank(p.clone(), false, 3.0, 1e-3);
             let steady = &rpm[1500..];
