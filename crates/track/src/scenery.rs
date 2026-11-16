@@ -1534,7 +1534,11 @@ mod tests {
         }
         if let Some(g) = &sc.gantry {
             let st = track.stations()[0];
-            assert!(g.half_span > st.half_width + track.definition.kerb_width);
+            // Clear of the kerbs, or on a pit wall, which may stand inside
+            // the kerb's width (the verge narrows to a strip beside the
+            // lane, as on Spa's start straight); off the asphalt either way.
+            let on_pit_wall = track.pit_wall_offset(0).iter().flatten().any(|&o| (o - g.half_span).abs() < 1e-9);
+            assert!(g.half_span > st.half_width + track.definition.kerb_width || (on_pit_wall && g.half_span > st.half_width + 0.5), "gantry posts {:.2} m out", g.half_span);
             assert!(g.clearance >= 5.0);
         }
         for p in sc.marshal_posts.iter().chain(sc.brake_boards.iter().map(|b| &b.at)) {

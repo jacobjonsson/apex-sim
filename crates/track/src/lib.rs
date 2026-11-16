@@ -340,6 +340,9 @@ const PIT_BLEND: f64 = 4.0;
 /// The pit lane's first and last cross-sections may reach this far past
 /// the lap's asphalt edge (onto its edge line's outer side) [m].
 const PIT_END_TOLERANCE: f64 = 0.3;
+/// A pit-lane sample is placed against a lap station beyond the search
+/// window when that one is this much nearer than the window's best [m].
+const PIT_JUMP_NEARER: f64 = 10.0;
 /// Strips of asphalt across the lane (about a metre each).
 const PIT_STRIPS: usize = 12;
 /// Nodes per pit lane cross-section: the skirt's outer edge, the lane's
@@ -1615,7 +1618,19 @@ fn pit_lane(def: &PitLaneDefinition, stations: &[Station], spacing: f64) -> Resu
         let d = at((k + 1).min(m - 1)) - at(k.saturating_sub(1));
         let tangent = Vec3::new(d.x, d.y, 0.0).try_normalize().unwrap_or(Vec3::X);
         let centre = at(k);
-        let i = nearest_station(stations, centre, hint);
+        let mut i = nearest_station(stations, centre, hint);
+        // Round a hairpin on its inside (Spa's lane round La Source) the
+        // lane covers in tens of metres what the lap takes over a hundred
+        // and fifty to: past the window, take the nearest station further
+        // on when it is clearly nearer.
+        if hint.is_some() {
+            let d = |j: usize| (stations[j].centre.x - centre.x).hypot(stations[j].centre.y - centre.y);
+            let n = stations.len();
+            let ahead = nearest_station(stations, centre, None);
+            if (ahead + n - i) % n < n / 2 && d(ahead) + PIT_JUMP_NEARER < d(i) {
+                i = ahead;
+            }
+        }
         hint = Some((i, 60));
         let st = stations[i];
         out.push(PitStation {
@@ -1707,7 +1722,12 @@ fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> 
             let beyond = lateral.abs() - st.half_width;
             let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
             let w = t * t * (3.0 - 2.0 * t);
-            let lap_z = st.centre.z + lateral * st.bank.tan();
+            // The lap's plane there, along its grade too: the node lies up
+            // to half a station spacing ahead or behind the station's
+            // cross-section (3 cm on Spa's 6 % run down to Eau Rouge).
+            let flat = Vec3::new(st.tangent.x, st.tangent.y, 0.0);
+            let along = Vec3::new(q.x - st.centre.x, q.y - st.centre.y, 0.0).dot(flat) / flat.length_squared().max(1e-12);
+            let lap_z = st.centre.z + along * st.tangent.z + lateral * st.bank.tan();
             let lane_z = lap_z + (ps.centre.z - lap_z) * w;
             let skirt = j == 0 || j == PIT_RING - 1;
             q.z = if skirt {
@@ -2680,22 +2700,16 @@ mod pit_tests {
 mod library_pit_tests {
     use super::*;
 
-    /// Every library track with a pit lane (all but Spa, which has no raw
-    /// data to import one from) can be driven down it: asphalt under its
-    /// centreline from the entry to the exit, with no step a wheel would
-    /// feel, and a pit wall beside it somewhere.
+    /// Every library track has a pit lane, and it can be driven down:
+    /// asphalt under its centreline from the entry to the exit, with no
+    /// step a wheel would feel, and a pit wall beside it somewhere.
     #[test]
     fn library_pit_lanes_are_drivable() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let lib = TrackLibrary::load(&data).expect("library");
-        let mut lanes = 0;
         for t in &lib.tracks {
             let track = Track::load(&data, &t.file).unwrap();
-            let Some(pit) = track.pit_lane() else {
-                assert_eq!(t.id, "spa", "{} has no pit lane", t.id);
-                continue;
-            };
-            lanes += 1;
+            let pit = track.pit_lane().unwrap_or_else(|| panic!("{} has no pit lane", t.id));
             let mut last: Option<f64> = None;
             let mut worst: f64 = 0.0;
             for w in pit.stations().windows(2) {
@@ -2716,6 +2730,5 @@ mod library_pit_tests {
             let walled = (0..track.stations().len()).filter(|&i| track.pit_wall_offset(i).iter().any(Option::is_some)).count();
             assert!(walled as f64 > 0.25 * pit.length(), "{}: pit wall beside {walled} stations of a {:.0} m lane", t.id, pit.length());
         }
-        assert_eq!(lanes, lib.tracks.len() - 1);
     }
 }
