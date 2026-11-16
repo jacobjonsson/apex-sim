@@ -137,6 +137,7 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
+use crate::aids::{Aids, AidsInput, AidsOutput, DriverAids};
 use crate::brakes::{BrakeOutput, BrakeTemperatures, PedalSensor};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
@@ -242,6 +243,9 @@ pub struct CarOutput {
     pub fuel_flow: f64,
     /// The fuel in its tank (APE-220).
     pub fuel_tank: FuelTankOutput,
+    /// The driver aids, ABS, traction control and ESC (APE-264); all 0 for
+    /// a car without them.
+    pub aids: AidsOutput,
 }
 
 /// The fuel in its tank after the step (APE-220; all 0 without a
@@ -478,6 +482,12 @@ pub struct Car {
     /// The power steering's assist at the rim after the last step [N m]
     /// (APE-265); None before the first.
     assist: Option<f64>,
+    /// ABS, traction control and ESC (APE-264); None for a car file
+    /// without their tables.
+    aids: Option<Aids>,
+    /// Each wheel's rolling radius at its static load [m]: what the aids'
+    /// wheel-speed sensors are calibrated with.
+    sensor_radius: [f64; 4],
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -589,6 +599,8 @@ impl Car {
             steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
             column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
             assist: None,
+            aids: Aids::new(p.brakes.abs, p.traction_control, p.stability_control),
+            sensor_radius: std::array::from_fn(|i| if i < RL { def.front_tire.effective_rolling_radius(def.static_load(true)) } else { def.rear_tire.effective_rolling_radius(def.static_load(false)) }),
             def,
         }
     }
@@ -730,7 +742,7 @@ impl Car {
     /// overwhelming probability (`apex_core::digest`): what a replay checks
     /// at its end.
     pub fn state_digest(&self) -> u64 {
-        apex_core::digest::debug_digest(&(
+        let digest = apex_core::digest::debug_digest(&(
             &self.corners,
             &self.wheels,
             &self.drivetrain,
@@ -743,7 +755,26 @@ impl Car {
             self.prev_accel,
             self.enveloping,
             self.damage,
-        ))
+        ));
+        // The aids (APE-264) only where fitted: a car without them keeps
+        // the digest it had.
+        match &self.aids {
+            Some(a) => apex_core::digest::debug_digest(&(digest, a)),
+            None => digest,
+        }
+    }
+
+    /// Switch the driver aids on or off (all on as [`Self::new`] starts);
+    /// an aid the car does not have stays off.
+    pub fn set_aids(&mut self, on: DriverAids) {
+        if let Some(a) = &mut self.aids {
+            a.set_on(on);
+        }
+    }
+
+    /// The aids the car has, and which of those are on; None without any.
+    pub fn aids(&self) -> Option<(DriverAids, DriverAids)> {
+        self.aids.as_ref().map(|a| (a.fitted(), a.on()))
     }
 
     /// Put `fuel` kg in the tank (up to its capacity) and burn it from now
@@ -893,6 +924,9 @@ impl Car {
         self.cg_rate = Vec3::ZERO;
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
+        if let Some(a) = &mut self.aids {
+            a.reset();
+        }
         self.velocity = Vec3::ZERO;
         self.angular_velocity = Vec3::ZERO;
         let heading = Quat::from_axis_angle(Vec3::Z, yaw);
@@ -1019,6 +1053,9 @@ impl Car {
             _ => axle(RL, RR),
         };
         self.drivetrain.match_speed(carrier);
+        if let Some(a) = &mut self.aids {
+            a.reset();
+        }
     }
 
     /// CG velocity in body coordinates [m/s].
@@ -1207,8 +1244,29 @@ impl Car {
         // pedal that reaches the pads, and how far the pedal travels.
         let vapour = self.brakes.map_or([0.0; 2], |b| [b[FL].vapour + b[FR].vapour, b[RL].vapour + b[RR].vapour]);
         let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0], self.pedal_sensor), p.brakes.hydraulics(false, pedal, vapour[1], self.pedal_sensor)];
+        // The driver aids (APE-264): each wheel's pressure through the
+        // hydraulic unit, and what traction control lets the engine give,
+        // on the sensors as the step begins.
+        let mut throttle = controls.throttle;
+        let mut wheel_pedal = [hydraulics[0].0, hydraulics[0].0, hydraulics[1].0, hydraulics[1].0];
+        let mut aids_out = AidsOutput::default();
+        if let Some(aids) = &mut self.aids {
+            let input = AidsInput {
+                wheel_speed: std::array::from_fn(|i| self.wheels[i].omega() * self.sensor_radius[i]),
+                pedal: [hydraulics[0].0, hydraulics[1].0],
+                driven: p.driven_wheels(),
+                steer: controls.steering_wheel_angle / p.steering.ratio,
+                yaw_rate: self.angular_velocity.z,
+                accel_x: to_body.mul_vec(self.prev_accel - gravity).x,
+                engine_rpm: self.drivetrain.rpm(),
+                idle_rpm: p.engine.idle_rpm,
+                line_pressure: [p.brakes.line_pressure(true).unwrap_or(0.0), p.brakes.line_pressure(false).unwrap_or(0.0)],
+                wheelbase: p.geometry.wheelbase,
+            };
+            (wheel_pedal, throttle, aids_out) = aids.step(&input, controls.throttle, dt);
+        }
 
-        let mut out = CarOutput::default();
+        let mut out = CarOutput { aids: aids_out, ..CarOutput::default() };
         let mut force = gravity * mass;
         let mut torque = Vec3::ZERO; // about the reference point, world frame
         let mut brakes = [0.0; 4];
@@ -1370,8 +1428,8 @@ impl Car {
             // The brake's clamp at the disc's temperature and the pads' wear as
             // the step begins, at the pedal the circuit passes on.
             let disc = self.brakes.map_or(0.0, |b| b[i].disc);
-            let (pedal, travel) = hydraulics[usize::from(!front)];
-            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc, self.pads.map_or(f64::INFINITY, |pads| pads[i]));
+            let travel = hydraulics[usize::from(!front)].1;
+            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(wheel_pedal[i], disc, self.pads.map_or(f64::INFINITY, |pads| pads[i]));
             let input = WheelInput {
                 fz,
                 vx: vel.dot(hx),
@@ -1427,7 +1485,7 @@ impl Car {
             if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
         });
         out.drivetrain = self.drivetrain.step(
-            controls.throttle,
+            throttle,
             controls.clutch,
             self.wheels.each_ref().map(Wheel::omega),
             loads,

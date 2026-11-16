@@ -9,6 +9,7 @@
 //! `validation` runs the standard manoeuvres against targets for the class.
 
 pub mod aero;
+pub mod aids;
 pub mod brakes;
 pub mod car;
 pub mod contact;
@@ -22,6 +23,7 @@ pub mod suspension;
 pub mod validation;
 pub mod wheel;
 
+pub use aids::{AidsOutput, DriverAids};
 pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures, PedalSensor};
 pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput, FuelTankOutput};
 pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};

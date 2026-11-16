@@ -496,17 +496,42 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
     let (lx, ly, lw, lh) = (96.0, 200.0, 880.0, 768.0);
     ui.panel(lx, ly, lw, lh);
     let label = ui.style(18.0, 0.12);
-    let mut y = ly + 26.0;
+    // Each row's top and its section's heading above it (if it starts one),
+    // from the top of the list.
+    let mut rows = Vec::with_capacity(Field::ALL.len());
+    let mut y = 0.0;
     let mut section = "";
     for (i, f) in Field::ALL.into_iter().enumerate() {
+        let mut heading = None;
         if f.section() != section {
             section = f.section();
             if i > 0 {
                 y += 14.0;
             }
-            ui.kicker(lx + 40.0, y + 6.0, section, ACCENT);
+            heading = Some(y);
             y += 34.0;
         }
+        rows.push((f, y, heading));
+        y += 50.0;
+    }
+    // More rows than the panel holds: scrolled so the highlighted one (and
+    // the heading of the first in view) shows.
+    let (top, view) = (ly + 26.0, lh - 26.0 - 80.0);
+    let cursor_bottom = rows.get(m.settings_row).map_or(0.0, |r| r.1 + 46.0);
+    let mut scroll = (cursor_bottom - view).max(0.0);
+    if let Some(&(_, _, Some(h))) = rows.iter().find(|r| r.1 >= scroll && r.1 - 34.0 <= scroll) {
+        scroll = scroll.min(h);
+    }
+    let shows = |y: f32, h: f32| y >= scroll - 0.5 && y + h <= scroll + view + 0.5;
+    for (i, &(f, y, heading)) in rows.iter().enumerate() {
+        if !shows(y, 46.0) {
+            continue;
+        }
+        // A heading only over its first row.
+        if let Some(h) = heading.filter(|&h| shows(h, 30.0)) {
+            ui.kicker(lx + 40.0, top + h - scroll + 6.0, f.section(), ACCENT);
+        }
+        let y = top + y - scroll;
         let cursor = m.settings_row == i;
         if cursor {
             ui.highlight(lx + 12.0, y, lw - 24.0, 46.0);
@@ -519,7 +544,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
             let (px, py) = (ui.x(lx + 40.0 + lwid + 14.0), ui.y(y + 23.0));
             ui.o.disc(px, py, 3.5 * ui.k, ACCENT);
         }
-        y += 50.0;
     }
     // Where the settings go.
     let note = if m.has_config {

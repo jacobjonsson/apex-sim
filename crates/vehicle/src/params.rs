@@ -56,6 +56,13 @@ pub struct CarParams {
     /// How the drive tool's robot drives this car; absent = its defaults.
     #[serde(default)]
     pub robot: Option<RobotParams>,
+    /// Traction control (APE-264, [`crate::aids`]); absent = none. Its
+    /// brake intervention needs `[brakes.abs]`.
+    #[serde(default)]
+    pub traction_control: Option<crate::aids::TractionParams>,
+    /// Stability control (APE-264); absent = none. Needs `[brakes.abs]`.
+    #[serde(default)]
+    pub stability_control: Option<crate::aids::StabilityParams>,
 }
 
 /// What the reference robot driver (tools/drive, `autopilot`) plans for in
@@ -789,13 +796,25 @@ impl CarParams {
         self.driveline.layout.driven()
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
         if let Some(a) = &self.steering.assist {
             a.validate()?;
         }
         self.brakes.validate()?;
+        if let Some(t) = &self.traction_control {
+            t.validate()?;
+            if t.brake_gain > 0.0 && self.brakes.abs.is_none() {
+                return Err("traction_control.brake_gain needs the hydraulic unit, [brakes.abs]".into());
+            }
+        }
+        if let Some(e) = &self.stability_control {
+            e.validate()?;
+            if self.brakes.abs.is_none() {
+                return Err("stability_control needs the hydraulic unit, [brakes.abs]".into());
+            }
+        }
         for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
             if let Some(b) = &axle.bump_stop {
                 b.validate().map_err(|e| format!("{name}.{e}"))?;

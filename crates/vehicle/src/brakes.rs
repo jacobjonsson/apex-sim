@@ -219,6 +219,10 @@ pub struct BrakeParams {
     /// `full_pedal_cm3`.
     #[serde(default)]
     pub fluid: Option<FluidParams>,
+    /// Hardware form, optional: the ABS and its hydraulic unit (APE-264,
+    /// [`crate::aids`]), which ESC and traction control brake through.
+    #[serde(default)]
+    pub abs: Option<crate::aids::AbsParams>,
 }
 
 /// `[brakes.fluid]`: the brake fluid (APE-222).
@@ -421,7 +425,7 @@ pub enum AxleBrake<'a> {
 impl BrakeParams {
     /// The compact form.
     pub fn constant(max_torque: f64, front_bias: f64) -> Self {
-        Self { max_torque: Some(max_torque), front_bias: Some(front_bias), pedal: None, front: None, rear: None, fluid: None }
+        Self { max_torque: Some(max_torque), front_bias: Some(front_bias), pedal: None, front: None, rear: None, fluid: None, abs: None }
     }
 
     /// Whether the file gives the hardware (temperatures modelled).
@@ -438,8 +442,8 @@ impl BrakeParams {
                 if !(0.0..=1.0).contains(&b) {
                     return Err("brakes.front_bias must be in [0, 1]".into());
                 }
-                if self.fluid.is_some() {
-                    return Err("brakes.fluid needs the hardware form ([brakes.pedal], [brakes.front], [brakes.rear])".into());
+                if self.fluid.is_some() || self.abs.is_some() {
+                    return Err("brakes.fluid and brakes.abs need the hardware form ([brakes.pedal], [brakes.front], [brakes.rear])".into());
                 }
                 Ok(())
             }
@@ -454,6 +458,9 @@ impl BrakeParams {
                 }
                 f.validate().map_err(|e| format!("brakes.front.{e}"))?;
                 r.validate().map_err(|e| format!("brakes.rear.{e}"))?;
+                if let Some(abs) = &self.abs {
+                    abs.validate()?;
+                }
                 if f.pad.wears() != r.pad.wears() {
                     return Err("brakes: give pad wear (pad.thickness_mm and pad.wear_mm_per_mj_by_temperature_c) on both axles or neither".into());
                 }
@@ -946,7 +953,7 @@ mod tests {
     #[test]
     fn torque_from_pressure_clamp_friction_and_radius() {
         let p = PedalParams { force: 600.0, ratio: 3.5, balance: 0.5 };
-        let b = BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(axle()), rear: Some(axle()), fluid: None };
+        let b = BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(axle()), rear: Some(axle()), fluid: None, abs: None };
         b.validate().unwrap();
         // 1050 N on a 5/8 in bore: 53.0 bar; on a 1 5/8 in piston, 7.1 kN
         // a face; x 2 x 0.45 x 0.105 m = 671 N m a wheel.
@@ -990,7 +997,7 @@ mod tests {
 
     fn full_brakes() -> BrakeParams {
         let p = PedalParams { force: 600.0, ratio: 3.5, balance: 0.5 };
-        BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(full_axle()), rear: Some(full_axle()), fluid: Some(fluid()) }
+        BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(full_axle()), rear: Some(full_axle()), fluid: Some(fluid()), abs: None }
     }
 
     #[test]

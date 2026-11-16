@@ -2,14 +2,17 @@
 # front-wheel drive through VW's electronically controlled front
 # differential lock (APE-250): the first real front-drive car, its
 # validation targets from published road tests. Each value is tagged:
-#   [pub]   published by Volkswagen or measured by a magazine; the sources
-#           (G1-G6) are listed in docs/VALIDATION.md
+#   [pub]   published by Volkswagen or measured by a magazine, or (G9-G11)
+#           a handbook or standard; the sources (G1-G11) are listed in
+#           docs/VALIDATION.md
 #   [est]   our estimate: plausible for the car, NOT measured
 # Untagged numbers are estimates. Paths are relative to data/.
 #
-# What is not modelled: the road car's systems (ABS, ESC and XDS+, the
-# electric power steering's assist, the progressive rack's changing ratio,
-# synchromesh, the body's lift), see docs/VALIDATION.md.
+# What is not modelled: XDS+ (ESC braking the inside front to sharpen the
+# turn-in), the progressive rack's changing ratio, synchromesh, the body's
+# lift; see docs/VALIDATION.md. ABS, traction control and ESC are in
+# [brakes.abs], [traction_control] and [stability_control] (APE-264), the
+# power steering in [steering.assist] (APE-265).
 
 # The car as weighed with a 75 kg driver, tank empty; the fuel in [fuel]
 # adds to it. Car and Driver weighed a 2017 GTI Sport manual (the US car
@@ -180,8 +183,8 @@ damping = 0.3
 # calipers, the master cylinder and the booster are [est]: a tandem master
 # cylinder drawn as two on a balance bar, the pedal's leverage times the
 # vacuum booster's gain as `ratio`. Set for ~78 % front at the same
-# pressure in both circuits. No ABS: at full pedal the fronts lock (the
-# validation's threshold stop stands in for the ABS, docs/VALIDATION.md).
+# pressure in both circuits. Without the ABS ([brakes.abs]) full pedal
+# locks the fronts.
 [brakes.pedal]
 force = 500.0   # N at full pedal: a hard stop [est]
 ratio = 13.0    # pedal leverage ~3.5 x booster ~3.7 [est]
@@ -194,6 +197,31 @@ dry_boiling_point_c = 230.0
 wet_boiling_point_c = 155.0
 water_percent = 0.0
 vapour_cm3_per_kelvin = 0.15
+
+# ABS/ESC hydraulic unit and the ABS controller (APE-264): a four-channel
+# unit, the rear wheels controlled select-low, the cycle's logic and its
+# yaw moment build-up delay after the Bosch Automotive Handbook (G9), which
+# gives 4-10 control cycles a second on a dry road. No maker publishes its
+# thresholds or valve rates, so every number here is [est]: a 10 ms
+# control loop, -a 1.6 g, lambda1 10 % (this tire's peak longitudinal
+# force is at ~10 % slip) plus 0.5 m/s, the outlet valve dumping ~1500
+# bar/s, the inlet passing ~1000 bar/s and rebuilding in 10 ms pulses held
+# 30 ms, the return pump building ~250 bar/s for ESC and the electronic
+# differential lock, the high-friction front wheel's pressure let rise
+# 60 bar/s past the low one's on a split-friction road. Full pedal is ~73
+# bar here. Below 5 km/h the wheels may lock.
+[brakes.abs]
+cycle_ms = 10.0
+decel_threshold_g = 1.6
+slip_threshold = 0.10
+slip_speed = 0.5
+dump_bar_per_s = 1500.0
+build_bar_per_s = 1000.0
+step_ms = [10.0, 30.0]
+pump_bar_per_s = 250.0
+min_speed_kmh = 5.0
+reference_decel_g = 1.3
+yaw_moment_bar_per_s = 60.0
 
 [brakes.front]
 master_cylinder_mm = 23.81       # 15/16 in [est]
@@ -330,6 +358,42 @@ spider_inertia = 0.003
 preload = 20.0
 power_ramp = 0.35
 coast_ramp = 0.0
+
+# Traction control (ASR) with the electronic differential lock (EDS)
+# (APE-264), the method after G9. ASR cuts
+# the engine's torque (ignition retard at once, the throttle through the
+# engine's lag) when a front wheel turns more than 10 % (plus 0.5 m/s at
+# walking pace) faster than the rears; EDS brakes a front wheel spinning
+# past its partner below 40 km/h. Every number [est].
+[traction_control]
+cycle_ms = 10.0
+target_slip = 0.10
+slip_speed = 0.5
+cut_gain = 20.0
+recover_per_s = 1.0
+retard_gain = 3.0
+min_torque = 0.1
+response_ms = 80.0
+brake_gain = 0.3
+brake_slip_speed = 1.0
+brake_max_kmh = 40.0
+
+# Stability control (ESC) (APE-264), the method after G9: the yaw rate
+# the steering asks for from a bicycle model with the car's own understeer
+# gradient (1.1 deg/g measured, the validation's) held to its grip
+# (0.95 g), lagged 60 ms (the car's yaw response: 90 % in ~130 ms in the
+# step steer); past 3 deg/s too much yaw brakes the outside front, too
+# little the inside rear. Gains [est].
+[stability_control]
+cycle_ms = 10.0
+understeer_deg_per_g = 1.1
+max_lateral_g = 0.95
+reference_lag_ms = 60.0
+deadband_deg_s = 3.0
+oversteer_gain = 0.08
+understeer_gain = 0.04
+max_share = 0.6
+min_speed_kmh = 20.0
 
 # Cd 0.32 x 2.21 m^2 = 0.70 m^2 [pub: AMS G1; VW's Cd 0.318, G2]. AMS
 # measured lift, 24 kg at each axle at 200 km/h (ClA ~0.12 m^2 each) [pub,

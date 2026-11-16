@@ -2,9 +2,11 @@
 //! clipping, lap and sector times, lap validity; in a race (APE-38) the
 //! position, lap, gaps ahead and behind, a standings tower and markers for
 //! a car alongside; the brakes (APE-238: calipers, pads, pedal travel and
-//! a boiling warning). Laid out in pixels on the centre screen (laps top
-//! left, the race top right, the standings under the laps, car and inputs
-//! bottom right, the brakes over them; `Layout`),
+//! a boiling warning); a road car's driver aids (APE-264: ABS, traction
+//! control and ESC lamps, over the brakes). Laid out in pixels on the
+//! centre screen (laps top left, the race top right, the standings under
+//! the laps, car and inputs bottom right, the brakes and the aids over
+//! them; `Layout`),
 //! scaled with its height (designed at 1080 px). Drawn like the front end
 //! (`menu::draw`): the vector font (`apex_render::font`), dark glass panels
 //! with soft corners, the menus' greys and accent.
@@ -15,6 +17,8 @@ use crate::race::{Gap, Phase, RaceView, RESULT_ROWS, TOWER_ROWS, WARNINGS};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
+use apex_vehicle::DriverAids;
+
 /// What the HUD shows, filled by the physics thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HudData {
@@ -48,6 +52,32 @@ pub struct HudData {
     pub fuel_l: Option<f64>,
     /// The brakes (APE-238); None for constant-friction brakes.
     pub brakes: Option<BrakeHud>,
+    /// The driver aids (APE-264); None for a car without them.
+    pub aids: Option<AidsHud>,
+}
+
+/// A road car's driver aids as the HUD shows them (APE-264): a lamp for
+/// each the car has, grey while it waits, amber while it acts (as a dash's
+/// ESC lamp flashes), and marked OFF when the driver has switched it off.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AidsHud {
+    pub fitted: DriverAids,
+    pub on: DriverAids,
+    /// What acts this step: ABS on any wheel, traction control, ESC.
+    pub acting: DriverAids,
+}
+
+impl AidsHud {
+    /// Each lamp the car has, left to right: its name, whether it is on and
+    /// whether it acts.
+    pub fn lamps(&self) -> Vec<(&'static str, bool, bool)> {
+        let (f, on, a) = (self.fitted, self.on, self.acting);
+        [("ABS", f.abs, on.abs, a.abs), ("TC", f.tc, on.tc, a.tc), ("ESC", f.esc, on.esc, a.esc)]
+            .into_iter()
+            .filter(|l| l.1)
+            .map(|(name, _, on, acting)| (name, on, on && acting))
+            .collect()
+    }
 }
 
 /// The brakes as the HUD shows them (APE-238), front then rear: what a
@@ -262,6 +292,10 @@ pub struct Layout {
     /// travel bar.
     pub brakes: Rect,
     pub pedal_travel: Rect,
+    /// The aids' lamps (APE-264): over the brakes' panel, or over the car
+    /// panel for a car without one.
+    pub aids: Rect,
+    pub aids_alone: Rect,
 }
 
 /// The results screen: its title and its rows, and its width
@@ -284,6 +318,7 @@ impl Layout {
         let [cw, ch] = [520.0 * k, 200.0 * k];
         let car = [x0 + width - cw - 30.0 * k, height - ch - 30.0 * k, cw, ch];
         let brakes = [car[0], car[1] - (BRAKES_HEIGHT + 16.0) * k, cw, BRAKES_HEIGHT * k];
+        let above = |r: Rect| [r[0], r[1] - (AIDS_HEIGHT + 16.0) * k, r[2], AIDS_HEIGHT * k];
         let o = [car[0], car[1]];
         let bar = |x: f32, w: f32| at(o, [x, 62.0, w, 104.0]);
         Self {
@@ -300,6 +335,8 @@ impl Layout {
             alongside: [-1.0, 1.0].map(|side: f32| [x0 + 0.5 * width + side * 330.0 * k - 6.0 * k, 0.5 * height - 90.0 * k, 12.0 * k, 180.0 * k]),
             banner: [x0 + 0.5 * width - 320.0 * k, 30.0 * k, 640.0 * k, 44.0 * k],
             pedal_travel: [brakes[0] + 20.0 * k, brakes[1] + 94.0 * k, brakes[2] - 40.0 * k, 6.0 * k],
+            aids: above(brakes),
+            aids_alone: above(car),
             brakes,
             results: {
                 let h = (RESULTS_HEAD + RESULT_ROWS as f32 * RESULTS_ROW + 16.0) * k;
@@ -316,6 +353,9 @@ const BRAKES_HEIGHT: f32 = 114.0;
 const BRAKE_BLOCK: f32 = 255.0;
 const BRAKE_CALIPER: f32 = 172.0;
 const BRAKE_PAD: f32 = 245.0;
+
+/// The aids' panel's height [reference px] (as wide as the car panel).
+const AIDS_HEIGHT: f32 = 40.0;
 
 /// Capital heights of the gear and the speed [reference px].
 const GEAR_SIZE: f32 = 84.0;
@@ -377,6 +417,9 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
 
     if let Some(b) = &d.brakes {
         brake_panel(o, b, &l);
+    }
+    if let Some(a) = &d.aids {
+        aids_panel(o, a, if d.brakes.is_some() { l.aids } else { l.aids_alone }, k);
     }
 
     // The car panel, bottom right (clear of the car's own dash and nose).
@@ -519,6 +562,22 @@ fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
         SOFT
     };
     o.round_rect(tx, ty, fill, th, 0.5 * th, color);
+}
+
+/// The aids' lamps (APE-264): AIDS on the left, then each lamp from the
+/// right, grey waiting, amber acting, "OFF" when switched off.
+fn aids_panel(o: &mut Overlay, a: &AidsHud, r: Rect, k: f32) {
+    panel(o, r, k);
+    let [x, y, w, h] = r;
+    let baseline = y + 0.5 * h - 0.5 * 11.5 * k;
+    font::draw_text(o, x + 20.0 * k, baseline, label(k), "AIDS", SOFT);
+    let mut right = x + w - 20.0 * k;
+    for (name, on, acting) in a.lamps().into_iter().rev() {
+        let text = if on { name.to_string() } else { format!("{name} OFF") };
+        let color = if acting { AMBER } else { SOFT };
+        font::draw_text_right(o, right, baseline, label(k), &text, color);
+        right -= font::text_width(&text, label(k)) + 26.0 * k;
+    }
 }
 
 /// Lap, its time, the last and best laps, then the sectors: this lap's so
@@ -756,6 +815,7 @@ mod tests {
             },
             fuel_l: Some(18.4),
             brakes: Some(BrakeHud { caliper_c: [182.0, 121.0], boiling_c: Some(312.0), vapour_cm3: [0.0; 2], pedal_travel: 0.31, pad_mm: Some([11.6, 11.8]), pad_new_mm: [12.0; 2] }),
+            aids: Some(AidsHud { fitted: DriverAids::default(), on: DriverAids { abs: true, tc: false, esc: true }, acting: DriverAids { abs: true, tc: false, esc: false } }),
             ..Default::default()
         }
     }
@@ -829,6 +889,7 @@ mod tests {
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
             assert!(disjoint(l.lap, l.car) && disjoint(l.brakes, l.car) && disjoint(l.brakes, l.lap));
+            assert!(disjoint(l.aids, l.brakes) && disjoint(l.aids, l.lap) && disjoint(l.aids_alone, l.car) && disjoint(l.aids_alone, l.lap));
             assert!(l.brakes[0] >= x0, "the brakes' panel on its screen");
             assert!(o.primitives() < 1000, "{} primitives", o.primitives());
             for q in o.quads() {
@@ -836,7 +897,7 @@ mod tests {
                     assert!(c[0] >= x0 - 1.5 && c[0] <= x0 + w + 1.5 && c[1] >= -1.5 && c[1] <= h + 1.5, "{q:?} outside {x0} {w} {h}");
                 }
                 let p = centre(q);
-                assert!(within(p, l.lap) || within(p, l.car) || within(p, l.brakes), "{p:?} in no panel");
+                assert!(within(p, l.lap) || within(p, l.car) || within(p, l.brakes) || within(p, l.aids), "{p:?} in no panel");
             }
             for r in o.rects() {
                 assert!(within([r.x, r.y], l.lap) && within([r.x + r.w, r.y + r.h], l.lap), "{r:?}");
@@ -879,7 +940,7 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1], l.banner, l.brakes];
+            let parts = [l.lap, l.car, l.race, l.tower, l.alongside[0], l.alongside[1], l.banner, l.brakes, l.aids];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -905,7 +966,7 @@ mod tests {
             let mut o = Overlay::new();
             build(&mut o, &d, x0, w, h);
             let l = Layout::new(x0, w, h);
-            let parts = [l.lap, l.car, l.race, l.tower, l.results, l.banner, l.brakes];
+            let parts = [l.lap, l.car, l.race, l.tower, l.results, l.banner, l.brakes, l.aids];
             for (i, a) in parts.iter().enumerate() {
                 assert!(a[0] >= x0 && a[0] + a[2] <= x0 + w && a[1] >= 0.0 && a[1] + a[3] <= h, "{i} {a:?} off the screen {w}x{h}");
                 for b in &parts[i + 1..] {
@@ -994,6 +1055,29 @@ mod tests {
         // The pedal labels under the bars, clear of the panel's edge.
         assert!(l.bars[0][1] + l.bars[0][3] + 6.0 < l.car[1] + 176.0 * k);
         assert!(l.car[1] + (176.0 + 11.5) * k < l.car[1] + l.car[3] - 6.0);
+    }
+
+    /// The aids' lamps (APE-264): one per aid the car has, amber while it
+    /// acts, over the brakes (or over the car panel without them); a car
+    /// without aids has no panel; every lamp switched off fits.
+    #[test]
+    fn aid_lamps_light_while_acting() {
+        let l = Layout::new(0.0, 1920.0, 1080.0);
+        let d = sample();
+        let a = d.aids.unwrap();
+        assert_eq!(a.lamps(), vec![("ABS", true, true), ("TC", false, false), ("ESC", true, false)]);
+        let amber = |d: &HudData, r: Rect| quads_in(&drawn(d).0, AMBER, r).len();
+        let idle = HudData { aids: Some(AidsHud { acting: DriverAids::OFF, ..a }), ..d };
+        assert!(amber(&d, l.aids) > 0 && amber(&idle, l.aids) == 0);
+        let alone = HudData { brakes: None, ..d };
+        assert!(amber(&alone, l.aids_alone) > 0 && amber(&alone, l.aids) == 0);
+        let none = HudData { aids: None, ..d };
+        assert_eq!(drawn(&none).0.quads().iter().filter(|q| within(centre(q), l.aids)).count(), 0);
+        let only_esc = AidsHud { fitted: DriverAids { abs: false, tc: false, esc: true }, ..a };
+        assert_eq!(only_esc.lamps(), vec![("ESC", true, false)]);
+        let k = l.k;
+        let all_off = font::text_width("AIDS", label(k)) + ["ABS OFF", "TC OFF", "ESC OFF"].iter().map(|t| font::text_width(t, label(k)) + 26.0 * k).sum::<f32>() + 40.0 * k;
+        assert!(all_off < l.aids[2], "{all_off} {}", l.aids[2]);
     }
 
     #[test]
@@ -1191,8 +1275,8 @@ mod tests {
         assert_eq!(BrakeHud { pad_mm: Some([2.9, 11.8]), ..ok }.warning(), Some(("PADS LOW", AMBER)));
         assert_eq!(BrakeHud { pad_mm: Some([0.4, 11.8]), ..ok }.warning(), Some(("PADS WORN THROUGH", RED)));
         assert_eq!(BrakeHud { boiling_c: None, caliper_c: [600.0; 2], pad_mm: None, ..ok }.warning(), None, "no fluid, no wear: nothing to warn of");
-        // No brakes modelled: no panel.
-        let (o, l) = drawn(&HudData { brakes: None, ..sample() });
+        // No brakes modelled: no panel (nor aids, which would stand there).
+        let (o, l) = drawn(&HudData { brakes: None, aids: None, ..sample() });
         assert!(o.quads().iter().all(|q| !within(centre(q), l.brakes)));
     }
 
