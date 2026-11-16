@@ -39,7 +39,7 @@
 //! common and differential modes. The differential mode obeys
 //! `Jd wd' = F - D`, `F` the limited-slip clutches' torque on it (`2x` the
 //! transfer from right to left; 0 open); massless side gears make it
-//! algebraic, `D = F`. Over a step (implicit, like the common mode) its
+//! algebraic, `D = F`. Over a step (implicit, backward Euler) its
 //! end-of-step twist rate is linear in the common mode's for a given state
 //! of the clutches: free (open, or slipping with `F` at the capacity) or
 //! holding the side gears to the carrier (`wd = 0`, whatever `F` that
@@ -82,9 +82,18 @@
 //! # Solving a step
 //!
 //! The clutch is a Coulomb friction coupling and the springs are integrated
-//! implicitly (backward Euler on the twists), so the whole driveline is
-//! solved in closed form each step, stable at any step size and without
-//! chatter:
+//! implicitly, so the whole driveline is solved in closed form each step,
+//! stable at any step size and without chatter. The common mode (the shunt)
+//! is taken at the step's midpoint: the step's torque is the shafts' at
+//! the mean of the start and end twist rates `r_bar = (r0 + r) / 2` and at
+//! the twist half a step on, `K (theta + dt r_bar / 2) + C r_bar`, and the
+//! twist advances on `r_bar` (trapezoidal). The spring then keeps its
+//! energy and only `C` damps the shunt, at any step size (APE-262: backward
+//! Euler, the end-of-step twist and rate, damped it by `C + K dt`, 75 %
+//! more than the AV-21's own `C` at 1 kHz and 200 % at 360 Hz). The
+//! differential mode stays on backward Euler: with spider gears it rings
+//! far above what a step resolves, which only that damps. Either way the
+//! step's torques stay linear in the end-of-step rates:
 //!
 //! 1. In gear the input shaft turns with the gear node (`G wg`), so its
 //!    inertia joins the gear node's as `Ig + G^2 Ii`. With the clutch torque
@@ -1534,6 +1543,10 @@ struct AxleState {
     /// [rad/s, at the carrier]: the gear node, or with all-wheel drive the
     /// centre differential's output; for the common-mode twist.
     input_omega: f64,
+    /// Common-mode twist rate at the start of the last step and at its end
+    /// [rad/s]: the twist advances on the step's mean rate.
+    start_rate: f64,
+    rate: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1672,19 +1685,33 @@ enum DiffClutch {
 }
 
 /// One driven axle's differential mode over a step, from its state at the
-/// start: the end-of-step shaft torque difference `D` and the common-mode
-/// shaft torque `T` in terms of the common-mode twist rate (see the module
-/// docs: `K`, `dK`, ...).
+/// start: the step's shaft torque difference `D` and common-mode shaft
+/// torque `T` in terms of the common-mode twist rate at the end of the
+/// step, `r` (see the module docs: `K`, `dK`, ...). The common mode is
+/// taken at the step's midpoint (`r_bar = (r0 + r) / 2`, `theta_bar =
+/// theta + dt r_bar / 2`), the differential mode at its end
+/// (`theta_d + dt r_d`, `r_d`):
+///
+/// ```text
+///   T = K theta_bar + C r_bar + dK (theta_d + dt r_d) + dC r_d
+///   D = dK theta_bar + dC r_bar + K (theta_d + dt r_d) + C r_d
+/// ```
 #[derive(Debug, Clone, Copy)]
 struct DiffStep {
-    /// `K theta`, `dK theta_d`: the static parts of `T`.
+    /// `K theta + KK r0`, `dK theta_d`: the static parts of `T`.
     k_theta: f64,
     dk_theta_d: f64,
-    /// `P = dK theta + K theta_d`: the static part of `D`.
+    /// `P = dK theta + K theta_d + Qd r0`: the static part of `D`.
     p: f64,
-    /// `K dt + C` and `Q = dK dt + dC`.
+    /// `T`'s coefficients of `r` and `r_d`: `KK = (K dt / 2 + C) / 2`,
+    /// `Qt = dK dt + dC`; `D`'s: `Qd = (dK dt / 2 + dC) / 2`, `Kd = K dt +
+    /// C`.
     kk: f64,
-    q: f64,
+    qt: f64,
+    qd: f64,
+    kd: f64,
+    /// The common-mode twist rate at the start of the step.
+    rate0: f64,
     /// Unequal shafts: the modes are coupled.
     coupled: bool,
     spider_inertia: f64,
@@ -1697,19 +1724,33 @@ struct DiffStep {
 }
 
 impl DiffStep {
-    fn new(ax: &AxleDrive, state: &AxleState, wheel_omegas: [f64; 2], loads: [f64; 2], wheel_inertia: f64, dt: f64) -> Self {
+    /// `rate0`: the common-mode twist rate at the start of the step.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ax: &AxleDrive,
+        state: &AxleState,
+        rate0: f64,
+        wheel_omegas: [f64; 2],
+        loads: [f64; 2],
+        wheel_inertia: f64,
+        dt: f64,
+    ) -> Self {
         let [kl, kr] = ax.stiffness;
         let [cl, cr] = ax.damping;
         let (k, dk) = (kl + kr, kl - kr);
         let (c, dc) = (cl + cr, cl - cr);
-        let q = dk * dt + dc;
+        let kk = 0.5 * (0.5 * k * dt + c);
+        let qd = 0.5 * (0.5 * dk * dt + dc);
         Self {
-            k_theta: k * state.twist,
+            k_theta: k * state.twist + kk * rate0,
             dk_theta_d: dk * state.twist_diff,
-            p: dk * state.twist + k * state.twist_diff,
-            kk: k * dt + c,
-            q,
-            coupled: dk != 0.0 || q != 0.0,
+            p: dk * state.twist + k * state.twist_diff + qd * rate0,
+            kk,
+            qt: dk * dt + dc,
+            qd,
+            kd: k * dt + c,
+            rate0,
+            coupled: dk != 0.0 || dc != 0.0,
             spider_inertia: ax.spider_inertia,
             spider_omega: state.spider_omega,
             wheel_inertia,
@@ -1719,35 +1760,36 @@ impl DiffStep {
         }
     }
 
-    /// End-of-step `D = d0 + d1 rate`, `rate` the common-mode twist rate.
+    /// The step's `D = d0 + d1 rate`, `rate` the common-mode twist rate at
+    /// the end of the step.
     fn diff_torque(&self, clutch: DiffClutch) -> (f64, f64) {
         let dt = self.dt;
         let (jd, iw) = (self.spider_inertia, self.wheel_inertia);
         // The wheels' part: their speed difference at the end of the step
         // with D on them, and the side gears turning with the carrier.
         let r = dt * self.half_load / iw - self.half_speed;
-        let den = 1.0 + self.kk * dt / (2.0 * iw);
+        let den = 1.0 + self.kd * dt / (2.0 * iw);
         match clutch {
             DiffClutch::Free(f) if jd == 0.0 => (f, 0.0),
             DiffClutch::Free(f) => {
                 // Spider gears: Jd (wd' - wd) = dt (F - D).
                 let r = r + self.spider_omega + dt * f / jd;
-                let den = den + self.kk * dt / jd;
-                ((self.p + self.kk * r) / den, self.q / den)
+                let den = den + self.kd * dt / jd;
+                ((self.p + self.kd * r) / den, self.qd / den)
             }
-            DiffClutch::Held => ((self.p + self.kk * r) / den, self.q / den),
+            DiffClutch::Held => ((self.p + self.kd * r) / den, self.qd / den),
         }
     }
 
-    /// End-of-step common-mode shaft torque `T = s0 + kke rate`.
+    /// The step's common-mode shaft torque `T = s0 + kke rate`.
     fn shaft_torque(&self, clutch: DiffClutch) -> (f64, f64) {
         if !self.coupled {
             return (self.k_theta, self.kk);
         }
-        // T = K theta + dK theta_d + KK rate + Q theta_d', with
-        // theta_d' = (D - P - Q rate) / KK.
+        // T = K theta + KK r0 + dK theta_d + KK rate + Qt theta_d', with
+        // theta_d' = (D - P - Qd rate) / Kd.
         let (d0, d1) = self.diff_torque(clutch);
-        (self.k_theta + self.dk_theta_d + self.q * (d0 - self.p) / self.kk, self.kk + self.q * (d1 - self.q) / self.kk)
+        (self.k_theta + self.dk_theta_d + self.qt * (d0 - self.p) / self.kd, self.kk + self.qt * (d1 - self.qd) / self.kd)
     }
 
     /// The differential mode at the end of the step for common-mode twist
@@ -1757,7 +1799,7 @@ impl DiffStep {
         let (d0, d1) = self.diff_torque(clutch);
         let d = d0 + d1 * rate;
         // theta_d' and the wheels' speed difference at the end of the step.
-        let twist_rate = (d - self.p - self.q * rate) / self.kk;
+        let twist_rate = (d - self.p - self.qd * rate) / self.kd;
         let half_speed = self.half_speed + self.dt * (0.5 * d - self.half_load) / self.wheel_inertia;
         match clutch {
             // Held: the side gears stop about the carrier; what that takes.
@@ -2334,7 +2376,12 @@ impl Drivetrain {
         let diffs: [DiffStep; 2] = std::array::from_fn(|x| {
             let (l, r) = (2 * x, 2 * x + 1);
             let pair = |v: [f64; 4]| [v[l], v[r]];
-            DiffStep::new(&p.axle(x), &self.axles[x], pair(wheel_omegas), pair(load_torques), wheel_inertias[l], dt)
+            // The twist rate now: from the gear node to the wheels; through
+            // a centre differential (massless, no speed of its own between
+            // steps) the rate the last step ended on.
+            let rate0 =
+                if d.layout == DriveLayout::All { self.axles[x].rate } else { wg - 0.5 * (wheel_omegas[l] + wheel_omegas[r]) };
+            DiffStep::new(&p.axle(x), &self.axles[x], rate0, pair(wheel_omegas), pair(load_torques), wheel_inertias[l], dt)
         });
         let lsds = [0, 1].map(|x| p.axle(x).lsd.filter(|_| d.layout.drives(x)));
 
@@ -2554,6 +2601,7 @@ impl Drivetrain {
             let (diff, f, spider) = diffs[x].solve(clutches[x], rate(x, clutches[x], shaft));
             let state = &mut self.axles[x];
             state.input_omega = if d.layout == DriveLayout::All { axle_omegas[x] } else { self.gear_node_omega };
+            state.start_rate = diffs[x].rate0;
             state.lsd_torque = 0.5 * f;
             state.lsd_locked = clutches[x] == DiffClutch::Held;
             state.spider_omega = spider;
@@ -2660,7 +2708,14 @@ impl Drivetrain {
             let a = &mut self.axles[x];
             let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
             let rate = a.input_omega - wm;
-            a.twist += rate * dt;
+            // On the step's mean rate (APE-262: on its end rate, backward
+            // Euler, the spring added K dt of damping, 75 % on top of the
+            // AV-21's own at 1 kHz).
+            let mean_rate = 0.5 * (a.start_rate + rate);
+            a.rate = rate;
+            let twist_before = a.twist;
+            a.twist += mean_rate * dt;
+            let mid_twist = 0.5 * (twist_before + a.twist);
             // Differential mode: side gears held to the carrier by the LSD;
             // spinning up or down on what acts on them (with inertia); or,
             // massless, the shafts' torques differing by exactly the
@@ -2682,8 +2737,9 @@ impl Drivetrain {
             } else if dk == 0.0 && dc == 0.0 {
                 (f * dt + c * a.twist_diff) / (k * dt + c)
             } else {
-                // dK theta + dC theta' + K theta_d + C theta_d' = F.
-                (f * dt - (dk * a.twist + dc * rate) * dt + c * a.twist_diff) / (k * dt + c)
+                // dK theta_bar + dC r_bar + K theta_d + C theta_d' = F, the
+                // common mode at the step's midpoint.
+                (f * dt - (dk * mid_twist + dc * mean_rate) * dt + c * a.twist_diff) / (k * dt + c)
             };
             if a.lsd_locked {
                 a.spider_omega = 0.0;
@@ -2838,11 +2894,39 @@ mod tests {
         assert!((4.0..8.0).contains(&f1), "first gear shunt {f1:.2} Hz");
     }
 
+    /// Damping ratio of a ringing trace from the log decrement of its
+    /// first four peaks about where it settles (its last 0.3 s).
+    fn damping_ratio(trace: &[f64], h: f64) -> f64 {
+        let tail = (0.3 / h) as usize;
+        let settled = trace[trace.len() - tail..].iter().sum::<f64>() / tail as f64;
+        let x: Vec<f64> = trace.iter().map(|s| s - settled).collect();
+        let peaks: Vec<f64> =
+            (1..x.len() - 1).filter(|&i| x[i] > x[i - 1] && x[i] >= x[i + 1] && x[i] > 0.0).map(|i| x[i]).take(4).collect();
+        let n = peaks.len() - 1;
+        let delta = (peaks[0] / peaks[n]).ln() / n as f64;
+        delta / (4.0 * PI * PI + delta * delta).sqrt()
+    }
+
+    /// The shunt rings at the same frequency and dies as fast at 1 kHz and
+    /// 360 Hz, damped by the shafts' own damping and no more (APE-262: the
+    /// backward-Euler spring added `K dt`, first gear at 0.029 / 0.060 at
+    /// 1 kHz / 360 Hz against 0.029 from `C`; now 0.011 at both, the
+    /// engine's torque rising with speed taking some back).
     #[test]
     fn shunt_is_step_size_independent() {
-        let (fast, ..) = shunt(1, 1e-3);
-        let (slow, ..) = shunt(1, 1.0 / 360.0);
-        assert!((fast / slow - 1.0).abs() < 0.03, "{fast:.2} vs {slow:.2} Hz");
+        let p = smooth();
+        for gear in [1, 4] {
+            let (fast, _, fast_trace) = shunt(gear, 1e-3);
+            let (slow, _, slow_trace) = shunt(gear, 1.0 / 360.0);
+            assert!((fast / slow - 1.0).abs() < 0.03, "gear {gear}: {fast:.2} vs {slow:.2} Hz");
+            let (zf, zs) = (damping_ratio(&fast_trace, 1e-3), damping_ratio(&slow_trace, 1.0 / 360.0));
+            let g = p.overall_ratio(gear);
+            let d = &p.driveline;
+            let inertia = (p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia;
+            let own = d.damping.total() / (2.0 * (d.stiffness.total() * inertia).sqrt());
+            assert!((zs / zf - 1.0).abs() < 0.1, "gear {gear}: damping ratio {zf:.4} at 1 kHz vs {zs:.4} at 360 Hz");
+            assert!(zf > 0.0 && zf.max(zs) < own, "gear {gear}: damping ratio {zf:.4} / {zs:.4} vs the shafts' own {own:.4}");
+        }
     }
 
     #[test]
@@ -2966,8 +3050,10 @@ mod tests {
         // the speed difference as the pedal comes back.
         let out = rig.step(0.0, Some(1.0), [0.0; 2], 1e-3);
         assert!(!out.grinding && out.gear == 2, "{out:?}");
+        // The clutch locks ~0.3 s in, and the shunt that starts rings on
+        // the shafts' own damping (~0.5 s to 1/e; APE-262): 2 s.
         let mut slip_seen: f64 = 0.0;
-        for i in 0..1000 {
+        for i in 0..2000 {
             let pedal = (1.0 - f64::from(i) / 300.0).max(0.0);
             let out = rig.step(0.3, Some(pedal), [0.0; 2], 1e-3);
             slip_seen = slip_seen.max(out.clutch_slip_rpm.abs());
@@ -2976,7 +3062,7 @@ mod tests {
         assert!(slip_seen > 1000.0, "slip seen {slip_seen}");
         assert!(out.clutch_slip_rpm.abs() < 1.0, "locked again: {}", out.clutch_slip_rpm);
         let expected = rig.omegas[0] * rig.dt.params().overall_ratio(2) / RPM_TO_RAD_S;
-        assert!((out.rpm - expected).abs() < 50.0, "{} rpm vs {expected}", out.rpm);
+        assert!((out.rpm - expected).abs() < 50.0, "{} rpm (mean {}) vs {expected}", out.rpm, out.mean_rpm);
     }
 
     #[test]
@@ -3847,12 +3933,18 @@ mod tests {
                 let mut rig = Rig4::new(p.clone(), 1e9);
                 rig.dt.match_speed(w);
                 rig.omegas = [w; 4];
-                for _ in 0..(3.0 / h) as usize {
+                // 6 s: the shunt rings on the shafts' own damping alone
+                // (APE-262), ~0.5 s to 1/e in second.
+                for _ in 0..(6.0 / h) as usize {
                     let out = rig.step(0.6, None, [0.0; 4], h);
                     assert_eq!(out.wheel_torques[x], out.wheel_torques[x + 1]);
                 }
                 let tw = rig.dt.twists();
-                assert!(tw[x] > 0.01 && (tw[x + 1] / tw[x] - 1.75).abs() < 1e-6, "{layout:?} h {h}: {tw:?}");
+                // Exact at rest; the twists still creep as the engine's
+                // torque moves, and the common mode at the step's midpoint
+                // against the differential mode at its end puts that a hair
+                // off (2e-6 at 360 Hz).
+                assert!(tw[x] > 0.01 && (tw[x + 1] / tw[x] - 1.75).abs() < 1e-5, "{layout:?} h {h}: {tw:?}");
             }
         }
         // Equal shafts of the same total ring higher (in parallel).
