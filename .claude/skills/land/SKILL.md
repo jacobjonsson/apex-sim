@@ -91,6 +91,13 @@ set the issue Done.
    one.
 10. **New work found on the way** goes to `/file-issue`. If filing fails
     (issue limit), list it under "Follow-ups" in the closing comment.
+11. **Clean up, always.** Once the merge is committed and the issue is
+    Done, remove the branch's worktree and then the branch:
+    `git worktree remove <path>` (only if `git -C <path> status --short`
+    is empty; otherwise stop and report what is left there), then
+    `git branch -d <branch>`. Use `-d`, never `-D`: it refuses a branch
+    that is not merged, which means something went wrong. Skip a
+    worktree you are running in, and say so.
 
 Hot paths that need `verify --perf`: `crates/vehicle`, `crates/tire`,
 `crates/core`, `crates/track/src`, `crates/render` (also `shaders.hlsl`),
@@ -128,5 +135,5 @@ Paste the flagged rows from `ab.md` with its run id.
 End with a few lines covering: each issue landed (merge SHA, branch
 merged, target branch), verify (pass, perf gate result or "not run: no
 hot path"), the ab run id, the comment and Roadmap line written (which
-document), conflicts resolved, and follow-ups (Rig tests included).
-Nothing pushed.
+document), conflicts resolved, the worktree and branch removed, and
+follow-ups (Rig tests included). Nothing pushed.
