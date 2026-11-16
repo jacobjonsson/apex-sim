@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Project tasks: `cargo xtask verify` checks a change (clippy, tests, robot laps, the preview) and with --perf gates its timings against a baseline."
+description = "Project tasks: `cargo xtask verify` checks a change (clippy, tests, robot laps, the preview) and with --perf gates its timings against a baseline; `cargo xtask ab` compares runs on a base commit and the working tree."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

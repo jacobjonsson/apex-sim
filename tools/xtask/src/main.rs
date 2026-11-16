@@ -33,7 +33,13 @@
 //! table and exits non-zero if any step failed. Never runs `drive`
 //! itself, `drive menu`, `calibrate` or `ffb-spike`: only the modes that
 //! touch no device.
+//!
+//! `cargo xtask ab BASE_REF [RUN ...]` runs the same commands on a base
+//! commit (built once in a shared cache) and on the working tree and
+//! prints before -> after tables, also as Markdown for a closing comment
+//! (ab/mod.rs; `cargo xtask ab --help`).
 
+mod ab;
 mod perf;
 
 use serde_json::{Value, json};
@@ -56,7 +62,11 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseli
   --track ID        lap, preview, bench and perf on this track
   --repeats N       field previews for the perf medians (default 3)
 
-Results: out/verify/summary.json, logs out/verify/<step>.log.";
+Results: out/verify/summary.json, logs out/verify/<step>.log.
+
+       cargo xtask ab BASE_REF [RUN ...] [--repeats N] [--profile P] [-- ARGS]
+  before -> after: the same runs on BASE_REF and the working tree
+  (`cargo xtask ab --help`).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +78,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("ab") => ab::main(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
