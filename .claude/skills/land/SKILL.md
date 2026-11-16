@@ -104,19 +104,24 @@ save a baseline unless the user asks.
 
 ## A/B runs (`cargo xtask ab`)
 
-`cargo xtask ab <BASE_REF> [RUN ...] [--repeats N]` builds BASE_REF and
-the working tree. It runs each RUN on both and writes
-`out/ab/<run-id>/ab.md`. The runs are `lap[:N]`, `preview[:S]`, `bench`,
-`perf`, `scenario[:NAME|all]`, `chassis-rig`, `tire-rig` and
-`ffb-replay parking`. Choose them by the diff:
+`cargo xtask ab <BASE_REF> [RUN ...] [--repeats N] [-- ARGS]` builds
+BASE_REF (cached, shared by all worktrees) and the working tree, runs
+each RUN on both and writes `out/ab/<run-id>/ab.md` (`out/ab/latest`
+names the newest). Use `$BASE` (the target before the merge) as
+BASE_REF. The runs are `lap[:N]`, `preview[:S]`, `bench[:S]`, `perf`,
+`scenario[:NAMES]`, `chassis-rig`, `tire-rig` and `parking` (ffb-replay's
+standstill sweep). Choose them by the diff:
 
 - vehicle, tire: `lap chassis-rig`, plus `tire-rig` for tires
-- steering or FFB: `ffb-replay parking lap`
-- render: `preview bench`
-- robot or field: `lap scenario:all`
+- steering or FFB: `parking lap`
+- render: `preview bench --repeats 3`
+- robot or field: `lap scenario`
 
-Paste the table from `ab.md` with its run id. If `xtask ab` does not
-exist yet, use the branch's own numbers and say so.
+Deterministic numbers (laps, scenarios, rigs) are flagged on any change;
+timing only beyond the perf tolerances, so use `--repeats 3` for timing.
+Preview shots of moving cars differ between any two runs; trust a shot
+change only when it is beyond the base-vs-base change (`--repeats 2`).
+Paste the flagged rows from `ab.md` with its run id.
 
 ## Summary
 
