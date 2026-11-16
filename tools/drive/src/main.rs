@@ -254,6 +254,12 @@
 //!                        after an out-lap)
 //!          --warm-brakes start with the brakes in their pads' window
 //!                        instead (as after an out-lap; APE-222)
+//!          --cold-engine your engine starts off and cold, its oil and
+//!                        coolant at the air's temperature (APE-259; warm
+//!                        and idling by default): the starter (or
+//!                        auto-start, clutch pressed or in neutral)
+//!                        cranks it slower through the thick oil, it
+//!                        fast-idles and pulls less until it warms
 //!          --pads P      your car's brake pads at the start (APE-238):
 //!                        `new` (the default), `carried` (what the last
 //!                        `drive` session with this car ended with, kept
@@ -1634,6 +1640,7 @@ tools/drive/src/main.rs for all of them.";
                 "--track-temp" => road_c = Some(real(flag, value(&mut it, flag, "degC")?, "a temperature in degC", |_| true)?),
                 "--warm-tires" => tires.warm = true,
                 "--warm-brakes" => tires.warm_brakes = true,
+                "--cold-engine" => tires.cold_engine = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
                 "--tire-model" => tires.model = value(&mut it, flag, "mf or brush")?.parse()?,
                 "--wet" => wet = Some(real(flag, value(&mut it, flag, "a wetness 0..1")?, "0 (dry) .. 1 (fully wet)", |w| (0.0..=1.0).contains(&w))?),
@@ -2158,6 +2165,10 @@ tools/drive/src/main.rs for all of them.";
         /// Start the brakes in their pads' window (as after an out-lap)
         /// instead of at ambient (APE-222; `--warm-tires` warmed both before).
         warm_brakes: bool,
+        /// The driver's engine starts off, its oil and coolant at the
+        /// air's temperature (APE-259; `--cold-engine`), instead of warm
+        /// and idling. The robots' engines start warm.
+        cold_engine: bool,
         /// Temperature and pressure change the grip.
         thermal_grip: bool,
         /// Force model (`--tire-model`).
@@ -2166,7 +2177,7 @@ tools/drive/src/main.rs for all of them.";
 
     impl Default for TireStart {
         fn default() -> Self {
-            Self { ambient: Ambient::default(), warm: false, warm_brakes: false, thermal_grip: true, model: TireModel::MagicFormula }
+            Self { ambient: Ambient::default(), warm: false, warm_brakes: false, cold_engine: false, thermal_grip: true, model: TireModel::MagicFormula }
         }
     }
 
@@ -2374,9 +2385,20 @@ tools/drive/src/main.rs for all of them.";
             .racing(self.race, self.number())
         }
 
-        /// The driver's fresh car: [`Self::robot_car`] with the pads it
-        /// starts on and its brake pedal (APE-238).
+        /// The driver's fresh car: [`Self::driver_car`], its engine off and
+        /// at the air's temperature with `--cold-engine` (APE-259).
         fn new_car(&self) -> Car {
+            let mut car = self.driver_car();
+            if self.tires.cold_engine {
+                car.set_engine_temperature(self.tires.ambient.air);
+                car.stop_engine();
+            }
+            car
+        }
+
+        /// [`Self::robot_car`] with the pads the driver starts on and
+        /// their brake pedal (APE-238).
+        fn driver_car(&self) -> Car {
             let mut car = self.robot_car();
             car.set_pad_thickness(self.pads);
             car.set_brake_pedal(self.brake_pedal);
@@ -2408,10 +2430,11 @@ tools/drive/src/main.rs for all of them.";
             car
         }
 
-        /// Back to the grid; the tires and brakes keep their temperatures,
-        /// the pads and the plank their wear.
+        /// Back to the grid, the engine idling; the tires, brakes and engine
+        /// keep their temperatures, the pads and the plank their wear.
         fn reset_car(&self, old: &Car) -> Car {
-            let mut car = self.new_car();
+            let mut car = self.driver_car();
+            car.set_engine_temperature(old.engine_temperature());
             car.set_tire_states(old.tire_temperatures());
             car.set_brake_states(old.brake_temperatures());
             car.set_pad_thickness(old.pad_thickness());
@@ -2446,6 +2469,7 @@ tools/drive/src/main.rs for all of them.";
                 road: self.tires.ambient.road,
                 warm_tires: self.tires.warm,
                 warm_brakes: self.tires.warm_brakes,
+                cold_engine: self.tires.cold_engine,
                 thermal_grip: self.tires.thermal_grip,
                 auto_start: self.auto_start,
                 damage: self.damage,
@@ -2482,7 +2506,7 @@ tools/drive/src/main.rs for all of them.";
             Ok(Self {
                 def,
                 track: track.map(Arc::new),
-                tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, warm_brakes: h.warm_brakes, thermal_grip: h.thermal_grip, model: if h.brush_tires { TireModel::Brush } else { TireModel::MagicFormula } },
+                tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, warm_brakes: h.warm_brakes, cold_engine: h.cold_engine, thermal_grip: h.thermal_grip, model: if h.brush_tires { TireModel::Brush } else { TireModel::MagicFormula } },
                 auto_start: h.auto_start,
                 car_file: h.car.clone(),
                 track_file: h.track.clone(),
@@ -3228,6 +3252,11 @@ tools/drive/src/main.rs for all of them.";
         }
         println!("  fuel: {}", venue.fuel_text());
         println!("  brakes: {}", venue.brakes_text());
+        if venue.tires.cold_engine {
+            println!("  engine: cold, off, at {:.0} degC; per lap the oil and coolant temperature as it ends", a.air - ZERO_CELSIUS);
+        }
+        // When the engine first ran, and its oil reached the thermostat [s].
+        let (mut engine_ran, mut engine_warm) = (None, None);
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
         if car.brake_temperatures().is_some() {
             println!(
@@ -3258,6 +3287,14 @@ tools/drive/src/main.rs for all of them.";
             out = car.step(&controls, dt);
             touch_after(&mut contact, &car, &mut out, dt);
             t += dt;
+            if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
+                engine_ran = Some(t);
+                println!("  engine running after {t:.2} s, {:.0} degC", car.engine_temperature() - ZERO_CELSIUS);
+            }
+            if engine_warm.is_none() && venue.tires.cold_engine && car.engine_temperature() >= venue.def.params.engine.oil.warm {
+                engine_warm = Some(t);
+                println!("  engine warm (thermostat) after {t:.0} s, lap {}", timer.laps.len() + 1);
+            }
             let loc = track.locate(car.position, hint);
             hint = Some(loc.index);
             worst_offset = worst_offset.max(loc.offset.abs());
@@ -3296,6 +3333,9 @@ tools/drive/src/main.rs for all of them.";
                         now / tank.density_kg_per_l
                     );
                     lap_fuel = Some(now);
+                }
+                if venue.tires.cold_engine {
+                    println!("         engine {:.1} degC", car.engine_temperature() - ZERO_CELSIUS);
                 }
                 margin = margin.max(lap_margin);
                 lap_margin = f64::NEG_INFINITY;
@@ -4690,6 +4730,9 @@ tools/drive/src/main.rs for all of them.";
             if h.thermal_grip { "" } else { " (grip not affected)" },
             if h.auto_start { "" } else { ", no auto-start" },
         );
+        if h.cold_engine {
+            println!("  engine started cold, at the air's temperature");
+        }
         if venue.new_car().state_digest() != h.start_digest {
             println!("  WARNING: the car as set up now differs from the recording's (changed car or tire data?): it will not replay exactly");
         }
@@ -6544,6 +6587,18 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(warm.wheel(RL).thermal().surface, air);
             let front = warm.definition().params.brakes.front.clone().unwrap();
             assert_eq!(warm.brake_temperatures().unwrap()[FL], front.warm());
+            // --cold-engine (APE-259): the driver's engine off at the air's
+            // temperature, the robots' warm; a reset keeps its temperature
+            // and idles it.
+            let ambient = Ambient::from_celsius(5.0, 8.0);
+            let v = venue(TireStart { ambient, cold_engine: true, ..TireStart::default() });
+            let cold = v.new_car();
+            let warm_oil = cold.definition().params.engine.oil.warm;
+            assert!(cold.engine_temperature() == ambient.air && cold.drivetrain().stalled());
+            assert_eq!(v.robot_car().engine_temperature(), warm_oil);
+            let reset = v.reset_car(&cold);
+            assert!(reset.engine_temperature() == ambient.air && !reset.drivetrain().stalled());
+            assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
 
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
@@ -6693,7 +6748,7 @@ tools/drive/src/main.rs for all of them.";
                 auto_start: false,
                 // Fuel aboard, burned (APE-189): the replay carries it.
                 fuel: Some(3.0),
-                ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, thermal_grip: false, model: TireModel::MagicFormula })
+                ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, cold_engine: true, thermal_grip: false, model: TireModel::MagicFormula })
             };
             let h = v.replay_header("test");
             assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/apex_park.toml"), Some("apex_park"), Some(digest)));
@@ -7271,6 +7326,8 @@ msaa_samples = 4
             assert!(o.tires.ambient == Ambient::from_celsius(10.0, 15.0) && o.stream_port.is_none() && !o.proving_ground);
             let (_, o) = runs(&["--warm-brakes"]);
             assert!(o.tires.warm_brakes && !o.tires.warm, "--warm-brakes warms the brakes only (APE-222)");
+            let (_, o) = runs(&["--cold-engine"]);
+            assert!(o.tires.cold_engine && !TireStart::default().cold_engine);
             // The brakes across sessions (APE-238).
             let (_, o) = runs(&["--pads", "carried", "--fluid-age", "6"]);
             assert_eq!((o.pads, o.fluid_age), (Some(PadsArg::Carried), Some(6.0)));

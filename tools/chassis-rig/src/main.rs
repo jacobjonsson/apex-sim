@@ -118,7 +118,7 @@ use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
 use apex_vehicle::fuel::TankParams;
 use apex_vehicle::validation;
-use apex_vehicle::{Car, CarDefinition, CarOutput, CarParams, Controls, CornerOutput, DriveLayout, GRAVITY, PerShaft};
+use apex_vehicle::{Car, CarDefinition, CarOutput, CarParams, Controls, CornerOutput, DriveLayout, Drivetrain, GRAVITY, PerShaft};
 
 /// The heat-soak run's step [s].
 const RIG_DT: f64 = 1e-3;
@@ -1923,22 +1923,64 @@ fn cranking(def: &CarDefinition, dt: f64) {
             println!("    {c:+4.0} degC (x{:.2}, oil {:.0} mm^2/s): {}", oil.friction_factor(t), oil.viscosity(t), r.line());
         }
     }
+    engine_heat(def);
+}
+
+/// Warm-up and cool-down (APE-259), on the drivetrain alone in neutral in
+/// 20 degC air: idling from 20 degC to the thermostat, and switched off
+/// warm, the oil and coolant after 1, 2 and 4 hours.
+fn engine_heat(def: &CarDefinition) {
+    let p = def.params.drivetrain();
+    let (air, warm) = (20.0 + ZERO_CELSIUS, p.engine.oil.warm);
+    let mut d = Drivetrain::new(p.clone());
+    d.set_lever(Some(NEUTRAL));
+    d.set_ambient_temperature(air);
+    d.set_oil_temperature(air);
+    let h = 1e-3;
+    let (mut t, mut rpm_cold) = (0.0, None);
+    while d.oil_temperature() < warm && t < 7200.0 {
+        let out = d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+        t += h;
+        if t >= 10.0 && rpm_cold.is_none() {
+            rpm_cold = Some(out.mean_rpm);
+        }
+    }
+    let idle = (0..1000).map(|_| d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h).mean_rpm).sum::<f64>() / 1000.0;
+    println!(
+        "  warm-up idling in neutral from 20 degC air: {:.1} min to the thermostat ({:.0} degC), fast idle {:.0} rpm at first, {idle:.0} warm",
+        t / 60.0,
+        warm - ZERO_CELSIUS,
+        rpm_cold.unwrap_or(f64::NAN)
+    );
+    // Switched off warm: dead and still, cooling in 20 degC air.
+    d.set_auto_start(false);
+    d.stop_engine();
+    let (h, mut t, mut text) = (0.01, 0.0, Vec::new());
+    for hours in [1.0, 2.0, 4.0] {
+        while t < hours * 3600.0 {
+            d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+            t += h;
+        }
+        text.push(format!("{:.0} degC after {hours:.0} h", d.oil_temperature() - ZERO_CELSIUS));
+    }
+    println!("  switched off warm in 20 degC air: {}", text.join(", "));
 }
 
 /// One crank test's results ([`crank_at`]).
 struct Crank {
     /// Cranking speed, no fuel: lowest, highest, mean [rpm].
     speed: (f64, f64, f64),
-    /// With fuel: when it fired and at what speed [s, rpm]; when it idled [s].
+    /// With fuel: when it fired and at what speed [s, rpm]; when it settled
+    /// at its (fast) idle and at what speed [s, rpm].
     fired: Option<(f64, f64)>,
-    idling: Option<f64>,
+    idling: Option<(f64, f64)>,
 }
 
 impl Crank {
     fn line(&self) -> String {
         let (lo, hi, mean) = self.speed;
         let fired = self.fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
-        let idling = self.idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
+        let idling = self.idling.map_or("never idles".to_string(), |(t, rpm)| format!("idles steadily after {t:.2} s at {rpm:.0} rpm"));
         format!("{lo:.0}-{hi:.0} rpm, mean {mean:.0}; with fuel it {fired}, {idling}")
     }
 }
@@ -1946,8 +1988,10 @@ impl Crank {
 /// Crank the engine in neutral with the clutch pressed, the oil and
 /// coolant at `oil` [K] (None: warm): 2 s with the tank dry (the speed
 /// after the first second), then with fuel and the starter held until it
-/// fires (3 s at most), and how long until it idles. None if the car has
-/// no tank to run dry.
+/// fires (3 s at most), and how long until it idles steadily: running
+/// above half its warm idle with the ECU's mean speed staying within 2 %
+/// for 1 s (8 s at most; the proportional governor droops below a cold
+/// fast idle's target). None if the car has no tank to run dry.
 fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
     let mut car = Car::new(def.clone());
     car.set_auto_start(false);
@@ -1974,10 +2018,11 @@ fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
         car.step(&pressed, dt);
     }
     car.set_fuel(Some(5.0)).expect("the tank takes 5 kg");
-    let idle = def.params.engine.idle_rpm;
+    let e = &def.params.engine;
     let (mut t, mut fired, mut idling) = (0.0, None, None);
+    let mut settled: Option<(f64, f64)> = None;
     car.set_starter(true);
-    while t < 6.0 && idling.is_none() {
+    while t < 8.0 && idling.is_none() {
         let d = car.step(&pressed, dt).drivetrain;
         t += dt;
         if fired.is_none() && !d.stalled {
@@ -1987,8 +2032,13 @@ fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
         if fired.is_none() && t >= 3.0 {
             break;
         }
-        if fired.is_some() && d.rpm >= 0.96 * idle {
-            idling = Some(t);
+        match settled {
+            Some((since, rpm)) if !d.stalled && (d.mean_rpm / rpm - 1.0).abs() < 0.02 => {
+                if t - since >= 1.0 {
+                    idling = Some((since, d.mean_rpm));
+                }
+            }
+            _ => settled = (fired.is_some() && !d.stalled && d.mean_rpm > 0.5 * e.idle_rpm).then_some((t, d.mean_rpm)),
         }
     }
     Some(Crank { speed: (lo, hi, sum / n), fired, idling })

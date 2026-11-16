@@ -297,7 +297,7 @@ friction = [12.0, 0.006] # N m: 12 + 0.006 * rpm [est]
 [engine.starter]
 torque = 180.0
 free_rpm = 400.0
-fire_rpm = 150.0
+fire_rpm = 100.0 # mean over a compression stroke (APE-259; ~70-120 rpm for petrol, MAHLE RE 1 326)
 
 # Compression while not firing (APE-75) [est]: a Honda K20C-type 1996 cc
 # (86 x 85.9 mm) inline four at the road engine's 9.8:1; no figures for the
