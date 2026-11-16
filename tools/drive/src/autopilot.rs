@@ -1207,15 +1207,17 @@ const PEDAL_LEAD: f64 = 0.15;
 /// [m/s] accelerates instead (off the grid, after a spin).
 const SLOW_IN_BRAKING: f64 = 5.0;
 
-/// Starter when stalled; shifts by rpm.
+/// Starter when stalled; shifts by the ECU's rpm (its mean over a firing
+/// interval: on the crank's own speed the firing pulses would pick the
+/// shift).
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64) {
     let dt = &last.drivetrain;
     // A stalled robot presses the starter (whether or not auto-start is
     // on), unless its tank is dry: it would only crank (APE-220).
     inputs.set_starter(dt.stalled && !last.fuel_tank.dry);
-    if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
+    if dt.gear > 0 && dt.mean_rpm > 6300.0 && throttle > 0.5 {
         inputs.shift_up();
-    } else if dt.gear > 1 && dt.rpm < 3000.0 {
+    } else if dt.gear > 1 && dt.mean_rpm < 3000.0 {
         inputs.shift_down();
     }
 }

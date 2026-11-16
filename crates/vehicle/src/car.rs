@@ -2294,6 +2294,11 @@ mod tests {
         let front_ratio = def.matched_front_ratio();
         let p = &mut def.params;
         p.driveline.layout = layout;
+        // The mean torque only: these check the layouts' drivelines (no
+        // chatter step to step), which the firing pulses would ripple.
+        if let Some(c) = &mut p.engine.compression {
+            c.firing_pulses = false;
+        }
         if layout == DriveLayout::All {
             p.centre_diff = Some(crate::drivetrain::CentreDiffParams {
                 preload: 50.0,
@@ -2493,9 +2498,11 @@ mod tests {
         assert!(car.body_velocity().x < -2.0, "reversing at {} m/s", car.body_velocity().x);
     }
 
-    /// Part throttle in second at 17 m/s, then floored: shaft torque trace.
+    /// Part throttle in second at 17 m/s, then floored: shaft torque trace
+    /// (without the firing pulses).
     fn tip_in(dt: f64) -> Vec<f64> {
-        let mut car = new_car();
+        // The mean torque only: the firing pulses' ripple would hide the shunt.
+        let mut car = car_with(|p| p.engine.compression.as_mut().unwrap().firing_pulses = false);
         car.set_speed(17.0);
         assert_eq!(car.drivetrain().gear(), 2);
         let mut shaft = Vec::new();

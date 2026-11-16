@@ -340,6 +340,7 @@ cylinders = 4
 displacement = 1.599e-3 # m^3
 ratio = 9.0
 loss = 0.3
+firing_pulses = true # about the mean torque, ~60 bar peak at full load (APE-245)
 
 [clutch]
 max_torque = 280.0               # N m, ~2x peak engine torque

@@ -250,12 +250,15 @@
 //! # Firing pulses
 //!
 //! Once it runs, the torque curve gives the mean, and (with
-//! `[engine.compression]` `firing_pulses = true`; off by default) the cylinders'
+//! `[engine.compression]`, unless `firing_pulses = false`) the cylinders'
 //! gas forces swing about it ([`CompressionParams::firing_ripple`]): each
 //! compresses its charge at the intake's pressure (from ~0.25 bar on a
-//! closed throttle to 1 bar wide open; no loss net, the hot engine gets it
-//! back on the way down) and fires at top dead centre, the burnt gas
-//! expanding along a polytrope to bottom dead centre. Its peak pressure is
+//! closed throttle to `intake_pressure` wide open, 1 bar unboosted; no
+//! loss net, the hot engine gets it back on the way down) and burns it from
+//! the spark (`spark_advance`, 15 degrees before top dead centre by
+//! default) over 45 degrees along a Wiebe curve. Each bit burnt raises the
+//! pressure at the volume it burns in and then follows a polytrope with
+//! the piston until the exhaust opens at bottom dead centre. The heat is
 //! whatever makes the cycle's work the indicated torque (the curve plus
 //! friction and pumping), so over a whole cycle the pulses add nothing and
 //! the mean is exactly the curve's. The step applies the pulse averaged
@@ -263,16 +266,27 @@
 //! right in energy at 360 Hz too, where a step sweeps up to half a firing
 //! interval. They shake the engine against the driveline at the firing
 //! frequency (twice a revolution on a four: ~33 Hz at a 1000 rpm idle).
+//! Peak cylinder pressure at full load ([`CompressionParams::firing_pressure`],
+//! chassis-rig): FF1600 ~60 bar ~18 degrees after top dead centre; AV-21
+//! ~150 bar at 2.7 bar boost with its spark retarded (185 at 15 degrees).
+//!
+//! The crank's speed swings with them (FF1600 ±17 rpm at idle; AV-21 ~28
+//! rpm RMS at speed), so what acts on the engine speed reads its mean over
+//! the last firing interval ([`Drivetrain::mean_rpm`], what an ECU counts
+//! from the crank trigger): the limiter, the idle governor and the robot's
+//! shift points. On the crank's own speed the swing picked the robot's
+//! downshifts (APE-245: the AV-21 at Spa spent 16.3 s a lap in third
+//! instead of 10.0, and laps 2 and 3 at Oulton Park drifted 0.24 s apart).
 //!
 //! Known simplifications: the input shaft's inertia in gear is reflected
 //! without the mesh losses; no torque steer from unequal shaft angles (the
 //! shafts are only torsional); the centre differential has no inertia; the
 //! two wheels on an axle have equal inertia; the gas forces assume an
 //! infinitely long connecting rod and valves closed from bottom dead centre
-//! to bottom dead centre; combustion is instantaneous at top dead centre
-//! (no burn duration, no ignition advance), the same in every cylinder and
-//! every cycle; a turbo's boost is in the torque curve, not the intake
-//! pressure.
+//! to bottom dead centre; combustion is the same in every cylinder and
+//! every cycle, with one burn shape and spark advance at all speeds and
+//! loads; the boost follows the torque curve's share of its peak rather
+//! than a turbo model.
 
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -315,6 +329,24 @@ const POLYTROPIC: f64 = 1.3;
 /// dead engine at rest holds no pressure against the gearbox.
 const LEAK_SPEED: f64 = 1.0;
 
+/// Crank angle the combustion takes, start to end of a Wiebe burn [rad]
+/// (45 degrees) [est]: 10-90 % takes ~25 degrees, typical of a fast-burning
+/// four-valve engine at load.
+const BURN_ANGLE: f64 = 45.0 * PI / 180.0;
+
+/// Wiebe burn shape: efficiency parameter `a` (99.3 % burnt at the end)
+/// and form factor `m` [-], the usual spark-ignition values.
+const WIEBE_A: f64 = 5.0;
+const WIEBE_M: f64 = 2.0;
+
+/// Eight-point Gauss-Legendre nodes and weights on [-1, 1] (positive half).
+const GAUSS_8: [(f64, f64); 4] = [
+    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
+];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineParams {
@@ -349,16 +381,45 @@ pub struct CompressionParams {
     /// cold walls, blow-by past the rings) [-]: the work a compression
     /// costs net, `loss` times what it took.
     pub loss: f64,
-    /// Firing pulses while the engine runs (default off): each cylinder's
+    /// Firing pulses while the engine runs (default on, APE-245): each cylinder's
     /// combustion pressure on its expansion stroke, and its compression at
     /// the intake's pressure, about the torque curve's mean (see the module
     /// docs). Off: a running engine gives its mean torque only.
-    #[serde(default)]
+    #[serde(default = "pulses_on")]
     pub firing_pulses: bool,
+    /// Intake manifold pressure at full throttle and the torque curve's
+    /// peak [bar absolute] (default 1: unboosted). A turbo's boost: the
+    /// intake follows the curve's torque share from 1 bar up to it, so it
+    /// is lower off boost (the curve's turbo lag is in the curve).
+    #[serde(default = "unboosted")]
+    pub intake_pressure: f64,
+    /// Spark advance at full load [deg before top dead centre] (default
+    /// 15: about the best timing, half the charge burnt ~8 degrees after
+    /// top dead centre). A boosted engine knock-limited at full load runs
+    /// it later. It moves the combustion's pressure, not the torque (the
+    /// torque curve has it).
+    #[serde(default = "best_timing")]
+    pub spark_advance: f64,
 }
 
+fn pulses_on() -> bool {
+    true
+}
+
+fn unboosted() -> f64 {
+    1.0
+}
+
+fn best_timing() -> f64 {
+    15.0
+}
 
 impl CompressionParams {
+    /// Combustion's start, at the spark, past firing top dead centre [rad].
+    fn burn_start(&self) -> f64 {
+        -self.spark_advance.to_radians()
+    }
+
     /// One cylinder: swept and clearance volume [m^3].
     fn volumes(&self) -> (f64, f64) {
         let swept = self.displacement / f64::from(self.cylinders);
@@ -396,16 +457,72 @@ impl CompressionParams {
         }
     }
 
-    /// Work one cylinder's combustion pressure does on the crank from its
-    /// firing top dead centre to `phi` past it (`phi` in [-2 pi, 2 pi)),
-    /// per pascal of peak pressure [J/Pa]: the burnt gas expands along a
-    /// polytrope from the clearance volume, `p = p_peak (clearance / v)^n`,
-    /// until the exhaust opens at bottom dead centre.
-    fn expansion_work(&self, phi: f64) -> f64 {
+    /// One cylinder's volume `phi` past its top dead centre [m^3].
+    fn volume(&self, phi: f64) -> f64 {
         let (swept, clearance) = self.volumes();
-        let phi = phi.clamp(0.0, PI);
-        let v = clearance + 0.5 * swept * (1.0 - phi.cos());
-        clearance.powf(POLYTROPIC) * (v.powf(1.0 - POLYTROPIC) - clearance.powf(1.0 - POLYTROPIC)) / (1.0 - POLYTROPIC)
+        clearance + 0.5 * swept * (1.0 - phi.cos())
+    }
+
+    /// Share of the charge burnt by `phi` past firing top dead centre
+    /// [-]: a Wiebe function from the spark ([`Self::spark_advance`]) over
+    /// [`BURN_ANGLE`],
+    /// normalised to burn it all.
+    fn burnt(&self, phi: f64) -> f64 {
+        let s = ((phi - self.burn_start()) / BURN_ANGLE).clamp(0.0, 1.0);
+        (1.0 - (-WIEBE_A * s.powf(WIEBE_M + 1.0)).exp()) / (1.0 - (-WIEBE_A).exp())
+    }
+
+    /// The burn rate `d burnt / d phi` [1/rad].
+    fn burn_rate(&self, phi: f64) -> f64 {
+        let s = (phi - self.burn_start()) / BURN_ANGLE;
+        if !(0.0..=1.0).contains(&s) {
+            return 0.0;
+        }
+        WIEBE_A * (WIEBE_M + 1.0) * s.powf(WIEBE_M) * (-WIEBE_A * s.powf(WIEBE_M + 1.0)).exp() / BURN_ANGLE / (1.0 - (-WIEBE_A).exp())
+    }
+
+    /// `∫ burn_rate(theta) v(theta)^(n - 1) d theta` from the burn's start
+    /// to `phi` (no further than its end) [m^(3 (n - 1))]: each bit of
+    /// charge burnt at volume `v` raises the pressure by `(n - 1) dQ / v`,
+    /// which then follows the polytrope `p v^n` as the piston moves, so the
+    /// combustion's pressure at `phi` is `Q K(phi) / v(phi)^n` per unit of
+    /// heat `Q` (the `n - 1` folded into it). Two eight-point Gauss panels.
+    fn burn_integral(&self, phi: f64) -> f64 {
+        let start = self.burn_start();
+        let end = phi.min(start + BURN_ANGLE);
+        if end <= start {
+            return 0.0;
+        }
+        let half = 0.5 * (end - start);
+        let f = |theta: f64| self.burn_rate(theta) * self.volume(theta).powf(POLYTROPIC - 1.0);
+        [start, start + half]
+            .iter()
+            .map(|&from| {
+                let (mid, r) = (from + 0.5 * half, 0.5 * half);
+                GAUSS_8.iter().map(|&(x, w)| w * (f(mid - r * x) + f(mid + r * x))).sum::<f64>() * r
+            })
+            .sum()
+    }
+
+    /// Work one cylinder's combustion does on the crank from the spark to
+    /// `phi` past firing top dead centre (`phi` in [-2 pi, 2 pi)), per unit
+    /// of heat (see [`Self::burn_integral`]) [J per unit]: the charge burns
+    /// over [`BURN_ANGLE`], each bit of it then expanding along the
+    /// polytrope until the exhaust opens at bottom dead centre. A bit burnt
+    /// at `v0` does `(1 - (v0 / v)^(n - 1)) / (n - 1)` by volume `v`, so the
+    /// sum is `(burnt - K v^(1 - n)) / (n - 1)`.
+    fn burn_work(&self, phi: f64) -> f64 {
+        if phi <= self.burn_start() {
+            return 0.0;
+        }
+        let phi = phi.min(PI);
+        (self.burnt(phi) - self.burn_integral(phi) * self.volume(phi).powf(1.0 - POLYTROPIC)) / (POLYTROPIC - 1.0)
+    }
+
+    /// Heat scale (see [`Self::burn_integral`]) that makes each cylinder's
+    /// combustion give its share of `indicated` [N m] over a cycle.
+    fn heat_for(&self, indicated: f64) -> f64 {
+        indicated * CYCLE / f64::from(self.cylinders) / self.burn_work(PI)
     }
 
     /// The sum over the cylinders of `cylinder` (work from a cylinder's
@@ -428,29 +545,53 @@ impl CompressionParams {
     /// A running engine's gas torque about its mean, averaged over the
     /// crank turning from `angle` by `sweep` [rad] [N m]: the cylinders
     /// compress their charge at `intake` [Pa] (no loss net: the hot engine
-    /// gets it back) and fire, the combustion's peak pressure scaled so
-    /// that over a cycle it gives `indicated` [N m] on the crank (the
-    /// torque curve's, friction and pumping added back). Zero over a whole
-    /// cycle.
+    /// gets it back) and fire, the combustion's heat scaled so that over a
+    /// cycle it gives `indicated` [N m] on the crank (the torque curve's,
+    /// friction and pumping added back). Zero over a whole cycle.
     pub fn firing_ripple(&self, angle: f64, sweep: f64, indicated: f64, intake: f64) -> f64 {
         if sweep.abs() < 1e-9 {
             return 0.0;
         }
-        let full = self.expansion_work(PI);
-        // Peak pressure [Pa] whose expansion gives each cylinder its share
-        // of the cycle's indicated work.
-        let peak = indicated * CYCLE / f64::from(self.cylinders) / full;
+        let full = self.burn_work(PI);
+        let heat = self.heat_for(indicated);
         let work = |a: f64| {
             let motoring = self.unwrapped(a, 0.0, |phi| self.cylinder_work_losing(phi, 0.0)) * intake / ATMOSPHERE;
-            motoring + peak * self.unwrapped(a, full, |phi| self.expansion_work(phi))
+            motoring + heat * self.unwrapped(a, full, |phi| self.burn_work(phi))
         };
         (work(angle + sweep) - work(angle)) / sweep - indicated
     }
 
-    /// Peak combustion pressure for `indicated` torque [Pa above the
-    /// compression's] (see [`Self::firing_ripple`]).
-    pub fn firing_pressure(&self, indicated: f64) -> f64 {
-        indicated * CYCLE / f64::from(self.cylinders) / self.expansion_work(PI)
+    /// A running cylinder's pressure `phi` past its firing top dead centre
+    /// (`phi` in [-pi, pi], compression and expansion strokes) for
+    /// `indicated` torque [N m] and `intake` [Pa] [Pa absolute]: the
+    /// charge compressed from `intake` along the polytrope, and the
+    /// combustion's rise on top (see [`Self::firing_ripple`]).
+    pub fn cylinder_pressure(&self, phi: f64, indicated: f64, intake: f64) -> f64 {
+        let (swept, clearance) = self.volumes();
+        let v = self.volume(phi);
+        let motoring = intake * ((swept + clearance) / v).powf(POLYTROPIC);
+        motoring + self.heat_for(indicated) * self.burn_integral(phi) / v.powf(POLYTROPIC)
+    }
+
+    /// Peak cylinder pressure for `indicated` torque [N m] at `intake`
+    /// [Pa] [Pa absolute], and the angle past top dead centre where it
+    /// peaks [rad] (searched over the burn in 0.25 degree steps).
+    pub fn firing_pressure(&self, indicated: f64, intake: f64) -> (f64, f64) {
+        let step = 0.25 * PI / 180.0;
+        (0..=((BURN_ANGLE + 20.0 * PI / 180.0) / step) as usize)
+            .map(|k| self.burn_start() + k as f64 * step)
+            .map(|phi| (self.cylinder_pressure(phi, indicated, intake), phi))
+            .fold((0.0, 0.0), |best, p| if p.0 > best.0 { p } else { best })
+    }
+
+    /// Intake pressure [Pa] at `throttle` [0, 1], with `share` the torque
+    /// curve's at this speed over its peak [0, 1]: ~0.25 bar closed, up to
+    /// [`Self::intake_pressure`] (scaled by the share above 1 bar: the
+    /// boost builds with the torque) wide open.
+    pub fn intake(&self, throttle: f64, share: f64) -> f64 {
+        let full = ATMOSPHERE + (self.intake_pressure * 1e5 - ATMOSPHERE).max(0.0) * share.clamp(0.0, 1.0);
+        let closed = 0.25 * ATMOSPHERE;
+        closed + throttle.clamp(0.0, 1.0) * (full - closed)
     }
 
     /// Work a compression costs net over a cycle [J] (negative).
@@ -916,7 +1057,14 @@ impl DrivetrainParams {
             .centre_diff
             .as_ref()
             .is_none_or(|c| shafts_ok(c.front_stiffness.unwrap_or(d.stiffness), c.front_shaft_lengths, c.front_shaft_diameters));
-        let compression_ok = e.compression.as_ref().is_none_or(|c| (1..=16).contains(&c.cylinders) && c.displacement > 0.0 && c.ratio > 1.0 && (0.0..1.0).contains(&c.loss));
+        let compression_ok = e.compression.as_ref().is_none_or(|c| {
+            (1..=16).contains(&c.cylinders)
+                && c.displacement > 0.0
+                && c.ratio > 1.0
+                && (0.0..1.0).contains(&c.loss)
+                && (1.0..=5.0).contains(&c.intake_pressure)
+                && (-20.0..=60.0).contains(&c.spark_advance)
+        });
         let checks = [
             (e.inertia > 0.0, "engine.inertia must be > 0"),
             (e.idle_rpm > 0.0 && e.rev_limit_rpm > e.idle_rpm, "engine rpm range invalid"),
@@ -945,7 +1093,7 @@ impl DrivetrainParams {
             ),
             (
                 compression_ok,
-                "engine.compression needs 1-16 cylinders, displacement > 0, ratio > 1 and loss in [0, 1)",
+                "engine.compression needs 1-16 cylinders, displacement > 0, ratio > 1, loss in [0, 1), intake_pressure 1-5 bar and spark_advance -20..60 deg",
             ),
             (
                 d.inertia > 0.0 && d.stiffness.all(|k| k > 0.0) && d.damping.all(|c| c >= 0.0),
@@ -1064,7 +1212,15 @@ impl DrivetrainParams {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DrivetrainOutput {
+    /// Crank speed at the end of the step [rpm]: it swings with the firing
+    /// pulses.
     pub rpm: f64,
+    /// Crank speed averaged over the last firing interval [rpm], as an
+    /// ECU counts it from the crank trigger: without the firing pulses'
+    /// ripple. The limiter and idle governor go by it, and so should
+    /// anything that acts on the engine speed (shift points, shift
+    /// lights); `rpm` without `[engine.compression]`.
+    pub mean_rpm: f64,
     /// -1 = reverse, 0 = neutral (also while shifting), 1.. = forward gears.
     pub gear: i32,
     /// Combustion (or, dead, friction) torque at the crank [N m], without
@@ -1228,6 +1384,53 @@ pub struct Drivetrain {
     dog_bounces: u32,
     /// How many times a barrel engagement's dogs have ratcheted so far.
     dog_ratchets: u32,
+    /// The angle the crank swept and the time it took, for the last steps:
+    /// the ECU's mean speed over a firing interval.
+    sweeps: Sweeps,
+}
+
+/// The crank's last steps: angle swept [rad] and time [s] of each, newest
+/// last in a ring, to average its speed over a firing interval.
+#[derive(Debug, Clone)]
+struct Sweeps {
+    steps: [(f64, f64); SWEEPS],
+    /// Index of the next slot to write.
+    next: usize,
+    len: usize,
+}
+
+/// Steps kept: a firing interval of a four at 1 kHz down to ~470 rpm.
+const SWEEPS: usize = 64;
+
+impl Sweeps {
+    fn new() -> Self {
+        Self { steps: [(0.0, 0.0); SWEEPS], next: 0, len: 0 }
+    }
+
+    fn push(&mut self, angle: f64, dt: f64) {
+        self.steps[self.next] = (angle, dt);
+        self.next = (self.next + 1) % SWEEPS;
+        self.len = (self.len + 1).min(SWEEPS);
+    }
+
+    /// Mean speed over the last `interval` [rad] of crank angle [rad/s]
+    /// (over what there is, if the steps kept cover less), or None with
+    /// nothing kept. The firing pulses swing the speed periodically in the
+    /// angle, so over one firing interval their ripple averages out.
+    fn mean(&self, interval: f64) -> Option<f64> {
+        let (mut angle, mut time) = (0.0f64, 0.0f64);
+        for k in 0..self.len {
+            let (a, t) = self.steps[(self.next + SWEEPS - 1 - k) % SWEEPS];
+            if angle.abs() + a.abs() >= interval && a.abs() > 0.0 {
+                // Part of this step, to land on the interval exactly.
+                let share = (interval - angle.abs()) / a.abs();
+                return Some((angle + share * a) / (time + share * t));
+            }
+            angle += a;
+            time += t;
+        }
+        (time > 0.0).then(|| angle / time)
+    }
 }
 
 /// What the dogs did when a gear was selected.
@@ -1373,6 +1576,7 @@ impl Drivetrain {
             last_dog: (0.0, 0.0),
             dog_bounces: 0,
             dog_ratchets: 0,
+            sweeps: Sweeps::new(),
         }
     }
 
@@ -1386,6 +1590,14 @@ impl Drivetrain {
 
     pub fn rpm(&self) -> f64 {
         self.omega / RPM_TO_RAD_S
+    }
+
+    /// Crank speed averaged over the last firing interval [rpm]: what the
+    /// ECU counts (see [`DrivetrainOutput::mean_rpm`]); [`Self::rpm`]
+    /// without `[engine.compression]` or before the first step.
+    pub fn mean_rpm(&self) -> f64 {
+        let mean = self.params.engine.compression.as_ref().and_then(|c| self.sweeps.mean(CYCLE / f64::from(c.cylinders)));
+        mean.map_or(self.rpm(), |w| w / RPM_TO_RAD_S)
     }
 
     /// Gearbox input shaft speed [rpm].
@@ -1496,6 +1708,7 @@ impl Drivetrain {
         }
         let idle = self.params.engine.idle_rpm * RPM_TO_RAD_S;
         self.omega = self.input_omega.max(idle);
+        self.sweeps = Sweeps::new();
     }
 
     /// Sequential shift requests (ignored in H-pattern mode and while a
@@ -1725,9 +1938,12 @@ impl Drivetrain {
 
         // Engine torque: throttle blends between friction and full torque.
         let rpm = self.rpm();
-        let limiter = rpm >= p.engine.rev_limit_rpm;
+        // The ECU's limiter and idle governor go by its mean speed over a
+        // firing interval, not the crank's swing within one.
+        let ecu_rpm = self.mean_rpm();
+        let limiter = ecu_rpm >= p.engine.rev_limit_rpm;
         // Idle governor: proportional, ~25 rpm droop, ~30 ms time constant.
-        let idle_assist = ((p.engine.idle_rpm - rpm) / 100.0).clamp(0.0, 1.0) * 0.5;
+        let idle_assist = ((p.engine.idle_rpm - ecu_rpm) / 100.0).clamp(0.0, 1.0) * 0.5;
         let mut th = throttle.clamp(0.0, 1.0).max(idle_assist);
         if blipping {
             // Through a barrel the blip is rev-matched (an auto-blipper:
@@ -1756,10 +1972,13 @@ impl Drivetrain {
             _ => None,
         };
         // Firing: the gas torque about the mean, averaged over the sweep
-        // (the intake's pressure from the throttle, ~0.25 bar closed).
+        // (the intake's pressure from the throttle, ~0.25 bar closed, and
+        // a turbo's boost).
         let firing = match &p.engine.compression {
             Some(c) if c.firing_pulses && self.engine != EngineState::Stalled => {
-                c.firing_ripple(self.crank_angle, self.omega * dt, indicated, ATMOSPHERE * (0.25 + 0.75 * th))
+                let peak = p.engine.torque_curve.iter().map(|q| q[1]).fold(0.0, f64::max);
+                let intake = c.intake(th, p.full_throttle_torque(rpm) / peak);
+                c.firing_ripple(self.crank_angle, self.omega * dt, indicated, intake)
             }
             _ => 0.0,
         };
@@ -2008,6 +2227,7 @@ impl Drivetrain {
         });
         self.crank_angle = (self.crank_angle + swept).rem_euclid(CYCLE);
         out.crank_angle = self.crank_angle;
+        self.sweeps.push(swept, dt);
 
         // Engine state. Dies when dragged below 30 % of idle; a dead engine
         // being cranked catches above the firing speed and runs once it is
@@ -2030,6 +2250,7 @@ impl Drivetrain {
         out.stalled = self.engine == EngineState::Stalled;
         out.knocked_out = self.knocked_out();
         out.rpm = self.rpm();
+        out.mean_rpm = self.mean_rpm();
         out.input_rpm = self.input_rpm();
         out
     }
@@ -2100,6 +2321,15 @@ mod tests {
         car.drivetrain()
     }
 
+    /// [`params`] with the engine giving its mean torque only: for checks
+    /// of the driveline's own steady and transient response, which the
+    /// firing pulses (on by default, APE-245) would ripple.
+    fn smooth() -> DrivetrainParams {
+        let mut p = params();
+        p.engine.compression.as_mut().unwrap().firing_pulses = false;
+        p
+    }
+
     /// Two driven (rear) wheels as plain inertias with given road load
     /// torques; the load can be a linear "road" spring-damper to the wheel
     /// speed.
@@ -2143,7 +2373,7 @@ mod tests {
     /// road (huge inertia). A throttle step from a steady locked cruise rings
     /// at sqrt(k / (Ie G^2 + Ig)) / 2 pi, damped.
     fn shunt(gear: i32, h: f64) -> (f64, f64, Vec<f64>) {
-        shunt_of(params(), gear, h)
+        shunt_of(smooth(), gear, h)
     }
 
     /// The shunt of `p`'s driveline; with unequal shafts (and an open
@@ -2199,7 +2429,7 @@ mod tests {
 
     #[test]
     fn steady_drive_loses_the_mesh_efficiency_and_drag() {
-        let p = params();
+        let p = smooth();
         let mut rig = Rig::new(p.clone(), 1e9);
         let g = p.overall_ratio(2);
         let w = 4000.0 * RPM_TO_RAD_S / g;
@@ -2226,7 +2456,7 @@ mod tests {
     fn overrun_loses_power_the_other_way() {
         // Engine braking: the wheels drive the engine, which absorbs only
         // eta of what the wheels give up.
-        let p = params();
+        let p = smooth();
         let mut rig = Rig::new(p.clone(), 1e9);
         let g = p.overall_ratio(3);
         let w = 5000.0 * RPM_TO_RAD_S / g;
@@ -2782,7 +3012,7 @@ mod tests {
     }
 
     fn awd(centre: CentreDiffParams) -> DrivetrainParams {
-        let mut p = params();
+        let mut p = smooth();
         p.driveline.layout = DriveLayout::All;
         p.centre_diff = Some(centre);
         p
@@ -3520,6 +3750,68 @@ mod tests {
         let (lo, hi, mean) = idle(true, &mut p);
         let (lo0, hi0, mean0) = idle(false, &mut p);
         assert!(hi - lo > 10.0 && hi0 - lo0 < 1.0 && (mean - mean0).abs() < 5.0, "{lo:.0}-{hi:.0} ({mean:.0}) vs {lo0:.0}-{hi0:.0} ({mean0:.0})");
+    }
+
+    /// APE-245: the ECU's speed, the crank's mean over the last firing
+    /// interval, takes the firing pulses' swing out (the limiter, idle
+    /// governor and robot go by it), at 1 kHz and at 360 Hz.
+    #[test]
+    fn the_ecu_reads_the_mean_speed_over_a_firing_interval() {
+        let p = params();
+        assert!(p.engine.compression.as_ref().unwrap().firing_pulses, "on by default");
+        for h in [1e-3, 1.0 / 360.0] {
+            let mut dt = Drivetrain::new(p.clone());
+            dt.set_lever(Some(NEUTRAL));
+            let ([mut lo, mut hi], [mut mlo, mut mhi]) = ([f64::MAX, f64::MIN], [f64::MAX, f64::MIN]);
+            let steps = (2.0 / h) as usize;
+            for i in 0..steps {
+                let out = dt.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+                if i >= steps / 2 {
+                    (lo, hi) = (lo.min(out.rpm), hi.max(out.rpm));
+                    (mlo, mhi) = (mlo.min(out.mean_rpm), mhi.max(out.mean_rpm));
+                }
+            }
+            assert!(hi - lo > 10.0 && mhi - mlo < 1.0, "{h}: crank {lo:.1}-{hi:.1}, ECU {mlo:.1}-{mhi:.1} rpm");
+        }
+        // Over exactly one interval, part of the oldest step counted.
+        let mut s = Sweeps::new();
+        for (a, t) in [(0.5, 0.01), (1.0, 0.01), (2.0, 0.01)] {
+            s.push(a, t);
+        }
+        assert!((s.mean(2.5).unwrap() - 2.5 / 0.015).abs() < 1e-9);
+        assert!((s.mean(10.0).unwrap() - 3.5 / 0.03).abs() < 1e-9, "all there is");
+        assert_eq!(Sweeps::new().mean(1.0), None);
+    }
+
+    /// APE-245: the charge burns over 45 degrees from the spark rather than
+    /// all at top dead centre. A Wiebe burn integrates to all of it; one
+    /// bit burnt at a single volume does the polytrope's work; the
+    /// pressure peaks after top dead centre, later and lower with the spark
+    /// retarded; boost adds its compression.
+    #[test]
+    fn combustion_burns_over_the_wiebe_curve() {
+        let c = params().engine.compression.unwrap();
+        let n = 20_000;
+        let d = BURN_ANGLE / f64::from(n);
+        let integral: f64 = (0..n).map(|i| c.burn_rate(c.burn_start() + (f64::from(i) + 0.5) * d) * d).sum();
+        assert!((integral - 1.0).abs() < 1e-6 && (c.burnt(c.burn_start() + BURN_ANGLE) - 1.0).abs() < 1e-12, "{integral}");
+        // The quadrature against a fine sum, part way through the burn.
+        let phi = 0.1;
+        let fine: f64 = (0..n)
+            .map(|i| c.burn_start() + (f64::from(i) + 0.5) * (phi - c.burn_start()) / f64::from(n))
+            .map(|t| c.burn_rate(t) * c.volume(t).powf(POLYTROPIC - 1.0) * (phi - c.burn_start()) / f64::from(n))
+            .sum();
+        assert!((c.burn_integral(phi) / fine - 1.0).abs() < 1e-6, "{} vs {fine}", c.burn_integral(phi));
+        let (unboosted, at) = c.firing_pressure(160.0, ATMOSPHERE);
+        assert!(at > 10f64.to_radians() && at < 25f64.to_radians(), "peaks {:.1} deg after TDC", at.to_degrees());
+        assert!((40e5..80e5).contains(&unboosted), "{} bar", unboosted / 1e5);
+        let late = CompressionParams { spark_advance: 5.0, ..c.clone() };
+        let (retarded, late_at) = late.firing_pressure(160.0, ATMOSPHERE);
+        assert!(retarded < unboosted && late_at > at);
+        let boosted = CompressionParams { intake_pressure: 2.0, ..c.clone() };
+        let intake = boosted.intake(1.0, 1.0);
+        assert!((intake - 2e5).abs() < 1.0 && (boosted.intake(1.0, 0.0) - ATMOSPHERE).abs() < 1.0 && c.intake(0.0, 1.0) < 0.3e5);
+        assert!(boosted.firing_pressure(160.0, intake).0 > unboosted);
     }
 
     #[test]
