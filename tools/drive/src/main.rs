@@ -3337,7 +3337,7 @@ tools/drive/src/main.rs for all of them.";
             let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&controls);
             out = car.step(&controls, dt);
-            touch_after(&mut contact, &mut car, &mut out, dt);
+            touch_after(&mut contact, &car, dt);
             t += dt;
             if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
                 engine_ran = Some(t);
@@ -3494,18 +3494,14 @@ tools/drive/src/main.rs for all of them.";
         contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
     }
 
-    /// Its state for the others after its step; the contacts' kick on the
-    /// steering (APE-30) put on the rack, so the power steering assists it
-    /// like the tires' torque (APE-275), and what is left reaches the rim
-    /// (what the force feedback and the telemetry get).
+    /// Its state for the others after its step. The contacts' kick on the
+    /// steering (APE-30) went into the step from `before_step` (APE-277).
     /// Returns the contacts' impulse [N s] and friction power [W] for the
     /// sound (`SoundTap::touch`).
-    fn touch_after(contact: &mut Option<FocusContact>, car: &mut Car, out: &mut CarOutput, dt: f64) -> (f64, f64) {
+    fn touch_after(contact: &mut Option<FocusContact>, car: &Car, dt: f64) -> (f64, f64) {
         match contact {
             Some(c) => {
                 c.after_step(car);
-                let kick = c.steering_kick(car);
-                car.add_rack_torque(out, kick);
                 c.impulse_and_scrape(car, dt)
             }
             None => (0.0, 0.0),
@@ -3867,7 +3863,7 @@ tools/drive/src/main.rs for all of them.";
                         };
                         tape.step(&c);
                         out = car.step(&c, dt);
-                        let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
+                        let (impulse, scrape) = touch_after(&mut contact, &car, dt);
                         sound_tap.touch(impulse, scrape);
                         shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                         steps += 1;
@@ -4461,7 +4457,7 @@ tools/drive/src/main.rs for all of them.";
             touch_before(&mut self.contact, &mut self.car);
             self.race = race_step(&mut self.contact, None);
             self.out = self.car.step(&c, self.dt);
-            self.touch = touch_after(&mut self.contact, &mut self.car, &mut self.out, self.dt);
+            self.touch = touch_after(&mut self.contact, &self.car, self.dt);
             if let Some(track) = &self.venue.track {
                 let t = self.time();
                 let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
@@ -4560,7 +4556,7 @@ tools/drive/src/main.rs for all of them.";
             let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&c);
             out = car.step(&c, dt);
-            let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
+            let (impulse, scrape) = touch_after(&mut contact, &car, dt);
             tap.touch(impulse, scrape);
             focus_impacts += impulse;
             let mut frame = *tap.update(&car, &out, &c, Some(track), dt);
@@ -6219,7 +6215,7 @@ tools/drive/src/main.rs for all of them.";
                 touch_before(&mut contact, &mut car);
                 race_view = race_step(&mut contact, None);
                 out = car.step(&controls, dt);
-                let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
+                let (impulse, scrape) = touch_after(&mut contact, &car, dt);
                 sound_tap.touch(impulse, scrape);
                 shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
                 // Rack torque (ISO, + = turns wheel left) to device (+ = right).
@@ -6955,7 +6951,7 @@ tools/drive/src/main.rs for all of them.";
                 let c = pilot.controls_in_traffic(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, 1e-3);
                 tape.step(&c);
                 out = car.step(&c, 1e-3);
-                touch_after(&mut contact, &mut car, &mut out, 1e-3);
+                touch_after(&mut contact, &car, 1e-3);
                 field.step(&track, 1e-3);
             }
             tape.field_end(field.digest());

@@ -115,14 +115,15 @@ mod tests {
     /// through `FocusContact`, stops; the hit kicks the steering (within
     /// its cap) and its impulse crunches in the car's sound.
     ///
-    /// The kick goes on the rack (APE-275): the FF1600's rim gets it whole,
-    /// on top of the tires' torque as before; the Golf's power steering
-    /// assists it, so at every step the torque for the force feedback is
-    /// never more than the rack's (what the rim would carry unassisted,
-    /// kick included) nor against it.
+    /// The kick goes into the step with the tires' kingpin moments
+    /// (APE-275, APE-277): the FF1600's and AV-21's rims get the rack's
+    /// torque, kick included, and their steering yields to it; the Golf's
+    /// power steering assists it, so at every step the torque for the
+    /// force feedback is never more than the rack's (what the rim would
+    /// carry unassisted, kick included) nor against it.
     #[test]
     fn a_barrier_hit_shows_in_the_steering_and_the_sound() {
-        for car_file in ["cars/ff1600_placeholder.toml", "cars/golf_gti_mk7.toml"] {
+        for car_file in ["cars/ff1600_placeholder.toml", "cars/golf_gti_mk7.toml", "cars/av21.toml"] {
             barrier_hit(car_file);
         }
     }
@@ -147,24 +148,29 @@ mod tests {
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
         // The biggest kick's step: the rack's torque and the rim's.
         let mut at_kick = (0.0f64, 0.0f64);
+        let mut stats = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut frame = apex_audio::AudioFrame { stalled: true, ..Default::default() };
         for step in 0..5000 {
             contact.before_step(&mut car);
-            let mut out = car.step(&Controls::default(), 1e-3);
-            let tires = (out.rack_torque, out.steering_torque);
+            let out = car.step(&Controls::default(), 1e-3);
             contact.after_step(&car);
-            let k = contact.steering_kick(&car);
-            car.add_rack_torque(&mut out, k);
-            assert_eq!(out.rack_torque, tires.0 + k);
+            let k = out.kick_torque;
             if assisted {
                 // Never more than unassisted, never reversed: the safety
                 // of a direct-drive wheel.
                 assert!(out.steering_torque.abs() <= out.rack_torque.abs() && out.steering_torque * out.rack_torque >= 0.0, "{car_file}: rim {} against rack {}", out.steering_torque, out.rack_torque);
                 assert_eq!(out.steering_torque, out.rack_torque - out.assist_torque);
             } else {
-                // Unassisted: as before APE-275, the kick added at the rim.
-                assert_eq!(out.steering_torque, tires.1 + k);
+                // Unassisted: the rim gets the rack's torque, kick included.
+                assert_eq!(out.steering_torque, out.rack_torque);
             }
+            if k != 0.0 {
+                stats.0 += 1;
+                stats.1 += k.abs() * 1e-3;
+                stats.2 = stats.2.max(out.steering_torque.abs());
+                stats.3 = stats.3.max(out.rack_torque.abs());
+            }
+            stats.4 = stats.4.max(out.corners[0].rack_yield.abs().max(out.corners[1].rack_yield.abs()));
             if k.abs() > kick {
                 kick = k.abs();
                 at_kick = (out.rack_torque, out.steering_torque);
@@ -177,6 +183,14 @@ mod tests {
                 frames.push(frame);
             }
         }
+        eprintln!(
+            "{car_file}: kick on {} steps, {:.3} N m s in all; on them peak rim {:.2} N m, rack {:.2} N m; rack yield up to {:.3} mm",
+            stats.0,
+            stats.1,
+            stats.2,
+            stats.3,
+            stats.4 * 1e3
+        );
         assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
         assert!(impulse > 2000.0, "impulse {impulse:.0} N s");
         assert!(kick > 0.5 && kick <= MAX_KICK + 1e-9, "steering kick {kick:.2} N m");

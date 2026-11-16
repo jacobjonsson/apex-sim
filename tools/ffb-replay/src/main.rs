@@ -1141,6 +1141,27 @@ mod tests {
         assert!(new.overshoot <= old.overshoot + 0.5, "new {new:?} old {old:?}");
     }
 
+    /// The Golf's parking effort (APE-278): through the progressive rack the
+    /// rack's torque at the rim keeps rising to the lock, but the boost
+    /// keeps the driver's share turning out near 3 N m all the way, and
+    /// the rim never above the rack nor against it.
+    #[test]
+    fn golf_parking_stays_light_to_the_lock() {
+        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
+        let (out_ramp, _, _) = parking_sweep(&d, 90f64.to_radians(), 0.0);
+        let lock = d.params.steering.lock().to_degrees();
+        for (sw, p) in &out_ramp {
+            let deg = sw.to_degrees();
+            let rack = p.rack + p.assist;
+            assert!(p.rack * rack >= 0.0 && p.rack.abs() <= rack.abs() + 1e-9, "{deg:.0} deg: rim {} rack {rack}", p.rack);
+            if deg > 75.0 {
+                assert!((2.8..3.5).contains(&-p.rack), "{deg:.0} deg of {lock:.0}: driver {}", p.rack);
+            }
+        }
+        let last = out_ramp.last().unwrap().1;
+        assert!(-(last.rack + last.assist) > 55.0, "rack at the lock {}", last.rack + last.assist);
+    }
+
     /// The Golf's power steering (APE-265): let go at 100 km/h, its wheel
     /// comes back and settles, with physics at 1 kHz and at 360 Hz. Without
     /// the assist the heavy rack torque holds it in a limit cycle.
