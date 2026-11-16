@@ -98,6 +98,27 @@
 //! (on centre) and `ackermann` (at lock) are derived and the car file's
 //! values are checked against them at load ([`ackermann_fraction`]).
 //!
+//! # Steering stiffness (APE-252)
+//!
+//! Through a rack the steering need not be rigid (`[steering.stiffness]`,
+//! [`SteeringStiffness`]). Each front wheel's kingpin moment pushes along
+//! the rack with its virtual work per metre of rack, `M d(kingpin
+//! angle)/d(rack)`. The column (twisting between the rim and the pinion)
+//! and the rack's mounts carry both wheels' pushes together; each tie rod
+//! only its own. They yield, and the tie rod then pulls its upright from a
+//! rack that has moved: in a corner both aligning moments push the same
+//! way, the column and the mounts give and both wheels steer less than the
+//! rim (understeer, a slower gear under load, a softer on-centre feel);
+//! braking about the scrub radius the two moments cancel at the rack and
+//! only the tie rods stretch, toeing both wheels out. The rack and the
+//! uprights are massless here, so the column still carries exactly the
+//! moments' virtual work; the yield follows its target with the same 5 ms
+//! lag as the bushes' compliance (`crate::car`), which keeps it quiet at
+//! rest against the tire's sticky bristles. This is the part of the
+//! compliance steer that depends on the kingpin moment, so on trail and
+//! scrub; the bushes' and arms' part, from the tire's forces directly, is
+//! `[front.compliance]` (APE-237).
+//!
 //! # Half-shafts and torque steer (APE-218)
 //!
 //! A driven front wheel takes its torque through a half-shaft with a
@@ -451,6 +472,57 @@ impl ColumnParams {
         }
         if self.friction_speed.is_nan() || self.friction_speed <= 0.0 {
             return Err("steering.column.friction_speed must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// How much the steering yields between the rim and the road wheels
+/// (APE-252), `[steering.stiffness]`. Each part absent is rigid.
+///
+/// The steering wheel's angle is the rim's; the column twists, the rack
+/// shifts in its mounts and each tie rod (with its rod ends) stretches
+/// under the force the kingpin moments put into them. The column and the
+/// rack mounts carry the sum of both wheels' forces, so a cornering load
+/// (both wheels pushing the rack the same way) moves both; each tie rod
+/// carries only its own wheel's, so braking about the scrub (the two
+/// moments cancel at the rack) still toes the wheels out a little. The
+/// rack is massless: what reaches the column is still the virtual work of
+/// the kingpin moments; only the road wheels' angle changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteeringStiffness {
+    /// Torsional stiffness of the column from the rim to the pinion
+    /// (shafts, universal joints, splines) [N m/rad].
+    #[serde(default)]
+    pub column: Option<f64>,
+    /// Stiffness of the rack in its housing and the housing on its mounts,
+    /// along the rack [N/m].
+    #[serde(default)]
+    pub rack: Option<f64>,
+    /// Each tie rod with its joints, along the rack [N/m].
+    #[serde(default)]
+    pub tie_rod: Option<f64>,
+}
+
+impl SteeringStiffness {
+    /// The compliances along the rack [m/N]: of the part both wheels share
+    /// (the rack mounts and the column, through `per_rad` m of rack per
+    /// radian of steering wheel), and of each tie rod.
+    pub fn compliance(&self, per_rad: f64) -> (f64, f64) {
+        let shared = self.rack.map_or(0.0, |k| 1.0 / k) + self.column.map_or(0.0, |k| per_rad * per_rad / k);
+        (shared, self.tie_rod.map_or(0.0, |k| 1.0 / k))
+    }
+
+    pub fn is_rigid(&self) -> bool {
+        self.column.is_none() && self.rack.is_none() && self.tie_rod.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, k) in [("column", self.column), ("rack", self.rack), ("tie_rod", self.tie_rod)] {
+            if k.is_some_and(|k| k.is_nan() || k <= 0.0) {
+                return Err(format!("steering.stiffness.{name} must be > 0"));
+            }
         }
         Ok(())
     }

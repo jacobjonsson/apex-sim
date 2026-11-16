@@ -86,10 +86,12 @@ droop_limit = 0.014 # [est]
 # IL-15]: rose joints, carbon wishbones and pushrods, the rack on the
 # tub; a few hundredths of a degree per kN (road cars on rubber bushes:
 # ~0.1-0.3 deg/kN of toe). The outside front toes out under cornering and
-# braking, the wheel leans out.
+# braking, the wheel leans out. The column, rack and tie rods are
+# [steering.stiffness] (APE-252); this is the uprights and arms (0.02 /
+# 0.02 deg/kN of toe before APE-252).
 [front.compliance]
-lateral_toe_deg_per_kn = 0.02
-braking_toe_deg_per_kn = 0.02
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
 lateral_camber_deg_per_kn = 0.03
 
 # Hardpoints of the left side (APE-73) [est: no IL-15 drawing or setup
@@ -156,6 +158,15 @@ mechanical_trail = 0.025   # m [est]
 caster_deg = 8.0           # [est]
 kpi_deg = 8.0              # [est]
 scrub_radius = 0.03        # m [est]
+
+# How the steering yields (APE-252) [est: none published]. Column: the
+# steering motor's gearbox and shaft, stiffer than the FF1600's tube ->
+# 1500 N m/rad. Rack: bolted to the carbon tub -> 2.0e7 N/m. Tie rods:
+# steel with rod ends -> 2.0e7 each. At the motor: 7.9 N m per degree.
+[steering.stiffness]
+column = 1500.0
+rack = 2.0e7
+tie_rod = 2.0e7
 
 [steering.column] # [est], as the FF1600's
 inertia = 0.03

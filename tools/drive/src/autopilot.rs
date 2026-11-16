@@ -1278,8 +1278,8 @@ mod traction_tests {
     use std::path::Path;
 
     /// What the robot measures of its car (APE-215): the FF1600's
-    /// understeer gradient is the chassis rig's 0.36 deg/g, the AV-21's
-    /// 0.34; the AV-21's downforce grows with speed (front less than
+    /// understeer gradient is the chassis rig's 0.53 deg/g, the AV-21's
+    /// 0.45 (with the steering's yield, APE-252: 0.36 and 0.34 rigid); the AV-21's downforce grows with speed (front less than
     /// rear, as the rig's running car shows: +5 % / +14 % at 75 m/s) and
     /// the FF1600 has none; both cars' fronts peak at a few degrees.
     #[test]
@@ -1290,8 +1290,8 @@ mod traction_tests {
         let av = CarFeel::of(&CarDefinition::load(&data, "cars/av21.toml").unwrap());
         let (ff, av) = (CarFeel { drive: Arc::from([]), ..ff }, CarFeel { drive: Arc::from([]), ..av });
         println!("FF1600 {ff:?}, {:.3} deg/g; AV-21 {av:?}, {:.3} deg/g", deg_per_g(ff.understeer), deg_per_g(av.understeer));
-        assert!((deg_per_g(ff.understeer) - 0.36).abs() < 0.03, "{ff:?}");
-        assert!((deg_per_g(av.understeer) - 0.34).abs() < 0.03, "{av:?}");
+        assert!((deg_per_g(ff.understeer) - 0.53).abs() < 0.03, "{ff:?}");
+        assert!((deg_per_g(av.understeer) - 0.45).abs() < 0.03, "{av:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         let at75 = av.growth.map(|g| g * 75.0 * 75.0);
         assert!((0.02..0.08).contains(&at75[0]) && (0.08..0.2).contains(&at75[1]), "{at75:?}");
