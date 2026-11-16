@@ -188,6 +188,22 @@
 //! Without a barrel the sequential shifts always go in (`dog_energy` still
 //! reports what they take).
 //!
+//! A flat upshift's shaft torque peak is physical, set by the clutch
+//! (APE-247). The cut only unloads the dogs: on its friction alone the
+//! engine loses ~130 rpm in a 50 ms cut, not the ~1900 rpm down to the new
+//! gear. The rest comes off through the closed clutch, slipping at its
+//! capacity, so the driveline takes `max_torque G` at once. On top of
+//! that comes the input side's momentum, shared with the light gear node by
+//! the dogs' impact. The FF1600's 1 -> 2 peaks at ~1.45x `max_torque G eta`
+//! (2446 N m against 1680). It scales with `max_torque` (1.5x capacity:
+//! 3048 N m; 0.75x: 2017 N m). A longer cut barely moves it (80 ms: 2422
+//! N m). A massless input side would take it to 2008 N m. Coarser steps
+//! damp the ~30 Hz ring and read lower (360 Hz: 2182 N m; 1 kHz is within
+//! ~6 % of the converged 4 kHz value, 2603 N m). Holding the cut until the
+//! revs match would take ~0.7 s, so real flat shifts don't do it either:
+//! cuts run ~60-80 ms. The aided mode without a barrel reads lower (1668
+//! N m) only because it opens the clutch and ramps it back in.
+//!
 //! The clutch is the pedal when one is mapped (with a bite range over the
 //! pedal travel), otherwise an automatic clutch engaged by engine speed,
 //! like a centrifugal launch clutch.

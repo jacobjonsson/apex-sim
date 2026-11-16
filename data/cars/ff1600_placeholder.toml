@@ -298,6 +298,8 @@ loss = 0.3
 
 [clutch]
 max_torque = 280.0               # N m, ~2x peak engine torque
+# It sets a flat upshift's shaft torque peak: the clutch slips at this
+# capacity while it pulls the engine down to the new gear (APE-247).
 auto_engage_rpm = [1400.0, 2600.0] # automatic clutch bite / full engagement
 pedal_travel = [0.3, 0.7]          # clutch pedal: fully engaged below 30 %, free above 70 %
 

@@ -264,7 +264,7 @@ ratio = 9.8
 loss = 0.3
 
 [clutch] # [est]
-max_torque = 1100.0
+max_torque = 1100.0 # sets a flat upshift's shaft torque peak (slips at it; APE-247)
 auto_engage_rpm = [2500.0, 4000.0]
 pedal_travel = [0.3, 0.7]
 
