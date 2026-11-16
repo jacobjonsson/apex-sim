@@ -323,8 +323,12 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
     let mut field_shots = Vec::with_capacity(field.len());
     let mut field_sounds = Vec::with_capacity(field.len());
+    if venue.pit_box().is_some() {
+        println!("practice: you start in the pit lane; the lap timing starts at the start/finish line");
+    }
     if !field.is_empty() {
-        println!("field:  {} robots on the grid ahead of you (they follow and keep clear, but do not overtake yet)", field.len());
+        let at = if venue.pit_box().is_some() { "on the grid" } else { "on the grid ahead of you" };
+        println!("field:  {} robots {at} (they follow and keep clear, but do not overtake yet)", field.len());
     }
     let mut field = {
         let shared = Arc::clone(shared);

@@ -518,6 +518,15 @@ pub struct Location {
 pub const GRID_SLOT_GAP: f64 = 8.0;
 /// Each column of the grid runs this far from the centreline [m].
 pub const GRID_ABREAST: f64 = 2.0;
+/// The practice pit box ([`Track::pit_start`]) stands this far down the
+/// pit lane from the start/finish line [m].
+pub const PIT_BOX_PAST_LINE: f64 = 40.0;
+/// ... where the lane's near edge is at least this far beyond the lap's
+/// kerb [m] (clear of where the lane joins the lap) ...
+pub const PIT_BOX_CLEAR: f64 = 2.0;
+/// ... with the car's centre this far inside the lane's garage-side
+/// edge [m].
+pub const PIT_BOX_FROM_EDGE: f64 = 2.5;
 
 #[derive(Debug)]
 pub struct Track {
@@ -1238,6 +1247,29 @@ impl Track {
         let offset = side * GRID_ABREAST.min(st.half_width - 1.5).max(0.0);
         let p = st.centre + st.left * offset;
         (p.x, p.y, st.tangent.y.atan2(st.tangent.x))
+    }
+
+    /// Where practice starts: a pit box in the pit lane, if the track has
+    /// one. It stands [`PIT_BOX_PAST_LINE`] down the lane from where the
+    /// lane passes the start/finish line (so the drive out is an out-lap,
+    /// not a timed one), or halfway along a lane that does not pass it;
+    /// moved to the nearest cross-section clear of the lap (the lane's
+    /// near edge [`PIT_BOX_CLEAR`] beyond the lap's kerb), never back over
+    /// the line. The car stands [`PIT_BOX_FROM_EDGE`] inside the lane's
+    /// garage side (away from the lap), facing down the lane. Returns
+    /// (x, y, yaw), like [`Self::start_position`].
+    pub fn pit_start(&self) -> Option<(f64, f64, f64)> {
+        let pit = self.pit.as_ref()?;
+        let st = pit.stations();
+        let lap_s = |p: &PitStation| self.stations[p.lap_index].s;
+        // The lane passes the line where the lap's distance wraps.
+        let line = st.windows(2).position(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * self.length).map(|k| k + 1);
+        let target = line.map_or(0.5 * pit.length(), |k| st[k].s + PIT_BOX_PAST_LINE);
+        let clear = |k: usize| pit.near_edge(k) > self.stations[st[k].lap_index].half_width + self.definition.kerb_width + PIT_BOX_CLEAR;
+        let k = (line.unwrap_or(0)..st.len()).filter(|&k| clear(k)).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
+        let p = &st[k];
+        let spot = p.centre + p.left * (pit.side() * (p.half_width - PIT_BOX_FROM_EDGE).max(0.0));
+        Some((spot.x, spot.y, p.tangent.y.atan2(p.tangent.x)))
     }
 
     /// Non-adjacent parts of the track whose verges overlap: (s1, s2,
