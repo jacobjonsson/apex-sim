@@ -1448,39 +1448,76 @@ mod tests {
         }
     }
 
-    /// Lock to lock and back three times at rest, brakes on: the car comes
-    /// back to within a few tenths of a millimetre of where it was. The
-    /// patches dragged over the road keep some carcass wind-up, held by
-    /// the brakes (and through the anti-dive it jacks the corners a
-    /// little), so each cycle leaves it slightly elsewhere, by less each
-    /// time (or by under 0.2 mm a cycle): hysteresis, not a ratchet that
-    /// walks the car away.
+    /// Lock to lock and back at rest, `cycles` times (1.5 rad/s at the rim,
+    /// 2 s at centre after each), on the brake pedal `brake` after 2 s to
+    /// settle. Returns how far the car moved each cycle [m], where it ended
+    /// relative to where it started, and how long each wheel turned under
+    /// its brake [s].
+    fn lock_to_lock(car: &mut Car, brake: f64, cycles: usize) -> (Vec<f64>, Vec3, [f64; 4]) {
+        let s = &car.definition().params.steering;
+        let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+        let held = Controls { brake, ..Default::default() };
+        for _ in 0..2000 {
+            car.step(&held, 1e-3);
+        }
+        let start = car.position;
+        let n = (lock / 1.5 / 1e-3) as usize;
+        let (mut steps, mut slipping) = (Vec::new(), [0.0; 4]);
+        for _ in 0..cycles {
+            let before = car.position;
+            let out_and_across = (0..3 * n).map(|k| if k < n { k as f64 / n as f64 } else { 2.0 - k as f64 / n as f64 });
+            let back = (0..=n).map(|k| k as f64 / n as f64 - 1.0);
+            for f in out_and_across.chain(back).chain(std::iter::repeat_n(0.0, 2000)) {
+                car.step(&Controls { steering_wheel_angle: f * lock, ..held }, 1e-3);
+                for (i, t) in slipping.iter_mut().enumerate() {
+                    if car.wheel(i).omega() != 0.0 {
+                        *t += 1e-3;
+                    }
+                }
+            }
+            steps.push((car.position - before).length());
+        }
+        (steps, car.position - start, slipping)
+    }
+
+    /// Lock to lock and back ten times at rest on a firm brake (APE-235),
+    /// one that holds every wheel against the patches dragged over the
+    /// road on the scrub radius: the car comes back to within half a
+    /// millimetre. The patches keep some carcass wind-up, held by the
+    /// brakes (and through the anti-dive it jacks the corners a little), so
+    /// each cycle leaves the car slightly elsewhere, by less each time
+    /// (FF1600 0.17 mm, then 0.12, 0.08 ... 0.01 mm): hysteresis settling,
+    /// not a ratchet.
     #[test]
     fn steering_lock_to_lock_at_rest_returns_the_car() {
         for (name, mut car) in [("FF1600", new_car()), ("AV-21", av21())] {
-            let s = &car.definition().params.steering;
-            let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
-            let held = Controls { brake: 0.3, ..Default::default() };
-            for _ in 0..2000 {
-                car.step(&held, 1e-3);
-            }
-            let start = car.position;
-            let n = (lock / 1.5 / 1e-3) as usize; // 1.5 rad/s at the rim
-            let mut steps = Vec::new();
-            for _ in 0..3 {
-                let before = car.position;
-                let out_and_across = (0..3 * n).map(|k| if k < n { k as f64 / n as f64 } else { 2.0 - k as f64 / n as f64 });
-                let back = (0..=n).map(|k| k as f64 / n as f64 - 1.0);
-                for f in out_and_across.chain(back).chain(std::iter::repeat_n(0.0, 2000)) {
-                    car.step(&Controls { steering_wheel_angle: f * lock, ..held }, 1e-3);
-                }
-                steps.push((car.position - before).length());
-            }
-            let d = car.position - start;
-            assert!(d.x.hypot(d.y) < 3e-3 && d.z.abs() < 3e-4, "{name}: moved {:?} mm", d * 1e3);
-            // Shrinking, unless already under 0.2 mm a cycle (the AV-21 on
-            // its slick moves ~0.1 mm, where the order is noise).
-            assert!(steps[2] < steps[0] || steps[2] < 2e-4, "{name}: moved {steps:?} m a cycle");
+            let (steps, d, slipping) = lock_to_lock(&mut car, 0.8, 10);
+            println!("{name}: {:?} mm a cycle, {:?} mm net", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
+            assert_eq!(slipping, [0.0; 4], "{name}: a brake slipped");
+            assert!(d.x.hypot(d.y) < 6e-4 && d.z.abs() < 4e-4, "{name}: moved {:?} mm", d * 1e3);
+            assert!(steps.windows(2).all(|w| w[1] < w[0]), "{name}: moved {steps:?} m a cycle");
+            assert!(steps[9] < 2e-5 && steps[9] < 0.25 * steps[0], "{name}: moved {steps:?} m a cycle");
+            assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
+        }
+    }
+
+    /// The same on a light brake (pedal 0.3, APE-235): the patch drag on the
+    /// scrub radius (up to ~370 N m a front wheel on the FF1600, its full
+    /// grip) is more than the brakes hold (193 N m front, 129 N m rear), so
+    /// the wheels turn under them and the car shuffles along: an inchworm,
+    /// stick and slip on the pads' Coulomb friction, at any step size. It
+    /// moves the FF1600 ~0.7 mm a cycle, mostly backwards (both patches move
+    /// forward at lock with the trail, t (1 - cos delta)), the AV-21 ~0.1
+    /// mm; less each time, and a few mm in all.
+    #[test]
+    fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
+        for (name, mut car, most) in [("FF1600", new_car(), 7.5e-4), ("AV-21", av21(), 1.5e-4)] {
+            let (steps, d, slipping) = lock_to_lock(&mut car, 0.3, 10);
+            println!("{name}: {:?} mm a cycle, {:?} mm net, brakes slipped {slipping:?} s", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
+            assert!(slipping[FL] > 1.0 && slipping[FR] > 1.0, "{name}: brakes slipped {slipping:?} s");
+            let max = steps.iter().copied().fold(0.0, f64::max);
+            assert!(max < most && steps[9] < 0.8 * max, "{name}: moved {steps:?} m a cycle");
+            assert!(d.length() < 10.0 * most, "{name}: moved {:?} mm", d * 1e3);
             assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
         }
     }
