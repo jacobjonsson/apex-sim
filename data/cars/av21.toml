@@ -72,14 +72,18 @@ droop_limit = 0.014 # [est]
 # steering axis ([steering] caster, KPI, trail, scrub), wishbones 0.58 /
 # 0.46 m long in the front view, their pivot axes inclined in side view
 # for the anti-dive above (side-view IC 3 m back, 90 mm up), no sweep in
-# plan view. Rack ahead of the axle on the front bulkhead, its ends where
-# the bump-steer curve is flattest (0.004 deg of toe at 40 mm of bump).
+# plan view. Rack ahead of the axle on the front bulkhead; the steering
+# arm's joint 17 mm outboard of the steering axis, for [steering]'s 0.3
+# Ackermann at the lock through the rack (APE-223), and the rack ends where
+# the bump-steer curve is then flattest (0.0005 deg of toe at 40 mm).
 # Designed from the linear values above with a [front.linkage] and its
 # tie_rod (the points `chassis-rig` prints), then written out as points.
+# (APE-73's arm, 120 mm inboard of the patch with the rack end at 160 mm
+# off the centreline, steered anti-Ackermann through the rack: -1.7.)
 [front.hardpoints]
 lower = [[0.1567, 0.1912, 0.1281], [-0.1433, 0.1913, 0.1240], [0.0067, 0.7712, 0.1300]] # front pivot, rear pivot, ball joint
 upper = [[0.1150, 0.2713, 0.3876], [-0.1831, 0.2749, 0.3538], [-0.0340, 0.7305, 0.4200]]
-tie_rod = [[0.0800, 0.1595, 0.1992], [0.0800, 0.6995, 0.2200]] # inner (rack end), outer (steering arm)
+tie_rod = [[0.0800, 0.2095, 0.19875], [0.0800, 0.7760, 0.2200]] # inner (rack end), outer (steering arm); the rack end to 0.01 mm: 0.1 mm of height is 0.07 deg/m of bump steer
 
 [rear]
 tire = "tires/av21_rear.toml"
@@ -107,8 +111,11 @@ lower = [[0.1494, 0.1714, 0.1503], [-0.1494, 0.1706, 0.1240], [0.0000, 0.7207, 0
 upper = [[0.1500, 0.2577, 0.3617], [-0.1500, 0.2575, 0.3637], [0.0000, 0.7060, 0.4000]]
 tie_rod = [[-0.1100, 0.1120, 0.1520], [-0.1100, 0.6620, 0.1400]]
 
+# Steered through the rack (APE-223): ratio and ackermann follow from the
+# hardpoints and the rack travel, and are checked against the values here.
 [steering]
-ratio = 15.0               # [AWSIM] steering motor (wheel) angle / road-wheel angle
+rack_travel_per_rev = 0.0359 # m of rack per turn of the steering motor [est: for AWSIM's ratio]
+ratio = 15.0               # [AWSIM] steering motor (wheel) angle / road-wheel angle, on centre
 max_wheel_angle_deg = 16.0 # [AWSIM] +-240 deg at the motor / 15
 ackermann = 0.3            # [est]
 mechanical_trail = 0.025   # m [est]

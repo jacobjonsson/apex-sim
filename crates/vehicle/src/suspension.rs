@@ -155,9 +155,14 @@ pub struct CornerPose {
     pub camber: f64,
     /// d(camber)/d(travel) [rad/m].
     pub camber_rate: f64,
-    /// Bump steer [rad], ISO sign, and its rate [rad/m].
+    /// Steer [rad], ISO sign, and its rate with travel at a fixed rack
+    /// [rad/m]: the bump steer, plus the rack's steer when it is moved
+    /// ([`CornerKinematics::pose_with_rack`]).
     pub steer: f64,
     pub steer_rate: f64,
+    /// d(steer)/d(rack) at a fixed travel [rad/m], the rack moving to the
+    /// car's left (+y); 0 without a tie rod to steer through.
+    pub steer_per_rack: f64,
     /// Upright rotation about body +y [rad] and its rate [rad/m].
     pub pitch: f64,
     pub pitch_rate: f64,
@@ -519,11 +524,28 @@ impl CornerKinematics {
         self.spatial.is_some()
     }
 
-    /// The corner at `travel` [m].
+    /// Checks the rack can move `span` [m] each way through the whole
+    /// travel ([`SpatialLinkage::check_rack`]); Err without a 3D linkage.
+    pub fn check_rack(&self, span: f64) -> Result<(), String> {
+        self.spatial.as_ref().ok_or("steering through the rack needs a tie rod: [front.hardpoints] or a [front.linkage] with a tie_rod")?.check_rack(span)
+    }
+
+    /// The corner at `travel` [m], the rack centred.
     pub fn pose(&self, travel: f64) -> CornerPose {
+        self.pose_with_rack(travel, 0.0)
+    }
+
+    /// The corner at `travel` [m] with the rack moved `rack` [m] to the
+    /// car's left (+y) from centre: the tie rod's inner joint moves with
+    /// it, so the steer is the rack's and the bump steer together. Only a
+    /// 3D linkage has a rack to move; otherwise this is [`Self::pose`].
+    pub fn pose_with_rack(&self, travel: f64, rack: f64) -> CornerPose {
         if let Some(sp) = &self.spatial {
-            let st = sp.solve(travel);
             let s = self.side;
+            // The linkage is solved in the left wheel's frame (y outward):
+            // the rack moving left moves the left inner joint outward and
+            // the right one inward.
+            let st = sp.solve(travel, s * rack);
             return CornerPose {
                 travel,
                 contact: Vec3::new(st.contact.x, s * st.contact.y, travel),
@@ -532,6 +554,7 @@ impl CornerKinematics {
                 camber_rate: s * st.camber_rate,
                 steer: s * st.steer,
                 steer_rate: s * st.steer_rate,
+                steer_per_rack: st.steer_per_rack,
                 pitch: st.pitch,
                 pitch_rate: st.pitch_rate,
             };
@@ -546,6 +569,7 @@ impl CornerKinematics {
                 camber_rate: self.camber_rate,
                 steer,
                 steer_rate: self.steer_rate,
+                steer_per_rack: 0.0,
                 pitch: self.pitch_rate * travel,
                 pitch_rate: self.pitch_rate,
             };
@@ -563,6 +587,7 @@ impl CornerKinematics {
             camber_rate: s_ * fv.camber_rate,
             steer,
             steer_rate: self.steer_rate,
+            steer_per_rack: 0.0,
             pitch,
             pitch_rate: 1.0 / dz_dpitch,
         }
@@ -597,7 +622,7 @@ impl CornerKinematics {
         if let Some(sp) = &self.spatial {
             // The front view of the 3D linkage: each pivot axis where it
             // crosses its ball joint's design fore-aft plane.
-            let st = sp.solve(travel);
+            let st = sp.solve(travel, 0.0);
             let body = |p: Vec3| (s * p.y, p.z);
             return Some(LinkagePoints {
                 lower_pivot: body(sp.lower.through_x(sp.lbj0.x)),
@@ -1137,6 +1162,8 @@ struct SpatialState {
     pitch_rate: f64,
     steer: f64,
     steer_rate: f64,
+    /// d(steer)/d(rack) at a fixed travel [rad/m].
+    steer_per_rack: f64,
     /// Ball joints, outer tie-rod joint, wheel centre (unsteered).
     lbj: Vec3,
     ubj: Vec3,
@@ -1183,9 +1210,9 @@ impl SpatialLinkage {
         // Branches: the assemblies the design position is on.
         let (a, b, c) = l.upper_equation(lbj0);
         l.upper_branch = branch_at_zero(a, b, c)?;
-        let (a, b, c, _, _) = l.rod_equation(lbj0, e0, outer0 - lbj0);
+        let (a, b, c, _, _) = l.rod_equation(lbj0, e0, outer0 - lbj0, inner);
         l.rod_branch = branch_at_zero(a, b, c)?;
-        let st = l.at(0.0).ok_or("hardpoints: the linkage locks at ride height")?;
+        let st = l.at(0.0, 0.0).ok_or("hardpoints: the linkage locks at ride height")?;
         if st.contact.length() > 1e-9 {
             return Err("hardpoints: the linkage does not assemble at ride height".into());
         }
@@ -1193,7 +1220,7 @@ impl SpatialLinkage {
         // How far it moves each way, in 1 mm steps, up to 150 mm.
         let reach = |dir: f64| -> f64 {
             let mut q: f64 = 0.0;
-            while q.abs() < 0.15 && l.try_solve(q + dir * 1e-3).is_some() {
+            while q.abs() < 0.15 && l.try_solve(q + dir * 1e-3, 0.0).is_some() {
                 q += dir * 1e-3;
             }
             q
@@ -1217,18 +1244,20 @@ impl SpatialLinkage {
     /// turns psi about `u`, is `lbj` + m_par + m_perp cos psi + (u x
     /// m_perp) sin psi; the rod's length gives a cos psi + b sin psi = c.
     /// Also returns m_par and m_perp.
-    fn rod_equation(&self, lbj: Vec3, u: Vec3, m: Vec3) -> (f64, f64, f64, Vec3, Vec3) {
+    fn rod_equation(&self, lbj: Vec3, u: Vec3, m: Vec3, inner: Vec3) -> (f64, f64, f64, Vec3, Vec3) {
         let m_par = u * m.dot(u);
         let m_perp = m - m_par;
-        let g = lbj + m_par - self.inner;
+        let g = lbj + m_par - inner;
         let n = u.cross(m_perp);
         let c = self.rod * self.rod - g.length_squared() - m_perp.length_squared();
         (2.0 * g.dot(m_perp), 2.0 * g.dot(n), c, m_par, m_perp)
     }
 
-    /// Assembles the linkage at lower-arm angle `theta`; None where it
-    /// cannot (a link cannot reach) or locks (a dead centre).
-    fn at(&self, theta: f64) -> Option<SpatialState> {
+    /// Assembles the linkage at lower-arm angle `theta` with the tie rod's
+    /// inner joint moved `rack` outward (the rack's travel; 0 at the rear
+    /// and for a rack held still); None where it cannot (a link cannot
+    /// reach) or locks (a dead centre).
+    fn at(&self, theta: f64, rack: f64) -> Option<SpatialState> {
         let lbj = self.lower.at(theta);
         let (a, b, c) = self.upper_equation(lbj);
         let ubj = self.upper.at(solve_angle(a, b, c, self.upper_branch)?);
@@ -1269,8 +1298,9 @@ impl SpatialLinkage {
         }
 
         // The tie rod: turn psi about u.
+        let inner = self.inner + Vec3::Y * rack;
         let m = turn_upright(self.outer0 - self.lbj0, camber, pitch);
-        let (a, b, c, m_par, m_perp) = self.rod_equation(lbj, u, m);
+        let (a, b, c, m_par, m_perp) = self.rod_equation(lbj, u, m, inner);
         let psi = solve_angle(a, b, c, self.rod_branch)?;
         let (s, co) = psi.sin_cos();
         let outer = lbj + m_par + m_perp * co + u.cross(m_perp) * s;
@@ -1278,14 +1308,17 @@ impl SpatialLinkage {
         // The whole upright's turn rate: across u from the ball joints,
         // along u whatever keeps the rod's length.
         let across = u.cross(u_rate);
-        let (arm, rod) = (outer - lbj, outer - self.inner);
+        let (arm, rod) = (outer - lbj, outer - inner);
         let den = u.cross(arm).dot(rod);
         if den.abs() < 1e-12 {
             return None; // the rod in line with the steering arm
         }
         let total = across + u * (-(v_l + across.cross(arm)).dot(rod) / den);
-        let spin_rate = total.cross(spin);
-        let steer_rate = (spin.x * spin_rate.y - spin_rate.x * spin.y) / (spin.x * spin.x + spin.y * spin.y);
+        let heading_rate = |da: Vec3| (spin.x * da.y - da.x * spin.y) / (spin.x * spin.x + spin.y * spin.y);
+        let steer_rate = heading_rate(total.cross(spin));
+        // The rack at a fixed travel turns the upright about u alone, as
+        // fast as keeps the rod's length: (u x arm) . rod psi' = rod . y.
+        let steer_per_rack = heading_rate(u.cross(spin) * (rod.y / den));
 
         let per = 1.0 / v_c.z;
         Some(SpatialState {
@@ -1299,6 +1332,7 @@ impl SpatialLinkage {
             pitch_rate: pitch_rate * per,
             steer: (-spin.x).atan2(spin.y),
             steer_rate: steer_rate * per,
+            steer_per_rack,
             lbj,
             ubj,
             outer,
@@ -1306,26 +1340,30 @@ impl SpatialLinkage {
         })
     }
 
-    /// Lower-arm angle that raises the contact patch by `travel` (Newton).
-    fn try_solve(&self, travel: f64) -> Option<SpatialState> {
-        let mut st = self.at(travel / self.dz0)?;
+    /// Lower-arm angle that raises the contact patch by `travel` (Newton),
+    /// the rack at `rack`.
+    fn try_solve(&self, travel: f64, rack: f64) -> Option<SpatialState> {
+        let mut st = self.at(travel / self.dz0, rack)?;
         for _ in 0..30 {
             let err = st.contact.z - travel;
             if err.abs() < 1e-13 {
                 return Some(st);
             }
-            st = self.at(st.theta - err / st.dz_dtheta)?;
+            st = self.at(st.theta - err / st.dz_dtheta, rack)?;
         }
         ((st.contact.z - travel).abs() < 1e-9).then_some(st)
     }
 
     /// As `try_solve`, extrapolated along the end's rates past the range.
-    fn solve(&self, travel: f64) -> SpatialState {
+    /// The rack must be within the travel checked at load
+    /// ([`SpatialLinkage::check_rack`]).
+    fn solve(&self, travel: f64, rack: f64) -> SpatialState {
         // A non-finite travel (a blown-up step) solves at ride height and
         // propagates through `beyond` rather than panicking on the physics
-        // thread.
+        // thread; likewise a non-finite rack solves centred.
         let q = if travel.is_finite() { travel.clamp(self.range.0, self.range.1) } else { 0.0 };
-        let mut st = self.try_solve(q).expect("inside the linkage's range");
+        let rack = if rack.is_finite() { rack } else { 0.0 };
+        let mut st = self.try_solve(q, rack).expect("inside the linkage's range");
         let beyond = travel - q;
         if beyond != 0.0 {
             let shift = st.contact_rate * beyond;
@@ -1342,10 +1380,37 @@ impl SpatialLinkage {
         st
     }
 
+    /// Checks the rack can move `span` [m] each way from centre at every
+    /// travel the linkage reaches: the tie rod assembles, and steers the
+    /// same way per metre of rack all through (it does not reach a dead
+    /// centre with the steering arm).
+    pub fn check_rack(&self, span: f64) -> Result<(), String> {
+        let centre = self.solve(0.0, 0.0).steer_per_rack;
+        let (lo, hi) = self.range;
+        let n = ((hi - lo) / 0.005).ceil() as usize;
+        for k in 0..=n {
+            let q = lo + (hi - lo) * k as f64 / n as f64;
+            for j in -10..=10 {
+                let rack = span * f64::from(j) / 10.0;
+                let ok = self.try_solve(q, rack).is_some_and(|st| st.steer_per_rack * centre > 0.0);
+                if !ok {
+                    return Err(format!(
+                        "the tie rod cannot follow the rack {:+.1} mm from centre at {:+.0} mm of travel \
+                         (it needs {:.1} mm each way at the lock)",
+                        rack * 1e3,
+                        q * 1e3,
+                        span * 1e3
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The linear model's values at ride height for this (left) corner of
     /// the `front` or rear axle of `track`.
     pub fn ride_height_values(&self, front: bool, track: f64) -> RideHeightValues {
-        let st = self.solve(0.0);
+        let st = self.solve(0.0, 0.0);
         let toward_middle = if front { -1.0 } else { 1.0 };
         let sv = toward_middle / st.pitch_rate;
         RideHeightValues {
@@ -1666,6 +1731,40 @@ mod tests {
         }
     }
 
+    /// Moving the rack (APE-223): the steer's rate with the rack is its
+    /// derivative, and with travel at a fixed rack too; the unsteered
+    /// upright (patch, camber, pitch) does not move with the rack; the
+    /// right corner is the left mirrored (rack to the left steers both
+    /// wheels the same way); the rack centred is the plain pose.
+    #[test]
+    fn rack_steers_the_wheel_about_the_ball_joints() {
+        let a = with_tie_rod();
+        let (k, r) = (a.corner(true, true), a.corner(true, false));
+        k.check_rack(0.03).unwrap();
+        // Rack behind the axle (outer x < 0): moving it left pulls the
+        // arms' back ends left, so the wheels steer right.
+        assert!(k.pose(0.0).steer_per_rack < -1.0, "{}", k.pose(0.0).steer_per_rack);
+        for q in [-0.05, 0.0, 0.03] {
+            assert_eq!(k.pose_with_rack(q, 0.0), k.pose(q));
+            for x in [-0.025, -0.01, 0.004, 0.02] {
+                let h = 1e-6;
+                let mid = k.pose_with_rack(q, x);
+                let by_rack = (k.pose_with_rack(q, x + h).steer - k.pose_with_rack(q, x - h).steer) / (2.0 * h);
+                assert!((by_rack - mid.steer_per_rack).abs() < 1e-6, "q {q} x {x}: {by_rack} vs {}", mid.steer_per_rack);
+                let by_travel = (k.pose_with_rack(q + h, x).steer - k.pose_with_rack(q - h, x).steer) / (2.0 * h);
+                assert!((by_travel - mid.steer_rate).abs() < 1e-6, "q {q} x {x}: {by_travel} vs {}", mid.steer_rate);
+                let plain = k.pose(q);
+                assert!((mid.contact - plain.contact).length() < 1e-15 && mid.camber == plain.camber && mid.pitch == plain.pitch);
+                assert!(mid.steer.signum() == -x.signum() && mid.steer.abs() > 0.5 * x.abs());
+                let m = r.pose_with_rack(q, -x);
+                assert!((m.steer + mid.steer).abs() < 1e-15 && m.steer_per_rack == mid.steer_per_rack);
+            }
+        }
+        // Past where the rod can follow: an error, not a panic later.
+        assert!(k.check_rack(0.5).is_err());
+        assert!(a.corner(true, true).pose(0.0).steer_per_rack != 0.0 && axle().corner(true, true).check_rack(0.01).is_err());
+    }
+
     /// The links keep their lengths as the wheel moves: wishbones (ball
     /// joint to pivot axis), upright (ball joint to ball joint), tie rod.
     #[test]
@@ -1680,7 +1779,7 @@ mod tests {
         let len0 = [to_axis(&h.lower, h.lower.ball_joint), to_axis(&h.upper, h.upper.ball_joint)];
         let rod0 = (h.tie_rod[1] - h.tie_rod[0]).length();
         for q in [-0.08, -0.03, 0.02, 0.05, 0.08] {
-            let st = l.solve(q);
+            let st = l.solve(q, 0.0);
             assert!((st.contact.z - q).abs() < 1e-12);
             assert!((to_axis(&h.lower, st.lbj) - len0[0]).abs() < 1e-12);
             assert!((to_axis(&h.upper, st.ubj) - len0[1]).abs() < 1e-12);

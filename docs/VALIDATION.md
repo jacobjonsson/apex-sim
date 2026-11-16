@@ -90,6 +90,24 @@ curves `chassis-rig` prints. The bump rubbers' hysteresis (0.15: a squash
 loses ~24 % of its energy) is also **[est]**; a rubber's loading and
 unloading curve from its maker would set it.
 
+## Steering through the rack (APE-223)
+
+Both cars steer through their rack: the pinion moves the rack, the rack
+the tie rods' inner joints, so the gear's change with lock, the Ackermann
+and the bump steer at lock come from the hardpoints. `[steering] ratio`
+(on centre) and `ackermann` (at the lock) are derived and checked at load.
+The rack travel (FF1600 62.5 mm per turn, AV-21 35.9) and the steering
+arms are **[est]**: APE-73's arms (joint 110 / 120 mm inboard of the
+patch) steered anti-Ackermann through the rack (-1.3 to -2.1), so the
+arm's joint was moved outboard of the steering axis (26 / 17 mm) for the
+files' 0.5 / 0.3, the rack ends re-placed for the flattest bump steer.
+`chassis-rig` prints Ackermann (FF1600 43 % on centre to 50 % at lock)
+and the gear per wheel (inside 8.0 -> 6.2, outside 8.0 -> 8.2). The
+validation table is unchanged but for step-steer overshoot 13.20 ->
+13.25 %. A real chassis's steering-arm and rack-end points, and its rack's
+travel per turn, would replace them; a turn-plate reading of both wheels'
+angles against the steering wheel would check the table.
+
 ## Driveline: cranking, dogs, half-shafts (APE-75)
 
 The Kent's cylinders now resist the starter (`[engine.compression]`):
