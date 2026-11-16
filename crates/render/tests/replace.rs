@@ -9,10 +9,23 @@
 //! on; without either it prints why and passes.
 #![cfg(windows)]
 
+use std::sync::{Mutex, MutexGuard};
+
 use apex_core::math::{Quat, Vec3};
 use apex_platform::window::Window;
 use apex_render::mesh::{cuboid, sphere};
 use apex_render::{Camera, Decal, GroundMap, Material, MeshVertex, Overlay, RenderOptions, Renderer, STAGING_BYTES, Scene, Screenshot, StaticMesh, TrackMap};
+
+/// The tests here run one at a time. `video_memory` counts the whole
+/// process, and the staging test's batch (70-180 MB while it uploads)
+/// read as growth when it landed on the switching test's last sample
+/// (APE-263).
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Holds `ONE_AT_A_TIME` (also after the other test failed holding it).
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn pixel(shot: &Screenshot, x: u32, y: u32) -> [u8; 3] {
     let i = ((y * shot.width + x) * 4) as usize;
@@ -75,6 +88,7 @@ fn red(p: [u8; 3]) -> bool {
 
 #[test]
 fn switching_tracks_leaves_nothing_behind() {
+    let _alone = one_at_a_time();
     let (_window, mut renderer) = match setup("apex-render replace test") {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: {e}"),
@@ -127,7 +141,8 @@ fn switching_tracks_leaves_nothing_behind() {
         assert_eq!(*h, r, "the same held after every switch");
     }
     // The driver's count of the process's video memory: flat after the
-    // first switches (allowing for its allocator's slack).
+    // first switches (allowing for its allocator's slack). A leaked track
+    // adds ~9 MB a switch, ~80 MB by the end.
     if let (Some(first), Some(last)) = (memory.get(2), memory.last()) {
         assert!(*last <= first + (16 << 20), "video memory grew from {} to {} MB", first >> 20, last >> 20);
     }
@@ -143,6 +158,7 @@ fn switching_tracks_leaves_nothing_behind() {
 /// that ends just before it, is drawn whole.
 #[test]
 fn a_batch_larger_than_the_staging_buffer_arrives_whole() {
+    let _alone = one_at_a_time();
     let (_window, mut renderer) = match setup("apex-render staging test") {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: {e}"),
