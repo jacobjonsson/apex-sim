@@ -752,10 +752,11 @@ mod tests {
 
     #[test]
     fn brush_needs_a_brush_section() {
-        // A tire file without its [brush] section.
+        // A tire file without its [brush] section (and its [brush.friction]).
         let data = include_str!("../../../data/tires/av21_front.toml");
-        let (head, rest) = data.split_once("[brush]").expect("a [brush] section");
-        let without = format!("{head}{}", &rest[rest.find("\n[").expect("a section after it")..]);
+        let (head, rest) = data.split_once("\n[brush]").expect("a [brush] section");
+        let next = rest.match_indices("\n[").find(|(i, _)| !rest[i + 1..].starts_with("[brush.")).expect("a section after it").0;
+        let without = format!("{head}{}", &rest[next..]);
         let tire = Arc::new(Tire::from_toml_str(&without).unwrap());
         assert!(tire.brush.is_none());
         let mut w = Wheel::new(tire, WheelParams::from_toml_str(WHEEL).unwrap());

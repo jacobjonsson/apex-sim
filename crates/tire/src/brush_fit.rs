@@ -513,21 +513,20 @@ mod tests {
 
     const FRONT: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");
     const REAR: &str = include_str!("../../../data/tires/ff1600_rear_placeholder.toml");
-    const AV21_FRONT: &str = include_str!("../../../data/tires/av21_front.toml");
-    const AV21_REAR: &str = include_str!("../../../data/tires/av21_rear.toml");
 
-    /// Each tire with the top of its fitted load range: the FF1600's 2 x
-    /// Fz0, the AV-21's (downforce) 3 x.
-    const TIRES: [(&str, f64); 4] = [(FRONT, 2.0), (REAR, 2.0), (AV21_FRONT, 3.0), (AV21_REAR, 3.0)];
+    /// The tires whose brush is fitted to their MF, with the top of the
+    /// fitted load range (2 x Fz0). The AV-21's slick (APE-169) is fitted to
+    /// its sourced `[targets]` instead, not to its stand-in MF: its check is
+    /// `targets::tests::tire_files_pass_their_targets`.
+    const TIRES: [(&str, f64); 2] = [(FRONT, 2.0), (REAR, 2.0)];
 
     /// The tires' `[brush]` sections match their MF curves' shape and
     /// stiffness up to the peaks at every load of their range: RMS within
     /// 5 % and every point within 8 % of the peak force, with the brush's
     /// peak scaled to the MF's at each load (measured, worst load: FF1600 on
-    /// its friction law 3.1 % / 6.0 %, on constant mu 3.2 % / 5.7 %; AV-21,
-    /// constant mu, 3.9 % / 7.2 %). The friction law's load dependence is
-    /// deliberately steeper than the MF's (APE-168): absolute errors are
-    /// reported by the tire rig.
+    /// its friction law 3.1 % / 6.0 %, on constant mu 3.2 % / 5.7 %). The
+    /// friction law's load dependence is deliberately steeper than the MF's
+    /// (APE-168): absolute errors are reported by the tire rig.
     #[test]
     fn brushes_match_their_magic_formula_over_their_loads() {
         for (data, max_load) in TIRES {
@@ -659,12 +658,12 @@ mod tests {
 
     /// Camber thrust at zero slip leans with the wheel (the MF's sign) from
     /// 1 to 3 deg either way at every load, matches the MF's within 5 % at
-    /// the FF1600's nominal load (10 % for the AV-21, whose fit centres on
-    /// 1.2 x Fz0), and within 30 % over the load range: the brush's grows
-    /// as a^3 / (1 + beta_b) (about Fz^1.3), the MF's as Fz (pvy3 only).
+    /// the FF1600's nominal load, and within 30 % over the load range: the
+    /// brush's grows as a^3 / (1 + beta_b) (about Fz^1.3), the MF's as Fz
+    /// (pvy3 only).
     #[test]
     fn camber_thrust_follows_the_magic_formula() {
-        for (data, max_load, at_nominal) in [(FRONT, 2.0, 0.05), (AV21_FRONT, 3.0, 0.1)] {
+        for (data, max_load, at_nominal) in [(FRONT, 2.0, 0.05)] {
             let tire = Tire::from_toml_str(data).unwrap();
             let brush = tire.brush.unwrap();
             for fz in fit_loads(&tire, max_load) {

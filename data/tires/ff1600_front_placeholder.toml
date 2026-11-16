@@ -138,31 +138,30 @@ reference_speed = 20.0          # m/s: the fit and the steady-state curves
 # law's 20 m/s and 65 degC; loads 0.5 / 1 / 2 x Fz0. No measured data exists for this tire: every
 # value is what the brush fitted to the MF placeholder (APE-195) on the APE-168 law does, and so an
 # ESTIMATE, the MF's own figures [est] beside it. Tolerances: about what the brush's fit to the MF
-# allows (2-3 %), so a change to the brush or the law that moves these shows up. Peak slips and
-# locked_mu follow the APE-207 law, which loses grip past the peak (before it the top was flat).
+# allows (2-3 %), so a change to the brush or the law that moves these shows up. Refreshed for the
+# APE-207 law (flash heating at the contacts, grip falling with sliding speed past the peak): the
+# peaks moved in from the APE-168 law's flat top to a rounded one, so the peak slips, the off-nominal
+# peak mu, the loss per doubling and the window are the APE-207 law's; locked_mu added.
 peak_mu_y = [
-  { load = 750.0, value = 1.583, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.40 at Fz0; MF placeholder 1.44 [est]" },
+  { load = 750.0, value = 1.566, tolerance = 0.04, source = "the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.6 % fall per doubling from 1.40 at Fz0; MF placeholder 1.44 [est]" },
   { load = 1500.0, value = 1.400, tolerance = 0.02, source = "MF placeholder pdy1 1.40 at Fz0 [est, hand-picked for a cross-ply club tire], the law's scale calibrated to it" },
-  { load = 3000.0, value = 1.226, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.40 at Fz0; MF placeholder 1.32 [est]" },
+  { load = 3000.0, value = 1.240, tolerance = 0.04, source = "the friction law (APE-168, APE-207) at 2 Fz0: an 11.4 % fall per doubling from 1.40 at Fz0; MF placeholder 1.32 [est]" },
 ]
 peak_mu_x = [
-  { load = 750.0, value = 1.639, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.45 at Fz0; MF placeholder 1.49 [est]" },
+  { load = 750.0, value = 1.612, tolerance = 0.04, source = "the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.6 % fall per doubling from 1.45 at Fz0; MF placeholder 1.49 [est]" },
   { load = 1500.0, value = 1.450, tolerance = 0.02, source = "MF placeholder pdx1 1.45 at Fz0 [est], the law's scale calibrated to it" },
-  { load = 3000.0, value = 1.271, tolerance = 0.04, source = "the friction law's ~12 % fall per doubling (APE-168) from 1.45 at Fz0; MF placeholder 1.37 [est]" },
+  { load = 3000.0, value = 1.295, tolerance = 0.04, source = "the friction law (APE-168, APE-207) at 2 Fz0: an 11.4 % fall per doubling from 1.45 at Fz0; MF placeholder 1.37 [est]" },
 ]
-mu_loss_per_doubling = { loads = [750.0, 3000.0], value = 0.11, tolerance = 0.02, source = "rubber friction's load sensitivity (APE-168: flash heating plus (p/p_ref)^-n), ~12 % per doubling in the literature, held at ~11 % by APE-207 (n 0.44) so ramp-steer grip stays within 4 % of the MF car; the MF placeholder has ~4 % [est]" }
+mu_loss_per_doubling = { loads = [750.0, 3000.0], value = 0.110, tolerance = 0.02, source = "the APE-207 law (flash heating plus (p/p_ref)^-0.44 of the mean pressure): 11.0 % per doubling, within the literature's ~12 % (West 12.7 %, Milliken 11.8 %); deliberately more than the MF placeholder's ~4 % [est]" }
 peak_slip_angle_deg = [
-  { load = 750.0, value = 6.8, tolerance = 0.5, source = "where the brush peaks on the APE-207 law (grip falls past it); MF placeholder 6.3 deg [est]" },
-  { load = 1500.0, value = 6.8, tolerance = 0.5, source = "the brush on the APE-207 law; MF placeholder 7.0 deg [est]" },
-  { load = 3000.0, value = 7.2, tolerance = 0.5, source = "the brush on the APE-207 law; MF placeholder 9.9 deg [est]" },
+  { load = 750.0, value = 6.8, tolerance = 0.5, source = "where the brush (fitted to the MF placeholder, APE-195) peaks on the APE-207 law: a rounded top, within 2 % of the peak from 5.2 to 8.6 deg, so still loosely defined. MF placeholder 6.3 deg [est]" },
+  { load = 1500.0, value = 6.8, tolerance = 0.5, source = "the brush on the APE-207 law, rounded top (within 2 % from 5.3 to 8.8 deg); MF 7.0 deg [est]" },
+  { load = 3000.0, value = 7.2, tolerance = 0.5, source = "the brush on the APE-207 law, rounded top (within 2 % from 5.8 to 9.4 deg); MF 9.9 deg [est]: the MF peaks later at high load" },
 ]
 peak_slip_ratio = [
-  { load = 750.0, value = 0.118, tolerance = 0.015, source = "where the brush peaks on the APE-207 law (grip falls past it); MF placeholder 0.104 [est]" },
-  { load = 1500.0, value = 0.112, tolerance = 0.015, source = "the brush on the APE-207 law; MF placeholder 0.112 [est]" },
-  { load = 3000.0, value = 0.109, tolerance = 0.015, source = "the brush on the APE-207 law; MF placeholder 0.130 [est]" },
-]
-locked_mu = [
-  { load = 1500.0, value = 1.013, tolerance = 0.05, source = "the MF placeholder's locked-wheel grip at Fz0 (APE-207 target) [est]: real tires lose 20-35 % of their peak when locked" },
+  { load = 750.0, value = 0.118, tolerance = 0.012, source = "where the brush (APE-195) peaks on the APE-207 law, rounded top (within 2 % from 0.09 to 0.15); MF placeholder 0.104 [est]" },
+  { load = 1500.0, value = 0.112, tolerance = 0.012, source = "the brush on the APE-207 law, rounded top; MF 0.112 [est]" },
+  { load = 3000.0, value = 0.109, tolerance = 0.012, source = "the brush on the APE-207 law, rounded top; MF 0.130 [est]" },
 ]
 cornering_stiffness = [
   { load = 750.0, value = 24706.0, tolerance = 1000.0, source = "MF placeholder Ky (pky1 35, pky2 2: peaks at 2 Fz0) [est]; the brush's c_p and modes fitted to it within 3 % (APE-195)" },
@@ -187,8 +186,11 @@ camber_thrust_per_deg = [
   { load = 1500.0, value = 3.83, tolerance = 0.3, source = "MF placeholder pvy3 0.15 [est]: 3.93 N/deg at Fz0, the camber factor's fit" },
   { load = 3000.0, value = 9.2, tolerance = 0.8, source = "the brush's camber factor (as at 750 N); MF placeholder 7.9 N/deg [est]" },
 ]
-working_range_c = { value = [50.9, 79.1], tolerance = 2.0, source = "centred on thermal.optimum_temperature_c 65 degC [est, a cross-ply club tire works low] by T_g; width from the law's shape (APE-168, [est]); Pirelli's within-3 % definition" }
-warm_up_c = { value = 39.4, tolerance = 3.0, source = "the law's cold flank (APE-168, [est]): glassy hysteresis keeps a cold tire gripping" }
+locked_mu = [
+  { load = 1500.0, value = 1.01, tolerance = 0.05, source = "MF placeholder (APE-207 target): the MF's locked mu at Fz0 (1.010), slip ratio -1 at the law's 20 m/s; the law's flash heating brings the brush there" },
+]
+working_range_c = { value = [51.3, 78.7], tolerance = 2.0, source = "centred on thermal.optimum_temperature_c 65 degC [est, a cross-ply club tire works low] by T_g; width (27.4 K) from the APE-207 law's shape [est]; Pirelli's within-3 % definition" }
+warm_up_c = { value = 40.7, tolerance = 3.0, source = "the APE-207 law's cold flank [est]: glassy hysteresis keeps a cold tire gripping" }
 
 [lateral]
 pcy1 = 1.40   # shape

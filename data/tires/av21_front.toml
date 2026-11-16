@@ -1,6 +1,9 @@
-# Dallara AV-21 FRONT tire: a hand-fitted Magic Formula racing slick, ESTIMATES.
+# Dallara AV-21 FRONT tire: a hand-fitted Magic Formula racing slick, ESTIMATES,
+# and the brush racing slick of APE-169.
 #
-# Stand-in until the brush slick fitted on the tire rig exists (APE-169).
+# The MF below is every car's default model and stays a stand-in. The brush
+# (`--tire-model brush`) is the APE-169 slick, fitted with `tire-rig fit`
+# to the sourced [targets] near the end of this file, not to this MF.
 # Radius from the AWSIM AV-21R vehicle page (0.3 m front and rear); width
 # and every coefficient below are [est], picked to be plausible for a
 # 15 in racing slick, NOT fitted to any measurement. See data/cars/av21.toml.
@@ -16,15 +19,16 @@
 nominal_load = 2300.0 # N [est]: between the static ~1740 N and the load at 75 m/s
 unloaded_radius = 0.30 # m [AWSIM]
 
-[structure]
-vertical_stiffness = 280000.0             # N/m [est] radial slick
-longitudinal_carcass_stiffness = 500000.0 # N/m [est]
-lateral_carcass_stiffness = 200000.0      # N/m [est]
+[structure] # APE-169: the slick's carcass (sources in [targets]); shared with the MF, whose
+# relaxation length C / k follows the carcass stiffnesses too.
+vertical_stiffness = 300000.0             # N/m: Hankook k_z ~ 100 + 115 p[bar] N/mm at ~1.75 bar hot [derived]
+longitudinal_carcass_stiffness = 1200000.0 # N/m: sigma_x ~0.15 m at 4000 N: 2a/3 + C_x / k = 0.032 + 0.117 m [estimate]
+lateral_carcass_stiffness = 685885.0      # N/m: set by `tire-rig fit` (fit_carcass) for sigma_y 0.25 m at 4000 N [estimate]
 rolling_resistance = 0.010
 torsional_stiffness = 2500.0  # N m/rad, contact patch twist [est]
 torsional_damping = 80.0      # N m s/rad [est]
-patch_radius = 0.05           # m [est]
-tread_width = 0.25           # m [est] (track limits only)
+patch_radius = 0.06           # m [est]: the patch's size for bore torque (prep)
+tread_width = 0.26             # m: a 15 x 10 in front rim (INDY NXT spec, indynxt.com 'What to Know') takes a ~0.26 m tread [derived]
 
 [enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
 # values, not fitted to this tire (needs a cleat or step test)
@@ -35,98 +39,126 @@ shift = 0.8           # cam spacing / static contact length (not fitted to this 
 max_step = 0.05       # m, tallest step searched for (sets the sample window)
 sample_spacing = 0.02 # m, road samples along the patch
 
-[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
-# the FF1600 rear's values scaled to the slick's tread area (~1.7x) and
-# moved to a slick's higher working temperature. Not measured.
-surface_heat_capacity = 480.0 # J/K: scaled by tread area from the FF1600 rear [est]
-carcass_heat_capacity = 13000.0 # [est]
-gas_heat_capacity = 75.0 # [est]
-slip_heat_share = 0.8
-slip_heat_to_carcass = 0.3
-surface_to_carcass = 30.0
-carcass_to_gas = 10.0
-gas_to_rim = 3.5
-road_conductance = 12.0
-surface_convection = [1.8, 1.0]
-carcass_convection = [1.8, 1.0]
-optimum_temperature_c = 90.0 # degC, surface; racing slick [est]
-cold_window = 60.0 # K below the optimum [est]
-hot_window = 30.0 # K above it [est]
+[thermal] # lumped temperatures and pressure (apex_tire::thermal), the APE-169 slick: West's F1
+# tread surface is a 0.5 mm skin (West & Limebeer 2022), scaled here by tread area (0.49 m^2
+# against West's 0.74-0.79). [derived] unless marked; not a measurement of this tire.
+surface_heat_capacity = 750.0  # J/K: West's 1560 J/(m^2 K) x 0.49 m^2; tau 3.0 s on a 75 m/s straight (West 2.3-2.8 s)
+carcass_heat_capacity = 10000.0 # J/K: West's 9.5 / 11.5 kg x 1.6 kJ/(kg K), scaled by diameter x width to ~6.3 kg
+gas_heat_capacity = 55.0       # J/K: the inflation air, c_v 718 J/(kg K) [est]
+slip_heat_share = 0.65         # of the patch friction power into the tire: West & Limebeer 2022 Table 3, p1 0.49-0.68
+slip_heat_to_carcass = 0.1     # of that into the tread bulk; the brush's elastic work already heats the carcass [est]
+surface_to_carcass = 110.0     # W/K: West's p3 ~228 W/(m^2 K) x the tread area
+carcass_to_gas = 10.0          # W/K: inner liner [est]
+gas_to_rim = 3.5               # W/K: rim at air temperature (no brake heat yet) [est]
+road_conductance = 51.8        # W/K at the nominal load, on the adhering patch only: West's h_tt
+                               # 12 kW/(m^2 K) (brief rubber-asphalt contact, 11-17 at 30-80 m/s) x c_s1 0.3
+                               # x contact width 0.2 m x 2a 0.072 m
+surface_convection = [2.0, 2.5] # W/K: a + b v^0.8, turbulent flat plate over L = D = 0.6 m: 81 W/K at 75 m/s
+carcass_convection = [1.5, 1.7] # W/K: sidewalls [est]
+optimum_temperature_c = 80.0 # degC, surface: the MF's window (the brush's law has its own, also on 80)
+cold_window = 60.0 # K below the optimum [est] (MF only)
+hot_window = 30.0 # K above it [est] (MF only)
 window_grip_loss = 0.05
 max_grip_loss = 0.08
-cold_pressure_kpa = 150.0 # [est]
+cold_pressure_kpa = 150.0 # gauge, set at set_temperature_c [est]: the isochoric ideal gas then rises
+                          # 0.857 kPa/K = 0.124 psi/degC (FIA's measured 0.108-0.133)
 set_temperature_c = 20.0
-optimum_pressure_kpa = 175.0 # [est]
+optimum_pressure_kpa = 175.0 # gauge, hot [est]: gas at 49 degC (`--warm-tires`), within a 70 degC blanket limit
 pressure_grip_loss = 0.02
 
-[brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in
-# (`--tire-model brush`); the car runs on the MF above by default. Fitted to
-# that MF from 0.5 to 3 x Fz0 (`tire-rig fit-brush TIRE 1.0 3`, APE-195):
-# c_p and the base's shape modes (twist / stretch on the moment of the
-# forces, the tread band's bending on the force) make the slip stiffnesses
-# saturate with load like the MF's Kx(Fz), Ky(Fz); the mix of the modes and
-# the pressure exponent fit the curves' shape up to the peaks with mu scaled
-# to the MF peak at each load (RMS <= 3.9 %, max 7.2 % of the peak force); the
-# camber factor fits its camber thrust. mu itself is constant: no
-# [brush.friction] yet (the slick compound's friction law is APE-169; the
-# MF's mu falls 12 % per Fz0, pdx2 / pdy2), and past the peak the
-# constant-mu brush stays at mu Fz where the MF falls.
+[brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in (`--tire-model brush`);
+# the car runs on the MF below by default. The racing slick of APE-169: fitted to the [targets] below
+# with `tire-rig fit`, not to the MF (the targets set mu, the stiffnesses and their saturation with
+# load); the patch length and pressure profile from the Sensors 2025 footprints (prep, digitised).
 elements = 30
-patch_length_factor = 1.0   # a = c sqrt(R0 delta) -> 50 mm at 2300 N; trail 23.2 mm (MF: 24.0 mm)
-pressure_exponent = 2.92    # q_z ~ 1 - |x/a|^n, between parabolic and trapezoidal
-stiffness_x = 3.0158e7      # N/m^2, c_px; with the base's modes C_x 127 kN at 2300 N (MF 126.5)
-stiffness_y = 4.0138e7      # N/m^2, c_py; with the modes C_y 122 kN/rad (MF 125.1)
-friction_x = 1.80
-friction_y = 1.75
-stretch_stiffness = 32757.2     # N m: beta 0.075 at 2300 N, grows as a^3
-twist_stiffness = 21798.4       # N m/rad: beta 0.15 (structure.torsional_stiffness: 2500)
-bending_stiffness_x = 550812.1  # N: beta 0.09, grows as a^2; over the carcass stiffness 1.1 m
-bending_stiffness_y = 162906.9  # N: beta 0.41; over the carcass stiffness 0.81 m
-camber_factor = 0.0428          # share of a rigid ring's camber bending (Pacejka's eps_gamma)
+patch_length_factor = 0.746 # a = c sqrt(R0 delta) -> 47 mm at 4000 N: the footprint's mean half-length
+                           # area / (2 w) [derived]; a wide slick at ~1.75 bar spreads its load across its width
+pressure_exponent = 5.00   # q_z ~ 1 - |x/a|^n: the static footprints' 4.25-5.75 (Sensors 2025) [sourced].
+                           # At 40 /rad it meets the peak slip targets; the 30 /rad build needed 3.5 (with
+                           # 5 its peaks went out to 7-8.5 deg and 0.14 slip). 3.5 would peak ~0.6 deg
+                           # earlier here, nearer the targets, but has no source
+stiffness_x = 3.6978e7
+stiffness_y = 5.7277e7
+friction_x = 2.131        # the friction law's scale
+friction_y = 2.126
+stretch_stiffness = 33492.5
+twist_stiffness = 26230.5
+bending_stiffness_x = 598551.4
+bending_stiffness_y = 257414.1
+camber_factor = 0.0428        # kept from the APE-195 fit to the MF's pvy3 (no slick camber source)
 
-[targets] # PROVISIONAL (apex_tire::targets, APE-198): what the constant-mu brush fitted to the [est]
-# MF above (APE-195) does, so `tire-rig report` has something to hold it to. APE-169 replaces them with
-# sourced slick targets (peak slip angle 5.6-6.7 deg rising with load over 4-8 kN, ~12-13 % peak-mu
-# loss per doubling, relaxation 0.2-0.4 m, a working window) and fits the slick to them. Until then
-# no load sensitivity of mu (constant mu has none), no temperature window and no locked_mu.
-provisional = true
+[brush.friction] # rubber friction law (apex_tire::friction, APE-168, APE-207): the FF1600's shape
+# after APE-207 where no slick source says otherwise; T_g and the pressure term fitted to the targets
+# (`tire-rig fit`); mu_x, mu_y above are its scale. The [thermal] window does not apply to this brush.
+glass_temperature_c = -12.0    # T_g, fitted so the working range is centred on 80 degC. The slick's ~2x
+                               # contact pressure doubles the flash heating at the contacts (Persson & Xu
+                               # measured -12 degC on a racing compound)
+activation_energy_ev = 1.0     # as the FF1600: Persson & Xu's ~1 eV
+adhesion_log_speed = -11.92    # as the FF1600 [est]; Persson & Xu's racing tread (~1 um/s at 20 degC)
+                               # would put it near -12.7 (left: APE-169)
+adhesion_c = 0.17
+hysteresis_log_speed = -10.82
+hysteresis_width = 2.3
+hysteresis_glassy_width = 1.2
+hysteresis_share = 0.6
+hysteresis_glassy_level = 0.47
+flash_contact_fraction = 0.19  # as the FF1600 (APE-207)
+flash_pressure_exponent = 0.0
+contact_width = 0.20        # m: contact width, ~0.8 of the section (Sensors 2025 footprints) [derived]
+pressure_sensitivity = 0.497 # (p / p_ref)^-n of the mean pressure: fitted to the 13 % fall per doubling
+reference_pressure_kpa = 215.0 # the footprints' mean contact pressure, ~0.73 p_infl + 87 kPa at 175 kPa
+                               # hot (Sensors 2025, digitised) [derived]: sets the contacts' flash heating
+reference_temperature_c = 80.0 # the slick's working-range centre
+reference_speed = 20.0         # m/s: the fit and the steady-state curves (flat-track speeds)
+
+[targets] # the AV-21 racing slick (apex_tire::targets, APE-169): `tire-rig report` checks the brush
+# against them, `tire-rig fit` fits it to them. Steady state, pure slip, at the friction law's 20 m/s
+# and 80 degC; loads 2 / 4 / 6 kN (static ~1.7 kN, 4.3 kN at the LVMS banking, ~6 kN the outer front
+# at 25-28 m/s^2). No sourced AV-21 tire data exists: each source note carries its confidence,
+# [sourced] (a measurement of this kind of tire), [derived] (computed from sources),
+# [representative] (another racing slick's figure carried over), [estimate]. Prep sources: West
+# (thesis, F1 tire model App. B.3), West & Limebeer 2022, Milliken (RCVD slick data), Musiu (EAV24
+# Super Formula maker .tir curves, Fig. 4.4, ratios only), Sensors 2025 (racing slick footprints),
+# Raji 2022 Fig. 3 (AV-21 at LVMS). Not targets (no target kind), measured by `tire-rig`: alpha at
+# 95 % of the peak (3.2 +-1 deg at the reference load: 1.52 x mu / (C / Fz), the EAV24 maker curves'
+# ratio; was 5.0 at 30 /rad), sigma_x (0.15 +-0.07 m), the patch-length load exponent (0.65-0.8;
+# the brush's sqrt law gives 0.5), cold grip (0.91 at 50 degC, 0.78 at 20 degC). No camber target:
+# the camber factor of the MF fit is kept.
 peak_mu_y = [
-  { load = 2300.0, value = 1.75, tolerance = 0.02, source = "provisional: MF pdy1 1.75 at Fz0 [est], the brush's constant mu" },
+  { load = 2000.0, value = 1.69, tolerance = 0.15, source = "[representative] West B.3: mu = 1.80 (Fz_eq / 2 kN)^-0.197, Fz_eq = 1.37 Fz for the AV-21 front's narrower tread (F1 0.355 m against ~0.26 m)" },
+  { load = 4000.0, value = 1.48, tolerance = 0.15, source = "[representative] West B.3 law, tread-width scaled (1.37 Fz); a lower bound from the car: axle mu 1.0-1.35 used at LVMS / IMS / Monza (prep loads)" },
+  { load = 6000.0, value = 1.36, tolerance = 0.15, source = "[representative] West B.3 law, tread-width scaled (1.37 Fz)" },
 ]
 peak_mu_x = [
-  { load = 2300.0, value = 1.80, tolerance = 0.02, source = "provisional: MF pdx1 1.80 at Fz0 [est], the brush's constant mu" },
+  { load = 2000.0, value = 1.64, tolerance = 0.15, source = "[representative] 0.97 x peak_mu_y (West's ratio); Musiu Table 3.3 D_x 1.4 (likely the EAV24)" },
+  { load = 4000.0, value = 1.44, tolerance = 0.15, source = "[representative] 0.97 x peak_mu_y (West's ratio); Musiu Table 3.3 D_x 1.4" },
+  { load = 6000.0, value = 1.32, tolerance = 0.15, source = "[representative] 0.97 x peak_mu_y (West's ratio)" },
 ]
+mu_loss_per_doubling = { loads = [2000.0, 6000.0], value = 0.13, tolerance = 0.04, source = "[representative] West 12.7 %, Milliken 11.8 %, the EAV24 maker curves 12-22 % (mean ~16 %) per doubling of load" }
 peak_slip_angle_deg = [
-  { load = 1150.0, value = 5.1, tolerance = 0.5, source = "provisional: the brush fitted to the [est] MF (APE-195), at full sliding; MF 3.9 deg" },
-  { load = 2300.0, value = 5.8, tolerance = 0.5, source = "provisional: the brush (APE-195); MF 4.4 deg [est]" },
-  { load = 4600.0, value = 7.2, tolerance = 0.5, source = "provisional: the brush (APE-195); MF 6.2 deg [est]" },
+  { load = 2000.0, value = 4.1, tolerance = 1.5, source = "[derived] 2.24 x this tire's linear slip angle mu / (C / Fz) from the targets (1.83 deg at 40 /rad): the EAV24 maker curves peak at 2.05-2.27 x theirs, 95 % at 1.47-1.54 x (Musiu Fig. 4.4, 10 unclipped curves); was 6.0 (2.24 x at 30 /rad). Milliken 5.6-6.7 and West 8-9 deg come from softer tires (20-30 /rad); Raji's peak / C of 1.7-2.7 deg gives 3.7-6.0 deg. Tolerance kept" },
+  { load = 4000.0, value = 4.8, tolerance = 1.5, source = "[derived] 2.24 x mu / (C / Fz) = 2.24 x 2.12 deg (as at 2 kN); was 6.5" },
+  { load = 6000.0, value = 5.1, tolerance = 1.5, source = "[derived] 2.24 x mu / (C / Fz) = 2.24 x 2.29 deg (as at 2 kN); was 7.0" },
 ]
 peak_slip_ratio = [
-  { load = 1150.0, value = 0.123, tolerance = 0.012, source = "provisional: the brush fitted to the [est] MF (APE-195), at full sliding; MF 0.083" },
-  { load = 2300.0, value = 0.127, tolerance = 0.012, source = "provisional: the brush (APE-195); MF 0.089 [est]" },
-  { load = 4600.0, value = 0.137, tolerance = 0.012, source = "provisional: the brush (APE-195); MF 0.101 [est]" },
+  { load = 4000.0, value = 0.10, tolerance = 0.03, source = "[representative] West kappa_max 0.11 front / 0.10 rear" },
 ]
 cornering_stiffness = [
-  { load = 1150.0, value = 78100.0, tolerance = 3100.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 73600)" },
-  { load = 2300.0, value = 122400.0, tolerance = 4900.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 125120)" },
-  { load = 4600.0, value = 153500.0, tolerance = 6100.0, source = "provisional: the brush fitted to the [est] MF's Ky (APE-195; MF 156400)" },
+  { load = 2000.0, value = 105600.0, tolerance = 31700.0, source = "[derived] 40 /rad of Fz at 4 kN, scaled by Fz^0.6 (EAV24 maker curves: front 0.60, rear 0.27 over 3-5 kN [representative], +-0.2): +-30 %" },
+  { load = 4000.0, value = 160000.0, tolerance = 40000.0, source = "[derived] 40 /rad of Fz (was 30): Jacob's choice within the 35-45 /rad the evidence points to. The AV-21 on track (Raji 2022 Fig. 3, offset-corrected) implies axle C / Fz 45-64 /rad front, 46-61 rear at 0.4-0.7 of its grip; robot laps at Monza above 45 m/s gave 31-35 / 24-28 on the 30 /rad brush, 43-47 / 32-38 on this one, 49-55 / 38-43 on the MF placeholder. The maker-curve sources (EAV24, West, Milliken) give 20-30 /rad. +-25 %" },
+  { load = 6000.0, value = 204100.0, tolerance = 61200.0, source = "[derived] 40 /rad of Fz at 4 kN, scaled by Fz^0.6 (EAV24 maker curves: front 0.60, rear 0.27 over 3-5 kN [representative], +-0.2): +-30 %" },
 ]
 slip_stiffness = [
-  { load = 1150.0, value = 69300.0, tolerance = 2800.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 69902)" },
-  { load = 2300.0, value = 126800.0, tolerance = 5100.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 126500)" },
-  { load = 4600.0, value = 207800.0, tolerance = 8300.0, source = "provisional: the brush fitted to the [est] MF's Kx (APE-195; MF 207139)" },
+  { load = 4000.0, value = 140000.0, tolerance = 40000.0, source = "[derived] 35 Fz: kappa* = kappa_peak / 2.3 from West's kappa_max 0.10-0.11" },
 ]
 trail = [
-  { load = 1150.0, value = 0.0141, tolerance = 0.002, source = "provisional: the brush on the geometric patch; MF 14.6 mm [est]" },
-  { load = 2300.0, value = 0.0232, tolerance = 0.002, source = "provisional: the brush on the geometric patch; MF qdz1 24.0 mm [est]" },
-  { load = 4600.0, value = 0.0423, tolerance = 0.003, source = "provisional: the brush on the geometric patch; MF 27.0 mm [est]" },
+  { load = 4000.0, value = 0.0209, tolerance = 0.0036, source = "[derived] the brush's trail on the footprints' patch (a 47 mm, area / 2w, Sensors 2025), which pins patch_length_factor; +-17 % with a's +-8 mm. Inside the brush bound 0.33-0.45 a (16-21 mm) [estimate]" },
 ]
 relaxation_length_y = [
-  { load = 2300.0, value = 0.62, tolerance = 0.03, source = "provisional: structure.lateral_carcass_stiffness 200 kN/m [est] (MF 0.63 m, step steer 0.60 m); APE-169: a slick's 0.2-0.4 m" },
+  { load = 4000.0, value = 0.25, tolerance = 0.10, fit_carcass = true, source = "[estimate] APE-169: a slick's 0.2-0.4 m; sets structure.lateral_carcass_stiffness" },
 ]
-camber_thrust_per_deg = [
-  { load = 2300.0, value = 5.8, tolerance = 0.5, source = "provisional: camber factor fitted to the MF's pvy3 0.15 [est], 6.0 N/deg at Fz0" },
-]
+working_range_c = { value = [66.5, 93.5], tolerance = 7.0, source = "centre 80 degC [sourced, weak]: er.autopilot Fig. 24 nominal, Hankook's 80-100 degC; width 25-30 K [estimate] (APE-169's rule); peak Fy within 3 % (Pirelli's definition)" }
+warm_up_c = { value = 48.0, tolerance = 8.0, source = "[estimate] cold grip 0.91 +-0.04 at 50 degC, 0.78 at 20 degC: 90 % near 48 degC; the IMS finals ran 45-58 degC, so the cold side matters" }
 
 [lateral]
 pcy1 = 1.40 # shape
