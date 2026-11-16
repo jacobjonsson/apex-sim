@@ -851,7 +851,7 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
+    /// (auto-start setting and engine temperature kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -862,9 +862,10 @@ impl Car {
             *old = new;
         }
         self.corners = fresh.corners;
-        let auto_start = self.drivetrain.auto_start();
+        let (auto_start, oil) = (self.drivetrain.auto_start(), self.drivetrain.oil_temperature());
         self.drivetrain = fresh.drivetrain;
         self.drivetrain.set_auto_start(auto_start);
+        self.drivetrain.set_oil_temperature(oil);
         self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
         // The fuel settles, the collector refilled.
         if let Some(t) = &mut self.tank {
@@ -953,6 +954,13 @@ impl Car {
     /// [`Drivetrain::set_starter`].
     pub fn set_starter(&mut self, pressed: bool) {
         self.drivetrain.set_starter(pressed);
+    }
+
+    /// The engine's oil and coolant at `temperature` [K]: a cold start
+    /// after standing at that ambient (warm, 90 degC, by default). Kept by
+    /// [`Self::place`]. See [`Drivetrain::set_oil_temperature`].
+    pub fn set_engine_temperature(&mut self, temperature: f64) {
+        self.drivetrain.set_oil_temperature(temperature);
     }
 
     /// Auto-start (default on): a stalled engine restarts on the starter by

@@ -55,7 +55,10 @@
 //!                    of the limiter (6500 rpm in the FF1600)
 //!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s (another
 //!                    car's gearing: 4000 rpm in 2nd), driveline
-//!                    torque ringing (shunt) and how fast the tires damp it
+//!                    torque ringing (shunt) and how fast the tires damp it,
+//!                    the engine on its mean torque (firing pulses off),
+//!                    against the rigid-wheel model on the driven axles'
+//!                    springs (all-wheel drive: both, `shunt_stiffness`)
 //!   brake_fade.csv   repeated hard stops (below), every 10 ms: front-left
 //!                    and rear-left disc and pad temperatures, friction,
 //!                    brake power and heat into the hub
@@ -87,8 +90,8 @@
 //! gas torque about the mean, the peak cylinder pressure (at 4500 rpm and
 //! peak torque) and the shaft torque's ripple by gear and speed; the
 //! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
-//! the shunt, each wheel's torque and twist after a tip-in, open and with
-//! a limited-slip differential.
+//! the shunt (firing pulses off), each wheel's torque and twist after a
+//! tip-in, open and with a limited-slip differential.
 //!
 //! Understeer gradient off and on power: the ramp steer again with the
 //! speed held by a PI throttle, freely and against a pull of 0.25 g at the
@@ -1489,7 +1492,7 @@ fn anti_pitch(def: &CarDefinition) {
 /// step and the dt.
 fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f64) {
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
-    let mut car = Car::new(def.clone());
+    let mut car = Car::new(mean_torque(def));
     car.set_speed(speed);
     assert_eq!(car.drivetrain().gear(), gear, "set_speed picks the gear for this speed");
     car.set_lever(Some(gear));
@@ -1507,6 +1510,17 @@ fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f6
         t += dt;
     }
     (shaft, accel, dt)
+}
+
+/// `def` with the engine giving its mean torque only (`firing_pulses`
+/// off): for the driveline's own response, which the firing pulses
+/// (APE-245) would ripple at the firing frequency.
+fn mean_torque(def: &CarDefinition) -> CarDefinition {
+    let mut v = def.clone();
+    if let Some(c) = &mut v.params.engine.compression {
+        c.firing_pulses = false;
+    }
+    v
 }
 
 /// Ringing after a step: frequency from the first two peaks [Hz], overshoot
@@ -1576,7 +1590,8 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);
         let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
         let g = p.overall_ratio(gear);
-        let held = (p.common_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        // Both axles' springs on all-wheel drive (APE-249).
+        let held = (p.shunt_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
         println!(
             "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
             speed * 3.6,
@@ -1893,16 +1908,57 @@ fn dog_limits(def: &CarDefinition, dt: f64) {
 /// tank dry so it cannot fire: how far the speed swings with the
 /// compressions. Then with fuel: when a cylinder catches, and idle.
 fn cranking(def: &CarDefinition, dt: f64) {
+    let Some(warm) = crank_at(def, None, dt) else {
+        println!("  cranking: the car carries no fuel tank to run dry");
+        return;
+    };
+    let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
+    println!("  cranking{pulses}, clutch pressed, no fuel: {}", warm.line());
+    // Cold starts (APE-244): the oil's viscosity raises the friction.
+    let oil = &def.params.engine.oil;
+    println!("  cold starts, oil and coolant at (friction x warm): cranking with no fuel; with fuel");
+    for c in [40.0, 20.0, 10.0, 0.0, -10.0, -20.0, -30.0] {
+        let t = c + 273.15;
+        if let Some(r) = crank_at(def, Some(t), dt) {
+            println!("    {c:+4.0} degC (x{:.2}, oil {:.0} mm^2/s): {}", oil.friction_factor(t), oil.viscosity(t), r.line());
+        }
+    }
+}
+
+/// One crank test's results ([`crank_at`]).
+struct Crank {
+    /// Cranking speed, no fuel: lowest, highest, mean [rpm].
+    speed: (f64, f64, f64),
+    /// With fuel: when it fired and at what speed [s, rpm]; when it idled [s].
+    fired: Option<(f64, f64)>,
+    idling: Option<f64>,
+}
+
+impl Crank {
+    fn line(&self) -> String {
+        let (lo, hi, mean) = self.speed;
+        let fired = self.fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
+        let idling = self.idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
+        format!("{lo:.0}-{hi:.0} rpm, mean {mean:.0}; with fuel it {fired}, {idling}")
+    }
+}
+
+/// Crank the engine in neutral with the clutch pressed, the oil and
+/// coolant at `oil` [K] (None: warm): 2 s with the tank dry (the speed
+/// after the first second), then with fuel and the starter held until it
+/// fires (3 s at most), and how long until it idles. None if the car has
+/// no tank to run dry.
+fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
     let mut car = Car::new(def.clone());
     car.set_auto_start(false);
     car.set_lever(Some(NEUTRAL));
-    if car.set_fuel(Some(0.0)).is_err() {
-        println!("  cranking: the car carries no fuel tank to run dry");
-        return;
-    }
+    car.set_fuel(Some(0.0)).ok()?;
     let pressed = Controls { clutch: Some(1.0), ..Default::default() };
     for _ in 0..(3.0 / dt) as usize {
         car.step(&pressed, dt);
+    }
+    if let Some(t) = oil {
+        car.set_engine_temperature(t);
     }
     car.set_starter(true);
     let (mut lo, mut hi, mut sum, mut n) = (f64::MAX, f64::MIN, 0.0, 0.0);
@@ -1921,21 +1977,21 @@ fn cranking(def: &CarDefinition, dt: f64) {
     let idle = def.params.engine.idle_rpm;
     let (mut t, mut fired, mut idling) = (0.0, None, None);
     car.set_starter(true);
-    while t < 3.0 && idling.is_none() {
+    while t < 6.0 && idling.is_none() {
         let d = car.step(&pressed, dt).drivetrain;
         t += dt;
         if fired.is_none() && !d.stalled {
             fired = Some((t, d.rpm));
             car.set_starter(false);
         }
+        if fired.is_none() && t >= 3.0 {
+            break;
+        }
         if fired.is_some() && d.rpm >= 0.96 * idle {
             idling = Some(t);
         }
     }
-    let fired = fired.map_or("never fires".to_string(), |(t, rpm)| format!("fires after {t:.3} s at {rpm:.0} rpm"));
-    let idling = idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
-    let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
-    println!("  cranking{pulses}, clutch pressed, no fuel: {lo:.0}-{hi:.0} rpm, mean {:.0}; with fuel it {fired}, {idling}", sum / n);
+    Some(Crank { speed: (lo, hi, sum / n), fired, idling })
 }
 
 /// Firing pulses (APE-230): idling in neutral, the engine speed's swing;
@@ -2136,7 +2192,7 @@ fn unequal_shafts(def: &CarDefinition, dt: f64) {
         }
     };
     let run = |def: &CarDefinition| {
-        let mut car = Car::new(def.clone());
+        let mut car = Car::new(mean_torque(def));
         car.set_speed(speed);
         car.set_lever(Some(2));
         let mut shaft = Vec::new();
