@@ -271,8 +271,9 @@
 //!                        racing line: the car's [robot] pace_g, else 1.1;
 //!                        0.8 on the centreline)
 //!          --centreline  preview/lap: the old robot, pure pursuit on the
-//!                        centreline (default: a minimum-curvature racing
-//!                        line with a speed profile from the car's grip)
+//!                        centreline (default: a racing line, minimum
+//!                        curvature refined towards minimum time, with a
+//!                        speed profile from the car's grip)
 //!          --record FILE where the replay goes (default out/drive/
 //!                        session.replay, preview.replay or lap.replay)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
@@ -372,6 +373,7 @@ mod dash;
 mod hud;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod laps;
+mod learn;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod replay;
 #[cfg(windows)]
@@ -3026,14 +3028,19 @@ tools/drive/src/main.rs for all of them.";
         );
         println!("  {}", surface_text(track));
         match pilot.plan() {
-            Some(plan) => println!(
-                "  racing line: minimum curvature with the line {:.2} m inside the track edge, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
-                plan.inset,
-                plan.line.length,
-                format_lap(plan.predicted_lap()),
-                format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),
-                planning * 1e3
-            ),
+            Some(plan) => {
+                let refined = plan.refinement.map_or(String::new(), |r| {
+                    format!(", refined towards minimum time ({} of {} bumps kept round {} corners; minimum curvature alone {})", r.kept, r.tried, r.corners, format_lap(r.before))
+                });
+                println!(
+                    "  racing line: minimum curvature with the line {:.2} m inside the track edge{refined}, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
+                    plan.inset,
+                    plan.line.length,
+                    format_lap(plan.predicted_lap()),
+                    format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),
+                    planning * 1e3
+                )
+            }
             None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
         }
         println!("  fuel: {}", venue.fuel_text());
@@ -3199,7 +3206,7 @@ tools/drive/src/main.rs for all of them.";
         };
         let alone = [here];
         let traffic = if others.is_empty() { &alone[..] } else { others };
-        if let Some((x, y, yaw)) = m.step(track, car, &here, traffic, 0, dt) {
+        if let Some((x, y, yaw)) = m.step(track, car, &here, traffic, 0, pilot.self_help(), dt) {
             tape.command(Command::Recover(x, y, yaw));
             car.place(x, y, yaw);
             pilot.reset();
@@ -6139,6 +6146,9 @@ tools/drive/src/main.rs for all of them.";
             let library = TrackLibrary::load(&data).expect("library");
             let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
             const AV21_FAST: f64 = 1.6;
+            // From lap to lap the robot learns (APE-233): a lap may be at
+            // most this much slower than the one before [s].
+            const LEARNED_SLOWER: f64 = 0.05;
             let wall = Instant::now();
             let results: Vec<_> = thread::scope(|s| {
                 let runs: Vec<_> = [(DEFAULT_CAR, None), (AV21, None), (AV21, Some(AV21_FAST))]
@@ -6188,11 +6198,17 @@ tools/drive/src/main.rs for all of them.";
                     if k == 0 || pace.is_some() {
                         continue;
                     }
-                    if *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
+                    // Lap 2, the first flying lap, drives the plan as it
+                    // is; from lap 3 the robot drives what it learned
+                    // (APE-233): never slower.
+                    if k == 1 && *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
                         failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", k + 1, format_lap(lap.time)));
                     }
-                    if *car_file == AV21 && (lap.time >= fastest || (lap.time - laps[1].time).abs() > 0.1) {
-                        failures.push(format!("{id}: lap {} {} (lap 2 {}; the FF1600's fastest {fastest:.3} s)", k + 1, format_lap(lap.time), format_lap(laps[1].time)));
+                    if *car_file == AV21 && lap.time >= fastest {
+                        failures.push(format!("{id}: lap {} {} (the FF1600's fastest {fastest:.3} s)", k + 1, format_lap(lap.time)));
+                    }
+                    if k > 1 && lap.time > laps[k - 1].time + LEARNED_SLOWER {
+                        failures.push(format!("{id}: lap {} {} slower than lap {} {} (learning)", k + 1, format_lap(lap.time), k, format_lap(laps[k - 1].time)));
                     }
                 }
             }

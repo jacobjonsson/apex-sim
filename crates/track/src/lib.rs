@@ -32,6 +32,7 @@ pub mod caster;
 pub mod far;
 mod library;
 pub mod horizon;
+mod min_time;
 pub mod racing_line;
 pub mod scenery;
 mod spline;
@@ -39,6 +40,7 @@ mod terrain;
 mod timing;
 
 pub use library::{Selection, TrackEntry, TrackLibrary};
+pub use min_time::Refinement;
 pub use racing_line::{AxleGrip, GripLimits, RacingLine, SpeedProfile};
 pub use scenery::Scenery;
 pub use terrain::{HEIGHTMAP_FADE, Terrain};

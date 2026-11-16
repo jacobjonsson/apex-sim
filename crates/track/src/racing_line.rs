@@ -10,7 +10,8 @@
 //! then the stations themselves), so the long wavelengths that Gauss-Seidel
 //! is slow on are settled on the coarse grids. Minimum curvature is not
 //! minimum time (it ignores where the car is power-limited), but it is the
-//! usual first approximation and it is robust.
+//! usual first approximation and it is robust; [`RacingLine::minimum_time`]
+//! (APE-232) refines it corner by corner.
 //!
 //! **Speed.** [`RacingLine::speed_profile`]: the highest speed each point
 //! allows on a friction ellipse (lateral grip against the line's curvature),
@@ -261,7 +262,7 @@ impl GripLimits {
     /// The highest speed station `i` of `line` can be taken at, from the
     /// lateral grip alone [m/s]: the lowest at which the corner asks for
     /// all of it, or the speed cap if it never does.
-    fn corner_speed(&self, line: &RacingLine, i: usize) -> f64 {
+    pub(crate) fn corner_speed(&self, line: &RacingLine, i: usize) -> f64 {
         let k = line.curvature[i].abs().max(1e-6);
         let spare = |v: f64| self.lateral_at(line, i, v) - v * v * k;
         // Up from rest in 1 m/s steps to the first speed it runs out at,
@@ -345,49 +346,15 @@ impl RacingLine {
         let st = track.stations();
         let n = st.len();
         assert_eq!(offsets.len(), n, "one offset per station");
-        let points: Vec<Vec3> = st
-            .iter()
-            .zip(&offsets)
-            .map(|(s, &o)| {
-                // Left is horizontal; banking raises the left edge.
-                let p = s.centre + s.left * o;
-                Vec3::new(p.x, p.y, s.centre.z + o * s.bank.tan())
-            })
-            .collect();
-        let at = |i: isize| points[i.rem_euclid(n as isize) as usize];
-        let horiz = |v: Vec3| Vec3::new(v.x, v.y, 0.0);
-        let mut tangents = Vec::with_capacity(n);
-        let mut curvature = Vec::with_capacity(n);
-        // Curvature from the circle through points K stations either side:
-        // smooth enough for speeds without blurring a hairpin (K = 3 m).
-        const K: isize = 3;
-        for i in 0..n as isize {
-            let (a, b, c) = (horiz(at(i - K)), horiz(at(i)), horiz(at(i + K)));
-            tangents.push((c - a).try_normalize().unwrap_or(Vec3::new(1.0, 0.0, 0.0)));
-            let (u, v) = (b - a, c - b);
-            let cross = u.x * v.y - u.y * v.x;
-            let denom = u.length() * v.length() * (c - a).length();
-            curvature.push(if denom > 0.0 { 2.0 * cross / denom } else { 0.0 });
-        }
+        let points: Vec<Vec3> = st.iter().zip(&offsets).map(|(s, &o)| line_point(s, o)).collect();
+        let (tangents, curvature) = (0..n).map(|i| turn_at(&points, i)).unzip();
         let mut distance = Vec::with_capacity(n);
         let mut d = 0.0;
         for i in 0..n {
             distance.push(d);
-            d += (horiz(at(i as isize + 1)) - horiz(at(i as isize))).length();
+            d += run_at(&points, i);
         }
-        // Grade and vertical curvature over V stations either side (the
-        // track's height is smooth over a few metres; shorter is noise).
-        const V: isize = 5;
-        let run = |a: isize, b: isize| (horiz(at(b)) - horiz(at(a))).length().max(1e-6);
-        let mut grade = Vec::with_capacity(n);
-        let mut vertical_curvature = Vec::with_capacity(n);
-        for i in 0..n as isize {
-            let (h0, h1) = (run(i - V, i), run(i, i + V));
-            let (g0, g1) = ((at(i).z - at(i - V).z) / h0, (at(i + V).z - at(i).z) / h1);
-            let g = (at(i + V).z - at(i - V).z) / (h0 + h1);
-            grade.push(g);
-            vertical_curvature.push((g1 - g0) / (0.5 * (h0 + h1)) * (1.0 + g * g).powf(-1.5));
-        }
+        let (grade, vertical_curvature) = (0..n).map(|i| slope_at(&points, i)).unzip();
         let bank = st.iter().map(|s| s.bank).collect();
         Self { offsets, points, tangents, curvature, distance, grade, vertical_curvature, bank, length: d }
     }
@@ -407,27 +374,42 @@ impl RacingLine {
     /// deceleration from drag and rolling resistance at `v`.
     pub fn speed_profile(&self, grip: &GripLimits, power: impl Fn(f64) -> f64, drag: impl Fn(f64) -> f64) -> SpeedProfile {
         let n = self.curvature.len();
-        let cos = |i: usize| 1.0 / (1.0 + self.grade[i] * self.grade[i]).sqrt();
-        let corner: Vec<f64> = (0..n).map(|i| grip.corner_speed(self, i)).collect();
-        // Gravity along the line, positive uphill [m/s^2].
-        let climb = |i: usize| GRAVITY * self.grade[i] * cos(i);
-        let mut v = corner.clone();
+        let mut v: Vec<f64> = (0..n).map(|i| grip.corner_speed(self, i)).collect();
         // Backward (braking), twice round so it wraps.
         for step in 0..2 * n {
             let i = (2 * n - 1 - step) % n;
-            let j = (i + 1) % n;
-            let a = grip.braking_at(self, j, v[j]) + drag(v[j]) + climb(i);
-            v[i] = v[i].min((v[j] * v[j] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
+            v[i] = v[i].min(self.braked(grip, &drag, i, v[(i + 1) % n], self.segment(i)));
         }
         // Forward (traction and power).
         for step in 0..2 * n {
             let i = step % n;
             let j = (i + 1) % n;
-            let a = grip.traction_at(self, i, v[i]).min(power(v[i])) - drag(v[i]) - climb(i);
-            v[j] = v[j].min((v[i] * v[i] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
+            v[j] = v[j].min(self.driven(grip, &power, &drag, i, v[i], self.segment(i)));
         }
         let accel = (0..n).map(|i| (v[(i + 1) % n].powi(2) - v[i].powi(2)) / (2.0 * self.segment(i).max(1e-6))).collect();
         SpeedProfile { speed: v, accel }
+    }
+
+    /// The backward pass's step: the highest speed at station `i` from
+    /// which the car can brake to `v_next` at the next station, `seg` [m]
+    /// on (braking, drag and the climb).
+    pub(crate) fn braked(&self, grip: &GripLimits, drag: &impl Fn(f64) -> f64, i: usize, v_next: f64, seg: f64) -> f64 {
+        let j = (i + 1) % self.curvature.len();
+        let a = grip.braking_at(self, j, v_next) + drag(v_next) + self.climb(i);
+        (v_next * v_next + 2.0 * a.max(0.0) * seg).sqrt()
+    }
+
+    /// The forward pass's step: the highest speed at the next station
+    /// from `v` at station `i`, `seg` [m] on (traction and power, less
+    /// drag and the climb).
+    pub(crate) fn driven(&self, grip: &GripLimits, power: &impl Fn(f64) -> f64, drag: &impl Fn(f64) -> f64, i: usize, v: f64, seg: f64) -> f64 {
+        let a = grip.traction_at(self, i, v).min(power(v)) - drag(v) - self.climb(i);
+        (v * v + 2.0 * a.max(0.0) * seg).sqrt()
+    }
+
+    /// Gravity along the line at station `i`, positive uphill [m/s^2].
+    fn climb(&self, i: usize) -> f64 {
+        GRAVITY * self.grade[i] / (1.0 + self.grade[i] * self.grade[i]).sqrt()
     }
 
     /// Sum of squared curvature times segment length [1/m]: what the
@@ -435,6 +417,57 @@ impl RacingLine {
     pub fn curvature_energy(&self) -> f64 {
         (0..self.curvature.len()).map(|i| self.curvature[i].powi(2) * self.segment(i)).sum()
     }
+}
+
+/// The line point at `offset` [m] left of station `s`'s centre: left is
+/// horizontal, banking raises the left edge.
+pub(crate) fn line_point(s: &crate::Station, offset: f64) -> Vec3 {
+    let p = s.centre + s.left * offset;
+    Vec3::new(p.x, p.y, s.centre.z + offset * s.bank.tan())
+}
+
+/// Curvature from the circle through points this many stations either
+/// side: smooth enough for speeds without blurring a hairpin (3 m).
+pub(crate) const TURN_SPAN: usize = 3;
+/// Grade and vertical curvature over this many stations either side (the
+/// track's height is smooth over a few metres; shorter is noise).
+pub(crate) const SLOPE_SPAN: usize = 5;
+
+fn horiz(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, v.y, 0.0)
+}
+
+fn point_at(points: &[Vec3], i: isize) -> Vec3 {
+    points[i.rem_euclid(points.len() as isize) as usize]
+}
+
+/// Unit horizontal tangent and horizontal curvature [1/m] of the closed
+/// line through `points` at station `i`.
+pub(crate) fn turn_at(points: &[Vec3], i: usize) -> (Vec3, f64) {
+    let (i, k) = (i as isize, TURN_SPAN as isize);
+    let (a, b, c) = (horiz(point_at(points, i - k)), horiz(point_at(points, i)), horiz(point_at(points, i + k)));
+    let tangent = (c - a).try_normalize().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let (u, v) = (b - a, c - b);
+    let cross = u.x * v.y - u.y * v.x;
+    let denom = u.length() * v.length() * (c - a).length();
+    (tangent, if denom > 0.0 { 2.0 * cross / denom } else { 0.0 })
+}
+
+/// Horizontal length from station `i` to the next [m].
+pub(crate) fn run_at(points: &[Vec3], i: usize) -> f64 {
+    let i = i as isize;
+    (horiz(point_at(points, i + 1)) - horiz(point_at(points, i))).length()
+}
+
+/// Grade [-] and vertical curvature [1/m] at station `i`.
+pub(crate) fn slope_at(points: &[Vec3], i: usize) -> (f64, f64) {
+    let (i, v) = (i as isize, SLOPE_SPAN as isize);
+    let at = |k: isize| point_at(points, k);
+    let run = |a: isize, b: isize| (horiz(at(b)) - horiz(at(a))).length().max(1e-6);
+    let (h0, h1) = (run(i - v, i), run(i, i + v));
+    let (g0, g1) = ((at(i).z - at(i - v).z) / h0, (at(i + v).z - at(i).z) / h1);
+    let g = (at(i + v).z - at(i - v).z) / (h0 + h1);
+    (g, (g1 - g0) / (0.5 * (h0 + h1)) * (1.0 + g * g).powf(-1.5))
 }
 
 /// Centreline point, left vector and half width at distance `s` [m],

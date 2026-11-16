@@ -13,9 +13,11 @@
 //! centreline where it is (or up to 200 m further back, 10 m at a time),
 //! facing along the lap, at rest: only where no car is within
 //! [`CLEAR`] and none is coming up from up to [`APPROACH`] behind, so the
-//! car rejoins without being hit. A car that can still drive off by itself
+//! A car that can still drive off by itself
 //! (back to the track at a crawl) is left to its controller, which already
-//! steers it back to its line.
+//! steers it back to its line, and so is a robot turning round under its
+//! own power (APE-234, `Autopilot::self_help`): the marshal steps in only
+//! once it has given up.
 //!
 //! The marshal's decisions come from the cars' states after the last step
 //! (the board's traffic), so the field replays them exactly.
@@ -57,15 +59,17 @@ pub struct Marshal {
 impl Marshal {
     /// One step of `dt` with the car `car` at `here` on `track`: where to
     /// put it back now, if it needs help and there is a gap (`traffic`:
-    /// every car, `me` this one).
-    pub fn step(&mut self, track: &Track, car: &Car, here: &Traffic, traffic: &[Traffic], me: usize, dt: f64) -> Option<(f64, f64, f64)> {
+    /// every car, `me` this one). `self_help`: its driver is getting it
+    /// going by itself (no help needed meanwhile).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, track: &Track, car: &Car, here: &Traffic, traffic: &[Traffic], me: usize, self_help: bool, dt: f64) -> Option<(f64, f64, f64)> {
         self.clock += dt;
         let speed = car.velocity.length();
         let st = track.stations()[track.station_index(here.s)];
         let forward = car.orientation.rotate(apex_core::math::Vec3::X);
         let heading = forward.x * st.tangent.x + forward.y * st.tangent.y;
         let beyond = here.offset.abs() - st.half_width;
-        let grow = |t: &mut f64, on: bool| *t = if on { *t + dt } else { 0.0 };
+        let grow = |t: &mut f64, on: bool| *t = if on && !self_help { *t + dt } else { 0.0 };
         grow(&mut self.stuck, speed < STUCK_SPEED);
         grow(&mut self.off, beyond > OFF_BY && speed < OFF_SPEED);
         grow(&mut self.wrong, heading < -0.5);
@@ -135,7 +139,7 @@ mod tests {
         let mut m = Marshal::default();
         let mut placed = None;
         for _ in 0..(1000.0 * (SETTLE + STUCK_TIME + 1.0)) as usize {
-            placed = placed.or(m.step(&track, &car, &me, &[me, coming], 0, 1e-3));
+            placed = placed.or(m.step(&track, &car, &me, &[me, coming], 0, false, 1e-3));
         }
         let (x, y, yaw) = placed.expect("rejoined");
         let loc = track.locate(Vec3::new(x, y, 0.0), None);
@@ -146,7 +150,7 @@ mod tests {
         let mut m = Marshal::default();
         let mut placed = None;
         for _ in 0..(1000.0 * (SETTLE + STUCK_TIME + 1.0)) as usize {
-            placed = placed.or(m.step(&track, &car, &me, &[me], 0, 1e-3));
+            placed = placed.or(m.step(&track, &car, &me, &[me], 0, false, 1e-3));
         }
         let (x, y, _) = placed.expect("rejoined");
         assert!((track.locate(Vec3::new(x, y, 0.0), None).s - st.s).abs() < 1.0);
@@ -165,13 +169,20 @@ mod tests {
         // Standing still, but within the start's first seconds.
         let me = Traffic { s: st.s, offset: 0.0, speed: 0.0 };
         for _ in 0..(1000.0 * (SETTLE - 1.0)) as usize {
-            assert!(m.step(&track, &car, &me, &[me], 0, 1e-3).is_none());
+            assert!(m.step(&track, &car, &me, &[me], 0, false, 1e-3).is_none());
         }
         // Moving along the track.
         car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 30.0;
         let moving = Traffic { speed: 30.0, ..me };
         for _ in 0..20_000 {
-            assert!(m.step(&track, &car, &moving, &[moving], 0, 1e-3).is_none());
+            assert!(m.step(&track, &car, &moving, &[moving], 0, false, 1e-3).is_none());
+        }
+        assert!(m.waiting.is_none());
+        // Stuck the wrong way round, but its driver is turning it round.
+        car.velocity = Vec3::ZERO;
+        car.place(st.centre.x, st.centre.y, yaw + std::f64::consts::PI);
+        for _ in 0..30_000 {
+            assert!(m.step(&track, &car, &me, &[me], 0, true, 1e-3).is_none());
         }
         assert!(m.waiting.is_none());
     }
