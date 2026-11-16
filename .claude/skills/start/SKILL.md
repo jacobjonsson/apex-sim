@@ -61,6 +61,6 @@ Issue: `$ARGUMENTS`. If it is empty, pick one (step 0).
    - **Out of scope:** anything you will leave as a follow-up, and any
      hardware check you will ask Jacob to try.
 5. **Begin.** Commit only when the user asks. Name the issue in commit
-   messages (`... (APE-N)`). Work found outside the task goes to
-   `/file-issue`, not into this branch. When it is done and verified,
+   messages (`... (APE-N)`). Work found outside the task goes to a
+   new APE issue (house style in CLAUDE.md), not into this branch. When it is done and verified,
    say it is ready for `/land APE-N`.

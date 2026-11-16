@@ -1,7 +1,0 @@
-#!/bin/sh
-# vehicle-gen wrapper (POSIX shells, Git Bash): python3 or python.
-DIR="$(cd "$(dirname "$0")" && pwd)"
-if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(sys.version_info < (3, 10))" 2>/dev/null; then
-  exec python3 "$DIR/vehicle_gen.py" "$@"
-fi
-exec python "$DIR/vehicle_gen.py" "$@"
