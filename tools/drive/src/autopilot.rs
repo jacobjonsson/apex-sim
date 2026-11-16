@@ -4,8 +4,10 @@
 //!
 //! - **Racing line** ([`Autopilot::racing`], the default in the drive tool):
 //!   a minimum-curvature line within the track width (less half the car's
-//!   track and a margin) and a speed profile from the car's grip, power and
-//!   drag (`apex_track::racing_line`). Steering follows the line's
+//!   track and a margin), refined corner by corner towards minimum time
+//!   for the car (APE-232, `RacingLine::minimum_time`), and a speed
+//!   profile from the car's grip, power and drag
+//!   (`apex_track::racing_line`). Steering follows the line's
 //!   curvature with feedback on the lateral and heading error; pedals follow
 //!   the profile with feedforward braking.
 //! - **Centreline** ([`Autopilot::new`], `--centreline`): the original test
@@ -67,7 +69,7 @@
 
 use crate::replay::CarInputs;
 use apex_core::math::Vec3;
-use apex_track::{AxleGrip, GripLimits, RacingLine, SpeedProfile, Track};
+use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, SpeedProfile, Track};
 use apex_vehicle::contact::BodyState;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
 use std::sync::{Arc, Mutex};
@@ -92,6 +94,9 @@ pub struct Plan {
     brake_full: f64,
     /// What the robot measured of its car.
     pub feel: CarFeel,
+    /// How the line was refined towards minimum time (APE-232; None: the
+    /// line as given).
+    pub refinement: Option<Refinement>,
 }
 
 /// What the robot measures of its car before it plans (APE-215): the car
@@ -292,15 +297,22 @@ fn load_sensitivity(tire: &apex_tire::Tire, load: f64) -> f64 {
 const CREST: f64 = 1.15;
 
 impl Plan {
-    /// Plan a minimum-curvature line on `track` for the car in `def`,
-    /// cornering and braking at `pace_g` g, with the outer tires kept
-    /// `margin` m inside the track edge.
+    /// Plan a line on `track` for the car in `def`, cornering and braking
+    /// at `pace_g` g, with the outer tires kept `margin` m inside the
+    /// track edge: minimum curvature, then refined towards minimum time
+    /// for this car at this pace.
     pub fn new(track: &Track, def: &CarDefinition, pace_g: f64, margin: f64) -> Self {
         let p = &def.params;
         let half_car = 0.5 * p.geometry.track_front.max(p.geometry.track_rear);
         let inset = half_car + margin;
         let line = RacingLine::minimum_curvature(track, inset);
-        Self::on_line(line, def, pace_g, inset)
+        // Then corner by corner towards minimum time (APE-232), for the
+        // car as weighed at this pace.
+        let feel = CarFeel::of(def);
+        let (line, refinement) = Self::limits(def, pace_g, &feel, p.mass.mass, |grip, power, drag| line.minimum_time(track, inset, grip, power, drag));
+        let mut plan = Self::on_line_feeling(line, def, pace_g, inset, feel);
+        plan.refinement = Some(refinement);
+        plan
     }
 
     /// The same line with the speeds planned at `pace_g` instead (the
@@ -342,7 +354,7 @@ impl Plan {
         });
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
         let brake_full = p.brakes.max_torque() / (r * m);
-        Self { line, profile, full, grip, inset, brake_full, feel }
+        Self { line, profile, full, grip, inset, brake_full, feel, refinement: None }
     }
 
     /// The grip and speed profile of the car of `def` weighing `mass` [kg]
@@ -351,6 +363,12 @@ impl Plan {
     /// off it for a heavier car; the measured drive, drag and downforce go
     /// over the mass.
     fn profile_at(line: &RacingLine, def: &CarDefinition, pace_g: f64, feel: &CarFeel, mass: f64) -> (GripLimits, SpeedProfile) {
+        Self::limits(def, pace_g, feel, mass, |grip, power, drag| (*grip, line.speed_profile(grip, power, drag)))
+    }
+
+    /// `with` the grip, the drive and the resistance of the car of `def`
+    /// weighing `mass` [kg] at `pace_g` (see [`Self::profile_at`]).
+    fn limits<T>(def: &CarDefinition, pace_g: f64, feel: &CarFeel, mass: f64, with: impl FnOnce(&GripLimits, &dyn Fn(f64) -> f64, &dyn Fn(f64) -> f64) -> T) -> T {
         let p = &def.params;
         let m = mass;
         let wf = p.mass.weight_front;
@@ -385,8 +403,7 @@ impl Plan {
         // the FF1600 was always planned under (it never reaches it).
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
         let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase };
-        let profile = line.speed_profile(&grip, power, drag);
-        (grip, profile)
+        with(&grip, &power, &drag)
     }
 
     /// The profile's speed and acceleration at fractional station `u`
@@ -758,7 +775,7 @@ impl Autopilot {
         def.params.robot.map_or(Self::RACING_PACE, |r| r.pace_g)
     }
 
-    /// A robot on a minimum-curvature racing line, cornering and braking
+    /// A robot on its racing line ([`Plan::new`]), cornering and braking
     /// at `pace_g` g.
     pub fn racing(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
         Self::with_plan(Arc::new(Plan::new(track, def, pace_g, RACING_MARGIN)))

@@ -37,7 +37,7 @@ true_north_deg = 0.00
 time_zone = "Europe/London"
 credits = "Original layout for apex-sim"
 licence = "Original apex-sim data, no third-party sources (the same terms as the rest of the repository)"
-robot_lap = [57.23, 58.23] # measured 0:57.731 (APE-20: measured drive)
+robot_lap = [56.62, 57.62] # measured 0:57.116 (APE-232: minimum-time line)
 
 [[track]]
 id = "brands_hatch_indy"
@@ -51,7 +51,7 @@ true_north_deg = -1.77
 time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 (c) Environment Agency copyright and/or database right 2018. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
-robot_lap = [56.46, 57.46] # measured 0:56.964 (APE-20: measured drive)
+robot_lap = [56.15, 57.15] # measured 0:56.647 (APE-232: minimum-time line)
 
 [[track]]
 id = "brands_hatch_gp"
@@ -65,7 +65,7 @@ true_north_deg = -1.77
 time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 (c) Environment Agency copyright and/or database right 2018. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
-robot_lap = [110.27, 111.27] # measured 1:50.765 (APE-20: measured drive)
+robot_lap = [108.82, 109.82] # measured 1:49.323 (APE-232: minimum-time line)
 
 [[track]]
 id = "cadwell_park"
@@ -79,7 +79,7 @@ true_north_deg = -1.56
 time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2019 (c) Environment Agency copyright and/or database right 2019. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
-robot_lap = [103.70, 104.70] # measured 1:44.197 (APE-20: measured drive)
+robot_lap = [102.97, 103.97] # measured 1:43.469 (APE-232: minimum-time line)
 
 [[track]]
 id = "oulton_park_island"
@@ -93,7 +93,7 @@ true_north_deg = 0.49
 time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2021 (c) Environment Agency copyright and/or database right 2021. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
-robot_lap = [101.47, 102.47] # measured 1:41.972 (APE-20: measured drive)
+robot_lap = [100.04, 101.04] # measured 1:40.544 (APE-232: minimum-time line)
 
 [[track]]
 id = "snetterton_300"
@@ -107,7 +107,7 @@ true_north_deg = -2.34
 time_zone = "Europe/London"
 credits = "Terrain: Environment Agency LIDAR Composite DTM 2022, 1 m (c) Environment Agency copyright and/or database right 2022. Asphalt edges: Environment Agency National LIDAR Programme intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain and intensity data: Open Government Licence v3.0."
-robot_lap = [136.34, 137.34] # measured 2:16.840 (APE-20: measured drive)
+robot_lap = [134.07, 135.07] # measured 2:14.570 (APE-232: minimum-time line)
 
 [[track]]
 id = "monza"
@@ -121,7 +121,7 @@ true_north_deg = -0.20
 time_zone = "Europe/Rome"
 credits = "Terrain: Regione Lombardia DTM 5x5 (2015 edition), 5 m (c) Regione Lombardia, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Creative Commons Attribution 4.0 (Regione Lombardia)."
-robot_lap = [142.17, 143.17] # measured 2:22.671 (APE-20: measured drive)
+robot_lap = [141.19, 142.19] # measured 2:21.688 (APE-232: minimum-time line)
 
 [[track]]
 id = "spa"
@@ -135,4 +135,4 @@ true_north_deg = -2.29
 time_zone = "Europe/Brussels"
 credits = "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Creative Commons Attribution 4.0 (Service public de Wallonie)."
-robot_lap = [177.45, 178.45] # measured 2:57.953 (APE-20: measured drive)
+robot_lap = [175.59, 176.59] # measured 2:56.090 (APE-232: minimum-time line)

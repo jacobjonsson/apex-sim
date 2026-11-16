@@ -269,8 +269,9 @@
 //!                        racing line: the car's [robot] pace_g, else 1.1;
 //!                        0.8 on the centreline)
 //!          --centreline  preview/lap: the old robot, pure pursuit on the
-//!                        centreline (default: a minimum-curvature racing
-//!                        line with a speed profile from the car's grip)
+//!                        centreline (default: a racing line, minimum
+//!                        curvature refined towards minimum time, with a
+//!                        speed profile from the car's grip)
 //!          --record FILE where the replay goes (default out/drive/
 //!                        session.replay, preview.replay or lap.replay)
 //!          --stream-port P   live telemetry to 127.0.0.1:P (default 47474)
@@ -2885,14 +2886,19 @@ tools/drive/src/main.rs for all of them.";
         );
         println!("  {}", surface_text(track));
         match pilot.plan() {
-            Some(plan) => println!(
-                "  racing line: minimum curvature with the line {:.2} m inside the track edge, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
-                plan.inset,
-                plan.line.length,
-                format_lap(plan.predicted_lap()),
-                format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),
-                planning * 1e3
-            ),
+            Some(plan) => {
+                let refined = plan.refinement.map_or(String::new(), |r| {
+                    format!(", refined towards minimum time ({} of {} bumps kept round {} corners; minimum curvature alone {})", r.kept, r.tried, r.corners, format_lap(r.before))
+                });
+                println!(
+                    "  racing line: minimum curvature with the line {:.2} m inside the track edge{refined}, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
+                    plan.inset,
+                    plan.line.length,
+                    format_lap(plan.predicted_lap()),
+                    format_lap(Plan::centreline(track, &venue.def, plan.grip.lateral / GRAVITY).predicted_lap()),
+                    planning * 1e3
+                )
+            }
             None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
         }
         println!("  fuel: {}", venue.fuel_text());
