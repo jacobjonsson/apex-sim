@@ -1,0 +1,12 @@
+{
+  "track": {"category": "grade1", "vehicle_classes": ["F1", "LMP", "GT3"]},
+  "layout": {"target_length_m": 5200, "width_m": 14.0, "start_width_m": 16.0, "corner_count": 15, "order": "free"},
+  "elevation": {"range_m": 30.0, "max_grade_pct": 10.0},
+  "pit_lane": {"boxes": 30, "width_m": 14.0},
+  "grid": {"slots": 26},
+  "runoff": {"policy": "mixed", "gravel_from_kph": 110, "asphalt_from_kph": 160},
+  "barriers": {"default": "wall", "corner_outside": "tyre_wall"},
+  "terrain": {"style": "hilly", "relief_m": 45.0, "margin_m": 450},
+  "environment": {"grandstands": 6, "paddock_buildings": 8, "floodlights": false},
+  "vehicle": {"class": "F1", "lat_accel_g": 3.5, "brake_g": 4.0, "accel_g": 1.0, "top_speed_kph": 330}
+}

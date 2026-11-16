@@ -1,0 +1,190 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://apex-sim.local/schema/track-spec-1.0.json",
+  "title": "track-gen fictional circuit spec",
+  "description": "What to build. Units: metres, degrees, km/h where named. Unset fields take the template's, then the skill's defaults (track-gen check prints the resolved spec).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["spec_version", "track"],
+  "properties": {
+    "spec_version": {"type": "string", "enum": ["1.0"]},
+    "template": {"type": "string", "description": "club | national | gp | oval (assets/templates)"},
+    "seed": {"type": "integer", "minimum": 0},
+    "track": {
+      "type": "object", "additionalProperties": false, "required": ["name"],
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "fictional": {"type": "boolean"},
+        "category": {"type": "string", "enum": ["club", "national", "international", "grade1", "oval", "kart"]},
+        "vehicle_classes": {"type": "array", "items": {"type": "string"}},
+        "country": {"type": "string"},
+        "location": {"type": "array", "items": {"type": "number"}, "description": "[lat, lon] where the sun is seen from"},
+        "time_zone": {"type": "string"},
+        "notes": {"type": "string"}
+      }
+    },
+    "layout": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "target_length_m": {"type": "number", "minimum": 500, "maximum": 30000},
+        "length_tolerance_pct": {"type": "number", "minimum": 0.01, "maximum": 20},
+        "direction": {"type": "string", "enum": ["clockwise", "anticlockwise"]},
+        "orientation_deg": {"type": "number", "description": "heading of the main straight, degrees anticlockwise from east"},
+        "width_m": {"type": "number", "minimum": 6, "maximum": 30},
+        "start_width_m": {"type": "number", "minimum": 6, "maximum": 30},
+        "main_straight_m": {"type": "number", "minimum": 50},
+        "main_straight_min_m": {"type": "number", "minimum": 0},
+        "line_at": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "start/finish line position as a fraction of the main straight"},
+        "min_straight_m": {"type": "number", "minimum": 0},
+        "min_separation_m": {"type": "number", "minimum": 5},
+        "order": {"type": "string", "enum": ["fixed", "free"]},
+        "max_attempts": {"type": "integer", "minimum": 1, "maximum": 5000},
+        "corner_count": {"type": "integer", "minimum": 2, "maximum": 40},
+        "corners": {"type": "array", "items": {"$ref": "#/definitions/corner"}}
+      }
+    },
+    "elevation": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "range_m": {"type": "number", "minimum": 0, "maximum": 300},
+        "max_grade_pct": {"type": "number", "minimum": 0, "maximum": 25},
+        "main_straight_flat": {"type": "boolean"},
+        "features": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+          "properties": {"type": {"type": "string", "enum": ["crest", "dip"]}, "at_m": {"type": "number"},
+                         "at_frac": {"type": "number", "minimum": 0, "maximum": 1}, "height_m": {"type": "number", "minimum": 0},
+                         "length_m": {"type": "number", "minimum": 20}}}}
+      }
+    },
+    "banking": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "corner_deg": {"type": "number", "minimum": 0, "maximum": 35},
+        "max_deg": {"type": "number", "minimum": 0, "maximum": 35},
+        "crossfall_pct": {"type": "number", "minimum": 0, "maximum": 4}
+      }
+    },
+    "surface": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "crown_pct": {"type": "number", "minimum": 0, "maximum": 3, "description": "two-sided crown in the physics surface (apex-sim's track file has no crown yet: it gets the bank only)"},
+        "kerb_radius_m": {"type": "number", "minimum": 20},
+        "kerb_width_m": {"type": "number", "minimum": 0.3, "maximum": 3},
+        "kerb_profile": {"type": "string", "enum": ["ridged", "flat"]},
+        "verge_width_m": {"type": "number", "minimum": 3.5, "maximum": 60},
+        "roughness_m": {"type": "number", "minimum": 0, "maximum": 0.02},
+        "line_grip": {"type": "number", "minimum": 0.3, "maximum": 1.2}
+      }
+    },
+    "pit_lane": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "side": {"type": "string", "enum": ["inside", "outside", "left", "right"]},
+        "width_m": {"type": "number", "minimum": 6, "maximum": 20},
+        "boxes": {"type": "integer", "minimum": 1, "maximum": 60},
+        "box_spacing_m": {"type": "number", "minimum": 6, "maximum": 30},
+        "speed_limit_kph": {"type": "number", "minimum": 20, "maximum": 120},
+        "taper_m": {"type": "number", "minimum": 30, "maximum": 300}
+      }
+    },
+    "grid": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "slots": {"type": "integer", "minimum": 1, "maximum": 60},
+        "offset_m": {"type": "number", "minimum": 2},
+        "spacing_m": {"type": "number", "minimum": 5, "maximum": 20}
+      }
+    },
+    "timing": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "sectors_m": {"anyOf": [{"type": "string", "enum": ["auto"]}, {"type": "array", "items": {"type": "number", "minimum": 1}}]}
+      }
+    },
+    "runoff": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "policy": {"type": "string", "enum": ["mixed", "gravel", "asphalt", "grass"]},
+        "gravel_from_kph": {"type": "number", "minimum": 0},
+        "asphalt_from_kph": {"type": "number", "minimum": 0},
+        "zones": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["surface", "side", "from", "to", "depth"],
+          "properties": {"surface": {"type": "string", "enum": ["gravel", "asphalt"]}, "side": {"type": "string", "enum": ["left", "right", "both"]},
+                         "from": {"type": "number", "minimum": 0}, "to": {"type": "number", "minimum": 0}, "depth": {"type": "number", "minimum": 1, "maximum": 200}}}}
+      }
+    },
+    "barriers": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "default": {"$ref": "#/definitions/barrier_kind"},
+        "corner_outside": {"$ref": "#/definitions/barrier_kind"},
+        "clearance_m": {"type": "number", "minimum": 0.5, "maximum": 30}
+      }
+    },
+    "terrain": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "style": {"type": "string", "enum": ["flat", "rolling", "hilly", "mountain"]},
+        "relief_m": {"type": "number", "minimum": 0, "maximum": 400},
+        "margin_m": {"type": "number", "minimum": 100, "maximum": 2000}
+      }
+    },
+    "environment": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "biome": {"type": "string", "enum": ["temperate", "boreal", "mediterranean", "arid"]},
+        "tree_density": {"type": "number", "minimum": 0, "maximum": 1},
+        "grandstands": {"type": "integer", "minimum": 0, "maximum": 20},
+        "paddock_buildings": {"type": "integer", "minimum": 0, "maximum": 30},
+        "floodlights": {"type": "boolean"},
+        "marshal_post_spacing_m": {"type": "number", "minimum": 100},
+        "braking_boards": {"type": "boolean"}
+      }
+    },
+    "vehicle": {
+      "type": "object", "additionalProperties": false,
+      "description": "the kinematic test car of the driveability check (not the sim's car)",
+      "properties": {
+        "class": {"type": "string"},
+        "lat_accel_g": {"type": "number", "minimum": 0.5, "maximum": 6},
+        "brake_g": {"type": "number", "minimum": 0.5, "maximum": 6},
+        "accel_g": {"type": "number", "minimum": 0.1, "maximum": 2},
+        "top_speed_kph": {"type": "number", "minimum": 60, "maximum": 420}
+      }
+    },
+    "quality": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "preset": {"type": "string", "enum": ["draft", "standard", "high"]},
+        "model_ds_m": {"type": "number", "minimum": 0.1, "maximum": 5},
+        "physics_ds_m": {"type": "number", "minimum": 0.05, "maximum": 2},
+        "physics_lateral_m": {"type": "number", "minimum": 0.05, "maximum": 1},
+        "terrain_cell_m": {"type": "number", "minimum": 1, "maximum": 20},
+        "texture_px": {"type": "integer", "enum": [64, 128, 256, 512, 1024]},
+        "max_trees": {"type": "integer", "minimum": 0},
+        "render_px": {"type": "integer", "minimum": 300, "maximum": 4000},
+        "tile_m": {"type": "number", "minimum": 50, "maximum": 2000}
+      }
+    }
+  },
+  "definitions": {
+    "corner": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "type": {"type": "string", "enum": ["hairpin", "tight", "medium", "fast", "kink", "carousel", "chicane", "esses"]},
+        "direction": {"type": "string", "enum": ["left", "right"]},
+        "angle_deg": {"type": "number", "minimum": 1, "maximum": 330},
+        "radius_m": {"type": "number", "minimum": 8, "maximum": 3000},
+        "spiral_m": {"type": "number", "minimum": 0, "maximum": 400},
+        "fixed_angle": {"type": "boolean", "description": "keep this angle when the lap's corner angles are scaled to close it"},
+        "straight_after_m": {"type": "number", "minimum": 0},
+        "bank_deg": {"type": "number", "minimum": 0, "maximum": 35},
+        "widen_m": {"type": "number", "minimum": 0, "maximum": 10},
+        "gap_m": {"type": "number", "minimum": 0},
+        "count": {"type": "integer", "minimum": 2, "maximum": 6}
+      }
+    },
+    "barrier_kind": {"type": "string", "enum": ["guard_rail", "tyre_wall", "wall", "catch_fence", "fence"]}
+  }
+}
