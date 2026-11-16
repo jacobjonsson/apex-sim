@@ -14,6 +14,9 @@
 //! joints (APE-218). Its CSVs go to `out/chassis-rig-fwd` (or `-awd`)
 //! unless OUT_DIR is given; the FF1600's variants have validation tables
 //! of their own (estimates, `validation::FWD_TARGETS`, `AWD_TARGETS`).
+//! A car file with targets of its own (`validation::car_targets`: the
+//! FF1600's, the Golf GTI's, APE-250) ends with its validation table and
+//! exits non-zero on a FAIL.
 //!
 //! Torque steer (APE-218), for a car driving its fronts through CV joints:
 //! the joints' angles at ride height and the steering-wheel torque holding
@@ -191,11 +194,16 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     fuel_tank(&def, RIG_DT);
 
     println!("\nwrote CSVs to {}", out_dir.display());
-    if car_file != DEFAULT_CAR {
-        println!("\nvalidation: the targets are the FF1600's ({DEFAULT_CAR}) and its --layout variants'; none for {car_file}");
-        return Ok(());
-    }
-    validate(&def, variant)
+    let targets = match (variant, validation::car_targets(car_file)) {
+        (false, Some(t)) => t,
+        (true, _) if car_file == DEFAULT_CAR => validation::targets(def.params.layout()),
+        _ => {
+            let other = if variant { " driven through other wheels" } else { "" };
+            println!("\nvalidation: targets exist for {DEFAULT_CAR} (and its --layout variants) and cars/golf_gti_mk7.toml; none for {car_file}{other}");
+            return Ok(());
+        }
+    };
+    validate(&def, car_file, targets, variant)
 }
 
 /// Torque steer (APE-218): a car driving its fronts through CV joints,
@@ -464,16 +472,16 @@ fn tire_temperatures(def: &CarDefinition) {
 }
 
 /// Prints the validation table; an error if any target fails.
-fn validate(def: &CarDefinition, variant: bool) -> Result<(), Box<dyn Error>> {
+fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target], variant: bool) -> Result<(), Box<dyn Error>> {
     let m = validation::measure(def);
     let layout = def.params.layout();
     if variant {
         println!("\nvalidation (the FF1600 driving its {} wheels, built in code: estimates only; docs/VALIDATION.md):", layout_name(layout));
     } else {
-        println!("\nvalidation (FF1600 targets; sources in docs/VALIDATION.md):");
+        println!("\nvalidation ({car_file} targets; sources in docs/VALIDATION.md):");
     }
     let mut failed = 0;
-    for (t, v, ok) in validation::check(validation::targets(layout), &m) {
+    for (t, v, ok) in validation::check(targets, &m) {
         failed += usize::from(!ok);
         println!(
             "  {:<42} {v:>8.2} {:<6} [{:>6.2}, {:>6.2}] {}  {}",
@@ -493,6 +501,10 @@ fn validate(def: &CarDefinition, variant: bool) -> Result<(), Box<dyn Error>> {
     println!(
         "  braking 100-0: {:.2} s; step steer yaw rate {:.1} deg/s (neutral {:.1})",
         m.braking.time, s.yaw_rate, s.neutral_yaw_rate
+    );
+    println!(
+        "  100-0 at full pedal {:.2} m, at the best constant pedal ({:.2}) {:.2} m ({:.2} g, 90-20 km/h); 0-100 at full throttle {:.2} s, the throttle at peak slip {:.2} s",
+        m.braking.distance, m.threshold_pedal, m.threshold_braking.distance, m.threshold_braking.mean_decel, m.zero_to_100, m.zero_to_100_launched
     );
     println!(
         "  understeer {:+.2} deg/g speed held, {:+.2} driving 0.25 g; rim torque holding it straight 0-100: mean {:+.2} N m, peak {:.2}",

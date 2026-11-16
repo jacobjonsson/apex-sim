@@ -1,0 +1,318 @@
+# VW Golf VII GTI Performance. 2013-2016, 230 PS, six-speed manual,
+# front-wheel drive through VW's electronically controlled front
+# differential lock (APE-250): the first real front-drive car, its
+# validation targets from published road tests. Each value is tagged:
+#   [pub]   published by Volkswagen or measured by a magazine; the sources
+#           (G1-G6) are listed in docs/VALIDATION.md
+#   [est]   our estimate: plausible for the car, NOT measured
+# Untagged numbers are estimates. Paths are relative to data/.
+#
+# What is not modelled: the road car's systems (ABS, ESC and XDS+, the
+# electric power steering's assist, the progressive rack's changing ratio,
+# synchromesh, the body's lift), see docs/VALIDATION.md.
+
+# The car as weighed with a 75 kg driver, tank empty; the fuel in [fuel]
+# adds to it. Car and Driver weighed a 2017 GTI Sport manual (the US car
+# with the same Performance pack) at 3116 lb (1413 kg) with a full tank
+# [pub, G4]: 1413 - 37 kg of fuel + 75 = 1451 kg. VW's EU kerb weights
+# (1302-1351 kg, with or without the EU's 75 kg driver depending on the
+# listing) are close to it.
+[mass]
+mass = 1451.0                 # kg [pub, derived above]
+cg_height = 0.52              # m [est]: a lowered C-segment hatchback
+weight_front = 0.61           # [est]: transverse engine ahead of the axle; a Golf VIII GTI weighed 64 / 36 (DSG, AutoBild)
+inertia = [480.0, 2100.0, 2250.0] # kg m^2 about the CG: roll, pitch, yaw [est, scaled from C-segment cars]
+
+# Fuel tank: 50 l [pub, VW G2], under the rear seat ahead of the rear axle
+# [est]. Petrol 0.745 kg/l. A full tank moves the CG ~25 mm back.
+[fuel]
+capacity_l = 50.0
+density_kg_per_l = 0.745
+from_front_axle = 2.15  # m, fuel CG [est]
+height = 0.30           # m above the ground [est]
+bsfc_g_per_kwh = 270.0  # [est]: a direct-injected turbo at full load, slightly rich
+
+[geometry]
+wheelbase = 2.631   # m [pub: VW G2, AMS G1]
+track_front = 1.538 # m [pub: AMS G1]
+track_rear = 1.516  # m [pub: AMS G1]
+
+# Suspension [est]: MacPherson struts at the front, a multi-link rear [pub,
+# VW G3], the body 15 mm lower than a plain Golf [pub, G3]. No hardpoint
+# sheet is public. The strut is drawn as a wishbone pair: the lower arm,
+# and the strut's top mount 0.66 m up as the "upper ball joint" on a long
+# notional arm towards the instant centre (a strut's camber gain is small:
+# a long swing arm). Rates for ~1.55 Hz front and ~1.75 Hz rear on the
+# sprung corner masses; dampers at ~0.3 of critical in bump, rebound
+# heavier, as a road car's.
+[front]
+tire = "tires/golf_gti_225_40r18.toml"
+wheel = "wheels/golf_gti_front.toml"
+wheel_rate = 38000.0      # N/m at the wheel [est]
+bump_damping = 2300.0     # N s/m [est]
+rebound_damping = 3800.0  # N s/m [est]
+anti_roll_rate = 22000.0  # N/m per wheel of left-right travel difference [est]
+static_camber_deg = -0.8  # [est]
+unsprung_mass = 45.0      # kg per corner [est]: wheel, tire, disc, caliper, aluminium knuckle, half the strut and arm
+roll_centre_height = 0.06 # m [est]
+fv_swing_arm_length = 4.0 # m [est]: a strut's
+sv_swing_arm_length = 4.0 # m [est]
+sv_ic_height = 0.12       # m [est] -> some anti-dive
+bump_steer_deg_per_m = 0.0
+# Road cars' foam (PU) bump stops, long and progressive [est]. They damp
+# with their rate a little.
+bump_stop = { gap = 0.045, rate = 25000.0, progression = 0.02, hysteresis = 0.2, damping = 100.0 } # [est]
+droop_limit = 0.08 # [est]
+
+# Compliance on rubber bushes [est]: road cars ~0.1-0.3 deg/kN of toe; the
+# outside front toes out under cornering and braking.
+[front.compliance]
+lateral_toe_deg_per_kn = 0.12
+braking_toe_deg_per_kn = 0.08
+lateral_camber_deg_per_kn = 0.10
+
+# [est]: the strut as a wishbone pair (above). The rack behind the axle
+# on the subframe, as in the MQB platform's drawings; the tie rod's height
+# set for zero bump steer.
+[front.linkage]
+ball_joint_heights = [0.13, 0.66] # m above ground: lower ball joint, strut top mount
+arm_lengths = [0.40, 1.00]        # m in the front view: lower arm, the strut's notional arm
+
+[front.linkage.tie_rod]
+outer = [-0.13, 0.05, 0.22] # m: behind, inboard of the contact patch, above the ground
+inner = [-0.13, 0.42]       # m: behind, inboard (rack end 0.35 m off the centreline)
+
+# The half-shafts (APE-218): a transverse engine with its gearbox on the
+# left, so a short left shaft and a long right one, no intermediate shaft.
+# Parts catalogues list the Golf VII's at ~523 mm left and ~817 mm right
+# overall [pub, G6]; joint centre to joint centre ~0.44 / 0.73 m [est]. The
+# inner (flange) joints 30 mm above the wheel centres, the outer joints
+# 90 mm inboard of them (the 51 mm wheel offset plus the hub bearing) [est].
+[front.cv_joints]
+inner = [[0.0, 0.2398, 0.3386], [0.0, 0.0504, 0.3386]] # m: [ahead, left, up], left joint first
+outer_inboard = 0.09 # m
+
+[rear]
+tire = "tires/golf_gti_225_40r18.toml"
+wheel = "wheels/golf_gti_rear.toml"
+wheel_rate = 30000.0
+bump_damping = 1600.0
+rebound_damping = 2700.0
+anti_roll_rate = 14000.0
+static_camber_deg = -1.3
+unsprung_mass = 40.0
+roll_centre_height = 0.10 # m [est]
+fv_swing_arm_length = 1.6 # m [est]: a multi-link's camber gain
+sv_swing_arm_length = 3.0 # m [est]
+sv_ic_height = 0.15       # m [est] -> some anti-lift
+bump_steer_deg_per_m = 0.0
+bump_stop = { gap = 0.05, rate = 25000.0, progression = 0.02, hysteresis = 0.2, damping = 100.0 } # [est], as the front
+droop_limit = 0.09 # [est]
+
+[rear.compliance] # [est]: the multi-link's bushes, a little toe-in under load
+lateral_toe_deg_per_kn = 0.05
+braking_toe_deg_per_kn = 0.05
+lateral_camber_deg_per_kn = 0.08
+
+# [est]: the multi-link drawn as a wishbone pair with a toe link.
+[rear.linkage]
+ball_joint_heights = [0.12, 0.42]
+arm_lengths = [0.50, 0.38]
+kpi_deg = 3.0
+scrub_radius = 0.03
+
+[rear.linkage.tie_rod]
+outer = [-0.10, 0.08, 0.15]
+inner = [-0.10, 0.55]
+
+# Steering: a constant ratio, steered by `ratio` and `ackermann` (no rack
+# travel given). VW's progressive rack quickens towards the lock (2.1 turns
+# lock to lock against the standard 2.75 [pub, G3]); auto motor und sport
+# counted 2.50 on its test car [pub, G1]. Here 14.0 on centre [est] and a
+# 32 deg lock give 2.49 turns. Turning circle 10.9 m [pub, G2].
+[steering]
+ratio = 14.0               # [est]
+max_wheel_angle_deg = 32.0 # [est] -> 448 deg each way, 2.49 turns [AMS: 2.50]
+ackermann = 0.5            # [est]
+mechanical_trail = 0.020   # m [est]
+caster_deg = 7.0           # [est]
+kpi_deg = 13.0             # [est]: struts lean their axis a lot
+scrub_radius = 0.010       # m [est]
+
+# The column with no assist [est]: the electric power steering is not
+# modelled, so the rim carries the rack's unassisted torque.
+[steering.column]
+inertia = 0.04
+friction = 0.4
+damping = 0.6
+friction_speed = 0.3
+
+# Brakes (APE-188 form). Discs 340 x 30 mm vented front, 310 x 22 mm
+# vented rear on the Performance [pub, VW G3]. Single-piston floating
+# calipers, the master cylinder and the booster are [est]: a tandem master
+# cylinder drawn as two on a balance bar, the pedal's leverage times the
+# vacuum booster's gain as `ratio`. Set for ~78 % front at the same
+# pressure in both circuits. No ABS: at full pedal the fronts lock (the
+# validation's threshold stop stands in for the ABS, docs/VALIDATION.md).
+[brakes.pedal]
+force = 500.0   # N at full pedal: a hard stop [est]
+ratio = 13.0    # pedal leverage ~3.5 x booster ~3.7 [est]
+balance = 0.5   # tandem master cylinder: one rod, both circuits
+
+# DOT 4 fluid (VW 501 14 class), at the standard's minimum boiling points:
+# 230 degC dry, 155 wet [pub: FMVSS 116 / SAE J1704 DOT 4]. Fresh.
+[brakes.fluid]
+dry_boiling_point_c = 230.0
+wet_boiling_point_c = 155.0
+water_percent = 0.0
+vapour_cm3_per_kelvin = 0.15
+
+[brakes.front]
+master_cylinder_mm = 23.81       # 15/16 in [est]
+pistons_mm = [60.0]              # one piston, floating caliper [est]
+effective_radius = 0.145         # m: 340 mm disc, ~50 mm pads [est]
+master_cylinder_stroke_mm = 36.0 # [est]
+full_pedal_cm3 = 4.5             # [est]
+
+# Vented iron disc 340 x 30 mm: ~8.5 kg x 500 J/(kg K) [est].
+[brakes.front.disc]
+heat_capacity = 4250.0
+convection = [1.5, 2.4] # W/K [est]: ~47 W/K at 40 m/s; the vanes pump air behind an open 18 in wheel, no duct
+radiating_area = 0.14   # m^2
+emissivity = 0.6
+to_hub = 1.5            # W/K [est]
+
+# Street pads [est]: work from cold, a broad window, fade past ~500 degC.
+[brakes.front.pad]
+heat_capacity = 300.0
+to_disc = 2.0
+convection = [0.2, 0.08]
+heat_share = 0.06
+mu_by_temperature_c = [[20.0, 0.38], [100.0, 0.42], [350.0, 0.42], [450.0, 0.39], [550.0, 0.32], [650.0, 0.26]]
+thickness_mm = 11.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.02], [300.0, 0.04], [400.0, 0.12], [500.0, 0.4], [600.0, 1.2]]
+
+# The caliper round the piston: cast iron, the part near the piston ~1 kg [est].
+[brakes.front.caliper]
+heat_capacity = 460.0
+to_pad = 1.5
+convection = [0.25, 0.08]
+fluid_cm3 = 25.0
+
+[brakes.rear]
+master_cylinder_mm = 23.81
+pistons_mm = [32.0]              # [est], with the electric parking brake: ~79 % front at equal pressure
+effective_radius = 0.133         # m: 310 mm disc [est]
+master_cylinder_stroke_mm = 36.0
+full_pedal_cm3 = 2.5
+
+[brakes.rear.disc] # vented 310 x 22 mm: ~5.5 kg [est]
+heat_capacity = 2750.0
+convection = [1.2, 2.0] # ~40 W/K at 40 m/s [est]
+radiating_area = 0.11
+emissivity = 0.6
+to_hub = 1.2
+
+[brakes.rear.pad]
+heat_capacity = 200.0
+to_disc = 1.5
+convection = [0.15, 0.06]
+heat_share = 0.06
+mu_by_temperature_c = [[20.0, 0.38], [100.0, 0.42], [350.0, 0.42], [450.0, 0.39], [550.0, 0.32], [650.0, 0.26]]
+thickness_mm = 10.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.02], [300.0, 0.04], [400.0, 0.12], [500.0, 0.4], [600.0, 1.2]]
+
+[brakes.rear.caliper]
+heat_capacity = 350.0
+to_pad = 1.2
+convection = [0.2, 0.06]
+fluid_cm3 = 12.0
+
+# EA888 (gen 3) 2.0 TSI [pub: AMS G1, VW G2]: 1984 cc, 9.6:1, 169 kW
+# (230 PS) at 4700-6200 rpm, 350 N m from 1500 to 4600 rpm [pub, G5]. The
+# curve runs flat at 350 N m, then along constant 169 kW to 6200; below
+# 1500 the boost builds, above 6200 it falls away [est]. The limiter at
+# 6700 rpm [est]. No turbo lag is modelled: the curve is the steady
+# full-throttle torque.
+[engine]
+inertia = 0.16   # kg m^2: crank and dual-mass flywheel [est]
+idle_rpm = 750.0
+rev_limit_rpm = 6700.0
+torque_curve = [
+  [750.0, 150.0], [1000.0, 200.0], [1250.0, 280.0], [1500.0, 350.0], [3000.0, 350.0], [4600.0, 350.0],
+  [4700.0, 343.0], [5500.0, 293.0], [6200.0, 260.0], [6500.0, 240.0], [7000.0, 200.0],
+]
+friction = [10.0, 0.006] # N m: 10 + 0.006 * rpm closed-throttle drag [est]
+
+[engine.starter] # a road car's pre-engaged starter [est]
+torque = 150.0
+free_rpm = 300.0
+fire_rpm = 150.0
+
+# Compression and firing pulses [est]: 350 N m from 1984 cc is ~22 bar
+# BMEP against ~12 unboosted, so ~1.9 bar absolute in the intake; the
+# spark late for knock at that boost.
+[engine.compression]
+cylinders = 4
+displacement = 1.984e-3 # m^3 [pub]
+ratio = 9.6             # [pub]
+loss = 0.3
+firing_pulses = true
+intake_pressure = 1.9   # bar absolute, full throttle [est]
+spark_advance = 8.0     # deg before TDC at full load [est]
+
+[clutch] # [est]
+max_torque = 500.0                 # N m: ~1.4x the engine's peak
+auto_engage_rpm = [1500.0, 3000.0] # the automatic clutch's bite / full engagement
+pedal_travel = [0.3, 0.7]
+
+# Six-speed manual [pub: AMS G1]: 3.77, 2.09, 1.47, 1.15, 1.17, 0.97, R
+# 4.55, final drives 3.45 (1st-4th) and 2.76 (5th, 6th: the box's second
+# output shaft). One final drive here, so 5th and 6th are scaled by
+# 2.76 / 3.45: 0.936 and 0.776. Overall 13.0 / 7.21 / 5.07 / 3.97 / 3.23 /
+# 2.68. Synchromesh is not modelled: with no dog limit every shift goes in;
+# the robot's sequential shifts open the clutch and ramp it back in
+# (`engage_time`), as a quick human shift.
+[gearbox]
+ratios = [3.77, 2.09, 1.47, 1.15, 0.936, 0.776]
+reverse_ratio = 4.55 # [pub]
+final_drive = 3.45   # [pub]
+shift_time = 0.20    # s [est]
+engage_time = 0.25   # s [est]
+input_inertia = 0.010
+input_drag = [0.3, 0.0015]
+
+# Front drive. The driveline [est]: the half-shafts' lengths as in
+# [front.cv_joints], equal diameters.
+[driveline]
+layout = "front"
+inertia = 0.08
+stiffness = 16000.0 # N m/rad, both half-shafts together, split by length
+damping = 30.0
+shaft_lengths = [0.44, 0.73]
+efficiency = 0.94
+drag = [1.5, 0.012]
+spider_inertia = 0.003
+
+# The Performance's electronically controlled multi-plate front lock, up to
+# 1600 N m of locking [pub, VW G3], drawn as a clutch-pack LSD [est]: its
+# controller locks in on power out of corners; on the overrun it stays
+# open.
+[lsd]
+preload = 20.0
+power_ramp = 0.35
+coast_ramp = 0.0
+
+# Cd 0.32 x 2.21 m^2 = 0.70 m^2 [pub: AMS G1; VW's Cd 0.318, G2]. AMS
+# measured lift, 24 kg at each axle at 200 km/h (ClA ~0.12 m^2 each) [pub,
+# G1]; the loader takes no lift, so it is left out.
+[aero]
+drag_area = 0.70
+drag_height = 0.55 # m [est]
+
+# The drive tool's reference robot in this car [tuned, not physics]. At
+# 0.90 g the fronts ran to ~110 degC and lost grip (Brands Hatch Indy,
+# Cadwell, Monza invalid); 0.86 laps every library track cleanly but
+# Monza, whose Roggia chicane it overruns (APE-268).
+[robot]
+pace_g = 0.86
