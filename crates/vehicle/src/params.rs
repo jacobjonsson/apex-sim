@@ -44,6 +44,10 @@ pub struct CarParams {
     #[serde(default)]
     pub centre_diff: Option<CentreDiffParams>,
     pub aero: AeroParams,
+    /// Skid blocks under the floor (APE-211, see [`crate::aero`]); absent =
+    /// nothing stops the floor at the ground.
+    #[serde(default)]
+    pub plank: Option<crate::aero::PlankParams>,
     /// The fuel tank (APE-189); absent = none: the car always weighs what
     /// `[mass]` says and the engine never runs dry.
     #[serde(default)]
@@ -638,6 +642,9 @@ impl CarParams {
         }
         if let Some(map) = &self.aero.map {
             map.validate()?;
+        }
+        if let Some(plank) = &self.plank {
+            plank.validate()?;
         }
         if let Some(f) = &self.fuel {
             let g = &self.geometry;

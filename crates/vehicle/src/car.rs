@@ -47,7 +47,8 @@
 //!   through the CG or at a set height (pitching the car), downforce per
 //!   axle along the body's -z; with an aero map all three follow the ride
 //!   height (measured at the map's reference points each step), yaw and
-//!   roll, and the balance moves with them (see [`crate::aero`]).
+//!   roll, and the balance moves with them (see [`crate::aero`]). A
+//!   `[plank]`'s skid blocks push the floor off the ground and scrape.
 //! - **Brakes:** pedal, balance bar and line pressures to each caliper's
 //!   clamp, times the pads' friction at the disc's temperature, times the
 //!   effective radius: a Coulomb clamp on the wheel. Each corner's disc and
@@ -126,8 +127,8 @@ use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{KingpinAxis, KingpinGeometry, Rack};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
-use apex_core::math::{Quat, Transform, Vec3};
-use apex_core::surface::{FlatGround, Surface};
+use apex_core::math::{Mat3, Quat, Transform, Vec3};
+use apex_core::surface::{FlatGround, Surface, SurfaceContact};
 use apex_core::telemetry::Channel;
 use apex_tire::{Ambient, ThermalState};
 use std::sync::Arc;
@@ -211,18 +212,32 @@ pub struct AeroOutput {
     /// Downforce on the front and rear axle [N] and the drag [N].
     pub downforce: [f64; 2],
     pub drag: f64,
+    /// The ride heights measured the old way (APE-187), against the line
+    /// through the front and rear contact patches instead of the ground
+    /// under each reference point [m]: the two part by the road's
+    /// curvature between the axles (a crest: the ground under the floor
+    /// is higher). 0 for a car without a map.
+    pub axle_line_height: [f64; 2],
+    /// The plank (APE-211): the ground's push on the skid blocks, along
+    /// the ground normal [N], and the sliding friction on them [N]; 0 with
+    /// the floor clear of the ground (or no `[plank]`).
+    pub plank_force: f64,
+    pub plank_friction: f64,
+    /// How many skids touch the ground.
+    pub plank_skids: u8,
 }
 
 impl AeroOutput {
     /// Number of telemetry channels ([`Self::telemetry_channels`]).
-    pub const TELEMETRY_WIDTH: usize = 11;
+    pub const TELEMETRY_WIDTH: usize = 13;
 
     /// The aero channels of a telemetry log or stream (APE-212), in the
     /// order of [`Self::telemetry_row`]: ride height front and rear [mm]
     /// (0 for a car without a map: nothing is measured), |yaw| and |roll|
     /// [deg], the downforce areas front and rear and the drag area in use
     /// [m^2], the balance (front share of the downforce) [%], downforce
-    /// front and rear [N] and drag [N].
+    /// front and rear [N] and drag [N], then the plank's ground force and
+    /// friction [N] (APE-211).
     pub fn telemetry_channels() -> Vec<Channel> {
         vec![
             Channel::new("ride_height_front", "mm"),
@@ -236,6 +251,8 @@ impl AeroOutput {
             Channel::new("downforce_front", "N"),
             Channel::new("downforce_rear", "N"),
             Channel::new("drag", "N"),
+            Channel::new("plank_force", "N"),
+            Channel::new("plank_friction", "N"),
         ]
     }
 
@@ -254,6 +271,8 @@ impl AeroOutput {
             self.downforce[0],
             self.downforce[1],
             self.drag,
+            self.plank_force,
+            self.plank_friction,
         ]
     }
 }
@@ -677,18 +696,32 @@ impl Car {
         self.prev_accel = Vec3::ZERO;
         self.velocity = Vec3::ZERO;
         self.angular_velocity = Vec3::ZERO;
-        self.orientation = Quat::from_axis_angle(Vec3::Z, yaw);
-        // Height of the ground under each corner; level the body over their
-        // average (it pitches/rolls onto a slope by itself).
+        let heading = Quat::from_axis_angle(Vec3::Z, yaw);
+        // Height of the ground under each corner (queried from well above
+        // so overlapping surfaces resolve upward). The body goes on the
+        // plane of their slopes, pitched and rolled with the road: set
+        // down level on a slope, a car with a plank would start with a
+        // skid deep in the road (APE-211).
         let probe = Vec3::new(x, y, 0.0);
-        let mut sum = 0.0;
-        for c in &self.corners {
-            let a = probe + self.orientation.rotate(Vec3::new(c.anchor.x, c.anchor.y, 0.0));
-            // Query from well above so overlapping surfaces resolve upward.
-            sum += self.surface.contact(a + Vec3::Z * 2.0).point.z;
+        let h = self.corners.map(|c| {
+            let a = probe + heading.rotate(Vec3::new(c.anchor.x, c.anchor.y, 0.0));
+            self.surface.contact(a + Vec3::Z * 2.0).point.z
+        });
+        let a = self.corners.map(|c| c.anchor);
+        let grade = 0.5 * (h[FL] + h[FR] - h[RL] - h[RR]) / (0.5 * (a[FL].x + a[FR].x - a[RL].x - a[RR].x));
+        let cross = 0.5 * (h[FL] - h[FR] + h[RL] - h[RR]) / (0.5 * (a[FL].y - a[FR].y + a[RL].y - a[RR].y));
+        let mean = (h[FL] + h[FR] + h[RL] + h[RR]) / 4.0;
+        if grade == 0.0 && cross == 0.0 {
+            // Level ground: exactly as before.
+            self.orientation = heading;
+            self.position = Vec3::new(x, y, mean + self.def.params.mass.cg_height);
+        } else {
+            self.orientation =
+                heading * Quat::from_axis_angle(Vec3::Y, -grade.atan()) * Quat::from_axis_angle(Vec3::X, cross.atan());
+            // The anchors' centroid onto the corners' mean height.
+            let centroid = (a[FL] + a[FR] + a[RL] + a[RR]) * 0.25;
+            self.position = Vec3::new(x, y, mean - self.orientation.rotate(centroid).z);
         }
-        let cg_height = self.def.params.mass.cg_height;
-        self.position = Vec3::new(x, y, sum / 4.0 + cg_height);
     }
 
     pub fn definition(&self) -> &CarDefinition {
@@ -833,33 +866,87 @@ impl Car {
         self.external.1 += moment;
     }
 
-    /// What the aero map sees now, from this step's contact patches (world
-    /// points on the ground) and ground normals: the ride height at each
-    /// reference point along the mean normal, over the line through the
-    /// front and rear axles' patch midpoints; yaw of the air; roll relative
-    /// to the ground. See [`crate::aero`].
-    fn aero_attitude(&self, contact: &[Vec3; 4], normal: &[Vec3; 4]) -> AeroAttitude {
+    /// The point of the floor `x` behind the front axle, `y` left of the
+    /// centreline and `height` above the ground with the car at rest at its
+    /// design ride height, relative to the reference point, world frame.
+    fn floor_point(&self, rot: &Mat3, x: f64, y: f64, height: f64) -> Vec3 {
         let p = &self.def.params;
-        let Some(map) = &p.aero.map else { return AeroAttitude::default() };
+        let front_axle = p.geometry.wheelbase * (1.0 - p.mass.weight_front); // ahead of the CG
+        rot.mul_vec(Vec3::new(front_axle - x, y, height - p.mass.cg_height))
+    }
+
+    /// The ground under a point of the car (world): queried from a little
+    /// above it, as the wheels are, so that where surfaces overlap the one
+    /// the car is on wins.
+    fn ground_under(&self, point: Vec3) -> SurfaceContact {
+        self.surface.contact(point + Vec3::Z * 0.3)
+    }
+
+    /// What the aero map sees now: the ride height at each reference point
+    /// above the ground sampled under it, along that ground's normal; yaw
+    /// of the air; roll relative to the ground (the patches' mean normal).
+    /// Also the ride heights against the line through the front and rear
+    /// axles' patch midpoints (`contact`: this step's patches, world), the
+    /// measure before APE-211. See [`crate::aero`].
+    fn aero_attitude(&self, contact: &[Vec3; 4], normal: &[Vec3; 4]) -> (AeroAttitude, [f64; 2]) {
+        let p = &self.def.params;
+        let Some(map) = &p.aero.map else { return (AeroAttitude::default(), [0.0; 2]) };
         let rot = self.orientation.to_mat3();
         let wb = p.geometry.wheelbase;
-        let front_axle = wb * (1.0 - p.mass.weight_front); // ahead of the CG
         let n = (normal[FL] + normal[FR] + normal[RL] + normal[RR]).try_normalize().unwrap_or(Vec3::Z);
         let (mid_front, mid_rear) = ((contact[FL] + contact[FR]) * 0.5, (contact[RL] + contact[RR]) * 0.5);
         let xs = map.reference_x(wb);
+        let mut axle_line = [0.0; 2];
         let ride_height = std::array::from_fn(|k| {
-            let floor = Vec3::new(front_axle - xs[k], 0.0, map.ride_height[k] - p.mass.cg_height);
-            let point = self.position + rot.mul_vec(floor);
-            let ground = mid_front + (mid_rear - mid_front) * (xs[k] / wb);
-            (point - ground).dot(n)
+            let point = self.position + self.floor_point(&rot, xs[k], 0.0, map.ride_height[k]);
+            let line = mid_front + (mid_rear - mid_front) * (xs[k] / wb);
+            axle_line[k] = (point - line).dot(n);
+            let g = self.ground_under(point);
+            (point - g.point).dot(g.normal)
         });
         // Yaw: none at a standstill (where it has no direction and no air).
         let v = self.body_velocity();
-        AeroAttitude {
+        let attitude = AeroAttitude {
             ride_height,
             yaw: if v.x.abs() + v.y.abs() < 0.5 { 0.0 } else { v.y.abs().atan2(v.x) },
             roll: rot.column(1).dot(n).clamp(-1.0, 1.0).asin().abs(),
+        };
+        (attitude, axle_line)
+    }
+
+    /// The ground's force on the plank's skid blocks (APE-211): each skid
+    /// below the ground under it is pushed out along the ground normal by a
+    /// spring-damper (pushing only) and slides with Coulomb friction
+    /// (smoothed below ~5 cm/s, so a car resting on its plank creeps rather
+    /// than chatters). Force and moment about the reference point, world.
+    fn plank_force(&self, out: &mut AeroOutput) -> (Vec3, Vec3) {
+        const CREEP: f64 = 0.05; // m/s
+        let Some(plank) = &self.def.params.plank else { return (Vec3::ZERO, Vec3::ZERO) };
+        let rot = self.orientation.to_mat3();
+        let omega = rot.mul_vec(self.angular_velocity);
+        let (mut force, mut torque) = (Vec3::ZERO, Vec3::ZERO);
+        for &[x, y, height] in &plank.skids {
+            let r = self.floor_point(&rot, x, y, height);
+            let point = self.position + r;
+            let g = self.ground_under(point);
+            let n = g.normal;
+            let depth = (g.point - point).dot(n);
+            if depth <= 0.0 {
+                continue;
+            }
+            let v = self.velocity + omega.cross(r);
+            let vn = v.dot(n);
+            let push = (plank.stiffness * depth - plank.damping * vn).max(0.0);
+            let slide = v - n * vn;
+            let friction = slide * (-plank.friction * push / (slide.length_squared() + CREEP * CREEP).sqrt());
+            let f = n * push + friction;
+            force += f;
+            torque += (r + n * depth).cross(f); // at the ground under the skid
+            out.plank_force += push;
+            out.plank_friction += friction.length();
+            out.plank_skids += 1;
         }
+        (force, torque)
     }
 
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
@@ -1118,9 +1205,11 @@ impl Car {
         // map (if any) sets the coefficients from this step's attitude.
         let speed = self.velocity.length();
         let share = std::mem::replace(&mut self.drag_share, 1.0);
-        let attitude = if p.aero.map.is_some() { self.aero_attitude(&contact, &normal) } else { AeroAttitude::default() };
+        let (attitude, axle_line) =
+            if p.aero.map.is_some() { self.aero_attitude(&contact, &normal) } else { (AeroAttitude::default(), [0.0; 2]) };
         let coefficients = p.aero.coefficients(&attitude);
         out.aero.attitude = attitude;
+        out.aero.axle_line_height = axle_line;
         out.aero.coefficients = coefficients;
         let drag = self.velocity * (-0.5 * AIR_DENSITY * coefficients.drag * share * speed);
         out.aero.drag = drag.length();
@@ -1139,6 +1228,11 @@ impl Car {
                 torque += rot.mul_vec(Vec3::new(x, 0.0, 0.0)).cross(f);
             }
         }
+
+        // The floor on the ground (a `[plank]` only).
+        let (plank, moment) = self.plank_force(&mut out.aero);
+        force += plank;
+        torque += moment;
 
         // Contact from outside, for this step only.
         let (outside, moment) = std::mem::replace(&mut self.external, (Vec3::ZERO, Vec3::ZERO));
@@ -1408,6 +1502,142 @@ mod tests {
         );
         assert!(b.ride_height[0] < fast.ride_height[0] && b.ride_height[1] > fast.ride_height[1], "pitches nose down");
         assert!(balance > c.front_share() + 0.01, "balance {balance}");
+    }
+
+    /// A crest of radius `radius` [m] over x = 0, running along x.
+    #[derive(Debug)]
+    struct Crest {
+        radius: f64,
+    }
+
+    impl Surface for Crest {
+        fn contact(&self, p: Vec3) -> SurfaceContact {
+            SurfaceContact {
+                point: Vec3::new(p.x, p.y, -p.x * p.x / (2.0 * self.radius)),
+                normal: Vec3::new(p.x / self.radius, 0.0, 1.0).try_normalize().unwrap(),
+                properties: apex_core::surface::SurfaceProperties::ASPHALT,
+            }
+        }
+    }
+
+    /// The floor sees the ground under it (APE-211): over a crest the
+    /// ride height between the axles is lower than the line through the
+    /// axles' contact patches says, by the crest's sagitta there; at the
+    /// axles the two agree.
+    #[test]
+    fn ride_height_sees_a_crest_between_the_axles() {
+        let radius = 60.0;
+        let mut def = av21().definition().clone();
+        let wb = def.params.geometry.wheelbase;
+        let xs = [wb / 3.0, 2.0 * wb / 3.0];
+        let map = def.params.aero.map.as_mut().expect("map");
+        map.reference_x = Some(xs);
+        let mut car = Car::new(def);
+        car.set_surface(Arc::new(Crest { radius }));
+        // The crest's top midway between the axles.
+        let front_axle = wb * (1.0 - car.definition().params.mass.weight_front);
+        car.place(0.5 * wb - front_axle, 0.0, 0.0);
+        let mut out = CarOutput::default();
+        for _ in 0..2000 {
+            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        let a = &out.aero;
+        for k in 0..2 {
+            // The parabola's sagitta below the chord between the axles.
+            let sagitta = xs[k] * (wb - xs[k]) / (2.0 * radius);
+            let seen = a.axle_line_height[k] - a.attitude.ride_height[k];
+            println!(
+                "{} reference: {:.1} mm over the ground, {:.1} mm against the axle line; sagitta {:.1} mm",
+                ["front", "rear"][k],
+                a.attitude.ride_height[k] * 1e3,
+                a.axle_line_height[k] * 1e3,
+                sagitta * 1e3
+            );
+            assert!((seen - sagitta).abs() < 5e-4, "{seen} against {sagitta}");
+        }
+        assert_eq!(a.plank_skids, 0, "clear of the crest at rest");
+
+        // At the axles (the AV-21's own reference points) they agree.
+        let mut car = av21();
+        car.set_surface(Arc::new(Crest { radius }));
+        car.place(0.5 * wb - front_axle, 0.0, 0.0);
+        for _ in 0..2000 {
+            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        for k in 0..2 {
+            let gap = out.aero.axle_line_height[k] - out.aero.attitude.ride_height[k];
+            assert!(gap.abs() < 5e-4, "{gap}");
+        }
+    }
+
+    /// A car pushed onto its floor rests on the plank (APE-211): the
+    /// skids carry what the tires do not, the floor stops ~2 mm into the
+    /// ground and the skids drag at their friction; without a plank it
+    /// sinks through the road.
+    #[test]
+    fn pushed_onto_its_floor_it_rests_on_the_plank() {
+        let push = 30_000.0; // N, down through the reference point
+        let run = |plank: bool| {
+            let mut def = av21().definition().clone();
+            if !plank {
+                def.params.plank = None;
+            }
+            let mut car = Car::new(def);
+            let mut out = CarOutput::default();
+            for _ in 0..1000 {
+                out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            let rest = out.aero.attitude.ride_height;
+            for _ in 0..2000 {
+                car.apply_external(Vec3::new(0.0, 0.0, -push), Vec3::ZERO);
+                out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            (car, out, rest)
+        };
+        let (car, out, rest) = run(true);
+        let a = &out.aero;
+        let tires: f64 = out.corners.iter().map(|c| c.fz).sum();
+        println!(
+            "pushed {push:.0} N: ride height {:.1} / {:.1} mm (rest {:.1} / {:.1}), tires {tires:.0} N, plank {:.0} N on {} skids",
+            a.attitude.ride_height[0] * 1e3,
+            a.attitude.ride_height[1] * 1e3,
+            rest[0] * 1e3,
+            rest[1] * 1e3,
+            a.plank_force,
+            a.plank_skids
+        );
+        assert!(a.plank_skids >= 2 && a.plank_force > 5000.0, "{a:?}");
+        // At rest: the tires and the plank carry the weight and the push.
+        let weight = weight(&car);
+        assert!(((tires + a.plank_force) / (weight + push) - 1.0).abs() < 0.01, "{tires} + {} against {}", a.plank_force, weight + push);
+        assert!(a.attitude.ride_height.iter().all(|h| *h > -0.004), "{:?}", a.attitude.ride_height);
+        assert!(car.velocity.length() < 0.01);
+
+        let (_, sunk, _) = run(false);
+        println!("without a plank: {:.1} / {:.1} mm", sunk.aero.attitude.ride_height[0] * 1e3, sunk.aero.attitude.ride_height[1] * 1e3);
+        assert_eq!((sunk.aero.plank_force, sunk.aero.plank_skids), (0.0, 0));
+        let lowest = |o: &CarOutput| o.aero.attitude.ride_height[0].min(o.aero.attitude.ride_height[1]);
+        assert!(lowest(&sunk) < lowest(&out) - 0.003, "sinks lower without the plank");
+    }
+
+    /// Scraping along, the skids drag at their friction coefficient.
+    #[test]
+    fn a_scraping_plank_drags() {
+        let mut car = av21();
+        let coast = Controls { clutch: Some(1.0), ..Default::default() };
+        for _ in 0..1000 {
+            car.step(&coast, 1e-3);
+        }
+        car.set_speed(10.0);
+        let mut out = CarOutput::default();
+        for _ in 0..300 {
+            car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
+            out = car.step(&coast, 1e-3);
+        }
+        let a = &out.aero;
+        let mu = car.definition().params.plank.as_ref().unwrap().friction;
+        assert!(a.plank_force > 5000.0, "{a:?}");
+        assert!((a.plank_friction / (mu * a.plank_force) - 1.0).abs() < 0.01, "{} against {}", a.plank_friction, mu * a.plank_force);
     }
 
     /// A map of ones is the degenerate map: the car moves bit for bit as
