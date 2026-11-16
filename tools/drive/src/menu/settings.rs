@@ -1,6 +1,6 @@
 //! The settings screen's values, read from and written to
 //! config/controls.toml (the file `drive calibrate` writes; its schema is
-//! `ControlsConfig` in main.rs).
+//! `ControlsConfig` in app/config.rs).
 //!
 //! Writing edits the file's text in place: only the lines of the values
 //! that changed are rewritten (a trailing comment kept), a missing key is
