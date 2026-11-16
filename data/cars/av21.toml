@@ -34,6 +34,20 @@ height = 0.25           # m above the ground [est]
 # against ~43 MJ/kg).
 bsfc_g_per_kwh = 360.0
 
+# The tank as a box (APE-220) [est]: a bladder cell behind the cockpit
+# with a 1 l collector (swirl pot) at the back of its floor, refilled by
+# its lift pumps; a full tank's fuel CG is `height` above, its floor
+# 0.139 m up.
+[fuel.tank]
+length = 0.45           # m fore-aft
+width = 0.60            # m across
+depth = 0.26            # m, floor to ceiling (60 l fills it to 0.222 m)
+slosh_damping = 0.3     # of critical: foam and baffles
+pickup_back = 0.15      # m behind the floor's centre
+pickup_height = 0.004   # m
+collector_l = 1.0
+refill_l_per_s = 0.15
+
 [geometry]
 wheelbase = 2.9718  # m [AWSIM]
 track_front = 1.639 # m [AWSIM 1.638762, labelled "half track"; only plausible as the full track]

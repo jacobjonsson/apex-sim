@@ -339,7 +339,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         let row = m.tracks.len() + j;
         let cursor = m.track_row == row;
         if cursor {
-            ui.highlight(lx + 12.0, y, lw - 24.0, 48.0);
+            ui.highlight(lx + 12.0, y, lw - 24.0, 42.0);
         }
         let (c, value) = match opt {
             TrackOption::Laps => (INK, laps_text(m.laps)),
@@ -349,14 +349,16 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
             TrackOption::Opponents => (INK, m.opponents.to_string()),
             TrackOption::AiLevel if m.opponents == 0 => (FAINT, format!("{} %", m.ai_level)),
             TrackOption::AiLevel => (INK, format!("{} %", m.ai_level)),
+            TrackOption::Fuel if m.fuel == 0 => (INK, "Auto".to_string()),
+            TrackOption::Fuel => (INK, format!("{} % of the tank", m.fuel)),
         };
-        ui.text(lx + 40.0, y + 15.0, label, opt.label(), c);
+        ui.text(lx + 40.0, y + 12.0, label, opt.label(), c);
         if opt.enabled() {
-            ui.chooser(lx + lw - 36.0, y + 15.0, label, &value, cursor);
+            ui.chooser(lx + lw - 36.0, y + 12.0, label, &value, cursor);
         } else {
-            ui.text_right(lx + lw - 36.0, y + 15.0, label, &value, FAINT);
+            ui.text_right(lx + lw - 36.0, y + 12.0, label, &value, FAINT);
         }
-        y += 52.0;
+        y += 44.0;
     }
 
     // The highlighted track: name, numbers, map, credits.

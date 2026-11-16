@@ -1396,11 +1396,13 @@ tools/drive/src/main.rs for all of them.";
         fuel: Option<FuelArg>,
     }
 
-    /// `--fuel L` or `--fuel full` (APE-189).
+    /// `--fuel L` or `--fuel full` (APE-189), or the front end's share of
+    /// the tank (APE-220).
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum FuelArg {
         Full,
         Litres(f64),
+        Share(f64),
     }
 
     /// The value after option `flag`. Missing, or another option, is an
@@ -1733,7 +1735,9 @@ tools/drive/src/main.rs for all of them.";
                     let race = sel.laps.map(|laps| RaceSetup::race(laps, seed)).or(race);
                     let qualifying = sel.qualifying.map(|m| RaceSetup::qualifying(m * 60)).or(qualifying);
                     let robots = Robot { level: Some(f64::from(sel.ai_level) / 100.0), ..Robot::default() };
-                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
+                    // The menu's fuel (APE-220) over --fuel, as the rest.
+                    let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
+                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),
@@ -2112,6 +2116,7 @@ tools/drive/src/main.rs for all of them.";
                 (None, None) => None,
                 (Some(_), None) => return Err(format!("--fuel: {} has no [fuel] tank", self.car_file).into()),
                 (Some(FuelArg::Full), Some(t)) => Some(t.capacity()),
+                (Some(FuelArg::Share(x)), Some(t)) => Some(x.clamp(0.0, 1.0) * t.capacity()),
                 (Some(FuelArg::Litres(l)), Some(t)) if l <= t.capacity_l => Some(l * t.density_kg_per_l),
                 (Some(FuelArg::Litres(l)), Some(t)) => return Err(format!("--fuel {l}: the tank of {} holds {} l", self.car_file, t.capacity_l).into()),
                 (None, Some(t)) => match (self.race, self.fuel_estimate()) {
@@ -2120,7 +2125,7 @@ tools/drive/src/main.rs for all of them.";
                         let need = 1.05 * laps * per_lap;
                         if need > t.capacity() {
                             eprintln!(
-                                "warning: the session needs {:.1} l of fuel, the tank holds {} l: it starts full and may run dry (no pit stops)",
+                                "warning: the session needs {:.1} l of fuel, the tank holds {} l: it starts full and may run dry (no pit stops yet, APE-248)",
                                 need / t.density_kg_per_l,
                                 t.capacity_l
                             );
@@ -2693,6 +2698,14 @@ tools/drive/src/main.rs for all of them.";
         }
         ch.push(Channel::new("brake_pedal_travel_front", "-"));
         ch.push(Channel::new("brake_pedal_travel_rear", "-"));
+        // Fuel in its tank (APE-220; 0 without a tank box or fuel): how far
+        // the slosh has moved its centre of mass forward and left, the
+        // fuel over the pickup, the collector, and 1 while starved.
+        ch.push(Channel::new("fuel_slosh_x", "mm"));
+        ch.push(Channel::new("fuel_slosh_y", "mm"));
+        ch.push(Channel::new("fuel_pickup", "mm"));
+        ch.push(Channel::new("fuel_collector", "l"));
+        ch.push(Channel::new("fuel_starved", "-"));
         ch
     }
 
@@ -2750,6 +2763,8 @@ tools/drive/src/main.rs for all of them.";
         row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].caliper - ZERO_CELSIUS)));
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.pad_left.unwrap_or(0.0) * 1e3));
         row.extend([out.corners[FL].brake.pedal_travel, out.corners[RL].brake.pedal_travel]);
+        let t = &out.fuel_tank;
+        row.extend([t.slosh[0] * 1e3, t.slosh[1] * 1e3, t.pickup_depth * 1e3, t.collector, f64::from(u8::from(t.starved))]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -6127,8 +6142,9 @@ tools/drive/src/main.rs for all of them.";
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
             // before the fuel, APE-189, 38 before the brakes, APE-188, 46
             // before the driveline's, APE-75, 51 before the aero's, APE-212,
-            // 62 before the calipers, pads and pedal travel, APE-222).
-            assert_eq!(channels.len(), 72);
+            // 62 before the calipers, pads and pedal travel, APE-222, 72
+            // before the fuel's slosh and feed, APE-220).
+            assert_eq!(channels.len(), 77);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6283,6 +6299,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(fuel(Some(RaceSetup::race(200, 1)), None).unwrap(), Some(tank.capacity()), "no more than a full tank");
             assert_eq!(fuel(Some(RaceSetup::race(10, 1)), Some(FuelArg::Full)).unwrap(), Some(tank.capacity()));
             assert_eq!(fuel(None, Some(FuelArg::Litres(10.0))).unwrap(), Some(10.0 * tank.density_kg_per_l));
+            assert_eq!(fuel(None, Some(FuelArg::Share(0.4))).unwrap(), Some(0.4 * tank.capacity()), "the menu's share");
             assert!(fuel(None, Some(FuelArg::Litres(tank.capacity_l + 1.0))).is_err(), "more than the tank holds");
             let fuelled = Venue { race: Some(RaceSetup::race(10, 1)), ..v.clone() }.refuel().unwrap();
             assert_eq!(fuelled.new_car().fuel(), Some(race));

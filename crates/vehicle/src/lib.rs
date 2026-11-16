@@ -14,6 +14,7 @@ pub mod car;
 pub mod contact;
 pub mod drivetrain;
 pub mod envelope;
+pub mod fuel;
 pub mod params;
 pub mod quarter_car;
 pub mod steering;
@@ -22,7 +23,7 @@ pub mod validation;
 pub mod wheel;
 
 pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures};
-pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput};
+pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput, FuelTankOutput};
 pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};
 pub use params::{CarDefinition, CarParams};
 pub use wheel::{TireModel, Wheel, WheelInput, WheelOutput, WheelParams};

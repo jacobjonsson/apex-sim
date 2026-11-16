@@ -73,6 +73,10 @@
 //! steady speed, with an acceleration's load transfer). All-wheel drive
 //! also prints how the centre differential splits the torque.
 //!
+//! The fuel tank (APE-220): the fuel's and the car's CG as the tank
+//! empties, the sloshing frequencies, the steady g at which the pickup
+//! sucks air at each level, and a steady circle on a low tank.
+//!
 //! Ends with the validation table (`apex_vehicle::validation`): each target,
 //! its band and basis (reg = class rules, pub = published, est = our
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
@@ -86,6 +90,7 @@ use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
+use apex_vehicle::fuel::TankParams;
 use apex_vehicle::validation::{self, FF1600_TARGETS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY, PerShaft};
 
@@ -180,6 +185,7 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     centre_split(&def);
     tire_temperatures(&def);
     brake_fade(&def, out_dir)?;
+    fuel_tank(&def, RIG_DT);
 
     println!("\nwrote CSVs to {}", out_dir.display());
     if variant {
@@ -1722,6 +1728,60 @@ fn cranking(def: &CarDefinition, dt: f64) {
     let idling = idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
     let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
     println!("  cranking{pulses}, clutch pressed, no fuel: {lo:.0}-{hi:.0} rpm, mean {:.0}; with fuel it {fired}, {idling}", sum / n);
+}
+
+/// The fuel in its tank (APE-220), with a `[fuel.tank]` box: how its
+/// centre of mass sinks as it empties, the first sloshing mode's frequency
+/// across and fore-aft at a few levels, the steady lateral and braking g at
+/// which the pickup sucks air, and a steady circle on a low tank: when the
+/// engine cuts.
+fn fuel_tank(def: &CarDefinition, dt: f64) {
+    let Some((f, t)) = def.params.fuel.and_then(|f| Some((f, f.tank?))) else {
+        println!("\nfuel tank: none as a box ([fuel.tank]): no slosh or pickup");
+        return;
+    };
+    println!("\nfuel tank (APE-220): {:.2} x {:.2} x {:.2} m, {} l, slosh damping {:.2} of critical", t.length, t.width, t.depth, f.capacity_l, t.slosh_damping);
+    println!("  litres  level   fuel CG    car CG   slosh across / fore-aft   starves at: cornering  braking");
+    let levels = [f.capacity_l, 40.0, 30.0, 20.0, 15.0, 10.0, 5.0, 2.0, 1.0, 0.5];
+    for litres in levels.into_iter().filter(|l| *l <= f.capacity_l && (*l == f.capacity_l || *l < 0.9 * f.capacity_l)) {
+        let kg = litres * f.density_kg_per_l;
+        let h = t.level(litres);
+        let fuel_z = def.params.fuel_position_at(kg).map_or(0.0, |r| r.z) + def.params.mass.cg_height;
+        let car_z = def.params.mass_properties(kg).cg.z + def.params.mass.cg_height;
+        let hz = |l: f64| TankParams::slosh_omega(l, h, GRAVITY) / std::f64::consts::TAU;
+        let g = |lateral: bool| t.starvation_g(litres, lateral).map_or("never".to_string(), |g| format!("{g:.2} g"));
+        println!(
+            "  {litres:6.1}  {:4.0} mm  {:4.0} mm  {:6.1} mm   {:.2} Hz / {:.2} Hz          {:>9}  {:>7}",
+            h * 1e3,
+            fuel_z * 1e3,
+            car_z * 1e3,
+            hz(t.width),
+            hz(t.length),
+            g(true),
+            g(false)
+        );
+    }
+    println!("  collector {:.2} l, refilled at {:.2} l/s once covered", t.collector_l, t.refill_l_per_s);
+    // A steady circle at 16 m/s (~40 m radius) on a low tank: the fuel
+    // piled to the outside, when the engine first cuts.
+    for litres in [0.5, 1.0, 2.0, 5.0] {
+        let mut car = Car::new(def.clone());
+        car.set_fuel(Some(litres * f.density_kg_per_l)).expect("a tank");
+        car.set_speed(16.0);
+        let (mut cut, mut g) = (None, 0.0);
+        for i in 0..(30.0 / dt) as usize {
+            let (throttle, brake) = hold_speed(&car, 16.0);
+            let out = car.step(&Controls { steering_wheel_angle: 1.4, throttle, brake, ..Default::default() }, dt);
+            if i as f64 * dt > 2.0 && cut.is_none() {
+                g = out.acceleration.y / GRAVITY;
+            }
+            if out.fuel_tank.starved && cut.is_none() {
+                cut = Some(i as f64 * dt);
+            }
+        }
+        let cut = cut.map_or("runs on for 30 s".to_string(), |t| format!("cuts after {t:.1} s"));
+        println!("  circle at 16 m/s, {g:.2} g, {litres} l aboard: {cut}");
+    }
 }
 
 /// Unequal half-shafts (APE-75), built in code: the driven axles' shafts
