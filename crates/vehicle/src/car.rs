@@ -1426,6 +1426,11 @@ impl Car {
         let loads = std::array::from_fn(|i| {
             if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
         });
+        // The driven wheels' brake and rolling resistance, the clamp they
+        // integrate with: the driveline solves with it (APE-261).
+        self.drivetrain.set_wheel_friction(std::array::from_fn(|i| {
+            if driven[i] { brakes[i].max(0.0) + Wheel::rolling_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
+        }));
         out.drivetrain = self.drivetrain.step(
             controls.throttle,
             controls.clutch,
@@ -2611,19 +2616,19 @@ mod tests {
                 let mut car = layout_car(layout);
                 car.set_lever(Some(2));
                 car.set_speed(17.0);
-                // The shaft at rest: at 360 Hz the dead crank pops off its
-                // rest angle every few seconds (APE-261), so the quietest
-                // step of the last second there.
-                let mut shaft = f64::MAX;
+                // The dead crank stays at rest: before APE-261 it popped off
+                // its rest angle every few seconds (shaft to -495 N m).
+                let mut worst: f64 = 0.0;
                 for i in 0..steps(6.0) {
                     out = car.step(&Controls { brake: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
-                    if dt < 2e-3 || i + steps(1.0) >= steps(6.0) {
-                        shaft = if dt < 2e-3 { out.drivetrain.shaft_torque.abs() } else { shaft.min(out.drivetrain.shaft_torque.abs()) };
+                    if i >= steps(3.0) {
+                        worst = worst.max(out.drivetrain.shaft_torque.abs());
                     }
                 }
                 assert!(out.drivetrain.stalled, "{layout:?} dt {dt}: {:?}", out.drivetrain);
                 assert!(car.body_velocity().x.abs() < 0.05, "{layout:?} dt {dt}: creeping at {} m/s", car.body_velocity().x);
-                assert!(shaft < 50.0, "{layout:?} dt {dt}: shaft {shaft}");
+                assert!(out.drivetrain.shaft_torque.abs() < 50.0, "{layout:?} dt {dt}: shaft {}", out.drivetrain.shaft_torque);
+                assert!(worst < 50.0, "{layout:?} dt {dt}: shaft reached {worst} N m at rest");
             }
         }
     }
