@@ -30,14 +30,21 @@ We track the project in Linear, team **APE**
   missing work that is outside the current task, create an APE issue for it
   with `/file-issue` rather than fixing it in passing or only mentioning
   it. Check for an existing issue first so you don't add a duplicate.
+- **Only file issues an agent can do.** Every issue must be work Claude
+  can finish and verify itself, with the device-free tools below. Never
+  file a hardware test ("Rig test", "try it on the wheel", "measure on
+  the rig"), and don't use the **Rig** label. When a change needs Jacob
+  on the wheel, pedals or screens, ask him in chat instead: say what to
+  try and what to look for, in a few bullets, at the end of your report
+  (and in the closing comment when landing). Don't wait on it; finish
+  and verify the rest headless.
 - Mention the issue ID (for example `APE-12`) in commit messages and PRs.
 - **Record results in Linear, not in markdown files.** When an issue is
   done, put what was built and measured (numbers, before -> after) in a
   closing comment on the issue, and add a line to its project's "Roadmap
   history" document. Don't add a roadmap or status file to the repo.
 - Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
-  Tracks, Audio, Foundations and tooling, Local racing. Label hardware
-  tests **Rig**; those are for Jacob on the wheel, never for Claude.
+  Tracks, Audio, Foundations and tooling, Local racing.
 - Skills (`.claude/skills/`): `/start APE-N` reads the issue, sets it In
   Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
   [branch]` merges the branch, runs `cargo xtask verify`, then posts the
