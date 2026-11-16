@@ -30,11 +30,15 @@
 //! energy one squash loses at 1 kHz and 360 Hz (with rate-dependent
 //! damping, also a squash four times faster); then the steering gear: a
 //! car steered through its rack (APE-223) gets each front wheel's angle,
-//! gear and the Ackermann % against steering-wheel angle, and the bump
-//! steer at the lock), then checks the running
+//! gear and the Ackermann % against steering-wheel angle, the bump
+//! steer at the lock, and with `[steering.stiffness]` (APE-252) the
+//! stiffness at the rim and the toe per kingpin moment), then checks the running
 //! car against
 //! them: lateral load transfer and its geometric/elastic split, camber
-//! (and the outside wheels' compliance toe and camber on the skidpad),
+//! (and the outside wheels' compliance toe and camber on the skidpad, and
+//! how far the steering yields there: the rack's shift, the road-wheel
+//! angle it takes off and the gear from rim to wheel against the rigid
+//! steering's),
 //! and the anti effects in braking and acceleration; and bump rubbers and
 //! droop limits in use (full braking, a kerb strip rolling and braking,
 //! each against the linear suspension); then the aero map: downforce and
@@ -915,6 +919,51 @@ fn steering_gear(def: &CarDefinition, car: &Car) {
         car.corner_kinematics(FL).pose(-0.02).steer.to_degrees(),
         car.corner_kinematics(FL).pose(0.02).steer.to_degrees()
     );
+    // How the steering yields (APE-252), on centre.
+    if let Some(k) = s.stiffness.filter(|k| !k.is_rigid()) {
+        let (shared, rod) = k.compliance(rack.per_rad);
+        let spr = car.corner_kinematics(FL).pose(0.0).steer_per_rack;
+        let fmt = |v: Option<f64>, unit: &str| v.map_or("rigid".to_string(), |v| format!("{v:.3e} {unit}"));
+        println!(
+            "  stiffness: column {}, rack {}, tie rods {}; at the rim {:.1} N m/deg (column and rack mounts), \
+             toe per 100 N m of one wheel's kingpin moment {:.3} deg ({:.3} the tie rod's)",
+            fmt(k.column, "N m/rad"),
+            fmt(k.rack, "N/m"),
+            fmt(k.tie_rod, "N/m"),
+            if shared > 0.0 { (rack.per_rad * rack.per_rad / shared).to_radians() } else { f64::INFINITY },
+            (100.0 * (shared + rod) * spr * spr).to_degrees(),
+            (100.0 * rod * spr * spr).to_degrees()
+        );
+    }
+}
+
+/// How far the steering has yielded (APE-252) at steering-wheel angle
+/// `sw`, as the car output `c` reports it: the rack's shift at each front
+/// wheel, the road-wheel angle it takes off, and the gear from the rim to
+/// the mean front wheel against the rigid steering's.
+fn steering_yield(car: &Car, sw: f64, c: &[CornerOutput; 4]) {
+    let Some(rack) = car.rack() else { return };
+    if c[FL].rack_yield == 0.0 && c[FR].rack_yield == 0.0 {
+        return;
+    }
+    let x = rack.position(sw);
+    let angle = |i: usize, y: f64| car.corner_kinematics(i).pose_with_rack(c[i].travel, x + y).steer;
+    let lost = [FL, FR].map(|i| angle(i, c[i].rack_yield) - angle(i, 0.0));
+    let mean = |y: [f64; 2]| 0.5 * (angle(FL, y[0]) + angle(FR, y[1]));
+    let rigid = mean([0.0; 2]);
+    let yielded = mean([c[FL].rack_yield, c[FR].rack_yield]);
+    println!(
+        "  steering yield: rack {:+.3} / {:+.3} mm at left / right wheel, road wheels {:+.3} / {:+.3} deg ({:+.2} deg at the rim); \
+         rim to mean front wheel {:.2}:1 (rigid {:.2}:1), steering torque {:.2} N m",
+        c[FL].rack_yield * 1e3,
+        c[FR].rack_yield * 1e3,
+        lost[0].to_degrees(),
+        lost[1].to_degrees(),
+        (0.5 * (c[FL].rack_yield + c[FR].rack_yield) / rack.per_rad).to_degrees(),
+        sw / yielded,
+        sw / rigid,
+        c[FL].kingpin_moment * c[FL].kingpin_gear + c[FR].kingpin_moment * c[FR].kingpin_gear
+    );
 }
 
 /// The 3D hardpoints of an axle's left corner (given, or built from the
@@ -1314,6 +1363,7 @@ fn skidpad(mut car: Car) -> Recorder {
         steer_camber.to_degrees()
     );
     compliance_at(&p, c);
+    steering_yield(&car, sw, c);
     rec
 }
 

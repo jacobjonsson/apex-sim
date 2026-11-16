@@ -125,6 +125,26 @@ validation table is unchanged but for the understeer gradient 0.36 ->
 camber against lateral and longitudinal force at the patch), a hardpoint
 sheet and a rubber's dynamic test would replace them.
 
+## Steering stiffness: column, rack mounts, tie rods (APE-252)
+
+**[est]**, optional (`[steering.stiffness]`, needs the rack). The column
+twists, the rack shifts in its mounts and each tie rod stretches under
+the kingpin moments' force along the rack, so the road wheels lag the
+rim; the column still feels the moments' virtual work. FF1600: column
+700 N m/rad (a 19 mm steel tube with two universal joints), rack mounts
+1.0e7 N/m, tie rods 1.5e7 N/m each: 7.2 N m per degree at the rim, 0.28
+deg of toe per 100 N m of one wheel's kingpin moment. AV-21: 1500 N m/rad,
+2.0e7, 2.0e7 (7.9 N m/deg at the motor). The front `[front.compliance]`
+toe that APE-237 had put on the rack's mounts moves here: FF1600 0.03 /
+0.02 -> 0.01 / 0.01 deg/kN (lateral / braking), AV-21 0.02 / 0.02 -> 0.01
+/ 0.01. On the 2 deg skidpad the FF1600's rack yields 0.13 mm, 0.09 deg
+of road wheel (0.74 deg of rim): rim to wheel 8.38:1 against 7.99 rigid.
+Understeer gradient 0.37 -> 0.53 deg/g (AV-21 0.34 -> 0.45), step-steer
+yaw rate 24.2 -> 23.3 deg/s, overshoot 13.30 -> 13.01 %; the ramp-steer
+torque peak stays 9.6 N m at 1.18 g. A steering-system stiffness test
+(rim locked, a torque on each wheel about its kingpin; or the rim's angle
+against the wheels' on turn plates under load) would replace them.
+
 ## Driveline: cranking, dogs, half-shafts (APE-75)
 
 The Kent's cylinders now resist the starter (`[engine.compression]`):
@@ -211,7 +231,7 @@ it no fuel, so the table is the same with the tank in the file.
 | Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
 | 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.23 s |
 | Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
-| Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.36 deg/g |
+| Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.53 deg/g (steering stiffness, APE-252; +0.37 rigid) |
 | Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 64 ms |
 | Step steer yaw rate overshoot | 0-30 % | est | 13.5 % |
 | 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.00 m |

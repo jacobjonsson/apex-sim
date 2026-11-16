@@ -35,7 +35,10 @@
 //!   the wheel turns, which the tire feels as slip velocity, and the tire
 //!   force acts where the patch now is. Column torque = the two kingpin
 //!   moments (tire Mz, Fx, Fy and Fz about the axis), each through its own
-//!   gear ratio d(kingpin angle)/d(steering-wheel angle).
+//!   gear ratio d(kingpin angle)/d(steering-wheel angle). Through a rack
+//!   the steering can yield to that force (`[steering.stiffness]`,
+//!   APE-252): the column, the rack's mounts and each tie rod give, so the
+//!   road wheels lag the rim by the force along the rack.
 //! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
 //!   compliant driveline with losses, open or limited-slip differential,
 //!   driving the rear, the front or all four wheels (through a centre
@@ -192,6 +195,10 @@ pub struct CornerOutput {
     /// Steering gear seen from this wheel: d(rotation about its steering
     /// axis)/d(steering-wheel angle). Fronts only.
     pub kingpin_gear: f64,
+    /// How far the steering had yielded at this wheel along the rack [m]
+    /// (APE-252; + = the rack's left) as the step turned the wheel
+    /// (`steer_angle` includes it). Fronts only; 0 with a rigid steering.
+    pub rack_yield: f64,
     /// Contact point on the ground under the patch centre, world frame [m]
     /// (where the tire force acts; for track limits).
     pub contact: Vec3,
@@ -365,6 +372,12 @@ struct Corner {
     /// inclination, relaxing towards what the tire's forces ask for
     /// ([`COMPLIANCE_LAG`]).
     yielded: (f64, f64),
+    /// How far the steering has yielded at this front wheel, along the
+    /// rack [m]: the column's twist and the rack's shift in its mounts
+    /// (shared by both wheels) and this tie rod's stretch, relaxing
+    /// towards what the kingpin moments ask for ([`COMPLIANCE_LAG`];
+    /// APE-252). 0 with a rigid steering.
+    rack_yield: f64,
 }
 
 /// Time constant [s] with which the compliance follows the tire's forces:
@@ -431,6 +444,10 @@ pub struct Car {
     /// The rack the front wheels are steered through (APE-223); None:
     /// `[steering] ratio` and `ackermann` steer them.
     rack: Option<Rack>,
+    /// The steering's compliance along the rack [m/N] (APE-252): the part
+    /// both wheels share (column and rack mounts) and each tie rod's.
+    /// None: rigid (also without a rack).
+    steer_compliance: Option<(f64, f64)>,
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -500,6 +517,7 @@ impl Car {
                 rubber: 0.0,
                 compliance: axle.compliance.filter(|c| !c.is_zero()),
                 yielded: (0.0, 0.0),
+                rack_yield: 0.0,
             }
         };
         let corners = [corner(true, true), corner(true, false), corner(false, true), corner(false, false)];
@@ -536,6 +554,7 @@ impl Car {
             damage: Damage::default(),
             drag_share: 1.0,
             rack: def.rack(),
+            steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
             def,
         }
     }
@@ -1098,7 +1117,13 @@ impl Car {
         for i in 0..4 {
             let c = self.corners[i];
             let front = i < 2;
-            let (rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
+            let (mut rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
+            // The steering has yielded to the kingpin moments (APE-252):
+            // the tie rod pulls its upright from a rack that has moved.
+            let rack_yield = if front && self.steer_compliance.is_some() { c.rack_yield } else { 0.0 };
+            if rack_yield != 0.0 {
+                rack_at += rack_yield;
+            }
             let mut pose = c.kinematics.pose_with_rack(c.travel, rack_at);
             pitch_rate[i] = pose.pitch_rate;
 
@@ -1273,6 +1298,7 @@ impl Car {
                 camber,
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment_of(&s, to_body.mul_vec(tire_force[i]), to_body.mul_vec(n), w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
+                rack_yield,
                 contact: contact[i],
                 normal: to_body.mul_vec(n),
                 surface_normal: to_body.mul_vec(ground),
@@ -1356,6 +1382,21 @@ impl Car {
         }
         // Rack: each kingpin moment through its own gear (virtual work).
         out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
+        // The steering yields to it (APE-252): each wheel's force along the
+        // rack is its kingpin moment's virtual work per metre of rack. The
+        // column and rack mounts give to both together, each tie rod to its
+        // own; the yield follows with the compliance's lag, which keeps it
+        // stable at rest against the tire's sticky bristles as it does
+        // there. Massless: the column still feels the moments' work.
+        if let (Some((shared, rod)), Some(r)) = (self.steer_compliance, self.rack) {
+            let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
+            let a = dt / (COMPLIANCE_LAG + dt);
+            for (k, i) in [FL, FR].into_iter().enumerate() {
+                let target = shared * (force[0] + force[1]) + rod * force[k];
+                let y = &mut self.corners[i].rack_yield;
+                *y += a * (target - *y);
+            }
+        }
 
         // Suspension forces first: the anti-roll bars need both sides.
         let stops: [f64; 4] = std::array::from_fn(|i| {
@@ -1524,6 +1565,7 @@ impl Car {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::steering::SteeringStiffness;
     use std::path::Path;
 
     fn new_car() -> Car {
@@ -2219,7 +2261,9 @@ mod tests {
     /// first cycle and 0.52 mm the tenth, the AV-21 0.12 and 0.09 mm. With a
     /// fixed ratio and Ackermann it was 0.61 / 0.36 mm and ~0.04 mm, and
     /// 0.71 / 0.53 and 0.1 mm before the rolling resistance held a tire at
-    /// rest (APE-227).
+    /// rest (APE-227). With the steering yielding (APE-252) the FF1600
+    /// moves 0.62 / 0.43 mm and the AV-21 0.04 / 0.003 (0.72 / 0.51 and
+    /// 0.07 / 0.06 just before, rigid).
     #[test]
     fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
         for (name, mut car, most) in [("FF1600", new_car(), 8e-4), ("AV-21", av21(), 1.5e-4)] {
@@ -2672,6 +2716,109 @@ mod tests {
         }
     }
 
+    /// The steering yields to the kingpin moments (APE-252): in a steady
+    /// left turn both wheels' aligning moments push the rack right, it
+    /// shifts by the shared compliance times their sum plus each tie rod's
+    /// by its own, the road wheels steer less than the rim asks and the car
+    /// turns less sharply. The column still feels the moments' virtual
+    /// work (`column_torque_is_the_virtual_work_of_the_kingpin_moments`).
+    /// Without `[steering.stiffness]`, or with an empty one, nothing moves.
+    #[test]
+    fn steering_yields_to_the_kingpin_moments() {
+        let sw = 8.0 * 2.0_f64.to_radians();
+        let run = |car: &mut Car| {
+            car.set_speed(20.0);
+            drive(car, 20.0, sw, 6.0, 1e-3)
+        };
+        let mut rigid = car_with(|p| p.steering.stiffness = None);
+        let mut soft = new_car();
+        let k = soft.definition().params.steering.stiffness.expect("the FF1600 gives one");
+        let (or, os) = (run(&mut rigid), run(&mut soft));
+        let r = *soft.rack().unwrap();
+        let (shared, rod) = k.compliance(r.per_rad);
+        let force = [FL, FR].map(|i| os.corners[i].kingpin_moment * os.corners[i].kingpin_gear / r.per_rad);
+        for (j, i) in [FL, FR].into_iter().enumerate() {
+            let expected = shared * (force[0] + force[1]) + rod * force[j];
+            let y = os.corners[i].rack_yield;
+            println!("{i}: rack yield {:.4} mm (expected {:.4}), steer {:.4} -> {:.4} deg", y * 1e3, expected * 1e3, or.corners[i].steer_angle.to_degrees(), os.corners[i].steer_angle.to_degrees());
+            assert!(y < -5e-5 && (y / expected - 1.0).abs() < 0.01, "{y} vs {expected}");
+            assert!(os.corners[i].steer_angle < or.corners[i].steer_angle);
+            assert_eq!(or.corners[i].rack_yield, 0.0);
+        }
+        println!("yaw rate {:.4} -> {:.4} rad/s, column {:.3} -> {:.3} N m", rigid.angular_velocity.z, soft.angular_velocity.z, or.steering_torque, os.steering_torque);
+        assert!(soft.angular_velocity.z < rigid.angular_velocity.z);
+        assert!(os.steering_torque < 0.0 && os.steering_torque > or.steering_torque);
+        // An empty table is the rigid car, bit for bit.
+        let mut empty = car_with(|p| p.steering.stiffness = Some(SteeringStiffness::default()));
+        let oe = run(&mut empty);
+        assert_eq!(oe.corners[FL].steer_angle, or.corners[FL].steer_angle);
+        assert_eq!(empty.position, rigid.position);
+    }
+
+    /// Braking straight, the two kingpin moments about the scrub radius
+    /// cancel at the rack, so the column and the rack's mounts do not
+    /// give; each tie rod still stretches under its own wheel's, and both
+    /// wheels toe out (APE-252).
+    #[test]
+    fn braking_stretches_the_tie_rods_alone() {
+        let mut car = new_car();
+        car.set_speed(25.0);
+        let mut out = CarOutput::default();
+        for _ in 0..500 {
+            out = car.step(&Controls { brake: 0.6, ..Controls::default() }, 1e-3);
+        }
+        let k = car.definition().params.steering.stiffness.unwrap();
+        let r = *car.rack().unwrap();
+        let (shared, rod) = k.compliance(r.per_rad);
+        let [l, rr] = [FL, FR].map(|i| out.corners[i].rack_yield);
+        let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
+        println!("braking: rack yield {:.4} / {:.4} mm, forces {force:?} N, steer {:.4} / {:.4} deg", l * 1e3, rr * 1e3, out.corners[FL].steer_angle.to_degrees(), out.corners[FR].steer_angle.to_degrees());
+        assert!(((l + rr) * 0.5).abs() < 0.05 * l.abs(), "{l} {rr}");
+        assert!((l / (rod * force[0] + shared * (force[0] + force[1])) - 1.0).abs() < 0.05);
+        // Toe-out: the left wheel steers left (+), the right right.
+        assert!(out.corners[FL].steer_angle > 1e-4 && out.corners[FR].steer_angle < -1e-4);
+    }
+
+    /// Parked with the wheel turned and the steering three times as soft
+    /// as the FF1600's (2.4 N m/deg at the rim at 8:1, 150 N m per degree
+    /// at the road wheel: about a road car's with power steering), the
+    /// yield settles against the tires' sticky bristles at any step size:
+    /// no chatter in the column torque. The compliance's 5 ms lag is what
+    /// holds it; five times as soft chatters at 360 Hz.
+    #[test]
+    fn steering_yield_rests_quietly_at_a_standstill() {
+        let soft = SteeringStiffness { column: Some(700.0 / 3.0), rack: Some(1e7 / 3.0), tie_rod: Some(1.5e7 / 3.0) };
+        for dt in [1e-4, 1e-3, 1.0 / 360.0] {
+            let mut car = car_with(|p| p.steering.stiffness = Some(soft));
+            let c = Controls { steering_wheel_angle: 1.0, ..Controls::default() };
+            let n = (1.0 / dt) as usize;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for s in 0..2 * n {
+                let out = car.step(&c, dt);
+                if s >= 2 * n - n / 5 {
+                    (lo, hi) = (lo.min(out.steering_torque), hi.max(out.steering_torque));
+                }
+            }
+            println!("parked at {:.0} Hz, wheel at 57 deg: column {lo:.4} .. {hi:.4} N m", 1.0 / dt);
+            assert!(hi - lo < 0.02, "{lo} .. {hi}");
+            assert!(car.velocity.length() < 1e-4, "{:?}", car.velocity);
+        }
+    }
+
+    /// `[steering.stiffness]` yields along the rack, so a car without one
+    /// is refused at load; a stiffness must be positive.
+    #[test]
+    fn steering_stiffness_needs_a_rack() {
+        let def = new_car().definition().clone();
+        assert!(def.check_rack().is_ok());
+        let mut no_rack = def.clone();
+        no_rack.params.steering.rack_travel_per_rev = None;
+        assert!(no_rack.check_rack().unwrap_err().contains("needs rack_travel_per_rev"));
+        let mut negative = def.clone();
+        negative.params.steering.stiffness = Some(SteeringStiffness { rack: Some(-1.0), ..SteeringStiffness::default() });
+        assert!(negative.check_rack().is_err());
+    }
+
     #[test]
     fn steady_cornering_transfers_load_outward() {
         let mut car = new_car();
@@ -2952,14 +3099,15 @@ mod tests {
             let k = *car.kingpin(i).expect("front kingpin");
             // The steer at the step's travel: the rack's and the bump steer,
             // and the compliance steer (APE-237), which the rack does not
-            // move.
+            // move. The steering's own yield (APE-252) shifts the rack
+            // the tie rod pulls from; the gear is taken there.
             let kin = car.corners[i].kinematics;
-            let at = |sw: f64| kin.pose_with_rack(out.corners[i].travel, rack.position(sw)).steer;
+            let at = |sw: f64| kin.pose_with_rack(out.corners[i].travel, rack.position(sw) + out.corners[i].rack_yield).steer;
             let toe = out.corners[i].steer_angle - at(sw);
             let delta = |sw: f64| k.solve(at(sw) + toe).0;
             expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
         }
-        assert!(out.steering_torque.abs() > 1.0);
+        assert!(out.steering_torque.abs() > 1.0 && out.corners[FL].rack_yield != 0.0);
         assert!((out.steering_torque - expected).abs() < 1e-6, "{} vs {expected}", out.steering_torque);
     }
 
@@ -3204,7 +3352,9 @@ mod tests {
             let out = drive(car, 20.0, 8.0 * 0.75_f64.to_radians(), 8.0, 1e-3);
             (out, car.angular_velocity.z)
         };
-        let (mut lin, mut non) = (linear_car(), new_car());
+        // The linear car has no rack, so no steering stiffness (APE-252):
+        // compare it with a rigid steering.
+        let (mut lin, mut non) = (linear_car(), car_with(|p| p.steering.stiffness = None));
         assert!(non.corner_kinematics(FL).is_linkage() && !lin.corner_kinematics(FL).is_linkage());
         let ((a, ra), (b, rb)) = (gentle(&mut lin), gentle(&mut non));
         assert!(b.corners.iter().all(|c| c.stop_force == 0.0));

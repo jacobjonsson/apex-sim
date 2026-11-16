@@ -76,15 +76,16 @@ bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008, hysteresis = 0.1
 droop_limit = 0.022
 
 # Compliance steer and camber (APE-237) [est: not measured on any FF1600].
-# Rose joints throughout, steel tubular wishbones and tie rods, so the
-# give is in the rack's mounts, the uprights and the arms bending: a few
+# Rose joints throughout, steel tubular wishbones and tie rods: a few
 # hundredths of a degree per kN (a road car on rubber bushes gives
 # ~0.1-0.3 deg/kN of toe). The outside front toes out under cornering
-# (understeer) and with the brakes (the tie rods ahead of the axle,
-# the scrub radius levering the patch back), the wheel leans out.
+# (understeer) and with the brakes, the wheel leans out. The give in the
+# column, the rack's mounts and the tie rods is [steering.stiffness]
+# (APE-252), from the kingpin moments; this is what is left, the uprights
+# and the arms bending (0.03 / 0.02 deg/kN of toe before APE-252).
 [front.compliance]
-lateral_toe_deg_per_kn = 0.03
-braking_toe_deg_per_kn = 0.02
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
 lateral_camber_deg_per_kn = 0.04
 
 # Front-view wishbones [est: no FF1600 hardpoints published]. Ball joints on
@@ -176,6 +177,19 @@ mechanical_trail = 0.020   # m, steering axis meets the ground this far ahead of
 caster_deg = 7.0           # top of the steering axis rearward
 kpi_deg = 9.0              # top of the steering axis inboard
 scrub_radius = 0.025       # m, axis meets the ground this far inboard of the patch
+
+# How the steering yields to the kingpin moments between the rim and the
+# road wheels (APE-252, crates/vehicle/src/steering.rs) [est: none measured
+# on an FF1600]. Column: a ~19 mm steel tube, 0.6 m, ~1000 N m/rad alone,
+# in series with two universal joints and the splined boss -> 700. Rack:
+# its housing in two clamps on the frame tubes -> 1.0e7 N/m. Tie rods:
+# steel, ~50e6 N/m alone, with a rod end at each end -> 1.5e7. At the rim:
+# 7.2 N m per degree (column and rack mounts), so the 9.6 N m ramp-steer
+# peak puts the road wheels ~1.3 deg of rim (0.17 deg of wheel) behind.
+[steering.stiffness]
+column = 700.0      # N m/rad, rim to pinion
+rack = 1.0e7        # N/m, the rack in its housing and mounts
+tie_rod = 1.5e7     # N/m each, with its joints
 
 # Column and rack as felt at the steering wheel (see crates/vehicle/src/steering.rs).
 # Friction and damping are rendered on the FFB thread; inertia is not rendered

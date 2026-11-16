@@ -2,7 +2,7 @@
 
 use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
-use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack};
+use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack, SteeringStiffness};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, Compliance, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
@@ -376,6 +376,10 @@ pub struct SteeringParams {
     pub kpi_deg: f64,
     pub scrub_radius: f64,
     pub column: ColumnParams,
+    /// How much the column, the rack's mounts and the tie rods yield to
+    /// the kingpin moments (APE-252); needs the rack. Absent = rigid.
+    #[serde(default)]
+    pub stiffness: Option<SteeringStiffness>,
 }
 
 impl SteeringParams {
@@ -530,6 +534,12 @@ impl CarDefinition {
     /// tools' gear), and its tie rods must follow the rack to the lock.
     pub(crate) fn check_rack(&self) -> Result<(), String> {
         let s = &self.params.steering;
+        if let Some(k) = &s.stiffness {
+            k.validate()?;
+            if s.rack_travel_per_rev.is_none() && !k.is_rigid() {
+                return Err("[steering.stiffness] needs rack_travel_per_rev: it yields along the rack".into());
+            }
+        }
         let Some(travel) = s.rack_travel_per_rev else { return Ok(()) };
         if travel.is_nan() || travel <= 0.0 {
             return Err("rack_travel_per_rev must be > 0".into());
