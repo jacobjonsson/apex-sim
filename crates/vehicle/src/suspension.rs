@@ -166,6 +166,22 @@ pub struct CornerPose {
     /// Upright rotation about body +y [rad] and its rate [rad/m].
     pub pitch: f64,
     pub pitch_rate: f64,
+    /// The axis the upright turns about when its toe changes (through the
+    /// ball joints of a 3D linkage); None for the linear kinematics and the
+    /// front-view linkage, which have no such axis.
+    pub toe_axis: Option<ToeAxis>,
+}
+
+/// The upright's turning axis at one travel: the line through the lower and
+/// upper ball joints, about which the tie rod (or toe link) turns it. Body
+/// frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToeAxis {
+    /// The lower ball joint, relative to the upright's material point at the
+    /// design contact patch (`CornerPose::contact`) [m].
+    pub point: Vec3,
+    /// Unit direction, lower to upper ball joint.
+    pub direction: Vec3,
 }
 
 impl CornerPose {
@@ -557,6 +573,10 @@ impl CornerKinematics {
                 steer_per_rack: st.steer_per_rack,
                 pitch: st.pitch,
                 pitch_rate: st.pitch_rate,
+                toe_axis: (st.ubj - st.lbj).try_normalize().map(|u| {
+                    let mirror = |v: Vec3| Vec3::new(v.x, s * v.y, v.z);
+                    ToeAxis { point: mirror(st.lbj - st.contact), direction: mirror(u) }
+                }),
             };
         }
         let steer = self.steer_rate * travel;
@@ -572,6 +592,7 @@ impl CornerKinematics {
                 steer_per_rack: 0.0,
                 pitch: self.pitch_rate * travel,
                 pitch_rate: self.pitch_rate,
+                toe_axis: None,
             };
         };
         let fv = linkage.solve(travel);
@@ -590,6 +611,7 @@ impl CornerKinematics {
             steer_per_rack: 0.0,
             pitch,
             pitch_rate: 1.0 / dz_dpitch,
+            toe_axis: None,
         }
     }
 
