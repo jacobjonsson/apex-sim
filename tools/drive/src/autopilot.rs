@@ -1210,8 +1210,9 @@ const SLOW_IN_BRAKING: f64 = 5.0;
 /// Starter when stalled; shifts by rpm.
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64) {
     let dt = &last.drivetrain;
-    // A stalled robot presses the starter (whether or not auto-start is on).
-    inputs.set_starter(dt.stalled);
+    // A stalled robot presses the starter (whether or not auto-start is
+    // on), unless its tank is dry: it would only crank (APE-220).
+    inputs.set_starter(dt.stalled && !last.fuel_tank.dry);
     if dt.gear > 0 && dt.rpm > 6300.0 && throttle > 0.5 {
         inputs.shift_up();
     } else if dt.gear > 1 && dt.rpm < 3000.0 {
@@ -1394,6 +1395,33 @@ mod tests {
     use apex_vehicle::CarDefinition;
     use std::path::Path;
     use std::sync::Arc;
+
+    /// A stalled robot presses the starter, but not with its tank dry
+    /// (APE-220): it would only crank.
+    #[test]
+    fn a_dry_robot_leaves_the_starter_alone() {
+        struct Inputs(Car, Option<bool>);
+        impl CarInputs for Inputs {
+            fn car(&self) -> &Car {
+                &self.0
+            }
+            fn shift_up(&mut self) {}
+            fn shift_down(&mut self) {}
+            fn set_starter(&mut self, held: bool) {
+                self.1 = Some(held);
+            }
+            fn set_lever(&mut self, _: Option<i32>) {}
+        }
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut inputs = Inputs(Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap()), None);
+        let mut last = CarOutput::default();
+        last.drivetrain.stalled = true;
+        shift(&mut inputs, &last, 0.0);
+        assert_eq!(inputs.1, Some(true), "stalled: crank it");
+        last.fuel_tank.dry = true;
+        shift(&mut inputs, &last, 0.0);
+        assert_eq!(inputs.1, Some(false), "dry: leave it");
+    }
 
     /// The fuel estimate a session is fuelled with (APE-189) is a little
     /// over what the reference robot burns on a flying lap of Apex Park

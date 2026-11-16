@@ -7,6 +7,7 @@ use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
+use crate::fuel::TankParams;
 use apex_core::math::Vec3;
 use apex_tire::Tire;
 use serde::Deserialize;
@@ -87,7 +88,8 @@ pub struct MassParams {
 }
 
 /// A fuel tank (APE-189). The fuel aboard is a point mass at the tank's
-/// centre of mass, sprung, moving with the chassis (no slosh), its own
+/// centre of mass, sprung, moving with the chassis (with a `[fuel.tank]`
+/// box it sinks as the tank empties and sloshes, APE-220), its own
 /// moments about that point left out (a few kg m^2 of liquid in a baffled
 /// bag). It burns as the engine works: a Willans line, fuel in proportion
 /// to the work the combustion does on the pistons (the brake work plus the
@@ -111,6 +113,25 @@ pub struct FuelParams {
     /// Brake specific fuel consumption at full throttle at peak power
     /// [g/kWh]: what an engine dyno sheet quotes.
     pub bsfc_g_per_kwh: f64,
+    /// The tank as a box (APE-220, [`crate::fuel`]): the fuel's centre of
+    /// mass drops as it empties (`height` is a full tank's), sloshes, and
+    /// the pickup can suck air. Absent: a point mass fixed at `height`.
+    #[serde(default)]
+    pub tank: Option<TankParams>,
+    /// The fuel load the springs are set up for [l] (APE-220): with this
+    /// much aboard the car sits at its design ride height (0: set up empty,
+    /// as weighed).
+    #[serde(default)]
+    pub setup_l: f64,
+    /// How fast a pit stop fills the tank [l/s] (APE-220; a gravity rig,
+    /// or a pump where the rules allow one).
+    #[serde(default = "default_refuel_rate")]
+    pub refuel_l_per_s: f64,
+}
+
+/// A gravity-fed churn: ~2.5 l/s [est].
+fn default_refuel_rate() -> f64 {
+    2.5
 }
 
 impl FuelParams {
@@ -536,6 +557,28 @@ impl CarDefinition {
         m.mass * GRAVITY * if front { m.weight_front } else { 1.0 - m.weight_front } / 2.0
     }
 
+    /// Each corner's [FL, FR, RL, RR] static load [N] with the set-up fuel
+    /// load aboard (`[fuel] setup_l`, APE-220): what the springs' preloads
+    /// carry at design ride height. Without one, [`Self::static_load`].
+    pub fn setup_loads(&self) -> [f64; 4] {
+        let p = &self.params;
+        let base = [self.static_load(true), self.static_load(true), self.static_load(false), self.static_load(false)];
+        let Some(f) = p.fuel.as_ref().filter(|f| f.setup_l > 0.0) else { return base };
+        let kg = f.setup_l * f.density_kg_per_l;
+        let r = p.fuel_position_at(kg).expect("a tank");
+        // The fuel's weight shared between the axles by its lever, and
+        // across each by its offset from the centreline.
+        let (wb, wf) = (p.geometry.wheelbase, p.mass.weight_front);
+        let front = (wb * wf + r.x) / wb;
+        let corner = |i: usize| {
+            let front_axle = i < 2;
+            let track = if front_axle { p.geometry.track_front } else { p.geometry.track_rear };
+            let side = 0.5 + (if i.is_multiple_of(2) { r.y } else { -r.y }) / track;
+            base[i] + (if front_axle { front } else { 1.0 - front }) * side * kg * GRAVITY
+        };
+        std::array::from_fn(corner)
+    }
+
     /// The axle's kinematics, with the linkage if the car file has one.
     pub fn axle_geometry(&self, front: bool) -> AxleGeometry {
         let p = &self.params;
@@ -628,24 +671,49 @@ impl CarParams {
         self.driveline.layout
     }
 
-    /// Where the fuel's centre of mass is relative to the reference point
-    /// (the `[mass]` car's CG), body frame [m]; None without a tank.
+    /// Where a full tank's centre of mass is relative to the reference
+    /// point (the `[mass]` car's CG), body frame [m]; None without a tank.
     pub fn fuel_position(&self) -> Option<Vec3> {
         let f = self.fuel.as_ref()?;
         let front_axle = self.geometry.wheelbase * (1.0 - self.mass.weight_front);
         Some(Vec3::new(front_axle - f.from_front_axle, f.left, f.height - self.mass.cg_height))
     }
 
-    /// The car's mass properties with `fuel` kg in the tank: the `[mass]`
-    /// car and a point mass `fuel` at the tank. The CG moves `fuel / (m +
-    /// fuel)` of the way to the tank and each moment grows by the reduced
-    /// mass `m fuel / (m + fuel)` times the tank's squared distance from
-    /// that axis (parallel axes for both bodies). With no fuel (or no tank)
-    /// exactly the `[mass]` values.
+    /// Where the centre of the tank's floor is relative to the reference
+    /// point, body frame [m]; None without a `[fuel.tank]` box.
+    pub fn tank_floor(&self) -> Option<Vec3> {
+        let f = self.fuel.as_ref()?;
+        let t = f.tank.as_ref()?;
+        Some(self.fuel_position()? - Vec3::new(0.0, 0.0, 0.5 * t.level(f.capacity_l)))
+    }
+
+    /// Where `fuel` kg at rest has its centre of mass relative to the
+    /// reference point [m]: half its level over the tank's floor with a
+    /// `[fuel.tank]` box, else the full tank's point.
+    pub fn fuel_position_at(&self, fuel: f64) -> Option<Vec3> {
+        let f = self.fuel.as_ref()?;
+        match (&f.tank, self.tank_floor()) {
+            (Some(t), Some(floor)) => Some(floor + Vec3::new(0.0, 0.0, 0.5 * t.level(fuel / f.density_kg_per_l))),
+            _ => self.fuel_position(),
+        }
+    }
+
+    /// The car's mass properties with `fuel` kg in the tank at rest (see
+    /// [`Self::mass_properties_at`]).
     pub fn mass_properties(&self, fuel: f64) -> MassProperties {
+        self.mass_properties_at(fuel, self.fuel_position_at(fuel).unwrap_or(Vec3::ZERO))
+    }
+
+    /// The car's mass properties with `fuel` kg in the tank, its centre of
+    /// mass at `r` from the reference point: the `[mass]` car and a point
+    /// mass `fuel` at `r`. The CG moves `fuel / (m + fuel)` of the way to
+    /// it and each moment grows by the reduced mass `m fuel / (m + fuel)`
+    /// times its squared distance from that axis (parallel axes for both
+    /// bodies). With no fuel (or no tank) exactly the `[mass]` values.
+    pub fn mass_properties_at(&self, fuel: f64, r: Vec3) -> MassProperties {
         let m = &self.mass;
         let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
-        match self.fuel_position() {
+        match self.fuel.as_ref().map(|_| r) {
             Some(r) if fuel > 0.0 => {
                 let total = m.mass + fuel;
                 let reduced = m.mass * fuel / total;
@@ -728,9 +796,17 @@ impl CarParams {
                     "fuel.from_front_axle must be within 1 m of the axles",
                 ),
                 (f.left.abs() < 0.5 * g.track_front.min(g.track_rear), "fuel.left must be inside the track"),
+                ((0.0..=f.capacity_l).contains(&f.setup_l), "fuel.setup_l must be in [0, capacity_l]"),
+                (f.refuel_l_per_s > 0.0, "fuel.refuel_l_per_s must be > 0"),
             ];
             if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
                 return Err((*msg).to_owned());
+            }
+            if let Some(t) = &f.tank {
+                t.validate(f.capacity_l)?;
+                if f.height - 0.5 * t.level(f.capacity_l) <= 0.0 {
+                    return Err("fuel.tank: the floor (height less half a full tank's level) must be above the ground".into());
+                }
             }
         }
         let m = &self.mass;

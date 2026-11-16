@@ -105,6 +105,20 @@
 //! fuel leaves the car with its velocity (no thrust). With the tank dry the
 //! engine starves and dies ([`Drivetrain::set_fuel_supply`]).
 //!
+//! With a `[fuel.tank]` box (APE-220, [`crate::fuel`]) the fuel's centre of
+//! mass sits half its level over the tank's floor, so it drops as the tank
+//! empties, and its free surface sloshes under this step's specific force.
+//! The sloshing moves the CG within the body at a rate `cg_rate`; the body
+//! is integrated about the CG with its velocity the reference point's plus
+//! `omega x r_cg + cg_rate`, and the reference point is put back from the
+//! CG's new place: the CG keeps its momentum and the chassis recoils as the
+//! fuel swings (the force the tank's walls put on the fuel). Burning is not
+//! a recoil: the burned fuel leaves with the car's velocity, so the chassis
+//! stays put and the CG jumps (by micrometres a step). The pickup can suck
+//! air when the fuel piles away from it; once its collector is empty the
+//! engine starves (cuts) until the fuel covers it again. `[fuel] setup_l`
+//! sets the springs' preloads for that much fuel aboard.
+//!
 //! # Deliberate simplifications
 //!
 //! - Without 3D hardpoints the side view rotates about a fixed instant
@@ -123,6 +137,7 @@ use crate::aero::{AeroAttitude, AeroCoefficients};
 use crate::brakes::{BrakeOutput, BrakeTemperatures};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
+use crate::fuel::FuelInTank;
 use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{HalfShaft, KingpinAxis, KingpinGeometry, Rack, ShaftLever};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
@@ -210,6 +225,28 @@ pub struct CarOutput {
     pub fuel: f64,
     /// Fuel the engine burned over the step [kg/s].
     pub fuel_flow: f64,
+    /// The fuel in its tank (APE-220).
+    pub fuel_tank: FuelTankOutput,
+}
+
+/// The fuel in its tank after the step (APE-220; all 0 without a
+/// `[fuel.tank]` box or fuel aboard).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FuelTankOutput {
+    /// The fuel's centre of mass moved by its sloshing: forward and left
+    /// of where it rests [m].
+    pub slosh: [f64; 2],
+    /// Its centre of mass over the tank's floor [m].
+    pub height: f64,
+    /// Fuel over the pickup [m].
+    pub pickup_depth: f64,
+    /// Fuel in the collector [l].
+    pub collector: f64,
+    /// The pickup sucks air with the collector empty: the engine cuts.
+    pub starved: bool,
+    /// Fuel carried and none left: the engine is dead until refuelled
+    /// (true with or without a tank box).
+    pub dry: bool,
 }
 
 /// The air on the car over the step.
@@ -337,6 +374,10 @@ pub struct Car {
     fuel: Option<f64>,
     /// Fuel per joule of indicated work [kg/J] (0 without a tank).
     isfc: f64,
+    /// The fuel's surface and feed with a `[fuel.tank]` box (APE-220).
+    tank: Option<FuelInTank>,
+    /// How fast the sloshing moves the CG in the body frame [m/s].
+    cg_rate: Vec3,
     /// Each corner's brake temperatures; None for a compact `[brakes]`
     /// (constant friction).
     brakes: Option<[BrakeTemperatures; 4]>,
@@ -426,7 +467,8 @@ impl Car {
                 bump_stop: axle.bump_stop,
                 droop_limit: axle.droop_limit.map(|droop| DroopLimit { droop }),
                 static_load,
-                preload: static_load - axle.unsprung_mass * GRAVITY,
+                // With a set-up fuel load (APE-220) the springs carry it.
+                preload: def.setup_loads()[usize::from(!front) * 2 + usize::from(!left)] - axle.unsprung_mass * GRAVITY,
                 wheel_rate: axle.wheel_rate,
                 tire_rate: tire.structure.vertical_stiffness,
                 unsprung_mass: axle.unsprung_mass,
@@ -460,6 +502,8 @@ impl Car {
             mass: p.mass_properties(0.0),
             fuel: None,
             isfc: p.indicated_sfc().unwrap_or(0.0),
+            tank: None,
+            cg_rate: Vec3::ZERO,
             brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             pads: Self::new_pads(&def),
             position: Vec3::new(0.0, 0.0, m.cg_height),
@@ -586,7 +630,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass, self.brakes, self.pads),
+            (self.fuel, self.mass, self.brakes, self.pads, self.tank, self.cg_rate),
             self.position,
             self.orientation,
             self.velocity,
@@ -611,8 +655,31 @@ impl Car {
             (Some(kg), _) => return Err(format!("fuel load {kg} kg: expected 0 or more")),
         };
         self.mass = p.mass_properties(self.fuel.unwrap_or(0.0));
+        self.tank = self.fuel.and(p.fuel.as_ref().and_then(|f| f.tank.as_ref())).map(FuelInTank::new);
+        self.cg_rate = Vec3::ZERO;
         self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
         Ok(())
+    }
+
+    /// Pour fuel in for `dt` at the tank's refuelling rate (`[fuel]
+    /// refuel_l_per_s`) up to `target` kg (and the tank's capacity), the
+    /// fuel already aboard keeping its motion (APE-220): a pit stop. True
+    /// once the target is reached. An error without fuel modelled (see
+    /// [`Self::set_fuel`]).
+    pub fn refuel(&mut self, target: f64, dt: f64) -> Result<bool, String> {
+        let (Some(fuel), Some(tank)) = (self.fuel, self.def.params.fuel) else {
+            return Err("the car carries no fuel to add to".into());
+        };
+        let target = target.min(tank.capacity());
+        let now = (fuel + tank.refuel_l_per_s * tank.density_kg_per_l * dt).min(target).max(fuel);
+        self.fuel = Some(now);
+        if now > 0.0 {
+            self.drivetrain.set_fuel_supply(true);
+            if let Some(t) = &mut self.tank {
+                t.starved = false;
+            }
+        }
+        Ok(now >= target)
     }
 
     /// Fuel aboard [kg]; None when the car is not given any (see
@@ -713,6 +780,11 @@ impl Car {
         self.drivetrain = fresh.drivetrain;
         self.drivetrain.set_auto_start(auto_start);
         self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
+        // The fuel settles, the collector refilled.
+        if let Some(t) = &mut self.tank {
+            *t = FuelInTank::new(self.def.params.fuel.as_ref().and_then(|f| f.tank.as_ref()).expect("a tank box"));
+        }
+        self.cg_rate = Vec3::ZERO;
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
         self.velocity = Vec3::ZERO;
@@ -1233,8 +1305,23 @@ impl Car {
             out.fuel_flow = self.isfc * out.drivetrain.indicated_power;
             *fuel = (*fuel - out.fuel_flow * dt).max(0.0);
             out.fuel = *fuel;
+            out.fuel_tank.dry = *fuel == 0.0;
             if *fuel == 0.0 {
                 self.drivetrain.set_fuel_supply(false);
+            }
+            // The pickup and its collector (APE-220): a starved engine cuts
+            // from the next step, and fires again once fed.
+            if let (Some(t), Some(f)) = (&mut self.tank, &p.fuel)
+                && let Some(box_) = &f.tank
+            {
+                let litres = *fuel / f.density_kg_per_l;
+                t.feed(box_, litres, out.fuel_flow / f.density_kg_per_l, dt);
+                if *fuel > 0.0 {
+                    self.drivetrain.set_fuel_supply(!t.starved);
+                }
+                out.fuel_tank.starved = t.starved;
+                out.fuel_tank.collector = t.collector;
+                out.fuel_tank.pickup_depth = t.pickup_depth(box_, litres);
             }
         }
         // Rack: each kingpin moment through its own gear (virtual work).
@@ -1331,6 +1418,9 @@ impl Car {
         if let Some(l) = lever {
             torque -= l.cross(force - gravity * mass);
             self.velocity += omega_world.cross(l); // the CG's
+            if self.cg_rate != Vec3::ZERO {
+                self.velocity += rot.mul_vec(self.cg_rate); // the fuel's swing
+            }
             self.position += l;
         }
         self.prev_accel = force / mass;
@@ -1345,16 +1435,51 @@ impl Car {
         let net = tau - w.cross(iw);
         self.angular_velocity += Vec3::new(net.x / i.x, net.y / i.y, net.z / i.z) * dt;
         self.orientation = self.orientation.integrate(self.angular_velocity, dt);
+        // The fuel sloshes under this step's specific force (APE-220): its
+        // centre of mass moves in the body, the fuel load unchanged, and
+        // the CG with it.
+        let mut cg = self.mass.cg;
+        let mut slosh_at = None;
+        if let (Some(t), Some(fuel), Some(f)) = (&mut self.tank, self.fuel, &p.fuel)
+            && let (Some(box_), Some(floor)) = (&f.tank, p.tank_floor())
+        {
+            let litres = fuel / f.density_kg_per_l;
+            let at = |t: &FuelInTank| t.centre(box_, litres).map(|[x, y, z]| floor + Vec3::new(x, y, z));
+            let before = at(t);
+            t.slosh(box_, litres, [out.acceleration.x, out.acceleration.y, out.acceleration.z], dt);
+            let after = at(t);
+            if let (Some(a), Some(b)) = (before, after) {
+                let share = (self.mass.mass - p.mass.mass) / self.mass.mass;
+                cg += (b - a) * share;
+                self.cg_rate = (b - a) * (share / dt);
+                let rest = p.fuel_position_at(fuel).expect("a tank");
+                out.fuel_tank.slosh = [b.x - rest.x, b.y - rest.y];
+                out.fuel_tank.height = b.z - floor.z;
+            } else {
+                self.cg_rate = Vec3::ZERO;
+            }
+            slosh_at = after;
+        }
         if lever.is_some() {
-            // Back from the CG to the reference point, at the new attitude.
-            let l = self.orientation.rotate(self.mass.cg);
+            // Back from the CG to the reference point, at the new attitude
+            // (and the fuel's new place: the chassis recoils).
+            let l = self.orientation.rotate(cg);
             self.position -= l;
             self.velocity -= self.orientation.rotate(self.angular_velocity).cross(l);
+            if self.cg_rate != Vec3::ZERO {
+                self.velocity -= self.orientation.rotate(self.cg_rate);
+            }
         }
         // The mass properties for the fuel left (the burned fuel leaves
-        // with the car's velocity).
+        // with the car's velocity), where it has sloshed to.
         if let Some(fuel) = self.fuel {
-            self.mass = p.mass_properties(fuel);
+            self.mass = match slosh_at {
+                Some(r) => p.mass_properties_at(fuel, r),
+                None => p.mass_properties(fuel),
+            };
+        }
+        if self.fuel.is_none_or(|f| f == 0.0) {
+            self.cg_rate = Vec3::ZERO;
         }
 
         out
@@ -3210,6 +3335,7 @@ mod tests {
         let mut car = car_with(|p| {
             let f = p.fuel.as_mut().unwrap();
             (f.capacity_l, f.from_front_axle, f.height, f.left) = (60.0, 0.2, 0.45, 0.25);
+            f.tank = None; // a point mass: no slosh, no level
         });
         let p = car.definition().params.clone();
         let empty = p.mass_properties(0.0);
@@ -3344,6 +3470,163 @@ mod tests {
             car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
         }
         assert!(!car.drivetrain().stalled(), "{} rpm", car.drivetrain().rpm());
+    }
+
+    /// With a tank box (APE-220) the fuel rests half its level over the
+    /// floor: a full tank where APE-189 put it, lower as it empties. A
+    /// set-up fuel load puts the car at its design ride height with that
+    /// much aboard; set up empty it sits lower.
+    #[test]
+    fn the_fuel_sinks_as_the_tank_empties_and_the_springs_can_carry_it() {
+        let p = new_car().definition().params.clone();
+        let f = p.fuel.unwrap();
+        let t = f.tank.unwrap();
+        let full = p.fuel_position_at(f.capacity()).unwrap();
+        assert!((full - p.fuel_position().unwrap()).length() < 1e-12);
+        let low = p.fuel_position_at(0.1 * f.capacity()).unwrap();
+        let drop = full.z - low.z;
+        assert!((drop - 0.45 * t.level(f.capacity_l)).abs() < 1e-12, "{drop}");
+        // Ride height at rest with 20 l, set up empty and set up for 20 l.
+        let settle = |setup_l: f64| {
+            let mut car = car_with(|p| p.fuel.as_mut().unwrap().setup_l = setup_l);
+            car.set_fuel(Some(20.0 * f.density_kg_per_l)).unwrap();
+            let mut out = CarOutput::default();
+            for _ in 0..4000 {
+                out = car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+            }
+            out.corners.map(|c| c.travel)
+        };
+        let empty = settle(0.0);
+        let set_up = settle(20.0);
+        assert!(set_up.iter().all(|t| t.abs() < 2e-4), "set up for 20 l: {set_up:?}");
+        assert!(empty[RL] > 3e-4 && empty[RL] > empty[FL], "set up empty, the rear sinks most: {empty:?}");
+    }
+
+    /// The surface rings at the tank's first sloshing mode and dies away
+    /// at the damping's rate. In the air the chassis recoils against the
+    /// fuel: the CG keeps its horizontal momentum while the reference
+    /// point swings (on the ground the tires take the force).
+    #[test]
+    fn slosh_rings_at_the_tanks_frequency_and_the_chassis_recoils() {
+        let mut car = new_car();
+        let f = car.definition().params.fuel.unwrap();
+        let t = f.tank.unwrap();
+        let litres = 12.0;
+        car.set_fuel(Some(litres * f.density_kg_per_l)).unwrap();
+        for _ in 0..3000 {
+            car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+        }
+        // Tip the surface: the fuel piled to the left (slope across 0.15).
+        let mut airborne = car.clone();
+        car.tank.as_mut().unwrap().slope = [0.0, 0.15];
+        let mut ys = Vec::new();
+        for _ in 0..6000 {
+            let out = car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+            ys.push(out.fuel_tank.slosh[1]);
+        }
+        // Period from the downward zero crossings, damping from peaks.
+        let crossings: Vec<usize> = (1..ys.len()).filter(|&i| ys[i - 1] > 0.0 && ys[i] <= 0.0).collect();
+        let period = (crossings[2] - crossings[1]) as f64 * 1e-3;
+        let h = t.level(litres);
+        let w = crate::fuel::TankParams::slosh_omega(t.width, h, GRAVITY);
+        let zeta = t.slosh_damping;
+        let expected = 2.0 * std::f64::consts::PI / (w * (1.0 - zeta * zeta).sqrt());
+        assert!((period / expected - 1.0).abs() < 0.05, "period {period} s against {expected} s");
+        let peak = |a: usize, b: usize| ys[a..b].iter().fold(0.0_f64, |m, y| m.max(*y));
+        let ratio = peak(crossings[1], crossings[2]) / peak(crossings[0], crossings[1]);
+        let expected_ratio = (-2.0 * std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+        assert!((ratio / expected_ratio - 1.0).abs() < 0.15, "decay {ratio} against {expected_ratio}");
+        assert!(ys.last().unwrap().abs() < 1e-4, "settled: {}", ys.last().unwrap());
+        // Two metres up, falling free: the fuel swings, the CG does not.
+        airborne.position.z += 2.0;
+        airborne.tank.as_mut().unwrap().slope = [0.0, 0.15];
+        airborne.step(&Controls::default(), 1e-3); // the tipped fuel's mass properties
+        let cg = |c: &Car| c.position + c.orientation.rotate(c.mass.cg);
+        let (cg0, ref0) = (cg(&airborne), airborne.position);
+        let (mut max_ref, mut max_cg) = (0.0_f64, 0.0_f64);
+        for _ in 0..300 {
+            airborne.step(&Controls::default(), 1e-3);
+            max_ref = max_ref.max((airborne.position - ref0).y.abs());
+            max_cg = max_cg.max((cg(&airborne) - cg0).y.abs());
+        }
+        assert!(max_ref > 1e-4 && max_cg < 0.01 * max_ref, "reference moved {max_ref}, CG {max_cg}");
+    }
+
+    /// A long corner with the tank nearly empty (APE-220): the fuel piles
+    /// to the outside, the pickup sucks air, the float bowl runs out and
+    /// the engine cuts; with more fuel aboard it runs on. The steady g at
+    /// which the pickup uncovers rises as the tank fills.
+    #[test]
+    fn a_long_corner_on_a_low_tank_starves_the_engine() {
+        let def = new_car().definition().clone();
+        let f = def.params.fuel.unwrap();
+        let t = f.tank.unwrap();
+        let lateral: Vec<f64> = [0.5, 2.0, 5.0, 10.0].iter().map(|l| t.starvation_g(*l, true).unwrap_or(f64::INFINITY)).collect();
+        assert!(lateral.windows(2).all(|w| w[0] < w[1]), "{lateral:?}");
+        assert!(lateral[0] < 0.3 && lateral[3] > 1.0, "{lateral:?}");
+        assert_eq!(t.starvation_g(f.capacity_l, true), None, "a brim-full tank cannot slosh");
+        let run = |litres: f64| {
+            let mut car = Car::new(def.clone());
+            car.set_fuel(Some(litres * f.density_kg_per_l)).unwrap();
+            car.set_speed(16.0);
+            let mut starved_at = None;
+            for i in 0..30_000 {
+                let err = 16.0 - car.body_velocity().x;
+                let controls = Controls { steering_wheel_angle: 1.4, throttle: (0.5 * err).clamp(0.0, 1.0), ..Default::default() };
+                let out = car.step(&controls, 1e-3);
+                if out.fuel_tank.starved && starved_at.is_none() {
+                    starved_at = Some((i, out.acceleration.y / GRAVITY));
+                }
+            }
+            starved_at
+        };
+        let (at, g) = run(0.4).expect("starved on 0.4 l");
+        assert!(at > 500 && g > 0.6, "starved after {at} ms at {g} g");
+        assert_eq!(run(15.0), None, "15 l aboard");
+    }
+
+    /// Starved, the engine cuts; once the fuel covers the pickup again the
+    /// collector refills and the engine fires (auto-start, in neutral).
+    #[test]
+    fn a_starved_engine_fires_again_when_fed() {
+        let mut car = new_car();
+        let f = car.definition().params.fuel.unwrap();
+        car.set_fuel(Some(1.0 * f.density_kg_per_l)).unwrap();
+        let mut starved = false;
+        for _ in 0..30_000 {
+            car.tank.as_mut().unwrap().slope = [0.0, -2.0]; // held piled to the right
+            let out = car.step(&Controls { throttle: 0.3, brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            if out.fuel_tank.starved {
+                starved = true;
+                break;
+            }
+        }
+        assert!(starved, "never starved");
+        let out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+        assert!(out.drivetrain.stalled && out.fuel_flow == 0.0, "{:?}", out.drivetrain);
+        let mut out = out;
+        for _ in 0..3000 {
+            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        assert!(!out.fuel_tank.starved && !out.drivetrain.stalled, "{:?}", out.fuel_tank);
+    }
+
+    /// A pit stop (APE-220) pours at the tank's refuelling rate up to the
+    /// target and no further.
+    #[test]
+    fn refuelling_pours_at_the_rigs_rate() {
+        let mut car = new_car();
+        let f = car.definition().params.fuel.unwrap();
+        assert!(car.refuel(5.0, 1.0).is_err(), "no fuel modelled");
+        car.set_fuel(Some(0.0)).unwrap();
+        let target = 10.0 * f.density_kg_per_l;
+        let mut seconds = 0.01;
+        while !car.refuel(target, 0.01).unwrap() {
+            seconds += 0.01;
+        }
+        assert!((seconds - 10.0 / f.refuel_l_per_s).abs() < 0.02, "{seconds} s");
+        assert_eq!(car.fuel(), Some(target));
+        assert!(car.refuel(1e3, 1e3).unwrap() && car.fuel() == Some(f.capacity()), "to the brim at most");
     }
 
     /// The steering axis rides with the upright: in front bump (anti-dive

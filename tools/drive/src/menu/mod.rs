@@ -63,17 +63,18 @@ impl MainItem {
 
 /// The track screen's rows after the tracks: the session's options
 /// (APE-41): the race's laps (0: practice), qualifying first, how many
-/// robots and how fast.
+/// robots and how fast; the fuel at the start (APE-220).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackOption {
     Laps,
     Qualifying,
     Opponents,
     AiLevel,
+    Fuel,
 }
 
 impl TrackOption {
-    pub const ALL: [TrackOption; 4] = [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel];
+    pub const ALL: [TrackOption; 5] = [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel, TrackOption::Fuel];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -81,6 +82,7 @@ impl TrackOption {
             TrackOption::Qualifying => "Qualifying",
             TrackOption::Opponents => "Opponents",
             TrackOption::AiLevel => "AI level",
+            TrackOption::Fuel => "Fuel",
         }
     }
 
@@ -98,6 +100,9 @@ pub const QUALIFYING_STEP: u32 = 5;
 pub const MAX_OPPONENTS: u32 = 59;
 /// The robots' pace, percent of the reference robot's (`--ai-level`).
 pub const AI_LEVELS: [u32; 3] = [50, 110, 5];
+/// Fuel at the start: auto (0: what the session needs, none in practice)
+/// or a share of every car's tank, percent in steps (APE-220).
+pub const FUEL_STEP: u32 = 10;
 
 /// Rows the track screen's list shows at once (the session's options go
 /// under it), and the car screen's (the engine chart under it).
@@ -153,6 +158,9 @@ pub struct Selection {
     /// robot's].
     pub opponents: u32,
     pub ai_level: u32,
+    /// Every car's fuel at the start [% of its tank]; None: what the
+    /// session needs (none in practice).
+    pub fuel: Option<u32>,
 }
 
 impl Selection {
@@ -165,6 +173,9 @@ impl Selection {
         match self.opponents {
             0 => s.push_str(", alone"),
             n => s.push_str(&format!(", {n} opponent{} at {} %", if n == 1 { "" } else { "s" }, self.ai_level)),
+        }
+        if let Some(f) = self.fuel {
+            s.push_str(&format!(", tanks {f} % full"));
         }
         s
     }
@@ -430,6 +441,8 @@ pub struct Menu {
     pub qualifying: u32,
     pub opponents: u32,
     pub ai_level: u32,
+    /// Fuel at the start [% of the tank, 0: auto].
+    pub fuel: u32,
     /// The latest poll of every input device (none without devices).
     pub devices: Vec<DeviceSample>,
     /// When they were polled [s].
@@ -468,6 +481,7 @@ impl Menu {
             qualifying: 0,
             opponents: 11,
             ai_level: 100,
+            fuel: 0,
             devices: Vec::new(),
             polled_at: 0.0,
             calibration: None,
@@ -484,6 +498,7 @@ impl Menu {
             qualifying: (self.qualifying > 0).then_some(self.qualifying),
             opponents: self.opponents,
             ai_level: self.ai_level,
+            fuel: (self.fuel > 0).then_some(self.fuel),
         }
     }
 
@@ -501,6 +516,7 @@ impl Menu {
             TrackOption::Qualifying => self.qualifying = step(self.qualifying, 0, MAX_QUALIFYING, QUALIFYING_STEP),
             TrackOption::Opponents => self.opponents = step(self.opponents, 0, MAX_OPPONENTS, 1),
             TrackOption::AiLevel => self.ai_level = step(self.ai_level, AI_LEVELS[0], AI_LEVELS[1], AI_LEVELS[2]),
+            TrackOption::Fuel => self.fuel = step(self.fuel, 0, 100, FUEL_STEP),
         }
     }
 
@@ -795,7 +811,7 @@ mod tests {
         assert_eq!(m.laps, 0, "0 is practice");
         press(&mut m, &[Right, Right, Right, Right, Right, Select, Back]);
         assert_eq!(m.screen, Screen::Main);
-        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100 }));
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100, fuel: None }));
         // Reopened, the highlight starts on the chosen track.
         press(&mut m, &[Down, Select]);
         assert_eq!(m.track_row, 2);
@@ -827,7 +843,7 @@ mod tests {
             m.input(Left);
         }
         assert_eq!(m.opponents, 0);
-        press(&mut m, &[Right, Right, Right, Down, Left, Left, Down]);
+        press(&mut m, &[Right, Right, Right, Down, Left, Left]);
         assert_eq!((m.track_option(m.track_row), m.ai_level), (Some(TrackOption::AiLevel), 90));
         for _ in 0..20 {
             m.input(Right);
@@ -837,6 +853,29 @@ mod tests {
         m.main_row = 0;
         let Outcome::Drive(sel) = m.input(Select) else { panic!() };
         assert_eq!((sel.laps, sel.qualifying, sel.opponents, sel.ai_level), (Some(2), Some(10), 3, 110));
+        assert_eq!(sel.fuel, None, "auto");
+    }
+
+    /// The fuel (APE-220): auto, then a share of the tank in 10 % steps up
+    /// to full; select goes round to auto.
+    #[test]
+    fn track_screen_sets_the_fuel() {
+        let mut m = menu();
+        press(&mut m, &[Down, Select, End, Down, Down, Down, Down, Down]);
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel));
+        press(&mut m, &[Right, Right, Right]);
+        assert_eq!(m.fuel, 30);
+        for _ in 0..20 {
+            m.input(Right);
+        }
+        assert_eq!(m.fuel, 100);
+        press(&mut m, &[Select]);
+        assert_eq!(m.fuel, 0, "round to auto");
+        press(&mut m, &[Right, Right, Back]);
+        m.main_row = 0;
+        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
+        assert_eq!(sel.fuel, Some(20));
+        assert!(sel.session().ends_with(", tanks 20 % full"), "{}", sel.session());
     }
 
     #[test]

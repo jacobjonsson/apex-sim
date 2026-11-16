@@ -27,6 +27,21 @@ height = 0.25           # m above the ground [est]: low in the tub
 # runs rich at full load (modern injected ones ~250-270 g/kWh).
 bsfc_g_per_kwh = 300.0
 
+# The tank as a box (APE-220) [est]: a foam-filled bag across the car
+# behind the seat back; a full tank's fuel CG is `height` above, so its
+# floor is 0.159 m up. The pickup is at the back of the floor, feeding a
+# carburettor: its float bowl, the line and a small sump hold ~50 ml
+# once it sucks air.
+[fuel.tank]
+length = 0.25           # m fore-aft
+width = 0.55            # m across
+depth = 0.20            # m, floor to ceiling (25 l fills it to 0.182 m)
+slosh_damping = 0.3     # of critical: foam and baffles
+pickup_back = 0.08      # m behind the floor's centre
+pickup_height = 0.004   # m of fuel over it below which it sucks air
+collector_l = 0.05
+refill_l_per_s = 0.05
+
 [geometry]
 wheelbase = 2.45   # m [pub: Ray FF1600, 96.5 in]
 track_front = 1.52 # m [pub: Ray FF1600, 60 in]
