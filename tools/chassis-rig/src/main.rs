@@ -58,11 +58,18 @@
 //! again with warm brakes. A car with constant-friction brakes says so.
 //!
 //! Driveline (APE-75), after the shunt, launches, shifts and the stall
-//! restart: H-pattern downshifts with the clutch floored, the energy each
+//! restart: sequential shifts as the robot makes them (APE-230: through
+//! the barrel, flat, when the car has one), each upshift at full throttle
+//! and each downshift on the overrun with its dogs' energy, the time until
+//! the gear is in and the clutch locked, and the peak shaft torque;
+//! H-pattern downshifts with the clutch floored, the energy each
 //! dog engagement takes against `gearbox.dog_bounce_energy` and whether it
 //! goes in or bounces out, and a clutchless one blipped to the revs;
 //! cranking with the tank dry (how far the speed swings with the
 //! compressions) and then with fuel (when it catches, when it idles); the
+//! firing pulses (APE-230, switched on for the test): the idle's speed
+//! swing, and at full throttle the gas torque about the mean, the peak
+//! combustion pressure and the shaft torque's ripple; the
 //! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
 //! the shunt, each wheel's torque and twist after a tip-in, open and with
 //! a limited-slip differential.
@@ -1528,8 +1535,10 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         100.0 * out.drivetrain.loss_power / engine_power
     );
     shifts_and_restart(def, dt);
+    sequential_shifts(def, dt);
     dog_limits(def, dt);
     cranking(def, dt);
+    firing(def, dt);
     unequal_shafts(def, dt);
     rec
 }
@@ -1613,6 +1622,76 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         t += dt;
     }
     println!("  stalled in first ({stalled}), clutch pressed: idling ({:.0} rpm) after {:.2} s", car.drivetrain().rpm(), t);
+}
+
+/// Sequential shifts (APE-230), auto clutch as the robot drives: upshifts
+/// at full throttle 300 rpm short of the limiter from a standing start,
+/// then downshifts on the overrun (blipped) from the top gear at 85 % of
+/// the limiter. Per shift: the dogs' impact energy, how long until the gear
+/// is in and until the clutch is locked again (slip under 50 rpm), and the
+/// peak shaft torque over the 0.3 s after the request.
+fn sequential_shifts(def: &CarDefinition, dt: f64) {
+    let p = def.params.drivetrain();
+    let n = p.forward_gears();
+    let limit = p.engine.rev_limit_rpm;
+    // Track one shift from its request: (energy, in, locked, peak, ratchets).
+    let follow = |car: &mut Car, throttle: f64| {
+        let (mut energy, mut t_in, mut t_lock, mut peak, mut ratchets): (f64, Option<f64>, Option<f64>, f64, u32) =
+            (0.0, None, None, 0.0, 0);
+        let mut t = 0.0;
+        while t < 0.3 {
+            let d = car.step(&Controls { throttle, ..Default::default() }, dt).drivetrain;
+            t += dt;
+            energy = energy.max(d.dog_energy);
+            ratchets += u32::from(d.dog_ratchet);
+            peak = peak.max(d.shaft_torque.abs());
+            if t_in.is_none() && d.gear != NEUTRAL {
+                t_in = Some(t);
+            }
+            if t_in.is_some() && d.clutch_slip_rpm.abs() < 50.0 {
+                t_lock.get_or_insert(t);
+            } else {
+                t_lock = None;
+            }
+        }
+        let ms = |t: Option<f64>| t.map_or("-".to_string(), |t| format!("{:.0} ms", t * 1e3));
+        let rat = if ratchets > 0 { format!(", {ratchets} ratchets") } else { String::new() };
+        format!("{energy:.0} J, in {}, locked {}, peak {peak:.0} N m{rat}", ms(t_in), ms(t_lock))
+    };
+    let mut car = Car::new(def.clone());
+    let mut lines = Vec::new();
+    for gear in 1..n {
+        let mut t = 0.0;
+        while (car.drivetrain().rpm() < limit - 300.0 || car.drivetrain().gear() != gear) && t < 30.0 {
+            car.step(&Controls { throttle: 1.0, ..Default::default() }, dt);
+            t += dt;
+        }
+        car.shift_up();
+        lines.push(format!("{gear}->{}: {}", gear + 1, follow(&mut car, 1.0)));
+    }
+    println!("  sequential upshifts, full throttle at {:.0} rpm: {}", limit - 300.0, lines.join("; "));
+    // Downshifts: each from its own steady speed on the overrun, where the
+    // lower gear lands at 85 % of the limiter.
+    let front = p.layout() == DriveLayout::Front;
+    let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+    let mut lines = Vec::new();
+    for gear in (2..=n).rev() {
+        let mut car = Car::new(def.clone());
+        let v = 0.85 * limit * std::f64::consts::TAU / 60.0 * radius / p.overall_ratio(gear - 1);
+        car.set_speed(v);
+        car.set_lever(Some(gear));
+        for _ in 0..300 {
+            car.step(&Controls::default(), dt);
+        }
+        car.set_lever(None);
+        for _ in 0..200 {
+            car.step(&Controls::default(), dt);
+        }
+        let rpm = car.drivetrain().rpm();
+        car.shift_down();
+        lines.push(format!("{gear}->{} at {:.0} km/h ({rpm:.0} rpm): {}", gear - 1, v * 3.6, follow(&mut car, 0.0)));
+    }
+    println!("  sequential downshifts, overrun: {}", lines.join("; "));
 }
 
 /// The dog faces' limit (APE-75): H-pattern downshifts with the clutch
@@ -1722,6 +1801,71 @@ fn cranking(def: &CarDefinition, dt: f64) {
     let idling = idling.map_or("never idles".to_string(), |t| format!("idles after {t:.2} s"));
     let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
     println!("  cranking{pulses}, clutch pressed, no fuel: {lo:.0}-{hi:.0} rpm, mean {:.0}; with fuel it {fired}, {idling}", sum / n);
+}
+
+/// Firing pulses (APE-230): idling in neutral, the engine speed's swing;
+/// then full throttle in fourth (or the top gear) through 4500 rpm (H-pattern, no pedal), the
+/// gas torque about the mean, the peak combustion pressure and the shaft
+/// torque's ripple, against the same with `firing_pulses` off (the mean).
+/// The pulses are switched on here whatever the car file says.
+fn firing(def: &CarDefinition, dt: f64) {
+    let Some(c) = def.params.engine.compression.clone() else {
+        println!("  firing pulses: no [engine.compression]");
+        return;
+    };
+    let run = |def: &CarDefinition| {
+        let mut car = Car::new(def.clone());
+        car.set_lever(Some(NEUTRAL));
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for i in 0..(2.0 / dt) as usize {
+            let rpm = car.step(&Controls::default(), dt).drivetrain.rpm;
+            if i as f64 * dt >= 1.0 {
+                (lo, hi) = (lo.min(rpm), hi.max(rpm));
+            }
+        }
+        // The top gear (fourth at most) at full throttle from 3000 rpm,
+        // measured over 4400-4600 rpm.
+        let p = def.params.drivetrain();
+        let top = p.forward_gears().min(4);
+        let front = p.layout() == DriveLayout::Front;
+        let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
+        let mut car = Car::new(def.clone());
+        car.set_speed(3000.0 * std::f64::consts::TAU / 60.0 * radius / p.overall_ratio(top));
+        car.set_lever(Some(top));
+        let (mut gas, mut shaft, mut sum, mut n, mut indicated) = ([f64::MAX, f64::MIN], [f64::MAX, f64::MIN], 0.0, 0.0_f64, 0.0_f64);
+        let mut t = 0.0;
+        while car.drivetrain().rpm() < 4600.0 && t < 20.0 {
+            let d = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt).drivetrain;
+            t += dt;
+            if d.rpm >= 4400.0 {
+                gas = [gas[0].min(d.firing_torque), gas[1].max(d.firing_torque)];
+                shaft = [shaft[0].min(d.shaft_torque), shaft[1].max(d.shaft_torque)];
+                (sum, n) = (sum + d.shaft_torque, n + 1.0);
+                indicated = indicated.max(d.indicated_power / (d.rpm * std::f64::consts::TAU / 60.0));
+            }
+        }
+        (lo, hi, gas, shaft, sum / n.max(1.0), indicated)
+    };
+    let with = |on: bool| {
+        let mut v = def.clone();
+        if let Some(c) = &mut v.params.engine.compression {
+            c.firing_pulses = on;
+        }
+        v
+    };
+    let (lo, hi, gas, shaft, mean, indicated) = run(&with(true));
+    let (lo0, hi0, _, shaft0, mean0, _) = run(&with(false));
+    let state = if c.firing_pulses { "on" } else { "off in the car file, on here" };
+    println!(
+        "  firing pulses ({state}): idling in neutral {lo:.0}-{hi:.0} rpm (mean torque only {lo0:.0}-{hi0:.0}); full throttle in fourth at 4400-4600 rpm: gas torque {:+.0}..{:+.0} N m about the mean, peak combustion pressure {:.0} bar, shaft torque {:.0}-{:.0} N m (mean {mean:.0}; mean torque only {:.0}-{:.0}, mean {mean0:.0})",
+        gas[0],
+        gas[1],
+        c.firing_pressure(indicated) / 1e5,
+        shaft[0],
+        shaft[1],
+        shaft0[0],
+        shaft0[1],
+    );
 }
 
 /// Unequal half-shafts (APE-75), built in code: the driven axles' shafts

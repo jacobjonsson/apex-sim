@@ -144,10 +144,17 @@
 //! Gears are `i32`: -1 reverse, 0 neutral, 1.. forward. Two ways to select:
 //!
 //! - **Sequential** ([`Drivetrain::shift_up`], [`Drivetrain::shift_down`]):
-//!   R, N, 1, 2, ... with driver aids: ignition cut on upshifts, throttle
-//!   blip on downshifts, and a short clutch re-engagement ramp. Down from
-//!   first (to neutral) and from neutral (to reverse) only when nearly
-//!   stopped. Used by the robot driver and paddles.
+//!   R, N, 1, 2, ... with an ignition cut on upshifts and a throttle blip
+//!   on downshifts, `gearbox.shift_time` in neutral. With a shift barrel
+//!   (`[gearbox.barrel]`, [`BarrelParams`]) it flat shifts: the clutch
+//!   stays closed, the cut or blip unloads the dogs, and the barrel pushes
+//!   the new gear's dogs at their faces after `shift_time`; the clutch
+//!   takes up whatever speed the engine still has to lose or gain,
+//!   slipping at its capacity if it must. Without a barrel the box opens
+//!   the clutch at each engagement and ramps it back in over
+//!   `engage_time` (an aided mode). Down from first (to neutral) and from
+//!   neutral (to reverse) only when nearly stopped. Used by the robot
+//!   driver and paddles.
 //! - **H-pattern** ([`Drivetrain::set_lever`]): the lever position each step.
 //!   Leaving a slot always pulls the gear out. A dog-engagement gearbox
 //!   (FF1600 Hewland, no synchromesh) then only goes into the new gear if the
@@ -172,9 +179,14 @@
 //! neutral, the lever knocked out of its slot: the gear goes in again only
 //! after the lever has left the slot and come back. A fast clutchless shift
 //! with the revs matched to the window above stays far inside the limit.
-//! Only the H-pattern bounces: the sequential mode is an aided one (cut,
-//! blip, clutch ramp), its shifts always go in (`dog_energy` still reports
-//! what they take).
+//! The sequential box has its own limit, the barrel's
+//! (`gearbox.barrel.ratchet_energy`): there a too-hard engagement ratchets
+//! (`DrivetrainOutput::dog_ratchet`), the dogs skating over the faces with
+//! the impulse at the limit, and the barrel's spring pushes them at the
+//! next faces on the next step, the cut or blip held on, until the speeds
+//! are close enough to go in: a sequential shift never ends in neutral.
+//! Without a barrel the sequential shifts always go in (`dog_energy` still
+//! reports what they take).
 //!
 //! The clutch is the pedal when one is mapped (with a bite range over the
 //! pedal travel), otherwise an automatic clutch engaged by engine speed,
@@ -217,15 +229,34 @@
 //! cranked engine catches as a cylinder reaches top dead centre at or above
 //! `starter.fire_rpm` (without `[engine.compression]`: as soon as the crank
 //! turns that fast), so a starter that only just drags it through the
-//! compressions never catches. Once it fires, combustion's mean torque (the
-//! torque curve) takes over: no pulses while running.
+//! compressions never catches.
+//!
+//! # Firing pulses
+//!
+//! Once it runs, the torque curve gives the mean, and (with
+//! `[engine.compression]` `firing_pulses = true`; off by default) the cylinders'
+//! gas forces swing about it ([`CompressionParams::firing_ripple`]): each
+//! compresses its charge at the intake's pressure (from ~0.25 bar on a
+//! closed throttle to 1 bar wide open; no loss net, the hot engine gets it
+//! back on the way down) and fires at top dead centre, the burnt gas
+//! expanding along a polytrope to bottom dead centre. Its peak pressure is
+//! whatever makes the cycle's work the indicated torque (the curve plus
+//! friction and pumping), so over a whole cycle the pulses add nothing and
+//! the mean is exactly the curve's. The step applies the pulse averaged
+//! over the angle the crank sweeps, as the compression above, so they are
+//! right in energy at 360 Hz too, where a step sweeps up to half a firing
+//! interval. They shake the engine against the driveline at the firing
+//! frequency (twice a revolution on a four: ~33 Hz at a 1000 rpm idle).
 //!
 //! Known simplifications: the input shaft's inertia in gear is reflected
 //! without the mesh losses; no torque steer from unequal shaft angles (the
 //! shafts are only torsional); the centre differential has no inertia; the
 //! two wheels on an axle have equal inertia; the gas forces assume an
 //! infinitely long connecting rod and valves closed from bottom dead centre
-//! to bottom dead centre.
+//! to bottom dead centre; combustion is instantaneous at top dead centre
+//! (no burn duration, no ignition advance), the same in every cylinder and
+//! every cycle; a turbo's boost is in the torque curve, not the intake
+//! pressure.
 
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -302,7 +333,14 @@ pub struct CompressionParams {
     /// cold walls, blow-by past the rings) [-]: the work a compression
     /// costs net, `loss` times what it took.
     pub loss: f64,
+    /// Firing pulses while the engine runs (default off): each cylinder's
+    /// combustion pressure on its expansion stroke, and its compression at
+    /// the intake's pressure, about the torque curve's mean (see the module
+    /// docs). Off: a running engine gives its mean torque only.
+    #[serde(default)]
+    pub firing_pulses: bool,
 }
+
 
 impl CompressionParams {
     /// One cylinder: swept and clearance volume [m^3].
@@ -318,6 +356,13 @@ impl CompressionParams {
     /// back on the way down; from the next bottom dead centre on, the net
     /// [`Self::cycle_work`] (`loss` times what the compression took).
     fn cylinder_work(&self, phi: f64) -> f64 {
+        self.cylinder_work_losing(phi, self.loss)
+    }
+
+    /// [`Self::cylinder_work`] with the expansion losing `loss` of the
+    /// compression's pressure (0: a hot engine turning fast, whose
+    /// compression costs nothing net).
+    fn cylinder_work_losing(&self, phi: f64, loss: f64) -> f64 {
         let (swept, clearance) = self.volumes();
         let bdc = swept + clearance;
         // Gas work from bottom dead centre to volume v along the
@@ -330,9 +375,66 @@ impl CompressionParams {
         match phi {
             p if p < -PI => 0.0,
             p if p < 0.0 => work(volume(p)),
-            p if p < PI => tdc + (1.0 - self.loss) * (work(volume(p)) - tdc),
-            _ => self.loss * tdc,
+            p if p < PI => tdc + (1.0 - loss) * (work(volume(p)) - tdc),
+            _ => loss * tdc,
         }
+    }
+
+    /// Work one cylinder's combustion pressure does on the crank from its
+    /// firing top dead centre to `phi` past it (`phi` in [-2 pi, 2 pi)),
+    /// per pascal of peak pressure [J/Pa]: the burnt gas expands along a
+    /// polytrope from the clearance volume, `p = p_peak (clearance / v)^n`,
+    /// until the exhaust opens at bottom dead centre.
+    fn expansion_work(&self, phi: f64) -> f64 {
+        let (swept, clearance) = self.volumes();
+        let phi = phi.clamp(0.0, PI);
+        let v = clearance + 0.5 * swept * (1.0 - phi.cos());
+        clearance.powf(POLYTROPIC) * (v.powf(1.0 - POLYTROPIC) - clearance.powf(1.0 - POLYTROPIC)) / (1.0 - POLYTROPIC)
+    }
+
+    /// The sum over the cylinders of `cylinder` (work from a cylinder's
+    /// compression bottom dead centre up to an angle past its top dead
+    /// centre, `per_cycle` net over its cycle) up to crank angle `angle`,
+    /// unwrapped from an arbitrary datum [J].
+    fn unwrapped(&self, angle: f64, per_cycle: f64, cylinder: impl Fn(f64) -> f64) -> f64 {
+        let n = f64::from(self.cylinders);
+        (0..self.cylinders)
+            .map(|i| {
+                // Angle past this cylinder's compression TDC, as whole
+                // cycles and a remainder in [-2 pi, 2 pi).
+                let phi = angle - f64::from(i) * CYCLE / n + 0.5 * CYCLE;
+                let cycles = (phi / CYCLE).floor();
+                cycles * per_cycle + cylinder(phi - cycles * CYCLE - 0.5 * CYCLE)
+            })
+            .sum()
+    }
+
+    /// A running engine's gas torque about its mean, averaged over the
+    /// crank turning from `angle` by `sweep` [rad] [N m]: the cylinders
+    /// compress their charge at `intake` [Pa] (no loss net: the hot engine
+    /// gets it back) and fire, the combustion's peak pressure scaled so
+    /// that over a cycle it gives `indicated` [N m] on the crank (the
+    /// torque curve's, friction and pumping added back). Zero over a whole
+    /// cycle.
+    pub fn firing_ripple(&self, angle: f64, sweep: f64, indicated: f64, intake: f64) -> f64 {
+        if sweep.abs() < 1e-9 {
+            return 0.0;
+        }
+        let full = self.expansion_work(PI);
+        // Peak pressure [Pa] whose expansion gives each cylinder its share
+        // of the cycle's indicated work.
+        let peak = indicated * CYCLE / f64::from(self.cylinders) / full;
+        let work = |a: f64| {
+            let motoring = self.unwrapped(a, 0.0, |phi| self.cylinder_work_losing(phi, 0.0)) * intake / ATMOSPHERE;
+            motoring + peak * self.unwrapped(a, full, |phi| self.expansion_work(phi))
+        };
+        (work(angle + sweep) - work(angle)) / sweep - indicated
+    }
+
+    /// Peak combustion pressure for `indicated` torque [Pa above the
+    /// compression's] (see [`Self::firing_ripple`]).
+    pub fn firing_pressure(&self, indicated: f64) -> f64 {
+        indicated * CYCLE / f64::from(self.cylinders) / self.expansion_work(PI)
     }
 
     /// Work a compression costs net over a cycle [J] (negative).
@@ -344,17 +446,7 @@ impl CompressionParams {
     /// `angle` (unwrapped: any angle, each cycle of each cylinder adding
     /// its net [`Self::cycle_work`]), from an arbitrary datum [J].
     fn work(&self, angle: f64) -> f64 {
-        let n = f64::from(self.cylinders);
-        let per_cycle = self.cycle_work();
-        (0..self.cylinders)
-            .map(|i| {
-                // Angle past this cylinder's compression TDC, as whole
-                // cycles and a remainder in [-2 pi, 2 pi).
-                let phi = angle - f64::from(i) * CYCLE / n + 0.5 * CYCLE;
-                let cycles = (phi / CYCLE).floor();
-                cycles * per_cycle + self.cylinder_work(phi - cycles * CYCLE - 0.5 * CYCLE)
-            })
-            .sum()
+        self.unwrapped(angle, self.cycle_work(), |phi| self.cylinder_work(phi))
     }
 
     /// Gas torque on the crank at `angle` [N m] (positive driving it
@@ -441,7 +533,9 @@ pub struct GearboxParams {
     pub final_drive: f64,
     /// Time in neutral during a sequential shift [s].
     pub shift_time: f64,
-    /// Clutch re-engagement ramp after a sequential shift [s].
+    /// Clutch re-engagement ramp after a sequential shift without a barrel
+    /// (and an H-pattern engagement without a clutch pedal); with one, the
+    /// least time from a sequential engagement to the next request [s].
     pub engage_time: f64,
     /// Clutch driven plate, input shaft and the gears it turns, at the input
     /// shaft [kg m^2]. Free of the engine when the clutch is pressed, free of
@@ -455,6 +549,35 @@ pub struct GearboxParams {
     /// the module docs). Absent = they always go in.
     #[serde(default)]
     pub dog_bounce_energy: Option<f64>,
+    /// The sequential mode's shift barrel (`[gearbox.barrel]`): flat
+    /// shifts with the clutch closed. Absent = the aided sequential mode
+    /// opens the clutch at each engagement and ramps it back in over
+    /// `engage_time` (see the module docs).
+    #[serde(default)]
+    pub barrel: Option<BarrelParams>,
+}
+
+/// A sequential gearbox's shift barrel (`[gearbox.barrel]`), flat shifting:
+/// the ignition cut (upshifts) or blip (downshifts) unloads the dogs, the
+/// barrel pulls the old gear out and pushes the new one's dogs against
+/// their faces after `gearbox.shift_time`, all with the clutch closed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrelParams {
+    /// Most energy a barrel engagement may lose in its impact [J]: above
+    /// it the dogs ratchet over each other's faces (passing the impulse of
+    /// an impact at the limit) and the barrel's spring pushes them at the
+    /// next ones, the cut or blip held on, until they go in.
+    pub ratchet_energy: f64,
+    /// Most time a downshift's barrel waits past `gearbox.shift_time` for
+    /// the blip to bring the engine up to the lower gear's speed [s]
+    /// (default 0.1): it turns once the revs are within ~300 rpm of it.
+    #[serde(default = "default_blip_wait")]
+    pub blip_wait: f64,
+}
+
+fn default_blip_wait() -> f64 {
+    0.1
 }
 
 /// Which axles the gearbox drives (`driveline.layout` in a car file).
@@ -801,6 +924,10 @@ impl DrivetrainParams {
             (g.input_drag[0] >= 0.0 && g.input_drag[1] >= 0.0, "gearbox.input_drag must be >= 0"),
             (g.dog_bounce_energy.is_none_or(|e| e > 0.0), "gearbox.dog_bounce_energy must be > 0"),
             (
+                g.barrel.as_ref().is_none_or(|b| b.ratchet_energy > 0.0 && b.blip_wait >= 0.0),
+                "gearbox.barrel needs ratchet_energy > 0 and blip_wait >= 0",
+            ),
+            (
                 compression_ok,
                 "engine.compression needs 1-16 cylinders, displacement > 0, ratio > 1 and loss in [0, 1)",
             ),
@@ -937,6 +1064,10 @@ pub struct DrivetrainOutput {
     /// The cylinders' gas torque on the crank while not firing (step mean)
     /// [N m]; 0 without `[engine.compression]` or while running.
     pub compression_torque: f64,
+    /// A running engine's firing pulses: its gas torque about the mean
+    /// (`engine_torque`), step mean [N m]; 0 without `[engine.compression]`
+    /// (or its `firing_pulses` off) or while dead.
+    pub firing_torque: f64,
     /// Crank angle at the end of the step [rad, 0..4 pi]: 0 at cylinder
     /// 1's compression top dead centre.
     pub crank_angle: f64,
@@ -956,6 +1087,12 @@ pub struct DrivetrainOutput {
     /// H-pattern: the dogs hit too hard to go in this step and bounced out
     /// to neutral (a clunk; see the module docs).
     pub dog_bounce: bool,
+    /// Sequential through a barrel: the dogs hit too hard to go in this
+    /// step and ratcheted over the faces; the barrel tries again next step.
+    pub dog_ratchet: bool,
+    /// H-pattern: the lever is still in the slot whose dogs bounced out,
+    /// the box in neutral until the lever leaves the slot and comes back.
+    pub knocked_out: bool,
     /// Driveline (shaft) torque into the differential [N m at the carrier];
     /// all-wheel drive: into the centre differential.
     pub shaft_torque: f64,
@@ -1050,6 +1187,9 @@ pub struct Drivetrain {
     shift: Option<Shift>,
     /// Time since the last gear engaged [s], for the re-engagement ramp.
     since_engage: f64,
+    /// The last engagement ramps the clutch back in over `engage_time`
+    /// (the aided modes); false after a flat shift through the barrel.
+    clutch_ramp: bool,
     /// H-pattern lever position, or None in sequential mode.
     lever: Option<i32>,
     /// Clutch torque last step, to pick the power direction for losses.
@@ -1070,6 +1210,8 @@ pub struct Drivetrain {
     /// far: for telemetry logged slower than the step.
     last_dog: (f64, f64),
     dog_bounces: u32,
+    /// How many times a barrel engagement's dogs have ratcheted so far.
+    dog_ratchets: u32,
 }
 
 /// What the dogs did when a gear was selected.
@@ -1203,6 +1345,7 @@ impl Drivetrain {
             gear: 1,
             shift: None,
             since_engage: f64::INFINITY,
+            clutch_ramp: true,
             lever: None,
             last_clutch_torque: 0.0,
             engine: EngineState::Running,
@@ -1213,6 +1356,7 @@ impl Drivetrain {
             bounced_slot: None,
             last_dog: (0.0, 0.0),
             dog_bounces: 0,
+            dog_ratchets: 0,
         }
     }
 
@@ -1249,6 +1393,17 @@ impl Drivetrain {
     /// How many times the dogs have bounced out so far.
     pub fn dog_bounces(&self) -> u32 {
         self.dog_bounces
+    }
+
+    /// How many times a barrel shift's dogs have ratcheted so far.
+    pub fn dog_ratchets(&self) -> u32 {
+        self.dog_ratchets
+    }
+
+    /// H-pattern: the lever is still in the slot whose dogs bounced out,
+    /// the box in neutral (see [`DrivetrainOutput::knocked_out`]).
+    pub fn knocked_out(&self) -> bool {
+        self.bounced_slot.is_some() && self.bounced_slot == self.lever
     }
 
     /// Each axle's spider speed, front and rear [rad/s] (see
@@ -1313,6 +1468,7 @@ impl Drivetrain {
         self.gear = gear;
         self.shift = None;
         self.since_engage = f64::INFINITY;
+        self.clutch_ramp = true;
         self.gear_node_omega = carrier_omega;
         self.input_omega = carrier_omega * self.params.overall_ratio(gear);
         self.axles = [AxleState::default(); 2];
@@ -1390,9 +1546,11 @@ impl Drivetrain {
 
     /// The dogs of the (new) current gear go in: the input shaft and the
     /// gear node exchange momentum so that the input turns at `G wg`. Or,
-    /// H-pattern, if that plastic impact would lose more than the faces can
-    /// take, they pass the impulse of one at the limit and bounce out: the
-    /// box is back in neutral.
+    /// if that plastic impact would lose more than the faces can take
+    /// (H-pattern: `dog_bounce_energy`; sequential through a barrel:
+    /// `barrel.ratchet_energy`), they pass the impulse of one at the limit
+    /// and bounce out (or ratchet over the faces): the box is back in
+    /// neutral.
     fn engage_dogs(&mut self) -> Engagement {
         let g = self.params.overall_ratio(self.gear);
         let ii = self.params.gearbox.input_inertia;
@@ -1402,7 +1560,9 @@ impl Drivetrain {
         let across = self.input_omega - g * self.gear_node_omega;
         let reduced = ii * ig / (ig + g * g * ii);
         let energy = 0.5 * reduced * across * across;
-        if let Some(limit) = self.params.gearbox.dog_bounce_energy.filter(|_| self.lever.is_some())
+        let gb = &self.params.gearbox;
+        let limit = if self.lever.is_some() { gb.dog_bounce_energy } else { gb.barrel.as_ref().map(|b| b.ratchet_energy) };
+        if let Some(limit) = limit
             && energy > limit
         {
             let at_input = across.signum() * (2.0 * reduced * limit).sqrt();
@@ -1441,6 +1601,10 @@ impl Drivetrain {
         let before = self.gear;
         let mut cutting = false;
         let mut blipping = false;
+        // A sequential shift's dogs meeting this step: whether it is an upshift.
+        let mut barrel_up = None;
+        // A barrel downshift's blip: the engine speed the lower gear wants.
+        let mut blip_to = None;
         if let Some(target) = self.lever {
             if self.bounced_slot.is_some_and(|s| s != target) {
                 self.bounced_slot = None; // the lever has left the slot it was knocked out of
@@ -1451,8 +1615,9 @@ impl Drivetrain {
                     if self.can_engage(target, clutch_pedal) {
                         self.gear = target;
                         // With a pedal the driver owns the clutch; without
-                        // one, ramp it in like a sequential shift.
+                        // one, ramp it in like an aided sequential shift.
                         self.since_engage = if clutch_pedal.is_some() { f64::INFINITY } else { 0.0 };
+                        self.clutch_ramp = true;
                     } else {
                         grinding = true;
                     }
@@ -1460,10 +1625,26 @@ impl Drivetrain {
             }
         } else if let Some(mut s) = self.shift {
             s.remaining -= dt;
-            if s.remaining <= 0.0 {
+            // Through a barrel a downshift waits (up to `blip_wait`) for the
+            // blip to bring the engine up to the lower gear's speed.
+            let barrel = self.params.gearbox.barrel.as_ref();
+            let wants = self.params.overall_ratio(s.target) * self.gear_node_omega;
+            let matched = match barrel {
+                Some(b) if !s.up && s.target > NEUTRAL => {
+                    blip_to = Some(wants);
+                    self.omega >= wants - DOG_MATCH_RPM * RPM_TO_RAD_S || -s.remaining >= b.blip_wait
+                }
+                _ => true,
+            };
+            if s.remaining <= 0.0 && matched {
+                // The barrel has the new gear's dogs at their faces.
                 self.gear = s.target;
                 self.shift = None;
                 self.since_engage = 0.0;
+                // A flat shift keeps the clutch closed; the aided mode
+                // without a barrel ramps it back in.
+                self.clutch_ramp = self.params.gearbox.barrel.is_none();
+                barrel_up = Some(s.up);
             } else {
                 cutting = s.up;
                 blipping = !s.up;
@@ -1471,12 +1652,22 @@ impl Drivetrain {
             }
         }
         self.since_engage += dt;
+        let mut ratchet = false;
         let dogs = if self.gear != NEUTRAL && self.gear != before {
             let target = self.gear;
             let dogs = self.engage_dogs();
-            if dogs.bounced {
+            if dogs.bounced && self.lever.is_some() {
                 self.dog_bounces += 1;
                 self.bounced_slot = Some(target);
+            } else if dogs.bounced {
+                // Ratcheted over the faces: the barrel keeps the dogs
+                // pressed at the next ones, the cut or blip still on.
+                self.dog_ratchets += 1;
+                ratchet = true;
+                let up = barrel_up.unwrap_or(true);
+                self.shift = Some(Shift { target, up, remaining: 0.0 });
+                cutting = up;
+                blipping = !up;
             }
             self.last_dog = (dogs.impulse, dogs.energy);
             dogs
@@ -1501,7 +1692,11 @@ impl Drivetrain {
                 smoothstep(driving.clamp(0.0, 1.0))
             }
         };
-        let ramp = if p.gearbox.engage_time > 0.0 { (self.since_engage / p.gearbox.engage_time).min(1.0) } else { 1.0 };
+        let ramp = if self.clutch_ramp && p.gearbox.engage_time > 0.0 {
+            (self.since_engage / p.gearbox.engage_time).min(1.0)
+        } else {
+            1.0
+        };
         let capacity = p.clutch.max_torque * engagement * ramp;
         let clutch_free = !in_gear || capacity <= DOG_FREE_ENGAGEMENT * p.clutch.max_torque;
 
@@ -1519,7 +1714,13 @@ impl Drivetrain {
         let idle_assist = ((p.engine.idle_rpm - rpm) / 100.0).clamp(0.0, 1.0) * 0.5;
         let mut th = throttle.clamp(0.0, 1.0).max(idle_assist);
         if blipping {
-            th = th.max(0.5);
+            // Through a barrel the blip is rev-matched (an auto-blipper:
+            // full throttle until ~200 rpm short of the lower gear's speed);
+            // otherwise half throttle.
+            th = match blip_to {
+                Some(w) => th.max(((w - self.omega) / (200.0 * RPM_TO_RAD_S)).clamp(0.0, 1.0)),
+                None => th.max(0.5),
+            };
         }
         if cutting || limiter {
             th = 0.0;
@@ -1538,9 +1739,17 @@ impl Drivetrain {
             Some(c) if self.engine == EngineState::Stalled => Some(c.mean_torque(self.crank_angle, self.omega * dt, dt)),
             _ => None,
         };
+        // Firing: the gas torque about the mean, averaged over the sweep
+        // (the intake's pressure from the throttle, ~0.25 bar closed).
+        let firing = match &p.engine.compression {
+            Some(c) if c.firing_pulses && self.engine != EngineState::Stalled => {
+                c.firing_ripple(self.crank_angle, self.omega * dt, indicated, ATMOSPHERE * (0.25 + 0.75 * th))
+            }
+            _ => 0.0,
+        };
         let crank_torque = match compression {
             Some(gas) => engine_torque + starter_torque + gas,
-            None => engine_torque + starter_torque,
+            None => engine_torque + starter_torque + firing,
         };
 
         // Driveline, implicit in the springs: with the gearbox torque at the
@@ -1728,9 +1937,11 @@ impl Drivetrain {
             indicated_power: indicated * self.omega.max(0.0),
             starter_torque,
             compression_torque: compression.unwrap_or(0.0),
+            firing_torque: firing,
             dog_impulse: dogs.impulse,
             dog_energy: dogs.energy,
-            dog_bounce: dogs.bounced,
+            dog_bounce: dogs.bounced && !ratchet,
+            dog_ratchet: ratchet,
             limiter,
             grinding,
             cranking,
@@ -1801,6 +2012,7 @@ impl Drivetrain {
             self.engine = EngineState::Stalled;
         }
         out.stalled = self.engine == EngineState::Stalled;
+        out.knocked_out = self.knocked_out();
         out.rpm = self.rpm();
         out.input_rpm = self.input_rpm();
         out
@@ -3120,14 +3332,16 @@ mod tests {
         let reduced = ii * ig / (ig + g * g * ii);
         assert!((out.dog_impulse + g * (2.0 * reduced * limit).sqrt()).abs() < 1e-9, "{out:?}");
         assert_eq!((rig.dt.dog_bounces(), rig.dt.last_dog()), (1, (out.dog_impulse, out.dog_energy)));
-        // Lever held in first: it stays out.
+        // Lever held in first: it stays out, knocked out (APE-230).
+        assert!(out.knocked_out);
         for _ in 0..200 {
             let out = rig.step(0.0, Some(1.0), [0.0; 2], 1e-3);
             assert!(out.gear == NEUTRAL && !out.dog_bounce && !out.grinding && out.dog_impulse == 0.0, "{out:?}");
+            assert!(out.knocked_out && !out.dog_ratchet);
         }
         // Back to neutral and in again: it tries (and bounces) again.
         rig.dt.set_lever(Some(NEUTRAL));
-        rig.step(0.0, Some(1.0), [0.0; 2], 1e-3);
+        assert!(!rig.step(0.0, Some(1.0), [0.0; 2], 1e-3).knocked_out);
         rig.dt.set_lever(Some(1));
         let out = rig.step(0.0, Some(1.0), [0.0; 2], 1e-3);
         assert!(out.dog_bounce && rig.dt.dog_bounces() == 2, "{out:?}");
@@ -3148,7 +3362,8 @@ mod tests {
         let impulse = rig.dt.engage_dogs();
         assert!(impulse.bounced && (momentum(&rig.dt) - before).abs() < 1e-9 * before.abs(), "{impulse:?}");
 
-        // Sequential (aided): a 1 J limit, and still in.
+        // Sequential: the H-pattern's 1 J limit does not apply (the
+        // barrel has its own), and it goes in.
         p.gearbox.dog_bounce_energy = Some(1.0);
         let mut rig = Rig::new(p, 1e9);
         let w = 6300.0 * RPM_TO_RAD_S / rig.dt.params().overall_ratio(1);
@@ -3163,6 +3378,132 @@ mod tests {
             seen = f64::max(seen, out.dog_energy);
         }
         assert!(rig.dt.gear() == gear + 1 && seen > 1.0, "gear {}, {seen:.1} J", rig.dt.gear());
+    }
+
+    /// A rig at 6300 rpm in its gear (the highest above 3500 rpm), wheels
+    /// held at their speed, and the gear it is in.
+    fn sequential_at_6300(p: DrivetrainParams) -> (Rig, i32) {
+        let mut rig = Rig::new(p, 1e9);
+        let w = 6300.0 * RPM_TO_RAD_S / rig.dt.params().overall_ratio(1);
+        rig.dt.match_speed(w);
+        rig.omegas = [w; 2];
+        let gear = rig.dt.gear();
+        (rig, gear)
+    }
+
+    /// APE-230: through a barrel the upshift is flat: the clutch carries
+    /// its full capacity the step the dogs go in (the engine pulled down to
+    /// the new gear through it). Without one the clutch opens and ramps
+    /// back in.
+    #[test]
+    fn barrel_upshifts_keep_the_clutch_closed() {
+        for barrel in [true, false] {
+            let mut p = params();
+            let capacity = p.clutch.max_torque;
+            if !barrel {
+                p.gearbox.barrel = None;
+            }
+            let (mut rig, gear) = sequential_at_6300(p);
+            rig.dt.shift_up();
+            let mut cut = true;
+            let out = loop {
+                let out = rig.step(1.0, None, [0.0; 2], 1e-3);
+                if out.gear != NEUTRAL {
+                    break out;
+                }
+                cut &= out.indicated_power == 0.0;
+            };
+            assert!(cut && out.gear == gear + 1, "barrel {barrel}: {out:?}");
+            if barrel {
+                assert!((out.clutch_torque - capacity).abs() < 1e-9, "{out:?}");
+            } else {
+                assert!(out.clutch_torque.abs() < 0.05 * capacity, "{out:?}");
+            }
+        }
+    }
+
+    /// Above the barrel's limit the dogs ratchet over the faces, the cut
+    /// held on, until the engine has come down far enough to go in: the
+    /// shift never ends in neutral.
+    #[test]
+    fn barrel_ratchets_until_the_dogs_go_in() {
+        let mut p = params();
+        let limit = 5.0;
+        p.gearbox.barrel = Some(BarrelParams { ratchet_energy: limit, blip_wait: 0.1 });
+        let (mut rig, gear) = sequential_at_6300(p);
+        rig.dt.shift_up();
+        let mut ratchets = 0;
+        let mut engaged = None;
+        for i in 0..1000 {
+            let out = rig.step(1.0, None, [0.0; 2], 1e-3);
+            assert!(!out.dog_bounce && !out.knocked_out, "{out:?}");
+            if out.dog_ratchet {
+                ratchets += 1;
+                assert!(out.gear == NEUTRAL && out.dog_energy > limit && out.indicated_power == 0.0, "{out:?}");
+            } else if out.gear != NEUTRAL && engaged.is_none() {
+                assert!(out.dog_energy <= limit, "{out:?}");
+                engaged = Some(i);
+            }
+        }
+        assert!(ratchets > 1 && rig.dt.dog_ratchets() == ratchets && rig.dt.gear() == gear + 1, "{ratchets} ratchets, {engaged:?}");
+    }
+
+    /// A barrel downshift blips to the lower gear's speed and waits for it
+    /// (up to `blip_wait`), so the dogs and the closed clutch take little.
+    #[test]
+    fn barrel_downshifts_blip_to_the_revs() {
+        let p = params();
+        let mut rig = Rig::new(p, 1e9);
+        let w = 3500.0 * RPM_TO_RAD_S / rig.dt.params().overall_ratio(3);
+        rig.dt.match_speed(w);
+        rig.omegas = [w; 2];
+        let gear = rig.dt.gear();
+        rig.dt.shift_down();
+        let wants = rig.dt.params().overall_ratio(gear - 1) * w / RPM_TO_RAD_S;
+        let out = loop {
+            let out = rig.step(0.0, None, [0.0; 2], 1e-3);
+            if out.gear != NEUTRAL {
+                break out;
+            }
+        };
+        assert!(out.gear == gear - 1 && out.dog_energy < 2.0, "{out:?}");
+        assert!((rig.dt.rpm() - wants).abs() < 400.0, "{} rpm, wants {wants:.0}", rig.dt.rpm());
+    }
+
+    /// Firing pulses (APE-230): the gas torque about the mean adds nothing
+    /// over a cycle, whatever the step; a running engine shakes at idle by
+    /// them, about the same mean speed as without.
+    #[test]
+    fn firing_pulses_add_nothing_over_a_cycle() {
+        let mut p = params();
+        let c = p.engine.compression.clone().unwrap();
+        for steps in [5, 7, 36, 720] {
+            let sweep = CYCLE / f64::from(steps);
+            let net: f64 = (0..steps).map(|i| c.firing_ripple(0.3 + f64::from(i) * sweep, sweep, 150.0, ATMOSPHERE) * sweep).sum();
+            assert!(net.abs() < 1e-9 * 150.0 * CYCLE, "{steps} steps: {net} J");
+        }
+        // Fine steps: the gas torque peaks after a firing TDC (each pi on a
+        // four), and that peak is the biggest swing.
+        let at = |a: f64| c.firing_ripple(a, 1e-6, 150.0, ATMOSPHERE);
+        let (peak, angle) = (0..3600).map(|i| (at(f64::from(i) * PI / 3600.0), f64::from(i) * PI / 3600.0)).fold((f64::MIN, 0.0), |m, x| if x.0 > m.0 { x } else { m });
+        assert!(peak > 150.0 && angle > 0.0 && angle < 0.5 * PI, "{peak} N m at {angle} rad");
+        let idle = |pulses: bool, p: &mut DrivetrainParams| {
+            p.engine.compression.as_mut().unwrap().firing_pulses = pulses;
+            let mut dt = Drivetrain::new(p.clone());
+            dt.set_lever(Some(NEUTRAL));
+            let (mut lo, mut hi, mut sum) = (f64::MAX, f64::MIN, 0.0);
+            for i in 0..2000 {
+                let out = dt.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], 1e-3);
+                assert!(pulses || out.firing_torque == 0.0);
+                if i >= 1000 {
+                    (lo, hi, sum) = (lo.min(out.rpm), hi.max(out.rpm), sum + out.rpm);
+                }
+            }
+            (lo, hi, sum / 1000.0)
+        };
+        let (lo, hi, mean) = idle(true, &mut p);
+        let (lo0, hi0, mean0) = idle(false, &mut p);
+        assert!(hi - lo > 10.0 && hi0 - lo0 < 1.0 && (mean - mean0).abs() < 5.0, "{lo:.0}-{hi:.0} ({mean:.0}) vs {lo0:.0}-{hi0:.0} ({mean0:.0})");
     }
 
     #[test]
@@ -3192,5 +3533,8 @@ mod tests {
         assert!(parse(&|s| s.replace("loss = 0.3", "loss = 0.3\nfiring_order = [1, 3, 4, 2]")).is_err(), "unknown field");
         // Dogs.
         assert!(parse(&|s| s.replace("dog_bounce_energy = 80.0", "dog_bounce_energy = 0.0")).unwrap_err().contains("dog_bounce_energy"));
+        assert!(parse(&|s| s.replace("ratchet_energy = 80.0", "ratchet_energy = 0.0")).unwrap_err().contains("barrel"));
+        assert!(parse(&|s| s.replace("ratchet_energy = 80.0", "ratchet_energy = 80.0
+blip_wait = -1.0")).unwrap_err().contains("barrel"));
     }
 }

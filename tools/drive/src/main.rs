@@ -2693,6 +2693,13 @@ tools/drive/src/main.rs for all of them.";
         }
         ch.push(Channel::new("brake_pedal_travel_front", "-"));
         ch.push(Channel::new("brake_pedal_travel_rear", "-"));
+        // Driveline (APE-230), appended: how many times a barrel shift's
+        // dogs have ratcheted, the H-pattern lever knocked out of its slot
+        // (1) and the running engine's firing pulses about its mean (0 with
+        // them off).
+        ch.push(Channel::new("dog_ratchets", "-"));
+        ch.push(Channel::new("knocked_out", "-"));
+        ch.push(Channel::new("firing_torque", "N m"));
         ch
     }
 
@@ -2750,6 +2757,7 @@ tools/drive/src/main.rs for all of them.";
         row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].caliper - ZERO_CELSIUS)));
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.pad_left.unwrap_or(0.0) * 1e3));
         row.extend([out.corners[FL].brake.pedal_travel, out.corners[RL].brake.pedal_travel]);
+        row.extend([f64::from(d.dog_ratchets()), f64::from(u8::from(d.knocked_out())), out.drivetrain.firing_torque]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -5407,6 +5415,7 @@ tools/drive/src/main.rs for all of them.";
             stalled: out.drivetrain.stalled,
             cranking: out.drivetrain.cranking,
             grinding: out.drivetrain.grinding,
+            knocked_out: out.drivetrain.knocked_out,
             throttle: controls.throttle,
             brake: controls.brake,
             clutch: controls.clutch,
@@ -5830,6 +5839,8 @@ tools/drive/src/main.rs for all of them.";
                     gear_label(out.drivetrain.gear),
                     if out.drivetrain.grinding {
                         " GRIND"
+                    } else if out.drivetrain.knocked_out {
+                        " OUT"
                     } else if out.drivetrain.cranking {
                         " CRANK"
                     } else if out.drivetrain.stalled {
@@ -6182,8 +6193,9 @@ tools/drive/src/main.rs for all of them.";
             // before the fuel, APE-189, 38 before the brakes, APE-188, 46
             // before the driveline's, APE-75, 51 before the aero's, APE-212,
             // with the plank's, APE-211; 64 before the calipers, pads and
-            // pedal travel, APE-222).
-            assert_eq!(channels.len(), 74);
+            // pedal travel, APE-222; 74 before the barrel's and firing
+            // pulses, APE-230).
+            assert_eq!(channels.len(), 77);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6191,6 +6203,7 @@ tools/drive/src/main.rs for all of them.";
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
             assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
+            assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
         }
 
         /// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:

@@ -26,6 +26,9 @@ pub struct HudData {
     /// The starter motor is cranking.
     pub cranking: bool,
     pub grinding: bool,
+    /// H-pattern: the dogs bounced out and the lever is still in that
+    /// slot, the box in neutral (APE-230).
+    pub knocked_out: bool,
     /// Pedals, 0 released .. 1 pressed. No clutch = automatic clutch.
     pub throttle: f64,
     pub brake: f64,
@@ -328,7 +331,7 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     }
 
     // Gear (large) and speed.
-    let gear_color = if d.stalled || d.grinding { RED } else { INK };
+    let gear_color = if d.stalled || d.grinding || d.knocked_out { RED } else { INK };
     let [gx, gy, gw, _] = l.gear;
     font::draw_text_centred(o, gx + 0.5 * gw, gy, TextStyle::new(GEAR_SIZE * k).weight(0.16), &gear_text(d.gear), gear_color);
     let [sx, sy, sw, sh] = l.speed;
@@ -339,6 +342,9 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
         Some(("CRANK", YELLOW))
     } else if d.stalled || d.grinding {
         Some((if d.stalled { "STALL" } else { "GRIND" }, RED))
+    } else if d.knocked_out {
+        // The dogs bounced out: back through neutral to try again.
+        Some(("OUT", RED))
     } else {
         None
     };
@@ -628,6 +634,16 @@ mod tests {
         let mut o = Overlay::new();
         build(&mut o, d, 0.0, 1920.0, 1080.0);
         (o, Layout::new(0.0, 1920.0, 1080.0))
+    }
+
+    /// A gear knocked out (APE-230): the gear and a status under it in
+    /// red, as a stall or a grind.
+    #[test]
+    fn knocked_out_shows_in_red() {
+        let red = |d: &HudData| drawn(d).0.quads().iter().filter(|q| q.colors[0] == RED).count();
+        let ok = HudData { gear: 0, ..sample() };
+        let out = HudData { knocked_out: true, ..ok };
+        assert!(red(&out) > red(&ok), "{} vs {}", red(&out), red(&ok));
     }
 
     fn centre(q: &OverlayQuad) -> [f32; 2] {
