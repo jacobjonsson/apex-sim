@@ -101,3 +101,29 @@ cargo clippy --workspace --all-targets
 ```
 
 The project targets Windows (DirectInput, Direct3D 12).
+
+## Verify a change
+
+```bash
+cargo xtask verify
+```
+
+Runs clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
+10 --shots out/verify/shots` in order, then prints a table and exits
+non-zero if any step failed. Use it (in the foreground, it returns when
+done) instead of starting `preview`, `bench` or `lap` in the background
+and polling their output. Read `out/verify/summary.json` for the results
+(each step's pass, time, key numbers, log under `out/verify/` and failure
+excerpt); `drive preview|bench|lap --summary FILE` writes the same JSON
+for a single run.
+
+- `--perf` for anything touching physics, FFB, rendering or audio: also
+  a short `drive bench` and three `preview --field 12` runs, their
+  medians gated against this machine's baseline in
+  `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
+  pass, fps, audio underruns). `--save-baseline` replaces the baseline:
+  only when a change is meant to cost time, and say so in the commit.
+- `--quick` (no tests; under a minute with the release build warm, about
+  two after a change to drive): clippy, `lap 1`, `preview 5`, for
+  iterating. Run the full verify before committing. `--only
+  STEP[,STEP]`, `--track ID`.

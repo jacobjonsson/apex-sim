@@ -2,3 +2,6 @@
 # `cargo drive`: the sim from its front end, `drive menu` (APE-177).
 # Anything after it goes to `drive menu`, e.g. `cargo drive --gain 0.35`.
 drive = "run --release -p apex-drive -- menu"
+# `cargo xtask verify`: clippy, tests, robot laps, the preview; `--perf`
+# gates the timings against data/perf/baseline.toml (tools/xtask).
+xtask = "run --release -p xtask --"
