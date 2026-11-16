@@ -1678,7 +1678,9 @@ impl CarMeshes {
                 let d = l.b - l.a;
                 let Some(dir) = d.try_normalize() else { continue };
                 if l.part == Part::Disc {
-                    out.push(MeshInstance::new(ids.disc, world(l.a), q * z_to(dir), material(l.part)));
+                    // Iron glowing as hot as it is (APE-222).
+                    let disc = Material { emissive: s.wheels[i].disc_glow, ..DISC };
+                    out.push(MeshInstance::new(ids.disc, world(l.a), q * z_to(dir), disc));
                     continue;
                 }
                 let mut inst = MeshInstance::new(ids.tube, world(l.a), q * z_to(dir), material(l.part));

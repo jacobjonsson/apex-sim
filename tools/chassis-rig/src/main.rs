@@ -88,6 +88,9 @@ use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY, PerShaft};
+
+/// The heat-soak run's step [s].
+const RIG_DT: f64 = 1e-3;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -235,13 +238,17 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         channels.push(Channel::new(format!("friction_{c}"), "-"));
         channels.push(Channel::new(format!("brake_power_{c}"), "kW"));
         channels.push(Channel::new(format!("hub_heat_{c}"), "W"));
+        channels.push(Channel::new(format!("caliper_{c}"), "degC"));
+        channels.push(Channel::new(format!("vapour_{c}"), "cm3"));
+        channels.push(Channel::new(format!("pedal_travel_{c}"), "-"));
+        channels.push(Channel::new(format!("pad_left_{c}"), "mm"));
     }
     let mut rec = Recorder::new(channels);
     let mut row = Vec::new();
     let mut k = 0usize;
     let mut cold = Car::new(def.clone());
     cold.set_brake_temperatures(Ambient::default().air);
-    let stops = validation::repeated_stops(cold, &test, |t, car, c, out| {
+    let mut log = |t: f64, car: &Car, c: &Controls, out: &CarOutput| {
         k += 1;
         if !k.is_multiple_of(10) {
             return;
@@ -251,36 +258,91 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         let temps = car.brake_temperatures().expect("hardware brakes have temperatures");
         for i in [FL, RL] {
             let b = &out.corners[i].brake;
-            row.extend([temps[i].disc - ZERO_CELSIUS, temps[i].pad - ZERO_CELSIUS, b.friction, b.power / 1e3, b.hub_heat]);
+            let s = temps[i];
+            row.extend([s.disc - ZERO_CELSIUS, s.pad - ZERO_CELSIUS, b.friction, b.power / 1e3, b.hub_heat]);
+            row.extend([s.caliper - ZERO_CELSIUS, s.vapour * 1e6, b.pedal_travel, b.pad_left.unwrap_or(0.0) * 1e3]);
         }
         rec.record(&row);
-    });
+    };
+    let stops = validation::repeated_stops(cold, &test, &mut log);
     save(&rec, out_dir, "brake_fade.csv")?;
     let warm = validation::repeated_stops(Car::new(def.clone()), &validation::FadeTest { stops: 1, ..test }, |_, _, _, _| {})[0];
+    let boiling = b.boiling_point().map_or("no fluid boil modelled".to_owned(), |t| format!("fluid boils at {:.0} degC", t - ZERO_CELSIUS));
     println!(
-        "  {} stops from {:.0} km/h, pedal {:.2} (1 g of brake torque in the window), {:.0} s at speed before each; from 20 degC (FL disc, pad; RL disc):",
+        "  {} stops from {:.0} km/h, pedal {:.2} (1 g of brake torque in the window), {:.0} s at speed before each; from 20 degC (FL disc, pad, caliper; RL disc); {boiling}:",
         test.stops,
         test.speed * 3.6,
         test.pedal,
         test.cruise
     );
-    println!("    {:>4} {:>18} {:>8} {:>8} {:>9} {:>10} {:>9}", "stop", "disc start..peak", "pad", "rear", "friction", "distance", "decel");
+    let header = || {
+        println!(
+            "    {:>4} {:>18} {:>8} {:>8} {:>8} {:>7} {:>7} {:>9} {:>10} {:>9}",
+            "stop", "disc start..peak", "pad", "caliper", "rear", "vapour", "pedal", "friction", "distance", "decel"
+        );
+    };
     let row = |label: &str, s: &validation::Stop| {
         println!(
-            "    {label:>4} {:>8.0}..{:<5.0} C {:>6.0} C {:>6.0} C {:>9.3} {:>8.1} m {:>7.3} g",
+            "    {label:>4} {:>8.0}..{:<5.0} C {:>6.0} C {:>6.0} C {:>6.0} C {:>4.1} cm3 {:>5.0} % {:>9.3} {:>8.1} m {:>7.3} g",
             s.disc_start - ZERO_CELSIUS,
             s.disc_peak - ZERO_CELSIUS,
             s.pad_peak - ZERO_CELSIUS,
+            s.caliper_peak - ZERO_CELSIUS,
             s.rear_disc_peak - ZERO_CELSIUS,
+            s.vapour_peak * 1e6,
+            s.travel_peak * 100.0,
             s.friction,
             s.distance,
             s.mean_decel
         );
     };
+    header();
     for (n, s) in stops.iter().enumerate() {
         row(&format!("{}", n + 1), s);
     }
     row("warm", &warm);
+
+    // APE-222: the same with fluid that has taken up water and pads worn
+    // to 2 mm: the calipers run hotter and the fluid boils sooner.
+    if let Some(fluid) = b.fluid {
+        let mut wet = def.clone();
+        if let Some(f) = &mut wet.params.brakes.fluid {
+            f.water_percent = apex_vehicle::brakes::WET_WATER_PERCENT;
+        }
+        let mut car = Car::new(wet);
+        car.set_brake_temperatures(Ambient::default().air);
+        if car.pad_thickness().is_some() {
+            car.set_pad_thickness(Some([2e-3; 4]));
+        }
+        let stops = validation::repeated_stops(car, &test, |_, _, _, _| {});
+        println!(
+            "  the same, the fluid wet ({:.1} % water: boils at {:.0} degC) and the pads worn to 2 mm:",
+            apex_vehicle::brakes::WET_WATER_PERCENT,
+            fluid.wet_boiling_point_c
+        );
+        header();
+        for (n, s) in stops.iter().enumerate() {
+            row(&format!("{}", n + 1), s);
+        }
+        // Heat soak: after the dry run's 20 stops, parked (no airflow).
+        let mut parked = Car::new(def.clone());
+        parked.set_brake_temperatures(Ambient::default().air);
+        let (_, mut car) = validation::repeated_stops_car(parked, &test, |_, _, _, _| {});
+        let (mut caliper, mut vapour, mut at) = (0.0f64, 0.0f64, 0.0);
+        for n in 0..(300.0 / RIG_DT).round() as usize {
+            car.step(&Controls::default(), RIG_DT);
+            let s = car.brake_temperatures().expect("hardware brakes have temperatures")[FL];
+            if s.caliper > caliper {
+                (caliper, at) = (s.caliper, (n + 1) as f64 * RIG_DT);
+            }
+            vapour = vapour.max(s.vapour);
+        }
+        println!(
+            "  parked after the 20 stops (heat soak, 300 s): FL caliper peaks at {:.0} degC after {at:.0} s, vapour up to {:.1} cm3",
+            caliper - ZERO_CELSIUS,
+            vapour * 1e6
+        );
+    }
     Ok(())
 }
 

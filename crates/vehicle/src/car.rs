@@ -52,10 +52,13 @@
 //!   clamp, times the pads' friction at the disc's temperature, times the
 //!   effective radius: a Coulomb clamp on the wheel. Each corner's disc and
 //!   pads heat with the friction power and cool into the air, by radiation
-//!   and into the hub (see [`crate::brakes`]). `Car::new` starts them warm
-//!   (in the pads' window), the drive tool at ambient
-//!   (`set_brake_temperatures`). A car file in the compact form has
-//!   constant friction and no temperatures.
+//!   and into the hub (see [`crate::brakes`]); with a `[brakes.fluid]`
+//!   the calipers heat from the pads and their fluid boils, the vapour
+//!   lengthening the pedal and, past the master cylinder's stroke,
+//!   capping the pressure; the pads wear with their temperature.
+//!   `Car::new` starts them warm (in the pads' window) with new pads, the
+//!   drive tool at ambient (`set_brake_temperatures`). A car file in the
+//!   compact form has constant friction and no temperatures.
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
 //!   the ground plane. The tire envelops the road along its heading
@@ -304,6 +307,9 @@ pub struct Car {
     /// Each corner's brake temperatures; None for a compact `[brakes]`
     /// (constant friction).
     brakes: Option<[BrakeTemperatures; 4]>,
+    /// Friction material left on each corner's pads [m]; None without
+    /// pad wear in the car file (APE-222).
+    pads: Option<[f64; 4]>,
     /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
     /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
@@ -415,6 +421,7 @@ impl Car {
             fuel: None,
             isfc: p.indicated_sfc().unwrap_or(0.0),
             brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
+            pads: Self::new_pads(&def),
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -473,8 +480,30 @@ impl Car {
         std::array::from_fn(|i| if i < RL { &b.front } else { &b.rear }.as_ref().map_or(BrakeTemperatures::uniform(0.0), |a| a.warm()))
     }
 
-    /// Every disc and pad at `temperature` [K]: brakes that have stood in
-    /// the paddock. No effect on a car with constant-friction brakes.
+    /// New pads all round; None without pad wear in the car file.
+    fn new_pads(def: &CarDefinition) -> Option<[f64; 4]> {
+        let b = &def.params.brakes;
+        let (front, rear) = (b.front.as_ref()?.pad.thickness()?, b.rear.as_ref()?.pad.thickness()?);
+        Some([front, front, rear, rear])
+    }
+
+    /// Friction material left on each corner's pads [FL, FR, RL, RR] [m];
+    /// None without pad wear in the car file (APE-222).
+    pub fn pad_thickness(&self) -> Option<[f64; 4]> {
+        self.pads
+    }
+
+    /// Restore what [`Self::pad_thickness`] gave (e.g. across a reset to
+    /// the grid). None, or a car without pad wear, changes nothing.
+    pub fn set_pad_thickness(&mut self, pads: Option<[f64; 4]>) {
+        if let (Some(p), Some(s)) = (&mut self.pads, pads) {
+            *p = s;
+        }
+    }
+
+    /// Every disc, pad and caliper at `temperature` [K], the fluid
+    /// condensed: brakes that have stood in the paddock. The pads keep
+    /// their wear. No effect on a car with constant-friction brakes.
     pub fn set_brake_temperatures(&mut self, temperature: f64) {
         if let Some(b) = &mut self.brakes {
             *b = [BrakeTemperatures::uniform(temperature); 4];
@@ -517,7 +546,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass, self.brakes),
+            (self.fuel, self.mass, self.brakes, self.pads),
             self.position,
             self.orientation,
             self.velocity,
@@ -848,6 +877,10 @@ impl Car {
         let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
         let pedal = controls.brake.clamp(0.0, 1.0);
         let axle_brakes = [p.brakes.axle(true), p.brakes.axle(false)];
+        // Each axle's circuit with the vapour in its calipers (APE-222): the
+        // pedal that reaches the pads, and how far the pedal travels.
+        let vapour = self.brakes.map_or([0.0; 2], |b| [b[FL].vapour + b[FR].vapour, b[RL].vapour + b[RR].vapour]);
+        let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0]), p.brakes.hydraulics(false, pedal, vapour[1])];
 
         let mut out = CarOutput::default();
         let mut force = gravity * mass;
@@ -937,9 +970,11 @@ impl Car {
             let hy = n.cross(hx);
             let camber = (-axis.dot(n)).clamp(-1.0, 1.0).asin();
 
-            // The brake's clamp at the disc's temperature as the step begins.
+            // The brake's clamp at the disc's temperature and the pads' wear as
+            // the step begins, at the pedal the circuit passes on.
             let disc = self.brakes.map_or(0.0, |b| b[i].disc);
-            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc);
+            let (pedal, travel) = hydraulics[usize::from(!front)];
+            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc, self.pads.map_or(f64::INFINITY, |pads| pads[i]));
             let input = WheelInput {
                 fz,
                 vx: vel.dot(hx),
@@ -970,7 +1005,7 @@ impl Car {
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
                 contact: contact[i],
-                brake: BrakeOutput { capacity: brake_torque, friction, ..BrakeOutput::default() },
+                brake: BrakeOutput { capacity: brake_torque, friction, pedal_travel: travel, pad_left: self.pads.map(|pads| pads[i]), ..BrakeOutput::default() },
             };
         }
         self.prev_steer = Some(steer);
@@ -1002,13 +1037,22 @@ impl Car {
             }
         }
         self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
-        // Brakes: heated by their friction power, cooled by the air.
+        // Brakes: heated by their friction power, cooled by the air; the
+        // fluid boils past its boiling point, the pads wear.
         if let Some(states) = &mut self.brakes {
             for (i, state) in states.iter_mut().enumerate() {
                 let axle = if i < RL { &p.brakes.front } else { &p.brakes.rear };
                 if let Some(a) = axle {
                     let b = &mut out.corners[i].brake;
-                    b.hub_heat = a.step(state, b.power, corner_speed[i], self.wheels[i].ambient(), dt);
+                    let pad_left = self.pads.map(|pads| pads[i]);
+                    b.hub_heat = a.step(state, b.power, corner_speed[i], self.wheels[i].ambient(), pad_left, dt);
+                    if let Some(fluid) = &p.brakes.fluid {
+                        a.boil(state, fluid, dt);
+                    }
+                    if let Some(pads) = &mut self.pads {
+                        pads[i] = (pads[i] - a.wear(b.power, state.pad, dt)).max(0.0);
+                        b.pad_left = Some(pads[i]);
+                    }
                     b.temperatures = Some(*state);
                 }
             }
@@ -2945,5 +2989,16 @@ mod tests {
             c.place(5.0, 0.0, 1.0);
             c.state_digest()
         });
+        // The pads' wear is state too, and survives the brakes cooling
+        // (APE-222).
+        let new = car.pad_thickness().unwrap();
+        assert_eq!(new, [12e-3; 4]);
+        car.set_pad_thickness(Some([5e-3; 4]));
+        let worn = car.state_digest();
+        assert_ne!(worn, d0);
+        car.set_brake_temperatures(300.0);
+        assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
+        car.set_pad_thickness(None);
+        assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
     }
 }

@@ -413,14 +413,25 @@ pub struct Stop {
     pub rear_disc_peak: f64,
     /// Lowest front pad friction relative to the window's [-].
     pub friction: f64,
+    /// The hottest front-left caliper over the stop and the cruise after
+    /// it [K], the most vapour in it [m^3], and the longest front pedal
+    /// travel in the stop [share of the stroke] (APE-222).
+    pub caliper_peak: f64,
+    pub vapour_peak: f64,
+    pub travel_peak: f64,
 }
 
 /// Runs `test` on `car` as given (its brakes as set: `Car::new` warm, or
 /// at ambient), calling `each` after every step with the time, the car,
 /// its controls and output (for a log). Straight line on its surface.
-pub fn repeated_stops(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> Vec<Stop> {
+pub fn repeated_stops(car: Car, test: &FadeTest, each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> Vec<Stop> {
+    repeated_stops_car(car, test, each).0
+}
+
+/// [`repeated_stops`], and the car as the last stop ends.
+pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> (Vec<Stop>, Car) {
     let mut t = 0.0;
-    let mut stops = Vec::with_capacity(test.stops);
+    let mut stops: Vec<Stop> = Vec::with_capacity(test.stops);
     let disc = |car: &Car, i: usize| car.brake_temperatures().map_or((0.0, 0.0), |b| (b[i].disc, b[i].pad));
     for _ in 0..test.stops {
         car.set_speed(test.speed);
@@ -430,6 +441,11 @@ pub fn repeated_stops(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &
             let c = Controls { throttle, brake, ..Default::default() };
             let out = car.step(&c, DT);
             t += DT;
+            // The calipers heat on after the stop that heated the pads.
+            if let (Some(s), Some(b)) = (stops.last_mut(), car.brake_temperatures()) {
+                s.caliper_peak = s.caliper_peak.max(b[0].caliper);
+                s.vapour_peak = s.vapour_peak.max(b[0].vapour);
+            }
             each(t, &car, &c, &out);
         }
         let mut s = Stop { disc_start: disc(&car, 0).0, friction: f64::INFINITY, ..Stop::default() };
@@ -445,12 +461,17 @@ pub fn repeated_stops(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &
             s.pad_peak = s.pad_peak.max(pad);
             s.rear_disc_peak = s.rear_disc_peak.max(disc(&car, 2).0);
             s.friction = s.friction.min(out.corners[0].brake.friction);
+            s.travel_peak = s.travel_peak.max(out.corners[0].brake.pedal_travel);
+            if let Some(b) = car.brake_temperatures() {
+                s.caliper_peak = s.caliper_peak.max(b[0].caliper);
+                s.vapour_peak = s.vapour_peak.max(b[0].vapour);
+            }
             each(t, &car, &c, &out);
         }
         s.mean_decel = (v0 - FADE_STOP_SPEED) / s.time / GRAVITY;
         stops.push(s);
     }
-    stops
+    (stops, car)
 }
 
 /// Runs every manoeuvre.
@@ -578,5 +599,43 @@ mod tests {
             assert!(w[1].disc_peak > w[0].disc_peak, "{stops:#?}");
         }
         assert!(last.disc_peak - stops[stops.len() - 2].disc_peak < 5.0, "not settled: {stops:#?}");
+    }
+
+    /// APE-222 on the same test: fresh dry fluid and new pads hold (the
+    /// calipers well under boiling, the pedal at its sound travel); fluid
+    /// that has taken up water with pads worn to 2 mm boils: the pedal
+    /// goes long, then to the floor and the stops grow, and it comes back
+    /// as the calipers cool. The pads wear most in the hottest stops.
+    #[test]
+    fn repeated_stops_boil_wet_fluid_through_worn_pads() {
+        let def = ff1600();
+        let test = FadeTest::standard(&def);
+        let mut car = Car::new(def.clone());
+        car.set_brake_temperatures(apex_tire::Ambient::default().air);
+        let new_pads = car.pad_thickness().unwrap();
+        let (dry, after) = repeated_stops_car(car, &test, |_, _, _, _| {});
+        let boiling = def.params.brakes.boiling_point().unwrap();
+        let sound = dry[0].travel_peak;
+        assert!(sound > 0.2 && sound < 0.3, "{sound}");
+        for s in &dry {
+            assert!(s.caliper_peak < boiling - 50.0 && s.vapour_peak == 0.0 && s.travel_peak == sound, "{s:?}");
+        }
+        let worn = after.pad_thickness().unwrap();
+        assert!(worn[0] < new_pads[0] - 0.2e-3 && worn[0] > new_pads[0] - 2e-3, "{worn:?}");
+        assert!(new_pads[0] - worn[0] > 2.0 * (new_pads[2] - worn[2]), "the fronts work harder: {worn:?}");
+
+        let mut wet_def = def.clone();
+        wet_def.params.brakes.fluid.as_mut().unwrap().water_percent = crate::brakes::WET_WATER_PERCENT;
+        let mut car = Car::new(wet_def);
+        car.set_brake_temperatures(apex_tire::Ambient::default().air);
+        car.set_pad_thickness(Some([2e-3; 4]));
+        let wet = repeated_stops(car, &test, |_, _, _, _| {});
+        let first_boil = wet.iter().position(|s| s.vapour_peak > 0.0).expect("never boiled");
+        assert!((8..18).contains(&first_boil), "boiled at stop {}: {wet:#?}", first_boil + 1);
+        let floored = wet.iter().position(|s| s.travel_peak == 1.0).expect("never on the floor");
+        assert!(floored >= first_boil, "{wet:#?}");
+        let worst = wet.iter().map(|s| s.distance).fold(0.0, f64::max);
+        assert!(worst > 1.8 * dry[floored].distance, "{worst} vs {}", dry[floored].distance);
+        assert!(wet.last().unwrap().distance < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
     }
 }

@@ -4,7 +4,9 @@
 //! flag is given.
 //!
 //! Every primitive is uploaded once and drawn as instances: four tires from
-//! one mesh (one spinning and steered), ten shift lights from one sphere.
+//! one mesh (one spinning and steered), ten shift lights from one sphere,
+//! and a row of brake discs at 400 to 1000 degC glowing as hot iron does
+//! (APE-222, `apex_render::blackbody`).
 
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube};
@@ -27,12 +29,22 @@ pub struct Parts {
     pub light_bar: Mesh,
     pub post: Mesh,
     pub cube: Mesh,
+    /// A brake disc (the FF1600's size), along z: its turned grain goes
+    /// round the instance's z.
+    pub disc: Mesh,
 }
 
 /// Plinth top surface, length (along the track) and depth.
 const PLINTH: Vec3 = Vec3::new(7.0, 2.4, 1.5);
 /// The plinth's top sits this far above the ground under it [m].
 const PLINTH_HEIGHT: f64 = 0.25;
+
+/// Brake disc radius [m] and the discs' temperatures [degC], left to right
+/// as the cameras see them.
+const DISC_RADIUS: f64 = 0.115;
+pub const DISC_TEMPERATURES_C: [f64; 6] = [400.0, 550.0, 650.0, 750.0, 850.0, 1000.0];
+/// Oxidised iron (the FF1600's discs).
+const DISC_EMISSIVITY: f64 = 0.55;
 
 /// Formula Ford-sized wheel: 13 in rim, 0.27 m radius tire.
 pub const TIRE: TireShape = TireShape { outer_radius: 0.27, rim_radius: 0.165, width: 0.165 };
@@ -116,6 +128,7 @@ pub fn parts() -> Parts {
         light_bar: tube(Vec3::new(-0.45, 0.0, 0.0), Vec3::new(0.45, 0.0, 0.0), 0.012, 12),
         post: tube(Vec3::ZERO, Vec3::new(0.0, 0.0, 0.45), 0.012, 12),
         cube: cuboid(Vec3::new(0.5, 0.5, 0.5)),
+        disc: tube(Vec3::ZERO, Vec3::new(0.0, 0.0, 0.014), DISC_RADIUS, 48),
     }
 }
 
@@ -136,15 +149,16 @@ pub fn anchor(track: Option<&Track>) -> Transform {
     }
 }
 
-/// Cameras for the screenshots: the whole plinth, then the wheels close up.
-pub fn cameras(anchor: &Transform, vertical_fov: f64) -> [Camera; 2] {
+/// Cameras for the screenshots: the whole plinth, the wheels close up, and
+/// the row of hot brake discs.
+pub fn cameras(anchor: &Transform, vertical_fov: f64) -> [Camera; 3] {
     let look = |eye: Vec3, pitch: f64| Camera {
         position: anchor.transform_point(eye),
         // Camera x looks along the anchor's +y (towards the plinth).
         orientation: anchor.rotation * Quat::from_axis_angle(Vec3::Z, FRAC_PI_2) * Quat::from_axis_angle(Vec3::Y, pitch),
         vertical_fov,
     };
-    [look(Vec3::new(0.0, -5.6, 1.6), 0.2), look(Vec3::new(-0.2, -2.1, 0.75), 0.2)]
+    [look(Vec3::new(0.0, -5.6, 1.6), 0.2), look(Vec3::new(-0.2, -2.1, 0.75), 0.2), look(Vec3::new(1.7, -3.2, 0.6), 0.2)]
 }
 
 /// The uploaded primitives and where they stand.
@@ -164,6 +178,7 @@ struct Ids {
     light_bar: MeshId,
     post: MeshId,
     cube: MeshId,
+    disc: MeshId,
 }
 
 const CONCRETE: Material = Material::matte([0.32, 0.31, 0.29]);
@@ -174,6 +189,8 @@ const GOLD: Material = Material::metal([0.95, 0.68, 0.25], 0.25);
 const RED_PAINT: Material = Material::glossy([0.55, 0.02, 0.02], 0.25);
 const BLUE_PAINT: Material = Material::glossy([0.02, 0.07, 0.4], 0.2);
 const LIGHT_OFF: Material = Material::glossy([0.03, 0.03, 0.03], 0.3);
+/// Cast iron, turned (the car's disc material).
+const DISC: Material = Material::turned([0.30, 0.30, 0.31], 0.5);
 
 impl TestScene {
     pub fn new(renderer: &mut Renderer, anchor: Transform) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -190,6 +207,7 @@ impl TestScene {
             light_bar: add(&p.light_bar)?,
             post: add(&p.post)?,
             cube: add(&p.cube)?,
+            disc: add(&p.disc)?,
         };
         Ok(Self { anchor, ids })
     }
@@ -237,6 +255,13 @@ impl TestScene {
         }
         put(ids.trophy, Vec3::new(1.5, -0.2, 0.0), Quat::IDENTITY, GOLD);
         put(ids.pod, Vec3::new(2.0, -0.1, 0.0), Quat::from_axis_angle(Vec3::Z, -0.3), BLUE_PAINT);
+        // Brake discs standing along the front edge, faces to the cameras,
+        // each as hot as `DISC_TEMPERATURES_C` says.
+        let upright = Quat::from_axis_angle(Vec3::X, -FRAC_PI_2);
+        for (k, c) in DISC_TEMPERATURES_C.into_iter().enumerate() {
+            let glow = apex_render::blackbody::glow(c + 273.15, DISC_EMISSIVITY);
+            put(ids.disc, Vec3::new(0.45 + 0.5 * k as f64, -0.95, DISC_RADIUS + 0.01), upright, Material { emissive: glow, ..DISC });
+        }
         out
     }
 }
@@ -259,6 +284,7 @@ mod tests {
             ("light bar", &p.light_bar),
             ("post", &p.post),
             ("cube", &p.cube),
+            ("disc", &p.disc),
         ] {
             assert!(m.signed_volume() > 0.0, "{name} inside out");
             assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
@@ -275,10 +301,13 @@ mod tests {
     #[test]
     fn anchor_is_off_the_track_and_cameras_look_at_it() {
         let a = anchor(None);
-        for cam in cameras(&a, 0.9) {
-            let to_plinth = (a.translation - cam.position).try_normalize().unwrap();
+        // The last camera looks at the row of discs, the others the plinth.
+        let discs = a.transform_point(Vec3::new(0.45 + 0.25 * (DISC_TEMPERATURES_C.len() - 1) as f64, -0.95, DISC_RADIUS));
+        for (k, cam) in cameras(&a, 0.9).into_iter().enumerate() {
+            let target = if k == 2 { discs } else { a.translation };
+            let to_plinth = (target - cam.position).try_normalize().unwrap();
             let view = cam.orientation.rotate(Vec3::X);
-            assert!(view.dot(to_plinth) > 0.9, "camera looks at the plinth");
+            assert!(view.dot(to_plinth) > 0.9, "camera {k} looks at its target");
             assert!(cam.position.z > a.translation.z, "from above its top");
         }
         // On the proving ground: outside the straight's cones (y = +-7).

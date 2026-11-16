@@ -1924,7 +1924,7 @@ float smith_aniso_v(float at, float ab, float3 tbn_v, float3 tbn_l)
     return 0.5 / max(gv + gl, 1e-5);
 }
 
-float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, float anisotropy, float axis, float3 wpos, float3 nrm)
+float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, float anisotropy, float axis, float3 emitted, float3 wpos, float3 nrm)
 {
     float3 ng = normalize(nrm);
     // The mesh's axes and origin, camera-relative (`world` scales each
@@ -1987,9 +1987,15 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     float3 sp = f0 * env.x + env.y;
     float3 ambient = diffuse * sky_diffuse(ng) * (1.0 - sp) + sky_specular(refl, roughness) * sp * horizon * horizon;
 
+    // A hot part's glow (`emitted`: a brake disc, APE-222) marks itself as
+    // a lamp does (`shade_detailed`).
     float3 tr;
-    float3 c = min(aerial(direct + ambient, wpos, tr), MAX_RADIANCE);
-    return float4(c, saturate(luminance(ambient * tr) / max(luminance(c), 1e-6)));
+    float3 c = min(aerial(direct + ambient + emitted, wpos, tr), MAX_RADIANCE);
+    float total = max(luminance(c), 1e-6);
+    float lamp = saturate(luminance(emitted * tr) / total);
+    if (lamp > 0.0)
+        return float4(c, -lamp);
+    return float4(c, saturate(luminance(ambient * tr) / total));
 }
 
 // Textured meshes (APE-183, `MeshTextures` in mesh_textures.rs): glTF's
@@ -2051,7 +2057,7 @@ float4 shade_lit(PSIn i, uint kinds)
         return shade_carbon(base.rgb * i.col, base.w, normal_scale.w, i.uv, i.wpos, i.nrm);
     left &= ~KIND(DETAIL_CARBON);
     if (of_kinds(left, kind, KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED)))
-        return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, i.wpos, i.nrm);
+        return shade_brushed(kind == DETAIL_TURNED, base.rgb * i.col, base.w, emissive.w, surface.y, surface.z, emissive.rgb, i.wpos, i.nrm);
     left &= ~(KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED));
     if (of_kinds(left, kind, KIND(DETAIL_TEXTURED)))
         return shade_textured(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.uv, i.wpos, i.nrm);

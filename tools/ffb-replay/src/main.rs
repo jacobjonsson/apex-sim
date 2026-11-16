@@ -54,8 +54,8 @@
 //! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
 //! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
-//! model), no-bore, cold (new with the tires starting at --ambient C,
-//! default 20 degC; the others start warm, as `Car::new`), no-thermal (new
+//! model), no-bore, cold (new with the tires and brakes starting at
+//! --ambient C, default 20 degC; the others start warm, as `Car::new`), no-thermal (new
 //! with tire temperature not changing the grip). Default: old and new,
 //! compared; two variants named on the command line are compared too.
 
@@ -135,8 +135,8 @@ fn sample(time: &[f64], values: &[f64], t: f64, hint: &mut usize) -> f64 {
 struct Losses {
     column: ColumnParams,
     velocity_tau: f64,
-    /// Tires at the start: None = warm (`Car::new`), Some(degC) = at that
-    /// ambient; `thermal_grip` false = temperatures do not change the grip.
+    /// Tires and brakes at the start: None = warm (`Car::new`), Some(degC)
+    /// = at that ambient; `thermal_grip` false = temperatures do not change the grip.
     cold_tires: Option<f64>,
     thermal_grip: bool,
 }
@@ -225,6 +225,9 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     if let Some(c) = losses.cold_tires {
         car.set_ambient(Ambient::from_celsius(c, c + 5.0));
         car.set_tire_temperatures(c + ZERO_CELSIUS);
+        // The brakes start cold with the tires, as `drive` starts them
+        // (APE-222).
+        car.set_brake_temperatures(c + ZERO_CELSIUS);
     }
     let mut bands = [Band::default(); SPEED_BANDS.len()];
     let mut channels = vec![
