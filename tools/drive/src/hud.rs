@@ -40,6 +40,8 @@ pub struct HudData {
     pub race: Option<crate::race::RaceView>,
     /// The session is paused (APE-42).
     pub paused: bool,
+    /// Fuel left [l] (APE-189); None when the car carries none.
+    pub fuel_l: Option<f64>,
 }
 
 /// Force-feedback command against the FFB thread's full scale (a command
@@ -318,6 +320,12 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     let rpm_style = number(15.0, k);
     let tw = font::draw_text(o, bx, y + 38.0 * k, rpm_style, &format!("{:.0}", d.rpm), INK);
     font::draw_text(o, bx + tw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "RPM", SOFT);
+    // Fuel left, mid-row: red once dry.
+    if let Some(litres) = d.fuel_l {
+        let fx = x + 190.0 * k;
+        let fw = font::draw_text(o, fx, y + 38.0 * k, rpm_style, &format!("{litres:.1}"), if litres > 0.0 { INK } else { RED });
+        font::draw_text(o, fx + fw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "L FUEL", SOFT);
+    }
 
     // Gear (large) and speed.
     let gear_color = if d.stalled || d.grinding { RED } else { INK };
@@ -610,6 +618,7 @@ mod tests {
                     SectorInfo { time: Some(23.033), this_lap: false, best: false },
                 ],
             },
+            fuel_l: Some(18.4),
             ..Default::default()
         }
     }

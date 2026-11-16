@@ -332,7 +332,7 @@ impl CarInfo {
             ("Weight on the front".into(), format!("{:.0} %", p.mass.weight_front * 100.0)),
             ("Gearbox".into(), format!("{}-speed dog box", g.ratios.len())),
             ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
-            ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias * 100.0)),
+            ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias() * 100.0)),
             ("Aero".into(), if p.aero.downforce_area() > 0.0 { format!("CdA {:.2} m\u{b2}, ClA {:.2} m\u{b2}, {:.0} % front", p.aero.drag_area, p.aero.downforce_area(), p.aero.front_share() * 100.0) } else { "No wings".into() }),
         ];
         if let Some(top) = top {

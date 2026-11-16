@@ -5,7 +5,7 @@
 //!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
 //!                              (DEVICE: part of the pedals' name, default
 //!                              "pedal")
-//!   drive calibrate-buttons    detect shift paddles and reset button
+//!   drive calibrate-buttons    detect shift paddles, reset and starter buttons
 //!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
 //!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
@@ -221,6 +221,16 @@
 //!                        limits (the car's centre 0.9 m past the edge):
 //!                        two warnings, the black and white flag, then 5 s
 //!                        a time. `lap --race N` prints the results
+//!          --fuel L      every car's fuel at the start, L litres or
+//!                        `full` (APE-189), burned as the engines work
+//!                        (the tank in the car file's [fuel]; dry, the
+//!                        engine starves). Without it a race carries
+//!                        fuel for its laps and the cool-down lap, and
+//!                        qualifying for its minutes and two laps more,
+//!                        each 5 % over the robot's estimate
+//!                        (`Plan::fuel_per_lap`); practice (and `drive
+//!                        lap`, the reference laps) carries none: the car
+//!                        as its [mass] weighs it, never running dry
 //!          --qualify M   qualifying for M minutes (APE-39) before the
 //!                        race (`drive` and `lap`; alone in the other
 //!                        modes): the cars leave the grid 2 s apart and
@@ -235,9 +245,12 @@
 //!                        puts the car back on the track where it is,
 //!                        clear of other cars, damage and tires kept
 //!          --ambient C   air temperature [degC], default 20; the tires
-//!                        start at it (cold), pressures as set cold
+//!                        and brakes start at it (cold), pressures as set
+//!                        cold
 //!          --track-temp C   road temperature [degC], default air + 5
-//!          --warm-tires  start with the tires at their optimum instead
+//!          --warm-tires  start with the tires at their optimum and the
+//!                        brakes in their pads' window instead (as after
+//!                        an out-lap)
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
 //!          --tire-model M   mf (default) or brush: the brush tire model
 //!                        (apex_tire::brush, APE-167) on cars whose tire
@@ -295,8 +308,9 @@
 //! at zero, the field held; `pause = N` under `[buttons]` for a wheel
 //! button), F5 restarts the session (in a replay: plays it from the
 //! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
-//! calibrate-buttons; a starter button is optional (`starter = N` under
-//! `[buttons]` in config/controls.toml, added by hand).
+//! calibrate-buttons, which also asks for an optional starter button
+//! (`starter = N` under `[buttons]` in config/controls.toml; skipped, it
+//! keeps the one set now).
 //! Starter: a press (S or the button) cranks until the engine runs (past
 //! half idle) or for at most 3 s; holding the button keeps it cranking. In
 //! gear with the clutch engaged it turns the car on the starter. With
@@ -1282,7 +1296,7 @@ mod app {
 
   (no command)               drive: wheel, pedals and force feedback
   calibrate [DEVICE]         detect pedal axes (DEVICE: part of its name)
-  calibrate-buttons          detect shift paddles and reset button
+  calibrate-buttons          detect shift paddles, reset and starter buttons
   calibrate-shifter          detect an H-pattern shifter's gear slots
   calibrate-menu             detect wheel buttons for the menus
   menu                       the front end; Drive starts driving
@@ -1376,6 +1390,15 @@ tools/drive/src/main.rs for all of them.";
         qualify: Option<f64>,
         /// The robots' pace, percent of the reference robot's.
         ai_level: Option<f64>,
+        /// `--fuel`: every car's fuel at the start.
+        fuel: Option<FuelArg>,
+    }
+
+    /// `--fuel L` or `--fuel full` (APE-189).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum FuelArg {
+        Full,
+        Litres(f64),
     }
 
     /// The value after option `flag`. Missing, or another option, is an
@@ -1455,6 +1478,7 @@ tools/drive/src/main.rs for all of them.";
         let mut race = None;
         let mut qualify = None;
         let mut ai_level = None;
+        let mut fuel = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -1560,6 +1584,12 @@ tools/drive/src/main.rs for all of them.";
                     race = Some(n);
                 }
                 "--qualify" => qualify = Some(real(flag, value(&mut it, flag, "minutes")?, "minutes, 0.5 .. 60", |m| (0.5..=60.0).contains(&m))?),
+                "--fuel" => {
+                    fuel = Some(match value(&mut it, flag, "litres or full")? {
+                        "full" => FuelArg::Full,
+                        v => FuelArg::Litres(real(flag, v, "litres (0 or more) or full", |l| l >= 0.0)?),
+                    });
+                }
                 "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
@@ -1625,6 +1655,7 @@ tools/drive/src/main.rs for all of them.";
                 race,
                 qualify,
                 ai_level,
+                fuel,
             }),
         ))
     }
@@ -1659,7 +1690,7 @@ tools/drive/src/main.rs for all of them.";
         let qualifying = o.qualify.map(|m| RaceSetup::qualifying((m * 60.0).round() as u32));
         // One session (the race, else qualifying); `drive` and `lap` run
         // qualifying, then the race on the grid it set (`sessions`).
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).map(|v| Venue { damage: o.damage, race: race.or(qualifying), ..v });
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel());
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
@@ -1699,7 +1730,7 @@ tools/drive/src/main.rs for all of them.";
                     let race = sel.laps.map(|laps| RaceSetup::race(laps, seed)).or(race);
                     let qualifying = sel.qualifying.map(|m| RaceSetup::qualifying(m * 60)).or(qualifying);
                     let robots = Robot { level: Some(f64::from(sel.ai_level) / 100.0), ..Robot::default() };
-                    let venue = Venue { damage: o.damage, race: race.or(qualifying), ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots);
+                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),
@@ -1721,6 +1752,7 @@ tools/drive/src/main.rs for all of them.";
         let mut venue = venue.clone();
         if let Some(q) = qualifying {
             venue.race = Some(q);
+            venue = venue.refuel()?;
             let ended = loop {
                 let ended = run(&venue, true)?;
                 if !ended.restart {
@@ -1736,6 +1768,7 @@ tools/drive/src/main.rs for all of them.";
             }
         }
         venue.race = race;
+        venue = venue.refuel()?;
         while run(&venue, false)?.restart {
             if let Some(r) = &mut venue.race {
                 r.seed = r.seed.wrapping_add(1);
@@ -1999,13 +2032,23 @@ tools/drive/src/main.rs for all of them.";
         grid: Option<Vec<u32>>,
         /// The track's barriers as walls (APE-29), built on first use.
         walls: Arc<std::sync::OnceLock<Option<Arc<apex_vehicle::contact::WallMap>>>>,
+        /// `--fuel` (APE-189); None: what the session needs.
+        fuel_arg: Option<FuelArg>,
+        /// Every car's fuel at the start [kg] ([`Self::refuel`]); None:
+        /// none carried, the car as its `[mass]` weighs it.
+        fuel: Option<f64>,
+        /// The reference robot's fuel per lap [kg] and predicted lap [s]
+        /// here, planned on first use (None off a track or without a tank).
+        fuel_plan: Arc<std::sync::OnceLock<Option<(f64, f64)>>>,
     }
 
-    /// Weather and the tires' state at the start of a session.
+    /// Weather and the tires' (and brakes') state at the start of a
+    /// session.
     #[derive(Debug, Clone, Copy)]
     struct TireStart {
         ambient: Ambient,
-        /// Start at the optimum (as after an out-lap) instead of at ambient.
+        /// Start the tires at the optimum and the brakes in their window
+        /// (as after an out-lap) instead of at ambient.
         warm: bool,
         /// Temperature and pressure change the grip.
         thermal_grip: bool,
@@ -2038,7 +2081,62 @@ tools/drive/src/main.rs for all of them.";
             }
             let track = track.map(Arc::new);
             let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default() })
+            Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default() })
+        }
+
+        /// The reference robot's fuel per lap [kg] and its predicted lap
+        /// [s] on this track (`Plan::fuel_per_lap`), planned once; None
+        /// off a track or for a car without a tank.
+        fn fuel_estimate(&self) -> Option<(f64, f64)> {
+            *self.fuel_plan.get_or_init(|| {
+                let plan = Plan::reference(self.track.as_ref()?, &self.def);
+                Some((plan.fuel_per_lap(&self.def)?, plan.predicted_lap()))
+            })
+        }
+
+        /// Every car's fuel for this session (APE-189): `--fuel` (litres,
+        /// or a full tank); else a race's laps and the cool-down lap, or
+        /// qualifying's minutes (laps at the robot's predicted pace) and
+        /// two laps more (out of the grid, and the lap the flag catches),
+        /// each 5 % over the reference robot's estimate, up to a full
+        /// tank; practice: none (the car as `[mass]` weighs it).
+        fn refuel(mut self) -> AnyResult<Self> {
+            let tank = self.def.params.fuel;
+            self.fuel = match (self.fuel_arg, tank) {
+                (None, None) => None,
+                (Some(_), None) => return Err(format!("--fuel: {} has no [fuel] tank", self.car_file).into()),
+                (Some(FuelArg::Full), Some(t)) => Some(t.capacity()),
+                (Some(FuelArg::Litres(l)), Some(t)) if l <= t.capacity_l => Some(l * t.density_kg_per_l),
+                (Some(FuelArg::Litres(l)), Some(t)) => return Err(format!("--fuel {l}: the tank of {} holds {} l", self.car_file, t.capacity_l).into()),
+                (None, Some(t)) => match (self.race, self.fuel_estimate()) {
+                    (Some(r), Some((per_lap, lap))) => {
+                        let laps = if r.is_qualifying() { f64::from(r.qualifying) / lap + 2.0 } else { f64::from(r.laps) + 1.0 };
+                        let need = 1.05 * laps * per_lap;
+                        if need > t.capacity() {
+                            eprintln!(
+                                "warning: the session needs {:.1} l of fuel, the tank holds {} l: it starts full and may run dry (no pit stops)",
+                                need / t.density_kg_per_l,
+                                t.capacity_l
+                            );
+                        }
+                        Some(need.min(t.capacity()))
+                    }
+                    _ => None,
+                },
+            };
+            Ok(self)
+        }
+
+        /// The fuel at the start, for the console.
+        fn fuel_text(&self) -> String {
+            match (self.fuel, self.def.params.fuel) {
+                (Some(kg), Some(t)) => {
+                    let per_lap = self.fuel_estimate().map_or(String::new(), |(f, _)| format!("; the robot's estimate {:.2} l a lap", f / t.density_kg_per_l));
+                    format!("{:.1} l ({kg:.1} kg) of {} l, burned{per_lap}", kg / t.density_kg_per_l, t.capacity_l)
+                }
+                (_, Some(t)) => format!("none carried: the car as weighed (tank of {} l empty, --fuel L to carry some)", t.capacity_l),
+                (_, None) => "none: the car file has no tank".into(),
+            }
         }
 
         /// `n` cars on the grid, this one in `focus`'s slot, the others
@@ -2101,7 +2199,7 @@ tools/drive/src/main.rs for all of them.";
         }
 
         /// A fresh car on the grid (or at the proving ground's origin),
-        /// tires at ambient (or warm, `--warm-tires`).
+        /// tires and brakes at ambient (or warm, `--warm-tires`).
         fn new_car(&self) -> Car {
             let mut car = Car::new(self.def.clone());
             if let Some(track) = &self.track {
@@ -2114,16 +2212,19 @@ tools/drive/src/main.rs for all of them.";
             car.set_tire_model(self.tires.model).expect("checked when the venue opened");
             car.set_auto_start(self.auto_start);
             car.set_damage(self.damage);
+            car.set_fuel(self.fuel).expect("refuel checked the tank");
             if !self.tires.warm {
                 car.set_tire_temperatures(self.tires.ambient.air);
+                car.set_brake_temperatures(self.tires.ambient.air);
             }
             car
         }
 
-        /// Back to the grid; the tires keep their temperatures.
+        /// Back to the grid; the tires and brakes keep their temperatures.
         fn reset_car(&self, old: &Car) -> Car {
             let mut car = self.new_car();
             car.set_tire_states(old.tire_temperatures());
+            car.set_brake_states(old.brake_temperatures());
             car
         }
 
@@ -2166,12 +2267,16 @@ tools/drive/src/main.rs for all of them.";
                 robots_pace: self.robots.pace.or(self.robots.level.map(|_| self.robots.pace_for(&self.def))),
                 race: self.race,
                 grid: self.grid.clone(),
+                fuel: self.fuel,
             }
         }
 
         /// The venue a replay was recorded in, its files read from `data`.
         fn from_replay(h: &replay::Header, data: &Path) -> AnyResult<Self> {
             let def = CarDefinition::load(data, &h.car)?;
+            if h.fuel.is_some() && def.params.fuel.is_none() {
+                return Err(format!("the recording carried fuel, but {} has no [fuel] tank now", h.car).into());
+            }
             let mut track = h.track.as_deref().map(|f| Track::load(data, f)).transpose()?;
             if let (Some(t), Some(w)) = (track.as_mut(), h.wetness) {
                 t.set_wetness(w);
@@ -2193,6 +2298,9 @@ tools/drive/src/main.rs for all of them.";
                 race: h.race,
                 grid: h.grid.clone(),
                 walls: Arc::default(),
+                fuel_arg: None,
+                fuel: h.fuel,
+                fuel_plan: Arc::default(),
             })
         }
     }
@@ -2352,8 +2460,9 @@ tools/drive/src/main.rs for all of them.";
         Ok(())
     }
 
-    /// Detect shift paddles and a reset button on the wheel: press each when
-    /// asked (15 s each, or wait it out to skip).
+    /// Detect shift paddles, a reset button and (optional) a starter button
+    /// on the wheel: press each when asked (15 s each, or wait it out to
+    /// skip), [`BUTTON_PROMPTS`].
     fn calibrate_buttons() -> AnyResult<()> {
         let text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
@@ -2388,13 +2497,47 @@ tools/drive/src/main.rs for all of them.";
             println!("  -> {what}: skipped");
             Ok(None)
         };
-        cfg.buttons.upshift = detect("UPSHIFT paddle")?;
-        cfg.buttons.downshift = detect("DOWNSHIFT paddle")?;
-        cfg.buttons.reset = detect("button you want for RESET")?;
+        for prompt in BUTTON_PROMPTS {
+            let found = detect(prompt.what)?;
+            prompt.take(&mut cfg.buttons, found);
+        }
         save_config(&cfg)?;
         println!("\nSaved {CONFIG_PATH}.");
         Ok(())
     }
+
+    /// One `calibrate-buttons` prompt: what to press, and where the button
+    /// goes under `[buttons]`.
+    #[derive(Clone, Copy)]
+    struct ButtonPrompt {
+        what: &'static str,
+        slot: fn(&mut ButtonMap) -> &mut Option<u32>,
+        /// Optional: skipping keeps the button set now (a required one is
+        /// cleared, as the paddles and reset always were).
+        optional: bool,
+    }
+
+    impl ButtonPrompt {
+        /// Store the button found for this prompt (None: skipped).
+        fn take(&self, buttons: &mut ButtonMap, found: Option<u32>) {
+            if found.is_some() || !self.optional {
+                *(self.slot)(buttons) = found;
+            }
+        }
+    }
+
+    /// `calibrate-buttons` asks for these, in order. The starter (APE-75)
+    /// is optional: S on the keyboard always works.
+    const BUTTON_PROMPTS: [ButtonPrompt; 4] = [
+        ButtonPrompt { what: "UPSHIFT paddle", slot: |b| &mut b.upshift, optional: false },
+        ButtonPrompt { what: "DOWNSHIFT paddle", slot: |b| &mut b.downshift, optional: false },
+        ButtonPrompt { what: "button you want for RESET", slot: |b| &mut b.reset, optional: false },
+        ButtonPrompt {
+            what: "button you want as the STARTER (optional: S on the keyboard always works; skipping keeps the one set now)",
+            slot: |b| &mut b.starter,
+            optional: true,
+        },
+    ];
 
     /// Detect an H-pattern shifter: put the lever in each slot when asked.
     /// Any connected device may be the shifter (a standalone one, or slots
@@ -2486,7 +2629,8 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("slip_angle_{c}"), "deg"));
         }
-        for c in ["rl", "rr"] {
+        // Every wheel's: front- and all-wheel-drive cars spin the fronts.
+        for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("slip_ratio_{c}"), "-"));
         }
         ch.push(Channel::new("rpm", "rpm"));
@@ -2501,6 +2645,27 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("tire_pressure_{c}"), "kPa"));
         }
+        // Fuel aboard and its flow (APE-189; 0 when none is carried).
+        ch.push(Channel::new("fuel", "kg"));
+        ch.push(Channel::new("fuel_flow", "g/s"));
+        // Brakes (APE-188): disc temperature (0 for a car with
+        // constant-friction brakes) and the pads' friction relative to
+        // their window's (1 in it).
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_disc_{c}"), "degC"));
+        }
+        for c in ["fl", "fr", "rl", "rr"] {
+            ch.push(Channel::new(format!("brake_friction_{c}"), "-"));
+        }
+        // Driveline (APE-75): gearbox input shaft; the last dog engagement's
+        // impulse and impact energy, held until the next (an engagement is
+        // one step, the log takes every tenth), and how many have bounced
+        // out; the crank angle over the four-stroke cycle.
+        ch.push(Channel::new("input_rpm", "rpm"));
+        ch.push(Channel::new("dog_impulse", "N m s"));
+        ch.push(Channel::new("dog_energy", "J"));
+        ch.push(Channel::new("dog_bounces", "-"));
+        ch.push(Channel::new("crank_angle", "deg"));
         ch
     }
 
@@ -2533,7 +2698,7 @@ tools/drive/src/main.rs for all of them.";
         ]);
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
-        row.extend([RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_ratio));
         row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
         let (s, offset) = match track {
             Some(track) => {
@@ -2547,6 +2712,13 @@ tools/drive/src/main.rs for all of them.";
         row.extend([controls.clutch.unwrap_or(0.0), out.drivetrain.shaft_torque]);
         row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS));
         row.extend([FL, FR, RL, RR].map(|i| car.wheel(i).pressure() / 1e3));
+        row.extend([car.fuel().unwrap_or(0.0), out.fuel_flow * 1e3]);
+        let brakes = car.brake_temperatures();
+        row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)));
+        row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.friction));
+        let d = car.drivetrain();
+        let (impulse, energy) = d.last_dog();
+        row.extend([out.drivetrain.input_rpm, impulse, energy, f64::from(d.dog_bounces()), d.crank_angle().to_degrees()]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -2723,7 +2895,16 @@ tools/drive/src/main.rs for all of them.";
             ),
             None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
         }
+        println!("  fuel: {}", venue.fuel_text());
         println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
+        if car.brake_temperatures().is_some() {
+            println!(
+                "           mean brake disc temperature (coolest..hottest) [degC], lowest pad friction on the brakes against the window's; front | rear; brakes {}",
+                if venue.tires.warm { "warm" } else { "at ambient" }
+            );
+        }
+        // Fuel aboard as the lap began [kg] (APE-189).
+        let mut lap_fuel = car.fuel();
         // A race (`--race`) runs to the flag and everyone home (or a
         // minute after the flag), whatever `laps` says.
         let racing = venue.race;
@@ -2772,6 +2953,17 @@ tools/drive/src/main.rs for all of them.";
                     laps::validity_text(&lap),
                     -lap_margin
                 );
+                if let (Some(before), Some(now), Some(tank)) = (lap_fuel, car.fuel(), venue.def.params.fuel) {
+                    let used = before - now;
+                    println!(
+                        "         fuel {:.3} kg ({:.3} l, {:.1} l/100 km), {:.2} l left",
+                        used,
+                        used / tank.density_kg_per_l,
+                        used / tank.density_kg_per_l / track.length() * 1e5,
+                        now / tank.density_kg_per_l
+                    );
+                    lap_fuel = Some(now);
+                }
                 margin = margin.max(lap_margin);
                 lap_margin = f64::NEG_INFINITY;
             }
@@ -2919,6 +3111,18 @@ tools/drive/src/main.rs for all of them.";
         /// Per axle: surface, carcass, gas pressure, grip sums; lowest grip.
         sums: [[f64; 4]; 2],
         lowest: [f64; 2],
+        /// Per axle (APE-188): disc temperature sum, hottest and coolest
+        /// disc [K], lowest pad friction relative to the window's; None for
+        /// constant-friction brakes.
+        brakes: Option<BrakeLapStats>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct BrakeLapStats {
+        disc_sum: [f64; 2],
+        hottest: [f64; 2],
+        coolest: [f64; 2],
+        friction: [f64; 2],
     }
 
     impl TireLapStats {
@@ -2937,6 +3141,25 @@ tools/drive/src/main.rs for all of them.";
                 s[3] += 0.5 * out.corners[i].wheel.thermal_grip;
                 self.lowest[axle] = self.lowest[axle].min(out.corners[i].wheel.thermal_grip);
             }
+            if let Some(temps) = car.brake_temperatures() {
+                let b = self.brakes.get_or_insert(BrakeLapStats {
+                    disc_sum: [0.0; 2],
+                    hottest: [f64::NEG_INFINITY; 2],
+                    coolest: [f64::INFINITY; 2],
+                    friction: [f64::INFINITY; 2],
+                });
+                for i in [FL, FR, RL, RR] {
+                    let axle = usize::from(i >= RL);
+                    let disc = temps[i].disc;
+                    b.disc_sum[axle] += 0.5 * disc;
+                    b.hottest[axle] = b.hottest[axle].max(disc);
+                    b.coolest[axle] = b.coolest[axle].min(disc);
+                    // Only where the brake is in use.
+                    if out.corners[i].brake.capacity > 0.0 {
+                        b.friction[axle] = b.friction[axle].min(out.corners[i].brake.friction);
+                    }
+                }
+            }
         }
 
         /// The lap's summary; starts the next lap.
@@ -2953,7 +3176,19 @@ tools/drive/src/main.rs for all of them.";
                     self.lowest[a]
                 )
             };
-            let line = format!("{} | {}", axle(0), axle(1));
+            let mut line = format!("{} | {}", axle(0), axle(1));
+            if let Some(b) = &self.brakes {
+                let axle = |a: usize| {
+                    let friction = if b.friction[a].is_finite() { format!("{:.3}", b.friction[a]) } else { "-".into() };
+                    format!(
+                        "{:.0} degC ({:.0}..{:.0}) friction {friction}",
+                        b.disc_sum[a] / n - ZERO_CELSIUS,
+                        b.coolest[a] - ZERO_CELSIUS,
+                        b.hottest[a] - ZERO_CELSIUS
+                    )
+                };
+                line += &format!("\n         brake discs {} | {}", axle(0), axle(1));
+            }
             *self = Self::default();
             line
         }
@@ -5056,6 +5291,7 @@ tools/drive/src/main.rs for all of them.";
             lap: laps::lap_info(timer, sim_time),
             race: None,
             paused: false,
+            fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
         }
     }
 
@@ -5112,6 +5348,7 @@ tools/drive/src/main.rs for all of them.";
             track,
             rev_limit_rpm: venue.def.params.engine.rev_limit_rpm,
             track_length: venue.track.as_ref().map_or(0.0, |t| t.length()),
+            max_fuel_l: venue.def.params.fuel.map_or(0.0, |t| t.capacity_l),
         }
     }
 
@@ -5135,6 +5372,8 @@ tools/drive/src/main.rs for all of them.";
             tyre_core_c: corners.map(|i| car.wheel(i).thermal().carcass - ZERO_CELSIUS),
             tyre_surface_c: corners.map(|i| car.wheel(i).thermal().surface - ZERO_CELSIUS),
             tyre_pressure_pa: corners.map(|i| car.wheel(i).pressure()),
+            brake_disc_c: corners.map(|i| car.brake_temperatures().map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)),
+            fuel_l: car.fuel().zip(car.definition().params.fuel).map_or(0.0, |(kg, t)| kg / t.density_kg_per_l),
             laps: dash::LapFrame {
                 completed: timer.laps.len(),
                 current: timer.current(time),
@@ -5180,6 +5419,7 @@ tools/drive/src/main.rs for all of them.";
             Some(t) => println!("track:  {} ({:.0} m), {}", t.name(), t.length(), surface_text(t)),
             None => println!("track:  proving ground"),
         }
+        println!("fuel:   {}", venue.fuel_text());
         println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
         println!("pedals: {}", pedal_info.product_name);
         match &cfg.clutch {
@@ -5619,6 +5859,9 @@ tools/drive/src/main.rs for all of them.";
                 race: None,
                 grid: None,
                 walls: Arc::default(),
+                fuel_arg: None,
+                fuel: None,
+                fuel_plan: Arc::default(),
             }
         }
 
@@ -5698,6 +5941,27 @@ tools/drive/src/main.rs for all of them.";
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
+        /// `calibrate-buttons` asks for the starter last and writes it under
+        /// `[buttons]`; skipping it keeps the one set now, while a skipped
+        /// paddle or reset is cleared as before (APE-75).
+        #[test]
+        fn calibrate_buttons_asks_for_the_starter() {
+            let found = [Some(12), Some(13), Some(19), Some(7)];
+            let mut buttons = ButtonMap { reset: Some(2), ..ButtonMap::default() };
+            for (prompt, b) in BUTTON_PROMPTS.iter().zip(found) {
+                prompt.take(&mut buttons, b);
+            }
+            assert!(BUTTON_PROMPTS[3].what.contains("STARTER") && BUTTON_PROMPTS[3].optional);
+            assert_eq!((buttons.upshift, buttons.downshift, buttons.reset, buttons.starter), (Some(12), Some(13), Some(19), Some(7)));
+            let text = toml::to_string(&buttons).unwrap();
+            assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\n");
+            // Run again, the starter and reset skipped.
+            for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None]) {
+                prompt.take(&mut buttons, b);
+            }
+            assert_eq!((buttons.reset, buttons.starter), (None, Some(7)));
+        }
+
         /// One press of the starter (no auto-start) cranks a stalled engine
         /// until it runs, then lets go; the setting survives a reset.
         #[test]
@@ -5741,8 +6005,9 @@ tools/drive/src/main.rs for all of them.";
             assert!(!starter.update(&car, true, true, t));
         }
 
-        /// The session starts the tires at ambient (cold), a reset keeps
-        /// what they have since gained, and the log carries them.
+        /// The session starts the tires and brakes at ambient (cold), a
+        /// reset keeps what they have since gained, and the log carries
+        /// them.
         #[test]
         fn tires_start_at_ambient_and_survive_a_reset() {
             let ambient = Ambient::from_celsius(12.0, 18.0);
@@ -5752,25 +6017,41 @@ tools/drive/src/main.rs for all of them.";
                 assert_eq!((t.surface, t.carcass, t.gas), (ambient.air, ambient.air, ambient.air));
             }
             assert_eq!(car.wheel(FL).ambient(), &ambient);
+            assert_eq!(car.brake_temperatures(), Some([apex_vehicle::BrakeTemperatures::uniform(ambient.air); 4]));
             let c = Controls { steering_wheel_angle: 0.6, throttle: 0.4, ..Default::default() };
             for _ in 0..3000 {
                 car.step(&c, 1e-3);
             }
+            for _ in 0..500 {
+                car.step(&Controls { brake: 0.5, ..c }, 1e-3);
+            }
             let warmed = car.tire_temperatures();
             assert!(warmed[FL].surface > ambient.air, "no heating");
-            assert_eq!(v.reset_car(&car).tire_temperatures(), warmed);
+            let braked = car.brake_temperatures().unwrap();
+            assert!(braked[FL].disc > ambient.air + 1.0, "no brake heating: {braked:?}");
+            let reset = v.reset_car(&car);
+            assert_eq!(reset.tire_temperatures(), warmed);
+            assert_eq!(reset.brake_temperatures(), Some(braked));
             let warm = venue(TireStart { warm: true, ..TireStart::default() }).new_car();
             assert_eq!(warm.wheel(RL).thermal(), &warm.wheel(RL).tire().thermal.warm());
+            let front = warm.definition().params.brakes.front.clone().unwrap();
+            assert_eq!(warm.brake_temperatures().unwrap()[FL], front.warm());
 
             let mut row = Vec::new();
             telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
             let channels = telemetry_channels();
-            // The channel count of the log and stream (26 before tire temperatures).
-            assert_eq!(channels.len(), 34);
+            // The channel count of the log and stream (26 before tire
+            // temperatures, 34 before every wheel's slip ratio, APE-209, 36
+            // before the fuel, APE-189, 38 before the brakes, APE-188, 46
+            // before the driveline's, APE-75).
+            assert_eq!(channels.len(), 51);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
+            assert!((at("brake_disc_fl") - (braked[FL].disc - ZERO_CELSIUS)).abs() < 1e-9);
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
+            assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
+            assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
         }
 
         /// A replay header rebuilds the venue it came from: same files,
@@ -5789,6 +6070,8 @@ tools/drive/src/main.rs for all of them.";
                 track_id: sel.id,
                 wet: Some(0.35),
                 auto_start: false,
+                // Fuel aboard, burned (APE-189): the replay carries it.
+                fuel: Some(3.0),
                 ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, thermal_grip: false, model: TireModel::MagicFormula })
             };
             let h = v.replay_header("test");
@@ -5805,6 +6088,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(back.track.as_ref().unwrap().conditions().wetness, 0.35);
             assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
             assert_eq!(back.new_car().state_digest(), h.start_digest);
+            assert_eq!((back.fuel, back.new_car().fuel()), (Some(3.0), Some(3.0)));
 
             // Record a robot with a reset partway, play it back.
             let mut car = v.new_car();
@@ -5834,6 +6118,38 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(lines.iter().filter(|l| *l == "-- reset --").count(), 2, "the reset and the recovery");
             assert!(pb.verdict(&tape).unwrap().starts_with("ends bit-identical"));
             assert_eq!(pb.car.state_digest(), car.state_digest());
+        }
+
+        /// The session fuels the cars (APE-189): none in practice; a race
+        /// its laps and a cool-down lap, qualifying its minutes and two
+        /// laps, 5 % over the robot's estimate, up to a full tank;
+        /// `--fuel` over all of it, within the tank. The cars carry it.
+        #[test]
+        fn the_session_sets_the_fuel() {
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+            let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) };
+            let tank = v.def.params.fuel.unwrap();
+            let fuel = |race: Option<RaceSetup>, arg: Option<FuelArg>| Venue { race, fuel_arg: arg, ..v.clone() }.refuel().map(|v| v.fuel);
+            assert_eq!(fuel(None, None).unwrap(), None, "practice: the car as weighed");
+            let (per_lap, lap) = v.fuel_estimate().unwrap();
+            assert!((0.15..0.3).contains(&per_lap) && (50.0..65.0).contains(&lap), "{per_lap} kg a lap, {lap} s");
+            let race = fuel(Some(RaceSetup::race(10, 1)), None).unwrap().unwrap();
+            assert!((race - 1.05 * 11.0 * per_lap).abs() < 1e-9, "{race} kg");
+            let qualifying = fuel(Some(RaceSetup::qualifying(600)), None).unwrap().unwrap();
+            assert!((qualifying - 1.05 * (600.0 / lap + 2.0) * per_lap).abs() < 1e-9, "{qualifying} kg");
+            assert_eq!(fuel(Some(RaceSetup::race(200, 1)), None).unwrap(), Some(tank.capacity()), "no more than a full tank");
+            assert_eq!(fuel(Some(RaceSetup::race(10, 1)), Some(FuelArg::Full)).unwrap(), Some(tank.capacity()));
+            assert_eq!(fuel(None, Some(FuelArg::Litres(10.0))).unwrap(), Some(10.0 * tank.density_kg_per_l));
+            assert!(fuel(None, Some(FuelArg::Litres(tank.capacity_l + 1.0))).is_err(), "more than the tank holds");
+            let fuelled = Venue { race: Some(RaceSetup::race(10, 1)), ..v.clone() }.refuel().unwrap();
+            assert_eq!(fuelled.new_car().fuel(), Some(race));
+            // A car without a tank carries none, and refuses --fuel.
+            let mut bare = v.clone();
+            bare.def.params.fuel = None;
+            bare.fuel_plan = Arc::default();
+            assert_eq!(Venue { race: Some(RaceSetup::race(10, 1)), ..bare.clone() }.refuel().unwrap().fuel, None);
+            assert!(Venue { fuel_arg: Some(FuelArg::Full), ..bare }.refuel().is_err());
         }
 
         /// A grid from qualifying (APE-39): this car to the slot of its
@@ -6208,6 +6524,9 @@ msaa_samples = 4
                 &["--camera", "drone"],
                 &["--race", "0"],
                 &["--qualify", "0.1"],
+                &["--fuel", "-1"],
+                &["--fuel", "half"],
+                &["--fuel"],
                 &["--field", "61"],
                 &["--gpu-budget", "0"],
                 &["--wet", "2"],
@@ -6255,6 +6574,9 @@ msaa_samples = 4
             assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("cadwell_park"));
             let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);
             assert!(o.robot.pace == Some(0.9) && o.robot.centreline);
+            assert_eq!(runs(&["lap", "--fuel", "full"]).1.fuel, Some(FuelArg::Full));
+            assert_eq!(runs(&["lap", "--fuel", "12.5"]).1.fuel, Some(FuelArg::Litres(12.5)));
+            assert_eq!(runs(&["lap"]).1.fuel, None);
 
             assert_eq!(runs(&["audio"]).0, Mode::Audio { file: None, seconds: None });
             assert_eq!(runs(&["audio", "30"]).0, Mode::Audio { file: None, seconds: Some(30.0) });

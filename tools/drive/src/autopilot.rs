@@ -67,7 +67,7 @@ use crate::replay::CarInputs;
 use apex_core::math::Vec3;
 use apex_track::{GripLimits, RacingLine, SpeedProfile, Track};
 use apex_vehicle::contact::BodyState;
-use apex_vehicle::{CarDefinition, CarOutput, Controls, GRAVITY};
+use apex_vehicle::{CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
 use std::sync::Arc;
 
 /// Air density for the robot's drag estimate [kg/m^3].
@@ -109,6 +109,12 @@ impl Plan {
         Self::new(track, def, Autopilot::RACING_PACE, RACING_MARGIN)
     }
 
+    /// The reference robot's plan in this car: at its own pace
+    /// ([`Autopilot::reference_pace`]).
+    pub fn reference(track: &Track, def: &CarDefinition) -> Self {
+        Self::new(track, def, Autopilot::reference_pace(def), RACING_MARGIN)
+    }
+
     /// The same speed planning on the centreline (for comparison).
     pub fn centreline(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
         let inset = track.edge_offset_range().1;
@@ -119,11 +125,16 @@ impl Plan {
         let p = &def.params;
         let m = p.mass.mass;
         let mu = pace_g * GRAVITY;
-        // Rear-drive traction: rear axle load with longitudinal transfer,
-        // a = mu g (1 - wf) / (1 - mu h / L).
+        // Traction: the driven axle's load with longitudinal transfer x =
+        // mu h / L: rear drive a = mu g (1 - wf) / (1 - x), front drive
+        // a = mu g wf / (1 + x), all-wheel drive all of it, mu g.
         let rear = 1.0 - p.mass.weight_front;
         let transfer = (pace_g * p.mass.cg_height / p.geometry.wheelbase).min(0.5);
-        let traction = mu * rear / (1.0 - transfer);
+        let traction = match p.layout() {
+            DriveLayout::Rear => mu * rear / (1.0 - transfer),
+            DriveLayout::Front => mu * p.mass.weight_front / (1.0 + transfer),
+            DriveLayout::All => mu,
+        };
         // Downforce presses the tires down by this much per (m/s)^2.
         let downforce = 0.5 * AIR_DENSITY * p.aero.downforce_area() / m;
         // Peak engine power on the full-throttle curve, less ~10 % for the
@@ -137,15 +148,14 @@ impl Plan {
             })
             .fold(0.0, f64::max);
         let power = move |v: f64| 0.9 * peak_power / (m * v.max(5.0));
-        let drag_area = p.aero.drag_area;
-        let drag = move |v: f64| 0.5 * AIR_DENSITY * drag_area * v * v / m + 0.015 * GRAVITY;
+        let drag = |v: f64| resistance(def, v);
         // The speed cap: where power meets drag, but at least the 60 m/s
         // the FF1600 was always planned under (it never reaches it).
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
         let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, downforce };
         let profile = line.speed_profile(&grip, power, drag);
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
-        let brake_full = p.brakes.max_torque / (r * m);
+        let brake_full = p.brakes.max_torque() / (r * m);
         Self { line, profile, grip, inset, brake_full }
     }
 
@@ -153,6 +163,41 @@ impl Plan {
     pub fn predicted_lap(&self) -> f64 {
         self.profile.lap_time(&self.line)
     }
+
+    /// Fuel a flying lap of the profile burns in the car of `def` [kg]
+    /// (APE-189; None for a car without a `[fuel]` tank): an estimate to
+    /// fuel a session with. Wherever the profile needs drive (to speed up,
+    /// climb, or hold its speed against drag and rolling resistance) the
+    /// engine makes that power through the driveline (0.9, as the
+    /// profile's power limit) and overcomes its own friction and pumping
+    /// at 85 % of the limiter (the robot shifts near it); on the brakes
+    /// and the overrun it burns nothing. Times the tank's indicated
+    /// consumption (`CarParams::indicated_sfc`).
+    pub fn fuel_per_lap(&self, def: &CarDefinition) -> Option<f64> {
+        let p = &def.params;
+        let isfc = p.indicated_sfc()?;
+        let rpm = 0.85 * p.engine.rev_limit_rpm;
+        let friction = p.drivetrain().friction_torque(rpm) * rpm * std::f64::consts::TAU / 60.0;
+        let (v, a) = (&self.profile.speed, &self.profile.accel);
+        let n = v.len();
+        let work: f64 = (0..n)
+            .map(|i| {
+                let speed = (0.5 * (v[i] + v[(i + 1) % n])).max(0.1);
+                let g = self.line.grade[i];
+                let need = a[i] + resistance(def, speed) + GRAVITY * g / (1.0 + g * g).sqrt();
+                let ds = self.line.segment(i);
+                if need > 0.0 { p.mass.mass * need * ds / 0.9 + friction * ds / speed } else { 0.0 }
+            })
+            .sum();
+        Some(isfc * work)
+    }
+}
+
+/// Drag and rolling resistance on the car of `def` at speed `v`, per unit
+/// mass [m/s^2]: the robot's estimate.
+fn resistance(def: &CarDefinition, v: f64) -> f64 {
+    let p = &def.params;
+    0.5 * AIR_DENSITY * p.aero.drag_area * v * v / p.mass.mass + 0.015 * GRAVITY
 }
 
 /// Full-throttle torque, linear between curve points.
@@ -373,10 +418,13 @@ impl Driver {
     }
 }
 
-/// Launch control: the driven wheels' slip ratio it lets the throttle
-/// spin them to, up to this speed [m/s].
-const LAUNCH_SLIP: f64 = 0.1;
-const LAUNCH_SPEED: f64 = 25.0;
+/// Traction: the driven wheels' slip ratio it lets the throttle spin them
+/// to, at any speed (just past the tires' peak, 7-10 %; at 0.15 the
+/// AV-21 still spins over Cadwell's Mountain at 1.5 g, APE-176), and the
+/// time constant [s] over which its foot comes back after a lift for
+/// wheelspin (0.2 s cost ~0.1 s a lap on corner exits against 0.05 s).
+const TRACTION_SLIP: f64 = 0.1;
+const TRACTION_SQUEEZE: f64 = 0.05;
 
 /// The wander changes over this distance [m].
 const WANDER_SECTOR: f64 = 150.0;
@@ -398,6 +446,9 @@ pub struct Autopilot {
     plan: Option<Arc<Plan>>,
     /// Racing-line mode: integrated lateral error [m].
     integral: f64,
+    /// Racing-line mode: the share of the throttle it has lifted for
+    /// wheelspin, coming back as the tires grip again (0: none).
+    lift: f64,
     /// Racing-line mode: how far across from the line it drives now, to
     /// keep clear of a car alongside [m] (left positive).
     shift: f64,
@@ -432,7 +483,7 @@ pub struct Autopilot {
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
     }
 
     /// Default pace of the racing-line robot [g], for a car whose file
@@ -474,6 +525,7 @@ impl Autopilot {
         self.hint = None;
         self.steer = 0.0;
         self.integral = 0.0;
+        self.lift = 0.0;
         self.shift = 0.0;
         self.pressure = 0.0;
         self.room = None;
@@ -544,7 +596,7 @@ impl Autopilot {
     /// speed. Gains tuned on `drive lap`: tighter ones spin the car at the
     /// hairpin on cold tires. Pedals: the
     /// profile's speed a little ahead, with its deceleration fed forward
-    /// to the brake.
+    /// to the brake; the throttle lifts for wheelspin at any speed.
     #[allow(clippy::too_many_arguments)]
     fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, traffic: &[Traffic], me: usize, dt: f64) -> Controls {
         let car = inputs.car();
@@ -627,12 +679,11 @@ impl Autopilot {
             brake *= 0.5;
             throttle *= 0.5;
         }
-        // Launching (APE-35): ease the throttle as the driven wheels spin
-        // up, more the more they spin.
-        let spin = c[2].wheel.slip_ratio.max(c[3].wheel.slip_ratio);
-        if spin > LAUNCH_SLIP && speed < LAUNCH_SPEED {
-            throttle *= (LAUNCH_SLIP / spin).powi(2);
-        }
+        // And the throttle when the driven wheels spin, at any speed
+        // (whichever the car drives: rear, front or all four).
+        let driven = p.driven_wheels();
+        let spin = (0..4).filter(|&i| driven[i]).map(|i| c[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
+        throttle *= self.traction(spin, dt);
         // On the grid: on the brake until the lights go out.
         if self.hold {
             (throttle, brake) = (0.0, 1.0);
@@ -643,6 +694,19 @@ impl Autopilot {
 }
 
 impl Autopilot {
+    /// The share of the throttle it wants that it gives, with the driven
+    /// wheels spinning at slip ratio `spin` after the last step. Wheelspin,
+    /// at any speed (APE-35 launches; APE-176 a crest, or a corner exit on
+    /// a light rear): past `TRACTION_SLIP` it lifts at once to
+    /// (TRACTION_SLIP / spin)^2, more the more they spin; once they grip
+    /// again the foot comes back over `TRACTION_SQUEEZE`, rather than
+    /// stabbing the throttle straight back into the spin the next step.
+    fn traction(&mut self, spin: f64, dt: f64) -> f64 {
+        let lift = if spin > TRACTION_SLIP { 1.0 - (TRACTION_SLIP / spin).powi(2) } else { 0.0 };
+        self.lift = if lift > self.lift { lift } else { self.lift + (lift - self.lift) * (1.0 - (-dt / TRACTION_SQUEEZE).exp()) };
+        1.0 - self.lift
+    }
+
     /// What the cars round it ask of the robot at `loc`, going `speed`:
     /// the speed it may carry (the car ahead in its path) and the
     /// deceleration it needs for that car [m/s^2]; and it moves its line
@@ -872,6 +936,33 @@ mod driver_tests {
 }
 
 #[cfg(test)]
+mod traction_tests {
+    use super::*;
+
+    /// Wheelspin lifts the throttle at once, more the more the wheels
+    /// spin; once they grip the foot comes back within a few
+    /// `TRACTION_SQUEEZE`, the same at any step.
+    #[test]
+    fn wheelspin_lifts_at_once_and_the_foot_comes_back() {
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut pilot = Autopilot::new();
+            assert_eq!(pilot.traction(0.05, dt), 1.0, "gripping: all of it");
+            assert!((pilot.traction(0.2, dt) - 0.25).abs() < 1e-12, "twice the slip: a quarter");
+            assert!(pilot.traction(0.4, dt) < pilot.traction(0.2, dt) + 1e-12, "more spin, more lift at once");
+            let mut t = 0.0;
+            let mut share = 0.0;
+            while t < 3.0 * TRACTION_SQUEEZE {
+                share = pilot.traction(0.0, dt);
+                t += dt;
+            }
+            assert!((0.94..0.97).contains(&share), "dt {dt}: {share} after 3 time constants");
+            pilot.reset();
+            assert_eq!(pilot.traction(0.0, dt), 1.0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use apex_track::LapTimer;
@@ -879,6 +970,24 @@ mod tests {
     use apex_vehicle::CarDefinition;
     use std::path::Path;
     use std::sync::Arc;
+
+    /// The fuel estimate a session is fuelled with (APE-189) is a little
+    /// over what the reference robot burns on a flying lap of Apex Park
+    /// (`drive lap 3 --fuel full`, lap 3: 0.207 kg in the FF1600, 0.746 kg
+    /// in the AV-21), never under it.
+    #[test]
+    fn fuel_estimate_is_a_little_over_the_robots_use() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        for (car, used) in [("cars/ff1600_placeholder.toml", 0.207), ("cars/av21.toml", 0.746)] {
+            let def = CarDefinition::load(&data, car).expect("car");
+            let estimate = Plan::reference(&track, &def).fuel_per_lap(&def).expect("a tank");
+            assert!((1.0..1.15).contains(&(estimate / used)), "{car}: {estimate:.3} kg against {used}");
+            let mut bare = def.clone();
+            bare.params.fuel = None;
+            assert_eq!(Plan::reference(&track, &bare).fuel_per_lap(&bare), None);
+        }
+    }
 
     /// The robot laps the bundled track: the car, surface queries, kerbs,
     /// elevation and banking all work together without leaving the road.

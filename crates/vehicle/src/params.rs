@@ -1,10 +1,13 @@
 //! Car definition files.
 
+use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
+pub use crate::brakes::BrakeParams;
 use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::GRAVITY;
-use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
-use crate::drivetrain::{ClutchParams, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
+use crate::suspension::{AxleGeometry, BumpStop, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
+use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
+use apex_core::math::Vec3;
 use apex_tire::Tire;
 use serde::Deserialize;
 use std::fs;
@@ -19,15 +22,32 @@ pub struct CarParams {
     pub front: AxleParams,
     pub rear: AxleParams,
     pub steering: SteeringParams,
+    /// Pedal, balance bar and each axle's brakes with their temperatures,
+    /// or the compact constant-friction form (see [`crate::brakes`]).
     pub brakes: BrakeParams,
     pub engine: EngineParams,
     pub clutch: ClutchParams,
     pub gearbox: GearboxParams,
+    /// Gearbox output to the wheels; `layout` picks the driven axle(s)
+    /// (rear by default).
     pub driveline: DrivelineParams,
-    /// Limited-slip differential; absent = open differential.
+    /// The rear axle's limited-slip differential (front-wheel drive: the
+    /// front's, the only driven axle); absent = open differential.
     #[serde(default)]
     pub lsd: Option<LsdParams>,
+    /// All-wheel drive: the front axle's limited-slip differential; absent
+    /// = open.
+    #[serde(default)]
+    pub front_lsd: Option<LsdParams>,
+    /// All-wheel drive: the centre differential or coupling (required
+    /// there, see [`crate::drivetrain`]).
+    #[serde(default)]
+    pub centre_diff: Option<CentreDiffParams>,
     pub aero: AeroParams,
+    /// The fuel tank (APE-189); absent = none: the car always weighs what
+    /// `[mass]` says and the engine never runs dry.
+    #[serde(default)]
+    pub fuel: Option<FuelParams>,
     /// How the drive tool's robot drives this car; absent = its defaults.
     #[serde(default)]
     pub robot: Option<RobotParams>,
@@ -44,14 +64,69 @@ pub struct RobotParams {
     pub pace_g: f64,
 }
 
+/// The car as weighed: with its driver (if it has one) and, when the file
+/// has a `[fuel]` tank, with that tank empty. Its CG is the car's reference
+/// point (`Car::position`, the body frame's origin): fixed in the chassis,
+/// so the fuel aboard moves the real CG away from it (see
+/// [`MassProperties`]). Without a `[fuel]` table the car weighs this always.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MassParams {
+    /// [kg], unsprung masses included.
     pub mass: f64,
+    /// CG above the ground at design ride height [m].
     pub cg_height: f64,
+    /// Share of the weight on the front axle at rest.
     pub weight_front: f64,
     /// Principal moments about the CG [kg m^2]: roll, pitch, yaw.
     pub inertia: [f64; 3],
+}
+
+/// A fuel tank (APE-189). The fuel aboard is a point mass at the tank's
+/// centre of mass, sprung, moving with the chassis (no slosh), its own
+/// moments about that point left out (a few kg m^2 of liquid in a baffled
+/// bag). It burns as the engine works: a Willans line, fuel in proportion
+/// to the work the combustion does on the pistons (the brake work plus the
+/// engine's friction and pumping, `[engine] friction`), so at part load and
+/// idle the engine burns more per unit of brake work, and nothing on the
+/// overrun (fuel cut). See [`CarParams::indicated_sfc`].
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuelParams {
+    /// Usable capacity [l].
+    pub capacity_l: f64,
+    /// [kg/l]
+    pub density_kg_per_l: f64,
+    /// The fuel's centre of mass at design ride height: behind the front
+    /// axle [m], above the ground [m] and left of the centreline [m]
+    /// (absent: on it).
+    pub from_front_axle: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub left: f64,
+    /// Brake specific fuel consumption at full throttle at peak power
+    /// [g/kWh]: what an engine dyno sheet quotes.
+    pub bsfc_g_per_kwh: f64,
+}
+
+impl FuelParams {
+    /// A full tank [kg].
+    pub fn capacity(&self) -> f64 {
+        self.capacity_l * self.density_kg_per_l
+    }
+}
+
+/// The rigid body's mass properties with some fuel aboard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassProperties {
+    /// [kg]
+    pub mass: f64,
+    /// The CG relative to the reference point (the `[mass]` car's CG),
+    /// body frame [m]. Zero with an empty tank.
+    pub cg: Vec3,
+    /// Principal moments about the CG [kg m^2]: roll, pitch, yaw (the
+    /// fuel adds no product of inertia: the axes stay the body's).
+    pub inertia: Vec3,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,10 +160,14 @@ pub struct AxleParams {
     /// Toe-in per metre of bump [deg/m].
     pub bump_steer_deg_per_m: f64,
     /// Front-view wishbone hardpoints; absent = kinematics linearised about
-    /// ride height (fixed instant centres).
+    /// ride height (fixed instant centres). With a tie rod, 3D.
     #[serde(default)]
     pub linkage: Option<LinkageParams>,
-    /// Progressive bump rubber; absent = none.
+    /// The left corner's 3D hardpoints, given (instead of `linkage`); the
+    /// values above must agree with them at ride height.
+    #[serde(default)]
+    pub hardpoints: Option<HardpointParams>,
+    /// Progressive bump rubber (and its hysteresis); absent = none.
     #[serde(default)]
     pub bump_stop: Option<BumpStop>,
     /// Rebound travel at which the damper tops out [m]; absent = no limit.
@@ -114,9 +193,49 @@ pub struct LinkageParams {
     pub kpi_deg: Option<f64>,
     #[serde(default)]
     pub scrub_radius: Option<f64>,
+    /// The tie rod (rear: the toe link); present = the linkage is solved
+    /// in 3D (APE-73, see [`crate::suspension`]).
+    #[serde(default)]
+    pub tie_rod: Option<TieRodParams>,
+}
+
+/// A tie rod or toe link for a `[linkage]`, the left side [m].
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TieRodParams {
+    /// Outer joint on the upright's steering arm: ahead of the contact
+    /// patch (negative: behind), inboard of it, above the ground.
+    pub outer: [f64; 3],
+    /// Inner joint (rack end, or the toe link's chassis bracket): ahead of
+    /// and inboard of the contact patch. Its height is set so the bump
+    /// steer at ride height is `bump_steer_deg_per_m`.
+    pub inner: [f64; 2],
+}
+
+/// A corner's suspension hardpoints, as a manufacturer's or setup sheet
+/// gives them: the left side, at design ride height, each [x ahead of the
+/// axle line, y left of the car's centreline, z above the ground] [m]. The
+/// line through the ball joints is the upright's axis (the steering axis
+/// at the front: it must give `[steering]`'s caster, KPI, trail and scrub).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardpointParams {
+    /// Lower wishbone: front chassis pivot, rear chassis pivot, ball joint.
+    pub lower: [[f64; 3]; 3],
+    /// Upper wishbone, likewise.
+    pub upper: [[f64; 3]; 3],
+    /// Tie rod (rear: toe link): inner joint, outer joint.
+    pub tie_rod: [[f64; 3]; 2],
 }
 
 impl AxleParams {
+    /// Drops the linkage or hardpoints, the bump rubber and the droop
+    /// limit: kinematics linearised about ride height, linear springs both
+    /// ways (the "linear" suspension comparison runs use).
+    pub fn make_linear(&mut self) {
+        (self.linkage, self.hardpoints, self.bump_stop, self.droop_limit) = (None, None, None, None);
+    }
+
     /// The linear kinematics alone (no linkage).
     pub fn geometry(&self, track: f64) -> AxleGeometry {
         AxleGeometry {
@@ -127,6 +246,7 @@ impl AxleParams {
             sv_ic_height: self.sv_ic_height,
             bump_steer: self.bump_steer_deg_per_m.to_radians(),
             linkage: None,
+            hardpoints: None,
         }
     }
 }
@@ -160,13 +280,6 @@ impl SteeringParams {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BrakeParams {
-    pub max_torque: f64,
-    pub front_bias: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AeroParams {
     /// Drag coefficient times frontal area [m^2].
     pub drag_area: f64,
@@ -183,18 +296,41 @@ pub struct AeroParams {
     /// Absent = at the CG (no moment).
     #[serde(default)]
     pub drag_height: Option<f64>,
+    /// How the three coefficients above change with ride height, yaw and
+    /// roll (see [`crate::aero`]); they are the car at its design ride
+    /// height in straight air. Absent = fixed coefficients.
+    #[serde(default)]
+    pub map: Option<AeroMap>,
 }
 
 impl AeroParams {
-    /// Total downforce coefficient times area [m^2].
+    /// Total downforce coefficient times area at the design ride height
+    /// [m^2].
     pub fn downforce_area(&self) -> f64 {
         self.downforce_front + self.downforce_rear
     }
 
-    /// Share of the downforce on the front axle (0 with none).
+    /// Share of the downforce on the front axle at the design ride height
+    /// (0 with none).
     pub fn front_share(&self) -> f64 {
-        let total = self.downforce_area();
-        if total > 0.0 { self.downforce_front / total } else { 0.0 }
+        self.reference().front_share()
+    }
+
+    /// The coefficients at the design ride height in straight air.
+    pub fn reference(&self) -> AeroCoefficients {
+        AeroCoefficients { front: self.downforce_front, rear: self.downforce_rear, drag: self.drag_area }
+    }
+
+    /// The coefficients at `attitude` (the reference ones without a map).
+    pub fn coefficients(&self, attitude: &AeroAttitude) -> AeroCoefficients {
+        let r = self.reference();
+        match &self.map {
+            None => r,
+            Some(m) => {
+                let [f, b, d] = m.factors(attitude);
+                AeroCoefficients { front: r.front * f, rear: r.rear * b, drag: r.drag * d }
+            }
+        }
     }
 }
 
@@ -230,9 +366,18 @@ impl CarDefinition {
             params,
         };
         for (front, name) in [(true, "front"), (false, "rear")] {
-            def.axle_geometry(front).validate().map_err(|e| format!("{car_file}: {name}: {e}"))?;
+            def.axle_geometry(front).validate(front).map_err(|e| format!("{car_file}: {name}: {e}"))?;
         }
+        def.check_steering_axis().map_err(|e| format!("{car_file}: {e}"))?;
         Ok(def)
+    }
+
+    /// The `[centre_diff]` front_ratio that turns both axles together at
+    /// the same road speed: the front tire's effective rolling radius over
+    /// the rear's, each at its static load.
+    pub fn matched_front_ratio(&self) -> f64 {
+        self.front_tire.effective_rolling_radius(self.static_load(true))
+            / self.rear_tire.effective_rolling_radius(self.static_load(false))
     }
 
     /// Static vertical load on one tire of the axle [N].
@@ -250,22 +395,68 @@ impl CarDefinition {
             (&p.rear, p.geometry.track_rear, &self.rear_tire)
         };
         let mut g = axle.geometry(track);
+        let static_camber = axle.static_camber_deg.to_radians();
+        let wheel_radius = tire.loaded_radius(self.static_load(front));
         g.linkage = axle.linkage.map(|l| {
-            let (kpi_deg, scrub) = if front {
-                (p.steering.kpi_deg, p.steering.scrub_radius)
+            let (kpi_deg, scrub, caster_deg, trail) = if front {
+                let s = &p.steering;
+                (s.kpi_deg, s.scrub_radius, s.caster_deg, s.mechanical_trail)
             } else {
-                (l.kpi_deg.unwrap_or(0.0), l.scrub_radius.unwrap_or(0.0))
+                (l.kpi_deg.unwrap_or(0.0), l.scrub_radius.unwrap_or(0.0), 0.0, 0.0)
             };
             LinkageGeometry {
                 ball_joint_heights: l.ball_joint_heights,
                 arm_lengths: l.arm_lengths,
                 axis_inclination: kpi_deg.to_radians(),
                 axis_offset: scrub,
-                static_camber: axle.static_camber_deg.to_radians(),
-                wheel_radius: tire.loaded_radius(self.static_load(front)),
+                axis_caster: caster_deg.to_radians(),
+                axis_trail: trail,
+                static_camber,
+                wheel_radius,
+                // Car file: ahead, inboard, up; the wheel's frame: y outward.
+                tie_rod: l.tie_rod.map(|t| TieRodGeometry {
+                    outer: Vec3::new(t.outer[0], -t.outer[1], t.outer[2]),
+                    inner: (t.inner[0], -t.inner[1]),
+                }),
+            }
+        });
+        // Given hardpoints: from the axle line on the centreline to the
+        // design contact patch.
+        g.hardpoints = axle.hardpoints.map(|h| {
+            let at = |p: [f64; 3]| Vec3::new(p[0], p[1] - 0.5 * track, p[2]);
+            let arm = |a: [[f64; 3]; 3]| Wishbone { front: at(a[0]), rear: at(a[1]), ball_joint: at(a[2]) };
+            Hardpoints {
+                lower: arm(h.lower),
+                upper: arm(h.upper),
+                tie_rod: h.tie_rod.map(at),
+                static_camber,
+                wheel_radius,
             }
         });
         g
+    }
+
+    /// Given front hardpoints must put the steering axis where `[steering]`
+    /// says (the car turns the wheels about that).
+    pub(crate) fn check_steering_axis(&self) -> Result<(), String> {
+        let Some(h) = self.axle_geometry(true).hardpoints else { return Ok(()) };
+        let s = &self.params.steering;
+        let (caster, kpi, trail, scrub) = h.axis();
+        let ok = (caster.to_degrees() - s.caster_deg).abs() <= 0.05
+            && (kpi.to_degrees() - s.kpi_deg).abs() <= 0.05
+            && (trail - s.mechanical_trail).abs() <= 5e-4
+            && (scrub - s.scrub_radius).abs() <= 5e-4;
+        if ok {
+            return Ok(());
+        }
+        Err(format!(
+            "front.hardpoints: the ball joints give caster_deg = {:.2}, kpi_deg = {:.2}, mechanical_trail = {:.4}, \
+             scrub_radius = {:.4}; [steering] must match (within 0.05 deg, 0.5 mm)",
+            caster.to_degrees(),
+            kpi.to_degrees(),
+            trail,
+            scrub
+        ))
     }
 }
 
@@ -277,12 +468,75 @@ impl CarParams {
             gearbox: self.gearbox.clone(),
             driveline: self.driveline.clone(),
             lsd: self.lsd.clone(),
+            front_lsd: self.front_lsd.clone(),
+            centre_diff: self.centre_diff.clone(),
         }
+    }
+
+    /// Driven axle(s).
+    pub fn layout(&self) -> DriveLayout {
+        self.driveline.layout
+    }
+
+    /// Where the fuel's centre of mass is relative to the reference point
+    /// (the `[mass]` car's CG), body frame [m]; None without a tank.
+    pub fn fuel_position(&self) -> Option<Vec3> {
+        let f = self.fuel.as_ref()?;
+        let front_axle = self.geometry.wheelbase * (1.0 - self.mass.weight_front);
+        Some(Vec3::new(front_axle - f.from_front_axle, f.left, f.height - self.mass.cg_height))
+    }
+
+    /// The car's mass properties with `fuel` kg in the tank: the `[mass]`
+    /// car and a point mass `fuel` at the tank. The CG moves `fuel / (m +
+    /// fuel)` of the way to the tank and each moment grows by the reduced
+    /// mass `m fuel / (m + fuel)` times the tank's squared distance from
+    /// that axis (parallel axes for both bodies). With no fuel (or no tank)
+    /// exactly the `[mass]` values.
+    pub fn mass_properties(&self, fuel: f64) -> MassProperties {
+        let m = &self.mass;
+        let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
+        match self.fuel_position() {
+            Some(r) if fuel > 0.0 => {
+                let total = m.mass + fuel;
+                let reduced = m.mass * fuel / total;
+                MassProperties {
+                    mass: total,
+                    cg: r * (fuel / total),
+                    inertia: inertia + Vec3::new(r.y * r.y + r.z * r.z, r.x * r.x + r.z * r.z, r.x * r.x + r.y * r.y) * reduced,
+                }
+            }
+            _ => MassProperties { mass: m.mass, cg: Vec3::ZERO, inertia },
+        }
+    }
+
+    /// Fuel burned per joule of indicated work (the combustion's on the
+    /// pistons: brake work plus the engine's friction and pumping) [kg/J];
+    /// None without a tank. From the tank's BSFC at full throttle at peak
+    /// power, where the indicated torque is the curve's plus the friction:
+    /// isfc = bsfc T / (T + friction). One value for every speed and load
+    /// (the Willans line).
+    pub fn indicated_sfc(&self) -> Option<f64> {
+        let f = self.fuel.as_ref()?;
+        let d = self.drivetrain();
+        let (lo, hi) = (d.engine.torque_curve[0][0], d.engine.torque_curve[d.engine.torque_curve.len() - 1][0]);
+        let rpm = (0..=400)
+            .map(|k| lo + (hi - lo) * f64::from(k) / 400.0)
+            .max_by(|a, b| (a * d.full_throttle_torque(*a)).total_cmp(&(b * d.full_throttle_torque(*b))))
+            .unwrap_or(hi);
+        let torque = d.full_throttle_torque(rpm);
+        // g/kWh -> kg/J: 1e-3 kg per 3.6e6 J.
+        Some(f.bsfc_g_per_kwh / 3.6e9 * torque / (torque + d.friction_torque(rpm)))
+    }
+
+    /// Whether each wheel [FL, FR, RL, RR] is driven.
+    pub fn driven_wheels(&self) -> [bool; 4] {
+        self.driveline.layout.driven()
     }
 
     fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        self.brakes.validate()?;
         for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
             if let Some(b) = &axle.bump_stop {
                 b.validate().map_err(|e| format!("{name}.{e}"))?;
@@ -295,6 +549,29 @@ impl CarParams {
                 && (l.kpi_deg.is_some() || l.scrub_radius.is_some())
             {
                 return Err("front.linkage: kpi_deg and scrub_radius come from [steering]".into());
+            }
+            if axle.linkage.is_some() && axle.hardpoints.is_some() {
+                return Err(format!("{name}: give either [{name}.linkage] or [{name}.hardpoints], not both"));
+            }
+        }
+        if let Some(map) = &self.aero.map {
+            map.validate()?;
+        }
+        if let Some(f) = &self.fuel {
+            let g = &self.geometry;
+            let checks = [
+                (f.capacity_l > 0.0, "fuel.capacity_l must be > 0"),
+                (f.density_kg_per_l > 0.0 && f.density_kg_per_l < 2.0, "fuel.density_kg_per_l must be in (0, 2)"),
+                (f.bsfc_g_per_kwh > 0.0, "fuel.bsfc_g_per_kwh must be > 0"),
+                (f.height > 0.0 && f.height < 2.0, "fuel.height must be in (0, 2) m above the ground"),
+                (
+                    (-1.0..=g.wheelbase + 1.0).contains(&f.from_front_axle),
+                    "fuel.from_front_axle must be within 1 m of the axles",
+                ),
+                (f.left.abs() < 0.5 * g.track_front.min(g.track_rear), "fuel.left must be inside the track"),
+            ];
+            if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
+                return Err((*msg).to_owned());
             }
         }
         let m = &self.mass;
@@ -328,7 +605,6 @@ impl CarParams {
                 self.steering.caster_deg.abs() < 30.0 && self.steering.kpi_deg.abs() < 30.0,
                 "steering.caster_deg and kpi_deg must be within +-30",
             ),
-            ((0.0..=1.0).contains(&self.brakes.front_bias), "brakes.front_bias must be in [0, 1]"),
             (self.aero.drag_area >= 0.0, "aero.drag_area must be >= 0"),
             (
                 self.aero.downforce_front >= 0.0 && self.aero.downforce_rear >= 0.0,

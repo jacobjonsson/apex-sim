@@ -48,7 +48,9 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
     (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session
-    (`out/drive/session.csv`) and splits steering torque by source
+    (`out/drive/session.csv`) and splits steering torque by source;
+    `ffb-replay parking [--car FILE] [--brake B]` sweeps the wheel at
+    standstill and prints rim torque, body rise and contact-patch motion
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- tracks`: lists the track

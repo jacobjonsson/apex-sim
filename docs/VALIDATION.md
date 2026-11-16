@@ -49,6 +49,65 @@ line 6800 rpm [reg, S1]; engine curve peaking at 80 kW (109 PS), between
 Ford's 105 PS (S3) and the 110-116 hp listings (S4-S6); no aero downforce
 [reg, S1].
 
+## Brakes (APE-188)
+
+The brakes are described as hardware (`[brakes]`, see
+`crates/vehicle/src/brakes.rs`): pedal and balance bar, master cylinders,
+two-pot opposed calipers on solid 254 mm iron discs (S4's 10 in [pub]),
+club pads. No FF1600 brake drawing or pad data is published, so every
+size, heat capacity, cooling coefficient and the friction curve is
+**[est]**. The pedal force and balance bar are set so full pedal with the
+pads in their window gives the 2150 N m, 60 % front that the car was
+validated with, so the chassis-rig validation table is unchanged (`Car::new`, which the
+validation uses, starts the brakes warm in the window: 100-0 km/h 34.00 m
+before and after).
+
+What is new and not validated: the pads' cold bite (0.37 at 20 degC
+against 0.45 in the 200-550 degC window: 82 %) and fade (0.26 by 850
+degC), and the discs' temperatures: 380-515 degC at the fronts over a
+settled robot lap. A real car's disc temperatures (thermal paint or an IR
+sensor) and its pad supplier's friction curve would replace them.
+
+## Suspension hardpoints (APE-73)
+
+The suspension is solved in 3D from hardpoints: both wishbones' chassis
+pivot axes and ball joints and the tie rod (toe link at the rear), see
+`crates/vehicle/src/suspension.rs`. No FF1600 hardpoint sheet, drawing or
+setup sheet is published, so the FF1600's are **[est]**: built from its
+front-view linkage and the linear kinematics (roll centres, swing arms,
+side-view ICs, zero bump steer), which they reproduce exactly at ride
+height, with the rack ends and toe-link brackets placed where the
+bump-steer curves are flattest. `chassis-rig` prints the points. The
+validation table above is unchanged (step-steer overshoot 13.54 ->
+13.53 %).
+
+What would replace them: a hardpoint sheet for a real chassis (Van
+Diemen, Ray, Spectrum, Mygale) or a measurement of one on a jig, entered
+as `[front.hardpoints]` / `[rear.hardpoints]` (points in the car's frame;
+the loader checks the linear values and `[steering]` agree), and a
+bump-steer and camber-gain gauge reading of the same car to check the
+curves `chassis-rig` prints. The bump rubbers' hysteresis (0.15: a squash
+loses ~24 % of its energy) is also **[est]**; a rubber's loading and
+unloading curve from its maker would set it.
+
+## Driveline: cranking, dogs, half-shafts (APE-75)
+
+The Kent's cylinders now resist the starter (`[engine.compression]`):
+1599 cc and four cylinders are **[pub]**; 9.0:1 (the road crossflows ran
+9.0-9.2:1) and the 30 % of each compression lost by the expansion at
+cranking speed are **[est]**. Against that the old 60 N m starter could
+not crank the engine fast enough to catch, so the starter is now 120 N m
+stalled and 0 at 350 rpm **[est]**, a ~1 kW pre-engaged motor through an
+~11:1 ring gear: it cranks at 190-370 rpm and the engine fires ~0.14 s
+after the button, idling after ~0.4 s (was 42 ms and 0.31 s on a flat
+cranking speed). The dog faces' limit (80 J, H-pattern only), the side and
+spider gears' inertia (0.002 kg m^2) and equal half-shafts are **[est]**.
+The validation table above is unchanged.
+
+What would replace them: a compression test and a starter current trace
+(cranking speed against time) from a real Kent, a Hewland's dog and
+differential drawings, and a logged clutchless shift.
+
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 
 The ticket asks for real Magic Formula coefficients. None could be found:
@@ -77,17 +136,21 @@ pressures is enough for MF 5.2.
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-12):
 
+The car is measured as its `[mass]` weighs it: with driver, the fuel tank
+(APE-189) empty, as ballasted to the minimum after a race. The rig gives
+it no fuel, so the table is the same with the tank in the file.
+
 | Target | Band | Basis | Result |
 |--------|------|-------|--------|
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
 | Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
-| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.21 s |
+| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.23 s |
 | Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
 | Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.36 deg/g |
 | Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 64 ms |
-| Step steer yaw rate overshoot | 0-30 % | est | 13 % |
-| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 33.1 m |
-| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.17 g (fronts lock at full pedal) |
+| Step steer yaw rate overshoot | 0-30 % | est | 13.5 % |
+| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.00 m |
+| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.13 g (fronts lock at full pedal) |
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
 response, braking distances and lap times for a real FF1600. Lap records

@@ -4,11 +4,28 @@
 #   [est]  our estimate: plausible for the class, NOT measured
 # Untagged numbers are estimates. Paths are relative to data/.
 
+# The car as weighed: with its driver, the tank empty. The fuel in [fuel]
+# adds to it (crates/vehicle/src/params.rs, MassParams).
 [mass]
-mass = 500.0                   # kg, car + driver + fuel [reg: minimum 500 kg; cars are ballasted to it]
+mass = 500.0                   # kg, car + driver, tank empty [reg: minimum 500 kg with driver and fuel, checked at any time (S2): ballasted to it on the scales after a race, the tank near empty]
 cg_height = 0.30               # m [est]
 weight_front = 0.40            # static fraction on the front axle [est]
 inertia = [55.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z) [est]
+
+# Fuel tank (APE-189) [est]: no FF1600 tank is published. Club races are
+# 15-20 minutes, 5-6 l at the ~17 l/h this engine burns at racing pace
+# (0.28 l a lap of Apex Park, `drive lap 3 --fuel full`); chassis carry a
+# small safety bag behind the seat back, ahead of the engine. Pump petrol (super
+# unleaded): 0.745 kg/l, mid EN 228's 0.720-0.775 [pub]. A full tank
+# (18.6 kg) moves the CG 3 mm back and 2 mm down.
+[fuel]
+capacity_l = 25.0       # [est]
+density_kg_per_l = 0.745
+from_front_axle = 1.55  # m, fuel CG [est]: the car's CG is 1.47 m behind the front axle
+height = 0.25           # m above the ground [est]: low in the tub
+# Full-throttle BSFC at peak power [est]: a carburetted two-valve engine
+# runs rich at full load (modern injected ones ~250-270 g/kWh).
+bsfc_g_per_kwh = 300.0
 
 [geometry]
 wheelbase = 2.45   # m [pub: Ray FF1600, 96.5 in]
@@ -34,7 +51,9 @@ bump_steer_deg_per_m = 0.0  # toe-in per metre of bump
 # run ~40 mm ride height and touch the rubbers on the brakes and kerbs); its
 # rate doubles every 8 mm of squash. The damper tops out at 22 mm of droop,
 # just before the spring would come loose (844 N preload / 35 kN/m = 24 mm).
-bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008 }
+# The rubbers (microcellular polyurethane) push 15 % harder squashing than
+# recovering [est, APE-73]: a squash and release loses ~24 % of its energy.
+bump_stop = { gap = 0.020, rate = 30000.0, progression = 0.008, hysteresis = 0.15 }
 droop_limit = 0.022
 
 # Front-view wishbones [est: no FF1600 hardpoints published]. Ball joints on
@@ -44,6 +63,21 @@ droop_limit = 0.022
 [front.linkage]
 ball_joint_heights = [0.12, 0.36] # m above ground, lower / upper
 arm_lengths = [0.48, 0.34]        # m in the front view, lower / upper
+
+# The tie rod (APE-73) [est: no FF1600 drawing or hardpoint sheet is
+# published, so nothing here is measured]: rack ahead of the axle on the
+# front bulkhead, the steering arm reaching forward from the upright
+# between the ball joints. With it the linkage is solved in 3D
+# (crates/vehicle/src/suspension.rs): each wishbone's pivot axis is
+# inclined in side view where the anti-dive above puts it, and the rack
+# end's height is set for bump_steer_deg_per_m (0) at ride height, so ride
+# height is unchanged; away from it the side-view IC moves with the wheel
+# and the rod's arc gives the bump-steer curve. The rack end sits where
+# that curve is flattest, as a designer would put it: within 0.01 deg of
+# toe over +-20 mm. `chassis-rig` prints the hardpoints this builds.
+[front.linkage.tie_rod]
+outer = [0.075, 0.110, 0.20] # m: ahead of, inboard of the contact patch, above the ground
+inner = [0.075, 0.530]       # m: ahead, inboard (rack end 0.23 m off the centreline)
 
 [rear]
 tire = "tires/ff1600_rear_placeholder.toml"
@@ -59,7 +93,7 @@ fv_swing_arm_length = 2.0   # m -> camber gain 0.29 deg per 10 mm
 sv_swing_arm_length = 3.0   # m, IC ahead of the rear wheels
 sv_ic_height = 0.36         # m -> anti-squat 26 %, anti-lift 37 %
 bump_steer_deg_per_m = 0.0
-bump_stop = { gap = 0.025, rate = 30000.0, progression = 0.008 } # [est]
+bump_stop = { gap = 0.025, rate = 30000.0, progression = 0.008, hysteresis = 0.15 } # [est]
 droop_limit = 0.030 # [est], spring loose at 1314 N / 40 kN/m = 33 mm
 
 [rear.linkage] # [est], as the front
@@ -67,6 +101,14 @@ ball_joint_heights = [0.10, 0.34]
 arm_lengths = [0.50, 0.40]
 kpi_deg = 4.0       # line through the ball joints, top inboard
 scrub_radius = 0.04 # m, where it meets the ground inboard of the patch
+
+# Toe link (APE-73) [est]: behind the axle at the lower wishbone, its
+# chassis end (on the gearbox casing, 0.16 m off the centreline) at the
+# height that keeps bump steer 0 at ride height; a trace of toe-in either
+# way (0.02 deg at 40 mm of bump), the usual roll-understeer intent.
+[rear.linkage.tie_rod]
+outer = [-0.10, 0.09, 0.13]
+inner = [-0.10, 0.59]
 
 [steering]
 ratio = 8.0                # steering-wheel angle / road-wheel angle
@@ -86,9 +128,71 @@ friction = 0.3        # N m, manual rack, column bearings, UJs (0.5 felt heavy a
 damping = 0.5         # N m s/rad: lowest that still settles hands-off at 100 km/h with friction 0.3 (ffb-replay hands-off: 13 deg overshoot, 1.8 s); 0.8 felt heavy
 friction_speed = 0.3  # rad/s over which friction builds up (tanh)
 
-[brakes]
-max_torque = 2150.0 # N m, all four wheels at full pedal [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near full pedal]
-front_bias = 0.60
+# Brakes (APE-188; crates/vehicle/src/brakes.rs). Unassisted, a pedal on a
+# balance bar between two master cylinders; a two-pot (opposed) caliper on a
+# solid cast-iron disc at each wheel, outboard on the uprights, club racing
+# pads. No FF1600 brake hardware is published: the sizes are [est] for the
+# class (S4: 10 in discs [pub]). The pedal force and the balance bar are set
+# so full pedal, the pads in their window, gives what the car was validated
+# with before this model: 2150 N m on all four wheels, 60 % on the front
+# [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near
+# full pedal]. 51 bar in the front line, 47.5 bar in the rear's.
+[brakes.pedal]
+force = 557.09   # N at full pedal (57 kgf) [est]
+ratio = 3.5      # pedal leverage [est]
+balance = 0.51783 # share of the push-rod force on the front master cylinder
+
+[brakes.front]
+master_cylinder_mm = 15.875 # 5/8 in [est]
+pistons_mm = [41.275]       # one 1 5/8 in piston a side [est]
+effective_radius = 0.105    # m: 254 mm disc, 45 mm pads [est]
+
+# Solid grey-iron disc, 254 x 10 mm, ring to ~150 mm: 2.4 kg x 500 J/(kg K)
+# (iron's specific heat rises from 460 to ~600 between 20 and 600 degC).
+# Convection: a + b v^0.8 W/K; b from a turbulent flat plate on both faces
+# and the rim (0.074 m^2, ~170 W/(m^2 K) at 40 m/s in the open wheel's
+# airflow), a for still air. Machined iron that has oxidised, eps ~0.55.
+# All [est]. In a long stop it radiates ~1 kW at 500 degC, 2.5 kW at 700.
+[brakes.front.disc]
+heat_capacity = 1200.0  # J/K
+convection = [0.7, 0.65] # W/K: 13 W/K at 40 m/s
+radiating_area = 0.074  # m^2
+emissivity = 0.55
+to_hub = 0.8            # W/K through the bell and studs into the hub [est]
+
+# Club racing pads (both of a caliper, backing plates and pistons: ~0.4 kg)
+# [est]. The friction material insulates: 8 % of the heat goes into the pads.
+# Friction [est, the published shape for club iron-disc compounds]: 0.37
+# cold (82 % of the window's), the window 200-550 degC at 0.45, fading
+# above it to 0.26 at 850. Settled over 8 robot laps (`drive lap 8`) the
+# fronts run 380-515 degC and the rears 260-355 at Cadwell Park and Apex
+# Park; 20 hard stops on the rig (chassis-rig) take the fronts to 735.
+[brakes.front.pad]
+heat_capacity = 200.0     # J/K
+to_disc = 1.5             # W/K through the friction faces
+convection = [0.3, 0.12]  # W/K, the caliper body
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
+
+# The rear: the same disc and pads, a smaller piston [est].
+[brakes.rear]
+master_cylinder_mm = 15.875 # 5/8 in [est]
+pistons_mm = [34.925]       # 1 3/8 in [est]
+effective_radius = 0.105
+
+[brakes.rear.disc]
+heat_capacity = 1200.0
+convection = [0.7, 0.65]
+radiating_area = 0.074
+emissivity = 0.55
+to_hub = 0.8
+
+[brakes.rear.pad]
+heat_capacity = 200.0
+to_disc = 1.5
+convection = [0.3, 0.12]
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
 
 # Ford Kent 1600 (FF1600 spec: Weber 32/36 DGV, sealed camshaft). Ford quotes
 # 105 PS for the race Kent [pub]; other listings give 110-116 hp. The curve
@@ -104,13 +208,31 @@ torque_curve = [
 ]
 friction = [8.0, 0.004] # closed-throttle drag: 8 + 0.004 * rpm N m (32 N m at 6000)
 
-# Pre-engaged starter (~1 kW class), referred to the crank through the pinion
-# and ring gear [est]: torque falls linearly from 60 N m stalled to 0 at
-# 500 rpm (~790 W peak at 250 rpm); the engine catches above 150 rpm.
+# Pre-engaged starter (~1 kW class, a Lucas M35 type), referred to the crank
+# through the pinion and ring gear (~11:1) [est]: torque falls linearly from
+# 120 N m stalled to 0 at 350 rpm, the battery's sag included (~1.1 kW peak
+# at 175 rpm). It must beat the compression's 90 N m peak (below) to turn the
+# engine over from rest. Against the friction and compression it cranks at
+# 190-370 rpm (mean ~290); a cylinder fires at top dead centre at 150 rpm or
+# more.
 [engine.starter]
-torque = 60.0
-free_rpm = 500.0
+torque = 120.0
+free_rpm = 350.0
 fire_rpm = 150.0
+
+# Compression while not firing (APE-75): the Kent crossflow is a 1599 cc
+# (81.0 x 77.6 mm) inline four [pub]; its road versions ran 9.0-9.2:1, so
+# 9.0:1 [est]. 17.6 bar at top dead centre with the valves closed from
+# bottom dead centre (a real compression test reads less, ~12-13 bar gauge:
+# the intake closes late), -90..+63 N m of gas torque on the crank twice a
+# revolution. Each compression loses 30 % of its pressure to the
+# cold walls and past the rings by the way down [est]: 30 J a cylinder per
+# cycle, ~10 N m of mean drag while cranking.
+[engine.compression]
+cylinders = 4
+displacement = 1.599e-3 # m^3
+ratio = 9.0
+loss = 0.3
 
 [clutch]
 max_torque = 280.0               # N m, ~2x peak engine torque
@@ -133,6 +255,13 @@ engage_time = 0.08  # s clutch re-engagement ramp after a sequential shift
 # input_drag, ~1000 rpm/s at 4500 rpm) and the dogs snap it to the new gear.
 input_inertia = 0.006
 input_drag = [0.2, 0.001] # N m: 0.2 + 0.001 * omega (free input shaft, neutral)
+# The most a dog engagement may lose in its impact before the dogs bounce out
+# (H-pattern) [est]: a little under three times the hardest of the car's own
+# shifts (~30 J: an upshift near the red line, the input shaft 1500-2000 rpm
+# off the new gear). A clutched 3 -> 2 without a blip (~13 J at 90 km/h)
+# goes in; a downshift that would throw the engine far past the red line
+# (4 -> 2 or 4 -> 1 at 150 km/h) bounces out.
+dog_bounce_energy = 80.0 # J
 
 # Gearbox output to the wheels, referred to the differential carrier.
 # PLACEHOLDER: two ~25 mm steel half-shafts (~7.7 kN m/rad each, in parallel)
@@ -144,6 +273,11 @@ stiffness = 12000.0 # N m/rad, both half-shafts together (6000 each)
 damping = 20.0      # N m s/rad, both together (the tires add most of the shunt's damping)
 efficiency = 0.95   # gear mesh + crown wheel and pinion, either power direction
 drag = [1.0, 0.01]  # spin losses: 1 + 0.01 * omega N m (~500 W at 180 km/h)
+# Side and spider gears and the inner CV joints turning against each other
+# (one side forward, one back) [est]: ~0.3 kg bevel side gears, two spiders,
+# ~1 kg joint housings. The halves are equal (the transaxle's differential
+# sits on the centreline), so no shaft_lengths.
+spider_inertia = 0.002 # kg m^2
 
 # FF1600 rules require an open differential [reg]. A clutch-pack LSD for other cars:
 # [lsd]

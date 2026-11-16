@@ -1,0 +1,335 @@
+//! Aero map: downforce, balance and drag with ride height, yaw and roll
+//! (APE-187).
+//!
+//! The car file's `[aero]` gives the reference coefficients: drag area
+//! (CdA) and downforce area (ClA, -lift coefficient times area) at each
+//! axle [m^2], for the car at its design ride height in straight air. An
+//! optional `[aero.map]` scales each of the three by factors looked up from
+//! the chassis state every step:
+//!
+//! - **Ride height** at a front and a rear reference point (default: on
+//!   the axles), the floor's height above the ground: bilinear in a grid of
+//!   front x rear ride heights. Heave moves both, pitch moves them apart
+//!   (rake), so the grid covers both.
+//! - **Yaw**, the angle between the body's x axis and the air (no wind:
+//!   the sideslip of the CG), and **roll** relative to the ground: each a
+//!   curve against |angle|, linear between points.
+//!
+//! The factors multiply. Front and rear downforce act above their axles, so
+//! when the two factors differ the centre of pressure moves (the balance,
+//! [`AeroCoefficients::front_share`]), not only the total. Lookups hold the
+//! end values outside a grid or curve (no extrapolation).
+//!
+//! Without a map every factor is 1: the fixed coefficients, unchanged and
+//! bit for bit what the car did before maps.
+//!
+//! # Ride height
+//!
+//! The car measures it each step from its own state ([`AeroAttitude`]): the
+//! reference point is a point of the body, `ride_height` above the ground
+//! with the car at rest at its design ride height. The ground under it is
+//! the line through the midpoints of the front and rear contact patches
+//! (interpolated, or extrapolated, along the wheelbase), and the height is
+//! taken along the mean ground normal of the four patches. So it includes
+//! the tires' squash as well as the suspension travel, and a crest or a dip
+//! between the axles is not seen (the axles' ground is).
+
+use serde::Deserialize;
+
+/// The map in the car file, `[aero.map]`. All factors are dimensionless,
+/// on the `[aero]` coefficients; heights [m], angles [deg].
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AeroMap {
+    /// Where the ride heights are measured: distance behind the front axle
+    /// of the front and rear reference points [m]. Absent = the axles
+    /// (0 and the wheelbase).
+    #[serde(default)]
+    pub reference_x: Option<[f64; 2]>,
+    /// Ride height at the front and rear reference point with the car at
+    /// rest [m]: where the grid's factors are 1.
+    pub ride_height: [f64; 2],
+    /// The grid's front ride heights (one row each) and rear ride heights
+    /// (one column each) [m], increasing.
+    pub front_heights: Vec<f64>,
+    pub rear_heights: Vec<f64>,
+    /// Factors on `downforce_front`, `downforce_rear` and `drag_area`, one
+    /// row per front ride height. Drag absent = 1.
+    pub front: Vec<Vec<f64>>,
+    pub rear: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub drag: Option<Vec<Vec<f64>>>,
+    /// Factors against |yaw| and against |roll| relative to the ground;
+    /// absent = 1.
+    #[serde(default)]
+    pub yaw: Option<AngleCurve>,
+    #[serde(default)]
+    pub roll: Option<AngleCurve>,
+}
+
+/// Factors against an angle, `[aero.map.yaw]` or `[aero.map.roll]`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AngleCurve {
+    /// From 0, increasing [deg].
+    pub angles_deg: Vec<f64>,
+    pub front: Vec<f64>,
+    pub rear: Vec<f64>,
+    /// Absent = 1.
+    #[serde(default)]
+    pub drag: Option<Vec<f64>>,
+}
+
+/// The chassis state the map is looked up with.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AeroAttitude {
+    /// Front and rear ride height at the reference points [m].
+    pub ride_height: [f64; 2],
+    /// |Yaw| of the air relative to the body [rad], 0 ..= pi.
+    pub yaw: f64,
+    /// |Roll| relative to the ground [rad].
+    pub roll: f64,
+}
+
+/// Downforce areas at each axle and drag area [m^2]: forces are these
+/// times the dynamic pressure 0.5 rho v^2.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AeroCoefficients {
+    pub front: f64,
+    pub rear: f64,
+    pub drag: f64,
+}
+
+impl AeroCoefficients {
+    /// Total downforce area [m^2].
+    pub fn total(&self) -> f64 {
+        self.front + self.rear
+    }
+
+    /// Aero balance: share of the downforce on the front axle (0 with none).
+    pub fn front_share(&self) -> f64 {
+        let total = self.total();
+        if total > 0.0 { self.front / total } else { 0.0 }
+    }
+}
+
+/// Front, rear and drag factors.
+type Factors = [f64; 3];
+
+impl AeroMap {
+    /// The reference points' distances behind the front axle [m].
+    pub fn reference_x(&self, wheelbase: f64) -> [f64; 2] {
+        self.reference_x.unwrap_or([0.0, wheelbase])
+    }
+
+    /// Front, rear and drag factors at `attitude`.
+    pub fn factors(&self, attitude: &AeroAttitude) -> Factors {
+        let [hf, hr] = attitude.ride_height;
+        let grid = |t: &[Vec<f64>]| bilinear(&self.front_heights, &self.rear_heights, t, hf, hr);
+        let mut f = [grid(&self.front), grid(&self.rear), self.drag.as_deref().map_or(1.0, grid)];
+        for (curve, angle) in [(&self.yaw, attitude.yaw), (&self.roll, attitude.roll)] {
+            if let Some(c) = curve {
+                let g = c.factors(angle.to_degrees());
+                f = [f[0] * g[0], f[1] * g[1], f[2] * g[2]];
+            }
+        }
+        f
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let grid_ok = |name: &str, t: &[Vec<f64>]| -> Result<(), String> {
+            let shape = t.len() == self.front_heights.len() && t.iter().all(|r| r.len() == self.rear_heights.len());
+            if !shape {
+                return Err(format!(
+                    "aero.map.{name} must have {} rows (front_heights) of {} (rear_heights)",
+                    self.front_heights.len(),
+                    self.rear_heights.len()
+                ));
+            }
+            factors_ok(&format!("aero.map.{name}"), t.iter().flatten())
+        };
+        increasing("aero.map.front_heights", &self.front_heights, 2)?;
+        increasing("aero.map.rear_heights", &self.rear_heights, 2)?;
+        grid_ok("front", &self.front)?;
+        grid_ok("rear", &self.rear)?;
+        if let Some(d) = &self.drag {
+            grid_ok("drag", d)?;
+        }
+        if !self.ride_height.iter().all(|h| h.is_finite() && *h > 0.0) {
+            return Err("aero.map.ride_height must be > 0 (m)".into());
+        }
+        if self.reference_x.is_some_and(|x| !x.iter().all(|v| v.is_finite()) || x[0] >= x[1]) {
+            return Err("aero.map.reference_x must be finite, front before rear (m behind the front axle)".into());
+        }
+        for (name, curve) in [("yaw", &self.yaw), ("roll", &self.roll)] {
+            if let Some(c) = curve {
+                c.validate(&format!("aero.map.{name}"))?;
+            }
+        }
+        // At rest the car must see the [aero] coefficients.
+        let rest = self.factors(&AeroAttitude { ride_height: self.ride_height, yaw: 0.0, roll: 0.0 });
+        if rest.iter().any(|f| (f - 1.0).abs() > 0.01) {
+            return Err(format!(
+                "aero.map factors at ride_height must be 1 (the [aero] coefficients), got front {:.3}, rear {:.3}, drag {:.3}",
+                rest[0], rest[1], rest[2]
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AngleCurve {
+    fn factors(&self, deg: f64) -> Factors {
+        let at = |v: &[f64]| linear(&self.angles_deg, v, deg);
+        [at(&self.front), at(&self.rear), self.drag.as_deref().map_or(1.0, at)]
+    }
+
+    fn validate(&self, name: &str) -> Result<(), String> {
+        increasing(&format!("{name}.angles_deg"), &self.angles_deg, 1)?;
+        if self.angles_deg[0] != 0.0 {
+            return Err(format!("{name}.angles_deg must start at 0"));
+        }
+        let n = self.angles_deg.len();
+        for (what, v) in [("front", Some(&self.front)), ("rear", Some(&self.rear)), ("drag", self.drag.as_ref())] {
+            let Some(v) = v else { continue };
+            if v.len() != n {
+                return Err(format!("{name}.{what} must have {n} values (one per angle)"));
+            }
+            factors_ok(&format!("{name}.{what}"), v.iter())?;
+            if (v[0] - 1.0).abs() > 0.01 {
+                return Err(format!("{name}.{what} must be 1 at 0 deg"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn increasing(name: &str, v: &[f64], min_len: usize) -> Result<(), String> {
+    if v.len() < min_len || !v.iter().all(|x| x.is_finite()) || v.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(format!("{name} must have at least {min_len} finite values, increasing"));
+    }
+    Ok(())
+}
+
+fn factors_ok<'a>(name: &str, mut v: impl Iterator<Item = &'a f64>) -> Result<(), String> {
+    if v.any(|f| !f.is_finite() || *f < 0.0) {
+        return Err(format!("{name}: factors must be finite and >= 0 (no lift)"));
+    }
+    Ok(())
+}
+
+/// Index of the segment of increasing `xs` holding `x` and the fraction
+/// along it, held at the ends.
+fn segment(xs: &[f64], x: f64) -> (usize, f64) {
+    if xs.len() < 2 || x.is_nan() || x <= xs[0] {
+        return (0, 0.0);
+    }
+    let i = xs.partition_point(|&v| v <= x).min(xs.len() - 1) - 1;
+    (i, ((x - xs[i]) / (xs[i + 1] - xs[i])).min(1.0))
+}
+
+/// `ys` against `xs`, linear between points, held at the ends.
+fn linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if xs.len() < 2 {
+        return ys[0];
+    }
+    let (i, t) = segment(xs, x);
+    // Exact at the points (the design ride height gives exactly 1).
+    if t == 0.0 {
+        ys[i]
+    } else if t == 1.0 {
+        ys[i + 1]
+    } else {
+        ys[i] + t * (ys[i + 1] - ys[i])
+    }
+}
+
+/// `table[row][col]` at (x along `rows`, y along `cols`), bilinear, held at
+/// the edges.
+fn bilinear(rows: &[f64], cols: &[f64], table: &[Vec<f64>], x: f64, y: f64) -> f64 {
+    let (i, t) = segment(rows, x);
+    let at = |r: usize| linear(cols, &table[r], y);
+    if t == 0.0 {
+        return at(i);
+    }
+    let (a, b) = (at(i), at(i + 1));
+    if t == 1.0 { b } else { a + t * (b - a) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map() -> AeroMap {
+        AeroMap {
+            reference_x: None,
+            ride_height: [0.03, 0.05],
+            front_heights: vec![0.01, 0.03, 0.05],
+            rear_heights: vec![0.03, 0.05],
+            front: vec![vec![1.2, 1.3], vec![0.9, 1.0], vec![0.8, 0.9]],
+            rear: vec![vec![1.1, 1.0], vec![1.1, 1.0], vec![1.0, 0.9]],
+            drag: None,
+            yaw: Some(AngleCurve {
+                angles_deg: vec![0.0, 10.0],
+                front: vec![1.0, 0.9],
+                rear: vec![1.0, 0.8],
+                drag: Some(vec![1.0, 1.2]),
+            }),
+            roll: None,
+        }
+    }
+
+    fn at(hf: f64, hr: f64, yaw_deg: f64) -> Factors {
+        map().factors(&AeroAttitude { ride_height: [hf, hr], yaw: yaw_deg.to_radians(), roll: 0.0 })
+    }
+
+    #[test]
+    fn grid_nodes_are_exact_and_between_is_bilinear() {
+        assert_eq!(at(0.03, 0.05, 0.0), [1.0, 1.0, 1.0]);
+        assert_eq!(at(0.01, 0.03, 0.0)[0], 1.2);
+        let mid = at(0.02, 0.04, 0.0);
+        assert!((mid[0] - 0.25 * (1.2 + 1.3 + 0.9 + 1.0)).abs() < 1e-12, "{mid:?}");
+        assert!((mid[1] - 1.05).abs() < 1e-12, "{mid:?}");
+    }
+
+    #[test]
+    fn held_at_the_edges() {
+        assert_eq!(at(0.0, 0.0, 0.0), at(0.01, 0.03, 0.0));
+        assert_eq!(at(0.2, 0.2, 0.0), at(0.05, 0.05, 0.0));
+        assert_eq!(at(0.03, 0.05, 45.0), at(0.03, 0.05, 10.0));
+    }
+
+    #[test]
+    fn yaw_multiplies_the_ride_height_factors() {
+        let f = at(0.01, 0.05, 5.0);
+        assert!((f[0] - 1.3 * 0.95).abs() < 1e-12 && (f[1] - 0.9).abs() < 1e-12 && (f[2] - 1.1).abs() < 1e-12, "{f:?}");
+    }
+
+    #[test]
+    fn balance_moves_with_the_factors() {
+        let c = |f: Factors| AeroCoefficients { front: 0.65 * f[0], rear: 1.18 * f[1], drag: 0.86 * f[2] };
+        let rest = c(at(0.03, 0.05, 0.0)).front_share();
+        // Nose down, tail up (braking): more front, less rear.
+        assert!(c(at(0.02, 0.05, 0.0)).front_share() > rest + 0.02);
+        assert_eq!(AeroCoefficients::default().front_share(), 0.0);
+    }
+
+    #[test]
+    fn validation_catches_bad_maps() {
+        assert_eq!(map().validate(), Ok(()));
+        let bad = |edit: fn(&mut AeroMap), want: &str| {
+            let mut m = map();
+            edit(&mut m);
+            let e = m.validate().expect_err(want);
+            assert!(e.contains(want), "{e}");
+        };
+        bad(|m| m.front_heights = vec![0.03, 0.01, 0.05], "increasing");
+        bad(|m| drop(m.rear.pop()), "rows");
+        bad(|m| m.front[1][1] = 1.1, "must be 1");
+        bad(|m| m.rear[0][0] = -0.1, ">= 0");
+        bad(|m| m.ride_height[0] = 0.0, "ride_height");
+        bad(|m| m.reference_x = Some([2.0, 0.0]), "reference_x");
+        bad(|m| m.yaw.as_mut().unwrap().angles_deg[0] = 1.0, "start at 0");
+        bad(|m| m.yaw.as_mut().unwrap().rear.push(0.5), "one per angle");
+    }
+}

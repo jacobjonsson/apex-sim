@@ -9,9 +9,11 @@
 //!   each wheel moves relative to the body along one travel coordinate, with
 //!   roll centres, camber gain, bump steer and anti-dive/-lift/-squat from
 //!   the linkage's instant centres, which move with the travel (a solved
-//!   front-view four-bar). Each has its own unsprung mass on the tire's
+//!   front-view four-bar, or the whole double wishbone and tie rod in 3D).
+//!   Each has its own unsprung mass on the tire's
 //!   vertical spring, under the suspension spring, bump/rebound damper,
-//!   anti-roll bar, progressive bump rubber and droop limit. Spring
+//!   anti-roll bar, progressive bump rubber (with hysteresis) and droop
+//!   limit. Spring
 //!   preloads are set so the car sits level at its design ride height
 //!   under static load. The steering axis rides with the upright.
 //! - **Wheels:** [`Wheel`] per corner (spin dynamics + transient tire).
@@ -22,14 +24,33 @@
 //!   starts them at ambient (`set_tire_temperatures`).
 //! - **Steering:** ratio, lock, partial Ackermann. Each front wheel turns
 //!   about its own steering axis (caster, KPI, trail, scrub; see
-//!   [`crate::steering`]), which cambers it as it steers. Column torque = the
-//!   two kingpin moments (tire Mz, Fx, Fy and Fz about the axis), each
-//!   through its own gear ratio d(kingpin angle)/d(steering-wheel angle).
+//!   [`crate::steering`]), which cambers it as it steers and swings its
+//!   contact point round the axis and up or down: the tire is squeezed and
+//!   the car rises (APE-72). The patch's material slides over the road as
+//!   the wheel turns, which the tire feels as slip velocity, and the tire
+//!   force acts where the patch now is. Column torque = the two kingpin
+//!   moments (tire Mz, Fx, Fy and Fz about the axis), each through its own
+//!   gear ratio d(kingpin angle)/d(steering-wheel angle).
 //! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
-//!   compliant driveline with losses, open or limited-slip differential (see
-//!   [`crate::drivetrain`]). Brakes with fixed front bias. Aero drag
+//!   compliant driveline with losses, open or limited-slip differential,
+//!   driving the rear, the front or all four wheels (through a centre
+//!   differential; see [`crate::drivetrain`]). A driven front wheel's
+//!   half-shaft torque acts about its steering axis as well as its tire's
+//!   drive force, so the column feels drive about the wheel-centre offset
+//!   (the shaft's torque is reacted in the differential, not the upright,
+//!   unlike the outboard brakes'). Aero drag
 //!   through the CG or at a set height (pitching the car), downforce per
-//!   axle along the body's -z (no ride-height or pitch sensitivity yet).
+//!   axle along the body's -z; with an aero map all three follow the ride
+//!   height (measured at the map's reference points each step), yaw and
+//!   roll, and the balance moves with them (see [`crate::aero`]).
+//! - **Brakes:** pedal, balance bar and line pressures to each caliper's
+//!   clamp, times the pads' friction at the disc's temperature, times the
+//!   effective radius: a Coulomb clamp on the wheel. Each corner's disc and
+//!   pads heat with the friction power and cool into the air, by radiation
+//!   and into the hub (see [`crate::brakes`]). `Car::new` starts them warm
+//!   (in the pads' window), the drive tool at ambient
+//!   (`set_brake_temperatures`). A car file in the compact form has
+//!   constant friction and no temperatures.
 //! - **Ground:** any [`Surface`] (flat by default, or a track): height,
 //!   normal, grip and rolling resistance under each wheel. Tire forces act in
 //!   the ground plane. The tire envelops the road along its heading
@@ -43,27 +64,57 @@
 //! The body is rigid and carries the whole car's mass and inertia; each
 //! unsprung mass adds its motion relative to the body along the travel
 //! (Lagrange, generalised force = F . J for a force F at the contact patch
-//! moving J per metre of bump). The body feels the tire force at the
-//! contact patch less that relative inertia. The body's acceleration seen
-//! by the unsprung masses lags one step, and their rotational coupling is
-//! ignored (both small: 14-16 kg against 500 kg).
+//! moving J per metre of bump; at a steered front, J is the motion of the
+//! upright's material point at the swung patch: the upright's own travel
+//! twist, plus its turn about the steering axis as the bump steer changes
+//! with the rack held, so J.z is no longer exactly 1). The body feels the
+//! tire force at the contact patch less that relative inertia. The body's
+//! acceleration seen by the unsprung masses lags one step, and their
+//! rotational coupling is ignored (both small: 14-16 kg against 500 kg).
+//!
+//! # Fuel and mass properties (APE-189)
+//!
+//! The body frame's origin, [`Car::position`], is the reference point: the
+//! CG of the car as its `[mass]` weighs it (with an empty tank), fixed in
+//! the chassis. Every geometric point (contact patches, aero, collision
+//! shapes, the drawn car) hangs off it. A car runs as weighed until it is
+//! given fuel ([`Car::set_fuel`]); from then on the fuel aboard is a point
+//! mass at the tank (`[fuel]`, [`crate::params::FuelParams`]): the mass,
+//! the CG's offset from the reference point and the moments about the CG
+//! ([`MassProperties`]) follow it, recomputed from the fuel left after
+//! every step (a dozen flops, and a pure function of the state, so a
+//! replay and [`Car::state_digest`] stay exact). The body's equations are
+//! written about the real CG: the forces' moments about the reference
+//! point less the CG lever's (`r_cg x F`, gravity left out), the CG's
+//! velocity the reference point's plus `omega x r_cg`. With an empty tank
+//! (or none) the lever is exactly zero and that path is skipped: a car
+//! without fuel runs bit-identically to one without a tank. The springs'
+//! preloads are set for the `[mass]` car, so fuel sits the car lower.
+//!
+//! Fuel burns in proportion to the combustion's (indicated) work, the
+//! Willans line ([`crate::params::CarParams::indicated_sfc`]); the burned
+//! fuel leaves the car with its velocity (no thrust). With the tank dry the
+//! engine starves and dies ([`Drivetrain::set_fuel_supply`]).
 //!
 //! # Deliberate simplifications
 //!
-//! - Side view: the upright rotates about a fixed instant centre (no
-//!   side-view hardpoints); bump steer is a constant rate (no tie-rod
-//!   hardpoint).
+//! - Without 3D hardpoints the side view rotates about a fixed instant
+//!   centre and bump steer is a constant rate.
 //! - The spring is linear both ways down to the droop limit (set before it
-//!   would come loose); bump rubbers have no hysteresis.
-//! - The contact patch does not move as the wheel steers (the car does not
-//!   rise either; the jacking moment is there).
+//!   would come loose).
+//! - The contact point is the upright's material point at the design patch
+//!   carried by the suspension (plus, at the front, the steered wheel's
+//!   swing about its axis), not the pitched wheel's lowest point: they part
+//!   fore-aft by R sin(pitch), ~1.5 mm at 20 mm of travel.
 //!
 //! Frames follow docs/CONVENTIONS.md: ISO, x forward, y left, z up.
 
 use crate::GRAVITY;
-use crate::drivetrain::{Drivetrain, DrivetrainOutput};
+use crate::aero::{AeroAttitude, AeroCoefficients};
+use crate::brakes::{BrakeOutput, BrakeTemperatures};
+use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
-use crate::params::CarDefinition;
+use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{KingpinAxis, KingpinGeometry};
 use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
@@ -110,7 +161,8 @@ pub struct CornerOutput {
     pub stop_force: f64,
     /// ISO inclination relative to the ground [rad] (includes body roll).
     pub camber: f64,
-    /// Moment about the steering axis [N m], front corners only.
+    /// Moment about the steering axis [N m], front corners only: the tire's
+    /// forces and, on a driven front, the half-shaft's torque.
     pub kingpin_moment: f64,
     /// Steering gear seen from this wheel: d(rotation about its steering
     /// axis)/d(steering-wheel angle). Fronts only.
@@ -118,6 +170,8 @@ pub struct CornerOutput {
     /// Contact point on the ground under the patch centre, world frame [m]
     /// (where the tire force acts; for track limits).
     pub contact: Vec3,
+    /// The brake: its torque, heat and temperatures.
+    pub brake: BrakeOutput,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -129,6 +183,25 @@ pub struct CarOutput {
     /// Acceleration felt by the driver (specific force), body frame [m/s^2].
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
+    pub aero: AeroOutput,
+    /// Fuel in the tank after the step [kg]; 0 for a car not given any
+    /// ([`Car::set_fuel`]).
+    pub fuel: f64,
+    /// Fuel the engine burned over the step [kg/s].
+    pub fuel_flow: f64,
+}
+
+/// The air on the car over the step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AeroOutput {
+    /// What the aero map was looked up with (all 0 for a car without a
+    /// map: nothing is measured).
+    pub attitude: AeroAttitude,
+    /// Downforce areas and drag area in use [m^2].
+    pub coefficients: AeroCoefficients,
+    /// Downforce on the front and rear axle [N] and the drag [N].
+    pub downforce: [f64; 2],
+    pub drag: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +233,8 @@ struct Corner {
     /// Suspension travel [m] (positive = bump) and its rate [m/s].
     travel: f64,
     travel_rate: f64,
+    /// The bump rubber's hysteresis force [N] (0 without hysteresis).
+    rubber: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -168,13 +243,22 @@ pub struct Car {
     corners: [Corner; 4],
     wheels: [Wheel; 4],
     drivetrain: Drivetrain,
-    /// Principal moments of inertia (roll, pitch, yaw) [kg m^2].
-    inertia: Vec3,
-    /// CG position, world [m].
+    /// Mass, CG offset and inertia with the fuel aboard.
+    mass: MassProperties,
+    /// Fuel aboard [kg]; None: the car as `[mass]` weighs it, burning
+    /// nothing.
+    fuel: Option<f64>,
+    /// Fuel per joule of indicated work [kg/J] (0 without a tank).
+    isfc: f64,
+    /// Each corner's brake temperatures; None for a compact `[brakes]`
+    /// (constant friction).
+    brakes: Option<[BrakeTemperatures; 4]>,
+    /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
+    /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
     /// Body-to-world rotation.
     pub orientation: Quat,
-    /// CG velocity, world [m/s].
+    /// Velocity of the reference point, world [m/s].
     pub velocity: Vec3,
     /// Angular velocity, body frame [rad/s].
     pub angular_velocity: Vec3,
@@ -256,6 +340,7 @@ impl Car {
                 axis: kingpin.map(|g| KingpinAxis::new(&g, left, camber, radius)),
                 travel: 0.0,
                 travel_rate: 0.0,
+                rubber: 0.0,
             }
         };
         let corners = [corner(true, true), corner(true, false), corner(false, true), corner(false, false)];
@@ -266,14 +351,16 @@ impl Car {
             let tire = if i < 2 { &def.front_tire } else { &def.rear_tire };
             TireEnvelope::for_tire(tire, corners[i].static_load)
         });
-        let inertia = Vec3::new(m.inertia[0], m.inertia[1], m.inertia[2]);
         let drivetrain = Drivetrain::new(p.drivetrain());
 
         Self {
             corners,
             wheels,
             drivetrain,
-            inertia,
+            mass: p.mass_properties(0.0),
+            fuel: None,
+            isfc: p.indicated_sfc().unwrap_or(0.0),
+            brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -325,11 +412,49 @@ impl Car {
         }
     }
 
+    /// Every brake warm, in its pads' window: how `Car::new` starts.
+    fn warm_brake_states(def: &CarDefinition) -> [BrakeTemperatures; 4] {
+        let b = &def.params.brakes;
+        std::array::from_fn(|i| if i < RL { &b.front } else { &b.rear }.as_ref().map_or(BrakeTemperatures::uniform(0.0), |a| a.warm()))
+    }
+
+    /// Every disc and pad at `temperature` [K]: brakes that have stood in
+    /// the paddock. No effect on a car with constant-friction brakes.
+    pub fn set_brake_temperatures(&mut self, temperature: f64) {
+        if let Some(b) = &mut self.brakes {
+            *b = [BrakeTemperatures::uniform(temperature); 4];
+        }
+    }
+
+    /// Brakes warm, in the middle of their pads' window (as after an
+    /// out-lap): how `Car::new` starts.
+    pub fn warm_brakes(&mut self) {
+        if self.brakes.is_some() {
+            self.brakes = Some(Self::warm_brake_states(&self.def));
+        }
+    }
+
+    /// Every brake's temperatures [FL, FR, RL, RR]; None for
+    /// constant-friction brakes (a compact `[brakes]`).
+    pub fn brake_temperatures(&self) -> Option<[BrakeTemperatures; 4]> {
+        self.brakes
+    }
+
+    /// Restore temperatures taken with [`Self::brake_temperatures`] (e.g.
+    /// across a reset to the grid). None, or a car without brake
+    /// temperatures, changes nothing.
+    pub fn set_brake_states(&mut self, states: Option<[BrakeTemperatures; 4]>) {
+        if let (Some(b), Some(s)) = (&mut self.brakes, states) {
+            *b = s;
+        }
+    }
+
     /// A 64-bit digest of the car's whole simulated state: body pose and
     /// velocities, every corner, wheel and tire (slip, temperatures), the
-    /// drivetrain, and the step-to-step memory (previous steer and
-    /// acceleration). The definition and the surface are left out (they do
-    /// not evolve). Equal digests mean bit-identical states with
+    /// drivetrain, the fuel aboard, the brakes' temperatures, and the
+    /// step-to-step memory (previous steer and acceleration). The
+    /// definition and the surface are left out (they do not evolve). Equal
+    /// digests mean bit-identical states with
     /// overwhelming probability (`apex_core::digest`): what a replay checks
     /// at its end.
     pub fn state_digest(&self) -> u64 {
@@ -337,6 +462,7 @@ impl Car {
             &self.corners,
             &self.wheels,
             &self.drivetrain,
+            (self.fuel, self.mass, self.brakes),
             self.position,
             self.orientation,
             self.velocity,
@@ -346,6 +472,34 @@ impl Car {
             self.enveloping,
             self.damage,
         ))
+    }
+
+    /// Put `fuel` kg in the tank (up to its capacity) and burn it from now
+    /// on; None: no fuel modelled, the car as `[mass]` weighs it, never
+    /// running dry (how [`Self::new`] starts). An error for a car file
+    /// without a `[fuel]` tank, or a negative load.
+    pub fn set_fuel(&mut self, fuel: Option<f64>) -> Result<(), String> {
+        let p = &self.def.params;
+        self.fuel = match (fuel, &p.fuel) {
+            (None, _) => None,
+            (Some(_), None) => return Err("the car file has no [fuel] tank".into()),
+            (Some(kg), Some(tank)) if kg >= 0.0 => Some(kg.min(tank.capacity())),
+            (Some(kg), _) => return Err(format!("fuel load {kg} kg: expected 0 or more")),
+        };
+        self.mass = p.mass_properties(self.fuel.unwrap_or(0.0));
+        self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
+        Ok(())
+    }
+
+    /// Fuel aboard [kg]; None when the car is not given any (see
+    /// [`Self::set_fuel`]).
+    pub fn fuel(&self) -> Option<f64> {
+        self.fuel
+    }
+
+    /// Mass, CG and inertia now (with the fuel aboard).
+    pub fn mass_properties(&self) -> &MassProperties {
+        &self.mass
     }
 
     /// The share of its drag it meets over its next step only (another
@@ -420,7 +574,7 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model.
+    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -434,6 +588,7 @@ impl Car {
         let auto_start = self.drivetrain.auto_start();
         self.drivetrain = fresh.drivetrain;
         self.drivetrain.set_auto_start(auto_start);
+        self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
         self.velocity = Vec3::ZERO;
@@ -475,6 +630,12 @@ impl Car {
         &self.drivetrain
     }
 
+    /// Whether each wheel [FL, FR, RL, RR] is driven (the car file's
+    /// `driveline.layout`).
+    pub fn driven_wheels(&self) -> [bool; 4] {
+        self.def.params.driven_wheels()
+    }
+
     /// Sequential shift requests (ignored while a shift is in progress or
     /// in H-pattern mode).
     pub fn shift_up(&mut self) {
@@ -512,7 +673,15 @@ impl Car {
         for (wheel, corner) in self.wheels.iter_mut().zip(&self.corners) {
             wheel.set_rolling(speed, corner.static_load);
         }
-        let carrier = 0.5 * (self.wheels[RL].omega() + self.wheels[RR].omega());
+        // The carrier: the driven axle's mean wheel speed (all-wheel drive:
+        // the centre differential's split of the two).
+        let axle = |l: usize, r: usize| 0.5 * (self.wheels[l].omega() + self.wheels[r].omega());
+        let p = &self.def.params;
+        let carrier = match (p.layout(), &p.centre_diff) {
+            (DriveLayout::Front, _) => axle(FL, FR),
+            (DriveLayout::All, Some(c)) => c.front_share * c.front_ratio * axle(FL, FR) + (1.0 - c.front_share) * axle(RL, RR),
+            _ => axle(RL, RR),
+        };
         self.drivetrain.match_speed(carrier);
     }
 
@@ -557,36 +726,70 @@ impl Car {
         })
     }
 
-    /// Add a force and a moment about the CG (world frame [N, N m]) from
-    /// outside the car for the next [`Self::step`] only: contact with
-    /// another car or a barrier (`crate::contact`).
+    /// Add a force and a moment about the reference point [`Self::position`]
+    /// (world frame [N, N m]) from outside the car for the next
+    /// [`Self::step`] only: contact with another car or a barrier
+    /// (`crate::contact`).
     pub fn apply_external(&mut self, force: Vec3, moment: Vec3) {
         self.external.0 += force;
         self.external.1 += moment;
     }
 
+    /// What the aero map sees now, from this step's contact patches (world
+    /// points on the ground) and ground normals: the ride height at each
+    /// reference point along the mean normal, over the line through the
+    /// front and rear axles' patch midpoints; yaw of the air; roll relative
+    /// to the ground. See [`crate::aero`].
+    fn aero_attitude(&self, contact: &[Vec3; 4], normal: &[Vec3; 4]) -> AeroAttitude {
+        let p = &self.def.params;
+        let Some(map) = &p.aero.map else { return AeroAttitude::default() };
+        let rot = self.orientation.to_mat3();
+        let wb = p.geometry.wheelbase;
+        let front_axle = wb * (1.0 - p.mass.weight_front); // ahead of the CG
+        let n = (normal[FL] + normal[FR] + normal[RL] + normal[RR]).try_normalize().unwrap_or(Vec3::Z);
+        let (mid_front, mid_rear) = ((contact[FL] + contact[FR]) * 0.5, (contact[RL] + contact[RR]) * 0.5);
+        let xs = map.reference_x(wb);
+        let ride_height = std::array::from_fn(|k| {
+            let floor = Vec3::new(front_axle - xs[k], 0.0, map.ride_height[k] - p.mass.cg_height);
+            let point = self.position + rot.mul_vec(floor);
+            let ground = mid_front + (mid_rear - mid_front) * (xs[k] / wb);
+            (point - ground).dot(n)
+        });
+        // Yaw: none at a standstill (where it has no direction and no air).
+        let v = self.body_velocity();
+        AeroAttitude {
+            ride_height,
+            yaw: if v.x.abs() + v.y.abs() < 0.5 { 0.0 } else { v.y.abs().atan2(v.x) },
+            roll: rot.column(1).dot(n).clamp(-1.0, 1.0).asin().abs(),
+        }
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
         let p = &self.def.params;
-        let mass = p.mass.mass;
+        let mass = self.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);
         let rot = self.orientation.to_mat3();
         let omega_world = rot.mul_vec(self.angular_velocity);
         let body_up = rot.column(2);
         let front_steer = self.front_steer(controls.steering_wheel_angle);
         let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
-        let brake_total = controls.brake.clamp(0.0, 1.0) * p.brakes.max_torque;
+        let pedal = controls.brake.clamp(0.0, 1.0);
+        let axle_brakes = [p.brakes.axle(true), p.brakes.axle(false)];
 
         let mut out = CarOutput::default();
         let mut force = gravity * mass;
-        let mut torque = Vec3::ZERO; // about the CG, world frame
+        let mut torque = Vec3::ZERO; // about the reference point, world frame
         let mut brakes = [0.0; 4];
+        let mut corner_speed = [0.0; 4]; // over the ground, for the brakes' cooling
         let mut steer = [0.0; 4];
         let mut tire_force = [Vec3::ZERO; 4];
         let mut contact = [Vec3::ZERO; 4];
+        let mut normal = [Vec3::ZERO; 4]; // ground normal under each patch, world
         let mut travel_dir = [Vec3::ZERO; 4]; // contact-patch motion per metre of bump, world
         let mut column_gear = [0.0; 2]; // d(kingpin angle)/d(steering-wheel angle), fronts
         let mut pitch_rate = [0.0; 4]; // upright pitch per metre of travel
+        let mut spin_on_axis = [0.0; 2]; // steering axis . spin axis, fronts
 
         for i in 0..4 {
             let c = self.corners[i];
@@ -594,15 +797,48 @@ impl Car {
             pitch_rate[i] = pose.pitch_rate;
             let front = i < 2;
 
-            // Where the wheel is: the contact patch moves with the travel.
-            let r = rot.mul_vec(c.anchor + pose.contact);
-            let point = self.position + r;
-            travel_dir[i] = rot.mul_vec(pose.contact_rate);
-            let vel = self.velocity + omega_world.cross(r) + travel_dir[i] * c.travel_rate;
             // Wheel orientation: steer (driver + bump steer) and camber
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
             steer[i] = driver_steer[i] + pose.steer + self.damage.toe[i];
+            let heading_rate = self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt);
+
+            // The steering axis where the suspension has carried it; turning
+            // about it cambers the wheel and swings its contact point.
+            let travel_camber = c.camber + pose.camber;
+            let kingpin = c.kingpin.map(|g| {
+                let axis = KingpinAxis::new(&g.moved(c.left, c.camber, c.radius, &pose), c.left, travel_camber, c.radius);
+                let (delta, rate) = axis.solve(steer[i]);
+                column_gear[i] = rate * front_steer[i].1;
+                let wheel = axis.steer(delta);
+                spin_on_axis[i] = axis.drive_lever(&wheel);
+                (axis, wheel, rate)
+            });
+            self.corners[i].axis = kingpin.map(|(axis, ..)| axis);
+
+            // Where the wheel is: the contact patch moves with the travel
+            // and, at the front, swings with the steer (and goes up or down:
+            // the tire squeezes and the car rises; `crate::steering`).
+            // Motion relative to the body, body frame: per metre of bump the
+            // upright's material point at the patch moves `j`, plus its turn
+            // about the steering axis as the bump steer changes at a fixed
+            // rack (exact virtual work for the tire force at the patch); the
+            // rack itself turns it about the axis at the rest of the
+            // heading's rate.
+            let (shift, j, swing) = kingpin.map_or((Vec3::ZERO, pose.contact_rate, Vec3::ZERO), |(axis, wheel, rate)| {
+                let turn = pose.turn_rate();
+                let patch = axis.patch_velocity(&wheel);
+                // d(delta)/d(travel) at a fixed rack: the heading must follow
+                // the bump steer, less what the upright's own turn gives it.
+                let bump_turn = rate * (pose.steer_rate - wheel.heading_rate(turn));
+                let j = pose.contact_rate + turn.cross(wheel.contact) + patch * bump_turn;
+                let rack_turn = rate * (heading_rate - pose.steer_rate * c.travel_rate);
+                (wheel.contact, j, patch * rack_turn)
+            });
+            let r = rot.mul_vec(c.anchor + pose.contact + shift);
+            let point = self.position + r;
+            travel_dir[i] = rot.mul_vec(j);
+            let vel = self.velocity + omega_world.cross(r) + travel_dir[i] * c.travel_rate + rot.mul_vec(swing);
 
             // Ask from a little above: the patch dips below the ground as
             // the tire deflects. The tire envelops the road over its patch
@@ -620,17 +856,7 @@ impl Car {
             let deflection = c.static_load / c.tire_rate - n.dot(point - g.point);
             let fz = (c.tire_rate * deflection).max(0.0); // 0: wheel off the ground
 
-            // The steering axis where the suspension has carried it; turning
-            // about it cambers the wheel.
-            let travel_camber = c.camber + pose.camber;
-            let kingpin = c.kingpin.map(|g| {
-                let axis = KingpinAxis::new(&g.moved(c.left, c.camber, c.radius, &pose), c.left, travel_camber, c.radius);
-                let (delta, rate) = axis.solve(steer[i]);
-                column_gear[i] = rate * front_steer[i].1;
-                (axis, axis.steer(delta))
-            });
-            self.corners[i].axis = kingpin.map(|(axis, _)| axis);
-            let body_camber = kingpin.map_or(travel_camber, |(_, w)| w.camber);
+            let body_camber = kingpin.map_or(travel_camber, |(_, w, _)| w.camber);
             let (ss, cs) = steer[i].sin_cos();
             let (sc, cc) = body_camber.sin_cos();
             let axis = rot.mul_vec(Vec3::new(-ss * cc, cs * cc, -sc));
@@ -638,22 +864,26 @@ impl Car {
             let hy = n.cross(hx);
             let camber = (-axis.dot(n)).clamp(-1.0, 1.0).asin();
 
-            let brake_share = if front { p.brakes.front_bias } else { 1.0 - p.brakes.front_bias } / 2.0;
+            // The brake's clamp at the disc's temperature as the step begins.
+            let disc = self.brakes.map_or(0.0, |b| b[i].disc);
+            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc);
             let input = WheelInput {
                 fz,
                 vx: vel.dot(hx),
                 vy: vel.dot(hy),
                 camber,
-                drive_torque: 0.0, // rear: applied below, after the drivetrain solve
-                brake_torque: brake_total * brake_share,
-                yaw_rate: omega_world.dot(n) + self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt),
+                drive_torque: 0.0, // driven: applied below, after the drivetrain solve
+                brake_torque,
+                yaw_rate: omega_world.dot(n) + heading_rate,
                 surface: g.properties,
             };
             brakes[i] = input.brake_torque;
+            corner_speed[i] = input.vx.hypot(input.vy);
             let w = self.wheels[i].update_contact(&input, dt);
 
             tire_force[i] = hx * w.forces.fx + hy * w.forces.fy + n * fz;
             contact[i] = point - n * n.dot(point - g.point);
+            normal[i] = n;
             torque += n * w.forces.mz;
 
             out.corners[i] = CornerOutput {
@@ -664,37 +894,70 @@ impl Car {
                 suspension_force: 0.0, // below
                 stop_force: 0.0,
                 camber,
-                kingpin_moment: kingpin.map_or(0.0, |(axis, s)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
+                kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment(&s, w.forces.fx, w.forces.fy, fz, w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
                 contact: contact[i],
+                brake: BrakeOutput { capacity: brake_torque, friction, ..BrakeOutput::default() },
             };
         }
         self.prev_steer = Some(steer);
 
-        // Spin: fronts are free; rears are coupled through the drivetrain.
-        for i in [FL, FR] {
-            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
+        // Spin: undriven wheels are free; driven ones are coupled through the
+        // drivetrain.
+        let driven = p.driven_wheels();
+        for i in (0..4).filter(|&i| !driven[i]) {
+            out.corners[i].brake.power = self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
         }
-        let loads = [RL, RR].map(|i| self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz));
+        let loads = std::array::from_fn(|i| {
+            if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
+        });
         out.drivetrain = self.drivetrain.step(
             controls.throttle,
             controls.clutch,
-            [self.wheels[RL].omega(), self.wheels[RR].omega()],
+            self.wheels.each_ref().map(Wheel::omega),
             loads,
-            self.wheels[RL].inertia(),
+            self.wheels.each_ref().map(Wheel::inertia),
             dt,
         );
-        for (i, torque) in [RL, RR].into_iter().zip(out.drivetrain.wheel_torques) {
-            self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
+        for i in (0..4).filter(|&i| driven[i]) {
+            let torque = out.drivetrain.wheel_torques[i];
+            out.corners[i].brake.power = self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, torque, brakes[i], dt);
+            // A driven front: the half-shaft's torque on the hub, about the
+            // steering axis (its reaction is in the differential).
+            if i < RL {
+                out.corners[i].kingpin_moment += torque * spin_on_axis[i];
+            }
         }
-        self.drivetrain.integrate_twist([self.wheels[RL].omega(), self.wheels[RR].omega()], dt);
+        self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
+        // Brakes: heated by their friction power, cooled by the air.
+        if let Some(states) = &mut self.brakes {
+            for (i, state) in states.iter_mut().enumerate() {
+                let axle = if i < RL { &p.brakes.front } else { &p.brakes.rear };
+                if let Some(a) = axle {
+                    let b = &mut out.corners[i].brake;
+                    b.hub_heat = a.step(state, b.power, corner_speed[i], self.wheels[i].ambient(), dt);
+                    b.temperatures = Some(*state);
+                }
+            }
+        }
+        // Fuel: burned in proportion to the indicated work; dry, the engine
+        // starves from the next step.
+        if let Some(fuel) = &mut self.fuel {
+            out.fuel_flow = self.isfc * out.drivetrain.indicated_power;
+            *fuel = (*fuel - out.fuel_flow * dt).max(0.0);
+            out.fuel = *fuel;
+            if *fuel == 0.0 {
+                self.drivetrain.set_fuel_supply(false);
+            }
+        }
         // Rack: each kingpin moment through its own gear (virtual work).
         out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
 
         // Suspension forces first: the anti-roll bars need both sides.
         let stops: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
-            c.bump_stop.map_or(0.0, |b| b.force(c.travel)) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
+            // The rubber's hysteresis force is exactly 0 without hysteresis.
+            c.bump_stop.map_or(0.0, |b| b.force(c.travel) + c.rubber) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
         });
         let suspension: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
@@ -705,7 +968,8 @@ impl Car {
 
         // Unsprung masses along their travel. Generalised force: the tire
         // force through the contact patch's motion, the half-shaft torque
-        // through the upright's pitch (rear drive; the brakes are outboard,
+        // through the upright's pitch (driven wheels: anti-squat at the
+        // rear, anti-lift on power at the front; the brakes are outboard,
         // so their torque stays inside the corner), and gravity less the
         // body's acceleration on the unsprung mass. The body gets the tire
         // force at the contact patch less the unsprung masses' relative
@@ -713,13 +977,17 @@ impl Car {
         for i in 0..4 {
             let c = &mut self.corners[i];
             let j = travel_dir[i];
-            let shaft = if i >= RL { out.drivetrain.wheel_torques[i - RL] } else { 0.0 };
+            let shaft = out.drivetrain.wheel_torques[i];
             let generalised = tire_force[i].dot(j)
                 + shaft * pitch_rate[i]
                 + c.unsprung_mass * (gravity - self.prev_accel).dot(j);
             let accel = (generalised - suspension[i]) / (c.unsprung_mass * j.length_squared());
             c.travel_rate += accel * dt;
-            c.travel += c.travel_rate * dt;
+            let moved = c.travel_rate * dt;
+            c.travel += moved;
+            if let Some(b) = c.bump_stop.filter(|b| b.hysteresis > 0.0) {
+                c.rubber = b.hysteresis_force(c.rubber, c.travel, moved);
+            }
 
             let f = tire_force[i] - j * (c.unsprung_mass * accel);
             force += f;
@@ -729,20 +997,27 @@ impl Car {
         }
 
         // Aero (no wind). Drag against the motion, through the CG or at
-        // `drag_height`; downforce along the body's -z above each axle.
+        // `drag_height`; downforce along the body's -z above each axle. The
+        // map (if any) sets the coefficients from this step's attitude.
         let speed = self.velocity.length();
         let share = std::mem::replace(&mut self.drag_share, 1.0);
-        let drag = self.velocity * (-0.5 * AIR_DENSITY * p.aero.drag_area * share * speed);
+        let attitude = if p.aero.map.is_some() { self.aero_attitude(&contact, &normal) } else { AeroAttitude::default() };
+        let coefficients = p.aero.coefficients(&attitude);
+        out.aero.attitude = attitude;
+        out.aero.coefficients = coefficients;
+        let drag = self.velocity * (-0.5 * AIR_DENSITY * coefficients.drag * share * speed);
+        out.aero.drag = drag.length();
         force += drag;
         if let Some(h) = p.aero.drag_height {
             torque += rot.mul_vec(Vec3::new(0.0, 0.0, h - p.mass.cg_height)).cross(drag);
         }
-        if p.aero.downforce_area() > 0.0 {
+        if coefficients.total() > 0.0 {
             let q = 0.5 * AIR_DENSITY * speed * speed;
             let wb = p.geometry.wheelbase;
             let wf = p.mass.weight_front;
-            for (area, x) in [(p.aero.downforce_front, wb * (1.0 - wf)), (p.aero.downforce_rear, -wb * wf)] {
+            for (k, (area, x)) in [(coefficients.front, wb * (1.0 - wf)), (coefficients.rear, -wb * wf)].into_iter().enumerate() {
                 let f = body_up * (-q * area);
+                out.aero.downforce[k] = q * area;
                 force += f;
                 torque += rot.mul_vec(Vec3::new(x, 0.0, 0.0)).cross(f);
             }
@@ -753,7 +1028,17 @@ impl Car {
         force += outside;
         torque += moment;
 
-        // Integrate: linear in world, angular in body (Euler's equations).
+        // Integrate: linear in world, angular in body (Euler's equations),
+        // about the CG. With fuel aboard the CG is `lever` from the
+        // reference point: the moments move to it (gravity, which acts
+        // there, was never in them), and the reference point follows the
+        // CG's motion. No fuel: the lever is zero and skipped (exact).
+        let lever = (self.mass.cg != Vec3::ZERO).then(|| rot.mul_vec(self.mass.cg));
+        if let Some(l) = lever {
+            torque -= l.cross(force - gravity * mass);
+            self.velocity += omega_world.cross(l); // the CG's
+            self.position += l;
+        }
         self.prev_accel = force / mass;
         out.acceleration = rot.transpose().mul_vec(self.prev_accel - gravity);
         self.velocity += self.prev_accel * dt;
@@ -761,11 +1046,22 @@ impl Car {
 
         let tau = rot.transpose().mul_vec(torque);
         let w = self.angular_velocity;
-        let i = self.inertia;
+        let i = self.mass.inertia;
         let iw = Vec3::new(i.x * w.x, i.y * w.y, i.z * w.z);
         let net = tau - w.cross(iw);
         self.angular_velocity += Vec3::new(net.x / i.x, net.y / i.y, net.z / i.z) * dt;
         self.orientation = self.orientation.integrate(self.angular_velocity, dt);
+        if lever.is_some() {
+            // Back from the CG to the reference point, at the new attitude.
+            let l = self.orientation.rotate(self.mass.cg);
+            self.position -= l;
+            self.velocity -= self.orientation.rotate(self.angular_velocity).cross(l);
+        }
+        // The mass properties for the fuel left (the burned fuel leaves
+        // with the car's velocity).
+        if let Some(fuel) = self.fuel {
+            self.mass = p.mass_properties(fuel);
+        }
 
         out
     }
@@ -857,13 +1153,46 @@ mod tests {
         assert!((car.position.z - 0.30).abs() < 1e-3, "ride height {}", car.position.z);
     }
 
+    fn av21() -> Car {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"))
+    }
+
+    /// Both car files solve their suspension in 3D (APE-73): the FF1600
+    /// builds its hardpoints from its linkage and tie rods (ride height its
+    /// linear values to 1e-9), the AV-21 gives them as points (within the
+    /// loader's tolerance of its linear values). Given points must also put
+    /// the steering axis where `[steering]` says.
+    #[test]
+    fn car_files_solve_their_suspension_in_3d() {
+        for (car, tol) in [(new_car(), 1e-9), (av21(), 2e-3)] {
+            let p = &car.definition().params;
+            for i in 0..4 {
+                let k = car.corner_kinematics(i);
+                assert!(k.is_spatial(), "corner {i}");
+                let (front, left) = (i < RL, i % 2 == 0);
+                let axle = if front { &p.front } else { &p.rear };
+                let lin = axle.geometry(if front { p.geometry.track_front } else { p.geometry.track_rear }).corner(front, left);
+                let (a, b) = (lin.pose(0.0), k.pose(0.0));
+                assert!((a.contact_rate - b.contact_rate).length() < tol, "corner {i}: {:?} vs {:?}", a.contact_rate, b.contact_rate);
+                assert!((a.camber_rate - b.camber_rate).abs() < tol && (a.pitch_rate - b.pitch_rate).abs() < tol);
+                assert!((a.steer_rate - b.steer_rate).abs() < tol, "corner {i}: bump steer {} vs {}", a.steer_rate, b.steer_rate);
+            }
+        }
+        let mut def = av21().definition().clone();
+        assert!(def.params.front.hardpoints.is_some() && def.check_steering_axis().is_ok());
+        def.params.steering.caster_deg += 1.0;
+        let e = def.check_steering_axis().unwrap_err();
+        assert!(e.contains("caster_deg = 7.99") && e.contains("[steering] must match"), "{e}");
+    }
+
     /// The AV-21 (APE-171): static corner loads from its weight split, and
     /// at 75 m/s each axle carries its own downforce plus the drag's
     /// pitching moment (drag above the CG lifts the nose, loading the rear).
+    /// The downforce is the aero map's at the ride height the car measured.
     #[test]
     fn av21_downforce_loads_each_axle() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        let mut car = av21();
         let p = car.definition().params.clone();
         let w = weight(&car);
         let mut out = CarOutput::default();
@@ -879,39 +1208,122 @@ mod tests {
         // Coast at 75 m/s, clutch down, and average the last 100 ms.
         car.set_speed(75.0);
         let coast = Controls { clutch: Some(1.0), ..Default::default() };
-        let (mut sum, mut speed, mut n) = ([0.0; 2], 0.0, 0.0);
+        let (mut sum, mut speed, mut area, mut n) = ([0.0; 2], 0.0, [0.0; 3], 0.0);
         for i in 0..600 {
             let o = car.step(&coast, 1e-3);
             if i >= 500 {
                 sum[0] += o.corners[FL].fz + o.corners[FR].fz;
                 sum[1] += o.corners[RL].fz + o.corners[RR].fz;
                 speed += car.body_velocity().x;
+                let c = o.aero.coefficients;
+                area = [area[0] + c.front, area[1] + c.rear, area[2] + c.drag];
                 n += 1.0;
             }
         }
         let (front, rear, v) = (sum[0] / n, sum[1] / n, speed / n);
+        let area = area.map(|c| c / n);
         let q = 0.5 * AIR_DENSITY * v * v;
-        let drag = q * p.aero.drag_area;
+        let drag = q * area[2];
         let pitch = drag * (p.aero.drag_height.unwrap() - p.mass.cg_height) / p.geometry.wheelbase;
-        let want_front = w * p.mass.weight_front + q * p.aero.downforce_front - pitch;
-        let want_rear = w * (1.0 - p.mass.weight_front) + q * p.aero.downforce_rear + pitch;
+        let want_front = w * p.mass.weight_front + q * area[0] - pitch;
+        let want_rear = w * (1.0 - p.mass.weight_front) + q * area[1] + pitch;
         println!(
-            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N",
+            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N; ClA {:.3} / {:.3}",
             front / 2.0,
             want_front / 2.0,
             rear / 2.0,
-            want_rear / 2.0
+            want_rear / 2.0,
+            area[0],
+            area[1]
         );
         assert!((front / want_front - 1.0).abs() < 0.02, "front {front} want {want_front}");
         assert!((rear / want_rear - 1.0).abs() < 0.02, "rear {rear} want {want_rear}");
+    }
+
+    /// APE-187: at rest the AV-21 measures its design ride heights and sees
+    /// the car file's coefficients; at 75 m/s the downforce squashes it, so
+    /// it rides lower with more downforce; full braking from there pitches
+    /// it nose down and moves the balance forward.
+    #[test]
+    fn av21_aero_follows_ride_height_and_pitch() {
+        let mut car = av21();
+        let p = car.definition().params.clone();
+        let map = p.aero.map.clone().expect("the AV-21 has an aero map");
+        let mut out = CarOutput::default();
+        for _ in 0..3000 {
+            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        let a = out.aero.attitude;
+        println!("at rest: ride height {:.2} / {:.2} mm", a.ride_height[0] * 1e3, a.ride_height[1] * 1e3);
+        for k in 0..2 {
+            assert!((a.ride_height[k] - map.ride_height[k]).abs() < 2e-4, "ride height {:?}", a.ride_height);
+        }
+        assert!(a.yaw < 1e-3 && a.roll < 1e-6, "{a:?}");
+        let rest = out.aero.coefficients;
+        assert!((rest.total() / p.aero.downforce_area() - 1.0).abs() < 0.01, "{rest:?}");
+
+        car.set_speed(75.0);
+        for _ in 0..600 {
+            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+        }
+        let (fast, c) = (out.aero.attitude, out.aero.coefficients);
+        println!(
+            "75 m/s: ride height {:.1} / {:.1} mm, ClA {:.3} ({:.1} % front)",
+            fast.ride_height[0] * 1e3,
+            fast.ride_height[1] * 1e3,
+            c.total(),
+            c.front_share() * 100.0
+        );
+        assert!(fast.ride_height[0] < a.ride_height[0] - 0.005 && fast.ride_height[1] < a.ride_height[1] - 0.005);
+        assert!(c.total() > 1.03 * rest.total(), "{c:?}");
+
+        let mut balance: f64 = 0.0;
+        for _ in 0..500 {
+            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            balance = balance.max(out.aero.coefficients.front_share());
+        }
+        let b = out.aero.attitude;
+        println!(
+            "braking: ride height {:.1} / {:.1} mm, balance up to {:.1} % front",
+            b.ride_height[0] * 1e3,
+            b.ride_height[1] * 1e3,
+            balance * 100.0
+        );
+        assert!(b.ride_height[0] < fast.ride_height[0] && b.ride_height[1] > fast.ride_height[1], "pitches nose down");
+        assert!(balance > c.front_share() + 0.01, "balance {balance}");
+    }
+
+    /// A map of ones is the degenerate map: the car moves bit for bit as
+    /// with the fixed coefficients.
+    #[test]
+    fn aero_map_of_ones_changes_nothing() {
+        let fixed = {
+            let mut def = av21().definition().clone();
+            def.params.aero.map = None;
+            def
+        };
+        let mut ones = fixed.clone();
+        let mut map = av21().definition().params.aero.map.clone().expect("map");
+        for t in [&mut map.front, &mut map.rear] {
+            t.iter_mut().flatten().for_each(|f| *f = 1.0);
+        }
+        (map.drag, map.yaw, map.roll) = (None, None, None);
+        ones.params.aero.map = Some(map);
+        let (mut a, mut b) = (Car::new(fixed), Car::new(ones));
+        let c = Controls { steering_wheel_angle: 0.6, throttle: 1.0, ..Default::default() };
+        for _ in 0..3000 {
+            a.step(&c, 1e-3);
+            b.step(&c, 1e-3);
+        }
+        assert!(a.velocity.length() > 5.0, "{:?}", a.velocity);
+        assert_eq!(a.state_digest(), b.state_digest());
     }
 
     /// The AV-21 brakes harder at speed than slow, on its downforce: full
     /// pedal from 250 km/h, the first 50 km/h lost against the last 50.
     #[test]
     fn av21_brakes_harder_at_speed() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"));
+        let mut car = av21();
         car.set_speed(250.0 / 3.6);
         let (mut t, mut distance, mut fast, mut slow) = (0.0, 0.0, None, None);
         while car.body_velocity().x > 0.05 && t < 10.0 {
@@ -939,19 +1351,161 @@ mod tests {
     #[test]
     fn parked_car_barely_moves_when_steered_to_lock() {
         // Steering at a stationary car twists the contact patches (bore
-        // torque); with no brakes the car may roll a few cm along its turning
-        // circle until rolling relaxes the twist, as a real one does. It must
-        // not drift away.
+        // torque) and drags them across the road as they swing about the
+        // steering axes (APE-72); with no brakes the car may roll some cm
+        // along its turning circle until rolling relaxes that wind-up, as a
+        // real one does (here 9 cm over 25 s: rolling resistance fades out
+        // at a standstill instead of holding it). It must not drift away.
         let mut car = new_car();
         let start = car.position;
-        for i in 0..5000 {
+        for i in 0..25_000 {
             let sw = 3.0 * (f64::from(i) / 500.0).min(1.0); // ~0.5 s to lock
             car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, 1e-3);
         }
         let moved = (car.position - start).length();
-        assert!(moved < 0.05, "moved {moved} m");
-        assert!(car.velocity.length() < 5e-3, "still moving at {:?}", car.velocity);
+        assert!(moved < 0.12, "moved {moved} m");
+        assert!(car.velocity.length() < 1e-3, "still moving at {:?}", car.velocity);
     }
+
+    /// Flat ground with next to no grip: only vertical forces act.
+    fn ice() -> Arc<dyn Surface> {
+        Arc::new(Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties { grip: 1e-6, rolling_resistance: 0.0 } })
+    }
+
+    /// The car's potential energy [J]: gravity on the whole mass and on
+    /// each unsprung mass along its travel (as the body carries it), the
+    /// springs from their preload, the anti-roll bars and the tires.
+    fn potential_energy(car: &Car, out: &CarOutput) -> f64 {
+        let mut e = car.mass.mass * GRAVITY * car.position.z;
+        for (i, c) in car.corners.iter().enumerate() {
+            let t = c.travel;
+            e += (c.preload + c.unsprung_mass * GRAVITY) * t + 0.5 * c.wheel_rate * t * t;
+            e += 0.5 * out.corners[i].fz * out.corners[i].fz / c.tire_rate;
+            if i % 2 == 0 {
+                let roll = t - car.corners[i + 1].travel;
+                e += 0.5 * c.anti_roll * roll * roll;
+            }
+        }
+        e
+    }
+
+    /// Steering a parked car on ice (APE-72): the wheels turning about
+    /// their leaning axes push their contact points down, so the car rises,
+    /// and the rack's work against the vertical-load moments is what that
+    /// stores (gravity, springs, tires). Before, the moment was there and
+    /// the lift was not: the work went nowhere. Back at centre it all
+    /// returns. Any car: the FF1600 in 3D, linear and front-driven; the
+    /// AV-21. The contact point the car reports swings as the kingpin
+    /// geometry puts it.
+    #[test]
+    fn steering_at_rest_lifts_the_car_by_the_work_it_takes() {
+        for (name, mut car) in [
+            ("FF1600", new_car()),
+            ("FF1600 linear", linear_car()),
+            ("FF1600 front drive", layout_car(DriveLayout::Front)),
+            ("AV-21", av21()),
+        ] {
+            car.set_surface(ice());
+            let s = &car.definition().params.steering;
+            let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+            let mut out = CarOutput::default();
+            for _ in 0..3000 {
+                out = car.step(&Controls::default(), 1e-3);
+            }
+            let (e0, z0, travel0) = (potential_energy(&car, &out), car.position.z, out.corners.map(|c| c.travel));
+            let patch0 = car.pose().inverse_transform_point(out.corners[FL].contact);
+            // Out to lock in 6 s and hold, back in 6 s and hold: the rack's
+            // work through each wheel's vertical-load moment.
+            let (mut work, mut prev, mut peak) = (0.0, 0.0, (0.0, 0.0, 0.0));
+            for k in 0..16_000 {
+                let sw = lock * (f64::from(k) / 6000.0).min(1.0) * (1.0 - (f64::from(k - 8000) / 6000.0).clamp(0.0, 1.0));
+                out = car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, 1e-3);
+                for i in [FL, FR] {
+                    let axis = car.kingpin(i).expect("front kingpin");
+                    let wheel = axis.steer(axis.solve(out.corners[i].steer_angle).0);
+                    work -= axis.moment(&wheel, 0.0, 0.0, out.corners[i].fz, 0.0) * out.corners[i].kingpin_gear * (sw - prev);
+                }
+                prev = sw;
+                if k == 7999 {
+                    peak = (potential_energy(&car, &out) - e0, work, car.position.z - z0);
+                    let axis = car.kingpin(FL).unwrap();
+                    let shift = axis.steer(axis.solve(out.corners[FL].steer_angle).0).contact;
+                    let patch = car.pose().inverse_transform_point(out.corners[FL].contact) - patch0;
+                    let pose = car.corners[FL].kinematics.pose(out.corners[FL].travel);
+                    let moved = patch - pose.contact - shift;
+                    assert!(moved.x.hypot(moved.y) < 2e-4, "{name}: patch moved {patch:?}, kingpin {shift:?}");
+                }
+            }
+            let (stored, done, rose) = peak;
+            println!("{name}: rack work {done:.3} J to lock, stored {stored:.3} J, CG rose {:.3} mm", rose * 1e3);
+            assert!(rose > 1e-4, "{name}: rose {} mm", rose * 1e3);
+            assert!(stored > 0.3 && (done / stored - 1.0).abs() < 0.02, "{name}: work {done} J, stored {stored} J");
+            let back = potential_energy(&car, &out) - e0;
+            assert!(back.abs() < 0.01 * stored && work.abs() < 0.01 * stored, "{name}: back at centre {back} J, net work {work} J");
+            for (i, (t, t0)) in out.corners.map(|c| c.travel).iter().zip(travel0).enumerate() {
+                assert!((t - t0).abs() < 1e-6, "{name}: corner {i} travel {t} vs {t0}");
+            }
+        }
+    }
+
+    /// Lock to lock and back three times at rest, brakes on: the car comes
+    /// back to within a few tenths of a millimetre of where it was. The
+    /// patches dragged over the road keep some carcass wind-up, held by
+    /// the brakes (and through the anti-dive it jacks the corners a
+    /// little), so each cycle leaves it slightly elsewhere, by less each
+    /// time (or by under 0.2 mm a cycle): hysteresis, not a ratchet that
+    /// walks the car away.
+    #[test]
+    fn steering_lock_to_lock_at_rest_returns_the_car() {
+        for (name, mut car) in [("FF1600", new_car()), ("AV-21", av21())] {
+            let s = &car.definition().params.steering;
+            let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+            let held = Controls { brake: 0.3, ..Default::default() };
+            for _ in 0..2000 {
+                car.step(&held, 1e-3);
+            }
+            let start = car.position;
+            let n = (lock / 1.5 / 1e-3) as usize; // 1.5 rad/s at the rim
+            let mut steps = Vec::new();
+            for _ in 0..3 {
+                let before = car.position;
+                let out_and_across = (0..3 * n).map(|k| if k < n { k as f64 / n as f64 } else { 2.0 - k as f64 / n as f64 });
+                let back = (0..=n).map(|k| k as f64 / n as f64 - 1.0);
+                for f in out_and_across.chain(back).chain(std::iter::repeat_n(0.0, 2000)) {
+                    car.step(&Controls { steering_wheel_angle: f * lock, ..held }, 1e-3);
+                }
+                steps.push((car.position - before).length());
+            }
+            let d = car.position - start;
+            assert!(d.x.hypot(d.y) < 3e-3 && d.z.abs() < 3e-4, "{name}: moved {:?} mm", d * 1e3);
+            // Shrinking, unless already under 0.2 mm a cycle (the AV-21 on
+            // its slick moves ~0.1 mm, where the order is noise).
+            assert!(steps[2] < steps[0] || steps[2] < 2e-4, "{name}: moved {steps:?} m a cycle");
+            assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
+        }
+    }
+
+    /// The patch swings about the steering axis as the wheel turns: at rest
+    /// on the brakes the wheel cannot roll it along, so it is dragged over
+    /// the road on the scrub radius, and parking is heavier than with the
+    /// car free to roll (where the patch's twist, and its drag across the
+    /// wheel, are what resist).
+    #[test]
+    fn parking_on_the_brakes_is_heavier() {
+        let effort = |brake: f64| {
+            let mut car = new_car();
+            let mut out = CarOutput::default();
+            for k in 0..2100 {
+                let sw = (f64::from(k - 1000).max(0.0) * 1e-3 * 90f64.to_radians()).min(100f64.to_radians());
+                out = car.step(&Controls { steering_wheel_angle: sw, brake, ..Default::default() }, 1e-3);
+            }
+            out.steering_torque
+        };
+        let (free, braked) = (effort(0.0), effort(0.3));
+        assert!(free < -8.0 && free > -11.0, "free to roll {free} N m");
+        assert!(braked < 1.4 * free, "on the brakes {braked} N m, free {free} N m");
+    }
+
     #[test]
     fn straight_line_stays_straight() {
         let mut car = new_car();
@@ -982,6 +1536,145 @@ mod tests {
             }
         }
         (None, max_rpm)
+    }
+
+    /// The FF1600 driving its fronts, or all four wheels through a
+    /// clutch-pack centre differential (40 % front, the front final drive
+    /// matched to its smaller tires).
+    fn layout_car(layout: DriveLayout) -> Car {
+        let mut def = new_car().definition().clone();
+        let front_ratio = def.matched_front_ratio();
+        let p = &mut def.params;
+        p.driveline.layout = layout;
+        if layout == DriveLayout::All {
+            p.centre_diff = Some(crate::drivetrain::CentreDiffParams {
+                preload: 50.0,
+                power_ramp: 0.3,
+                coast_ramp: 0.1,
+                front_ratio,
+                ..crate::drivetrain::CentreDiffParams::open(0.4)
+            });
+        }
+        Car::new(def)
+    }
+
+    /// APE-209: front- and all-wheel drive idle without creeping, pull away
+    /// and upshift to 100 km/h, cruise without the driveline chattering,
+    /// and brake to a stop in gear (stalling, not creeping), at 1 kHz and
+    /// at 360 Hz.
+    #[test]
+    fn front_and_all_wheel_drive_accelerate_brake_and_idle_without_creep() {
+        for layout in [DriveLayout::Front, DriveLayout::All] {
+            for dt in [1e-3, 1.0 / 360.0] {
+                let steps = |s: f64| (s / dt).round() as usize;
+                let driven = layout.driven();
+                // Idle in first, automatic clutch open.
+                let mut car = layout_car(layout);
+                let mut out = CarOutput::default();
+                for _ in 0..steps(3.0) {
+                    out = car.step(&Controls::default(), dt);
+                }
+                assert!((out.drivetrain.rpm - 1000.0).abs() < 100.0, "{layout:?} dt {dt}: idle {} rpm", out.drivetrain.rpm);
+                assert!(car.velocity.length() < 0.01, "{layout:?} dt {dt}: creeping at {:?}", car.velocity);
+
+                // Full throttle, upshifts at 6500 rpm.
+                let mut t = 0.0;
+                while car.body_velocity().x < 100.0 / 3.6 && t < 15.0 {
+                    let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, dt);
+                    for (i, (driven, torque)) in driven.iter().zip(out.drivetrain.wheel_torques).enumerate() {
+                        assert!(*driven || torque == 0.0, "{layout:?}: undriven wheel {i} driven");
+                    }
+                    if out.drivetrain.rpm > 6500.0 {
+                        car.shift_up();
+                    }
+                    t += dt;
+                }
+                // Front drive on 40 % of the weight spins its wheels at full
+                // throttle (~10 s); all-wheel drive is as quick as the
+                // rear-driven FF1600 (5.2 s; power-limited after first).
+                println!("{layout:?} dt {dt}: 0-100 km/h {t:.2} s");
+                let band = if layout == DriveLayout::Front { 7.0..12.0 } else { 4.0..5.5 };
+                assert!(band.contains(&t), "{layout:?} dt {dt}: 0-100 km/h in {t:.2} s");
+
+                // Cruise at 25 m/s: shaft and centre torques steady step to
+                // step (no chatter).
+                drive(&mut car, 25.0, 0.0, 4.0, dt);
+                let (mut prev, mut jump): (Option<CarOutput>, f64) = (None, 0.0);
+                for _ in 0..steps(0.5) {
+                    let out = drive(&mut car, 25.0, 0.0, dt, dt);
+                    if let Some(p) = prev {
+                        let d = &out.drivetrain;
+                        jump = jump
+                            .max((d.shaft_torque - p.drivetrain.shaft_torque).abs())
+                            .max((d.centre_torque - p.drivetrain.centre_torque).abs());
+                        assert_eq!(d.centre_locked, p.drivetrain.centre_locked, "{layout:?} dt {dt}: centre toggles");
+                    }
+                    prev = Some(out);
+                }
+                assert!(jump < 2.0, "{layout:?} dt {dt}: driveline torque jumps {jump:.1} N m a step");
+
+                // In second at 17 m/s, brakes on, clutch never pressed.
+                let mut car = layout_car(layout);
+                car.set_lever(Some(2));
+                car.set_speed(17.0);
+                for _ in 0..steps(6.0) {
+                    out = car.step(&Controls { brake: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
+                }
+                assert!(out.drivetrain.stalled, "{layout:?} dt {dt}: {:?}", out.drivetrain);
+                assert!(car.body_velocity().x.abs() < 0.05, "{layout:?} dt {dt}: creeping at {} m/s", car.body_velocity().x);
+                assert!(out.drivetrain.shaft_torque.abs() < 50.0, "{layout:?} dt {dt}: shaft {}", out.drivetrain.shaft_torque);
+            }
+        }
+    }
+
+    /// Front drive: the front half-shafts' torque reaches the column (each
+    /// wheel's about its own kingpin; the two cancel in a straight line with
+    /// an open diff), and its links carry the textbook anti-lift share of
+    /// the front's unloading on power: negative (pro-lift) for the FF1600's
+    /// side-view IC below the hub, positive with it raised above.
+    #[test]
+    fn front_drive_torque_acts_about_the_kingpins_and_anti_lifts_the_front() {
+        let accelerate = |layout: DriveLayout, sv_ic_height: Option<f64>| {
+            let mut car = layout_car(layout);
+            let mut def = car.definition().clone();
+            if let Some(h) = sv_ic_height {
+                def.params.front.sv_ic_height = h;
+                car = Car::new(def.clone());
+            }
+            let mut rest = CarOutput::default();
+            for _ in 0..2000 {
+                rest = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
+            }
+            let mut car = Car::new(def.clone());
+            let mut out = CarOutput::default();
+            for _ in 0..1500 {
+                out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            }
+            // The links' share of the front's change in load.
+            let pair = |o: &CarOutput, f: fn(&CornerOutput) -> f64| f(&o.corners[FL]) + f(&o.corners[FR]);
+            let dfz = pair(&out, |c| c.fz) - pair(&rest, |c| c.fz);
+            let ds = pair(&out, |c| c.suspension_force) - pair(&rest, |c| c.suspension_force);
+            let p = &def.params;
+            let radius = def.front_tire.loaded_radius(rest.corners[FL].fz);
+            let geometry = def.axle_geometry(true).anti_squat(radius, p.mass.cg_height, p.geometry.wheelbase);
+            (out, 1.0 - ds / dfz, geometry)
+        };
+        let (fwd, measured, geometry) = accelerate(DriveLayout::Front, None);
+        let torque = fwd.drivetrain.wheel_torques[FL];
+        assert!(torque > 100.0, "{:?}", fwd.drivetrain);
+        // Equal and opposite on the two sides: toe-in for positive
+        // wheel-centre offset; nothing net at the rim.
+        let [l, r] = [fwd.corners[FL].kingpin_moment, fwd.corners[FR].kingpin_moment];
+        assert!(l < -1.0 && (l + r).abs() < 1e-6 * l.abs(), "kingpin moments {l} {r}");
+        assert!(fwd.steering_torque.abs() < 1e-6 * l.abs(), "rim {}", fwd.steering_torque);
+        // Rear drive at the same time puts much less on the fronts.
+        let (rwd, ..) = accelerate(DriveLayout::Rear, None);
+        assert!(rwd.corners[FL].kingpin_moment.abs() < 0.2 * l.abs(), "{}", rwd.corners[FL].kingpin_moment);
+        // Anti-lift on power: links' share against the geometry (which
+        // leaves out the unsprung masses' inertia), as built and raised.
+        assert!(geometry < -0.3 && (measured - geometry).abs() < 0.1, "as built: {measured:.2} vs {geometry:.2}");
+        let (_, measured, geometry) = accelerate(DriveLayout::Front, Some(0.45));
+        assert!(geometry > 0.3 && (measured - geometry).abs() < 0.1, "raised IC: {measured:.2} vs {geometry:.2}");
     }
 
     #[test]
@@ -1291,7 +1984,7 @@ mod tests {
             // masses' inertia) equals it.
             let m = &p.mass;
             let k = m.mass * m.cg_height / p.geometry.wheelbase;
-            let bias = p.brakes.front_bias;
+            let bias = p.brakes.front_bias();
             p.front.sv_ic_height = p.front.sv_swing_arm_length * k / (bias * m.mass - 2.0 * p.front.unsprung_mass);
             p.rear.sv_ic_height = p.rear.sv_swing_arm_length * k / ((1.0 - bias) * m.mass - 2.0 * p.rear.unsprung_mass);
         }));
@@ -1648,7 +2341,7 @@ mod tests {
     fn linear_car() -> Car {
         car_with(|p| {
             for axle in [&mut p.front, &mut p.rear] {
-                (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+                axle.make_linear();
             }
         })
     }
@@ -1782,6 +2475,50 @@ mod tests {
         assert!(out.corners.iter().all(|c| c.stop_force == 0.0 && c.travel.abs() < 0.005));
     }
 
+    /// The rubbers' hysteresis (APE-73) takes energy out of a landing: the
+    /// net work done on the front-left rubber (its force over its travel,
+    /// in and out again) is what it lost; elastic rubbers give it all back.
+    /// The same at 1 kHz and 360 Hz, and smooth: the rubber's force rises
+    /// and falls once per hit, no chatter at the reversals.
+    #[test]
+    fn rubber_hysteresis_absorbs_a_landing_without_chatter() {
+        let landing = |hysteresis: f64, dt: f64| {
+            let mut car = car_with(|p| {
+                for axle in [&mut p.front, &mut p.rear] {
+                    axle.bump_stop.as_mut().unwrap().hysteresis = hysteresis;
+                }
+            });
+            for _ in 0..(2.0 / dt) as usize {
+                car.step(&Controls::default(), dt);
+            }
+            car.position.z += 0.06;
+            car.velocity = Vec3::new(0.0, 0.0, -1.5);
+            let (mut work, mut prev, mut turns, mut rising, mut last_force) = (0.0, 0.0, 0, true, 0.0);
+            for _ in 0..(1.5 / dt) as usize {
+                let out = car.step(&Controls::default(), dt);
+                let (q, f) = (out.corners[FL].travel, out.corners[FL].stop_force.max(0.0));
+                work += 0.5 * (f + last_force) * (q - prev);
+                if f > 0.0 && last_force > 0.0 && (f > last_force) != rising {
+                    rising = !rising;
+                    turns += 1;
+                }
+                (prev, last_force) = (q, f);
+            }
+            (work, turns)
+        };
+        let mut lost = Vec::new();
+        for dt in [1e-3, 1.0 / 360.0] {
+            let ((elastic, _), (damped, turns)) = (landing(0.0, dt), landing(0.15, dt));
+            println!("landing at {:.0} Hz: front-left rubber gives back all but {elastic:.3} J elastic, {damped:.3} J with hysteresis 0.15 ({turns} turns of its force)", 1.0 / dt);
+            // (Elastic: what is left is the sum's discretisation, ~5 % of
+            // the loss at 360 Hz.)
+            assert!(damped > 1.0 && elastic.abs() < 0.1 * damped, "{elastic} {damped}");
+            assert!(turns <= 4, "the rubber's force chatters: {turns} turns");
+            lost.push(damped);
+        }
+        assert!((lost[1] / lost[0] - 1.0).abs() < 0.15, "1 kHz {} J vs 360 Hz {} J", lost[0], lost[1]);
+    }
+
     /// Full braking alone dives the front ~10 mm, short of the rubbers (20 mm).
     /// Braking up a kerb-like 30 mm ramp (0.25 m long, as Apex Park's kerb
     /// edge) adds the climb: the rubbers take it. The peak is the wheel
@@ -1807,6 +2544,176 @@ mod tests {
         assert!(stop > 300.0, "stop force {stop}");
     }
 
+    /// A tank in the car file changes nothing until the car is given fuel
+    /// (APE-189): bit for bit the states of the car without one; and back
+    /// to that with `set_fuel(None)`.
+    #[test]
+    fn a_tank_without_fuel_changes_nothing() {
+        let mut with = new_car();
+        let mut without = car_with(|p| p.fuel = None);
+        assert!(with.definition().params.fuel.is_some());
+        let c = Controls { steering_wheel_angle: 0.3, throttle: 0.7, ..Default::default() };
+        for _ in 0..3000 {
+            assert_eq!(with.step(&c, 1e-3), without.step(&c, 1e-3));
+        }
+        assert_eq!(with.state_digest(), without.state_digest());
+        assert!(without.set_fuel(Some(1.0)).is_err(), "no tank to fill");
+        with.set_fuel(Some(5.0)).unwrap();
+        assert_ne!(with.state_digest(), without.state_digest());
+        with.set_fuel(None).unwrap();
+        assert_eq!(with.state_digest(), without.state_digest());
+        assert!(with.set_fuel(Some(-1.0)).is_err());
+        with.set_fuel(Some(1e3)).unwrap();
+        assert_eq!(with.fuel(), Some(with.definition().params.fuel.unwrap().capacity()), "filled to the brim");
+    }
+
+    /// The car with fuel is the `[mass]` car and a point mass at the tank
+    /// (APE-189): mass, CG and moments as the two bodies composed directly
+    /// (each body's moments moved to the common CG), and at rest the axle
+    /// and side loads follow the moved CG, the car still and level enough.
+    /// The tank here is exaggerated (40 kg at the front axle, high and to
+    /// the left) to make the shifts large.
+    #[test]
+    fn fuel_moves_the_cg_and_the_inertia() {
+        let mut car = car_with(|p| {
+            let f = p.fuel.as_mut().unwrap();
+            (f.capacity_l, f.from_front_axle, f.height, f.left) = (60.0, 0.2, 0.45, 0.25);
+        });
+        let p = car.definition().params.clone();
+        let empty = p.mass_properties(0.0);
+        assert_eq!((empty.mass, empty.cg, empty.inertia), (500.0, Vec3::ZERO, Vec3::new(55.0, 330.0, 350.0)));
+        let fuel = 40.0;
+        car.set_fuel(Some(fuel)).unwrap();
+        let m = *car.mass_properties();
+        let r = p.fuel_position().unwrap();
+        let cg = r * (fuel / (p.mass.mass + fuel));
+        let about = |mass: f64, at: Vec3| {
+            let d = at - cg;
+            Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y) * mass
+        };
+        let inertia = empty.inertia + about(p.mass.mass, Vec3::ZERO) + about(fuel, r);
+        assert!((m.mass - 540.0).abs() < 1e-12 && (m.cg - cg).length() < 1e-12, "{m:?}");
+        assert!((m.inertia - inertia).length() < 1e-9, "{:?} against {inertia:?}", m.inertia);
+        assert!(m.cg.x > 0.08 && m.cg.z > 0.01 && m.cg.y > 0.01, "{:?}", m.cg);
+        // At rest, engine off (it would burn the fuel and shift the CG).
+        car.drivetrain.set_fuel_supply(false);
+        let mut out = CarOutput::default();
+        for _ in 0..4000 {
+            out = car.step(&Controls::default(), 1e-3);
+        }
+        let f = fz(&out);
+        let total: f64 = f.iter().sum();
+        let wb = p.geometry.wheelbase;
+        let rear_axle = wb * p.mass.weight_front; // behind the reference point
+        let front_share = (rear_axle + m.cg.x) / wb;
+        assert!((total / (m.mass * GRAVITY) - 1.0).abs() < 1e-3, "total load {total}");
+        assert!(((f[FL] + f[FR]) / total - front_share).abs() < 1e-3, "front {} against {front_share}", (f[FL] + f[FR]) / total);
+        let left = (f[FL] + f[RL]) / total;
+        let track = 0.5 * (p.geometry.track_front + p.geometry.track_rear);
+        assert!((left - (0.5 + m.cg.y / track)).abs() < 2e-3, "left {left}");
+        assert!(car.velocity.length() < 1e-4 && car.angular_velocity.length() < 1e-4, "creeping at {:?}", car.velocity);
+        assert_eq!(out.fuel, fuel, "the engine is off");
+    }
+
+    /// Consumption (APE-189): at full throttle at peak power the engine
+    /// burns the tank's BSFC on its brake power; it burns a little at idle
+    /// and nothing on the overrun; the digest follows the fuel.
+    #[test]
+    fn burns_its_bsfc_at_full_throttle_a_little_at_idle_and_none_on_the_overrun() {
+        let mut car = new_car();
+        car.set_fuel(Some(15.0)).unwrap();
+        let bsfc = car.definition().params.fuel.unwrap().bsfc_g_per_kwh;
+        let mut idle = CarOutput::default();
+        for _ in 0..1000 {
+            idle = car.step(&Controls::default(), 1e-3);
+        }
+        let kg_per_hour = idle.fuel_flow * 3600.0;
+        assert!((0.1..1.5).contains(&kg_per_hour), "idle {kg_per_hour:.2} kg/h");
+        let mut at_peak = None;
+        let mut rpm = car.drivetrain().rpm();
+        for _ in 0..10_000 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            let d = out.drivetrain;
+            if (6450.0..6550.0).contains(&rpm) && !d.limiter && d.clutch_slip_rpm.abs() < 1.0 {
+                let brake_power = d.engine_torque * rpm * std::f64::consts::TAU / 60.0;
+                at_peak = Some(out.fuel_flow / brake_power * 3.6e9);
+                break;
+            }
+            rpm = d.rpm;
+        }
+        let at_peak = at_peak.expect("never at peak power");
+        assert!((at_peak / bsfc - 1.0).abs() < 0.01, "{at_peak:.1} g/kWh against {bsfc}");
+        let mut coasting = car.clone();
+        coasting.set_speed(30.0);
+        for _ in 0..200 {
+            let out = coasting.step(&Controls::default(), 1e-3);
+            assert_eq!(out.fuel_flow, 0.0, "{} rpm", out.drivetrain.rpm);
+        }
+        // Deterministic, and the fuel is part of the state.
+        let mut twin = car.clone();
+        let c = Controls { throttle: 0.6, steering_wheel_angle: 0.2, ..Default::default() };
+        for _ in 0..500 {
+            assert_eq!(car.step(&c, 1e-3), twin.step(&c, 1e-3));
+        }
+        assert_eq!(car.state_digest(), twin.state_digest());
+        twin.set_fuel(twin.fuel().map(|f| f - 1e-9)).unwrap();
+        assert_ne!(car.state_digest(), twin.state_digest());
+    }
+
+    /// A full tank slows a power-limited run (100 to 140 km/h at full
+    /// throttle in one gear) by most of its share of the mass: the
+    /// spinning parts (wheels, engine) and drag do not grow with it.
+    #[test]
+    fn a_full_tank_slows_acceleration_by_most_of_its_mass_share() {
+        let run = |fuel: f64| {
+            let mut car = new_car();
+            car.set_fuel(Some(fuel)).unwrap();
+            car.set_speed(100.0 / 3.6);
+            let mut t = 0.0;
+            while car.body_velocity().x < 140.0 / 3.6 {
+                car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+                t += 1e-3;
+                assert!(t < 20.0, "never got there");
+            }
+            (t, car.mass_properties().mass)
+        };
+        let (empty, m) = run(1.0);
+        let (full, m_full) = run(18.6);
+        let ratio = (full / empty - 1.0) / (m_full / m - 1.0);
+        println!("100-140 km/h: {empty:.3} s at {m:.1} kg, {full:.3} s at {m_full:.1} kg: {ratio:.2} of the mass share");
+        assert!((0.6..1.0).contains(&ratio), "{ratio:.2}");
+    }
+
+    /// Run dry (APE-189), the engine starves and dies at full throttle,
+    /// and neither auto-start nor the starter brings it back; refuelled,
+    /// auto-start does.
+    #[test]
+    fn runs_dry_and_restarts_when_refuelled() {
+        let mut car = new_car();
+        car.set_fuel(Some(0.01)).unwrap();
+        let mut dry_at = None;
+        for i in 0..8000 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
+            if out.fuel == 0.0 && dry_at.is_none() {
+                dry_at = Some(i);
+            }
+        }
+        let dry_at = dry_at.expect("never ran dry");
+        assert!((500..6000).contains(&dry_at), "dry after {dry_at} ms");
+        assert!(car.drivetrain().stalled());
+        car.set_starter(true);
+        for _ in 0..3000 {
+            let out = car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+            assert!(out.drivetrain.stalled && out.fuel_flow == 0.0);
+        }
+        car.set_starter(false);
+        car.set_fuel(Some(2.0)).unwrap();
+        for _ in 0..2000 {
+            car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+        }
+        assert!(!car.drivetrain().stalled(), "{} rpm", car.drivetrain().rpm());
+    }
+
     /// The steering axis rides with the upright: in front bump (anti-dive
     /// geometry) its top pitches rearward and camber gain leans it inboard,
     /// so caster and KPI grow.
@@ -1828,5 +2735,96 @@ mod tests {
         assert!((caster(dived) - caster(rest) + pose.pitch).abs() < 1e-3, "caster {} -> {}", caster(rest), caster(dived));
         assert!((kpi(dived) - kpi(rest) + pose.camber).abs() < 1e-3, "kpi {} -> {}", kpi(rest), kpi(dived));
         assert!(caster(dived) > caster(rest) && kpi(dived) > kpi(rest));
+    }
+
+    /// Full pedal from `kmh` with `pedal`: distance [m], the brakes' heat
+    /// summed over the stop [J], and the car at the end.
+    fn stop(mut car: Car, kmh: f64, pedal: f64, dt: f64) -> (f64, f64, Car) {
+        car.set_speed(kmh / 3.6);
+        let (mut distance, mut heat) = (0.0, 0.0);
+        while car.body_velocity().x > 0.2 {
+            let out = car.step(&Controls { brake: pedal, clutch: Some(1.0), ..Default::default() }, dt);
+            distance += car.body_velocity().x * dt;
+            heat += out.corners.iter().map(|c| c.brake.power).sum::<f64>() * dt;
+        }
+        (distance, heat, car)
+    }
+
+    /// The hardware brakes (APE-188) with the pads in their window brake as
+    /// the compact form with the same torque and bias did, and a compact
+    /// `[brakes]` has constant friction and no temperatures.
+    #[test]
+    fn warm_brakes_stop_as_the_compact_form_and_compact_has_no_temperatures() {
+        let warm = new_car();
+        let b = &warm.definition().params.brakes;
+        assert!((b.max_torque() - 2150.0).abs() < 0.5 && (b.front_bias() - 0.6).abs() < 1e-4, "{} {}", b.max_torque(), b.front_bias());
+        let compact = car_with(|p| p.brakes = crate::BrakeParams::constant(2150.0, 0.6));
+        assert_eq!(compact.brake_temperatures(), None);
+        let (d_warm, _, _) = stop(warm, 100.0, 0.6, 1e-3);
+        let (d_compact, heat, mut after) = stop(compact, 100.0, 0.6, 1e-3);
+        assert!((d_warm - d_compact).abs() < 0.01, "{d_warm} vs {d_compact} m");
+        assert!(heat > 0.0);
+        after.set_brake_temperatures(1000.0);
+        let out = after.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
+        assert_eq!(after.brake_temperatures(), None);
+        assert_eq!((out.corners[FL].brake.capacity, out.corners[FL].brake.friction, out.corners[FL].brake.temperatures), (645.0, 1.0, None));
+    }
+
+    /// The brakes take the car's kinetic energy (less drag and rolling)
+    /// as heat, and the discs rise by their share over their heat
+    /// capacity; cold pads bite less, the stop is longer. The same at
+    /// 1 kHz and 360 Hz.
+    #[test]
+    fn a_stop_heats_the_discs_by_the_energy_and_cold_pads_bite_less() {
+        let mut cold = new_car();
+        cold.set_brake_temperatures(293.15);
+        // 0.5 pedal: under the lock-up, so the brakes take the energy.
+        let (d_cold, heat, after) = stop(cold, 100.0, 0.5, 1e-3);
+        let kinetic = 0.5 * 500.0 * (100.0_f64 / 3.6).powi(2);
+        assert!(heat < kinetic && heat > 0.88 * kinetic, "{heat} J of {kinetic}");
+        let t = after.brake_temperatures().unwrap();
+        let front = &after.definition().params.brakes.front.as_ref().unwrap();
+        let disc_share = 1.0 - front.pad.heat_share;
+        // The front discs' share of the heat (60 % bias at equal friction).
+        let ideal = 0.6 * heat / 2.0 * disc_share / front.disc.heat_capacity;
+        let rise = t[FL].disc - 293.15;
+        assert!(rise > 0.85 * ideal && rise < 1.05 * ideal, "{rise} K vs {ideal}");
+        assert!(t[FL].disc > t[FL].pad && t[FL].pad > 293.15 && t[RL].disc > 293.15, "{t:?}");
+        assert!((t[FL].disc - t[FR].disc).abs() < 0.5, "{t:?}");
+        let (d_warm, _, _) = stop(new_car(), 100.0, 0.5, 1e-3);
+        assert!(d_cold > 1.08 * d_warm, "cold {d_cold} m, warm {d_warm} m");
+        // 360 Hz.
+        let mut slow = new_car();
+        slow.set_brake_temperatures(293.15);
+        let (d_slow, _, after_slow) = stop(slow, 100.0, 0.5, 1.0 / 360.0);
+        let ts = after_slow.brake_temperatures().unwrap();
+        assert!((ts[FL].disc - t[FL].disc).abs() < 0.01 * rise, "{ts:?} vs {t:?}");
+        assert!((d_slow - d_cold).abs() < 0.01 * d_cold, "{d_slow} vs {d_cold}");
+    }
+
+    /// Brake temperatures are state: in the digest, kept by `place`, set
+    /// and restored as a whole.
+    #[test]
+    fn brake_temperatures_are_state() {
+        let mut car = new_car();
+        let warm = car.brake_temperatures().unwrap();
+        let front = car.definition().params.brakes.front.clone().unwrap();
+        assert_eq!(warm[FL], front.warm());
+        let d0 = car.state_digest();
+        car.set_brake_temperatures(300.0);
+        assert_ne!(car.state_digest(), d0);
+        assert_eq!(car.brake_temperatures().unwrap(), [crate::BrakeTemperatures::uniform(300.0); 4]);
+        car.place(5.0, 0.0, 1.0);
+        assert_eq!(car.brake_temperatures().unwrap()[RR].disc, 300.0);
+        car.set_brake_states(Some(warm));
+        assert_eq!(car.brake_temperatures(), Some(warm));
+        car.set_brake_temperatures(300.0);
+        car.warm_brakes();
+        assert_eq!(car.brake_temperatures(), Some(warm));
+        assert_eq!(car.state_digest(), {
+            let mut c = new_car();
+            c.place(5.0, 0.0, 1.0);
+            c.state_digest()
+        });
     }
 }
