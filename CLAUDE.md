@@ -101,3 +101,16 @@ cargo clippy --workspace --all-targets
 ```
 
 The project targets Windows (DirectInput, Direct3D 12).
+
+While iterating, build and run the tools with `--profile fast-release`
+in place of `--release` (rebuilds in ~5 s instead of ~40 s, same
+physics). Use `--release` for performance numbers (`bench`, FFB timing).
+See README.md, "Builds for agents", for this, the opt-in sccache and the
+measurements.
+
+In a worktree, the shell already starts in the worktree. Don't prefix
+commands with `cd <worktree> &&`, and run git commands plain, one per
+call (no `git -C`, no git inside loops or `$(...)`). Claude Code's
+worktree isolation refuses commands it cannot verify, and no permission
+rule overrides that. Put longer scripts in a file in the scratchpad and
+run that file.

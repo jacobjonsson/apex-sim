@@ -46,3 +46,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only" # keeps profilers (Tracy, VTune, perf) useful
+
+# The edit-build-run loop (`--profile fast-release`): release without LTO,
+# with 16 codegen units and incremental builds, so a change in tools/drive
+# rebuilds in ~5 s instead of ~40 s. The sim's results match release; it
+# just runs a little slower. Measure performance and ship with `release`.
+# Output goes to target/fast-release/. See README.md, "Builds for agents".
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
