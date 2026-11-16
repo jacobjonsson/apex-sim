@@ -59,7 +59,46 @@
 //! Pad friction is a curve of `mu` against the disc's temperature (the
 //! rubbing faces': the pads' bulk lags behind), linear between points,
 //! held beyond the ends: low when cold, a working window, fade above it.
-//! The pad node is tracked for its own sake (fluid boil, glow, wear later).
+//! The pads' own node drives the caliper's and their wear.
+//!
+//! # Fluid boil (APE-222)
+//!
+//! A third node per corner, the caliper body with the fluid behind its
+//! pistons, takes heat from the pads through the pistons and backing
+//! plates (`caliper.to_pad`, more as the pads wear thin: less friction
+//! material insulates them) and loses it to the air:
+//!
+//! ```text
+//!   [pad] ──to_pad(wear)── [caliper + fluid] ── convection(v)
+//! ```
+//!
+//! Above the fluid's boiling point ([`FluidParams`]: dry, wet, and the
+//! water it has taken up) it boils: vapour builds in the caliper, a volume
+//! that grows with how far past boiling the fluid is, and condenses again
+//! as it cools. The vapour is compressible, so the master cylinder must
+//! sweep it away before the line pressure rises: the pedal travels
+//! further for the same push (a long pedal, [`BrakeOutput::pedal_travel`]),
+//! and once the stroke is used up the pressure goes no higher (the pedal
+//! on the floor):
+//!
+//! ```text
+//!   travel = (brake x full_pedal_cm3 + vapour) / swept      (at most 1)
+//!   brake <= (swept - vapour) / full_pedal_cm3               (what reaches the pads)
+//! ```
+//!
+//! with `swept` the master cylinder's bore times its stroke and
+//! `full_pedal_cm3` the fluid a sound circuit takes at full pedal (hoses
+//! swelling, seals, pads and calipers giving), both per axle; the vapour
+//! is both of that axle's calipers'.
+//!
+//! # Pad wear (APE-222)
+//!
+//! Each pad loses friction material in proportion to the friction energy
+//! through its brake, at a rate that climbs with the pads' temperature
+//! (the binder breaks down above the window:
+//! `pad.wear_mm_per_mj_by_temperature_c`). A pad worn to its backing plate
+//! grips as steel on iron ([`BACKING_PLATE_MU`]) at most, phased in over
+//! its last half millimetre.
 //!
 //! **Every thermal number in the car files is an estimate** ([est]): the
 //! disc masses from their dimensions, heat transfer from flat-plate
@@ -72,6 +111,26 @@ use serde::Deserialize;
 
 /// Stefan-Boltzmann constant [W/(m^2 K^4)].
 const STEFAN_BOLTZMANN: f64 = 5.670_374e-8;
+
+/// Friction of a pad's steel backing plate on the disc, worn through [-]
+/// [est: dry steel on cast iron, 0.2-0.3].
+pub const BACKING_PLATE_MU: f64 = 0.2;
+/// Friction material left below which the backing plate takes over [m].
+const BACKING_PLATE_ONSET: f64 = 0.5e-3;
+/// Backing plate and shim behind the friction material [m] [est]: what
+/// still insulates the pistons when the pads are worn through.
+const BACKING_PLATE: f64 = 3e-3;
+/// Water in the fluid at its wet boiling point [% by volume]: the
+/// FMVSS 116 humidification test's.
+pub const WET_WATER_PERCENT: f64 = 3.7;
+/// Time constants of boiling (vapour building) and of condensing [s]
+/// [est]: the vapour follows the fluid's temperature closely as it boils
+/// and goes back to liquid slowly once the caliper has cooled.
+const BOIL_TAU: f64 = 0.5;
+const CONDENSE_TAU: f64 = 5.0;
+/// The speed [`AxleBrakeParams::warm`] takes the caliper's cooling at
+/// [m/s].
+const WARM_SPEED: f64 = 40.0;
 
 /// `[brakes]`: the hardware form (`pedal`, `front`, `rear`) or the compact
 /// form (`max_torque`, `front_bias`), see the module docs.
@@ -92,6 +151,51 @@ pub struct BrakeParams {
     pub front: Option<AxleBrakeParams>,
     #[serde(default)]
     pub rear: Option<AxleBrakeParams>,
+    /// Hardware form, optional: the brake fluid, for boiling (APE-222).
+    /// Needs each axle's `caliper`, `master_cylinder_stroke_mm` and
+    /// `full_pedal_cm3`.
+    #[serde(default)]
+    pub fluid: Option<FluidParams>,
+}
+
+/// `[brakes.fluid]`: the brake fluid (APE-222).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FluidParams {
+    /// Equilibrium reflux boiling point fresh (dry) and with
+    /// [`WET_WATER_PERCENT`] of water taken up (wet) [degC].
+    pub dry_boiling_point_c: f64,
+    pub wet_boiling_point_c: f64,
+    /// Water the fluid has taken up [% by volume]: 0 fresh (the default),
+    /// ~2 after a year in a road car. The boiling point falls linearly
+    /// from dry to wet over 0 ..= [`WET_WATER_PERCENT`] [est] and is held
+    /// there.
+    #[serde(default)]
+    pub water_percent: f64,
+    /// Vapour that forms in a caliper per kelvin its fluid is over the
+    /// boiling point [cm^3/K], up to the caliper's `fluid_cm3`.
+    pub vapour_cm3_per_kelvin: f64,
+}
+
+impl FluidParams {
+    /// The boiling point with the water it has taken up [K].
+    pub fn boiling_point(&self) -> f64 {
+        let w = (self.water_percent / WET_WATER_PERCENT).clamp(0.0, 1.0);
+        self.dry_boiling_point_c + (self.wet_boiling_point_c - self.dry_boiling_point_c) * w + ZERO_CELSIUS
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let checks = [
+            (self.dry_boiling_point_c > 0.0 && self.dry_boiling_point_c < 1000.0, "dry_boiling_point_c must be in (0, 1000)"),
+            (self.wet_boiling_point_c > 0.0 && self.wet_boiling_point_c <= self.dry_boiling_point_c, "wet_boiling_point_c must be in (0, dry_boiling_point_c]"),
+            (self.water_percent >= 0.0, "water_percent must be >= 0"),
+            (self.vapour_cm3_per_kelvin > 0.0, "vapour_cm3_per_kelvin must be > 0"),
+        ];
+        match checks.iter().find(|(ok, _)| !ok) {
+            Some((_, msg)) => Err(format!("brakes.fluid.{msg}")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// `[brakes.pedal]`
@@ -122,6 +226,30 @@ pub struct AxleBrakeParams {
     pub effective_radius: f64,
     pub disc: DiscParams,
     pub pad: PadParams,
+    /// The master cylinder's stroke [mm], and the fluid the axle's sound
+    /// circuit takes at full pedal [cm^3] (fluid boil, APE-222).
+    #[serde(default)]
+    pub master_cylinder_stroke_mm: Option<f64>,
+    #[serde(default)]
+    pub full_pedal_cm3: Option<f64>,
+    /// The caliper body and its fluid (fluid boil, APE-222).
+    #[serde(default)]
+    pub caliper: Option<CaliperParams>,
+}
+
+/// `[brakes.front.caliper]`: a caliper body with the fluid in it.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CaliperParams {
+    /// [J/K]
+    pub heat_capacity: f64,
+    /// Conduction from the pads through the pistons and backing plates,
+    /// the pads new [W/K]; it grows as they wear thin.
+    pub to_pad: f64,
+    /// To the air, `a + b v^0.8` [W/K].
+    pub convection: [f64; 2],
+    /// Fluid in the caliper [cm^3]: the most vapour it can hold.
+    pub fluid_cm3: f64,
 }
 
 /// `[brakes.front.disc]`: the disc's heat capacity and how it cools.
@@ -159,19 +287,32 @@ pub struct PadParams {
     /// points, temperatures increasing; linear between, held beyond the
     /// ends.
     pub mu_by_temperature_c: Vec<[f64; 2]>,
+    /// Friction material on each new pad [mm] (pad wear, APE-222).
+    #[serde(default)]
+    pub thickness_mm: Option<f64>,
+    /// Friction material each pad loses per megajoule of friction energy
+    /// in the brake, against the pads' temperature: [degC, mm/MJ] points,
+    /// temperatures increasing; linear between, held beyond the ends.
+    #[serde(default)]
+    pub wear_mm_per_mj_by_temperature_c: Option<Vec<[f64; 2]>>,
 }
 
-/// A corner's brake temperatures [K].
+/// A corner's brake temperatures [K], and the vapour in its caliper.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrakeTemperatures {
     pub disc: f64,
     pub pad: f64,
+    /// The caliper body and the fluid in it (the pads' without a
+    /// `caliper`) [K].
+    pub caliper: f64,
+    /// Vapour in the caliper's fluid [m^3] (APE-222).
+    pub vapour: f64,
 }
 
 impl BrakeTemperatures {
-    /// Disc and pad at `t` [K].
+    /// Disc, pad and caliper at `t` [K], no vapour.
     pub fn uniform(t: f64) -> Self {
-        Self { disc: t, pad: t }
+        Self { disc: t, pad: t, caliper: t, vapour: 0.0 }
     }
 }
 
@@ -189,6 +330,13 @@ pub struct BrakeOutput {
     pub temperatures: Option<BrakeTemperatures>,
     /// Heat conducted from the disc into the hub over the step [W].
     pub hub_heat: f64,
+    /// Share of the master cylinder's stroke the pedal takes [-]: longer
+    /// as the fluid boils, 1 on the floor (APE-222). Without the
+    /// hydraulics in the car file, the pedal (`brake`) itself.
+    pub pedal_travel: f64,
+    /// Friction material left on the pads after the step [m]; None
+    /// without pad wear in the car file.
+    pub pad_left: Option<f64>,
 }
 
 /// One axle's brakes, as the car uses them.
@@ -204,7 +352,7 @@ pub enum AxleBrake<'a> {
 impl BrakeParams {
     /// The compact form.
     pub fn constant(max_torque: f64, front_bias: f64) -> Self {
-        Self { max_torque: Some(max_torque), front_bias: Some(front_bias), pedal: None, front: None, rear: None }
+        Self { max_torque: Some(max_torque), front_bias: Some(front_bias), pedal: None, front: None, rear: None, fluid: None }
     }
 
     /// Whether the file gives the hardware (temperatures modelled).
@@ -221,6 +369,9 @@ impl BrakeParams {
                 if !(0.0..=1.0).contains(&b) {
                     return Err("brakes.front_bias must be in [0, 1]".into());
                 }
+                if self.fluid.is_some() {
+                    return Err("brakes.fluid needs the hardware form ([brakes.pedal], [brakes.front], [brakes.rear])".into());
+                }
                 Ok(())
             }
             (None, None, Some(p), Some(f), Some(r)) => {
@@ -233,7 +384,16 @@ impl BrakeParams {
                     return Err((*msg).to_owned());
                 }
                 f.validate().map_err(|e| format!("brakes.front.{e}"))?;
-                r.validate().map_err(|e| format!("brakes.rear.{e}"))
+                r.validate().map_err(|e| format!("brakes.rear.{e}"))?;
+                if f.pad.wears() != r.pad.wears() {
+                    return Err("brakes: give pad wear (pad.thickness_mm and pad.wear_mm_per_mj_by_temperature_c) on both axles or neither".into());
+                }
+                match &self.fluid {
+                    Some(fluid) if f.boils() && r.boils() => fluid.validate(),
+                    Some(_) => Err("brakes.fluid needs each axle's caliper, master_cylinder_stroke_mm and full_pedal_cm3".into()),
+                    None if f.caliper.is_some() || r.caliper.is_some() => Err("brakes: a caliper needs [brakes.fluid]".into()),
+                    None => Ok(()),
+                }
             }
             _ => Err("brakes: give either max_torque and front_bias (constant friction), or [brakes.pedal], [brakes.front] and [brakes.rear] (the hardware, with temperatures), not a mix".into()),
         }
@@ -250,6 +410,26 @@ impl BrakeParams {
                 let bias = self.front_bias.unwrap_or(0.5);
                 AxleBrake::Constant { max_torque: self.max_torque.unwrap_or(0.0), share: if front { bias } else { 1.0 - bias } / 2.0 }
             }
+        }
+    }
+
+    /// The fluid's boiling point [K]; None without `[brakes.fluid]`.
+    pub fn boiling_point(&self) -> Option<f64> {
+        self.fluid.as_ref().map(FluidParams::boiling_point)
+    }
+
+    /// The axle's circuit with `vapour` [m^3] in its two calipers, at
+    /// `pedal` (0..=1): the pedal that reaches the pads (less once the
+    /// master cylinder's stroke is used up) and the share of the stroke
+    /// the pedal takes. Without the hydraulics, the pedal both ways.
+    pub fn hydraulics(&self, front: bool, pedal: f64, vapour: f64) -> (f64, f64) {
+        let axle = if front { &self.front } else { &self.rear };
+        match (self.fluid.as_ref(), axle.as_ref().and_then(AxleBrakeParams::circuit)) {
+            (Some(_), Some((swept, full))) => {
+                let travel = ((pedal * full + vapour) / swept).min(1.0);
+                (pedal.min(((swept - vapour) / full).max(0.0)), travel)
+            }
+            _ => (pedal, pedal),
         }
     }
 
@@ -285,13 +465,19 @@ impl BrakeParams {
 
 impl AxleBrake<'_> {
     /// Torque capacity [N m] at `pedal` (0..=1) with the disc at `disc`
-    /// [K] (ignored by the compact form), and the friction relative to
-    /// nominal.
-    pub fn torque(&self, pedal: f64, disc: f64) -> (f64, f64) {
+    /// [K] and `pad_left` [m] of friction material on the pads (infinite
+    /// without wear; both ignored by the compact form), and the friction
+    /// relative to nominal.
+    pub fn torque(&self, pedal: f64, disc: f64, pad_left: f64) -> (f64, f64) {
         match *self {
             AxleBrake::Constant { max_torque, share } => (pedal * max_torque * share, 1.0),
             AxleBrake::Hardware { clamp, axle } => {
-                let mu = axle.pad.mu(disc);
+                let mut mu = axle.pad.mu(disc);
+                // Worn to the backing plate: steel on iron at most.
+                if pad_left < BACKING_PLATE_ONSET {
+                    let worn = mu.min(BACKING_PLATE_MU);
+                    mu = worn + (mu - worn) * (pad_left / BACKING_PLATE_ONSET).max(0.0);
+                }
                 (pedal * 2.0 * clamp * mu * axle.effective_radius, mu / axle.pad.nominal_mu())
             }
         }
@@ -313,10 +499,54 @@ impl AxleBrakeParams {
         self.pistons_mm.iter().map(|&d| circle_area(d)).sum()
     }
 
+    /// The master cylinder's swept volume and the fluid the sound circuit
+    /// takes at full pedal [m^3]; None without them.
+    fn circuit(&self) -> Option<(f64, f64)> {
+        Some((self.master_cylinder_area() * self.master_cylinder_stroke_mm? * 1e-3, self.full_pedal_cm3? * 1e-6))
+    }
+
+    /// Whether the axle has what fluid boil needs.
+    fn boils(&self) -> bool {
+        self.caliper.is_some() && self.circuit().is_some()
+    }
+
     fn validate(&self) -> Result<(), String> {
         let d = &self.disc;
         let p = &self.pad;
         let mu = &p.mu_by_temperature_c;
+        if let Some(c) = &self.caliper {
+            let checks = [
+                (c.heat_capacity > 0.0, "caliper.heat_capacity must be > 0"),
+                (c.to_pad >= 0.0, "caliper.to_pad must be >= 0"),
+                (c.convection.iter().all(|&x| x >= 0.0), "caliper.convection must be >= 0"),
+                (c.fluid_cm3 > 0.0, "caliper.fluid_cm3 must be > 0"),
+            ];
+            if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
+                return Err((*msg).to_owned());
+            }
+        }
+        if let Some((swept, full)) = self.circuit() {
+            if !(full > 0.0 && swept > full) {
+                return Err("full_pedal_cm3 must be > 0 and less than the master cylinder's swept volume (bore x master_cylinder_stroke_mm)".into());
+            }
+        } else if self.master_cylinder_stroke_mm.is_some() || self.full_pedal_cm3.is_some() {
+            return Err("give master_cylinder_stroke_mm and full_pedal_cm3 together".into());
+        }
+        match (p.thickness_mm, &p.wear_mm_per_mj_by_temperature_c) {
+            (None, None) => {}
+            (Some(t), Some(w)) => {
+                let checks = [
+                    (t > 0.0 && t < 100.0, "pad.thickness_mm must be in (0, 100)"),
+                    (!w.is_empty(), "pad.wear_mm_per_mj_by_temperature_c needs at least one [degC, mm/MJ] point"),
+                    (w.windows(2).all(|q| q[1][0] > q[0][0]), "pad.wear_mm_per_mj_by_temperature_c: temperatures must increase"),
+                    (w.iter().all(|q| q[1] >= 0.0), "pad.wear_mm_per_mj_by_temperature_c: wear must be >= 0"),
+                ];
+                if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
+                    return Err((*msg).to_owned());
+                }
+            }
+            _ => return Err("give pad.thickness_mm and pad.wear_mm_per_mj_by_temperature_c together".into()),
+        }
         let checks = [
             (self.master_cylinder_mm > 0.0, "master_cylinder_mm must be > 0"),
             (!self.pistons_mm.is_empty() && self.pistons_mm.iter().all(|&b| b > 0.0), "pistons_mm must list one or more bores > 0"),
@@ -342,10 +572,17 @@ impl AxleBrakeParams {
     }
 
     /// Brakes as after an out-lap: disc and pad soaked at the middle of
-    /// the pads' window (friction nominal).
+    /// the pads' window (friction nominal), the caliper where the pads
+    /// would hold it at speed ([`WARM_SPEED`], air at 20 degC), no vapour.
     pub fn warm(&self) -> BrakeTemperatures {
         let (lo, hi) = self.pad.window();
-        BrakeTemperatures::uniform(0.5 * (lo + hi))
+        let t = 0.5 * (lo + hi);
+        let caliper = self.caliper.map_or(t, |c| {
+            let (g, h) = (c.to_pad, c.convection[0] + c.convection[1] * WARM_SPEED.powf(0.8));
+            let air = 20.0 + ZERO_CELSIUS;
+            if g + h > 0.0 { (g * t + h * air) / (g + h) } else { t }
+        });
+        BrakeTemperatures { caliper, ..BrakeTemperatures::uniform(t) }
     }
 
     /// Disc and pad conductances to the air [W/K] at `speed` [m/s].
@@ -363,9 +600,11 @@ impl AxleBrakeParams {
     }
 
     /// Advance `state` by `dt` with the friction power `power` [W], the
-    /// corner moving at `speed` [m/s] through `ambient`. Returns the heat
-    /// conducted into the hub over the step [W].
-    pub fn step(&self, state: &mut BrakeTemperatures, power: f64, speed: f64, ambient: &Ambient, dt: f64) -> f64 {
+    /// corner moving at `speed` [m/s] through `ambient`, `pad_left` [m] of
+    /// friction material on the pads (None: as new). Returns the heat
+    /// conducted into the hub over the step [W]. The vapour is
+    /// [`Self::boil`]'s.
+    pub fn step(&self, state: &mut BrakeTemperatures, power: f64, speed: f64, ambient: &Ambient, pad_left: Option<f64>, dt: f64) -> f64 {
         let air = ambient.air;
         let (h_disc, h_pad) = self.convection(speed);
         let power = power.max(0.0);
@@ -373,16 +612,60 @@ impl AxleBrakeParams {
         let rad = self.radiation(state.disc, air);
         let s = state;
         s.disc = relax(s.disc, self.disc.heat_capacity, power - to_pad, &[(self.pad.to_disc, s.pad), (h_disc + rad + self.disc.to_hub, air)], dt);
-        s.pad = relax(s.pad, self.pad.heat_capacity, to_pad, &[(self.pad.to_disc, s.disc), (h_pad, air)], dt);
+        match &self.caliper {
+            Some(c) => {
+                let g = self.caliper_conductance(pad_left);
+                s.pad = relax(s.pad, self.pad.heat_capacity, to_pad, &[(self.pad.to_disc, s.disc), (g, s.caliper), (h_pad, air)], dt);
+                let [a, b] = c.convection;
+                s.caliper = relax(s.caliper, c.heat_capacity, 0.0, &[(g, s.pad), (a + b * speed.abs().powf(0.8), air)], dt);
+            }
+            None => {
+                s.pad = relax(s.pad, self.pad.heat_capacity, to_pad, &[(self.pad.to_disc, s.disc), (h_pad, air)], dt);
+                s.caliper = s.pad;
+            }
+        }
         self.disc.to_hub * (s.disc - air)
     }
 
+    /// Conduction from the pads into the caliper with `pad_left` [m] of
+    /// friction material (None: new) [W/K]: the friction material and the
+    /// backing plate in series, so it climbs as the pads wear.
+    pub fn caliper_conductance(&self, pad_left: Option<f64>) -> f64 {
+        let Some(c) = &self.caliper else { return 0.0 };
+        match (self.pad.thickness_mm, pad_left) {
+            (Some(new), Some(left)) => c.to_pad * (new * 1e-3 + BACKING_PLATE) / (left.max(0.0) + BACKING_PLATE),
+            _ => c.to_pad,
+        }
+    }
+
+    /// Advance the vapour in the caliper by `dt` towards what `fluid`
+    /// holds at the caliper's temperature: it builds as the fluid boils
+    /// ([`BOIL_TAU`]) and condenses as it cools ([`CONDENSE_TAU`]).
+    /// Nothing without a caliper.
+    pub fn boil(&self, state: &mut BrakeTemperatures, fluid: &FluidParams, dt: f64) {
+        let Some(c) = &self.caliper else { return };
+        let over = state.caliper - fluid.boiling_point();
+        let target = (fluid.vapour_cm3_per_kelvin * over).clamp(0.0, c.fluid_cm3) * 1e-6;
+        let tau = if target > state.vapour { BOIL_TAU } else { CONDENSE_TAU };
+        state.vapour = target + (state.vapour - target) * (-dt / tau).exp();
+    }
+
+    /// Friction material each pad loses over `dt` with `power` [W] through
+    /// the brake and the pads at `pad` [K] [m]; 0 without pad wear.
+    pub fn wear(&self, power: f64, pad: f64, dt: f64) -> f64 {
+        self.pad.wear_rate(pad) * power.max(0.0) * dt
+    }
+
     /// Steady state under constant `power` [W] at `speed` [m/s]: what
-    /// [`Self::step`] converges to (radiation solved exactly, by
-    /// bisection on the disc's balance).
+    /// [`Self::step`] converges to with new pads (radiation solved
+    /// exactly, by bisection on the disc's balance; no vapour).
     pub fn steady_state(&self, power: f64, speed: f64, ambient: &Ambient) -> BrakeTemperatures {
         let air = ambient.air;
         let (h_disc, h_pad) = self.convection(speed);
+        // The caliper: in series between the pads and the air.
+        let (g_cal, h_cal) = self.caliper.map_or((0.0, 0.0), |c| (c.to_pad, c.convection[0] + c.convection[1] * speed.abs().powf(0.8)));
+        let through_caliper = if g_cal + h_cal > 0.0 { g_cal * h_cal / (g_cal + h_cal) } else { 0.0 };
+        let h_pad = h_pad + through_caliper;
         let (g, to_pad) = (self.pad.to_disc, self.pad.heat_share * power.max(0.0));
         let pad = |disc: f64| if g + h_pad > 0.0 { (to_pad + g * disc + h_pad * air) / (g + h_pad) } else { air };
         // Heat left in the disc at `disc`: decreasing, so bisect.
@@ -395,23 +678,46 @@ impl AxleBrakeParams {
             if excess(mid) > 0.0 { lo = mid } else { hi = mid }
         }
         let disc = 0.5 * (lo + hi);
-        BrakeTemperatures { disc, pad: pad(disc) }
+        let pad = pad(disc);
+        let caliper = if self.caliper.is_some() && g_cal + h_cal > 0.0 { (g_cal * pad + h_cal * air) / (g_cal + h_cal) } else { pad };
+        BrakeTemperatures { disc, pad, caliper, vapour: 0.0 }
+    }
+}
+
+/// `pts` ([degC, y], temperatures increasing) at `t` [K]: linear between
+/// the points, held beyond the ends.
+fn by_temperature(pts: &[[f64; 2]], t: f64) -> f64 {
+    let c = t - ZERO_CELSIUS;
+    match pts.iter().position(|q| q[0] > c) {
+        None => pts[pts.len() - 1][1],
+        Some(0) => pts[0][1],
+        Some(k) => {
+            let ([t0, m0], [t1, m1]) = (pts[k - 1], pts[k]);
+            m0 + (m1 - m0) * (c - t0) / (t1 - t0)
+        }
     }
 }
 
 impl PadParams {
     /// Friction coefficient with the disc at `disc` [K].
     pub fn mu(&self, disc: f64) -> f64 {
-        let c = disc - ZERO_CELSIUS;
-        let pts = &self.mu_by_temperature_c;
-        match pts.iter().position(|q| q[0] > c) {
-            None => pts[pts.len() - 1][1],
-            Some(0) => pts[0][1],
-            Some(k) => {
-                let ([t0, m0], [t1, m1]) = (pts[k - 1], pts[k]);
-                m0 + (m1 - m0) * (c - t0) / (t1 - t0)
-            }
-        }
+        by_temperature(&self.mu_by_temperature_c, disc)
+    }
+
+    /// Whether the pads wear (both `thickness_mm` and the wear curve).
+    pub fn wears(&self) -> bool {
+        self.thickness_mm.is_some() && self.wear_mm_per_mj_by_temperature_c.is_some()
+    }
+
+    /// Friction material on a new pad [m]; None without pad wear.
+    pub fn thickness(&self) -> Option<f64> {
+        self.wears().then(|| self.thickness_mm.unwrap_or(0.0) * 1e-3)
+    }
+
+    /// Friction material lost per joule through the brake with the pads
+    /// at `pad` [K] [m/J]; 0 without pad wear.
+    pub fn wear_rate(&self, pad: f64) -> f64 {
+        self.wear_mm_per_mj_by_temperature_c.as_deref().filter(|w| !w.is_empty()).map_or(0.0, |w| by_temperature(w, pad) * 1e-9)
     }
 
     /// The curve's highest friction: the window's, what the compact form's
@@ -459,13 +765,18 @@ mod tests {
                 convection: [0.3, 0.12],
                 heat_share: 0.08,
                 mu_by_temperature_c: vec![[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]],
+                thickness_mm: None,
+                wear_mm_per_mj_by_temperature_c: None,
             },
+            master_cylinder_stroke_mm: None,
+            full_pedal_cm3: None,
+            caliper: None,
         }
     }
 
     fn run(a: &AxleBrakeParams, mut s: BrakeTemperatures, power: f64, speed: f64, seconds: f64, dt: f64) -> BrakeTemperatures {
         for _ in 0..(seconds / dt).round() as usize {
-            a.step(&mut s, power, speed, &Ambient::default(), dt);
+            a.step(&mut s, power, speed, &Ambient::default(), None, dt);
         }
         s
     }
@@ -531,7 +842,7 @@ mod tests {
         let mut s = start;
         for k in 0..2000 {
             let v = 30.0 * (1.0 - f64::from(k) / 2000.0);
-            a.step(&mut s, 50e3, v, &Ambient::default(), 1e-3);
+            a.step(&mut s, 50e3, v, &Ambient::default(), None, 1e-3);
         }
         let ideal = 100e3 * (1.0 - a.pad.heat_share) / a.disc.heat_capacity;
         let rise = s.disc - start.disc;
@@ -545,7 +856,7 @@ mod tests {
     #[test]
     fn torque_from_pressure_clamp_friction_and_radius() {
         let p = PedalParams { force: 600.0, ratio: 3.5, balance: 0.5 };
-        let b = BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(axle()), rear: Some(axle()) };
+        let b = BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(axle()), rear: Some(axle()), fluid: None };
         b.validate().unwrap();
         // 1050 N on a 5/8 in bore: 53.0 bar; on a 1 5/8 in piston, 7.1 kN
         // a face; x 2 x 0.45 x 0.105 m = 671 N m a wheel.
@@ -555,13 +866,13 @@ mod tests {
         assert!((t - 2.0 * line * axle().piston_area() * 0.45 * 0.105).abs() < 1e-9 && (t - 670.76).abs() < 0.01, "{t}");
         assert_eq!(b.front_bias(), 0.5);
         assert!((b.max_torque() - 4.0 * t).abs() < 1e-9);
-        let (half, friction) = b.axle(true).torque(0.5, 20.0 + ZERO_CELSIUS);
+        let (half, friction) = b.axle(true).torque(0.5, 20.0 + ZERO_CELSIUS, f64::INFINITY);
         assert!((half - 0.5 * t * 0.37 / 0.45).abs() < 1e-9 && (friction - 0.37 / 0.45).abs() < 1e-12);
         // The compact form: as before, no temperatures.
         let c = BrakeParams::constant(2000.0, 0.6);
         c.validate().unwrap();
-        assert_eq!(c.axle(true).torque(0.5, 0.0), (300.0, 1.0));
-        assert_eq!(c.axle(false).torque(1.0, 1e4), (400.0, 1.0));
+        assert_eq!(c.axle(true).torque(0.5, 0.0, f64::INFINITY), (300.0, 1.0));
+        assert_eq!(c.axle(false).torque(1.0, 1e4, f64::INFINITY), (400.0, 1.0));
         assert_eq!((c.max_torque(), c.front_bias()), (2000.0, 0.6));
         // A mix is refused, as are bad values.
         assert!(BrakeParams { pedal: Some(p), ..c.clone() }.validate().unwrap_err().contains("not a mix"));
@@ -569,5 +880,156 @@ mod tests {
         let mut bad = b.clone();
         bad.rear.as_mut().unwrap().pad.mu_by_temperature_c = vec![[100.0, 0.4], [50.0, 0.4]];
         assert!(bad.validate().unwrap_err().contains("brakes.rear.pad.mu_by_temperature_c"));
+    }
+
+    /// The FF1600's axle with its caliper, circuit and pad wear (APE-222).
+    fn full_axle() -> AxleBrakeParams {
+        let mut a = axle();
+        a.pad.thickness_mm = Some(12.0);
+        a.pad.wear_mm_per_mj_by_temperature_c = Some(vec![[100.0, 0.04], [300.0, 0.05], [400.0, 0.15], [500.0, 0.5], [600.0, 1.5], [700.0, 4.0]]);
+        a.pad.convection = [0.15, 0.06];
+        a.master_cylinder_stroke_mm = Some(25.4);
+        a.full_pedal_cm3 = Some(2.0);
+        a.caliper = Some(CaliperParams { heat_capacity: 300.0, to_pad: 1.5, convection: [0.2, 0.06], fluid_cm3: 10.0 });
+        a
+    }
+
+    fn fluid() -> FluidParams {
+        FluidParams { dry_boiling_point_c: 312.0, wet_boiling_point_c: 216.0, water_percent: 0.0, vapour_cm3_per_kelvin: 0.15 }
+    }
+
+    fn full_brakes() -> BrakeParams {
+        let p = PedalParams { force: 600.0, ratio: 3.5, balance: 0.5 };
+        BrakeParams { max_torque: None, front_bias: None, pedal: Some(p), front: Some(full_axle()), rear: Some(full_axle()), fluid: Some(fluid()) }
+    }
+
+    #[test]
+    fn boiling_point_falls_with_water_and_validation_wants_it_all() {
+        let mut f = fluid();
+        assert!((f.boiling_point() - ZERO_CELSIUS - 312.0).abs() < 1e-9);
+        f.water_percent = 0.5 * WET_WATER_PERCENT;
+        assert!((f.boiling_point() - ZERO_CELSIUS - 264.0).abs() < 1e-9);
+        f.water_percent = 10.0;
+        assert!((f.boiling_point() - ZERO_CELSIUS - 216.0).abs() < 1e-9, "held at wet");
+        full_brakes().validate().unwrap();
+        // A caliper without the fluid, the fluid without a caliper, wear
+        // given by half or on one axle, a circuit too big: refused.
+        let mut b = full_brakes();
+        b.fluid = None;
+        assert!(b.validate().unwrap_err().contains("needs [brakes.fluid]"), "{:?}", b.validate());
+        let mut b = full_brakes();
+        b.rear.as_mut().unwrap().caliper = None;
+        assert!(b.validate().unwrap_err().contains("brakes.fluid needs"));
+        let mut b = full_brakes();
+        b.front.as_mut().unwrap().pad.thickness_mm = None;
+        assert!(b.validate().unwrap_err().contains("together"));
+        let mut b = full_brakes();
+        b.front.as_mut().unwrap().pad.thickness_mm = None;
+        b.front.as_mut().unwrap().pad.wear_mm_per_mj_by_temperature_c = None;
+        assert!(b.validate().unwrap_err().contains("both axles or neither"));
+        let mut b = full_brakes();
+        b.front.as_mut().unwrap().full_pedal_cm3 = Some(6.0);
+        assert!(b.validate().unwrap_err().contains("swept volume"));
+        let mut b = full_brakes();
+        b.fluid.as_mut().unwrap().wet_boiling_point_c = 400.0;
+        assert!(b.validate().unwrap_err().contains("brakes.fluid.wet_boiling_point_c"));
+        let mut c = BrakeParams::constant(2000.0, 0.6);
+        c.fluid = Some(fluid());
+        assert!(c.validate().unwrap_err().contains("hardware form"));
+    }
+
+    /// The pedal goes long as vapour forms, then to the floor; the pressure
+    /// is capped only once the stroke is used up.
+    #[test]
+    fn vapour_lengthens_the_pedal_then_caps_the_pressure() {
+        let b = full_brakes();
+        let swept = full_axle().master_cylinder_area() * 25.4e-3;
+        assert!((swept * 1e6 - 5.027).abs() < 0.001, "{}", swept * 1e6);
+        let (pedal, travel) = b.hydraulics(true, 1.0, 0.0);
+        assert_eq!(pedal, 1.0);
+        assert!((travel - 2.0e-6 / swept).abs() < 1e-12, "40 % of the stroke: {travel}");
+        let (pedal, travel) = b.hydraulics(true, 1.0, 2e-6);
+        assert!(pedal == 1.0 && (travel - 4.0e-6 / swept).abs() < 1e-12, "long but full: {pedal} {travel}");
+        let (pedal, travel) = b.hydraulics(true, 1.0, 4e-6);
+        assert!((pedal - (swept - 4e-6) / 2e-6).abs() < 1e-12 && travel == 1.0, "on the floor: {pedal} {travel}");
+        assert_eq!(b.hydraulics(true, 0.3, 6e-6), (0.0, 1.0));
+        // Without the fluid modelled: the pedal both ways.
+        assert_eq!(BrakeParams::constant(2000.0, 0.6).hydraulics(true, 0.4, 1e-5), (0.4, 0.4));
+    }
+
+    /// Vapour follows the caliper above boiling, up to the caliper's fluid,
+    /// and condenses more slowly than it forms.
+    #[test]
+    fn fluid_boils_and_condenses() {
+        let (a, f) = (full_axle(), fluid());
+        let mut s = BrakeTemperatures { caliper: f.boiling_point() + 10.0, ..BrakeTemperatures::uniform(400.0) };
+        for _ in 0..3000 {
+            a.boil(&mut s, &f, 1e-3);
+        }
+        assert!((s.vapour - 1.5e-6).abs() < 0.01e-6, "{}", s.vapour);
+        let mut hot = BrakeTemperatures { caliper: f.boiling_point() + 1000.0, ..s };
+        for _ in 0..5000 {
+            a.boil(&mut hot, &f, 1e-3);
+        }
+        assert!((hot.vapour - 10e-6).abs() < 1e-9, "no more than the caliper holds: {}", hot.vapour);
+        s.caliper = f.boiling_point() - 1.0;
+        a.boil(&mut s, &f, 1.0);
+        assert!(s.vapour > 0.8 * 1.5e-6 && s.vapour < 1.5e-6, "condensing over seconds: {}", s.vapour);
+        // The same at 360 Hz and 1 kHz (exact steps).
+        let mut fast = BrakeTemperatures { caliper: f.boiling_point() + 5.0, ..BrakeTemperatures::uniform(400.0) };
+        let mut slow = fast;
+        for _ in 0..360 {
+            a.boil(&mut slow, &f, 1.0 / 360.0);
+        }
+        for _ in 0..1000 {
+            a.boil(&mut fast, &f, 1e-3);
+        }
+        assert!((fast.vapour - slow.vapour).abs() < 1e-12, "{fast:?} {slow:?}");
+    }
+
+    /// The caliper settles between the pads and the air; worn pads conduct
+    /// more into it; the steady state matches the stepping.
+    #[test]
+    fn caliper_heats_from_the_pads_and_more_through_worn_ones() {
+        let a = full_axle();
+        let amb = Ambient::default();
+        let exact = a.steady_state(3000.0, 30.0, &amb);
+        let s = run(&a, BrakeTemperatures::uniform(amb.air), 3000.0, 30.0, 3000.0, 1e-3);
+        assert!((s.disc - exact.disc).abs() < 0.01 && (s.pad - exact.pad).abs() < 0.01 && (s.caliper - exact.caliper).abs() < 0.01, "{s:?} vs {exact:?}");
+        assert!(exact.pad > exact.caliper && exact.caliper > amb.air + 20.0, "{exact:?}");
+        assert!((a.caliper_conductance(Some(12e-3)) - 1.5).abs() < 1e-12 && (a.caliper_conductance(None) - 1.5).abs() < 1e-12);
+        assert!((a.caliper_conductance(Some(2e-3)) - 1.5 * 15.0 / 5.0).abs() < 1e-9);
+        let mut worn = BrakeTemperatures::uniform(amb.air);
+        let mut fresh = worn;
+        for _ in 0..600_000 {
+            a.step(&mut worn, 3000.0, 30.0, &amb, Some(2e-3), 1e-3);
+            a.step(&mut fresh, 3000.0, 30.0, &amb, Some(12e-3), 1e-3);
+        }
+        assert!(worn.caliper > fresh.caliper + 30.0, "{worn:?} vs {fresh:?}");
+        // Warm: the caliper where the pads would hold it at speed.
+        let w = a.warm();
+        assert!(w.caliper > amb.air + 50.0 && w.caliper < w.pad, "{w:?}");
+    }
+
+    /// Wear follows the energy, faster as the pads heat; a pad worn to the
+    /// backing plate grips as steel on iron.
+    #[test]
+    fn pads_wear_with_energy_and_temperature() {
+        let a = full_axle();
+        let at = |c: f64| a.wear(1e6, c + ZERO_CELSIUS, 1.0);
+        assert!((at(200.0) - 0.045e-3).abs() < 1e-12, "{}", at(200.0));
+        assert!((at(550.0) - 1.0e-3).abs() < 1e-12);
+        assert!(at(600.0) > 20.0 * at(300.0));
+        assert_eq!(a.wear(-5.0, 900.0, 1.0), 0.0);
+        assert_eq!(axle().wear(1e6, 900.0, 1.0), 0.0, "no wear without its curve");
+        assert_eq!(full_axle().pad.thickness(), Some(12e-3));
+        let b = full_brakes();
+        let warm = a.warm().disc;
+        let (new, f_new) = b.axle(true).torque(1.0, warm, 12e-3);
+        assert_eq!((new, f_new), b.axle(true).torque(1.0, warm, f64::INFINITY));
+        let (half, _) = b.axle(true).torque(1.0, warm, 0.25e-3);
+        let (gone, f_gone) = b.axle(true).torque(1.0, warm, 0.0);
+        assert!((f_gone - BACKING_PLATE_MU / 0.45).abs() < 1e-12 && (gone / new - BACKING_PLATE_MU / 0.45).abs() < 1e-12, "{f_gone}");
+        assert!((half - 0.5 * (new + gone)).abs() < 1e-9);
     }
 }

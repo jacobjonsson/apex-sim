@@ -36,6 +36,10 @@ pub struct WheelState {
     /// road, which its skid mark follows (a locked wheel marks as hard
     /// slowly as quickly).
     pub skid: f64,
+    /// The brake disc's thermal glow (APE-222: its temperature through
+    /// `apex_render::blackbody::glow`), the renderer's emissive units; 0
+    /// below ~330 degC and for brakes without temperatures.
+    pub disc_glow: [f32; 3],
 }
 
 /// What the render thread needs from physics each frame.
@@ -92,6 +96,7 @@ impl Snapshot {
         } else {
             out.acceleration
         };
+        let brakes = car.brake_temperatures();
         let wheels = std::array::from_fn(|i| {
             let c = &out.corners[i];
             let v = car.velocity + spin.cross(c.contact - car.position);
@@ -107,6 +112,10 @@ impl Snapshot {
                 contact: c.contact,
                 velocity: v,
                 skid: c.wheel.slip_power / v.x.hypot(v.y).max(1.0),
+                disc_glow: match (brakes, if i < 2 { &p.brakes.front } else { &p.brakes.rear }) {
+                    (Some(b), Some(a)) => apex_render::blackbody::glow(b[i].disc, a.disc.emissivity),
+                    _ => [0.0; 3],
+                },
             }
         });
         Self {

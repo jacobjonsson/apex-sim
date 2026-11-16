@@ -142,10 +142,29 @@ force = 557.09   # N at full pedal (57 kgf) [est]
 ratio = 3.5      # pedal leverage [est]
 balance = 0.51783 # share of the push-rod force on the front master cylinder
 
+# Racing DOT 4 fluid (APE-222): 312 degC dry, 216 wet, as the makers publish
+# for the common racing fluids (Motul RBF 600, AP 600) [pub]; DOT 4's
+# minimum is 230/155 and DOT 5.1's 260/180 [FMVSS 116]. Fresh. Vapour per
+# kelvin over boiling [est]: a caliper 7 K over its boiling point holds
+# ~1 cm^3, which with the other front caliper's takes the pedal from 40 %
+# of the master cylinder's stroke to 80 % at full push; 10 K over, the
+# pedal is on the floor.
+[brakes.fluid]
+dry_boiling_point_c = 312.0
+wet_boiling_point_c = 216.0
+water_percent = 0.0
+vapour_cm3_per_kelvin = 0.15
+
+# master_cylinder_stroke_mm, full_pedal_cm3 (APE-222): a 5/8 in master
+# cylinder of about an inch of stroke sweeps 5.0 cm^3; a sound circuit takes
+# 2.0 cm^3 at full pedal (hoses swelling, seals, calipers and pads giving)
+# [est], 40 % of the stroke.
 [brakes.front]
 master_cylinder_mm = 15.875 # 5/8 in [est]
 pistons_mm = [41.275]       # one 1 5/8 in piston a side [est]
 effective_radius = 0.105    # m: 254 mm disc, 45 mm pads [est]
+master_cylinder_stroke_mm = 25.4 # [est]
+full_pedal_cm3 = 2.0        # [est]
 
 # Solid grey-iron disc, 254 x 10 mm, ring to ~150 mm: 2.4 kg x 500 J/(kg K)
 # (iron's specific heat rises from 460 to ~600 between 20 and 600 degC).
@@ -167,18 +186,40 @@ to_hub = 0.8            # W/K through the bell and studs into the hub [est]
 # above it to 0.26 at 850. Settled over 8 robot laps (`drive lap 8`) the
 # fronts run 380-515 degC and the rears 260-355 at Cadwell Park and Apex
 # Park; 20 hard stops on the rig (chassis-rig) take the fronts to 735.
+# Convection: the pads' edges and backing plates (the caliper body is its
+# own node below).
+# Wear (APE-222): 12 mm of friction material new [est: club pads 12-15 mm].
+# The rate per megajoule through the brake [est]: Archard's law with the
+# specific wear rates published for semi-metallic pads (~1e-13 m^3/(N m) at
+# mu 0.45 over two 30 cm^2 pads: 0.04 mm/MJ) below 300 degC, then
+# doubling about every 60 K as the resin binder breaks down (the
+# exponential term of Rhee's wear law).
 [brakes.front.pad]
 heat_capacity = 200.0     # J/K
 to_disc = 1.5             # W/K through the friction faces
-convection = [0.3, 0.12]  # W/K, the caliper body
+convection = [0.15, 0.06] # W/K
 heat_share = 0.08
 mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
+thickness_mm = 12.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [300.0, 0.05], [400.0, 0.15], [500.0, 0.5], [600.0, 1.5], [700.0, 4.0]]
 
-# The rear: the same disc and pads, a smaller piston [est].
+# The caliper body with its fluid (APE-222): a two-pot alloy caliper,
+# ~0.7 kg x 900 J/(kg K), and ~10 cm^3 of fluid in it. Heat reaches it from
+# the pads through the pistons and the backing plates [est], more as the
+# pads wear thin; it cools in the wheel's airflow like the pads.
+[brakes.front.caliper]
+heat_capacity = 300.0    # J/K
+to_pad = 1.5             # W/K, new pads
+convection = [0.2, 0.06] # W/K: 1.3 W/K at 40 m/s, inside the wheel
+fluid_cm3 = 10.0
+
+# The rear: the same disc, pads and caliper, a smaller piston [est].
 [brakes.rear]
 master_cylinder_mm = 15.875 # 5/8 in [est]
 pistons_mm = [34.925]       # 1 3/8 in [est]
 effective_radius = 0.105
+master_cylinder_stroke_mm = 25.4
+full_pedal_cm3 = 1.6        # smaller pistons [est]
 
 [brakes.rear.disc]
 heat_capacity = 1200.0
@@ -190,9 +231,17 @@ to_hub = 0.8
 [brakes.rear.pad]
 heat_capacity = 200.0
 to_disc = 1.5
-convection = [0.3, 0.12]
+convection = [0.15, 0.06]
 heat_share = 0.08
 mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
+thickness_mm = 12.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [300.0, 0.05], [400.0, 0.15], [500.0, 0.5], [600.0, 1.5], [700.0, 4.0]]
+
+[brakes.rear.caliper]
+heat_capacity = 300.0
+to_pad = 1.5
+convection = [0.2, 0.06]
+fluid_cm3 = 10.0
 
 # Ford Kent 1600 (FF1600 spec: Weber 32/36 DGV, sealed camshaft). Ford quotes
 # 105 PS for the race Kent [pub]; other listings give 110-116 hp. The curve

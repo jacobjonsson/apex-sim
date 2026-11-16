@@ -138,10 +138,25 @@ force = 3492.1    # N, the actuator's full command [est]
 ratio = 1.0
 balance = 0.49551 # share on the front master cylinder
 
+# Racing brake fluid (APE-222): 310 degC dry, 270 wet, as Castrol publish
+# for SRF, the usual fluid in single-seater and endurance racing [pub].
+# Fresh. Vapour per kelvin over boiling [est], as the FF1600.
+[brakes.fluid]
+dry_boiling_point_c = 310.0
+wet_boiling_point_c = 270.0
+water_percent = 0.0
+vapour_cm3_per_kelvin = 0.15
+
+# master_cylinder_stroke_mm, full_pedal_cm3 (APE-222): a 3/4 in master
+# cylinder of 28 mm stroke sweeps 8.0 cm^3; the six-pot circuit takes 2.8
+# cm^3 at full command [est], 35 % of the stroke.
+
 [brakes.front]
 master_cylinder_mm = 19.05     # 3/4 in [est]
 pistons_mm = [27.0, 30.0, 33.0] # six-pot: three a side [est]
 effective_radius = 0.125       # m: 300 mm disc, 50 mm pads [est]
+master_cylinder_stroke_mm = 28.0 # [est]
+full_pedal_cm3 = 2.8           # [est]
 
 # Vented grey-iron disc, 300 x 28 mm: ~5.5 kg x 500 J/(kg K). The vanes
 # pump air as the wheel turns and a duct feeds them: b about three times
@@ -159,18 +174,34 @@ to_hub = 1.2            # W/K [est]
 # 300-700 degC at 0.50, fading above it to 0.30 at 1000. Settled over 8
 # robot laps the fronts run 440-590 degC and the rears 385-510 at Cadwell
 # Park and Apex Park.
+# Convection: the pads alone (the caliper is its own node below).
+# Wear (APE-222): 25 mm of friction material new [est: endurance pads];
+# the rate per megajoule [est], the FF1600 pads' shape moved up 100 K with
+# the window and half as fast (an endurance compound).
 [brakes.front.pad]
 heat_capacity = 350.0    # J/K
 to_disc = 2.5            # W/K
-convection = [0.5, 0.2]  # W/K
+convection = [0.25, 0.1] # W/K
 heat_share = 0.06
 mu_by_temperature_c = [[20.0, 0.36], [150.0, 0.44], [300.0, 0.50], [700.0, 0.50], [800.0, 0.45], [900.0, 0.37], [1000.0, 0.30]]
+thickness_mm = 25.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.02], [400.0, 0.025], [500.0, 0.075], [600.0, 0.25], [700.0, 0.75], [800.0, 2.0]]
+
+# The caliper round its pistons, with the fluid behind them (APE-222):
+# six-pot monobloc alloy, the part near the pistons ~0.5 kg; ducted [est].
+[brakes.front.caliper]
+heat_capacity = 450.0     # J/K
+to_pad = 2.0              # W/K, new pads
+convection = [0.3, 0.1]   # W/K: 2.2 W/K at 40 m/s
+fluid_cm3 = 15.0
 
 # The rear: the same disc and pads, smaller pistons [est].
 [brakes.rear]
 master_cylinder_mm = 19.05
 pistons_mm = [25.4, 27.0, 30.0]
 effective_radius = 0.125
+master_cylinder_stroke_mm = 28.0
+full_pedal_cm3 = 2.4
 
 [brakes.rear.disc]
 heat_capacity = 2750.0
@@ -182,9 +213,17 @@ to_hub = 1.2
 [brakes.rear.pad]
 heat_capacity = 350.0
 to_disc = 2.5
-convection = [0.5, 0.2]
+convection = [0.25, 0.1]
 heat_share = 0.06
 mu_by_temperature_c = [[20.0, 0.36], [150.0, 0.44], [300.0, 0.50], [700.0, 0.50], [800.0, 0.45], [900.0, 0.37], [1000.0, 0.30]]
+thickness_mm = 25.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.02], [400.0, 0.025], [500.0, 0.075], [600.0, 0.25], [700.0, 0.75], [800.0, 2.0]]
+
+[brakes.rear.caliper]
+heat_capacity = 450.0
+to_pad = 2.0
+convection = [0.3, 0.1]
+fluid_cm3 = 15.0
 
 # 2.0 l turbo four [AWSIM]: 473.25 hp (352.9 kW) at 6110 rpm, 566.91 N m at
 # 5860 rpm, red line 7500 rpm. Other sources say 390 or 449 hp (unresolved).
