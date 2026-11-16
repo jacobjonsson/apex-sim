@@ -117,9 +117,18 @@
 //! coupling's share, implicit in the speed difference). The step first
 //! solves it held; if the transfer that takes exceeds the capacity
 //! (evaluated at that `Tin`) it solves again slipping, with `X` at the
-//! capacity towards the slower axle. Massless outputs have no speed to
-//! overshoot, so the choice is exact each step: no chatter. Each axle's
-//! differential then splits its own torque as in step 3.
+//! capacity towards the slower axle. Slipping changes `Tin`, and so the
+//! capacity: `X` is iterated (secant steps, two to five solves) until it
+//! is the capacity at the slipping solution's own `Tin` (APE-249; taking
+//! it at the held `Tin` was up to 75 % off when the front wheels lock
+//! under braking). Massless outputs have no speed to overshoot, so the
+//! choice is exact each step: no chatter. Each axle's differential then
+//! splits its own torque as in step 3.
+//!
+//! With the wheels held, the shunt rings on both axles' springs (the
+//! front's referred through `front_ratio`): in parallel through a held
+//! centre, in series through an open one's split
+//! ([`DrivetrainParams::shunt_stiffness`]).
 //!
 //! Road loads and brakes are the wheels' own business: the solve uses the
 //! road load torques from this step's contact, and the brake clamp acts when
@@ -311,6 +320,9 @@ const DOG_FREE_ENGAGEMENT: f64 = 0.05;
 
 /// Gear-node speed over which drag fades in around zero [rad/s].
 const DRAG_SMOOTHING: f64 = 1.0;
+
+/// Most secant steps a slipping clutch's capacity takes ([`at_capacity`]).
+const CAPACITY_ITERATIONS: usize = 12;
 
 /// One four-stroke cycle of the crank [rad].
 const CYCLE: f64 = 4.0 * PI;
@@ -1185,6 +1197,29 @@ impl DrivetrainParams {
     /// rings on.
     pub fn common_stiffness(&self) -> f64 {
         self.axle(usize::from(self.driveline.layout != DriveLayout::Front)).common_stiffness()
+    }
+
+    /// The driveline's spring at the gear node with the wheels held [N m/rad]:
+    /// what the shunt rings on. One driven axle: its half-shafts in the
+    /// common mode ([`Self::common_stiffness`]). All-wheel drive: each
+    /// axle's (the front's with its propshaft, `front_stiffness`, referred
+    /// to the centre through `front_ratio`, `k / rho^2`); in parallel while
+    /// the centre's clutch holds (or it is solid), else in series through
+    /// the open differential's split, `1 / (s^2 / kf + (1 - s)^2 / kr)`.
+    pub fn shunt_stiffness(&self) -> f64 {
+        match (self.driveline.layout, &self.centre_diff) {
+            (DriveLayout::All, Some(c)) => {
+                let kf = self.axle(0).common_stiffness() / (c.front_ratio * c.front_ratio);
+                let kr = self.axle(1).common_stiffness();
+                if c.has_clutch() {
+                    kf + kr
+                } else {
+                    let s = c.front_share;
+                    1.0 / (s * s / kf + (1.0 - s) * (1.0 - s) / kr)
+                }
+            }
+            _ => self.common_stiffness(),
+        }
     }
 
     /// Number of forward gears.
@@ -2109,7 +2144,20 @@ impl Drivetrain {
                     let (solution, locked) = if cd.has_clutch() {
                         let h = held();
                         let capacity = cd.capacity(h.3);
-                        if h.4.abs() <= capacity { (h, true) } else { (slipping(h.4.clamp(-capacity, capacity)), false) }
+                        if h.4.abs() <= capacity {
+                            (h, true)
+                        } else {
+                            // Slipping changes Tin, and with it the
+                            // capacity: slip at the capacity of the
+                            // solution's own Tin (no more than holding
+                            // would take).
+                            let sign = h.4.signum();
+                            let slip = at_capacity(capacity, h.4.abs(), |xc| {
+                                let s = slipping(sign * xc);
+                                (cd.capacity(s.3), s)
+                            });
+                            (slip, false)
+                        }
                     } else {
                         (slipping(0.0), false)
                     };
@@ -2303,6 +2351,35 @@ impl Drivetrain {
             }
         }
     }
+}
+
+/// A clutch slipping at a capacity that depends on the solution it slips
+/// in: `solve(c)` gives the capacity at the solution with the clutch
+/// transferring `c` (>= 0), and that solution. Finds `c = capacity(c)` in
+/// [0, `most`] by secant steps from `start`, the capacity at the held
+/// solution; the solution is piecewise linear in `c`, so this takes two
+/// to five solves. Returns the solution at the last `c` tried.
+fn at_capacity<S>(start: f64, most: f64, solve: impl Fn(f64) -> (f64, S)) -> S {
+    let tolerance = |c: f64| 1e-9 * (1.0 + c.abs());
+    let mut c0 = start.clamp(0.0, most);
+    let (cap, mut solution) = solve(c0);
+    let mut g0 = cap - c0;
+    if g0.abs() <= tolerance(c0) {
+        return solution;
+    }
+    let mut c1 = cap.clamp(0.0, most);
+    for _ in 0..CAPACITY_ITERATIONS {
+        let (cap, s) = solve(c1);
+        solution = s;
+        let g1 = cap - c1;
+        if g1.abs() <= tolerance(c1) || c1 == c0 {
+            break;
+        }
+        let next = if g1 != g0 { c1 - g1 * (c1 - c0) / (g1 - g0) } else { cap };
+        (c0, g0) = (c1, g1);
+        c1 = next.clamp(0.0, most);
+    }
+    solution
 }
 
 fn smoothstep(x: f64) -> f64 {
@@ -3160,6 +3237,81 @@ mod tests {
             }
             let t = first_slip.expect("never slipped");
             assert!((t / expected - 1.0).abs() < 0.05, "h {h}: slipped at {t:.4} s vs {expected:.4}");
+        }
+    }
+
+    #[test]
+    fn awd_shunt_rings_on_both_axles_springs() {
+        // Wheels held by the road (huge inertia), a tip-in in first and
+        // fourth: the shunt rings on both axles' shafts, the front's (here
+        // softer, with its propshaft) referred through the front ratio; in
+        // parallel through a held centre, in series through an open one.
+        let stiff = |c: CentreDiffParams| CentreDiffParams { front_stiffness: Some(PerShaft::Both(7000.0)), front_ratio: 0.96, ..c };
+        let held = stiff(CentreDiffParams { preload: 5000.0, ..CentreDiffParams::open(0.4) });
+        let open = stiff(CentreDiffParams::open(0.2));
+        for (centre, name) in [(held, "held"), (open, "open")] {
+            let p = awd(centre);
+            let rear = p.common_stiffness();
+            for gear in [1, 4] {
+                let mut rig = Rig4::new(p.clone(), 1e9);
+                let g = p.overall_ratio(gear);
+                let w = 3000.0 * RPM_TO_RAD_S / g;
+                rig.dt.match_speed(w);
+                rig.dt.gear = gear;
+                rig.dt.omega = w * g;
+                rig.omegas = [w / 0.96, w / 0.96, w, w];
+                let h = 1e-3;
+                let mut shaft = Vec::new();
+                for i in 0..(6.0 / h) as usize {
+                    let throttle = if i as f64 * h >= 4.0 { 1.0 } else { 0.2 };
+                    let out = rig.step(throttle, None, [0.0; 4], h);
+                    if i as f64 * h > 4.0 {
+                        shaft.push(out.shaft_torque);
+                    }
+                }
+                let f = frequency(&shaft[..(0.8 / h) as usize], h);
+                let inertia = (p.engine.inertia + p.gearbox.input_inertia) * g * g + p.driveline.inertia;
+                let model = |k: f64| (k / inertia).sqrt() / (2.0 * PI);
+                let (expected, one_axle) = (model(p.shunt_stiffness()), model(rear));
+                // Undamped model, within ~2 %; the rear's springs alone
+                // are ~20 % low.
+                assert!((f / expected - 1.0).abs() < 0.04, "{name} gear {gear}: {f:.2} Hz vs {expected:.2} Hz (rear alone {one_axle:.2})");
+            }
+        }
+    }
+
+    /// Split-mu launch through a clutch-pack centre (40 % front, 50 N m +
+    /// 0.3 / 0.1, as chassis-rig's AWD variant): fronts on ice, rears
+    /// gripping, the engine clutch closing on the automatic. Each step's
+    /// largest relative gap between the centre's transfer while it slips
+    /// and its capacity at that step's own input torque; and the steps it
+    /// slipped.
+    fn split_mu_centre(p: &DrivetrainParams, h: f64) -> (f64, usize) {
+        let cd = p.centre_diff.clone().unwrap();
+        let mut rig = Rig4::new(p.clone(), 0.6);
+        rig.dt.set_lever(Some(1));
+        let (mut worst, mut slipping): (f64, usize) = (0.0, 0);
+        for _ in 0..(1.5 / h) as usize {
+            let w = rig.omegas;
+            let out = rig.step(1.0, None, [5.0 * w[0], 5.0 * w[1], 150.0 * w[2], 150.0 * w[3]], h);
+            if !out.centre_locked {
+                let capacity = cd.capacity(out.shaft_torque);
+                worst = worst.max((out.centre_torque.abs() / capacity - 1.0).abs());
+                slipping += 1;
+            }
+        }
+        (worst, slipping)
+    }
+
+    #[test]
+    fn centre_clutch_slips_at_its_capacity_for_its_own_input_torque() {
+        // The capacity is taken at the input torque of the solution it
+        // slips in (a coupled solve), not the held one's: exact each step.
+        let p = awd(CentreDiffParams { preload: 50.0, power_ramp: 0.3, coast_ramp: 0.1, ..CentreDiffParams::open(0.4) });
+        for h in [1e-3, 1.0 / 360.0] {
+            let (worst, slipping) = split_mu_centre(&p, h);
+            assert!(slipping > 100, "h {h}: slipped only {slipping} steps");
+            assert!(worst < 1e-6, "h {h}: transfer {:.3} % off its capacity", worst * 100.0);
         }
     }
 

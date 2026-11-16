@@ -51,7 +51,10 @@
 //!                    of the limiter (6500 rpm in the FF1600)
 //!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s (another
 //!                    car's gearing: 4000 rpm in 2nd), driveline
-//!                    torque ringing (shunt) and how fast the tires damp it
+//!                    torque ringing (shunt) and how fast the tires damp it,
+//!                    the engine on its mean torque (firing pulses off),
+//!                    against the rigid-wheel model on the driven axles'
+//!                    springs (all-wheel drive: both, `shunt_stiffness`)
 //!   brake_fade.csv   repeated hard stops (below), every 10 ms: front-left
 //!                    and rear-left disc and pad temperatures, friction,
 //!                    brake power and heat into the hub
@@ -83,8 +86,8 @@
 //! gas torque about the mean, the peak cylinder pressure (at 4500 rpm and
 //! peak torque) and the shaft torque's ripple by gear and speed; the
 //! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
-//! the shunt, each wheel's torque and twist after a tip-in, open and with
-//! a limited-slip differential.
+//! the shunt (firing pulses off), each wheel's torque and twist after a
+//! tip-in, open and with a limited-slip differential.
 //!
 //! Understeer gradient off and on power: the ramp steer again with the
 //! speed held by a PI throttle, freely and against a pull of 0.25 g at the
@@ -1418,7 +1421,7 @@ fn anti_pitch(def: &CarDefinition) {
 /// step and the dt.
 fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f64) {
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
-    let mut car = Car::new(def.clone());
+    let mut car = Car::new(mean_torque(def));
     car.set_speed(speed);
     assert_eq!(car.drivetrain().gear(), gear, "set_speed picks the gear for this speed");
     car.set_lever(Some(gear));
@@ -1436,6 +1439,17 @@ fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f6
         t += dt;
     }
     (shaft, accel, dt)
+}
+
+/// `def` with the engine giving its mean torque only (`firing_pulses`
+/// off): for the driveline's own response, which the firing pulses
+/// (APE-245) would ripple at the firing frequency.
+fn mean_torque(def: &CarDefinition) -> CarDefinition {
+    let mut v = def.clone();
+    if let Some(c) = &mut v.params.engine.compression {
+        c.firing_pulses = false;
+    }
+    v
 }
 
 /// Ringing after a step: frequency from the first two peaks [Hz], overshoot
@@ -1505,7 +1519,8 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);
         let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
         let g = p.overall_ratio(gear);
-        let held = (p.common_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        // Both axles' springs on all-wheel drive (APE-249).
+        let held = (p.shunt_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
         println!(
             "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
             speed * 3.6,
@@ -2065,7 +2080,7 @@ fn unequal_shafts(def: &CarDefinition, dt: f64) {
         }
     };
     let run = |def: &CarDefinition| {
-        let mut car = Car::new(def.clone());
+        let mut car = Car::new(mean_torque(def));
         car.set_speed(speed);
         car.set_lever(Some(2));
         let mut shaft = Vec::new();
