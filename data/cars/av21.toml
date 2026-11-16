@@ -41,8 +41,9 @@ track_rear = 1.524  # m [AWSIM 1.523969, likewise]
 
 # Suspension [est]: no IL-15 values are published. Rates for ride
 # frequencies of ~4.0 Hz front and ~3.6 Hz rear on the sprung corner mass;
-# dampers at ~0.35 of critical in bump, 1.5x that in rebound; kinematics
-# linearised about ride height (no linkage hardpoints).
+# dampers at ~0.35 of critical in bump, 1.5x that in rebound. Kinematics
+# from the hardpoints below (APE-73), solved in 3D; the linear values here
+# are what they give at ride height (the loader checks they agree).
 [front]
 tire = "tires/av21_front.toml"
 wheel = "wheels/av21_front.toml"
@@ -59,9 +60,26 @@ sv_ic_height = 0.09       # m [est] -> anti-dive ~18 % at 54 % front brakes
 bump_steer_deg_per_m = 0.0
 # Aero load at 75 m/s squashes the front ~11 mm (1.1 kN per wheel); the
 # rubber touches at 25 mm. The damper tops out before the spring comes
-# loose (1544 N preload / 100 kN/m = 15 mm).
-bump_stop = { gap = 0.025, rate = 50000.0, progression = 0.008 } # [est]
+# loose (1544 N preload / 100 kN/m = 15 mm). The rubbers push 15 % harder
+# squashing than recovering (a squash loses ~24 % of its energy) [est].
+bump_stop = { gap = 0.025, rate = 50000.0, progression = 0.008, hysteresis = 0.15 } # [est]
 droop_limit = 0.014 # [est]
+
+# Hardpoints of the left side (APE-73) [est: no IL-15 drawing or setup
+# sheet is published, nothing here is measured], m: [ahead of the axle
+# line, left of the centreline, above the ground]. A pushrod double
+# wishbone inside the 15 in rim: ball joints 130 / 420 mm up on the
+# steering axis ([steering] caster, KPI, trail, scrub), wishbones 0.58 /
+# 0.46 m long in the front view, their pivot axes inclined in side view
+# for the anti-dive above (side-view IC 3 m back, 90 mm up), no sweep in
+# plan view. Rack ahead of the axle on the front bulkhead, its ends where
+# the bump-steer curve is flattest (0.004 deg of toe at 40 mm of bump).
+# Designed from the linear values above with a [front.linkage] and its
+# tie_rod (the points `chassis-rig` prints), then written out as points.
+[front.hardpoints]
+lower = [[0.1567, 0.1912, 0.1281], [-0.1433, 0.1913, 0.1240], [0.0067, 0.7712, 0.1300]] # front pivot, rear pivot, ball joint
+upper = [[0.1150, 0.2713, 0.3876], [-0.1831, 0.2749, 0.3538], [-0.0340, 0.7305, 0.4200]]
+tie_rod = [[0.0800, 0.1595, 0.1992], [0.0800, 0.6995, 0.2200]] # inner (rack end), outer (steering arm)
 
 [rear]
 tire = "tires/av21_rear.toml"
@@ -77,8 +95,17 @@ fv_swing_arm_length = 2.5 # m [est]
 sv_swing_arm_length = 3.0 # m [est]
 sv_ic_height = 0.38       # m [est] -> anti-squat ~25 %
 bump_steer_deg_per_m = 0.0
-bump_stop = { gap = 0.030, rate = 50000.0, progression = 0.008 } # [est]
+bump_stop = { gap = 0.030, rate = 50000.0, progression = 0.008, hysteresis = 0.15 } # [est]
 droop_limit = 0.017 # [est], spring loose at 2043 N / 110 kN/m = 19 mm
+
+# [est], as the front: ball joints 120 / 400 mm up on an upright axis with
+# 3 deg of inclination and 35 mm of scrub, wishbones 0.55 / 0.45 m, the
+# side-view IC 3 m ahead and 380 mm up; a toe link behind the axle from
+# the gearbox casing, flattest bump steer (0.003 deg at 40 mm).
+[rear.hardpoints]
+lower = [[0.1494, 0.1714, 0.1503], [-0.1494, 0.1706, 0.1240], [0.0000, 0.7207, 0.1200]]
+upper = [[0.1500, 0.2577, 0.3617], [-0.1500, 0.2575, 0.3637], [0.0000, 0.7060, 0.4000]]
+tie_rod = [[-0.1100, 0.1120, 0.1520], [-0.1100, 0.6620, 0.1400]]
 
 [steering]
 ratio = 15.0               # [AWSIM] steering motor (wheel) angle / road-wheel angle

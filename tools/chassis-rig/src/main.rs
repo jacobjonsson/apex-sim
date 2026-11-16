@@ -14,9 +14,12 @@
 //! validation table.
 //!
 //! Prints the suspension kinematics (roll centres, camber gain, anti
-//! geometry, wheel-hop frequencies; then per axle camber, roll centre,
-//! steering axis and bump-stop force against travel, and the roll centre in
-//! roll), then checks the running car against
+//! geometry, wheel-hop frequencies; a 3D linkage's hardpoints; then per
+//! axle camber, roll centre, bump steer, anti-dive/-lift/-squat and the
+//! side-view IC, steering axis and bump-stop force against travel, and the
+//! roll centre in roll; then each bump rubber's hysteresis loop, the
+//! energy one squash loses at 1 kHz and 360 Hz), then checks the running
+//! car against
 //! them: lateral load transfer and its geometric/elastic split, camber,
 //! and the anti effects in braking and acceleration; and bump rubbers and
 //! droop limits in use (full braking, a kerb strip rolling and braking,
@@ -701,14 +704,17 @@ fn kinematics(def: &CarDefinition) {
     let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
     let rest = settled(def);
     let car = Car::new(def.clone());
-    println!(
-        "suspension kinematics ({}):",
-        if car.corner_kinematics(FL).is_linkage() {
-            "front-view wishbones solved at each travel, side view about a fixed IC; ride-height values"
+    let model = |c: usize| {
+        let k = car.corner_kinematics(c);
+        if k.is_spatial() {
+            "3D wishbones and tie rod solved at each travel"
+        } else if k.is_linkage() {
+            "front-view wishbones solved at each travel, side view about a fixed IC"
         } else {
             "linearised about ride height"
         }
-    );
+    };
+    println!("suspension kinematics (front: {}; rear: {}); ride-height values:", model(FL), model(RL));
     for (front, axle, tire) in [
         (true, &p.front, &def.front_tire),
         (false, &p.rear, &def.rear_tire),
@@ -740,9 +746,97 @@ fn kinematics(def: &CarDefinition) {
             g.camber_gain().to_degrees() * 0.01,
             axle.bump_steer_deg_per_m * 0.01,
         );
+        hardpoints(def, front);
         curves(def, &car, front);
     }
+    rubber_loops(def);
     println!();
+}
+
+/// The 3D hardpoints of an axle's left corner (given, or built from the
+/// linkage and the linear model), as a car file's `[*.hardpoints]` would
+/// give them: x ahead of the axle line, y left of the centreline, z above
+/// the ground [mm].
+fn hardpoints(def: &CarDefinition, front: bool) {
+    let p = &def.params;
+    let g = def.axle_geometry(front);
+    let Ok(Some(h)) = g.hardpoints(front) else { return };
+    let given = if front { &p.front } else { &p.rear }.hardpoints.is_some();
+    let h = h.shifted(Vec3::new(0.0, 0.5 * g.track, 0.0));
+    let mm = |v: Vec3| format!("[{:>6.1}, {:>6.1}, {:>6.1}]", v.x * 1e3, v.y * 1e3, v.z * 1e3);
+    println!(
+        "        hardpoints ({}), left side, mm [ahead of axle, left of centreline, above ground]:",
+        if given { "given" } else { "built from the linkage and the linear model" }
+    );
+    for (name, w) in [("lower", &h.lower), ("upper", &h.upper)] {
+        println!(
+            "          {name} wishbone: pivots {} {}, ball joint {}",
+            mm(w.front),
+            mm(w.rear),
+            mm(w.ball_joint)
+        );
+    }
+    println!(
+        "          {}: inner {}, outer {} ({:.0} mm long)",
+        if front { "tie rod" } else { "toe link" },
+        mm(h.tie_rod[0]),
+        mm(h.tie_rod[1]),
+        (h.tie_rod[1] - h.tie_rod[0]).length() * 1e3
+    );
+}
+
+/// Bump-rubber hysteresis loops: each axle's rubber squashed 10 and 20 mm
+/// past its gap and released, the travel following half a cosine each way
+/// over 0.2 s (a kerb strike's pace), stepped at 1 kHz and at 360 Hz: the
+/// work in and back and what one cycle loses.
+fn rubber_loops(def: &CarDefinition) {
+    let p = &def.params;
+    let mut lines = Vec::new();
+    for (name, axle) in [("front", &p.front), ("rear", &p.rear)] {
+        let Some(b) = axle.bump_stop else { continue };
+        if b.hysteresis == 0.0 {
+            lines.push(format!("  {name}: elastic (no hysteresis)"));
+            continue;
+        }
+        let cycle = |depth: f64, hz: f64| {
+            let n = (0.4 * hz).round() as usize;
+            let travel = |k: usize| b.gap + 0.5 * depth * (1.0 - (std::f64::consts::TAU * k as f64 / n as f64).cos());
+            let (mut h, mut f) = (0.0, 0.0);
+            let (mut put, mut back) = (0.0, 0.0);
+            for k in 1..=n {
+                let (q0, q) = (travel(k - 1), travel(k));
+                h = b.hysteresis_force(h, q, q - q0);
+                let f2 = b.force(q) + h;
+                let w = 0.5 * (f + f2) * (q - q0);
+                if q > q0 { put += w } else { back -= w }
+                f = f2;
+            }
+            (put, back)
+        };
+        let parts: Vec<String> = [0.01, 0.02]
+            .iter()
+            .map(|&d| {
+                let (put, back) = cycle(d, 1000.0);
+                let (put_s, back_s) = cycle(d, 360.0);
+                format!(
+                    "{:.0} mm: in {:.1} J, back {:.1} J, lost {:.1} J ({:.0} %), at 360 Hz lost {:.1} J",
+                    d * 1e3,
+                    put,
+                    back,
+                    put - back,
+                    100.0 * (put - back) / put,
+                    put_s - back_s
+                )
+            })
+            .collect();
+        lines.push(format!("  {name} (hysteresis {:.2}): {}", b.hysteresis, parts.join("; ")));
+    }
+    if !lines.is_empty() {
+        println!("bump-rubber loops (squash past the gap and release, 0.4 s, 1 kHz):");
+        for l in lines {
+            println!("{l}");
+        }
+    }
 }
 
 /// Camber, roll centre, steering axis and stop force against travel for one
@@ -756,29 +850,42 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
     let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
     let camber0 = axle.static_camber_deg.to_radians();
     let stop = |q: f64| axle.bump_stop.map_or(0.0, |b| b.force(q));
+    // Anti geometry at each travel (the side-view force line's slope):
+    // braking, and on power for a driven axle.
+    let (cg, wb, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
+    let share = if front { bias } else { 1.0 - bias };
+    let driven = p.layout().drives(usize::from(!front));
+    let (anti_name, power_name) = if front { ("dive", "lift pwr") } else { ("lift", "squat") };
     println!(
-        "        {:>6} {:>8} {:>9} {:>8} {:>7}{} {:>6}",
+        "        {:>6} {:>8} {:>9} {:>8} {:>7} {:>7} {:>6}{} {:>13}{} {:>6}",
         "travel",
         "camber",
         "gain",
         "RC above",
         "scrub",
+        "toe-in",
+        format!("anti-{anti_name}"),
+        if driven { format!(" {:>9}", format!("anti-{power_name}")) } else { String::new() },
+        "side-view IC",
         if front { "  caster    KPI  trail  scrub r" } else { "" },
         "stop"
     );
     println!(
-        "        {:>6} {:>8} {:>9} {:>8} {:>7}{} {:>6}",
+        "        {:>6} {:>8} {:>9} {:>8} {:>7} {:>7} {:>6}{} {:>13}{} {:>6}",
         "mm",
         "deg",
         "deg/10mm",
         "ground mm",
         "mm",
+        "deg",
+        "%",
+        if driven { format!(" {:>9}", "%") } else { String::new() },
+        "x, h mm",
         if front { "     deg    deg     mm       mm" } else { "" },
         "N"
     );
     let droop = axle.droop_limit.unwrap_or(0.04);
-    let mut travels: Vec<f64> = vec![-droop, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04];
-    travels.dedup();
+    let travels = std::iter::once(-droop).chain([-0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04, 0.06].into_iter().filter(|&q| q > -droop + 1e-9));
     for q in travels {
         let (a, b) = (kl.pose(q), kr.pose(q));
         let rc = apex_vehicle::suspension::roll_centre(track, &a, &b).map_or(f64::NAN, |(_, z)| z - q);
@@ -794,13 +901,24 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
         } else {
             String::new()
         };
+        // Side-view IC from the design contact patch, height above the
+        // ground under the wheel (which is at the travel in the body).
+        let ic = a.sv_instant_centre().map_or("-".to_string(), |(x, z)| format!("{:+.0}, {:.0}", x * 1e3, (z - q) * 1e3));
+        let power = if driven {
+            format!(" {:>9.1}", 100.0 * a.anti_squat(front, radius, cg, wb))
+        } else {
+            String::new()
+        };
         println!(
-            "        {:>+6.0} {:>+8.2} {:>+9.3} {:>8.1} {:>+7.1}{steering} {:>6.0}{}",
+            "        {:>+6.0} {:>+8.2} {:>+9.3} {:>8.1} {:>+7.1} {:>+7.3} {:>9.1}{power} {:>13}{steering} {:>6.0}{}",
             q * 1e3,
             (camber0 + a.camber).to_degrees(),
             a.camber_rate.to_degrees() * 0.01,
             rc * 1e3,
             a.contact.y * 1e3,
+            -a.steer.to_degrees(),
+            100.0 * a.anti_brake(front, share, cg, wb),
+            ic,
             stop(q),
             if axle.droop_limit.is_some_and(|d| (q + d).abs() < 1e-9) { "  (droop limit)" } else { "" }
         );
@@ -829,7 +947,7 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
 fn travel_limits(def: &CarDefinition) {
     let mut linear = def.clone();
     for axle in [&mut linear.params.front, &mut linear.params.rear] {
-        (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+        axle.make_linear();
     }
     let gaps = [&def.params.front, &def.params.rear].map(|a| a.bump_stop.map_or(f64::NAN, |b| b.gap * 1e3));
     println!(
@@ -1041,13 +1159,17 @@ fn anti_pitch(def: &CarDefinition) {
     for _ in 0..1000 {
         out = car.step(&Controls { brake: 0.5, clutch: Some(1.0), ..Default::default() }, 1e-3);
     }
+    // The geometry at ride height, and at the travel the car runs at.
+    let at = |c: usize| car.corner_kinematics(c).pose(out.corners[c].travel);
     println!(
-        "braking {:.2} g: anti-dive {:.0}% (geometry {:.0}%), anti-lift {:.0}% (geometry {:.0}%); travel front {:+.1} mm, rear {:+.1} mm",
+        "braking {:.2} g: anti-dive {:.0}% (geometry {:.0}%, {:.0}% at its travel), anti-lift {:.0}% (geometry {:.0}%, {:.0}% at its travel); travel front {:+.1} mm, rear {:+.1} mm",
         -out.acceleration.x / GRAVITY,
         100.0 * share(&out, FL, FR),
         100.0 * front.anti_brake(bias, h, l),
+        100.0 * at(FL).anti_brake(true, bias, h, l),
         100.0 * share(&out, RL, RR),
         100.0 * rear.anti_brake(1.0 - bias, h, l),
+        100.0 * at(RL).anti_brake(false, 1.0 - bias, h, l),
         out.corners[FL].travel * 1e3,
         out.corners[RL].travel * 1e3
     );
@@ -1063,19 +1185,23 @@ fn anti_pitch(def: &CarDefinition) {
     let mut travel = Vec::new();
     if p.layout().drives(1) {
         let radius = def.rear_tire.loaded_radius(rest.corners[RL].fz);
+        let at = car.corner_kinematics(RL).pose(out.corners[RL].travel).anti_squat(false, radius, h, l);
         parts.push(format!(
-            "anti-squat {:.0}% (geometry {:.0}%)",
+            "anti-squat {:.0}% (geometry {:.0}%, {:.0}% at its travel)",
             100.0 * share(&out, RL, RR),
-            100.0 * rear.anti_squat(radius, h, l) * (tr / (tf + tr))
+            100.0 * rear.anti_squat(radius, h, l) * (tr / (tf + tr)),
+            100.0 * at * (tr / (tf + tr))
         ));
         travel.push(format!("rear {:+.1} mm", out.corners[RL].travel * 1e3));
     }
     if p.layout().drives(0) {
         let radius = def.front_tire.loaded_radius(rest.corners[FL].fz);
+        let at = car.corner_kinematics(FL).pose(out.corners[FL].travel).anti_squat(true, radius, h, l);
         parts.push(format!(
-            "anti-lift on power {:.0}% (geometry {:.0}%)",
+            "anti-lift on power {:.0}% (geometry {:.0}%, {:.0}% at its travel)",
             100.0 * share(&out, FL, FR),
-            100.0 * front.anti_squat(radius, h, l) * (tf / (tf + tr))
+            100.0 * front.anti_squat(radius, h, l) * (tf / (tf + tr)),
+            100.0 * at * (tf / (tf + tr))
         ));
         travel.push(format!("front {:+.1} mm", out.corners[FL].travel * 1e3));
     }

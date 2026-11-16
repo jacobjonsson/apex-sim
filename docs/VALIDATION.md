@@ -68,6 +68,28 @@ degC), and the discs' temperatures: 380-515 degC at the fronts over a
 settled robot lap. A real car's disc temperatures (thermal paint or an IR
 sensor) and its pad supplier's friction curve would replace them.
 
+## Suspension hardpoints (APE-73)
+
+The suspension is solved in 3D from hardpoints: both wishbones' chassis
+pivot axes and ball joints and the tie rod (toe link at the rear), see
+`crates/vehicle/src/suspension.rs`. No FF1600 hardpoint sheet, drawing or
+setup sheet is published, so the FF1600's are **[est]**: built from its
+front-view linkage and the linear kinematics (roll centres, swing arms,
+side-view ICs, zero bump steer), which they reproduce exactly at ride
+height, with the rack ends and toe-link brackets placed where the
+bump-steer curves are flattest. `chassis-rig` prints the points. The
+validation table above is unchanged (step-steer overshoot 13.54 ->
+13.53 %).
+
+What would replace them: a hardpoint sheet for a real chassis (Van
+Diemen, Ray, Spectrum, Mygale) or a measurement of one on a jig, entered
+as `[front.hardpoints]` / `[rear.hardpoints]` (points in the car's frame;
+the loader checks the linear values and `[steering]` agree), and a
+bump-steer and camber-gain gauge reading of the same car to check the
+curves `chassis-rig` prints. The bump rubbers' hysteresis (0.15: a squash
+loses ~24 % of its energy) is also **[est]**; a rubber's loading and
+unloading curve from its maker would set it.
+
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 
 The ticket asks for real Magic Formula coefficients. None could be found:

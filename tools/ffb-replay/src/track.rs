@@ -301,12 +301,12 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
     r
 }
 
-/// The car without its linkage, bump stops and droop limits: kinematics
+/// The car without its linkage (or hardpoints), bump stops and droop limits: kinematics
 /// linearised about ride height, linear springs both ways.
 pub fn linear_suspension(def: &CarDefinition) -> CarDefinition {
     let mut d = def.clone();
     for axle in [&mut d.params.front, &mut d.params.rear] {
-        (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+        axle.make_linear();
     }
     d
 }

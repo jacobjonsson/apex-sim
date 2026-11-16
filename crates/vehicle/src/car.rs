@@ -9,9 +9,11 @@
 //!   each wheel moves relative to the body along one travel coordinate, with
 //!   roll centres, camber gain, bump steer and anti-dive/-lift/-squat from
 //!   the linkage's instant centres, which move with the travel (a solved
-//!   front-view four-bar). Each has its own unsprung mass on the tire's
+//!   front-view four-bar, or the whole double wishbone and tie rod in 3D).
+//!   Each has its own unsprung mass on the tire's
 //!   vertical spring, under the suspension spring, bump/rebound damper,
-//!   anti-roll bar, progressive bump rubber and droop limit. Spring
+//!   anti-roll bar, progressive bump rubber (with hysteresis) and droop
+//!   limit. Spring
 //!   preloads are set so the car sits level at its design ride height
 //!   under static load. The steering axis rides with the upright.
 //! - **Wheels:** [`Wheel`] per corner (spin dynamics + transient tire).
@@ -89,11 +91,10 @@
 //!
 //! # Deliberate simplifications
 //!
-//! - Side view: the upright rotates about a fixed instant centre (no
-//!   side-view hardpoints); bump steer is a constant rate (no tie-rod
-//!   hardpoint).
+//! - Without 3D hardpoints the side view rotates about a fixed instant
+//!   centre and bump steer is a constant rate.
 //! - The spring is linear both ways down to the droop limit (set before it
-//!   would come loose); bump rubbers have no hysteresis.
+//!   would come loose).
 //! - The contact patch does not move as the wheel steers (the car does not
 //!   rise either; the jacking moment is there).
 //!
@@ -223,6 +224,8 @@ struct Corner {
     /// Suspension travel [m] (positive = bump) and its rate [m/s].
     travel: f64,
     travel_rate: f64,
+    /// The bump rubber's hysteresis force [N] (0 without hysteresis).
+    rubber: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +331,7 @@ impl Car {
                 axis: kingpin.map(|g| KingpinAxis::new(&g, left, camber, radius)),
                 travel: 0.0,
                 travel_rate: 0.0,
+                rubber: 0.0,
             }
         };
         let corners = [corner(true, true), corner(true, false), corner(false, true), corner(false, false)];
@@ -922,7 +926,8 @@ impl Car {
         // Suspension forces first: the anti-roll bars need both sides.
         let stops: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
-            c.bump_stop.map_or(0.0, |b| b.force(c.travel)) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
+            // The rubber's hysteresis force is exactly 0 without hysteresis.
+            c.bump_stop.map_or(0.0, |b| b.force(c.travel) + c.rubber) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
         });
         let suspension: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
@@ -948,7 +953,11 @@ impl Car {
                 + c.unsprung_mass * (gravity - self.prev_accel).dot(j);
             let accel = (generalised - suspension[i]) / (c.unsprung_mass * j.length_squared());
             c.travel_rate += accel * dt;
-            c.travel += c.travel_rate * dt;
+            let moved = c.travel_rate * dt;
+            c.travel += moved;
+            if let Some(b) = c.bump_stop.filter(|b| b.hysteresis > 0.0) {
+                c.rubber = b.hysteresis_force(c.rubber, c.travel, moved);
+            }
 
             let f = tire_force[i] - j * (c.unsprung_mass * accel);
             force += f;
@@ -1117,6 +1126,34 @@ mod tests {
     fn av21() -> Car {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"))
+    }
+
+    /// Both car files solve their suspension in 3D (APE-73): the FF1600
+    /// builds its hardpoints from its linkage and tie rods (ride height its
+    /// linear values to 1e-9), the AV-21 gives them as points (within the
+    /// loader's tolerance of its linear values). Given points must also put
+    /// the steering axis where `[steering]` says.
+    #[test]
+    fn car_files_solve_their_suspension_in_3d() {
+        for (car, tol) in [(new_car(), 1e-9), (av21(), 2e-3)] {
+            let p = &car.definition().params;
+            for i in 0..4 {
+                let k = car.corner_kinematics(i);
+                assert!(k.is_spatial(), "corner {i}");
+                let (front, left) = (i < RL, i % 2 == 0);
+                let axle = if front { &p.front } else { &p.rear };
+                let lin = axle.geometry(if front { p.geometry.track_front } else { p.geometry.track_rear }).corner(front, left);
+                let (a, b) = (lin.pose(0.0), k.pose(0.0));
+                assert!((a.contact_rate - b.contact_rate).length() < tol, "corner {i}: {:?} vs {:?}", a.contact_rate, b.contact_rate);
+                assert!((a.camber_rate - b.camber_rate).abs() < tol && (a.pitch_rate - b.pitch_rate).abs() < tol);
+                assert!((a.steer_rate - b.steer_rate).abs() < tol, "corner {i}: bump steer {} vs {}", a.steer_rate, b.steer_rate);
+            }
+        }
+        let mut def = av21().definition().clone();
+        assert!(def.params.front.hardpoints.is_some() && def.check_steering_axis().is_ok());
+        def.params.steering.caster_deg += 1.0;
+        let e = def.check_steering_axis().unwrap_err();
+        assert!(e.contains("caster_deg = 7.99") && e.contains("[steering] must match"), "{e}");
     }
 
     /// The AV-21 (APE-171): static corner loads from its weight split, and
@@ -2132,7 +2169,7 @@ mod tests {
     fn linear_car() -> Car {
         car_with(|p| {
             for axle in [&mut p.front, &mut p.rear] {
-                (axle.linkage, axle.bump_stop, axle.droop_limit) = (None, None, None);
+                axle.make_linear();
             }
         })
     }
@@ -2264,6 +2301,50 @@ mod tests {
         // lateral wind-up from the bounce).
         assert!((car.position.z - rest).abs() < 1e-3, "settled {} vs {rest}", car.position.z);
         assert!(out.corners.iter().all(|c| c.stop_force == 0.0 && c.travel.abs() < 0.005));
+    }
+
+    /// The rubbers' hysteresis (APE-73) takes energy out of a landing: the
+    /// net work done on the front-left rubber (its force over its travel,
+    /// in and out again) is what it lost; elastic rubbers give it all back.
+    /// The same at 1 kHz and 360 Hz, and smooth: the rubber's force rises
+    /// and falls once per hit, no chatter at the reversals.
+    #[test]
+    fn rubber_hysteresis_absorbs_a_landing_without_chatter() {
+        let landing = |hysteresis: f64, dt: f64| {
+            let mut car = car_with(|p| {
+                for axle in [&mut p.front, &mut p.rear] {
+                    axle.bump_stop.as_mut().unwrap().hysteresis = hysteresis;
+                }
+            });
+            for _ in 0..(2.0 / dt) as usize {
+                car.step(&Controls::default(), dt);
+            }
+            car.position.z += 0.06;
+            car.velocity = Vec3::new(0.0, 0.0, -1.5);
+            let (mut work, mut prev, mut turns, mut rising, mut last_force) = (0.0, 0.0, 0, true, 0.0);
+            for _ in 0..(1.5 / dt) as usize {
+                let out = car.step(&Controls::default(), dt);
+                let (q, f) = (out.corners[FL].travel, out.corners[FL].stop_force.max(0.0));
+                work += 0.5 * (f + last_force) * (q - prev);
+                if f > 0.0 && last_force > 0.0 && (f > last_force) != rising {
+                    rising = !rising;
+                    turns += 1;
+                }
+                (prev, last_force) = (q, f);
+            }
+            (work, turns)
+        };
+        let mut lost = Vec::new();
+        for dt in [1e-3, 1.0 / 360.0] {
+            let ((elastic, _), (damped, turns)) = (landing(0.0, dt), landing(0.15, dt));
+            println!("landing at {:.0} Hz: front-left rubber gives back all but {elastic:.3} J elastic, {damped:.3} J with hysteresis 0.15 ({turns} turns of its force)", 1.0 / dt);
+            // (Elastic: what is left is the sum's discretisation, ~5 % of
+            // the loss at 360 Hz.)
+            assert!(damped > 1.0 && elastic.abs() < 0.1 * damped, "{elastic} {damped}");
+            assert!(turns <= 4, "the rubber's force chatters: {turns} turns");
+            lost.push(damped);
+        }
+        assert!((lost[1] / lost[0] - 1.0).abs() < 0.15, "1 kHz {} J vs 360 Hz {} J", lost[0], lost[1]);
     }
 
     /// Full braking alone dives the front ~10 mm, short of the rubbers (20 mm).

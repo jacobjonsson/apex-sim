@@ -40,8 +40,8 @@
 //! data/tracks/library.toml) or a track file relative to data/; default
 //! the library's first track (apex_park).
 //! --damping and --friction override the car's column (all modes); --linear
-//! drops the car's linkage, bump stops and droop limits (kinematics
-//! linearised about ride height). track --suspension compares that linear
+//! drops the car's linkage (or hardpoints), bump stops and droop limits
+//! (kinematics linearised about ride height). track --suspension compares that linear
 //! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
 //! the drive tool's ffb_damping stand-in), new (kingpin geometry and column

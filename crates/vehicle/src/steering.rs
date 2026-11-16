@@ -401,7 +401,17 @@ mod tests {
     }
 
     fn pose(contact: Vec3, camber: f64, pitch: f64) -> CornerPose {
-        CornerPose { travel: contact.z, contact, contact_rate: Vec3::Z, camber, camber_rate: 0.0, steer: 0.0, pitch, pitch_rate: 0.0 }
+        CornerPose {
+            travel: contact.z,
+            contact,
+            contact_rate: Vec3::Z,
+            camber,
+            camber_rate: 0.0,
+            steer: 0.0,
+            steer_rate: 0.0,
+            pitch,
+            pitch_rate: 0.0,
+        }
     }
 
     #[test]

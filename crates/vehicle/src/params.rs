@@ -4,7 +4,7 @@ use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
 use crate::steering::{ColumnParams, KingpinGeometry};
 use crate::GRAVITY;
-use crate::suspension::{AxleGeometry, BumpStop, LinkageGeometry};
+use crate::suspension::{AxleGeometry, BumpStop, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
 use crate::wheel::WheelParams;
 use apex_core::math::Vec3;
@@ -160,10 +160,14 @@ pub struct AxleParams {
     /// Toe-in per metre of bump [deg/m].
     pub bump_steer_deg_per_m: f64,
     /// Front-view wishbone hardpoints; absent = kinematics linearised about
-    /// ride height (fixed instant centres).
+    /// ride height (fixed instant centres). With a tie rod, 3D.
     #[serde(default)]
     pub linkage: Option<LinkageParams>,
-    /// Progressive bump rubber; absent = none.
+    /// The left corner's 3D hardpoints, given (instead of `linkage`); the
+    /// values above must agree with them at ride height.
+    #[serde(default)]
+    pub hardpoints: Option<HardpointParams>,
+    /// Progressive bump rubber (and its hysteresis); absent = none.
     #[serde(default)]
     pub bump_stop: Option<BumpStop>,
     /// Rebound travel at which the damper tops out [m]; absent = no limit.
@@ -189,9 +193,49 @@ pub struct LinkageParams {
     pub kpi_deg: Option<f64>,
     #[serde(default)]
     pub scrub_radius: Option<f64>,
+    /// The tie rod (rear: the toe link); present = the linkage is solved
+    /// in 3D (APE-73, see [`crate::suspension`]).
+    #[serde(default)]
+    pub tie_rod: Option<TieRodParams>,
+}
+
+/// A tie rod or toe link for a `[linkage]`, the left side [m].
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TieRodParams {
+    /// Outer joint on the upright's steering arm: ahead of the contact
+    /// patch (negative: behind), inboard of it, above the ground.
+    pub outer: [f64; 3],
+    /// Inner joint (rack end, or the toe link's chassis bracket): ahead of
+    /// and inboard of the contact patch. Its height is set so the bump
+    /// steer at ride height is `bump_steer_deg_per_m`.
+    pub inner: [f64; 2],
+}
+
+/// A corner's suspension hardpoints, as a manufacturer's or setup sheet
+/// gives them: the left side, at design ride height, each [x ahead of the
+/// axle line, y left of the car's centreline, z above the ground] [m]. The
+/// line through the ball joints is the upright's axis (the steering axis
+/// at the front: it must give `[steering]`'s caster, KPI, trail and scrub).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardpointParams {
+    /// Lower wishbone: front chassis pivot, rear chassis pivot, ball joint.
+    pub lower: [[f64; 3]; 3],
+    /// Upper wishbone, likewise.
+    pub upper: [[f64; 3]; 3],
+    /// Tie rod (rear: toe link): inner joint, outer joint.
+    pub tie_rod: [[f64; 3]; 2],
 }
 
 impl AxleParams {
+    /// Drops the linkage or hardpoints, the bump rubber and the droop
+    /// limit: kinematics linearised about ride height, linear springs both
+    /// ways (the "linear" suspension comparison runs use).
+    pub fn make_linear(&mut self) {
+        (self.linkage, self.hardpoints, self.bump_stop, self.droop_limit) = (None, None, None, None);
+    }
+
     /// The linear kinematics alone (no linkage).
     pub fn geometry(&self, track: f64) -> AxleGeometry {
         AxleGeometry {
@@ -202,6 +246,7 @@ impl AxleParams {
             sv_ic_height: self.sv_ic_height,
             bump_steer: self.bump_steer_deg_per_m.to_radians(),
             linkage: None,
+            hardpoints: None,
         }
     }
 }
@@ -321,8 +366,9 @@ impl CarDefinition {
             params,
         };
         for (front, name) in [(true, "front"), (false, "rear")] {
-            def.axle_geometry(front).validate().map_err(|e| format!("{car_file}: {name}: {e}"))?;
+            def.axle_geometry(front).validate(front).map_err(|e| format!("{car_file}: {name}: {e}"))?;
         }
+        def.check_steering_axis().map_err(|e| format!("{car_file}: {e}"))?;
         Ok(def)
     }
 
@@ -349,22 +395,68 @@ impl CarDefinition {
             (&p.rear, p.geometry.track_rear, &self.rear_tire)
         };
         let mut g = axle.geometry(track);
+        let static_camber = axle.static_camber_deg.to_radians();
+        let wheel_radius = tire.loaded_radius(self.static_load(front));
         g.linkage = axle.linkage.map(|l| {
-            let (kpi_deg, scrub) = if front {
-                (p.steering.kpi_deg, p.steering.scrub_radius)
+            let (kpi_deg, scrub, caster_deg, trail) = if front {
+                let s = &p.steering;
+                (s.kpi_deg, s.scrub_radius, s.caster_deg, s.mechanical_trail)
             } else {
-                (l.kpi_deg.unwrap_or(0.0), l.scrub_radius.unwrap_or(0.0))
+                (l.kpi_deg.unwrap_or(0.0), l.scrub_radius.unwrap_or(0.0), 0.0, 0.0)
             };
             LinkageGeometry {
                 ball_joint_heights: l.ball_joint_heights,
                 arm_lengths: l.arm_lengths,
                 axis_inclination: kpi_deg.to_radians(),
                 axis_offset: scrub,
-                static_camber: axle.static_camber_deg.to_radians(),
-                wheel_radius: tire.loaded_radius(self.static_load(front)),
+                axis_caster: caster_deg.to_radians(),
+                axis_trail: trail,
+                static_camber,
+                wheel_radius,
+                // Car file: ahead, inboard, up; the wheel's frame: y outward.
+                tie_rod: l.tie_rod.map(|t| TieRodGeometry {
+                    outer: Vec3::new(t.outer[0], -t.outer[1], t.outer[2]),
+                    inner: (t.inner[0], -t.inner[1]),
+                }),
+            }
+        });
+        // Given hardpoints: from the axle line on the centreline to the
+        // design contact patch.
+        g.hardpoints = axle.hardpoints.map(|h| {
+            let at = |p: [f64; 3]| Vec3::new(p[0], p[1] - 0.5 * track, p[2]);
+            let arm = |a: [[f64; 3]; 3]| Wishbone { front: at(a[0]), rear: at(a[1]), ball_joint: at(a[2]) };
+            Hardpoints {
+                lower: arm(h.lower),
+                upper: arm(h.upper),
+                tie_rod: h.tie_rod.map(at),
+                static_camber,
+                wheel_radius,
             }
         });
         g
+    }
+
+    /// Given front hardpoints must put the steering axis where `[steering]`
+    /// says (the car turns the wheels about that).
+    pub(crate) fn check_steering_axis(&self) -> Result<(), String> {
+        let Some(h) = self.axle_geometry(true).hardpoints else { return Ok(()) };
+        let s = &self.params.steering;
+        let (caster, kpi, trail, scrub) = h.axis();
+        let ok = (caster.to_degrees() - s.caster_deg).abs() <= 0.05
+            && (kpi.to_degrees() - s.kpi_deg).abs() <= 0.05
+            && (trail - s.mechanical_trail).abs() <= 5e-4
+            && (scrub - s.scrub_radius).abs() <= 5e-4;
+        if ok {
+            return Ok(());
+        }
+        Err(format!(
+            "front.hardpoints: the ball joints give caster_deg = {:.2}, kpi_deg = {:.2}, mechanical_trail = {:.4}, \
+             scrub_radius = {:.4}; [steering] must match (within 0.05 deg, 0.5 mm)",
+            caster.to_degrees(),
+            kpi.to_degrees(),
+            trail,
+            scrub
+        ))
     }
 }
 
@@ -457,6 +549,9 @@ impl CarParams {
                 && (l.kpi_deg.is_some() || l.scrub_radius.is_some())
             {
                 return Err("front.linkage: kpi_deg and scrub_radius come from [steering]".into());
+            }
+            if axle.linkage.is_some() && axle.hardpoints.is_some() {
+                return Err(format!("{name}: give either [{name}.linkage] or [{name}.hardpoints], not both"));
             }
         }
         if let Some(map) = &self.aero.map {

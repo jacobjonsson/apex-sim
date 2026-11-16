@@ -34,8 +34,50 @@
 //! bend: short upper arms gain camber faster in bump, the roll centre drops
 //! as the car settles and moves sideways as it rolls (each side's force line
 //! goes through its own, moving IC). The side view rotates exactly about the
-//! fixed side-view IC (no side-view hardpoints yet), so anti-dive/-lift/-squat
-//! change a little with travel, and the upright's pitch changes the caster.
+//! fixed side-view IC, so anti-dive/-lift/-squat change a little with
+//! travel, and the upright's pitch changes the caster.
+//!
+//! # In 3D: hardpoints and the tie rod (APE-73)
+//!
+//! A linkage with a tie rod (a toe link at the rear) is solved in 3D, as a
+//! real double wishbone: each wishbone swings about the axis through its two
+//! chassis pivots, the upright hangs between the ball joints, and the tie
+//! rod, from a fixed inner joint (the rack held still, or the chassis) to the
+//! steering arm, sets how far the upright turns about its ball-joint axis.
+//! Assembly is closed-form for a given lower-arm angle (the upper ball joint
+//! on its circle at the upright's length from the lower, then the tie rod on
+//! its sphere), and a Newton step on that angle finds the travel; the rates
+//! come from the linkage's velocities (a rigid-body twist), not from
+//! differences. One description gives both views: the front-view IC, roll
+//! centre and camber curve; the side-view IC, and with it the
+//! anti-dive/-lift/-squat ([`CornerPose::anti_brake`]) and the upright's
+//! pitch (caster), from where the pivot axes, inclined in side view, carry
+//! the ball joints. An axis not swept in plan view moves its ball joint
+//! along a straight line in side view, so with both unswept the IC rides up
+//! and down with the wheel and the anti percentages barely change (the
+//! fixed IC let them fall ~10 % of their value per 10 mm of bump); swept
+//! axes bend them. And the bump-steer curve: the toe change the tie rod
+//! forces.
+//!
+//! The upright's motion is split as the car uses it: an unsteered part
+//! (pitch about y after a camber turn about x, carrying the ball-joint axis
+//! where the wishbones put it), which moves the contact patch and the
+//! steering axis, plus a turn about the ball-joint axis (the steering axis
+//! at the front), which is the bump steer. The car turns the wheel about
+//! that axis by the bump steer as it does for the driver's steer, so, as
+//! there, steering does not move the contact patch.
+//!
+//! The hardpoints are given (`[front.hardpoints]` in the car file, a
+//! manufacturer's or setup sheet's points), or built from the front-view
+//! linkage and the linear model: the ball joints on the steering axis (now
+//! with its caster and trail), each wishbone's pivot axis as fore-aft as it
+//! can be while moving its ball joint the way the linear model's instant
+//! centres do at ride height, with the front-view arm length; the tie rod's
+//! inner joint at the height that gives the linear bump steer. Built that
+//! way, the ride-height rates are the linear model's (to 1e-9) and the
+//! hardpoints only add the shape away from it, as the front-view linkage
+//! does. Given ones must agree with the linear values in the car file (the
+//! loader checks, and says what they give).
 //!
 //! Without a linkage the linear model is used (fixed instant centres,
 //! constant rates), kept for comparison.
@@ -50,7 +92,15 @@
 //! # Bump stops and droop limits
 //!
 //! [`BumpStop`]: a progressive rubber that starts carrying load `gap` into
-//! bump, its rate rising with the square of its compression.
+//! bump, its rate rising with the square of its compression. With
+//! `hysteresis` it pushes harder squashing than recovering, like real
+//! rubber: a hysteresis force that follows the travel at twice the rubber's
+//! rate and saturates at +-`hysteresis` x the elastic force (a spring and a
+//! slider in series, rate-independent). Reversing walks it smoothly from the
+//! loading curve to the unloading one over about `hysteresis` x (force /
+//! rate) of travel, so a small vibration is elastic, there is no step in
+//! force to chatter on, and the loop is the same at any step rate. A full
+//! squash and release loses about 2 `hysteresis` of the elastic energy.
 //! [`DroopLimit`]: the damper at full extension (or a droop strap) holds the
 //! wheel to the body below `droop` of rebound travel: a stiff, damped stop
 //! that can only pull the wheel up, never push it away. Both act along the
@@ -81,8 +131,12 @@ pub struct CornerKinematics {
     side: f64,
     /// Side-view IC relative to the design contact patch: (x, height).
     sv_ic: (f64, f64),
-    /// Front-view linkage, solved in the left wheel's frame; None = linear.
+    /// Front-view linkage, solved in the left wheel's frame; None = linear
+    /// (or 3D).
     linkage: Option<Linkage>,
+    /// The 3D linkage, solved in the left wheel's frame; when present it
+    /// replaces the front-view linkage and the side-view IC.
+    spatial: Option<SpatialLinkage>,
 }
 
 /// The corner at one travel.
@@ -100,11 +154,43 @@ pub struct CornerPose {
     pub camber: f64,
     /// d(camber)/d(travel) [rad/m].
     pub camber_rate: f64,
-    /// Bump steer [rad], ISO sign.
+    /// Bump steer [rad], ISO sign, and its rate [rad/m].
     pub steer: f64,
+    pub steer_rate: f64,
     /// Upright rotation about body +y [rad] and its rate [rad/m].
     pub pitch: f64,
     pub pitch_rate: f64,
+}
+
+impl CornerPose {
+    /// Anti-dive (front) or anti-lift (rear) at this travel: the share of
+    /// the braking load transfer onto (front) or off (rear) the axle that
+    /// its links carry, for outboard brakes taking `brake_share` of the
+    /// braking. The contact patch's fore-aft motion per metre of bump is the
+    /// side-view force line's slope (towards the side-view IC); at ride
+    /// height it is [`AxleGeometry::anti_brake`].
+    pub fn anti_brake(&self, front: bool, brake_share: f64, cg_height: f64, wheelbase: f64) -> f64 {
+        let ahead = if front { 1.0 } else { -1.0 };
+        ahead * self.contact_rate.x * wheelbase / cg_height * brake_share
+    }
+
+    /// Anti-squat (rear) or anti-lift on power (front) at this travel for
+    /// an axle driven through half-shafts carrying all the drive (see
+    /// [`AxleGeometry::anti_squat`]): the drive force at the ground moves
+    /// with the contact patch, the shaft torque with the upright's pitch.
+    pub fn anti_squat(&self, front: bool, wheel_radius: f64, cg_height: f64, wheelbase: f64) -> f64 {
+        let toward_middle = if front { -1.0 } else { 1.0 };
+        -toward_middle * (self.contact_rate.x + wheel_radius * self.pitch_rate) * wheelbase / cg_height
+    }
+
+    /// The side-view instant centre at this travel, (ahead, above) the
+    /// design contact patch [m] (body frame, the ground at the patch is at
+    /// `travel`): where the upright's unsteered side-view motion turns
+    /// about. None when it does not pitch.
+    pub fn sv_instant_centre(&self) -> Option<(f64, f64)> {
+        (self.pitch_rate.abs() > 1e-12)
+            .then(|| (self.contact.x + 1.0 / self.pitch_rate, self.contact.z - self.contact_rate.x / self.pitch_rate))
+    }
 }
 
 /// One axle's geometry, as in the car file.
@@ -122,8 +208,11 @@ pub struct AxleGeometry {
     pub sv_ic_height: f64,
     /// Toe-in per metre of bump [rad/m].
     pub bump_steer: f64,
-    /// Front-view hardpoints; None = linear kinematics.
+    /// Front-view hardpoints; None = linear kinematics. With a tie rod the
+    /// linkage is solved in 3D.
     pub linkage: Option<LinkageGeometry>,
+    /// Given 3D hardpoints (replace `linkage`); None = none given.
+    pub hardpoints: Option<Hardpoints>,
 }
 
 /// What the front-view four-bar is built from (besides the design IC).
@@ -139,10 +228,89 @@ pub struct LinkageGeometry {
     /// front: the steering axis (KPI, scrub radius).
     pub axis_inclination: f64,
     pub axis_offset: f64,
+    /// The axis' side-view tilt, top rearward [rad], and where it meets
+    /// the ground ahead of the contact patch [m]. At the front: caster and
+    /// mechanical trail. The front-view linkage ignores them; the 3D one
+    /// puts the ball joints there.
+    pub axis_caster: f64,
+    pub axis_trail: f64,
     /// Static ISO inclination of the left wheel [rad] (negative = top inboard).
     pub static_camber: f64,
     /// Loaded radius at static load [m].
     pub wheel_radius: f64,
+    /// The tie rod (toe link at the rear); present = solved in 3D.
+    pub tie_rod: Option<TieRodGeometry>,
+}
+
+/// A tie rod for a linkage built from the linear model, left wheel's frame
+/// (x forward, y outward, z up, from the design contact patch) [m].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TieRodGeometry {
+    /// The outer joint, on the upright's steering arm.
+    pub outer: Vec3,
+    /// The inner joint's x and y (rack end or chassis bracket); its height
+    /// is set so the bump steer at ride height is the linear model's.
+    pub inner: (f64, f64),
+}
+
+/// One wishbone's hardpoints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wishbone {
+    /// Chassis pivots: two points on the axis the wishbone swings about
+    /// (only that axis matters to the kinematics).
+    pub front: Vec3,
+    pub rear: Vec3,
+    /// The outer ball joint, on the upright.
+    pub ball_joint: Vec3,
+}
+
+/// A corner's suspension hardpoints at design ride height, left wheel's
+/// frame: x forward, y outward, z up, from the design contact patch [m].
+/// The ball joints' line is the upright's axis (the steering axis at the
+/// front).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hardpoints {
+    pub lower: Wishbone,
+    pub upper: Wishbone,
+    /// Tie rod (toe link): inner joint (rack end or chassis), outer joint
+    /// (steering arm, on the upright).
+    pub tie_rod: [Vec3; 2],
+    /// Static ISO inclination of the left wheel [rad] and loaded radius [m].
+    pub static_camber: f64,
+    pub wheel_radius: f64,
+}
+
+/// What an axle's kinematics are at ride height, in the linear model's
+/// terms (see [`AxleGeometry`]): what given hardpoints must agree with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RideHeightValues {
+    /// [m]
+    pub roll_centre_height: f64,
+    pub fv_swing_arm_length: f64,
+    pub sv_swing_arm_length: f64,
+    pub sv_ic_height: f64,
+    /// Toe-in per metre of bump [rad/m].
+    pub bump_steer: f64,
+}
+
+impl Hardpoints {
+    /// The ball-joint axis as steering geometry (see
+    /// [`crate::steering::KingpinGeometry`]): caster and KPI [rad], where it
+    /// meets the ground ahead of and inboard of the contact patch [m].
+    pub fn axis(&self) -> (f64, f64, f64, f64) {
+        let (l, u) = (self.lower.ball_joint, self.upper.ball_joint);
+        let e = u - l;
+        let ground = l - e * (l.z / e.z);
+        ((-e.x).atan2(e.z), (-e.y).atan2(e.z), ground.x, -ground.y)
+    }
+
+    /// The same points moved by `shift` (e.g. from the contact patch to
+    /// the axle line on the car's centreline: the car file's frame).
+    pub fn shifted(&self, shift: Vec3) -> Self {
+        let m = |p: Vec3| p + shift;
+        let w = |a: &Wishbone| Wishbone { front: m(a.front), rear: m(a.rear), ball_joint: m(a.ball_joint) };
+        Self { lower: w(&self.lower), upper: w(&self.upper), tie_rod: self.tie_rod.map(m), ..*self }
+    }
 }
 
 impl AxleGeometry {
@@ -157,6 +325,10 @@ impl AxleGeometry {
         // moves the patch away from the IC by height / length per metre.
         let toward_middle = if front { -1.0 } else { 1.0 };
         let sv = self.sv_ic_height / self.sv_swing_arm_length;
+        let spatial = self
+            .hardpoints(front)
+            .and_then(|h| h.map(|h| SpatialLinkage::new(&h)).transpose())
+            .expect("linkage validated when the car was loaded");
         CornerKinematics {
             contact_rate: Vec3::new(-toward_middle * sv, side * self.roll_centre_height / (0.5 * self.track), 1.0),
             camber_rate: -side / self.fv_swing_arm_length,
@@ -164,22 +336,128 @@ impl AxleGeometry {
             pitch_rate: toward_middle / self.sv_swing_arm_length,
             side,
             sv_ic: (toward_middle * self.sv_swing_arm_length, self.sv_ic_height),
-            linkage: self.linkage.map(|g| Linkage::new(&g, self.fv_ic()).expect("linkage validated when the car was loaded")),
+            linkage: if spatial.is_some() {
+                None
+            } else {
+                self.linkage.map(|g| Linkage::new(&g, self.fv_ic()).expect("linkage validated when the car was loaded"))
+            },
+            spatial,
         }
     }
 
-    /// Checks that the linkage (if any) assembles and moves through +-80 mm.
-    pub fn validate(&self) -> Result<(), String> {
-        let Some(g) = &self.linkage else { return Ok(()) };
-        let l = Linkage::new(g, self.fv_ic())?;
-        if l.range.0 > -0.08 || l.range.1 < 0.08 {
+    /// Checks that the linkage (if any) assembles and moves through +-80
+    /// mm, and that given hardpoints agree with the linear values.
+    pub fn validate(&self, front: bool) -> Result<(), String> {
+        let range = if let Some(h) = self.hardpoints(front)? {
+            let l = SpatialLinkage::new(&h)?;
+            if self.hardpoints.is_some() {
+                self.check_ride_height(&l.ride_height_values(front, self.track))?;
+            }
+            l.range
+        } else if let Some(g) = &self.linkage {
+            Linkage::new(g, self.fv_ic())?.range
+        } else {
+            return Ok(());
+        };
+        if range.0 > -0.08 || range.1 < 0.08 {
             return Err(format!(
                 "linkage only moves from {:.0} to {:+.0} mm of travel (needs +-80 mm)",
-                l.range.0 * 1e3,
-                l.range.1 * 1e3
+                range.0 * 1e3,
+                range.1 * 1e3
             ));
         }
         Ok(())
+    }
+
+    /// Given hardpoints must give the car file's linear values at ride
+    /// height (they are the linear model, the comparison runs and the rig's
+    /// reference), within what rounding the file's numbers needs.
+    fn check_ride_height(&self, v: &RideHeightValues) -> Result<(), String> {
+        let close = |a: f64, b: f64, abs: f64, rel: f64| (a - b).abs() <= abs + rel * b.abs();
+        let ok = close(v.roll_centre_height, self.roll_centre_height, 1e-3, 0.0)
+            && close(v.fv_swing_arm_length, self.fv_swing_arm_length, 0.0, 0.01)
+            && close(v.sv_swing_arm_length, self.sv_swing_arm_length, 0.0, 0.01)
+            && close(v.sv_ic_height, self.sv_ic_height, 1e-3, 0.0)
+            && close(v.bump_steer.to_degrees(), self.bump_steer.to_degrees(), 0.05, 0.0);
+        if ok {
+            return Ok(());
+        }
+        Err(format!(
+            "hardpoints give roll_centre_height = {:.4}, fv_swing_arm_length = {:.3}, sv_swing_arm_length = {:.3}, \
+             sv_ic_height = {:.4}, bump_steer_deg_per_m = {:.3}; the axle's values must match (within 1 mm, 1 %, 0.05 deg/m)",
+            v.roll_centre_height,
+            v.fv_swing_arm_length,
+            v.sv_swing_arm_length,
+            v.sv_ic_height,
+            v.bump_steer.to_degrees()
+        ))
+    }
+
+    /// The 3D hardpoints of the left corner: as given, or built from the
+    /// linkage and the linear model when the linkage has a tie rod (see the
+    /// module docs); None without either.
+    pub fn hardpoints(&self, front: bool) -> Result<Option<Hardpoints>, String> {
+        if self.hardpoints.is_some() {
+            return Ok(self.hardpoints);
+        }
+        let Some(g) = &self.linkage else { return Ok(None) };
+        let Some(tie_rod) = &g.tie_rod else { return Ok(None) };
+        let [hl, hu] = g.ball_joint_heights;
+        if !(hl > 0.0 && hu > hl && g.arm_lengths.iter().all(|&a| a > 0.05) && g.wheel_radius > 0.0) {
+            return Err("linkage: need 0 < lower < upper ball joint height and arm lengths > 50 mm".into());
+        }
+        // The linear model's motion of the left corner at ride height, per
+        // metre of bump: the contact patch's velocity and the unsteered
+        // upright's turn (camber about x, pitch about y).
+        let k = self.corner_linear(front);
+        let omega = Vec3::new(-k.camber_rate, k.pitch_rate, 0.0);
+        // Ball joints on the axis (steering axis: KPI, scrub, caster, trail).
+        let e = Vec3::new(-g.axis_caster.tan(), -g.axis_inclination.tan(), 1.0);
+        let ground = Vec3::new(g.axis_trail, -g.axis_offset, 0.0);
+        let (lbj, ubj) = (ground + e * hl, ground + e * hu);
+        let velocity = |p: Vec3| k.contact_rate + omega.cross(p);
+        // Each wishbone: its pivot axis lies in the plane through its ball
+        // joint across that joint's velocity, as fore-aft as it can; the
+        // arm reaches it across both, inboard, the front-view length long.
+        let arm = |bj: Vec3, len: f64| -> Result<Wishbone, String> {
+            let n = velocity(bj).try_normalize().ok_or("linkage: a ball joint does not move")?;
+            let axis = (Vec3::X - n * n.x).try_normalize().ok_or("linkage: a ball joint moves fore-aft")?;
+            let out = axis.cross(n);
+            let out = if out.y < 0.0 { -out } else { out };
+            let pivot = bj - out * len;
+            Ok(Wishbone { front: pivot + axis * PIVOT_SPREAD, rear: pivot - axis * PIVOT_SPREAD, ball_joint: bj })
+        };
+        // The tie rod turns the upright about its ball-joint axis u as fast
+        // as the linear bump steer needs: the heading of the spin axis
+        // (0, cos g, -sin g) changes at omega.y tan g + omega.z per unit
+        // turn rate omega.
+        let u = (ubj - lbj).try_normalize().ok_or("linkage: ball joints coincide")?;
+        let tan_g = g.static_camber.tan();
+        let turn = (k.steer_rate - omega.y * tan_g) / (u.y * tan_g + u.z);
+        let omega = omega + u * turn;
+        let outer = tie_rod.outer;
+        let v = velocity(lbj) + omega.cross(outer - lbj);
+        // Inner joint where the rod lies across the outer joint's velocity.
+        let (x, y) = tie_rod.inner;
+        if v.z.abs() < 1e-3 {
+            return Err("linkage.tie_rod: the outer joint does not rise with the wheel".into());
+        }
+        let inner = Vec3::new(x, y, outer.z - ((x - outer.x) * v.x + (y - outer.y) * v.y) / v.z);
+        if (inner - outer).length() < 0.05 {
+            return Err("linkage.tie_rod: the rod must be longer than 50 mm".into());
+        }
+        Ok(Some(Hardpoints {
+            lower: arm(lbj, g.arm_lengths[0])?,
+            upper: arm(ubj, g.arm_lengths[1])?,
+            tie_rod: [inner, outer],
+            static_camber: g.static_camber,
+            wheel_radius: g.wheel_radius,
+        }))
+    }
+
+    /// The linear model of the left corner.
+    fn corner_linear(&self, front: bool) -> CornerKinematics {
+        Self { linkage: None, hardpoints: None, ..*self }.corner(front, true)
     }
 
     /// Front-view IC at ride height in the left wheel's frame: (y outward
@@ -221,11 +499,31 @@ impl CornerKinematics {
     /// True when the front view is a solved linkage, false for the linear
     /// model.
     pub fn is_linkage(&self) -> bool {
-        self.linkage.is_some()
+        self.linkage.is_some() || self.spatial.is_some()
+    }
+
+    /// True when the linkage is solved in 3D (hardpoints and a tie rod).
+    pub fn is_spatial(&self) -> bool {
+        self.spatial.is_some()
     }
 
     /// The corner at `travel` [m].
     pub fn pose(&self, travel: f64) -> CornerPose {
+        if let Some(sp) = &self.spatial {
+            let st = sp.solve(travel);
+            let s = self.side;
+            return CornerPose {
+                travel,
+                contact: Vec3::new(st.contact.x, s * st.contact.y, travel),
+                contact_rate: Vec3::new(st.contact_rate.x, s * st.contact_rate.y, 1.0),
+                camber: s * st.camber,
+                camber_rate: s * st.camber_rate,
+                steer: s * st.steer,
+                steer_rate: s * st.steer_rate,
+                pitch: st.pitch,
+                pitch_rate: st.pitch_rate,
+            };
+        }
         let steer = self.steer_rate * travel;
         let Some(linkage) = &self.linkage else {
             return CornerPose {
@@ -235,6 +533,7 @@ impl CornerKinematics {
                 camber: self.camber_rate * travel,
                 camber_rate: self.camber_rate,
                 steer,
+                steer_rate: self.steer_rate,
                 pitch: self.pitch_rate * travel,
                 pitch_rate: self.pitch_rate,
             };
@@ -251,6 +550,7 @@ impl CornerKinematics {
             camber: s_ * fv.camber,
             camber_rate: s_ * fv.camber_rate,
             steer,
+            steer_rate: self.steer_rate,
             pitch,
             pitch_rate: 1.0 / dz_dpitch,
         }
@@ -281,9 +581,22 @@ impl CornerKinematics {
     /// upright; None for the linear model. Read-only: the physics never
     /// calls it.
     pub fn linkage_points(&self, travel: f64) -> Option<LinkagePoints> {
+        let s = self.side;
+        if let Some(sp) = &self.spatial {
+            // The front view of the 3D linkage: each pivot axis where it
+            // crosses its ball joint's design fore-aft plane.
+            let st = sp.solve(travel);
+            let body = |p: Vec3| (s * p.y, p.z);
+            return Some(LinkagePoints {
+                lower_pivot: body(sp.lower.through_x(sp.lbj0.x)),
+                upper_pivot: body(sp.upper.through_x(sp.ubj0.x)),
+                lower_ball_joint: body(st.lbj),
+                upper_ball_joint: body(st.ubj),
+                wheel_centre: body(st.centre),
+            });
+        }
         let l = self.linkage.as_ref()?;
         let st = l.solve(travel);
-        let s = self.side;
         let body = |p: V2| (s * p.y, p.z);
         Some(LinkagePoints {
             lower_pivot: body(l.lower_pivot),
@@ -297,6 +610,14 @@ impl CornerKinematics {
     /// Front-view instant centre at `travel`, body (y, z) relative to the
     /// design contact patch; None for the linear model or parallel arms.
     pub fn fv_instant_centre(&self, travel: f64) -> Option<(f64, f64)> {
+        if self.spatial.is_some() {
+            // Where the unsteered upright's motion, seen in the contact
+            // patch's fore-aft plane, turns about: the upright turns about
+            // x at -camber rate (x cos pitch), the patch moves (J.y, 1).
+            let p = self.pose(travel);
+            let w = -p.camber_rate * p.pitch.cos();
+            return (w.abs() > 1e-12).then(|| (p.contact.y - 1.0 / w, p.contact.z + p.contact_rate.y / w));
+        }
         let l = self.linkage.as_ref()?;
         let ic = l.solve(travel).ic?;
         Some((self.side * ic.y, ic.z))
@@ -346,10 +667,18 @@ pub struct BumpStop {
     /// Compression at which the rate has doubled [m]: rate(x) = rate (1 +
     /// (x / progression)^2), up to 10 x rate (the rubber goes solid).
     pub progression: f64,
+    /// Share of the elastic force the rubber adds squashing and loses
+    /// recovering (see the module docs); absent = 0, elastic.
+    #[serde(default)]
+    pub hysteresis: f64,
 }
 
 /// Rate multiple at which a bump stop stops stiffening.
 const BUMP_STOP_MAX_RATE: f64 = 10.0;
+
+/// The hysteresis force's rate between the loading and unloading curves,
+/// as a multiple of the rubber's own rate [-].
+const HYSTERESIS_RATE: f64 = 2.0;
 
 impl BumpStop {
     /// Force [N] (>= 0, pushing the wheel down) at `travel`.
@@ -375,9 +704,23 @@ impl BumpStop {
         self.rate * (1.0 + r * r).min(BUMP_STOP_MAX_RATE)
     }
 
+    /// The hysteresis force [N] after the rubber has moved by `dx` to
+    /// `travel`, from `h` before: it follows the travel at twice the
+    /// rubber's rate and saturates at +-`hysteresis` x [`Self::force`]
+    /// (0 off the rubber). The rubber pushes with force + this. Call it
+    /// once per step with the step's travel change; without hysteresis it
+    /// stays 0.
+    pub fn hysteresis_force(&self, h: f64, travel: f64, dx: f64) -> f64 {
+        let bound = self.hysteresis * self.force(travel);
+        (h + HYSTERESIS_RATE * self.stiffness(travel) * dx).clamp(-bound, bound)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(self.gap >= 0.0 && self.rate > 0.0 && self.progression > 0.0) {
             return Err("bump_stop: gap must be >= 0, rate and progression > 0".into());
+        }
+        if !(0.0..=0.5).contains(&self.hysteresis) {
+            return Err("bump_stop: hysteresis must be in [0, 0.5]".into());
         }
         Ok(())
     }
@@ -649,6 +992,360 @@ impl Linkage {
     }
 }
 
+// --------------------------------------------------------- the 3D linkage
+
+/// Where built hardpoints put each wishbone's chassis pivots, either side
+/// of the ball joint's foot on the axis [m]. Only the axis matters to the
+/// kinematics; this is for drawing and printing.
+const PIVOT_SPREAD: f64 = 0.15;
+
+/// Rodrigues: `v` turned about unit axis `e` by `angle`.
+fn rotate(v: Vec3, e: Vec3, angle: f64) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    v * c + e.cross(v) * s + e * (e.dot(v) * (1.0 - c))
+}
+
+/// The unsteered upright's turn: about x by -`camber`, then about y by
+/// `pitch` (as [`crate::steering::KingpinGeometry::moved`] turns the
+/// steering axis).
+fn turn_upright(v: Vec3, camber: f64, pitch: f64) -> Vec3 {
+    let (sc, cc) = camber.sin_cos();
+    let w = Vec3::new(v.x, v.y * cc + v.z * sc, -v.y * sc + v.z * cc);
+    let (sp, cp) = pitch.sin_cos();
+    Vec3::new(w.x * cp + w.z * sp, w.y, -w.x * sp + w.z * cp)
+}
+
+/// Angle t with a cos t + b sin t = c on branch `sign` (+-1), wrapped to
+/// (-pi, pi]; None if no angle reaches.
+fn solve_angle(a: f64, b: f64, c: f64, sign: f64) -> Option<f64> {
+    let k = c / a.hypot(b);
+    if k.is_nan() || k.abs() > 1.0 {
+        return None;
+    }
+    let t = b.atan2(a) + sign * k.acos();
+    Some(if t > std::f64::consts::PI { t - std::f64::consts::TAU } else { t })
+}
+
+/// The branch (+-1) of [`solve_angle`] that gives an angle of 0, the
+/// design position.
+fn branch_at_zero(a: f64, b: f64, c: f64) -> Result<f64, String> {
+    let near = |sign: f64| solve_angle(a, b, c, sign).map_or(f64::INFINITY, f64::abs);
+    let sign = if near(1.0) <= near(-1.0) { 1.0 } else { -1.0 };
+    if near(sign) > 1e-6 {
+        return Err("hardpoints: the linkage does not assemble at ride height (a link is the wrong length)".into());
+    }
+    if b.abs() < 1e-9 * a.hypot(b) {
+        return Err("hardpoints: the linkage is at a dead centre at ride height".into());
+    }
+    Ok(sign)
+}
+
+/// A wishbone swinging about its chassis pivot axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Arm {
+    /// The ball joint's foot on the axis, and the axis (unit, forward).
+    pivot: Vec3,
+    axis: Vec3,
+    /// Foot to ball joint at design (r0), and r0 turned a quarter about
+    /// the axis.
+    r0: Vec3,
+    b0: Vec3,
+}
+
+impl Arm {
+    fn new(w: &Wishbone) -> Result<Self, String> {
+        let axis = (w.front - w.rear).try_normalize().filter(|_| (w.front - w.rear).length() > 1e-3);
+        let axis = axis.ok_or("hardpoints: a wishbone's front and rear pivots coincide")?;
+        let axis = if axis.x < 0.0 { -axis } else { axis };
+        let pivot = w.rear + axis * (w.ball_joint - w.rear).dot(axis);
+        let r0 = w.ball_joint - pivot;
+        if r0.length() < 0.05 {
+            return Err("hardpoints: a ball joint is within 50 mm of its wishbone's pivot axis".into());
+        }
+        Ok(Self { pivot, axis, r0, b0: axis.cross(r0) })
+    }
+
+    /// The ball joint with the arm turned `angle` from design.
+    fn at(&self, angle: f64) -> Vec3 {
+        let (s, c) = angle.sin_cos();
+        self.pivot + self.r0 * c + self.b0 * s
+    }
+
+    /// The point on the axis at fore-aft position `x`.
+    fn through_x(&self, x: f64) -> Vec3 {
+        self.pivot + self.axis * ((x - self.pivot.x) / self.axis.x)
+    }
+}
+
+/// The 3D double wishbone and tie rod of the left wheel (see the module
+/// docs), in its frame: x forward, y outward, z up, from the design contact
+/// patch. The wheel is rigid on the upright.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpatialLinkage {
+    lower: Arm,
+    upper: Arm,
+    /// Ball joints at design, their distance and the unit axis through them.
+    lbj0: Vec3,
+    ubj0: Vec3,
+    coupler: f64,
+    e0: Vec3,
+    /// e0 in the y-z plane: length and angle, to solve the camber turn.
+    e0_yz: (f64, f64),
+    upper_branch: f64,
+    /// Tie rod: inner joint (fixed), outer joint at design, length, branch.
+    inner: Vec3,
+    outer0: Vec3,
+    rod: f64,
+    rod_branch: f64,
+    /// Spin axis and wheel centre at design.
+    spin0: Vec3,
+    centre0: Vec3,
+    /// d(travel)/d(lower-arm angle) at design.
+    dz0: f64,
+    /// Travel range it assembles over [m]; outside, the pose is
+    /// extrapolated along the edge's rates.
+    range: (f64, f64),
+}
+
+/// The 3D linkage solved at one lower-arm angle (left wheel's frame).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpatialState {
+    theta: f64,
+    /// The unsteered upright's material point at the design contact patch,
+    /// and its motion per metre of travel.
+    contact: Vec3,
+    contact_rate: Vec3,
+    /// d(contact.z)/d(theta).
+    dz_dtheta: f64,
+    /// Unsteered upright's turn (camber change about x, pitch about y) and
+    /// the tie rod's heading change, with their rates per metre of travel.
+    camber: f64,
+    camber_rate: f64,
+    pitch: f64,
+    pitch_rate: f64,
+    steer: f64,
+    steer_rate: f64,
+    /// Ball joints, outer tie-rod joint, wheel centre (unsteered).
+    lbj: Vec3,
+    ubj: Vec3,
+    outer: Vec3,
+    centre: Vec3,
+}
+
+impl SpatialLinkage {
+    pub fn new(h: &Hardpoints) -> Result<Self, String> {
+        let (lower, upper) = (Arm::new(&h.lower)?, Arm::new(&h.upper)?);
+        let (lbj0, ubj0) = (h.lower.ball_joint, h.upper.ball_joint);
+        let coupler = (ubj0 - lbj0).length();
+        if !(ubj0.z > lbj0.z + 0.05 && coupler > 0.05) {
+            return Err("hardpoints: the upper ball joint must be over 50 mm above the lower".into());
+        }
+        let e0 = (ubj0 - lbj0) / coupler;
+        let [inner, outer0] = h.tie_rod;
+        let rod = (outer0 - inner).length();
+        if rod < 0.05 {
+            return Err("hardpoints: the tie rod must be longer than 50 mm".into());
+        }
+        if h.wheel_radius.is_nan() || h.wheel_radius <= 0.0 {
+            return Err("hardpoints: wheel radius must be > 0".into());
+        }
+        let (sg, cg) = h.static_camber.sin_cos();
+        let mut l = Self {
+            lower,
+            upper,
+            lbj0,
+            ubj0,
+            coupler,
+            e0,
+            e0_yz: (e0.y.hypot(e0.z), e0.z.atan2(e0.y)),
+            upper_branch: 1.0,
+            inner,
+            outer0,
+            rod,
+            rod_branch: 1.0,
+            spin0: Vec3::new(0.0, cg, -sg),
+            centre0: Vec3::new(0.0, sg, cg) * h.wheel_radius,
+            dz0: 1.0,
+            range: (0.0, 0.0),
+        };
+        // Branches: the assemblies the design position is on.
+        let (a, b, c) = l.upper_equation(lbj0);
+        l.upper_branch = branch_at_zero(a, b, c)?;
+        let (a, b, c, _, _) = l.rod_equation(lbj0, e0, outer0 - lbj0);
+        l.rod_branch = branch_at_zero(a, b, c)?;
+        let st = l.at(0.0).ok_or("hardpoints: the linkage locks at ride height")?;
+        if st.contact.length() > 1e-9 {
+            return Err("hardpoints: the linkage does not assemble at ride height".into());
+        }
+        l.dz0 = st.dz_dtheta;
+        // How far it moves each way, in 1 mm steps, up to 150 mm.
+        let reach = |dir: f64| -> f64 {
+            let mut q: f64 = 0.0;
+            while q.abs() < 0.15 && l.try_solve(q + dir * 1e-3).is_some() {
+                q += dir * 1e-3;
+            }
+            q
+        };
+        l.range = (reach(-1.0), reach(1.0));
+        if l.range.0 > -0.001 || l.range.1 < 0.001 {
+            return Err("hardpoints: the linkage does not move from ride height".into());
+        }
+        Ok(l)
+    }
+
+    /// Upper ball joint at arm angle phi is `lbj` + q + r(phi), q = upper
+    /// pivot - lbj; |q + r|^2 = coupler^2 is a cos phi + b sin phi = c.
+    fn upper_equation(&self, lbj: Vec3) -> (f64, f64, f64) {
+        let q = self.upper.pivot - lbj;
+        let rr = self.upper.r0.length_squared();
+        (2.0 * q.dot(self.upper.r0), 2.0 * q.dot(self.upper.b0), self.coupler * self.coupler - q.length_squared() - rr)
+    }
+
+    /// The outer joint, `m` from the lower ball joint before the upright
+    /// turns psi about `u`, is `lbj` + m_par + m_perp cos psi + (u x
+    /// m_perp) sin psi; the rod's length gives a cos psi + b sin psi = c.
+    /// Also returns m_par and m_perp.
+    fn rod_equation(&self, lbj: Vec3, u: Vec3, m: Vec3) -> (f64, f64, f64, Vec3, Vec3) {
+        let m_par = u * m.dot(u);
+        let m_perp = m - m_par;
+        let g = lbj + m_par - self.inner;
+        let n = u.cross(m_perp);
+        let c = self.rod * self.rod - g.length_squared() - m_perp.length_squared();
+        (2.0 * g.dot(m_perp), 2.0 * g.dot(n), c, m_par, m_perp)
+    }
+
+    /// Assembles the linkage at lower-arm angle `theta`; None where it
+    /// cannot (a link cannot reach) or locks (a dead centre).
+    fn at(&self, theta: f64) -> Option<SpatialState> {
+        let lbj = self.lower.at(theta);
+        let (a, b, c) = self.upper_equation(lbj);
+        let ubj = self.upper.at(solve_angle(a, b, c, self.upper_branch)?);
+        let du = ubj - lbj;
+        let u = du / du.length();
+        // The unsteered upright: camber turn about x then pitch about y,
+        // taking the design ball-joint axis e0 onto u. u.y fixes the
+        // camber (e0.y cos c + e0.z sin c), then the pitch turns the rest.
+        let (rho, beta) = self.e0_yz;
+        let k = u.y / rho;
+        if k.is_nan() || k.abs() > 1.0 {
+            return None;
+        }
+        let camber = beta - k.acos();
+        let w = turn_upright(self.e0, camber, 0.0);
+        let pitch = (w.z * u.x - w.x * u.z).atan2(w.z * u.z + w.x * u.x);
+        let unsteered = |p: Vec3| lbj + turn_upright(p - self.lbj0, camber, pitch);
+        let contact = unsteered(Vec3::ZERO);
+
+        // Velocities for a unit lower-arm rate. Upper arm rate from the
+        // upright's length staying fixed.
+        let v_l = self.lower.axis.cross(lbj - self.lower.pivot);
+        let k_u = self.upper.axis.cross(ubj - self.upper.pivot);
+        let den = k_u.dot(du);
+        if den.abs() < 1e-12 {
+            return None; // dead centre
+        }
+        let u_rate = (k_u * (v_l.dot(du) / den) - v_l) / self.coupler;
+        // Unsteered turn rates: u.y' = w.z camber', then u.x' = (omega x
+        // u).x with omega = pitch' y - camber' (cos pitch, 0, -sin pitch).
+        let (sp, cp) = pitch.sin_cos();
+        let camber_rate = u_rate.y / w.z;
+        let pitch_rate = (u_rate.x + camber_rate * sp * u.y) / u.z;
+        let omega = Vec3::new(-camber_rate * cp, pitch_rate, camber_rate * sp);
+        let v_c = v_l + omega.cross(contact - lbj);
+        if v_c.z.abs() < 1e-12 {
+            return None;
+        }
+
+        // The tie rod: turn psi about u.
+        let m = turn_upright(self.outer0 - self.lbj0, camber, pitch);
+        let (a, b, c, m_par, m_perp) = self.rod_equation(lbj, u, m);
+        let psi = solve_angle(a, b, c, self.rod_branch)?;
+        let (s, co) = psi.sin_cos();
+        let outer = lbj + m_par + m_perp * co + u.cross(m_perp) * s;
+        let spin = rotate(turn_upright(self.spin0, camber, pitch), u, psi);
+        // The whole upright's turn rate: across u from the ball joints,
+        // along u whatever keeps the rod's length.
+        let across = u.cross(u_rate);
+        let (arm, rod) = (outer - lbj, outer - self.inner);
+        let den = u.cross(arm).dot(rod);
+        if den.abs() < 1e-12 {
+            return None; // the rod in line with the steering arm
+        }
+        let total = across + u * (-(v_l + across.cross(arm)).dot(rod) / den);
+        let spin_rate = total.cross(spin);
+        let steer_rate = (spin.x * spin_rate.y - spin_rate.x * spin.y) / (spin.x * spin.x + spin.y * spin.y);
+
+        let per = 1.0 / v_c.z;
+        Some(SpatialState {
+            theta,
+            contact,
+            contact_rate: v_c * per,
+            dz_dtheta: v_c.z,
+            camber,
+            camber_rate: camber_rate * per,
+            pitch,
+            pitch_rate: pitch_rate * per,
+            steer: (-spin.x).atan2(spin.y),
+            steer_rate: steer_rate * per,
+            lbj,
+            ubj,
+            outer,
+            centre: unsteered(self.centre0),
+        })
+    }
+
+    /// Lower-arm angle that raises the contact patch by `travel` (Newton).
+    fn try_solve(&self, travel: f64) -> Option<SpatialState> {
+        let mut st = self.at(travel / self.dz0)?;
+        for _ in 0..30 {
+            let err = st.contact.z - travel;
+            if err.abs() < 1e-13 {
+                return Some(st);
+            }
+            st = self.at(st.theta - err / st.dz_dtheta)?;
+        }
+        ((st.contact.z - travel).abs() < 1e-9).then_some(st)
+    }
+
+    /// As `try_solve`, extrapolated along the end's rates past the range.
+    fn solve(&self, travel: f64) -> SpatialState {
+        // A non-finite travel (a blown-up step) solves at ride height and
+        // propagates through `beyond` rather than panicking on the physics
+        // thread.
+        let q = if travel.is_finite() { travel.clamp(self.range.0, self.range.1) } else { 0.0 };
+        let mut st = self.try_solve(q).expect("inside the linkage's range");
+        let beyond = travel - q;
+        if beyond != 0.0 {
+            let shift = st.contact_rate * beyond;
+            st.contact += shift;
+            st.camber += st.camber_rate * beyond;
+            st.pitch += st.pitch_rate * beyond;
+            st.steer += st.steer_rate * beyond;
+            // Drawing only: the upright moves with the patch.
+            st.lbj += shift;
+            st.ubj += shift;
+            st.outer += shift;
+            st.centre += shift;
+        }
+        st
+    }
+
+    /// The linear model's values at ride height for this (left) corner of
+    /// the `front` or rear axle of `track`.
+    pub fn ride_height_values(&self, front: bool, track: f64) -> RideHeightValues {
+        let st = self.solve(0.0);
+        let toward_middle = if front { -1.0 } else { 1.0 };
+        let sv = toward_middle / st.pitch_rate;
+        RideHeightValues {
+            roll_centre_height: st.contact_rate.y * 0.5 * track,
+            fv_swing_arm_length: -1.0 / st.camber_rate,
+            sv_swing_arm_length: sv,
+            sv_ic_height: -toward_middle * st.contact_rate.x * sv,
+            bump_steer: -st.steer_rate,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +1359,7 @@ mod tests {
             sv_ic_height: 0.12,
             bump_steer: 0.01,
             linkage: None,
+            hardpoints: None,
         }
     }
 
@@ -674,6 +1372,9 @@ mod tests {
                 axis_offset: 0.025,
                 static_camber: -1.5f64.to_radians(),
                 wheel_radius: 0.26,
+                axis_caster: 7f64.to_radians(),
+                axis_trail: 0.02,
+                tie_rod: None,
             }),
             ..axle()
         }
@@ -753,7 +1454,7 @@ mod tests {
             assert!((a.pitch_rate - b.pitch_rate).abs() < 1e-12);
             assert_eq!(a.steer, b.steer);
         }
-        assert!(non.validate().is_ok());
+        assert!(non.validate(true).is_ok());
     }
 
     /// The pose's rates are the derivatives of its positions, everywhere.
@@ -867,7 +1568,7 @@ mod tests {
 
     #[test]
     fn bump_stop_is_progressive_and_continuous() {
-        let b = BumpStop { gap: 0.02, rate: 50000.0, progression: 0.01 };
+        let b = BumpStop { gap: 0.02, rate: 50000.0, progression: 0.01, hysteresis: 0.0 };
         assert_eq!(b.force(0.02), 0.0);
         assert_eq!(b.force(-0.1), 0.0);
         assert!((b.stiffness(0.02 + 1e-9) - 50000.0).abs() < 1.0);
@@ -887,5 +1588,254 @@ mod tests {
         assert!(d.force(-0.032, 0.0) < -900.0);
         // Moving back out fast: the damping would push, so it lets go.
         assert_eq!(d.force(-0.0301, 2.0), 0.0);
+    }
+
+    // ------------------------------------------------------ 3D (APE-73)
+
+    /// The test linkage with a tie rod behind the axle (rear steer), so it
+    /// is solved in 3D.
+    fn with_tie_rod() -> AxleGeometry {
+        let mut a = with_linkage();
+        a.linkage.as_mut().unwrap().tie_rod =
+            Some(TieRodGeometry { outer: Vec3::new(-0.08, -0.10, 0.17), inner: (-0.08, -0.47) });
+        a
+    }
+
+    const CORNERS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
+    /// Built from the linear model, the 3D linkage moves exactly as it at
+    /// ride height: contact patch, camber, pitch and bump steer rates.
+    #[test]
+    fn spatial_linkage_matches_the_linear_model_at_ride_height() {
+        let (lin, sp) = (axle(), with_tie_rod());
+        for (front, left) in CORNERS {
+            let k = sp.corner(front, left);
+            assert!(k.is_spatial() && k.is_linkage());
+            let (a, b) = (lin.corner(front, left).pose(0.0), k.pose(0.0));
+            assert!(b.contact.length() < 1e-12, "{:?}", b.contact);
+            assert!((a.contact_rate - b.contact_rate).length() < 1e-9, "{:?} vs {:?}", a.contact_rate, b.contact_rate);
+            assert!((a.camber_rate - b.camber_rate).abs() < 1e-9, "{} vs {}", a.camber_rate, b.camber_rate);
+            assert!((a.pitch_rate - b.pitch_rate).abs() < 1e-9, "{} vs {}", a.pitch_rate, b.pitch_rate);
+            assert!((a.steer_rate - b.steer_rate).abs() < 1e-9, "{} vs {}", a.steer_rate, b.steer_rate);
+            assert!(b.steer.abs() < 1e-12 && b.camber.abs() < 1e-12 && b.pitch.abs() < 1e-12);
+            // So the anti percentages and the side-view IC are the linear ones.
+            let ic = b.sv_instant_centre().unwrap();
+            let x_ic = if front { -lin.sv_swing_arm_length } else { lin.sv_swing_arm_length };
+            assert!((ic.0 - x_ic).abs() < 1e-7 && (ic.1 - lin.sv_ic_height).abs() < 1e-9, "{ic:?}");
+            assert!((b.anti_brake(front, 0.6, 0.3, 2.4) - lin.anti_brake(0.6, 0.3, 2.4)).abs() < 1e-8);
+            assert!((b.anti_squat(front, 0.27, 0.3, 2.4) - lin.anti_squat(0.27, 0.3, 2.4)).abs() < 1e-8);
+            let v = sp.corner(front, true).spatial.unwrap().ride_height_values(front, sp.track);
+            assert!((v.roll_centre_height - lin.roll_centre_height).abs() < 1e-9 && (v.sv_ic_height - lin.sv_ic_height).abs() < 1e-9);
+            assert!((v.bump_steer - lin.bump_steer).abs() < 1e-9 && (v.fv_swing_arm_length - lin.fv_swing_arm_length).abs() < 1e-7);
+        }
+        assert!(sp.validate(true).is_ok() && sp.validate(false).is_ok());
+    }
+
+    /// The pose's rates are the derivatives of its positions, everywhere,
+    /// and the right side mirrors the left.
+    #[test]
+    fn spatial_pose_rates_are_the_derivatives() {
+        let a = with_tie_rod();
+        for front in [true, false] {
+            let (k, r) = (a.corner(front, true), a.corner(front, false));
+            for q in [-0.06, -0.03, -0.01, 0.0, 0.015, 0.04, 0.07] {
+                let h = 1e-6;
+                let (lo, mid, hi) = (k.pose(q - h), k.pose(q), k.pose(q + h));
+                let d = |f: fn(&CornerPose) -> f64| (f(&hi) - f(&lo)) / (2.0 * h);
+                let fd = (hi.contact - lo.contact) / (2.0 * h);
+                assert!((fd - mid.contact_rate).length() < 1e-6, "q {q}: {fd:?} vs {:?}", mid.contact_rate);
+                assert!((d(|p| p.camber) - mid.camber_rate).abs() < 1e-6, "q {q}");
+                assert!((d(|p| p.pitch) - mid.pitch_rate).abs() < 1e-6, "q {q}");
+                assert!((d(|p| p.steer) - mid.steer_rate).abs() < 1e-6, "q {q}: {} vs {}", d(|p| p.steer), mid.steer_rate);
+                let m = r.pose(q);
+                assert!((m.contact.y + mid.contact.y).abs() < 1e-15 && m.contact.x == mid.contact.x);
+                assert!(m.camber == -mid.camber && m.steer == -mid.steer && m.pitch == mid.pitch);
+            }
+        }
+    }
+
+    /// The links keep their lengths as the wheel moves: wishbones (ball
+    /// joint to pivot axis), upright (ball joint to ball joint), tie rod.
+    #[test]
+    fn spatial_links_stay_rigid() {
+        let a = with_tie_rod();
+        let h = a.hardpoints(true).unwrap().unwrap();
+        let l = SpatialLinkage::new(&h).unwrap();
+        let to_axis = |w: &Wishbone, p: Vec3| {
+            let e = (w.front - w.rear) / (w.front - w.rear).length();
+            (p - w.rear - e * (p - w.rear).dot(e)).length()
+        };
+        let len0 = [to_axis(&h.lower, h.lower.ball_joint), to_axis(&h.upper, h.upper.ball_joint)];
+        let rod0 = (h.tie_rod[1] - h.tie_rod[0]).length();
+        for q in [-0.08, -0.03, 0.02, 0.05, 0.08] {
+            let st = l.solve(q);
+            assert!((st.contact.z - q).abs() < 1e-12);
+            assert!((to_axis(&h.lower, st.lbj) - len0[0]).abs() < 1e-12);
+            assert!((to_axis(&h.upper, st.ubj) - len0[1]).abs() < 1e-12);
+            assert!(((st.ubj - st.lbj).length() - l.coupler).abs() < 1e-12);
+            assert!(((st.outer - h.tie_rod[0]).length() - rod0).abs() < 1e-12, "q {q}");
+            // The wheel is rigid on the upright: centre a radius above the
+            // (unsteered) contact patch's material point.
+            assert!(((st.centre - st.contact).length() - h.wheel_radius).abs() < 1e-12);
+        }
+    }
+
+    /// Hardpoints given directly move exactly as the same points built
+    /// from the linear model, and pass the ride-height check; points that
+    /// disagree with the linear values are refused with what they give.
+    #[test]
+    fn given_hardpoints_are_the_same_linkage() {
+        let built = with_tie_rod();
+        for front in [true, false] {
+            let given = AxleGeometry { linkage: None, hardpoints: built.hardpoints(front).unwrap(), ..built };
+            assert!(given.validate(front).is_ok(), "{:?}", given.validate(front));
+            for q in [-0.05, 0.0, 0.03] {
+                assert_eq!(given.corner(front, false).pose(q), built.corner(front, false).pose(q));
+            }
+            let off = AxleGeometry { roll_centre_height: built.roll_centre_height + 0.01, ..given };
+            let e = off.validate(front).unwrap_err();
+            assert!(e.contains("roll_centre_height = 0.0500"), "{e}");
+        }
+        // A tie rod that cannot reach its outer joint does not assemble.
+        let mut h = built.hardpoints(true).unwrap().unwrap();
+        h.tie_rod[0].z += 0.3;
+        h.tie_rod[0].y += 0.3;
+        let short = Hardpoints { tie_rod: [h.tie_rod[1] + Vec3::new(0.0, 0.0, 0.01), h.tie_rod[1]], ..h };
+        assert!(SpatialLinkage::new(&short).is_err());
+    }
+
+    /// With pivot axes inclined in side view the side-view IC moves with
+    /// the wheel instead of staying put, so anti-dive changes with travel
+    /// differently from the fixed-IC model; the steering axis (caster)
+    /// follows the upright's pitch.
+    #[test]
+    fn side_view_instant_centre_moves_with_travel() {
+        let (fixed, sp) = (with_linkage(), with_tie_rod());
+        let (kf, ks) = (fixed.corner(true, true), sp.corner(true, true));
+        let anti = |k: &CornerKinematics, q: f64| k.pose(q).anti_brake(true, 0.6, 0.3, 2.4);
+        let ic = |k: &CornerKinematics, q: f64| k.pose(q).sv_instant_centre().unwrap();
+        for q in [-0.04, 0.04] {
+            // Fixed model: the IC stays where it is.
+            assert!((ic(&kf, q).0 + fixed.sv_swing_arm_length).abs() < 1e-9 && (ic(&kf, q).1 - fixed.sv_ic_height).abs() < 1e-9);
+            let (moved, a) = (ic(&ks, q), anti(&ks, q));
+            println!("travel {q}: 3D side-view IC {moved:?}, anti-dive {a:.4} (fixed IC {:.4})", anti(&kf, q));
+            assert!((moved.1 - fixed.sv_ic_height).abs() > 1e-3, "{moved:?}");
+            assert!((a - anti(&kf, q)).abs() > 1e-3);
+            assert!(ks.pose(q).pitch * q < 0.0, "front bump pitches the top of the upright rearward");
+        }
+    }
+
+    /// The bump-steer curve: zero rate at ride height for zero linear bump
+    /// steer, but it bends away from it, and moving the rack's end changes
+    /// how.
+    #[test]
+    fn tie_rod_gives_a_bump_steer_curve() {
+        let mut a = with_tie_rod();
+        a.bump_steer = 0.0;
+        let k = a.corner(true, true);
+        assert!(k.pose(0.0).steer_rate.abs() < 1e-12);
+        let toe = |k: &CornerKinematics, q: f64| k.pose(q).steer.to_degrees();
+        let curve: Vec<f64> = [-0.04, -0.02, 0.02, 0.04].iter().map(|&q| toe(&k, q)).collect();
+        println!("bump steer at -40/-20/+20/+40 mm: {curve:?} deg");
+        assert!(curve.iter().any(|t| t.abs() > 1e-3), "{curve:?}");
+        // A shorter rod (rack end further out) bends it the other way.
+        a.linkage.as_mut().unwrap().tie_rod.as_mut().unwrap().inner.1 = -0.30;
+        let k2 = a.corner(true, true);
+        let bend = |k: &CornerKinematics| toe(k, 0.04) + toe(k, -0.04);
+        assert!(bend(&k) * bend(&k2) < 0.0 || (bend(&k) - bend(&k2)).abs() > 0.02, "{} {}", bend(&k), bend(&k2));
+    }
+
+    /// The force line through the contact patch goes through the
+    /// front-view IC the 3D linkage reports, and the drawing's points ride
+    /// with the wheel.
+    #[test]
+    fn spatial_front_view_ic_and_drawing() {
+        let a = with_tie_rod();
+        for left in [true, false] {
+            let k = a.corner(true, left);
+            let rest = k.linkage_points(0.0).unwrap();
+            for q in [-0.05, 0.0, 0.03, 0.06] {
+                let p = k.pose(q);
+                let (icy, icz) = k.fv_instant_centre(q).unwrap();
+                let (dy, dz) = (icy - p.contact.y, icz - p.contact.z);
+                assert!((dy * p.contact_rate.y + dz).abs() < 1e-9 * dy.hypot(dz), "q {q}");
+                let lp = k.linkage_points(q).unwrap();
+                assert_eq!(lp.lower_pivot, rest.lower_pivot);
+                assert!(((lp.wheel_centre.0 - p.contact.y).hypot(lp.wheel_centre.1 - p.contact.z) - 0.26).abs() < 2e-3);
+            }
+        }
+        // At ride height the front-view IC is the linear model's.
+        let (icy, icz) = a.corner(true, true).fv_instant_centre(0.0).unwrap();
+        assert!((icy + a.fv_swing_arm_length).abs() < 1e-9 && (icz - a.fv_ic_height()).abs() < 1e-9);
+    }
+
+    // --------------------------------------------- bump-rubber hysteresis
+
+    /// Squash a rubber from `gap` to `gap + depth` and back in `n` equal
+    /// steps; returns the work done on it squashing and given back [J].
+    fn rubber_loop(b: &BumpStop, depth: f64, n: usize) -> (f64, f64) {
+        let (mut h, mut q, mut f) = (0.0, b.gap, 0.0);
+        let (mut put, mut back) = (0.0, 0.0);
+        for k in 1..=2 * n {
+            let dx = if k <= n { depth / n as f64 } else { -depth / n as f64 };
+            q += dx;
+            h = b.hysteresis_force(h, q, dx);
+            let f2 = b.force(q) + h;
+            // Trapezoid over the step.
+            let w = 0.5 * (f + f2) * dx;
+            if dx > 0.0 { put += w } else { back -= w }
+            f = f2;
+        }
+        (put, back)
+    }
+
+    /// A full squash and release loses about 2 x hysteresis of the elastic
+    /// energy (less the reversal's rounding), the same at 1 kHz-like and
+    /// 360 Hz-like steps; without hysteresis nothing.
+    #[test]
+    fn rubber_hysteresis_loop() {
+        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15 };
+        let elastic = |x: f64| {
+            // Integral of force over the squash (Simpson).
+            let n = 2000;
+            (0..n).map(|k| 0.5 * (b.force(b.gap + x * k as f64 / n as f64) + b.force(b.gap + x * (k + 1) as f64 / n as f64)) * x / n as f64).sum::<f64>()
+        };
+        for depth in [0.005, 0.015, 0.03] {
+            let (put, back) = rubber_loop(&b, depth, 1000);
+            let (put_c, back_c) = rubber_loop(&b, depth, 280);
+            let lost = put - back;
+            let e = elastic(depth);
+            println!("rubber {:.0} mm: in {put:.2} J, back {back:.2} J, lost {:.1} % of elastic {e:.2} J", depth * 1e3, 100.0 * lost / e);
+            assert!(lost > 0.0 && lost < 2.0 * b.hysteresis * e * 1.001, "{lost} vs {e}");
+            assert!(lost > 2.0 * b.hysteresis * e * 0.8, "{lost} vs {e}");
+            assert!(((put_c - back_c) / lost - 1.0).abs() < 0.02, "step size: {} vs {lost}", put_c - back_c);
+        }
+        let elastic_only = BumpStop { hysteresis: 0.0, ..b };
+        let (put, back) = rubber_loop(&elastic_only, 0.02, 1000);
+        assert!((put - back).abs() < 1e-9 * put);
+        assert!(BumpStop { hysteresis: 0.6, ..b }.validate().is_err());
+    }
+
+    /// No chatter: a tiny vibration on the rubber moves the force smoothly
+    /// (elastic, at most 1 + 2 rubber rates), never jumps between the
+    /// loading and unloading curves.
+    #[test]
+    fn rubber_hysteresis_is_smooth_at_a_reversal() {
+        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15 };
+        let (mut h, mut q) = (0.0, b.gap);
+        for _ in 0..100 {
+            q += 1e-4;
+            h = b.hysteresis_force(h, q, 1e-4);
+        }
+        assert!((h - b.hysteresis * b.force(q)).abs() < 1e-9, "loading curve");
+        let mut f = b.force(q) + h;
+        for k in 0..400 {
+            let dx = 2e-6 * if (k / 5) % 2 == 0 { -1.0 } else { 1.0 };
+            q += dx;
+            h = b.hysteresis_force(h, q, dx);
+            let f2 = b.force(q) + h;
+            assert!((f2 - f).abs() <= (1.0 + b.hysteresis + HYSTERESIS_RATE) * b.stiffness(q) * dx.abs() * 1.0001, "step {k}");
+            f = f2;
+        }
     }
 }
