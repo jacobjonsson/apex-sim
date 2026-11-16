@@ -1,0 +1,9 @@
+{
+  "track": {"category": "national", "vehicle_classes": ["GT3", "GT4", "F4"]},
+  "layout": {"target_length_m": 3600, "width_m": 12.0, "start_width_m": 14.0, "corner_count": 11, "order": "free"},
+  "elevation": {"range_m": 15.0, "max_grade_pct": 8.0},
+  "pit_lane": {"boxes": 20},
+  "grid": {"slots": 24},
+  "terrain": {"style": "rolling", "relief_m": 25.0},
+  "environment": {"grandstands": 3, "paddock_buildings": 4}
+}

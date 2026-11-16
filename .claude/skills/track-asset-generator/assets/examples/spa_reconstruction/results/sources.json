@@ -1,0 +1,256 @@
+{
+ "location": {
+  "lat": 50.4369331,
+  "lon": 5.970133,
+  "display_name": "Circuit de Spa-Francorchamps, Circuitsp'Adventure, Stavelot, Verviers, Li\u00e8ge, Wallonie, 4970, Belgi\u00eb / Belgique / Belgien",
+  "osm": "way/234804574",
+  "class": "leisure",
+  "type": "sports_centre",
+  "source": "nominatim",
+  "country": "BE"
+ },
+ "sources": [
+  {
+   "id": "wallonia_mnt",
+   "provider": "Service public de Wallonie (SPW)",
+   "type": "LiDAR DTM (MNT 2013-2014) 1 m via profile service",
+   "coverage": "Wallonia (Belgium)",
+   "countries": [
+    "BE"
+   ],
+   "bbox": [
+    49.45,
+    2.8,
+    50.85,
+    6.45
+   ],
+   "resolution_m": 1.0,
+   "crs": "EPSG:32631 as served (Belgian heights)",
+   "date": "2013-2014",
+   "license": "CC BY 4.0",
+   "attribution": "Service public de Wallonie (SPW)",
+   "redistribute": "yes (attribution)",
+   "url": "https://geodata.wallonie.be/id/6029e738-f828-438b-b10a-85e67f77af92",
+   "access": "track_import",
+   "track_import_terrain": "wallonia_mnt",
+   "use": [
+    "elevation",
+    "terrain"
+   ],
+   "limits": "sampled every 2 m; predates later circuit works; no surface model",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "high"
+  },
+  {
+   "id": "opentopography",
+   "provider": "OpenTopography",
+   "type": "global DEMs (SRTM, ALOS, Copernicus) and many lidar collections",
+   "coverage": "global (collections vary)",
+   "countries": "*",
+   "resolution_m": 30,
+   "crs": "varies",
+   "date": "varies",
+   "license": "per dataset",
+   "attribution": "per dataset",
+   "redistribute": "per dataset",
+   "url": "https://portal.opentopography.org/apidocs/",
+   "access": "manual",
+   "use": [
+    "elevation",
+    "far_terrain"
+   ],
+   "limits": "free API key required",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "medium"
+  },
+  {
+   "id": "sentinel2",
+   "provider": "ESA Copernicus Sentinel-2",
+   "type": "imagery 10 m",
+   "coverage": "global land",
+   "countries": "*",
+   "resolution_m": 10,
+   "crs": "UTM",
+   "date": "2015-present",
+   "license": "Copernicus Sentinel data terms: free, full and open (attribution)",
+   "attribution": "Contains modified Copernicus Sentinel data [year]",
+   "redistribute": "yes (attribution)",
+   "url": "https://dataspace.copernicus.eu/",
+   "access": "manual",
+   "use": [
+    "land_cover_reference"
+   ],
+   "limits": "10 m: land cover colours, not track detail",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "medium"
+  },
+  {
+   "id": "polyhaven_ambientcg",
+   "provider": "Poly Haven, ambientCG",
+   "type": "PBR textures and models",
+   "coverage": "n/a",
+   "countries": "*",
+   "license": "CC0 1.0",
+   "attribution": "none required",
+   "redistribute": "yes",
+   "url": "https://polyhaven.com/",
+   "access": "manual",
+   "use": [
+    "materials"
+   ],
+   "limits": "data/textures/manifest.toml and `drive textures fetch` (ask first) already handle CC0 texture sets for the sim",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "medium"
+  },
+  {
+   "id": "sketchfab_cc",
+   "provider": "Sketchfab (CC-licensed downloads)",
+   "type": "3D track models",
+   "coverage": "varies",
+   "countries": "*",
+   "license": "per model (CC BY, CC BY-SA, CC BY-NC...)",
+   "attribution": "per model",
+   "redistribute": "per model; NC licences forbid only commercial use; many 'track' uploads are rips from commercial games and must not be used",
+   "url": "https://sketchfab.com/",
+   "access": "manual",
+   "use": [
+    "import"
+   ],
+   "limits": "needs an account; check provenance of every model",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "medium"
+  },
+  {
+   "id": "esri_world_imagery",
+   "provider": "Esri World Imagery",
+   "type": "aerial imagery",
+   "coverage": "global",
+   "countries": "*",
+   "resolution_m": 0.3,
+   "license": "Esri terms of use: viewing only",
+   "attribution": "Esri, Maxar, Earthstar Geographics",
+   "redistribute": "NO: publicly viewable, not licensed for derived datasets",
+   "url": "https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9",
+   "access": "reference",
+   "use": [],
+   "limits": "do not trace or ship: an example of accessible but not redistributable",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "n/a"
+  },
+  {
+   "id": "sim_assets",
+   "provider": "commercial racing simulators (iRacing, ACC, LMU, rFactor 2, ...)",
+   "type": "laser-scanned track models",
+   "coverage": "their circuits",
+   "countries": "*",
+   "license": "proprietary EULAs",
+   "redistribute": "NO: never extract, convert or ship",
+   "access": "reference",
+   "use": [],
+   "limits": "excluded by policy",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "n/a"
+  },
+  {
+   "id": "osm_overpass",
+   "provider": "OpenStreetMap contributors (via the Overpass API)",
+   "type": "vector: raceway centrelines, grass edges, barriers, buildings, land use",
+   "coverage": "global",
+   "countries": "*",
+   "resolution_m": "mapping accuracy, typically 1-5 m",
+   "crs": "EPSG:4326",
+   "date": "live (edits continue)",
+   "license": "ODbL 1.0",
+   "attribution": "(c) OpenStreetMap contributors",
+   "redistribute": "yes, share-alike: a track derived from it is ODbL",
+   "url": "https://overpass-api.de/api/interpreter",
+   "access": "track_import",
+   "use": [
+    "layout",
+    "width",
+    "pit_lane",
+    "barriers",
+    "buildings"
+   ],
+   "limits": "volunteer data: layout positions are not surveyed; raceway ways may be missing or split; widths only where grass edges are mapped",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "high"
+  },
+  {
+   "id": "nominatim",
+   "provider": "OpenStreetMap Nominatim",
+   "type": "geocoder",
+   "coverage": "global",
+   "countries": "*",
+   "license": "ODbL 1.0 (results)",
+   "attribution": "(c) OpenStreetMap contributors",
+   "redistribute": "yes (ODbL)",
+   "url": "https://nominatim.openstreetmap.org/search",
+   "access": "tgen",
+   "use": [
+    "location"
+   ],
+   "limits": "1 request per second, identifying User-Agent required (usage policy)",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "high"
+  },
+  {
+   "id": "wikidata",
+   "provider": "Wikidata",
+   "type": "facts: coordinates, official length, country",
+   "coverage": "global",
+   "countries": "*",
+   "license": "CC0 1.0",
+   "attribution": "none required",
+   "redistribute": "yes",
+   "url": "https://www.wikidata.org/w/api.php",
+   "access": "tgen",
+   "use": [
+    "location",
+    "reference_length"
+   ],
+   "limits": "lengths may be for another layout or year",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "high"
+  },
+  {
+   "id": "wikimedia_commons",
+   "provider": "Wikimedia Commons",
+   "type": "images: circuit maps, photographs",
+   "coverage": "global",
+   "countries": "*",
+   "license": "per file (CC BY, CC BY-SA, public domain...)",
+   "attribution": "per file",
+   "redistribute": "per file: read each file's licence",
+   "url": "https://commons.wikimedia.org/w/api.php",
+   "access": "tgen",
+   "use": [
+    "reference_images"
+   ],
+   "limits": "track maps are schematic: for layout shape checks, never for measurements",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "high"
+  },
+  {
+   "id": "copernicus_glo30",
+   "provider": "ESA / Copernicus (DEM GLO-30, AWS Open Data copy)",
+   "type": "raster DSM (surface incl. trees and buildings)",
+   "coverage": "global land",
+   "countries": "*",
+   "resolution_m": 30,
+   "crs": "EPSG:4326 (EGM2008 heights)",
+   "date": "2011-2015 (TanDEM-X)",
+   "license": "Copernicus DEM licence: free use and redistribution with attribution",
+   "attribution": "(c) DLR e.V. 2010-2014 and (c) Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA",
+   "redistribute": "yes, with attribution",
+   "url": "https://copernicus-dem-30m.s3.amazonaws.com/",
+   "access": "manual",
+   "use": [
+    "far_terrain"
+   ],
+   "limits": "30 m surface model: shows trees and buildings, far too coarse for a road surface; the fallback for far land only",
+   "download_status": "not downloaded (discovery fetches no datasets)",
+   "confidence": "medium"
+  }
+ ]
+}

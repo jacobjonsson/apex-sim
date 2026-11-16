@@ -1,0 +1,18 @@
+{
+  "track": {"category": "oval", "vehicle_classes": ["Stock car", "IndyCar"]},
+  "layout": {"target_length_m": 2500, "width_m": 18.0, "start_width_m": 18.0, "direction": "anticlockwise",
+             "corners": [
+               {"name": "T1-2", "type": "medium", "direction": "left", "angle_deg": 180, "radius_m": 180, "spiral_m": 90, "bank_deg": 14},
+               {"name": "T3-4", "type": "medium", "direction": "left", "angle_deg": 180, "radius_m": 180, "spiral_m": 90, "bank_deg": 14}
+             ]},
+  "elevation": {"range_m": 0.5, "max_grade_pct": 1.0},
+  "banking": {"corner_deg": 14, "max_deg": 18, "crossfall_pct": 1.0},
+  "surface": {"kerb_radius_m": 60},
+  "pit_lane": {"boxes": 24, "width_m": 14.0},
+  "grid": {"slots": 24},
+  "runoff": {"policy": "asphalt"},
+  "barriers": {"default": "wall", "corner_outside": "wall", "clearance_m": 4.0},
+  "terrain": {"style": "flat", "relief_m": 4.0},
+  "environment": {"grandstands": 8, "paddock_buildings": 6, "floodlights": true, "tree_density": 0.15},
+  "vehicle": {"class": "Stock car", "lat_accel_g": 1.8, "brake_g": 1.2, "accel_g": 0.45, "top_speed_kph": 300}
+}
