@@ -92,7 +92,8 @@ set the issue Done.
    The line format and examples are in [reference.md](reference.md).
    If the project has no history document, say so and do not create
    one.
-10. **New work found on the way** goes to `/file-issue`. If filing fails
+10. **New work found on the way** goes to a new APE issue (house style
+    in CLAUDE.md). If filing fails
     (issue limit), list it under "Follow-ups" in the closing comment.
 11. **Clean up, always.** Once the merge is committed and the issue is
     Done, remove the branch's worktree and then the branch:

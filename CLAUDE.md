@@ -17,8 +17,8 @@ We track the project in Linear, team **APE**
 (<https://linear.app/apex-sim/team/APE/overview>). Use the Linear tools.
 
 - **Start new work from an issue.** Before starting a task, find its
-  issue in APE. If it has none, create one first (`/file-issue`), then
-  work from it. Keep its status current: In Progress when you start, Done
+  issue in APE. If it has none, create one first (see "File new work"
+  below), then work from it. Keep its status current: In Progress when you start, Done
   when it lands.
 - **Always begin issue work with `/start APE-N`**, whenever a task
   changes the repo (code, data, docs, tooling). Do this even when the
@@ -28,8 +28,16 @@ We track the project in Linear, team **APE**
   investigation need no `/start`.
 - **File new work when you find it.** If you spot a bug, a follow-up or
   missing work that is outside the current task, create an APE issue for it
-  with `/file-issue` rather than fixing it in passing or only mentioning
-  it. Check for an existing issue first so you don't add a duplicate.
+  (`save_issue`, team APE) rather than fixing it in passing or only
+  mentioning it. Check for an existing issue first (`list_issues` with 2
+  or 3 key words, Done issues too) so you don't add a duplicate. House
+  style: one of the APE projects; a title that is one plain sentence of
+  the symptom or goal, with the car, track and numbers that pin it down;
+  a short description for Jacob (what happens, a device-free command to
+  reproduce it, "Wanted:" bullets, where it was found, related issue
+  IDs), with file lists, logs and plans in a collapsible `+++ Agent
+  notes` section at the end; one label of Bug, Feature or Improvement;
+  no priority unless the user gives one.
 - **Only file issues an agent can do.** Every issue must be work Claude
   can finish and verify itself, with the device-free tools below. Never
   file a hardware test ("Rig test", "try it on the wheel", "measure on
@@ -49,8 +57,8 @@ We track the project in Linear, team **APE**
   Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
   [branch]` merges the branch, runs `cargo xtask verify`, then posts the
   closing comment, sets the issue Done and appends one Roadmap history
-  line. `/file-issue` files found work in the house style. Always use
-  these skills for their jobs instead of doing the steps by hand.
+  line. Always use these skills for their jobs instead of doing the
+  steps by hand.
 
 ## Rules
 
