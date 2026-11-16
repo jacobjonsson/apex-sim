@@ -47,8 +47,38 @@
 //! the axis inboard (more KPI). The car file gives the geometry at ride
 //! height.
 //!
-//! Simplification: the body does not actually rise as the wheels steer (the
-//! jacking moment is there, the millimetres of lift are not).
+//! # The contact patch moves, the car rises (APE-72)
+//!
+//! The wheel's lowest point C swings with the wheel about the axis: the hub
+//! sits a spindle's length from the axis (at hub height, scrub + R tan KPI
+//! inboard and R tan caster - trail ahead), so at the FF1600's 25 deg lock
+//! the patch moves 22-31 mm fore-aft and up to 17 mm sideways. Because the
+//! axis leans, C also moves up or down relative to the body: KPI drops
+//! both wheels whichever way you steer (0.9 mm each at lock), and caster
+//! swings the hub, a spindle's length outboard of the axis, down on the
+//! inside wheel and up on the outside (at lock the inner drops 3.2 mm, the
+//! outer rises 1.7 mm: the car leans out, loading the inside front and
+//! outside rear, the diagonal that lifts a high-caster car's inside rear
+//! wheel). The car uses C, exactly as [`KingpinAxis::steer`] gives it at
+//! any angle, as the corner's contact point: the tire is squeezed by the
+//! drop, so the body really rises, and the tire force acts where the patch
+//! is.
+//!
+//! That lift and the vertical moment above are the same thing seen from
+//! the two ends: by virtual work the Fz part of [`KingpinAxis::moment`] is
+//! `Fz dC_z/d(delta)`, the work per radian of lifting the car through the
+//! same C. Turning the wheel against it puts that work into the car's
+//! height (and the springs' and tires' squeeze); letting go gives it back.
+//! Nothing is added on top: the moment is still the one formula, now with
+//! the loads the lift itself sets (the diagonal from caster loads the
+//! wheel that lifts, so at rest caster centres the wheel too).
+//!
+//! The upright moving about the axis also moves the patch's material: at
+//! `delta'` it slides over the road at `delta' e x (C - P)`
+//! ([`KingpinAxis::patch_velocity`]), which the tire takes as slip velocity
+//! (at rest: the patch is dragged across the road as well as twisted,
+//! [`crate::wheel`]'s bore torque). The suspension's generalised force uses
+//! the same motion (see `crate::car`).
 //!
 //! # Column
 //!
@@ -136,6 +166,20 @@ pub struct SteeredWheel {
     pub spin: Vec3,
 }
 
+impl SteeredWheel {
+    /// How fast the heading changes [rad per rad] when the whole wheel turns
+    /// at angular velocity `omega` (body frame, per unit of whatever drives
+    /// it): the spin axis moves at `omega x spin`.
+    pub fn heading_rate(&self, omega: Vec3) -> f64 {
+        heading_change(self.spin, omega.cross(self.spin))
+    }
+}
+
+/// Change of the heading `atan2(-a.x, a.y)` of spin axis `a` moving at `da`.
+fn heading_change(a: Vec3, da: Vec3) -> f64 {
+    (a.x * da.y - da.x * a.y) / (a.x * a.x + a.y * a.y)
+}
+
 /// Rodrigues: rotate `v` about unit axis `e` by `angle`.
 fn rotate(v: Vec3, e: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
@@ -181,8 +225,16 @@ impl KingpinAxis {
     /// d(heading)/d(delta) at `delta`.
     fn heading_rate(&self, delta: f64) -> f64 {
         let a = rotate(self.spin, self.e, delta);
-        let da = self.e.cross(a);
-        (a.x * da.y - da.x * a.y) / (a.x * a.x + a.y * a.y)
+        heading_change(a, self.e.cross(a))
+    }
+
+    /// Velocity of the upright's material point at the contact point C, per
+    /// unit rate of turn about the axis [m/rad]: `e x (C - P)`. The patch
+    /// slides over the road this fast as the wheel steers (unlike C itself,
+    /// which rolls around the tire: they share the vertical part, where C is
+    /// lowest, and differ only along the wheel's heading). Body frame.
+    pub fn patch_velocity(&self, w: &SteeredWheel) -> Vec3 {
+        self.e.cross(w.contact - self.p)
     }
 
     /// Rotation about the axis that gives the wheel `heading`, and
@@ -385,6 +437,72 @@ mod tests {
         let (l, r) = (KingpinAxis::new(&g, true, 0.0, R), KingpinAxis::new(&g, false, 0.0, R));
         let c = l.moment(&l.steer(0.1), 0.0, 0.0, 1100.0, 0.0) + r.moment(&r.steer(0.1), 0.0, 0.0, 1100.0, 0.0);
         assert!(c > 0.0 && c < -m, "caster alone {c}, KPI alone {m}");
+    }
+
+    /// The contact point swings with the wheel exactly, to full lock and
+    /// past it: the upright turns rigidly about the axis (hub on its circle,
+    /// spin axis at a fixed angle to the axis), C stays R below the hub in
+    /// the wheel's plane where the rim is lowest, and the patch's material
+    /// moves at `patch_velocity`: as C does vertically and across the
+    /// wheel, differing only along the heading (C rolls round the tire).
+    #[test]
+    fn contact_point_swings_rigidly_with_the_wheel() {
+        for left in [true, false] {
+            let k = KingpinAxis::new(&geometry(), left, if left { -0.026 } else { 0.026 }, R);
+            let hub0 = k.centre - k.p;
+            for delta in [-0.8, -0.45, -0.1, 0.0, 0.2, 0.45, 0.8] {
+                let w = k.steer(delta);
+                let hub = k.p + rotate(hub0, k.e, delta);
+                assert!(((hub - k.p).length() - hub0.length()).abs() < 1e-12);
+                assert!(((hub - k.p).dot(k.e) - hub0.dot(k.e)).abs() < 1e-12);
+                assert!((w.spin.dot(k.e) - k.spin.dot(k.e)).abs() < 1e-12);
+                let r = w.contact - hub;
+                assert!(r.dot(w.spin).abs() < 1e-12 && (r.length() - R).abs() < 1e-12, "{r:?}");
+                assert!(w.spin.cross(r).z.abs() < 1e-12, "the rim is not lowest at C");
+                let h = 1e-6;
+                let dc = (k.steer(delta + h).contact - k.steer(delta - h).contact) / (2.0 * h);
+                let v = k.patch_velocity(&w);
+                let (s, c) = w.heading.sin_cos();
+                let across = Vec3::new(-s, c, 0.0);
+                assert!((v.z - dc.z).abs() < 1e-8 && (v.dot(across) - dc.dot(across)).abs() < 1e-8, "{v:?} vs {dc:?}");
+            }
+        }
+    }
+
+    /// The contact point's height against the closed forms for an axis
+    /// leaning one way only (zero static camber): the hub, `a` along the
+    /// axis from its ground point, drops on its circle by (R - a cos tilt)
+    /// (1 - cos delta) while the wheel leans, lifting its lowest point by
+    /// R (1 - sqrt(1 - (spin z)^2)). Exact at any angle.
+    #[test]
+    fn contact_height_matches_the_closed_forms() {
+        let (kpi, caster, s, t) = (9f64.to_radians(), 7f64.to_radians(), 0.025, 0.02);
+        for left in [true, false] {
+            let k = KingpinAxis::new(&KingpinGeometry { kpi, scrub: s, ..vertical_through_patch() }, left, 0.0, R);
+            let a = R * kpi.cos() - s * kpi.sin();
+            let c = KingpinAxis::new(&KingpinGeometry { caster, trail: t, ..vertical_through_patch() }, left, 0.0, R);
+            let b = R * caster.cos() + t * caster.sin();
+            for delta in [-0.8, -0.44, -0.2, 0.1, 0.44, 0.8] {
+                let lean = kpi.sin() * kpi.cos() * (1.0 - f64::cos(delta));
+                let z = a * kpi.cos() + (R - a * kpi.cos()) * delta.cos() - R * (1.0 - lean * lean).sqrt();
+                assert!((k.steer(delta).contact.z - z).abs() < 1e-12, "KPI, delta {delta}");
+                // KPI: both wheels drop (lift the car) whichever way.
+                assert!(z < 0.0);
+                let lean = caster.sin() * delta.sin();
+                let z = b * caster.cos() + (R - b * caster.cos()) * delta.cos() - R * (1.0 - lean * lean).sqrt();
+                assert!((c.steer(delta).contact.z - z).abs() < 1e-12, "caster, delta {delta}");
+            }
+        }
+        // At 25 deg: KPI alone lifts the car 0.9 mm per wheel; the full
+        // placeholder geometry drops the inner (left) wheel 3.2 mm and
+        // raises the outer 1.7 mm, swinging the patch 22-31 mm fore-aft.
+        let lock = 25f64.to_radians();
+        let k = KingpinAxis::new(&KingpinGeometry { caster: 0.0, trail: 0.0, ..geometry() }, true, 0.0, R);
+        assert!((k.steer(lock).contact.z * 1e3 + 0.93).abs() < 0.01, "{:?}", k.steer(lock).contact);
+        let k = KingpinAxis::new(&geometry(), true, -0.026, R);
+        let (inner, outer) = (k.steer(k.solve(lock).0).contact * 1e3, k.steer(k.solve(-lock).0).contact * 1e3);
+        assert!(inner.z < -2.5 && outer.z > 1.0, "{inner:?} {outer:?}");
+        assert!(inner.x < -18.0 && outer.x > 25.0, "{inner:?} {outer:?}");
     }
 
     #[test]

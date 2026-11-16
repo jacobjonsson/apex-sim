@@ -23,6 +23,13 @@
 //! centre: the numbers behind putting column friction and damping on the
 //! FFB thread.
 //!
+//! **Parking** (`parking`): the car at rest (free to roll, or held on the
+//! brake pedal with `--brake`), the wheel turned slowly to full lock both
+//! ways and back; prints the rack torque against the
+//! steering-wheel angle turning out and coming back (centring and
+//! hysteresis), its sources, how far the body rises over the front axle,
+//! and where the contact patch goes.
+//!
 //! **Track** (`track`): the session's recorded line and speed driven on the
 //! track by a path follower, with point-contact and enveloping tires;
 //! prints the rack-torque rumble on kerbs and elsewhere (see `track.rs`).
@@ -33,6 +40,8 @@
 //!                             [--rim-inertia KG_M2] [--gain G]
 //!                             [--physics-delay MS] [--ffb-delay MS]
 //!                             [--geometry old|new]
+//!        ffb-replay parking [--car FILE] [--rate DEG_PER_S] [--brake PEDAL]
+//!                           [--geometry old|new]
 //!        ffb-replay track [SESSION_CSV] [--car FILE] [--track TRACK]
 //!                         [--max-offset M] [--suspension | --lines]
 //!                         [--wet W]
@@ -57,6 +66,7 @@ use apex_tire::thermal::ZERO_CELSIUS;
 use apex_tire::{Ambient, Tire};
 use apex_vehicle::car::{FL, FR};
 use apex_vehicle::steering::ColumnParams;
+use apex_core::math::Vec3;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
 use std::error::Error;
 use std::fs::{self, File};
@@ -512,6 +522,134 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
     }
 }
 
+// ------------------------------------------------------------------ parking
+
+/// One sample of the parking sweep.
+#[derive(Debug, Clone, Copy, Default)]
+struct ParkingSample {
+    /// Rack torque at the steering wheel [N m] and its sources.
+    rack: f64,
+    s: Sources,
+    /// Rise of the body over the front axle's middle [mm] and its roll
+    /// [deg, positive = left side up].
+    front_rise: f64,
+    roll: f64,
+}
+
+/// A sweep's samples against steering-wheel angle [rad].
+type Sweep = Vec<(f64, ParkingSample)>;
+
+/// The parking sweep: the car at rest, the wheel turned at `rate` [rad/s]
+/// from centre to left lock, across to right lock and back to centre, a
+/// pause at each end. Returns (steering-wheel angle, sample) for the first
+/// ramp (out) and for the left half of the second (back), and the car.
+fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, Car) {
+    let mut car = Car::new(def.clone());
+    let s = &def.params.steering;
+    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let ramp = lock / rate;
+    let (settle, pause) = (1.0, 0.5);
+    // Sweep angle at time t.
+    let angle = |t: f64| {
+        let t = t - settle;
+        if t < 0.0 {
+            0.0
+        } else if t < ramp {
+            rate * t
+        } else if t < ramp + pause {
+            lock
+        } else if t < 3.0 * ramp + pause {
+            lock - rate * (t - ramp - pause)
+        } else if t < 3.0 * ramp + 2.0 * pause {
+            -lock
+        } else {
+            (-lock + rate * (t - 3.0 * ramp - 2.0 * pause)).min(0.0)
+        }
+    };
+    let g = &def.params.geometry;
+    let front_axle = Vec3::new(g.wheelbase * (1.0 - def.params.mass.weight_front), 0.0, -def.params.mass.cg_height);
+    let mut start = None; // ride height as the sweep starts
+    let (mut out_ramp, mut back) = (Vec::new(), Vec::new());
+    let end = settle + 4.0 * ramp + 2.0 * pause + 1.0;
+    let mut t = 0.0;
+    while t < end {
+        let sw = angle(t);
+        let out = car.step(&Controls { steering_wheel_angle: sw, brake, ..Default::default() }, DT);
+        let pose = car.pose();
+        let z = pose.transform_point(front_axle).z;
+        let z0 = if t < settle { z } else { *start.get_or_insert(z) };
+        let side = pose.rotation.rotate(Vec3::Y);
+        let sample = ParkingSample {
+            rack: out.steering_torque,
+            s: sources(&car, &out),
+            front_rise: (z - z0) * 1e3,
+            roll: side.z.asin().to_degrees(),
+        };
+        let u = t - settle;
+        if (0.0..ramp).contains(&u) {
+            out_ramp.push((sw, sample));
+        } else if (ramp + pause..2.0 * ramp + pause).contains(&u) {
+            back.push((sw, sample));
+        }
+        t += DT;
+    }
+    (out_ramp, back, car)
+}
+
+/// Prints the standstill steering effort: rack torque against
+/// steering-wheel angle turning out to lock and coming back, its sources,
+/// and how far the body rises; `brake` is the pedal held throughout.
+fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
+    let rate = rate_deg_s.to_radians();
+    let (out_ramp, back, car) = parking_sweep(def, rate, brake);
+    let column = def.params.steering.column.torque(rate);
+    let s = &def.params.steering;
+    let lock_deg = s.max_wheel_angle_deg * s.ratio;
+    println!(
+        "parking: at rest, brake pedal {brake}, wheel turned at {rate_deg_s:.0} deg/s to {lock_deg:.0} deg (left) and back; column losses {:.2} N m on top",
+        column.abs()
+    );
+    println!("  rack torque at the steering wheel (N m, + = towards left), turning out | coming back; centring = mean, hysteresis = half the difference");
+    println!(
+        "  {:>5} {:>7} {:>7} {:>9} {:>10} | {:>8} {:>6} {:>8} | {:>9} {:>8}",
+        "deg", "out", "back", "centring", "hysteresis", "vertical", "bore", "lat+long", "rise mm", "roll deg"
+    );
+    let at = |v: &Sweep, deg: f64| {
+        v.iter().min_by(|a, b| (a.0 - deg.to_radians()).abs().total_cmp(&(b.0 - deg.to_radians()).abs())).map(|x| x.1)
+    };
+    let step = if lock_deg > 150.0 { 25.0 } else { 15.0 };
+    let mut deg = 0.0;
+    while deg <= lock_deg + 1e-9 {
+        if let (Some(o), Some(b)) = (at(&out_ramp, deg), at(&back, deg)) {
+            println!(
+                "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}",
+                o.rack,
+                b.rack,
+                0.5 * (o.rack + b.rack),
+                0.5 * (o.rack - b.rack),
+                o.s.vertical,
+                o.s.bore,
+                o.s.lateral + o.s.long,
+                o.front_rise,
+                o.roll
+            );
+        }
+        deg += step;
+    }
+    // The front-left wheel's contact point as the kingpin geometry puts it,
+    // relative to where it is unsteered (the car's last step: at rest).
+    if let Some(k) = car.kingpin(FL) {
+        println!("\n  front-left contact point vs road-wheel angle (kingpin geometry, at rest): mm, + = forward, left, up");
+        println!("  {:>6} {:>8} {:>8} {:>8}", "deg", "x", "y", "z");
+        let lock = s.max_wheel_angle_deg;
+        for f in [-1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 1.0] {
+            let heading = (f * lock).to_radians();
+            let c = k.steer(k.solve(heading).0).contact * 1e3;
+            println!("  {:>6.1} {:>8.2} {:>8.2} {:>8.2}", f * lock, c.x, c.y, c.z);
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -537,6 +675,9 @@ fn try_main() -> AnyResult<()> {
     let mut geometry = "new".to_string();
     let (mut damping, mut friction) = (None, None);
     let mut hands_off_mode = false;
+    let mut parking_mode = false;
+    let mut parking_rate = 90.0;
+    let mut parking_brake = 0.0;
     let mut track_mode = false;
     let mut linear = false;
     let mut track_compare = track::Compare::Contact;
@@ -551,6 +692,9 @@ fn try_main() -> AnyResult<()> {
         };
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
+            "parking" => parking_mode = true,
+            "--rate" => parking_rate = value("--rate")?,
+            "--brake" => parking_brake = value("--brake")?,
             "track" => track_mode = true,
             "--linear" => linear = true,
             "--suspension" => track_compare = track::Compare::Suspension,
@@ -582,6 +726,10 @@ fn try_main() -> AnyResult<()> {
     column.friction = friction.unwrap_or(column.friction);
     if hands_off_mode {
         run_hands_off(&variant(&def, &geometry, ambient_c)?.0, rig);
+        return Ok(());
+    }
+    if parking_mode {
+        run_parking(&variant(&def, &geometry, ambient_c)?.0, parking_rate, parking_brake);
         return Ok(());
     }
     if track_mode {
@@ -627,6 +775,19 @@ mod tests {
         let s = sources(&car, &out);
         let sum = s.aligning + s.lateral + s.long + s.vertical + s.bore;
         assert!((sum - out.steering_torque).abs() < 1e-9, "{sum} vs {}", out.steering_torque);
+    }
+
+    /// Parking: the wheels' drop lifts the front as they turn (APE-72), and
+    /// the rack holds more torque turning out than coming back (the patch's
+    /// twist and drag), centring on the way.
+    #[test]
+    fn parking_lifts_the_front_and_centres() {
+        let d = def();
+        let (out_ramp, back, _) = parking_sweep(&d, 90f64.to_radians(), 0.0);
+        let at = |v: &Sweep, deg: f64| v.iter().min_by(|a, b| (a.0 - deg.to_radians()).abs().total_cmp(&(b.0 - deg.to_radians()).abs())).unwrap().1;
+        let (o, b) = (at(&out_ramp, 150.0), at(&back, 150.0));
+        assert!(o.front_rise > 0.15 && o.roll > 0.03, "{o:?}");
+        assert!(o.rack < -8.0 && b.rack > 5.0 && o.rack + b.rack < 0.0, "out {} back {}", o.rack, b.rack);
     }
 
     /// Crisp friction (narrow tanh band) on a free rim: a limit cycle when

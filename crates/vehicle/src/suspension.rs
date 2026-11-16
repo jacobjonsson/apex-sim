@@ -65,7 +65,8 @@
 //! steering axis, plus a turn about the ball-joint axis (the steering axis
 //! at the front), which is the bump steer. The car turns the wheel about
 //! that axis by the bump steer as it does for the driver's steer, so, as
-//! there, steering does not move the contact patch.
+//! there, the contact patch swings with that turn too (APE-72, see
+//! [`crate::steering`]).
 //!
 //! The hardpoints are given (`[front.hardpoints]` in the car file, a
 //! manufacturer's or setup sheet's points), or built from the front-view
@@ -181,6 +182,17 @@ impl CornerPose {
     pub fn anti_squat(&self, front: bool, wheel_radius: f64, cg_height: f64, wheelbase: f64) -> f64 {
         let toward_middle = if front { -1.0 } else { 1.0 };
         -toward_middle * (self.contact_rate.x + wheel_radius * self.pitch_rate) * wheelbase / cg_height
+    }
+
+    /// The unsteered upright's angular velocity per metre of bump, body
+    /// frame [rad/m]: the camber turn about x, then the pitch about y (as
+    /// [`crate::steering::KingpinGeometry::moved`] turns it). With
+    /// `contact_rate` it is the upright's whole twist: a point X fixed in
+    /// the unsteered upright moves `contact_rate + turn_rate x (X -
+    /// contact)` per metre.
+    pub fn turn_rate(&self) -> Vec3 {
+        let (s, c) = self.pitch.sin_cos();
+        Vec3::new(-self.camber_rate * c, self.pitch_rate, self.camber_rate * s)
     }
 
     /// The side-view instant centre at this travel, (ahead, above) the
