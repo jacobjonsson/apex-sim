@@ -64,3 +64,30 @@ points = [
 [surface]
 line_grip = 0.9
 wetness = 0.0
+
+# The pit lane (APE-100): inside the start/finish straight, leaving the lap
+# on the inside of the final left and rejoining before the braking for
+# turn 1. Points: [x, y, z] or [x, y, z, width] in driving order, entry to
+# exit; the first and last cross-sections lie on the lap's asphalt (the
+# lane narrows to them). The lap's verge stops at the pit wall between
+# them.
+[pit_lane]
+width = 12.0
+points = [
+    [-45.3, 60.3, 0.13, 6.0],
+    [-46.0, 53.0, 0.12, 9.0],
+    [-43.5, 42.0, 0.11],
+    [-36.0, 31.5, 0.10],
+    [-24.0, 23.5, 0.07],
+    [-8.0, 20.0, 0.03],
+    [10.0, 19.5, 0.02],
+    [60.0, 19.5, 0.06],
+    [80.0, 19.5, 0.08],
+    [140.0, 19.5, 0.14],
+    [200.0, 19.5, 0.2],
+    [220.0, 19.0, 0.24],
+    [240.0, 15.5, 0.28],
+    [260.0, 9.5, 0.32],
+    [280.0, 3.5, 0.36, 9.0],
+    [295.0, 0.8, 0.39, 6.0],
+]

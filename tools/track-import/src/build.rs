@@ -542,7 +542,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &[Raster], wi
 /// kerb; the grass level is the median 1.5-4 m beyond it; and the edge is
 /// where the profile crosses half-way between the two levels, searched back
 /// from the step (a blurred step's middle: the 1 m pixels smear it).
-fn intensity_edge(p: P, dir: P, rasters: &[Raster]) -> Option<f64> {
+pub(crate) fn intensity_edge(p: P, dir: P, rasters: &[Raster]) -> Option<f64> {
     if rasters.is_empty() {
         return None;
     }

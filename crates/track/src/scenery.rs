@@ -12,8 +12,10 @@
 //!   guard rails a little beyond the verges (a single barrier halfway where
 //!   two parts of the lap run side by side; none where something mapped is
 //!   already there), tyre walls in front of them on the outside of tight
-//!   corners, the pit lane with its wall and garages and a grandstand
-//!   along the start straight, the start gantry over the line, marshal
+//!   corners, the pit wall and garages along the track's pit lane (or,
+//!   on a track without one, a pit lane of the scenery's own beside the
+//!   start straight) and a grandstand along the start straight, the start
+//!   gantry over the line, marshal
 //!   posts behind the barriers on the outside of corners, braking boards
 //!   (three, two and one bars at 300, 200 and 100 m) before the big stops,
 //!   and procedural woods where the file brings no trees.
@@ -130,7 +132,8 @@ pub struct SceneryFile {
 #[serde(deny_unknown_fields)]
 pub struct TracksideSettings {
     /// Side of the start straight the pits are on (default: the side with
-    /// more mapped buildings, else the inside of the lap).
+    /// more mapped buildings, else the inside of the lap). A track with a
+    /// pit lane has them beside it, whatever this says.
     pub pit_side: Option<Side>,
     /// Pit lane, pit wall and garages (garages only where no mapped
     /// building stands).
@@ -256,7 +259,7 @@ pub struct BrakeBoard {
     pub bars: u8,
 }
 
-/// The pit lane: a strip of asphalt beside the start straight.
+/// The pits: the pit lane and the garages behind it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pits {
     /// Cross-sections along the lane, every ~2 m: [track side, far side],
@@ -265,6 +268,11 @@ pub struct Pits {
     /// The garages behind the lane (None where mapped buildings stand).
     pub garages: Option<Block>,
     pub side: Side,
+    /// The lane is the track's pit lane, drawn and driven on as part of
+    /// the track mesh ([`Track::pit_lane`]); otherwise it is the scenery's
+    /// own (beside the start straight, for the eye only), for the renderer
+    /// to draw.
+    pub in_track: bool,
 }
 
 /// The start gantry over the line.
@@ -314,6 +322,8 @@ const TYRE_WALL_DEPTH: f64 = 1.25;
 /// Marshal posts: about this far apart [m], this far behind the barrier.
 const MARSHAL_SPACING: f64 = 280.0;
 const MARSHAL_BEHIND: f64 = 2.5;
+/// Half the pit wall's thickness [m] (as drawn and hit: tools/drive).
+const PIT_WALL_HALF: f64 = 0.15;
 /// Pit lane: straight to within this curvature [1/m]; at most this far
 /// before and after the line, at least this long [m].
 const PIT_STRAIGHT: f64 = 1.0 / 400.0;
@@ -413,13 +423,16 @@ impl Scenery {
             footprints.push(fp);
         }
 
-        // The pits and the grandstand opposite.
+        // The pits and the grandstand opposite: beside the track's pit
+        // lane, or a lane of our own beside the start straight.
         let straight = start_straight(track);
-        let pit_side = settings.pit_side.unwrap_or_else(|| default_pit_side(track, &footprints));
-        if settings.pits
-            && let Some((from, to)) = straight
-        {
-            sc.pits = place_pits(track, from, to, pit_side, &footprints);
+        let lane_side = track.pit_lane().map(|p| if p.side() > 0.0 { Side::Left } else { Side::Right });
+        let pit_side = lane_side.or(settings.pit_side).unwrap_or_else(|| default_pit_side(track, &footprints));
+        if settings.pits {
+            sc.pits = match track.pit_lane() {
+                Some(lane) => Some(pits_beside_lane(track, lane, pit_side, &footprints)),
+                None => straight.and_then(|(from, to)| place_pits(track, from, to, pit_side, &footprints)),
+            };
         }
         if settings.grandstand
             && !file.building.iter().any(|b| b.kind == BuildingKind::Grandstand)
@@ -434,10 +447,14 @@ impl Scenery {
         if settings.barriers {
             let mapped: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind != BarrierKind::Fence).collect();
             let mapped_grid = PointGrid::new(mapped.iter().flat_map(|b| b.points.iter().copied()), MAPPED_CLEARANCE);
-            // The pit wall runs along the straight on the pit side, also
-            // where only a mapped pit building stands (the lane does not
-            // fit beyond the verge).
-            let pit_wall = straight.filter(|_| settings.pits).map(|r| (pit_side, r));
+            // The pit wall: between the verge and the track's pit lane, or
+            // without one, along the straight on the pit side, also where
+            // only a mapped pit building stands (the scenery's own lane
+            // does not fit beyond the verge).
+            let pit_wall = match lane_side {
+                Some(side) => settings.pits.then_some(PitWall::Lane(side)),
+                None => straight.filter(|_| settings.pits).map(|r| PitWall::Straight(pit_side, r)),
+            };
             let placed = place_barriers(track, &near, &mapped_grid, pit_wall, straight);
             sc.barriers.extend(placed);
         }
@@ -808,7 +825,18 @@ fn barrier_offset(track: &Track, i: usize, side: Side) -> Option<f64> {
     Some(offset)
 }
 
-fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall: Option<(Side, (f64, f64))>, straight: Option<(f64, f64)>) -> Vec<Barrier> {
+/// Where the pit wall goes.
+#[derive(Debug, Clone, Copy)]
+enum PitWall {
+    /// Between the verge and the track's pit lane, on this side
+    /// ([`Track::pit_wall_offset`]).
+    Lane(Side),
+    /// Where the guard rail would be, along this stretch of the lap (from,
+    /// to [m], negative before the line) on this side.
+    Straight(Side, (f64, f64)),
+}
+
+fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall: Option<PitWall>, straight: Option<(f64, f64)>) -> Vec<Barrier> {
     let st = track.stations();
     let n = st.len();
     let length = track.length();
@@ -836,12 +864,26 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 Some(w.iter().sum::<f64>() / w.len() as f64)
             })
             .collect();
-        let pit_range = pit_wall.filter(|p| p.0 == side).map(|p| p.1);
+        let pit_range = match pit_wall {
+            Some(PitWall::Straight(s, r)) if s == side => Some(r),
+            _ => None,
+        };
+        let lane_wall = matches!(pit_wall, Some(PitWall::Lane(s)) if s == side);
         // Each sample: its point and kind, or None.
         let points: Vec<Option<(Vec3, BarrierKind)>> = (0..m)
             .map(|j| {
                 let i = samples[j];
                 let s = st[i];
+                if let Some(o) = track.pit_wall_offset(i)[k].filter(|_| lane_wall) {
+                    let (x, y) = (s.centre.x + s.left.x * side.sign() * o, s.centre.y + s.left.y * side.sign() * o);
+                    // On grass, its faces (0.3 m thick) too: off the asphalt
+                    // of the lap and the lane.
+                    let on_grass = [-PIT_WALL_HALF, 0.0, PIT_WALL_HALF].iter().all(|&d| track.material_at(Vec3::new(x + s.left.x * d, y + s.left.y * d, 1e6)) == crate::Material::Grass);
+                    if mapped.any_within(x, y, MAPPED_CLEARANCE) || !on_grass {
+                        return None;
+                    }
+                    return Some((Vec3::new(x, y, ground_height(track, x, y)), BarrierKind::PitWall));
+                }
                 let offset = smooth[j]?;
                 let (x, y) = (s.centre.x + s.left.x * side.sign() * offset, s.centre.y + s.left.y * side.sign() * offset);
                 if shared[j] {
@@ -925,7 +967,7 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
         }
         // Catch fences behind the rail along the start straight (the
         // grandstand side; the pit wall carries its own).
-        if let Some(range) = straight.filter(|_| pit_range.is_none()) {
+        if let Some(range) = straight.filter(|_| pit_range.is_none() && !lane_wall) {
             let fence: Vec<Option<Vec3>> = (0..m)
                 .map(|j| {
                     let s = st[samples[j]];
@@ -1069,7 +1111,73 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
             block
         })
         .filter(|g| clear_of(track, footprints, &g.corners()));
-    Some(Pits { lane, garages, side })
+    Some(Pits { lane, garages, side, in_track: false })
+}
+
+/// The pits beside the track's pit lane: its cross-sections (every other
+/// station, ~2 m), and garages behind it along the stretch where it runs
+/// beside the lap behind the pit wall, unless something mapped stands
+/// there.
+fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints: &[Vec<[f64; 2]>]) -> Pits {
+    let st = lane.stations();
+    let sign = side.sign();
+    // The lap is on the lane's right when the lane is on the lap's left.
+    let edge = |k: usize, towards_lap: bool| {
+        let p = &st[k];
+        let o = if towards_lap { -sign } else { sign } * p.half_width;
+        let (x, y) = (p.centre.x + p.left.x * o, p.centre.y + p.left.y * o);
+        Vec3::new(x, y, ground_height(track, x, y))
+    };
+    let mut ks: Vec<usize> = (0..st.len()).step_by(2).collect();
+    if ks.last() != Some(&(st.len() - 1)) {
+        ks.push(st.len() - 1);
+    }
+    let lane_sections: Vec<[Vec3; 2]> = ks.iter().map(|&k| [edge(k, true), edge(k, false)]).collect();
+    // The longest straight run of stations with a pit wall beside them
+    // (bending less than PIT_STRAIGHT over 10 m either side), less the
+    // ends.
+    let ds = lane.length() / (st.len() - 1).max(1) as f64;
+    let span = ((10.0 / ds).round() as usize).max(1);
+    let walled: Vec<bool> = (0..st.len())
+        .map(|k| {
+            let (p, q) = (st[k.saturating_sub(span)].tangent, st[(k + span).min(st.len() - 1)].tangent);
+            let turn = (p.x * q.y - p.y * q.x).atan2(p.x * q.x + p.y * q.y).abs();
+            track.pit_wall_offset(st[k].lap_index)[side.index()].is_some() && turn < 2.0 * span as f64 * ds * PIT_STRAIGHT
+        })
+        .collect();
+    let (mut best, mut start) = ((0, 0), None);
+    for (k, &w) in walled.iter().chain([false].iter()).enumerate() {
+        match (w, start) {
+            (true, None) => start = Some(k),
+            (false, Some(a)) => {
+                if k - a > best.1 - best.0 {
+                    best = (a, k);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let ends = (10.0 / ds).round() as usize;
+    let (a, b) = (best.0 + ends, best.1.saturating_sub(ends + 1));
+    let garages = (b > a)
+        .then(|| {
+            let (p, q) = (edge(a, false), edge(b, false));
+            let along = Vec3::new(q.x - p.x, q.y - p.y, 0.0);
+            let length = along.length();
+            let along = along.try_normalize()?;
+            // Away from the lap: the lane's own outward side.
+            let back = Vec3::new(-along.y, along.x, 0.0) * sign;
+            let mid = Vec3::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y), 0.0);
+            // Beyond the far edge and its grass skirt wherever the lane bends.
+            let reach = (a..=b).map(|k| (edge(k, false) - mid).with_z(0.0).dot(back)).fold(f64::MIN, f64::max);
+            let mut block = Block { front: mid + back * (reach + crate::PIT_SKIRT + 0.2), along, back, length, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT };
+            block.front.z = block.corners().iter().map(|c| track.terrain().height(c.x, c.y)).fold(f64::INFINITY, f64::min);
+            Some(block)
+        })
+        .flatten()
+        .filter(|g| g.length >= 40.0 && clear_of(track, footprints, &g.corners()));
+    Pits { lane: lane_sections, garages, side, in_track: true }
 }
 
 fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[f64; 2]>]) -> Option<Block> {
@@ -1097,11 +1205,14 @@ fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &
 
 fn place_gantry(track: &Track) -> Option<Gantry> {
     let st = track.stations()[0];
-    let half_span = st.half_width + track.definition.kerb_width + 1.2;
+    // A post on the pit wall where the pit lane runs closer.
+    let half_span = track.pit_wall_offset(0).iter().flatten().fold(st.half_width + track.definition.kerb_width + 1.2, |a, &o| a.min(o));
     // Both posts on this part of the lap's own ground.
     let ok = |side: f64| {
         let p = st.centre + st.left * (side * half_span);
-        track.verge_outer(0)[usize::from(side > 0.0)] > half_span + 0.3 || !track.on_mesh(p.x, p.y)
+        let k = usize::from(side > 0.0);
+        let on_pit_wall = track.pit_wall_offset(0)[k].is_some() && track.material_at(Vec3::new(p.x, p.y, 1e6)) == crate::Material::Grass;
+        track.verge_outer(0)[k] > half_span + 0.3 || !track.on_mesh(p.x, p.y) || on_pit_wall
     };
     (ok(1.0) && ok(-1.0)).then(|| Gantry {
         centre: st.centre,
@@ -1341,6 +1452,38 @@ mod tests {
         check_clear_of_track(&track, &sc);
     }
 
+    /// On a track with a pit lane the pits follow it: the pit wall stands
+    /// between the lap's verge and the lane all along the stretch where
+    /// they run side by side, the garages behind the lane, and the lane is
+    /// the track's own (drawn with its surface).
+    #[test]
+    fn pits_follow_the_track_pit_lane() {
+        let track = apex_park();
+        let sc = Scenery::build(&track, &SceneryFile::default());
+        let pits = sc.pits.as_ref().expect("pits");
+        assert!(pits.in_track && pits.side == Side::Left);
+        let lane = track.pit_lane().unwrap();
+        let near = NearTrack::new(&track);
+        let mut wall = 0.0;
+        for b in sc.barriers.iter().filter(|b| b.kind == BarrierKind::PitWall) {
+            wall += polyline_length(&b.points);
+            for p in &b.points {
+                let (i, _) = near.nearest(p.x, p.y, 50.0).unwrap();
+                let st = track.stations()[i];
+                let o = (*p - st.centre).with_z(0.0).dot(st.left);
+                let grass = track.material_at(Vec3::new(p.x, p.y, 1e6)) == crate::Material::Grass;
+                assert!(o > track.verge_outer(i)[1] - 0.3 && grass, "wall at {o:.2} m, verge {:.2}, at {p:?}", track.verge_outer(i)[1]);
+            }
+        }
+        // Along the straight and round the inside of the final corner.
+        assert!(wall > 250.0, "{wall:.0} m of pit wall");
+        let g = pits.garages.expect("garages behind the lane");
+        assert!(g.length > 100.0, "{:.0} m of garages", g.length);
+        let k = lane.stations().len() / 2;
+        let far = lane.stations()[k].centre.y + lane.stations()[k].half_width;
+        assert!(g.front.y > far + crate::PIT_SKIRT && g.front.y < far + crate::PIT_SKIRT + 1.0, "garages {:.1} m behind the lane", g.front.y - far);
+    }
+
     fn polyline_length(p: &[Vec3]) -> f64 {
         p.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
     }
@@ -1352,6 +1495,9 @@ mod tests {
         let on_asphalt = |p: Vec3| near.clearance(p.x, p.y, 50.0) < 0.0;
         for b in &sc.barriers {
             assert!(b.points.len() >= 2);
+            // The pit wall may stand within the lap's kerb strip's width
+            // (the strip narrows beside the pit lane), on grass.
+            let on_asphalt = |p: Vec3| if b.kind == BarrierKind::PitWall { track.material_at(Vec3::new(p.x, p.y, 1e6)) != crate::Material::Grass } else { on_asphalt(p) };
             for p in &b.points {
                 assert!(!on_asphalt(*p), "{:?} barrier on the track at {p:?}", b.kind);
                 assert!((p.z - ground_height(track, p.x, p.y)).abs() < 1e-6, "on the ground");
@@ -1379,7 +1525,9 @@ mod tests {
             let (i, _) = near.nearest(g.front.x, g.front.y, 500.0).unwrap();
             assert!((g.front - track.stations()[i].centre).with_z(0.0).dot(g.back) > 0.0);
         }
-        if let Some(p) = &sc.pits {
+        // The scenery's own lane stays off the lap (a track's own pit lane
+        // joins it).
+        if let Some(p) = sc.pits.as_ref().filter(|p| !p.in_track) {
             for [a, b] in &p.lane {
                 assert!(!on_asphalt(*a) && !on_asphalt(*b));
             }
