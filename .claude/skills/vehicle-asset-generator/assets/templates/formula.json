@@ -1,0 +1,16 @@
+{
+  "_extends": "gt3",
+  "template": "formula",
+  "vehicle": {"id": "formula_template", "name": "Formula template", "class": "formula", "fictional": true,
+              "notes": "Open-wheel single seater. Class-typical dimensions; no body builder for this topology yet."},
+  "dimensions": {
+    "length": {"value": 5.40, "source": "inferred"}, "width": {"value": 1.95, "source": "inferred"}, "height": {"value": 0.95, "source": "inferred"},
+    "wheelbase": {"value": 3.55, "source": "inferred"}, "front_overhang": {"value": 1.05, "source": "design"},
+    "track_front": {"value": 1.60, "source": "inferred"}, "track_rear": {"value": 1.55, "source": "inferred"}
+  },
+  "wheels": {
+    "front": {"tire_width": {"value": 0.27, "source": "inferred"}, "tire_diameter": {"value": 0.72, "source": "inferred"}},
+    "rear": {"tire_width": {"value": 0.35, "source": "inferred"}, "tire_diameter": {"value": 0.72, "source": "inferred"}}
+  },
+  "body": {"topology": "open_wheel"}
+}
