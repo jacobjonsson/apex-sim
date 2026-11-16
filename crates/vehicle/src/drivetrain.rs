@@ -132,9 +132,14 @@
 //! centre, in series through an open one's split
 //! ([`DrivetrainParams::shunt_stiffness`]).
 //!
-//! Road loads and brakes are the wheels' own business: the solve uses the
-//! road load torques from this step's contact, and the brake clamp acts when
-//! the wheels integrate. The twists are updated afterwards from the wheels'
+//! Road loads and brakes act on the wheels: the solve uses the road load
+//! torques from this step's contact, and the wheels' Coulomb friction (brake
+//! and rolling resistance, [`Drivetrain::set_wheel_friction`]) as the
+//! clamp the wheels integrate with: an axle the friction can stop by the
+//! end of the step is held at rest in the solve, otherwise it slips with
+//! the friction against its speed (APE-261; before, the solve let a braked
+//! axle spin up under the road's torque, and at 360 Hz a wound shaft held
+//! by the brakes put none of its torque on the gear node). The twists are updated afterwards from the wheels'
 //! actual new speeds ([`Drivetrain::integrate_twist`]).
 //!
 //! The lowest driveline mode is the "shunt": the engine (reflected through
@@ -1582,6 +1587,23 @@ pub struct Drivetrain {
     /// Time since the last cylinder's compression top dead centre [s], for
     /// the cranking speed over a firing interval.
     since_tdc: f64,
+    /// Coulomb friction on each wheel's spin this step [N m], [FL, FR, RL,
+    /// RR]: what the wheels clamp with (see [`Self::set_wheel_friction`]).
+    wheel_friction: [f64; 4],
+}
+
+/// How a driven axle's wheels end the step under their Coulomb friction
+/// (brakes and rolling resistance), as the wheels will integrate it
+/// ([`crate::Wheel::integrate_spin`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WheelHold {
+    /// Turning with nothing against their spin but the road.
+    Free,
+    /// Held at rest: their speed at the end of the step is zero whatever
+    /// the shaft's torque (the friction can take it).
+    Held,
+    /// Slipping against the friction, which acts against the sign given.
+    Slipping(f64),
 }
 
 /// The crank's last steps: angle swept [rad] and time [s] of each, newest
@@ -1776,6 +1798,7 @@ impl Drivetrain {
             oil_temperature,
             ambient: ZERO_CELSIUS + 20.0,
             since_tdc: 0.0,
+            wheel_friction: [0.0; 4],
         }
     }
 
@@ -1800,6 +1823,17 @@ impl Drivetrain {
     /// The air the engine loses its heat to [K].
     pub fn ambient_temperature(&self) -> f64 {
         self.ambient
+    }
+
+    /// The Coulomb friction on each wheel's spin for the next step [N m],
+    /// [FL, FR, RL, RR]: its brake and rolling resistance, the clamp the
+    /// wheels integrate with ([`crate::Wheel::integrate_spin`]). The step
+    /// solves the driveline with it, so a braked axle held at rest holds
+    /// the shafts' wind-up (APE-261: without it the solve let the wheels
+    /// spin up under the road's torque, and at 360 Hz the gear node felt
+    /// none of a wound shaft's torque). Zero unless set.
+    pub fn set_wheel_friction(&mut self, friction: [f64; 4]) {
+        self.wheel_friction = friction.map(|f| f.max(0.0));
     }
 
     /// Stop the engine (switched off: dead and still, as parked). The
@@ -2280,10 +2314,22 @@ impl Drivetrain {
 
         // Per axle: mean wheel speed, summed road load and the two wheels'
         // inertia; and each driven one's differential mode over the step.
-        let axle_in = |x: usize| {
+        let wheels_in = |x: usize| {
             let (l, r) = (2 * x, 2 * x + 1);
             let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
             (wm, load_torques[l] + load_torques[r], 2.0 * wheel_inertias[l])
+        };
+        // The same as the solve sees them under the wheels' friction: held
+        // at rest (no speed to change, as if of infinite inertia), or
+        // slipping with the friction added to the road's load.
+        let wheel_friction = |x: usize| self.wheel_friction[2 * x] + self.wheel_friction[2 * x + 1];
+        let axle_in = |x: usize, hold: WheelHold| {
+            let (wm, lsum, iw2) = wheels_in(x);
+            match hold {
+                WheelHold::Free => (wm, lsum, iw2),
+                WheelHold::Held => (0.0, 0.0, f64::INFINITY),
+                WheelHold::Slipping(sign) => (wm, lsum + sign * wheel_friction(x), iw2),
+            }
         };
         let diffs: [DiffStep; 2] = std::array::from_fn(|x| {
             let (l, r) = (2 * x, 2 * x + 1);
@@ -2295,7 +2341,7 @@ impl Drivetrain {
         // The whole driveline for a state of each axle's differential
         // clutches: each axle's end-of-step shaft torque is
         // T = s0 + kke (u - wm), `u` what drives it.
-        let solve = |clutches: [DiffClutch; 2]| {
+        let solve = |clutches: [DiffClutch; 2], holds: [WheelHold; 2]| {
             let mut axle_torques = [0.0; 2];
             let mut axle_omegas = [0.0; 2];
             let mut centre = (0.0, false);
@@ -2308,7 +2354,7 @@ impl Drivetrain {
                     // u_front, T_front = rho T, so alpha and beta scale by
                     // rho and rho^2.
                     let lin = |x: usize| {
-                        let (wm, lsum, iw2) = axle_in(x);
+                        let (wm, lsum, iw2) = axle_in(x, holds[x]);
                         let (s0, kke) = diffs[x].shaft_torque(clutches[x]);
                         (wm - lsum * dt / iw2 - s0 / kke, dt / iw2 + 1.0 / kke)
                     };
@@ -2372,7 +2418,7 @@ impl Drivetrain {
                 }
                 _ => {
                     let x = usize::from(d.layout != DriveLayout::Front);
-                    let (wm, lsum, iw2) = axle_in(x);
+                    let (wm, lsum, iw2) = axle_in(x, holds[x]);
                     let (s0, kke) = diffs[x].shaft_torque(clutches[x]);
                     let den = 1.0 + kke * dt * (1.0 / ig + 1.0 / iw2);
                     let a = (s0 + kke * (wg - wm) + kke * dt * (lsum / iw2 - drag / ig)) / den;
@@ -2403,7 +2449,29 @@ impl Drivetrain {
             lsds[x].map_or(0.0, |lp| lp.preload + if shaft >= 0.0 { lp.power_ramp } else { lp.coast_ramp } * shaft.abs())
         };
         let mut clutches = lsds.map(|l| if l.is_some() { DiffClutch::Held } else { DiffClutch::Free(0.0) });
-        let mut solution = solve(clutches);
+        // The wheels' friction is a Coulomb clamp like the clutch's: an
+        // axle is held if the friction can stop it by the end of the step
+        // (its speed then, free of the friction, within the friction's
+        // reach), otherwise it slips against it. Solve, classify from the
+        // solution's shaft torques, and again until no axle changes (one
+        // or two solves; the classification is the wheels' own, exactly).
+        let mut holds = [WheelHold::Free; 2];
+        let mut solution = solve(clutches, holds);
+        for _ in 0..CAPACITY_ITERATIONS {
+            let mut changed = false;
+            for x in (0..2).filter(|&x| d.layout.drives(x) && wheel_friction(x) > 0.0) {
+                let (wm, lsum, iw2) = wheels_in(x);
+                let free = wm + dt * (solution.4[x] - lsum) / iw2;
+                let next =
+                    if free.abs() <= wheel_friction(x) * dt / iw2 { WheelHold::Held } else { WheelHold::Slipping(free.signum()) };
+                changed |= next != holds[x];
+                holds[x] = next;
+            }
+            if !changed {
+                break;
+            }
+            solution = solve(clutches, holds);
+        }
         // A slipping axle: the transfer's sign, most and value.
         let mut slipping: [Option<(f64, f64, f64)>; 2] = [None; 2];
         let mut coupled = false;
@@ -2433,7 +2501,7 @@ impl Drivetrain {
                     let (next, s) = at_capacity(c, most, |c| {
                         let mut cl = clutches;
                         cl[x] = DiffClutch::Free(2.0 * sign * c);
-                        let s = solve(cl);
+                        let s = solve(cl, holds);
                         (lsd_capacity(x, s.4[x]), (c, s))
                     });
                     moved |= (next - c).abs() > 1e-9 * (1.0 + c);
@@ -2959,6 +3027,47 @@ mod tests {
         }
         assert!(stalled_at.is_some_and(|s| s < 500), "never stalled");
         (rig, shaft)
+    }
+
+    /// APE-261: braked wheels held at rest hold the half-shafts' wind-up.
+    /// The tires lean on the wheels (the road's torque on them), the brakes
+    /// hold them; the solve must see them held, or it lets them spin up
+    /// under the road's torque for the step and the gear node feels too
+    /// little of the wound shaft (at 360 Hz none of it, and the dead crank
+    /// ran away every few seconds).
+    #[test]
+    fn braked_wheels_hold_the_shafts_wind_up() {
+        for h in [1e-3, 1.0 / 360.0] {
+            let p = params();
+            let k = p.driveline.stiffness.total();
+            let (inertia, brake, road) = (0.5, 1500.0, -240.0);
+            let mut d = Drivetrain::new(p);
+            d.set_lever(Some(2));
+            d.stop_engine();
+            d.axles[1].twist = 0.006;
+            let wound = k * d.axles[1].twist;
+            let mut omegas = [0.0; 2];
+            let mut worst: f64 = 0.0;
+            for i in 0..(3.0 / h) as usize {
+                d.set_wheel_friction([0.0, 0.0, brake, brake]);
+                let out = d.step(0.0, Some(0.0), [0.0, 0.0, omegas[0], omegas[1]], [0.0, 0.0, road, road], [inertia; 4], h);
+                if i == 0 {
+                    // The spring's torque, less the little the gear node
+                    // and crank move in a step.
+                    assert!((out.shaft_torque - wound).abs() < 0.05 * wound, "h {h}: shaft {} vs wound {wound}", out.shaft_torque);
+                }
+                worst = worst.max(out.shaft_torque.abs());
+                // The wheels' Coulomb clamp (Wheel::integrate_spin).
+                for (omega, torque) in omegas.iter_mut().zip(&out.wheel_torques[2..]) {
+                    let free = *omega + (torque - road) * h / inertia;
+                    let reach = brake * h / inertia;
+                    *omega = if free.abs() <= reach { 0.0 } else { free - reach * free.signum() };
+                }
+                d.integrate_twist([0.0, 0.0, omegas[0], omegas[1]], h);
+            }
+            assert_eq!(omegas, [0.0; 2], "h {h}: the brakes let go");
+            assert!(worst <= 1.001 * wound, "h {h}: shaft reached {worst} from {wound}");
+        }
     }
 
     /// Steps (1 ms) until the engine runs within 4 % of idle (the governor
