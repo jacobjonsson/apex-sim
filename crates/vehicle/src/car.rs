@@ -125,7 +125,7 @@ use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{KingpinAxis, KingpinGeometry, Rack};
-use crate::suspension::{BumpStop, CornerKinematics, DroopLimit};
+use crate::suspension::{BumpStop, Compliance, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_core::surface::{FlatGround, Surface, SurfaceContact};
@@ -315,7 +315,22 @@ struct Corner {
     travel_rate: f64,
     /// The bump rubber's hysteresis force [N] (0 without hysteresis).
     rubber: f64,
+    /// Compliance steer and camber (APE-237); None = rigid.
+    compliance: Option<Compliance>,
+    /// How far the compliance has yielded [rad]: steer and ISO
+    /// inclination, relaxing towards what the tire's forces ask for
+    /// ([`COMPLIANCE_LAG`]).
+    yielded: (f64, f64),
 }
+
+/// Time constant [s] with which the compliance follows the tire's forces:
+/// the bushes' and links' own damping. It also keeps the loop stable: at a
+/// standstill the tire holds the contact patch on stiff, sticky bristles,
+/// so a toe change within one step meets a large force against its rate,
+/// and yielding to the last step's force at once overshoots back and forth
+/// every step (a 1.4 kN limit cycle at 10 kHz). Backward Euler, stable at
+/// any step [est: a ~30 Hz toe mode on rubber-damped mounts].
+const COMPLIANCE_LAG: f64 = 0.005;
 
 #[derive(Debug, Clone)]
 pub struct Car {
@@ -427,6 +442,8 @@ impl Car {
                 travel: 0.0,
                 travel_rate: 0.0,
                 rubber: 0.0,
+                compliance: axle.compliance.filter(|c| !c.is_zero()),
+                yielded: (0.0, 0.0),
             }
         };
         let corners = [corner(true, true), corner(true, false), corner(false, true), corner(false, false)];
@@ -995,13 +1012,20 @@ impl Car {
             let c = self.corners[i];
             let front = i < 2;
             let (rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
-            let pose = c.kinematics.pose_with_rack(c.travel, rack_at);
+            let mut pose = c.kinematics.pose_with_rack(c.travel, rack_at);
             pitch_rate[i] = pose.pitch_rate;
 
             // Wheel orientation: steer (driver + bump steer) and camber
             // relative to the body, then the body's attitude. The spin axis
             // gives heading and inclination relative to the ground.
             steer[i] = driver_steer[i] + pose.steer + self.damage.toe[i];
+            // Compliance (APE-237): the bushes and links have yielded to
+            // the tire's forces so far; the upright leans with the camber
+            // part as if the suspension had put it there.
+            if c.compliance.is_some() {
+                steer[i] += c.yielded.0;
+                pose.camber += c.yielded.1;
+            }
             let heading_rate = self.prev_steer.map_or(0.0, |prev| (steer[i] - prev[i]) / dt);
 
             // The steering axis where the suspension has carried it; turning
@@ -1139,6 +1163,12 @@ impl Car {
             let w = self.wheels[i].update_contact(&input, dt);
 
             tire_force[i] = hx * w.forces.fx + hy * w.forces.fy + n * fz;
+            if let Some(k) = &c.compliance {
+                let (toe, lean) = k.deflection(c.left, w.forces.fx, w.forces.fy);
+                let a = dt / (COMPLIANCE_LAG + dt);
+                let y = &mut self.corners[i].yielded;
+                *y = (y.0 + a * (toe - y.0), y.1 + a * (lean - y.1));
+            }
             contact[i] = point - n * n.dot(point - g.point);
             normal[i] = n;
             torque += n * w.forces.mz;
@@ -1224,8 +1254,13 @@ impl Car {
         // Suspension forces first: the anti-roll bars need both sides.
         let stops: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
-            // The rubber's hysteresis force is exactly 0 without hysteresis.
-            c.bump_stop.map_or(0.0, |b| b.force(c.travel) + c.rubber) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
+            // The rubber's hysteresis force is exactly 0 without hysteresis;
+            // its damping pushes only (APE-237), and is skipped without.
+            let rubber = |b: BumpStop| {
+                let f = b.force(c.travel) + c.rubber;
+                if b.damping > 0.0 { (f + b.damping_force(c.travel, c.travel_rate)).max(0.0) } else { f }
+            };
+            c.bump_stop.map_or(0.0, rubber) + c.droop_limit.map_or(0.0, |d| d.force(c.travel, c.travel_rate))
         });
         let suspension: [f64; 4] = std::array::from_fn(|i| {
             let c = &self.corners[i];
@@ -2440,6 +2475,59 @@ mod tests {
         assert!((transfer / expected - 1.0).abs() < 0.05, "transfer {transfer} N vs {expected} N");
     }
 
+    /// Compliance steer (APE-237): in a steady left turn the outside front
+    /// tire is pushed inboard and toes out (steers right) by the file's
+    /// rate times its lateral force, and the car turns less sharply.
+    /// Without compliance nothing changes.
+    #[test]
+    fn compliance_toes_the_outside_front_out() {
+        let rigid = |p: &mut crate::CarParams| (p.front.compliance, p.rear.compliance) = (None, None);
+        let soft = Compliance { lateral_toe_deg_per_kn: 0.2, ..Compliance::default() };
+        let sw = 8.0 * 2.0_f64.to_radians();
+        let run = |car: &mut Car| {
+            car.set_speed(20.0);
+            drive(car, 20.0, sw, 6.0, 1e-3)
+        };
+        let (mut a, mut b) = (car_with(rigid), car_with(|p| {
+            rigid(p);
+            p.front.compliance = Some(soft);
+        }));
+        let (oa, ob) = (run(&mut a), run(&mut b));
+        let fy = ob.corners[FR].wheel.forces.fy;
+        let expected = 0.2 * fy * 1e-3;
+        let toe = (oa.corners[FR].steer_angle - ob.corners[FR].steer_angle).to_degrees();
+        println!("outside front at {:.2} kN: toe-out {toe:.4} deg (expected {expected:.4}); yaw rate {:.3} -> {:.3} rad/s", fy * 1e-3, a.angular_velocity.z, b.angular_velocity.z);
+        assert!(fy > 500.0 && (toe / expected - 1.0).abs() < 0.1, "{toe} vs {expected}");
+        assert!(b.angular_velocity.z < a.angular_velocity.z);
+        // A zero compliance table is the rigid car, bit for bit.
+        let mut c = car_with(|p| {
+            rigid(p);
+            p.front.compliance = Some(Compliance::default());
+        });
+        let oc = run(&mut c);
+        assert_eq!(oc.corners[FR].steer_angle, oa.corners[FR].steer_angle);
+        assert_eq!(c.position, a.position);
+    }
+
+    /// Parked with road-car compliance (0.3 deg/kN of toe, 0.2 braking,
+    /// both axles) the wheels do not chatter against the tires' sticky
+    /// bristles at any step size: the forces and the toe settle near 0.
+    #[test]
+    fn compliance_rests_quietly_at_a_standstill() {
+        let road = Compliance { lateral_toe_deg_per_kn: 0.3, braking_toe_deg_per_kn: 0.2, lateral_camber_deg_per_kn: 0.2 };
+        for dt in [1e-4, 1e-3, 1.0 / 360.0] {
+            let mut car = car_with(|p| (p.front.compliance, p.rear.compliance) = (Some(road), Some(road)));
+            let mut out = CarOutput::default();
+            for _ in 0..(1.0 / dt) as usize {
+                out = car.step(&Controls::default(), dt);
+            }
+            let force = out.corners.iter().map(|c| c.wheel.forces.fx.hypot(c.wheel.forces.fy)).fold(0.0, f64::max);
+            let toe = out.corners.iter().map(|c| c.steer_angle.abs()).fold(0.0, f64::max).to_degrees();
+            println!("parked at {:.0} Hz: largest tire force {force:.1} N, toe {toe:.5} deg", 1.0 / dt);
+            assert!(force < 50.0 && toe < 0.01, "{force} N, {toe} deg");
+        }
+    }
+
     #[test]
     fn steady_cornering_transfers_load_outward() {
         let mut car = new_car();
@@ -2718,9 +2806,13 @@ mod tests {
         let rack = *car.rack().expect("steered through the rack");
         for i in [FL, FR] {
             let k = *car.kingpin(i).expect("front kingpin");
-            // The steer at the step's travel: the rack's and the bump steer.
+            // The steer at the step's travel: the rack's and the bump steer,
+            // and the compliance steer (APE-237), which the rack does not
+            // move.
             let kin = car.corners[i].kinematics;
-            let delta = |sw: f64| k.solve(kin.pose_with_rack(out.corners[i].travel, rack.position(sw)).steer).0;
+            let at = |sw: f64| kin.pose_with_rack(out.corners[i].travel, rack.position(sw)).steer;
+            let toe = out.corners[i].steer_angle - at(sw);
+            let delta = |sw: f64| k.solve(at(sw) + toe).0;
             expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
         }
         assert!(out.steering_torque.abs() > 1.0);
@@ -3092,13 +3184,15 @@ mod tests {
     /// net work done on the front-left rubber (its force over its travel,
     /// in and out again) is what it lost; elastic rubbers give it all back.
     /// The same at 1 kHz and 360 Hz, and smooth: the rubber's force rises
-    /// and falls once per hit, no chatter at the reversals.
+    /// and falls once per hit, no chatter at the reversals. Its
+    /// rate-dependent damping (APE-237) takes more, as smoothly.
     #[test]
     fn rubber_hysteresis_absorbs_a_landing_without_chatter() {
-        let landing = |hysteresis: f64, dt: f64| {
+        let landing_with = |hysteresis: f64, damping: f64, dt: f64| {
             let mut car = car_with(|p| {
                 for axle in [&mut p.front, &mut p.rear] {
-                    axle.bump_stop.as_mut().unwrap().hysteresis = hysteresis;
+                    let b = axle.bump_stop.as_mut().unwrap();
+                    (b.hysteresis, b.damping) = (hysteresis, damping);
                 }
             });
             for _ in 0..(2.0 / dt) as usize {
@@ -3119,6 +3213,7 @@ mod tests {
             }
             (work, turns)
         };
+        let landing = |hysteresis: f64, dt: f64| landing_with(hysteresis, 0.0, dt);
         let mut lost = Vec::new();
         for dt in [1e-3, 1.0 / 360.0] {
             let ((elastic, _), (damped, turns)) = (landing(0.0, dt), landing(0.15, dt));
@@ -3128,6 +3223,9 @@ mod tests {
             assert!(damped > 1.0 && elastic.abs() < 0.1 * damped, "{elastic} {damped}");
             assert!(turns <= 4, "the rubber's force chatters: {turns} turns");
             lost.push(damped);
+            let (viscous, turns) = landing_with(0.15, 200.0, dt);
+            println!("  with damping 50 / 200 N s/m as well: {:.3} / {viscous:.3} J ({turns} turns)", landing_with(0.15, 50.0, dt).0);
+            assert!(viscous > damped * 1.05 && turns <= 4, "{viscous} vs {damped}, {turns} turns");
         }
         assert!((lost[1] / lost[0] - 1.0).abs() < 0.15, "1 kHz {} J vs 360 Hz {} J", lost[0], lost[1]);
     }

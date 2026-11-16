@@ -77,8 +77,20 @@
 //! inner joint at the height that gives the linear bump steer. Built that
 //! way, the ride-height rates are the linear model's (to 1e-9) and the
 //! hardpoints only add the shape away from it, as the front-view linkage
-//! does. Given ones must agree with the linear values in the car file (the
-//! loader checks, and says what they give).
+//! does. Built axes can be swept in plan view (`sweep_deg`, APE-237): each
+//! turned about its ball joint's velocity, so ride height is unchanged,
+//! but the arm then reaches forward or back to its joint, whose path curves
+//! fore-aft in side view, and the anti percentages change with travel
+//! (front pivots inboard: anti-dive falls in bump). Given ones must agree
+//! with the linear values in the car file (the loader checks, and says
+//! what they give).
+//!
+//! # Compliance
+//!
+//! [`Compliance`]: the bushes, links and rack give a little under the
+//! tire's forces, so the wheel toes and leans by a small angle per kN of
+//! lateral and braking force (APE-237); the car adds it to the steer and
+//! camber.
 //!
 //! Without a linkage the linear model is used (fixed instant centres,
 //! constant rates), kept for comparison.
@@ -102,6 +114,9 @@
 //! rate) of travel, so a small vibration is elastic, there is no step in
 //! force to chatter on, and the loop is the same at any step rate. A full
 //! squash and release loses about 2 `hysteresis` of the elastic energy.
+//! With `damping` it also loses more the faster it is squashed (APE-237):
+//! a viscous force rising with its rate, faded in over its first 2 mm; the
+//! rubber still only pushes.
 //! [`DroopLimit`]: the damper at full extension (or a droop strap) holds the
 //! wheel to the body below `droop` of rebound travel: a stiff, damped stop
 //! that can only pull the wheel up, never push it away. Both act along the
@@ -273,6 +288,11 @@ pub struct LinkageGeometry {
     pub wheel_radius: f64,
     /// The tie rod (toe link at the rear); present = solved in 3D.
     pub tie_rod: Option<TieRodGeometry>,
+    /// Plan-view sweep of the lower and upper wishbones' pivot axes when
+    /// the 3D linkage is built [rad]: positive turns the axis' front end
+    /// inboard (towards the car's centreline). 0 = as fore-aft as the
+    /// linear model allows (see [`AxleGeometry::hardpoints`]).
+    pub pivot_sweep: [f64; 2],
 }
 
 /// A tie rod for a linkage built from the linear model, left wheel's frame
@@ -439,6 +459,9 @@ impl AxleGeometry {
         if !(hl > 0.0 && hu > hl && g.arm_lengths.iter().all(|&a| a > 0.05) && g.wheel_radius > 0.0) {
             return Err("linkage: need 0 < lower < upper ball joint height and arm lengths > 50 mm".into());
         }
+        if g.pivot_sweep.iter().any(|s| s.is_nan() || s.abs() > 30f64.to_radians()) {
+            return Err("linkage: sweep_deg must be within +-30 deg".into());
+        }
         // The linear model's motion of the left corner at ride height, per
         // metre of bump: the contact patch's velocity and the unsteered
         // upright's turn (camber about x, pitch about y).
@@ -450,11 +473,19 @@ impl AxleGeometry {
         let (lbj, ubj) = (ground + e * hl, ground + e * hu);
         let velocity = |p: Vec3| k.contact_rate + omega.cross(p);
         // Each wishbone: its pivot axis lies in the plane through its ball
-        // joint across that joint's velocity, as fore-aft as it can; the
-        // arm reaches it across both, inboard, the front-view length long.
-        let arm = |bj: Vec3, len: f64| -> Result<Wishbone, String> {
+        // joint across that joint's velocity, as fore-aft as it can, then
+        // turned in that plane by the sweep (front end inboard for a
+        // positive sweep: about the velocity, so the joint still moves as
+        // the linear model has it at ride height); the arm reaches it
+        // across both, inboard, the front-view length long. Swept, the arm
+        // reaches forward or back to its joint, so the joint's path curves
+        // fore-aft in side view and the anti percentages change with
+        // travel (APE-237).
+        let arm = |bj: Vec3, len: f64, sweep: f64| -> Result<Wishbone, String> {
             let n = velocity(bj).try_normalize().ok_or("linkage: a ball joint does not move")?;
             let axis = (Vec3::X - n * n.x).try_normalize().ok_or("linkage: a ball joint moves fore-aft")?;
+            // axis x n is horizontal-ish and inboard (-y) for an upward n.
+            let axis = if sweep == 0.0 { axis } else { axis * sweep.cos() + axis.cross(n) * sweep.sin() };
             let out = axis.cross(n);
             let out = if out.y < 0.0 { -out } else { out };
             let pivot = bj - out * len;
@@ -480,8 +511,8 @@ impl AxleGeometry {
             return Err("linkage.tie_rod: the rod must be longer than 50 mm".into());
         }
         Ok(Some(Hardpoints {
-            lower: arm(lbj, g.arm_lengths[0])?,
-            upper: arm(ubj, g.arm_lengths[1])?,
+            lower: arm(lbj, g.arm_lengths[0], g.pivot_sweep[0])?,
+            upper: arm(ubj, g.arm_lengths[1], g.pivot_sweep[1])?,
             tie_rod: [inner, outer],
             static_camber: g.static_camber,
             wheel_radius: g.wheel_radius,
@@ -730,6 +761,11 @@ pub struct BumpStop {
     /// recovering (see the module docs); absent = 0, elastic.
     #[serde(default)]
     pub hysteresis: f64,
+    /// Viscous damping at the wheel as the rubber touches [N s/m], rising
+    /// with its rate (see [`Self::damping_force`]); absent = 0, the loss is
+    /// rate-independent (hysteresis only).
+    #[serde(default)]
+    pub damping: f64,
 }
 
 /// Rate multiple at which a bump stop stops stiffening.
@@ -738,6 +774,11 @@ const BUMP_STOP_MAX_RATE: f64 = 10.0;
 /// The hysteresis force's rate between the loading and unloading curves,
 /// as a multiple of the rubber's own rate [-].
 const HYSTERESIS_RATE: f64 = 2.0;
+
+/// Squash over which the rubber's damping fades in from nothing as it
+/// touches [m]: its face meets the stop gradually, so the force has no
+/// step at contact.
+const RUBBER_DAMPING_ONSET: f64 = 0.002;
 
 impl BumpStop {
     /// Force [N] (>= 0, pushing the wheel down) at `travel`.
@@ -774,9 +815,26 @@ impl BumpStop {
         (h + HYSTERESIS_RATE * self.stiffness(travel) * dx).clamp(-bound, bound)
     }
 
+    /// The rubber's viscous force [N] at `travel` squashing at `rate`
+    /// [m/s] (negative recovering): `damping` x its rate relative to where
+    /// it touches (a Kelvin-Voigt rubber: the damping stiffens with it),
+    /// faded in over the first 2 mm. The car adds it to the elastic and
+    /// hysteresis forces and keeps the sum >= 0: a rubber recovering
+    /// faster than it can follow lets go, it never pulls.
+    pub fn damping_force(&self, travel: f64, rate: f64) -> f64 {
+        let x = travel - self.gap;
+        if x <= 0.0 || self.damping == 0.0 {
+            return 0.0;
+        }
+        self.damping * (self.stiffness(travel) / self.rate) * (x / RUBBER_DAMPING_ONSET).min(1.0) * rate
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(self.gap >= 0.0 && self.rate > 0.0 && self.progression > 0.0) {
             return Err("bump_stop: gap must be >= 0, rate and progression > 0".into());
+        }
+        if !(self.damping >= 0.0 && self.damping < 1e5) {
+            return Err("bump_stop: damping must be in [0, 1e5) N s/m".into());
         }
         if !(0.0..=0.5).contains(&self.hysteresis) {
             return Err("bump_stop: hysteresis must be in [0, 0.5]".into());
@@ -807,6 +865,58 @@ impl DroopLimit {
             return 0.0;
         }
         -(DROOP_STOP_RATE * pen - DROOP_STOP_DAMPING * rate).max(0.0)
+    }
+}
+
+/// Compliance steer and camber (APE-237): the bushes, the rack and its
+/// mounts, the links and the upright give a little under the tire's
+/// forces, so the wheel toes and leans by a small angle per kN. Linear and
+/// quasi-static (the bushes settle much faster than the car moves); the
+/// car lets it follow the tire's forces with a 5 ms lag (`car.rs`,
+/// `COMPLIANCE_LAG`). A
+/// rose-jointed racing car gives hundredths of a degree per kN, a road
+/// car on rubber bushes a tenth or more.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compliance {
+    /// Toe-out per kN of lateral force pushing the tire inboard (the
+    /// outside wheel in a corner) [deg/kN]; negative = toe-in. At the front
+    /// toe-out under cornering is understeer; at the rear oversteer.
+    #[serde(default)]
+    pub lateral_toe_deg_per_kn: f64,
+    /// Toe-out per kN of braking force (rearward at the contact patch)
+    /// [deg/kN]; drive force toes in by the same rate.
+    #[serde(default)]
+    pub braking_toe_deg_per_kn: f64,
+    /// Camber change, top of the wheel outward, per kN of lateral force
+    /// pushing the tire inboard [deg/kN].
+    #[serde(default)]
+    pub lateral_camber_deg_per_kn: f64,
+}
+
+impl Compliance {
+    /// (steer, ISO inclination) [rad] relative to the body of the corner
+    /// on side `left`, under tire forces `fx` (forward) and `fy` (to the
+    /// wheel's left) [N] in the wheel's frame.
+    pub fn deflection(&self, left: bool, fx: f64, fy: f64) -> (f64, f64) {
+        let side = if left { 1.0 } else { -1.0 };
+        let kn = |deg_per_kn: f64| deg_per_kn.to_radians() * 1e-3;
+        let inboard = -side * fy;
+        // Toe-out turns the wheel's front outward: +y on the left.
+        let toe_out = kn(self.lateral_toe_deg_per_kn) * inboard - kn(self.braking_toe_deg_per_kn) * fx;
+        // Top outward: positive inclination on the left (ISO, y left).
+        (side * toe_out, side * kn(self.lateral_camber_deg_per_kn) * inboard)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = [self.lateral_toe_deg_per_kn, self.braking_toe_deg_per_kn, self.lateral_camber_deg_per_kn]
+            .iter()
+            .all(|v| v.abs() <= 1.0);
+        if ok { Ok(()) } else { Err("compliance: each value must be within +-1 deg/kN".into()) }
     }
 }
 
@@ -1474,6 +1584,7 @@ mod tests {
                 axis_caster: 7f64.to_radians(),
                 axis_trail: 0.02,
                 tie_rod: None,
+                pivot_sweep: [0.0; 2],
             }),
             ..axle()
         }
@@ -1667,7 +1778,7 @@ mod tests {
 
     #[test]
     fn bump_stop_is_progressive_and_continuous() {
-        let b = BumpStop { gap: 0.02, rate: 50000.0, progression: 0.01, hysteresis: 0.0 };
+        let b = BumpStop { gap: 0.02, rate: 50000.0, progression: 0.01, hysteresis: 0.0, damping: 0.0 };
         assert_eq!(b.force(0.02), 0.0);
         assert_eq!(b.force(-0.1), 0.0);
         assert!((b.stiffness(0.02 + 1e-9) - 50000.0).abs() < 1.0);
@@ -1858,6 +1969,89 @@ mod tests {
         }
     }
 
+    /// Plan-view sweep (APE-237): the built linkage still moves exactly as
+    /// the linear model at ride height, its links stay rigid and its rates
+    /// are the derivatives; away from it the anti percentages bend. Front
+    /// pivots inboard (positive sweep): anti-dive falls in bump and rises
+    /// in droop, where unswept axes hold it within ~1 %; the opposite
+    /// sweep bends it the other way.
+    #[test]
+    fn swept_pivots_bend_the_anti_curves() {
+        let swept = |deg: f64| {
+            let mut a = with_tie_rod();
+            a.linkage.as_mut().unwrap().pivot_sweep = [deg.to_radians(); 2];
+            a
+        };
+        let (lin, flat, fwd, back) = (axle(), with_tie_rod(), swept(5.0), swept(-5.0));
+        for (front, left) in CORNERS {
+            let (a, b) = (lin.corner(front, left).pose(0.0), fwd.corner(front, left).pose(0.0));
+            assert!((a.contact_rate - b.contact_rate).length() < 1e-9, "{:?} vs {:?}", a.contact_rate, b.contact_rate);
+            assert!((a.camber_rate - b.camber_rate).abs() < 1e-9 && (a.pitch_rate - b.pitch_rate).abs() < 1e-9);
+            assert!((a.steer_rate - b.steer_rate).abs() < 1e-9);
+        }
+        let h = fwd.hardpoints(true).unwrap().unwrap();
+        for w in [&h.lower, &h.upper] {
+            let d = w.front - w.rear;
+            let sweep = (-d.y).atan2(d.x).to_degrees();
+            assert!(sweep > 4.0 && sweep < 7.0, "plan-view sweep {sweep} deg");
+        }
+        let anti = |a: &AxleGeometry, q: f64| a.corner(true, true).pose(q).anti_brake(true, 0.6, 0.3, 2.4);
+        let bend = |a: &AxleGeometry| (anti(a, 0.04) - anti(a, -0.04)) / anti(a, 0.0);
+        println!("anti-dive -40 / 0 / +40 mm: unswept {:.4} {:.4} {:.4}, +5 deg {:.4} {:.4} {:.4}, -5 deg {:.4} {:.4} {:.4}",
+            anti(&flat, -0.04), anti(&flat, 0.0), anti(&flat, 0.04),
+            anti(&fwd, -0.04), anti(&fwd, 0.0), anti(&fwd, 0.04),
+            anti(&back, -0.04), anti(&back, 0.0), anti(&back, 0.04));
+        assert!(bend(&flat).abs() < 0.02, "unswept {}", bend(&flat));
+        assert!(bend(&fwd) < -0.1 && bend(&back) > 0.1, "{} {}", bend(&fwd), bend(&back));
+        // Still a rigid, consistent linkage.
+        let k = fwd.corner(true, false);
+        for q in [-0.05, 0.0, 0.04] {
+            let e = 1e-6;
+            let (lo, mid, hi) = (k.pose(q - e), k.pose(q), k.pose(q + e));
+            assert!(((hi.contact - lo.contact) / (2.0 * e) - mid.contact_rate).length() < 1e-6, "q {q}");
+            assert!(((hi.pitch - lo.pitch) / (2.0 * e) - mid.pitch_rate).abs() < 1e-6, "q {q}");
+            assert!(((hi.steer - lo.steer) / (2.0 * e) - mid.steer_rate).abs() < 1e-6, "q {q}");
+        }
+        assert!(fwd.validate(true).is_ok() && fwd.validate(false).is_ok());
+        assert!(swept(40.0).hardpoints(true).is_err());
+        // No sweep: the very same points as before.
+        assert_eq!(swept(0.0).hardpoints(true).unwrap(), flat.hardpoints(true).unwrap());
+    }
+
+    /// Compliance (APE-237): a lateral force pushing a tire inboard toes it
+    /// out and leans its top out, a braking force toes it out; the right
+    /// wheel mirrors the left; nothing without compliance.
+    #[test]
+    fn compliance_yields_to_the_tire_forces() {
+        let c = Compliance { lateral_toe_deg_per_kn: 0.1, braking_toe_deg_per_kn: 0.05, lateral_camber_deg_per_kn: 0.2 };
+        // Left wheel, 2 kN to the right (inboard): toe-out = steer left.
+        let (steer, camber) = c.deflection(true, 0.0, -2000.0);
+        assert!((steer.to_degrees() - 0.2).abs() < 1e-12 && (camber.to_degrees() - 0.4).abs() < 1e-12, "{steer} {camber}");
+        let (rs, rc) = c.deflection(false, 0.0, 2000.0);
+        assert!((rs + steer).abs() < 1e-15 && (rc + camber).abs() < 1e-15);
+        // Braking 3 kN (fx < 0): toe-out 0.15 deg, no camber.
+        let (bs, bc) = c.deflection(true, -3000.0, 0.0);
+        assert!((bs.to_degrees() - 0.15).abs() < 1e-12 && bc == 0.0);
+        assert!(c.deflection(false, -3000.0, 0.0).0 < 0.0, "right wheel toes out to the right");
+        assert_eq!(Compliance::default().deflection(true, -3000.0, 2000.0), (0.0, 0.0));
+        assert!(Compliance::default().is_zero() && !c.is_zero());
+        assert!(Compliance { lateral_toe_deg_per_kn: 2.0, ..c }.validate().is_err());
+    }
+
+    /// Rubber damping (APE-237): nothing off the rubber, fades in over its
+    /// first 2 mm (no step as it touches), then the rate times its
+    /// stiffening; nothing without damping.
+    #[test]
+    fn rubber_damping_fades_in_and_stiffens() {
+        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15, damping: 60.0 };
+        assert_eq!(b.damping_force(0.019, 1.0), 0.0);
+        assert!(b.damping_force(0.0201, 1.0) < 0.06 * 60.0, "{}", b.damping_force(0.0201, 1.0));
+        assert!((b.damping_force(0.022, 1.0) - 60.0 * b.stiffness(0.022) / b.rate).abs() < 1e-9);
+        assert!((b.damping_force(0.028, -0.5) + 0.5 * 120.0).abs() < 1e-9, "doubles at the progression");
+        assert_eq!(BumpStop { damping: 0.0, ..b }.damping_force(0.03, 1.0), 0.0);
+        assert!(BumpStop { damping: -1.0, ..b }.validate().is_err() && b.validate().is_ok());
+    }
+
     /// The bump-steer curve: zero rate at ride height for zero linear bump
     /// steer, but it bends away from it, and moving the rack's end changes
     /// how.
@@ -1927,7 +2121,7 @@ mod tests {
     /// 360 Hz-like steps; without hysteresis nothing.
     #[test]
     fn rubber_hysteresis_loop() {
-        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15 };
+        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15, damping: 0.0 };
         let elastic = |x: f64| {
             // Integral of force over the squash (Simpson).
             let n = 2000;
@@ -1954,7 +2148,7 @@ mod tests {
     /// loading and unloading curves.
     #[test]
     fn rubber_hysteresis_is_smooth_at_a_reversal() {
-        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15 };
+        let b = BumpStop { gap: 0.02, rate: 30000.0, progression: 0.008, hysteresis: 0.15, damping: 0.0 };
         let (mut h, mut q) = (0.0, b.gap);
         for _ in 0..100 {
             q += 1e-4;

@@ -14,16 +14,20 @@
 //! validation table.
 //!
 //! Prints the suspension kinematics (roll centres, camber gain, anti
-//! geometry, wheel-hop frequencies; a 3D linkage's hardpoints; then per
+//! geometry, wheel-hop frequencies; a 3D linkage's hardpoints and each
+//! pivot axis' plan-view sweep; then per
 //! axle camber, roll centre, bump steer, anti-dive/-lift/-squat and the
 //! side-view IC, steering axis and bump-stop force against travel, and the
-//! roll centre in roll; then each bump rubber's hysteresis loop, the
-//! energy one squash loses at 1 kHz and 360 Hz; then the steering gear: a
+//! roll centre in roll; the compliance steer and camber against lateral
+//! and braking force (APE-237); then each bump rubber's hysteresis loop, the
+//! energy one squash loses at 1 kHz and 360 Hz (with rate-dependent
+//! damping, also a squash four times faster); then the steering gear: a
 //! car steered through its rack (APE-223) gets each front wheel's angle,
 //! gear and the Ackermann % against steering-wheel angle, and the bump
 //! steer at the lock), then checks the running
 //! car against
-//! them: lateral load transfer and its geometric/elastic split, camber,
+//! them: lateral load transfer and its geometric/elastic split, camber
+//! (and the outside wheels' compliance toe and camber on the skidpad),
 //! and the anti effects in braking and acceleration; and bump rubbers and
 //! droop limits in use (full braking, a kerb strip rolling and braking,
 //! each against the linear suspension); then the aero map: downforce and
@@ -94,7 +98,7 @@ use apex_vehicle::aero::AeroAttitude;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_vehicle::drivetrain::{LsdParams, NEUTRAL};
 use apex_vehicle::validation::{self, FF1600_TARGETS};
-use apex_vehicle::{Car, CarDefinition, CarOutput, CentreDiffParams, Controls, DriveLayout, GRAVITY, PerShaft};
+use apex_vehicle::{Car, CarDefinition, CarOutput, CarParams, CentreDiffParams, Controls, CornerOutput, DriveLayout, GRAVITY, PerShaft};
 
 /// The heat-soak run's step [s].
 const RIG_DT: f64 = 1e-3;
@@ -831,10 +835,35 @@ fn kinematics(def: &CarDefinition) {
         );
         hardpoints(def, front);
         curves(def, &car, front);
+        compliance_table(axle);
     }
     rubber_loops(def);
     steering_gear(def, &car);
     println!();
+}
+
+/// Compliance steer and camber (APE-237) against the lateral force
+/// pushing the tire inboard (and the braking force), left wheel.
+fn compliance_table(axle: &apex_vehicle::params::AxleParams) {
+    let Some(k) = axle.compliance else { return };
+    let at = |fx: f64, fy: f64| {
+        let (steer, camber) = k.deflection(true, fx, fy);
+        // Left wheel: toe-out steers left (+), top outward is +.
+        format!("{:+.3} / {:+.3}", steer.to_degrees(), camber.to_degrees())
+    };
+    println!(
+        "        compliance: toe-out {:+.3} deg/kN lateral (inboard), {:+.3} deg/kN braking, camber {:+.3} deg/kN lateral; toe-out / camber deg:",
+        k.lateral_toe_deg_per_kn, k.braking_toe_deg_per_kn, k.lateral_camber_deg_per_kn
+    );
+    println!(
+        "          lateral 1 / 2 / 3 / 4 kN: {}, {}, {}, {}; braking 2 / 4 kN: {}, {}",
+        at(0.0, -1e3),
+        at(0.0, -2e3),
+        at(0.0, -3e3),
+        at(0.0, -4e3),
+        at(-2e3, 0.0),
+        at(-4e3, 0.0)
+    );
 }
 
 /// The steering gear (APE-223). Through a rack: each front wheel's angle
@@ -909,11 +938,15 @@ fn hardpoints(def: &CarDefinition, front: bool) {
         if given { "given" } else { "built from the linkage and the linear model" }
     );
     for (name, w) in [("lower", &h.lower), ("upper", &h.upper)] {
+        // Plan-view sweep of the pivot axis: positive = front pivot
+        // further inboard (APE-237).
+        let d = w.front - w.rear;
         println!(
-            "          {name} wishbone: pivots {} {}, ball joint {}",
+            "          {name} wishbone: pivots {} {}, ball joint {}; plan-view sweep {:+.1} deg",
             mm(w.front),
             mm(w.rear),
-            mm(w.ball_joint)
+            mm(w.ball_joint),
+            (-d.y).atan2(d.x).to_degrees()
         );
     }
     println!(
@@ -934,26 +967,29 @@ fn rubber_loops(def: &CarDefinition) {
     let mut lines = Vec::new();
     for (name, axle) in [("front", &p.front), ("rear", &p.rear)] {
         let Some(b) = axle.bump_stop else { continue };
-        if b.hysteresis == 0.0 {
+        if b.hysteresis == 0.0 && b.damping == 0.0 {
             lines.push(format!("  {name}: elastic (no hysteresis)"));
             continue;
         }
-        let cycle = |depth: f64, hz: f64| {
-            let n = (0.4 * hz).round() as usize;
+        let cycle_over = |depth: f64, hz: f64, period: f64| {
+            let n = (period * hz).round() as usize;
             let travel = |k: usize| b.gap + 0.5 * depth * (1.0 - (std::f64::consts::TAU * k as f64 / n as f64).cos());
             let (mut h, mut f) = (0.0, 0.0);
             let (mut put, mut back) = (0.0, 0.0);
             for k in 1..=n {
                 let (q0, q) = (travel(k - 1), travel(k));
                 h = b.hysteresis_force(h, q, q - q0);
-                let f2 = b.force(q) + h;
+                // As the car has it: the damping on the step's rate, the
+                // sum pushing only.
+                let f2 = (b.force(q) + h + b.damping_force(q, (q - q0) * hz)).max(0.0);
                 let w = 0.5 * (f + f2) * (q - q0);
                 if q > q0 { put += w } else { back -= w }
                 f = f2;
             }
             (put, back)
         };
-        let parts: Vec<String> = [0.01, 0.02]
+        let cycle = |depth: f64, hz: f64| cycle_over(depth, hz, 0.4);
+        let mut parts: Vec<String> = [0.01, 0.02]
             .iter()
             .map(|&d| {
                 let (put, back) = cycle(d, 1000.0);
@@ -969,6 +1005,15 @@ fn rubber_loops(def: &CarDefinition) {
                 )
             })
             .collect();
+        if b.damping > 0.0 {
+            // Rate dependence (APE-237): the same 20 mm squash at a kerb
+            // strike's pace and four times faster (a hard landing).
+            let lost = |period: f64| {
+                let (put, back) = cycle_over(0.02, 1000.0, period);
+                format!("{:.0} ms {:.1} J ({:.0} %)", period * 1e3, put - back, 100.0 * (put - back) / put)
+            };
+            parts.push(format!("damping {:.0} N s/m, 20 mm lost over {}, {}", b.damping, lost(0.4), lost(0.1)));
+        }
         lines.push(format!("  {name} (hysteresis {:.2}): {}", b.hysteresis, parts.join("; ")));
     }
     if !lines.is_empty() {
@@ -1273,7 +1318,30 @@ fn skidpad(mut car: Car) -> Recorder {
         rest.corners[FR].camber.to_degrees(),
         steer_camber.to_degrees()
     );
+    compliance_at(&p, c);
     rec
+}
+
+/// Compliance steer and camber (APE-237) of the outside wheels at the
+/// tire forces in `c`, as the car applies them: toe-out (+) and camber,
+/// top outward (+), against the lateral force pushing the tire inboard.
+fn compliance_at(p: &CarParams, c: &[CornerOutput; 4]) {
+    let mut parts = Vec::new();
+    for (name, axle, i) in [("outer front", &p.front, FR), ("outer rear", &p.rear, RR)] {
+        let Some(k) = axle.compliance else { continue };
+        let f = &c[i].wheel.forces;
+        let (steer, camber) = k.deflection(false, f.fx, f.fy);
+        // Right wheel: toe-out turns it right (-), top outward is -y (-).
+        parts.push(format!(
+            "{name} {:+.3} deg toe-out, {:+.3} deg camber at {:.2} kN inboard",
+            -steer.to_degrees(),
+            -camber.to_degrees(),
+            f.fy * 1e-3
+        ));
+    }
+    if !parts.is_empty() {
+        println!("  compliance: {}", parts.join("; "));
+    }
 }
 
 /// Share of each axle's longitudinal load transfer carried by the links

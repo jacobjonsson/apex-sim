@@ -108,6 +108,23 @@ validation table is unchanged but for step-steer overshoot 13.20 ->
 travel per turn, would replace them; a turn-plate reading of both wheels'
 angles against the steering wheel would check the table.
 
+## Suspension leftovers: sweep, compliance, rubber damping (APE-237)
+
+All three are **[est]** and optional in the car file. The FF1600's front
+wishbone pivot axes are swept 3 deg in plan view (front pivots inboard,
+the frame narrowing to the footbox): anti-dive now falls in bump, 17.3 /
+16.3 / 14.5 % at -22 / 0 / +40 mm (unswept 16.4 / 16.3 / 16.2). Compliance
+steer and camber from rose joints, steel arms and the rack's mounts: front
+0.03 deg/kN toe-out per kN pushing the tire inboard, 0.02 deg/kN under
+braking, 0.04 deg/kN camber; rear 0.01 / 0.01 / 0.03 (AV-21 0.02 / 0.02 /
+0.03 and 0.01 / 0.01 / 0.03; road cars on rubber bushes give ~0.1-0.3
+deg/kN of toe). The bump rubbers damp with their rate, 50 N s/m as they
+touch (AV-21 80), from a loss factor of ~0.2 at the wheel hop. The
+validation table is unchanged but for the understeer gradient 0.36 ->
+0.37 deg/g and step-steer overshoot 13.25 -> 13.30 %. A K&C rig (toe and
+camber against lateral and longitudinal force at the patch), a hardpoint
+sheet and a rubber's dynamic test would replace them.
+
 ## Driveline: cranking, dogs, half-shafts (APE-75)
 
 The Kent's cylinders now resist the starter (`[engine.compression]`):
