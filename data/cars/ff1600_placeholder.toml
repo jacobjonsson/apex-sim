@@ -72,12 +72,19 @@ arm_lengths = [0.48, 0.34]        # m in the front view, lower / upper
 # inclined in side view where the anti-dive above puts it, and the rack
 # end's height is set for bump_steer_deg_per_m (0) at ride height, so ride
 # height is unchanged; away from it the side-view IC moves with the wheel
-# and the rod's arc gives the bump-steer curve. The rack end sits where
-# that curve is flattest, as a designer would put it: within 0.01 deg of
-# toe over +-20 mm. `chassis-rig` prints the hardpoints this builds.
+# and the rod's arc gives the bump-steer curve. The wheels steer through
+# the rack (APE-223, [steering] rack_travel_per_rev), so the steering arm
+# sets the Ackermann: its joint 26 mm outboard of the steering axis (the
+# arm splayed out 18 deg going forward, as a rack ahead of the axle needs
+# for Ackermann) gives [steering]'s 0.5 at the lock. The rack end sits
+# where the bump-steer curve is then flattest, as a designer would put it:
+# 0.001 deg of toe at +-40 mm. `chassis-rig` prints the hardpoints this
+# builds and the Ackermann against steering-wheel angle. (APE-73 had the
+# joint 110 mm inboard of the patch and the rack end 530 mm: through the
+# rack that was anti-Ackermann, -1.3 on centre to -2.1 at the lock.)
 [front.linkage.tie_rod]
-outer = [0.075, 0.110, 0.20] # m: ahead of, inboard of the contact patch, above the ground
-inner = [0.075, 0.530]       # m: ahead, inboard (rack end 0.23 m off the centreline)
+outer = [0.075, 0.031, 0.20] # m: ahead of, inboard of the contact patch, above the ground
+inner = [0.075, 0.480]       # m: ahead, inboard (rack end 0.28 m off the centreline)
 
 [rear]
 tire = "tires/ff1600_rear_placeholder.toml"
@@ -110,10 +117,16 @@ scrub_radius = 0.04 # m, where it meets the ground inboard of the patch
 outer = [-0.10, 0.09, 0.13]
 inner = [-0.10, 0.59]
 
+# Steered through the rack (APE-223, crates/vehicle/src/steering.rs): the
+# pinion moves the rack, the rack the tie rods' inner joints, so ratio
+# and ackermann follow from the hardpoints; the loader checks the values
+# here against them. The gear varies with lock: 6.2 to the inside wheel
+# and 9.6 to the outside one at the lock (`chassis-rig`).
 [steering]
-ratio = 8.0                # steering-wheel angle / road-wheel angle
-max_wheel_angle_deg = 25.0 # road-wheel lock
-ackermann = 0.5            # 0 = parallel steer, 1 = full Ackermann
+rack_travel_per_rev = 0.0625 # m of rack per steering-wheel turn [est: a quick racing rack, ~1.1 turns lock to lock]
+ratio = 8.0                # steering-wheel angle / road-wheel angle, on centre
+max_wheel_angle_deg = 25.0 # road-wheel lock; x ratio: the steering wheel at the rack's end stops (200 deg)
+ackermann = 0.5            # 0 = parallel steer, 1 = full Ackermann; at the lock
 mechanical_trail = 0.020   # m, steering axis meets the ground this far ahead of the patch
 caster_deg = 7.0           # top of the steering axis rearward
 kpi_deg = 9.0              # top of the steering axis inboard

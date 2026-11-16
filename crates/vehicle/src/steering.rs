@@ -80,6 +80,21 @@
 //! [`crate::wheel`]'s bore torque). The suspension's generalised force uses
 //! the same motion (see `crate::car`).
 //!
+//! # Steering gear: ratio and Ackermann, or the rack (APE-223)
+//!
+//! Without a rack each front wheel's heading comes from the steering-wheel
+//! angle through `[steering] ratio` and a fraction `ackermann` of ideal
+//! Ackermann (`crate::car`). A car whose front corners are a 3D double
+//! wishbone with a tie rod (`[front.hardpoints]`, or a `[front.linkage]`
+//! with a `tie_rod`) can steer through its rack instead
+//! (`rack_travel_per_rev`, see [`Rack`]): the pinion moves the rack
+//! sideways, the rack carries the tie rods' inner joints, and each tie rod
+//! turns its upright about the ball joints as far as its length allows
+//! (`crate::suspension`). Ackermann, the gear's variation with lock and
+//! the bump steer at lock then all follow from the hardpoints; `ratio`
+//! (on centre) and `ackermann` (at lock) are derived and the car file's
+//! values are checked against them at load ([`ackermann_fraction`]).
+//!
 //! # Column
 //!
 //! The column torque is the kingpin moments of both front wheels, each
@@ -302,6 +317,37 @@ impl ColumnParams {
         }
         Ok(())
     }
+}
+
+/// The rack and pinion (APE-223): the steering wheel turns the pinion,
+/// which moves the rack, and with it both tie rods' inner joints, sideways.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rack {
+    /// Rack travel to the car's left (+y) per radian of steering wheel
+    /// (positive = left) [m/rad]. Its sign is whichever turns the wheels
+    /// left for a left turn: positive with the rack ahead of the axle (it
+    /// pushes the steering arms' front ends left), negative behind.
+    pub per_rad: f64,
+    /// Steering-wheel angle at the rack's end stops [rad].
+    pub lock: f64,
+}
+
+impl Rack {
+    /// The rack's position [m, +y] at steering-wheel angle `angle` [rad],
+    /// held at its end stops past the lock.
+    pub fn position(&self, angle: f64) -> f64 {
+        angle.clamp(-self.lock, self.lock) * self.per_rad
+    }
+}
+
+/// The fraction of ideal Ackermann [-] a pair of road-wheel angles gives,
+/// in the terms `[steering] ackermann` uses: the wheels aim at turn
+/// centres that differ by `ackermann` x the track, so `cot(outer) -
+/// cot(inner) = ackermann x track / wheelbase` (1: both aim at one point on
+/// the rear axle's line, 0: parallel, negative: anti-Ackermann). Angles
+/// [rad], the same sign, inner the wheel on the inside of the turn.
+pub fn ackermann_fraction(inner: f64, outer: f64, wheelbase: f64, track: f64) -> f64 {
+    wheelbase * (1.0 / outer.tan() - 1.0 / inner.tan()) / track
 }
 
 #[cfg(test)]
@@ -527,6 +573,7 @@ mod tests {
             camber_rate: 0.0,
             steer: 0.0,
             steer_rate: 0.0,
+            steer_per_rack: 0.0,
             pitch,
             pitch_rate: 0.0,
         }

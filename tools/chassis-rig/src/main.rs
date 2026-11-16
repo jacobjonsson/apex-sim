@@ -18,7 +18,10 @@
 //! axle camber, roll centre, bump steer, anti-dive/-lift/-squat and the
 //! side-view IC, steering axis and bump-stop force against travel, and the
 //! roll centre in roll; then each bump rubber's hysteresis loop, the
-//! energy one squash loses at 1 kHz and 360 Hz), then checks the running
+//! energy one squash loses at 1 kHz and 360 Hz; then the steering gear: a
+//! car steered through its rack (APE-223) gets each front wheel's angle,
+//! gear and the Ackermann % against steering-wheel angle, and the bump
+//! steer at the lock), then checks the running
 //! car against
 //! them: lateral load transfer and its geometric/elastic split, camber,
 //! and the anti effects in braking and acceleration; and bump rubbers and
@@ -761,7 +764,64 @@ fn kinematics(def: &CarDefinition) {
         curves(def, &car, front);
     }
     rubber_loops(def);
+    steering_gear(def, &car);
     println!();
+}
+
+/// The steering gear (APE-223). Through a rack: each front wheel's angle
+/// and gear (steering-wheel angle per road-wheel angle, at that angle)
+/// against the steering-wheel angle at ride height, the Ackermann % the
+/// pair gives (`apex_vehicle::steering::ackermann_fraction`: 100 % aims
+/// both at one point on the rear axle's line), and the bump steer at the
+/// lock; otherwise the file's ratio and Ackermann.
+fn steering_gear(def: &CarDefinition, car: &Car) {
+    let s = &def.params.steering;
+    let Some(rack) = car.rack() else {
+        println!("steering: ratio {:.1}, {:.0} % Ackermann, lock {:.0} deg (car file)", s.ratio, 100.0 * s.ackermann, s.max_wheel_angle_deg);
+        return;
+    };
+    let (ratio, ackermann) = def.rack_values().expect("a rack");
+    let g = &def.params.geometry;
+    println!(
+        "steering through the rack: {:.1} mm per turn, {:+.1} mm of rack at the lock ({:.0} deg at the wheel); \
+         ratio {ratio:.2} on centre (file {:.2}), Ackermann {:.1} % at the lock (file {:.0} %)",
+        s.rack_travel_per_rev.unwrap_or(0.0) * 1e3,
+        rack.position(rack.lock) * 1e3,
+        rack.lock.to_degrees(),
+        s.ratio,
+        100.0 * ackermann,
+        100.0 * s.ackermann
+    );
+    println!("  wheel deg   inner deg  outer deg   gear inner  gear outer   Ackermann");
+    for k in 0..=10 {
+        // The Ackermann on centre is the limit at a small angle.
+        let sw = rack.lock * f64::from(k).max(0.02) / 10.0;
+        let [(inner, gi), (outer, go)] = def.rack_steer(sw).expect("a rack");
+        println!(
+            "  {:>9.0}   {:>9.2}  {:>9.2}   {:>10.2}  {:>10.2}   {:>7.1} %",
+            sw.to_degrees(),
+            inner.to_degrees(),
+            outer.to_degrees(),
+            1.0 / gi,
+            1.0 / go,
+            100.0 * apex_vehicle::steering::ackermann_fraction(inner, outer, g.wheelbase, g.track_front)
+        );
+    }
+    // Bump steer at the lock: toe change of each wheel over +-20 mm.
+    let x = rack.position(rack.lock);
+    let toe = |c: usize, q: f64| {
+        let k = car.corner_kinematics(c);
+        (k.pose_with_rack(q, x).steer - k.pose_with_rack(0.0, x).steer).to_degrees()
+    };
+    println!(
+        "  bump steer at the lock (left turn), deg at -20 / +20 mm: inner {:+.3} / {:+.3}, outer {:+.3} / {:+.3} (centred {:+.3} / {:+.3})",
+        toe(FL, -0.02),
+        toe(FL, 0.02),
+        toe(FR, -0.02),
+        toe(FR, 0.02),
+        car.corner_kinematics(FL).pose(-0.02).steer.to_degrees(),
+        car.corner_kinematics(FL).pose(0.02).steer.to_degrees()
+    );
 }
 
 /// The 3D hardpoints of an axle's left corner (given, or built from the

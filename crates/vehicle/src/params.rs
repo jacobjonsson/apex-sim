@@ -2,7 +2,7 @@
 
 use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
-use crate::steering::{ColumnParams, KingpinGeometry};
+use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
@@ -254,9 +254,22 @@ impl AxleParams {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SteeringParams {
+    /// Steering-wheel angle / road-wheel angle. Through a rack: the gear
+    /// on centre, derived from the hardpoints and checked at load.
     pub ratio: f64,
+    /// Road-wheel lock [deg]; `max_wheel_angle_deg` x `ratio` is the
+    /// steering-wheel angle at the lock (through a rack: at its end stops).
     pub max_wheel_angle_deg: f64,
+    /// Fraction of ideal Ackermann (see
+    /// [`crate::steering::ackermann_fraction`]). Through a rack: derived
+    /// at the lock and checked at load.
     pub ackermann: f64,
+    /// Rack travel per turn of the steering wheel [m] (the pinion's pitch
+    /// circumference). Present, and the front corners solved in 3D (a tie
+    /// rod), the wheels are steered by moving the rack (APE-223, see
+    /// [`crate::steering`]); absent, by `ratio` and `ackermann`.
+    #[serde(default)]
+    pub rack_travel_per_rev: Option<f64>,
     /// Kingpin geometry, see [`crate::steering`]. Trail and scrub radius are
     /// measured at the ground [m]; positive scrub = axis meets the ground
     /// inboard of the contact patch.
@@ -369,7 +382,76 @@ impl CarDefinition {
             def.axle_geometry(front).validate(front).map_err(|e| format!("{car_file}: {name}: {e}"))?;
         }
         def.check_steering_axis().map_err(|e| format!("{car_file}: {e}"))?;
+        def.check_rack().map_err(|e| format!("{car_file}: steering: {e}"))?;
         Ok(def)
+    }
+
+    /// The rack, when the car steers through it: `rack_travel_per_rev`
+    /// given and the front corners solved in 3D. None otherwise, also when
+    /// a comparison run has dropped the hardpoints (`ratio` and
+    /// `ackermann` steer it then).
+    ///
+    /// # Panics
+    /// If the front linkage does not assemble (checked at load).
+    pub fn rack(&self) -> Option<Rack> {
+        let s = &self.params.steering;
+        let travel = s.rack_travel_per_rev?;
+        let k = self.axle_geometry(true).corner(true, true);
+        if !k.is_spatial() {
+            return None;
+        }
+        // Whichever way moves the wheels left for a left turn.
+        let sign = k.pose(0.0).steer_per_rack.signum();
+        Some(Rack { per_rad: sign * travel / std::f64::consts::TAU, lock: s.max_wheel_angle_deg.to_radians() * s.ratio })
+    }
+
+    /// The front road-wheel angles through the rack at steering-wheel
+    /// angle `angle` [rad], the car at ride height, and their rates
+    /// d(angle)/d(steering-wheel angle): [left, right]. None without a rack.
+    pub fn rack_steer(&self, angle: f64) -> Option<[(f64, f64); 2]> {
+        let rack = self.rack()?;
+        let g = self.axle_geometry(true);
+        Some([true, false].map(|left| {
+            let pose = g.corner(true, left).pose_with_rack(0.0, rack.position(angle));
+            (pose.steer, pose.steer_per_rack * rack.per_rad)
+        }))
+    }
+
+    /// What the rack gives in `[steering]`'s terms: the ratio on centre and
+    /// the fraction of Ackermann at the lock. None without a rack.
+    pub fn rack_values(&self) -> Option<(f64, f64)> {
+        let rack = self.rack()?;
+        let [(_, rate), _] = self.rack_steer(0.0)?;
+        let [(inner, _), (outer, _)] = self.rack_steer(rack.lock)?;
+        let g = &self.params.geometry;
+        Some((1.0 / rate, ackermann_fraction(inner, outer, g.wheelbase, g.track_front)))
+    }
+
+    /// A car that steers through its rack must give `[steering]`'s ratio
+    /// and Ackermann (they are the comparison runs' steering and the
+    /// tools' gear), and its tie rods must follow the rack to the lock.
+    pub(crate) fn check_rack(&self) -> Result<(), String> {
+        let s = &self.params.steering;
+        let Some(travel) = s.rack_travel_per_rev else { return Ok(()) };
+        if travel.is_nan() || travel <= 0.0 {
+            return Err("rack_travel_per_rev must be > 0".into());
+        }
+        let k = self.axle_geometry(true).corner(true, true);
+        let Some(rack) = self.rack() else {
+            return k.check_rack(0.0);
+        };
+        if k.pose(0.0).steer_per_rack.abs() < 1e-6 {
+            return Err("the tie rods do not steer the wheels as the rack moves".into());
+        }
+        k.check_rack(rack.lock * rack.per_rad.abs())?;
+        let (ratio, ackermann) = self.rack_values().expect("a rack");
+        if (ratio / s.ratio - 1.0).abs() <= 0.01 && (ackermann - s.ackermann).abs() <= 0.02 {
+            return Ok(());
+        }
+        Err(format!(
+            "the rack and tie rods give ratio = {ratio:.3} (on centre) and ackermann = {ackermann:.3} (at the lock); \
+             [steering] must match (within 1 %, 0.02)"
+        ))
     }
 
     /// The `[centre_diff]` front_ratio that turns both axles together at
