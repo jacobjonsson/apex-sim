@@ -195,6 +195,7 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
     save(&driveline(&def), out_dir, "shunt.csv")?;
     power_understeer(&def);
     torque_steer(&def);
+    power_steering(&def);
     centre_split(&def);
     tire_temperatures(&def);
     brake_fade(&def, out_dir)?;
@@ -244,6 +245,47 @@ fn torque_steer(def: &CarDefinition) {
         "  steering-wheel torque holding it straight, full throttle 0-100 km/h (+ pulls left): mean {:+.2} N m, peak {:.2} N m; equal shafts ({mean:.2} m): mean {:+.2} N m, peak {:.2} N m",
         own.mean, own.peak, equal.mean, equal.peak
     );
+}
+
+/// Electric power steering (APE-265), for a car with `[steering.assist]`:
+/// how the rack's torque is shared with the driver, then the rim torque
+/// with and without the assist in the ramp steer, about the straight ahead
+/// and at a full-throttle launch.
+fn power_steering(def: &CarDefinition) {
+    let Some(a) = &def.params.steering.assist else { return };
+    let felt = def.params.steering.felt_column();
+    println!(
+        "
+power steering (APE-265): motor up to {:.0} N m at the rim, {:.0} Hz; column as felt: inertia {:.3} kg m^2, friction {:.2} N m, damping {:.2} N m s/rad",
+        a.max_torque, a.bandwidth_hz, felt.inertia, felt.friction, felt.damping
+    );
+    println!("  driver's torque [N m] for the rack's torque at the rim, at each speed:");
+    let racks = [2.0, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0];
+    println!("  {:>8} {}", "km/h", racks.map(|r| format!("{r:>6.0}")).join(""));
+    for kmh in [0.0, 20.0, 72.0, 100.0, 160.0] {
+        let v = kmh / 3.6;
+        println!("  {kmh:>8.0} {}", racks.map(|r| format!("{:>6.2}", r - a.split(r, v))).join(""));
+    }
+    let mut bare = def.clone();
+    bare.params.steering.assist = None;
+    let (ra, rb) = (validation::ramp_steer(def), validation::ramp_steer(&bare));
+    println!(
+        "  ramp steer at 72 km/h, rim torque assisted (unassisted): {:.2} ({:.2}) N m at 0.5 g, peak {:.2} ({:.2}) N m at {:.2} g",
+        ra.torque_at_half_g, rb.torque_at_half_g, ra.torque_peak, rb.torque_peak, ra.torque_peak_ay
+    );
+    let (oa, ob) = (validation::on_centre(def), validation::on_centre(&bare));
+    println!(
+        "  on centre at 100 km/h: {:.2} ({:.2}) N m at 0.1 g (rack {:.2}), gradient 0-0.1 g {:.1} ({:.1}) N m/g, {:.3} ({:.3}) N m/deg of rim",
+        oa.torque_at_tenth_g, ob.torque_at_tenth_g, oa.rack_at_tenth_g, oa.gradient, ob.gradient, oa.per_degree, ob.per_degree
+    );
+    if def.params.layout().drives(0) {
+        let shift = def.params.engine.rev_limit_rpm - 300.0;
+        let (ta, tb) = (validation::torque_steer(def, 100.0, shift), validation::torque_steer(&bare, 100.0, shift));
+        println!(
+            "  holding it straight, full throttle 0-100 km/h: mean {:+.2} ({:+.2}) N m, peak {:.2} ({:.2}) N m",
+            ta.mean, tb.mean, ta.peak, tb.peak
+        );
+    }
 }
 
 /// The brakes (APE-188): the hardware's pressures and torques, then

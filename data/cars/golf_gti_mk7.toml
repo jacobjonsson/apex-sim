@@ -139,13 +139,41 @@ caster_deg = 7.0           # [est]
 kpi_deg = 13.0             # [est]: struts lean their axis a lot
 scrub_radius = 0.010       # m [est]
 
-# The column with no assist [est]: the electric power steering is not
-# modelled, so the rim carries the rack's unassisted torque.
+# The column itself [est]: rim, shafts and rack, without the power
+# steering's motor (that is in [steering.assist]).
 [steering.column]
 inertia = 0.04
 friction = 0.4
 damping = 0.6
 friction_speed = 0.3
+
+# Electric power steering (APE-265): a dual-pinion EPS, the motor driving
+# the rack through a second pinion [G7]. The boost curves are [est], set
+# for the effort a road car's EPS aims at (G8): ~3 N m at the rim parking
+# and 3-4 N m in hard cornering at 72 km/h, lighter the slower; no assist
+# below 0.5 N m, so the on-centre feel is the rack's own. The motor's limit
+# [est]: dual-pinion units are rated to 13-15 kN at the rack [G7]; ~13 kN
+# on a ~0.13 m steering arm through 14:1 is ~120 N m at the rim, of which
+# the motor gives up to 100. Bandwidth [est]: EPS assist loops close at
+# 10-25 Hz (G8). The motor and worm gear as felt after the controller's
+# inertia and friction compensation [est]; the damping includes the active
+# damping EPS controllers add at speed so a released wheel returns without
+# swinging (G8) [est].
+[steering.assist]
+speeds_kmh = [0.0, 20.0, 60.0, 100.0, 160.0]
+driver_torque = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0] # N m at the rim
+assist = [ # N m at the rim, a row per speed
+    [0.0, 0.0, 2.0, 6.0, 13.0, 32.0, 55.0, 110.0],
+    [0.0, 0.0, 1.2, 4.0, 8.0, 20.0, 36.0, 75.0],
+    [0.0, 0.0, 0.6, 2.5, 5.0, 13.0, 24.0, 50.0],
+    [0.0, 0.0, 0.4, 1.5, 3.5, 9.0, 16.0, 34.0],
+    [0.0, 0.0, 0.3, 1.0, 2.5, 6.0, 11.0, 24.0],
+]
+max_torque = 100.0
+bandwidth_hz = 15.0
+inertia = 0.01
+friction = 0.2
+damping = 0.3
 
 # Brakes (APE-188 form). Discs 340 x 30 mm vented front, 310 x 22 mm
 # vented rear on the Performance [pub, VW G3]. Single-piston floating

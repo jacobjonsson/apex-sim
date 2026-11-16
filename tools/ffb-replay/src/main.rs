@@ -42,6 +42,7 @@
 //!        ffb-replay hands-off [--car FILE] [--speed KMH] [--release DEG]
 //!                             [--rim-inertia KG_M2] [--gain G]
 //!                             [--physics-delay MS] [--ffb-delay MS]
+//!                             [--physics-hz HZ]
 //!                             [--geometry old|new]
 //!        ffb-replay parking [--car FILE] [--rate DEG_PER_S] [--brake PEDAL]
 //!                           [--cycles N] [--geometry old|new]
@@ -164,7 +165,7 @@ impl Losses {
     }
 
     fn new(def: &CarDefinition) -> Self {
-        Self { column: def.params.steering.column, velocity_tau: FFB_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
+        Self { column: def.params.steering.felt_column(), velocity_tau: FFB_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
     }
 }
 
@@ -423,6 +424,9 @@ struct HandsOff {
     /// (read, step, hand over, write, device) and the FFB thread.
     physics_delay_ms: usize,
     ffb_delay_ms: usize,
+    /// The physics' rate [Hz]: it steps at this rate and its torque is
+    /// held between steps (the FFB thread runs at 1 kHz).
+    physics_hz: f64,
 }
 
 /// Default delays [ms]: physics ~12 ms with device filtering (as estimated
@@ -465,11 +469,17 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
     let (mut angle, mut speed) = (rig.release, 0.0);
     let (mut prev, mut omega) = (angle, 0.0);
     let mut history = Vec::new();
+    // The physics steps when its clock falls behind the FFB thread's 1 kHz
+    // ticks; its torque is held in between.
+    let (physics_dt, mut physics_t, mut held) = (1.0 / rig.physics_hz, 0.0, 0.0);
     for k in 0..steps {
-        let err = rig.speed - car.body_velocity().x;
-        let c = Controls { steering_wheel_angle: angle, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None };
-        let out = car.step(&c, DT);
-        rack.push(out.steering_torque);
+        if physics_t <= k as f64 * DT + 1e-9 {
+            let err = rig.speed - car.body_velocity().x;
+            let c = Controls { steering_wheel_angle: angle, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None };
+            held = car.step(&c, physics_dt).steering_torque;
+            physics_t += physics_dt;
+        }
+        rack.push(held);
         let losses = match placement {
             Placement::None => None,
             Placement::Physics(l) | Placement::Ffb(l) => Some(l),
@@ -544,11 +554,12 @@ fn spin_down(rig: HandsOff, placement: Placement) -> usize {
 
 fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
     println!(
-        "hands-off release from {:.0} deg at {:.0} km/h: rim {:.3} kg m^2, gain {}, physics delay {} ms, FFB thread {} ms",
+        "hands-off release from {:.0} deg at {:.0} km/h: rim {:.3} kg m^2, gain {}, physics at {:.0} Hz, delay {} ms, FFB thread {} ms",
         rig.release.to_degrees(),
         rig.speed * 3.6,
         rig.rim_inertia,
         rig.gain,
+        rig.physics_hz,
         rig.physics_delay_ms,
         rig.ffb_delay_ms
     );
@@ -582,9 +593,12 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
 /// One sample of the parking sweep.
 #[derive(Debug, Clone, Copy, Default)]
 struct ParkingSample {
-    /// Rack torque at the steering wheel [N m] and its sources.
+    /// Torque at the steering wheel [N m] (what the hands hold: the rack's
+    /// less any power assist) and the rack's sources.
     rack: f64,
     s: Sources,
+    /// The power steering's assist at the steering wheel [N m] (APE-265).
+    assist: f64,
     /// Rise of the body over the front axle's middle [mm] and its roll
     /// [deg, positive = left side up].
     front_rise: f64,
@@ -637,6 +651,7 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
         let sample = ParkingSample {
             rack: out.steering_torque,
             s: sources(&car, &out),
+            assist: out.assist_torque,
             front_rise: (z - z0) * 1e3,
             roll: side.z.asin().to_degrees(),
         };
@@ -657,7 +672,7 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
 fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let rate = rate_deg_s.to_radians();
     let (out_ramp, back, car) = parking_sweep(def, rate, brake);
-    let column = def.params.steering.column.torque(rate);
+    let column = def.params.steering.felt_column().torque(rate);
     let s = &def.params.steering;
     let lock_deg = s.max_wheel_angle_deg * s.ratio;
     println!(
@@ -665,9 +680,23 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
         column.abs()
     );
     println!("  rack torque at the steering wheel (N m, + = towards left), turning out | coming back; centring = mean, hysteresis = half the difference");
+    let assisted = s.assist.is_some();
+    if assisted {
+        println!("  power steering (APE-265): out and back are the driver's share; the sources are the rack's, and so is \"rack out\" at the end");
+    }
     println!(
-        "  {:>5} {:>7} {:>7} {:>9} {:>10} | {:>8} {:>6} {:>8} | {:>9} {:>8}",
-        "deg", "out", "back", "centring", "hysteresis", "vertical", "bore", "lat+long", "rise mm", "roll deg"
+        "  {:>5} {:>7} {:>7} {:>9} {:>10} | {:>8} {:>6} {:>8} | {:>9} {:>8}{}",
+        "deg",
+        "out",
+        "back",
+        "centring",
+        "hysteresis",
+        "vertical",
+        "bore",
+        "lat+long",
+        "rise mm",
+        "roll deg",
+        if assisted { format!(" | {:>8}", "rack out") } else { String::new() }
     );
     let at = |v: &Sweep, deg: f64| {
         v.iter().min_by(|a, b| (a.0 - deg.to_radians()).abs().total_cmp(&(b.0 - deg.to_radians()).abs())).map(|x| x.1)
@@ -677,7 +706,7 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     while deg <= lock_deg + 1e-9 {
         if let (Some(o), Some(b)) = (at(&out_ramp, deg), at(&back, deg)) {
             println!(
-                "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}",
+                "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}{}",
                 o.rack,
                 b.rack,
                 0.5 * (o.rack + b.rack),
@@ -686,7 +715,8 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
                 o.s.bore,
                 o.s.lateral + o.s.long,
                 o.front_rise,
-                o.roll
+                o.roll,
+                if assisted { format!(" | {:>8.2}", o.rack + o.assist) } else { String::new() }
             );
         }
         deg += step;
@@ -780,6 +810,7 @@ fn try_main() -> AnyResult<()> {
         gain: 0.5,
         physics_delay_ms: PHYSICS_DELAY_MS,
         ffb_delay_ms: FFB_DELAY_MS,
+        physics_hz: 1000.0,
     };
     let mut geometry = "new".to_string();
     let (mut damping, mut friction) = (None, None);
@@ -820,6 +851,7 @@ fn try_main() -> AnyResult<()> {
             "--rim-inertia" => rig.rim_inertia = value("--rim-inertia")?,
             "--gain" => rig.gain = value("--gain")?,
             "--physics-delay" => rig.physics_delay_ms = value("--physics-delay")? as usize,
+            "--physics-hz" => rig.physics_hz = value("--physics-hz")?,
             "--ffb-delay" => rig.ffb_delay_ms = value("--ffb-delay")? as usize,
             "--damping" => damping = Some(value("--damping")?),
             "--friction" => friction = Some(value("--friction")?),
@@ -1009,6 +1041,7 @@ mod tests {
             gain: 0.5,
             physics_delay_ms: PHYSICS_DELAY_MS,
             ffb_delay_ms: FFB_DELAY_MS,
+            physics_hz: 1000.0,
         };
         let new = Losses::new(&d);
         // Fixed friction so the demonstration does not depend on the tuned default.
@@ -1032,11 +1065,39 @@ mod tests {
             gain: 0.5,
             physics_delay_ms: PHYSICS_DELAY_MS,
             ffb_delay_ms: FFB_DELAY_MS,
+            physics_hz: 1000.0,
         };
         let new = hands_off(&d, rig, Placement::Ffb(Losses::new(&d)));
         let old = hands_off(&d, rig, Placement::Physics(Losses::old()));
         assert!(new.settle.is_some(), "{new:?}");
         assert!(new.residual < 0.5, "{new:?}");
         assert!(new.overshoot <= old.overshoot + 0.5, "new {new:?} old {old:?}");
+    }
+
+    /// The Golf's power steering (APE-265): let go at 100 km/h, its wheel
+    /// comes back and settles, with physics at 1 kHz and at 360 Hz. Without
+    /// the assist the heavy rack torque holds it in a limit cycle.
+    #[test]
+    fn golf_released_wheel_settles_with_power_steering() {
+        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
+        for physics_hz in [1000.0, 360.0] {
+            let rig = HandsOff {
+                speed: 100.0 / 3.6,
+                release: 10f64.to_radians(),
+                rim_inertia: 0.04,
+                gain: 0.5,
+                physics_delay_ms: PHYSICS_DELAY_MS,
+                ffb_delay_ms: FFB_DELAY_MS,
+                physics_hz,
+            };
+            let r = hands_off(&d, rig, Placement::Ffb(Losses::new(&d)));
+            assert!(r.settle.is_some_and(|s| s < 2.5) && r.residual < 0.3 && r.overshoot < 10.0, "{physics_hz} Hz: {r:?}");
+            if physics_hz == 1000.0 {
+                let mut bare = d.clone();
+                bare.params.steering.assist = None;
+                let b = hands_off(&bare, rig, Placement::Ffb(Losses::new(&bare)));
+                assert!(b.settle.is_none(), "{b:?}");
+            }
+        }
     }
 }

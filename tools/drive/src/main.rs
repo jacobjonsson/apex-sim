@@ -5930,7 +5930,7 @@ tools/drive/src/main.rs for all of them.";
             // thread: they need the freshest wheel speed. The rack force
             // (tires through the kingpins) comes from physics.
             soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
-            column: Some(column_feel(&steering.column, cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
+            column: Some(column_feel(&steering.felt_column(), cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
             output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
             ..Default::default()
         })?;
@@ -5976,8 +5976,8 @@ tools/drive/src/main.rs for all of them.";
             cfg.ffb_gain,
             cfg.base_max_torque_nm,
             cfg.ffb_max_output * 100.0,
-            steering.column.friction,
-            steering.column.damping,
+            steering.felt_column().friction,
+            steering.felt_column().damping,
         );
         if cfg.ffb_damping.is_some() {
             println!("        (ffb_damping in {CONFIG_PATH} is ignored now: the car's [steering.column] replaces it)");
