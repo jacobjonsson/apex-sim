@@ -1,0 +1,16 @@
+{
+  "_extends": "gt3",
+  "template": "lmp2",
+  "vehicle": {"id": "lmp2_template", "name": "LMP2 template", "class": "lmp2", "fictional": true,
+              "notes": "Closed-cockpit prototype. Dimensions are class-typical; no body builder for this topology yet."},
+  "dimensions": {
+    "length": {"value": 4.75, "source": "inferred"}, "width": {"value": 1.90, "source": "inferred"}, "height": {"value": 1.045, "source": "inferred"},
+    "wheelbase": {"value": 3.01, "source": "inferred"}, "front_overhang": {"value": 0.95, "source": "design"},
+    "track_front": {"value": 1.57, "source": "inferred"}, "track_rear": {"value": 1.54, "source": "inferred"}
+  },
+  "wheels": {
+    "front": {"tire_width": {"value": 0.31, "source": "inferred"}, "tire_diameter": {"value": 0.68, "source": "inferred"}},
+    "rear": {"tire_width": {"value": 0.33, "source": "inferred"}, "tire_diameter": {"value": 0.71, "source": "inferred"}}
+  },
+  "body": {"topology": "closed_prototype"}
+}

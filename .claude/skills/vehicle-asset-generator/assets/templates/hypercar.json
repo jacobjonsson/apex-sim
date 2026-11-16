@@ -1,0 +1,10 @@
+{
+  "_extends": "lmp2",
+  "template": "hypercar",
+  "vehicle": {"id": "hypercar_template", "name": "Hypercar template", "class": "hypercar", "fictional": true,
+              "notes": "LMH / LMDh closed prototype. Class-typical dimensions; no body builder for this topology yet."},
+  "dimensions": {
+    "length": {"value": 5.0, "source": "inferred"}, "width": {"value": 2.0, "source": "inferred"}, "height": {"value": 1.06, "source": "inferred"},
+    "wheelbase": {"value": 3.10, "source": "inferred"}, "track_front": {"value": 1.68, "source": "inferred"}, "track_rear": {"value": 1.62, "source": "inferred"}
+  }
+}

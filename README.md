@@ -31,6 +31,7 @@ and the handling targets it is checked against.
 | `tools/shots` | Screenshot tool for agents, no Python: crop and zoom, side by side (same detail of each, labelled), diff heat maps with numbers, contact sheets; one PNG out, at most 2,000 px |
 | `tools/ffb-spike` | Wheel/pedal readout and 1 kHz force-feedback loop with timing stats |
 | `tools/blender` | Scripted Blender cars (Python, not a crate): Cycles renders of the FF1600 and the AV-21, and with `--export` the game model (`game_model.py`: reduced to three levels of detail, its materials baked into one set of images per part group, written as `.glb` for `[visual] model`) |
+| `.claude/skills/vehicle-asset-generator` | Agent skill (Claude Code; Codex via `.agents/skills`): procedural racing cars from a versioned JSON spec, built headless in Blender (named body panels, glass, aero, wheels, brakes, suspension, cockpit), a stable livery UV layout, LODs, collision, renders, validators, a silhouette refine loop against references, and GLB export, including this sim's `[visual] model` profile. `python .claude/skills/vehicle-asset-generator/scripts/vehicle_gen.py build SPEC`; see its SKILL.md |
 | `data/` | Data-driven definitions: cars (with their models in `data/cars/models`), tires, wheels, tracks |
 | `docs/` | Design docs |
 

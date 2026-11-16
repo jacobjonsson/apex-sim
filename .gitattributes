@@ -8,3 +8,6 @@ data/tracks/**/*.toml text eol=lf
 
 # Car models (APE-192): glTF binaries, never convert line endings.
 *.glb binary
+
+# The vehicle-gen POSIX wrapper (APE-297): LF, or sh cannot run it.
+.claude/skills/vehicle-asset-generator/scripts/vehicle-gen text eol=lf

@@ -1,0 +1,23 @@
+{
+  "$schema": "../../schema/vehicle-spec.schema.json",
+  "spec_version": "1.0",
+  "template": "gt3",
+  "vehicle": {
+    "id": "apex_gt3_prototype",
+    "name": "Apex GT3 Prototype",
+    "class": "gt3",
+    "fictional": true,
+    "notes": "Fictional front-mid-engined GT3 coupe. Dimensions are class-typical design values, not any manufacturer's."
+  },
+  "seed": 20261116,
+  "dimensions": {
+    "length": {"value": 4.62, "source": "design", "tolerance": 0.01},
+    "width": {"value": 2.04, "source": "design", "tolerance": 0.01},
+    "height": {"value": 1.22, "source": "design", "tolerance": 0.01}
+  },
+  "livery": {"primary": [0.03, 0.12, 0.42], "secondary": [0.95, 0.95, 0.95], "accent": [0.95, 0.55, 0.05], "number": 27, "pattern": "stripe"},
+  "materials": {
+    "paint": {"base_color": [0.03, 0.12, 0.42], "metallic": 0.0, "roughness": 0.3, "clearcoat": 1.0},
+    "caliper": {"base_color": [0.95, 0.55, 0.05], "roughness": 0.35}
+  }
+}
