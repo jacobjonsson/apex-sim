@@ -644,7 +644,7 @@ pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
         let ay = out.acceleration.y / GRAVITY;
         if (0.1..0.4).contains(&ay) {
             let kin = (p.geometry.wheelbase * ay * GRAVITY / (v * v)).to_degrees();
-            pts.push((ay, sw.to_degrees() / p.steering.ratio - kin));
+            pts.push((ay, p.steering.rack_angle_deg(sw.to_degrees()) / p.steering.ratio - kin));
         }
         if car.body_velocity().y.abs() > 5.0 || ay > 0.5 {
             break;
@@ -688,7 +688,7 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
             r.torque_peak_ay = ay;
         }
         if (0.1..0.4).contains(&ay) {
-            lin.push((ay, sw.to_degrees() / p.steering.ratio - kin(ay)));
+            lin.push((ay, p.steering.rack_angle_deg(sw.to_degrees()) / p.steering.ratio - kin(ay)));
         }
         if half.is_none() && ay >= 0.5 {
             half = Some(tq);
@@ -755,7 +755,7 @@ pub fn step_steer(def: &CarDefinition) -> StepSteer {
     let mut t = 0.0;
     while t < 5.0 {
         let (throttle, brake) = hold_speed(&car, SPEED);
-        let sw = if t >= STEP_AT { road * p.steering.ratio } else { 0.0 };
+        let sw = if t >= STEP_AT { p.steering.steering_wheel_for(road) } else { 0.0 };
         out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         if t >= STEP_AT {
             trace.push((t - STEP_AT, car.angular_velocity.z.to_degrees()));
@@ -1002,6 +1002,30 @@ mod tests {
         assert!(m.zero_to_100 > m.zero_to_100_launched, "{} {}", m.zero_to_100, m.zero_to_100_launched);
         assert_eq!(car_targets("cars/ff1600_placeholder.toml").map(<[Target]>::len), Some(FF1600_TARGETS.len()));
         assert!(car_targets("cars/av21.toml").is_none());
+    }
+
+    /// The Golf's progressive rack (APE-274): VW's 2.1 turns lock to lock
+    /// (380 deg each way) against 2.49 for its on-centre 14:1 held
+    /// constant, the gear quickening to 11:1 towards the lock.
+    #[test]
+    fn golf_progressive_rack_takes_2_1_turns() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        let s = &def.params.steering;
+        let turns = 2.0 * s.lock().to_degrees() / 360.0;
+        assert!((turns - 2.1).abs() < 0.03, "{turns} turns lock to lock");
+        let car = Car::new(def.clone());
+        let mean_gear = |sw: f64| {
+            let [(_, l), (_, r)] = car.front_steer(sw);
+            2.0 / (l + r)
+        };
+        assert!((mean_gear(0.0) - 14.0).abs() < 1e-9, "{}", mean_gear(0.0));
+        assert!((s.ratio / s.pitch(s.lock()) - 11.0).abs() < 1e-9);
+        // Each wheel at the lock as before: the road-wheel lock is the file's.
+        let mean_angle = car.front_steer(s.lock()).iter().map(|w| w.0).sum::<f64>() / 2.0;
+        assert!((s.road_wheel(s.lock()).to_degrees() - s.max_wheel_angle_deg).abs() < 1e-9);
+        assert!((mean_angle.to_degrees() - s.max_wheel_angle_deg).abs() < 0.5, "{}", mean_angle.to_degrees());
+        assert!(mean_gear(s.lock()) < 11.5 && mean_gear(0.6) < 14.0, "{} {}", mean_gear(s.lock()), mean_gear(0.6));
     }
 
     /// The Golf's power steering (APE-265): a road car's efforts at the

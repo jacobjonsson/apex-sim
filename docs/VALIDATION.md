@@ -218,8 +218,8 @@ Tags in the file: **[pub]** from the sources below, **[est]** ours.
 **Estimates** (each tagged in the file): the CG height (0.52 m), the
 weight split (61 % front), the inertias, every suspension rate and the
 hardpoints (the strut drawn as a wishbone pair: the top mount on a long
-notional arm), the steering ratio (14.0 constant, a 32 deg lock for
-AMS's 2.50 turns), the calipers and booster (set for ~79 % front at equal
+notional arm), the steering's gear (14.0 on centre, the progressive
+rack's curve to 11.0 and a 32 deg lock for VW's 2.1 turns: below), the calipers and booster (set for ~79 % front at equal
 pressure), the pads, the engine curve between VW's two points, the
 limiter (6700 rpm), the clutch, the front lock as a clutch-pack LSD
 (preload 20 N m, ramp 0.35 on power, open on the overrun), the CV joints'
@@ -264,6 +264,33 @@ Before -> after (unassisted -> assisted, chassis-rig and `ffb-replay`):
 
 The rim never carries more than the rack would alone: the assist is held
 between 0 and the rack's torque.
+
+**Progressive rack (APE-274)**: the GTI's rack has a variable tooth
+spacing, so its gear quickens towards the lock: 2.1 turns (380 deg) to the
+end stop against 2.75 (500 deg) for the lesser Golfs' standard rack (G3).
+`[steering.progressive]` (`ProgressiveRack` in
+`crates/vehicle/src/steering.rs`) gives the gear against steering-wheel
+angle; the rack's travel is its pitch integrated, and the road-wheel lock
+stays `max_wheel_angle_deg`. VW publishes no ratios, so the curve is
+[est]: 14.0 on centre to +-40 deg of rim, quickening (the pitch linearly)
+to 11.0 at 220 deg and constant to the stop, which reaches the 32 deg lock
+at 380 deg (2.11 turns; 2.49 at a constant 14.0). auto motor und sport's
+data page lists 2.50 turns (G1); we take VW's figure for this rack. The
+gear enters each wheel's d(kingpin angle)/d(rim), so the rack's torque at
+the rim (and the assist's boost curve) sees it. `chassis-rig` prints the
+gear and both wheels' angles against rim angle. Before -> after:
+
+| | Constant 14:1 | Progressive |
+|---|---|---|
+| Rim angle at the lock, turns lock to lock | 448 deg, 2.49 | 380 deg, 2.11 |
+| Gear at 0 / 80 / 160 / 240 deg of rim | 14.0 throughout | 14.0 / 13.2 / 11.85 / 11.0 |
+| On centre at 100 km/h: torque at 0.1 g, gradient | 2.14 N m, 25.8 N m/g (0.435 N m/deg) | unchanged (inside the constant zone) |
+| Ramp steer at 72 km/h: rim peak (unassisted) | 4.04 (26.3) N m at 0.87 g, 76 deg | 4.16 (27.8) N m at 0.89 g, 81 deg |
+| Parking, driver's share turning out at 100 / 200 deg / the lock | 2.96 / 3.07 / 3.48 N m (425 deg) | 3.10 / 3.47 / 4.06 N m (375 deg) |
+| Parking, rack torque at the rim at the lock | 46.5 N m | 60.6 N m |
+| `hands-off` from 10 deg at 100 km/h (FFB thread) | 7 crossings, 8.8 deg, 1.77 s | unchanged |
+| Validation | 10/10 | 10/10, every value unchanged |
+| Robot, `drive lap 3` (Apex Park), laps 2 / 3 | 1:04.768 / 1:04.769, 3/3 valid | 1:04.768 / 1:04.768, 3/3 valid |
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig,
 2026-11-16), the car with driver and an empty tank:

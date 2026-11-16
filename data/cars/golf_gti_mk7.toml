@@ -7,8 +7,7 @@
 #   [est]   our estimate: plausible for the car, NOT measured
 # Untagged numbers are estimates. Paths are relative to data/.
 #
-# What is not modelled: the road car's systems (ABS, ESC and XDS+, the
-# electric power steering's assist, the progressive rack's changing ratio,
+# What is not modelled: the road car's systems (ABS, ESC and XDS+,
 # synchromesh, the body's lift), see docs/VALIDATION.md.
 
 # The car as weighed with a 75 kg driver, tank empty; the fuel in [fuel]
@@ -125,19 +124,29 @@ scrub_radius = 0.03
 outer = [-0.10, 0.08, 0.15]
 inner = [-0.10, 0.55]
 
-# Steering: a constant ratio, steered by `ratio` and `ackermann` (no rack
-# travel given). VW's progressive rack quickens towards the lock (2.1 turns
-# lock to lock against the standard 2.75 [pub, G3]); auto motor und sport
-# counted 2.50 on its test car [pub, G1]. Here 14.0 on centre [est] and a
-# 32 deg lock give 2.49 turns. Turning circle 10.9 m [pub, G2].
+# Steering: steered by `ratio` and `ackermann` (no rack travel given),
+# through VW's progressive rack (APE-274, [steering.progressive]). Turning
+# circle 10.9 m [pub, G2].
 [steering]
-ratio = 14.0               # [est]
-max_wheel_angle_deg = 32.0 # [est] -> 448 deg each way, 2.49 turns [AMS: 2.50]
+ratio = 14.0               # on centre [est]
+max_wheel_angle_deg = 32.0 # [est]; 448 deg each way at 14:1, 380 deg through the progressive rack
 ackermann = 0.5            # [est]
 mechanical_trail = 0.020   # m [est]
 caster_deg = 7.0           # [est]
 kpi_deg = 13.0             # [est]: struts lean their axis a lot
 scrub_radius = 0.010       # m [est]
+
+# VW's progressive rack (APE-274): the rack's tooth spacing varies along
+# it, so the gear quickens towards the lock; 2.1 turns (380 deg) to the end
+# stop against 2.75 (500 deg) for the standard rack of the lesser Golfs
+# [pub, G3]. No ratio figures are published: constant 14.0 on centre to
+# +-40 deg of rim (the straight-ahead zone), quickening to 11.0 at 220 deg
+# and constant to the stop [est], which gives 380 deg (2.11 turns) to the
+# 32 deg lock. (auto motor und sport's data page lists 2.50 turns [G1]; we
+# take VW's figure for the progressive rack.)
+[steering.progressive]
+steering_wheel_deg = [0.0, 40.0, 220.0]
+ratio = [14.0, 14.0, 11.0]
 
 # The column itself [est]: rim, shafts and rack, without the power
 # steering's motor (that is in [steering.assist]).

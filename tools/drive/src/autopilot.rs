@@ -226,7 +226,7 @@ fn understeer_gradient(def: &CarDefinition) -> f64 {
             break;
         }
         if ay >= 0.1 * GRAVITY {
-            let excess = sw / p.steering.ratio - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
+            let excess = p.steering.road_wheel(sw) - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
             first.get_or_insert((ay, excess));
             last = Some((ay, excess));
         }
@@ -830,7 +830,7 @@ impl Autopilot {
         let alpha = to.y.atan2(to.x);
         let p = &car.definition().params;
         let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / lookahead).atan();
-        self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / 0.06).exp());
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / 0.06).exp());
         let steering_wheel_angle = self.steer;
 
         // Speed: the slowest corner within braking distance sets the target.
@@ -906,7 +906,7 @@ impl Autopilot {
         // The car's own understeer gradient at the road wheels (APE-215:
         // measured, 0.36 deg/g in the FF1600, 0.34 in the AV-21).
         let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + plan.feel.understeer * speed * speed * k_cmd;
-        self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / HAND).exp());
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / HAND).exp());
         let steering_wheel_angle = self.steer;
 
         // Pedals: the profile, under the speed the car ahead allows.

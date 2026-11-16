@@ -5760,7 +5760,7 @@ tools/drive/src/main.rs for all of them.";
 
     /// The car's steering lock at the steering wheel [deg].
     fn steering_lock_deg(def: &CarDefinition) -> f64 {
-        def.params.steering.max_wheel_angle_deg * def.params.steering.ratio
+        def.params.steering.lock().to_degrees()
     }
 
     /// HUD contents from the physics thread's state.
@@ -5928,7 +5928,7 @@ tools/drive/src/main.rs for all of them.";
         let mut pedals = di.open(&pedal_info, Access::Shared)?;
         let steering = &def.params.steering;
         let half_rotation = (cfg.wheel_rotation_deg / 2.0).to_radians();
-        let car_lock = steering.max_wheel_angle_deg.to_radians() * steering.ratio;
+        let car_lock = steering.lock();
         // The stream starts first: the FFB thread pushes its final output
         // (after the soft lock and column feel) into the stream's FFB lane.
         let mut streamer = start_stream(stream_port, true);

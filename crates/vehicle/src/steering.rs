@@ -98,6 +98,25 @@
 //! (on centre) and `ackermann` (at lock) are derived and the car file's
 //! values are checked against them at load ([`ackermann_fraction`]).
 //!
+//! # Progressive rack (APE-274)
+//!
+//! A rack can have a variable tooth pitch (`[steering.progressive]`,
+//! [`ProgressiveRack`]): the rack moves further per degree of steering
+//! wheel towards the lock than on centre, so the gear quickens with lock
+//! and the wheel takes fewer turns from stop to stop. It is a curve of the
+//! gear against steering-wheel angle, the on-centre value `[steering]
+//! ratio`. The rack's travel at a steering-wheel angle is the integral of
+//! its pitch, taken as the steering-wheel angle a constant on-centre gear
+//! would need for it ([`ProgressiveRack::travel`]); `max_wheel_angle_deg`
+//! x `ratio` is that angle at the end stops, so the road-wheel lock and the
+//! linkage's Ackermann at the lock are unchanged, and the steering-wheel
+//! angle at the stops ([`crate::params::SteeringParams::lock`]) shrinks.
+//! Through a rack the pitch multiplies the rack's travel per radian; by
+//! `ratio` and `ackermann` it multiplies the mean road-wheel angle's.
+//! Either way it enters each wheel's gear d(kingpin angle)/d(steering-wheel
+//! angle), so the column still carries the kingpin moments' virtual work,
+//! now through the gear at the present angle.
+//!
 //! # Steering stiffness (APE-252)
 //!
 //! Through a rack the steering need not be rigid (`[steering.stiffness]`,
@@ -717,22 +736,117 @@ impl AssistParams {
 
 /// The rack and pinion (APE-223): the steering wheel turns the pinion,
 /// which moves the rack, and with it both tie rods' inner joints, sideways.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rack {
-    /// Rack travel to the car's left (+y) per radian of steering wheel
-    /// (positive = left) [m/rad]. Its sign is whichever turns the wheels
-    /// left for a left turn: positive with the rack ahead of the axle (it
-    /// pushes the steering arms' front ends left), negative behind.
+    /// Rack travel to the car's left (+y) per radian of steering wheel on
+    /// centre (positive = left) [m/rad]. Its sign is whichever turns the
+    /// wheels left for a left turn: positive with the rack ahead of the
+    /// axle (it pushes the steering arms' front ends left), negative behind.
     pub per_rad: f64,
     /// Steering-wheel angle at the rack's end stops [rad].
     pub lock: f64,
+    /// The tooth pitch's variation along the rack (APE-274); None: constant.
+    pub progressive: Option<ProgressiveRack>,
 }
 
 impl Rack {
     /// The rack's position [m, +y] at steering-wheel angle `angle` [rad],
     /// held at its end stops past the lock.
     pub fn position(&self, angle: f64) -> f64 {
-        angle.clamp(-self.lock, self.lock) * self.per_rad
+        let a = angle.clamp(-self.lock, self.lock);
+        self.progressive.as_ref().map_or(a, |p| p.travel(a)) * self.per_rad
+    }
+
+    /// The rack's travel per radian of steering wheel at `angle` [m/rad]:
+    /// `per_rad` on centre, its at-lock value past the lock.
+    pub fn rate(&self, angle: f64) -> f64 {
+        self.progressive.as_ref().map_or(1.0, |p| p.gain(angle.clamp(-self.lock, self.lock))) * self.per_rad
+    }
+}
+
+/// A progressive rack's gear (APE-274): the rack's tooth pitch varies along
+/// it. Given as the gear (steering-wheel angle per road-wheel angle, as
+/// `[steering] ratio`) at steering-wheel angles from the centre; the pitch
+/// (1 / gear) varies linearly between them and holds past the last. The
+/// same each way.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressiveRack {
+    /// Steering-wheel angles [deg], from 0, rising.
+    pub steering_wheel_deg: Vec<f64>,
+    /// The gear at each [-]; the first is the on-centre `[steering] ratio`.
+    pub ratio: Vec<f64>,
+}
+
+impl ProgressiveRack {
+    pub fn validate(&self, on_centre: f64) -> Result<(), String> {
+        let (a, r) = (&self.steering_wheel_deg, &self.ratio);
+        if a.len() < 2 || a.len() != r.len() {
+            return Err("progressive: steering_wheel_deg and ratio need the same length, at least 2".into());
+        }
+        if a[0] != 0.0 || a.windows(2).any(|w| w[1].is_nan() || w[1] <= w[0]) {
+            return Err("progressive: steering_wheel_deg must start at 0 and rise".into());
+        }
+        if r.iter().any(|&x| x.is_nan() || x <= 0.0) {
+            return Err("progressive: ratio must be > 0".into());
+        }
+        if (r[0] / on_centre - 1.0).abs() > 1e-9 {
+            return Err(format!("progressive: the first ratio ({}) must be [steering] ratio ({on_centre})", r[0]));
+        }
+        Ok(())
+    }
+
+    /// The tooth pitch at steering-wheel angle `angle` [rad], relative to
+    /// the centre's [-]: d(travel)/d(angle).
+    pub fn gain(&self, angle: f64) -> f64 {
+        let a = angle.abs().to_degrees();
+        let (x, r) = (&self.steering_wheel_deg, &self.ratio);
+        let n = x.len();
+        if a >= x[n - 1] {
+            return r[0] / r[n - 1];
+        }
+        let k = x.partition_point(|&p| p <= a) - 1;
+        let (g0, g1) = (r[0] / r[k], r[0] / r[k + 1]);
+        g0 + (g1 - g0) * (a - x[k]) / (x[k + 1] - x[k])
+    }
+
+    /// The segments: start angle [rad], its pitch, the pitch's slope
+    /// [1/rad] and the travel at its start [rad].
+    fn segments(&self) -> impl Iterator<Item = (f64, f64, f64, f64)> + '_ {
+        let (x, r) = (&self.steering_wheel_deg, &self.ratio);
+        let n = x.len();
+        let mut at = 0.0;
+        (0..n).map(move |k| {
+            let (a0, g0) = (x[k].to_radians(), r[0] / r[k]);
+            let slope = if k + 1 < n { (r[0] / r[k + 1] - g0) / (x[k + 1].to_radians() - a0) } else { 0.0 };
+            let seg = (a0, g0, slope, at);
+            if k + 1 < n {
+                let h = x[k + 1].to_radians() - a0;
+                at += g0 * h + 0.5 * slope * h * h;
+            }
+            seg
+        })
+    }
+
+    /// The rack's travel at steering-wheel angle `angle` [rad], as the
+    /// angle the on-centre gear would need for it [rad]: the pitch's
+    /// integral. Odd in the angle.
+    pub fn travel(&self, angle: f64) -> f64 {
+        let a = angle.abs();
+        let (a0, g0, slope, at) = self.segments().take_while(|s| s.0 <= a).last().unwrap_or((0.0, 1.0, 0.0, 0.0));
+        let u = a - a0;
+        (at + g0 * u + 0.5 * slope * u * u).copysign(angle)
+    }
+
+    /// The steering-wheel angle [rad] that moves the rack `travel` (as in
+    /// [`Self::travel`]): its inverse.
+    pub fn angle(&self, travel: f64) -> f64 {
+        let t = travel.abs();
+        let (a0, g0, slope, at) = self.segments().take_while(|s| s.3 <= t).last().unwrap_or((0.0, 1.0, 0.0, 0.0));
+        // 0.5 slope u^2 + g0 u = t - at, the root from 0 up.
+        let c = t - at;
+        let u = 2.0 * c / (g0 + (g0 * g0 + 2.0 * slope * c).max(0.0).sqrt());
+        (a0 + u).copysign(travel)
     }
 }
 
@@ -748,6 +862,42 @@ pub fn ackermann_fraction(inner: f64, outer: f64, wheelbase: f64, track: f64) ->
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// A progressive rack's travel is its pitch integrated: its slope is
+    /// the pitch (1 on centre, the on-centre gear over the local one), it
+    /// is odd, holds the last pitch past the last point, and `angle` is
+    /// its inverse (APE-274).
+    #[test]
+    fn progressive_rack_is_its_pitch_integrated() {
+        let p = ProgressiveRack { steering_wheel_deg: vec![0.0, 40.0, 220.0], ratio: vec![14.0, 14.0, 11.0] };
+        assert!(p.validate(14.0).is_ok());
+        assert_eq!((p.gain(0.0), p.gain(0.5f64.to_radians())), (1.0, 1.0));
+        assert!((p.gain(300f64.to_radians()) - 14.0 / 11.0).abs() < 1e-12);
+        assert!((p.gain(130f64.to_radians()) - 0.5 * (1.0 + 14.0 / 11.0)).abs() < 1e-12);
+        let h = 1e-6;
+        for deg in [0.0, 20.0, 40.0, 41.0, 100.0, 219.0, 221.0, 380.0, 700.0] {
+            let a = f64::to_radians(deg);
+            let fd = (p.travel(a + h) - p.travel(a - h)) / (2.0 * h);
+            assert!((fd - p.gain(a)).abs() < 1e-6, "{deg} deg: slope {fd} vs pitch {}", p.gain(a));
+            assert_eq!(p.travel(-a), -p.travel(a));
+            assert!((p.angle(p.travel(a)) - a).abs() < 1e-12, "{deg} deg");
+            assert!((p.angle(-p.travel(a)) + a).abs() < 1e-12, "-{deg} deg");
+        }
+        // The travel to 380 deg: 40 + 180 (1 + 14/11) / 2 + 160 x 14/11 deg.
+        let k = 14.0 / 11.0;
+        assert!((p.travel(380f64.to_radians()).to_degrees() - (40.0 + 90.0 * (1.0 + k) + 160.0 * k)).abs() < 1e-9);
+        // Tables it refuses.
+        for (a, r) in [
+            (vec![0.0], vec![14.0]),
+            (vec![0.0, 40.0], vec![14.0]),
+            (vec![10.0, 40.0], vec![14.0, 12.0]),
+            (vec![0.0, 40.0, 40.0], vec![14.0, 12.0, 11.0]),
+            (vec![0.0, 40.0], vec![14.0, 0.0]),
+            (vec![0.0, 40.0], vec![13.0, 12.0]),
+        ] {
+            assert!(ProgressiveRack { steering_wheel_deg: a.clone(), ratio: r.clone() }.validate(14.0).is_err(), "{a:?} {r:?}");
+        }
+    }
 
     /// A drive torque on the hub (tire force Fx = T / r at the ground, the
     /// shaft's T reacted elsewhere) turns the wheel about its kingpin as the
