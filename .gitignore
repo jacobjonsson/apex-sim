@@ -7,3 +7,7 @@
 
 # Python bytecode (Blender imports tools/blender/kit.py)
 __pycache__/
+
+# Claude Code: agent worktrees and per-user settings (.claude/settings.json is shared)
+/.claude/worktrees/
+/.claude/settings.local.json

@@ -38,6 +38,7 @@ fn settle(renderer: &mut Renderer, window: &mut Window, seconds: f64) -> (f64, f
 
 #[test]
 fn an_evening_scene_settles_on_more_exposure_than_midday() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render exposure test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

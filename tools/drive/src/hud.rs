@@ -970,6 +970,7 @@ mod tests {
     /// Needs a Direct3D 12 device and a desktop; without them it passes.
     #[test]
     fn pedal_bars_show_their_fill_on_the_gpu() {
+        let _gpu = apex_platform::gpu_lock::for_test();
         use apex_core::math::{Quat, Vec3};
         use apex_platform::window::Window;
         use apex_render::{Camera, RenderOptions, Renderer, Scene};

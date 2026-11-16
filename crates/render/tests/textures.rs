@@ -68,6 +68,7 @@ fn shoot(renderer: &mut Renderer, meshes: &[MeshInstance]) -> Screenshot {
 
 #[test]
 fn a_textured_quad_shows_its_image() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let Some((_window, mut renderer)) = renderer("apex-render texture test") else { return };
     let size = 16;
     // Left half red, right half green; nothing else set.
@@ -86,6 +87,7 @@ fn a_textured_quad_shows_its_image() {
 
 #[test]
 fn a_normal_image_tilts_the_surface_up_the_image() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let Some((_window, mut renderer)) = renderer("apex-render normal map test") else { return };
     let size = 16;
     // Layer 0 tilted up the image (+y), layer 1 down it: the first faces

@@ -31,6 +31,11 @@ We track the project in Linear, team **APE**
 - Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
   Tracks, Audio, Foundations and tooling, Local racing. Label hardware
   tests **Rig**; those are for Jacob on the wheel, never for Claude.
+- Skills (`.claude/skills/`): `/start APE-N` reads the issue, sets it In
+  Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
+  [branch]` merges the branch, runs `cargo xtask verify`, then posts the
+  closing comment, sets the issue Done and appends one Roadmap history
+  line. `/file-issue` files found work in the house style.
 
 ## Rules
 
@@ -45,6 +50,9 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- bench [SECONDS]`: the preview
     on triple screens (5760x1080) with a 24-car field, once per quality
     preset; GPU per pass against the budget, `out/drive/bench.csv`
+  - `preview`, `bench`, `menu-preview` and the GPU tests queue on a
+    machine-wide GPU lock (it prints who holds it and how long it waited;
+    `APEX_GPU_LOCK=0` skips it, `APEX_GPU_LOCK_TIMEOUT=S` bounds the wait)
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
     (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session
@@ -54,6 +62,18 @@ We track the project in Linear, team **APE**
     (`--cycles N`: then lock to lock N times, how far the car walks)
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
+  - `cargo run --release -p apex-drive -- scenario NAME|all|list
+    [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE]`: named
+    headless scenarios (two_car_pass, standing_start_12, barrier_hit_25,
+    side_contact, spin_recovery), each checked, scenarios x seeds on every
+    core; a table, `out/scenario/summary.txt` and `summary.jsonl`, and a
+    trace per run in `out/scenario/<name>/<seed>.trace`: one line per
+    robot decision (follow, room, room.wait and why, defend, recover...),
+    contact or barrier episode, marshal, spin, pass. Grep the trace rather
+    than adding debug prints; add events in `trace.rs` where a decision
+    is made (hooks read only: tracing must not change the cars). `--set`
+    tries a scenario's number, `contact.*` or `driver.*` without editing
+    code (`scenario list` lists the keys)
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,
@@ -67,6 +87,12 @@ We track the project in Linear, team **APE**
     --textures out/textures/standin`). `textures fetch --dry-run` lists
     the downloads; run `fetch` without it only after the user has OKed
     them in chat
+  - `cargo run --release -p apex-shots -- crop|side|diff|sheet`: look at
+    screenshots (`--shots DIR`) without Python, one PNG out (at most
+    2,000 px). `crop IN OUT --rect x,y,w,h [--zoom N]`; `side OUT IN1 IN2
+    [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
+    OUT [--side]` (heat map; mean / max difference, share changed, bbox);
+    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`)
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It
@@ -95,3 +121,63 @@ cargo clippy --workspace --all-targets
 ```
 
 The project targets Windows (DirectInput, Direct3D 12).
+
+While iterating, build and run the tools with `--profile fast-release`
+in place of `--release` (rebuilds in ~5 s instead of ~40 s, same
+physics). Use `--release` for performance numbers (`bench`, FFB timing).
+See README.md, "Builds for agents", for this, the opt-in sccache and the
+measurements.
+
+In a worktree, the shell already starts in the worktree. Don't prefix
+commands with `cd <worktree> &&`, and run git commands plain, one per
+call (no `git -C`, no git inside loops or `$(...)`). Claude Code's
+worktree isolation refuses commands it cannot verify, and no permission
+rule overrides that. Put longer scripts in a file in the scratchpad and
+run that file.
+
+## Verify a change
+
+```bash
+cargo xtask verify
+```
+
+Runs clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
+10 --shots out/verify/shots` in order, then prints a table and exits
+non-zero if any step failed. Use it (in the foreground, it returns when
+done) instead of starting `preview`, `bench` or `lap` in the background
+and polling their output. Read `out/verify/summary.json` for the results
+(each step's pass, time, key numbers, log under `out/verify/` and failure
+excerpt); `drive preview|bench|lap --summary FILE` writes the same JSON
+for a single run.
+
+- `--perf` for anything touching physics, FFB, rendering or audio: also
+  a short `drive bench` and three `preview --field 12` runs, their
+  medians gated against this machine's baseline in
+  `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
+  pass, fps, audio underruns). `--save-baseline` replaces the baseline:
+  only when a change is meant to cost time, and say so in the commit.
+- `--quick` (no tests; under a minute with the release build warm, about
+  two after a change to drive): clippy, `lap 1`, `preview 5`, for
+  iterating. Run the full verify before committing. `--only
+  STEP[,STEP]`, `--track ID`.
+
+### Before -> after numbers
+
+```bash
+cargo xtask ab main lap preview
+```
+
+Runs the same commands on a base commit (`main`, `HEAD` for your
+uncommitted changes alone, any ref) and on the working tree, and writes
+the before -> after tables to `out/ab/<id>/ab.md`, Markdown to paste into
+the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
+`preview[:S]` (each shot pair as one PNG, base | now | heat map, most
+changed first), `bench[:S]`, `perf` (verify's field previews),
+`scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`; arguments after
+`--` go to every run (`-- --track brands_hatch_indy`). Lap, scenario and
+rig numbers are deterministic, so any change is flagged; timing is flagged
+beyond the perf gate's tolerances, so give timed runs `--repeats 3`
+(alternating base and now). The base is built once per commit into a
+shared cache (`%LOCALAPPDATA%\apex-sim\ab`, outside every checkout; it
+never touches your branches or index) and reused; `--clean` empties it.
+`cargo xtask ab --help` for the rest.

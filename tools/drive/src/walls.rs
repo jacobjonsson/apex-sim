@@ -31,6 +31,26 @@ fn answer(kind: BarrierKind) -> (f64, f64, f64, f64, f64) {
     }
 }
 
+/// What a wall cut from a barrier is made of, from its numbers (for the
+/// event trace, `trace.rs`): "guard_rail", "tyre_wall", "wall",
+/// "pit_wall", "fence"; "barrier" if none matches.
+pub fn kind_of(w: &Wall) -> &'static str {
+    const KINDS: [(BarrierKind, &str); 5] = [
+        (BarrierKind::GuardRail, "guard_rail"),
+        (BarrierKind::TyreWall, "tyre_wall"),
+        (BarrierKind::Wall, "wall"),
+        (BarrierKind::PitWall, "pit_wall"),
+        (BarrierKind::Fence, "fence"),
+    ];
+    KINDS
+        .iter()
+        .find(|(k, _)| {
+            let (half, stiffness, damping, friction, unload) = answer(*k);
+            (half, stiffness, damping, friction, unload) == (w.half_thickness, w.stiffness, w.damping, w.friction, w.unload)
+        })
+        .map_or("barrier", |(_, name)| name)
+}
+
 /// Concrete: the car's crush, as car against car. A rail, tyres and a
 /// fence give back enough that a car is off them in 0.1-0.4 s, coming
 /// back at 0.03-0.22 of its speed (`contact.rs` scratch sweep, APE-191;

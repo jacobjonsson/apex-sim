@@ -1369,6 +1369,7 @@ mod tests {
     /// Needs a Direct3D 12 device and a desktop; without them it passes.
     #[test]
     fn steering_wheel_renders_turned_on_the_gpu() {
+        let _gpu = apex_platform::gpu_lock::for_test();
         use apex_platform::window::Window;
         use apex_render::{Camera, Overlay, RenderOptions, Scene};
         let mut window = match Window::new("apex cockpit test", 240, 240) {

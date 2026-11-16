@@ -15,6 +15,8 @@ pub mod dinput;
 #[cfg(windows)]
 pub mod ffb;
 #[cfg(windows)]
+pub mod gpu_lock;
+#[cfg(windows)]
 pub mod shared_memory;
 #[cfg(windows)]
 pub mod timing;

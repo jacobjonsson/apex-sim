@@ -109,6 +109,7 @@ fn shoot_after(r: &mut Renderer, wetness: f32, frames: usize, step: f64) -> Scre
 
 #[test]
 fn a_lamp_stands_reflected_in_wet_ground_and_not_in_dry() {
+    let _gpu = apex_platform::gpu_lock::for_test();
     let mut window = match Window::new("apex-render reflections test", W, H) {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),

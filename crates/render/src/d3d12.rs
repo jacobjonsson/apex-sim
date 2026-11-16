@@ -2512,6 +2512,15 @@ impl Renderer {
         Some(info.CurrentUsage)
     }
 
+    /// The GPU's name as DXGI describes it (e.g. "NVIDIA GeForce RTX
+    /// 4080"); None where DXGI cannot tell.
+    pub fn adapter_name(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query on an adapter we hold, into a local.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').trim().to_string())
+    }
+
     /// Frames presented so far.
     pub fn frames(&self) -> u64 {
         self.frames
