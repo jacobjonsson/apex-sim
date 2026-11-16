@@ -24,6 +24,7 @@ apex-tire.workspace = true
 apex-track.workspace = true
 apex-vehicle.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 [lints]

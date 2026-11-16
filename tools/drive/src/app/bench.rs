@@ -10,15 +10,16 @@ use super::display::DisplayArgs;
 use super::AnyResult;
 use super::preview::preview;
 use super::render_loop::{RenderReport, STRETCH};
+use super::summary::Context;
 use super::venue::{Robot, Venue};
 
-const BENCH_PATH: &str = "out/drive/bench.csv";
+pub(crate) const BENCH_PATH: &str = "out/drive/bench.csv";
 /// The bench's window (three 1920x1080 screens side by side) and field.
 pub(crate) const BENCH_SIZE: (u32, u32) = (5760, 1080);
 const BENCH_FIELD: usize = 24;
 
 /// Where the bench writes the scene pass by group.
-const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
+pub(crate) const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
 
 /// A sky the bench runs every preset under: its name, date and local
 /// time.
@@ -145,7 +146,7 @@ fn print_lap_stretches(runs: &[(&str, Quality, RenderReport, Vec<Check>)]) -> An
 /// The preview on triple screens with a full field, once per quality
 /// preset, low to high, under each of the bench's skies, and a table of
 /// what each measured.
-pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot) -> AnyResult<()> {
+pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot, summary: Option<&Context>) -> AnyResult<()> {
     if venue.track.is_none() {
         return Err("drive bench needs a track (the field drives on it)".into());
     }
@@ -171,7 +172,15 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
                 ..sky_args.clone()
             };
             println!("\n=== bench: {} quality, {sky} sky ===", quality.name());
-            let (report, checks) = preview(venue, seconds, &args, None, record, robot)?;
+            let (report, checks) = match preview(venue, seconds, &args, None, record, robot) {
+                Ok(run) => run,
+                Err(e) => {
+                    if let Some(s) = summary {
+                        s.bench(venue, &runs, &Err(e.to_string().into()))?;
+                    }
+                    return Err(e);
+                }
+            };
             runs.push((*sky, quality, report, checks));
         }
     }
@@ -289,5 +298,9 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
         fs::write(BENCH_SCENE_PATH, csv)?;
         println!("scene by group: {BENCH_SCENE_PATH}");
     }
-    if failed.is_empty() { Ok(()) } else { Err(format!("GPU over budget at {} quality", failed.join(", ")).into()) }
+    let verdict = if failed.is_empty() { Ok(()) } else { Err(format!("GPU over budget at {} quality", failed.join(", ")).into()) };
+    if let Some(s) = summary {
+        s.bench(venue, &runs, &verdict)?;
+    }
+    verdict
 }

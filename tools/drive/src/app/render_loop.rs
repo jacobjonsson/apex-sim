@@ -71,6 +71,14 @@ pub(crate) struct RenderReport {
     pub(crate) sun_elevation_deg: f64,
     /// The run in stretches of [`STRETCH`] (`bench --lap`; else none).
     pub(crate) stretches: Vec<Stretch>,
+    /// For `--summary`: frames presented, the quality preset, the GPU's
+    /// name, the audio thread's counters (None without sound) and what
+    /// the preview timed off this thread (filled in by the preview).
+    pub(crate) frames: u64,
+    pub(crate) quality: &'static str,
+    pub(crate) adapter: Option<String>,
+    pub(crate) audio: Option<apex_platform::audio::AudioStats>,
+    pub(crate) timing: super::summary::RunTiming,
 }
 
 /// `bench --lap` times its runs in stretches this long [s].
@@ -885,6 +893,11 @@ pub(crate) fn render_loop(
         size: renderer.size(),
         sun_elevation_deg: sky.sun_elevation.to_degrees(),
         stretches,
+        frames: renderer.frames(),
+        quality: display.quality.name(),
+        adapter: renderer.adapter_name(),
+        audio: audio.as_ref().map(|a| a.stats()),
+        timing: super::summary::RunTiming::default(),
     })
 }
 

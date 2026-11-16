@@ -27,6 +27,7 @@ and the handling targets it is checked against.
 | `tools/track-info` | Track corners, elevation and a centreline CSV |
 | `tools/track-import` | Fetches (after asking) and builds a track, its heightmap, its pit lane (the OpenStreetMap pit-lane ways from the lap back to it) and its scenery from LiDAR terrain and surface models and OpenStreetMap |
 | `tools/telemetry-plot` | Live strip charts of the channels `drive` streams over localhost UDP |
+| `tools/xtask` | `cargo xtask verify`: clippy, tests, robot laps and the preview in one command, `out/verify/summary.json` and a table; `--perf` adds the bench and field previews and gates their timings against the machine's baseline (`data/perf/baseline.toml`, `--save-baseline`); `--quick`, `--only`, `--track` |
 | `tools/shots` | Screenshot tool for agents, no Python: crop and zoom, side by side (same detail of each, labelled), diff heat maps with numbers, contact sheets; one PNG out, at most 2,000 px |
 | `tools/ffb-spike` | Wheel/pedal readout and 1 kHz force-feedback loop with timing stats |
 | `data/` | Data-driven definitions: cars, tires, wheels, tracks |
