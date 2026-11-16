@@ -179,14 +179,69 @@ mod tests {
     use crate::{Scenery, TrackLibrary};
     use std::path::Path;
 
-    /// The caster's surface at (x, y), if a tile has a triangle there.
-    fn caster_height(tiles: &[CasterTile], x: f64, y: f64) -> Option<f64> {
-        for t in tiles {
-            for tri in t.indices.as_chunks::<3>().0 {
-                let p = [tri[0], tri[1], tri[2]].map(|k| {
-                    let q = t.positions[k as usize];
-                    t.origin + Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
-                });
+    /// The caster's surface, looked up by position: its triangles (in the
+    /// tiles' order) binned on a grid by their bounds, so a point is tried
+    /// only against the few that can hold it, not the whole caster's
+    /// hundreds of thousands. A point is accepted a hair outside a triangle
+    /// (1e-9 of its barycentric span, micrometres); the bins are widened by
+    /// [`Self::SLACK`], far more than that, so a point's bin holds every
+    /// triangle that accepts it, in the same order: the first it finds is
+    /// the first a scan of every triangle finds.
+    struct CasterSurface {
+        triangles: Vec<[Vec3; 3]>,
+        lo: [f64; 2],
+        n: [usize; 2],
+        bins: Vec<Vec<u32>>,
+    }
+
+    impl CasterSurface {
+        /// Bin size [m]: a few caster cells.
+        const BIN: f64 = 16.0;
+        /// How far each triangle's bins reach past its bounds [m].
+        const SLACK: f64 = 1e-3;
+
+        fn new(tiles: &[CasterTile]) -> Self {
+            let triangles: Vec<[Vec3; 3]> = tiles
+                .iter()
+                .flat_map(|t| {
+                    t.indices.as_chunks::<3>().0.iter().map(|tri| {
+                        tri.map(|k| {
+                            let q = t.positions[k as usize];
+                            t.origin + Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
+                        })
+                    })
+                })
+                .collect();
+            let bounds = |p: &[Vec3; 3]| {
+                let (x, y) = (p.map(|q| q.x), p.map(|q| q.y));
+                let min = |a: [f64; 3]| a[0].min(a[1]).min(a[2]) - Self::SLACK;
+                let max = |a: [f64; 3]| a[0].max(a[1]).max(a[2]) + Self::SLACK;
+                [min(x), min(y), max(x), max(y)]
+            };
+            let all = triangles.iter().map(bounds).fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, b| [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])]);
+            let lo = [all[0], all[1]];
+            let n = [((all[2] - lo[0]) / Self::BIN) as usize + 1, ((all[3] - lo[1]) / Self::BIN) as usize + 1];
+            let mut bins = vec![Vec::new(); n[0] * n[1]];
+            for (k, p) in triangles.iter().enumerate() {
+                let b = bounds(p);
+                let bin = |v: f64, lo: f64| ((v - lo) / Self::BIN) as usize;
+                for j in bin(b[1], lo[1])..=bin(b[3], lo[1]) {
+                    for i in bin(b[0], lo[0])..=bin(b[2], lo[0]) {
+                        bins[j * n[0] + i].push(k as u32);
+                    }
+                }
+            }
+            Self { triangles, lo, n, bins }
+        }
+
+        /// The caster's surface at (x, y), if a tile has a triangle there.
+        fn height(&self, x: f64, y: f64) -> Option<f64> {
+            let (fx, fy) = ((x - self.lo[0]) / Self::BIN, (y - self.lo[1]) / Self::BIN);
+            if fx < 0.0 || fy < 0.0 || fx as usize >= self.n[0] || fy as usize >= self.n[1] {
+                return None;
+            }
+            for &k in &self.bins[fy as usize * self.n[0] + fx as usize] {
+                let p = &self.triangles[k as usize];
                 let d = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
                 let u = ((x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (y - p[0].y)) / d;
                 let v = ((p[1].x - p[0].x) * (y - p[0].y) - (x - p[0].x) * (p[1].y - p[0].y)) / d;
@@ -194,8 +249,8 @@ mod tests {
                     return Some(p[0].z + u * (p[1].z - p[0].z) + v * (p[2].z - p[0].z));
                 }
             }
+            None
         }
-        None
     }
 
     fn library_track(id: &str) -> (Track, Horizon) {
@@ -215,6 +270,7 @@ mod tests {
     fn the_caster_lies_just_under_the_ground() {
         let (track, horizon) = library_track("cadwell_park");
         let tiles = ground_caster(&track, &horizon);
+        let surface = CasterSurface::new(&tiles);
         let l = track.terrain_render_lattice().unwrap();
         let (mut checked, mut gap) = (0usize, 0.0f64);
         for j in (0..l.rows - 1).step_by(3) {
@@ -226,7 +282,7 @@ mod tests {
                 // The lattice's own vertex, and the middle of its diagonal.
                 let mid = 0.5 * (l.z[j * l.cols + i] + l.z[(j + 1) * l.cols + i + 1]);
                 for (px, py, ground) in [(x, y, l.z[j * l.cols + i]), (x + 0.5 * l.step, y + 0.5 * l.step, mid)] {
-                    let Some(c) = caster_height(&tiles, px, py) else { continue };
+                    let Some(c) = surface.height(px, py) else { continue };
                     assert!(c <= ground - MARGIN + 1e-3, "caster {c:.3} above the ground {ground:.3} at ({px:.0}, {py:.0})");
                     checked += 1;
                     gap += ground - c;
@@ -259,6 +315,7 @@ mod tests {
         let (track, horizon) = library_track(id);
         assert!(horizon.measured.is_some(), "{id}");
         let tiles = ground_caster(&track, &horizon);
+        let surface = CasterSurface::new(&tiles);
         let c = horizon.core;
         let (mut checked, mut gap, mut worst) = (0usize, 0.0f64, 0.0f64);
         for k in 0..20_000u64 {
@@ -267,7 +324,7 @@ mod tests {
             if x > c[0] && x < c[2] && y > c[1] && y < c[3] {
                 continue;
             }
-            let Some(z) = caster_height(&tiles, x, y) else { continue };
+            let Some(z) = surface.height(x, y) else { continue };
             let ground = horizon.height(x, y);
             assert!(z <= ground - MARGIN + 1e-3, "{id}: caster {z:.3} above the far land {ground:.3} at ({x:.0}, {y:.0})");
             checked += 1;

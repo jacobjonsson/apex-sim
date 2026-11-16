@@ -64,14 +64,21 @@ fn stop_at(track: &Arc<Track>, pedal: f64) -> Stop {
 /// The shortest stop over the brake pedal (a driver at the threshold:
 /// there is no ABS, and a locked tire slides on less than its peak grip, so
 /// full pedal is not the shortest): every 0.05 from 0.40 to 1.00, then
-/// every 0.01 around the best.
+/// every 0.01 around the best. The stops of a sweep are independent, so
+/// they run side by side (the first shortest in pedal order wins, as in
+/// a sweep one after another).
 fn stop_on(track: Track) -> Stop {
     let track = Arc::new(track);
-    let best = |pedals: &mut dyn Iterator<Item = f64>| {
-        pedals.map(|p| (p, stop_at(&track, p))).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).unwrap()
+    let best = |pedals: Vec<f64>| {
+        let stops: Vec<Stop> = std::thread::scope(|s| {
+            let track = &track;
+            let runs: Vec<_> = pedals.iter().map(|&p| s.spawn(move || stop_at(track, p))).collect();
+            runs.into_iter().map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        pedals.into_iter().zip(stops).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).unwrap()
     };
-    let (coarse, _) = best(&mut (8..=20).map(|k| 0.05 * f64::from(k)));
-    best(&mut (-4..=4).map(|k| (coarse + 0.01 * f64::from(k)).min(1.0))).1
+    let (coarse, _) = best((8..=20).map(|k| 0.05 * f64::from(k)).collect());
+    best((-4..=4).map(|k| (coarse + 0.01 * f64::from(k)).min(1.0)).collect()).1
 }
 
 /// On a 1.7 m wide track the car's wheels (track 1.52 / 1.50 m) run on the
