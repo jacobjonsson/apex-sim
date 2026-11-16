@@ -101,6 +101,27 @@ struct Inputs {
     steering_deg: Vec<f64>,
     throttle: Vec<f64>,
     brake: Vec<f64>,
+    /// The torques `drive` logged (APE-275), when the log has them.
+    logged: Option<Logged>,
+}
+
+/// The steering torques of a session log at the rim [N m] (APE-275): the
+/// rack's (tires and contacts), the power steering's share and the
+/// driver's (what the force feedback played).
+#[derive(Debug, PartialEq, Default)]
+struct Logged {
+    rack: Vec<f64>,
+    assist: Vec<f64>,
+    driver: Vec<f64>,
+}
+
+impl Logged {
+    /// Mean |rack|, |assist|, |driver| and the peak |rack| [N m].
+    fn summary(&self) -> (f64, f64, f64, f64) {
+        let n = self.rack.len().max(1) as f64;
+        let mean = |v: &[f64]| v.iter().map(|x| x.abs()).sum::<f64>() / n;
+        (mean(&self.rack), mean(&self.assist), mean(&self.driver), self.rack.iter().fold(0.0f64, |m, x| m.max(x.abs())))
+    }
 }
 
 fn load_inputs(path: &Path) -> AnyResult<Inputs> {
@@ -114,8 +135,11 @@ fn load_inputs(path: &Path) -> AnyResult<Inputs> {
         header.iter().position(|h| h.split(" [").next().is_some_and(|n| n.trim() == name)).ok_or(format!("no column {name}"))
     };
     let (t, s, th, b) = (col("time")?, col("steering_wheel")?, col("throttle")?, col("brake")?);
-    let need = t.max(s).max(th).max(b);
-    let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![] };
+    // The rack's and the assist's torque (APE-275): logs from before them
+    // still load, without.
+    let torques = col("rack_torque").ok().zip(col("assist_torque").ok()).zip(col("steering_torque").ok());
+    let need = t.max(s).max(th).max(b).max(torques.map_or(0, |((r, a), d)| r.max(a).max(d)));
+    let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![], logged: torques.map(|_| Logged::default()) };
     for line in lines {
         let v: Vec<f64> = line.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
         if v.len() <= need {
@@ -125,6 +149,11 @@ fn load_inputs(path: &Path) -> AnyResult<Inputs> {
         inp.steering_deg.push(v[s]);
         inp.throttle.push(v[th]);
         inp.brake.push(v[b]);
+        if let (Some(l), Some(((r, a), d))) = (&mut inp.logged, torques) {
+            l.rack.push(v[r]);
+            l.assist.push(v[a]);
+            l.driver.push(v[d]);
+        }
     }
     if inp.time.is_empty() {
         return Err(format!("{}: no rows", path.display()).into());
@@ -277,6 +306,10 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     // The aero the replayed car ran with (APE-212): ride heights, balance,
     // downforce per axle, as in the drive log.
     channels.extend(AeroOutput::telemetry_channels());
+    // The power steering's share and the driver's (APE-275); "rack" is
+    // the rack's whole torque, the driver's without power steering.
+    channels.push(Channel::new("assist", "N m"));
+    channels.push(Channel::new("driver", "N m"));
     let mut rec = Recorder::new(channels);
     let mut row = Vec::with_capacity(rec.channels().len());
     let end = *inputs.time.last().ok_or("no samples")?;
@@ -314,7 +347,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
             let band = &mut bands[b];
             band.n += 1;
             band.felt += felt.abs();
-            band.rack += out.steering_torque.abs();
+            band.rack += out.rack_torque.abs();
             for (acc, v) in band.s.iter_mut().zip([s.aligning, s.lateral, s.long, s.vertical, s.bore, column]) {
                 *acc += v.abs();
             }
@@ -327,7 +360,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
                 speed,
                 c.steering_wheel_angle.to_degrees(),
                 felt,
-                out.steering_torque,
+                out.rack_torque,
                 s.aligning,
                 s.lateral,
                 s.long,
@@ -336,6 +369,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
                 column,
             ]);
             row.extend(out.aero.telemetry_row());
+            row.extend([out.assist_torque, out.steering_torque]);
             rec.record(&row);
         }
         step += 1;
@@ -888,7 +922,15 @@ fn try_main() -> AnyResult<()> {
     }
     let compare_two = variants.len() == 2;
     let inputs = load_inputs(Path::new(&session))?;
-    println!("replaying {session}: {:.0} s of inputs\n", inputs.time.last().copied().unwrap_or(0.0));
+    println!("replaying {session}: {:.0} s of inputs", inputs.time.last().copied().unwrap_or(0.0));
+    // What `drive` played (APE-275): with contacts, which the replay has
+    // not, so its rack can differ.
+    if let Some(l) = &inputs.logged {
+        let (rack, assist, driver, peak) = l.summary();
+        let share = if rack > 0.0 { 100.0 * assist / rack } else { 0.0 };
+        println!("logged at the steering wheel: mean |rack| {rack:.2} N m, |assist| {assist:.2} ({share:.0}% of the rack), |driver| {driver:.2}; peak |rack| {peak:.2}");
+    }
+    println!();
     let mut results = Vec::new();
     for v in &variants {
         let (d, losses) = variant(&def, v, ambient_c)?;
@@ -978,6 +1020,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The rack's and the assist's torque (APE-275) load by name with the
+    /// driver's when the log has them; without them (older logs) the
+    /// inputs load as before.
+    #[test]
+    fn logged_rack_and_assist_torques_load() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-rack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let head = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-],steering_torque [N m]";
+        let body = |extra: &dyn Fn(f64) -> String| -> String { (0..=10).map(|i| f64::from(i)).map(|i| format!("{},50,{i},0,0,{}{}
+", i * 0.01, -i, extra(i))).collect() };
+        fs::write(dir.join("old.csv"), format!("{head}
+{}", body(&|_| String::new()))).unwrap();
+        fs::write(dir.join("new.csv"), format!("{head},rack_torque [N m],assist_torque [N m]
+{}", body(&|i| format!(",{},{}", -3.0 * i, -2.0 * i)))).unwrap();
+        let (old, new) = (load_inputs(&dir.join("old.csv")).unwrap(), load_inputs(&dir.join("new.csv")).unwrap());
+        assert_eq!(old.logged, None);
+        assert_eq!((&old.time, &old.steering_deg), (&new.time, &new.steering_deg));
+        let l = new.logged.unwrap();
+        assert_eq!((l.rack[4], l.assist[4], l.driver[4]), (-12.0, -8.0, -4.0));
+        let (rack, assist, driver, peak) = l.summary();
+        assert!((rack - 15.0).abs() < 1e-9 && (assist - 10.0).abs() < 1e-9 && (driver - 5.0).abs() < 1e-9 && peak == 30.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Every variant replays the wheel held at the rack's end stop (APE-257:
     /// "old" builds the hardpoints with a vertical axis, where the tie rod
     /// cannot follow the rack to the lock, and panicked in the linkage).
@@ -993,6 +1059,7 @@ mod tests {
             steering_deg: (0..n).map(|i| -lock * f64::from(i.min(100)) / 100.0).collect(),
             throttle: vec![0.2; n as usize],
             brake: vec![0.0; n as usize],
+            logged: None,
         };
         for v in ["old", "new", "no-bore", "cold", "no-thermal"] {
             let (vd, losses) = variant(&d, v, 20.0).unwrap();

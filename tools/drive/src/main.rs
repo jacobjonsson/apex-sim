@@ -2941,6 +2941,12 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("brake_vapour_{c}"), "cm3"));
         }
+        // The steering (APE-275), appended: the rack's torque at the rim
+        // (tires and contacts) and the power steering's share of it;
+        // `steering_torque` is the driver's, the rest. 0 assist without
+        // `[steering.assist]`.
+        ch.push(Channel::new("rack_torque", "N m"));
+        ch.push(Channel::new("assist_torque", "N m"));
         ch
     }
 
@@ -3003,6 +3009,7 @@ tools/drive/src/main.rs for all of them.";
         row.extend([t.slosh[0] * 1e3, t.slosh[1] * 1e3, t.pickup_depth * 1e3, t.collector, f64::from(u8::from(t.starved))]);
         row.extend([out.aero.plank_power / 1e3, out.aero.plank_wear * 1e6]);
         row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].vapour * 1e6)));
+        row.extend([out.rack_torque, out.assist_torque]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -3285,7 +3292,7 @@ tools/drive/src/main.rs for all of them.";
             let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&controls);
             out = car.step(&controls, dt);
-            touch_after(&mut contact, &car, &mut out, dt);
+            touch_after(&mut contact, &mut car, &mut out, dt);
             t += dt;
             if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
                 engine_ran = Some(t);
@@ -3443,15 +3450,17 @@ tools/drive/src/main.rs for all of them.";
     }
 
     /// Its state for the others after its step; the contacts' kick on the
-    /// steering added to `out`'s (what the force feedback and the
-    /// telemetry get, APE-30).
+    /// steering (APE-30) put on the rack, so the power steering assists it
+    /// like the tires' torque (APE-275), and what is left reaches the rim
+    /// (what the force feedback and the telemetry get).
     /// Returns the contacts' impulse [N s] and friction power [W] for the
     /// sound (`SoundTap::touch`).
-    fn touch_after(contact: &mut Option<FocusContact>, car: &Car, out: &mut CarOutput, dt: f64) -> (f64, f64) {
+    fn touch_after(contact: &mut Option<FocusContact>, car: &mut Car, out: &mut CarOutput, dt: f64) -> (f64, f64) {
         match contact {
             Some(c) => {
                 c.after_step(car);
-                out.steering_torque += c.steering_kick(car);
+                let kick = c.steering_kick(car);
+                car.add_rack_torque(out, kick);
                 c.impulse_and_scrape(car, dt)
             }
             None => (0.0, 0.0),
@@ -3812,7 +3821,7 @@ tools/drive/src/main.rs for all of them.";
                         };
                         tape.step(&c);
                         out = car.step(&c, dt);
-                        let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+                        let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
                         sound_tap.touch(impulse, scrape);
                         shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                         steps += 1;
@@ -4403,7 +4412,7 @@ tools/drive/src/main.rs for all of them.";
             touch_before(&mut self.contact, &mut self.car);
             self.race = race_step(&mut self.contact, None);
             self.out = self.car.step(&c, self.dt);
-            self.touch = touch_after(&mut self.contact, &self.car, &mut self.out, self.dt);
+            self.touch = touch_after(&mut self.contact, &mut self.car, &mut self.out, self.dt);
             if let Some(track) = &self.venue.track {
                 let t = self.time();
                 let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
@@ -4502,7 +4511,7 @@ tools/drive/src/main.rs for all of them.";
             let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
             tape.step(&c);
             out = car.step(&c, dt);
-            let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+            let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
             tap.touch(impulse, scrape);
             focus_impacts += impulse;
             let mut frame = *tap.update(&car, &out, &c, Some(track), dt);
@@ -6160,7 +6169,7 @@ tools/drive/src/main.rs for all of them.";
                 touch_before(&mut contact, &mut car);
                 race_view = race_step(&mut contact, None);
                 out = car.step(&controls, dt);
-                let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+                let (impulse, scrape) = touch_after(&mut contact, &mut car, &mut out, dt);
                 sound_tap.touch(impulse, scrape);
                 shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
                 // Rack torque (ISO, + = turns wheel left) to device (+ = right).
@@ -6611,8 +6620,9 @@ tools/drive/src/main.rs for all of them.";
             // pedal travel, APE-222; 74 before the barrel's and firing
             // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220,
             // 82 before the plank's power and wear, APE-236, 84 before the
-            // calipers' vapour, APE-238).
-            assert_eq!(channels.len(), 88);
+            // calipers' vapour, APE-238, 88 before the rack's and the
+            // assist's torque, APE-275).
+            assert_eq!(channels.len(), 90);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6622,6 +6632,11 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
             assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
             assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
+            // The steering's split (APE-275), the last two.
+            let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
+            telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
+            assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["rack_torque", "assist_torque"]);
+            assert_eq!(row[row.len() - 2..], [3.0, 2.0]);
         }
 
         /// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:
@@ -6888,7 +6903,7 @@ tools/drive/src/main.rs for all of them.";
                 let c = pilot.controls_in_traffic(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, 1e-3);
                 tape.step(&c);
                 out = car.step(&c, 1e-3);
-                touch_after(&mut contact, &car, &mut out, 1e-3);
+                touch_after(&mut contact, &mut car, &mut out, 1e-3);
                 field.step(&track, 1e-3);
             }
             tape.field_end(field.digest());

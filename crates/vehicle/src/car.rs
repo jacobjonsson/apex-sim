@@ -478,6 +478,10 @@ pub struct Car {
     /// The power steering's assist at the rim after the last step [N m]
     /// (APE-265); None before the first.
     assist: Option<f64>,
+    /// The assist's state before the last step, and the speed [m/s] and
+    /// step [s] it was stepped with (APE-275): [`Car::add_rack_torque`]
+    /// steps it again with the outside torque on the rack.
+    assist_before: (Option<f64>, f64, f64),
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -589,6 +593,7 @@ impl Car {
             steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
             column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
             assist: None,
+            assist_before: (None, 0.0, 0.0),
             def,
         }
     }
@@ -1187,6 +1192,29 @@ impl Car {
         (force, torque, work)
     }
 
+    /// A torque on the rack from outside the tires [N m at the rim, ISO:
+    /// positive turns it left] over the step that gave `out`, such as a
+    /// contact's kick on a front wheel (APE-275). It joins
+    /// `out.rack_torque`; with `[steering.assist]` the assist's last step
+    /// is taken again on the new rack torque, so the rim carries the
+    /// driver's share of it, never more than the rack's and never against
+    /// it, as for the tires' torque. Without the assist it is added to
+    /// `out.steering_torque` whole. Call it once per step, after
+    /// [`Car::step`]; the steering's compliance does not yield to it.
+    pub fn add_rack_torque(&mut self, out: &mut CarOutput, torque: f64) {
+        out.rack_torque += torque;
+        match &self.def.params.steering.assist {
+            Some(a) if torque != 0.0 => {
+                let (mut state, speed, dt) = self.assist_before;
+                out.assist_torque = a.step(&mut state, out.rack_torque, speed, dt);
+                self.assist = state;
+                out.steering_torque = out.rack_torque - out.assist_torque;
+            }
+            Some(_) => {}
+            None => out.steering_torque += torque,
+        }
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
         let p = &self.def.params;
@@ -1496,6 +1524,7 @@ impl Car {
         // feels the rest.
         if let Some(a) = &p.steering.assist {
             let speed = self.body_velocity().x;
+            self.assist_before = (self.assist, speed, dt);
             out.assist_torque = a.step(&mut self.assist, out.rack_torque, speed, dt);
             out.steering_torque -= out.assist_torque;
         }
@@ -3336,6 +3365,57 @@ mod tests {
                 let split = a.split(out.rack_torque, car.body_velocity().x);
                 assert!(split.abs() > 1.0 && (out.assist_torque - split).abs() < 0.01 * split.abs(), "{} vs {split}", out.assist_torque);
             }
+        }
+    }
+
+    /// A torque from outside on the rack, a contact's kick in `drive`
+    /// (APE-275). Without power steering the rim gets it whole on top of
+    /// the tires' torque, bit for bit as before. With it the assist steps
+    /// on the rack's torque with the kick, so the rim never carries more
+    /// than the rack's (the unassisted value, kick included) nor torque
+    /// against it, at any kick, sign or rate; a held kick settles on the
+    /// boost curve's split, and no kick leaves the step's output alone.
+    #[test]
+    fn an_outside_rack_torque_is_assisted_within_the_rack() {
+        let kicks = [0.0, 8.0, 8.0, -8.0, 3.0, -0.5, 0.0, 40.0, -40.0, 1e-3];
+        for dt in [1e-3, 1.0 / 360.0] {
+            for assist in [None, Some(crate::steering::tests::test_assist())] {
+                let mut car = car_with(|p| p.steering.assist = assist.clone());
+                drive(&mut car, 15.0, 0.8, 2.0, dt);
+                let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
+                let mut kicked = 0;
+                for s in 0..2000 {
+                    // Each kick held for a few steps, as a contact lasts.
+                    let kick = kicks[(s / 7) % kicks.len()] * if s % 3 == 0 { 1.0 } else { 0.7 };
+                    let tires = car.step(&c, dt);
+                    let mut out = tires;
+                    car.add_rack_torque(&mut out, kick);
+                    assert_eq!(out.rack_torque, tires.rack_torque + kick);
+                    match &assist {
+                        None => assert_eq!((out.steering_torque, out.assist_torque), (tires.steering_torque + kick, 0.0)),
+                        Some(_) if kick == 0.0 => assert_eq!(out, tires),
+                        Some(_) => {
+                            let (rim, rack) = (out.steering_torque, out.rack_torque);
+                            assert!(rim.abs() <= rack.abs() && rim * rack >= 0.0, "rim {rim} against rack {rack} (kick {kick})");
+                            assert_eq!(rim, rack - out.assist_torque);
+                            kicked += 1;
+                        }
+                    }
+                }
+                assert!(assist.is_none() || kicked > 1000);
+            }
+            // Held: the assist settles on the split of the rack's torque
+            // with the kick, as for the tires' own.
+            let mut car = car_with(|p| p.steering.assist = Some(crate::steering::tests::test_assist()));
+            drive(&mut car, 15.0, 0.8, 2.0, dt);
+            let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
+            let mut out = CarOutput::default();
+            for _ in 0..(0.5 / dt) as usize {
+                out = car.step(&c, dt);
+                car.add_rack_torque(&mut out, 6.0);
+            }
+            let split = car.definition().params.steering.assist.as_ref().unwrap().split(out.rack_torque, car.body_velocity().x);
+            assert!((out.assist_torque - split).abs() < 0.02 * split.abs(), "{} vs {split}", out.assist_torque);
         }
     }
 
