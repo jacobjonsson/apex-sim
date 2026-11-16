@@ -1495,7 +1495,7 @@ impl SpatialLinkage {
         // thread; likewise a non-finite rack solves centred.
         let q = if travel.is_finite() { travel.clamp(self.range.0, self.range.1) } else { 0.0 };
         let rack = if rack.is_finite() { rack } else { 0.0 };
-        let mut st = self.try_solve(q, rack).expect("inside the linkage's range");
+        let mut st = self.try_solve(q, rack).unwrap_or_else(|| self.solve_past_rack(q, rack));
         let beyond = travel - q;
         if beyond != 0.0 {
             let shift = st.contact_rate * beyond;
@@ -1509,6 +1509,34 @@ impl SpatialLinkage {
             st.outer += shift;
             st.centre += shift;
         }
+        st
+    }
+
+    /// The rack past where the tie rod can follow it (a linkage changed
+    /// after the load-time [`SpatialLinkage::check_rack`], APE-257), rather
+    /// than a panic on the physics thread. Towards that edge the rod and
+    /// the steering arm come into line, a dead centre where the steer per
+    /// metre of rack (and of travel) grows without bound, so the rack is
+    /// held as at an end stop where the rod still steers the wheel at most
+    /// twice as fast as on centre (bisection from centre, which assembles
+    /// all through the travel): the steer stays there and no longer
+    /// follows the rack (`steer_per_rack` 0).
+    #[cold]
+    fn solve_past_rack(&self, travel: f64, rack: f64) -> SpatialState {
+        let mut st = self
+            .try_solve(travel, 0.0)
+            .or_else(|| self.try_solve(0.0, 0.0))
+            .expect("the linkage assembles at ride height (checked at load)");
+        let (q, centre) = (st.contact.z, st.steer_per_rack);
+        let (mut ok, mut bad) = (0.0, rack);
+        for _ in 0..40 {
+            let mid = 0.5 * (ok + bad);
+            match self.try_solve(q, mid).filter(|s| s.steer_per_rack * centre > 0.0 && s.steer_per_rack.abs() <= 2.0 * centre.abs()) {
+                Some(s) => (ok, st) = (mid, s),
+                None => bad = mid,
+            }
+        }
+        st.steer_per_rack = 0.0;
         st
     }
 
@@ -1896,6 +1924,32 @@ mod tests {
         // Past where the rod can follow: an error, not a panic later.
         assert!(k.check_rack(0.5).is_err());
         assert!(a.corner(true, true).pose(0.0).steer_per_rack != 0.0 && axle().corner(true, true).check_rack(0.01).is_err());
+    }
+
+    /// The rack past where the tie rod can follow (a linkage changed after
+    /// the load check, APE-257): no panic; the rack holds where the rod
+    /// still steers the wheel at most twice as fast as on centre, the steer
+    /// there and no longer following the rack, and the unsteered upright
+    /// is the plain pose.
+    #[test]
+    fn rack_past_the_rod_holds_instead_of_panicking() {
+        let k = with_tie_rod().corner(true, true);
+        assert!(k.check_rack(0.5).is_err());
+        for q in [-0.04, 0.0, 0.03] {
+            let plain = k.pose(q);
+            for dir in [-1.0, 1.0] {
+                let past = k.pose_with_rack(q, dir * 0.5);
+                let further = k.pose_with_rack(q, dir * 0.6);
+                assert!(past.steer.is_finite() && past.steer_rate.is_finite() && past.steer_per_rack == 0.0, "{past:?}");
+                assert!((past.steer - further.steer).abs() < 1e-9, "{} vs {}", past.steer, further.steer);
+                // Turned the way the rack turns it, further than the last
+                // rack position checked to assemble.
+                let inside = k.pose_with_rack(q, dir * 0.02);
+                assert!((past.steer - plain.steer) * (inside.steer - plain.steer) > 0.0);
+                assert!((past.steer - plain.steer).abs() > (inside.steer - plain.steer).abs(), "q {q}: {} vs {}", past.steer, inside.steer);
+                assert!((past.contact - plain.contact).length() < 1e-9 && (past.camber - plain.camber).abs() < 1e-12);
+            }
+        }
     }
 
     /// The links keep their lengths as the wheel moves: wishbones (ball

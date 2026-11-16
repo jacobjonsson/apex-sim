@@ -56,7 +56,8 @@
 //! (kinematics linearised about ride height). track --suspension compares that linear
 //! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
-//! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
+//! the drive tool's ffb_damping stand-in, steered by `ratio` and
+//! `ackermann` rather than through the rack), new (kingpin geometry and column
 //! model), no-bore, cold (new with the tires and brakes starting at
 //! --ambient C, default 20 degC; the others start warm, as `Car::new`), no-thermal (new
 //! with tire temperature not changing the grip). Default: old and new,
@@ -105,15 +106,27 @@ fn load_inputs(path: &Path) -> AnyResult<Inputs> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().ok_or("empty session file")?.split(',').collect();
-    let col = |name: &str| header.iter().position(|h| h.starts_with(name)).ok_or(format!("no column {name}"));
+    // By name (the unit after it dropped), so channels added anywhere in
+    // the log (aero, brakes, driveline, ...) and older logs without them
+    // both load, and "brake" is not "brake_disc_fl".
+    let col = |name: &str| {
+        header.iter().position(|h| h.split(" [").next().is_some_and(|n| n.trim() == name)).ok_or(format!("no column {name}"))
+    };
     let (t, s, th, b) = (col("time")?, col("steering_wheel")?, col("throttle")?, col("brake")?);
+    let need = t.max(s).max(th).max(b);
     let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![] };
     for line in lines {
-        let v: Vec<f64> = line.split(',').map(|x| x.parse().unwrap_or(0.0)).collect();
+        let v: Vec<f64> = line.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
+        if v.len() <= need {
+            continue; // a row cut short (the log stopped mid-write)
+        }
         inp.time.push(v[t]);
         inp.steering_deg.push(v[s]);
         inp.throttle.push(v[th]);
         inp.brake.push(v[b]);
+    }
+    if inp.time.is_empty() {
+        return Err(format!("{}: no rows", path.display()).into());
     }
     Ok(inp)
 }
@@ -163,6 +176,12 @@ fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDef
         "old" => {
             let s = &mut def.params.steering;
             (s.caster_deg, s.kpi_deg, s.scrub_radius) = (0.0, 0.0, 0.0);
+            // Steered by `ratio` and `ackermann`, as before the rack
+            // (APE-223): a `[front.linkage]` builds its hardpoints from the
+            // axis above, and with the axis vertical the tie rod no longer
+            // follows the rack to the lock (APE-257). The steering's
+            // stiffness acts along the rack, so it goes with it.
+            (s.rack_travel_per_rev, s.stiffness) = (None, None);
             Losses::old()
         }
         "no-bore" => {
@@ -892,6 +911,62 @@ mod tests {
         assert!((col("ride_height_front") - 30.0).abs() < 2.0, "{}", col("ride_height_front"));
         assert!((col("ride_height_rear") - 50.0).abs() < 2.0, "{}", col("ride_height_rear"));
         assert!(col("cla_front") > 0.0 && col("downforce_rear") >= 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A log of today's layout (APE-257): channels added before and after
+    /// the inputs, one whose name starts with an input's ("brake_disc_fl"
+    /// ahead of "brake"), and a last row cut short as a log stopped
+    /// mid-write, loads the same as the oldest layout.
+    #[test]
+    fn session_layouts_load_by_column_name() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-layout-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-]
+".to_string();
+        let new = "brake_disc_fl [degC],time [s],speed [km/h],steering_wheel_rate [deg/s],steering_wheel [deg],throttle [-],brake [-],fuel [kg],plank_wear [mm]
+".to_string();
+        let rows = |f: &dyn Fn(f64) -> String| -> String { (0..=20).map(|i| f(f64::from(i) * 0.01)).collect() };
+        let old_body = rows(&|t| format!("{t},50,{},0.5,{}
+", 100.0 * t, t));
+        let new_body = rows(&|t| format!("400,{t},50,9,{},0.5,{},30,0.1
+", 100.0 * t, t)) + "400,0.21,50,9,21";
+        let mut loaded = Vec::new();
+        for (name, text) in [("old.csv", old + &old_body), ("new.csv", new + &new_body)] {
+            fs::write(dir.join(name), text).unwrap();
+            loaded.push(load_inputs(&dir.join(name)).unwrap());
+        }
+        assert_eq!(loaded[0], loaded[1]);
+        assert_eq!(loaded[0].time.len(), 21);
+        assert_eq!((loaded[0].steering_deg[3], loaded[0].throttle[3], loaded[0].brake[3]), (3.0, 0.5, 0.03));
+        fs::write(dir.join("empty.csv"), "time [s],steering_wheel [deg],throttle [-]
+0,1,0
+").unwrap();
+        assert!(load_inputs(&dir.join("empty.csv")).unwrap_err().to_string().contains("no column brake"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every variant replays the wheel held at the rack's end stop (APE-257:
+    /// "old" builds the hardpoints with a vertical axis, where the tie rod
+    /// cannot follow the rack to the lock, and panicked in the linkage).
+    #[test]
+    fn every_variant_replays_at_full_lock() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let d = def();
+        let lock = d.rack().expect("the FF1600 steers through its rack").lock.to_degrees();
+        let n = 200;
+        let inputs = Inputs {
+            time: (0..n).map(|i| f64::from(i) * 0.01).collect(),
+            steering_deg: (0..n).map(|i| -lock * f64::from(i.min(100)) / 100.0).collect(),
+            throttle: vec![0.2; n as usize],
+            brake: vec![0.0; n as usize],
+        };
+        for v in ["old", "new", "no-bore", "cold", "no-thermal"] {
+            let (vd, losses) = variant(&d, v, 20.0).unwrap();
+            assert_eq!(vd.rack().is_some(), v != "old", "{v}");
+            replay(&inputs, &vd, losses, v, &dir).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
