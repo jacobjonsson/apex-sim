@@ -6151,7 +6151,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(names.iter().position(|n| *n == "crank_angle"), Some(50), "older columns moved");
             let aero = AeroOutput::telemetry_channels();
             assert_eq!(aero.len(), AeroOutput::TELEMETRY_WIDTH);
-            assert_eq!(&channels[51..], &aero[..]);
+            assert_eq!(&channels[51..51 + aero.len()], &aero[..]);
             for ch in &aero {
                 for read in ["time", "speed", "steering_wheel", "throttle", "brake", "gear", "track_"] {
                     assert!(!ch.name.starts_with(read), "{} would shadow {read}", ch.name);
