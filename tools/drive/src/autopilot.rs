@@ -79,6 +79,7 @@
 
 use crate::learn::{Learning, Sight};
 use crate::replay::CarInputs;
+use crate::trace::{self, Slot, What};
 use apex_core::math::Vec3;
 use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, SpeedProfile, Track};
 use apex_vehicle::contact::BodyState;
@@ -542,6 +543,32 @@ pub fn drag_share(traffic: &[Traffic], me: usize, length: f64) -> f64 {
     share
 }
 
+/// The tow car `me` of `traffic` is in, for the trace (`trace.rs`): the
+/// car giving it the most, as [`drag_share`] finds it.
+pub fn trace_tow(traffic: &[Traffic], me: usize, length: f64) {
+    if !trace::on() {
+        return;
+    }
+    let Some(mine) = traffic.get(me) else { return };
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (j, t) in traffic.iter().enumerate() {
+        if j == me {
+            continue;
+        }
+        let gap = (t.s - mine.s + 0.5 * length).rem_euclid(length) - 0.5 * length;
+        let across = (t.offset - mine.offset).abs();
+        if gap > CAR_LENGTH && gap < TOW_REACH && across < TOW_WIDTH {
+            let share = 1.0 - TOW_MAX * (1.0 - (gap - CAR_LENGTH) / (TOW_REACH - CAR_LENGTH)) * (1.0 - across / TOW_WIDTH);
+            if best.is_none_or(|b| share < b.2) {
+                best = Some((j, gap, share));
+            }
+        }
+    }
+    // A tow worth the name: 1 % of the drag or more.
+    let best = best.filter(|b| b.2 < 0.99);
+    trace::level(me, Slot::Tow, best.map(|(j, gap, share)| (j as u64, What::Tow { ahead: j as u32, gap, share })));
+}
+
 /// Bumper to bumper and across, with a little room [m] (the FF1600's
 /// contact shape is 4.2 m long and 1.72 m wide over its wheels).
 const CAR_LENGTH: f64 = 4.3;
@@ -914,7 +941,7 @@ impl Autopilot {
         let ds = track.length() / n as f64;
         let u = loc.s / ds;
         let line = &plan.line;
-        let (limit, decel) = self.traffic(plan, track, loc, speed, traffic, me, dt);
+        let (limit, decel, limiter) = self.traffic(plan, track, loc, speed, traffic, me, dt);
         if self.last_s.is_some_and(|l| loc.s < l - 0.5 * track.length()) {
             self.lap += 1;
             // Learn from the lap just done (APE-233), unless it was the
@@ -923,6 +950,7 @@ impl Autopilot {
         }
         self.last_s = Some(loc.s);
         if let Some(c) = self.recover(plan, track, inputs, last, loc, traffic, me, dt) {
+            trace::level(me, Slot::Follow, None);
             return c;
         }
         let car = inputs.car();
@@ -972,6 +1000,11 @@ impl Autopilot {
         let learned = self.learning.factor_at(ahead * ds);
         let unlimited = v_plan * factor * learned * lift;
         let target = unlimited.min(limit);
+        if trace::on() {
+            // The car ahead caps its speed.
+            let capped = limiter.filter(|_| limit < unlimited);
+            trace::level(me, Slot::Follow, capped.map(|l| (l.car as u64, What::Follow { ahead: l.car as u32, gap: l.gap, keep: l.keep, cap: limit, want: unlimited })));
+        }
         let a_ff = a_plan.min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
@@ -1116,6 +1149,10 @@ impl Autopilot {
             }
             // Stuck facing along the lap: reverse straight out first.
             let dir = if wrong { 1.0 } else { -1.0 };
+            if trace::on() {
+                let why = if wrong { "facing the wrong way" } else { "stuck: still on the throttle" };
+                trace::emit(me, What::Recover { why, heading: psi.to_degrees(), speed: v });
+            }
             self.recovery = Some(Recovery { since: self.clock, waiting: false, dir, moved: 0.0, still: 0.0, straight: !wrong });
             self.stuck = 0.0;
         }
@@ -1127,11 +1164,15 @@ impl Autopilot {
         let (mut throttle, mut brake) = (0.0, 1.0);
         let mut want_gear = 1;
         let given_up = self.clock - r.since >= RECOVER_GIVE_UP;
+        if given_up && self.clock - dt - r.since < RECOVER_GIVE_UP {
+            trace::emit(me, What::RecoverGiveUp { after: self.clock - r.since });
+        }
         if given_up {
             // The marshal's turn: on the brake.
         } else if r.waiting {
             if psi.abs() > RECOVER_REDO {
                 r.waiting = false;
+                trace::emit(me, What::RecoverRedo { heading: psi.to_degrees() });
             } else if gear == 1 && rejoin_clear(track, loc, traffic, me) {
                 // Go: race again from where it stands.
                 self.recovery = None;
@@ -1139,10 +1180,12 @@ impl Autopilot {
                 self.shift = loc.offset - interp(&plan.line.offsets, u);
                 self.integral = 0.0;
                 self.steer = 0.0;
+                trace::emit(me, What::RecoverGo { offset: self.shift, after: self.clock - r.since });
                 return None;
             }
         } else if psi.abs() < RECOVER_DONE && !r.straight {
             r.waiting = true;
+            trace::emit(me, What::RecoverTurned { heading: psi.to_degrees(), after: self.clock - r.since });
         } else {
             // Turn. Room for the nose (forward) or the tail (reverse)?
             let room = |dir: f64| {
@@ -1155,9 +1198,27 @@ impl Autopilot {
                 // Stop, then the other way (a stuck car's straight move
                 // out done, it turns as any other).
                 if v.abs() < 0.3 {
+                    if trace::on() {
+                        let why = if !room(r.dir) { "the edge" } else if r.moved > RECOVER_MOVE { "its distance" } else { "not moving" };
+                        if r.moved > RECOVER_MOVED {
+                            trace::emit(me, What::RecoverMove { dir: -r.dir, why, moved: r.moved, heading: psi.to_degrees() });
+                        } else {
+                            // Ended before it went anywhere: both ways shut?
+                            let other = if room(-r.dir) { "" } else { " both ways" };
+                            let why = if other.is_empty() { why } else { "the edge both ways" };
+                            trace::level(me, Slot::RecoverBlocked, Some((trace::key(why), What::RecoverBlocked { why, heading: psi.to_degrees() })));
+                        }
+                    }
                     r = Recovery { dir: -r.dir, moved: 0.0, still: 0.0, straight: false, ..r };
                 }
-            } else if recover_clear(track, loc, traffic, me) {
+            } else if !recover_clear(track, loc, traffic, me) {
+                // Waits for the cars near or coming.
+                trace::level(me, Slot::RecoverHeld, Some((0, What::RecoverHeld)));
+            } else {
+                trace::level(me, Slot::RecoverHeld, None);
+                if r.moved > RECOVER_MOVED {
+                    trace::level(me, Slot::RecoverBlocked, None);
+                }
                 want_gear = if r.dir > 0.0 { 1 } else { -1 };
                 if gear == want_gear {
                     // Forward: turn towards the lap; reverse: the
@@ -1226,6 +1287,8 @@ const RECOVER_EDGE: f64 = 0.3;
 const RECOVER_LOCK: f64 = 0.95;
 /// The hand at full lock is slower than racing [s].
 const RECOVER_HAND: f64 = 0.2;
+/// For the trace: a move that went this far [m] went somewhere.
+const RECOVER_MOVED: f64 = 0.05;
 /// It gives up (for the marshal) after this long [s].
 pub const RECOVER_GIVE_UP: f64 = 40.0;
 /// Manoeuvring: no car within this far along the lap [m] and across
@@ -1295,7 +1358,7 @@ impl Autopilot {
     /// deceleration it needs for that car [m/s^2]; and it moves its line
     /// across for a car alongside.
     #[allow(clippy::too_many_arguments)]
-    fn traffic(&mut self, plan: &Plan, track: &Track, loc: apex_track::Location, speed: f64, traffic: &[Traffic], me: usize, dt: f64) -> (f64, f64) {
+    fn traffic(&mut self, plan: &Plan, track: &Track, loc: apex_track::Location, speed: f64, traffic: &[Traffic], me: usize, dt: f64) -> (f64, f64, Option<Limiter>) {
         let (mut limit, mut decel) = (f64::INFINITY, 0.0f64);
         let len = track.length();
         let stations = track.stations();
@@ -1310,6 +1373,11 @@ impl Autopilot {
         let mut wanted: Option<f64> = None;
         let mut presser: Option<(usize, f64)> = None;
         let mut closing = false;
+        // For the trace (`trace.rs`): the car that sets the limit, the car
+        // alongside it keeps clear of, the car closing on it.
+        let mut limiter: Option<Limiter> = None;
+        let mut beside: Option<(usize, f64)> = None;
+        let mut closer: Option<usize> = None;
         for (j, t) in traffic.iter().enumerate() {
             if j == me {
                 continue;
@@ -1324,6 +1392,9 @@ impl Autopilot {
                 let room = gap - keep;
                 let braking = FOLLOW_BRAKING * plan.grip.braking;
                 let lim = if room > 0.0 { (theirs * theirs + 2.0 * braking * room).sqrt() } else { (theirs + 0.8 * room).max(0.0) };
+                if lim < limit {
+                    limiter = Some(Limiter { car: j, gap, keep });
+                }
                 limit = limit.min(lim);
                 if speed > lim {
                     decel = decel.max(((speed - lim) / FOLLOW_CLOSE).min(braking));
@@ -1337,7 +1408,10 @@ impl Autopilot {
                     let want = t.offset + away * (CAR_WIDTH + SIDE_ROOM) - line_at(loc.s);
                     wanted = Some(match wanted {
                         Some(w) if w.abs() > want.abs() => w,
-                        _ => want,
+                        _ => {
+                            beside = Some((j, side));
+                            want
+                        }
                     });
                 }
             }
@@ -1349,6 +1423,7 @@ impl Autopilot {
                 }
                 if gap_s > -DEFEND_REACH && t.speed > speed + DEFEND_CLOSING {
                     closing = true;
+                    closer = Some(j);
                 }
             }
         }
@@ -1363,10 +1438,20 @@ impl Autopilot {
             .find(|k| k.abs() > 1.0 / 200.0)
             .map_or(0.0, f64::signum);
         // Pressure from the car behind builds while it stays close.
+        let pressure_was = self.pressure;
         if presser.is_some() {
             self.pressure += dt;
         } else {
             self.pressure = (self.pressure - 2.0 * dt).max(0.0);
+        }
+        if trace::on() {
+            trace::level(me, Slot::Pressed, presser.map(|(j, gap)| (j as u64, What::Pressed { by: j as u32, gap: -gap })));
+            if let Some((j, _)) = presser
+                && pressure_was <= PRESSURE_TIME
+                && self.pressure > PRESSURE_TIME
+            {
+                trace::emit(me, What::PressureFull { by: j as u32, pressure: self.pressure });
+            }
         }
         // Within the track: as far across as the line itself keeps inside.
         let half = stations[loc.index].half_width - plan.inset;
@@ -1382,9 +1467,12 @@ impl Autopilot {
                 self.room = None;
                 self.room_after = self.clock + ROOM_AGAIN;
                 self.pressure = 0.0;
+                let why = if gap > ROOM_CLEAR { "past" } else { "time up" };
+                trace::emit(me, What::RoomEnd { by: r.car as u32, why, gap, held: self.clock - r.since });
             } else if room < CAR_WIDTH + 0.3 && gap < -15.0 {
                 self.room = None;
                 self.room_after = self.clock + ROOM_SQUEEZED;
+                trace::emit(me, What::RoomEnd { by: r.car as u32, why: "squeezed by the edge", gap, held: self.clock - r.since });
             }
         } else if let Some((j, _)) = presser
             // Pressed long enough, or shown the blue flag; never under
@@ -1414,12 +1502,20 @@ impl Autopilot {
             if let Some(shift) = [first, -first].into_iter().find(|&shift| fits(shift)) {
                 self.room = Some(Room { car: j, shift, since: self.clock });
                 self.made_room += 1;
+                if self.defence.is_some() {
+                    trace::emit(me, What::DefendEnd { why: "making room" });
+                }
                 self.defence = None;
+                trace::emit(me, What::Room { by: j as u32, shift, to_brake, pressure: self.pressure });
             }
         }
         // The defence: begin (once a straight, never against a car already
         // alongside or pressing long), hold, end by the braking zone.
         if self.defence.is_some_and(|d| self.travelled > d.until || to_brake < 35.0) {
+            if trace::on() {
+                let why = if self.defence.is_some_and(|d| self.travelled > d.until) { "held its distance" } else { "braking zone" };
+                trace::emit(me, What::DefendEnd { why });
+            }
             self.defence = None;
         }
         if self.defence.is_none()
@@ -1435,13 +1531,46 @@ impl Autopilot {
         {
             self.defence = Some(Defence { shift: next_bend * DEFEND_SHIFT, until: self.travelled + DEFEND_FOR });
             self.defended_at = self.travelled;
+            trace::emit(me, What::Defend { against: closer.map_or(u32::MAX, |j| j as u32), shift: next_bend * DEFEND_SHIFT, to_brake });
+        }
+        if trace::on() {
+            // Pressed long enough (or shown blue), yet no room made: why.
+            let blue = self.flag == Flag::Blue;
+            let wait = presser.filter(|_| self.room.is_none() && (self.pressure > PRESSURE_TIME || blue)).map(|(j, _)| {
+                let (why, value) = if self.flag == Flag::Yellow {
+                    ("yellow flag", 0.0)
+                } else if self.travelled <= ROOM_FROM {
+                    ("the start's pack: travelled (m)", self.travelled)
+                } else if to_brake <= ROOM_STRAIGHT {
+                    ("braking zone ahead (m)", to_brake)
+                } else if !(self.clock > self.room_after || blue) {
+                    ("made room lately: again in (s)", self.room_after - self.clock)
+                } else if wanted.is_some() {
+                    ("a car alongside", 0.0)
+                } else {
+                    ("no side with room all along the next 150 m", 0.0)
+                };
+                (trace::key(why), What::RoomWait { by: j as u32, why, value })
+            });
+            trace::level(me, Slot::RoomWait, wait);
+            let alongside = beside.filter(|_| wanted.is_some());
+            trace::level(me, Slot::Alongside, alongside.map(|(j, across)| (j as u64, What::Alongside { other: j as u32, across, shift: wanted.unwrap_or(0.0) })));
         }
         let want = wanted.or(self.room.map(|r| r.shift)).or(self.defence.map(|d| d.shift));
         let target = want.map_or(0.0, |w| (here + w).clamp(-half, half) - here);
         let step = (target - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
         self.shift += step.clamp(-SHIFT_RATE * dt, SHIFT_RATE * dt);
-        (limit, decel)
+        (limit, decel, limiter)
     }
+}
+
+/// The car ahead that set a robot's speed limit, for the trace: its index
+/// in the traffic, the gap bumper to bumper and the gap it keeps [m].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Limiter {
+    car: usize,
+    gap: f64,
+    keep: f64,
 }
 
 /// It learns from a lap once it has driven this many laps' length (not

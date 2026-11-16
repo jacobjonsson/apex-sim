@@ -54,6 +54,18 @@ We track the project in Linear, team **APE**
     (`--cycles N`: then lock to lock N times, how far the car walks)
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
+  - `cargo run --release -p apex-drive -- scenario NAME|all|list
+    [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE]`: named
+    headless scenarios (two_car_pass, standing_start_12, barrier_hit_25,
+    side_contact, spin_recovery), each checked, scenarios x seeds on every
+    core; a table, `out/scenario/summary.txt` and `summary.jsonl`, and a
+    trace per run in `out/scenario/<name>/<seed>.trace`: one line per
+    robot decision (follow, room, room.wait and why, defend, recover...),
+    contact or barrier episode, marshal, spin, pass. Grep the trace rather
+    than adding debug prints; add events in `trace.rs` where a decision
+    is made (hooks read only: tracing must not change the cars). `--set`
+    tries a scenario's number, `contact.*` or `driver.*` without editing
+    code (`scenario list` lists the keys)
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,

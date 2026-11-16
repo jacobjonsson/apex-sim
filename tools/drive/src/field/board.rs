@@ -132,13 +132,29 @@ impl Touch {
     }
 
     /// The contacts on car `me` from every other car, all in `states`,
-    /// appended to `out`.
+    /// appended to `out`. Traced (`trace.rs`) by the car of the pair with
+    /// the lower index, so each pair once.
     pub fn on(&self, me: usize, states: &[BodyState], out: &mut Vec<Contact>) {
         let s = &*self.shape;
+        let tracing = crate::trace::on();
         for (j, other) in states.iter().enumerate() {
             if j != me {
+                let from = out.len();
                 pair_forces(s, &states[me], s, other, &self.params, out);
+                if tracing && j > me {
+                    crate::trace::pair(me, j, &out[from..]);
+                }
             }
+        }
+    }
+
+    /// Car `me` (at `state`) against the barriers: `contacts`, the ones
+    /// [`Self::walls`] appended, for the trace.
+    pub fn trace_walls(&self, me: usize, state: &BodyState, contacts: &[Contact]) {
+        if let Some(w) = &self.walls
+            && crate::trace::on()
+        {
+            crate::trace::walls(me, contacts, w, state.velocity.length());
         }
     }
 
@@ -193,6 +209,7 @@ impl FocusContact {
             self.touch.on(0, &self.states, &mut self.contacts);
             Traffic::locate_all(&self.track, &self.states, &mut self.hints, &mut self.traffic);
             car.set_drag_share(crate::autopilot::drag_share(&self.traffic, 0, self.track.length()));
+            crate::autopilot::trace_tow(&self.traffic, 0, self.track.length());
         }
         if let Some(race) = &mut self.race {
             // Racing alone: the car itself is the traffic.
@@ -203,7 +220,10 @@ impl FocusContact {
             }
             race.step(&self.traffic);
         }
-        self.touch.walls(&BodyState::of(car), &mut self.ids, &mut self.contacts);
+        let state = BodyState::of(car);
+        let cars = self.contacts.len();
+        self.touch.walls(&state, &mut self.ids, &mut self.contacts);
+        self.touch.trace_walls(0, &state, &self.contacts[cars..]);
         self.touch.apply(car, &self.contacts);
     }
 
