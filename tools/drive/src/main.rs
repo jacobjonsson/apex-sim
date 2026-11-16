@@ -2670,6 +2670,13 @@ tools/drive/src/main.rs for all of them.";
         // with, the coefficients in use, balance, downforce per axle and
         // drag. Appended, so older logs keep their column positions.
         ch.extend(AeroOutput::telemetry_channels());
+        // Driveline (APE-230), appended: how many times a barrel shift's
+        // dogs have ratcheted, the H-pattern lever knocked out of its slot
+        // (1) and the running engine's firing pulses about its mean (0 with
+        // them off).
+        ch.push(Channel::new("dog_ratchets", "-"));
+        ch.push(Channel::new("knocked_out", "-"));
+        ch.push(Channel::new("firing_torque", "N m"));
         ch
     }
 
@@ -2724,6 +2731,7 @@ tools/drive/src/main.rs for all of them.";
         let (impulse, energy) = d.last_dog();
         row.extend([out.drivetrain.input_rpm, impulse, energy, f64::from(d.dog_bounces()), d.crank_angle().to_degrees()]);
         row.extend(out.aero.telemetry_row());
+        row.extend([f64::from(d.dog_ratchets()), f64::from(u8::from(d.knocked_out())), out.drivetrain.firing_torque]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -5287,6 +5295,7 @@ tools/drive/src/main.rs for all of them.";
             stalled: out.drivetrain.stalled,
             cranking: out.drivetrain.cranking,
             grinding: out.drivetrain.grinding,
+            knocked_out: out.drivetrain.knocked_out,
             throttle: controls.throttle,
             brake: controls.brake,
             clutch: controls.clutch,
@@ -5710,6 +5719,8 @@ tools/drive/src/main.rs for all of them.";
                     gear_label(out.drivetrain.gear),
                     if out.drivetrain.grinding {
                         " GRIND"
+                    } else if out.drivetrain.knocked_out {
+                        " OUT"
                     } else if out.drivetrain.cranking {
                         " CRANK"
                     } else if out.drivetrain.stalled {
@@ -6052,8 +6063,9 @@ tools/drive/src/main.rs for all of them.";
             // The channel count of the log and stream (26 before tire
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
             // before the fuel, APE-189, 38 before the brakes, APE-188, 46
-            // before the driveline's, APE-75, 51 before the aero's, APE-212).
-            assert_eq!(channels.len(), 62);
+            // before the driveline's, APE-75, 51 before the aero's, APE-212,
+            // 62 before the barrel's and firing pulses, APE-230).
+            assert_eq!(channels.len(), 65);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6061,6 +6073,7 @@ tools/drive/src/main.rs for all of them.";
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
             assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
+            assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
         }
 
         /// The aero channels (APE-212) reach session.csv: the AV-21 at
@@ -6076,7 +6089,7 @@ tools/drive/src/main.rs for all of them.";
             assert_eq!(names.iter().position(|n| *n == "crank_angle"), Some(50), "older columns moved");
             let aero = AeroOutput::telemetry_channels();
             assert_eq!(aero.len(), AeroOutput::TELEMETRY_WIDTH);
-            assert_eq!(&channels[51..], &aero[..]);
+            assert_eq!(&channels[51..51 + aero.len()], &aero[..]);
             for ch in &aero {
                 for read in ["time", "speed", "steering_wheel", "throttle", "brake", "gear", "track_"] {
                     assert!(!ch.name.starts_with(read), "{} would shadow {read}", ch.name);

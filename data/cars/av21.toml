@@ -235,14 +235,22 @@ ratios = [2.9167, 1.8750, 1.3809, 1.1154, 0.9600, 0.8889]
 reverse_ratio = 3.0 # [est]
 final_drive = 3.0   # overall 8.75 ... 2.67 -> ~88 m/s at the limiter in 6th on 0.3 m
 shift_time = 0.03   # s [est]
-engage_time = 0.05  # s [est]
+engage_time = 0.05  # s [est] least time between sequential shifts
 input_inertia = 0.008      # kg m^2 [est]
 input_drag = [0.3, 0.0015] # [est]
 # Most a dog engagement may lose before the dogs bounce out, with an
 # H-pattern shifter [est]: about twice the hardest of the car's own shifts
 # (~180 J: a full-throttle 1 -> 2 near the limiter, the input shaft
-# 3800 rpm off). Its sequential shifts never bounce (an aided mode).
+# 3800 rpm off). Its sequential shifts have the barrel's own limit (below).
 dog_bounce_energy = 400.0 # J
+
+# Shift barrel (APE-230): the sequential box flat shifts, clutch closed, the
+# ignition cut / blip unloading the dogs. Above this the dogs ratchet over
+# their faces until the speeds come closer [est]: a little over the hardest
+# of the robot's own shifts (~180 J: 1 -> 2 near the limiter), so they
+# all go in, a downshift that would over-rev the engine ratchets.
+[gearbox.barrel]
+ratchet_energy = 300.0 # J
 
 [driveline] # [est]
 inertia = 0.10

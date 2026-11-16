@@ -147,7 +147,14 @@ impl SoundTap {
         f.stalled = d.stalled;
         f.input_rpm = d.input_rpm;
         f.shaft_load = d.shaft_torque / self.shaft_ref;
-        f.dog_impulses += d.dog_impulse.abs();
+        // A bounce-out or a ratchet clacks; a gear going in clunks.
+        if d.dog_bounce || d.dog_ratchet {
+            f.dog_knocks += d.dog_impulse.abs().max(0.1);
+        } else {
+            f.dog_impulses += d.dog_impulse.abs();
+        }
+        f.crank_angle = d.crank_angle;
+        f.compression = d.compression_torque;
         f.grinding = d.grinding;
         f.speed = car.velocity.length();
         f.listener = listener(car);

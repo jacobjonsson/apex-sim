@@ -261,7 +261,7 @@ ratios = [2.31, 1.62, 1.20, 0.92]
 reverse_ratio = 2.8 # overall 10.9
 final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~195 km/h at the limiter on the 22.0 in rear
 shift_time = 0.05   # s in neutral (sequential)
-engage_time = 0.08  # s clutch re-engagement ramp after a sequential shift
+engage_time = 0.08  # s least time between sequential shifts (and the clutch ramp without a barrel)
 # Input side of the dogs [est]: clutch driven plate (~0.004) + input shaft and
 # the constant-mesh gears it turns (~0.002), kg m^2 at the input shaft. Free
 # of the engine with the clutch pressed: it keeps its speed (spinning down on
@@ -275,6 +275,13 @@ input_drag = [0.2, 0.001] # N m: 0.2 + 0.001 * omega (free input shaft, neutral)
 # goes in; a downshift that would throw the engine far past the red line
 # (4 -> 2 or 4 -> 1 at 150 km/h) bounces out.
 dog_bounce_energy = 80.0 # J
+
+# The sim's sequential mode (paddles, the robot) as a shift barrel
+# (APE-230): flat shifts with the clutch closed, cut and blip unloading the
+# dogs. Its own engagement limit [est]: the H-pattern faces' (above),
+# ~2.5x the hardest of the robot's shifts (~31 J, 3 -> 4 at 6500 rpm).
+[gearbox.barrel]
+ratchet_energy = 80.0 # J
 
 # Gearbox output to the wheels, referred to the differential carrier.
 # PLACEHOLDER: two ~25 mm steel half-shafts (~7.7 kN m/rad each, in parallel)

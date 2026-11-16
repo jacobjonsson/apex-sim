@@ -11,10 +11,14 @@
 //!   follows rpm while the timbre stays put. Cylinders differ by a few
 //!   percent (the half-order rumble), the limiter cuts firings, the
 //!   overrun pops now and then, and the starter whines while cranking.
-//!   Intake roar rises with throttle and rpm.
+//!   A dead engine (cranked, dragged) puffs at each compression's top dead
+//!   centre as the physics' crank angle passes it, so the cranking sound
+//!   is as lumpy as the crank's speed, the starter labouring (louder) on
+//!   each compression. Intake roar rises with throttle and rpm.
 //! - **Gearbox**: straight-cut gear whine at the input shaft's mesh
 //!   frequency, louder under driveline torque; a clunk when a gear's dogs
-//!   go in, a rasp while they grind.
+//!   go in, a rasp while they grind, and a bright metallic clack-clack when
+//!   they bounce out or ratchet over each other instead.
 //! - **Tires**: squeal from each tire's contact-patch friction power,
 //!   pitched up with slip; rolling noise with speed; kerb rumble at the
 //!   ridge-passing frequency; a swish on grass; a thump on sharp load
@@ -94,8 +98,17 @@ pub struct AudioFrame {
     pub input_rpm: f64,
     /// Driveline torque over its full-throttle first-gear value [-].
     pub shaft_load: f64,
-    /// Running total of |dog impulse| [N m s].
+    /// Running total of |dog impulse| of the gears that went in [N m s].
     pub dog_impulses: f64,
+    /// Running total of |dog impulse| of the engagements that bounced out
+    /// or ratcheted instead [N m s].
+    pub dog_knocks: f64,
+    /// Crank angle [rad, 0..4 pi], 0 at cylinder 1's compression top dead
+    /// centre: a dead engine's compressions are heard from it.
+    pub crank_angle: f64,
+    /// The cylinders' gas torque on a dead engine [N m]: negative while
+    /// compressing (the starter labours).
+    pub compression: f64,
     /// Dogs grinding (H-pattern, gear refused).
     pub grinding: bool,
     /// Car speed [m/s].
@@ -121,6 +134,11 @@ impl AudioFrame {
         f.shaft_load = l(self.shaft_load, other.shaft_load);
         f.speed = l(self.speed, other.speed);
         f.scrape = l(self.scrape, other.scrape);
+        f.compression = l(self.compression, other.compression);
+        // The crank turns on through the wrap at 4 pi: the short way round.
+        let turn = (other.crank_angle - self.crank_angle).rem_euclid(CYCLE);
+        let turn = if turn > 0.5 * CYCLE { turn - CYCLE } else { turn };
+        f.crank_angle = (self.crank_angle + turn * t).rem_euclid(CYCLE);
         for (o, (a, b)) in f.tires.iter_mut().zip(self.tires.iter().zip(&other.tires)) {
             o.slip_power = l(a.slip_power, b.slip_power);
             o.load = l(a.load, b.load);
@@ -147,6 +165,9 @@ impl Default for Mix {
         Self { master: 0.7, engine: 1.0, gearbox: 1.0, tires: 1.0, road: 1.0, wind: 1.0, others: 1.0 }
     }
 }
+
+/// One four-stroke cycle of the crank [rad].
+const CYCLE: f64 = 4.0 * std::f64::consts::PI;
 
 /// Firing strength by cylinder in firing order: small differences make the
 /// half-order rumble of a real four.
@@ -212,6 +233,9 @@ pub struct Synth {
     intake: Bandpass,
     starter: Phase,
     starter_lp: OnePole,
+    /// The compression top dead centre (half revolutions) the crank was
+    /// last past, for a dead engine's puffs.
+    crank_tdc: f64,
     // Gearbox.
     mesh: Phase,
     clunk: Decay,
@@ -219,6 +243,11 @@ pub struct Synth {
     dogs_seen: f64,
     grind: Bandpass,
     grind_mod: Phase,
+    knocks_seen: f64,
+    clack: Decay,
+    clack_taps: Phase,
+    clack_ring: Bandpass,
+    clack_tone: Phase,
     // Contact.
     impacts_seen: f64,
     crash: Decay,
@@ -257,12 +286,18 @@ impl Synth {
             intake: Bandpass::new(700.0, 1.5, sr),
             starter: Phase::default(),
             starter_lp: OnePole::default(),
+            crank_tdc: 0.0,
             mesh: Phase::default(),
             clunk: Decay::default(),
             clunk_tone: Phase::default(),
             dogs_seen: 0.0,
             grind: Bandpass::new(2200.0, 2.0, sr),
             grind_mod: Phase::default(),
+            knocks_seen: 0.0,
+            clack: Decay::default(),
+            clack_taps: Phase::default(),
+            clack_ring: Bandpass::new(1900.0, 5.0, sr),
+            clack_tone: Phase::default(),
             impacts_seen: 0.0,
             crash: Decay::default(),
             crash_lp: OnePole::default(),
@@ -298,6 +333,8 @@ impl Synth {
         if self.first {
             self.prev = *frame;
             self.dogs_seen = frame.dog_impulses;
+            self.knocks_seen = frame.dog_knocks;
+            self.crank_tdc = (frame.crank_angle / std::f64::consts::PI).floor();
             self.impacts_seen = frame.impacts;
             for (v, t) in self.tires.iter_mut().zip(&frame.tires) {
                 v.bumps_seen = t.bumps;
@@ -330,6 +367,15 @@ impl Synth {
             let level = (dogs / 2.0).sqrt().clamp(0.15, 1.0) as f32;
             self.clunk.trigger(level, 0.035, sr);
             self.clunk_tone.0 = 0.0;
+        }
+        let knocks = f.dog_knocks - self.knocks_seen;
+        self.knocks_seen = f.dog_knocks;
+        if knocks > 0.0 {
+            // The dogs skating off each other: a few sharp taps, brighter
+            // than a gear going in.
+            let level = (knocks / 1.0).sqrt().clamp(0.3, 1.0) as f32;
+            self.clack.trigger(level, 0.05, sr);
+            self.clack_taps.0 = 0.0;
         }
         let hit = f.impacts - self.impacts_seen;
         self.impacts_seen = f.impacts;
@@ -374,7 +420,13 @@ impl Synth {
         let running = !f.stalled;
         // Four-stroke four: two firings per revolution.
         let firing_rate = rpm / 60.0 * 2.0;
-        if rpm > 30.0 && self.firing.advance(firing_rate, sr) {
+        // Running, the firings follow the rpm; dead, each compression's top
+        // dead centre as the crank passes it (every half turn on a four).
+        let tdc = (f.crank_angle / std::f64::consts::PI).floor();
+        let past_tdc = tdc != self.crank_tdc;
+        self.crank_tdc = tdc;
+        let fires = if running { rpm > 30.0 && self.firing.advance(firing_rate, sr) } else { past_tdc && rpm > 5.0 };
+        if fires {
             self.cylinder = (self.cylinder + 1) % 4;
             let trim = CYLINDER_TRIM[self.cylinder];
             let period = 1.0 / firing_rate.max(1.0);
@@ -419,7 +471,9 @@ impl Synth {
         if f.cranking {
             self.starter.advance(rpm.max(150.0) / 60.0 * STARTER_RATIO, sr);
             self.starter_lp.set_cutoff(900.0, sr);
-            starter = self.starter_lp.process(self.starter.saw()) * 0.25;
+            // Labouring (louder) against each compression.
+            let labour = (-f.compression as f32 / 80.0).clamp(0.0, 1.0);
+            starter = self.starter_lp.process(self.starter.saw()) * 0.25 * (0.7 + 0.6 * labour);
         }
         let level = 0.35 + 0.65 * (rpm / 6500.0).min(1.15);
         (y * 2.2 + roar) * level + starter
@@ -439,12 +493,23 @@ impl Synth {
             self.clunk_tone.advance(75.0, sr);
             clunk = c * (0.6 * self.clunk_tone.sin() + 0.4 * self.noise.sample() * (c * c));
         }
+        let k = self.clack.next();
+        let mut clack = 0.0;
+        if k > 0.0 {
+            // Taps ~25 ms apart, each a sharp ring of the casing.
+            self.clack_taps.advance(40.0, sr);
+            self.clack_tone.advance(420.0, sr);
+            let tap = (1.0 - self.clack_taps.0).powi(12);
+            clack = k * tap * (self.clack_ring.process(self.noise.sample()) * 3.0 + 0.4 * self.clack_tone.sin());
+        } else {
+            self.clack_ring.process(0.0);
+        }
         let mut grind = 0.0;
         if f.grinding {
             self.grind_mod.advance(32.0, sr);
             grind = self.grind.process(self.noise.sample()) * (0.5 + 0.5 * self.grind_mod.saw()) * 0.6;
         }
-        whine + clunk * 0.7 + grind
+        whine + clunk * 0.7 + grind + clack * 0.8
     }
 
     fn tire(&mut self, i: usize, f: &AudioFrame, speed: f32) -> (f32, f32) {
@@ -659,6 +724,40 @@ mod tests {
         assert!(block(1) < 1e-4);
         assert!(block(2) > 0.02, "{}", block(2));
         assert!(block(9) < 0.2 * block(2));
+    }
+
+    /// A dead engine puffs as the crank passes each compression's top dead
+    /// centre (every pi on a four), not on the rpm: no puff while the
+    /// crank angle stands still, one in the block that crosses a TDC.
+    #[test]
+    fn dead_engine_puffs_at_each_compression() {
+        let dead = AudioFrame { stalled: true, rpm: 300.0, crank_angle: 0.5, ..Default::default() };
+        assert!(rms(&hold(dead, 0.3)) < 1e-4, "puffs with the crank still");
+        // The crank moves on by pi / 4 a block: a TDC in every fourth.
+        let frames: Vec<AudioFrame> =
+            (0..24).map(|k| AudioFrame { crank_angle: (0.5 + 0.25 * std::f64::consts::PI * k as f64) % CYCLE, ..dead }).collect();
+        let x = render(&frames, 480);
+        let block = |k: usize| rms(&x[k * 960..(k + 1) * 960]);
+        // Block k moves the crank from frame k - 1's angle to frame k's:
+        // 0.5 + k pi / 4 passes pi in block 4, 2 pi in block 8, ...
+        for k in [4, 8, 12, 16, 20] {
+            assert!(block(k) > 3.0 * block(k - 1).max(1e-5), "block {k}: {} vs {}", block(k), block(k - 1));
+        }
+        // (Block 16 passes the wrap at 4 pi.)
+    }
+
+    /// A bounce-out or ratchet clacks, brighter than a gear going in with
+    /// the same impulse, once.
+    #[test]
+    fn bounce_out_clacks() {
+        let a = AudioFrame { stalled: true, ..Default::default() };
+        let band = |x: &[f32]| (1600..2300).step_by(100).map(|f| tone(x, f as f32)).sum::<f32>() / rms(x);
+        let knock = render(&[a, a, AudioFrame { dog_knocks: 1.0, ..a }, AudioFrame { dog_knocks: 1.0, ..a }], 480);
+        let clunk = render(&[a, a, AudioFrame { dog_impulses: 1.0, ..a }, AudioFrame { dog_impulses: 1.0, ..a }], 480);
+        assert!(rms(&knock[2 * 960..]) > 0.02, "{}", rms(&knock[2 * 960..]));
+        assert!(band(&knock[2 * 960..]) > 2.0 * band(&clunk[2 * 960..]), "{} vs {}", band(&knock[2 * 960..]), band(&clunk[2 * 960..]));
+        let later = render(&[a, a, AudioFrame { dog_knocks: 1.0, ..a }].iter().copied().chain(std::iter::repeat_n(AudioFrame { dog_knocks: 1.0, ..a }, 30)).collect::<Vec<_>>(), 480);
+        assert!(rms(&later[30 * 960..]) < 1e-3, "clacks on: {}", rms(&later[30 * 960..]));
     }
 
     /// A hit crunches, as loud as the impulse, once; a slide along a
