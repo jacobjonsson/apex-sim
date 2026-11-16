@@ -78,7 +78,7 @@ impl Runs {
     }
 
     /// Every metric: its median over the runs and the runs' values.
-    fn metrics(&self) -> BTreeMap<String, Vec<f64>> {
+    pub(crate) fn metrics(&self) -> BTreeMap<String, Vec<f64>> {
         let mut m: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for d in &self.previews {
             for (k, v) in run_metrics(&d["preview"], false) {
@@ -114,7 +114,7 @@ fn cpu_name() -> String {
 /// `set_torque -> write` p99 to 15 %, but its fps (vsync-capped, 171 to
 /// 240 cold), input -> force p99 (3.3 to 7.0 ms) and physics loop (p99
 /// 200 to 700 us) do not, so only the field previews' medians gate those.
-fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
+pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     let mut add = |k: &str, v: &Value| {
         if let Some(x) = v.as_f64() {
@@ -143,7 +143,7 @@ fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
 
 /// Which way a metric gets worse.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Worse {
+pub(crate) enum Worse {
     Up,
     Down,
 }
@@ -151,16 +151,16 @@ enum Worse {
 /// A metric's tolerance: worse by more than `share` of the baseline, and
 /// by more than `floor` (its unit), fails.
 #[derive(Debug, Clone, Copy)]
-struct Spec {
-    worse: Worse,
-    share: f64,
-    floor: f64,
+pub(crate) struct Spec {
+    pub(crate) worse: Worse,
+    pub(crate) share: f64,
+    pub(crate) floor: f64,
     unit: &'static str,
 }
 
 /// The tolerance for metric `name`: about twice the spread measured
 /// between runs on an unchanged tree (the module's header).
-fn spec(name: &str) -> Spec {
+pub(crate) fn spec(name: &str) -> Spec {
     let s = |worse, share, floor, unit| Spec { worse, share, floor, unit };
     let bench = name.starts_with("bench.");
     let last = name.rsplit('.').next().unwrap_or(name);
@@ -180,7 +180,7 @@ fn spec(name: &str) -> Spec {
     }
 }
 
-fn median(v: &[f64]) -> f64 {
+pub(crate) fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
     match v.len() {
@@ -339,7 +339,7 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool) -> Gate {
 }
 
 /// Today's date (UTC), YYYY-MM-DD.
-fn today() -> String {
+pub(crate) fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // Days to civil date (Howard Hinnant's algorithm).
     let z = (secs / 86_400) as i64 + 719_468;

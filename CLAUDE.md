@@ -155,3 +155,24 @@ for a single run.
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only
   STEP[,STEP]`, `--track ID`.
+
+### Before -> after numbers
+
+```bash
+cargo xtask ab main lap preview
+```
+
+Runs the same commands on a base commit (`main`, `HEAD` for your
+uncommitted changes alone, any ref) and on the working tree, and writes
+the before -> after tables to `out/ab/<id>/ab.md`, Markdown to paste into
+the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
+`preview[:S]` (each shot pair as one PNG, base | now | heat map, most
+changed first), `bench[:S]`, `perf` (verify's field previews),
+`scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`; arguments after
+`--` go to every run (`-- --track brands_hatch_indy`). Lap, scenario and
+rig numbers are deterministic, so any change is flagged; timing is flagged
+beyond the perf gate's tolerances, so give timed runs `--repeats 3`
+(alternating base and now). The base is built once per commit into a
+shared cache (`%LOCALAPPDATA%\apex-sim\ab`, outside every checkout; it
+never touches your branches or index) and reused; `--clean` empties it.
+`cargo xtask ab --help` for the rest.
