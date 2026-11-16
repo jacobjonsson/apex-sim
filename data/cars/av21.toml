@@ -325,12 +325,12 @@ angles_deg = [0.0, 1.0, 2.0, 4.0]
 front = [1.0, 0.995, 0.98, 0.94]
 rear = [1.0, 0.995, 0.98, 0.94]
 
-# The drive tool's reference robot in this car [tuned, not physics]. Its
-# robot laps every library track cleanly up to 1.5 g; at 1.6 g it
-# understeers off Apex Park's sweeper and Snetterton (the front axle
-# saturates). Cadwell Park's Mountain crest, where the car keeps about a
-# third of its weight, spun it from 1.30 g until the robot lifted for
-# wheelspin at speed (APE-176); it is clean there to 1.6 g now. 1.40 keeps
-# a step below 1.5 on every track.
+# The drive tool's reference robot in this car [tuned, not physics].
+# Cadwell Park's Mountain crest, where the car keeps about a third of its
+# weight, spun it from 1.30 g until the robot lifted for wheelspin at
+# speed (APE-176). It understeered off Apex Park's sweeper and Snetterton
+# at 1.6 g until it planned each axle's grip with the aero balance and
+# lifted when the front slid (APE-215); it laps every library track
+# cleanly to 1.7 g now (the per-track test checks 1.6). 1.40 is kept.
 [robot]
 pace_g = 1.40
