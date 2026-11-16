@@ -144,12 +144,19 @@
 //! Road loads and brakes act on the wheels: the solve uses the road load
 //! torques from this step's contact, and the wheels' Coulomb friction (brake
 //! and rolling resistance, [`Drivetrain::set_wheel_friction`]) as the
-//! clamp the wheels integrate with: an axle the friction can stop by the
+//! clamp the wheels integrate with: a wheel its friction can stop by the
 //! end of the step is held at rest in the solve, otherwise it slips with
 //! the friction against its speed (APE-261; before, the solve let a braked
 //! axle spin up under the road's torque, and at 360 Hz a wound shaft held
-//! by the brakes put none of its torque on the gear node). The twists are updated afterwards from the wheels'
-//! actual new speeds ([`Drivetrain::integrate_twist`]).
+//! by the brakes put none of its torque on the gear node). Each wheel has
+//! its own clamp (APE-276): one held while the other turns couples the
+//! differential's common and differential modes, so a limited-slip or
+//! held differential's transfer, and unequal shafts', come from the speeds
+//! the wheels really end the step at (the clamp was per axle, the
+//! differential mode taking the wheels as free: on a split-mu stop with an
+//! LSD the solve's wheel speeds were up to 2.9 rad/s off the wheels' own
+//! at 360 Hz). The twists are updated afterwards from the wheels' actual
+//! new speeds ([`Drivetrain::integrate_twist`]).
 //!
 //! The lowest driveline mode is the "shunt": the engine (reflected through
 //! the gearbox, `(Ie + Ii) G^2`) bouncing on the driveline spring against
@@ -1615,6 +1622,12 @@ pub struct DrivetrainOutput {
     /// Drive torque to each wheel [FL, FR, RL, RR] [N m]: each half-shaft's
     /// torque, 0 for the wheels that are not driven.
     pub wheel_torques: [f64; 4],
+    /// Each driven wheel's spin at the end of the step as the driveline's
+    /// solve predicted it [rad/s], 0 for the wheels that are not driven:
+    /// with `wheel_torques`, its road load and its friction (see
+    /// [`Drivetrain::set_wheel_friction`]), what the wheels' own integration
+    /// gives (APE-276).
+    pub predicted_wheel_omegas: [f64; 4],
     /// Torque each axle's limited-slip differential moves from right to
     /// left [N m], front and rear.
     pub lsd_torque: [f64; 2],
@@ -1837,6 +1850,18 @@ enum DiffClutch {
 ///   T = K theta_bar + C r_bar + dK (theta_d + dt r_d) + dC r_d
 ///   D = dK theta_bar + dC r_bar + K (theta_d + dt r_d) + C r_d
 /// ```
+///
+/// Each wheel ends the step at `w' = a + b T_wheel` ([`WheelEnd`], its
+/// friction's clamp in it), its shaft's torque `T_wheel = (T +- D) / 2`;
+/// so their mean and half difference are
+///
+/// ```text
+///   wm' = a_bar + c_d T + c_t D,   hs' = a_half + c_t T + c_d D
+/// ```
+///
+/// with `c_d = (b_l + b_r) / 4`, `c_t = (b_l - b_r) / 4`: two wheels that
+/// end the step alike (both free, both held) leave the modes apart; one
+/// held while the other turns couples them (APE-276).
 #[derive(Debug, Clone, Copy)]
 struct DiffStep {
     /// `K theta + KK r0`, `dK theta_d`: the static parts of `T`.
@@ -1857,31 +1882,47 @@ struct DiffStep {
     coupled: bool,
     spider_inertia: f64,
     spider_omega: f64,
-    /// Wheels: inertia (each), half their speed and load difference.
-    wheel_inertia: f64,
-    half_speed: f64,
-    half_load: f64,
+    /// The wheels' end of the step: `a_bar`, `a_half`, `c_d`, `c_t`.
+    mean_free: f64,
+    half_free: f64,
+    c_d: f64,
+    c_t: f64,
     dt: f64,
 }
 
+/// A driven wheel's spin at the end of the step, `a + b T` for the torque
+/// `T` its shaft puts on it, under its road load and Coulomb friction
+/// (brake and rolling resistance) as the wheel integrates them
+/// ([`crate::Wheel::integrate_spin`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WheelEnd {
+    a: f64,
+    b: f64,
+}
+
+impl WheelEnd {
+    /// A wheel spinning at `omega` [rad/s] under road load `load` [N m],
+    /// of `inertia` [kg m^2], its `friction` [N m] in the state `hold`.
+    fn new(omega: f64, load: f64, inertia: f64, friction: f64, hold: WheelHold, dt: f64) -> Self {
+        match hold {
+            WheelHold::Free => Self { a: omega - dt * load / inertia, b: dt / inertia },
+            WheelHold::Held => Self { a: 0.0, b: 0.0 },
+            WheelHold::Slipping(sign) => Self { a: omega - dt * (load + sign * friction) / inertia, b: dt / inertia },
+        }
+    }
+}
+
 impl DiffStep {
-    /// `rate0`: the common-mode twist rate at the start of the step.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        ax: &AxleDrive,
-        state: &AxleState,
-        rate0: f64,
-        wheel_omegas: [f64; 2],
-        loads: [f64; 2],
-        wheel_inertia: f64,
-        dt: f64,
-    ) -> Self {
+    /// `rate0`: the common-mode twist rate at the start of the step;
+    /// `wheels`: the left and right wheels' ends of the step.
+    fn new(ax: &AxleDrive, state: &AxleState, rate0: f64, wheels: [WheelEnd; 2], dt: f64) -> Self {
         let [kl, kr] = ax.stiffness;
         let [cl, cr] = ax.damping;
         let (k, dk) = (kl + kr, kl - kr);
         let (c, dc) = (cl + cr, cl - cr);
         let kk = 0.5 * (0.5 * k * dt + c);
         let qd = 0.5 * (0.5 * dk * dt + dc);
+        let [l, r] = wheels;
         Self {
             k_theta: k * state.twist + kk * rate0,
             dk_theta_d: dk * state.twist_diff,
@@ -1894,31 +1935,33 @@ impl DiffStep {
             coupled: dk != 0.0 || dc != 0.0,
             spider_inertia: ax.spider_inertia,
             spider_omega: state.spider_omega,
-            wheel_inertia,
-            half_speed: 0.5 * (wheel_omegas[0] - wheel_omegas[1]),
-            half_load: 0.5 * (loads[0] - loads[1]),
+            mean_free: 0.5 * (l.a + r.a),
+            half_free: 0.5 * (l.a - r.a),
+            c_d: 0.25 * (l.b + r.b),
+            c_t: 0.25 * (l.b - r.b),
             dt,
         }
     }
 
-    /// The step's `D = d0 + d1 rate`, `rate` the common-mode twist rate at
-    /// the end of the step.
-    fn diff_torque(&self, clutch: DiffClutch) -> (f64, f64) {
+    /// The step's `D = d0 + d1 rate + d2 T`, `rate` the common-mode twist
+    /// rate at the end of the step and `T` the common-mode shaft torque.
+    fn diff_torque(&self, clutch: DiffClutch) -> (f64, f64, f64) {
         let dt = self.dt;
-        let (jd, iw) = (self.spider_inertia, self.wheel_inertia);
+        let jd = self.spider_inertia;
         // The wheels' part: their speed difference at the end of the step
-        // with D on them, and the side gears turning with the carrier.
-        let r = dt * self.half_load / iw - self.half_speed;
-        let den = 1.0 + self.kd * dt / (2.0 * iw);
+        // with D (and, ending it unlike, T) on them, and the side gears
+        // turning with the carrier: r_d = -hs'.
+        let r = -self.half_free;
+        let den = 1.0 + self.kd * self.c_d;
         match clutch {
-            DiffClutch::Free(f) if jd == 0.0 => (f, 0.0),
+            DiffClutch::Free(f) if jd == 0.0 => (f, 0.0, 0.0),
             DiffClutch::Free(f) => {
-                // Spider gears: Jd (wd' - wd) = dt (F - D).
+                // Spider gears: Jd (wd' - wd) = dt (F - D), r_d = wd' - hs'.
                 let r = r + self.spider_omega + dt * f / jd;
                 let den = den + self.kd * dt / jd;
-                ((self.p + self.kd * r) / den, self.qd / den)
+                ((self.p + self.kd * r) / den, self.qd / den, -self.kd * self.c_t / den)
             }
-            DiffClutch::Held => ((self.p + self.kd * r) / den, self.qd / den),
+            DiffClutch::Held => ((self.p + self.kd * r) / den, self.qd / den, -self.kd * self.c_t / den),
         }
     }
 
@@ -1929,24 +1972,56 @@ impl DiffStep {
         }
         // T = K theta + KK r0 + dK theta_d + KK rate + Qt theta_d', with
         // theta_d' = (D - P - Qd rate) / Kd.
-        let (d0, d1) = self.diff_torque(clutch);
-        (self.k_theta + self.dk_theta_d + self.qt * (d0 - self.p) / self.kd, self.kk + self.qt * (d1 - self.qd) / self.kd)
+        let (d0, d1, d2) = self.diff_torque(clutch);
+        let own = 1.0 - self.qt * d2 / self.kd;
+        (
+            (self.k_theta + self.dk_theta_d + self.qt * (d0 - self.p) / self.kd) / own,
+            (self.kk + self.qt * (d1 - self.qd) / self.kd) / own,
+        )
+    }
+
+    /// The axle's input (carrier) speed at the end of the step for its
+    /// common-mode shaft torque `T`: `u = alpha + beta T`, its wheels'
+    /// inertia (and friction) and its spring implicit. `u = rate + wm'`,
+    /// `rate = (T - s0) / kke` and `wm' = a_bar + c_d T + c_t D`.
+    fn response(&self, clutch: DiffClutch) -> (f64, f64) {
+        let (s0, kke) = self.shaft_torque(clutch);
+        let (d0, d1, d2) = self.diff_torque(clutch);
+        let g = 1.0 + self.c_t * d1;
+        (self.mean_free + self.c_t * d0 - g * s0 / kke, g / kke + self.c_d + self.c_t * d2)
     }
 
     /// The differential mode at the end of the step for common-mode twist
-    /// rate `rate`: `D`, the clutches' torque `F` on it, and the spider
-    /// speed.
-    fn solve(&self, clutch: DiffClutch, rate: f64) -> (f64, f64, f64) {
-        let (d0, d1) = self.diff_torque(clutch);
-        let d = d0 + d1 * rate;
+    /// rate `rate` and shaft torque `shaft`: `D`, the clutches' torque `F`
+    /// on it, and the spider speed.
+    fn solve(&self, clutch: DiffClutch, rate: f64, shaft: f64) -> (f64, f64, f64) {
+        let (d0, d1, d2) = self.diff_torque(clutch);
+        let d = d0 + d1 * rate + d2 * shaft;
         // theta_d' and the wheels' speed difference at the end of the step.
         let twist_rate = (d - self.p - self.qd * rate) / self.kd;
-        let half_speed = self.half_speed + self.dt * (0.5 * d - self.half_load) / self.wheel_inertia;
         match clutch {
             // Held: the side gears stop about the carrier; what that takes.
             DiffClutch::Held => (d, d - self.spider_inertia * self.spider_omega / self.dt, 0.0),
-            DiffClutch::Free(f) => (d, f, twist_rate + half_speed),
+            DiffClutch::Free(f) => (d, f, twist_rate + self.half_speed(shaft, d)),
         }
+    }
+
+    /// The wheels' end-of-step half speed difference for shaft torques `T`
+    /// and `D` [rad/s].
+    fn half_speed(&self, shaft: f64, diff: f64) -> f64 {
+        self.half_free + self.c_t * shaft + self.c_d * diff
+    }
+
+    /// The wheels' end-of-step mean speed for shaft torques `T` and `D`
+    /// [rad/s].
+    fn mean_speed(&self, shaft: f64, diff: f64) -> f64 {
+        self.mean_free + self.c_d * shaft + self.c_t * diff
+    }
+
+    /// The common and differential modes move each other: unequal shafts,
+    /// or the wheels ending the step unlike (one held by its brake).
+    fn modes_coupled(&self) -> bool {
+        self.coupled || self.c_t != 0.0
     }
 }
 
@@ -2262,8 +2337,7 @@ impl Drivetrain {
     /// Advance one step. `wheel_omegas`, `load_torques` and
     /// `wheel_inertias` are each wheel's [FL, FR, RL, RR] spin rate, road
     /// load torque (from [`crate::Wheel::load_torque`]) and spin inertia;
-    /// only the driven wheels' are read (the two on an axle taken as equal
-    /// in inertia, the left one's). Returns the drive torque to apply to each
+    /// only the driven wheels' are read. Returns the drive torque to apply to each
     /// wheel this step. Call [`Self::integrate_twist`] once the wheels have
     /// integrated.
     pub fn step(
@@ -2500,41 +2574,32 @@ impl Drivetrain {
             }
         };
 
-        // Per axle: mean wheel speed, summed road load and the two wheels'
-        // inertia; and each driven one's differential mode over the step.
-        let wheels_in = |x: usize| {
-            let (l, r) = (2 * x, 2 * x + 1);
-            let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
-            (wm, load_torques[l] + load_torques[r], 2.0 * wheel_inertias[l])
+        // Each driven axle's differential mode over the step, its wheels'
+        // ends as the solve sees them under their friction (`holds`, each
+        // wheel's): held at rest (no speed to change, as if of infinite
+        // inertia), or slipping with the friction added to the road's load.
+        let diffs_for = |holds: [WheelHold; 4]| -> [DiffStep; 2] {
+            std::array::from_fn(|x| {
+                let (l, r) = (2 * x, 2 * x + 1);
+                let wheels = [l, r].map(|j| {
+                    WheelEnd::new(wheel_omegas[j], load_torques[j], wheel_inertias[j], self.wheel_friction[j], holds[j], dt)
+                });
+                // The twist rate now: from the gear node to the wheels;
+                // through a centre differential (massless, no speed of its
+                // own between steps) the rate the last step ended on.
+                let rate0 =
+                    if d.layout == DriveLayout::All { self.axles[x].rate } else { wg - 0.5 * (wheel_omegas[l] + wheel_omegas[r]) };
+                DiffStep::new(&p.axle(x), &self.axles[x], rate0, wheels, dt)
+            })
         };
-        // The same as the solve sees them under the wheels' friction: held
-        // at rest (no speed to change, as if of infinite inertia), or
-        // slipping with the friction added to the road's load.
-        let wheel_friction = |x: usize| self.wheel_friction[2 * x] + self.wheel_friction[2 * x + 1];
-        let axle_in = |x: usize, hold: WheelHold| {
-            let (wm, lsum, iw2) = wheels_in(x);
-            match hold {
-                WheelHold::Free => (wm, lsum, iw2),
-                WheelHold::Held => (0.0, 0.0, f64::INFINITY),
-                WheelHold::Slipping(sign) => (wm, lsum + sign * wheel_friction(x), iw2),
-            }
-        };
-        let diffs: [DiffStep; 2] = std::array::from_fn(|x| {
-            let (l, r) = (2 * x, 2 * x + 1);
-            let pair = |v: [f64; 4]| [v[l], v[r]];
-            // The twist rate now: from the gear node to the wheels; through
-            // a centre differential (massless, no speed of its own between
-            // steps) the rate the last step ended on.
-            let rate0 =
-                if d.layout == DriveLayout::All { self.axles[x].rate } else { wg - 0.5 * (wheel_omegas[l] + wheel_omegas[r]) };
-            DiffStep::new(&p.axle(x), &self.axles[x], rate0, pair(wheel_omegas), pair(load_torques), wheel_inertias[l], dt)
-        });
         let lsds = [0, 1].map(|x| p.axle(x).lsd.filter(|_| d.layout.drives(x)));
 
         // The whole driveline for a state of each axle's differential
-        // clutches: each axle's end-of-step shaft torque is
-        // T = s0 + kke (u - wm), `u` what drives it.
-        let solve = |clutches: [DiffClutch; 2], holds: [WheelHold; 2]| {
+        // clutches and each wheel's friction: each axle's carrier speed at
+        // the end of the step is u = alpha + beta T, T its shaft torque
+        // ([`DiffStep::response`]).
+        type Solution = (f64, f64, f64, f64, [f64; 2], [f64; 2], (f64, bool));
+        let solve = |clutches: [DiffClutch; 2], diffs: &[DiffStep; 2]| -> Solution {
             let mut axle_torques = [0.0; 2];
             let mut axle_omegas = [0.0; 2];
             let mut centre = (0.0, false);
@@ -2546,13 +2611,8 @@ impl Drivetrain {
                     // referred to the centre through its ratio rho: u = rho
                     // u_front, T_front = rho T, so alpha and beta scale by
                     // rho and rho^2.
-                    let lin = |x: usize| {
-                        let (wm, lsum, iw2) = axle_in(x, holds[x]);
-                        let (s0, kke) = diffs[x].shaft_torque(clutches[x]);
-                        (wm - lsum * dt / iw2 - s0 / kke, dt / iw2 + 1.0 / kke)
-                    };
                     let rho = cd.front_ratio;
-                    let ((alpha_f, beta_f), (alpha_r, beta_r)) = (lin(0), lin(1));
+                    let ((alpha_f, beta_f), (alpha_r, beta_r)) = (diffs[0].response(clutches[0]), diffs[1].response(clutches[1]));
                     let (alpha_f, beta_f) = (rho * alpha_f, rho * rho * beta_f);
                     // Front torque s Tin + X, rear (1 - s) Tin - X, and the
                     // carrier s uf + (1 - s) ur on the gear node:
@@ -2610,12 +2670,13 @@ impl Drivetrain {
                     (clutch, tg, input_drag, tin)
                 }
                 _ => {
+                    // The gear node drives the carrier: u = wg + dt (Tg - T
+                    // - drag) / Ig = alpha + beta T.
                     let x = usize::from(d.layout != DriveLayout::Front);
-                    let (wm, lsum, iw2) = axle_in(x, holds[x]);
-                    let (s0, kke) = diffs[x].shaft_torque(clutches[x]);
-                    let den = 1.0 + kke * dt * (1.0 / ig + 1.0 / iw2);
-                    let a = (s0 + kke * (wg - wm) + kke * dt * (lsum / iw2 - drag / ig)) / den;
-                    let b = kke * dt / (ig * den);
+                    let (alpha, beta) = diffs[x].response(clutches[x]);
+                    let den = beta + dt / ig;
+                    let a = (wg - alpha - dt * drag / ig) / den;
+                    let b = dt / (ig * den);
                     let (clutch, tg, input_drag) = clutch_for(a, b);
                     let shaft = a + b * tg;
                     axle_torques[x] = shaft;
@@ -2626,87 +2687,124 @@ impl Drivetrain {
         };
         // An axle's common-mode twist rate at the end of the step, from its
         // shaft torque.
-        let rate = |x: usize, clutch: DiffClutch, torque: f64| {
-            let (s0, kke) = diffs[x].shaft_torque(clutch);
+        let rate = |diff: &DiffStep, clutch: DiffClutch, torque: f64| {
+            let (s0, kke) = diff.shaft_torque(clutch);
             (torque - s0) / kke
+        };
+        // Each driven wheel under its friction for a solution: held if the
+        // friction can stop it by the end of the step (its speed then, free
+        // of the friction, within the friction's reach), otherwise
+        // slipping against it; exactly the wheel's own clamp.
+        let classify = |clutches: [DiffClutch; 2], diffs: &[DiffStep; 2], axle_torques: [f64; 2]| {
+            let mut next = [WheelHold::Free; 4];
+            for x in (0..2).filter(|&x| d.layout.drives(x)) {
+                let shaft = axle_torques[x];
+                let (diff, ..) = diffs[x].solve(clutches[x], rate(&diffs[x], clutches[x], shaft), shaft);
+                for (j, torque) in [(2 * x, 0.5 * (shaft + diff)), (2 * x + 1, 0.5 * (shaft - diff))] {
+                    let friction = self.wheel_friction[j];
+                    if friction > 0.0 {
+                        let free = wheel_omegas[j] + dt * (torque - load_torques[j]) / wheel_inertias[j];
+                        let reach = friction * dt / wheel_inertias[j];
+                        next[j] = if free.abs() <= reach { WheelHold::Held } else { WheelHold::Slipping(free.signum()) };
+                    }
+                }
+            }
+            next
         };
 
         // Limited-slip differentials first try to hold their side gears to
         // the carrier; one that cannot (the transfer that takes beyond its
         // capacity at this step's shaft torque) slips at its capacity. With
-        // unequal shafts that changes the shaft torque, and so the
-        // capacity: iterate the transfer until it is the capacity at its
-        // own solution's shaft torque (each such axle in turn, until
+        // unequal shafts, or its wheels ending the step unlike (one held by
+        // its brake, the other turning), that changes the shaft torque, and
+        // so the capacity: iterate the transfer until it is the capacity at
+        // its own solution's shaft torque (each such axle in turn, until
         // neither moves).
         let lsd_capacity = |x: usize, shaft: f64| {
             lsds[x].map_or(0.0, |lp| lp.preload + if shaft >= 0.0 { lp.power_ramp } else { lp.coast_ramp } * shaft.abs())
         };
-        let mut clutches = lsds.map(|l| if l.is_some() { DiffClutch::Held } else { DiffClutch::Free(0.0) });
-        // The wheels' friction is a Coulomb clamp like the clutch's: an
-        // axle is held if the friction can stop it by the end of the step
-        // (its speed then, free of the friction, within the friction's
-        // reach), otherwise it slips against it. Solve, classify from the
-        // solution's shaft torques, and again until no axle changes (one
-        // or two solves; the classification is the wheels' own, exactly).
-        let mut holds = [WheelHold::Free; 2];
-        let mut solution = solve(clutches, holds);
-        for _ in 0..CAPACITY_ITERATIONS {
-            let mut changed = false;
-            for x in (0..2).filter(|&x| d.layout.drives(x) && wheel_friction(x) > 0.0) {
-                let (wm, lsum, iw2) = wheels_in(x);
-                let free = wm + dt * (solution.4[x] - lsum) / iw2;
-                let next =
-                    if free.abs() <= wheel_friction(x) * dt / iw2 { WheelHold::Held } else { WheelHold::Slipping(free.signum()) };
-                changed |= next != holds[x];
-                holds[x] = next;
-            }
-            if !changed {
-                break;
-            }
-            solution = solve(clutches, holds);
-        }
-        // A slipping axle: the transfer's sign, most and value.
-        let mut slipping: [Option<(f64, f64, f64)>; 2] = [None; 2];
-        let mut coupled = false;
-        for x in 0..2 {
-            if lsds[x].is_none() {
-                continue;
-            }
-            let shaft = solution.4[x];
-            let (_, hold, _) = diffs[x].solve(DiffClutch::Held, rate(x, DiffClutch::Held, shaft));
-            let capacity = lsd_capacity(x, shaft);
-            let transfer = 0.5 * hold;
-            if transfer.abs() > capacity {
-                clutches[x] = DiffClutch::Free(2.0 * transfer.clamp(-capacity, capacity));
-                slipping[x] = Some((transfer.signum(), transfer.abs(), capacity));
-                coupled |= diffs[x].coupled;
-            }
-        }
-        // Equal shafts alone: the transfer leaves the shaft torques as they
-        // were. Otherwise every slipping axle (through the centre one's
-        // transfer moves the other's shaft torque too).
-        if coupled {
-            let both = slipping.iter().all(Option::is_some);
-            for _ in 0..if both { CAPACITY_ITERATIONS } else { 1 } {
-                let mut moved = false;
-                for x in 0..2 {
-                    let Some((sign, most, c)) = slipping[x] else { continue };
-                    let (next, s) = at_capacity(c, most, |c| {
-                        let mut cl = clutches;
-                        cl[x] = DiffClutch::Free(2.0 * sign * c);
-                        let s = solve(cl, holds);
-                        (lsd_capacity(x, s.4[x]), (c, s))
-                    });
-                    moved |= (next - c).abs() > 1e-9 * (1.0 + c);
-                    slipping[x] = Some((sign, most, next));
-                    clutches[x] = DiffClutch::Free(2.0 * sign * next);
-                    solution = s;
+        let lsd_clutches = |diffs: &[DiffStep; 2], mut solution: Solution| {
+            let mut clutches = lsds.map(|l| if l.is_some() { DiffClutch::Held } else { DiffClutch::Free(0.0) });
+            // A slipping axle: the transfer's sign, most and value.
+            let mut slipping: [Option<(f64, f64, f64)>; 2] = [None; 2];
+            let mut coupled = false;
+            for x in 0..2 {
+                if lsds[x].is_none() {
+                    continue;
                 }
-                if !moved {
+                let shaft = solution.4[x];
+                let (_, hold, _) = diffs[x].solve(DiffClutch::Held, rate(&diffs[x], DiffClutch::Held, shaft), shaft);
+                let capacity = lsd_capacity(x, shaft);
+                let transfer = 0.5 * hold;
+                if transfer.abs() > capacity {
+                    clutches[x] = DiffClutch::Free(2.0 * transfer.clamp(-capacity, capacity));
+                    slipping[x] = Some((transfer.signum(), transfer.abs(), capacity));
+                    coupled |= diffs[x].modes_coupled();
+                }
+            }
+            // Equal shafts and wheels alike alone: the transfer leaves the
+            // shaft torques as they were. Otherwise every slipping axle
+            // (through the centre one's transfer moves the other's shaft
+            // torque too).
+            if coupled {
+                let both = slipping.iter().all(Option::is_some);
+                for _ in 0..if both { CAPACITY_ITERATIONS } else { 1 } {
+                    let mut moved = false;
+                    for x in 0..2 {
+                        let Some((sign, most, c)) = slipping[x] else { continue };
+                        let (next, s) = at_capacity(c, most, |c| {
+                            let mut cl = clutches;
+                            cl[x] = DiffClutch::Free(2.0 * sign * c);
+                            let s = solve(cl, diffs);
+                            (lsd_capacity(x, s.4[x]), (c, s))
+                        });
+                        moved |= (next - c).abs() > 1e-9 * (1.0 + c);
+                        slipping[x] = Some((sign, most, next));
+                        clutches[x] = DiffClutch::Free(2.0 * sign * next);
+                        solution = s;
+                    }
+                    if !moved {
+                        break;
+                    }
+                }
+            }
+            (clutches, solution)
+        };
+
+        // The wheels' friction is a Coulomb clamp like the clutches': solve,
+        // classify each wheel from the solution, and again until none
+        // changes; then the limited-slip clutches for those wheels (from
+        // held), and if that moves a wheel to another state, all of it
+        // again with those clutches (one or two solves mostly; the
+        // classification is the wheels' own, exactly).
+        let held = lsds.map(|l| if l.is_some() { DiffClutch::Held } else { DiffClutch::Free(0.0) });
+        let (mut holds, mut clutches) = ([WheelHold::Free; 4], held);
+        let mut diffs = diffs_for(holds);
+        let mut tries = 0;
+        let solution = loop {
+            let mut first = solve(clutches, &diffs);
+            for _ in 0..CAPACITY_ITERATIONS {
+                let next = classify(clutches, &diffs, first.4);
+                if next == holds {
                     break;
                 }
+                holds = next;
+                diffs = diffs_for(holds);
+                first = solve(clutches, &diffs);
             }
-        }
+            if lsds.iter().all(Option::is_none) {
+                break first; // nothing more to decide
+            }
+            let base = if clutches == held { first } else { solve(held, &diffs) };
+            let (next, solution) = lsd_clutches(&diffs, base);
+            // The same clutches as the wheels were classified with: done.
+            let same = next == clutches;
+            clutches = next;
+            tries += 1;
+            if same || tries == CAPACITY_ITERATIONS || classify(clutches, &diffs, solution.4) == holds {
+                break solution;
+            }
+        };
         let (clutch, tg, input_drag, shaft, axle_torques, axle_omegas, centre) = solution;
 
         let mut out = DrivetrainOutput {
@@ -2744,7 +2842,7 @@ impl Drivetrain {
                 continue;
             }
             let shaft = axle_torques[x];
-            let (diff, f, spider) = diffs[x].solve(clutches[x], rate(x, clutches[x], shaft));
+            let (diff, f, spider) = diffs[x].solve(clutches[x], rate(&diffs[x], clutches[x], shaft), shaft);
             let state = &mut self.axles[x];
             state.input_omega = if d.layout == DriveLayout::All { axle_omegas[x] } else { self.gear_node_omega };
             state.start_rate = diffs[x].rate0;
@@ -2756,6 +2854,9 @@ impl Drivetrain {
             let (l, r) = (2 * x, 2 * x + 1);
             out.wheel_torques[l] = 0.5 * shaft + 0.5 * diff;
             out.wheel_torques[r] = 0.5 * shaft - 0.5 * diff;
+            let (common, half) = (diffs[x].mean_speed(shaft, diff), diffs[x].half_speed(shaft, diff));
+            out.predicted_wheel_omegas[l] = common + half;
+            out.predicted_wheel_omegas[r] = common - half;
         }
 
         out.clutch_torque = clutch;
@@ -3314,6 +3415,64 @@ mod tests {
             }
             assert_eq!(omegas, [0.0; 2], "h {h}: the brakes let go");
             assert!(worst <= 1.001 * wound, "h {h}: shaft reached {worst} from {wound}");
+        }
+    }
+
+    /// A split-mu stop in second gear, clutch engaged, the FF1600 with a
+    /// clutch-pack LSD: the rear wheels on tires of `mu` [left, right],
+    /// braked by `brakes` [N m], from 15 m/s. The worst difference over the
+    /// stop between the solve's predicted end-of-step wheel speeds and the
+    /// wheels' own integration (`Wheel::integrate_spin`'s clamp) [rad/s],
+    /// and the speeds the wheels end the stop at.
+    fn split_mu_stop(lsd: LsdParams, mu: [f64; 2], brakes: [f64; 2], h: f64) -> (f64, [f64; 2]) {
+        let mut p = params();
+        p.lsd = Some(lsd);
+        let (inertia, radius, load, mass) = (0.6, 0.28, 1500.0, 560.0);
+        let mut d = Drivetrain::new(p);
+        d.set_lever(Some(2));
+        let mut v: f64 = 15.0;
+        let mut omegas = [v / radius; 2];
+        d.match_speed(v / radius);
+        let mut worst: f64 = 0.0;
+        for _ in 0..(4.0 / h) as usize {
+            // A tire: its longitudinal force rises with the slip, up to mu
+            // times its load; the road load on the wheel is that at its radius.
+            let road = [0, 1].map(|j| {
+                let slip = (omegas[j] * radius - v) / v.max(1.0);
+                mu[j] * load * (slip / 0.1).clamp(-1.0, 1.0) * radius
+            });
+            d.set_wheel_friction([0.0, 0.0, brakes[0], brakes[1]]);
+            let out = d.step(0.0, Some(0.0), [0.0, 0.0, omegas[0], omegas[1]], [0.0, 0.0, road[0], road[1]], [inertia; 4], h);
+            for j in 0..2 {
+                let free = omegas[j] + (out.wheel_torques[2 + j] - road[j]) * h / inertia;
+                let reach = brakes[j] * h / inertia;
+                omegas[j] = if free.abs() <= reach { 0.0 } else { free - reach * free.signum() };
+                worst = worst.max((out.predicted_wheel_omegas[2 + j] - omegas[j]).abs());
+            }
+            d.integrate_twist([0.0, 0.0, omegas[0], omegas[1]], h);
+            // The car: the two driven tires' forces and as much again from
+            // the front, braked.
+            let force = -(road[0] + road[1]) / radius - 0.8 * mass * 9.81 * v.signum() * (v.abs() > 0.05) as u8 as f64;
+            v = (v + force / mass * h).max(0.0);
+        }
+        (worst, omegas)
+    }
+
+    #[test]
+    fn split_mu_stop_with_an_lsd_predicts_each_wheel_under_its_brake() {
+        // Each wheel's brake clamps it in the solve (APE-276): one locked
+        // while the other rolls couples the differential's modes, and the
+        // LSD's transfer comes from the speeds the wheels really end at.
+        // Before, the clamp was per axle and the differential mode took the
+        // wheels as free: off by up to 1.1 rad/s at 1 kHz and 2.9 at 360 Hz
+        // (a wheel still turning at 1 rad/s 4 s on, stopped).
+        let lsd = LsdParams { preload: 40.0, power_ramp: 0.3, coast_ramp: 0.2 };
+        for h in [1e-3, 1.0 / 360.0] {
+            for (mu, brakes) in [([1.0, 0.3], [600.0, 600.0]), ([1.0, 1.0], [900.0, 200.0]), ([1.0, 0.2], [500.0, 900.0])] {
+                let (worst, end) = split_mu_stop(lsd.clone(), mu, brakes, h);
+                println!("h {h:.5}, mu {mu:?}, brakes {brakes:?}: worst prediction error {worst:.2e} rad/s, wheels end at {end:?}");
+                assert!(worst < 1e-6 && end == [0.0; 2], "h {h}, mu {mu:?}, brakes {brakes:?}: {worst} rad/s, {end:?}");
+            }
         }
     }
 
