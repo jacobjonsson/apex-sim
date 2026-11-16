@@ -1,8 +1,10 @@
-//! A small GeoTIFF reader: one band of 32-bit floats, uncompressed or LZW
-//! (no predictor), in tiles or strips, either byte order, georeferenced by a
-//! model transformation or a tie point and pixel scale. That is what the
-//! Environment Agency's WCS returns for its LIDAR composites (uncompressed)
-//! and what its National LIDAR Programme tiles hold (LZW, e.g. intensity).
+//! A small GeoTIFF reader: one band of 32-bit floats, uncompressed, LZW or
+//! deflate, without a predictor or with the floating-point one, in tiles or
+//! strips, either byte order, georeferenced by a model transformation or a
+//! tie point and pixel scale. That is what the Environment Agency's WCS
+//! returns for its LIDAR composites (uncompressed), what its National LIDAR
+//! Programme tiles hold (LZW, e.g. intensity), and what PDOK's AHN coverage
+//! service returns (deflate with the floating-point predictor, APE-312).
 
 /// A north-up raster in a projected CRS.
 #[derive(Debug, Clone)]
@@ -143,12 +145,14 @@ impl Raster {
         let (bits, compression, samples, format) =
             (one(TAG_BITS, Some(1.0))?, one(TAG_COMPRESSION, Some(1.0))?, one(TAG_SAMPLES, Some(1.0))?, one(TAG_SAMPLE_FORMAT, Some(1.0))?);
         let predictor = one(TAG_PREDICTOR, Some(1.0))?;
-        if (bits, samples, format) != (32.0, 1.0, 3.0) || !(compression == 1.0 || compression == 5.0) || predictor != 1.0 {
+        // Compression: 1 none, 5 LZW, 8 (and the old 32946) zlib deflate.
+        // Predictor: 1 none, 3 floating point (TIFF Technical Note 3).
+        if (bits, samples, format) != (32.0, 1.0, 3.0) || ![1.0, 5.0, 8.0, 32946.0].contains(&compression) || !(predictor == 1.0 || predictor == 3.0) {
             return Err(format!(
-                "TIFF: need one band of 32-bit floats, uncompressed or LZW without a predictor; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
+                "TIFF: need one band of 32-bit floats, uncompressed, LZW or deflate, with no predictor or the floating-point one; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
             ));
         }
-        let lzw = compression == 5.0;
+        let float_predictor = predictor == 3.0;
 
         // Blocks: tiles, or strips as full-width tiles.
         let (bw, bh, offsets, lengths) = match (get(TAG_TILE_OFFSETS), get(TAG_TILE_BYTES)) {
@@ -169,22 +173,45 @@ impl Raster {
             let (r0, c0) = ((k / across) * bh, (k % across) * bw);
             let (off, len) = (off as usize, len as usize);
             let stored = bytes.get(off..off + len).ok_or_else(|| format!("TIFF: block {k} past the end"))?;
-            let decoded;
-            let block = if lzw {
-                decoded = lzw_decode(stored).map_err(|e| format!("TIFF: block {k}: {e}"))?;
-                &decoded[..]
-            } else {
-                stored
-            };
             // A strip may stop at the last image row; a tile is always whole.
             let block_rows = if bw == cols { bh.min(rows - r0) } else { bh };
-            if block.len() < 4 * bw * block_rows {
+            let size = 4 * bw * block_rows;
+            let decoded;
+            let block = match compression as u32 {
+                5 => {
+                    decoded = lzw_decode(stored).map_err(|e| format!("TIFF: block {k}: {e}"))?;
+                    &decoded[..]
+                }
+                8 | 32946 => {
+                    decoded = crate::inflate::zlib(stored, size).map_err(|e| format!("TIFF: block {k}: {e}"))?;
+                    &decoded[..]
+                }
+                _ => stored,
+            };
+            if block.len() < size {
                 return Err(format!("TIFF: block {k} is {} bytes, too short", block.len()));
             }
-            let br = Reader { b: block, big };
+            let mut row_bytes = vec![0u8; 4 * bw];
             for row in 0..block_rows.min(rows - r0) {
-                for c in 0..bw.min(cols - c0) {
-                    data[(r0 + row) * cols + c0 + c] = br.f32(4 * (row * bw + c))?;
+                let stored_row = &block[4 * bw * row..4 * bw * (row + 1)];
+                let out = &mut data[(r0 + row) * cols + c0..];
+                if float_predictor {
+                    // Undo the byte differencing along the row, then gather
+                    // each float's four bytes from the four byte planes
+                    // (most significant first, whatever the file's order).
+                    row_bytes.copy_from_slice(stored_row);
+                    for i in 1..row_bytes.len() {
+                        row_bytes[i] = row_bytes[i].wrapping_add(row_bytes[i - 1]);
+                    }
+                    for c in 0..bw.min(cols - c0) {
+                        let b = [row_bytes[c], row_bytes[bw + c], row_bytes[2 * bw + c], row_bytes[3 * bw + c]];
+                        out[c] = f32::from_be_bytes(b);
+                    }
+                } else {
+                    let br = Reader { b: stored_row, big };
+                    for (c, v) in out.iter_mut().enumerate().take(bw.min(cols - c0)) {
+                        *v = br.f32(4 * c)?;
+                    }
                 }
             }
         }
@@ -236,6 +263,59 @@ impl Raster {
         let (a, b) = (self.at(c, r)?, self.at(c1, r)?);
         let (d, e) = (self.at(c, r1)?, self.at(c1, r1)?);
         Some((a * (1.0 - u) + b * u) * (1.0 - v) + (d * (1.0 - u) + e * u) * v)
+    }
+
+    /// A raster of `cols` x `rows` cells of `pixel` metres, its top-left
+    /// corner at `origin`, all no data (`nodata`).
+    pub fn blank(cols: usize, rows: usize, origin: (f64, f64), pixel: f64, nodata: f32, epsg: Option<u32>) -> Self {
+        Self { cols, rows, origin, pixel: (pixel, pixel), data: vec![nodata; cols * rows], nodata: Some(nodata), epsg }
+    }
+
+    /// Copies `tile` in, cell for cell: it must share this raster's cell
+    /// size and lie on its cells, inside it. Its no-data cells become ours.
+    pub fn paste(&mut self, tile: &Raster) -> Result<(), String> {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * self.pixel.0.max(1.0);
+        if !near(tile.pixel.0, self.pixel.0) || !near(tile.pixel.1, self.pixel.1) {
+            return Err(format!("tile cells are {:?}, not {:?}", tile.pixel, self.pixel));
+        }
+        let c0 = (tile.origin.0 - self.origin.0) / self.pixel.0;
+        let r0 = (self.origin.1 - tile.origin.1) / self.pixel.1;
+        if !near(c0, c0.round()) || !near(r0, r0.round()) || c0 < -0.5 || r0 < -0.5 {
+            return Err(format!("tile at {:?} is not on the cells of the raster at {:?}", tile.origin, self.origin));
+        }
+        let (c0, r0) = (c0.round() as usize, r0.round() as usize);
+        if c0 + tile.cols > self.cols || r0 + tile.rows > self.rows {
+            return Err(format!("tile at {:?} ({} x {}) runs past the raster ({} x {})", tile.origin, tile.cols, tile.rows, self.cols, self.rows));
+        }
+        let ours = self.nodata.unwrap_or(f32::NAN);
+        for r in 0..tile.rows {
+            for c in 0..tile.cols {
+                let v = tile.at(c as isize, r as isize).map_or(ours, |v| v as f32);
+                self.data[(r0 + r) * self.cols + c0 + c] = v;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills the cells without data from the data round them (pull-push: a
+    /// pyramid of averages of the known cells, each gap then read from the
+    /// first level that covers it, bilinearly). Smooth across a building's
+    /// footprint or a pond, and linear time. Returns how many cells it
+    /// filled; a raster with no data at all is left as it is.
+    pub fn fill_holes(&mut self) -> usize {
+        let w: Vec<f32> = (0..self.data.len()).map(|i| f32::from(u8::from(self.at((i % self.cols) as isize, (i / self.cols) as isize).is_some()))).collect();
+        let missing = w.iter().filter(|&&w| w == 0.0).count();
+        if missing == 0 || missing == w.len() {
+            return 0;
+        }
+        let v: Vec<f32> = self.data.iter().zip(&w).map(|(&v, &w)| if w > 0.0 { v } else { 0.0 }).collect();
+        let filled = pull_push(&v, &w, self.cols, self.rows);
+        for (i, &w) in w.iter().enumerate() {
+            if w == 0.0 {
+                self.data[i] = filled[i];
+            }
+        }
+        missing
     }
 
     /// The raster as a GeoTIFF that `read` reads back: little-endian, one
@@ -328,6 +408,46 @@ impl Raster {
 /// width growing one code early (as libtiff writes it). Every string is a
 /// range of the output: a new entry is the previous string plus the next
 /// byte, and the two lie side by side in the output.
+/// One level of `fill_holes`: values `v` with weights `w` (0: unknown) on
+/// a `cols` x `rows` grid to a value everywhere.
+fn pull_push(v: &[f32], w: &[f32], cols: usize, rows: usize) -> Vec<f32> {
+    if w.iter().all(|&w| w > 0.0) || cols * rows <= 1 {
+        return v.to_vec();
+    }
+    // Pull: each coarse cell the weighted mean of its (up to) 2 x 2.
+    let (cc, cr) = (cols.div_ceil(2), rows.div_ceil(2));
+    let (mut cv, mut cw) = (vec![0.0f32; cc * cr], vec![0.0f32; cc * cr]);
+    for r in 0..rows {
+        for c in 0..cols {
+            let (i, j) = (r * cols + c, (r / 2) * cc + c / 2);
+            cv[j] += v[i] * w[i];
+            cw[j] += w[i];
+        }
+    }
+    for (v, &w) in cv.iter_mut().zip(&cw) {
+        if w > 0.0 {
+            *v /= w;
+        }
+    }
+    let coarse = pull_push(&cv, &cw, cc, cr);
+    // Push: each unknown cell read bilinearly from the coarse level.
+    let at = |c: isize, r: isize| coarse[(r.clamp(0, cr as isize - 1) as usize) * cc + c.clamp(0, cc as isize - 1) as usize];
+    let mut out = v.to_vec();
+    for r in 0..rows {
+        for c in 0..cols {
+            if w[r * cols + c] > 0.0 {
+                continue;
+            }
+            let (x, y) = ((c as f32 + 0.5) / 2.0 - 0.5, (r as f32 + 0.5) / 2.0 - 0.5);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (u, t) = (x - x0, y - y0);
+            let (x0, y0) = (x0 as isize, y0 as isize);
+            out[r * cols + c] = (at(x0, y0) * (1.0 - u) + at(x0 + 1, y0) * u) * (1.0 - t) + (at(x0, y0 + 1) * (1.0 - u) + at(x0 + 1, y0 + 1) * u) * t;
+        }
+    }
+    out
+}
+
 fn lzw_decode(input: &[u8]) -> Result<Vec<u8>, String> {
     const CLEAR: usize = 256;
     const END: usize = 257;
@@ -468,6 +588,68 @@ mod tests {
         out
     }
 
+    /// Holes are filled from round about: a plane stays a plane well
+    /// inside, a lone hole takes its neighbours' level, and pasting places
+    /// tiles cell for cell.
+    #[test]
+    fn fills_holes_and_pastes_tiles() {
+        let (cols, rows) = (40, 30);
+        let plane = |c: usize, r: usize| 10.0 + 0.1 * c as f32 - 0.05 * r as f32;
+        let mut r = Raster::blank(cols, rows, (1000.0, 2000.0), 0.5, f32::MAX, Some(28992));
+        for row in 0..rows {
+            for c in 0..cols {
+                r.data[row * cols + c] = plane(c, row);
+            }
+        }
+        // A building's footprint, and a lone cell.
+        for row in 10..18 {
+            for c in 12..22 {
+                r.data[row * cols + c] = f32::MAX;
+            }
+        }
+        r.data[3 * cols + 35] = f32::MAX;
+        assert_eq!(r.fill_holes(), 8 * 10 + 1);
+        assert!(r.data.iter().all(|&v| v != f32::MAX));
+        assert!((r.data[3 * cols + 35] - plane(35, 3)).abs() < 0.1, "{}", r.data[3 * cols + 35]);
+        for row in 10..18 {
+            for c in 12..22 {
+                assert!((r.data[row * cols + c] - plane(c, row)).abs() < 0.6, "({c}, {row}): {} vs {}", r.data[row * cols + c], plane(c, row));
+            }
+        }
+        assert_eq!(r.fill_holes(), 0);
+        let mut none = Raster::blank(4, 4, (0.0, 4.0), 1.0, f32::MAX, None);
+        assert_eq!(none.fill_holes(), 0);
+
+        // Paste a 2 x 2 tile one cell in from the corner.
+        let mut tile = Raster::blank(2, 2, (1000.5, 1999.5), 0.5, -9999.0, Some(28992));
+        tile.data = vec![1.0, 2.0, -9999.0, 4.0];
+        r.paste(&tile).unwrap();
+        assert_eq!(&r.data[cols + 1..cols + 3], &[1.0, 2.0]);
+        assert_eq!(&r.data[2 * cols + 1..2 * cols + 3], &[f32::MAX, 4.0]);
+        let off_grid = Raster::blank(2, 2, (1000.25, 1999.5), 0.5, 0.0, None);
+        assert!(r.paste(&off_grid).is_err());
+        let past = Raster::blank(2, 2, (1019.5, 1999.5), 0.5, 0.0, None);
+        assert!(r.paste(&past).is_err());
+    }
+
+    /// A real 8 x 6 tile of PDOK's AHN DTM (0.5 m, RD New), as its WCS
+    /// serves it: deflate with the floating-point predictor, a GDAL no-data
+    /// of f32::MAX. The values are what Python's zlib and the TIFF note's
+    /// predictor give.
+    #[test]
+    fn reads_an_ahn_deflate_tile_with_the_float_predictor() {
+        let r = Raster::read(include_bytes!("../testdata/ahn_dtm_8x6.tif")).unwrap();
+        assert_eq!((r.cols, r.rows, r.origin, r.pixel, r.epsg), (8, 6, (101_000.0, 489_003.0), (0.5, 0.5), Some(28992)));
+        assert_eq!(r.nodata, Some(f32::MAX));
+        let first = [8.8769, 8.7848, 8.6959, 8.6156, 8.5569, 8.4786, 8.4268, 8.3863];
+        let last = [8.6489, 8.5292, 8.4464, 8.3493, 8.2611, 8.1748, 8.0899, 8.0404];
+        for c in 0..8 {
+            assert!((r.data[c] as f64 - first[c]).abs() < 1e-4, "row 0 col {c}: {}", r.data[c]);
+            assert!((r.data[40 + c] as f64 - last[c]).abs() < 1e-4, "row 5 col {c}: {}", r.data[40 + c]);
+        }
+        assert!((r.data[3 * 8 + 2] as f64 - 8.5749).abs() < 1e-4);
+    }
+
     #[test]
     fn reads_both_layouts_and_byte_orders() {
         for (big, tiled) in [(false, false), (true, true), (true, false), (false, true)] {
@@ -573,10 +755,13 @@ mod tests {
     fn rejects_other_files() {
         assert!(Raster::read(b"GIF89a").is_err());
         let mut t = tiff(false, false);
-        // Compression tag (4th entry) value -> 8 (Deflate): not supported.
+        // Compression tag (4th entry) value -> 7 (JPEG): not supported.
         let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
+        t[ifd + 2 + 12 * 3 + 8] = 7;
+        assert!(Raster::read(&t).unwrap_err().contains("uncompressed, LZW or deflate"));
+        // Deflate that is not deflate fails cleanly.
         t[ifd + 2 + 12 * 3 + 8] = 8;
-        assert!(Raster::read(&t).unwrap_err().contains("uncompressed or LZW"));
+        assert!(Raster::read(&t).unwrap_err().contains("zlib"));
     }
 
     /// `write` round-trips through `read`: size, values, place, CRS and

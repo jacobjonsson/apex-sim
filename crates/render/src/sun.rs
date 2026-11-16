@@ -62,13 +62,14 @@ pub enum TimeZone {
 }
 
 impl TimeZone {
-    /// The IANA name (`Europe/London`, `Europe/Rome`, `Europe/Brussels`, `UTC`).
+    /// The IANA name (`Europe/London`, `Europe/Rome`, `Europe/Brussels`,
+    /// `Europe/Amsterdam`, `UTC`).
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
             "UTC" | "Etc/UTC" => Ok(Self::Utc),
             "Europe/London" => Ok(Self::EuropeLondon),
-            "Europe/Rome" | "Europe/Brussels" => Ok(Self::CentralEurope),
-            _ => Err(format!("time zone {name:?}: only Europe/London, Europe/Rome, Europe/Brussels and UTC are known")),
+            "Europe/Rome" | "Europe/Brussels" | "Europe/Amsterdam" => Ok(Self::CentralEurope),
+            _ => Err(format!("time zone {name:?}: only Europe/London, Europe/Rome, Europe/Brussels, Europe/Amsterdam and UTC are known")),
         }
     }
 
@@ -198,6 +199,7 @@ mod tests {
         let it = TimeZone::CentralEurope;
         assert_eq!(TimeZone::from_name("Europe/Rome"), Ok(it));
         assert_eq!(TimeZone::from_name("Europe/Brussels"), Ok(it));
+        assert_eq!(TimeZone::from_name("Europe/Amsterdam"), Ok(it));
         assert_eq!(it.offset_hours(&at("2026-03-29", "01:30")), 1);
         assert_eq!(it.offset_hours(&at("2026-03-29", "04:00")), 2);
         assert_eq!(it.offset_hours(&at("2026-09-06", "15:00")), 2);

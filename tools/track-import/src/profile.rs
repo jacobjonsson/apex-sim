@@ -76,6 +76,7 @@ fn epsg(grid: Grid) -> u32 {
     match grid {
         Grid::Osgb => 27700,
         Grid::Utm(z) => 32600 + u32::from(z),
+        Grid::Rd => 28992,
     }
 }
 
