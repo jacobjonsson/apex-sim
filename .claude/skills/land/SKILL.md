@@ -16,8 +16,10 @@ Landing means the user asked for the merge commit. Never push.
   `cargo drive`, `make drive` or `ffb-spike`. A direct drive wheel can
   spin hard with nobody holding it. `cargo xtask verify` and `cargo xtask
   ab` run only the device-free modes.
-- Hardware checks are Rig issues for Jacob on the wheel. List them as
-  follow-ups. Never run them and never mark them Done.
+- Hardware checks are for Jacob on the wheel. Never run them and never
+  file them as issues. List them under "Try on the rig" in the closing
+  comment and the summary, as a few bullets of what to try and what to
+  look for.
 
 ## Steps
 
@@ -27,7 +29,8 @@ set the issue Done.
 1. **Read.** For each issue, call `get_issue` (fields: title,
    description, status, project, labels, gitBranchName, uuid, url) and
    `list_comments`. Note the acceptance criteria ("Wanted"), any results
-   comment the implementer already posted, and any Rig follow-ups.
+   comment the implementer already posted, and any hardware checks to
+   ask Jacob for.
 2. **Find the branch** (skip if a branch was given):
    - A local branch named like the issue: `git branch --format='%(refname:short)' | grep -iE 'ape-N([^0-9]|$)'`,
      or the issue's `gitBranchName`.
@@ -136,4 +139,4 @@ End with a few lines covering: each issue landed (merge SHA, branch
 merged, target branch), verify (pass, perf gate result or "not run: no
 hot path"), the ab run id, the comment and Roadmap line written (which
 document), conflicts resolved, the worktree and branch removed, and
-follow-ups (Rig tests included). Nothing pushed.
+follow-ups, and what to try on the rig. Nothing pushed.

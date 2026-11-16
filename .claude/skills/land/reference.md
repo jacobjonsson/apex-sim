@@ -17,7 +17,10 @@ issue. Use the sections that apply, in this order:
   Include the `xtask ab` run id when the numbers came from it.
 - **Checks:** `cargo xtask verify` passed (with `--perf`, and the gate's
   result), plus the new tests by name.
-- **Left out / follow-ups:** each one with its issue ID (Rig tests too).
+- **Left out / follow-ups:** each one with its issue ID.
+- **Try on the rig:** hardware checks for Jacob, as bullets of what to
+  try and what to look for (never filed as issues). Leave it out if
+  there are none.
   If an issue could not be filed, add "(not filed: issue limit)".
 - **Files:** the files that changed, compactly, e.g.
   `crates/vehicle/src/{steering,car}.rs`.

@@ -15,9 +15,9 @@ Issue: `$ARGUMENTS`. If it is empty, pick one (step 0).
   spin hard with nobody holding it. Test with the device-free modes in
   CLAUDE.md (`preview`, `bench`, `lap`, `scenario`, `audio`, the rigs,
   `ffb-replay`), or with `cargo xtask verify` and `cargo xtask ab`.
-- Rig issues and hardware checks are for Jacob on the wheel. Never start
-  one yourself. When the work needs a hardware check, plan a Rig
-  follow-up for it.
+- Hardware checks are for Jacob on the wheel. Never start an old Rig
+  issue, and never file a new one. When the work needs a hardware check,
+  plan to ask Jacob in chat at the end (what to try, what to look for).
 
 ## Steps
 
@@ -59,7 +59,7 @@ Issue: `$ARGUMENTS`. If it is empty, pick one (step 0).
      `bench`, `perf`, `scenario:NAME`), plus new tests or a
      `drive scenario`. Name the numbers to record.
    - **Out of scope:** anything you will leave as a follow-up, and any
-     Rig check.
+     hardware check you will ask Jacob to try.
 5. **Begin.** Commit only when the user asks. Name the issue in commit
    messages (`... (APE-N)`). Work found outside the task goes to
    `/file-issue`, not into this branch. When it is done and verified,
