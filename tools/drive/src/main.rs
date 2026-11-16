@@ -452,7 +452,7 @@ mod app {
     use apex_vehicle::steering::ColumnParams;
     use apex_tire::Ambient;
     use apex_tire::thermal::ZERO_CELSIUS;
-    use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, TireModel, GRAVITY};
+    use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, TireModel, GRAVITY};
     use serde::{Deserialize, Serialize};
     use std::error::Error;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -2666,6 +2666,10 @@ tools/drive/src/main.rs for all of them.";
         ch.push(Channel::new("dog_energy", "J"));
         ch.push(Channel::new("dog_bounces", "-"));
         ch.push(Channel::new("crank_angle", "deg"));
+        // Aero (APE-212): ride heights, yaw and roll the map was looked up
+        // with, the coefficients in use, balance, downforce per axle and
+        // drag. Appended, so older logs keep their column positions.
+        ch.extend(AeroOutput::telemetry_channels());
         ch
     }
 
@@ -2719,6 +2723,7 @@ tools/drive/src/main.rs for all of them.";
         let d = car.drivetrain();
         let (impulse, energy) = d.last_dog();
         row.extend([out.drivetrain.input_rpm, impulse, energy, f64::from(d.dog_bounces()), d.crank_angle().to_degrees()]);
+        row.extend(out.aero.telemetry_row());
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -6047,8 +6052,8 @@ tools/drive/src/main.rs for all of them.";
             // The channel count of the log and stream (26 before tire
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
             // before the fuel, APE-189, 38 before the brakes, APE-188, 46
-            // before the driveline's, APE-75).
-            assert_eq!(channels.len(), 51);
+            // before the driveline's, APE-75, 51 before the aero's, APE-212).
+            assert_eq!(channels.len(), 62);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -6056,6 +6061,64 @@ tools/drive/src/main.rs for all of them.";
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
             assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
             assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
+        }
+
+        /// The aero channels (APE-212) reach session.csv: the AV-21 at
+        /// speed logged as `drive` logs it, written and read back by name.
+        /// They are appended, so the older columns keep their positions,
+        /// and no new name starts like a column the readers find by prefix
+        /// (ffb-replay's `time`, `steering_wheel`, `throttle`, `brake`;
+        /// its track mode's `speed`, `gear`, `track_*`).
+        #[test]
+        fn aero_channels_reach_the_session_log() {
+            let channels = telemetry_channels();
+            let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names.iter().position(|n| *n == "crank_angle"), Some(50), "older columns moved");
+            let aero = AeroOutput::telemetry_channels();
+            assert_eq!(aero.len(), AeroOutput::TELEMETRY_WIDTH);
+            assert_eq!(&channels[51..], &aero[..]);
+            for ch in &aero {
+                for read in ["time", "speed", "steering_wheel", "throttle", "brake", "gear", "track_"] {
+                    assert!(!ch.name.starts_with(read), "{} would shadow {read}", ch.name);
+                }
+                assert_eq!(names.iter().filter(|n| **n == ch.name).count(), 1, "{} twice", ch.name);
+            }
+
+            let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").unwrap());
+            car.set_speed(60.0);
+            let c = Controls { throttle: 1.0, ..Default::default() };
+            let mut rec = Recorder::new(channels.clone());
+            let (mut row, mut last) = (Vec::new(), CarOutput::default());
+            for step in 0..1000 {
+                last = car.step(&c, 1e-3);
+                if step % 10 == 9 {
+                    telemetry_row(&mut row, step as f64 * 1e-3, &car, &last, &c, 0.0, None, &mut None);
+                    rec.record(&row);
+                }
+            }
+            let mut csv = Vec::new();
+            rec.write_csv(&mut csv).unwrap();
+            let text = String::from_utf8(csv).unwrap();
+            let mut lines = text.lines();
+            let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+            let values: Vec<f64> = lines.last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+            let col = |name: &str| values[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
+            let a = &last.aero;
+            // At 60 m/s the AV-21 sits below its 30 / 50 mm design height
+            // and carries kilonewtons of downforce, the balance the axles'.
+            let (front, rear) = (col("ride_height_front"), col("ride_height_rear"));
+            assert!(front > 5.0 && front < 30.0 && rear > 5.0 && rear < 50.0, "ride heights {front} / {rear} mm");
+            assert_eq!(front, a.attitude.ride_height[0] * 1e3);
+            assert_eq!(col("downforce_front"), a.downforce[0]);
+            assert_eq!(col("downforce_rear"), a.downforce[1]);
+            assert!(a.downforce[0] + a.downforce[1] > 3000.0, "downforce {:?}", a.downforce);
+            assert_eq!(col("drag"), a.drag);
+            assert_eq!(col("cla_front"), a.coefficients.front);
+            assert_eq!(col("cda"), a.coefficients.drag);
+            let balance = 100.0 * a.downforce[0] / (a.downforce[0] + a.downforce[1]);
+            assert!((col("aero_balance") - balance).abs() < 1e-9, "{} vs {balance}", col("aero_balance"));
+            assert!(col("aero_yaw") >= 0.0 && col("aero_roll") >= 0.0);
         }
 
         /// A replay header rebuilds the venue it came from: same files,

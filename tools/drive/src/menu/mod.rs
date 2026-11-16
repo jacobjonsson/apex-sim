@@ -16,6 +16,7 @@ pub mod settings;
 
 use apex_track::TrackLibrary;
 use apex_vehicle::CarDefinition;
+use apex_vehicle::params::AeroParams;
 use calibrate::{Calibration, DeviceSample, Kind, Reply};
 use input::Input;
 use settings::{ControlsInfo, Field, Settings};
@@ -282,7 +283,8 @@ pub struct CarInfo {
     /// Relative to data/.
     pub file: String,
     pub name: String,
-    /// (label, value) pairs for the spec sheet.
+    /// (label, value) pairs for the spec sheet. A value may have a second
+    /// line after a newline: a note, drawn smaller and muted.
     pub specs: Vec<(String, String)>,
     /// The engine's torque curve, [rpm, N m].
     pub torque_curve: Vec<[f64; 2]>,
@@ -333,7 +335,7 @@ impl CarInfo {
             ("Gearbox".into(), format!("{}-speed dog box", g.ratios.len())),
             ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
             ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias() * 100.0)),
-            ("Aero".into(), if p.aero.downforce_area() > 0.0 { format!("CdA {:.2} m\u{b2}, ClA {:.2} m\u{b2}, {:.0} % front", p.aero.drag_area, p.aero.downforce_area(), p.aero.front_share() * 100.0) } else { "No wings".into() }),
+            aero_spec(&p.aero),
         ];
         if let Some(top) = top {
             specs.push(("Top speed".into(), format!("{top:.0} km/h at the limiter")));
@@ -341,6 +343,27 @@ impl CarInfo {
         CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm, gears: g.ratios.len() }
     }
 }
+
+/// The spec sheet's aero entry: the `[aero]` coefficients, the car at its
+/// design ride height in straight air: downforce area and balance, the
+/// drag area on the note line. With an aero map (APE-187) they change on
+/// track: the label says they are the design height's and the note that
+/// they vary (APE-212).
+fn aero_spec(a: &AeroParams) -> (String, String) {
+    let cda = format!("CdA {:.2} m\u{b2}", a.drag_area);
+    if a.downforce_area() <= 0.0 {
+        return ("Aero".into(), format!("No wings\n{cda}"));
+    }
+    let downforce = format!("ClA {:.2} m\u{b2}, {:.0} % front", a.downforce_area(), a.front_share() * 100.0);
+    match a.map {
+        Some(_) => (AERO_MAP_LABEL.into(), format!("{downforce}\n{cda}; {AERO_MAP_NOTE}")),
+        None => ("Aero".into(), format!("{downforce}\n{cda}")),
+    }
+}
+
+/// The aero entry's label and note for a car with an aero map.
+pub const AERO_MAP_LABEL: &str = "Aero at design height";
+pub const AERO_MAP_NOTE: &str = "varies with ride height";
 
 /// A car's name from its file's first comment ("# Formula Ford 1600
 /// (Kent) class car. ..." -> "Formula Ford 1600 (Kent)"), else from its
@@ -1044,6 +1067,12 @@ mod tests {
         assert_eq!(spec("Mass"), "500 kg with driver");
         assert_eq!(spec("Weight on the front"), "40 %");
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
+        assert_eq!(spec("Aero"), "No wings\nCdA 0.55 m\u{b2}");
+        // The AV-21's aero map: the design-height values and a note that
+        // they vary (APE-212).
+        let av21 = cars.iter().find(|c| c.file == "cars/av21.toml").unwrap();
+        let aero = av21.specs.iter().find(|s| s.0 == AERO_MAP_LABEL).map(|s| s.1.clone()).unwrap();
+        assert_eq!(aero, format!("ClA 1.83 m\u{b2}, 36 % front\nCdA 0.86 m\u{b2}; {AERO_MAP_NOTE}"));
         assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
         assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
     }

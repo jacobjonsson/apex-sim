@@ -9,7 +9,9 @@
 //! thread's own output every tick (`ffb_final`, after the soft lock and
 //! column feel, and its parts `ffb_physics`, `ffb_soft_lock`, `ffb_column`;
 //! see `apex_platform::ffb::tap_channels`), e.g.
-//! `telemetry-plot ffb_output ffb_final ffb_soft_lock ffb_column`.
+//! `telemetry-plot ffb_output ffb_final ffb_soft_lock ffb_column`. The aero
+//! (APE-212): `telemetry-plot ride_height_front ride_height_rear
+//! downforce_front downforce_rear aero_balance drag`.
 //!
 //! Options: --port P        UDP port to listen on (default 47474)
 //!          --window S      seconds of history shown (default 10)

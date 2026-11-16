@@ -67,7 +67,7 @@ use apex_tire::{Ambient, Tire};
 use apex_vehicle::car::{FL, FR};
 use apex_vehicle::steering::ColumnParams;
 use apex_core::math::Vec3;
-use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
+use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -90,6 +90,7 @@ const OLD_VELOCITY_TAU: f64 = 0.010;
 /// Wheel-speed filter on the FFB thread (apex_platform::ffb).
 const FFB_VELOCITY_TAU: f64 = 0.003;
 
+#[derive(Debug, PartialEq)]
 struct Inputs {
     time: Vec<f64>,
     steering_deg: Vec<f64>,
@@ -226,7 +227,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
         car.set_tire_temperatures(c + ZERO_CELSIUS);
     }
     let mut bands = [Band::default(); SPEED_BANDS.len()];
-    let mut rec = Recorder::new(vec![
+    let mut channels = vec![
         Channel::new("time", "s"),
         Channel::new("speed", "km/h"),
         Channel::new("steering_wheel", "deg"),
@@ -238,7 +239,12 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
         Channel::new("vertical", "N m"),
         Channel::new("bore", "N m"),
         Channel::new("column", "N m"),
-    ]);
+    ];
+    // The aero the replayed car ran with (APE-212): ride heights, balance,
+    // downforce per axle, as in the drive log.
+    channels.extend(AeroOutput::telemetry_channels());
+    let mut rec = Recorder::new(channels);
+    let mut row = Vec::with_capacity(rec.channels().len());
     let end = *inputs.time.last().ok_or("no samples")?;
     let (mut h1, mut h2, mut h3) = (0, 0, 0);
     let mut t = inputs.time[0];
@@ -246,6 +252,9 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     let mut prev_sw: Option<f64> = None;
     let mut omega = 0.0;
     let mut felt_series = Vec::new();
+    // Lowest ride height front / rear [m] and most downforce front / rear
+    // [N] over the replay.
+    let (mut lowest, mut most) = ([f64::INFINITY; 2], [0.0f64; 2]);
     while t < end {
         let c = Controls {
             steering_wheel_angle: sample(&inputs.time, &inputs.steering_deg, t, &mut h1).to_radians(),
@@ -262,6 +271,10 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
         let s = sources(&car, &out);
         let felt = out.steering_torque + column;
         felt_series.push(felt);
+        for i in 0..2 {
+            lowest[i] = lowest[i].min(out.aero.attitude.ride_height[i]);
+            most[i] = most[i].max(out.aero.downforce[i]);
+        }
         let speed = car.body_velocity().x * 3.6;
         if let Some(b) = SPEED_BANDS.iter().position(|(lo, hi)| speed.abs() >= *lo && speed.abs() < *hi) {
             let band = &mut bands[b];
@@ -274,7 +287,8 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
             band.peak = band.peak.max(felt.abs());
         }
         if step.is_multiple_of(10) {
-            rec.record(&[
+            row.clear();
+            row.extend([
                 t,
                 speed,
                 c.steering_wheel_angle.to_degrees(),
@@ -287,6 +301,8 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
                 s.bore,
                 column,
             ]);
+            row.extend(out.aero.telemetry_row());
+            rec.record(&row);
         }
         step += 1;
         t += DT;
@@ -311,6 +327,12 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
             b.rack / n,
             b.peak
         );
+    }
+    if def.params.aero.map.is_some() {
+        println!("  aero: lowest ride height {:.1} / {:.1} mm front / rear", lowest[0] * 1e3, lowest[1] * 1e3);
+    }
+    if def.params.aero.downforce_area() > 0.0 {
+        println!("  aero: most downforce {:.0} / {:.0} N front / rear", most[0], most[1]);
     }
     fs::create_dir_all(out_dir)?;
     rec.write_csv(BufWriter::new(File::create(out_dir.join(format!("{name}.csv")))?))?;
@@ -761,6 +783,42 @@ mod tests {
     fn def() -> CarDefinition {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         CarDefinition::load(&data, DEFAULT_CAR).expect("car data")
+    }
+
+    /// Session logs from before the aero channels (APE-212) and after both
+    /// load (columns are found by name), and a replay logs the aero.
+    #[test]
+    fn old_and_new_session_logs_replay_with_aero() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-aero-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-],brake_disc_fl [degC]
+";
+        let aero: Vec<String> = AeroOutput::telemetry_channels().iter().map(|c| format!("{} [{}]", c.name, c.unit)).collect();
+        let new = format!("{},{}
+", old.trim_end(), aero.join(","));
+        let row = |t: f64, extra: usize| format!("{t},0,5,0,0,300{}
+", ",1".repeat(extra));
+        let mut loaded = Vec::new();
+        for (name, header, extra) in [("old.csv", old.to_string(), 0), ("new.csv", new, aero.len())] {
+            let body: String = (0..=50).map(|i| row(i as f64 * 0.01, extra)).collect();
+            fs::write(dir.join(name), header + &body).unwrap();
+            loaded.push(load_inputs(&dir.join(name)).unwrap());
+        }
+        assert_eq!(loaded[0], loaded[1]);
+        assert_eq!((loaded[0].steering_deg[3], loaded[0].throttle[3], loaded[0].brake[3]), (5.0, 0.0, 0.0));
+
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let av21 = CarDefinition::load(&data, "cars/av21.toml").unwrap();
+        replay(&loaded[1], &av21, Losses::new(&av21), "aero", &dir).unwrap();
+        let text = fs::read_to_string(dir.join("aero.csv")).unwrap();
+        let header: Vec<&str> = text.lines().next().unwrap().split(',').collect();
+        let last: Vec<f64> = text.lines().last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+        let col = |name: &str| last[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
+        // At rest on its design ride height, 30 / 50 mm (the map's).
+        assert!((col("ride_height_front") - 30.0).abs() < 2.0, "{}", col("ride_height_front"));
+        assert!((col("ride_height_rear") - 50.0).abs() < 2.0, "{}", col("ride_height_rear"));
+        assert!(col("cla_front") > 0.0 && col("downforce_rear") >= 0.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The sources add up to the rack torque the car reports.
