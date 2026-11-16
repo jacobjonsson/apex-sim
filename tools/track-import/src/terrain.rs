@@ -21,6 +21,14 @@
 //! 1 m LiDAR terrain (Relief de la Wallonie, MNT 2013-2014), fetched as
 //! rows of heights from its profile service (see `profile`) on WGS84 /
 //! UTM 31N. Heights only, like Lombardy's: no surface model is served.
+//!
+//! The Netherlands (Zandvoort, APE-312): AHN4, the Actueel Hoogtebestand
+//! Nederland's 0.5 m LiDAR (flown 2020-2022), from PDOK's coverage service
+//! on RD New: the ground (DTM) and the surface (DSM), CC0. The service
+//! answers at most 4000 x 4000 cells (2 x 2 km), so a box is fetched in
+//! tiles and assembled (`fetch`), and its DTM leaves no data under
+//! buildings and water, which the assembly fills from round about
+//! (`geotiff::Raster::fill_holes`).
 
 use crate::grid::Grid;
 use serde::Deserialize;
@@ -40,6 +48,9 @@ pub enum Source {
     /// rows of heights every 2 m from its profile service, on WGS84 / UTM
     /// 31N (EPSG:32631). CC BY 4.0.
     WalloniaMnt,
+    /// The Netherlands: AHN4 0.5 m DTM and DSM from PDOK's WCS, on RD New
+    /// (EPSG:28992), heights above NAP. CC0 1.0.
+    Ahn4,
 }
 
 /// Regione Lombardia's ImageServer for its DTM 5 m.
@@ -55,6 +66,38 @@ pub fn lombardia_url([e0, n0, e1, n1]: [f64; 4]) -> String {
     format!(
         "{LOMBARDIA_DTM5}/exportImage?bbox={e0:.0},{n0:.0},{e1:.0},{n1:.0}&bboxSR=32632&imageSR=32632&size={w:.0},{h:.0}&format=tiff&pixelType=F32&noData=-9999&compression=LZW&interpolation=RSP_NearestNeighbor&f=image"
     )
+}
+
+/// PDOK's AHN coverage service.
+pub const AHN_WCS: &str = "https://service.pdok.nl/rws/ahn/wcs/v1_0";
+/// Its cell [m].
+pub const AHN_CELL: f64 = 0.5;
+/// The largest tile it serves: 4000 cells a side [m].
+pub const AHN_TILE: f64 = 2000.0;
+/// Bytes a square metre as it serves them (deflate with the float
+/// predictor): a 2 x 2 km tile of the DTM over Zandvoort's dunes was 41 MB.
+const AHN_BYTES_PER_M2: f64 = 10.5;
+
+/// GetCoverage of one AHN coverage (`dtm_05m` or `dsm_05m`) over an RD New
+/// box [e0, n0, e1, n1] at its own cells, as a GeoTIFF.
+pub fn ahn_url(coverage: &str, [e0, n0, e1, n1]: [f64; 4]) -> String {
+    format!("{AHN_WCS}?service=WCS&request=GetCoverage&version=2.0.1&coverageId={coverage}&format=image/tiff&subset=x({e0:.0},{e1:.0})&subset=y({n0:.0},{n1:.0})")
+}
+
+/// A box cut into tiles of at most `AHN_TILE` a side, west to east in
+/// rows from the north: each [e0, n0, e1, n1].
+pub fn ahn_tiles([e0, n0, e1, n1]: [f64; 4]) -> Vec<[f64; 4]> {
+    let cuts = |a: f64, b: f64| {
+        let n = ((b - a) / AHN_TILE).ceil().max(1.0) as usize;
+        (0..n).map(move |k| (a + k as f64 * AHN_TILE, (a + (k + 1) as f64 * AHN_TILE).min(b)))
+    };
+    let mut tiles = Vec::new();
+    for (s, n) in cuts(n0, n1).collect::<Vec<_>>().into_iter().rev() {
+        for (w, e) in cuts(e0, e1) {
+            tiles.push([w, s, e, n]);
+        }
+    }
+    tiles
 }
 
 /// One terrain file a source serves for a grid box.
@@ -73,6 +116,7 @@ impl Source {
             Self::EnvironmentAgency => Grid::Osgb,
             Self::LombardiaDtm5 => Grid::Utm(32),
             Self::WalloniaMnt => Grid::Utm(31),
+            Self::Ahn4 => Grid::Rd,
         }
     }
 
@@ -83,6 +127,7 @@ impl Source {
             Self::EnvironmentAgency => ([49.0, -9.0, 61.0, 2.5], "Great Britain"),
             Self::LombardiaDtm5 => ([44.6, 8.4, 46.7, 11.5], "Lombardy"),
             Self::WalloniaMnt => ([49.45, 2.8, 50.85, 6.45], "Wallonia"),
+            Self::Ahn4 => ([50.7, 3.3, 53.6, 7.25], "the Netherlands"),
         }
     }
 
@@ -108,6 +153,7 @@ impl Source {
                 url: crate::profile::PROFIL.into(),
                 estimate: (cells / (crate::profile::CELL * crate::profile::CELL) * crate::profile::ANSWER_BYTES) as u64,
             },
+            Self::Ahn4 => Coverage { what: "terrain (AHN4 DTM 0.5 m, tiles assembled into a GeoTIFF, gaps filled)", url: ahn_url(AHN_DTM, g), estimate: (cells * AHN_BYTES_PER_M2) as u64 },
         }
     }
 
@@ -121,8 +167,14 @@ impl Source {
                 url: crate::fetch::dsm_url(g),
                 estimate: (cells * 5.0) as u64,
             }),
+            Self::Ahn4 => Some(Coverage { what: "surface (AHN4 DSM 0.5 m, tiles assembled into a GeoTIFF)", url: ahn_url(AHN_DSM, g), estimate: (cells * AHN_BYTES_PER_M2) as u64 }),
             Self::LombardiaDtm5 | Self::WalloniaMnt => None,
         }
+    }
+
+    /// Whether its rasters come in tiles (`ahn_tiles`) to be assembled.
+    pub fn tiled(self) -> bool {
+        self == Self::Ahn4
     }
 
     /// Whether the terrain comes as rows from a profile service (many
@@ -141,6 +193,8 @@ impl Source {
             // Belgium's DNG/TAW levelling datum: about 2.3 m below mean
             // sea level (Amsterdam Ordnance Datum).
             Self::WalloniaMnt => "the Ostend datum (DNG/TAW)",
+            // Normaal Amsterdams Peil: about mean sea level.
+            Self::Ahn4 => "NAP",
         }
     }
 
@@ -150,6 +204,7 @@ impl Source {
             Self::EnvironmentAgency => "Environment Agency LiDAR under the Open Government Licence v3.0",
             Self::LombardiaDtm5 => "Regione Lombardia DTM 5 m under CC BY 4.0 (credit: Regione Lombardia)",
             Self::WalloniaMnt => "SPW Relief de la Wallonie MNT 2013-2014 under CC BY 4.0 (credit: Service public de Wallonie)",
+            Self::Ahn4 => "AHN4 (Actueel Hoogtebestand Nederland) via PDOK under CC0 1.0",
         }
     }
 
@@ -161,6 +216,7 @@ impl Source {
             ),
             Self::LombardiaDtm5 => "Terrain: Regione Lombardia DTM 5x5 (2015 edition), 5 m (c) Regione Lombardia, CC BY 4.0.".into(),
             Self::WalloniaMnt => "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0.".into(),
+            Self::Ahn4 => "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0.".into(),
         }
     }
 
@@ -170,6 +226,7 @@ impl Source {
             Self::EnvironmentAgency => "Open Government Licence v3.0",
             Self::LombardiaDtm5 => "Creative Commons Attribution 4.0 (Regione Lombardia)",
             Self::WalloniaMnt => "Creative Commons Attribution 4.0 (Service public de Wallonie)",
+            Self::Ahn4 => "CC0 1.0 (Actueel Hoogtebestand Nederland)",
         }
     }
 
@@ -179,6 +236,7 @@ impl Source {
             Self::EnvironmentAgency => "Europe/London",
             Self::LombardiaDtm5 => "Europe/Rome",
             Self::WalloniaMnt => "Europe/Brussels",
+            Self::Ahn4 => "Europe/Amsterdam",
         }
     }
 
@@ -188,6 +246,10 @@ impl Source {
         self == Self::EnvironmentAgency
     }
 }
+
+/// AHN's ground and surface coverages.
+pub const AHN_DTM: &str = "dtm_05m";
+pub const AHN_DSM: &str = "dsm_05m";
 
 /// Year of the Environment Agency LIDAR Composite DTM the WCS serves.
 pub const EA_DTM_YEAR: &str = "2022";
@@ -219,6 +281,46 @@ mod tests {
             terrain: Source,
         }
         assert_eq!(toml::from_str::<T>("terrain = \"lombardia_dtm5\"").unwrap().terrain, src);
+    }
+
+    /// Zandvoort: AHN4 from PDOK on RD New, ground and surface, in tiles of
+    /// at most 2 km; sized by what a 2 km tile of the dunes took.
+    #[test]
+    fn ahn4_over_a_box_in_tiles() {
+        let src = Source::Ahn4;
+        assert_eq!(src.grid(), Grid::Rd);
+        assert!(src.tiled() && !src.by_profiles() && !Source::WalloniaMnt.tiled());
+        let g = [96_300.0, 487_800.0, 99_100.0, 491_300.0];
+        let c = src.dtm(g);
+        assert_eq!(
+            c.url,
+            format!("{AHN_WCS}?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dtm_05m&format=image/tiff&subset=x(96300,99100)&subset=y(487800,491300)")
+        );
+        // 2.8 x 3.5 km: ~100 MB each for the ground and the surface.
+        assert!((90_000_000..120_000_000).contains(&c.estimate), "{}", c.estimate);
+        assert!(src.dsm(g).unwrap().url.contains("coverageId=dsm_05m"));
+        // Two columns by two rows, from the north-west; whole cells.
+        let tiles = ahn_tiles(g);
+        assert_eq!(
+            tiles,
+            vec![
+                [96_300.0, 489_800.0, 98_300.0, 491_300.0],
+                [98_300.0, 489_800.0, 99_100.0, 491_300.0],
+                [96_300.0, 487_800.0, 98_300.0, 489_800.0],
+                [98_300.0, 487_800.0, 99_100.0, 489_800.0],
+            ]
+        );
+        assert!(tiles.iter().all(|t| t[2] - t[0] <= AHN_TILE && t[3] - t[1] <= AHN_TILE));
+        assert_eq!(ahn_tiles([0.0, 0.0, 2000.0, 100.0]).len(), 1);
+        assert_eq!((src.datum(), src.time_zone()), ("NAP", "Europe/Amsterdam"));
+        assert!(!src.has_intensity_and_far());
+        assert!(crate::fetch::check_bbox(src, [52.383, 4.535, 52.395, 4.552]).is_ok());
+        assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_err());
+        #[derive(serde::Deserialize)]
+        struct T {
+            terrain: Source,
+        }
+        assert_eq!(toml::from_str::<T>("terrain = \"ahn4\"").unwrap().terrain, src);
     }
 
     /// Spa: rows from the profile service on UTM 31N, inside Wallonia,

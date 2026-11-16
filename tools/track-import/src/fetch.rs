@@ -116,6 +116,10 @@ pub enum Kind {
     /// Terrain as rows of heights from Wallonia's profile service, over a
     /// grid box [e0, n0, e1, n1] in whole metres, written as a GeoTIFF.
     Profiles { grid: Grid, area: [i32; 4] },
+    /// A tiled source's coverage over a grid box [e0, n0, e1, n1] in whole
+    /// metres, fetched tile by tile (`terrain::ahn_tiles`) and assembled
+    /// into one GeoTIFF; `fill`: its gaps filled (the ground).
+    Mosaic { grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
 }
 
 /// One file to download.
@@ -314,11 +318,15 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     let ll = format!("lat {s}..{n}, lon {we}..{e} ({km2:.2} km^2)");
     let dtm = src.terrain.dtm(g);
     let mut area = format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0);
+    let tiles = terrain::ahn_tiles(g).len();
     let kind = if src.terrain.by_profiles() {
         let (cols, rows) = profile::size(g, profile::CELL);
         let n = profile::batches(cols, rows, profile::MAX_SAMPLES).len();
         area += &format!("; {rows} rows of {cols} heights, {} m apart, in {n} requests", profile::CELL);
         Kind::Profiles { grid, area: g.map(|v| v.round() as i32) }
+    } else if src.terrain.tiled() {
+        area += &format!("; in {tiles} tiles of at most {:.0} km", terrain::AHN_TILE / 1000.0);
+        Kind::Mosaic { grid, area: g.map(|v| v.round() as i32), coverage: terrain::AHN_DTM, fill: true }
     } else {
         Kind::Terrain(grid)
     };
@@ -348,7 +356,11 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     if let Some(dsm) = src.terrain.dsm(g) {
         p.push(Download {
             what: dsm.what,
-            kind: Kind::Terrain(grid),
+            kind: if src.terrain.tiled() {
+                Kind::Mosaic { grid, area: g.map(|v| v.round() as i32), coverage: terrain::AHN_DSM, fill: false }
+            } else {
+                Kind::Terrain(grid)
+            },
             path: src.dsm.clone(),
             url: dsm.url,
             query: None,
@@ -545,8 +557,9 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
             }
         },
-        // Checked row by row as it comes (`profile::place`).
-        Kind::Profiles { .. } => Attempt::Ok,
+        // Checked row by row as it comes (`profile::place`), or tile by
+        // tile (`fetch_mosaic`).
+        Kind::Profiles { .. } | Kind::Mosaic { .. } => Attempt::Ok,
         Kind::Zip if bytes.starts_with(b"PK\x03\x04") => Attempt::Ok,
         Kind::Zip => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
@@ -689,6 +702,52 @@ fn fetch_profiles(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     std::fs::write(part, r.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
+/// Fetches a tiled coverage over grid box `g` tile by tile (each checked
+/// and retried like a download), assembles the tiles, fills the gaps when
+/// `fill` (the ground: no data under buildings and water), and writes it
+/// to `part` as a GeoTIFF.
+fn fetch_mosaic(grid: Grid, g: [f64; 4], coverage: &'static str, fill: bool, part: &Path) -> Result<(), String> {
+    let cell = terrain::AHN_CELL;
+    let (cols, rows) = (((g[2] - g[0]) / cell).round() as usize, ((g[3] - g[1]) / cell).round() as usize);
+    let mut all = geotiff::Raster::blank(cols, rows, (g[0], g[3]), cell, f32::MAX, Some(grid.epsg()));
+    let tiles = terrain::ahn_tiles(g);
+    let tile_part = part.with_extension("tile");
+    for (k, t) in tiles.iter().enumerate() {
+        let d = Download {
+            what: coverage,
+            kind: Kind::Terrain(grid),
+            path: tile_part.clone(),
+            url: terrain::ahn_url(coverage, *t),
+            query: None,
+            estimate: 0,
+            area: String::new(),
+            cap: None,
+        };
+        let got = with_backoff(
+            ATTEMPTS,
+            FIRST_WAIT,
+            |_| curl_once(&d, &tile_part),
+            |wait, why| {
+                println!("  {why}; trying again in {} s", wait.as_secs());
+                std::thread::sleep(wait);
+            },
+        );
+        let pasted = got.and_then(|_| {
+            let bytes = std::fs::read(&tile_part).map_err(|e| format!("{}: {e}", tile_part.display()))?;
+            let tile = geotiff::Raster::read(&bytes)?;
+            all.paste(&tile)
+        });
+        let _ = std::fs::remove_file(&tile_part);
+        pasted.map_err(|e| format!("tile E {:.0}..{:.0}, N {:.0}..{:.0}: {e}", t[0], t[2], t[1], t[3]))?;
+        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0}", k + 1, tiles.len(), t[0], t[2], t[1], t[3]);
+    }
+    if fill {
+        let filled = all.fill_holes();
+        println!("  filled {filled} cells ({:.1} %) without ground data (under buildings, water)", 100.0 * filled as f64 / (cols * rows) as f64);
+    }
+    std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
+}
+
 /// Command-line options of `fetch`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -766,6 +825,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("fetching {} ...", d.path.display());
         let result = match d.kind {
             Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
+            Kind::Mosaic { grid, area, coverage, fill } => fetch_mosaic(grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
             _ => with_backoff(
                 ATTEMPTS,
                 FIRST_WAIT,

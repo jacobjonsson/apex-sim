@@ -35,6 +35,7 @@ mod far;
 mod fetch;
 mod geotiff;
 mod grid;
+mod inflate;
 mod json;
 mod lap;
 mod library;
@@ -567,6 +568,7 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
     let grid = match recipe.terrain.grid() {
         grid::Grid::Osgb => "National Grid".to_string(),
         grid::Grid::Utm(z) => format!("ETRS89 / UTM {z}N"),
+        grid::Grid::Rd => "RD New".to_string(),
     };
     let _ = writeln!(
         t,

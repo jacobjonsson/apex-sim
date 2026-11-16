@@ -1,7 +1,7 @@
 //! WGS84 latitude/longitude (OpenStreetMap) to the projected grid a
 //! terrain source comes on, and back.
 //!
-//! Two grids so far (APE-174):
+//! Three grids so far (APE-174, APE-312):
 //! - the Ordnance Survey National Grid (EPSG:27700, the Environment
 //!   Agency's LIDAR grid): a seven-parameter Helmert shift from WGS84 to
 //!   OSGB36 and the OS transverse Mercator projection, both from the OS
@@ -12,7 +12,13 @@
 //!   and WGS84 / UTM, EPSG:326xx, are the same projection): the same
 //!   transverse Mercator series on the GRS80 ellipsoid. ETRS89 is taken as
 //!   WGS84: they part by well under a metre in 2026 (Europe drifts ~2.5
-//!   cm a year).
+//!   cm a year);
+//! - the Dutch grid, RD New (EPSG:28992, AHN's grid): the oblique
+//!   stereographic projection (EPSG method 9809, IOGP Guidance Note 7-2)
+//!   on the Bessel 1841 ellipsoid of the Amersfoort datum, reached from
+//!   WGS84 by the seven-parameter Helmert shift of EPSG:28992's usual
+//!   definition. Good to about a metre: the exact RDNAPTRANS 2018
+//!   correction grid is not used.
 //!
 //! The importer measures and removes what is left by aligning the outline
 //! to the terrain (see `build`).
@@ -27,6 +33,8 @@ const WGS84: Ellipsoid = Ellipsoid { a: 6_378_137.0, b: 6_356_752.314_245 };
 const AIRY1830: Ellipsoid = Ellipsoid { a: 6_377_563.396, b: 6_356_256.909 };
 /// ETRS89's ellipsoid (b differs from WGS84's by 0.1 mm).
 const GRS80: Ellipsoid = Ellipsoid { a: 6_378_137.0, b: 6_356_752.314_140 };
+/// The Amersfoort datum's ellipsoid (a 6 377 397.155 m, 1/f 299.152 812 8).
+const BESSEL1841: Ellipsoid = Ellipsoid { a: 6_377_397.155, b: 6_377_397.155 * (1.0 - 1.0 / 299.152_812_8) };
 
 impl Ellipsoid {
     fn e2(&self) -> f64 {
@@ -97,6 +105,65 @@ impl TransverseMercator {
     }
 }
 
+/// An oblique stereographic projection (EPSG method 9809, IOGP Guidance
+/// Note 7-2 section 3.1.6): the ellipsoid mapped conformally onto a sphere
+/// touching it at the origin, then projected stereographically.
+struct ObliqueStereographic {
+    ellipsoid: Ellipsoid,
+    /// Scale at the origin.
+    k0: f64,
+    /// Origin [deg].
+    lat0: f64,
+    lon0: f64,
+    /// Grid coordinates of the origin [m].
+    e0: f64,
+    n0: f64,
+}
+
+impl ObliqueStereographic {
+    /// Latitude/longitude [deg] on the projection's own ellipsoid to
+    /// easting and northing [m].
+    fn project(&self, lat: f64, lon: f64) -> (f64, f64) {
+        let Ellipsoid { a, .. } = self.ellipsoid;
+        let e2 = self.ellipsoid.e2();
+        let e = e2.sqrt();
+        let (phi0, lam0) = (self.lat0.to_radians(), self.lon0.to_radians());
+        let s0 = phi0.sin();
+        let rho0 = a * (1.0 - e2) / (1.0 - e2 * s0 * s0).powf(1.5);
+        let nu0 = a / (1.0 - e2 * s0 * s0).sqrt();
+        let r = (rho0 * nu0).sqrt();
+        let n = (1.0 + e2 * phi0.cos().powi(4) / (1.0 - e2)).sqrt();
+        // The conformal latitude chi of latitude phi, up to the constant c.
+        let w = |phi: f64| {
+            let s = phi.sin();
+            (((1.0 + s) / (1.0 - s)) * ((1.0 - e * s) / (1.0 + e * s)).powf(e)).powf(n)
+        };
+        let w1 = w(phi0);
+        let sin_chi00 = (w1 - 1.0) / (w1 + 1.0);
+        let c = (n + s0) * (1.0 - sin_chi00) / ((n - s0) * (1.0 + sin_chi00));
+        let w2 = c * w1;
+        let chi0 = ((w2 - 1.0) / (w2 + 1.0)).asin();
+        let (phi, lam) = (lat.to_radians(), lon.to_radians());
+        let dl = n * (lam - lam0);
+        let wp = c * w(phi);
+        let chi = ((wp - 1.0) / (wp + 1.0)).asin();
+        let b = 1.0 + chi.sin() * chi0.sin() + chi.cos() * chi0.cos() * dl.cos();
+        let k = 2.0 * r * self.k0 / b;
+        (self.e0 + k * chi.cos() * dl.sin(), self.n0 + k * (chi.sin() * chi0.cos() - chi.cos() * chi0.sin() * dl.cos()))
+    }
+}
+
+/// RD New: origin at the Onze Lieve Vrouwetoren in Amersfoort,
+/// 52deg 09' 22.178" N 5deg 23' 15.500" E, scale 0.999 907 9.
+const RD_NEW: ObliqueStereographic = ObliqueStereographic {
+    ellipsoid: BESSEL1841,
+    k0: 0.999_907_9,
+    lat0: 52.0 + 9.0 / 60.0 + 22.178 / 3600.0,
+    lon0: 5.0 + 23.0 / 60.0 + 15.5 / 3600.0,
+    e0: 155_000.0,
+    n0: 463_000.0,
+};
+
 const NATIONAL_GRID: TransverseMercator = TransverseMercator { ellipsoid: AIRY1830, f0: 0.999_601_271_7, lat0: 49.0, lon0: -2.0, e0: 400_000.0, n0: -100_000.0 };
 
 /// The projected grid a terrain source comes on.
@@ -106,6 +173,9 @@ pub enum Grid {
     Osgb,
     /// UTM zone (northern hemisphere) on ETRS89.
     Utm(u8),
+    /// The Dutch grid, Amersfoort / RD New (EPSG:28992); AHN's heights are
+    /// above NAP.
+    Rd,
 }
 
 impl Grid {
@@ -117,6 +187,10 @@ impl Grid {
                 NATIONAL_GRID.project(lat, lon)
             }
             Self::Utm(zone) => utm(zone).project(lat, lon),
+            Self::Rd => {
+                let (lat, lon) = wgs84_to_amersfoort(lat, lon);
+                RD_NEW.project(lat, lon)
+            }
         }
     }
 
@@ -130,6 +204,7 @@ impl Grid {
                 let lat = n / 111_100.0;
                 (lat, utm_meridian(zone) + (e - 500_000.0) / (111_300.0 * lat.to_radians().cos().max(0.2)))
             }
+            Self::Rd => (RD_NEW.lat0 + (n - 463_000.0) / 111_200.0, RD_NEW.lon0 + (e - 155_000.0) / 68_000.0),
         };
         for _ in 0..10 {
             let (e0, n0) = self.to_grid(lat, lon);
@@ -166,6 +241,16 @@ impl Grid {
                     || epsg == 32600 + z
                     || ((32..=34).contains(&z) && (epsg == 6707 + z - 32 || epsg == 7791 + z - 32))
             }
+            Self::Rd => epsg == 28992,
+        }
+    }
+
+    /// The EPSG code a raster written on this grid carries.
+    pub fn epsg(self) -> u32 {
+        match self {
+            Self::Osgb => 27700,
+            Self::Utm(z) => 25800 + u32::from(z),
+            Self::Rd => 28992,
         }
     }
 
@@ -174,6 +259,7 @@ impl Grid {
         match self {
             Self::Osgb => "the British National Grid (EPSG:27700)".into(),
             Self::Utm(z) => format!("ETRS89 / UTM zone {z}N (EPSG:258{z:02})"),
+            Self::Rd => "the Dutch grid, Amersfoort / RD New (EPSG:28992)".into(),
         }
     }
 }
@@ -198,6 +284,21 @@ pub fn wgs84_to_osgb36(lat: f64, lon: f64) -> (f64, f64) {
         tz - ry * x + rx * y + (1.0 + s) * z,
     ];
     AIRY1830.geodetic(shifted)
+}
+
+/// WGS84 (ETRS89) to Amersfoort latitude/longitude [deg]: the inverse of
+/// EPSG:28992's usual shift from Amersfoort to WGS84 (position vector,
+/// tx 565.417 m, ty 50.3319 m, tz 465.552 m, rx -0.398957", ry 0.343988",
+/// rz -1.8774", scale 4.0725 ppm), good to about a metre against
+/// RDNAPTRANS 2018. Inverted by negating the parameters, which is exact to
+/// well under a millimetre for rotations of a few microradians.
+pub fn wgs84_to_amersfoort(lat: f64, lon: f64) -> (f64, f64) {
+    let [x, y, z] = WGS84.cartesian(lat, lon);
+    let (tx, ty, tz, s) = (565.417, 50.3319, 465.552, 4.0725e-6);
+    let [rx, ry, rz] = [-0.398957f64, 0.343988, -1.8774].map(|arcsec| -(arcsec / 3600.0).to_radians());
+    let [x, y, z] = [x - tx, y - ty, z - tz].map(|v| v / (1.0 + s));
+    let shifted = [x - rz * y + ry * z, rz * x + y - rx * z, -ry * x + rx * y + z];
+    BESSEL1841.geodetic(shifted)
 }
 
 #[cfg(test)]
@@ -269,6 +370,55 @@ mod tests {
         assert!((north + 0.2811 * 45.6156f64.to_radians().sin()).abs() < 0.01, "{north}");
     }
 
+    /// IOGP Guidance Note 7-2's worked example of the oblique stereographic
+    /// projection (3.1.6), on RD New: 53deg N 6deg E (Amersfoort datum) is
+    /// E 196 105.283, N 557 057.739.
+    #[test]
+    fn rd_projection_matches_the_iogp_worked_example() {
+        let (e, n) = RD_NEW.project(53.0, 6.0);
+        assert!((e - 196_105.283).abs() < 1e-3 && (n - 557_057.739).abs() < 1e-3, "{e:.3} {n:.3}");
+        // The origin is the false origin.
+        let (e, n) = RD_NEW.project(RD_NEW.lat0, RD_NEW.lon0);
+        assert!((e - 155_000.0).abs() < 1e-6 && (n - 463_000.0).abs() < 1e-6, "{e:.6} {n:.6}");
+    }
+
+    /// The whole chain from WGS84: the RD origin, the Amersfoort tower, is
+    /// 52.155 174 40 N 5.387 206 21 E on ETRS89 (the published RD to WGS84
+    /// approximation), here to within a metre; Zandvoort's start/finish
+    /// line is near RD (97 500, 489 400); the inverse round-trips; and
+    /// true north leans east of grid north west of the origin.
+    #[test]
+    fn rd_from_wgs84_round_trip_and_convergence() {
+        let (e, n) = Grid::Rd.to_grid(52.155_174_40, 5.387_206_21);
+        assert!((e - 155_000.0).hypot(n - 463_000.0) < 1.0, "{e:.2} {n:.2}");
+        // The datum shift itself is about a hundred metres.
+        let (la, lo) = wgs84_to_amersfoort(52.155_174_40, 5.387_206_21);
+        let metres = ((la - 52.155_174_40) * 111_200.0).hypot((lo - 5.387_206_21) * 68_000.0);
+        assert!((80.0..140.0).contains(&metres), "shift {metres:.1} m");
+        // Zandvoort and the corners of its raceway ways, against the
+        // published RD approximation polynomials (Schreutelkamp and Strang
+        // van Hees, good to ~0.25 m): within half a metre.
+        for (lat, lon, re, rn) in [
+            (52.389_47, 4.542_88, 97_523.678, 489_403.200),
+            (52.384_370_1, 4.538_723_9, 97_234.121, 488_839.091),
+            (52.391_834_8, 4.553_056_5, 98_219.436, 489_658.284),
+        ] {
+            let (e, n) = Grid::Rd.to_grid(lat, lon);
+            assert!((e - re).hypot(n - rn) < 0.5, "{lat} {lon}: {e:.3} {n:.3} vs {re} {rn}: {:.3} m", (e - re).hypot(n - rn));
+        }
+        for (lat, lon) in [(52.389_47, 4.542_88), (53.4, 6.9), (50.8, 5.7), (52.0, 3.5)] {
+            let (e, n) = Grid::Rd.to_grid(lat, lon);
+            let (lat2, lon2) = Grid::Rd.to_wgs84(e, n);
+            assert!((lat - lat2).abs() < 1e-8 && (lon - lon2).abs() < 1e-8, "{lat} {lon} -> {lat2} {lon2}");
+        }
+        // Convergence at Zandvoort: about (5.388 - 4.543) sin(52.16) = 0.67
+        // deg, true north east of grid north.
+        let (e, n) = Grid::Rd.to_grid(52.389_47, 4.542_88);
+        let ([lat, lon], north) = Grid::Rd.place(e, n);
+        assert!((lat - 52.389_47).abs() < 1e-8 && (lon - 4.542_88).abs() < 1e-8);
+        assert!((north - 0.67).abs() < 0.03, "{north}");
+    }
+
     #[test]
     fn epsg_codes() {
         assert!(Grid::Osgb.is_epsg(27700) && !Grid::Osgb.is_epsg(25832));
@@ -277,5 +427,6 @@ mod tests {
         }
         assert!(!Grid::Utm(32).is_epsg(25833) && !Grid::Utm(32).is_epsg(6708) && !Grid::Utm(32).is_epsg(27700));
         assert!(Grid::Utm(33).is_epsg(6708) && Grid::Utm(33).is_epsg(25833));
+        assert!(Grid::Rd.is_epsg(28992) && !Grid::Rd.is_epsg(25831) && !Grid::Utm(31).is_epsg(28992));
     }
 }

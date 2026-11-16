@@ -1,0 +1,45 @@
+# Recipe for track-import: Circuit Zandvoort, Grand Prix circuit, from
+# public data (APE-312 sets up its sources; APE-313 builds the track).
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
+#
+# writes data/tracks/zandvoort.toml and .height. Download the inputs into
+# the git-ignored data/raw/zandvoort/ first (it shows each file, URL and
+# size and asks; --dry-run only shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
+#
+# Draft: the sources only. The lap (start line, layout, pit lane), the
+# notes and the library entry come with APE-313.
+
+name = "Circuit Zandvoort"
+output = "tracks/zandvoort"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees. The circuit,
+# from Tarzan to Scheivlak, with ~150 m round it.
+bbox = [52.3820, 4.5340, 52.3960, 4.5570]
+raw = "raw/zandvoort"
+
+# Ground and surface from AHN4 (Actueel Hoogtebestand Nederland, flown
+# 2020-2022), 0.5 m, from PDOK's coverage service on RD New, in tiles of
+# at most 2 km assembled by fetch; the ground's gaps (under buildings and
+# water) filled from round about. Heights above NAP. CC0 1.0.
+terrain = "ahn4"
+dtm = "dtm_05m.tif"
+dsm = "dsm_05m.tif"
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 15.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Circuit Zandvoort, Grand Prix circuit (4.259 km), built from public data for apex-sim.",
+    "",
+    "Ground and surface heights: Actueel Hoogtebestand Nederland (AHN4), 0.5 m DTM and DSM,",
+    "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0). CC0 1.0.",
+    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+]
