@@ -23,6 +23,7 @@
 //! (the board's traffic), so the field replays them exactly.
 
 use crate::autopilot::Traffic;
+use crate::trace;
 use apex_track::Track;
 use apex_vehicle::Car;
 
@@ -75,9 +76,23 @@ impl Marshal {
         grow(&mut self.wrong, heading < -0.5);
         if self.waiting.is_none() && self.clock > SETTLE && (self.stuck > STUCK_TIME || self.off > OFF_TIME || self.wrong > WRONG_TIME) {
             self.waiting = Some(self.clock);
+            if trace::on() {
+                let why = if self.stuck > STUCK_TIME {
+                    "stuck"
+                } else if self.off > OFF_TIME {
+                    "off the track and slow"
+                } else {
+                    "the wrong way round"
+                };
+                trace::emit(me, trace::What::MarshalWait { why });
+            }
         }
-        self.waiting?;
+        let since = self.waiting?;
         let pose = rejoin(track, here.s, traffic, me)?;
+        if trace::on() {
+            let s = track.locate(apex_core::math::Vec3::new(pose.0, pose.1, 0.0), None).s;
+            trace::emit(me, trace::What::MarshalReset { s, waited: self.clock - since });
+        }
         self.waiting = None;
         self.stuck = 0.0;
         self.off = 0.0;

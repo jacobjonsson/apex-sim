@@ -19,6 +19,8 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
   audio FILE [SECONDS]       a recorded session's sound to a WAV
   replay FILE                plays a recorded session back
   tracks                     lists the track library
+  scenario NAME|all|list     headless scenarios, checked, traced [--seeds N]
+                             [--jobs N] [--trace PATH] [--set K=V]
   textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]
 
 The command comes first, then the options (--track ID, --car FILE,

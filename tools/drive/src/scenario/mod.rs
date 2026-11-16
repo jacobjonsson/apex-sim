@@ -1,0 +1,551 @@
+//! Named, deterministic headless scenarios (`drive scenario`): a few cars
+//! set up for one situation (a pass on a straight, a standing start, a
+//! car into a barrier, two cars side by side touching, a spin), run for a
+//! time limit with the event trace on (`trace.rs`), and checked.
+//!
+//! Scenarios are defined in code ([`list`]), each with its checks right
+//! next to it: a setup places cars, picks their robots and may script car
+//! 0's first seconds, which a data file could only describe with a little
+//! language of its own; the checks are predicates over the run. Their
+//! numbers are parameters with defaults ([`Param`]) that `--set key=value`
+//! overrides, as are the contact constants (`contact.*`) and every robot's
+//! driver (`driver.gap`, `driver.wander`, `driver.mistakes`).
+//!
+//! A run is deterministic: the same scenario, seed and parameters give
+//! the same trace to the byte, on one thread or many. The seed changes
+//! what each scenario says it changes (a gap, an angle, the grid's order);
+//! seed 1 is the scenario as described.
+
+pub mod list;
+pub mod runner;
+pub mod world;
+
+use crate::autopilot::{Driver, Plan, Traffic};
+use crate::trace::{self, Event, What};
+use apex_track::{Track, TrackLibrary};
+use apex_vehicle::contact::{ContactParams, WallMap};
+use apex_vehicle::{Car, CarDefinition, GRAVITY};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+use world::{Setup, World};
+
+pub type AnyResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The car every scenario runs (the robots' reference car).
+pub const CAR: &str = "cars/ff1600_placeholder.toml";
+
+/// A track and car, its barriers and the racing robot's plan there:
+/// loaded and planned once per process, whichever scenarios share it.
+#[derive(Debug)]
+pub struct Site {
+    pub track: Arc<Track>,
+    pub walls: Option<Arc<WallMap>>,
+    pub def: CarDefinition,
+    /// The reference robot's plan (`Plan::racing`, as `drive lap`'s).
+    pub plan: Arc<Plan>,
+}
+
+type SiteCell = Arc<OnceLock<Result<Arc<Site>, String>>>;
+
+impl Site {
+    /// The site of library track `track_id` (under `data`) with the car
+    /// `car`, from the process's cache (the first asker loads and plans;
+    /// others asking meanwhile wait for it).
+    pub fn get(data: &Path, track_id: &str, car: &str) -> AnyResult<Arc<Site>> {
+        static SITES: Mutex<Vec<(String, SiteCell)>> = Mutex::new(Vec::new());
+        let key = format!("{} {track_id} {car}", data.display());
+        let cell = {
+            let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+            match sites.iter().find(|(k, _)| *k == key) {
+                Some((_, c)) => Arc::clone(c),
+                None => {
+                    let c = SiteCell::default();
+                    sites.push((key, Arc::clone(&c)));
+                    c
+                }
+            }
+        };
+        cell.get_or_init(|| Self::load(data, track_id, car).map(Arc::new).map_err(|e| e.to_string())).clone().map_err(Into::into)
+    }
+
+    fn load(data: &Path, track_id: &str, car: &str) -> AnyResult<Site> {
+        let lib = TrackLibrary::load(data)?;
+        let entry = lib.tracks.iter().find(|t| t.id == track_id).ok_or_else(|| format!("no track {track_id:?} in the library"))?;
+        let track = Arc::new(Track::load(data, &entry.file)?);
+        let walls = Some(Arc::new(crate::walls::of_track(data, &entry.file, &track)?));
+        let def = CarDefinition::load(data, car)?;
+        let plan = Arc::new(Plan::racing(&track, &def));
+        Ok(Site { track, walls, def, plan })
+    }
+
+    /// A car on this track (at the origin until placed): tires and brakes
+    /// `warm` (as after an out-lap), else at the air's temperature, as
+    /// `drive lap` starts them.
+    pub fn new_car(&self, warm: bool) -> Car {
+        let mut car = Car::new(self.def.clone());
+        car.set_surface(self.track.clone());
+        let air = apex_tire::Ambient::default();
+        car.set_ambient(air);
+        if !warm {
+            car.set_tire_temperatures(air.air);
+            car.set_brake_temperatures(air.air);
+        }
+        car
+    }
+
+    /// Stations per metre along the lap.
+    fn ds(&self) -> f64 {
+        self.track.length() / self.track.stations().len() as f64
+    }
+
+    /// The reference robot's line at `s` [m]: its offset from the
+    /// centreline [m] and its planned speed [m/s].
+    pub fn line_at(&self, s: f64) -> (f64, f64) {
+        let u = s.rem_euclid(self.track.length()) / self.ds();
+        (interp(&self.plan.line.offsets, u), self.plan.speed_at(u, None).0)
+    }
+
+    /// The straights of the reference line, longest first: (where each
+    /// begins [m], its length [m]), where the line bends less than 1/400 m.
+    pub fn straights(&self) -> Vec<(f64, f64)> {
+        let k = &self.plan.line.curvature;
+        let n = k.len();
+        let ds = self.ds();
+        let straight = |i: usize| k[i % n].abs() < 1.0 / 400.0;
+        // Start from a bend so no straight is cut in two at station 0.
+        let Some(first) = (0..n).find(|&i| !straight(i)) else { return vec![(0.0, self.track.length())] };
+        let mut out = Vec::new();
+        let mut i = first;
+        while i < first + n {
+            if straight(i) {
+                let from = i;
+                while i < first + n && straight(i) {
+                    i += 1;
+                }
+                out.push(((from % n) as f64 * ds, (i - from) as f64 * ds));
+            } else {
+                i += 1;
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
+    }
+
+    /// The bends of the centreline in lap order from the line: (where
+    /// each is tightest [m], its curvature there [1/m]), each a stretch
+    /// tighter than 1/150 m, two stretches less than 40 m apart one bend.
+    pub fn corners(&self) -> Vec<(f64, f64)> {
+        let st = self.track.stations();
+        let ds = self.ds();
+        let tight = |i: usize| st[i].curvature.abs() > 1.0 / 150.0;
+        let gap = (40.0 / ds).ceil() as usize;
+        let mut out: Vec<(usize, f64)> = Vec::new();
+        let mut last_tight: Option<usize> = None;
+        for (i, station) in st.iter().enumerate() {
+            if !tight(i) {
+                continue;
+            }
+            match (out.last_mut(), last_tight) {
+                (Some(c), Some(l)) if i - l <= gap => {
+                    if station.curvature.abs() > c.1.abs() {
+                        *c = (i, station.curvature);
+                    }
+                }
+                _ => out.push((i, station.curvature)),
+            }
+            last_tight = Some(i);
+        }
+        out.into_iter().map(|(i, k)| (st[i].s, k)).collect()
+    }
+}
+
+/// Linear interpolation in a closed per-station sequence at fractional
+/// station `u`.
+fn interp(v: &[f64], u: f64) -> f64 {
+    let n = v.len();
+    let u = u.rem_euclid(n as f64);
+    let i = u.floor();
+    let f = u - i;
+    let i = i as usize % n;
+    v[i] * (1.0 - f) + v[(i + 1) % n] * f
+}
+
+/// A scenario's number: its key, default and what it is.
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    pub key: &'static str,
+    pub default: f64,
+    pub about: &'static str,
+}
+
+/// Parameters of a run: the scenario's defaults, with `--set` over them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Params {
+    values: Vec<(String, f64)>,
+    /// The keys `--set` changed.
+    pub set: Vec<String>,
+}
+
+/// Keys every scenario takes: the contact constants and the robots'
+/// drivers (`--set contact.stiffness=2e6`).
+pub const COMMON: [(&str, &str); 11] = [
+    ("contact.stiffness", "car-to-car spring per capsule pair [N/m] (4e6)"),
+    ("contact.damping", "car-to-car damping [N s/m] (4e3)"),
+    ("contact.friction", "car-to-car sliding friction (0.5)"),
+    ("contact.slip_speed", "friction is full above this sliding speed [m/s] (0.3)"),
+    ("contact.max_force", "one pair's force cap [N] (1e6)"),
+    ("contact.unload", "body spring's share as the overlap shrinks (0.05)"),
+    ("contact.wheel_stiffness", "a wheel's own stiffness [N/m] (2e6)"),
+    ("contact.wheel_unload", "a wheel spring's share as it unloads (0.4)"),
+    ("driver.gap", "every robot's follow gap over the default (1: the reference robot; field drivers 0.7..1.3)"),
+    ("driver.wander", "every robot's speed wander, a share (0: the reference robot)"),
+    ("driver.mistakes", "every robot's chance of a late braking zone (0: the reference robot)"),
+];
+
+impl Params {
+    /// `scenario`'s defaults with `set` (key, value) over them; a key the
+    /// scenario does not take is ignored here (the runner checks that
+    /// every key is taken by one of the scenarios it runs).
+    pub fn of(scenario: &Scenario, set: &[(String, f64)]) -> Self {
+        let mut values: Vec<(String, f64)> = scenario.params.iter().map(|p| (p.key.to_string(), p.default)).collect();
+        let mut changed = Vec::new();
+        for (k, v) in set {
+            let takes = scenario.params.iter().any(|p| p.key == k) || COMMON.iter().any(|c| c.0 == k);
+            if !takes {
+                continue;
+            }
+            match values.iter_mut().find(|(key, _)| key == k) {
+                Some(slot) => slot.1 = *v,
+                None => values.push((k.clone(), *v)),
+            }
+            changed.push(k.clone());
+        }
+        Self { values, set: changed }
+    }
+
+    /// The value of `key` (a scenario's own keys always have one).
+    pub fn get(&self, key: &str) -> f64 {
+        self.opt(key).unwrap_or_else(|| panic!("scenario parameter {key:?} has no value"))
+    }
+
+    /// Set `key` (not as a `--set` change).
+    pub fn put(&mut self, key: &str, value: f64) {
+        match self.values.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value,
+            None => self.values.push((key.to_string(), value)),
+        }
+    }
+
+    pub fn opt(&self, key: &str) -> Option<f64> {
+        self.values.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+    }
+
+    /// `driver.*` on `d`.
+    pub fn driver(&self, d: &mut Driver) {
+        if let Some(v) = self.opt("driver.gap") {
+            d.gap = v;
+        }
+        if let Some(v) = self.opt("driver.wander") {
+            d.wander = v;
+        }
+        if let Some(v) = self.opt("driver.mistakes") {
+            d.mistakes = v;
+        }
+    }
+
+    /// `contact.*` over `p`.
+    pub fn contact(&self, mut p: ContactParams) -> ContactParams {
+        let set = |key: &str, x: &mut f64| {
+            if let Some(v) = self.opt(key) {
+                *x = v;
+            }
+        };
+        set("contact.stiffness", &mut p.stiffness);
+        set("contact.damping", &mut p.damping);
+        set("contact.friction", &mut p.friction);
+        set("contact.slip_speed", &mut p.slip_speed);
+        set("contact.max_force", &mut p.max_force);
+        set("contact.unload", &mut p.unload);
+        set("contact.wheel_stiffness", &mut p.wheel_stiffness);
+        set("contact.wheel_unload", &mut p.wheel_unload);
+        p
+    }
+
+    /// "key=value" for each key `--set` changed.
+    pub fn changed(&self) -> String {
+        self.set.iter().map(|k| format!("{k}={}", self.get(k))).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// A pass/fail check on a run: Ok(what it found) or Err(what was wrong).
+pub struct Check {
+    pub name: &'static str,
+    pub test: fn(&Run) -> Result<String, String>,
+}
+
+/// A named situation, its time limit, checks and what its seed changes.
+pub struct Scenario {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// What a seed other than 1 changes.
+    pub seeds: &'static str,
+    /// Library track id.
+    pub track: &'static str,
+    /// Its parameters; `limit` (the time limit [s]) among them.
+    pub params: &'static [Param],
+    /// The cars before the start, for this seed.
+    pub setup: fn(&Arc<Site>, &Params, u64) -> AnyResult<Setup>,
+    /// After each step: marks what happened; true ends the run early.
+    pub watch: fn(&mut World) -> bool,
+    pub checks: &'static [Check],
+    /// The run's key numbers for the table.
+    pub numbers: fn(&Run) -> String,
+}
+
+impl std::fmt::Debug for Scenario {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scenario({})", self.name)
+    }
+}
+
+/// A car as a run left it.
+#[derive(Debug, Clone)]
+pub struct CarEnd {
+    pub number: u32,
+    pub at: Traffic,
+    /// Distance covered along the lap [m], and where it is counted from
+    /// the line (see `World::lap_position`).
+    pub progress: f64,
+    pub lap_position: f64,
+    pub speed: f64,
+    pub upright: bool,
+    pub on_track: bool,
+    pub rescues: u32,
+}
+
+/// One scenario run with one seed.
+pub struct Run {
+    pub scenario: &'static Scenario,
+    pub seed: u64,
+    pub params: Params,
+    /// Simulated [s], and wall time [s].
+    pub t: f64,
+    pub wall: f64,
+    pub events: Vec<Event>,
+    pub marks: Vec<(f64, &'static str)>,
+    pub values: Vec<(&'static str, f64)>,
+    pub passes: Vec<(f64, usize, usize)>,
+    pub cars: Vec<CarEnd>,
+    /// The cars at the start, one line each, for the trace's header.
+    pub roster: Vec<String>,
+    /// Each check: its name, passed, what it found.
+    pub verdicts: Vec<(&'static str, bool, String)>,
+    /// The run could not be set up, or panicked.
+    pub error: Option<String>,
+}
+
+impl Run {
+    pub fn passed(&self) -> bool {
+        self.error.is_none() && self.verdicts.iter().all(|v| v.1)
+    }
+
+    pub fn value(&self, name: &str) -> Option<f64> {
+        self.values.iter().find(|v| v.0 == name).map(|v| v.1)
+    }
+
+    pub fn mark(&self, what: &str) -> Option<f64> {
+        self.marks.iter().find(|m| m.1 == what).map(|m| m.0)
+    }
+
+    /// The events named `name` ("contact.end", "room", ...).
+    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Event> + 'a {
+        self.events.iter().filter(move |e| e.name() == name)
+    }
+
+    /// Car-to-car contact episodes as they ended: (time, car, other car,
+    /// duration [s], impulse [N s], peak [N]).
+    pub fn contacts(&self) -> Vec<(f64, u32, u32, f64, f64, f64)> {
+        self.events
+            .iter()
+            .filter_map(|e| match e.what {
+                What::ContactEnd { other, dur, impulse, peak, .. } => Some((e.t, e.car, other, dur, impulse, peak)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The largest impulse of any contact or barrier episode [N s].
+    pub fn max_impulse(&self) -> f64 {
+        self.events
+            .iter()
+            .filter_map(|e| match e.what {
+                What::ContactEnd { impulse, .. } | What::BarrierEnd { impulse, .. } => Some(impulse),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
+    }
+}
+
+/// Run `scenario` with `seed` and `params` on this thread, the trace on;
+/// the track and car from `data`.
+pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) -> Run {
+    let wall = Instant::now();
+    let mut run = Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), error: None };
+    let setup = Site::get(data, scenario.track, CAR).and_then(|site| (scenario.setup)(&site, &run.params, seed));
+    let setup = match setup {
+        Ok(s) => s,
+        Err(e) => {
+            run.error = Some(format!("set-up: {e}"));
+            return run;
+        }
+    };
+    trace::start();
+    let mut w = setup.start();
+    run.roster = roster(&w);
+    let limit = run.params.get("limit");
+    let steps = (limit / world::DT).round() as u64;
+    while w.steps < steps {
+        w.step();
+        if (scenario.watch)(&mut w) {
+            break;
+        }
+    }
+    run.events = trace::finish();
+    run.t = w.t;
+    run.marks = w.marks.clone();
+    run.values = w.values.clone();
+    run.passes = w.passes.clone();
+    run.cars = (0..w.len())
+        .map(|k| {
+            let at = w.at(k);
+            let st = w.track().stations()[w.track().station_index(at.s)];
+            CarEnd {
+                number: if k == 0 { w.field.focus_number.max(1) } else { w.field.rivals[k - 1].number },
+                at,
+                progress: w.progress(k),
+                lap_position: w.lap_position(k),
+                speed: w.car(k).velocity.length(),
+                upright: w.upright(k),
+                on_track: at.offset.abs() < st.half_width + 0.5,
+                rescues: w.rescues(k),
+            }
+        })
+        .collect();
+    run.verdicts = scenario
+        .checks
+        .iter()
+        .map(|c| match (c.test)(&run) {
+            Ok(found) => (c.name, true, found),
+            Err(wrong) => (c.name, false, wrong),
+        })
+        .collect();
+    run.wall = wall.elapsed().as_secs_f64();
+    run
+}
+
+/// The cars at the start: index, number, who drives, where.
+fn roster(w: &World) -> Vec<String> {
+    (0..w.len())
+        .map(|k| {
+            let (pilot, number) = if k == 0 { (&w.pilot, w.field.focus_number.max(1)) } else { (&w.field.rivals[k - 1].pilot, w.field.rivals[k - 1].number) };
+            let pace = pilot.plan().map_or(0.0, |p| p.grip.lateral / GRAVITY);
+            let d = pilot.driver;
+            let at = w.at(k);
+            let script = if k == 0 && w.scripted { ", scripted at first" } else { "" };
+            format!(
+                "c{k} #{number}: robot at {pace:.3} g (gap {:.2}, wander {:.3}, mistakes {:.3}){script}; s={:.1} m, {:.2} m across, {:.1} m/s",
+                d.gap, d.wander, d.mistakes, at.s, at.offset, w.car(k).velocity.length()
+            )
+        })
+        .collect()
+}
+
+/// Where traces go: `out/scenario`.
+pub fn default_out() -> PathBuf {
+    PathBuf::from("out/scenario")
+}
+
+/// Every scenario by name.
+pub fn find(name: &str) -> Option<&'static Scenario> {
+    list::ALL.iter().find(|s| s.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    /// Run `name` with `seed` and assert every check passed.
+    fn passes(name: &str, seed: u64) -> Run {
+        let sc = find(name).expect("a scenario");
+        let r = run(sc, seed, Params::of(sc, &[]), &data());
+        println!("{}", runner::trace_text(&r));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        for (check, ok, what) in &r.verdicts {
+            assert!(ok, "{name} seed {seed}: {check}: {what}");
+        }
+        r
+    }
+
+    /// A car into Apex Park's tightest bend's barrier at 25 m/s: hit, off
+    /// it within half a second, most of its speed gone, upright.
+    #[test]
+    fn barrier_hit_25_passes() {
+        let r = passes("barrier_hit_25", 1);
+        assert_eq!(r.named("barrier").count(), 1, "one hit");
+    }
+
+    /// Two cars side by side, one swerving into the other: they touch,
+    /// briefly, at most twice, and both race on.
+    #[test]
+    fn side_contact_passes() {
+        let r = passes("side_contact", 1);
+        assert!(r.named("contact").count() >= 1);
+    }
+
+    /// The trace only reads: the same run with it on and off ends with
+    /// every car in the same state to the bit; and the same run twice
+    /// gives the same trace to the byte.
+    #[test]
+    fn tracing_changes_nothing_and_repeats() {
+        let sc = find("side_contact").expect("a scenario");
+        let params = Params::of(sc, &[]);
+        let site = Site::get(&data(), sc.track, CAR).unwrap();
+        let digests = |traced: bool| {
+            let setup = (sc.setup)(&site, &params, 1).unwrap();
+            if traced {
+                trace::start();
+            }
+            let mut w = setup.start();
+            for _ in 0..3000 {
+                w.step();
+            }
+            let events = if traced { trace::finish() } else { Vec::new() };
+            (w.focus.state_digest(), w.field.digest(), events.len())
+        };
+        let (on, off) = (digests(true), digests(false));
+        assert!(on.2 > 0, "nothing traced");
+        assert_eq!((on.0, on.1), (off.0, off.1), "tracing changed the cars");
+        let a = runner::trace_text(&run(sc, 2, params.clone(), &data()));
+        let b = runner::trace_text(&run(sc, 2, params, &data()));
+        let strip = |t: &str| t.lines().filter(|l| !l.starts_with("# end at")).collect::<Vec<_>>().join("\n");
+        assert_eq!(strip(&a), strip(&b));
+    }
+
+    /// `--set` reaches the run: contact stiffness and a scenario number.
+    #[test]
+    fn set_overrides_defaults() {
+        let sc = find("side_contact").expect("a scenario");
+        let p = Params::of(sc, &[("contact.stiffness".into(), 2e6), ("speed".into(), 25.0), ("slow_g".into(), 1.0)]);
+        assert_eq!(p.get("speed"), 25.0);
+        assert_eq!(p.contact(ContactParams::default()).stiffness, 2e6);
+        // A key this scenario does not take is left out.
+        assert!(p.opt("slow_g").is_none());
+        assert_eq!(p.changed(), "contact.stiffness=2000000 speed=25");
+        assert!(runner::check_set(&[sc], &[("nonsense".into(), 1.0)]).is_err());
+    }
+}

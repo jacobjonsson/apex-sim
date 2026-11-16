@@ -46,6 +46,16 @@
 //!                              (--record sets the WAV path for both)
 //!   drive tracks               lists the track library (data/tracks/
 //!                              library.toml) and exits: no devices
+//!   drive scenario NAME|all|list   named headless scenarios (a pass, a
+//!                              standing start, a barrier hit, side contact,
+//!                              a spin), each checked, scenarios x seeds
+//!                              (`--seeds N`) on `--jobs N` threads, with an
+//!                              event trace per run (robots' decisions,
+//!                              contacts, barriers, marshals) under
+//!                              out/scenario/<name>/<seed>.trace (`--trace
+//!                              PATH`); `--set K=V` a parameter. No window,
+//!                              no GPU, no devices (app/scenario.rs,
+//!                              scenario/, trace.rs)
 //!   drive textures            lists the photo-scanned texture sets
 //!                              (data/textures/manifest.toml) and whether
 //!                              they are fetched; `textures fetch
@@ -382,6 +392,9 @@ mod arms;
 mod car_model;
 mod livery;
 mod skin;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod scenario;
+mod trace;
 mod walls;
 #[cfg(windows)]
 mod cockpit;
@@ -425,6 +438,7 @@ mod app {
     mod lap;
     mod playback;
     mod preview;
+    mod scenario;
     mod session;
     // Shared by the modes.
     mod cli;
@@ -477,6 +491,7 @@ mod app {
         Help,
         Tracks,
         Textures(crate::textures::Action),
+        Scenario(self::scenario::Action),
         /// The dash's stand-in acs.exe (dash.rs).
         DashBeacon,
         Run(Mode, Box<Options>),
@@ -555,6 +570,7 @@ mod app {
         let (command, rest) = match args.first().map(String::as_str) {
             Some("tracks") => return nothing_after("tracks").map(|()| Cli::Tracks),
             Some("textures") => return crate::textures::parse(&args[1..]).map(Cli::Textures),
+            Some("scenario") => return self::scenario::parse(&args[1..]).map(Cli::Scenario),
             Some("dash-beacon") => return nothing_after("dash-beacon").map(|()| Cli::DashBeacon),
             // The program is `drive` already: `cargo run -p apex-drive --
             // drive menu` is a slip for `-- menu`, never a drive.
@@ -785,6 +801,8 @@ mod app {
             Cli::Tracks => return list_tracks(Path::new("data")),
             // Texture sets: list, stand-ins, fetch (asks first). No devices.
             Cli::Textures(action) => return Ok(crate::textures::command(&action)?),
+            // Headless scenarios: no window, no GPU, no devices.
+            Cli::Scenario(action) => return self::scenario::command(&action),
             // The dash's stand-in acs.exe (dash.rs): waits for drive to exit.
             Cli::DashBeacon => {
                 dash::beacon();

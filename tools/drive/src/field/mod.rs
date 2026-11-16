@@ -112,7 +112,13 @@ struct FieldContact {
 /// with `walls`, and, when `field` has robots, with them through a new
 /// board they share (the field is attached to it).
 pub fn touching(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>, walls: Option<Arc<WallMap>>) -> FocusContact {
-    let touch = Touch { shape: Arc::new(ContactShape::new(def)), params: ContactParams::default(), walls };
+    touching_with(focus, field, def, track, walls, ContactParams::default())
+}
+
+/// [`touching`] with contact constants `params` (`drive scenario --set
+/// contact.stiffness=...`).
+pub fn touching_with(focus: &Car, field: &mut Field, def: &CarDefinition, track: &Arc<Track>, walls: Option<Arc<WallMap>>, params: ContactParams) -> FocusContact {
+    let touch = Touch { shape: Arc::new(ContactShape::new(def)), params, walls };
     let mut numbers = vec![field.focus_number];
     numbers.extend(field.rivals.iter().map(|r| r.number));
     let widths = Arc::new(track.stations().iter().map(|s| s.half_width).collect::<Vec<_>>());
@@ -283,7 +289,9 @@ impl Field {
                 if read {
                     r.contacts.clear();
                     c.touch.on(c.first + i, &c.states, &mut r.contacts);
+                    let cars = r.contacts.len();
                     c.touch.walls(&c.states[c.first + i], &mut c.ids, &mut r.contacts);
+                    c.touch.trace_walls(c.first + i, &c.states[c.first + i], &r.contacts[cars..]);
                     c.touch.apply(&mut r.car, &r.contacts);
                     if !r.contacts.is_empty() {
                         r.touched += 1;
@@ -310,8 +318,10 @@ impl Field {
             }
             r.controls = r.pilot.controls_in_traffic(track, &mut r.car, &r.out, traffic, first + i, dt);
             r.car.set_drag_share(crate::autopilot::drag_share(traffic, first + i, track.length()));
+            crate::autopilot::trace_tow(traffic, first + i, track.length());
             r.out = r.car.step(&r.controls, dt);
-            r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
+            let timing = r.timer.update(track, r.car.position, Some(&wheel_contacts(&r.car, &r.out)), self.time);
+            crate::trace::timing(first + i, &r.timer, &timing);
         }
         if let Some(c) = &mut self.contact {
             c.states.clear();
