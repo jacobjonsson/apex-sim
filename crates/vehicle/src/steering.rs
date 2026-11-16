@@ -168,6 +168,16 @@
 //! through its own steering-gear ratio (with Ackermann the inner and outer
 //! wheels turn at different rates), plus the column's own friction and
 //! damping. See [`ColumnParams`].
+//!
+//! # Power steering (APE-265)
+//!
+//! A road car's electric power steering (`[steering.assist]`,
+//! [`AssistParams`]) shares that torque with the driver: its motor adds an
+//! assist from a boost curve of the driver's torque and the road speed, so
+//! the rim carries the rack's torque less the assist. The rack's torque is
+//! still the kingpin moments' virtual work (`CarOutput::rack_torque`);
+//! `CarOutput::steering_torque`, what the force feedback plays, is the
+//! driver's share.
 
 use crate::suspension::CornerPose;
 use apex_core::math::{Quat, Vec3};
@@ -514,6 +524,12 @@ impl SteeringStiffness {
         (shared, self.tie_rod.map_or(0.0, |k| 1.0 / k))
     }
 
+    /// The column's part of the shared compliance [m/N] (0 if rigid): with
+    /// power steering it carries only the driver's torque.
+    pub fn column_compliance(&self, per_rad: f64) -> f64 {
+        self.column.map_or(0.0, |k| per_rad * per_rad / k)
+    }
+
     pub fn is_rigid(&self) -> bool {
         self.column.is_none() && self.rack.is_none() && self.tie_rod.is_none()
     }
@@ -525,6 +541,177 @@ impl SteeringStiffness {
             }
         }
         Ok(())
+    }
+}
+
+/// Electric power steering (APE-265), `[steering.assist]`: a motor that
+/// pushes the rack (or turns the column below its torsion bar) the way the
+/// driver is already turning it.
+///
+/// The controller reads the torsion bar between the rim and the pinion,
+/// which carries the driver's torque `Td`, and asks the motor for an
+/// assist `A(|Td|, v)` from its boost curve (a table here, interpolated
+/// in both: zero up to a small deadband, then rising ever steeper, and
+/// falling with road speed). The rack's torque at the rim, the virtual
+/// work of both kingpin moments, is shared between them:
+///
+/// ```text
+///   T_rack = Td + A(Td, v)        the driver feels Td = T_rack - A
+/// ```
+///
+/// `Td + A(Td)` rises monotonically (the curve never falls), so each rack
+/// torque has exactly one split; [`AssistParams::split`] finds it on the
+/// table's segments. The motor's torque is capped at `max_torque` (its
+/// current limit through its gear, at the rim); past it the driver takes
+/// the rest.
+///
+/// The assist follows through the controller's lag at `bandwidth_hz`. It
+/// answers the torsion bar, whose torque falls as the assist rises, so
+/// the loop closes at `bandwidth (1 + K)`, `K` the boost curve's slope
+/// (Zaremba et al., SAE 980255; Badawy et al., SAE 1999-01-0399): on
+/// centre, inside the deadband, a quick rise in the rack's torque reaches
+/// the rim almost whole (road feel); where the assist is strong (parking,
+/// the snatch of torque steer as the clutch takes up) the motor catches it
+/// within a few ms. [`AssistParams::step`] is that loop's exact
+/// solution over a step, so it is the same at any step.
+///
+/// The assist is held between 0 and the rack's torque, so the rim never
+/// carries more than the rack alone would, nor against it: when the
+/// rack's torque drops or reverses faster than the lag, the assist follows
+/// it down at once (a real motor would overshoot for a few ms; on a direct
+/// drive wheel that would be a kick the car never made).
+///
+/// `inertia`, `friction` and `damping` are the motor and its gear as the
+/// driver feels them at the rim, after the controller's compensation;
+/// they add to `[steering.column]` ([`SteeringParams::felt_column`]).
+///
+/// [`SteeringParams::felt_column`]: crate::params::SteeringParams::felt_column
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistParams {
+    /// Road speeds the boost curves are given at [km/h], rising.
+    pub speeds_kmh: Vec<f64>,
+    /// Driver's torque at the rim [N m], from 0, rising.
+    pub driver_torque: Vec<f64>,
+    /// Assist at the rim [N m]: one row per speed, one value per driver
+    /// torque, from 0 and never falling. Past the last driver torque the
+    /// last segment's slope carries on (to `max_torque`).
+    pub assist: Vec<Vec<f64>>,
+    /// The motor's most torque, at the rim [N m].
+    pub max_torque: f64,
+    /// The assist's bandwidth [Hz] (first-order lag).
+    pub bandwidth_hz: f64,
+    /// Motor and gear at the rim, added to the column's [kg m^2, N m,
+    /// N m s/rad].
+    #[serde(default)]
+    pub inertia: f64,
+    #[serde(default)]
+    pub friction: f64,
+    #[serde(default)]
+    pub damping: f64,
+}
+
+impl AssistParams {
+    pub fn validate(&self) -> Result<(), String> {
+        let rising = |v: &[f64]| v.windows(2).all(|w| w[1] > w[0]) && v.iter().all(|x| x.is_finite());
+        if self.speeds_kmh.is_empty() || !rising(&self.speeds_kmh) {
+            return Err("steering.assist.speeds_kmh: at least one, rising".into());
+        }
+        if self.driver_torque.len() < 2 || self.driver_torque[0] != 0.0 || !rising(&self.driver_torque) {
+            return Err("steering.assist.driver_torque: at least two, from 0, rising".into());
+        }
+        if self.assist.len() != self.speeds_kmh.len() {
+            return Err("steering.assist.assist: one row per speed".into());
+        }
+        for row in &self.assist {
+            let ok = row.len() == self.driver_torque.len()
+                && row[0] == 0.0
+                && row.windows(2).all(|w| w[1] >= w[0])
+                && row.iter().all(|x| x.is_finite());
+            if !ok {
+                return Err("steering.assist.assist: each row one value per driver torque, from 0, never falling".into());
+            }
+        }
+        if self.max_torque.is_nan() || self.max_torque <= 0.0 || self.bandwidth_hz.is_nan() || self.bandwidth_hz <= 0.0 {
+            return Err("steering.assist: max_torque and bandwidth_hz must be > 0".into());
+        }
+        if !(self.inertia >= 0.0 && self.friction >= 0.0 && self.damping >= 0.0) {
+            return Err("steering.assist: inertia, friction and damping must be >= 0".into());
+        }
+        Ok(())
+    }
+
+    /// The boost curve at road speed `speed` [m/s]: the assist row
+    /// interpolated between the two speeds about it (the end rows past
+    /// them).
+    fn curve(&self, speed: f64) -> Vec<f64> {
+        let kmh = speed.abs() * 3.6;
+        let s = &self.speeds_kmh;
+        let k = s.partition_point(|&x| x <= kmh);
+        if k == 0 {
+            return self.assist[0].clone();
+        }
+        if k == s.len() {
+            return self.assist[k - 1].clone();
+        }
+        let w = (kmh - s[k - 1]) / (s[k] - s[k - 1]);
+        self.assist[k - 1].iter().zip(&self.assist[k]).map(|(a, b)| a + w * (b - a)).collect()
+    }
+
+    /// Assist [N m] for a driver's torque `driver` [N m] at `speed` [m/s]:
+    /// the boost curve, odd in the torque, capped at the motor's limit.
+    pub fn boost(&self, driver: f64, speed: f64) -> f64 {
+        let (g, c) = (&self.driver_torque, self.curve(speed));
+        let td = driver.abs();
+        let n = g.len() - 1;
+        let j = g.partition_point(|&x| x <= td).clamp(1, n);
+        let a = c[j - 1] + (td - g[j - 1]) * (c[j] - c[j - 1]) / (g[j] - g[j - 1]);
+        driver.signum() * a.min(self.max_torque)
+    }
+
+    /// The assist [N m] that, at `speed` [m/s], shares the rack's torque at
+    /// the rim `rack` [N m] with the driver: `rack = Td + boost(Td)`,
+    /// solved exactly on the table's segments. Same sign as `rack`.
+    pub fn split(&self, rack: f64, speed: f64) -> f64 {
+        self.solve(rack, speed).0
+    }
+
+    /// [`Self::split`] and the boost curve's slope there, d(assist)/d(Td)
+    /// (0 at the motor's limit).
+    fn solve(&self, rack: f64, speed: f64) -> (f64, f64) {
+        let (g, c) = (&self.driver_torque, self.curve(speed));
+        let r = rack.abs();
+        let h = |j: usize| g[j] + c[j];
+        let n = g.len() - 1;
+        // The segment whose rack torque spans r (the last one past its end).
+        let j = (1..=n).find(|&j| h(j) > r).unwrap_or(n);
+        let td = g[j - 1] + (r - h(j - 1)) * (g[j] - g[j - 1]) / (h(j) - h(j - 1));
+        let assist = r - td;
+        if assist >= self.max_torque {
+            return (rack.signum() * self.max_torque, 0.0);
+        }
+        (rack.signum() * assist.max(0.0), (c[j] - c[j - 1]) / (g[j] - g[j - 1]))
+    }
+
+    /// Steps the assist `state` [N m] by `dt` towards the split of `rack`
+    /// at `speed`, held between 0 and `rack`; returns it. `None` (a new
+    /// car): starts at the split.
+    ///
+    /// The controller asks for `boost(Td)` through its lag at
+    /// `bandwidth_hz`, and `Td = rack - assist` falls as the assist rises,
+    /// so the loop settles at `bandwidth (1 + K)` with `K` the boost
+    /// curve's slope: slowly on centre, fast where the assist is strong.
+    /// The step is that linearised loop's exact solution with the rack's
+    /// torque held, so it is stable at any step.
+    pub fn step(&self, state: &mut Option<f64>, rack: f64, speed: f64, dt: f64) -> f64 {
+        let (target, gain) = self.solve(rack, speed);
+        let a = match *state {
+            None => target,
+            Some(a) => target + (a - target) * (-dt * std::f64::consts::TAU * self.bandwidth_hz * (1.0 + gain)).exp(),
+        };
+        let a = if rack >= 0.0 { a.clamp(0.0, rack) } else { a.clamp(rack, 0.0) };
+        *state = Some(a);
+        a
     }
 }
 
@@ -560,7 +747,7 @@ pub fn ackermann_fraction(inner: f64, outer: f64, wheelbase: f64, track: f64) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// A drive torque on the hub (tire force Fx = T / r at the ground, the
     /// shaft's T reacted elsewhere) turns the wheel about its kingpin as the
@@ -909,6 +1096,99 @@ mod tests {
             let leaned = g.moved(left, camber, R, &pose(Vec3::ZERO, -side * 0.01, 0.0));
             assert!((leaned.kpi - g.kpi - 0.01).abs() < 2e-4, "{leaned:?}");
             assert!((leaned.caster - g.caster).abs() < 2e-4);
+        }
+    }
+
+    /// A boost table like a road car's (APE-265), for the tests.
+    pub(crate) fn test_assist() -> AssistParams {
+        AssistParams {
+            speeds_kmh: vec![0.0, 100.0],
+            driver_torque: vec![0.0, 0.5, 1.0, 2.0, 4.0],
+            assist: vec![vec![0.0, 0.0, 2.0, 12.0, 50.0], vec![0.0, 0.0, 0.5, 3.0, 15.0]],
+            max_torque: 60.0,
+            bandwidth_hz: 15.0,
+            inertia: 0.01,
+            friction: 0.2,
+            damping: 0.3,
+        }
+    }
+
+    /// The split puts the rack's torque where the boost curve says, odd in
+    /// the torque, on the table, past its end and at the motor's limit.
+    #[test]
+    fn split_solves_the_boost_curve() {
+        let a = test_assist();
+        assert!(a.validate().is_ok());
+        for speed in [0.0, 10.0, 100.0 / 3.6, 50.0] {
+            for rack in [0.0, 0.3, 0.5, 0.9, 2.0, 7.5, 20.0, 54.0, 80.0, 200.0] {
+                let assist = a.split(rack, speed);
+                let driver = rack - assist;
+                assert!(assist >= 0.0 && driver >= 0.0, "speed {speed} rack {rack}: {assist}");
+                assert!((a.boost(driver, speed) - assist).abs() < 1e-9, "speed {speed} rack {rack}: {assist} vs {}", a.boost(driver, speed));
+                assert_eq!(a.split(-rack, speed), -assist);
+            }
+            // Inside the deadband the driver holds it all.
+            assert_eq!(a.split(0.4, speed), 0.0);
+        }
+        // The motor's limit: the driver takes the rest.
+        assert_eq!(a.split(200.0, 0.0), 60.0);
+        // Halfway between the speeds, halfway between the curves.
+        assert!((a.boost(2.0, 50.0 / 3.6) - 7.5).abs() < 1e-12);
+        // Past the last driver torque the last segment's slope carries on.
+        assert!((a.boost(5.0, 0.0) - 60.0f64.min(69.0)).abs() < 1e-12);
+        assert!((a.boost(4.5, 100.0 / 3.6) - 18.0).abs() < 1e-12);
+    }
+
+    /// The assist follows a rack torque that rises, holds, drops and
+    /// reverses: never more than the rack nor against it, settled on the
+    /// split, and the same at 1 kHz and 360 Hz.
+    #[test]
+    fn assist_stays_inside_the_rack_torque() {
+        let a = test_assist();
+        let rack = |t: f64| if t < 0.5 { 40.0 * t } else if t < 1.0 { 20.0 } else if t < 1.01 { 20.0 - 3000.0 * (t - 1.0) } else { -10.0 };
+        let mut settled = Vec::new();
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut state = Some(0.0);
+            let mut t = 0.0;
+            let mut last = 0.0;
+            while t < 1.5 {
+                let r = rack(t);
+                last = a.step(&mut state, r, 5.0, dt);
+                assert!(if r >= 0.0 { (0.0..=r).contains(&last) } else { (r..=0.0).contains(&last) }, "t {t}: rack {r} assist {last}");
+                if (0.95..1.0).contains(&t) {
+                    assert!((last - a.split(20.0, 5.0)).abs() < 1e-6, "t {t}: {last}");
+                }
+                t += dt;
+            }
+            settled.push(last);
+        }
+        assert!((settled[0] - a.split(-10.0, 5.0)).abs() < 1e-6 && (settled[0] - settled[1]).abs() < 1e-9, "{settled:?}");
+        // The loop closes at (1 + slope) x its bandwidth: where the curve
+        // is steep (slope 19) it catches up within 2 ms, on its shallow
+        // start (slope 4) it is still on its way.
+        let rise = |rack: f64| {
+            let mut state = Some(0.0);
+            a.step(&mut state, rack, 0.0, 1e-3);
+            a.step(&mut state, rack, 0.0, 1e-3) / a.split(rack, 0.0)
+        };
+        assert!(rise(30.0) > 0.95 && rise(2.5) < 0.7, "{} {}", rise(30.0), rise(2.5));
+    }
+
+    #[test]
+    fn assist_tables_are_checked() {
+        let bad = [
+            AssistParams { speeds_kmh: vec![], assist: vec![], ..test_assist() },
+            AssistParams { speeds_kmh: vec![50.0, 0.0], ..test_assist() },
+            AssistParams { driver_torque: vec![0.5, 1.0, 2.0, 3.0, 4.0], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0, 1.0, 0.5, 2.0, 3.0], vec![0.0; 5]], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0; 4], vec![0.0; 5]], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0; 5]], ..test_assist() },
+            AssistParams { max_torque: 0.0, ..test_assist() },
+            AssistParams { bandwidth_hz: f64::NAN, ..test_assist() },
+            AssistParams { damping: -0.1, ..test_assist() },
+        ];
+        for b in bad {
+            assert!(b.validate().is_err(), "{b:?}");
         }
     }
 

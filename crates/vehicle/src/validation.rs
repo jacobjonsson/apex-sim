@@ -265,7 +265,7 @@ pub const GOLF_GTI_TARGETS: &[Target] = &[
         min: 0.3,
         max: 4.0,
         basis: Basis::Estimate,
-        source: "T tan(beta/2) on 0.44 / 0.73 m shafts through an unassisted rack; no logged trace found",
+        source: "T tan(beta/2) on 0.44 / 0.73 m shafts, the driver's share after the power steering (APE-265); no logged trace found",
     },
 ];
 
@@ -497,6 +497,21 @@ pub struct RampSteer {
     pub torque_peak_ay: f64,
 }
 
+/// The steering's feel about the straight ahead at 100 km/h
+/// ([`on_centre`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnCentre {
+    /// Steering-wheel torque at 0.1 g [N m] (magnitude).
+    pub torque_at_tenth_g: f64,
+    /// Torque per g from 0 to 0.1 g [N m/g] (least squares through the
+    /// origin), and per degree of steering wheel [N m/deg].
+    pub gradient: f64,
+    pub per_degree: f64,
+    /// The rack's own torque at 0.1 g [N m]: without power steering it is
+    /// `torque_at_tenth_g`.
+    pub rack_at_tenth_g: f64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepSteer {
     /// Steady yaw rate [deg/s] and the neutral-steer value [deg/s].
@@ -689,6 +704,41 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
     };
     r.torque_at_half_g = half.unwrap_or(f64::NAN);
     r.torque_at_1g = one.unwrap_or(f64::NAN);
+    r
+}
+
+/// A slow ramp steer (2 deg/s at the steering wheel) at 100 km/h, the speed
+/// held, to 0.1 g: the torque's build-up about the straight ahead (the
+/// on-centre feel; a quasi-static stand-in for the ISO 13674-1 weave).
+pub fn on_centre(def: &CarDefinition) -> OnCentre {
+    const SPEED: f64 = 100.0 / 3.6;
+    const RATE: f64 = 2.0; // deg/s, steering wheel
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let mut r = OnCentre::default();
+    // Settle straight first, then ramp.
+    let (settle, mut t) = (1.0_f64, 0.0_f64);
+    let (mut sgg, mut sgt, mut sdd, mut sdt) = (0.0, 0.0, 0.0, 0.0);
+    while t < settle + 20.0 {
+        let sw = (RATE * (t - settle).max(0.0)).to_radians();
+        let (throttle, brake) = hold_speed(&car, SPEED);
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        t += DT;
+        if t < settle {
+            continue;
+        }
+        let (ay, tq) = (out.acceleration.y / GRAVITY, -out.steering_torque);
+        if ay >= 0.1 {
+            r.torque_at_tenth_g = tq;
+            r.rack_at_tenth_g = -out.rack_torque;
+            break;
+        }
+        (sgg, sgt) = (sgg + ay * ay, sgt + ay * tq);
+        let deg = sw.to_degrees();
+        (sdd, sdt) = (sdd + deg * deg, sdt + deg * tq);
+    }
+    r.gradient = sgt / sgg;
+    r.per_degree = sdt / sdd;
     r
 }
 
@@ -954,6 +1004,39 @@ mod tests {
         assert!(car_targets("cars/av21.toml").is_none());
     }
 
+    /// The Golf's power steering (APE-265): a road car's efforts at the
+    /// rim, a lighter on-centre build-up, and through a full-throttle
+    /// launch with its shifts the rim never carries more than the rack, nor
+    /// against it, while the torque steer is still there.
+    #[test]
+    fn golf_power_steering_lightens_the_rim() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        let mut bare = def.clone();
+        bare.params.steering.assist = None;
+        let (r, rb) = (ramp_steer(&def), ramp_steer(&bare));
+        assert!((2.5..5.0).contains(&r.torque_at_half_g) && rb.torque_at_half_g > 15.0, "{r:?} {rb:?}");
+        assert!((3.0..5.0).contains(&r.torque_peak) && r.torque_peak < 0.25 * rb.torque_peak, "{r:?} {rb:?}");
+        let (o, ob) = (on_centre(&def), on_centre(&bare));
+        assert!(o.gradient > 0.0 && o.gradient < 0.5 * ob.gradient && (o.rack_at_tenth_g - ob.torque_at_tenth_g).abs() < 0.05, "{o:?} {ob:?}");
+        let mut car = Car::new(def.clone());
+        let shift = def.params.engine.rev_limit_rpm - 300.0;
+        let (mut peak, mut rack_peak, mut sum) = (0.0f64, 0.0f64, 0.0);
+        let mut n = 0.0;
+        while car.body_velocity().x < 100.0 / 3.6 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+            if out.drivetrain.rpm > shift {
+                car.shift_up();
+            }
+            let (felt, rack) = (out.steering_torque, out.rack_torque);
+            assert!(felt * rack >= 0.0 && felt.abs() <= rack.abs(), "felt {felt} rack {rack}");
+            (peak, rack_peak, sum, n) = (peak.max(felt.abs()), rack_peak.max(rack.abs()), sum + felt, n + 1.0);
+        }
+        let mean = sum / n;
+        println!("launch: rim peak {peak:.2} N m (rack {rack_peak:.2}), mean {mean:+.2}");
+        assert!(peak < 0.5 * rack_peak && peak > 2.0 && mean < -0.3, "peak {peak} rack {rack_peak} mean {mean}");
+    }
+
     /// The FF1600 driven through its fronts or all four wheels meets its
     /// layout's estimated targets (APE-218).
     #[test]
@@ -1130,4 +1213,3 @@ mod tests {
         assert!(wet.last().unwrap().distance < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
     }
 }
-

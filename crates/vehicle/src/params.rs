@@ -2,7 +2,7 @@
 
 use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
-use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack, SteeringStiffness};
+use crate::steering::{ackermann_fraction, AssistParams, ColumnParams, KingpinGeometry, Rack, SteeringStiffness};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, Compliance, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
@@ -380,9 +380,27 @@ pub struct SteeringParams {
     /// the kingpin moments (APE-252); needs the rack. Absent = rigid.
     #[serde(default)]
     pub stiffness: Option<SteeringStiffness>,
+    /// Electric power steering (APE-265, [`AssistParams`]). Absent = none:
+    /// the rim carries the rack's whole torque.
+    #[serde(default)]
+    pub assist: Option<AssistParams>,
 }
 
 impl SteeringParams {
+    /// The column as the driver feels it at the rim: `[steering.column]`
+    /// plus the power steering's motor and gear (APE-265).
+    pub fn felt_column(&self) -> ColumnParams {
+        match &self.assist {
+            None => self.column,
+            Some(a) => ColumnParams {
+                inertia: self.column.inertia + a.inertia,
+                friction: self.column.friction + a.friction,
+                damping: self.column.damping + a.damping,
+                ..self.column
+            },
+        }
+    }
+
     pub fn kingpin(&self) -> KingpinGeometry {
         KingpinGeometry {
             caster: self.caster_deg.to_radians(),
@@ -774,6 +792,9 @@ impl CarParams {
     fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        if let Some(a) = &self.steering.assist {
+            a.validate()?;
+        }
         self.brakes.validate()?;
         for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
             if let Some(b) = &axle.bump_stop {

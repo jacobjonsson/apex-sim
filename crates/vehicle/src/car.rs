@@ -223,6 +223,14 @@ pub struct CarOutput {
     /// Torque the front tires put into the steering wheel [N m], positive =
     /// turning it left. This is what force feedback renders.
     pub steering_torque: f64,
+    /// The rack's torque at the steering wheel [N m]: the virtual work of
+    /// both kingpin moments through their gears. Without power steering it
+    /// is `steering_torque`.
+    pub rack_torque: f64,
+    /// The power steering's assist at the steering wheel [N m] (APE-265):
+    /// `rack_torque - steering_torque`, the same sign as the rack's; 0
+    /// without `[steering.assist]`.
+    pub assist_torque: f64,
     /// Acceleration felt by the driver (specific force), body frame [m/s^2].
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
@@ -464,6 +472,12 @@ pub struct Car {
     /// both wheels share (column and rack mounts) and each tie rod's.
     /// None: rigid (also without a rack).
     steer_compliance: Option<(f64, f64)>,
+    /// The column's part of `steer_compliance`'s shared one [m/N]: with
+    /// power steering it twists under the driver's torque only.
+    column_compliance: f64,
+    /// The power steering's assist at the rim after the last step [N m]
+    /// (APE-265); None before the first.
+    assist: Option<f64>,
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -573,6 +587,8 @@ impl Car {
             drag_share: 1.0,
             rack: def.rack(),
             steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
+            column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
+            assist: None,
             def,
         }
     }
@@ -1458,7 +1474,15 @@ impl Car {
             }
         }
         // Rack: each kingpin moment through its own gear (virtual work).
-        out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
+        out.rack_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
+        out.steering_torque = out.rack_torque;
+        // Power steering (APE-265): the motor takes its share; the driver
+        // feels the rest.
+        if let Some(a) = &p.steering.assist {
+            let speed = self.body_velocity().x;
+            out.assist_torque = a.step(&mut self.assist, out.rack_torque, speed, dt);
+            out.steering_torque -= out.assist_torque;
+        }
         // The steering yields to it (APE-252): each wheel's force along the
         // rack is its kingpin moment's virtual work per metre of rack. The
         // column and rack mounts give to both together, each tie rod to its
@@ -1468,8 +1492,11 @@ impl Car {
         if let (Some((shared, rod)), Some(r)) = (self.steer_compliance, self.rack) {
             let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
             let a = dt / (COMPLIANCE_LAG + dt);
+            // The assist pushes the rack below the column (APE-265): the
+            // column twists under the driver's share only.
+            let assisted = self.column_compliance * out.assist_torque / r.per_rad;
             for (k, i) in [FL, FR].into_iter().enumerate() {
-                let target = shared * (force[0] + force[1]) + rod * force[k];
+                let target = shared * (force[0] + force[1]) - assisted + rod * force[k];
                 let y = &mut self.corners[i].rack_yield;
                 *y += a * (target - *y);
             }
@@ -3257,9 +3284,18 @@ mod tests {
     /// gear found by finite differences through Ackermann and the axis tilt.
     #[test]
     fn column_torque_is_the_virtual_work_of_the_kingpin_moments() {
-        let mut car = new_car();
+        for assist in [None, Some(crate::steering::tests::test_assist())] {
+            let mut car = car_with(|p| p.steering.assist = assist.clone());
+            rack_torque_is_the_virtual_work(&mut car);
+        }
+    }
+
+    /// The rack's torque against the kingpin moments' virtual work; with
+    /// power steering the rim carries the rack's less the assist, which
+    /// settles on the boost curve's split (APE-265).
+    fn rack_torque_is_the_virtual_work(car: &mut Car) {
         let sw = 0.8;
-        let out = drive(&mut car, 15.0, sw, 3.0, 1e-3);
+        let out = drive(car, 15.0, sw, 3.0, 1e-3);
         let h = 1e-6;
         let mut expected = 0.0;
         let rack = *car.rack().expect("steered through the rack");
@@ -3275,8 +3311,46 @@ mod tests {
             let delta = |sw: f64| k.solve(at(sw) + toe).0;
             expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
         }
-        assert!(out.steering_torque.abs() > 1.0 && out.corners[FL].rack_yield != 0.0);
-        assert!((out.steering_torque - expected).abs() < 1e-6, "{} vs {expected}", out.steering_torque);
+        assert!(out.rack_torque.abs() > 1.0 && out.corners[FL].rack_yield != 0.0);
+        assert!((out.rack_torque - expected).abs() < 1e-6, "{} vs {expected}", out.rack_torque);
+        assert_eq!(out.steering_torque, out.rack_torque - out.assist_torque);
+        match &car.definition().params.steering.assist {
+            None => assert_eq!(out.assist_torque, 0.0),
+            Some(a) => {
+                let split = a.split(out.rack_torque, car.body_velocity().x);
+                assert!(split.abs() > 1.0 && (out.assist_torque - split).abs() < 0.01 * split.abs(), "{} vs {split}", out.assist_torque);
+            }
+        }
+    }
+
+    /// Power steering at rest, the wheel wound to 57 deg and held: the
+    /// assist holds still at 1 kHz and 360 Hz (APE-265), and its column
+    /// twists less: the rack yields less than without it.
+    #[test]
+    fn power_steering_rests_quietly() {
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut car = car_with(|p| p.steering.assist = Some(crate::steering::tests::test_assist()));
+            let n = (1.0 / dt) as usize;
+            let c = |s: usize| Controls { steering_wheel_angle: (s as f64 / n as f64).min(1.0), ..Controls::default() };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut out = CarOutput::default();
+            for s in 0..2 * n {
+                out = car.step(&c(s), dt);
+                if s >= 2 * n - n / 5 {
+                    (lo, hi) = (lo.min(out.steering_torque), hi.max(out.steering_torque));
+                }
+            }
+            println!("parked at {:.0} Hz, wheel at 57 deg: rim {lo:.4} .. {hi:.4} N m, rack {:.3}", 1.0 / dt, out.rack_torque);
+            assert!(hi - lo < 0.02, "{lo} .. {hi}");
+            assert!(out.assist_torque.abs() > 0.5 * out.rack_torque.abs(), "{out:?}");
+            let mut bare = car_with(|_| {});
+            let mut plain = CarOutput::default();
+            for s in 0..2 * n {
+                plain = bare.step(&c(s), dt);
+            }
+            let y = |o: &CarOutput| o.corners[FL].rack_yield.abs() + o.corners[FR].rack_yield.abs();
+            assert!(y(&out) < y(&plain), "{} vs {}", y(&out), y(&plain));
+        }
     }
 
     #[test]

@@ -212,6 +212,8 @@ Tags in the file: **[pub]** from the sources below, **[est]** ours.
 | G4 | Car and Driver instrumented tests, read through search summaries of syndicated copies (the pages refused our fetches): 2017 GTI Sport manual ([page](https://autos.yahoo.com/2017-volkswagen-golf-gti-manual-224500478.html)) and the 2015 long-term GTI ([page](https://autos.yahoo.com/2015-volkswagen-gti-223500648.html)) | 2017: 0-60 mph 5.9 s, curb weight 3116 lb, 300 ft skidpad 0.94 g, 70-0 mph 154 ft. 2015: skidpad 0.93 g, 70-0 mph 156 ft. **Secondary** until read in full |
 | G5 | auto-data.net, Golf VII GTI 230 hp (2017, [page](https://www.auto-data.net/en/volkswagen-golf-vii-facelift-2017-gti-2.0-tsi-230hp-27832)) | 350 N m at 1500-4600 rpm, 230 hp at 4700-6200 rpm. **Secondary listing** |
 | G6 | Parts catalogues: left driveshaft 5Q0407271DD, 523 mm ([listing](https://partstall.ee/en/listing/vw-5q0407271dd-drive-shaft)); right driveshafts for the Golf VII at 816-817 mm ([listings](https://www.der-ersatzteile-profi.de/vw/golf/antriebswellen-g15)) | The half-shafts' overall lengths: a short left and a long right shaft, no intermediate shaft. Not for the GTI's own part numbers; joint centres are **[est]** from them |
+| G7 | Supplier pages on dual-pinion electric power steering: ZF ([page](https://www.zf.com/products/en/cars/products_64259.html)), thyssenkrupp ([page](https://www.thyssenkrupp-automotive-technology.com/en/products-and-services/steering/steering-gears/)), Bosch Servolectric on a second pinion ([page](https://bosch-mobility.com/en/solutions/steering/electric-power-steering-servo-unit-on-a-second-pinion/)); a parts listing ties a Bosch EPSdp unit to the 2015-2019 Golf | Dual-pinion EPS: the motor drives the rack through a second pinion, rated to 13-15 kN at the rack. Which supplier built the GTI's is not confirmed |
+| G8 | EPS literature: Zaremba, Liubakka and Stuntz, "Control and steering feel issues in the design of an electric power steering system", SAE 980255 (1998); Badawy, Zuraski, Bolourchi and Chandy, "Modeling and analysis of an electric power steering system", SAE 1999-01-0399; boost-curve patents US 6,282,472 and US 5,568,389 | The boost curve's form (a deadband narrower at speed, a gain rising with the driver's torque, falling with speed, capped at the motor's limit); the assist loop closing at its bandwidth times one plus the curve's slope; active damping for the return to centre. No production car's curve is published: the Golf's table is **[est]** |
 
 **Estimates** (each tagged in the file): the CG height (0.52 m), the
 weight split (61 % front), the inertias, every suspension rate and the
@@ -233,9 +235,35 @@ m) and full throttle spins them (0-100 km/h 7.39 s). So the targets use
 `validation::threshold_braking` (the best constant pedal, 0.30-1.0 in
 0.05 steps: 0.80 here) and `launched_acceleration` (the throttle closing
 by 4 per unit of slip past 12 %, as a driver or ASR would). Also missing:
-the electric power steering's assist (APE-265; the rim carries the rack's
-whole torque, 18.7 N m at 0.5 g), synchromesh (APE-266), the body's lift
-(the loader takes none), and a body of its own (APE-267).
+synchromesh (APE-266), the body's lift (the loader takes none), and a body
+of its own (APE-267).
+
+**Power steering (APE-265)**: `[steering.assist]` gives the car its
+electric power steering (`AssistParams` in `crates/vehicle/src/steering.rs`):
+a boost table of the assist against the driver's torque at five road
+speeds (0-160 km/h), the motor's limit (100 N m at the rim, from G7's
+13 kN on a ~0.13 m steering arm [est]), the loop's bandwidth (15 Hz [est])
+and the motor as felt at the rim (inertia 0.01 kg m^2, friction 0.2 N m,
+damping 0.3 N m s/rad, all [est]). The table is [est], set for a road
+car's efforts (G8): about 3 N m at the rim parking and 3-4 N m in hard
+cornering, nothing below 0.5 N m. The rack's torque is still the kingpin
+moments' virtual work (`CarOutput::rack_torque`); the rim gets the
+driver's share. `chassis-rig` prints the split and the assisted against
+unassisted efforts, and `golf_power_steering_lightens_the_rim` holds them.
+Before -> after (unassisted -> assisted, chassis-rig and `ffb-replay`):
+
+| | Unassisted | Assisted |
+|---|---|---|
+| Rim torque at 0.5 g (ramp steer, 72 km/h) | 18.6 N m | 3.4 N m |
+| Peak rim torque (0.87 g) | 26.3 N m | 4.1 N m |
+| On centre at 100 km/h: torque at 0.1 g, gradient 0-0.1 g | 6.41 N m, 64.5 N m/g (1.08 N m/deg of rim) | 2.13 N m, 25.8 N m/g (0.44 N m/deg) |
+| Parking (`ffb-replay parking`), turning out at 100 / 425 deg | 34.3 / 46.5 N m | 3.0 / 3.5 N m (+2.0 column losses) |
+| Torque steer, full throttle 0-100: mean, peak | -1.67 N m, 23.2 N m | -0.83 N m, 6.9 N m |
+| Kerb strip at 25 m/s, rim peak to peak | 11.0 N m | 7.7 N m |
+| `ffb-replay hands-off` at 100 km/h from 10 deg (FFB thread) | never settles: 21 crossings, 39 deg residual | 7 crossings, 8.8 deg overshoot, settled in 1.77 s |
+
+The rim never carries more than the rack would alone: the assist is held
+between 0 and the rack's torque.
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig,
 2026-11-16), the car with driver and an empty tank:
@@ -251,7 +279,7 @@ Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig,
 | Step steer overshoot | 0-30 % | est | 16.9 % |
 | 100-0 km/h, best constant pedal | 33-39 m | pub (G1 35.3 m; G4 70-0 mph 154-156 ft, ~37.5 m from 100) | 35.77 m (1.10 g, pedal 0.80) |
 | Understeer change driving 0.25 g | 0.2-2.0 deg/g | est | +1.32 deg/g |
-| Torque steer at the rim, full throttle 0-100 | 0.3-4.0 N m | est (no logged trace found) | 1.75 N m, pulling right (towards the long shaft); peak 23.8 N m at the launch; 0.00 on equal shafts |
+| Torque steer at the rim, full throttle 0-100 | 0.3-4.0 N m | est (no logged trace found) | 0.88 N m with the power steering (1.75 without), pulling right (towards the long shaft); peak 6.9 N m during the launch in first (23.8 without, as the clutch takes up); 0.00 on equal shafts |
 
 What would replace the estimates: a K&C or hardpoint sheet for the MQB
 front strut and rear multi-link, an axle-load weighing of a GTI
