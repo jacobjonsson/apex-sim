@@ -829,6 +829,20 @@ mod tests {
     /// minutes and pulls away.
     #[test]
     fn a_faster_robot_passes_a_slower_one_cleanly() {
+        passes_cleanly(1.0);
+    }
+
+    /// The same with a much slower car (0.9 g against 1.1, APE-163): the
+    /// faster car is alongside sooner, so where the slower car's line runs
+    /// along the track edge it must not be squeezed into it.
+    #[test]
+    fn a_much_faster_robot_passes_a_slower_one_cleanly() {
+        passes_cleanly(0.9);
+    }
+
+    /// A robot at 1.1 g behind one at `slow_g` gets past within four
+    /// minutes, with no contact, and pulls away.
+    fn passes_cleanly(slow_g: f64) {
         let track = track("apex_park");
         let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
         let new_car = || {
@@ -838,7 +852,7 @@ mod tests {
         };
         let pilot = Autopilot::racing(&track, &def, Autopilot::RACING_PACE);
         let mut field = Field::new(&track, 3, 0, new_car, &pilot);
-        field.rivals[0].pilot = Autopilot::racing(&track, &def, 1.0);
+        field.rivals[0].pilot = Autopilot::racing(&track, &def, slow_g);
         let mut focus = new_car();
         focus.place(0.0, 400.0, 0.0);
         let mut contact = touching(&focus, &mut field, &def, &track, None);
@@ -869,6 +883,7 @@ mod tests {
             }
         }
         let (slow, fast) = (&field.rivals[0], &field.rivals[1]);
+        println!("{slow_g} g: passed at {passed_at:?} s, room made {} times, touched {} / {} ms", slow.pilot.made_room, slow.touched, fast.touched);
         assert!(passed_at.is_some(), "never got past; the slow car made room {} times", slow.pilot.made_room);
         assert_eq!((slow.touched, fast.touched), (0, 0), "touched");
         assert!(progress[1] > progress[0] + 20.0, "pulled away: {:.0} m", progress[1] - progress[0]);

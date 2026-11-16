@@ -26,9 +26,29 @@
 //! never drops below 5 % here). Banking into the corner adds `g sin(bank)`
 //! of lateral grip, banking away takes it off.
 //!
-//! **Downforce** ([`GripLimits::downforce`]) presses the tires down by
-//! `downforce v^2` on top of that, exactly as a dip's vertical curvature
-//! does, so it enters every limit the same way: more grip with speed.
+//! **Axles** ([`GripLimits::front`], [`GripLimits::rear`], APE-215). Each
+//! axle carries its own load: its share of the weight (pressed down or
+//! lifted by the hills like the whole car) plus its own downforce, which
+//! grows a little with speed as the car squats (an aero map). Downforce
+//! presses the tires down exactly as a dip's vertical curvature does, so
+//! it enters the limits the same way: more grip with speed. An axle's grip
+//! is its load times the tires' friction at that load, which falls as the
+//! load rises (load sensitivity), so doubling the load less than doubles
+//! the grip. Cornering takes each axle's share of the lateral force (the
+//! weight's), so the axle with the least grip for its share sets the
+//! limit: a car with its downforce further back than its weight runs out
+//! of front grip at speed. Accelerating moves load from the front axle to
+//! the rear and braking moves it forward ([`GripLimits::transfer`]), and
+//! each axle's friction ellipse takes its lateral share first: what is
+//! left drives (the driven axles) or brakes (both, each as much as it
+//! can), and neither may leave an axle without the grip for its lateral
+//! share (driving out of a corner unloads the front, braking into one the
+//! rear).
+//!
+//! **Crests** ([`GripLimits::crest`]): over a short crest the body's
+//! momentum lifts it off its springs, so the tires unload more than the
+//! quasi-static `v^2 k_v` says; the profile counts on that much more
+//! unloading.
 
 use crate::Track;
 use apex_core::math::Vec3;
@@ -63,21 +83,207 @@ pub struct RacingLine {
     pub length: f64,
 }
 
-/// What the car can do, for [`RacingLine::speed_profile`].
+/// What the car can do, for [`RacingLine::speed_profile`]. The three
+/// accelerations are at the car's weight on level ground (each axle's
+/// load 1); see the module docs for how load changes them.
 #[derive(Debug, Clone, Copy)]
 pub struct GripLimits {
     /// Lateral acceleration with no longitudinal demand [m/s^2].
     pub lateral: f64,
     /// Braking deceleration with no lateral demand [m/s^2].
     pub braking: f64,
-    /// Driving acceleration the tires allow with no lateral demand [m/s^2].
+    /// Driving acceleration the driven tires allow at their static load
+    /// with no lateral demand [m/s^2] (before the load the acceleration
+    /// itself moves onto them).
     pub traction: f64,
     /// Speed cap [m/s].
     pub top_speed: f64,
-    /// Aerodynamic downforce per unit mass over speed squared [1/m]: at
-    /// speed v the tires are pressed down by an extra `downforce v^2`
-    /// [m/s^2] (0 for a car without wings).
+    /// The axles: downforce and load sensitivity.
+    pub front: AxleGrip,
+    pub rear: AxleGrip,
+    /// Share of the weight on the front axle [-]: how braking counts the
+    /// two axles' grip.
+    pub weight_front: f64,
+    /// Share of the drive from the front axle's grip [-]: 0 rear drive, 1
+    /// front drive, `weight_front` all-wheel drive.
+    pub drive_front: f64,
+    /// Over a crest the tires unload this many times what the vertical
+    /// curvature says (1: quasi-static) [-].
+    pub crest: f64,
+    /// Longitudinal load transfer: the CG's height over the wheelbase [-].
+    /// Accelerating at a moves `transfer a / g` of the weight from the
+    /// front axle to the rear (0: none).
+    pub transfer: f64,
+}
+
+/// One axle, for [`GripLimits`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AxleGrip {
+    /// Downforce on the axle per unit of the mass it carries (its share
+    /// of the weight), over speed squared, at low speed [1/m]: at speed v
+    /// its tires are pressed down by an extra `downforce v^2` [m/s^2].
     pub downforce: f64,
+    /// The downforce grows with speed by this [s^2/m^2]: times
+    /// `1 + growth v^2` (the car squats nearer the ground; 0 without an
+    /// aero map).
+    pub growth: f64,
+    /// The tires' load sensitivity [-]: at `load` times the axle's static
+    /// load their friction is `1 + sensitivity (load - 1)` times the
+    /// static friction (negative for real tires; 0: friction regardless).
+    pub sensitivity: f64,
+}
+
+impl AxleGrip {
+    /// No downforce, friction regardless of load.
+    pub const PLAIN: Self = Self { downforce: 0.0, growth: 0.0, sensitivity: 0.0 };
+
+    /// Downforce per unit mass at speed `v` [m/s^2].
+    pub fn downforce_at(&self, v: f64) -> f64 {
+        self.downforce * (1.0 + self.growth * v * v) * v * v
+    }
+
+    /// The axle's grip at `load` times its static load, over its grip at
+    /// the static load [-] (the friction never below a fifth of static).
+    pub fn grip(&self, load: f64) -> f64 {
+        load * (1.0 + self.sensitivity * (load - 1.0)).max(0.2)
+    }
+}
+
+impl GripLimits {
+    /// One grip level for the whole car (both axles alike, friction
+    /// regardless of load, rear drive, quasi-static crests, no load
+    /// transfer), with
+    /// `downforce` per unit mass over v^2 on both axles [1/m].
+    pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
+        let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
+        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0 }
+    }
+
+    /// Each axle's load at station `i` of `line` at speed `v`, over its
+    /// static load [-] (at least `MIN_LOAD`).
+    pub fn loads(&self, line: &RacingLine, i: usize, v: f64) -> [f64; 2] {
+        let cos = 1.0 / (1.0 + line.grade[i] * line.grade[i]).sqrt();
+        let kv = line.vertical_curvature[i];
+        let kv = if kv < 0.0 { kv * self.crest } else { kv };
+        let body = cos + v * v * kv / GRAVITY;
+        [self.front, self.rear].map(|a| (body + a.downforce_at(v) / GRAVITY).max(MIN_LOAD))
+    }
+
+    /// The lateral acceleration the tires allow at station `i` of `line`
+    /// at speed `v` [m/s^2], with the banking's help (or not): each axle
+    /// takes its share of the cornering force, so the weaker one for its
+    /// load sets it.
+    pub fn lateral_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
+        let [f, r] = self.loads(line, i, v);
+        let into = (-line.bank[i] * line.curvature[i].signum()).sin();
+        (self.lateral * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into).max(MIN_LOAD * self.lateral)
+    }
+
+    /// The lateral acceleration the tires must give at station `i` at
+    /// speed `v` [m/s^2]: the corner's, less the banking's help.
+    fn demand(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
+        let into = (-line.bank[i] * line.curvature[i].signum()).sin();
+        (v * v * line.curvature[i].abs() - GRAVITY * into).max(0.0)
+    }
+
+    /// [`Self::loads`] with the car accelerating at `a` [m/s^2] (braking:
+    /// negative): the transfer from one axle to the other.
+    fn loads_at(&self, line: &RacingLine, i: usize, v: f64, a: f64) -> [f64; 2] {
+        let [f, r] = self.loads(line, i, v);
+        let moved = self.transfer * a / GRAVITY;
+        [(f - moved / self.weight_front).max(MIN_LOAD), (r + moved / (1.0 - self.weight_front)).max(MIN_LOAD)]
+    }
+
+    /// What each axle has left for driving or braking at `loads` with the
+    /// lateral acceleration `ay` [-]: its grip times the share of its
+    /// friction ellipse the lateral share leaves; None when an axle has
+    /// not the grip for its lateral share.
+    fn left(&self, loads: [f64; 2], ay: f64) -> Option<[f64; 2]> {
+        let mut out = [0.0; 2];
+        for (k, axle) in [self.front, self.rear].iter().enumerate() {
+            let grip = axle.grip(loads[k]);
+            let used = ay / (self.lateral * grip);
+            if used > 1.0 + 1e-9 {
+                return None;
+            }
+            out[k] = grip * (1.0 - used.min(1.0).powi(2)).sqrt();
+        }
+        Some(out)
+    }
+
+    /// The largest `a` in [0, `hi`] with `ok(a)` (false at 0: 0), by
+    /// halving: `ok` holds up to a point and not past it.
+    fn largest(hi: f64, ok: impl Fn(f64) -> bool) -> f64 {
+        if !ok(0.0) {
+            return 0.0;
+        }
+        if ok(hi) {
+            return hi;
+        }
+        let (mut lo, mut hi) = (0.0, hi);
+        for _ in 0..30 {
+            let mid = 0.5 * (lo + hi);
+            if ok(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The braking deceleration the tires allow at station `i` of `line`
+    /// at speed `v` [m/s^2]: each axle brakes with what its ellipse has
+    /// left after its lateral share, at the loads the braking itself
+    /// moves (the front's up, the rear's down), and neither runs out of
+    /// lateral grip.
+    pub fn braking_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
+        let ay = self.demand(line, i, v);
+        let wf = self.weight_front;
+        Self::largest(4.0 * self.braking, |b| {
+            self.left(self.loads_at(line, i, v, -b), ay).is_some_and(|[f, r]| b <= self.braking * (wf * f + (1.0 - wf) * r))
+        })
+    }
+
+    /// The driving acceleration the tires allow at station `i` of `line`
+    /// at speed `v` [m/s^2] (before the engine's power and drag): the
+    /// driven axles drive with what their ellipses have left after their
+    /// lateral shares, at the loads the acceleration moves (the rear's up,
+    /// the front's down), and neither axle runs out of lateral grip.
+    pub fn traction_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
+        let ay = self.demand(line, i, v);
+        let df = self.drive_front;
+        Self::largest(4.0 * self.traction, |a| {
+            self.left(self.loads_at(line, i, v, a), ay).is_some_and(|[f, r]| a <= self.traction * (df * f + (1.0 - df) * r))
+        })
+    }
+
+    /// The highest speed station `i` of `line` can be taken at, from the
+    /// lateral grip alone [m/s]: the lowest at which the corner asks for
+    /// all of it, or the speed cap if it never does.
+    fn corner_speed(&self, line: &RacingLine, i: usize) -> f64 {
+        let k = line.curvature[i].abs().max(1e-6);
+        let spare = |v: f64| self.lateral_at(line, i, v) - v * v * k;
+        // Up from rest in 1 m/s steps to the first speed it runs out at,
+        // then halve the interval.
+        let mut lo: f64 = 0.0;
+        while lo < self.top_speed && spare((lo + 1.0).min(self.top_speed)) > 0.0 {
+            lo = (lo + 1.0).min(self.top_speed);
+        }
+        if lo >= self.top_speed {
+            return self.top_speed;
+        }
+        let mut hi = (lo + 1.0).min(self.top_speed);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if spare(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
 }
 
 /// Target speed [m/s] at each station of a line.
@@ -202,32 +408,7 @@ impl RacingLine {
     pub fn speed_profile(&self, grip: &GripLimits, power: impl Fn(f64) -> f64, drag: impl Fn(f64) -> f64) -> SpeedProfile {
         let n = self.curvature.len();
         let cos = |i: usize| 1.0 / (1.0 + self.grade[i] * self.grade[i]).sqrt();
-        // Normal load at speed v over g (1 on level ground), at least 5 %.
-        // Downforce presses down like a dip: v^2 (k_v + downforce).
-        let press = |i: usize| self.vertical_curvature[i] + grip.downforce;
-        let load = |i: usize, v: f64| (cos(i) + v * v * press(i) / GRAVITY).max(MIN_LOAD);
-        // Banking into the corner: a left-hand bend has k > 0, and a
-        // positive bank raises the left edge, leaning away from it.
-        let into = |i: usize| (-self.bank[i] * self.curvature[i].signum()).sin();
-        let lateral = |i: usize, v: f64| (grip.lateral * load(i, v) + GRAVITY * into(i)).max(MIN_LOAD * grip.lateral);
-        let corner: Vec<f64> = (0..n)
-            .map(|i| {
-                // v^2 |k| = lateral grip at v, solved for v (unless the
-                // dip's or the downforce's load grows faster than the
-                // corner's demand).
-                let k = self.curvature[i].abs().max(1e-6);
-                let denom = k - grip.lateral * press(i) / GRAVITY;
-                let rhs = grip.lateral * cos(i) + GRAVITY * into(i);
-                let v = if denom > 0.0 && rhs > 0.0 { (rhs / denom).sqrt() } else { grip.top_speed };
-                // Where the load floor applies, the floor sets the limit.
-                v.min((lateral(i, v) / k).sqrt()).min(grip.top_speed)
-            })
-            .collect();
-        // Share of the longitudinal grip left at speed v at station i.
-        let ellipse = |i: usize, v: f64| {
-            let used = (v * v * self.curvature[i].abs() / lateral(i, v)).min(1.0);
-            (1.0 - used * used).sqrt()
-        };
+        let corner: Vec<f64> = (0..n).map(|i| grip.corner_speed(self, i)).collect();
         // Gravity along the line, positive uphill [m/s^2].
         let climb = |i: usize| GRAVITY * self.grade[i] * cos(i);
         let mut v = corner.clone();
@@ -235,14 +416,14 @@ impl RacingLine {
         for step in 0..2 * n {
             let i = (2 * n - 1 - step) % n;
             let j = (i + 1) % n;
-            let a = grip.braking * load(j, v[j]) * ellipse(j, v[j]) + drag(v[j]) + climb(i);
+            let a = grip.braking_at(self, j, v[j]) + drag(v[j]) + climb(i);
             v[i] = v[i].min((v[j] * v[j] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
         }
         // Forward (traction and power).
         for step in 0..2 * n {
             let i = step % n;
             let j = (i + 1) % n;
-            let a = (grip.traction * load(i, v[i]) * ellipse(i, v[i])).min(power(v[i])) - drag(v[i]) - climb(i);
+            let a = grip.traction_at(self, i, v[i]).min(power(v[i])) - drag(v[i]) - climb(i);
             v[j] = v[j].min((v[i] * v[i] + 2.0 * a.max(0.0) * self.segment(i)).sqrt());
         }
         let accel = (0..n).map(|i| (v[(i + 1) % n].powi(2) - v[i].powi(2)) / (2.0 * self.segment(i).max(1e-6))).collect();
@@ -325,7 +506,7 @@ mod tests {
     }
 
     fn grip(g: f64) -> GripLimits {
-        GripLimits { lateral: g * 9.81, braking: g * 9.81, traction: 0.6 * g * 9.81, top_speed: 60.0, downforce: 0.0 }
+        GripLimits::uniform(g * 9.81, g * 9.81, 0.6 * g * 9.81, 60.0, 0.0)
     }
 
     /// The optimised line stays inside its band, uses it (touches both
@@ -510,5 +691,66 @@ mod tests {
         let ratio = down as f64 / up as f64;
         let expected = (g.braking + 0.0995 * GRAVITY) / (g.braking - 0.0995 * GRAVITY);
         assert!((ratio / expected - 1.0).abs() < 0.1, "{ratio} vs {expected}");
+    }
+
+    /// Per axle (APE-215): with the downforce on the rear only, the front
+    /// sets a fast corner's speed (its load is its weight alone), so the
+    /// car takes it as a car without wings would; the same downforce on
+    /// both axles takes it faster. Load sensitivity costs speed where the
+    /// downforce loads the tires, and a crest margin over a crest.
+    #[test]
+    fn the_weaker_axle_sets_the_corner_speed() {
+        let speed = |g: &GripLimits, f: &dyn Fn(&mut RacingLine)| {
+            let mut l = ring(300.0);
+            f(&mut l);
+            l.speed_profile(g, |_| 50.0, |_| 0.0).speed[0]
+        };
+        let flat = |_: &mut RacingLine| {};
+        let plain = GripLimits { top_speed: 120.0, ..grip(1.0) };
+        let v_plain = speed(&plain, &flat);
+        let d = AxleGrip { downforce: 0.001, ..AxleGrip::PLAIN };
+        let rear_only = GripLimits { rear: d, ..plain };
+        let both = GripLimits { front: d, rear: d, ..plain };
+        let (v_rear, v_both) = (speed(&rear_only, &flat), speed(&both, &flat));
+        println!("ring 300 m: no wings {v_plain:.2}, rear downforce {v_rear:.2}, both {v_both:.2} m/s");
+        assert!((v_rear - v_plain).abs() < 1e-6, "{v_rear} vs {v_plain}");
+        assert!(v_both > v_plain + 3.0);
+        // v^2 / r = mu (g + d v^2): v^2 = mu g / (1 / r - mu d).
+        let expected = (plain.lateral / (1.0 / 300.0 - plain.lateral * 0.001 / GRAVITY)).sqrt();
+        assert!((v_both - expected).abs() < 1e-6, "{v_both} vs {expected}");
+        let sensitive = AxleGrip { sensitivity: -0.1, ..d };
+        let v_sens = speed(&GripLimits { front: sensitive, rear: sensitive, ..plain }, &flat);
+        assert!(v_sens < v_both - 0.5 && v_sens > v_plain, "{v_sens}");
+        let crest = |l: &mut RacingLine| l.vertical_curvature.fill(-1.0 / 400.0);
+        let (q, margin) = (speed(&plain, &crest), speed(&GripLimits { crest: 1.2, ..plain }, &crest));
+        assert!(margin < q && q < v_plain, "crest {q}, with margin {margin}");
+    }
+
+    /// Load transfer (APE-215): driving out of a corner unloads the front,
+    /// so near the corner's limit the front's spare grip, not the driven
+    /// rear's, sets how hard the car can drive; braking into one unloads
+    /// the rear the same way. On the level and
+    /// straight, rear drive gains: a = T / (1 - T h / (L g (1 - wf))).
+    #[test]
+    fn load_transfer_limits_driving_and_braking_in_a_corner() {
+        let mut l = ring(100.0);
+        l.curvature.fill(0.0);
+        let g = GripLimits { transfer: 0.1, weight_front: 0.4, traction: 0.6 * 9.81, ..grip(1.0) };
+        let a = g.traction_at(&l, 0, 20.0);
+        let expected = g.traction / (1.0 - 0.1 * g.traction / (GRAVITY * 0.6));
+        assert!((a - expected).abs() < 1e-6, "{a} vs {expected}");
+        assert!(g.braking_at(&l, 0, 20.0) > g.braking - 1e-6);
+        // At the limit of the corner, nothing left either way.
+        let l = ring(100.0);
+        let v = (g.lateral * 100.0).sqrt();
+        assert!(g.traction_at(&l, 0, v) < 1e-6 && g.braking_at(&l, 0, v) < 1e-6);
+        // Just under it (1 % of the grip spare): driving moves load off
+        // the front, which can spare only 1 % of its load, so it drives
+        // less than the rear's ellipse alone would allow.
+        let v = 0.995 * v;
+        let none = GripLimits { transfer: 0.0, ..g };
+        let (with, without) = (g.traction_at(&l, 0, v), none.traction_at(&l, 0, v));
+        assert!(with > 0.0 && with < without, "drive {with} with transfer vs {without}");
+        assert!(g.braking_at(&l, 0, v) < none.braking_at(&l, 0, v));
     }
 }

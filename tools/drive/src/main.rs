@@ -5871,8 +5871,11 @@ tools/drive/src/main.rs for all of them.";
         /// valid. In the default car the flying laps (2 and 3) land in the
         /// track's `robot_lap` window in data/tracks/library.toml; in the
         /// AV-21 (APE-171) they agree within 0.1 s and beat the FF1600's
-        /// fastest. The runs go in parallel; the track crate checks the rest
-        /// (loads, no self-overlap, centreline on asphalt).
+        /// fastest. The AV-21 laps cleanly at 1.6 g too (APE-215: it used
+        /// to understeer off Apex Park and Snetterton there, the robot
+        /// planning one grip for both axles). The runs go in parallel; the
+        /// track crate checks the rest (loads, no self-overlap, centreline
+        /// on asphalt).
         #[test]
         fn every_library_track_has_a_valid_robot_lap() {
             const LAPS: usize = 3;
@@ -5880,14 +5883,15 @@ tools/drive/src/main.rs for all of them.";
             let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
             let library = TrackLibrary::load(&data).expect("library");
             let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
-            let robot = Robot { centreline: false, pace: None, level: None };
+            const AV21_FAST: f64 = 1.6;
             let wall = Instant::now();
             let results: Vec<_> = thread::scope(|s| {
-                let runs: Vec<_> = [DEFAULT_CAR, AV21]
+                let runs: Vec<_> = [(DEFAULT_CAR, None), (AV21, None), (AV21, Some(AV21_FAST))]
                     .into_iter()
-                    .flat_map(|car_file| library.tracks.iter().map(move |entry| (car_file, entry)))
-                    .map(|(car_file, entry)| {
+                    .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
+                    .map(|(car_file, pace, entry)| {
                         let data = &data;
+                        let robot = Robot { centreline: false, pace, level: None };
                         s.spawn(move || {
                             let venue = Venue::open(data, car_file, Some(Some(&entry.id)), tires, true, None).expect("venue");
                             let track = venue.track.clone().expect("track");
@@ -5903,15 +5907,15 @@ tools/drive/src/main.rs for all of them.";
                                 t += dt;
                                 timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
                             }
-                            (car_file, entry, timer.laps)
+                            (car_file, pace, entry, timer.laps)
                         })
                     })
                     .collect();
                 runs.into_iter().map(|r| r.join().expect("robot thread")).collect()
             });
             let mut failures = Vec::new();
-            for (car_file, entry, laps) in &results {
-                let id = format!("{} in {car_file}", entry.id);
+            for (car_file, pace, entry, laps) in &results {
+                let id = format!("{} in {car_file}{}", entry.id, pace.map_or(String::new(), |g| format!(" at {g} g")));
                 let times: Vec<String> = laps.iter().map(|l| format!("{} {}", format_lap(l.time), laps::validity_text(l))).collect();
                 println!("{id}: {}", times.join(", "));
                 let Some([fastest, slowest]) = entry.robot_lap else {
@@ -5926,7 +5930,7 @@ tools/drive/src/main.rs for all of them.";
                     if !lap.valid() {
                         failures.push(format!("{id}: lap {} {}", k + 1, laps::validity_text(lap)));
                     }
-                    if k == 0 {
+                    if k == 0 || pace.is_some() {
                         continue;
                     }
                     if *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {

@@ -37,7 +37,9 @@
 //! - **Make room**: a car sitting within [`PRESSURE_GAP`] behind it for
 //!   [`PRESSURE_TIME`] is at least as fast, so on the next straight (at
 //!   least [`ROOM_STRAIGHT`] before a braking zone) it moves a car's width
-//!   and [`ROOM`] off its line, to the side with the room, and lifts to
+//!   and [`ROOM`] off its line, to a side with that room all along the
+//!   next [`ROOM_AHEAD`] (not where its line is about to sweep across the
+//!   track out of a corner, APE-163), and lifts to
 //!   [`ROOM_LIFT`] of its speed. The car behind, out of its path now,
 //!   drives its own line past (the slipstream, [`drag_share`], helps). It
 //!   keeps the room (into the bend if need be, beside its line, lifting)
@@ -65,10 +67,10 @@
 
 use crate::replay::CarInputs;
 use apex_core::math::Vec3;
-use apex_track::{GripLimits, RacingLine, SpeedProfile, Track};
+use apex_track::{AxleGrip, GripLimits, RacingLine, SpeedProfile, Track};
 use apex_vehicle::contact::BodyState;
-use apex_vehicle::{CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
-use std::sync::Arc;
+use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
+use std::sync::{Arc, Mutex};
 
 /// Air density for the robot's drag estimate [kg/m^3].
 const AIR_DENSITY: f64 = 1.2;
@@ -77,14 +79,217 @@ const AIR_DENSITY: f64 = 1.2;
 #[derive(Debug)]
 pub struct Plan {
     pub line: RacingLine,
+    /// The speed profile for the car as weighed (an empty tank).
     pub profile: SpeedProfile,
+    /// With a `[fuel]` tank: its capacity [kg] and the profile with it
+    /// full (see [`Self::speed_at`]).
+    full: Option<(f64, SpeedProfile)>,
     pub grip: GripLimits,
     /// The line point is kept this far inside the track edge [m] (half
     /// the car's track and a margin).
     pub inset: f64,
     /// Full-pedal braking deceleration from the brakes alone [m/s^2].
     brake_full: f64,
+    /// What the robot measured of its car.
+    pub feel: CarFeel,
 }
+
+/// What the robot measures of its car before it plans (APE-215): the car
+/// it drives, not the FF1600 it was first tuned in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarFeel {
+    /// Road-wheel steer above the kinematic angle per lateral
+    /// acceleration [rad per m/s^2]: a slow ramp steer at
+    /// [`FEEL_SPEED`] from 0.1 to 0.4 g, as the chassis rig measures it.
+    pub understeer: f64,
+    /// Growth of each axle's downforce with speed, front and rear [s^2/m^2]:
+    /// the downforce at speed v is the car file's times 1 + growth v^2
+    /// (the car squats and the aero map gives more; 0 without a map).
+    /// Holding [`FEEL_AERO_SPEED`] on the flat.
+    pub growth: [f64; 2],
+    /// The front tires' slip angle at their peak lateral force, at their
+    /// static load [rad]: past it, the front is sliding (understeer).
+    pub front_peak_slip: f64,
+    /// The drive force at full throttle (APE-20), at 0.5, 1.5, 2.5 ...
+    /// m/s [N]: what the car as weighed did from rest on the flat, the
+    /// robot shifting and holding the wheelspin, as its acceleration
+    /// through each whole m/s plus the robot's drag and rolling
+    /// resistance estimate (so the profile, taking that off again, gives
+    /// the car's own acceleration, shifts and driveline included). Up to
+    /// where it stopped gaining speed, there just holding the drag;
+    /// above, that power over speed.
+    pub drive: Arc<[f64]>,
+}
+
+/// The understeer gradient is measured at this speed [m/s].
+const FEEL_SPEED: f64 = 20.0;
+/// The aero map's growth with speed is measured at this speed [m/s].
+const FEEL_AERO_SPEED: f64 = 60.0;
+
+impl CarFeel {
+    /// Measure the car of `def`: a ramp steer for the understeer gradient,
+    /// with an aero map a straight run for the downforce at speed, and a
+    /// standing start to its top speed for its drive. The same car again
+    /// (every robot in a field) is measured once.
+    pub fn of(def: &CarDefinition) -> Self {
+        static MEASURED: Mutex<Vec<(String, CarFeel)>> = Mutex::new(Vec::new());
+        let key = format!("{:?} {:?} {:?}", def.params, def.front_tire, def.rear_tire);
+        if let Some((_, feel)) = MEASURED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+            return feel.clone();
+        }
+        let static_front = 0.5 * def.params.mass.mass * GRAVITY * def.params.mass.weight_front;
+        let feel = Self {
+            understeer: understeer_gradient(def),
+            growth: downforce_growth(def),
+            front_peak_slip: peak_slip(&def.front_tire, static_front),
+            drive: drive_curve(def).into(),
+        };
+        MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((key, feel.clone()));
+        feel
+    }
+
+    /// The drive force at full throttle at speed `v` [N] (see
+    /// [`Self::drive`]).
+    pub fn drive_force(&self, v: f64) -> f64 {
+        let d = &self.drive;
+        let n = d.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let x = v - 0.5;
+        if x <= 0.0 {
+            d[0]
+        } else if x < (n - 1) as f64 {
+            let i = x.floor() as usize;
+            d[i] + (x - i as f64) * (d[i + 1] - d[i])
+        } else {
+            let last = n as f64 - 0.5;
+            d[n - 1] * last / v.max(last)
+        }
+    }
+}
+
+/// The drive force at full throttle of the car of `def` (see
+/// [`CarFeel::drive`]): from rest on the flat, the robot's shifts and
+/// wheelspin control, the time through each whole m/s, for up to 60 s or
+/// until it gains no whole m/s in 3 s.
+fn drive_curve(def: &CarDefinition) -> Vec<f64> {
+    const DT: f64 = 1e-3;
+    let m = def.params.mass.mass;
+    let driven = def.params.driven_wheels();
+    let mut car = Car::new(def.clone());
+    let mut pilot = Autopilot::new();
+    let mut out = CarOutput::default();
+    let mut reached = vec![0.0];
+    let mut t = 0.0;
+    while t < 60.0 && t - reached[reached.len() - 1] < 3.0 {
+        let spin = (0..4).filter(|&i| driven[i]).map(|i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
+        let throttle = pilot.traction(spin, DT);
+        shift(&mut car, &out, throttle);
+        out = car.step(&Controls { throttle, ..Default::default() }, DT);
+        t += DT;
+        let v = car.body_velocity().x;
+        while v >= reached.len() as f64 {
+            reached.push(t);
+        }
+    }
+    let mut drive: Vec<f64> = reached.windows(2).enumerate().map(|(k, w)| m * (1.0 / (w[1] - w[0]) + resistance(def, k as f64 + 0.5))).collect();
+    // Stopped gaining speed (not out of time): its top speed is within the
+    // next whole m/s, where its drive only holds the drag.
+    if t < 60.0 {
+        drive.push(m * resistance(def, drive.len() as f64 + 0.5));
+    }
+    drive
+}
+
+/// The understeer gradient of the car of `def` [rad per m/s^2]: steering
+/// ramped at 8 deg/s at the wheel at [`FEEL_SPEED`], the road-wheel angle
+/// above the kinematic one from 0.1 to 0.4 g, as
+/// `apex_vehicle::validation::ramp_steer` measures it (stopping at 0.4 g).
+fn understeer_gradient(def: &CarDefinition) -> f64 {
+    const RATE: f64 = 8.0; // deg/s at the steering wheel
+    const DT: f64 = 1e-3;
+    let p = &def.params;
+    let mut car = Car::new(def.clone());
+    car.set_speed(FEEL_SPEED);
+    let mut first: Option<(f64, f64)> = None;
+    let mut last = None;
+    let mut t = 0.0;
+    while t < 10.0 {
+        let sw = (RATE * t).to_radians();
+        let err = FEEL_SPEED - car.body_velocity().x;
+        let (throttle, brake) = ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0));
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        t += DT;
+        let ay = out.acceleration.y;
+        if ay >= 0.4 * GRAVITY {
+            break;
+        }
+        if ay >= 0.1 * GRAVITY {
+            let excess = sw / p.steering.ratio - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
+            first.get_or_insert((ay, excess));
+            last = Some((ay, excess));
+        }
+    }
+    match (first, last) {
+        (Some(a), Some(b)) if b.0 > a.0 + 0.1 * GRAVITY => ((b.1 - a.1) / (b.0 - a.0)).max(0.0),
+        // A car that never got there: the FF1600's 0.36 deg/g.
+        _ => FALLBACK_UNDERSTEER,
+    }
+}
+
+/// The FF1600's understeer gradient (chassis rig, 0.36 deg/g) [rad per m/s^2].
+const FALLBACK_UNDERSTEER: f64 = 0.36 * std::f64::consts::PI / 180.0 / GRAVITY;
+
+/// Growth of the front and rear downforce with speed [s^2/m^2] (see
+/// [`CarFeel::growth`]): the car held at [`FEEL_AERO_SPEED`] on the flat
+/// for 1.5 s, its coefficients over the last half second against the car
+/// file's.
+fn downforce_growth(def: &CarDefinition) -> [f64; 2] {
+    let a = &def.params.aero;
+    if a.map.is_none() || a.downforce_area() <= 0.0 {
+        return [0.0; 2];
+    }
+    const DT: f64 = 1e-3;
+    let v = FEEL_AERO_SPEED;
+    let mut car = Car::new(def.clone());
+    car.set_speed(v);
+    let (mut sum, mut count) = ([0.0; 2], 0.0);
+    for k in 0..1500 {
+        let err = v - car.body_velocity().x;
+        let (throttle, brake) = ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0));
+        let out = car.step(&Controls { throttle, brake, ..Default::default() }, DT);
+        if k >= 1000 {
+            sum[0] += out.aero.coefficients.front;
+            sum[1] += out.aero.coefficients.rear;
+            count += 1.0;
+        }
+    }
+    let reference = [a.downforce_front, a.downforce_rear];
+    std::array::from_fn(|i| if reference[i] > 0.0 { (sum[i] / count / reference[i] - 1.0) / (v * v) } else { 0.0 })
+}
+
+/// The slip angle of the tire's peak lateral force at `load` [N] [rad].
+fn peak_slip(tire: &apex_tire::Tire, load: f64) -> f64 {
+    (1..=400).map(|k| 0.001 * f64::from(k)).fold((0.0, 0.0), |best, a| {
+        let fy = tire.mf.pure_lateral(load, a, 0.0);
+        if fy > best.1 { (a, fy) } else { best }
+    }).0
+}
+
+/// The tires' load sensitivity at `load` [N] on each (see
+/// [`AxleGrip::sensitivity`]): the change in their peak friction per unit
+/// of load ratio, over the friction there, from the tire model.
+fn load_sensitivity(tire: &apex_tire::Tire, load: f64) -> f64 {
+    let mu = |fz: f64| tire.mf.peak_lateral(fz, 0.0) / fz;
+    (mu(1.1 * load) - mu(0.9 * load)) / (0.2 * mu(load))
+}
+
+/// Over a crest the robot plans for this many times the unloading the
+/// vertical curvature gives (APE-215): over Cadwell's Mountain the AV-21's
+/// tires came down to 0.32-0.35 of its weight against 0.38-0.42 planned,
+/// the body's momentum lifting it off its springs.
+const CREST: f64 = 1.15;
 
 impl Plan {
     /// Plan a minimum-curvature line on `track` for the car in `def`,
@@ -101,7 +306,7 @@ impl Plan {
     /// The same line with the speeds planned at `pace_g` instead (the
     /// line does not depend on the pace; only the speed profile does).
     pub fn repaced(&self, def: &CarDefinition, pace_g: f64) -> Self {
-        Self::on_line(self.line.clone(), def, pace_g, self.inset)
+        Self::on_line_feeling(self.line.clone(), def, pace_g, self.inset, self.feel.clone())
     }
 
     /// The racing robot's plan ([`Autopilot::racing`] at its default pace).
@@ -122,41 +327,80 @@ impl Plan {
     }
 
     fn on_line(line: RacingLine, def: &CarDefinition, pace_g: f64, inset: f64) -> Self {
+        Self::on_line_feeling(line, def, pace_g, inset, CarFeel::of(def))
+    }
+
+    fn on_line_feeling(line: RacingLine, def: &CarDefinition, pace_g: f64, inset: f64, feel: CarFeel) -> Self {
         let p = &def.params;
         let m = p.mass.mass;
-        let mu = pace_g * GRAVITY;
-        // Traction: the driven axle's load with longitudinal transfer x =
-        // mu h / L: rear drive a = mu g (1 - wf) / (1 - x), front drive
-        // a = mu g wf / (1 + x), all-wheel drive all of it, mu g.
-        let rear = 1.0 - p.mass.weight_front;
-        let transfer = (pace_g * p.mass.cg_height / p.geometry.wheelbase).min(0.5);
-        let traction = match p.layout() {
-            DriveLayout::Rear => mu * rear / (1.0 - transfer),
-            DriveLayout::Front => mu * p.mass.weight_front / (1.0 + transfer),
-            DriveLayout::All => mu,
+        let (grip, profile) = Self::profile_at(&line, def, pace_g, &feel, m);
+        // With a tank, the same at a full one (APE-215, from APE-189): the
+        // robot drives between the two by the fuel aboard.
+        let full = p.fuel.as_ref().map(|tank| {
+            let kg = tank.capacity();
+            (kg, Self::profile_at(&line, def, pace_g, &feel, m + kg).1)
+        });
+        let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
+        let brake_full = p.brakes.max_torque() / (r * m);
+        Self { line, profile, full, grip, inset, brake_full, feel }
+    }
+
+    /// The grip and speed profile of the car of `def` weighing `mass` [kg]
+    /// (the car file's, or with fuel aboard): the pace is the grip at the
+    /// car file's weight, and the tires' load sensitivity takes a little
+    /// off it for a heavier car; the measured drive, drag and downforce go
+    /// over the mass.
+    fn profile_at(line: &RacingLine, def: &CarDefinition, pace_g: f64, feel: &CarFeel, mass: f64) -> (GripLimits, SpeedProfile) {
+        let p = &def.params;
+        let m = mass;
+        let wf = p.mass.weight_front;
+        // Each axle: its downforce per unit of the mass it carries, per
+        // (m/s)^2, growing with speed as the car squats; and its tires'
+        // load sensitivity at their static load. The weaker axle for its
+        // share sets the cornering limit (APE-215: the AV-21's downforce
+        // is 36 % front against 43.5 % of its weight).
+        let axle = |area: f64, growth: f64, share: f64, tire: &apex_tire::Tire| AxleGrip {
+            downforce: 0.5 * AIR_DENSITY * area / (m * share),
+            growth,
+            sensitivity: load_sensitivity(tire, 0.5 * m * GRAVITY * share),
         };
-        // Downforce presses the tires down by this much per (m/s)^2.
-        let downforce = 0.5 * AIR_DENSITY * p.aero.downforce_area() / m;
-        // Peak engine power on the full-throttle curve, less ~10 % for the
-        // driveline and the time spent shifting.
-        let curve = &p.engine.torque_curve;
-        let (lo, hi) = (curve[0][0], curve[curve.len() - 1][0]);
-        let peak_power = (0..=200)
-            .map(|k| {
-                let rpm = lo + (hi - lo) * f64::from(k) / 200.0;
-                torque_at(curve, rpm) * rpm * std::f64::consts::TAU / 60.0
-            })
-            .fold(0.0, f64::max);
-        let power = move |v: f64| 0.9 * peak_power / (m * v.max(5.0));
-        let drag = |v: f64| resistance(def, v);
+        let front = axle(p.aero.downforce_front, feel.growth[0], wf, &def.front_tire);
+        let rear = axle(p.aero.downforce_rear, feel.growth[1], 1.0 - wf, &def.rear_tire);
+        let heavier = m / p.mass.mass - 1.0;
+        let mu = pace_g * GRAVITY * (1.0 + (wf * front.sensitivity + (1.0 - wf) * rear.sensitivity) * heavier);
+        // Traction: the driven axles' static load (the profile adds the
+        // load the acceleration moves onto them, or off): rear drive
+        // a = mu g (1 - wf), front drive mu g wf, all-wheel drive mu g.
+        let (traction, drive_front) = match p.layout() {
+            DriveLayout::Rear => (mu * (1.0 - wf), 0.0),
+            DriveLayout::Front => (mu * wf, 1.0),
+            DriveLayout::All => (mu, wf),
+        };
+        // The engine: the drive the car was measured to give (APE-20; it
+        // was peak power less 10 %, which the car never reached: the
+        // robot was always behind the plan out of corners).
+        let power = |v: f64| feel.drive_force(v) / m;
+        let drag = |v: f64| resistance_of(def, v, m);
         // The speed cap: where power meets drag, but at least the 60 m/s
         // the FF1600 was always planned under (it never reaches it).
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, downforce };
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase };
         let profile = line.speed_profile(&grip, power, drag);
-        let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
-        let brake_full = p.brakes.max_torque() / (r * m);
-        Self { line, profile, grip, inset, brake_full }
+        (grip, profile)
+    }
+
+    /// The profile's speed and acceleration at fractional station `u`
+    /// with `fuel` kg aboard (None: the car as weighed) [m/s, m/s^2]:
+    /// between the empty and the full tank's.
+    pub fn speed_at(&self, u: f64, fuel: Option<f64>) -> (f64, f64) {
+        let (v, a) = (interp(&self.profile.speed, u), interp(&self.profile.accel, u));
+        match (fuel, &self.full) {
+            (Some(kg), Some((cap, full))) if kg > 0.0 => {
+                let w = (kg / cap).min(1.0);
+                (v + w * (interp(&full.speed, u) - v), a + w * (interp(&full.accel, u) - a))
+            }
+            _ => (v, a),
+        }
     }
 
     /// Flying-lap time the profile predicts [s].
@@ -196,19 +440,12 @@ impl Plan {
 /// Drag and rolling resistance on the car of `def` at speed `v`, per unit
 /// mass [m/s^2]: the robot's estimate.
 fn resistance(def: &CarDefinition, v: f64) -> f64 {
-    let p = &def.params;
-    0.5 * AIR_DENSITY * p.aero.drag_area * v * v / p.mass.mass + 0.015 * GRAVITY
+    resistance_of(def, v, def.params.mass.mass)
 }
 
-/// Full-throttle torque, linear between curve points.
-fn torque_at(curve: &[[f64; 2]], rpm: f64) -> f64 {
-    for w in curve.windows(2) {
-        if rpm <= w[1][0] {
-            let a = ((rpm - w[0][0]) / (w[1][0] - w[0][0])).clamp(0.0, 1.0);
-            return w[0][1] + a * (w[1][1] - w[0][1]);
-        }
-    }
-    curve[curve.len() - 1][1]
+/// [`resistance`] for the car weighing `mass` [kg].
+fn resistance_of(def: &CarDefinition, v: f64, mass: f64) -> f64 {
+    0.5 * AIR_DENSITY * def.params.aero.drag_area * v * v / mass + 0.015 * GRAVITY
 }
 
 /// The flag a marshal shows a driver (APE-40).
@@ -305,6 +542,8 @@ const PRESSURE_TIME: f64 = 10.0;
 /// has driven this far [m] (the start's pack).
 const ROOM: f64 = 0.6;
 const ROOM_STRAIGHT: f64 = 200.0;
+/// Making room: the side it moves to keeps that room this far ahead [m].
+const ROOM_AHEAD: f64 = 150.0;
 const ROOM_LIFT: f64 = 0.8;
 const ROOM_CLEAR: f64 = CAR_LENGTH + 4.0;
 const ROOM_TIME: f64 = 8.0;
@@ -425,6 +664,21 @@ impl Driver {
 /// wheelspin (0.2 s cost ~0.1 s a lap on corner exits against 0.05 s).
 const TRACTION_SLIP: f64 = 0.1;
 const TRACTION_SQUEEZE: f64 = 0.05;
+/// Locking: the slip ratio it lets a braked wheel reach (the tires' peak
+/// is near 0.1), and the time constant over which its foot comes back
+/// once the wheel turns again [s] (APE-215).
+const LOCK_SLIP: f64 = 0.12;
+const LOCK_SQUEEZE: f64 = 0.05;
+/// The brakes' feel: learned over this time constant [s] of braking with
+/// at least `BRAKE_FEEL_PEDAL` and no wheel locking, within
+/// `BRAKE_FEEL_RANGE` of the car file's brakes.
+const BRAKE_FEEL_TIME: f64 = 0.3;
+const BRAKE_FEEL_PEDAL: f64 = 0.2;
+const BRAKE_FEEL_RANGE: [f64; 2] = [0.3, 2.0];
+
+/// Understeer: the throttle is all off this far past the front tires'
+/// peak slip angle [share of the peak].
+const PUSH_LIFT: f64 = 0.5;
 
 /// The wander changes over this distance [m].
 const WANDER_SECTOR: f64 = 150.0;
@@ -449,6 +703,14 @@ pub struct Autopilot {
     /// Racing-line mode: the share of the throttle it has lifted for
     /// wheelspin, coming back as the tires grip again (0: none).
     lift: f64,
+    /// Racing-line mode: the share of the brake it has eased for a
+    /// locking wheel, coming back as the wheel turns again (0: none).
+    ease: f64,
+    /// Racing-line mode: the deceleration its brakes give per unit of
+    /// pedal as it has felt them [m/s^2] (0: not yet: the plan's
+    /// `brake_full`), and the pedal it gave last step.
+    brake_feel: f64,
+    last_brake: f64,
     /// Racing-line mode: how far across from the line it drives now, to
     /// keep clear of a car alongside [m] (left positive).
     shift: f64,
@@ -483,7 +745,7 @@ pub struct Autopilot {
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, driver: Driver::default(), lap: 0, last_s: None, clock: 0.0, travelled: 0.0, pressure: 0.0, room: None, defence: None, defended_at: f64::NEG_INFINITY, room_after: 0.0, made_room: 0, hold: false, cruise: None, flag: Flag::None }
     }
 
     /// Default pace of the racing-line robot [g], for a car whose file
@@ -526,6 +788,7 @@ impl Autopilot {
         self.steer = 0.0;
         self.integral = 0.0;
         self.lift = 0.0;
+        self.ease = 0.0;
         self.shift = 0.0;
         self.pressure = 0.0;
         self.room = None;
@@ -640,44 +903,89 @@ impl Autopilot {
         // course has swung round.
         let yaw_excess = (car.angular_velocity.z - speed * k_ff) / speed.max(5.0);
         let k_cmd = k_ff - e / (preview * preview) - HEADING_GAIN * heading / preview - YAW_DAMPING * yaw_excess;
-        // Understeer gradient ~0.36 deg/g at the road wheels (chassis-rig).
-        const UNDERSTEER: f64 = 0.36 * std::f64::consts::PI / 180.0 / GRAVITY;
-        let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + UNDERSTEER * speed * speed * k_cmd;
+        // The car's own understeer gradient at the road wheels (APE-215:
+        // measured, 0.36 deg/g in the FF1600, 0.34 in the AV-21).
+        let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + plan.feel.understeer * speed * speed * k_cmd;
         self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / HAND).exp());
         let steering_wheel_angle = self.steer;
 
         // Pedals: the profile, under the speed the car ahead allows.
         let ahead = u + PEDAL_LEAD * speed / ds;
-        let a_plan = interp(&plan.profile.accel, ahead);
+        let (v_plan, a_plan) = plan.speed_at(ahead, car.fuel());
         let yellow = if self.flag == Flag::Yellow { YELLOW_PACE } else { 1.0 };
         let factor = self.driver.speed_factor(loc.s, self.lap, a_plan < -0.5) * self.cruise.unwrap_or(1.0) * yellow;
         // Making room, it lifts.
         let lift = if self.room.is_some() { ROOM_LIFT } else { 1.0 };
-        let target = (interp(&plan.profile.speed, ahead) * factor * lift).min(limit);
+        let target = (v_plan * factor * lift).min(limit);
         let a_ff = a_plan.min(-decel);
         let err = target - speed;
         // A braking zone brakes, unless the car is far below the speed it
         // plans there: standing on a grid slot inside one, it must drive.
         let braking = (a_ff < -0.5 && err < SLOW_IN_BRAKING) || err < -1.0;
+        // What drag, rolling resistance and the hill do without the pedals.
+        let mass = car.mass_properties().mass;
+        let grade = interp(&line.grade, u);
+        let free = resistance_of(car.definition(), speed, mass) + GRAVITY * grade / (1.0 + grade * grade).sqrt();
+        // The throttle for an acceleration: over what full throttle gives
+        // here (APE-20).
+        let drive = plan.feel.drive_force(speed).max(1.0);
+        let throttle_for = |a: f64| (a + free) * mass / drive;
+        // Its feel for the brakes (APE-215): what the pedal gave last step
+        // beyond drag and rolling resistance (the specific force has no
+        // gravity in it), learned while braking without a wheel locking.
+        // Cold pads bite less, warm ones more, and the overrun adds engine
+        // braking: the car file's figure alone over-braked on warm brakes
+        // (0.50 m/s under the plan in Apex Park's braking zones against
+        // 0.38 on cold ones, and a slower lap).
+        let feel = &mut self.brake_feel;
+        if *feel == 0.0 {
+            *feel = plan.brake_full;
+        }
+        if self.last_brake > BRAKE_FEEL_PEDAL && speed > 10.0 && self.ease < 0.01 {
+            let felt = (-last.acceleration.x - resistance_of(car.definition(), speed, car.mass_properties().mass)) / self.last_brake;
+            let felt = felt.clamp(BRAKE_FEEL_RANGE[0] * plan.brake_full, BRAKE_FEEL_RANGE[1] * plan.brake_full);
+            *feel += (felt - *feel) * (1.0 - (-dt / BRAKE_FEEL_TIME).exp());
+        }
+        let brake_full = *feel;
         let (mut throttle, mut brake) = if braking {
-            let ff = (-a_ff).max(0.0) / plan.brake_full;
-            (0.0, (ff + 0.15 * (-err)).clamp(0.0, 1.0))
+            // The brakes give what the plan's deceleration needs beyond
+            // what drag, rolling resistance and the hill give anyway
+            // (APE-215: up Cadwell's Mountain the full deceleration on the
+            // brakes left the AV-21 3 m/s under the plan), with feedback
+            // on the speed. Asking for less than nothing (slower than the
+            // plan, or the hill doing it all) it drives instead, for the
+            // same acceleration.
+            let pedal = (-a_ff - free) / brake_full + 0.15 * plan.brake_full / brake_full * (-err);
+            if pedal >= 0.0 || err < -1.0 {
+                (0.0, pedal.clamp(0.0, 1.0))
+            } else {
+                (throttle_for(-pedal * brake_full - free).clamp(0.0, 1.0), 0.0)
+            }
         } else {
-            ((0.6 * err + 0.3).clamp(0.0, 1.0), 0.0)
+            // The throttle the plan's acceleration needs, and feedback on
+            // the speed (APE-20; it was 0.3 and feedback alone, so it ran
+            // behind the plan wherever it accelerated).
+            ((throttle_for(a_plan.max(0.0)).max(0.0) + 0.6 * err).clamp(0.0, 1.0), 0.0)
         };
         // The robot's own feet, from last step's tires: ease the brake when
         // a wheel starts to lock, and both pedals when the rear slides more
         // than the front (it is stepping out).
         let c = &last.corners;
         let lock = c.iter().map(|c| c.wheel.slip_ratio).fold(0.0, f64::min);
-        if lock < -0.12 {
-            brake *= 0.6;
-        }
+        brake *= self.feather(lock, dt);
         let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
         let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
         if rear > front + 0.02 && speed > 5.0 {
             brake *= 0.5;
             throttle *= 0.5;
+        }
+        // And the throttle when the front slides (APE-215): past the
+        // tires' peak slip the front has no more to give, and power only
+        // takes load off it; lifting puts load back and slows the car into
+        // what grip there is. All of it off by `PUSH_LIFT` past the peak.
+        let peak = plan.feel.front_peak_slip;
+        if front > peak && speed > 5.0 {
+            throttle *= (1.0 - (front / peak - 1.0) / PUSH_LIFT).max(0.0);
         }
         // And the throttle when the driven wheels spin, at any speed
         // (whichever the car drives: rear, front or all four).
@@ -688,12 +996,27 @@ impl Autopilot {
         if self.hold {
             (throttle, brake) = (0.0, 1.0);
         }
+        self.last_brake = brake;
         shift(inputs, last, throttle);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
 }
 
 impl Autopilot {
+    /// The share of the brake it wants that it gives, with the most locked
+    /// wheel at slip ratio `lock` (negative braking) after the last step:
+    /// past `LOCK_SLIP` it eases at once to (LOCK_SLIP / slip)^2, so a
+    /// wheel just past it costs a little pedal and a sliding one much
+    /// (APE-188 found it cutting 40 % at every lock, slower on warm
+    /// brakes than on cold ones); once the wheel turns again the foot
+    /// comes back over `LOCK_SQUEEZE`.
+    fn feather(&mut self, lock: f64, dt: f64) -> f64 {
+        let slip = -lock;
+        let ease = if slip > LOCK_SLIP { 1.0 - (LOCK_SLIP / slip).powi(2) } else { 0.0 };
+        self.ease = if ease > self.ease { ease } else { self.ease + (ease - self.ease) * (1.0 - (-dt / LOCK_SQUEEZE).exp()) };
+        1.0 - self.ease
+    }
+
     /// The share of the throttle it wants that it gives, with the driven
     /// wheels spinning at slip ratio `spin` after the last step. Wheelspin,
     /// at any speed (APE-35 launches; APE-176 a crest, or a corner exit on
@@ -814,10 +1137,21 @@ impl Autopilot {
             && wanted.is_none()
         {
             // To the side with the room, a car's width and some off its
-            // line, within the track.
+            // line, within the track all the way along the next
+            // `ROOM_AHEAD` (APE-163): out of a corner the line sweeps
+            // across the track, and room taken on the side it sweeps to
+            // closes up (the car runs wide off the edge, or is squeezed
+            // back onto the faster car's line). No such side: not yet.
             let off = CAR_WIDTH + ROOM;
-            let shift = if here + off <= half { off } else { -off };
-            if (here + shift).abs() <= half + 1e-9 {
+            let fits = |shift: f64| {
+                (0..=(ROOM_AHEAD / 5.0) as usize).all(|k| {
+                    let s = loc.s + 5.0 * k as f64;
+                    let i = ((s / ds).round() as usize) % n;
+                    (line_at(s) + shift).abs() <= stations[i].half_width - plan.inset + 1e-9
+                })
+            };
+            let first = if here + off <= half { off } else { -off };
+            if let Some(shift) = [first, -first].into_iter().find(|&shift| fits(shift)) {
                 self.room = Some(Room { car: j, shift, since: self.clock });
                 self.made_room += 1;
                 self.defence = None;
@@ -938,6 +1272,96 @@ mod driver_tests {
 #[cfg(test)]
 mod traction_tests {
     use super::*;
+    use std::path::Path;
+
+    /// What the robot measures of its car (APE-215): the FF1600's
+    /// understeer gradient is the chassis rig's 0.36 deg/g, the AV-21's
+    /// 0.34; the AV-21's downforce grows with speed (front less than
+    /// rear, as the rig's running car shows: +5 % / +14 % at 75 m/s) and
+    /// the FF1600 has none; both cars' fronts peak at a few degrees.
+    #[test]
+    fn the_robot_measures_its_car() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let deg_per_g = |rad: f64| rad.to_degrees() * GRAVITY;
+        let ff = CarFeel::of(&CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
+        let av = CarFeel::of(&CarDefinition::load(&data, "cars/av21.toml").unwrap());
+        let (ff, av) = (CarFeel { drive: Arc::from([]), ..ff }, CarFeel { drive: Arc::from([]), ..av });
+        println!("FF1600 {ff:?}, {:.3} deg/g; AV-21 {av:?}, {:.3} deg/g", deg_per_g(ff.understeer), deg_per_g(av.understeer));
+        assert!((deg_per_g(ff.understeer) - 0.36).abs() < 0.03, "{ff:?}");
+        assert!((deg_per_g(av.understeer) - 0.34).abs() < 0.03, "{av:?}");
+        assert_eq!(ff.growth, [0.0; 2]);
+        let at75 = av.growth.map(|g| g * 75.0 * 75.0);
+        assert!((0.02..0.08).contains(&at75[0]) && (0.08..0.2).contains(&at75[1]), "{at75:?}");
+        for f in [&ff, &av] {
+            assert!((2f64.to_radians()..10f64.to_radians()).contains(&f.front_peak_slip), "{f:?}");
+        }
+    }
+
+    /// The measured drive (APE-20): through the gears the car's power at
+    /// the wheels, less shifts and the driveline, is 75-100 % of the
+    /// engine's peak; it gives the car's own top speed (where the drive
+    /// meets the drag), and above the speeds measured it falls as power
+    /// over speed.
+    #[test]
+    fn the_drive_is_what_the_car_does() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for car in ["cars/ff1600_placeholder.toml", "cars/av21.toml"] {
+            let def = CarDefinition::load(&data, car).unwrap();
+            let feel = CarFeel::of(&def);
+            let (peak_kw, _) = apex_vehicle::validation::peak_power(&def);
+            let m = def.params.mass.mass;
+            let top = (1..200).map(f64::from).find(|&v| feel.drive_force(v) / m <= resistance(&def, v)).unwrap();
+            let power = |v: f64| feel.drive_force(v) * v / 1e3;
+            let best = (20..top as u32).map(|v| power(f64::from(v))).fold(0.0, f64::max);
+            println!("{car}: {} m/s measured, top speed {top} m/s, best {best:.0} kW at the wheels of {peak_kw:.0} kW", feel.drive.len());
+            assert!((0.75..1.0).contains(&(best / peak_kw)), "{car}: {best:.0} of {peak_kw:.0} kW");
+            assert!(top < feel.drive.len() as f64 + 3.0, "{car}: top speed {top} beyond what was measured ({})", feel.drive.len());
+            let v = feel.drive.len() as f64 + 10.0;
+            assert!((power(v) - power(v + 10.0)).abs() < 1e-9, "power over speed beyond the measurement");
+        }
+    }
+
+    /// A locking wheel eases the brake at once, a little just past the
+    /// peak slip and much when sliding, and the foot comes back over a few
+    /// `LOCK_SQUEEZE` once the wheel turns.
+    #[test]
+    fn a_locking_wheel_feathers_the_brake() {
+        let mut pilot = Autopilot::new();
+        let dt = 1e-3;
+        assert_eq!(pilot.feather(-0.05, dt), 1.0);
+        let just = pilot.feather(-0.13, dt);
+        assert!((0.8..0.9).contains(&just), "just past the peak: {just}");
+        let sliding = pilot.feather(-0.4, dt);
+        assert!(sliding < 0.1, "sliding: {sliding}");
+        let mut t = 0.0;
+        let mut share = 0.0;
+        while t < 3.0 * LOCK_SQUEEZE {
+            share = pilot.feather(0.0, dt);
+            t += dt;
+        }
+        assert!(share > 0.94, "{share} after three time constants");
+    }
+
+    /// With a tank the plan has a profile for it full (APE-215): heavier,
+    /// so slower where the grip or the power limits it, and the robot
+    /// drives between the two by the fuel aboard.
+    #[test]
+    fn the_plan_follows_the_fuel_aboard() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = Track::load(&data, "tracks/apex_park.toml").unwrap();
+        let def = CarDefinition::load(&data, "cars/av21.toml").unwrap();
+        let plan = Plan::reference(&track, &def);
+        let (cap, full) = plan.full.as_ref().expect("the AV-21 has a tank");
+        let n = full.speed.len();
+        assert!((0..n).all(|i| full.speed[i] <= plan.profile.speed[i] + 1e-9));
+        let lap = |p: &SpeedProfile| p.lap_time(&plan.line);
+        println!("predicted: empty {:.3} s, full ({cap:.1} kg) {:.3} s", lap(&plan.profile), lap(full));
+        assert!(lap(full) > lap(&plan.profile) + 0.2);
+        let u = 500.0;
+        let (empty, half, brim) = (plan.speed_at(u, None), plan.speed_at(u, Some(0.5 * cap)), plan.speed_at(u, Some(*cap)));
+        assert_eq!(plan.speed_at(u, Some(0.0)), empty);
+        assert!((half.0 - 0.5 * (empty.0 + brim.0)).abs() < 1e-9 && brim.0 < empty.0);
+    }
 
     /// Wheelspin lifts the throttle at once, more the more the wheels
     /// spin; once they grip the foot comes back within a few
