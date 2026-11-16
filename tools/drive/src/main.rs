@@ -5,7 +5,8 @@
 //!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
 //!                              (DEVICE: part of the pedals' name, default
 //!                              "pedal")
-//!   drive calibrate-buttons    detect shift paddles, reset and starter buttons
+//!   drive calibrate-buttons    detect shift paddles, reset, starter and pause
+//!                              buttons
 //!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
 //!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
@@ -263,6 +264,24 @@
 //!                        after an out-lap)
 //!          --warm-brakes start with the brakes in their pads' window
 //!                        instead (as after an out-lap; APE-222)
+//!          --cold-engine your engine starts off and cold, its oil and
+//!                        coolant at the air's temperature (APE-259; warm
+//!                        and idling by default): the starter (or
+//!                        auto-start, clutch pressed or in neutral)
+//!                        cranks it slower through the thick oil, it
+//!                        fast-idles and pulls less until it warms
+//!          --pads P      your car's brake pads at the start (APE-238):
+//!                        `new` (the default), `carried` (what the last
+//!                        `drive` session with this car ended with, kept
+//!                        in out/drive/brakes.toml, `pads.rs`; new if
+//!                        none) or a thickness in mm, all four. `drive`
+//!                        writes the pads it ends with either way; the
+//!                        robots always start on new pads
+//!          --fluid-age M every car's brake fluid M months old (APE-238):
+//!                        it takes up water (2 % a year) and boils lower,
+//!                        from the dry boiling point to the wet one in
+//!                        under two years; default the car file's
+//!                        `[brakes.fluid] water_percent`
 //!          --no-thermal-grip  temperatures tracked but grip unaffected
 //!          --tire-model M   mf (default) or brush: the brush tire model
 //!                        (apex_tire::brush, APE-167) on cars whose tire
@@ -326,9 +345,9 @@
 //! at zero, the field held; `pause = N` under `[buttons]` for a wheel
 //! button), F5 restarts the session (in a replay: plays it from the
 //! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
-//! calibrate-buttons, which also asks for an optional starter button
-//! (`starter = N` under `[buttons]` in config/controls.toml; skipped, it
-//! keeps the one set now).
+//! calibrate-buttons, which also asks for optional starter and pause
+//! buttons (`starter = N`, `pause = N` under `[buttons]` in
+//! config/controls.toml; skipped, each keeps the one set now; APE-244).
 //! Starter: a press (S or the button) cranks until the engine runs (past
 //! half idle) or for at most 3 s; holding the button keeps it cranking. In
 //! gear with the clutch engaged it turns the car on the starter. With
@@ -431,6 +450,8 @@ mod test_scene;
 mod textures;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod menu;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pads;
 #[cfg(windows)]
 mod frontend;
 
@@ -480,7 +501,7 @@ mod app {
     use self::playback::play;
     use self::preview::{budget_verdict, preview};
     use self::session::drive;
-    use self::venue::{Ended, Robot, TireStart, Venue, list_tracks, sessions};
+    use self::venue::{Ended, PadsArg, Robot, TireStart, Venue, list_tracks, sessions};
 
     pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -555,6 +576,10 @@ mod app {
         ai_level: Option<f64>,
         /// `--fuel`: every car's fuel at the start.
         fuel: Option<FuelArg>,
+        /// `--pads`: your car's brake pads at the start (APE-238).
+        pads: Option<PadsArg>,
+        /// `--fluid-age`: every car's brake fluid's age [months].
+        fluid_age: Option<f64>,
     }
 
     /// `--fuel L` or `--fuel full` (APE-189), or the front end's share of
@@ -618,6 +643,8 @@ mod app {
         let mut qualify = None;
         let mut ai_level = None;
         let mut fuel = None;
+        let mut pads = None;
+        let mut fluid_age = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             let flag = a.as_str();
@@ -705,6 +732,7 @@ mod app {
                 "--track-temp" => road_c = Some(real(flag, value(&mut it, flag, "degC")?, "a temperature in degC", |_| true)?),
                 "--warm-tires" => tires.warm = true,
                 "--warm-brakes" => tires.warm_brakes = true,
+                "--cold-engine" => tires.cold_engine = true,
                 "--no-thermal-grip" => tires.thermal_grip = false,
                 "--tire-model" => tires.model = value(&mut it, flag, "mf or brush")?.parse()?,
                 "--wet" => wet = Some(real(flag, value(&mut it, flag, "a wetness 0..1")?, "0 (dry) .. 1 (fully wet)", |w| (0.0..=1.0).contains(&w))?),
@@ -731,6 +759,14 @@ mod app {
                         v => FuelArg::Litres(real(flag, v, "litres (0 or more) or full", |l| l >= 0.0)?),
                     });
                 }
+                "--pads" => {
+                    pads = Some(match value(&mut it, flag, "new, carried or a thickness in mm")? {
+                        "new" => PadsArg::New,
+                        "carried" => PadsArg::Carried,
+                        v => PadsArg::Millimetres(real(flag, v, "new, carried or a thickness in mm (0 or more)", |mm| mm >= 0.0)?),
+                    });
+                }
+                "--fluid-age" => fluid_age = Some(real(flag, value(&mut it, flag, "months")?, "months, 0 .. 120", |m| (0.0..=120.0).contains(&m))?),
                 "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
                 "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
@@ -798,6 +834,8 @@ mod app {
                 qualify,
                 ai_level,
                 fuel,
+                pads,
+                fluid_age,
             }),
         ))
     }
@@ -834,7 +872,7 @@ mod app {
         let qualifying = o.qualify.map(|m| RaceSetup::qualifying((m * 60.0).round() as u32));
         // One session (the race, else qualifying); `drive` and `lap` run
         // qualifying, then the race on the grid it set (`sessions`).
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel());
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel()).and_then(|v| v.with_brakes(o.pads, o.fluid_age));
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
         // Who drives the field: `--ai-level` sets their pace (APE-34).
         let field_robots = |base: Robot| match o.ai_level {
@@ -882,7 +920,7 @@ mod app {
                 let result = sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" }), &mut log).map(|race| Ended { race, restart: false }));
                 if let Some(s) = &summary {
                     // The robot as `cargo test` checks its lap window.
-                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && venue.field <= 1 && venue.race.is_none() && !o.tires.warm && !o.tires.warm_brakes && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
+                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && venue.field <= 1 && venue.race.is_none() && !o.tires.warm && !o.tires.warm_brakes && !o.tires.cold_engine && o.pads.is_none() && o.fluid_age.is_none() && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
                     s.lap(&venue, laps, as_tested, &log, &record_to("lap.replay"), &result)?;
                 }
                 result
@@ -910,6 +948,10 @@ mod app {
                     // The menu's fuel (APE-220) over --fuel, as the rest.
                     let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
                     let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
+                    // The menu's pads and fluid (APE-238), as the fuel.
+                    let pads = if sel.pads_carried { Some(PadsArg::Carried) } else { o.pads };
+                    let fluid_age = if sel.fluid_months > 0 { Some(f64::from(sel.fluid_months)) } else { o.fluid_age };
+                    let venue = venue.with_brakes(pads, fluid_age)?;
                     sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
                 }
                 None => Ok(()),

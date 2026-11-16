@@ -134,13 +134,27 @@ mod tests {
     /// car run off Apex Park's tightest bend at 25 m/s into the barrier,
     /// through `FocusContact`, stops; the hit kicks the steering (within
     /// its cap) and its impulse crunches in the car's sound.
+    ///
+    /// The kick goes into the step with the tires' kingpin moments
+    /// (APE-275, APE-277): the FF1600's and AV-21's rims get the rack's
+    /// torque, kick included, and their steering yields to it; the Golf's
+    /// power steering assists it, so at every step the torque for the
+    /// force feedback is never more than the rack's (what the rim would
+    /// carry unassisted, kick included) nor against it.
     #[test]
     fn a_barrier_hit_shows_in_the_steering_and_the_sound() {
+        for car_file in ["cars/ff1600_placeholder.toml", "cars/golf_gti_mk7.toml", "cars/av21.toml"] {
+            barrier_hit(car_file);
+        }
+    }
+
+    fn barrier_hit(car_file: &str) {
         use crate::field::board::{FocusContact, MAX_KICK, Touch};
         let data = data();
         let track = std::sync::Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
         let walls = std::sync::Arc::new(of_track(&data, "tracks/apex_park.toml", &track).unwrap());
-        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        let def = CarDefinition::load(&data, car_file).unwrap();
+        let assisted = def.params.steering.assist.is_some();
         let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
         let mut contact = FocusContact::new(None, touch, track.clone());
         let st = track.stations();
@@ -152,12 +166,35 @@ mod tests {
         car.place(entry.centre.x, entry.centre.y, yaw);
         car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
+        // The biggest kick's step: the rack's torque and the rim's.
+        let mut at_kick = (0.0f64, 0.0f64);
+        let mut stats = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut frame = apex_audio::AudioFrame { stalled: true, ..Default::default() };
         for step in 0..5000 {
             contact.before_step(&mut car);
-            car.step(&Controls::default(), 1e-3);
+            let out = car.step(&Controls::default(), 1e-3);
             contact.after_step(&car);
-            kick = kick.max(contact.steering_kick(&car).abs());
+            let k = out.kick_torque;
+            if assisted {
+                // Never more than unassisted, never reversed: the safety
+                // of a direct-drive wheel.
+                assert!(out.steering_torque.abs() <= out.rack_torque.abs() && out.steering_torque * out.rack_torque >= 0.0, "{car_file}: rim {} against rack {}", out.steering_torque, out.rack_torque);
+                assert_eq!(out.steering_torque, out.rack_torque - out.assist_torque);
+            } else {
+                // Unassisted: the rim gets the rack's torque, kick included.
+                assert_eq!(out.steering_torque, out.rack_torque);
+            }
+            if k != 0.0 {
+                stats.0 += 1;
+                stats.1 += k.abs() * 1e-3;
+                stats.2 = stats.2.max(out.steering_torque.abs());
+                stats.3 = stats.3.max(out.rack_torque.abs());
+            }
+            stats.4 = stats.4.max(out.corners[0].rack_yield.abs().max(out.corners[1].rack_yield.abs()));
+            if k.abs() > kick {
+                kick = k.abs();
+                at_kick = (out.rack_torque, out.steering_torque);
+            }
             let (i, scrape) = contact.impulse_and_scrape(&car, 1e-3);
             impulse += i;
             frame.impacts += i;
@@ -166,9 +203,21 @@ mod tests {
                 frames.push(frame);
             }
         }
+        eprintln!(
+            "{car_file}: kick on {} steps, {:.3} N m s in all; on them peak rim {:.2} N m, rack {:.2} N m; rack yield up to {:.3} mm",
+            stats.0,
+            stats.1,
+            stats.2,
+            stats.3,
+            stats.4 * 1e3
+        );
         assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
         assert!(impulse > 2000.0, "impulse {impulse:.0} N s");
         assert!(kick > 0.5 && kick <= MAX_KICK + 1e-9, "steering kick {kick:.2} N m");
+        if assisted {
+            // The motor takes its share of the hit.
+            assert!(at_kick.1.abs() < at_kick.0.abs(), "{car_file}: rim {:.2} against rack {:.2}", at_kick.1, at_kick.0);
+        }
         // The hit is the loudest moment of the run's sound.
         let mut synth = apex_audio::Synth::new(48_000.0);
         let mut blocks = Vec::new();
@@ -180,7 +229,12 @@ mod tests {
         let (loudest, first) = blocks.iter().enumerate().fold((0.0f32, 0), |(m, i), (k, &v)| if v > m { (v, k) } else { (m, i) });
         let quiet = blocks[..20].iter().copied().fold(0.0f32, f32::max);
         assert!(loudest > 10.0 * quiet.max(1e-4) && loudest > 0.02, "crunch {loudest} vs before {quiet}");
-        eprintln!("barrier hit: impulse {impulse:.0} N s, steering kick {kick:.2} N m, crunch at {:.2} s ({loudest:.3} rms)", first as f64 * 0.01);
+        eprintln!(
+            "{car_file}: barrier hit: impulse {impulse:.0} N s, steering kick {kick:.2} N m (rack {:.2}, rim {:.2}), crunch at {:.2} s ({loudest:.3} rms)",
+            at_kick.0,
+            at_kick.1,
+            first as f64 * 0.01
+        );
     }
 
     /// A car leaving Apex Park at speed where it bends ends against a

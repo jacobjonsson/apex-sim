@@ -42,6 +42,7 @@
 //!        ffb-replay hands-off [--car FILE] [--speed KMH] [--release DEG]
 //!                             [--rim-inertia KG_M2] [--gain G]
 //!                             [--physics-delay MS] [--ffb-delay MS]
+//!                             [--physics-hz HZ]
 //!                             [--geometry old|new]
 //!        ffb-replay parking [--car FILE] [--rate DEG_PER_S] [--brake PEDAL]
 //!                           [--cycles N] [--geometry old|new]
@@ -56,7 +57,8 @@
 //! (kinematics linearised about ride height). track --suspension compares that linear
 //! suspension with the car file's instead of point contact with enveloping.
 //! Variants: old (before APE-9: vertical steering axis through the trail,
-//! the drive tool's ffb_damping stand-in), new (kingpin geometry and column
+//! the drive tool's ffb_damping stand-in, steered by `ratio` and
+//! `ackermann` rather than through the rack), new (kingpin geometry and column
 //! model), no-bore, cold (new with the tires and brakes starting at
 //! --ambient C, default 20 degC; the others start warm, as `Car::new`), no-thermal (new
 //! with tire temperature not changing the grip). Default: old and new,
@@ -99,21 +101,62 @@ struct Inputs {
     steering_deg: Vec<f64>,
     throttle: Vec<f64>,
     brake: Vec<f64>,
+    /// The torques `drive` logged (APE-275), when the log has them.
+    logged: Option<Logged>,
+}
+
+/// The steering torques of a session log at the rim [N m] (APE-275): the
+/// rack's (tires and contacts), the power steering's share and the
+/// driver's (what the force feedback played).
+#[derive(Debug, PartialEq, Default)]
+struct Logged {
+    rack: Vec<f64>,
+    assist: Vec<f64>,
+    driver: Vec<f64>,
+}
+
+impl Logged {
+    /// Mean |rack|, |assist|, |driver| and the peak |rack| [N m].
+    fn summary(&self) -> (f64, f64, f64, f64) {
+        let n = self.rack.len().max(1) as f64;
+        let mean = |v: &[f64]| v.iter().map(|x| x.abs()).sum::<f64>() / n;
+        (mean(&self.rack), mean(&self.assist), mean(&self.driver), self.rack.iter().fold(0.0f64, |m, x| m.max(x.abs())))
+    }
 }
 
 fn load_inputs(path: &Path) -> AnyResult<Inputs> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().ok_or("empty session file")?.split(',').collect();
-    let col = |name: &str| header.iter().position(|h| h.starts_with(name)).ok_or(format!("no column {name}"));
+    // By name (the unit after it dropped), so channels added anywhere in
+    // the log (aero, brakes, driveline, ...) and older logs without them
+    // both load, and "brake" is not "brake_disc_fl".
+    let col = |name: &str| {
+        header.iter().position(|h| h.split(" [").next().is_some_and(|n| n.trim() == name)).ok_or(format!("no column {name}"))
+    };
     let (t, s, th, b) = (col("time")?, col("steering_wheel")?, col("throttle")?, col("brake")?);
-    let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![] };
+    // The rack's and the assist's torque (APE-275): logs from before them
+    // still load, without.
+    let torques = col("rack_torque").ok().zip(col("assist_torque").ok()).zip(col("steering_torque").ok());
+    let need = t.max(s).max(th).max(b).max(torques.map_or(0, |((r, a), d)| r.max(a).max(d)));
+    let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![], logged: torques.map(|_| Logged::default()) };
     for line in lines {
-        let v: Vec<f64> = line.split(',').map(|x| x.parse().unwrap_or(0.0)).collect();
+        let v: Vec<f64> = line.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
+        if v.len() <= need {
+            continue; // a row cut short (the log stopped mid-write)
+        }
         inp.time.push(v[t]);
         inp.steering_deg.push(v[s]);
         inp.throttle.push(v[th]);
         inp.brake.push(v[b]);
+        if let (Some(l), Some(((r, a), d))) = (&mut inp.logged, torques) {
+            l.rack.push(v[r]);
+            l.assist.push(v[a]);
+            l.driver.push(v[d]);
+        }
+    }
+    if inp.time.is_empty() {
+        return Err(format!("{}: no rows", path.display()).into());
     }
     Ok(inp)
 }
@@ -151,7 +194,7 @@ impl Losses {
     }
 
     fn new(def: &CarDefinition) -> Self {
-        Self { column: def.params.steering.column, velocity_tau: FFB_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
+        Self { column: def.params.steering.felt_column(), velocity_tau: FFB_VELOCITY_TAU, cold_tires: None, thermal_grip: true }
     }
 }
 
@@ -163,6 +206,12 @@ fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDef
         "old" => {
             let s = &mut def.params.steering;
             (s.caster_deg, s.kpi_deg, s.scrub_radius) = (0.0, 0.0, 0.0);
+            // Steered by `ratio` and `ackermann`, as before the rack
+            // (APE-223): a `[front.linkage]` builds its hardpoints from the
+            // axis above, and with the axis vertical the tie rod no longer
+            // follows the rack to the lock (APE-257). The steering's
+            // stiffness acts along the rack, so it goes with it.
+            (s.rack_travel_per_rev, s.stiffness) = (None, None);
             Losses::old()
         }
         "no-bore" => {
@@ -257,6 +306,10 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     // The aero the replayed car ran with (APE-212): ride heights, balance,
     // downforce per axle, as in the drive log.
     channels.extend(AeroOutput::telemetry_channels());
+    // The power steering's share and the driver's (APE-275); "rack" is
+    // the rack's whole torque, the driver's without power steering.
+    channels.push(Channel::new("assist", "N m"));
+    channels.push(Channel::new("driver", "N m"));
     let mut rec = Recorder::new(channels);
     let mut row = Vec::with_capacity(rec.channels().len());
     let end = *inputs.time.last().ok_or("no samples")?;
@@ -294,7 +347,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
             let band = &mut bands[b];
             band.n += 1;
             band.felt += felt.abs();
-            band.rack += out.steering_torque.abs();
+            band.rack += out.rack_torque.abs();
             for (acc, v) in band.s.iter_mut().zip([s.aligning, s.lateral, s.long, s.vertical, s.bore, column]) {
                 *acc += v.abs();
             }
@@ -307,7 +360,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
                 speed,
                 c.steering_wheel_angle.to_degrees(),
                 felt,
-                out.steering_torque,
+                out.rack_torque,
                 s.aligning,
                 s.lateral,
                 s.long,
@@ -316,6 +369,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
                 column,
             ]);
             row.extend(out.aero.telemetry_row());
+            row.extend([out.assist_torque, out.steering_torque]);
             rec.record(&row);
         }
         step += 1;
@@ -404,6 +458,9 @@ struct HandsOff {
     /// (read, step, hand over, write, device) and the FFB thread.
     physics_delay_ms: usize,
     ffb_delay_ms: usize,
+    /// The physics' rate [Hz]: it steps at this rate and its torque is
+    /// held between steps (the FFB thread runs at 1 kHz).
+    physics_hz: f64,
 }
 
 /// Default delays [ms]: physics ~12 ms with device filtering (as estimated
@@ -446,11 +503,17 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
     let (mut angle, mut speed) = (rig.release, 0.0);
     let (mut prev, mut omega) = (angle, 0.0);
     let mut history = Vec::new();
+    // The physics steps when its clock falls behind the FFB thread's 1 kHz
+    // ticks; its torque is held in between.
+    let (physics_dt, mut physics_t, mut held) = (1.0 / rig.physics_hz, 0.0, 0.0);
     for k in 0..steps {
-        let err = rig.speed - car.body_velocity().x;
-        let c = Controls { steering_wheel_angle: angle, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None };
-        let out = car.step(&c, DT);
-        rack.push(out.steering_torque);
+        if physics_t <= k as f64 * DT + 1e-9 {
+            let err = rig.speed - car.body_velocity().x;
+            let c = Controls { steering_wheel_angle: angle, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None };
+            held = car.step(&c, physics_dt).steering_torque;
+            physics_t += physics_dt;
+        }
+        rack.push(held);
         let losses = match placement {
             Placement::None => None,
             Placement::Physics(l) | Placement::Ffb(l) => Some(l),
@@ -525,11 +588,12 @@ fn spin_down(rig: HandsOff, placement: Placement) -> usize {
 
 fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
     println!(
-        "hands-off release from {:.0} deg at {:.0} km/h: rim {:.3} kg m^2, gain {}, physics delay {} ms, FFB thread {} ms",
+        "hands-off release from {:.0} deg at {:.0} km/h: rim {:.3} kg m^2, gain {}, physics at {:.0} Hz, delay {} ms, FFB thread {} ms",
         rig.release.to_degrees(),
         rig.speed * 3.6,
         rig.rim_inertia,
         rig.gain,
+        rig.physics_hz,
         rig.physics_delay_ms,
         rig.ffb_delay_ms
     );
@@ -563,9 +627,12 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
 /// One sample of the parking sweep.
 #[derive(Debug, Clone, Copy, Default)]
 struct ParkingSample {
-    /// Rack torque at the steering wheel [N m] and its sources.
+    /// Torque at the steering wheel [N m] (what the hands hold: the rack's
+    /// less any power assist) and the rack's sources.
     rack: f64,
     s: Sources,
+    /// The power steering's assist at the steering wheel [N m] (APE-265).
+    assist: f64,
     /// Rise of the body over the front axle's middle [mm] and its roll
     /// [deg, positive = left side up].
     front_rise: f64,
@@ -582,7 +649,7 @@ type Sweep = Vec<(f64, ParkingSample)>;
 fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, Car) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
-    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let lock = s.lock();
     let ramp = lock / rate;
     let (settle, pause) = (1.0, 0.5);
     // Sweep angle at time t.
@@ -618,6 +685,7 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
         let sample = ParkingSample {
             rack: out.steering_torque,
             s: sources(&car, &out),
+            assist: out.assist_torque,
             front_rise: (z - z0) * 1e3,
             roll: side.z.asin().to_degrees(),
         };
@@ -638,17 +706,31 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
 fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let rate = rate_deg_s.to_radians();
     let (out_ramp, back, car) = parking_sweep(def, rate, brake);
-    let column = def.params.steering.column.torque(rate);
+    let column = def.params.steering.felt_column().torque(rate);
     let s = &def.params.steering;
-    let lock_deg = s.max_wheel_angle_deg * s.ratio;
+    let lock_deg = s.lock().to_degrees();
     println!(
         "parking: at rest, brake pedal {brake}, wheel turned at {rate_deg_s:.0} deg/s to {lock_deg:.0} deg (left) and back; column losses {:.2} N m on top",
         column.abs()
     );
     println!("  rack torque at the steering wheel (N m, + = towards left), turning out | coming back; centring = mean, hysteresis = half the difference");
+    let assisted = s.assist.is_some();
+    if assisted {
+        println!("  power steering (APE-265): out and back are the driver's share; the sources are the rack's, and so is \"rack out\" at the end");
+    }
     println!(
-        "  {:>5} {:>7} {:>7} {:>9} {:>10} | {:>8} {:>6} {:>8} | {:>9} {:>8}",
-        "deg", "out", "back", "centring", "hysteresis", "vertical", "bore", "lat+long", "rise mm", "roll deg"
+        "  {:>5} {:>7} {:>7} {:>9} {:>10} | {:>8} {:>6} {:>8} | {:>9} {:>8}{}",
+        "deg",
+        "out",
+        "back",
+        "centring",
+        "hysteresis",
+        "vertical",
+        "bore",
+        "lat+long",
+        "rise mm",
+        "roll deg",
+        if assisted { format!(" | {:>8}", "rack out") } else { String::new() }
     );
     let at = |v: &Sweep, deg: f64| {
         v.iter().min_by(|a, b| (a.0 - deg.to_radians()).abs().total_cmp(&(b.0 - deg.to_radians()).abs())).map(|x| x.1)
@@ -658,7 +740,7 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     while deg <= lock_deg + 1e-9 {
         if let (Some(o), Some(b)) = (at(&out_ramp, deg), at(&back, deg)) {
             println!(
-                "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}",
+                "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}{}",
                 o.rack,
                 b.rack,
                 0.5 * (o.rack + b.rack),
@@ -667,7 +749,8 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
                 o.s.bore,
                 o.s.lateral + o.s.long,
                 o.front_rise,
-                o.roll
+                o.roll,
+                if assisted { format!(" | {:>8.2}", o.rack + o.assist) } else { String::new() }
             );
         }
         deg += step;
@@ -695,7 +778,7 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
 fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: usize) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
-    let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+    let lock = s.lock();
     let held = Controls { brake, ..Default::default() };
     for _ in 0..(2.0 / DT) as usize {
         car.step(&held, DT);
@@ -761,6 +844,7 @@ fn try_main() -> AnyResult<()> {
         gain: 0.5,
         physics_delay_ms: PHYSICS_DELAY_MS,
         ffb_delay_ms: FFB_DELAY_MS,
+        physics_hz: 1000.0,
     };
     let mut geometry = "new".to_string();
     let (mut damping, mut friction) = (None, None);
@@ -801,6 +885,7 @@ fn try_main() -> AnyResult<()> {
             "--rim-inertia" => rig.rim_inertia = value("--rim-inertia")?,
             "--gain" => rig.gain = value("--gain")?,
             "--physics-delay" => rig.physics_delay_ms = value("--physics-delay")? as usize,
+            "--physics-hz" => rig.physics_hz = value("--physics-hz")?,
             "--ffb-delay" => rig.ffb_delay_ms = value("--ffb-delay")? as usize,
             "--damping" => damping = Some(value("--damping")?),
             "--friction" => friction = Some(value("--friction")?),
@@ -837,7 +922,15 @@ fn try_main() -> AnyResult<()> {
     }
     let compare_two = variants.len() == 2;
     let inputs = load_inputs(Path::new(&session))?;
-    println!("replaying {session}: {:.0} s of inputs\n", inputs.time.last().copied().unwrap_or(0.0));
+    println!("replaying {session}: {:.0} s of inputs", inputs.time.last().copied().unwrap_or(0.0));
+    // What `drive` played (APE-275): with contacts, which the replay has
+    // not, so its rack can differ.
+    if let Some(l) = &inputs.logged {
+        let (rack, assist, driver, peak) = l.summary();
+        let share = if rack > 0.0 { 100.0 * assist / rack } else { 0.0 };
+        println!("logged at the steering wheel: mean |rack| {rack:.2} N m, |assist| {assist:.2} ({share:.0}% of the rack), |driver| {driver:.2}; peak |rack| {peak:.2}");
+    }
+    println!();
     let mut results = Vec::new();
     for v in &variants {
         let (d, losses) = variant(&def, v, ambient_c)?;
@@ -895,6 +988,87 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A log of today's layout (APE-257): channels added before and after
+    /// the inputs, one whose name starts with an input's ("brake_disc_fl"
+    /// ahead of "brake"), and a last row cut short as a log stopped
+    /// mid-write, loads the same as the oldest layout.
+    #[test]
+    fn session_layouts_load_by_column_name() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-layout-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-]
+".to_string();
+        let new = "brake_disc_fl [degC],time [s],speed [km/h],steering_wheel_rate [deg/s],steering_wheel [deg],throttle [-],brake [-],fuel [kg],plank_wear [mm]
+".to_string();
+        let rows = |f: &dyn Fn(f64) -> String| -> String { (0..=20).map(|i| f(f64::from(i) * 0.01)).collect() };
+        let old_body = rows(&|t| format!("{t},50,{},0.5,{}
+", 100.0 * t, t));
+        let new_body = rows(&|t| format!("400,{t},50,9,{},0.5,{},30,0.1
+", 100.0 * t, t)) + "400,0.21,50,9,21";
+        let mut loaded = Vec::new();
+        for (name, text) in [("old.csv", old + &old_body), ("new.csv", new + &new_body)] {
+            fs::write(dir.join(name), text).unwrap();
+            loaded.push(load_inputs(&dir.join(name)).unwrap());
+        }
+        assert_eq!(loaded[0], loaded[1]);
+        assert_eq!(loaded[0].time.len(), 21);
+        assert_eq!((loaded[0].steering_deg[3], loaded[0].throttle[3], loaded[0].brake[3]), (3.0, 0.5, 0.03));
+        fs::write(dir.join("empty.csv"), "time [s],steering_wheel [deg],throttle [-]
+0,1,0
+").unwrap();
+        assert!(load_inputs(&dir.join("empty.csv")).unwrap_err().to_string().contains("no column brake"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rack's and the assist's torque (APE-275) load by name with the
+    /// driver's when the log has them; without them (older logs) the
+    /// inputs load as before.
+    #[test]
+    fn logged_rack_and_assist_torques_load() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-rack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let head = "time [s],speed [km/h],steering_wheel [deg],throttle [-],brake [-],steering_torque [N m]";
+        let body = |extra: &dyn Fn(f64) -> String| -> String { (0..=10).map(f64::from).map(|i| format!("{},50,{i},0,0,{}{}
+", i * 0.01, -i, extra(i))).collect() };
+        fs::write(dir.join("old.csv"), format!("{head}
+{}", body(&|_| String::new()))).unwrap();
+        fs::write(dir.join("new.csv"), format!("{head},rack_torque [N m],assist_torque [N m]
+{}", body(&|i| format!(",{},{}", -3.0 * i, -2.0 * i)))).unwrap();
+        let (old, new) = (load_inputs(&dir.join("old.csv")).unwrap(), load_inputs(&dir.join("new.csv")).unwrap());
+        assert_eq!(old.logged, None);
+        assert_eq!((&old.time, &old.steering_deg), (&new.time, &new.steering_deg));
+        let l = new.logged.unwrap();
+        assert_eq!((l.rack[4], l.assist[4], l.driver[4]), (-12.0, -8.0, -4.0));
+        let (rack, assist, driver, peak) = l.summary();
+        assert!((rack - 15.0).abs() < 1e-9 && (assist - 10.0).abs() < 1e-9 && (driver - 5.0).abs() < 1e-9 && peak == 30.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every variant replays the wheel held at the rack's end stop (APE-257:
+    /// "old" builds the hardpoints with a vertical axis, where the tie rod
+    /// cannot follow the rack to the lock, and panicked in the linkage).
+    #[test]
+    fn every_variant_replays_at_full_lock() {
+        let dir = std::env::temp_dir().join(format!("apex-ffb-replay-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let d = def();
+        let lock = d.rack().expect("the FF1600 steers through its rack").lock.to_degrees();
+        let n = 200;
+        let inputs = Inputs {
+            time: (0..n).map(|i| f64::from(i) * 0.01).collect(),
+            steering_deg: (0..n).map(|i| -lock * f64::from(i.min(100)) / 100.0).collect(),
+            throttle: vec![0.2; n as usize],
+            brake: vec![0.0; n as usize],
+            logged: None,
+        };
+        for v in ["old", "new", "no-bore", "cold", "no-thermal"] {
+            let (vd, losses) = variant(&d, v, 20.0).unwrap();
+            assert_eq!(vd.rack().is_some(), v != "old", "{v}");
+            replay(&inputs, &vd, losses, v, &dir).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The sources add up to the rack torque the car reports.
     #[test]
     fn sources_add_up_to_the_rack() {
@@ -934,6 +1108,7 @@ mod tests {
             gain: 0.5,
             physics_delay_ms: PHYSICS_DELAY_MS,
             ffb_delay_ms: FFB_DELAY_MS,
+            physics_hz: 1000.0,
         };
         let new = Losses::new(&d);
         // Fixed friction so the demonstration does not depend on the tuned default.
@@ -957,11 +1132,60 @@ mod tests {
             gain: 0.5,
             physics_delay_ms: PHYSICS_DELAY_MS,
             ffb_delay_ms: FFB_DELAY_MS,
+            physics_hz: 1000.0,
         };
         let new = hands_off(&d, rig, Placement::Ffb(Losses::new(&d)));
         let old = hands_off(&d, rig, Placement::Physics(Losses::old()));
         assert!(new.settle.is_some(), "{new:?}");
         assert!(new.residual < 0.5, "{new:?}");
         assert!(new.overshoot <= old.overshoot + 0.5, "new {new:?} old {old:?}");
+    }
+
+    /// The Golf's parking effort (APE-278): through the progressive rack the
+    /// rack's torque at the rim keeps rising to the lock, but the boost
+    /// keeps the driver's share turning out near 3 N m all the way, and
+    /// the rim never above the rack nor against it.
+    #[test]
+    fn golf_parking_stays_light_to_the_lock() {
+        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
+        let (out_ramp, _, _) = parking_sweep(&d, 90f64.to_radians(), 0.0);
+        let lock = d.params.steering.lock().to_degrees();
+        for (sw, p) in &out_ramp {
+            let deg = sw.to_degrees();
+            let rack = p.rack + p.assist;
+            assert!(p.rack * rack >= 0.0 && p.rack.abs() <= rack.abs() + 1e-9, "{deg:.0} deg: rim {} rack {rack}", p.rack);
+            if deg > 75.0 {
+                assert!((2.8..3.5).contains(&-p.rack), "{deg:.0} deg of {lock:.0}: driver {}", p.rack);
+            }
+        }
+        let last = out_ramp.last().unwrap().1;
+        assert!(-(last.rack + last.assist) > 55.0, "rack at the lock {}", last.rack + last.assist);
+    }
+
+    /// The Golf's power steering (APE-265): let go at 100 km/h, its wheel
+    /// comes back and settles, with physics at 1 kHz and at 360 Hz. Without
+    /// the assist the heavy rack torque holds it in a limit cycle.
+    #[test]
+    fn golf_released_wheel_settles_with_power_steering() {
+        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
+        for physics_hz in [1000.0, 360.0] {
+            let rig = HandsOff {
+                speed: 100.0 / 3.6,
+                release: 10f64.to_radians(),
+                rim_inertia: 0.04,
+                gain: 0.5,
+                physics_delay_ms: PHYSICS_DELAY_MS,
+                ffb_delay_ms: FFB_DELAY_MS,
+                physics_hz,
+            };
+            let r = hands_off(&d, rig, Placement::Ffb(Losses::new(&d)));
+            assert!(r.settle.is_some_and(|s| s < 2.5) && r.residual < 0.3 && r.overshoot < 10.0, "{physics_hz} Hz: {r:?}");
+            if physics_hz == 1000.0 {
+                let mut bare = d.clone();
+                bare.params.steering.assist = None;
+                let b = hands_off(&bare, rig, Placement::Ffb(Losses::new(&bare)));
+                assert!(b.settle.is_none(), "{b:?}");
+            }
+        }
     }
 }

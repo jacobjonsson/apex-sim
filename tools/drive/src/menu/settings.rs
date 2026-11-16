@@ -32,6 +32,17 @@ pub struct Settings {
     /// `wheel_rotation_deg`: lock to lock, as set in the wheelbase's own
     /// software.
     pub wheel_rotation_deg: f64,
+    /// `brake_long_pedal`: the brake pedal's reading taken as travel
+    /// (APE-238).
+    pub brake_long_pedal: bool,
+    /// `brake_pedal_reserve`: how far past a sound full pedal its stop
+    /// goes, with `brake_long_pedal`.
+    pub brake_pedal_reserve: f64,
+    /// `abs`, `traction_control`, `stability_control`: the driver aids of
+    /// a car that has them (APE-264).
+    pub abs: bool,
+    pub traction_control: bool,
+    pub stability_control: bool,
     /// `[audio] volume`, 0..1.
     pub volume: f64,
 }
@@ -48,6 +59,11 @@ impl Default for Settings {
             ffb_gain: 0.5,
             ffb_max_output: 0.8,
             wheel_rotation_deg: 900.0,
+            brake_long_pedal: false,
+            brake_pedal_reserve: apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE,
+            abs: true,
+            traction_control: true,
+            stability_control: true,
             volume: DEFAULT_VOLUME,
         }
     }
@@ -66,11 +82,16 @@ pub enum Field {
     FfbGain,
     FfbMaxOutput,
     WheelRotation,
+    LongPedal,
+    PedalReserve,
+    Abs,
+    TractionControl,
+    StabilityControl,
     Volume,
 }
 
 impl Field {
-    pub const ALL: [Field; 8] = [
+    pub const ALL: [Field; 13] = [
         Field::Quality,
         Field::Hud,
         Field::AutoExposure,
@@ -78,6 +99,11 @@ impl Field {
         Field::FfbGain,
         Field::FfbMaxOutput,
         Field::WheelRotation,
+        Field::LongPedal,
+        Field::PedalReserve,
+        Field::Abs,
+        Field::TractionControl,
+        Field::StabilityControl,
         Field::Volume,
     ];
 
@@ -90,6 +116,11 @@ impl Field {
             Field::FfbGain => "Force feedback gain",
             Field::FfbMaxOutput => "Maximum force",
             Field::WheelRotation => "Wheel rotation",
+            Field::LongPedal => "Long brake pedal",
+            Field::PedalReserve => "Pedal travel past full",
+            Field::Abs => "ABS",
+            Field::TractionControl => "Traction control",
+            Field::StabilityControl => "Stability control",
             Field::Volume => "Volume",
         }
     }
@@ -99,6 +130,8 @@ impl Field {
         match self {
             Field::Quality | Field::Hud | Field::AutoExposure | Field::TripleScreen => "GRAPHICS",
             Field::FfbGain | Field::FfbMaxOutput | Field::WheelRotation => "FORCE FEEDBACK",
+            Field::LongPedal | Field::PedalReserve => "BRAKE PEDAL",
+            Field::Abs | Field::TractionControl | Field::StabilityControl => "DRIVER AIDS",
             Field::Volume => "AUDIO",
         }
     }
@@ -123,13 +156,28 @@ impl Field {
             Field::WheelRotation => {
                 "Lock to lock. Set it to the rotation in the wheelbase's own software (SimPro Manager): the steering and the soft lock are worked out from it."
             }
+            Field::LongPedal => {
+                "When the brake fluid boils, the pedal goes long. A load-cell pedal reads your push, so by default the brakes keep their pressure until the pedal would be on the floor. As travel: the pedal's reading is taken as how far it went, so the vapour takes up the top of it and the brakes bite later and less. Off for a pedal that reads travel already."
+            }
+            Field::PedalReserve => {
+                "With the long pedal as travel: how far past a sound circuit's full pedal your pedal's stop goes. At 25 % a sound circuit is at full pressure at 80 % of the pedal, and the rest is what is left to push through a little vapour."
+            }
+            Field::Abs => {
+                "Anti-lock brakes, on a car that has them (the road cars). At full pedal the hydraulic unit lets the pressure off a wheel about to lock and builds it back, several times a second: you can stand on the brake and still steer. Off: full pedal locks the wheels, as in a car without."
+            }
+            Field::TractionControl => {
+                "On a car that has it: when a driven wheel spins, the engine's torque is cut (and below 40 km/h a wheel spinning past its partner is braked). Full throttle from rest then gets away without wheelspin. Off: the throttle is yours alone."
+            }
+            Field::StabilityControl => {
+                "ESC, on a car that has it: when the car yaws more than the steering asks (a slide) the outside front wheel is braked, less (ploughing on) the inside rear; braking on a road with one side slippery it takes pressure off the side that would turn the car. Off: no help in a slide."
+            }
             Field::Volume => "The car's sound: engine, gearbox, tyres, kerbs and wind.",
         }
     }
 
     /// Bool fields toggle; the others step.
     pub fn is_toggle(self) -> bool {
-        matches!(self, Field::Hud | Field::AutoExposure | Field::TripleScreen)
+        matches!(self, Field::Hud | Field::AutoExposure | Field::TripleScreen | Field::LongPedal | Field::Abs | Field::TractionControl | Field::StabilityControl)
     }
 }
 
@@ -155,6 +203,11 @@ impl Settings {
             Field::FfbGain => self.ffb_gain = stepped(self.ffb_gain, dir, 0.05, 0.05, 3.0),
             Field::FfbMaxOutput => self.ffb_max_output = stepped(self.ffb_max_output, dir, 0.05, 0.1, 1.0),
             Field::WheelRotation => self.wheel_rotation_deg = stepped(self.wheel_rotation_deg, dir, 30.0, 180.0, 2520.0),
+            Field::LongPedal => self.brake_long_pedal = !self.brake_long_pedal,
+            Field::PedalReserve => self.brake_pedal_reserve = stepped(self.brake_pedal_reserve, dir, 0.05, 0.0, 1.0),
+            Field::Abs => self.abs = !self.abs,
+            Field::TractionControl => self.traction_control = !self.traction_control,
+            Field::StabilityControl => self.stability_control = !self.stability_control,
             Field::Volume => self.volume = stepped(self.volume, dir, 0.05, 0.0, 1.0),
         }
     }
@@ -175,6 +228,11 @@ impl Settings {
             Field::FfbGain => format!("{:.2}", self.ffb_gain),
             Field::FfbMaxOutput => format!("{:.0} %", self.ffb_max_output * 100.0),
             Field::WheelRotation => format!("{:.0}\u{b0}", self.wheel_rotation_deg),
+            Field::LongPedal => if self.brake_long_pedal { "As travel" } else { "Off" }.into(),
+            Field::PedalReserve => format!("{:.0} %", self.brake_pedal_reserve * 100.0),
+            Field::Abs => on(self.abs),
+            Field::TractionControl => on(self.traction_control),
+            Field::StabilityControl => on(self.stability_control),
             Field::Volume => format!("{:.0} %", self.volume * 100.0),
         }
     }
@@ -197,6 +255,11 @@ impl Settings {
             ffb_gain: number("", "ffb_gain", d.ffb_gain),
             ffb_max_output: number("", "ffb_max_output", d.ffb_max_output),
             wheel_rotation_deg: number("", "wheel_rotation_deg", d.wheel_rotation_deg),
+            brake_long_pedal: flag("", "brake_long_pedal", d.brake_long_pedal),
+            brake_pedal_reserve: number("", "brake_pedal_reserve", d.brake_pedal_reserve),
+            abs: flag("", "abs", d.abs),
+            traction_control: flag("", "traction_control", d.traction_control),
+            stability_control: flag("", "stability_control", d.stability_control),
             volume: number("audio", "volume", d.volume),
         })
     }
@@ -228,6 +291,21 @@ impl Settings {
         }
         if self.wheel_rotation_deg != before.wheel_rotation_deg {
             set("", "wheel_rotation_deg", float(self.wheel_rotation_deg));
+        }
+        if self.brake_long_pedal != before.brake_long_pedal {
+            set("", "brake_long_pedal", self.brake_long_pedal.to_string());
+        }
+        if self.brake_pedal_reserve != before.brake_pedal_reserve {
+            set("", "brake_pedal_reserve", float(self.brake_pedal_reserve));
+        }
+        for (now, was, key) in [
+            (self.abs, before.abs, "abs"),
+            (self.traction_control, before.traction_control, "traction_control"),
+            (self.stability_control, before.stability_control, "stability_control"),
+        ] {
+            if now != was {
+                set("", key, now.to_string());
+            }
         }
         if self.volume != before.volume {
             set("audio", "volume", float(self.volume));

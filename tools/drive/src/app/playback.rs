@@ -96,7 +96,7 @@ impl<'a> Playback<'a> {
         touch_before(&mut self.contact, &mut self.car);
         self.race = race_step(&mut self.contact, None);
         self.out = self.car.step(&c, self.dt);
-        self.touch = touch_after(&mut self.contact, &self.car, &mut self.out, self.dt);
+        self.touch = touch_after(&mut self.contact, &self.car, self.dt);
         if let Some(track) = &self.venue.track {
             let t = self.time();
             let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
@@ -208,6 +208,9 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
         if h.thermal_grip { "" } else { " (grip not affected)" },
         if h.auto_start { "" } else { ", no auto-start" },
     );
+    if h.cold_engine {
+        println!("  engine started cold, at the air's temperature");
+    }
     if venue.new_car().state_digest() != h.start_digest {
         println!("  WARNING: the car as set up now differs from the recording's (changed car or tire data?): it will not replay exactly");
     }

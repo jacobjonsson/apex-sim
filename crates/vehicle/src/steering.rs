@@ -98,6 +98,46 @@
 //! (on centre) and `ackermann` (at lock) are derived and the car file's
 //! values are checked against them at load ([`ackermann_fraction`]).
 //!
+//! # Progressive rack (APE-274)
+//!
+//! A rack can have a variable tooth pitch (`[steering.progressive]`,
+//! [`ProgressiveRack`]): the rack moves further per degree of steering
+//! wheel towards the lock than on centre, so the gear quickens with lock
+//! and the wheel takes fewer turns from stop to stop. It is a curve of the
+//! gear against steering-wheel angle, the on-centre value `[steering]
+//! ratio`. The rack's travel at a steering-wheel angle is the integral of
+//! its pitch, taken as the steering-wheel angle a constant on-centre gear
+//! would need for it ([`ProgressiveRack::travel`]); `max_wheel_angle_deg`
+//! x `ratio` is that angle at the end stops, so the road-wheel lock and the
+//! linkage's Ackermann at the lock are unchanged, and the steering-wheel
+//! angle at the stops ([`crate::params::SteeringParams::lock`]) shrinks.
+//! Through a rack the pitch multiplies the rack's travel per radian; by
+//! `ratio` and `ackermann` it multiplies the mean road-wheel angle's.
+//! Either way it enters each wheel's gear d(kingpin angle)/d(steering-wheel
+//! angle), so the column still carries the kingpin moments' virtual work,
+//! now through the gear at the present angle.
+//!
+//! # Steering stiffness (APE-252)
+//!
+//! Through a rack the steering need not be rigid (`[steering.stiffness]`,
+//! [`SteeringStiffness`]). Each front wheel's kingpin moment pushes along
+//! the rack with its virtual work per metre of rack, `M d(kingpin
+//! angle)/d(rack)`. The column (twisting between the rim and the pinion)
+//! and the rack's mounts carry both wheels' pushes together; each tie rod
+//! only its own. They yield, and the tie rod then pulls its upright from a
+//! rack that has moved: in a corner both aligning moments push the same
+//! way, the column and the mounts give and both wheels steer less than the
+//! rim (understeer, a slower gear under load, a softer on-centre feel);
+//! braking about the scrub radius the two moments cancel at the rack and
+//! only the tie rods stretch, toeing both wheels out. The rack and the
+//! uprights are massless here, so the column still carries exactly the
+//! moments' virtual work; the yield follows its target with the same 5 ms
+//! lag as the bushes' compliance (`crate::car`), which keeps it quiet at
+//! rest against the tire's sticky bristles. This is the part of the
+//! compliance steer that depends on the kingpin moment, so on trail and
+//! scrub; the bushes' and arms' part, from the tire's forces directly, is
+//! `[front.compliance]` (APE-237).
+//!
 //! # Half-shafts and torque steer (APE-218)
 //!
 //! A driven front wheel takes its torque through a half-shaft with a
@@ -147,6 +187,16 @@
 //! through its own steering-gear ratio (with Ackermann the inner and outer
 //! wheels turn at different rates), plus the column's own friction and
 //! damping. See [`ColumnParams`].
+//!
+//! # Power steering (APE-265)
+//!
+//! A road car's electric power steering (`[steering.assist]`,
+//! [`AssistParams`]) shares that torque with the driver: its motor adds an
+//! assist from a boost curve of the driver's torque and the road speed, so
+//! the rim carries the rack's torque less the assist. The rack's torque is
+//! still the kingpin moments' virtual work (`CarOutput::rack_torque`);
+//! `CarOutput::steering_torque`, what the force feedback plays, is the
+//! driver's share.
 
 use crate::suspension::CornerPose;
 use apex_core::math::{Quat, Vec3};
@@ -456,24 +506,347 @@ impl ColumnParams {
     }
 }
 
+/// How much the steering yields between the rim and the road wheels
+/// (APE-252), `[steering.stiffness]`. Each part absent is rigid.
+///
+/// The steering wheel's angle is the rim's; the column twists, the rack
+/// shifts in its mounts and each tie rod (with its rod ends) stretches
+/// under the force the kingpin moments put into them. The column and the
+/// rack mounts carry the sum of both wheels' forces, so a cornering load
+/// (both wheels pushing the rack the same way) moves both; each tie rod
+/// carries only its own wheel's, so braking about the scrub (the two
+/// moments cancel at the rack) still toes the wheels out a little. The
+/// rack is massless: what reaches the column is still the virtual work of
+/// the kingpin moments; only the road wheels' angle changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteeringStiffness {
+    /// Torsional stiffness of the column from the rim to the pinion
+    /// (shafts, universal joints, splines) [N m/rad].
+    #[serde(default)]
+    pub column: Option<f64>,
+    /// Stiffness of the rack in its housing and the housing on its mounts,
+    /// along the rack [N/m].
+    #[serde(default)]
+    pub rack: Option<f64>,
+    /// Each tie rod with its joints, along the rack [N/m].
+    #[serde(default)]
+    pub tie_rod: Option<f64>,
+}
+
+impl SteeringStiffness {
+    /// The compliances along the rack [m/N]: of the part both wheels share
+    /// (the rack mounts and the column, through `per_rad` m of rack per
+    /// radian of steering wheel), and of each tie rod.
+    pub fn compliance(&self, per_rad: f64) -> (f64, f64) {
+        let shared = self.rack.map_or(0.0, |k| 1.0 / k) + self.column.map_or(0.0, |k| per_rad * per_rad / k);
+        (shared, self.tie_rod.map_or(0.0, |k| 1.0 / k))
+    }
+
+    /// The column's part of the shared compliance [m/N] (0 if rigid): with
+    /// power steering it carries only the driver's torque.
+    pub fn column_compliance(&self, per_rad: f64) -> f64 {
+        self.column.map_or(0.0, |k| per_rad * per_rad / k)
+    }
+
+    pub fn is_rigid(&self) -> bool {
+        self.column.is_none() && self.rack.is_none() && self.tie_rod.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, k) in [("column", self.column), ("rack", self.rack), ("tie_rod", self.tie_rod)] {
+            if k.is_some_and(|k| k.is_nan() || k <= 0.0) {
+                return Err(format!("steering.stiffness.{name} must be > 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Electric power steering (APE-265), `[steering.assist]`: a motor that
+/// pushes the rack (or turns the column below its torsion bar) the way the
+/// driver is already turning it.
+///
+/// The controller reads the torsion bar between the rim and the pinion,
+/// which carries the driver's torque `Td`, and asks the motor for an
+/// assist `A(|Td|, v)` from its boost curve (a table here, interpolated
+/// in both: zero up to a small deadband, then rising ever steeper, and
+/// falling with road speed). The rack's torque at the rim, the virtual
+/// work of both kingpin moments, is shared between them:
+///
+/// ```text
+///   T_rack = Td + A(Td, v)        the driver feels Td = T_rack - A
+/// ```
+///
+/// `Td + A(Td)` rises monotonically (the curve never falls), so each rack
+/// torque has exactly one split; [`AssistParams::split`] finds it on the
+/// table's segments. The motor's torque is capped at `max_torque` (its
+/// current limit through its gear, at the rim); past it the driver takes
+/// the rest.
+///
+/// The assist follows through the controller's lag at `bandwidth_hz`. It
+/// answers the torsion bar, whose torque falls as the assist rises, so
+/// the loop closes at `bandwidth (1 + K)`, `K` the boost curve's slope
+/// (Zaremba et al., SAE 980255; Badawy et al., SAE 1999-01-0399): on
+/// centre, inside the deadband, a quick rise in the rack's torque reaches
+/// the rim almost whole (road feel); where the assist is strong (parking,
+/// the snatch of torque steer as the clutch takes up) the motor catches it
+/// within a few ms. [`AssistParams::step`] is that loop's exact
+/// solution over a step, so it is the same at any step.
+///
+/// The assist is held between 0 and the rack's torque, so the rim never
+/// carries more than the rack alone would, nor against it: when the
+/// rack's torque drops or reverses faster than the lag, the assist follows
+/// it down at once (a real motor would overshoot for a few ms; on a direct
+/// drive wheel that would be a kick the car never made).
+///
+/// `inertia`, `friction` and `damping` are the motor and its gear as the
+/// driver feels them at the rim, after the controller's compensation;
+/// they add to `[steering.column]` ([`SteeringParams::felt_column`]).
+///
+/// [`SteeringParams::felt_column`]: crate::params::SteeringParams::felt_column
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistParams {
+    /// Road speeds the boost curves are given at [km/h], rising.
+    pub speeds_kmh: Vec<f64>,
+    /// Driver's torque at the rim [N m], from 0, rising.
+    pub driver_torque: Vec<f64>,
+    /// Assist at the rim [N m]: one row per speed, one value per driver
+    /// torque, from 0 and never falling. Past the last driver torque the
+    /// last segment's slope carries on (to `max_torque`).
+    pub assist: Vec<Vec<f64>>,
+    /// The motor's most torque, at the rim [N m].
+    pub max_torque: f64,
+    /// The assist's bandwidth [Hz] (first-order lag).
+    pub bandwidth_hz: f64,
+    /// Motor and gear at the rim, added to the column's [kg m^2, N m,
+    /// N m s/rad].
+    #[serde(default)]
+    pub inertia: f64,
+    #[serde(default)]
+    pub friction: f64,
+    #[serde(default)]
+    pub damping: f64,
+}
+
+impl AssistParams {
+    pub fn validate(&self) -> Result<(), String> {
+        let rising = |v: &[f64]| v.windows(2).all(|w| w[1] > w[0]) && v.iter().all(|x| x.is_finite());
+        if self.speeds_kmh.is_empty() || !rising(&self.speeds_kmh) {
+            return Err("steering.assist.speeds_kmh: at least one, rising".into());
+        }
+        if self.driver_torque.len() < 2 || self.driver_torque[0] != 0.0 || !rising(&self.driver_torque) {
+            return Err("steering.assist.driver_torque: at least two, from 0, rising".into());
+        }
+        if self.assist.len() != self.speeds_kmh.len() {
+            return Err("steering.assist.assist: one row per speed".into());
+        }
+        for row in &self.assist {
+            let ok = row.len() == self.driver_torque.len()
+                && row[0] == 0.0
+                && row.windows(2).all(|w| w[1] >= w[0])
+                && row.iter().all(|x| x.is_finite());
+            if !ok {
+                return Err("steering.assist.assist: each row one value per driver torque, from 0, never falling".into());
+            }
+        }
+        if self.max_torque.is_nan() || self.max_torque <= 0.0 || self.bandwidth_hz.is_nan() || self.bandwidth_hz <= 0.0 {
+            return Err("steering.assist: max_torque and bandwidth_hz must be > 0".into());
+        }
+        if !(self.inertia >= 0.0 && self.friction >= 0.0 && self.damping >= 0.0) {
+            return Err("steering.assist: inertia, friction and damping must be >= 0".into());
+        }
+        Ok(())
+    }
+
+    /// The boost curve at road speed `speed` [m/s]: the assist row
+    /// interpolated between the two speeds about it (the end rows past
+    /// them).
+    fn curve(&self, speed: f64) -> Vec<f64> {
+        let kmh = speed.abs() * 3.6;
+        let s = &self.speeds_kmh;
+        let k = s.partition_point(|&x| x <= kmh);
+        if k == 0 {
+            return self.assist[0].clone();
+        }
+        if k == s.len() {
+            return self.assist[k - 1].clone();
+        }
+        let w = (kmh - s[k - 1]) / (s[k] - s[k - 1]);
+        self.assist[k - 1].iter().zip(&self.assist[k]).map(|(a, b)| a + w * (b - a)).collect()
+    }
+
+    /// Assist [N m] for a driver's torque `driver` [N m] at `speed` [m/s]:
+    /// the boost curve, odd in the torque, capped at the motor's limit.
+    pub fn boost(&self, driver: f64, speed: f64) -> f64 {
+        let (g, c) = (&self.driver_torque, self.curve(speed));
+        let td = driver.abs();
+        let n = g.len() - 1;
+        let j = g.partition_point(|&x| x <= td).clamp(1, n);
+        let a = c[j - 1] + (td - g[j - 1]) * (c[j] - c[j - 1]) / (g[j] - g[j - 1]);
+        driver.signum() * a.min(self.max_torque)
+    }
+
+    /// The assist [N m] that, at `speed` [m/s], shares the rack's torque at
+    /// the rim `rack` [N m] with the driver: `rack = Td + boost(Td)`,
+    /// solved exactly on the table's segments. Same sign as `rack`.
+    pub fn split(&self, rack: f64, speed: f64) -> f64 {
+        self.solve(rack, speed).0
+    }
+
+    /// [`Self::split`] and the boost curve's slope there, d(assist)/d(Td)
+    /// (0 at the motor's limit).
+    fn solve(&self, rack: f64, speed: f64) -> (f64, f64) {
+        let (g, c) = (&self.driver_torque, self.curve(speed));
+        let r = rack.abs();
+        let h = |j: usize| g[j] + c[j];
+        let n = g.len() - 1;
+        // The segment whose rack torque spans r (the last one past its end).
+        let j = (1..=n).find(|&j| h(j) > r).unwrap_or(n);
+        let td = g[j - 1] + (r - h(j - 1)) * (g[j] - g[j - 1]) / (h(j) - h(j - 1));
+        let assist = r - td;
+        if assist >= self.max_torque {
+            return (rack.signum() * self.max_torque, 0.0);
+        }
+        (rack.signum() * assist.max(0.0), (c[j] - c[j - 1]) / (g[j] - g[j - 1]))
+    }
+
+    /// Steps the assist `state` [N m] by `dt` towards the split of `rack`
+    /// at `speed`, held between 0 and `rack`; returns it. `None` (a new
+    /// car): starts at the split.
+    ///
+    /// The controller asks for `boost(Td)` through its lag at
+    /// `bandwidth_hz`, and `Td = rack - assist` falls as the assist rises,
+    /// so the loop settles at `bandwidth (1 + K)` with `K` the boost
+    /// curve's slope: slowly on centre, fast where the assist is strong.
+    /// The step is that linearised loop's exact solution with the rack's
+    /// torque held, so it is stable at any step.
+    pub fn step(&self, state: &mut Option<f64>, rack: f64, speed: f64, dt: f64) -> f64 {
+        let (target, gain) = self.solve(rack, speed);
+        let a = match *state {
+            None => target,
+            Some(a) => target + (a - target) * (-dt * std::f64::consts::TAU * self.bandwidth_hz * (1.0 + gain)).exp(),
+        };
+        let a = if rack >= 0.0 { a.clamp(0.0, rack) } else { a.clamp(rack, 0.0) };
+        *state = Some(a);
+        a
+    }
+}
+
 /// The rack and pinion (APE-223): the steering wheel turns the pinion,
 /// which moves the rack, and with it both tie rods' inner joints, sideways.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rack {
-    /// Rack travel to the car's left (+y) per radian of steering wheel
-    /// (positive = left) [m/rad]. Its sign is whichever turns the wheels
-    /// left for a left turn: positive with the rack ahead of the axle (it
-    /// pushes the steering arms' front ends left), negative behind.
+    /// Rack travel to the car's left (+y) per radian of steering wheel on
+    /// centre (positive = left) [m/rad]. Its sign is whichever turns the
+    /// wheels left for a left turn: positive with the rack ahead of the
+    /// axle (it pushes the steering arms' front ends left), negative behind.
     pub per_rad: f64,
     /// Steering-wheel angle at the rack's end stops [rad].
     pub lock: f64,
+    /// The tooth pitch's variation along the rack (APE-274); None: constant.
+    pub progressive: Option<ProgressiveRack>,
 }
 
 impl Rack {
     /// The rack's position [m, +y] at steering-wheel angle `angle` [rad],
     /// held at its end stops past the lock.
     pub fn position(&self, angle: f64) -> f64 {
-        angle.clamp(-self.lock, self.lock) * self.per_rad
+        let a = angle.clamp(-self.lock, self.lock);
+        self.progressive.as_ref().map_or(a, |p| p.travel(a)) * self.per_rad
+    }
+
+    /// The rack's travel per radian of steering wheel at `angle` [m/rad]:
+    /// `per_rad` on centre, its at-lock value past the lock.
+    pub fn rate(&self, angle: f64) -> f64 {
+        self.progressive.as_ref().map_or(1.0, |p| p.gain(angle.clamp(-self.lock, self.lock))) * self.per_rad
+    }
+}
+
+/// A progressive rack's gear (APE-274): the rack's tooth pitch varies along
+/// it. Given as the gear (steering-wheel angle per road-wheel angle, as
+/// `[steering] ratio`) at steering-wheel angles from the centre; the pitch
+/// (1 / gear) varies linearly between them and holds past the last. The
+/// same each way.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressiveRack {
+    /// Steering-wheel angles [deg], from 0, rising.
+    pub steering_wheel_deg: Vec<f64>,
+    /// The gear at each [-]; the first is the on-centre `[steering] ratio`.
+    pub ratio: Vec<f64>,
+}
+
+impl ProgressiveRack {
+    pub fn validate(&self, on_centre: f64) -> Result<(), String> {
+        let (a, r) = (&self.steering_wheel_deg, &self.ratio);
+        if a.len() < 2 || a.len() != r.len() {
+            return Err("progressive: steering_wheel_deg and ratio need the same length, at least 2".into());
+        }
+        if a[0] != 0.0 || a.windows(2).any(|w| w[1].is_nan() || w[1] <= w[0]) {
+            return Err("progressive: steering_wheel_deg must start at 0 and rise".into());
+        }
+        if r.iter().any(|&x| x.is_nan() || x <= 0.0) {
+            return Err("progressive: ratio must be > 0".into());
+        }
+        if (r[0] / on_centre - 1.0).abs() > 1e-9 {
+            return Err(format!("progressive: the first ratio ({}) must be [steering] ratio ({on_centre})", r[0]));
+        }
+        Ok(())
+    }
+
+    /// The tooth pitch at steering-wheel angle `angle` [rad], relative to
+    /// the centre's [-]: d(travel)/d(angle).
+    pub fn gain(&self, angle: f64) -> f64 {
+        let a = angle.abs().to_degrees();
+        let (x, r) = (&self.steering_wheel_deg, &self.ratio);
+        let n = x.len();
+        if a >= x[n - 1] {
+            return r[0] / r[n - 1];
+        }
+        let k = x.partition_point(|&p| p <= a) - 1;
+        let (g0, g1) = (r[0] / r[k], r[0] / r[k + 1]);
+        g0 + (g1 - g0) * (a - x[k]) / (x[k + 1] - x[k])
+    }
+
+    /// The segments: start angle [rad], its pitch, the pitch's slope
+    /// [1/rad] and the travel at its start [rad].
+    fn segments(&self) -> impl Iterator<Item = (f64, f64, f64, f64)> + '_ {
+        let (x, r) = (&self.steering_wheel_deg, &self.ratio);
+        let n = x.len();
+        let mut at = 0.0;
+        (0..n).map(move |k| {
+            let (a0, g0) = (x[k].to_radians(), r[0] / r[k]);
+            let slope = if k + 1 < n { (r[0] / r[k + 1] - g0) / (x[k + 1].to_radians() - a0) } else { 0.0 };
+            let seg = (a0, g0, slope, at);
+            if k + 1 < n {
+                let h = x[k + 1].to_radians() - a0;
+                at += g0 * h + 0.5 * slope * h * h;
+            }
+            seg
+        })
+    }
+
+    /// The rack's travel at steering-wheel angle `angle` [rad], as the
+    /// angle the on-centre gear would need for it [rad]: the pitch's
+    /// integral. Odd in the angle.
+    pub fn travel(&self, angle: f64) -> f64 {
+        let a = angle.abs();
+        let (a0, g0, slope, at) = self.segments().take_while(|s| s.0 <= a).last().unwrap_or((0.0, 1.0, 0.0, 0.0));
+        let u = a - a0;
+        (at + g0 * u + 0.5 * slope * u * u).copysign(angle)
+    }
+
+    /// The steering-wheel angle [rad] that moves the rack `travel` (as in
+    /// [`Self::travel`]): its inverse.
+    pub fn angle(&self, travel: f64) -> f64 {
+        let t = travel.abs();
+        let (a0, g0, slope, at) = self.segments().take_while(|s| s.3 <= t).last().unwrap_or((0.0, 1.0, 0.0, 0.0));
+        // 0.5 slope u^2 + g0 u = t - at, the root from 0 up.
+        let c = t - at;
+        let u = 2.0 * c / (g0 + (g0 * g0 + 2.0 * slope * c).max(0.0).sqrt());
+        (a0 + u).copysign(travel)
     }
 }
 
@@ -488,7 +861,43 @@ pub fn ackermann_fraction(inner: f64, outer: f64, wheelbase: f64, track: f64) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+
+    /// A progressive rack's travel is its pitch integrated: its slope is
+    /// the pitch (1 on centre, the on-centre gear over the local one), it
+    /// is odd, holds the last pitch past the last point, and `angle` is
+    /// its inverse (APE-274).
+    #[test]
+    fn progressive_rack_is_its_pitch_integrated() {
+        let p = ProgressiveRack { steering_wheel_deg: vec![0.0, 40.0, 220.0], ratio: vec![14.0, 14.0, 11.0] };
+        assert!(p.validate(14.0).is_ok());
+        assert_eq!((p.gain(0.0), p.gain(0.5f64.to_radians())), (1.0, 1.0));
+        assert!((p.gain(300f64.to_radians()) - 14.0 / 11.0).abs() < 1e-12);
+        assert!((p.gain(130f64.to_radians()) - 0.5 * (1.0 + 14.0 / 11.0)).abs() < 1e-12);
+        let h = 1e-6;
+        for deg in [0.0, 20.0, 40.0, 41.0, 100.0, 219.0, 221.0, 380.0, 700.0] {
+            let a = f64::to_radians(deg);
+            let fd = (p.travel(a + h) - p.travel(a - h)) / (2.0 * h);
+            assert!((fd - p.gain(a)).abs() < 1e-6, "{deg} deg: slope {fd} vs pitch {}", p.gain(a));
+            assert_eq!(p.travel(-a), -p.travel(a));
+            assert!((p.angle(p.travel(a)) - a).abs() < 1e-12, "{deg} deg");
+            assert!((p.angle(-p.travel(a)) + a).abs() < 1e-12, "-{deg} deg");
+        }
+        // The travel to 380 deg: 40 + 180 (1 + 14/11) / 2 + 160 x 14/11 deg.
+        let k = 14.0 / 11.0;
+        assert!((p.travel(380f64.to_radians()).to_degrees() - (40.0 + 90.0 * (1.0 + k) + 160.0 * k)).abs() < 1e-9);
+        // Tables it refuses.
+        for (a, r) in [
+            (vec![0.0], vec![14.0]),
+            (vec![0.0, 40.0], vec![14.0]),
+            (vec![10.0, 40.0], vec![14.0, 12.0]),
+            (vec![0.0, 40.0, 40.0], vec![14.0, 12.0, 11.0]),
+            (vec![0.0, 40.0], vec![14.0, 0.0]),
+            (vec![0.0, 40.0], vec![13.0, 12.0]),
+        ] {
+            assert!(ProgressiveRack { steering_wheel_deg: a.clone(), ratio: r.clone() }.validate(14.0).is_err(), "{a:?} {r:?}");
+        }
+    }
 
     /// A drive torque on the hub (tire force Fx = T / r at the ground, the
     /// shaft's T reacted elsewhere) turns the wheel about its kingpin as the
@@ -837,6 +1246,99 @@ mod tests {
             let leaned = g.moved(left, camber, R, &pose(Vec3::ZERO, -side * 0.01, 0.0));
             assert!((leaned.kpi - g.kpi - 0.01).abs() < 2e-4, "{leaned:?}");
             assert!((leaned.caster - g.caster).abs() < 2e-4);
+        }
+    }
+
+    /// A boost table like a road car's (APE-265), for the tests.
+    pub(crate) fn test_assist() -> AssistParams {
+        AssistParams {
+            speeds_kmh: vec![0.0, 100.0],
+            driver_torque: vec![0.0, 0.5, 1.0, 2.0, 4.0],
+            assist: vec![vec![0.0, 0.0, 2.0, 12.0, 50.0], vec![0.0, 0.0, 0.5, 3.0, 15.0]],
+            max_torque: 60.0,
+            bandwidth_hz: 15.0,
+            inertia: 0.01,
+            friction: 0.2,
+            damping: 0.3,
+        }
+    }
+
+    /// The split puts the rack's torque where the boost curve says, odd in
+    /// the torque, on the table, past its end and at the motor's limit.
+    #[test]
+    fn split_solves_the_boost_curve() {
+        let a = test_assist();
+        assert!(a.validate().is_ok());
+        for speed in [0.0, 10.0, 100.0 / 3.6, 50.0] {
+            for rack in [0.0, 0.3, 0.5, 0.9, 2.0, 7.5, 20.0, 54.0, 80.0, 200.0] {
+                let assist = a.split(rack, speed);
+                let driver = rack - assist;
+                assert!(assist >= 0.0 && driver >= 0.0, "speed {speed} rack {rack}: {assist}");
+                assert!((a.boost(driver, speed) - assist).abs() < 1e-9, "speed {speed} rack {rack}: {assist} vs {}", a.boost(driver, speed));
+                assert_eq!(a.split(-rack, speed), -assist);
+            }
+            // Inside the deadband the driver holds it all.
+            assert_eq!(a.split(0.4, speed), 0.0);
+        }
+        // The motor's limit: the driver takes the rest.
+        assert_eq!(a.split(200.0, 0.0), 60.0);
+        // Halfway between the speeds, halfway between the curves.
+        assert!((a.boost(2.0, 50.0 / 3.6) - 7.5).abs() < 1e-12);
+        // Past the last driver torque the last segment's slope carries on.
+        assert!((a.boost(5.0, 0.0) - 60.0f64.min(69.0)).abs() < 1e-12);
+        assert!((a.boost(4.5, 100.0 / 3.6) - 18.0).abs() < 1e-12);
+    }
+
+    /// The assist follows a rack torque that rises, holds, drops and
+    /// reverses: never more than the rack nor against it, settled on the
+    /// split, and the same at 1 kHz and 360 Hz.
+    #[test]
+    fn assist_stays_inside_the_rack_torque() {
+        let a = test_assist();
+        let rack = |t: f64| if t < 0.5 { 40.0 * t } else if t < 1.0 { 20.0 } else if t < 1.01 { 20.0 - 3000.0 * (t - 1.0) } else { -10.0 };
+        let mut settled = Vec::new();
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut state = Some(0.0);
+            let mut t = 0.0;
+            let mut last = 0.0;
+            while t < 1.5 {
+                let r = rack(t);
+                last = a.step(&mut state, r, 5.0, dt);
+                assert!(if r >= 0.0 { (0.0..=r).contains(&last) } else { (r..=0.0).contains(&last) }, "t {t}: rack {r} assist {last}");
+                if (0.95..1.0).contains(&t) {
+                    assert!((last - a.split(20.0, 5.0)).abs() < 1e-6, "t {t}: {last}");
+                }
+                t += dt;
+            }
+            settled.push(last);
+        }
+        assert!((settled[0] - a.split(-10.0, 5.0)).abs() < 1e-6 && (settled[0] - settled[1]).abs() < 1e-9, "{settled:?}");
+        // The loop closes at (1 + slope) x its bandwidth: where the curve
+        // is steep (slope 19) it catches up within 2 ms, on its shallow
+        // start (slope 4) it is still on its way.
+        let rise = |rack: f64| {
+            let mut state = Some(0.0);
+            a.step(&mut state, rack, 0.0, 1e-3);
+            a.step(&mut state, rack, 0.0, 1e-3) / a.split(rack, 0.0)
+        };
+        assert!(rise(30.0) > 0.95 && rise(2.5) < 0.7, "{} {}", rise(30.0), rise(2.5));
+    }
+
+    #[test]
+    fn assist_tables_are_checked() {
+        let bad = [
+            AssistParams { speeds_kmh: vec![], assist: vec![], ..test_assist() },
+            AssistParams { speeds_kmh: vec![50.0, 0.0], ..test_assist() },
+            AssistParams { driver_torque: vec![0.5, 1.0, 2.0, 3.0, 4.0], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0, 1.0, 0.5, 2.0, 3.0], vec![0.0; 5]], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0; 4], vec![0.0; 5]], ..test_assist() },
+            AssistParams { assist: vec![vec![0.0; 5]], ..test_assist() },
+            AssistParams { max_torque: 0.0, ..test_assist() },
+            AssistParams { bandwidth_hz: f64::NAN, ..test_assist() },
+            AssistParams { damping: -0.1, ..test_assist() },
+        ];
+        for b in bad {
+            assert!(b.validate().is_err(), "{b:?}");
         }
     }
 

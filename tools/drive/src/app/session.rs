@@ -10,6 +10,7 @@ use apex_platform::dinput::{Access, DirectInput};
 use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
 use crate::autopilot::Autopilot;
 use crate::dash;
+use crate::pads;
 use crate::hud::{self, ClipMeter};
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{CarInputs, TapeWriter, Taped};
@@ -91,6 +92,9 @@ pub(crate) fn drive(
         cfg.dash.enabled = false;
     }
     console::install_ctrl_c_handler()?;
+    // The driver's brake pedal as the config reads it (APE-238).
+    // And the aids it switches on (APE-264).
+    let venue = &Venue { brake_pedal: cfg.brake_pedal(), aids: cfg.driver_aids(), ..venue.clone() };
 
     let shared = Arc::new(Shared::default());
     let physics_thread = {
@@ -177,6 +181,16 @@ fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer,
         tyre_pressure_pa: corners.map(|i| car.wheel(i).pressure()),
         brake_disc_c: corners.map(|i| car.brake_temperatures().map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)),
         fuel_l: car.fuel().zip(car.definition().params.fuel).map_or(0.0, |(kg, t)| kg / t.density_kg_per_l),
+        brake_pressure: {
+            // What reaches the pads against what the pedal asks for.
+            let b = &car.definition().params.brakes;
+            let temps = car.brake_temperatures();
+            let vapour = |i: usize| temps.map_or(0.0, |t| t[i].vapour + t[i + 1].vapour);
+            let axle = |front: bool| b.hydraulics(front, controls.brake.clamp(0.0, 1.0), vapour(if front { FL } else { RL }), car.brake_pedal()).0;
+            let (f, r) = (axle(true), axle(false));
+            [f, f, r, r]
+        },
+        pad_life_mm: car.pad_thickness().map_or([0.0; 4], |p| p.map(|m| m * 1e3)),
         laps: dash::LapFrame {
             completed: timer.laps.len(),
             current: timer.current(time),
@@ -202,7 +216,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut pedals = di.open(&pedal_info, Access::Shared)?;
     let steering = &def.params.steering;
     let half_rotation = (cfg.wheel_rotation_deg / 2.0).to_radians();
-    let car_lock = steering.max_wheel_angle_deg.to_radians() * steering.ratio;
+    let car_lock = steering.lock();
     // The stream starts first: the FFB thread pushes its final output
     // (after the soft lock and column feel) into the stream's FFB lane.
     let mut streamer = start_stream(stream_port, true);
@@ -213,7 +227,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         // thread: they need the freshest wheel speed. The rack force
         // (tires through the kingpins) comes from physics.
         soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
-        column: Some(column_feel(&steering.column, cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
+        column: Some(column_feel(&steering.felt_column(), cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
         output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
         ..Default::default()
     })?;
@@ -223,6 +237,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         None => println!("track:  proving ground"),
     }
     println!("fuel:   {}", venue.fuel_text());
+    println!("brakes: {}", venue.brakes_text());
     println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
     println!("pedals: {}", pedal_info.product_name);
     match &cfg.clutch {
@@ -258,8 +273,8 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         cfg.ffb_gain,
         cfg.base_max_torque_nm,
         cfg.ffb_max_output * 100.0,
-        steering.column.friction,
-        steering.column.damping,
+        steering.felt_column().friction,
+        steering.felt_column().damping,
     );
     if cfg.ffb_damping.is_some() {
         println!("        (ffb_damping in {CONFIG_PATH} is ignored now: the car's [steering.column] replaces it)");
@@ -442,7 +457,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             touch_before(&mut contact, &mut car);
             race_view = race_step(&mut contact, None);
             out = car.step(&controls, dt);
-            let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+            let (impulse, scrape) = touch_after(&mut contact, &car, dt);
             sound_tap.touch(impulse, scrape);
             shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
             // Rack torque (ISO, + = turns wheel left) to device (+ = right).
@@ -543,6 +558,13 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     rec.write_csv(BufWriter::new(File::create(path)?))?;
     let finished = field.finish();
     save_replay(tape, &car, finished.digest, record);
+    // The pads this session ends with, for the next (APE-238).
+    if let Some(p) = car.pad_thickness() {
+        match pads::save(Path::new(pads::PADS_PATH), car_file, p) {
+            Ok(()) => println!("pads:   {:.2} / {:.2} / {:.2} / {:.2} mm left, kept in {} (--pads carried)", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3, pads::PADS_PATH),
+            Err(e) => eprintln!("warning: the pads were not kept: {e}"),
+        }
+    }
     finish_session(&contact)?;
     if let Ok(mut s) = shared.session.lock() {
         *s = contact.as_ref().and_then(|c| c.race.clone());

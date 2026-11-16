@@ -5,9 +5,12 @@ use crate::autopilot::{Autopilot, Plan};
 use crate::race::{self, RaceSetup};
 use crate::replay::{self, TapeWriter};
 use crate::field::{Field, Focus};
+use crate::pads;
 use apex_track::{Material, Track, TrackLibrary};
 use apex_tire::Ambient;
-use apex_vehicle::{Car, CarDefinition, TireModel, GRAVITY};
+use apex_tire::thermal::ZERO_CELSIUS;
+use apex_vehicle::car::{FL, FR, RL, RR};
+use apex_vehicle::{Car, CarDefinition, DriverAids, PedalSensor, TireModel, GRAVITY};
 use std::path::Path;
 use std::sync::Arc;
 use super::{AnyResult, FuelArg};
@@ -21,10 +24,15 @@ use super::shared::PHYSICS_HZ;
 /// the same grid (its lights held a different while).
 pub(crate) fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Ended>) -> AnyResult<()> {
     let mut venue = venue.clone();
+    // Carried pads as the session before left them (APE-238): read
+    // again once a session has run.
+    let mut ran = false;
+    let mut again = |venue: Venue| -> AnyResult<Venue> { if std::mem::replace(&mut ran, true) { venue.resolve_pads() } else { Ok(venue) } };
     if let Some(q) = qualifying {
         venue.race = Some(q);
         venue = venue.refuel()?;
         let ended = loop {
+            venue = again(venue)?;
             let ended = run(&venue, true)?;
             if !ended.restart {
                 break ended;
@@ -40,12 +48,26 @@ pub(crate) fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Optio
     }
     venue.race = race;
     venue = venue.refuel()?;
-    while run(&venue, false)?.restart {
+    loop {
+        venue = again(venue)?;
+        if !run(&venue, false)?.restart {
+            return Ok(());
+        }
         if let Some(r) = &mut venue.race {
             r.seed = r.seed.wrapping_add(1);
         }
     }
-    Ok(())
+}
+
+/// `--pads new|carried|MM` (APE-238), or the front end's Pads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PadsArg {
+    New,
+    /// What the last `drive` session with the car ended with
+    /// (`pads::PADS_PATH`).
+    Carried,
+    /// All four at this thickness [mm].
+    Millimetres(f64),
 }
 
 /// Which robot drives `drive preview` / `drive lap`.
@@ -121,6 +143,22 @@ pub(crate) struct Venue {
     /// The reference robot's fuel per lap [kg] and predicted lap [s]
     /// here, planned on first use (None off a track or without a tank).
     pub(crate) fuel_plan: Arc<std::sync::OnceLock<Option<(f64, f64)>>>,
+    /// `--pads` (APE-238); resolved into [`Self::pads`] before each
+    /// session ([`Self::resolve_pads`]).
+    pub(crate) pads_arg: Option<PadsArg>,
+    /// The driver's pads at the start [m]; None: new. The robots
+    /// always start on new pads.
+    pub(crate) pads: Option<[f64; 4]>,
+    /// What the driver's brake pedal measures (the config's
+    /// `brake_long_pedal`); the robots' is force.
+    pub(crate) brake_pedal: PedalSensor,
+    /// The driver's aids switched on (the config's `abs`,
+    /// `traction_control` and `stability_control`, APE-264); the robots
+    /// drive with every aid their car has.
+    pub(crate) aids: DriverAids,
+    /// Water in every car's brake fluid [%] (`--fluid-age`), set into
+    /// `def`; None: the car file's.
+    pub(crate) fluid_water: Option<f64>,
 }
 
 /// Weather and the tires' (and brakes') state at the start of a
@@ -134,6 +172,10 @@ pub(crate) struct TireStart {
     /// Start the brakes in their pads' window (as after an out-lap)
     /// instead of at ambient (APE-222; `--warm-tires` warmed both before).
     pub(crate) warm_brakes: bool,
+    /// The driver's engine starts off, its oil and coolant at the
+    /// air's temperature (APE-259; `--cold-engine`), instead of warm
+    /// and idling. The robots' engines start warm.
+    pub(crate) cold_engine: bool,
     /// Temperature and pressure change the grip.
     pub(crate) thermal_grip: bool,
     /// Force model (`--tire-model`).
@@ -142,7 +184,7 @@ pub(crate) struct TireStart {
 
 impl Default for TireStart {
     fn default() -> Self {
-        Self { ambient: Ambient::default(), warm: false, warm_brakes: false, thermal_grip: true, model: TireModel::MagicFormula }
+        Self { ambient: Ambient::default(), warm: false, warm_brakes: false, cold_engine: false, thermal_grip: true, model: TireModel::MagicFormula }
     }
 }
 
@@ -165,7 +207,7 @@ impl Venue {
         }
         let track = track.map(Arc::new);
         let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default() })
+        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None })
     }
 
     /// The reference robot's fuel per lap [kg] and its predicted lap
@@ -210,6 +252,78 @@ impl Venue {
             },
         };
         Ok(self)
+    }
+
+    /// The brakes as set up (APE-238): every car's fluid `fluid_age`
+    /// months old, and the driver's pads.
+    pub(crate) fn with_brakes(self, pads: Option<PadsArg>, fluid_age: Option<f64>) -> AnyResult<Self> {
+        let water = fluid_age.map(apex_vehicle::brakes::FluidParams::water_after_months);
+        Self { pads_arg: pads, ..self.with_fluid_water(water) }.resolve_pads()
+    }
+
+    /// Every car's brake fluid with `water` [%] in it (None: the car
+    /// file's).
+    fn with_fluid_water(mut self, water: Option<f64>) -> Self {
+        let Some(w) = water else { return self };
+        match &mut self.def.params.brakes.fluid {
+            Some(f) => {
+                f.water_percent = w;
+                self.fluid_water = Some(w);
+            }
+            None => eprintln!("warning: {} models no brake fluid ([brakes.fluid]): its age changes nothing", self.car_file),
+        }
+        self
+    }
+
+    /// The driver's pads for the next session from `--pads`: the
+    /// carried ones read again (a session before may have worn them).
+    pub(crate) fn resolve_pads(mut self) -> AnyResult<Self> {
+        let b = &self.def.params.brakes;
+        let new = b.front.as_ref().and_then(|f| f.pad.thickness()).zip(b.rear.as_ref().and_then(|r| r.pad.thickness()));
+        self.pads = match (self.pads_arg, new) {
+            (None | Some(PadsArg::New), _) => None,
+            (Some(_), None) => {
+                eprintln!("warning: {} models no pad wear: --pads changes nothing", self.car_file);
+                None
+            }
+            (Some(PadsArg::Millimetres(mm)), Some((f, r))) => {
+                if mm * 1e-3 > f.max(r) + 1e-9 {
+                    return Err(format!("--pads {mm}: new pads on {} are {:.1} mm front, {:.1} mm rear", self.car_file, f * 1e3, r * 1e3).into());
+                }
+                Some([f, f, r, r].map(|new| (mm * 1e-3).min(new)))
+            }
+            (Some(PadsArg::Carried), Some((f, r))) => match pads::load(Path::new(pads::PADS_PATH), &self.car_file)? {
+                Some(p) => Some(std::array::from_fn(|i| p[i].min(if i < RL { f } else { r }))),
+                None => {
+                    println!("pads:   none kept for {} in {}: new pads", self.car_file, pads::PADS_PATH);
+                    None
+                }
+            },
+        };
+        Ok(self)
+    }
+
+    /// The brakes at the start, for the console.
+    pub(crate) fn brakes_text(&self) -> String {
+        let pads = match self.pads {
+            Some(p) => format!("pads {:.2} / {:.2} / {:.2} / {:.2} mm", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3),
+            None => "new pads".into(),
+        };
+        let fluid = match (self.def.params.brakes.fluid, self.fluid_water) {
+            (Some(f), Some(w)) => format!("; fluid {w:.1} % water, boils at {:.0} degC", f.boiling_point() - ZERO_CELSIUS),
+            (Some(f), None) => format!("; fluid boils at {:.0} degC", f.boiling_point() - ZERO_CELSIUS),
+            (None, _) => String::new(),
+        };
+        let pedal = match self.brake_pedal {
+            PedalSensor::Force => String::new(),
+            PedalSensor::Travel { reserve } => format!("; brake pedal read as travel, its stop {:.0} % past full", reserve * 100.0),
+        };
+        // The driver aids the car has (APE-264), and whether each is on.
+        let p = &self.def.params;
+        let fitted = [("ABS", p.brakes.abs.is_some(), self.aids.abs), ("TC", p.traction_control.is_some(), self.aids.tc), ("ESC", p.stability_control.is_some(), self.aids.esc)];
+        let aids: Vec<String> = fitted.iter().filter(|a| a.1).map(|(name, _, on)| format!("{name} {}", if *on { "on" } else { "off" })).collect();
+        let aids = if aids.is_empty() { String::new() } else { format!("; aids {}", aids.join(", ")) };
+        format!("{pads}{fluid}{pedal}{aids}")
     }
 
     /// The fuel at the start, for the console.
@@ -277,15 +391,37 @@ impl Venue {
     pub(crate) fn new_field(&self, pilot: &Autopilot) -> Field {
         match (&self.track, self.grid_slot) {
             // Each robot its own driver, round the field's pace.
-            (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.new_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
+            (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.robot_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
             _ => Field::default(),
         }
         .racing(self.race, self.number())
     }
 
-    /// A fresh car on the grid (or at the proving ground's origin),
-    /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`).
+    /// The driver's fresh car: [`Self::driver_car`], its engine off and
+    /// at the air's temperature with `--cold-engine` (APE-259).
     pub(crate) fn new_car(&self) -> Car {
+        let mut car = self.driver_car();
+        if self.tires.cold_engine {
+            car.set_engine_temperature(self.tires.ambient.air);
+            car.stop_engine();
+        }
+        car
+    }
+
+    /// [`Self::robot_car`] with the pads the driver starts on and
+    /// their brake pedal (APE-238).
+    pub(crate) fn driver_car(&self) -> Car {
+        let mut car = self.robot_car();
+        car.set_pad_thickness(self.pads);
+        car.set_brake_pedal(self.brake_pedal);
+        car.set_aids(self.aids);
+        car
+    }
+
+    /// A fresh car on the grid (or at the proving ground's origin),
+    /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`),
+    /// new pads.
+    pub(crate) fn robot_car(&self) -> Car {
         let mut car = Car::new(self.def.clone());
         if let Some(track) = &self.track {
             car.set_surface(track.clone());
@@ -307,10 +443,11 @@ impl Venue {
         car
     }
 
-    /// Back to the grid; the tires and brakes keep their temperatures,
-    /// the pads and the plank their wear.
+    /// Back to the grid, the engine idling; the tires, brakes and engine
+    /// keep their temperatures, the pads and the plank their wear.
     pub(crate) fn reset_car(&self, old: &Car) -> Car {
-        let mut car = self.new_car();
+        let mut car = self.driver_car();
+        car.set_engine_temperature(old.engine_temperature());
         car.set_tire_states(old.tire_temperatures());
         car.set_brake_states(old.brake_temperatures());
         car.set_pad_thickness(old.pad_thickness());
@@ -345,6 +482,7 @@ impl Venue {
             road: self.tires.ambient.road,
             warm_tires: self.tires.warm,
             warm_brakes: self.tires.warm_brakes,
+            cold_engine: self.tires.cold_engine,
             thermal_grip: self.tires.thermal_grip,
             auto_start: self.auto_start,
             damage: self.damage,
@@ -359,6 +497,10 @@ impl Venue {
             race: self.race,
             grid: self.grid.clone(),
             fuel: self.fuel,
+            pads: self.pads,
+            fluid_water: self.fluid_water,
+            brake_pedal: self.brake_pedal,
+            aids: self.aids,
         }
     }
 
@@ -368,6 +510,9 @@ impl Venue {
         if h.fuel.is_some() && def.params.fuel.is_none() {
             return Err(format!("the recording carried fuel, but {} has no [fuel] tank now", h.car).into());
         }
+        if h.fluid_water.is_some() && def.params.brakes.fluid.is_none() {
+            return Err(format!("the recording set the brake fluid's water, but {} has no [brakes.fluid] now", h.car).into());
+        }
         let mut track = h.track.as_deref().map(|f| Track::load(data, f)).transpose()?;
         if let (Some(t), Some(w)) = (track.as_mut(), h.wetness) {
             t.set_wetness(w);
@@ -375,7 +520,7 @@ impl Venue {
         Ok(Self {
             def,
             track: track.map(Arc::new),
-            tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, warm_brakes: h.warm_brakes, thermal_grip: h.thermal_grip, model: if h.brush_tires { TireModel::Brush } else { TireModel::MagicFormula } },
+            tires: TireStart { ambient: Ambient { air: h.air, road: h.road }, warm: h.warm_tires, warm_brakes: h.warm_brakes, cold_engine: h.cold_engine, thermal_grip: h.thermal_grip, model: if h.brush_tires { TireModel::Brush } else { TireModel::MagicFormula } },
             auto_start: h.auto_start,
             car_file: h.car.clone(),
             track_file: h.track.clone(),
@@ -392,7 +537,13 @@ impl Venue {
             fuel_arg: None,
             fuel: h.fuel,
             fuel_plan: Arc::default(),
-        })
+            pads_arg: None,
+            pads: h.pads,
+            brake_pedal: h.brake_pedal,
+            aids: h.aids,
+            fluid_water: None,
+        }
+        .with_fluid_water(h.fluid_water))
     }
 }
 

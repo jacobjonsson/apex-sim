@@ -8,6 +8,7 @@ use apex_track::TrackLibrary;
 use apex_render::{Grade, RenderOptions, TripleScreen};
 use apex_render::sky::SkySettings;
 use apex_render::sun::{DateTime, TimeZone, sun_position};
+use apex_vehicle::{DriverAids, PedalSensor};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -103,6 +104,24 @@ pub(crate) struct ControlsConfig {
     /// Vertical field of view of the 3D view [deg].
     #[serde(default = "default_fov")]
     pub(crate) vertical_fov_deg: f64,
+    /// The brake pedal's reading taken as its travel, not its force
+    /// (APE-238, `apex_vehicle::brakes`, the pedal's sensor): on a
+    /// load-cell pedal a long pedal (boiling fluid) is felt as brakes
+    /// that bite later and less, instead of not at all.
+    #[serde(default)]
+    pub(crate) brake_long_pedal: bool,
+    /// With `brake_long_pedal`: how far past a sound circuit's full
+    /// pedal the pedal's stop goes [-] (0.25: full pressure at 80 %).
+    #[serde(default = "default_pedal_reserve")]
+    pub(crate) brake_pedal_reserve: f64,
+    /// The driver aids of a car that has them (APE-264): ABS, traction
+    /// control, stability control. On unless switched off.
+    #[serde(default = "default_on")]
+    pub(crate) abs: bool,
+    #[serde(default = "default_on")]
+    pub(crate) traction_control: bool,
+    #[serde(default = "default_on")]
+    pub(crate) stability_control: bool,
     pub(crate) throttle: PedalAxis,
     pub(crate) brake: PedalAxis,
     pub(crate) clutch: Option<PedalAxis>,
@@ -456,6 +475,26 @@ pub(crate) fn default_fov() -> f64 {
     50.0
 }
 
+pub(crate) fn default_pedal_reserve() -> f64 {
+    apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE
+}
+
+fn default_on() -> bool {
+    true
+}
+
+impl ControlsConfig {
+    /// What the driver's brake pedal measures (APE-238).
+    pub(crate) fn brake_pedal(&self) -> PedalSensor {
+        if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
+    }
+
+    /// The driver aids switched on (APE-264).
+    pub(crate) fn driver_aids(&self) -> DriverAids {
+        DriverAids { abs: self.abs, tc: self.traction_control, esc: self.stability_control }
+    }
+}
+
 /// A config's text loads as driving reads it (the front end checks a
 /// calibration against it before writing).
 pub(crate) fn check_config(text: &str) -> Result<(), String> {
@@ -488,6 +527,11 @@ pub(crate) fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig
         ffb_max_output: 0.0,
         ffb_damping: None,
         vertical_fov_deg: cfg.map_or(default_fov(), |c| c.vertical_fov_deg),
+        brake_long_pedal: false,
+        brake_pedal_reserve: default_pedal_reserve(),
+        abs: true,
+        traction_control: true,
+        stability_control: true,
         throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         clutch: None,

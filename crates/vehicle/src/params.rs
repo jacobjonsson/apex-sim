@@ -2,7 +2,7 @@
 
 use crate::aero::{AeroAttitude, AeroCoefficients, AeroMap};
 pub use crate::brakes::BrakeParams;
-use crate::steering::{ackermann_fraction, ColumnParams, KingpinGeometry, Rack};
+use crate::steering::{ackermann_fraction, AssistParams, ColumnParams, KingpinGeometry, ProgressiveRack, Rack, SteeringStiffness};
 use crate::GRAVITY;
 use crate::suspension::{AxleGeometry, BumpStop, Compliance, Hardpoints, LinkageGeometry, TieRodGeometry, Wishbone};
 use crate::drivetrain::{CentreDiffParams, ClutchParams, DriveLayout, DrivelineParams, DrivetrainParams, EngineParams, GearboxParams, LsdParams};
@@ -59,6 +59,13 @@ pub struct CarParams {
     /// How the drive tool draws this car; absent = the procedural car.
     #[serde(default)]
     pub visual: VisualParams,
+    /// Traction control (APE-264, [`crate::aids`]); absent = none. Its
+    /// brake intervention needs `[brakes.abs]`.
+    #[serde(default)]
+    pub traction_control: Option<crate::aids::TractionParams>,
+    /// Stability control (APE-264); absent = none. Needs `[brakes.abs]`.
+    #[serde(default)]
+    pub stability_control: Option<crate::aids::StabilityParams>,
 }
 
 /// How the car is drawn (APE-192): rendering only, the physics never reads
@@ -369,10 +376,13 @@ impl AxleParams {
 #[serde(deny_unknown_fields)]
 pub struct SteeringParams {
     /// Steering-wheel angle / road-wheel angle. Through a rack: the gear
-    /// on centre, derived from the hardpoints and checked at load.
+    /// on centre, derived from the hardpoints and checked at load. With a
+    /// progressive rack: the gear on centre.
     pub ratio: f64,
     /// Road-wheel lock [deg]; `max_wheel_angle_deg` x `ratio` is the
-    /// steering-wheel angle at the lock (through a rack: at its end stops).
+    /// steering-wheel angle at the lock (through a rack: at its end stops),
+    /// with a progressive rack the angle its on-centre gear would need
+    /// ([`Self::lock`]).
     pub max_wheel_angle_deg: f64,
     /// Fraction of ideal Ackermann (see
     /// [`crate::steering::ackermann_fraction`]). Through a rack: derived
@@ -384,6 +394,10 @@ pub struct SteeringParams {
     /// [`crate::steering`]); absent, by `ratio` and `ackermann`.
     #[serde(default)]
     pub rack_travel_per_rev: Option<f64>,
+    /// A progressive rack's gear against steering-wheel angle (APE-274,
+    /// [`ProgressiveRack`]). Absent: constant.
+    #[serde(default)]
+    pub progressive: Option<ProgressiveRack>,
     /// Kingpin geometry, see [`crate::steering`]. Trail and scrub radius are
     /// measured at the ground [m]; positive scrub = axis meets the ground
     /// inboard of the contact patch.
@@ -392,9 +406,83 @@ pub struct SteeringParams {
     pub kpi_deg: f64,
     pub scrub_radius: f64,
     pub column: ColumnParams,
+    /// How much the column, the rack's mounts and the tie rods yield to
+    /// the kingpin moments (APE-252); needs the rack. Absent = rigid.
+    #[serde(default)]
+    pub stiffness: Option<SteeringStiffness>,
+    /// Electric power steering (APE-265, [`AssistParams`]). Absent = none:
+    /// the rim carries the rack's whole torque.
+    #[serde(default)]
+    pub assist: Option<AssistParams>,
 }
 
 impl SteeringParams {
+    /// The column as the driver feels it at the rim: `[steering.column]`
+    /// plus the power steering's motor and gear (APE-265).
+    pub fn felt_column(&self) -> ColumnParams {
+        match &self.assist {
+            None => self.column,
+            Some(a) => ColumnParams {
+                inertia: self.column.inertia + a.inertia,
+                friction: self.column.friction + a.friction,
+                damping: self.column.damping + a.damping,
+                ..self.column
+            },
+        }
+    }
+
+    /// The rack's travel at steering-wheel angle `angle` [rad], as the
+    /// angle the on-centre gear would need for it (APE-274): `angle`
+    /// itself without a progressive rack. Not held at the lock.
+    pub fn rack_angle(&self, angle: f64) -> f64 {
+        self.progressive.as_ref().map_or(angle, |p| p.travel(angle))
+    }
+
+    /// [`Self::rack_angle`] in degrees.
+    pub fn rack_angle_deg(&self, angle_deg: f64) -> f64 {
+        self.progressive.as_ref().map_or(angle_deg, |p| p.travel(angle_deg.to_radians()).to_degrees())
+    }
+
+    /// The steering-wheel angle [rad] for a rack travel given as in
+    /// [`Self::rack_angle`]: its inverse.
+    pub fn steering_wheel_angle(&self, rack_angle: f64) -> f64 {
+        self.progressive.as_ref().map_or(rack_angle, |p| p.angle(rack_angle))
+    }
+
+    /// The rack's pitch at steering-wheel angle `angle` [rad], relative to
+    /// the centre's: d(rack angle)/d(angle), 1 without a progressive rack.
+    pub fn pitch(&self, angle: f64) -> f64 {
+        self.progressive.as_ref().map_or(1.0, |p| p.gain(angle))
+    }
+
+    /// The mean gear [steering-wheel angle per road-wheel angle] at
+    /// steering-wheel angle `angle` [rad], Ackermann aside: `ratio` on
+    /// centre, quicker towards the lock through a progressive rack
+    /// (APE-274), held at the lock.
+    pub fn gear(&self, angle: f64) -> f64 {
+        let lock = self.lock();
+        self.ratio / self.pitch(angle.clamp(-lock, lock))
+    }
+
+    /// The steering-wheel angle at the lock [rad]: `max_wheel_angle_deg` x
+    /// `ratio` without a progressive rack.
+    pub fn lock(&self) -> f64 {
+        self.steering_wheel_angle(self.max_wheel_angle_deg.to_radians() * self.ratio)
+    }
+
+    /// The mean road-wheel angle [rad] at steering-wheel angle `angle`
+    /// [rad], Ackermann aside and not held at the lock: `angle / ratio`
+    /// for a constant gear.
+    pub fn road_wheel(&self, angle: f64) -> f64 {
+        self.rack_angle(angle) / self.ratio
+    }
+
+    /// The steering-wheel angle [rad] for a mean road-wheel angle [rad]:
+    /// [`Self::road_wheel`]'s inverse.
+    pub fn steering_wheel_for(&self, road_wheel: f64) -> f64 {
+        self.steering_wheel_angle(road_wheel * self.ratio)
+    }
+
     pub fn kingpin(&self) -> KingpinGeometry {
         KingpinGeometry {
             caster: self.caster_deg.to_radians(),
@@ -519,7 +607,7 @@ impl CarDefinition {
         }
         // Whichever way moves the wheels left for a left turn.
         let sign = k.pose(0.0).steer_per_rack.signum();
-        Some(Rack { per_rad: sign * travel / std::f64::consts::TAU, lock: s.max_wheel_angle_deg.to_radians() * s.ratio })
+        Some(Rack { per_rad: sign * travel / std::f64::consts::TAU, lock: s.lock(), progressive: s.progressive.clone() })
     }
 
     /// The front road-wheel angles through the rack at steering-wheel
@@ -530,7 +618,7 @@ impl CarDefinition {
         let g = self.axle_geometry(true);
         Some([true, false].map(|left| {
             let pose = g.corner(true, left).pose_with_rack(0.0, rack.position(angle));
-            (pose.steer, pose.steer_per_rack * rack.per_rad)
+            (pose.steer, pose.steer_per_rack * rack.rate(angle))
         }))
     }
 
@@ -549,6 +637,12 @@ impl CarDefinition {
     /// tools' gear), and its tie rods must follow the rack to the lock.
     pub(crate) fn check_rack(&self) -> Result<(), String> {
         let s = &self.params.steering;
+        if let Some(k) = &s.stiffness {
+            k.validate()?;
+            if s.rack_travel_per_rev.is_none() && !k.is_rigid() {
+                return Err("[steering.stiffness] needs rack_travel_per_rev: it yields along the rack".into());
+            }
+        }
         let Some(travel) = s.rack_travel_per_rev else { return Ok(()) };
         if travel.is_nan() || travel <= 0.0 {
             return Err("rack_travel_per_rev must be > 0".into());
@@ -560,7 +654,7 @@ impl CarDefinition {
         if k.pose(0.0).steer_per_rack.abs() < 1e-6 {
             return Err("the tie rods do not steer the wheels as the rack moves".into());
         }
-        k.check_rack(rack.lock * rack.per_rad.abs())?;
+        k.check_rack(rack.position(rack.lock).abs())?;
         let (ratio, ackermann) = self.rack_values().expect("a rack");
         if (ratio / s.ratio - 1.0).abs() <= 0.01 && (ackermann - s.ackermann).abs() <= 0.02 {
             return Ok(());
@@ -780,10 +874,28 @@ impl CarParams {
         self.driveline.layout.driven()
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        if let Some(a) = &self.steering.assist {
+            a.validate()?;
+        }
+        if let Some(p) = &self.steering.progressive {
+            p.validate(self.steering.ratio)?;
+        }
         self.brakes.validate()?;
+        if let Some(t) = &self.traction_control {
+            t.validate()?;
+            if t.brake_gain > 0.0 && self.brakes.abs.is_none() {
+                return Err("traction_control.brake_gain needs the hydraulic unit, [brakes.abs]".into());
+            }
+        }
+        if let Some(e) = &self.stability_control {
+            e.validate()?;
+            if self.brakes.abs.is_none() {
+                return Err("stability_control needs the hydraulic unit, [brakes.abs]".into());
+            }
+        }
         for (axle, name) in [(&self.front, "front"), (&self.rear, "rear")] {
             if let Some(b) = &axle.bump_stop {
                 b.validate().map_err(|e| format!("{name}.{e}"))?;

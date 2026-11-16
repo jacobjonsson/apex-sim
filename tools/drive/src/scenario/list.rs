@@ -365,7 +365,7 @@ fn hold_lane(car: &apex_vehicle::Car, track: &apex_track::Track, offset: f64, sp
     let alpha = to.y.atan2(to.x);
     let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / ahead).atan();
     let err = speed - car.body_velocity().x;
-    Controls { steering_wheel_angle: road_wheel * p.steering.ratio, throttle: (0.3 + 0.2 * err).clamp(0.0, 1.0), brake: (-0.2 * err).clamp(0.0, 1.0), clutch: None }
+    Controls { steering_wheel_angle: p.steering.steering_wheel_for(road_wheel), throttle: (0.3 + 0.2 * err).clamp(0.0, 1.0), brake: (-0.2 * err).clamp(0.0, 1.0), clutch: None }
 }
 
 // ------------------------------------------------------------- spin_recovery

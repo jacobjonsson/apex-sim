@@ -150,7 +150,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     };
                     tape.step(&c);
                     out = car.step(&c, dt);
-                    let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+                    let (impulse, scrape) = touch_after(&mut contact, &car, dt);
                     sound_tap.touch(impulse, scrape);
                     shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                     steps += 1;

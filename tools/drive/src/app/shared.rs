@@ -2,12 +2,14 @@
 //! lockstep for repeatable frames, and the HUD from the physics state.
 
 use crate::race;
-use crate::hud::{FfbMeter, HudData};
+use crate::hud::{self, FfbMeter, HudData};
 use crate::laps;
 use crate::scene::Snapshot;
 use crate::sound;
 use apex_track::LapTimer;
-use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
+use apex_tire::thermal::ZERO_CELSIUS;
+use apex_vehicle::car::{FL, RL};
+use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriverAids};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -129,7 +131,7 @@ pub(crate) const PREVIEW_FFB_SCALE: f64 = 0.1;
 
 /// The car's steering lock at the steering wheel [deg].
 pub(crate) fn steering_lock_deg(def: &CarDefinition) -> f64 {
-    def.params.steering.max_wheel_angle_deg * def.params.steering.ratio
+    def.params.steering.lock().to_degrees()
 }
 
 /// HUD contents from the physics thread's state.
@@ -161,5 +163,25 @@ pub(crate) fn hud_data(
         race: None,
         paused: false,
         fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
+        brakes: brake_hud(car, out),
+        aids: car.aids().map(|(fitted, on)| hud::AidsHud { fitted, on, acting: DriverAids { abs: out.aids.abs_active(), tc: out.aids.tc_active, esc: out.aids.esc_active } }),
     }
+}
+
+/// The brakes for the HUD (APE-238): each axle's hotter caliper,
+/// vapour and thinner pad, the longer pedal travel. None for
+/// constant-friction brakes.
+fn brake_hud(car: &Car, out: &CarOutput) -> Option<hud::BrakeHud> {
+    let t = car.brake_temperatures()?;
+    let b = &car.definition().params.brakes;
+    let axle = |i: usize| [i, i + 1];
+    let new = |a: &Option<apex_vehicle::brakes::AxleBrakeParams>| a.as_ref().and_then(|a| a.pad.thickness()).map_or(0.0, |m| m * 1e3);
+    Some(hud::BrakeHud {
+        caliper_c: [FL, RL].map(|i| axle(i).map(|j| t[j].caliper).into_iter().fold(f64::MIN, f64::max) - ZERO_CELSIUS),
+        boiling_c: b.boiling_point().map(|k| k - ZERO_CELSIUS),
+        vapour_cm3: [FL, RL].map(|i| axle(i).map(|j| t[j].vapour).iter().sum::<f64>() * 1e6),
+        pedal_travel: out.corners[FL].brake.pedal_travel.max(out.corners[RL].brake.pedal_travel),
+        pad_mm: car.pad_thickness().map(|p| [FL, RL].map(|i| p[i].min(p[i + 1]) * 1e3)),
+        pad_new_mm: [new(&b.front), new(&b.rear)],
+    })
 }

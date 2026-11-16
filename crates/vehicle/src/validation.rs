@@ -9,14 +9,14 @@
 //! Used by `tools/chassis-rig` (prints the table) and by this module's tests
 //! (fail the build when the bundled FF1600 drifts out of a band).
 //!
-//! No front- or all-wheel-drive car is in the data yet. Until one is, the
-//! FF1600 driven through its front wheels or all four ([`layout_variant`],
-//! built in code; APE-209) is checked against targets of its own
-//! ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the change of
-//! understeer on power and the torque steer at the rim. No real car is
-//! behind them, so every band is our estimate, derived in its source line;
-//! replace them with published figures when a real FWD or AWD car is
-//! added.
+//! The FF1600 driven through its front wheels or all four
+//! ([`layout_variant`], built in code; APE-209) is checked against targets
+//! of its own ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the
+//! change of understeer on power and the torque steer at the rim. No real
+//! car is behind them, so every band is our estimate. The real front-drive
+//! car is the VW Golf VII GTI Performance ([`GOLF_GTI_TARGETS`], APE-250),
+//! checked against published road tests where they exist. [`car_targets`]
+//! finds a car file's targets.
 
 use crate::car::{Car, CarOutput, Controls};
 use crate::drivetrain::{CentreDiffParams, DriveLayout};
@@ -75,6 +75,14 @@ pub enum Metric {
     /// Mean steering-wheel torque holding the wheel straight, full
     /// throttle 0-100 km/h, magnitude [N m].
     TorqueSteer,
+    /// 0-100 km/h with the throttle held at the driven tires' peak slip
+    /// ([`launched_acceleration`]): what a driver, or traction control,
+    /// does in a magazine's launch [s].
+    ZeroTo100Launched,
+    /// 100-0 km/h at the constant pedal that stops shortest
+    /// ([`threshold_braking`]): a stand-in for the ABS a road car's
+    /// published stops are made with [m].
+    ThresholdBraking100,
 }
 
 /// Validation targets for the Formula Ford 1600 (Kent).
@@ -161,6 +169,115 @@ pub const FF1600_TARGETS: &[Target] = &[
         source: "tire mu, no downforce",
     },
 ];
+
+/// Validation targets for the VW Golf VII GTI Performance
+/// (`data/cars/golf_gti_mk7.toml`, APE-250): the published figures from
+/// road tests (sources G1-G6 in docs/VALIDATION.md), and estimates where
+/// none exist. The stop and the launch are made as the magazines made
+/// them, at full pedal and full throttle, through the car's ABS and
+/// traction control (APE-264).
+pub const GOLF_GTI_TARGETS: &[Target] = &[
+    Target {
+        key: Metric::Mass,
+        name: "mass with driver, tank empty",
+        unit: "kg",
+        min: 1400.0,
+        max: 1470.0,
+        basis: Basis::Published,
+        source: "C&D: 1413 kg with a full tank (2017 GTI Sport manual) less 37 kg of fuel, plus a 75 kg driver; VW EU kerb 1302-1351 kg",
+    },
+    Target {
+        key: Metric::PeakPower,
+        name: "peak engine power",
+        unit: "kW",
+        min: 165.0,
+        max: 173.0,
+        basis: Basis::Published,
+        source: "VW: 169 kW (230 PS) at 4700-6200 rpm",
+    },
+    Target {
+        key: Metric::ZeroTo100,
+        name: "0-100 km/h, full throttle (traction control)",
+        unit: "s",
+        min: 5.9,
+        max: 7.0,
+        basis: Basis::Published,
+        source: "AMS 04/2013 measured 6.2 s (manual, S001 18 in); VW 6.4 s; C&D 0-60 mph 5.9 s (2017 GTI Sport manual)",
+    },
+    Target {
+        key: Metric::MaxLateral,
+        name: "max steady lateral (ramp steer, 72 km/h)",
+        unit: "g",
+        min: 0.88,
+        max: 1.00,
+        basis: Basis::Published,
+        source: "C&D 300 ft skidpad (~20 m/s, as the ramp): 0.93 g (2015 GTI), 0.94 g (2017 GTI Sport)",
+    },
+    Target {
+        key: Metric::UndersteerGradient,
+        name: "understeer gradient (0.1-0.4 g)",
+        unit: "deg/g",
+        min: 0.5,
+        max: 3.0,
+        basis: Basis::Estimate,
+        source: "a road car set up to understeer, ~1-3 deg/g (none published for the GTI)",
+    },
+    Target {
+        key: Metric::StepSteerRise,
+        name: "step steer yaw rate 90% rise (90 km/h)",
+        unit: "ms",
+        min: 80.0,
+        max: 250.0,
+        basis: Basis::Estimate,
+        source: "a heavier car on road tires: slower than the FF1600",
+    },
+    Target {
+        key: Metric::StepSteerOvershoot,
+        name: "step steer yaw rate overshoot",
+        unit: "%",
+        min: 0.0,
+        max: 30.0,
+        basis: Basis::Estimate,
+        source: "well-damped yaw mode",
+    },
+    Target {
+        key: Metric::BrakingDistance100,
+        name: "100-0 km/h, full pedal (ABS)",
+        unit: "m",
+        min: 33.0,
+        max: 39.0,
+        basis: Basis::Published,
+        source: "AMS 04/2013 35.3 m (S001 18 in); C&D 70-0 mph 154-156 ft (47 m: ~37.5 m from 100 km/h)",
+    },
+    Target {
+        key: Metric::OnPowerUndersteer,
+        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
+        unit: "deg/g",
+        min: 0.2,
+        max: 2.0,
+        basis: Basis::Estimate,
+        source: "the driven fronts spend grip on drive: understeer grows on power (none published)",
+    },
+    Target {
+        key: Metric::TorqueSteer,
+        name: "torque steer at the rim (full throttle 0-100)",
+        unit: "N m",
+        min: 0.3,
+        max: 4.0,
+        basis: Basis::Estimate,
+        source: "T tan(beta/2) on 0.44 / 0.73 m shafts, the driver's share after the power steering (APE-265); no logged trace found",
+    },
+];
+
+/// The targets of a car file (relative to data/), if it has any: the
+/// FF1600's and the Golf GTI's.
+pub fn car_targets(file: &str) -> Option<&'static [Target]> {
+    match file.replace('\\', "/").as_str() {
+        "cars/ff1600_placeholder.toml" => Some(FF1600_TARGETS),
+        "cars/golf_gti_mk7.toml" => Some(GOLF_GTI_TARGETS),
+        _ => None,
+    }
+}
 
 /// The FF1600 driven through its front wheels ([`layout_variant`]): no
 /// real car, so every band is an estimate.
@@ -322,6 +439,11 @@ pub struct Measurements {
     pub on_power: OnPower,
     /// Steering-wheel torque holding the wheel straight, full throttle.
     pub torque_steer: TorqueSteer,
+    /// 0-100 km/h, the throttle held at the driven tires' peak slip [s].
+    pub zero_to_100_launched: f64,
+    /// 100-0 km/h at the best constant pedal, and that pedal.
+    pub threshold_braking: Braking,
+    pub threshold_pedal: f64,
 }
 
 /// Understeer gradient from a ramp steer at 20 m/s [deg/g] with the speed
@@ -355,6 +477,8 @@ impl Measurements {
             Metric::MeanBrakingDecel => self.braking.mean_decel,
             Metric::OnPowerUndersteer => self.on_power.pulled - self.on_power.held,
             Metric::TorqueSteer => self.torque_steer.mean.abs(),
+            Metric::ZeroTo100Launched => self.zero_to_100_launched,
+            Metric::ThresholdBraking100 => self.threshold_braking.distance,
         }
     }
 }
@@ -371,6 +495,21 @@ pub struct RampSteer {
     pub torque_at_1g: f64,
     pub torque_peak: f64,
     pub torque_peak_ay: f64,
+}
+
+/// The steering's feel about the straight ahead at 100 km/h
+/// ([`on_centre`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnCentre {
+    /// Steering-wheel torque at 0.1 g [N m] (magnitude).
+    pub torque_at_tenth_g: f64,
+    /// Torque per g from 0 to 0.1 g [N m/g] (least squares through the
+    /// origin), and per degree of steering wheel [N m/deg].
+    pub gradient: f64,
+    pub per_degree: f64,
+    /// The rack's own torque at 0.1 g [N m]: without power steering it is
+    /// `torque_at_tenth_g`.
+    pub rack_at_tenth_g: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -416,10 +555,41 @@ pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
 /// Standing start, full throttle, automatic clutch, upshifts at `shift_rpm`:
 /// time to `kmh` [s] (NaN if not reached in 30 s).
 pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
-    let mut car = Car::new(def.clone());
+    acceleration_with(Car::new(def.clone()), kmh, shift_rpm)
+}
+
+/// [`acceleration`] with a prepared car (e.g. its aids switched off).
+pub fn acceleration_with(mut car: Car, kmh: f64, shift_rpm: f64) -> f64 {
     let mut t = 0.0;
     while t < 30.0 {
         let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+        if out.drivetrain.rpm > shift_rpm {
+            car.shift_up();
+        }
+        t += DT;
+        if car.body_velocity().x * 3.6 >= kmh {
+            return t;
+        }
+    }
+    f64::NAN
+}
+
+/// Standing start, automatic clutch, upshifts at `shift_rpm`, the throttle
+/// held where the driven tires are near their peak slip, as a driver or
+/// traction control does: full while the fastest driven wheel slips less
+/// than 12 % (plus 0.5 m/s at walking pace, where a slip ratio means
+/// little), closing by 4 per unit of slip past it (shut at 37 %). Time to
+/// `kmh` [s] (NaN if not reached in 30 s).
+pub fn launched_acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
+    const SLIP: f64 = 0.12;
+    let mut car = Car::new(def.clone());
+    let driven = def.params.driven_wheels();
+    let (mut t, mut slip) = (0.0, 0.0_f64);
+    while t < 30.0 {
+        let target = SLIP + 0.5 / car.body_velocity().x.max(0.5);
+        let throttle = (1.0 - 4.0 * (slip - target)).clamp(0.0, 1.0);
+        let out = car.step(&Controls { throttle, ..Default::default() }, DT);
+        slip = (0..4).filter(|&i| driven[i]).map(|i| out.corners[i].wheel.slip_ratio).fold(0.0, f64::max);
         if out.drivetrain.rpm > shift_rpm {
             car.shift_up();
         }
@@ -478,7 +648,7 @@ pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
         let ay = out.acceleration.y / GRAVITY;
         if (0.1..0.4).contains(&ay) {
             let kin = (p.geometry.wheelbase * ay * GRAVITY / (v * v)).to_degrees();
-            pts.push((ay, sw.to_degrees() / p.steering.ratio - kin));
+            pts.push((ay, p.steering.rack_angle_deg(sw.to_degrees()) / p.steering.ratio - kin));
         }
         if car.body_velocity().y.abs() > 5.0 || ay > 0.5 {
             break;
@@ -522,7 +692,7 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
             r.torque_peak_ay = ay;
         }
         if (0.1..0.4).contains(&ay) {
-            lin.push((ay, sw.to_degrees() / p.steering.ratio - kin(ay)));
+            lin.push((ay, p.steering.rack_angle_deg(sw.to_degrees()) / p.steering.ratio - kin(ay)));
         }
         if half.is_none() && ay >= 0.5 {
             half = Some(tq);
@@ -541,6 +711,41 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
     r
 }
 
+/// A slow ramp steer (2 deg/s at the steering wheel) at 100 km/h, the speed
+/// held, to 0.1 g: the torque's build-up about the straight ahead (the
+/// on-centre feel; a quasi-static stand-in for the ISO 13674-1 weave).
+pub fn on_centre(def: &CarDefinition) -> OnCentre {
+    const SPEED: f64 = 100.0 / 3.6;
+    const RATE: f64 = 2.0; // deg/s, steering wheel
+    let mut car = Car::new(def.clone());
+    car.set_speed(SPEED);
+    let mut r = OnCentre::default();
+    // Settle straight first, then ramp.
+    let (settle, mut t) = (1.0_f64, 0.0_f64);
+    let (mut sgg, mut sgt, mut sdd, mut sdt) = (0.0, 0.0, 0.0, 0.0);
+    while t < settle + 20.0 {
+        let sw = (RATE * (t - settle).max(0.0)).to_radians();
+        let (throttle, brake) = hold_speed(&car, SPEED);
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        t += DT;
+        if t < settle {
+            continue;
+        }
+        let (ay, tq) = (out.acceleration.y / GRAVITY, -out.steering_torque);
+        if ay >= 0.1 {
+            r.torque_at_tenth_g = tq;
+            r.rack_at_tenth_g = -out.rack_torque;
+            break;
+        }
+        (sgg, sgt) = (sgg + ay * ay, sgt + ay * tq);
+        let deg = sw.to_degrees();
+        (sdd, sdt) = (sdd + deg * deg, sdt + deg * tq);
+    }
+    r.gradient = sgt / sgg;
+    r.per_degree = sdt / sdd;
+    r
+}
+
 /// 3 deg road-wheel step steer at 25 m/s.
 pub fn step_steer(def: &CarDefinition) -> StepSteer {
     const SPEED: f64 = 25.0;
@@ -554,7 +759,7 @@ pub fn step_steer(def: &CarDefinition) -> StepSteer {
     let mut t = 0.0;
     while t < 5.0 {
         let (throttle, brake) = hold_speed(&car, SPEED);
-        let sw = if t >= STEP_AT { road * p.steering.ratio } else { 0.0 };
+        let sw = if t >= STEP_AT { p.steering.steering_wheel_for(road) } else { 0.0 };
         out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         if t >= STEP_AT {
             trace.push((t - STEP_AT, car.angular_velocity.z.to_degrees()));
@@ -578,11 +783,26 @@ pub fn braking(def: &CarDefinition, kmh: f64) -> Braking {
 }
 
 /// [`braking`] with a prepared car.
-pub fn braking_with(mut car: Car, kmh: f64) -> Braking {
+pub fn braking_with(car: Car, kmh: f64) -> Braking {
+    braking_at(car, kmh, 1.0)
+}
+
+/// The stop from `kmh` at the constant pedal (0.30 to 1 in steps of 0.05)
+/// that is shortest, and that pedal: with no ABS in the sim, a stand-in
+/// for a road car's published stops.
+pub fn threshold_braking(def: &CarDefinition, kmh: f64) -> (Braking, f64) {
+    (6..=20)
+        .map(|k| f64::from(k) * 0.05)
+        .map(|pedal| (braking_at(Car::new(def.clone()), kmh, pedal), pedal))
+        .fold((Braking { distance: f64::INFINITY, ..Default::default() }, 0.0), |best, x| if x.0.distance < best.0.distance { x } else { best })
+}
+
+/// A stop from `kmh` with the brake pedal held at `pedal` [0..=1].
+pub fn braking_at(mut car: Car, kmh: f64, pedal: f64) -> Braking {
     car.set_speed(kmh / 3.6);
     let (mut b, mut t90, mut t20) = (Braking::default(), None, None);
     while car.body_velocity().x > 0.05 && b.time < 10.0 {
-        car.step(&Controls { brake: 1.0, ..Default::default() }, DT);
+        car.step(&Controls { brake: pedal, ..Default::default() }, DT);
         let v = car.body_velocity().x;
         b.distance += v * DT;
         b.time += DT;
@@ -598,6 +818,225 @@ pub fn braking_with(mut car: Car, kmh: f64) -> Braking {
         _ => f64::NAN,
     };
     b
+}
+
+/// A full-pedal stop through the ABS (APE-264): the stop, and how the
+/// front-left wheel's pressure cycles.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AbsStop {
+    pub braking: Braking,
+    /// Pressure dumps a second on the front-left wheel while the ABS works
+    /// [Hz], and how long it worked [s].
+    pub cycle_hz: f64,
+    pub controlled: f64,
+    /// The front-left pressure's range over the controlled part, as a
+    /// share of full pedal [-].
+    pub pressure_range: [f64; 2],
+    /// Mean front slip while controlled [-].
+    pub mean_front_slip: f64,
+}
+
+/// A stop from `kmh` at `pedal` with the aids as `car` has them, the ABS's
+/// cycles counted on the front-left wheel.
+pub fn abs_braking(car: Car, kmh: f64, pedal: f64) -> AbsStop {
+    abs_braking_at(car, kmh, pedal, DT)
+}
+
+/// [`abs_braking`] stepped at `dt` [s].
+pub fn abs_braking_at(mut car: Car, kmh: f64, pedal: f64, dt: f64) -> AbsStop {
+    car.set_speed(kmh / 3.6);
+    let mut s = AbsStop { pressure_range: [f64::INFINITY, f64::NEG_INFINITY], ..Default::default() };
+    let (mut t90, mut t20) = (None, None);
+    let (mut last, mut falling, mut dumps, mut slip, mut n) = (f64::NAN, false, 0, 0.0, 0.0);
+    while car.body_velocity().x > 0.05 && s.braking.time < 10.0 {
+        let out = car.step(&Controls { brake: pedal, ..Default::default() }, dt);
+        let v = car.body_velocity().x;
+        s.braking.distance += v * dt;
+        s.braking.time += dt;
+        if t90.is_none() && v * 3.6 <= 90.0 {
+            t90 = Some(s.braking.time);
+        }
+        if t20.is_none() && v * 3.6 <= 20.0 {
+            t20 = Some(s.braking.time);
+        }
+        let p = out.aids.pressure[0];
+        if out.aids.abs[0] {
+            s.controlled += dt;
+            s.pressure_range = [s.pressure_range[0].min(p), s.pressure_range[1].max(p)];
+            slip += -0.5 * (out.corners[0].wheel.slip_ratio + out.corners[1].wheel.slip_ratio);
+            n += 1.0;
+            let now = p < last - 1e-9;
+            if now && !falling {
+                dumps += 1;
+            }
+            falling = now;
+        }
+        last = p;
+    }
+    s.braking.mean_decel = match (t90, t20) {
+        (Some(a), Some(z)) => (70.0 / 3.6) / (z - a) / GRAVITY,
+        _ => f64::NAN,
+    };
+    s.cycle_hz = if s.controlled > 0.0 { f64::from(dumps) / s.controlled } else { 0.0 };
+    s.mean_front_slip = if n > 0.0 { slip / n } else { 0.0 };
+    s
+}
+
+/// Flat asphalt whose grip is `left` left of the line y = 0 and `right`
+/// right of it: a split-friction road (APE-264).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitMu {
+    pub left: f64,
+    pub right: f64,
+}
+
+impl apex_core::surface::Surface for SplitMu {
+    fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+        let grip = if p.y > 0.0 { self.left } else { self.right };
+        apex_core::surface::SurfaceContact {
+            point: Vec3::new(p.x, p.y, 0.0),
+            normal: Vec3::Z,
+            properties: apex_core::surface::SurfaceProperties { grip, ..apex_core::surface::SurfaceProperties::ASPHALT },
+        }
+    }
+}
+
+/// A full-pedal stop on a split-friction road (APE-264), the steering
+/// wheel held straight or a driver steering against the yaw.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SplitStop {
+    pub distance: f64,
+    /// The largest steering-wheel angle the driver used [deg] (0 held
+    /// straight).
+    pub correction: f64,
+    /// The heading turned by the stop [deg] (+ left) and the peak yaw rate
+    /// [deg/s] (magnitude).
+    pub heading: f64,
+    pub peak_yaw_rate: f64,
+    /// How far the car moved sideways [m] (+ left).
+    pub lateral: f64,
+}
+
+/// A stop from `kmh` at full pedal with the left wheels on grip `left`
+/// and the right on `right`: the wheel held straight, or with `steer` a
+/// driver holding the heading (the steering wheel at 12 deg per degree of
+/// heading and 1.2 deg per deg/s of yaw rate, after a 0.2 s reaction).
+pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bool) -> SplitStop {
+    const REACTION: f64 = 0.2;
+    car.set_surface(std::sync::Arc::new(SplitMu { left, right }));
+    car.set_speed(kmh / 3.6);
+    let mut s = SplitStop::default();
+    let mut t = 0.0;
+    let mut seen = std::collections::VecDeque::new();
+    while car.velocity.length() > 0.05 && t < 15.0 {
+        let ahead = car.orientation.rotate(Vec3::X);
+        seen.push_back((ahead.y.atan2(ahead.x), car.angular_velocity.z));
+        let sw = match (steer, seen.len() as f64 * DT > REACTION) {
+            (true, true) => {
+                let (heading, yaw) = seen.pop_front().unwrap_or_default();
+                -(12.0 * heading + 1.2 * yaw).clamp(-4.0, 4.0)
+            }
+            _ => 0.0,
+        };
+        s.correction = s.correction.max(sw.abs().to_degrees());
+        car.step(&Controls { steering_wheel_angle: sw, brake: 1.0, ..Default::default() }, DT);
+        s.distance += car.velocity.length() * DT;
+        s.peak_yaw_rate = s.peak_yaw_rate.max(car.angular_velocity.z.abs().to_degrees());
+        t += DT;
+    }
+    let ahead = car.orientation.rotate(Vec3::X);
+    s.heading = ahead.y.atan2(ahead.x).to_degrees();
+    s.lateral = car.position.y;
+    s
+}
+
+/// The steering-wheel angle [rad] that gives 0.3 g at 80 km/h on a slowly
+/// increasing steer (13.5 deg/s, FMVSS 126's), the speed held: the sine
+/// with dwell's unit amplitude.
+pub fn swa_for_03g(def: &CarDefinition) -> f64 {
+    let mut car = Car::new(def.clone());
+    let speed = 80.0 / 3.6;
+    car.set_speed(speed);
+    let mut t: f64 = 0.0;
+    while t < 30.0 {
+        let sw = (13.5_f64 * t).to_radians();
+        let (throttle, brake) = hold_speed(&car, speed);
+        let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
+        if out.acceleration.y >= 0.3 * GRAVITY {
+            return sw;
+        }
+        t += DT;
+    }
+    f64::NAN
+}
+
+/// FMVSS 126's sine with dwell (APE-264): from 80 km/h, coasting, a 0.7 Hz
+/// sine of the steering wheel to the left, held 0.5 s at its second peak.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SineWithDwell {
+    /// The steering wheel's amplitude [deg].
+    pub amplitude: f64,
+    /// The yaw rate's peak after the reversal [deg/s].
+    pub peak_yaw_rate: f64,
+    /// The yaw rate 1.00 s and 1.75 s after the steering ends, as a share
+    /// of that peak [%] (FMVSS 126: at most 35 and 20).
+    pub yaw_after_1s: f64,
+    pub yaw_after_175s: f64,
+    /// Lateral displacement 1.07 s after the steering begins [m] (FMVSS
+    /// 126: at least 1.83 m for a car this heavy).
+    pub lateral_107: f64,
+    /// ESC braked a wheel during the test.
+    pub esc_braked: bool,
+}
+
+/// The sine with dwell at steering-wheel amplitude `amplitude` [rad].
+pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
+    const F: f64 = 0.7;
+    let speed = 80.0 / 3.6;
+    car.set_speed(speed);
+    // Settle at speed.
+    for _ in 0..1000 {
+        let (throttle, brake) = hold_speed(&car, speed);
+        car.step(&Controls { throttle, brake, ..Default::default() }, DT);
+    }
+    let (y0, heading) = (car.position, car.orientation.rotate(Vec3::X));
+    let left_of = Vec3::new(-heading.y, heading.x, 0.0);
+    let quarter = 0.25 / F;
+    let (dwell_at, dwell) = (3.0 * quarter, 0.5);
+    let end = 4.0 * quarter + dwell;
+    let mut r = SineWithDwell { amplitude: amplitude.to_degrees(), ..Default::default() };
+    let (mut t, mut yaw1, mut yaw175) = (0.0, f64::NAN, f64::NAN);
+    while t < end + 2.0 {
+        let sw = if t < dwell_at {
+            amplitude * (std::f64::consts::TAU * F * t).sin()
+        } else if t < dwell_at + dwell {
+            -amplitude
+        } else if t < end {
+            amplitude * (std::f64::consts::TAU * F * (t - dwell)).sin()
+        } else {
+            0.0
+        };
+        let out = car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, DT);
+        t += DT;
+        let yaw = car.angular_velocity.z.to_degrees();
+        if t > quarter && yaw < r.peak_yaw_rate {
+            r.peak_yaw_rate = yaw;
+        }
+        if (t - 1.07).abs() < 0.5 * DT {
+            r.lateral_107 = (car.position - y0).dot(left_of);
+        }
+        if yaw1.is_nan() && t >= end + 1.0 {
+            yaw1 = yaw;
+        }
+        if yaw175.is_nan() && t >= end + 1.75 {
+            yaw175 = yaw;
+        }
+        r.esc_braked |= out.aids.esc_active;
+    }
+    r.yaw_after_1s = 100.0 * yaw1 / r.peak_yaw_rate;
+    r.yaw_after_175s = 100.0 * yaw175 / r.peak_yaw_rate;
+    r.peak_yaw_rate = r.peak_yaw_rate.abs();
+    r
 }
 
 /// Repeated hard stops (APE-188): how a car's brakes heat, settle and fade.
@@ -715,6 +1154,7 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
 /// Runs every manoeuvre.
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
+    let (threshold_braking, threshold_pedal) = threshold_braking(def, 100.0);
     Measurements {
         mass: def.params.mass.mass,
         peak_power,
@@ -725,6 +1165,9 @@ pub fn measure(def: &CarDefinition) -> Measurements {
         braking: braking(def, 100.0),
         on_power: OnPower { held: ramp_gradient(def, 0.0), pulled: ramp_gradient(def, 0.25) },
         torque_steer: torque_steer(def, 100.0, 6500.0),
+        zero_to_100_launched: launched_acceleration(def, 100.0, 6500.0),
+        threshold_braking,
+        threshold_pedal,
     }
 }
 
@@ -758,6 +1201,197 @@ mod tests {
             .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
             .collect();
         assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+    }
+
+    /// The VW Golf VII GTI Performance, the real front-drive car (APE-250),
+    /// meets its published and estimated targets.
+    #[test]
+    fn golf_gti_meets_every_validation_target() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        assert_eq!(def.params.layout(), DriveLayout::Front);
+        let m = measure(&def);
+        let targets = car_targets("cars/golf_gti_mk7.toml").expect("the Golf has targets");
+        let failed: Vec<String> = check(targets, &m)
+            .into_iter()
+            .filter(|(_, _, ok)| !ok)
+            .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
+        // With the ABS and traction control (APE-264) full pedal and full
+        // throttle come within a few per cent of the best constant pedal
+        // and of the throttle held at the tires' peak slip.
+        assert!(m.braking.distance < 1.08 * m.threshold_braking.distance, "{:?} {:?}", m.braking, m.threshold_braking);
+        assert!(m.zero_to_100 < 1.05 * m.zero_to_100_launched, "{} {}", m.zero_to_100, m.zero_to_100_launched);
+        assert_eq!(car_targets("cars/ff1600_placeholder.toml").map(<[Target]>::len), Some(FF1600_TARGETS.len()));
+        assert!(car_targets("cars/av21.toml").is_none());
+    }
+
+    /// The Golf's progressive rack (APE-274): VW's 2.1 turns lock to lock
+    /// (380 deg each way) against 2.49 for its on-centre 14:1 held
+    /// constant, the gear quickening to 11:1 towards the lock.
+    #[test]
+    fn golf_progressive_rack_takes_2_1_turns() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        let s = &def.params.steering;
+        let turns = 2.0 * s.lock().to_degrees() / 360.0;
+        assert!((turns - 2.1).abs() < 0.03, "{turns} turns lock to lock");
+        let car = Car::new(def.clone());
+        let mean_gear = |sw: f64| {
+            let [(_, l), (_, r)] = car.front_steer(sw);
+            2.0 / (l + r)
+        };
+        assert!((mean_gear(0.0) - 14.0).abs() < 1e-9, "{}", mean_gear(0.0));
+        assert!((s.ratio / s.pitch(s.lock()) - 11.0).abs() < 1e-9);
+        // `gear` (APE-279): on centre, at the lock and held past it.
+        assert_eq!(s.gear(0.0), 14.0);
+        assert!((s.gear(-s.lock()) - 11.0).abs() < 1e-9 && (s.gear(2.0 * s.lock()) - 11.0).abs() < 1e-9);
+        // Each wheel at the lock as before: the road-wheel lock is the file's.
+        let mean_angle = car.front_steer(s.lock()).iter().map(|w| w.0).sum::<f64>() / 2.0;
+        assert!((s.road_wheel(s.lock()).to_degrees() - s.max_wheel_angle_deg).abs() < 1e-9);
+        assert!((mean_angle.to_degrees() - s.max_wheel_angle_deg).abs() < 0.5, "{}", mean_angle.to_degrees());
+        assert!(mean_gear(s.lock()) < 11.5 && mean_gear(0.6) < 14.0, "{} {}", mean_gear(s.lock()), mean_gear(0.6));
+    }
+
+    fn golf() -> CarDefinition {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data")
+    }
+
+    /// The Golf with its aids switched as `on` says.
+    fn golf_with(def: &CarDefinition, on: crate::DriverAids) -> Car {
+        let mut car = Car::new(def.clone());
+        car.set_aids(on);
+        car
+    }
+
+    /// The Golf's ABS (APE-264): full pedal from 100 km/h stops inside the
+    /// published band without locking, the fronts cycling round their peak
+    /// slip at the handbook's 4-10 Hz; without it the fronts lock. The same
+    /// at 360 Hz physics.
+    #[test]
+    fn golf_abs_stops_short_at_full_pedal() {
+        let def = golf();
+        let on = abs_braking(Car::new(def.clone()), 100.0, 1.0);
+        let off = abs_braking(golf_with(&def, crate::DriverAids::OFF), 100.0, 1.0);
+        println!("ABS {on:?}\nnone {off:?}");
+        assert!((33.0..=39.0).contains(&on.braking.distance), "{on:?}");
+        assert!(off.braking.distance > on.braking.distance + 5.0, "{off:?}");
+        assert!((4.0..=10.0).contains(&on.cycle_hz), "{on:?}");
+        assert!(on.pressure_range[0] < 0.5 && (0.06..0.14).contains(&on.mean_front_slip), "{on:?}");
+        let slow = abs_braking_at(Car::new(def.clone()), 100.0, 1.0, 1.0 / 360.0);
+        println!("ABS at 360 Hz {slow:?}");
+        assert!((slow.braking.distance - on.braking.distance).abs() < 1.0 && (4.0..=10.0).contains(&slow.cycle_hz), "{slow:?}");
+    }
+
+    /// Traction control (APE-264): full throttle from rest makes 100 km/h
+    /// in the published band; without it the fronts spin.
+    #[test]
+    fn golf_traction_control_launches_at_full_throttle() {
+        let def = golf();
+        let on = acceleration(&def, 100.0, 6500.0);
+        let off = acceleration_with(golf_with(&def, crate::DriverAids::OFF), 100.0, 6500.0);
+        println!("0-100 km/h: {on:.3} s with traction control, {off:.3} s without");
+        assert!((5.9..=7.0).contains(&on) && off > on + 0.5, "{on} {off}");
+    }
+
+    /// A full stop on a split-friction road (APE-264), 1.0 on the left and
+    /// 0.3 on the right: ESC holds the car nearly straight with the wheel
+    /// held, the ABS alone needs the driver to steer, and without aids the
+    /// car spins.
+    #[test]
+    fn golf_split_mu_stop_stays_straight_with_the_aids() {
+        let def = golf();
+        let abs_only = crate::DriverAids { abs: true, tc: false, esc: false };
+        let held = split_mu_braking(Car::new(def.clone()), 100.0, 1.0, 0.3, false);
+        let steered = split_mu_braking(golf_with(&def, abs_only), 100.0, 1.0, 0.3, true);
+        let none = split_mu_braking(golf_with(&def, crate::DriverAids::OFF), 100.0, 1.0, 0.3, false);
+        println!("ESC, held {held:?}\nABS alone, steered {steered:?}\nnone, held {none:?}");
+        assert!(held.heading.abs() < 10.0 && held.lateral.abs() < 5.0 && held.distance < 65.0, "{held:?}");
+        assert!(steered.heading.abs() < 5.0 && steered.correction < 180.0 && steered.distance < 65.0, "{steered:?}");
+        assert!(none.heading.abs() > 45.0, "{none:?}");
+    }
+
+    /// ESC (APE-264) in FMVSS 126's sine with dwell: at 5 to 13 times the
+    /// angle for 0.3 g (up to 270 deg) the yaw rate settles, 1 s after the
+    /// steer to at most 35 % of its peak and 1.75 s after to at most 20 %,
+    /// and the car still moves 1.83 m sideways by 1.07 s. Without ESC it
+    /// keeps rotating.
+    #[test]
+    fn golf_esc_passes_sine_with_dwell() {
+        let def = golf();
+        let unit = swa_for_03g(&def);
+        assert!((10.0_f64.to_radians()..40.0_f64.to_radians()).contains(&unit), "{unit}");
+        for k in [5.0, 6.5, 8.0, 10.0, 13.0] {
+            let amplitude = (k * unit).min(270.0_f64.to_radians());
+            let on = sine_with_dwell(Car::new(def.clone()), amplitude);
+            println!("x{k}: {on:?}");
+            assert!(on.yaw_after_1s <= 35.0 && on.yaw_after_175s <= 20.0 && on.lateral_107 >= 1.83 && on.esc_braked, "x{k}: {on:?}");
+        }
+        let off = sine_with_dwell(golf_with(&def, crate::DriverAids::OFF), 6.5 * unit);
+        println!("no ESC, x6.5: {off:?}");
+        assert!(off.yaw_after_1s > 35.0, "{off:?}");
+    }
+
+    /// Cars without the aids' tables have none (their steps are as before
+    /// APE-264, bit for bit: the aids are skipped entirely).
+    #[test]
+    fn cars_without_aid_tables_have_no_aids() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for file in ["cars/ff1600_placeholder.toml", "cars/av21.toml"] {
+            let car = Car::new(CarDefinition::load(&data, file).expect("car data"));
+            assert_eq!(car.aids(), None, "{file}");
+        }
+        let all = crate::DriverAids::default();
+        assert_eq!(Car::new(golf()).aids(), Some((all, all)));
+    }
+
+    /// Without a progressive rack the gear is the file's ratio at every
+    /// angle, exactly (APE-279: the contact kick through it is unchanged).
+    #[test]
+    fn constant_gear_cars_keep_their_ratio() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for file in ["cars/ff1600_placeholder.toml", "cars/av21.toml"] {
+            let def = CarDefinition::load(&data, file).expect("car data");
+            let s = &def.params.steering;
+            for k in -40..=40 {
+                assert_eq!(s.gear(f64::from(k) * 0.1), s.ratio, "{file}");
+            }
+        }
+    }
+
+    /// The Golf's power steering (APE-265): a road car's efforts at the
+    /// rim, a lighter on-centre build-up, and through a full-throttle
+    /// launch with its shifts the rim never carries more than the rack, nor
+    /// against it, while the torque steer is still there.
+    #[test]
+    fn golf_power_steering_lightens_the_rim() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/golf_gti_mk7.toml").expect("car data");
+        let mut bare = def.clone();
+        bare.params.steering.assist = None;
+        let (r, rb) = (ramp_steer(&def), ramp_steer(&bare));
+        assert!((2.5..5.0).contains(&r.torque_at_half_g) && rb.torque_at_half_g > 15.0, "{r:?} {rb:?}");
+        assert!((3.0..5.0).contains(&r.torque_peak) && r.torque_peak < 0.25 * rb.torque_peak, "{r:?} {rb:?}");
+        let (o, ob) = (on_centre(&def), on_centre(&bare));
+        assert!(o.gradient > 0.0 && o.gradient < 0.5 * ob.gradient && (o.rack_at_tenth_g - ob.torque_at_tenth_g).abs() < 0.05, "{o:?} {ob:?}");
+        let mut car = Car::new(def.clone());
+        let shift = def.params.engine.rev_limit_rpm - 300.0;
+        let (mut peak, mut rack_peak, mut sum) = (0.0f64, 0.0f64, 0.0);
+        let mut n = 0.0;
+        while car.body_velocity().x < 100.0 / 3.6 {
+            let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+            if out.drivetrain.rpm > shift {
+                car.shift_up();
+            }
+            let (felt, rack) = (out.steering_torque, out.rack_torque);
+            assert!(felt * rack >= 0.0 && felt.abs() <= rack.abs(), "felt {felt} rack {rack}");
+            (peak, rack_peak, sum, n) = (peak.max(felt.abs()), rack_peak.max(rack.abs()), sum + felt, n + 1.0);
+        }
+        let mean = sum / n;
+        println!("launch: rim peak {peak:.2} N m (rack {rack_peak:.2}), mean {mean:+.2}");
+        assert!(peak < 0.5 * rack_peak && peak > 2.0 && mean < -0.3, "peak {peak} rack {rack_peak} mean {mean}");
     }
 
     /// The FF1600 driven through its fronts or all four wheels meets its

@@ -223,7 +223,10 @@ mod tests {
     /// Painted lines (grip 0.9, apex_track::Material::Line) change the
     /// robot's laps only where a tire is on one: bit-identical up to the
     /// first step with a contact point on paint (the start/finish line; the
-    /// robot never reaches the edge lines), lap times within a millisecond.
+    /// robot never reaches the edge lines), lap times within two
+    /// milliseconds (the robot carries the crossing's tiny difference on:
+    /// lap 1 0.97 ms apart, then 1.37 ms once the driveline solved with the
+    /// brakes, APE-261; lap 2 0.45 / 0.15 ms).
     #[test]
     fn painted_lines_change_the_robot_lap_only_at_the_lines() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -266,7 +269,7 @@ mod tests {
         );
         assert_eq!(laps_a.len(), 2);
         for (a, b) in laps_a.iter().zip(&laps_b) {
-            assert!((a - b).abs() < 1e-3, "lap {a} vs {b}");
+            assert!((a - b).abs() < 2e-3, "lap {a} vs {b}");
         }
         // Only the three start/finish line crossings: 1 m of paint plus the
         // 2.45 m wheelbase, the first slowly out of the grid.

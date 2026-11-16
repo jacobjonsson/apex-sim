@@ -208,7 +208,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         let to = car.pose().inverse_transform_point(target);
         let alpha = to.y.atan2(to.x);
         let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / to.x.hypot(to.y).max(1.0)).atan();
-        steer += (road_wheel * p.steering.ratio - steer) * (1.0 - (-DT / 0.03f64).exp());
+        steer += (p.steering.steering_wheel_for(road_wheel) - steer) * (1.0 - (-DT / 0.03f64).exp());
 
         // The recorded speed a little ahead, so braking starts in time.
         let err = line.speed[sample_ahead(k, loc.s, 0.3 * speed)] - speed;

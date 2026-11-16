@@ -162,6 +162,8 @@ fn walk(long: bool) -> Vec<Step> {
     s.extend([Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
     s.extend([Press(Select), Wait(1.0), Shot("10_settings")]);
     s.extend([Press(Down), Press(Down), Press(Down), Press(Down), Press(Right), Press(Right), Wait(0.3), Shot("11_settings_ffb_gain")]);
+    // Down to the driver aids (APE-264): the list scrolls.
+    s.extend([Press(Down), Press(Down), Press(Down), Press(Down), Press(Down), Press(Down), Wait(0.3), Shot("11b_settings_aids")]);
     s.extend([Press(Back), Wait(0.5), Shot("12_main_saved")]);
     // The controls (APE-200), on the stand-ins: the wheel found by turning
     // it, the pedals (throttle on Z, brake on Rz to 65 %, no clutch), then

@@ -11,6 +11,13 @@
 //! binary started as `drive dash-beacon`, which does nothing and exits when
 //! its stdin closes, i.e. when `drive` exits or dies.
 //!
+//! Past AC's fields the physics page goes on with ACC's (its shared
+//! memory 1.8 extension, same page and packing), and the brakes fill two
+//! of them (APE-238): `brakePressure` (each corner's share of full line
+//! pressure, which falls when the pedal is on the floor) and `padLife`
+//! (friction material left [mm], as ACC gives it). There is no field for a
+//! caliper's temperature or the fluid boiling: the HUD shows those.
+//!
 //! Only the fields below are filled; the rest stay zero. AC conventions:
 //! gear 0 = R, 1 = N, 2 = 1st; temperatures in degC, pressures in psi,
 //! times in ms, wide strings UTF-16 with a terminating null. Wheel order
@@ -59,6 +66,13 @@ pub struct Frame {
     pub brake_disc_c: [f64; 4],
     /// Fuel left [l] (0 when none is carried).
     pub fuel_l: f64,
+    /// Each corner's line pressure as a share of full pedal's with a
+    /// sound circuit [-] (APE-238): the pedal itself until the fluid boils
+    /// and the pedal goes to the floor.
+    pub brake_pressure: [f64; 4],
+    /// Friction material left on each corner's pads [mm] (0 without pad
+    /// wear).
+    pub pad_life_mm: [f64; 4],
     pub laps: LapFrame,
 }
 
@@ -193,6 +207,14 @@ pub fn encode_physics(buf: &mut [u8], packet: i32, f: &Frame) {
     for _ in 0..3 {
         p.floats(&f.tyre_surface_c);
     }
+    // isAIControlled, tyreContactPoint/Normal/Heading[4][3], brakeBias,
+    // localVelocity[3]; then ACC's: P2PActivations, P2PStatus,
+    // currentMaxRpm, mz[4], fx[4], fy[4], slipRatio[4], slipAngle[4],
+    // tcinAction, absInAction, suspensionDamage[4], tyreTemp[4], waterTemp.
+    p.skip4(1 + 36 + 1 + 3 + 3 + 20 + 2 + 4 + 4 + 1);
+    p.floats(&f.brake_pressure); // brakePressure
+    p.skip4(2); // frontBrakeCompound, rearBrakeCompound
+    p.floats(&f.pad_life_mm); // padLife
 }
 
 /// `SPageFileGraphic`, up to the car's position on the lap.
@@ -388,6 +410,8 @@ mod tests {
             tyre_pressure_pa: [20.0 * PSI; 4],
             brake_disc_c: [300.0, 310.0, 250.0, 260.0],
             fuel_l: 18.5,
+            brake_pressure: [0.5, 0.5, 0.25, 0.25],
+            pad_life_mm: [11.9, 11.8, 6.0, 5.5],
             laps: LapFrame::default(),
         };
         encode_physics(&mut b, 42, &f);
@@ -409,6 +433,13 @@ mod tests {
         assert_eq!(f32_at(&b, 384 + 12), 83.0); // tyreTempM[3]
         assert_eq!(f32_at(&b, 400), 80.0); // tyreTempO[0]
         assert_eq!(i32_at(&b, 416), 0); // isAIControlled: not written
+        // ACC's extension (shared memory 1.8): the brakes (APE-238).
+        assert_eq!(f32_at(&b, 716), 0.5); // brakePressure[0]
+        assert_eq!(f32_at(&b, 728), 0.25); // brakePressure[3]
+        assert_eq!(i32_at(&b, 732), 0); // frontBrakeCompound: not written
+        assert_eq!(f32_at(&b, 740), 11.9); // padLife[0]
+        assert_eq!(f32_at(&b, 752), 5.5); // padLife[3]
+        assert_eq!(f32_at(&b, 756), 0.0); // discLife[0]: not written
     }
 
     #[test]

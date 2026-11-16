@@ -58,7 +58,7 @@ pub(crate) fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_
         let c = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
         tape.step(&c);
         out = car.step(&c, dt);
-        let (impulse, scrape) = touch_after(&mut contact, &car, &mut out, dt);
+        let (impulse, scrape) = touch_after(&mut contact, &car, dt);
         tap.touch(impulse, scrape);
         focus_impacts += impulse;
         let mut frame = *tap.update(&car, &out, &c, Some(track), dt);

@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_fov, save_config};
+use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_fov, default_pedal_reserve, save_config};
 use super::AnyResult;
 use super::venue::Venue;
 
@@ -151,6 +151,11 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
             ffb_max_output: 0.8,
             ffb_damping: None,
             vertical_fov_deg: default_fov(),
+            brake_long_pedal: false,
+            brake_pedal_reserve: default_pedal_reserve(),
+            abs: true,
+            traction_control: true,
+            stability_control: true,
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             clutch: None,
@@ -167,8 +172,8 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
     Ok(())
 }
 
-/// Detect shift paddles, a reset button and (optional) a starter button
-/// on the wheel: press each when asked (15 s each, or wait it out to
+/// Detect shift paddles, a reset button and (optional) starter and
+/// pause buttons on the wheel: press each when asked (15 s each, or wait it out to
 /// skip), [`BUTTON_PROMPTS`].
 pub(crate) fn calibrate_buttons() -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH)
@@ -234,14 +239,20 @@ impl ButtonPrompt {
 }
 
 /// `calibrate-buttons` asks for these, in order. The starter (APE-75)
-/// is optional: S on the keyboard always works.
-pub(crate) const BUTTON_PROMPTS: [ButtonPrompt; 4] = [
+/// and pause (APE-244, as the front end's Controls screen) are
+/// optional: S and P on the keyboard always work.
+pub(crate) const BUTTON_PROMPTS: [ButtonPrompt; 5] = [
     ButtonPrompt { what: "UPSHIFT paddle", slot: |b| &mut b.upshift, optional: false },
     ButtonPrompt { what: "DOWNSHIFT paddle", slot: |b| &mut b.downshift, optional: false },
     ButtonPrompt { what: "button you want for RESET", slot: |b| &mut b.reset, optional: false },
     ButtonPrompt {
         what: "button you want as the STARTER (optional: S on the keyboard always works; skipping keeps the one set now)",
         slot: |b| &mut b.starter,
+        optional: true,
+    },
+    ButtonPrompt {
+        what: "button you want for PAUSE (optional: P on the keyboard always works; skipping keeps the one set now)",
+        slot: |b| &mut b.pause,
         optional: true,
     },
 ];

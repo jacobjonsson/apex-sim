@@ -18,7 +18,7 @@
 //! alongside, and an op before the end holds a digest of all of them, so
 //! playback proves the whole field ended where it did.
 //!
-//! # File format (version 9, little-endian)
+//! # File format (version 11, little-endian)
 //!
 //! ```text
 //! magic        8 bytes  "APEXRPLY"
@@ -26,7 +26,8 @@
 //!                       digest, 1 and 2 no grid slot, 1 to 3 no field;
 //!                       bit 3 of the flags and the recover op are new in
 //!                       5, the race in 6, qualifying and the grid in 7,
-//!                       the fuel in 8, bit 5 of the flags in 9)
+//!                       the fuel in 8, bit 5 of the flags in 9, the
+//!                       brakes in 10, bit 6 of the flags in 11)
 //! dt           f64      physics step [s]
 //! car          str      car file, relative to data/   (str = u16 length + UTF-8)
 //! track        str      track file, relative to data/; empty = proving ground
@@ -37,7 +38,10 @@
 //! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start,
 //!                       3 damage (v5), 4 brush tire model (APE-167;
 //!                       0 in older files: Magic Formula), 5 warm brakes
-//!                       (v9, APE-222; before it bit 0 warmed both)
+//!                       (v9, APE-222; before it bit 0 warmed both),
+//!                       6 cold engine (v11, APE-259: the driver's
+//!                       engine at the air's temperature and off; before
+//!                       it warm and idling)
 //! source       str      who drove ("driver", "robot", ...), informational
 //! start digest u64      Car::state_digest of the car as set up, before step 1
 //! grid slot    u8 + u32 1 and the car's slot on a multi-car grid
@@ -54,6 +58,16 @@
 //! fuel         u8 + f64 1 and every car's fuel at the start [kg]
 //!                       (`Car::set_fuel`), or 0 and 0: none carried, the
 //!                       cars as their `[mass]` weighs them (v8, APE-189)
+//! brakes       u8 + 6 x f64   bit 0 the driver's pads given, 1 the fluid's
+//!                       water given, 2 the brake pedal read as travel,
+//!                       3 4 5 the driver's ABS, traction control, ESC
+//!                       switched off (v12, APE-264; before it all on);
+//!                       the pads [m] FL FR RL RR (`Car::set_pad_thickness`;
+//!                       0 without), every car's fluid water [%]
+//!                       (`[brakes.fluid] water_percent`; 0 without) and
+//!                       the pedal's reserve (`PedalSensor::Travel`; 0
+//!                       without) (v10, APE-238; before it new pads, the
+//!                       car file's fluid, a force pedal)
 //! body         ops until the end op (or the end of the file, if cut short)
 //! ```
 //!
@@ -93,11 +107,11 @@
 //! catches a changed car or tire file, and the track digest a changed track
 //! file or heightmap. The file is written when the session ends.
 
-use apex_vehicle::{Car, Controls};
+use apex_vehicle::{Car, Controls, DriverAids, PedalSensor};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 12;
 /// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
@@ -142,6 +156,9 @@ pub struct Header {
     /// The brakes started in their window (APE-222; files before version
     /// 9: as `warm_tires`, which warmed both).
     pub warm_brakes: bool,
+    /// The driver's engine started cold, at the air's temperature, and
+    /// off (APE-259; files before version 11: warm and idling).
+    pub cold_engine: bool,
     pub thermal_grip: bool,
     pub auto_start: bool,
     /// Hits bend the cars (APE-31).
@@ -170,6 +187,16 @@ pub struct Header {
     /// Every car's fuel at the start [kg] (APE-189); None: none carried
     /// (and every file before version 8).
     pub fuel: Option<f64>,
+    /// The driver's brake pads at the start [m] (APE-238); None: new (and
+    /// every file before version 10).
+    pub pads: Option<[f64; 4]>,
+    /// Every car's brake fluid water [%] set over the car file's; None:
+    /// the car file's.
+    pub fluid_water: Option<f64>,
+    /// What the driver's brake pedal measured (force before version 10).
+    pub brake_pedal: PedalSensor,
+    /// The driver's aids switched on (APE-264; all before version 12).
+    pub aids: DriverAids,
 }
 
 /// Something the car was told between steps.
@@ -279,7 +306,7 @@ impl TapeWriter {
         h.extend_from_slice(&header.wetness.unwrap_or(0.0).to_le_bytes());
         h.extend_from_slice(&header.air.to_le_bytes());
         h.extend_from_slice(&header.road.to_le_bytes());
-        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2 | u8::from(header.damage) << 3 | u8::from(header.brush_tires) << 4 | u8::from(header.warm_brakes) << 5);
+        h.push(u8::from(header.warm_tires) | u8::from(header.thermal_grip) << 1 | u8::from(header.auto_start) << 2 | u8::from(header.damage) << 3 | u8::from(header.brush_tires) << 4 | u8::from(header.warm_brakes) << 5 | u8::from(header.cold_engine) << 6);
         put_str(&mut h, &header.source);
         h.extend_from_slice(&header.start_digest.to_le_bytes());
         h.push(u8::from(header.grid_slot.is_some()));
@@ -297,6 +324,24 @@ impl TapeWriter {
         }
         h.push(u8::from(header.fuel.is_some()));
         h.extend_from_slice(&header.fuel.unwrap_or(0.0).to_le_bytes());
+        let reserve = match header.brake_pedal {
+            PedalSensor::Force => None,
+            PedalSensor::Travel { reserve } => Some(reserve),
+        };
+        let off = header.aids;
+        h.push(
+            u8::from(header.pads.is_some())
+                | u8::from(header.fluid_water.is_some()) << 1
+                | u8::from(reserve.is_some()) << 2
+                | u8::from(!off.abs) << 3
+                | u8::from(!off.tc) << 4
+                | u8::from(!off.esc) << 5,
+        );
+        for p in header.pads.unwrap_or([0.0; 4]) {
+            h.extend_from_slice(&p.to_le_bytes());
+        }
+        h.extend_from_slice(&header.fluid_water.unwrap_or(0.0).to_le_bytes());
+        h.extend_from_slice(&reserve.unwrap_or(0.0).to_le_bytes());
         w.put(&h);
         w
     }
@@ -662,6 +707,19 @@ impl Tape {
                 (flag != 0).then_some(kg)
             }
         };
+        let (pads, fluid_water, brake_pedal, aids) = match version {
+            1..=9 => (None, None, PedalSensor::Force, DriverAids::default()),
+            _ => {
+                let flags = c.u8()?;
+                let pads = [c.f64()?, c.f64()?, c.f64()?, c.f64()?];
+                let water = c.f64()?;
+                let reserve = c.f64()?;
+                let pedal = if flags & 4 != 0 { PedalSensor::Travel { reserve } } else { PedalSensor::Force };
+                let on = |bit: u8| version < 12 || flags & bit == 0;
+                let aids = DriverAids { abs: on(8), tc: on(16), esc: on(32) };
+                ((flags & 1 != 0).then_some(pads), (flags & 2 != 0).then_some(water), pedal, aids)
+            }
+        };
         Ok(Header {
             dt,
             car,
@@ -673,6 +731,7 @@ impl Tape {
             road,
             warm_tires: flags & 1 != 0,
             warm_brakes: if version >= 9 { flags & 32 != 0 } else { flags & 1 != 0 },
+            cold_engine: version >= 11 && flags & 64 != 0,
             thermal_grip: flags & 2 != 0,
             auto_start: flags & 4 != 0,
             damage: flags & 8 != 0,
@@ -686,6 +745,10 @@ impl Tape {
             race,
             grid,
             fuel,
+            pads,
+            fluid_water,
+            brake_pedal,
+            aids,
         })
     }
 
@@ -782,6 +845,7 @@ mod tests {
             road: 298.15,
             warm_tires: true,
             warm_brakes: false,
+            cold_engine: true,
             thermal_grip: true,
             auto_start: true,
             damage: true,
@@ -795,6 +859,10 @@ mod tests {
             race: Some(crate::race::RaceSetup::race(5, 0xFEED)),
             grid: Some(vec![3, 1, 2, 12, 5, 6, 7, 8, 9, 10, 11, 4]),
             fuel: Some(12.5),
+            pads: Some([11.5e-3, 11.4e-3, 11.9e-3, 11.8e-3]),
+            fluid_water: Some(1.5),
+            brake_pedal: PedalSensor::Travel { reserve: 0.3 },
+            aids: DriverAids { abs: true, tc: false, esc: false },
         }
     }
 
@@ -1026,6 +1094,33 @@ mod tests {
 
         assert_eq!(tape.header.grid.as_ref().map(Vec::len), Some(12));
         assert_eq!(tape.header.fuel, Some(12.5));
+        assert_eq!((tape.header.pads, tape.header.fluid_water, tape.header.brake_pedal), (h.pads, Some(1.5), PedalSensor::Travel { reserve: 0.3 }));
+
+        assert_eq!(tape.header.aids, DriverAids { abs: true, tc: false, esc: false });
+
+        // Version 11: the same bytes, but the brakes' bits 3-5 mean
+        // nothing: every aid on (APE-264).
+        let mut v11 = v4.clone();
+        v11[8] = 11;
+        let h = Header { aids: DriverAids::default(), ..h };
+        assert_eq!(Tape::parse(v11).expect("version 11 reads").header, h);
+
+        // Version 10: the same bytes, but bit 6 of the flags means
+        // nothing: the engine starts warm (APE-259).
+        let mut v10 = v4.clone();
+        v10[8] = 10;
+        let h = Header { cold_engine: false, ..h };
+        assert_eq!(Tape::parse(v10).expect("version 10 reads").header, h);
+
+        // Version 9: without the brakes (APE-238; u8 and six f64 close
+        // the header): new pads, the car file's fluid, a force pedal.
+        let brakes = 1 + 6 * 8;
+        let mut v9 = v4[..header_len - brakes].to_vec();
+        v9.extend_from_slice(&v4[header_len..]);
+        v9[8] = 9;
+        let h = Header { pads: None, fluid_water: None, brake_pedal: PedalSensor::Force, ..h };
+        assert_eq!(Tape::parse(v9.clone()).expect("version 9 reads").header, h);
+        let (v4, header_len) = (v9, header_len - brakes);
 
         // Warm brakes apart from warm tires (APE-222, version 9) round-trip;
         // in version 8 the same bytes start the brakes as the tires.
@@ -1119,9 +1214,9 @@ mod tests {
         let mut bad = full.clone();
         bad[0] = b'X';
         assert!(Tape::parse(bad).is_err());
-        let mut v10 = full.clone();
-        v10[8] = 10;
-        assert!(Tape::parse(v10).unwrap_err().contains("version 10"));
+        let mut v13 = full.clone();
+        v13[8] = 13;
+        assert!(Tape::parse(v13).unwrap_err().contains("version 13"));
         let mut junk = full.clone();
         junk.push(0);
         assert!(Tape::parse(junk).is_err(), "bytes after the end");

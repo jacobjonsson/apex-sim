@@ -7,7 +7,7 @@ use crate::replay::{Command, TapeWriter};
 use crate::field::board::FocusContact;
 use crate::field;
 use crate::scene::Snapshot;
-use apex_vehicle::{Car, CarOutput};
+use apex_vehicle::Car;
 use std::fs;
 use super::AnyResult;
 use super::shared::Shared;
@@ -78,16 +78,14 @@ pub(crate) fn traffic(contact: &Option<FocusContact>) -> &[crate::autopilot::Tra
     contact.as_ref().map_or(&[], |c| c.traffic.as_slice())
 }
 
-/// Its state for the others after its step; the contacts' kick on the
-/// steering added to `out`'s (what the force feedback and the
-/// telemetry get, APE-30).
+/// Its state for the others after its step. The contacts' kick on the
+/// steering (APE-30) went into the step from `before_step` (APE-277).
 /// Returns the contacts' impulse [N s] and friction power [W] for the
 /// sound (`SoundTap::touch`).
-pub(crate) fn touch_after(contact: &mut Option<FocusContact>, car: &Car, out: &mut CarOutput, dt: f64) -> (f64, f64) {
+pub(crate) fn touch_after(contact: &mut Option<FocusContact>, car: &Car, dt: f64) -> (f64, f64) {
     match contact {
         Some(c) => {
             c.after_step(car);
-            out.steering_torque += c.steering_kick(car);
             c.impulse_and_scrape(car, dt)
         }
         None => (0.0, 0.0),

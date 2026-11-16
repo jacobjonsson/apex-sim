@@ -113,6 +113,27 @@ pub(crate) fn telemetry_channels() -> Vec<Channel> {
     // scrapes and sparks) and the deepest any skid has worn.
     ch.push(Channel::new("plank_power", "kW"));
     ch.push(Channel::new("plank_wear", "um"));
+    // The brake fluid's vapour in each caliper (APE-238; 0 without the
+    // fluid modelled).
+    for c in ["fl", "fr", "rl", "rr"] {
+        ch.push(Channel::new(format!("brake_vapour_{c}"), "cm3"));
+    }
+    // The driver aids (APE-264; all 0 for a car without them): each
+    // wheel's pressure through the hydraulic unit as a share of full
+    // pedal, the ABS acting on any wheel, the torque traction control
+    // lets the engine give, ESC braking a wheel.
+    for c in ["fl", "fr", "rl", "rr"] {
+        ch.push(Channel::new(format!("brake_pressure_{c}"), "-"));
+    }
+    ch.push(Channel::new("abs_active", "-"));
+    ch.push(Channel::new("tc_torque_cap", "-"));
+    ch.push(Channel::new("esc_active", "-"));
+    // The steering (APE-275), appended: the rack's torque at the rim
+    // (tires and contacts) and the power steering's share of it;
+    // `steering_torque` is the driver's, the rest. 0 assist without
+    // `[steering.assist]`.
+    ch.push(Channel::new("rack_torque", "N m"));
+    ch.push(Channel::new("assist_torque", "N m"));
     ch
 }
 
@@ -174,6 +195,11 @@ pub(crate) fn telemetry_row(
     let t = &out.fuel_tank;
     row.extend([t.slosh[0] * 1e3, t.slosh[1] * 1e3, t.pickup_depth * 1e3, t.collector, f64::from(u8::from(t.starved))]);
     row.extend([out.aero.plank_power / 1e3, out.aero.plank_wear * 1e6]);
+    row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].vapour * 1e6)));
+    let a = &out.aids;
+    row.extend(a.pressure);
+    row.extend([f64::from(u8::from(a.abs_active())), a.torque_cap, f64::from(u8::from(a.esc_active))]);
+    row.extend([out.rack_torque, out.assist_torque]);
 }
 
 /// The live telemetry stream, if wanted. Failing to start it is not

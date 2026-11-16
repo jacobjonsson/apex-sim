@@ -14,7 +14,7 @@ use apex_vehicle::car::{FL, RL, RR};
 use apex_vehicle::steering::ColumnParams;
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
-use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, TireModel};
+use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, DriverAids, PedalSensor, TireModel};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use super::render_loop::next_followed;
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FRAME_STEPS, Shared, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
-use super::venue::{Robot, TireStart, Venue, track_mismatch};
+use super::venue::{PadsArg, Robot, TireStart, Venue, track_mismatch};
 
 /// Every library track says where it is, so the sun can be put
 /// where it is there; the default is a summer afternoon.
@@ -115,6 +115,11 @@ fn venue(tires: TireStart) -> Venue {
         fuel_arg: None,
         fuel: None,
         fuel_plan: Arc::default(),
+        pads_arg: None,
+        pads: None,
+        brake_pedal: PedalSensor::Force,
+        aids: DriverAids::default(),
+        fluid_water: None,
     }
 }
 
@@ -207,25 +212,30 @@ fn every_library_track_has_a_valid_robot_lap() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// `calibrate-buttons` asks for the starter last and writes it under
-/// `[buttons]`; skipping it keeps the one set now, while a skipped
-/// paddle or reset is cleared as before (APE-75).
+/// `calibrate-buttons` asks for the starter and then pause last and
+/// writes them under `[buttons]`; skipping either keeps the one set
+/// now, while a skipped paddle or reset is cleared as before
+/// (APE-75, APE-244).
 #[test]
-fn calibrate_buttons_asks_for_the_starter() {
-    let found = [Some(12), Some(13), Some(19), Some(7)];
+fn calibrate_buttons_asks_for_the_starter_and_pause() {
+    let found = [Some(12), Some(13), Some(19), Some(7), Some(8)];
     let mut buttons = ButtonMap { reset: Some(2), ..ButtonMap::default() };
     for (prompt, b) in BUTTON_PROMPTS.iter().zip(found) {
         prompt.take(&mut buttons, b);
     }
     assert!(BUTTON_PROMPTS[3].what.contains("STARTER") && BUTTON_PROMPTS[3].optional);
-    assert_eq!((buttons.upshift, buttons.downshift, buttons.reset, buttons.starter), (Some(12), Some(13), Some(19), Some(7)));
+    assert!(BUTTON_PROMPTS[4].what.contains("PAUSE") && BUTTON_PROMPTS[4].optional);
+    assert_eq!(
+        (buttons.upshift, buttons.downshift, buttons.reset, buttons.starter, buttons.pause),
+        (Some(12), Some(13), Some(19), Some(7), Some(8))
+    );
     let text = toml::to_string(&buttons).unwrap();
-    assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\n");
-    // Run again, the starter and reset skipped.
-    for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None]) {
+    assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\npause = 8\n");
+    // Run again, reset, the starter and pause skipped.
+    for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None, None]) {
         prompt.take(&mut buttons, b);
     }
-    assert_eq!((buttons.reset, buttons.starter), (None, Some(7)));
+    assert_eq!((buttons.reset, buttons.starter, buttons.pause), (None, Some(7), Some(8)));
 }
 
 /// One press of the starter (no auto-start) cranks a stalled engine
@@ -310,6 +320,18 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(warm.wheel(RL).thermal().surface, air);
     let front = warm.definition().params.brakes.front.clone().unwrap();
     assert_eq!(warm.brake_temperatures().unwrap()[FL], front.warm());
+    // --cold-engine (APE-259): the driver's engine off at the air's
+    // temperature, the robots' warm; a reset keeps its temperature
+    // and idles it.
+    let ambient = Ambient::from_celsius(5.0, 8.0);
+    let v = venue(TireStart { ambient, cold_engine: true, ..TireStart::default() });
+    let cold = v.new_car();
+    let warm_oil = cold.definition().params.engine.oil.warm;
+    assert!(cold.engine_temperature() == ambient.air && cold.drivetrain().stalled());
+    assert_eq!(v.robot_car().engine_temperature(), warm_oil);
+    let reset = v.reset_car(&cold);
+    assert!(reset.engine_temperature() == ambient.air && !reset.drivetrain().stalled());
+    assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
 
     let mut row = Vec::new();
     telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
@@ -321,8 +343,10 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     // with the plank's, APE-211; 64 before the calipers, pads and
     // pedal travel, APE-222; 74 before the barrel's and firing
     // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220,
-    // 82 before the plank's power and wear, APE-236).
-    assert_eq!(channels.len(), 84);
+    // 82 before the plank's power and wear, APE-236, 84 before the
+    // calipers' vapour, APE-238, 88 before the aids', APE-264, 95
+    // before the rack's and the assist's torque, APE-275).
+    assert_eq!(channels.len(), 97);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -331,6 +355,13 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
     assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
     assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
+    assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
+    assert_eq!((at("brake_pressure_fl"), at("abs_active"), at("tc_torque_cap"), at("esc_active")), (0.0, 0.0, 0.0, 0.0));
+    // The steering's split (APE-275), the last two.
+    let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
+    telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
+    assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["rack_torque", "assist_torque"]);
+    assert_eq!(row[row.len() - 2..], [3.0, 2.0]);
 }
 
 /// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:
@@ -457,7 +488,7 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
         auto_start: false,
         // Fuel aboard, burned (APE-189): the replay carries it.
         fuel: Some(3.0),
-        ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, thermal_grip: false, model: TireModel::MagicFormula })
+        ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, cold_engine: true, thermal_grip: false, model: TireModel::MagicFormula })
     };
     let h = v.replay_header("test");
     assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/apex_park.toml"), Some("apex_park"), Some(digest)));
@@ -474,6 +505,16 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
     assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
     assert_eq!(back.new_car().state_digest(), h.start_digest);
     assert_eq!((back.fuel, back.new_car().fuel()), (Some(3.0), Some(3.0)));
+    // The brakes (APE-238): worn pads, old fluid and a travel pedal
+    // come back from the header.
+    let braked = Venue { brake_pedal: PedalSensor::Travel { reserve: 0.25 }, ..v.clone() }.with_brakes(Some(PadsArg::Millimetres(6.0)), Some(9.0)).unwrap();
+    let hb = braked.replay_header("test");
+    let tb = Tape::parse(TapeWriter::new(&hb).finish(&braked.new_car())).unwrap();
+    let bb = Venue::from_replay(&tb.header, &data).unwrap();
+    assert_eq!((bb.pads, bb.fluid_water, bb.brake_pedal), (Some([6e-3; 4]), Some(1.5), PedalSensor::Travel { reserve: 0.25 }));
+    assert_eq!(bb.def.params.brakes.fluid.unwrap().water_percent, 1.5);
+    assert_eq!(bb.new_car().state_digest(), hb.start_digest);
+    assert_ne!(hb.start_digest, h.start_digest);
 
     // Record a robot with a reset partway, play it back.
     let mut car = v.new_car();
@@ -587,7 +628,7 @@ fn a_field_replays_bit_identical_and_a_changed_one_is_caught() {
         let c = pilot.controls_in_traffic(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, 1e-3);
         tape.step(&c);
         out = car.step(&c, 1e-3);
-        touch_after(&mut contact, &car, &mut out, 1e-3);
+        touch_after(&mut contact, &car, 1e-3);
         field.step(&track, 1e-3);
     }
     tape.field_end(field.digest());
@@ -1025,6 +1066,33 @@ fn every_option_parses() {
     assert!(o.tires.ambient == Ambient::from_celsius(10.0, 15.0) && o.stream_port.is_none() && !o.proving_ground);
     let (_, o) = runs(&["--warm-brakes"]);
     assert!(o.tires.warm_brakes && !o.tires.warm, "--warm-brakes warms the brakes only (APE-222)");
+    let (_, o) = runs(&["--cold-engine"]);
+    assert!(o.tires.cold_engine && !TireStart::default().cold_engine);
+    // The brakes across sessions (APE-238).
+    let (_, o) = runs(&["--pads", "carried", "--fluid-age", "6"]);
+    assert_eq!((o.pads, o.fluid_age), (Some(PadsArg::Carried), Some(6.0)));
+    assert_eq!(runs(&["--pads", "4.5"]).1.pads, Some(PadsArg::Millimetres(4.5)));
+    assert_eq!(runs(&["--pads", "new"]).1.pads, Some(PadsArg::New));
+    assert!(refused(&["--pads", "worn"]).contains("--pads"));
+    assert!(refused(&["--fluid-age", "-1"]).contains("--fluid-age"));
+}
+
+/// The brakes as set up (APE-238): the fluid's age into every car,
+/// pads of a thickness into the driver's car only, the robots on
+/// new pads; too thick refused.
+#[test]
+fn fluid_age_and_pads_set_the_driver_s_brakes() {
+    let v = venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(4.0)), Some(12.0)).unwrap();
+    let f = v.def.params.brakes.fluid.unwrap();
+    assert!((f.water_percent - 2.0).abs() < 1e-12 && v.fluid_water == Some(f.water_percent));
+    assert!(f.boiling_point() < f.dry_boiling_point_c + ZERO_CELSIUS - 40.0, "{}", f.boiling_point());
+    assert_eq!(v.new_car().pad_thickness(), Some([4e-3; 4]));
+    assert_eq!(v.robot_car().pad_thickness(), Some([12e-3; 4]), "the robots start on new pads");
+    assert!(v.brakes_text().starts_with("pads 4.00 / 4.00"), "{}", v.brakes_text());
+    assert!(venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(30.0)), None).is_err());
+    let new = venue(TireStart::default()).with_brakes(Some(PadsArg::New), None).unwrap();
+    assert_eq!((new.pads, new.fluid_water), (None, None));
+    assert_eq!(new.new_car().state_digest(), venue(TireStart::default()).new_car().state_digest());
 }
 
 #[test]

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// The contact steering kick's cap at the column [N m] (APE-30).
+/// The contact steering kick's cap at the rim [N m] (APE-30).
 pub const MAX_KICK: f64 = 8.0;
 
 /// A wait longer than this gives up (no contact that step; counted): a
@@ -225,6 +225,8 @@ impl FocusContact {
         self.touch.walls(&state, &mut self.ids, &mut self.contacts);
         self.touch.trace_walls(0, &state, &self.contacts[cars..]);
         self.touch.apply(car, &self.contacts);
+        // Their kick on the steering, in the step with the tires' (APE-277).
+        car.set_kingpin_kick(self.kingpin_kick(car), MAX_KICK);
     }
 
     /// After its step: its state for the others.
@@ -235,21 +237,22 @@ impl FocusContact {
         }
     }
 
-    /// The steering-column torque the last contacts put on the rim [N m,
-    /// ISO: positive turns it left]: each force on a front wheel turns it
-    /// about its upright (the moment about the body's vertical through the
-    /// wheel's centre), through the steering ratio; capped at
-    /// [`MAX_KICK`] so a big hit cannot spin a direct-drive wheel hard
-    /// (APE-30).
-    pub fn steering_kick(&self, car: &Car) -> f64 {
+    /// The moments the contacts put about the front uprights [N m, FL and
+    /// FR, ISO: positive turns the wheel left] (APE-30): each force on a
+    /// front wheel about the body's vertical through the wheel's centre.
+    /// Taken in the pose the contacts were found in (APE-277), before the
+    /// step; [`Car::set_kingpin_kick`] takes them through the steering,
+    /// its rim torque capped at [`MAX_KICK`].
+    pub fn kingpin_kick(&self, car: &Car) -> [f64; 2] {
         let up = car.orientation.rotate(Vec3::Z);
-        let mut moment = 0.0;
-        for c in self.contacts.iter().filter(|c| c.part_a.is_front_wheel()) {
+        let mut moments = [0.0; 2];
+        for c in &self.contacts {
+            let contact::Part::Wheel(i @ (0 | 1)) = c.part_a else { continue };
             let Some(cap) = self.touch.shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
             let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
-            moment += (c.point - centre).cross(c.force_on_a).dot(up);
+            moments[i] += (c.point - centre).cross(c.force_on_a).dot(up);
         }
-        (moment / car.definition().params.steering.ratio).clamp(-MAX_KICK, MAX_KICK)
+        moments
     }
 
     /// The impulse of the last contacts [N s] (normal force times the

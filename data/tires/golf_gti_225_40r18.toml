@@ -1,0 +1,152 @@
+# VW Golf VII GTI Performance tire, front and rear: 225/40 R18 Y summer
+# tire (Bridgestone Potenza S001 on the car auto motor und sport tested,
+# 04/2013) on a 7.5J x 18 alloy [pub, see docs/VALIDATION.md, G1].
+# Magic Formula coefficients ESTIMATES (APE-250).
+#
+# Size [pub]: 18 in rim (457.2 mm) + 2 x 40 % of 225 mm sidewall = 637.2 mm
+# overall -> unloaded radius 0.3186 m.
+#
+# No force-and-moment data or .tir file for the Potenza S001 is public.
+# The coefficients are hand-picked to be plausible for a street
+# ultra-high-performance summer radial, NOT fitted to any measurement:
+#   peak lateral mu ~1.08 at the nominal load, falling ~0.1 per extra
+#     nominal load (a radial is more load sensitive than the FF1600's
+#     cross-ply), peaking at ~5 deg slip angle (stiffer carcass, lower
+#     profile)
+#   peak longitudinal mu ~1.20 at ~10 % slip (set so the best constant
+#     pedal stops from 100 km/h about where AMS measured, 35.3 m)
+#   cornering stiffness ~22 x Fz at Fz0 (~1550 N/deg at 4 kN), the usual
+#     range for a 225/40 R18 at road pressure
+#   pneumatic trail ~32 mm at zero slip (0.10 R0)
+# At the car level, with the load transfer, that gives a steady ~0.95 g,
+# what Car and Driver measured on its 300 ft skidpad (0.93-0.94 g).
+# No [brush] or [targets]: the car runs on this MF (the brush is opt-in and
+# not fitted for this tire).
+#
+# Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
+
+nominal_load = 4000.0 # N [est]: static front corner ~4.3 kN, rear ~2.8 kN with the driver
+unloaded_radius = 0.3186 # m [pub] 225/40 R18
+
+[structure] # all [est]: typical of a 225/40 R18 radial at ~2.5 bar
+vertical_stiffness = 260000.0             # N/m
+longitudinal_carcass_stiffness = 600000.0 # N/m -> sigma_x ~0.15 m at Fz0
+lateral_carcass_stiffness = 180000.0      # N/m -> sigma_y ~0.49 m at Fz0
+rolling_resistance = 0.011
+torsional_stiffness = 4000.0  # N m/rad, contact patch twist
+torsional_damping = 120.0     # N m s/rad
+patch_radius = 0.07           # m -> bore torque at rest
+tread_width = 0.195           # m: a 225 section's tread (track limits only)
+
+[enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
+# values, not fitted to this tire (needs a cleat or step test)
+length = 1.0          # cam half-length / R0
+height = 1.0          # cam height / R0
+order = 1.8           # super-ellipse exponent
+shift = 0.8           # cam spacing / static contact length
+max_step = 0.05       # m, tallest step searched for (sets the sample window)
+sample_spacing = 0.02 # m, road samples along the patch
+
+[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
+# no thermal data for the S001. Tread 0.195 m wide x 2.0 m round (0.39 m^2);
+# a ~10.5 kg tire.
+surface_heat_capacity = 400.0    # J/K: outer 0.5 mm of tread
+carcass_heat_capacity = 15000.0  # J/K: rest of the tire (plies, belts, beads)
+gas_heat_capacity = 55.0         # J/K: ~25 l of air at ~3.5 bar abs
+slip_heat_share = 0.8            # of the patch friction power into the tire
+slip_heat_to_carcass = 0.3       # of the tire's share dissipated in the tread bulk
+surface_to_carcass = 35.0        # W/K
+carcass_to_gas = 12.0            # W/K
+gas_to_rim = 5.0                 # W/K: alloy rim
+road_conductance = 14.0          # W/K at the nominal load
+surface_convection = [2.0, 1.1]  # W/K: a + b v^0.8
+carcass_convection = [2.0, 1.1]  # W/K: sidewalls
+optimum_temperature_c = 55.0     # degC, surface: a street compound works from cold
+cold_window = 60.0               # K below the optimum where grip is down window_grip_loss
+hot_window = 40.0                # K above it
+window_grip_loss = 0.04          # -> ~2 % down at 20 degC
+max_grip_loss = 0.08
+cold_pressure_kpa = 250.0        # gauge, set cold (VW's placard is ~2.5 bar for 18 in) [est]
+set_temperature_c = 20.0
+optimum_pressure_kpa = 275.0     # gauge, warm
+pressure_grip_loss = 0.02
+
+[lateral]
+pcy1 = 1.35   # shape
+pdy1 = 1.08   # peak friction at Fz0
+pdy2 = -0.10  # friction load sensitivity
+pdy3 = 2.0    # friction camber sensitivity [1/rad^2]
+pey1 = -0.6   # curvature
+pey2 = -0.2
+pey3 = 0.0
+pey4 = 0.0
+pky1 = 26.0   # cornering stiffness / Fz0 (max)
+pky2 = 2.2    # load at which Ky peaks / Fz0
+pky3 = 0.0
+phy1 = 0.0
+phy2 = 0.0
+phy3 = 0.0
+pvy1 = 0.0
+pvy2 = 0.0
+pvy3 = 0.10   # camber thrust
+pvy4 = 0.0
+
+[longitudinal]
+pcx1 = 1.60
+pdx1 = 1.20   # peak friction at Fz0: a summer tire brakes a little harder than it corners
+pdx2 = -0.08
+pdx3 = 0.0
+pex1 = 0.30
+pex2 = 0.0
+pex3 = 0.0
+pex4 = 0.0
+pkx1 = 26.0   # slip stiffness / Fz
+pkx2 = 0.0
+pkx3 = -0.2
+phx1 = 0.0
+phx2 = 0.0
+pvx1 = 0.0
+pvx2 = 0.0
+
+[aligning]
+qbz1 = 12.0
+qbz2 = -2.0
+qbz3 = 0.0
+qbz4 = 0.0
+qbz5 = 0.0
+qbz9 = 10.0
+qbz10 = 0.0
+qcz1 = 1.2
+qdz1 = 0.10   # trail at zero slip / R0 (32 mm)
+qdz2 = -0.035
+qdz3 = 0.0
+qdz4 = 0.0
+qdz6 = 0.0
+qdz7 = 0.0
+qdz8 = 0.0
+qdz9 = 0.0
+qez1 = -2.0
+qez2 = 0.0
+qez3 = 0.0
+qez4 = 0.0
+qez5 = 0.0
+qhz1 = 0.0
+qhz2 = 0.0
+qhz3 = 0.0
+qhz4 = 0.0
+
+[combined] # weighting [est], the FF1600 placeholder's (APE-204): not fitted
+# to this tire's peaks
+rbx1 = 15.5
+rbx2 = 19.6
+rcx1 = 1.0
+rhx1 = 0.0
+rby1 = 29.0
+rby2 = 19.3
+rby3 = 0.0
+rcy1 = 1.0
+rhy1 = 0.0
+ssz1 = 0.0
+ssz2 = 0.02
+ssz3 = 0.0
+ssz4 = 0.0

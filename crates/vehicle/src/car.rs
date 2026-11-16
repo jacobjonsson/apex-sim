@@ -35,7 +35,10 @@
 //!   the wheel turns, which the tire feels as slip velocity, and the tire
 //!   force acts where the patch now is. Column torque = the two kingpin
 //!   moments (tire Mz, Fx, Fy and Fz about the axis), each through its own
-//!   gear ratio d(kingpin angle)/d(steering-wheel angle).
+//!   gear ratio d(kingpin angle)/d(steering-wheel angle). Through a rack
+//!   the steering can yield to that force (`[steering.stiffness]`,
+//!   APE-252): the column, the rack's mounts and each tie rod give, so the
+//!   road wheels lag the rim by the force along the rack.
 //! - **Power:** engine, clutch, gearbox (sequential or H-pattern, reverse),
 //!   compliant driveline with losses, open or limited-slip differential,
 //!   driving the rear, the front or all four wheels (through a centre
@@ -134,7 +137,8 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
-use crate::brakes::{BrakeOutput, BrakeTemperatures};
+use crate::aids::{Aids, AidsInput, AidsOutput, DriverAids};
+use crate::brakes::{BrakeOutput, BrakeTemperatures, PedalSensor};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
 use crate::fuel::FuelInTank;
@@ -192,6 +196,10 @@ pub struct CornerOutput {
     /// Steering gear seen from this wheel: d(rotation about its steering
     /// axis)/d(steering-wheel angle). Fronts only.
     pub kingpin_gear: f64,
+    /// How far the steering had yielded at this wheel along the rack [m]
+    /// (APE-252; + = the rack's left) as the step turned the wheel
+    /// (`steer_angle` includes it). Fronts only; 0 with a rigid steering.
+    pub rack_yield: f64,
     /// Contact point on the ground under the patch centre, world frame [m]
     /// (where the tire force acts; for track limits).
     pub contact: Vec3,
@@ -216,6 +224,17 @@ pub struct CarOutput {
     /// Torque the front tires put into the steering wheel [N m], positive =
     /// turning it left. This is what force feedback renders.
     pub steering_torque: f64,
+    /// The rack's torque at the steering wheel [N m]: the virtual work of
+    /// both kingpin moments through their gears. Without power steering it
+    /// is `steering_torque`.
+    pub rack_torque: f64,
+    /// The power steering's assist at the steering wheel [N m] (APE-265):
+    /// `rack_torque - steering_torque`, the same sign as the rack's; 0
+    /// without `[steering.assist]`.
+    pub assist_torque: f64,
+    /// The outside moments' share of `rack_torque` [N m] (a contact's
+    /// kick, [`Car::set_kingpin_kick`]; APE-277), after the cap.
+    pub kick_torque: f64,
     /// Acceleration felt by the driver (specific force), body frame [m/s^2].
     pub acceleration: Vec3,
     pub drivetrain: DrivetrainOutput,
@@ -227,6 +246,9 @@ pub struct CarOutput {
     pub fuel_flow: f64,
     /// The fuel in its tank (APE-220).
     pub fuel_tank: FuelTankOutput,
+    /// The driver aids, ABS, traction control and ESC (APE-264); all 0 for
+    /// a car without them.
+    pub aids: AidsOutput,
 }
 
 /// The fuel in its tank after the step (APE-220; all 0 without a
@@ -375,6 +397,12 @@ struct Corner {
     /// inclination, relaxing towards what the tire's forces ask for
     /// ([`COMPLIANCE_LAG`]).
     yielded: (f64, f64),
+    /// How far the steering has yielded at this front wheel, along the
+    /// rack [m]: the column's twist and the rack's shift in its mounts
+    /// (shared by both wheels) and this tie rod's stretch, relaxing
+    /// towards what the kingpin moments ask for ([`COMPLIANCE_LAG`];
+    /// APE-252). 0 with a rigid steering.
+    rack_yield: f64,
 }
 
 /// Time constant [s] with which the compliance follows the tire's forces:
@@ -412,6 +440,9 @@ pub struct Car {
     /// Depth each plank skid has worn [m] (APE-236), one per skid of
     /// `[plank]` (empty without one): the skid stands that much higher.
     plank_wear: Vec<f64>,
+    /// What the driver's brake pedal measures (APE-238): `Controls::brake`
+    /// as force (the default) or as travel.
+    pedal_sensor: PedalSensor,
     /// Reference point (the `[mass]` car's CG, fixed in the chassis; the
     /// CG itself with no fuel aboard), world [m].
     pub position: Vec3,
@@ -444,6 +475,29 @@ pub struct Car {
     /// The rack the front wheels are steered through (APE-223); None:
     /// `[steering] ratio` and `ackermann` steer them.
     rack: Option<Rack>,
+    /// The steering's compliance along the rack [m/N] (APE-252): the part
+    /// both wheels share (column and rack mounts) and each tie rod's.
+    /// None: rigid (also without a rack).
+    steer_compliance: Option<(f64, f64)>,
+    /// The column's part of `steer_compliance`'s shared one [m/N]: with
+    /// power steering it twists under the driver's torque only.
+    column_compliance: f64,
+    /// The power steering's assist at the rim after the last step [N m]
+    /// (APE-265); None before the first.
+    assist: Option<f64>,
+    /// ABS, traction control and ESC (APE-264); None for a car file
+    /// without their tables.
+    aids: Option<Aids>,
+    /// Each wheel's rolling radius at its static load [m]: what the aids'
+    /// wheel-speed sensors are calibrated with.
+    sensor_radius: [f64; 4],
+    /// Outside moments about the front kingpins for the next step [N m]
+    /// and the most torque they may put on the rim [N m] (APE-277):
+    /// [`Car::set_kingpin_kick`].
+    kingpin_kick: Option<([f64; 2], f64)>,
+    /// The steering-wheel angle the last step was driven with [rad]
+    /// (APE-279).
+    steering_wheel_angle: f64,
 }
 
 /// Mechanical damage: each wheel's toe bent from where it was set [rad],
@@ -513,6 +567,7 @@ impl Car {
                 rubber: 0.0,
                 compliance: axle.compliance.filter(|c| !c.is_zero()),
                 yielded: (0.0, 0.0),
+                rack_yield: 0.0,
             }
         };
         let corners = [corner(true, true), corner(true, false), corner(false, true), corner(false, false)];
@@ -537,6 +592,7 @@ impl Car {
             brakes: p.brakes.has_hardware().then(|| Self::warm_brake_states(&def)),
             pads: Self::new_pads(&def),
             plank_wear: vec![0.0; def.params.plank.as_ref().map_or(0, |pl| pl.skids.len())],
+            pedal_sensor: PedalSensor::Force,
             position: Vec3::new(0.0, 0.0, m.cg_height),
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
@@ -550,6 +606,13 @@ impl Car {
             damage: Damage::default(),
             drag_share: 1.0,
             rack: def.rack(),
+            steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
+            column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
+            assist: None,
+            aids: Aids::new(p.brakes.abs, p.traction_control, p.stability_control),
+            sensor_radius: std::array::from_fn(|i| if i < RL { def.front_tire.effective_rolling_radius(def.static_load(true)) } else { def.rear_tire.effective_rolling_radius(def.static_load(false)) }),
+            kingpin_kick: None,
+            steering_wheel_angle: 0.0,
             def,
         }
     }
@@ -566,11 +629,13 @@ impl Car {
         self.enveloping = on;
     }
 
-    /// Air and road temperature for every tire.
+    /// Air and road temperature for every tire; the engine loses its heat
+    /// to the air.
     pub fn set_ambient(&mut self, ambient: Ambient) {
         for w in &mut self.wheels {
             w.set_ambient(ambient);
         }
+        self.drivetrain.set_ambient_temperature(ambient.air);
     }
 
     /// Every node of every tire at `temperature` [K]: a car that has stood
@@ -638,6 +703,16 @@ impl Car {
         self.plank_wear.iter().sum::<f64>() * area
     }
 
+    /// What the brake pedal measures (APE-238; `crate::brakes`, the
+    /// pedal's sensor): force by default, as the robots drive.
+    pub fn set_brake_pedal(&mut self, sensor: PedalSensor) {
+        self.pedal_sensor = sensor;
+    }
+
+    pub fn brake_pedal(&self) -> PedalSensor {
+        self.pedal_sensor
+    }
+
     /// Every disc, pad and caliper at `temperature` [K], the fluid
     /// condensed: brakes that have stood in the paddock. The pads keep
     /// their wear. No effect on a car with constant-friction brakes.
@@ -679,11 +754,11 @@ impl Car {
     /// overwhelming probability (`apex_core::digest`): what a replay checks
     /// at its end.
     pub fn state_digest(&self) -> u64 {
-        apex_core::digest::debug_digest(&(
+        let digest = apex_core::digest::debug_digest(&(
             &self.corners,
             &self.wheels,
             &self.drivetrain,
-            (self.fuel, self.mass, self.brakes, self.pads, self.tank, self.cg_rate, &self.plank_wear),
+            (self.fuel, self.mass, self.brakes, self.pads, self.pedal_sensor, self.tank, self.cg_rate, &self.plank_wear),
             self.position,
             self.orientation,
             self.velocity,
@@ -692,7 +767,26 @@ impl Car {
             self.prev_accel,
             self.enveloping,
             self.damage,
-        ))
+        ));
+        // The aids (APE-264) only where fitted: a car without them keeps
+        // the digest it had.
+        match &self.aids {
+            Some(a) => apex_core::digest::debug_digest(&(digest, a)),
+            None => digest,
+        }
+    }
+
+    /// Switch the driver aids on or off (all on as [`Self::new`] starts);
+    /// an aid the car does not have stays off.
+    pub fn set_aids(&mut self, on: DriverAids) {
+        if let Some(a) = &mut self.aids {
+            a.set_on(on);
+        }
+    }
+
+    /// The aids the car has, and which of those are on; None without any.
+    pub fn aids(&self) -> Option<(DriverAids, DriverAids)> {
+        self.aids.as_ref().map(|a| (a.fitted(), a.on()))
     }
 
     /// Put `fuel` kg in the tank (up to its capacity) and burn it from now
@@ -818,7 +912,7 @@ impl Car {
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
     /// sitting on the surface at its design ride height (the suspension
     /// settles any slope within a second). Engine back to idle in first
-    /// (auto-start setting kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
+    /// (auto-start setting, engine temperature and the air it cools in kept). The tires keep their temperatures, ambient, thermal-grip setting and force model; the brakes their temperatures; the fuel stays aboard.
     pub fn place(&mut self, x: f64, y: f64, yaw: f64) {
         let fresh = Self::new(self.def.clone());
         for (old, mut new) in self.wheels.iter_mut().zip(fresh.wheels) {
@@ -829,9 +923,11 @@ impl Car {
             *old = new;
         }
         self.corners = fresh.corners;
-        let auto_start = self.drivetrain.auto_start();
+        let (auto_start, oil, air) = (self.drivetrain.auto_start(), self.drivetrain.oil_temperature(), self.drivetrain.ambient_temperature());
         self.drivetrain = fresh.drivetrain;
         self.drivetrain.set_auto_start(auto_start);
+        self.drivetrain.set_oil_temperature(oil);
+        self.drivetrain.set_ambient_temperature(air);
         self.drivetrain.set_fuel_supply(self.fuel.is_none_or(|f| f > 0.0));
         // The fuel settles, the collector refilled.
         if let Some(t) = &mut self.tank {
@@ -840,6 +936,9 @@ impl Car {
         self.cg_rate = Vec3::ZERO;
         self.prev_steer = None;
         self.prev_accel = Vec3::ZERO;
+        if let Some(a) = &mut self.aids {
+            a.reset();
+        }
         self.velocity = Vec3::ZERO;
         self.angular_velocity = Vec3::ZERO;
         let heading = Quat::from_axis_angle(Vec3::Z, yaw);
@@ -922,6 +1021,26 @@ impl Car {
         self.drivetrain.set_starter(pressed);
     }
 
+    /// The engine's oil and coolant at `temperature` [K]: a cold start
+    /// after standing at that ambient (warm, 90 degC, by default). Kept by
+    /// [`Self::place`]. See [`Drivetrain::set_oil_temperature`].
+    pub fn set_engine_temperature(&mut self, temperature: f64) {
+        self.drivetrain.set_oil_temperature(temperature);
+    }
+
+    /// The engine's oil and coolant temperature [K].
+    pub fn engine_temperature(&self) -> f64 {
+        self.drivetrain.oil_temperature()
+    }
+
+    /// Switch the engine off (dead and still, as parked): the starter, or
+    /// auto-start once the clutch is pressed or the box is in neutral,
+    /// brings it back. A cold start: with [`Self::set_engine_temperature`]
+    /// at the air's. See [`Drivetrain::stop_engine`].
+    pub fn stop_engine(&mut self) {
+        self.drivetrain.stop_engine();
+    }
+
     /// Auto-start (default on): a stalled engine restarts on the starter by
     /// itself once the clutch is pressed or the box is in neutral. Kept by
     /// [`Self::place`]. See [`Drivetrain::set_auto_start`].
@@ -946,6 +1065,9 @@ impl Car {
             _ => axle(RL, RR),
         };
         self.drivetrain.match_speed(carrier);
+        if let Some(a) = &mut self.aids {
+            a.reset();
+        }
     }
 
     /// CG velocity in body coordinates [m/s].
@@ -981,13 +1103,15 @@ impl Car {
             return [FL, FR].map(|i| {
                 let c = &self.corners[i];
                 let pose = c.kinematics.pose_with_rack(c.travel, x);
-                (pose.steer - c.kinematics.pose(c.travel).steer, pose.steer_per_rack * rack.per_rad)
+                (pose.steer - c.kinematics.pose(c.travel).steer, pose.steer_per_rack * rack.rate(steering_wheel_angle))
             });
         }
         let p = &self.def.params;
         let s = &p.steering;
         let lock = s.max_wheel_angle_deg.to_radians();
-        let d = (steering_wheel_angle / s.ratio).clamp(-lock, lock);
+        let d = s.road_wheel(steering_wheel_angle).clamp(-lock, lock);
+        // A progressive rack's pitch (APE-274), held at the lock.
+        let pitch = s.pitch(steering_wheel_angle.clamp(-s.lock(), s.lock()));
         // Turn radius of the front-axle centre r = L / tan(d); the wheels
         // aim at a centre `half` nearer (inner, left for d > 0) or farther,
         // for the chosen fraction of ideal Ackermann:
@@ -998,7 +1122,7 @@ impl Car {
         [half, -half].map(|h| {
             let den = l - h * t;
             let u = l * t / den;
-            let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio;
+            let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio * pitch;
             (u.atan(), rate)
         })
     }
@@ -1114,8 +1238,28 @@ impl Car {
         (force, torque, work)
     }
 
+    /// Moments from outside the tires about the front kingpins [N m, FL
+    /// and FR, ISO: positive turns the wheel left] for the next step, such
+    /// as a contact's kick on a front wheel (APE-30, APE-277). They join
+    /// the tires' kingpin moments, so the rack's torque, the power
+    /// steering and the steering's compliance (`[steering.stiffness]`)
+    /// all answer them in the same step. Their torque at the rim (through
+    /// each wheel's gear) is held to `max_rim` [N m], both scaled together,
+    /// so a big hit cannot spin a direct-drive wheel hard; it is
+    /// `CarOutput::kick_torque`. The step uses them once.
+    pub fn set_kingpin_kick(&mut self, moments: [f64; 2], max_rim: f64) {
+        self.kingpin_kick = (moments != [0.0; 2]).then_some((moments, max_rim));
+    }
+
+    /// The steering-wheel angle the last step was driven with [rad]; 0
+    /// before the first.
+    pub fn steering_wheel_angle(&self) -> f64 {
+        self.steering_wheel_angle
+    }
+
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
+        self.steering_wheel_angle = controls.steering_wheel_angle;
         let p = &self.def.params;
         let mass = self.mass.mass;
         let gravity = Vec3::new(0.0, 0.0, -GRAVITY);
@@ -1125,7 +1269,7 @@ impl Car {
         let body_up = rot.column(2);
         // Through a rack the linkage gives the whole steer (the rack's and
         // the bump steer together) and its gear at each corner's travel.
-        let rack = self.rack.map(|r| (r.position(controls.steering_wheel_angle), r.per_rad));
+        let rack = self.rack.as_ref().map(|r| (r.position(controls.steering_wheel_angle), r.rate(controls.steering_wheel_angle)));
         let front_steer = if rack.is_some() { [(0.0, 0.0); 2] } else { self.front_steer(controls.steering_wheel_angle) };
         let driver_steer = [front_steer[0].0, front_steer[1].0, 0.0, 0.0];
         let pedal = controls.brake.clamp(0.0, 1.0);
@@ -1133,9 +1277,35 @@ impl Car {
         // Each axle's circuit with the vapour in its calipers (APE-222): the
         // pedal that reaches the pads, and how far the pedal travels.
         let vapour = self.brakes.map_or([0.0; 2], |b| [b[FL].vapour + b[FR].vapour, b[RL].vapour + b[RR].vapour]);
-        let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0]), p.brakes.hydraulics(false, pedal, vapour[1])];
+        let hydraulics = [p.brakes.hydraulics(true, pedal, vapour[0], self.pedal_sensor), p.brakes.hydraulics(false, pedal, vapour[1], self.pedal_sensor)];
+        // The driver aids (APE-264): each wheel's pressure through the
+        // hydraulic unit, and what traction control lets the engine give,
+        // on the sensors as the step begins.
+        let mut throttle = controls.throttle;
+        let mut wheel_pedal = [hydraulics[0].0, hydraulics[0].0, hydraulics[1].0, hydraulics[1].0];
+        let mut aids_out = AidsOutput::default();
+        if let Some(aids) = &mut self.aids {
+            let input = AidsInput {
+                wheel_speed: std::array::from_fn(|i| self.wheels[i].omega() * self.sensor_radius[i]),
+                pedal: [hydraulics[0].0, hydraulics[1].0],
+                driven: p.driven_wheels(),
+                // Through the rack's gear at this angle (a progressive
+                // rack quickens off centre, APE-274), held at the lock.
+                steer: {
+                    let lock = p.steering.max_wheel_angle_deg.to_radians();
+                    p.steering.road_wheel(controls.steering_wheel_angle).clamp(-lock, lock)
+                },
+                yaw_rate: self.angular_velocity.z,
+                accel_x: to_body.mul_vec(self.prev_accel - gravity).x,
+                engine_rpm: self.drivetrain.rpm(),
+                idle_rpm: p.engine.idle_rpm,
+                line_pressure: [p.brakes.line_pressure(true).unwrap_or(0.0), p.brakes.line_pressure(false).unwrap_or(0.0)],
+                wheelbase: p.geometry.wheelbase,
+            };
+            (wheel_pedal, throttle, aids_out) = aids.step(&input, controls.throttle, dt);
+        }
 
-        let mut out = CarOutput::default();
+        let mut out = CarOutput { aids: aids_out, ..CarOutput::default() };
         let mut force = gravity * mass;
         let mut torque = Vec3::ZERO; // about the reference point, world frame
         let mut brakes = [0.0; 4];
@@ -1153,7 +1323,13 @@ impl Car {
         for i in 0..4 {
             let c = self.corners[i];
             let front = i < 2;
-            let (rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
+            let (mut rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
+            // The steering has yielded to the kingpin moments (APE-252):
+            // the tie rod pulls its upright from a rack that has moved.
+            let rack_yield = if front && self.steer_compliance.is_some() { c.rack_yield } else { 0.0 };
+            if rack_yield != 0.0 {
+                rack_at += rack_yield;
+            }
             let mut pose = c.kinematics.pose_with_rack(c.travel, rack_at);
             pitch_rate[i] = pose.pitch_rate;
 
@@ -1291,8 +1467,8 @@ impl Car {
             // The brake's clamp at the disc's temperature and the pads' wear as
             // the step begins, at the pedal the circuit passes on.
             let disc = self.brakes.map_or(0.0, |b| b[i].disc);
-            let (pedal, travel) = hydraulics[usize::from(!front)];
-            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(pedal, disc, self.pads.map_or(f64::INFINITY, |pads| pads[i]));
+            let travel = hydraulics[usize::from(!front)].1;
+            let (brake_torque, friction) = axle_brakes[usize::from(!front)].torque(wheel_pedal[i], disc, self.pads.map_or(f64::INFINITY, |pads| pads[i]));
             let input = WheelInput {
                 fz,
                 vx: vel.dot(hx),
@@ -1328,6 +1504,7 @@ impl Car {
                 camber,
                 kingpin_moment: kingpin.map_or(0.0, |(axis, s, _)| axis.moment_of(&s, to_body.mul_vec(tire_force[i]), to_body.mul_vec(n), w.forces.mz)),
                 kingpin_gear: column_gear.get(i).copied().unwrap_or(0.0),
+                rack_yield,
                 contact: contact[i],
                 normal: to_body.mul_vec(n),
                 surface_normal: to_body.mul_vec(ground),
@@ -1346,8 +1523,13 @@ impl Car {
         let loads = std::array::from_fn(|i| {
             if driven[i] { self.wheels[i].load_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
         });
+        // The driven wheels' brake and rolling resistance, the clamp they
+        // integrate with: the driveline solves with it (APE-261).
+        self.drivetrain.set_wheel_friction(std::array::from_fn(|i| {
+            if driven[i] { brakes[i].max(0.0) + Wheel::rolling_torque(&out.corners[i].wheel, out.corners[i].fz) } else { 0.0 }
+        }));
         out.drivetrain = self.drivetrain.step(
-            controls.throttle,
+            throttle,
             controls.clutch,
             self.wheels.each_ref().map(Wheel::omega),
             loads,
@@ -1409,8 +1591,52 @@ impl Car {
                 out.fuel_tank.pickup_depth = t.pickup_depth(box_, litres);
             }
         }
+        // Outside moments on the front uprights (APE-277): they join the
+        // tires', their torque at the rim held to the cap.
+        if let Some((m, max_rim)) = self.kingpin_kick.take() {
+            let rim = m[0] * out.corners[FL].kingpin_gear + m[1] * out.corners[FR].kingpin_gear;
+            let scale = if rim.abs() > max_rim { max_rim / rim.abs() } else { 1.0 };
+            out.kick_torque = rim * scale;
+            out.corners[FL].kingpin_moment += m[0] * scale;
+            out.corners[FR].kingpin_moment += m[1] * scale;
+        }
         // Rack: each kingpin moment through its own gear (virtual work).
-        out.steering_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
+        out.rack_torque = [FL, FR].iter().map(|&i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear).sum();
+        out.steering_torque = out.rack_torque;
+        // Power steering (APE-265): the motor takes its share; the driver
+        // feels the rest.
+        if let Some(a) = &p.steering.assist {
+            let speed = self.body_velocity().x;
+            out.assist_torque = a.step(&mut self.assist, out.rack_torque, speed, dt);
+            out.steering_torque -= out.assist_torque;
+        }
+        // The steering yields to it (APE-252): each wheel's force along the
+        // rack is its kingpin moment's virtual work per metre of rack. The
+        // column and rack mounts give to both together, each tie rod to its
+        // own; the yield follows with the compliance's lag, which keeps it
+        // stable at rest against the tire's sticky bristles as it does
+        // there. Massless: the column still feels the moments' work.
+        if let (Some((mut shared, rod)), Some(r)) = (self.steer_compliance, &self.rack) {
+            // The rack's travel per radian of rim at this angle (APE-274):
+            // the column's compliance referred to the rack goes with its
+            // square.
+            let per_rad = r.rate(controls.steering_wheel_angle);
+            let mut column = self.column_compliance;
+            if r.progressive.is_some() {
+                let k = p.steering.stiffness.expect("a compliance");
+                (shared, column) = (k.compliance(per_rad).0, k.column_compliance(per_rad));
+            }
+            let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / per_rad);
+            let a = dt / (COMPLIANCE_LAG + dt);
+            // The assist pushes the rack below the column (APE-265): the
+            // column twists under the driver's share only.
+            let assisted = column * out.assist_torque / per_rad;
+            for (k, i) in [FL, FR].into_iter().enumerate() {
+                let target = shared * (force[0] + force[1]) - assisted + rod * force[k];
+                let y = &mut self.corners[i].rack_yield;
+                *y += a * (target - *y);
+            }
+        }
 
         // Suspension forces first: the anti-roll bars need both sides.
         let stops: [f64; 4] = std::array::from_fn(|i| {
@@ -1586,6 +1812,7 @@ impl Car {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::steering::SteeringStiffness;
     use std::path::Path;
 
     fn new_car() -> Car {
@@ -2241,7 +2468,7 @@ mod tests {
         ] {
             car.set_surface(ice());
             let s = &car.definition().params.steering;
-            let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+            let lock = s.lock();
             let mut out = CarOutput::default();
             for _ in 0..3000 {
                 out = car.step(&Controls::default(), 1e-3);
@@ -2294,7 +2521,7 @@ mod tests {
     /// its brake [s].
     fn lock_to_lock(car: &mut Car, brake: f64, cycles: usize) -> (Vec<f64>, Vec3, [f64; 4]) {
         let s = &car.definition().params.steering;
-        let lock = s.max_wheel_angle_deg.to_radians() * s.ratio;
+        let lock = s.lock();
         let held = Controls { brake, ..Default::default() };
         for _ in 0..2000 {
             car.step(&held, 1e-3);
@@ -2351,7 +2578,9 @@ mod tests {
     /// first cycle and 0.52 mm the tenth, the AV-21 0.12 and 0.09 mm. With a
     /// fixed ratio and Ackermann it was 0.61 / 0.36 mm and ~0.04 mm, and
     /// 0.71 / 0.53 and 0.1 mm before the rolling resistance held a tire at
-    /// rest (APE-227).
+    /// rest (APE-227). With the steering yielding (APE-252) the FF1600
+    /// moves 0.62 / 0.43 mm and the AV-21 0.04 / 0.003 (0.72 / 0.51 and
+    /// 0.07 / 0.06 just before, rigid).
     #[test]
     fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
         for (name, mut car, most) in [("FF1600", new_car(), 8e-4), ("AV-21", av21(), 1.5e-4)] {
@@ -2502,12 +2731,20 @@ mod tests {
                 let mut car = layout_car(layout);
                 car.set_lever(Some(2));
                 car.set_speed(17.0);
-                for _ in 0..steps(6.0) {
+                // The dead crank stays at rest: before APE-261 it popped off
+                // its rest angle every few seconds (shaft to -495 N m).
+                let mut worst: f64 = 0.0;
+                for i in 0..steps(6.0) {
                     out = car.step(&Controls { brake: 1.0, clutch: Some(0.0), ..Default::default() }, dt);
+                    if i >= steps(3.0) {
+                        worst = worst.max(out.drivetrain.shaft_torque.abs());
+                    }
                 }
+                println!("{layout:?} dt {dt}: stopped in gear, shaft {:.2} N m at 6 s, worst {worst:.2} N m after 3 s", out.drivetrain.shaft_torque);
                 assert!(out.drivetrain.stalled, "{layout:?} dt {dt}: {:?}", out.drivetrain);
                 assert!(car.body_velocity().x.abs() < 0.05, "{layout:?} dt {dt}: creeping at {} m/s", car.body_velocity().x);
                 assert!(out.drivetrain.shaft_torque.abs() < 50.0, "{layout:?} dt {dt}: shaft {}", out.drivetrain.shaft_torque);
+                assert!(worst < 50.0, "{layout:?} dt {dt}: shaft reached {worst} N m at rest");
             }
         }
     }
@@ -2811,6 +3048,109 @@ mod tests {
         }
     }
 
+    /// The steering yields to the kingpin moments (APE-252): in a steady
+    /// left turn both wheels' aligning moments push the rack right, it
+    /// shifts by the shared compliance times their sum plus each tie rod's
+    /// by its own, the road wheels steer less than the rim asks and the car
+    /// turns less sharply. The column still feels the moments' virtual
+    /// work (`column_torque_is_the_virtual_work_of_the_kingpin_moments`).
+    /// Without `[steering.stiffness]`, or with an empty one, nothing moves.
+    #[test]
+    fn steering_yields_to_the_kingpin_moments() {
+        let sw = 8.0 * 2.0_f64.to_radians();
+        let run = |car: &mut Car| {
+            car.set_speed(20.0);
+            drive(car, 20.0, sw, 6.0, 1e-3)
+        };
+        let mut rigid = car_with(|p| p.steering.stiffness = None);
+        let mut soft = new_car();
+        let k = soft.definition().params.steering.stiffness.expect("the FF1600 gives one");
+        let (or, os) = (run(&mut rigid), run(&mut soft));
+        let r = soft.rack().unwrap().clone();
+        let (shared, rod) = k.compliance(r.per_rad);
+        let force = [FL, FR].map(|i| os.corners[i].kingpin_moment * os.corners[i].kingpin_gear / r.per_rad);
+        for (j, i) in [FL, FR].into_iter().enumerate() {
+            let expected = shared * (force[0] + force[1]) + rod * force[j];
+            let y = os.corners[i].rack_yield;
+            println!("{i}: rack yield {:.4} mm (expected {:.4}), steer {:.4} -> {:.4} deg", y * 1e3, expected * 1e3, or.corners[i].steer_angle.to_degrees(), os.corners[i].steer_angle.to_degrees());
+            assert!(y < -5e-5 && (y / expected - 1.0).abs() < 0.01, "{y} vs {expected}");
+            assert!(os.corners[i].steer_angle < or.corners[i].steer_angle);
+            assert_eq!(or.corners[i].rack_yield, 0.0);
+        }
+        println!("yaw rate {:.4} -> {:.4} rad/s, column {:.3} -> {:.3} N m", rigid.angular_velocity.z, soft.angular_velocity.z, or.steering_torque, os.steering_torque);
+        assert!(soft.angular_velocity.z < rigid.angular_velocity.z);
+        assert!(os.steering_torque < 0.0 && os.steering_torque > or.steering_torque);
+        // An empty table is the rigid car, bit for bit.
+        let mut empty = car_with(|p| p.steering.stiffness = Some(SteeringStiffness::default()));
+        let oe = run(&mut empty);
+        assert_eq!(oe.corners[FL].steer_angle, or.corners[FL].steer_angle);
+        assert_eq!(empty.position, rigid.position);
+    }
+
+    /// Braking straight, the two kingpin moments about the scrub radius
+    /// cancel at the rack, so the column and the rack's mounts do not
+    /// give; each tie rod still stretches under its own wheel's, and both
+    /// wheels toe out (APE-252).
+    #[test]
+    fn braking_stretches_the_tie_rods_alone() {
+        let mut car = new_car();
+        car.set_speed(25.0);
+        let mut out = CarOutput::default();
+        for _ in 0..500 {
+            out = car.step(&Controls { brake: 0.6, ..Controls::default() }, 1e-3);
+        }
+        let k = car.definition().params.steering.stiffness.unwrap();
+        let r = car.rack().unwrap().clone();
+        let (shared, rod) = k.compliance(r.per_rad);
+        let [l, rr] = [FL, FR].map(|i| out.corners[i].rack_yield);
+        let force = [FL, FR].map(|i| out.corners[i].kingpin_moment * out.corners[i].kingpin_gear / r.per_rad);
+        println!("braking: rack yield {:.4} / {:.4} mm, forces {force:?} N, steer {:.4} / {:.4} deg", l * 1e3, rr * 1e3, out.corners[FL].steer_angle.to_degrees(), out.corners[FR].steer_angle.to_degrees());
+        assert!(((l + rr) * 0.5).abs() < 0.05 * l.abs(), "{l} {rr}");
+        assert!((l / (rod * force[0] + shared * (force[0] + force[1])) - 1.0).abs() < 0.05);
+        // Toe-out: the left wheel steers left (+), the right right.
+        assert!(out.corners[FL].steer_angle > 1e-4 && out.corners[FR].steer_angle < -1e-4);
+    }
+
+    /// Parked with the wheel turned and the steering three times as soft
+    /// as the FF1600's (2.4 N m/deg at the rim at 8:1, 150 N m per degree
+    /// at the road wheel: about a road car's with power steering), the
+    /// yield settles against the tires' sticky bristles at any step size:
+    /// no chatter in the column torque. The compliance's 5 ms lag is what
+    /// holds it; five times as soft chatters at 360 Hz.
+    #[test]
+    fn steering_yield_rests_quietly_at_a_standstill() {
+        let soft = SteeringStiffness { column: Some(700.0 / 3.0), rack: Some(1e7 / 3.0), tie_rod: Some(1.5e7 / 3.0) };
+        for dt in [1e-4, 1e-3, 1.0 / 360.0] {
+            let mut car = car_with(|p| p.steering.stiffness = Some(soft));
+            let c = Controls { steering_wheel_angle: 1.0, ..Controls::default() };
+            let n = (1.0 / dt) as usize;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for s in 0..2 * n {
+                let out = car.step(&c, dt);
+                if s >= 2 * n - n / 5 {
+                    (lo, hi) = (lo.min(out.steering_torque), hi.max(out.steering_torque));
+                }
+            }
+            println!("parked at {:.0} Hz, wheel at 57 deg: column {lo:.4} .. {hi:.4} N m", 1.0 / dt);
+            assert!(hi - lo < 0.02, "{lo} .. {hi}");
+            assert!(car.velocity.length() < 1e-4, "{:?}", car.velocity);
+        }
+    }
+
+    /// `[steering.stiffness]` yields along the rack, so a car without one
+    /// is refused at load; a stiffness must be positive.
+    #[test]
+    fn steering_stiffness_needs_a_rack() {
+        let def = new_car().definition().clone();
+        assert!(def.check_rack().is_ok());
+        let mut no_rack = def.clone();
+        no_rack.params.steering.rack_travel_per_rev = None;
+        assert!(no_rack.check_rack().unwrap_err().contains("needs rack_travel_per_rev"));
+        let mut negative = def.clone();
+        negative.params.steering.stiffness = Some(SteeringStiffness { rack: Some(-1.0), ..SteeringStiffness::default() });
+        assert!(negative.check_rack().is_err());
+    }
+
     #[test]
     fn steady_cornering_transfers_load_outward() {
         let mut car = new_car();
@@ -3076,30 +3416,216 @@ mod tests {
         assert_eq!(car.front_steer(lock + 0.5)[1].1, car.front_steer(lock)[1].1);
     }
 
+    /// A progressive rack (APE-274) on the FF1600, quickening from 8:1 on
+    /// centre to 6:1 at 120 deg of rim.
+    fn progressive_ff1600(p: &mut crate::CarParams) {
+        p.steering.progressive = Some(crate::steering::ProgressiveRack { steering_wheel_deg: vec![0.0, 20.0, 120.0], ratio: vec![8.0, 8.0, 6.0] });
+    }
+
+    /// A progressive rack, through the rack and by `ratio` (APE-274): the
+    /// same on centre, the loader's checks still hold (the on-centre ratio,
+    /// and the Ackermann at the same rack travel to the stops, so at the
+    /// same road-wheel lock), the lock comes sooner at the rim with the
+    /// gear quicker there by the pitch, and each wheel's gear is its
+    /// angle's derivative everywhere.
+    #[test]
+    fn progressive_rack_quickens_towards_the_lock() {
+        for through_rack in [true, false] {
+            let without = |p: &mut crate::CarParams| {
+                if !through_rack {
+                    p.steering.rack_travel_per_rev = None;
+                    p.steering.stiffness = None;
+                }
+            };
+            let plain = car_with(without);
+            let car = car_with(|p| {
+                without(p);
+                progressive_ff1600(p);
+            });
+            assert_eq!(car.rack().is_some(), through_rack);
+            let (def, s) = (car.definition(), &car.definition().params.steering);
+            def.check_rack().expect("the rack gives the file's ratio and Ackermann");
+            if through_rack {
+                let ((r, a), (r0, a0)) = (def.rack_values().unwrap(), plain.definition().rack_values().unwrap());
+                assert!((r - r0).abs() < 1e-12 && (a - a0).abs() < 1e-9, "{r} {a} vs {r0} {a0}");
+                assert_eq!(car.rack().unwrap().lock, s.lock());
+            }
+            let (lock, plain_lock) = (s.lock(), plain.definition().params.steering.lock());
+            // 20 deg at 8:1, 100 at the mean of the pitches (8/7 of the
+            // centre's), the rest at 4/3: 240 deg x 8 / 8 of travel to 25 deg.
+            let expected = 20.0 + 100.0 + (8.0 * 25.0 - 20.0 - 100.0 * 7.0 / 6.0) * 0.75;
+            assert!((lock.to_degrees() - expected).abs() < 1e-9 && plain_lock.to_degrees() == 200.0, "{} {}", lock.to_degrees(), plain_lock.to_degrees());
+            assert_eq!(car.front_steer(0.0), plain.front_steer(0.0));
+            let (at, plain_at) = (car.front_steer(lock), plain.front_steer(plain_lock));
+            for i in 0..2 {
+                assert!((at[i].0 - plain_at[i].0).abs() < 1e-9, "wheel {i}: {} vs {}", at[i].0, plain_at[i].0);
+                assert!((at[i].1 / plain_at[i].1 - 4.0 / 3.0).abs() < 1e-6, "wheel {i}: gear {} vs {}", at[i].1, plain_at[i].1);
+            }
+            for sw in [-2.8, -1.0, -0.2, 0.1, 0.34, 0.36, 0.7, 2.0, 2.5] {
+                let h = 1e-6;
+                let (lo, hi) = (car.front_steer(sw - h), car.front_steer(sw + h));
+                for (i, st) in car.front_steer(sw).iter().enumerate() {
+                    let fd = (hi[i].0 - lo[i].0) / (2.0 * h);
+                    assert!((st.1 - fd).abs() < 1e-6, "rack {through_rack}, sw {sw} wheel {i}: {} vs {fd}", st.1);
+                }
+            }
+            assert_eq!(car.front_steer(lock + 0.5)[0].0, at[0].0);
+            assert_eq!(car.front_steer(lock + 0.5)[1].1, at[1].1);
+        }
+    }
+
     /// The column torque is the virtual work of the two kingpin moments:
     /// sum of M_i d(kingpin angle_i)/d(steering-wheel angle), here with the
     /// gear found by finite differences through Ackermann and the axis tilt.
     #[test]
     fn column_torque_is_the_virtual_work_of_the_kingpin_moments() {
-        let mut car = new_car();
+        for assist in [None, Some(crate::steering::tests::test_assist())] {
+            let mut car = car_with(|p| p.steering.assist = assist.clone());
+            rack_torque_is_the_virtual_work(&mut car);
+            // Through a progressive rack (APE-274), 0.8 rad past its
+            // straight-ahead zone: the gear at the present angle.
+            let mut car = car_with(|p| {
+                p.steering.assist = assist.clone();
+                progressive_ff1600(p);
+            });
+            rack_torque_is_the_virtual_work(&mut car);
+        }
+    }
+
+    /// The rack's torque against the kingpin moments' virtual work; with
+    /// power steering the rim carries the rack's less the assist, which
+    /// settles on the boost curve's split (APE-265).
+    fn rack_torque_is_the_virtual_work(car: &mut Car) {
         let sw = 0.8;
-        let out = drive(&mut car, 15.0, sw, 3.0, 1e-3);
+        let out = drive(car, 15.0, sw, 3.0, 1e-3);
         let h = 1e-6;
         let mut expected = 0.0;
-        let rack = *car.rack().expect("steered through the rack");
+        let rack = car.rack().expect("steered through the rack").clone();
         for i in [FL, FR] {
             let k = *car.kingpin(i).expect("front kingpin");
             // The steer at the step's travel: the rack's and the bump steer,
             // and the compliance steer (APE-237), which the rack does not
-            // move.
+            // move. The steering's own yield (APE-252) shifts the rack
+            // the tie rod pulls from; the gear is taken there.
             let kin = car.corners[i].kinematics;
-            let at = |sw: f64| kin.pose_with_rack(out.corners[i].travel, rack.position(sw)).steer;
+            let at = |sw: f64| kin.pose_with_rack(out.corners[i].travel, rack.position(sw) + out.corners[i].rack_yield).steer;
             let toe = out.corners[i].steer_angle - at(sw);
             let delta = |sw: f64| k.solve(at(sw) + toe).0;
             expected += out.corners[i].kingpin_moment * (delta(sw + h) - delta(sw - h)) / (2.0 * h);
         }
-        assert!(out.steering_torque.abs() > 1.0);
-        assert!((out.steering_torque - expected).abs() < 1e-6, "{} vs {expected}", out.steering_torque);
+        assert!(out.rack_torque.abs() > 1.0 && out.corners[FL].rack_yield != 0.0);
+        assert!((out.rack_torque - expected).abs() < 1e-6, "{} vs {expected}", out.rack_torque);
+        assert_eq!(out.steering_torque, out.rack_torque - out.assist_torque);
+        match &car.definition().params.steering.assist {
+            None => assert_eq!(out.assist_torque, 0.0),
+            Some(a) => {
+                let split = a.split(out.rack_torque, car.body_velocity().x);
+                assert!(split.abs() > 1.0 && (out.assist_torque - split).abs() < 0.01 * split.abs(), "{} vs {split}", out.assist_torque);
+            }
+        }
+    }
+
+    /// Outside moments on the front uprights, a contact's kick in `drive`
+    /// (APE-275, APE-277), step in with the tires': the rack's torque
+    /// gains their torque at the rim through each wheel's gear, held to the
+    /// cap, and the steering's compliance yields to them in the same step.
+    /// Without power steering the rim gets the rack's torque. With it the
+    /// rim never carries more than the rack's (the unassisted value, kick
+    /// included) nor torque against it, at any kick, sign or rate; a held
+    /// kick settles on the boost curve's split. No kick leaves the step
+    /// bit for bit as without.
+    #[test]
+    fn an_outside_rack_torque_is_assisted_within_the_rack() {
+        // About the kingpins [N m]; through a ~1/8 gear 400 N m is ~50 N m
+        // at the rim, well past the cap.
+        let kicks = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [-60.0, 0.0], [0.0, 25.0], [-4.0, -4.0], [0.0, 0.0], [400.0, 300.0], [-400.0, 0.0], [8e-3, 0.0]];
+        const CAP: f64 = 8.0;
+        for dt in [1e-3, 1.0 / 360.0] {
+            for assist in [None, Some(crate::steering::tests::test_assist())] {
+                let mut car = car_with(|p| p.steering.assist = assist.clone());
+                assert!(car.steer_compliance.is_some());
+                drive(&mut car, 15.0, 0.8, 2.0, dt);
+                let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
+                let (mut kicked, mut capped) = (0, 0);
+                for s in 0..2000 {
+                    // Each kick held for a few steps, as a contact lasts.
+                    let m = kicks[(s / 7) % kicks.len()].map(|k| k * if s % 3 == 0 { 1.0 } else { 0.7 });
+                    let mut bare = car.clone();
+                    let tires = bare.step(&c, dt);
+                    car.set_kingpin_kick(m, CAP);
+                    let out = car.step(&c, dt);
+                    if m == [0.0; 2] {
+                        assert_eq!(out, tires);
+                        continue;
+                    }
+                    kicked += 1;
+                    let rim = m[0] * tires.corners[FL].kingpin_gear + m[1] * tires.corners[FR].kingpin_gear;
+                    let k = out.kick_torque;
+                    assert!(k.abs() <= CAP + 1e-9 && k * rim > 0.0, "kick {k} for {rim}");
+                    if rim.abs() > CAP {
+                        capped += 1;
+                        assert!((k.abs() - CAP).abs() < 1e-9);
+                    } else {
+                        assert!((k - rim).abs() < 1e-12 * rim.abs().max(1.0));
+                    }
+                    assert!((out.rack_torque - (tires.rack_torque + k)).abs() < 1e-9 * out.rack_torque.abs().max(1.0));
+                    // The steering yields to it in the same step.
+                    assert_ne!(car.corners[FL].rack_yield, bare.corners[FL].rack_yield);
+                    let (rim, rack) = (out.steering_torque, out.rack_torque);
+                    match &assist {
+                        None => assert_eq!((rim, out.assist_torque), (rack, 0.0)),
+                        Some(_) => {
+                            assert!(rim.abs() <= rack.abs() && rim * rack >= 0.0, "rim {rim} against rack {rack} (kick {k})");
+                            assert_eq!(rim, rack - out.assist_torque);
+                        }
+                    }
+                }
+                assert!(kicked > 1000 && capped > 100, "{kicked} kicked, {capped} capped");
+            }
+            // Held: the assist settles on the split of the rack's torque
+            // with the kick, as for the tires' own.
+            let mut car = car_with(|p| p.steering.assist = Some(crate::steering::tests::test_assist()));
+            drive(&mut car, 15.0, 0.8, 2.0, dt);
+            let c = Controls { steering_wheel_angle: 0.8, ..Controls::default() };
+            let mut out = CarOutput::default();
+            for _ in 0..(0.5 / dt) as usize {
+                car.set_kingpin_kick([40.0, 0.0], CAP);
+                out = car.step(&c, dt);
+            }
+            assert!(out.kick_torque > 2.0);
+            let split = car.definition().params.steering.assist.as_ref().unwrap().split(out.rack_torque, car.body_velocity().x);
+            assert!((out.assist_torque - split).abs() < 0.02 * split.abs(), "{} vs {split}", out.assist_torque);
+        }
+    }
+
+    /// Power steering at rest, the wheel wound to 57 deg and held: the
+    /// assist holds still at 1 kHz and 360 Hz (APE-265), and its column
+    /// twists less: the rack yields less than without it.
+    #[test]
+    fn power_steering_rests_quietly() {
+        for dt in [1e-3, 1.0 / 360.0] {
+            let mut car = car_with(|p| p.steering.assist = Some(crate::steering::tests::test_assist()));
+            let n = (1.0 / dt) as usize;
+            let c = |s: usize| Controls { steering_wheel_angle: (s as f64 / n as f64).min(1.0), ..Controls::default() };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut out = CarOutput::default();
+            for s in 0..2 * n {
+                out = car.step(&c(s), dt);
+                if s >= 2 * n - n / 5 {
+                    (lo, hi) = (lo.min(out.steering_torque), hi.max(out.steering_torque));
+                }
+            }
+            println!("parked at {:.0} Hz, wheel at 57 deg: rim {lo:.4} .. {hi:.4} N m, rack {:.3}", 1.0 / dt, out.rack_torque);
+            assert!(hi - lo < 0.02, "{lo} .. {hi}");
+            assert!(out.assist_torque.abs() > 0.5 * out.rack_torque.abs(), "{out:?}");
+            let mut bare = car_with(|_| {});
+            let mut plain = CarOutput::default();
+            for s in 0..2 * n {
+                plain = bare.step(&c(s), dt);
+            }
+            let y = |o: &CarOutput| o.corners[FL].rack_yield.abs() + o.corners[FR].rack_yield.abs();
+            assert!(y(&out) < y(&plain), "{} vs {}", y(&out), y(&plain));
+        }
     }
 
     #[test]
@@ -3343,7 +3869,9 @@ mod tests {
             let out = drive(car, 20.0, 8.0 * 0.75_f64.to_radians(), 8.0, 1e-3);
             (out, car.angular_velocity.z)
         };
-        let (mut lin, mut non) = (linear_car(), new_car());
+        // The linear car has no rack, so no steering stiffness (APE-252):
+        // compare it with a rigid steering.
+        let (mut lin, mut non) = (linear_car(), car_with(|p| p.steering.stiffness = None));
         assert!(non.corner_kinematics(FL).is_linkage() && !lin.corner_kinematics(FL).is_linkage());
         let ((a, ra), (b, rb)) = (gentle(&mut lin), gentle(&mut non));
         assert!(b.corners.iter().all(|c| c.stop_force == 0.0));
@@ -3989,5 +4517,38 @@ mod tests {
         assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
         car.set_pad_thickness(None);
         assert_eq!(car.pad_thickness(), Some([5e-3; 4]));
+    }
+
+    /// The pedal's sensor (APE-238) is a setting in the digest; with vapour
+    /// in the calipers a travel pedal bites less than a force pedal at the
+    /// same reading, and without vapour they agree but for the reserve.
+    #[test]
+    fn a_travel_pedal_loses_the_vapour_a_force_pedal_pushes_through() {
+        use crate::PedalSensor;
+        let mut car = new_car();
+        let d0 = car.state_digest();
+        car.set_brake_pedal(PedalSensor::Travel { reserve: 0.25 });
+        assert_ne!(car.state_digest(), d0);
+        assert_eq!(car.brake_pedal(), PedalSensor::Travel { reserve: 0.25 });
+        let capacity = |sensor: PedalSensor, vapour: f64| {
+            let mut c = new_car();
+            c.set_brake_pedal(sensor);
+            let mut s = c.brake_temperatures().unwrap();
+            for t in &mut s {
+                t.vapour = vapour;
+            }
+            c.set_brake_states(Some(s));
+            let out = c.step(&Controls { brake: 0.6, clutch: Some(1.0), ..Default::default() }, 1e-3);
+            (out.corners[FL].brake.capacity, out.corners[FL].brake.pedal_travel)
+        };
+        let travel = PedalSensor::Travel { reserve: 0.25 };
+        let (force, _) = capacity(PedalSensor::Force, 0.0);
+        let (sound, _) = capacity(travel, 0.0);
+        assert!((sound / force - 1.25).abs() < 1e-3, "{sound} vs {force}");
+        // 0.5 cm^3 in each front caliper: the force pedal pushes through.
+        let (force_v, long) = capacity(PedalSensor::Force, 0.5e-6);
+        let (travel_v, short) = capacity(travel, 0.5e-6);
+        assert!((force_v - force).abs() < 1e-9 && long > short, "{force_v} {long} {short}");
+        assert!(travel_v < 0.8 * sound, "{travel_v} vs {sound}");
     }
 }

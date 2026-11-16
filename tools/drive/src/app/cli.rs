@@ -7,7 +7,7 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
 
   (no command)               drive: wheel, pedals and force feedback
   calibrate [DEVICE]         detect pedal axes (DEVICE: part of its name)
-  calibrate-buttons          detect shift paddles, reset and starter buttons
+  calibrate-buttons          detect shift paddles, reset, starter and pause buttons
   calibrate-shifter          detect an H-pattern shifter's gear slots
   calibrate-menu             detect wheel buttons for the menus
   menu                       the front end; Drive starts driving

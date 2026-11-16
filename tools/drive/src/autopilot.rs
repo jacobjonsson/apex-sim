@@ -243,7 +243,7 @@ fn understeer_gradient(def: &CarDefinition) -> f64 {
             break;
         }
         if ay >= 0.1 * GRAVITY {
-            let excess = sw / p.steering.ratio - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
+            let excess = p.steering.road_wheel(sw) - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
             first.get_or_insert((ay, excess));
             last = Some((ay, excess));
         }
@@ -901,7 +901,7 @@ impl Autopilot {
         let alpha = to.y.atan2(to.x);
         let p = &car.definition().params;
         let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / lookahead).atan();
-        self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / 0.06).exp());
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / 0.06).exp());
         let steering_wheel_angle = self.steer;
 
         // Speed: the slowest corner within braking distance sets the target.
@@ -986,7 +986,7 @@ impl Autopilot {
         // The car's own understeer gradient at the road wheels (APE-215:
         // measured, 0.36 deg/g in the FF1600, 0.34 in the AV-21).
         let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + plan.feel.understeer * speed * speed * k_cmd;
-        self.steer += (road_wheel * p.steering.ratio - self.steer) * (1.0 - (-dt / HAND).exp());
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / HAND).exp());
         let steering_wheel_angle = self.steer;
 
         // Pedals: the profile, under the speed the car ahead allows.
@@ -1158,7 +1158,7 @@ impl Autopilot {
         }
         let mut r = self.recovery.expect("recovering");
         let p = &car.definition().params;
-        let lock = RECOVER_LOCK * p.steering.max_wheel_angle_deg.to_radians() * p.steering.ratio;
+        let lock = RECOVER_LOCK * p.steering.lock();
         let gear = car.drivetrain().gear();
         let mut steer = 0.0;
         let (mut throttle, mut brake) = (0.0, 1.0);
@@ -1670,8 +1670,8 @@ mod traction_tests {
     use std::path::Path;
 
     /// What the robot measures of its car (APE-215): the FF1600's
-    /// understeer gradient is the chassis rig's 0.36 deg/g, the AV-21's
-    /// 0.34; the AV-21's downforce grows with speed (front less than
+    /// understeer gradient is the chassis rig's 0.53 deg/g, the AV-21's
+    /// 0.45 (with the steering's yield, APE-252: 0.36 and 0.34 rigid); the AV-21's downforce grows with speed (front less than
     /// rear, as the rig's running car shows: +5 % / +14 % at 75 m/s) and
     /// the FF1600 has none; both cars' fronts peak at a few degrees.
     #[test]
@@ -1682,8 +1682,8 @@ mod traction_tests {
         let av = CarFeel::of(&CarDefinition::load(&data, "cars/av21.toml").unwrap());
         let (ff, av) = (CarFeel { drive: Arc::from([]), ..ff }, CarFeel { drive: Arc::from([]), ..av });
         println!("FF1600 {ff:?}, {:.3} deg/g; AV-21 {av:?}, {:.3} deg/g", deg_per_g(ff.understeer), deg_per_g(av.understeer));
-        assert!((deg_per_g(ff.understeer) - 0.36).abs() < 0.03, "{ff:?}");
-        assert!((deg_per_g(av.understeer) - 0.34).abs() < 0.03, "{av:?}");
+        assert!((deg_per_g(ff.understeer) - 0.53).abs() < 0.03, "{ff:?}");
+        assert!((deg_per_g(av.understeer) - 0.45).abs() < 0.03, "{av:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         let at75 = av.growth.map(|g| g * 75.0 * 75.0);
         assert!((0.02..0.08).contains(&at75[0]) && (0.08..0.2).contains(&at75[1]), "{at75:?}");

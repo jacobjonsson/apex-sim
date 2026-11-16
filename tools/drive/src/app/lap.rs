@@ -158,6 +158,12 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         None => println!("  centreline robot (pure pursuit, top speed {:.0} km/h)", pilot.max_speed * 3.6),
     }
     println!("  fuel: {}", venue.fuel_text());
+    println!("  brakes: {}", venue.brakes_text());
+    if venue.tires.cold_engine {
+        println!("  engine: cold, off, at {:.0} degC; per lap the oil and coolant temperature as it ends", a.air - ZERO_CELSIUS);
+    }
+    // When the engine first ran, and its oil reached the thermostat [s].
+    let (mut engine_ran, mut engine_warm) = (None, None);
     println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
     if car.brake_temperatures().is_some() {
         println!(
@@ -187,8 +193,16 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
         tape.step(&controls);
         out = car.step(&controls, dt);
-        touch_after(&mut contact, &car, &mut out, dt);
+        touch_after(&mut contact, &car, dt);
         t += dt;
+        if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
+            engine_ran = Some(t);
+            println!("  engine running after {t:.2} s, {:.0} degC", car.engine_temperature() - ZERO_CELSIUS);
+        }
+        if engine_warm.is_none() && venue.tires.cold_engine && car.engine_temperature() >= venue.def.params.engine.oil.warm {
+            engine_warm = Some(t);
+            println!("  engine warm (thermostat) after {t:.0} s, lap {}", timer.laps.len() + 1);
+        }
         let loc = track.locate(car.position, hint);
         hint = Some(loc.index);
         worst_offset = worst_offset.max(loc.offset.abs());
@@ -227,6 +241,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
                     now / tank.density_kg_per_l
                 );
                 lap_fuel = Some(now);
+            }
+            if venue.tires.cold_engine {
+                println!("         engine {:.1} degC", car.engine_temperature() - ZERO_CELSIUS);
             }
             margin = margin.max(lap_margin);
             lap_margin = f64::NEG_INFINITY;
