@@ -42,8 +42,9 @@ Issue: `$ARGUMENTS`. If it is empty, pick one (step 0).
      task (for example a T3 thread), with a clean `git status --short`
      and no commits of its own, run `git switch -c claude/ape-N-<slug> main`
      in it.
-   - Otherwise run `git worktree add <main repo>/../apex-sim-worktrees/ape-N-<slug> -b claude/ape-N-<slug> main`
-     and work there. The main repo is the parent of
+   - Otherwise run `git worktree add <main repo>/.claude/worktrees/ape-N-<slug> -b claude/ape-N-<slug> main`
+     and work there (the repo's usual place for worktrees; gitignored).
+     The main repo is the parent of
      `git rev-parse --path-format=absolute --git-common-dir`.
    - Check the base: `git log -1 --oneline` must show the same commit as
      `git log -1 --oneline main`.
