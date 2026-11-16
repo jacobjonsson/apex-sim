@@ -31,6 +31,18 @@
 //! above the optimum, never more than `max_grip_loss`), times a small loss
 //! for running off the optimum hot pressure.
 //!
+//! A brush tire with a rubber friction law (`crate::friction`, APE-168)
+//! gets its temperature dependence from the law instead: it uses only the
+//! pressure factor ([`Thermal::pressure_grip_of`]), and the window stays as
+//! the regression target the law is compared with. Its slip heat is the
+//! slip power, as the MF's (APE-208): the brush's bristles are elastic, so
+//! all the work the slip does on them that they don't store is friction at
+//! the road; West & Limebeer (2022) put 0.49 - 0.68 of the slip power into
+//! a 0.5 mm surface skin (here `slip_heat_share` x (1 -
+//! `slip_heat_to_carcass`) = 0.56). Its road conduction acts on the share of
+//! the patch that adheres ([`HeatInput::road_contact`]), their h_tt on the
+//! adhering patch.
+//!
 //! **Every number is an estimate** ([est]): rubber heat capacity and
 //! conductivity from handbook values, convection from flat-plate
 //! correlations, the window and its losses chosen to be conservative. No
@@ -162,6 +174,11 @@ pub struct HeatInput {
     pub fz: f64,
     /// Load at which `road_conductance` applies [N].
     pub nominal_load: f64,
+    /// Road contact relative to the nominal patch [-], when the force model
+    /// knows it (the brush: adhering share of the patch times its length
+    /// over the nominal length). `None`: sqrt(fz / nominal_load), the patch
+    /// length of a fully adhering patch.
+    pub road_contact: Option<f64>,
 }
 
 /// Node temperatures [K].
@@ -264,6 +281,12 @@ impl Thermal {
         self.temperature_grip(state.surface) * self.pressure_grip(self.pressure(state.gas))
     }
 
+    /// The pressure part of [`Self::grip`] alone [-]: the grip factor of a
+    /// tire whose friction law handles temperature itself.
+    pub fn pressure_grip_of(&self, state: &ThermalState) -> f64 {
+        self.pressure_grip(self.pressure(state.gas))
+    }
+
     /// Surface and carcass conductances to the air [W/K] at `speed` [m/s].
     fn convection(&self, speed: f64) -> (f64, f64) {
         let v = speed.abs().powf(0.8);
@@ -272,12 +295,12 @@ impl Thermal {
         (sa + sb * v, ca + cb * v)
     }
 
-    /// Surface-to-road conductance [W/K] at `fz`.
-    fn road(&self, fz: f64, nominal_load: f64) -> f64 {
-        if fz <= 0.0 || nominal_load <= 0.0 {
+    /// Surface-to-road conductance [W/K] for `heat`.
+    fn road(&self, heat: &HeatInput) -> f64 {
+        if heat.fz <= 0.0 || heat.nominal_load <= 0.0 {
             0.0
         } else {
-            self.road_conductance * (fz / nominal_load).sqrt()
+            self.road_conductance * heat.road_contact.unwrap_or_else(|| (heat.fz / heat.nominal_load).sqrt()).max(0.0)
         }
     }
 
@@ -291,7 +314,7 @@ impl Thermal {
     pub fn step(&self, state: &mut ThermalState, heat: &HeatInput, ambient: &Ambient, dt: f64) {
         apex_core::profile_scope!("tire thermal");
         let (h_surface, h_carcass) = self.convection(heat.speed);
-        let road = self.road(heat.fz, heat.nominal_load);
+        let road = self.road(heat);
         let (to_surface, to_carcass) = self.slip_heat(heat.slip_power);
         let s = state;
         s.surface = relax(
@@ -315,7 +338,7 @@ impl Thermal {
     /// exactly): what [`Self::step`] converges to.
     pub fn steady_state(&self, heat: &HeatInput, ambient: &Ambient) -> ThermalState {
         let (h_surface, h_carcass) = self.convection(heat.speed);
-        let road = self.road(heat.fz, heat.nominal_load);
+        let road = self.road(heat);
         let (gsc, gcg, ggr) = (self.surface_to_carcass, self.carcass_to_gas, self.gas_to_rim);
         // Gas: T_g = (gcg T_c + ggr T_a) / (gcg + ggr) = a_g T_c + b_g.
         let (a_g, b_g) = if gcg + ggr > 0.0 { (gcg / (gcg + ggr), ggr * ambient.air / (gcg + ggr)) } else { (0.0, ambient.air) };
@@ -335,7 +358,7 @@ mod tests {
     use super::*;
 
     fn cornering() -> HeatInput {
-        HeatInput { slip_power: 3000.0, rolling_power: 400.0, speed: 25.0, fz: 1500.0, nominal_load: 1500.0 }
+        HeatInput { slip_power: 3000.0, rolling_power: 400.0, speed: 25.0, fz: 1500.0, nominal_load: 1500.0, road_contact: None }
     }
 
     fn run(t: &Thermal, mut s: ThermalState, heat: &HeatInput, seconds: f64, dt: f64) -> ThermalState {
@@ -368,11 +391,19 @@ mod tests {
         let s = t.steady_state(&heat, &amb);
         let (hs, hc) = t.convection(heat.speed);
         let out = hs * (s.surface - amb.air)
-            + t.road(heat.fz, heat.nominal_load) * (s.surface - amb.road)
+            + t.road(&heat) * (s.surface - amb.road)
             + hc * (s.carcass - amb.air)
             + t.gas_to_rim * (s.gas - amb.air);
         let inp = t.slip_heat_share * heat.slip_power + heat.rolling_power;
         assert!((out - inp).abs() < 1e-6 * inp, "{out} vs {inp}");
+        // The brush's road contact replaces the sqrt(load) patch.
+        let brush = HeatInput { road_contact: Some(0.4), ..heat };
+        let s = t.steady_state(&brush, &amb);
+        assert_eq!(t.road(&brush), 0.4 * t.road_conductance);
+        let out = hs * (s.surface - amb.air) + t.road(&brush) * (s.surface - amb.road) + hc * (s.carcass - amb.air) + t.gas_to_rim * (s.gas - amb.air);
+        assert!((out - inp).abs() < 1e-6 * inp, "{out} vs {inp}");
+        // Less road contact: a hotter surface.
+        assert!(s.surface > t.steady_state(&HeatInput { road_contact: Some(1.0), ..brush }, &amb).surface);
     }
 
     #[test]

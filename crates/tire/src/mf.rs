@@ -415,6 +415,115 @@ impl MagicFormula {
 
         TireForces { fx, fy, mz }
     }
+
+    /// The combined-slip force envelope at load `fz` (no camber, reference
+    /// grip), measured against the friction ellipse whose semi-axes are the
+    /// pure-slip peaks Dx(Fz) and Dy(Fz) at the same load.
+    ///
+    /// Each force on a grid of slip angle (0 to 30 deg) and slip ratio
+    /// (-1 to 1) is normalised to n = (Fx / Dx, Fy / Dy), so the ellipse is
+    /// the unit circle. Its direction phi = atan2(ny, nx) runs from 0 (pure
+    /// drive) through pi/2 (pure cornering) to pi (pure braking); the grid
+    /// is binned into `rays` equal sectors of phi, and each ray's ratio is
+    /// the largest |n| in its sector: the outer edge of every force the tire
+    /// can make in that direction, over the ellipse. 1 is on the ellipse.
+    /// Slip angles are taken positive only: with no shifts the model is
+    /// mirror-symmetric in alpha. Grid spacing is quadratic (finest at zero
+    /// slip, where the force direction turns fastest).
+    pub fn combined_envelope(&self, fz: f64, rays: usize) -> CombinedEnvelope {
+        const ALPHA_STEPS: usize = 300;
+        const KAPPA_STEPS: usize = 400;
+        let alpha_max = 30f64.to_radians();
+        let rays = rays.max(1);
+        let (dx, dy) = (self.peak_longitudinal(fz, 0.0), self.peak_lateral(fz, 0.0));
+        let mut out = CombinedEnvelope {
+            fz,
+            dx,
+            dy,
+            rays: (0..rays)
+                .map(|i| EnvelopeRay {
+                    direction: (i as f64 + 0.5) / rays as f64 * std::f64::consts::PI,
+                    ratio: 0.0,
+                    force: (0.0, 0.0),
+                    slip_angle: 0.0,
+                    slip_ratio: 0.0,
+                })
+                .collect(),
+            max_ratio: 0.0,
+        };
+        if dx <= 0.0 || dy <= 0.0 {
+            return out;
+        }
+        for i in 0..=ALPHA_STEPS {
+            let alpha = alpha_max * (i as f64 / ALPHA_STEPS as f64).powi(2);
+            for j in 0..=2 * KAPPA_STEPS {
+                let u = (j as f64 - KAPPA_STEPS as f64) / KAPPA_STEPS as f64;
+                let kappa = u * u.abs();
+                let f = self.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: kappa, ..Default::default() });
+                let (nx, ny) = (f.fx / dx, f.fy / dy);
+                let r = nx.hypot(ny);
+                let phi = ny.max(0.0).atan2(nx);
+                let k = ((phi / std::f64::consts::PI * rays as f64) as usize).min(rays - 1);
+                let ray = &mut out.rays[k];
+                if r > ray.ratio {
+                    *ray = EnvelopeRay { ratio: r, force: (nx, ny), slip_angle: alpha, slip_ratio: kappa, ..*ray };
+                }
+                out.max_ratio = out.max_ratio.max(r);
+            }
+        }
+        out
+    }
+}
+
+/// The outer edge of the combined-slip forces, over the friction ellipse
+/// (see [`MagicFormula::combined_envelope`]).
+#[derive(Debug, Clone)]
+pub struct CombinedEnvelope {
+    /// Load [N].
+    pub fz: f64,
+    /// The ellipse's semi-axes: pure-slip peak Fx and Fy at this load [N].
+    pub dx: f64,
+    pub dy: f64,
+    /// From pure drive (direction 0) through pure cornering to pure braking.
+    pub rays: Vec<EnvelopeRay>,
+    /// Largest |(Fx / Dx, Fy / Dy)| anywhere on the grid.
+    pub max_ratio: f64,
+}
+
+/// The outermost force in one sector of directions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnvelopeRay {
+    /// Centre of the sector, atan2(Fy / Dy, Fx / Dx) [rad].
+    pub direction: f64,
+    /// Largest |(Fx / Dx, Fy / Dy)| in the sector; 1 is on the ellipse.
+    pub ratio: f64,
+    /// That force, (Fx / Dx, Fy / Dy).
+    pub force: (f64, f64),
+    /// Where it is reached: slip angle [rad] and slip ratio [-].
+    pub slip_angle: f64,
+    pub slip_ratio: f64,
+}
+
+impl CombinedEnvelope {
+    /// Smallest ray ratio: how far inside the ellipse the envelope dips.
+    pub fn min_ratio(&self) -> f64 {
+        self.rays.iter().map(|r| r.ratio).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Fy / Dy on the envelope where Fx / Dx is `fx_share` (negative:
+    /// braking), e.g. -0.7 for "braking at 0.7 Dx": the most side force
+    /// the tire gives while it brakes that hard. The ellipse allows
+    /// sqrt(1 - fx_share^2). Interpolated between neighbouring rays.
+    pub fn lateral_share_at(&self, fx_share: f64) -> f64 {
+        self.rays
+            .windows(2)
+            .filter_map(|w| {
+                let ((x0, y0), (x1, y1)) = (w[0].force, w[1].force);
+                let (lo, hi) = (x0.min(x1), x0.max(x1));
+                (lo <= fx_share && fx_share <= hi && hi > lo).then(|| y0 + (y1 - y0) * (fx_share - x0) / (x1 - x0))
+            })
+            .fold(0.0, f64::max)
+    }
 }
 
 #[cfg(test)]
@@ -561,6 +670,77 @@ mod tests {
         let mz_peak = argmax_deg(|a| t.pure_aligning(fz, a, 0.0));
         let fy_peak = argmax_deg(|a| t.pure_lateral(fz, a, 0.0));
         assert!(mz_peak < 0.75 * fy_peak, "Mz peak {mz_peak} deg vs Fy peak {fy_peak} deg");
+    }
+
+    #[test]
+    fn envelope_measures_against_the_pure_slip_peaks() {
+        // With the weighting switched off (B = 0, so G = 1) each force keeps
+        // its pure value: both peaks at once reach sqrt(2) x the ellipse,
+        // halfway round, and the pure-slip ends sit on it.
+        let mut t = tire();
+        (t.combined.rbx1, t.combined.rby1) = (0.0, 0.0);
+        let e = t.combined_envelope(t.nominal_load, 90);
+        assert!((e.max_ratio - 2f64.sqrt()).abs() < 2e-3, "{}", e.max_ratio);
+        let (first, last) = (e.rays[0].ratio, e.rays[89].ratio);
+        assert!((first - 1.0).abs() < 5e-3 && (last - 1.0).abs() < 5e-3, "{first} {last}");
+        assert!((e.lateral_share_at(-0.7) - 1.0).abs() < 5e-3, "{}", e.lateral_share_at(-0.7));
+        // Pure cornering: the ray straight across is the lateral peak.
+        let across = e.rays.iter().find(|r| (r.direction - std::f64::consts::FRAC_PI_2).abs() < 0.02).unwrap();
+        assert!(across.ratio > 1.0, "{across:?}");
+    }
+
+    /// The bundled tires' combined slip stays on the friction ellipse set by
+    /// their own pure-slip peaks (APE-204): within 3 % on every ray from
+    /// half to twice the nominal load. Before the refit the FF1600 front
+    /// reached 1.11x at the nominal load, the AV-21 1.20x.
+    #[test]
+    fn bundled_tires_combine_within_the_friction_ellipse() {
+        for (name, data) in [
+            ("ff1600 front", DATA),
+            ("ff1600 rear", include_str!("../../../data/tires/ff1600_rear_placeholder.toml")),
+            ("av21 front", include_str!("../../../data/tires/av21_front.toml")),
+            ("av21 rear", include_str!("../../../data/tires/av21_rear.toml")),
+        ] {
+            let t = crate::Tire::from_toml_str(data).unwrap().mf;
+            for load in [0.5, 1.0, 2.0] {
+                let e = t.combined_envelope(load * t.nominal_load, 90);
+                assert!(
+                    e.max_ratio <= 1.03 && e.min_ratio() >= 0.97,
+                    "{name} at {load} Fz0: envelope {:.3}..{:.3} x the ellipse",
+                    e.min_ratio(),
+                    e.max_ratio
+                );
+                // Braking at 0.7 Dx leaves about sqrt(1 - 0.7^2) = 0.71 Dy
+                // (0.86-0.95 before the refit).
+                let side = e.lateral_share_at(-0.7);
+                assert!((side - 0.714).abs() < 0.04, "{name} at {load} Fz0: {side:.3} Dy braking at 0.7 Dx");
+            }
+        }
+    }
+
+    #[test]
+    fn combined_weights_stay_in_range_and_forces_fall_smoothly() {
+        // G in (0, 1], and Fy falls monotonically as braking slip grows.
+        let t = tire();
+        let fz = t.nominal_load;
+        for a in [1.0, 3.0, 6.0, 10.0, 20.0] {
+            let (alpha, fy0) = (deg(a), t.pure_lateral(fz, deg(a), 0.0));
+            let mut prev = fy0;
+            for i in 1..=100 {
+                let fy = t.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: -0.01 * i as f64, ..Default::default() }).fy;
+                assert!(fy > 0.0 && fy <= prev + 1e-9, "Fy {fy} after {prev} at {a} deg, kappa {}", -0.01 * i as f64);
+                prev = fy;
+            }
+        }
+        for k in [0.02, 0.05, 0.1, 0.3] {
+            let fx0 = t.pure_longitudinal(fz, -k, 0.0);
+            let mut prev = fx0;
+            for i in 1..=60 {
+                let fx = t.forces(&TireInput { fz, slip_angle: deg(0.5 * i as f64), slip_ratio: -k, ..Default::default() }).fx;
+                assert!(fx < 0.0 && fx >= prev - 1e-9, "Fx {fx} after {prev} at kappa {k}");
+                prev = fx;
+            }
+        }
     }
 
     #[test]
