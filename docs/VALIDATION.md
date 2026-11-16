@@ -90,6 +90,24 @@ curves `chassis-rig` prints. The bump rubbers' hysteresis (0.15: a squash
 loses ~24 % of its energy) is also **[est]**; a rubber's loading and
 unloading curve from its maker would set it.
 
+## Driveline: cranking, dogs, half-shafts (APE-75)
+
+The Kent's cylinders now resist the starter (`[engine.compression]`):
+1599 cc and four cylinders are **[pub]**; 9.0:1 (the road crossflows ran
+9.0-9.2:1) and the 30 % of each compression lost by the expansion at
+cranking speed are **[est]**. Against that the old 60 N m starter could
+not crank the engine fast enough to catch, so the starter is now 120 N m
+stalled and 0 at 350 rpm **[est]**, a ~1 kW pre-engaged motor through an
+~11:1 ring gear: it cranks at 190-370 rpm and the engine fires ~0.14 s
+after the button, idling after ~0.4 s (was 42 ms and 0.31 s on a flat
+cranking speed). The dog faces' limit (80 J, H-pattern only), the side and
+spider gears' inertia (0.002 kg m^2) and equal half-shafts are **[est]**.
+The validation table above is unchanged.
+
+What would replace them: a compression test and a starter current trace
+(cranking speed against time) from a real Kent, a Hewland's dog and
+differential drawings, and a logged clutchless shift.
+
 ## Tire data: what was searched, and why the MF coefficients are still estimates
 
 The ticket asks for real Magic Formula coefficients. None could be found:

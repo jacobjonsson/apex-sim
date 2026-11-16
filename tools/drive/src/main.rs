@@ -5,7 +5,7 @@
 //!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
 //!                              (DEVICE: part of the pedals' name, default
 //!                              "pedal")
-//!   drive calibrate-buttons    detect shift paddles and reset button
+//!   drive calibrate-buttons    detect shift paddles, reset and starter buttons
 //!   drive calibrate-shifter    detect an H-pattern shifter's gear slots
 //!   drive [options]            drive
 //!   drive preview [SECONDS]    renderer check: no devices, a robot drives;
@@ -308,8 +308,9 @@
 //! at zero, the field held; `pause = N` under `[buttons]` for a wheel
 //! button), F5 restarts the session (in a replay: plays it from the
 //! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
-//! calibrate-buttons; a starter button is optional (`starter = N` under
-//! `[buttons]` in config/controls.toml, added by hand).
+//! calibrate-buttons, which also asks for an optional starter button
+//! (`starter = N` under `[buttons]` in config/controls.toml; skipped, it
+//! keeps the one set now).
 //! Starter: a press (S or the button) cranks until the engine runs (past
 //! half idle) or for at most 3 s; holding the button keeps it cranking. In
 //! gear with the clutch engaged it turns the car on the starter. With
@@ -1295,7 +1296,7 @@ mod app {
 
   (no command)               drive: wheel, pedals and force feedback
   calibrate [DEVICE]         detect pedal axes (DEVICE: part of its name)
-  calibrate-buttons          detect shift paddles and reset button
+  calibrate-buttons          detect shift paddles, reset and starter buttons
   calibrate-shifter          detect an H-pattern shifter's gear slots
   calibrate-menu             detect wheel buttons for the menus
   menu                       the front end; Drive starts driving
@@ -2459,8 +2460,9 @@ tools/drive/src/main.rs for all of them.";
         Ok(())
     }
 
-    /// Detect shift paddles and a reset button on the wheel: press each when
-    /// asked (15 s each, or wait it out to skip).
+    /// Detect shift paddles, a reset button and (optional) a starter button
+    /// on the wheel: press each when asked (15 s each, or wait it out to
+    /// skip), [`BUTTON_PROMPTS`].
     fn calibrate_buttons() -> AnyResult<()> {
         let text = fs::read_to_string(CONFIG_PATH)
             .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
@@ -2495,13 +2497,47 @@ tools/drive/src/main.rs for all of them.";
             println!("  -> {what}: skipped");
             Ok(None)
         };
-        cfg.buttons.upshift = detect("UPSHIFT paddle")?;
-        cfg.buttons.downshift = detect("DOWNSHIFT paddle")?;
-        cfg.buttons.reset = detect("button you want for RESET")?;
+        for prompt in BUTTON_PROMPTS {
+            let found = detect(prompt.what)?;
+            prompt.take(&mut cfg.buttons, found);
+        }
         save_config(&cfg)?;
         println!("\nSaved {CONFIG_PATH}.");
         Ok(())
     }
+
+    /// One `calibrate-buttons` prompt: what to press, and where the button
+    /// goes under `[buttons]`.
+    #[derive(Clone, Copy)]
+    struct ButtonPrompt {
+        what: &'static str,
+        slot: fn(&mut ButtonMap) -> &mut Option<u32>,
+        /// Optional: skipping keeps the button set now (a required one is
+        /// cleared, as the paddles and reset always were).
+        optional: bool,
+    }
+
+    impl ButtonPrompt {
+        /// Store the button found for this prompt (None: skipped).
+        fn take(&self, buttons: &mut ButtonMap, found: Option<u32>) {
+            if found.is_some() || !self.optional {
+                *(self.slot)(buttons) = found;
+            }
+        }
+    }
+
+    /// `calibrate-buttons` asks for these, in order. The starter (APE-75)
+    /// is optional: S on the keyboard always works.
+    const BUTTON_PROMPTS: [ButtonPrompt; 4] = [
+        ButtonPrompt { what: "UPSHIFT paddle", slot: |b| &mut b.upshift, optional: false },
+        ButtonPrompt { what: "DOWNSHIFT paddle", slot: |b| &mut b.downshift, optional: false },
+        ButtonPrompt { what: "button you want for RESET", slot: |b| &mut b.reset, optional: false },
+        ButtonPrompt {
+            what: "button you want as the STARTER (optional: S on the keyboard always works; skipping keeps the one set now)",
+            slot: |b| &mut b.starter,
+            optional: true,
+        },
+    ];
 
     /// Detect an H-pattern shifter: put the lever in each slot when asked.
     /// Any connected device may be the shifter (a standalone one, or slots
@@ -2621,6 +2657,15 @@ tools/drive/src/main.rs for all of them.";
         for c in ["fl", "fr", "rl", "rr"] {
             ch.push(Channel::new(format!("brake_friction_{c}"), "-"));
         }
+        // Driveline (APE-75): gearbox input shaft; the last dog engagement's
+        // impulse and impact energy, held until the next (an engagement is
+        // one step, the log takes every tenth), and how many have bounced
+        // out; the crank angle over the four-stroke cycle.
+        ch.push(Channel::new("input_rpm", "rpm"));
+        ch.push(Channel::new("dog_impulse", "N m s"));
+        ch.push(Channel::new("dog_energy", "J"));
+        ch.push(Channel::new("dog_bounces", "-"));
+        ch.push(Channel::new("crank_angle", "deg"));
         ch
     }
 
@@ -2671,6 +2716,9 @@ tools/drive/src/main.rs for all of them.";
         let brakes = car.brake_temperatures();
         row.extend([FL, FR, RL, RR].map(|i| brakes.map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)));
         row.extend([FL, FR, RL, RR].map(|i| out.corners[i].brake.friction));
+        let d = car.drivetrain();
+        let (impulse, energy) = d.last_dog();
+        row.extend([out.drivetrain.input_rpm, impulse, energy, f64::from(d.dog_bounces()), d.crank_angle().to_degrees()]);
     }
 
     /// The live telemetry stream, if wanted. Failing to start it is not
@@ -5893,6 +5941,27 @@ tools/drive/src/main.rs for all of them.";
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
+        /// `calibrate-buttons` asks for the starter last and writes it under
+        /// `[buttons]`; skipping it keeps the one set now, while a skipped
+        /// paddle or reset is cleared as before (APE-75).
+        #[test]
+        fn calibrate_buttons_asks_for_the_starter() {
+            let found = [Some(12), Some(13), Some(19), Some(7)];
+            let mut buttons = ButtonMap { reset: Some(2), ..ButtonMap::default() };
+            for (prompt, b) in BUTTON_PROMPTS.iter().zip(found) {
+                prompt.take(&mut buttons, b);
+            }
+            assert!(BUTTON_PROMPTS[3].what.contains("STARTER") && BUTTON_PROMPTS[3].optional);
+            assert_eq!((buttons.upshift, buttons.downshift, buttons.reset, buttons.starter), (Some(12), Some(13), Some(19), Some(7)));
+            let text = toml::to_string(&buttons).unwrap();
+            assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\n");
+            // Run again, the starter and reset skipped.
+            for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None]) {
+                prompt.take(&mut buttons, b);
+            }
+            assert_eq!((buttons.reset, buttons.starter), (None, Some(7)));
+        }
+
         /// One press of the starter (no auto-start) cranks a stalled engine
         /// until it runs, then lets go; the setting survives a reset.
         #[test]
@@ -5973,13 +6042,16 @@ tools/drive/src/main.rs for all of them.";
             let channels = telemetry_channels();
             // The channel count of the log and stream (26 before tire
             // temperatures, 34 before every wheel's slip ratio, APE-209, 36
-            // before the fuel, APE-189, 38 before the brakes, APE-188).
-            assert_eq!(channels.len(), 46);
+            // before the fuel, APE-189, 38 before the brakes, APE-188, 46
+            // before the driveline's, APE-75).
+            assert_eq!(channels.len(), 51);
             assert_eq!(row.len(), channels.len());
             let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
             assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
             assert!((at("brake_disc_fl") - (braked[FL].disc - ZERO_CELSIUS)).abs() < 1e-9);
             assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
+            assert_eq!(at("crank_angle"), car.drivetrain().crank_angle().to_degrees());
+            assert_eq!((at("dog_impulse"), at("dog_bounces")), (car.drivetrain().last_dog().0, 0.0));
         }
 
         /// A replay header rebuilds the venue it came from: same files,

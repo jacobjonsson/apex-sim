@@ -208,13 +208,31 @@ torque_curve = [
 ]
 friction = [8.0, 0.004] # closed-throttle drag: 8 + 0.004 * rpm N m (32 N m at 6000)
 
-# Pre-engaged starter (~1 kW class), referred to the crank through the pinion
-# and ring gear [est]: torque falls linearly from 60 N m stalled to 0 at
-# 500 rpm (~790 W peak at 250 rpm); the engine catches above 150 rpm.
+# Pre-engaged starter (~1 kW class, a Lucas M35 type), referred to the crank
+# through the pinion and ring gear (~11:1) [est]: torque falls linearly from
+# 120 N m stalled to 0 at 350 rpm, the battery's sag included (~1.1 kW peak
+# at 175 rpm). It must beat the compression's 90 N m peak (below) to turn the
+# engine over from rest. Against the friction and compression it cranks at
+# 190-370 rpm (mean ~290); a cylinder fires at top dead centre at 150 rpm or
+# more.
 [engine.starter]
-torque = 60.0
-free_rpm = 500.0
+torque = 120.0
+free_rpm = 350.0
 fire_rpm = 150.0
+
+# Compression while not firing (APE-75): the Kent crossflow is a 1599 cc
+# (81.0 x 77.6 mm) inline four [pub]; its road versions ran 9.0-9.2:1, so
+# 9.0:1 [est]. 17.6 bar at top dead centre with the valves closed from
+# bottom dead centre (a real compression test reads less, ~12-13 bar gauge:
+# the intake closes late), -90..+63 N m of gas torque on the crank twice a
+# revolution. Each compression loses 30 % of its pressure to the
+# cold walls and past the rings by the way down [est]: 30 J a cylinder per
+# cycle, ~10 N m of mean drag while cranking.
+[engine.compression]
+cylinders = 4
+displacement = 1.599e-3 # m^3
+ratio = 9.0
+loss = 0.3
 
 [clutch]
 max_torque = 280.0               # N m, ~2x peak engine torque
@@ -237,6 +255,13 @@ engage_time = 0.08  # s clutch re-engagement ramp after a sequential shift
 # input_drag, ~1000 rpm/s at 4500 rpm) and the dogs snap it to the new gear.
 input_inertia = 0.006
 input_drag = [0.2, 0.001] # N m: 0.2 + 0.001 * omega (free input shaft, neutral)
+# The most a dog engagement may lose in its impact before the dogs bounce out
+# (H-pattern) [est]: a little under three times the hardest of the car's own
+# shifts (~30 J: an upshift near the red line, the input shaft 1500-2000 rpm
+# off the new gear). A clutched 3 -> 2 without a blip (~13 J at 90 km/h)
+# goes in; a downshift that would throw the engine far past the red line
+# (4 -> 2 or 4 -> 1 at 150 km/h) bounces out.
+dog_bounce_energy = 80.0 # J
 
 # Gearbox output to the wheels, referred to the differential carrier.
 # PLACEHOLDER: two ~25 mm steel half-shafts (~7.7 kN m/rad each, in parallel)
@@ -248,6 +273,11 @@ stiffness = 12000.0 # N m/rad, both half-shafts together (6000 each)
 damping = 20.0      # N m s/rad, both together (the tires add most of the shunt's damping)
 efficiency = 0.95   # gear mesh + crown wheel and pinion, either power direction
 drag = [1.0, 0.01]  # spin losses: 1 + 0.01 * omega N m (~500 W at 180 km/h)
+# Side and spider gears and the inner CV joints turning against each other
+# (one side forward, one back) [est]: ~0.3 kg bevel side gears, two spiders,
+# ~1 kg joint housings. The halves are equal (the transaxle's differential
+# sits on the centreline), so no shaft_lengths.
+spider_inertia = 0.002 # kg m^2
 
 # FF1600 rules require an open differential [reg]. A clutch-pack LSD for other cars:
 # [lsd]

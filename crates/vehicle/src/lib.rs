@@ -23,7 +23,7 @@ pub mod wheel;
 
 pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures};
 pub use car::{AeroOutput, Car, CarOutput, Controls, CornerOutput};
-pub use drivetrain::{CentreDiffParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams};
+pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};
 pub use params::{CarDefinition, CarParams};
 pub use wheel::{TireModel, Wheel, WheelInput, WheelOutput, WheelParams};
 
