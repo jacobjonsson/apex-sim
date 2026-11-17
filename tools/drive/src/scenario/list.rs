@@ -214,8 +214,8 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         Param { key: "limit", default: 8.0, about: "time limit [s]" },
         Param { key: "speed", default: 25.0, about: "speed at the start [m/s]" },
         Param { key: "run_up", default: 20.0, about: "start this far before the bend's tightest point [m]" },
-        Param { key: "max_contact", default: 0.5, about: "longest the first hit may hold the car [s]" },
-        Param { key: "max_out", default: 0.35, about: "leaves the barrier at most this share of its speed into it" },
+        Param { key: "max_contact", default: 0.5, about: "longest the first hit may hold the car, head on [s] (longer as it is more glancing)" },
+        Param { key: "max_out", default: 0.35, about: "leaves the barrier with at most this share of its closing speed (and what it had along the barrier)" },
     ],
     setup: |site, p, seed| {
         let mut s = Setup::grid(site, 1, true, p);
@@ -245,21 +245,35 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
             Some(e) => Ok(format!("at {:.2} s", e.t)),
             None => Err("never".into()),
         } },
+        // Run straight on through a gravel trap (APE-356), the car can meet
+        // its barrier at a slant (where the trap's barrier angles out from
+        // the track: Mastersbocht, 72 deg). The barrier must take the
+        // closing speed; along it the car slides on. So a hit may last
+        // longer as the closing part is less (max_contact over its share
+        // of the speed, at most 4 times), and the speed out is judged
+        // against what is left of the speed along the barrier and
+        // max_out of the closing speed. Head on, both are as before.
         Check { name: "off it quickly", test: |r| {
             let max = r.params.get("max_contact");
+            let share = r.events.iter().find_map(|e| match e.what { What::Barrier { speed, closing, .. } => Some((closing / speed.max(1e-6)).clamp(0.25, 1.0)), _ => None }).unwrap_or(1.0);
+            let max = max / share;
             match r.events.iter().find_map(|e| match e.what { What::BarrierEnd { dur, speed, .. } => Some((dur, speed)), _ => None }) {
                 Some((dur, speed)) if dur <= max => Ok(format!("{dur:.3} s, leaving at {speed:.1} m/s")),
-                Some((dur, _)) => Err(format!("held {dur:.3} s (over {max} s)")),
+                Some((dur, _)) => Err(format!("held {dur:.3} s (over {max:.2} s)")),
                 None => Err("no hit".into()),
             }
         } },
         Check { name: "the barrier takes its speed", test: |r| {
             let max = r.params.get("max_out");
-            let into = r.events.iter().find_map(|e| match e.what { What::Barrier { speed, .. } => Some(speed), _ => None });
+            let into = r.events.iter().find_map(|e| match e.what { What::Barrier { speed, closing, .. } => Some((speed, closing)), _ => None });
             let out = r.events.iter().find_map(|e| match e.what { What::BarrierEnd { speed, .. } => Some(speed), _ => None });
             match (into, out) {
-                (Some(i), Some(o)) if o <= max * i => Ok(format!("in at {i:.1} m/s, out at {o:.1} m/s ({:.2})", o / i)),
-                (Some(i), Some(o)) => Err(format!("in at {i:.1} m/s, out at {o:.1} m/s ({:.2}, over {max})", o / i)),
+                (Some((i, c)), Some(o)) => {
+                    let along = (i * i - c * c).max(0.0).sqrt();
+                    let allowed = along.hypot(max * c).max(max * i);
+                    let text = format!("in at {i:.1} m/s ({c:.1} closing), out at {o:.1} m/s ({:.2}; up to {allowed:.1})", o / i);
+                    if o <= allowed { Ok(text) } else { Err(text) }
+                }
                 _ => Err("no hit".into()),
             }
         } },

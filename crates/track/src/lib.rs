@@ -1000,12 +1000,21 @@ impl Track {
         let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
         let outer = widest + widest_strip + deepest + verge_slope;
         let span = (outer / ds).ceil() as isize;
+        // Each side looks as far along as it reaches across: run-off deeper
+        // than the grass verge's flat further (APE-356; one window for all,
+        // widened by the deepest zone, moved the limit's steps past tight
+        // bends round the lap and folded the verge at Hans Ernst).
+        let reach = |i: usize, side: usize| widest + widest_strip + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope;
         let mut inner_limit = vec![[f64::INFINITY; 2]; n];
         for i in 0..n as isize {
+            let own = [0, 1].map(|side| (reach(i as usize, side) / ds).ceil() as isize);
             for k in -span..=span {
                 let c = stations[(i + k).rem_euclid(n as isize) as usize].curvature;
                 if c.abs() > 1e-6 {
                     let side = usize::from(c > 0.0); // 1 = left is inside
+                    if k.abs() > own[side] {
+                        continue;
+                    }
                     let lim = &mut inner_limit[i as usize][side];
                     *lim = lim.min(INNER_LIMIT / c.abs());
                 }
@@ -1030,7 +1039,11 @@ impl Track {
         // kerbs. Otherwise one part's verge lies over the other's asphalt,
         // and where it is a little higher the surface lookup (highest
         // surface wins) reads grass on the other part's racing line.
-        let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer);
+        // (Another part is more than twice the grass verge's reach both ways
+        // along the lap: run-off reaches further across, but does not make
+        // a hairpin's other leg the same stretch of track.)
+        let verge_reach = widest + widest_strip + VERGE_FLAT + verge_slope;
+        let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer, verge_reach);
         // Beside the pit lane the verge stops short of it, leaving room for
         // the pit wall.
         let mut pit_clipped = vec![[false; 2]; n];
@@ -2340,10 +2353,11 @@ fn banked_left_of(st: &Station) -> Vec3 {
 /// beside it [m]: the edge of its own kerb plus half the free grass
 /// between the two parts' kerbs. Infinity where no other part is within
 /// `reach_both` (one cross-section's full reach) on that side. Parts count
-/// as other when they are more than twice that far apart along the lap,
-/// as in [`Track::close_approaches`]; nearer ones are the same stretch of
-/// track round a bend, which the inner limit handles.
-fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reach: f64) -> Vec<[f64; 2]> {
+/// as other when they are more than twice that far apart along the lap
+/// (`same` for `reach`: the reach without run-off, if less), as in
+/// [`Track::close_approaches`]; nearer ones are the same stretch of track
+/// round a bend, which the inner limit handles.
+fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reach: f64, same: f64) -> Vec<[f64; 2]> {
     let n = stations.len();
     let length = ds * n as f64;
     let span = 2.0 * reach;
@@ -2366,7 +2380,7 @@ fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reac
                 for &j in js {
                     let b = &stations[j];
                     let along_lap = (b.s - a.s).abs().min(length - (b.s - a.s).abs());
-                    if along_lap < 2.0 * span {
+                    if along_lap < 4.0 * same.min(reach) {
                         continue;
                     }
                     let d = Vec3::new(b.centre.x - a.centre.x, b.centre.y - a.centre.y, 0.0);
@@ -2736,7 +2750,7 @@ mod tests {
         assert!(low < 0.1 && high > 0.25, "grass {low:.3} / {high:.3} m either side of the midline");
         // Parts far apart are untouched: the oval is the same as before.
         let oval = Track::from_toml_str(OVAL).unwrap();
-        assert!(neighbour_limits(oval.stations(), oval.length() / oval.stations().len() as f64, &vec![[1.0; 2]; oval.stations().len()], 20.0).iter().all(|l| l[0].is_infinite() && l[1].is_infinite()));
+        assert!(neighbour_limits(oval.stations(), oval.length() / oval.stations().len() as f64, &vec![[1.0; 2]; oval.stations().len()], 20.0, 20.0).iter().all(|l| l[0].is_infinite() && l[1].is_infinite()));
     }
 
     #[test]
@@ -2991,8 +3005,10 @@ mod tests {
         assert!(t.terrain().range().0 >= 0.0);
         // The dunes are rough: the verge's edge, straight between the
         // cross-sections 1 m apart, is up to 7 cm off the measured ground
-        // halfway (Brands Hatch's Kent hillside: 5 cm).
-        assert!(t.verge_edge_step() < 0.08, "{}", t.verge_edge_step());
+        // halfway (Brands Hatch's Kent hillside: 5 cm); 12 cm round the
+        // outside of Hugenholtz, where the paved apron (APE-356) takes the
+        // edge out to the embankment and the cross-sections 1.5-1.8 m apart.
+        assert!(t.verge_edge_step() < 0.13, "{}", t.verge_edge_step());
     }
 }
 
@@ -3144,7 +3160,9 @@ mod terrain_tests {
     /// [`Track::verge_slope`], but not where the verge meets another part
     /// of the lap's either (Zandvoort's Hans Ernst chicane, s ~3020-3060
     /// m: its two legs' verges meet, the ground between them blended from
-    /// both, and a barrier stands there).
+    /// both, and a barrier stands there), nor where a bend's inner limit
+    /// cuts it off with no slope left (the Hans Ernst gravel trap, APE-356,
+    /// reaches round the chicane's left-hander to its inner limit).
     fn verge_slope_clear_of_neighbours(t: &Track) -> VergeSlope {
         let n = t.stations.len();
         let mut all = Vec::with_capacity(2 * n);
@@ -3155,7 +3173,11 @@ mod terrain_tests {
                     continue;
                 }
                 let (a, b) = (t.nodes[i * RING + inner].position, t.nodes[i * RING + outer].position);
-                let slope = (b.z - a.z).abs().atan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
+                let across = Vec3::new(b.x - a.x, b.y - a.y, 0.0).length();
+                if across < 0.05 {
+                    continue;
+                }
+                let slope = (b.z - a.z).abs().atan2(across);
                 all.push(slope);
                 if slope > worst.max {
                     worst = VergeSlope { max: slope, s: t.stations[i].s, side, p95: 0.0 };
@@ -3187,11 +3209,11 @@ mod terrain_tests {
         // Blended from the ends of the flat grass, the ground leans as the
         // lap does across it: steepest (15 deg) beside the Hans Ernst
         // hairpin, where its legs run close; most verges under 4 deg. Off
-        // the track it is steepest (11 deg) on the slope between the lap
-        // over the dunes (12 m up, s ~1475 m) and the leg 50 m south of it
-        // (5.4 m).
+        // the track it is steepest (13 deg) on the slope between the lap
+        // over the dunes (12 m up, s ~1460 m) and the leg 50 m south of it
+        // (5.4 m), whose gravel trap (APE-356) reaches 27 m towards it, level.
         assert!(after.max.to_degrees() < 16.0 && after.p95.to_degrees() < 4.0);
-        assert!(steepest.to_degrees() < 11.0);
+        assert!(steepest.to_degrees() < 13.5);
         assert!(lo > -0.1 && hi < 12.5, "{lo} {hi}");
     }
 
@@ -3201,7 +3223,9 @@ mod terrain_tests {
     #[test]
     fn verge_meets_terrain_continuously() {
         let t = zandvoort(true);
-        assert!(t.verge_edge_step() < 0.002, "step {} mm", 1e3 * t.verge_edge_step());
+        // (Up to 3 mm beyond the Hans Ernst gravel trap, 25 m out, where the
+        // cross-sections fan out round the bend.)
+        assert!(t.verge_edge_step() < 0.004, "step {} mm", 1e3 * t.verge_edge_step());
         let st = t.stations();
         let n = st.len();
         let mut worst: f64 = 0.0;

@@ -160,7 +160,10 @@ mod tests {
         let entry = st[(k + st.len() - 15) % st.len()];
         let mut car = Car::new(def);
         car.set_surface(track.clone());
-        let yaw = entry.tangent.y.atan2(entry.tangent.x);
+        // Aimed 20 deg out of the bend: straight on, across the gravel trap
+        // (APE-356), the nose met the barrier square and no wheel touched
+        // it; at a slant a front wheel does, as most hits are.
+        let yaw = entry.tangent.y.atan2(entry.tangent.x) - st[k].curvature.signum() * 20f64.to_radians();
         car.place(entry.centre.x, entry.centre.y, yaw);
         car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());

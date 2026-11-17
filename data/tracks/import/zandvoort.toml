@@ -68,6 +68,14 @@ despike = true
 # photo is in shade the kerbs placed by curvature stand. kerb_width is the
 # strip beside the asphalt where there is no kerb.
 kerbs = "photo"
+# Run-off measured in the same photo (APE-356): beyond the kerbs, the
+# gravel traps (pale, warm, unsaturated stones) and paved run-off (grey
+# like the track), each side out to the first OpenStreetMap barrier (tyre
+# wall, guard rail, wall, fence), halfway to another part of the lap or
+# the pit lane, or where the surface turns to grass or dunes
+# (tools/track-import/src/runoff.rs). Each zone takes the median depth of
+# its stations; runoff.txt lists the areas found against the track's.
+runoff_zones = "photo"
 kerb_width = 1.0
 verge_width = 8.0
 # The pole box's front line is about 2 m behind the start line on the
