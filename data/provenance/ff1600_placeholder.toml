@@ -196,6 +196,20 @@ url = "https://www.fvee.org.au/other/2020-formula-vee-tyre-information-pack/"
 kind = "secondary"
 access = "class association's tyre notes for a club cross-ply racing tyre: 'The operating temperature of the tyres should be between 65 and 90 degC', readings within 5 degC across the tread; hot pressures up to 22 / 23 psi"
 
+[[source]]
+id = "S25"
+title = "DBA (Disc Brakes Australia), Performance Catalogue 2021, 5000 Series, April edition: DBA42999 and DBA4993 Formula Ford discs"
+url = "https://dba.com.au/wp-content/uploads/2022/07/Performance-Catalogue-2021-April-Edition.pdf"
+kind = "manufacturer"
+access = "maker's catalogue, technical specification pages 1-2: DBA42999 'Formula Ford Disc', 254 mm x 9.65 mm, solid, annulus 42 mm (maximum useable pad width), 6 bolt holes of 9.75 mm, 2.06 kg; DBA4993 'Formula Ford Disc', 248 x 7 mm, solid, annulus 39 mm, 1.45 kg; the chassis they fit is not stated on those pages"
+
+[[source]]
+id = "S26"
+title = "AP Racing, pad shape CP2195D38 (the CP2505 caliper's pad)"
+url = "https://apracing.com/special-vehicles/motorcycle/brake-pads-ap-racings-calipers/ap-racing-pad-shapes/cp2195d38"
+kind = "manufacturer"
+access = "maker's product page, linked as the pad from S20's CP2505 page: pad depth 38.4 mm, pad area 22.4 cm^2, pad thickness 10.5 mm (whether that includes the backing plate is not stated)"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
@@ -295,7 +309,41 @@ note = "inertia from the parts; friction 0.3 and damping 0.5 N m s/rad set by fe
 files = ["cars/ff1600_placeholder.toml"]
 key = "brakes"
 kind = "est"
-note = "pedal, balance bar, master cylinders, calipers, discs, pads (sizes, heat, friction and wear curves): the pedal force, rear caliper, discs and pads: not published for an FF1600; S4's 10 in disc sets the disc's size (S20's CP2505 takes a 254 x 7.1 mm disc, this one is 10 mm: APE-382)"
+note = "pedal, balance bar, master cylinders, calipers, discs, pads (sizes, heat, friction and wear curves): the pedal force, rear caliper, cooling, pad friction and pad thickness are not published for an FF1600"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.*.disc.heat_capacity"
+kind = "inf"
+sources = ["S20", "S25"]
+note = "254 x 7.1 mm solid iron disc (S20's CP2505, listed for Formula Ford); DBA's 254 x 9.65 mm Formula Ford disc weighs 2.06 kg (S25), so 1.52 kg at 7.1 mm; x 500 J/(kg K) = 760 J/K (APE-382; 1200 J/K for a 10 mm disc [est] before)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.*.disc.radiating_area"
+kind = "inf"
+sources = ["S20", "S25"]
+note = "S25's mass at S20's 7.1 mm as a plain iron ring, 254 to 164 mm: both faces and the rim, 0.065 m^2 (APE-382; 0.074 before)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.*.disc.convection"
+kind = "est"
+note = "turbulent flat plate on the disc's 0.065 m^2 (both faces and the rim), ~170 W/(m^2 K) at 40 m/s, plus still air (APE-382: scaled with the area from [0.7, 0.65])"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.*.effective_radius"
+kind = "inf"
+sources = ["S20", "S25", "S26"]
+note = "AP's CP2195D38 pad, 38.4 mm deep (S26), centred on the 42 mm swept band of a 254 mm Formula Ford disc (S25, S20): from 125.2 to 86.8 mm, mean radius 106 mm (APE-382; 105 mm for 45 mm pads [est] before)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.*.pad.wear_mm_per_mj_by_temperature_c"
+kind = "est"
+sources = ["S26"]
+note = "Archard's law with semi-metallic pads' specific wear rate (~1e-13 m^3/(N m) [est]) spread over two of AP's 22.4 cm^2 pads (S26): 0.05 mm/MJ cold, doubling about every 60 K above 300 degC (APE-382; 30 cm^2 pads [est] before)"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
