@@ -385,10 +385,19 @@ impl MeshPacker {
 
     /// Upload a ground map (see `Renderer::set_ground_map`).
     pub fn pack_ground_map(&self, map: &GroundMap) -> Result<PackedGroundMap> {
-        if map.texels.len() != map.columns * map.rows || map.cell <= 0.0 {
-            return Err(Error::new(HRESULT(-1), "ground map: texels must hold columns x rows, cell > 0"));
+        let n = map.columns * map.rows;
+        if map.texels.len() != n || !(map.cover.is_empty() || map.cover.len() == n) || map.cell <= 0.0 {
+            return Err(Error::new(HRESULT(-1), "ground map: texels (and cover, if any) must hold columns x rows, cell > 0"));
         }
-        let texture = upload_map(self, GROUND_MAP_FORMAT, map.columns, map.rows, as_bytes(&map.texels))?;
+        // The shape in the lower half of the texture, the cover in the
+        // upper (the shader samples each half).
+        let mut texels = map.texels.clone();
+        if map.cover.is_empty() {
+            texels.resize(2 * n, [0; 4]);
+        } else {
+            texels.extend_from_slice(&map.cover);
+        }
+        let texture = upload_map(self, GROUND_MAP_FORMAT, map.columns, 2 * map.rows, as_bytes(&texels))?;
         Ok(PackedGroundMap { texture, origin: map.origin, extent: [map.columns as f64 * map.cell, map.rows as f64 * map.cell] })
     }
 }
@@ -1697,7 +1706,7 @@ impl Renderer {
 
             let stand_in_maps = [
                 packer.upload_texture(&map_desc(TRACK_MAP_FORMAT, 1, 1), &[&[0]], 1)?,
-                packer.upload_texture(&map_desc(GROUND_MAP_FORMAT, 1, 1), &[&[128, 128, 128, 255]], 4)?,
+                packer.upload_texture(&map_desc(GROUND_MAP_FORMAT, 1, 2), &[&[128, 128, 128, 255, 0, 0, 0, 0]], 4)?,
             ];
             let mut r = Self {
                 device,

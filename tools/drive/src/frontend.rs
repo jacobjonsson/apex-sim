@@ -238,13 +238,15 @@ impl Build {
                 let layout = apex_track::Scenery::load_file(&r.data, file)?;
                 // The measured far land it names (APE-130), if any.
                 let far = apex_track::Scenery::default().with_far(&r.data, file, &layout)?.far;
+                // And the ground's cover (APE-359).
+                let ground = apex_track::Scenery::load_ground(&r.data, file, &layout)?;
                 // A late-afternoon sun from over the camera's shoulder:
                 // the car's near side lit, its shadow beside it.
                 let (_, _, yaw) = track.start_position();
                 let settings = SkySettings { sun_elevation: 21f64.to_radians(), sun_bearing: std::f64::consts::FRAC_PI_2 - (yaw + 0.25), cloud_cover: 0.3, visibility: 35_000.0 };
                 // The surface maps and the sky beside the meshes.
                 let (maps, sky, statics, scenery) = std::thread::scope(|s| {
-                    let maps = s.spawn(|| surface::track_maps(&track, &def));
+                    let maps = s.spawn(|| surface::track_maps(&track, &def, ground.as_ref()));
                     let sky = s.spawn(|| PreparedSky::new(&settings));
                     let mut statics = scene::track_meshes(&track);
                     // The sun is placed by hand, not by a date: the

@@ -192,6 +192,7 @@ fn surface_detail_rubber_decals_and_ground_map() {
             columns: 4,
             rows: 4,
             texels: vec![[t[0], t[1], 128, 255]; 16],
+            cover: Vec::new(),
         };
         r.set_ground_map(&map).unwrap();
         patch(&shoot(&mut r), 0.0, 0.0).0

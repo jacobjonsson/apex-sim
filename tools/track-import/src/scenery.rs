@@ -77,6 +77,13 @@ pub struct FoundBuilding {
     pub height: f64,
     pub footprint: Vec<[f64; 2]>,
     pub mapped: bool,
+    /// A grandstand's seats are under a roof (else open: `seats`).
+    pub roof: bool,
+    /// Its colour from above in the photo (sRGB): an open stand's seats, a
+    /// traced building's roof.
+    pub colour: Option<[u8; 3]>,
+    /// A comment for the scenery file: what it is, where from.
+    pub note: Option<String>,
 }
 
 /// The result.
@@ -172,7 +179,7 @@ pub fn build(i: &Inputs) -> Built {
             continue;
         }
         let kind = if w.tag("building") == Some("grandstand") { BuildingKind::Grandstand } else { BuildingKind::Block };
-        buildings.push(FoundBuilding { kind, height: height.min(40.0), footprint: fp, mapped: true });
+        buildings.push(FoundBuilding { kind, height: height.min(40.0), footprint: fp, mapped: true, roof: true, colour: None, note: grandstand_note(w, height) });
     }
     let mapped = buildings.len();
 
@@ -259,7 +266,7 @@ pub fn build(i: &Inputs) -> Built {
         for &k in &patch {
             mask[k] = true;
         }
-        buildings.push(FoundBuilding { kind: BuildingKind::Block, height: hs[hs.len() / 2].min(40.0), footprint: fp, mapped: false });
+        buildings.push(FoundBuilding { kind: BuildingKind::Block, height: hs[hs.len() / 2].min(40.0), footprint: fp, mapped: false, roof: true, colour: None, note: None });
         found += 1;
     }
     report.push(format!("buildings: {mapped} mapped (OpenStreetMap footprints, LiDAR heights), {dropped} mapped but not in the LiDAR or on the track, {found} found in the LiDAR"));
@@ -374,6 +381,11 @@ pub fn build(i: &Inputs) -> Built {
     Built { trees, buildings, barriers, report, image }
 }
 
+/// A mapped grandstand's comment in the scenery file.
+fn grandstand_note(w: &Way, height: f64) -> Option<String> {
+    (w.tag("building") == Some("grandstand")).then(|| format!("{} (OpenStreetMap way {}): in the surface model, {height:.1} m", w.tag("name").unwrap_or("grandstand"), w.id))
+}
+
 /// Each tree's distance to its nearest neighbour (at most `reach`).
 fn nearest_neighbours(trees: &[[f64; 4]], reach: f64) -> Vec<f64> {
     let key = |x: f64, y: f64| ((x / reach).floor() as i64, (y / reach).floor() as i64);
@@ -474,7 +486,16 @@ pub fn file_text(b: &Built, header: &[String], measured_barriers: bool) -> Strin
             BuildingKind::Block => "block",
             BuildingKind::Grandstand => "grandstand",
         };
+        if let Some(note) = &bl.note {
+            let _ = write!(t, "\n# {note}");
+        }
         let _ = writeln!(t, "\n[[building]]\nkind = \"{kind}\"\nheight = {:.1}", bl.height);
+        if bl.kind == BuildingKind::Grandstand && !bl.roof {
+            let _ = writeln!(t, "roof = false");
+        }
+        if let Some([r, g, b]) = bl.colour {
+            let _ = writeln!(t, "colour = [{r}, {g}, {b}]");
+        }
         let _ = writeln!(t, "footprint = [{}]", bl.footprint.iter().map(|p| format!("[{:.1}, {:.1}]", p[0], p[1])).collect::<Vec<_>>().join(", "));
     }
     t

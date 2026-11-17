@@ -1976,6 +1976,7 @@ kind = "block"
 height = 7.0
 footprint = [[1.6, -62.6], [4.6, -54.5], [8.0, -55.9], [9.1, -53.4], [13.8, -55.3], [21.5, -36.8], [24.1, -37.9], [22.5, -42.4], [30.4, -45.6], [89.3, 94.8], [80.9, 98.4], [78.3, 99.5], [78.4, 99.9], [78.7, 100.5], [78.8, 101.2], [78.9, 101.9], [78.9, 102.5], [78.8, 103.2], [78.7, 103.9], [78.5, 104.5], [78.2, 105.1], [77.8, 105.7], [77.4, 106.2], [76.9, 106.7], [76.4, 107.1], [75.8, 107.5], [75.2, 107.8], [74.6, 108.0], [73.9, 108.2], [73.2, 108.3], [72.5, 108.3], [71.9, 108.2], [71.2, 108.0], [70.6, 107.8], [69.9, 107.5], [69.4, 107.1], [68.8, 106.7], [68.3, 106.2], [67.9, 105.7], [67.6, 105.1], [67.3, 104.5], [64.5, 98.0], [4.2, -45.3], [0.8, -43.9], [-0.7, -47.5], [3.1, -49.1], [2.7, -50.2], [2.4, -50.1], [2.3, -50.5], [-0.8, -49.3], [-5.0, -60.0]]
 
+# Hoofdtribune (OpenStreetMap way 52473180): in the surface model, 18.1 m
 [[building]]
 kind = "grandstand"
 height = 18.1
@@ -3580,6 +3581,177 @@ footprint = [[787.0, -583.0], [794.0, -583.0], [794.0, -575.0], [787.0, -575.0]]
 kind = "block"
 height = 6.8
 footprint = [[-217.2, -509.2], [-202.3, -503.6], [-205.0, -496.4], [-219.9, -502.0]]
+
+# Main straight, north (traced on the 2024 photo): not in the surface model (put up for the race): 17.3 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 17.3
+roof = false
+colour = [146, 161, 177]
+footprint = [[18.0, 153.0], [44.0, 141.7], [95.6, 290.0], [72.4, 299.0]]
+
+# Main straight, middle (traced on the 2024 photo): not in the surface model (put up for the race): 17.4 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 17.4
+roof = false
+colour = [148, 152, 151]
+footprint = [[-50.0, 2.4], [-22.0, -5.2], [44.0, 141.7], [18.0, 153.0]]
+
+# Main straight, south (traced on the 2024 photo): not in the surface model (put up for the race): 18.1 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 18.1
+roof = false
+colour = [150, 158, 159]
+footprint = [[-146.0, -224.0], [-120.0, -235.0], [-58.0, -90.0], [-87.0, -81.6]]
+
+# Hans Ernst, outside 1 (traced on the 2024 photo): not in the surface model (put up for the race): 16.5 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 16.5
+roof = false
+colour = [111, 116, 118]
+footprint = [[27.5, -235.0], [45.5, -212.5], [25.0, -195.0], [5.0, -226.0]]
+
+# Hans Ernst, outside 2 (traced on the 2024 photo): not in the surface model (put up for the race): 14.5 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 14.5
+roof = false
+colour = [110, 114, 117]
+footprint = [[43.8, -212.5], [67.5, -203.7], [65.0, -180.0], [35.0, -192.5]]
+
+# Hans Ernst, outside 3 (traced on the 2024 photo): not in the surface model (put up for the race): 15.8 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 15.8
+roof = false
+colour = [127, 136, 137]
+footprint = [[69.5, -202.5], [99.3, -201.2], [99.3, -177.0], [68.8, -177.0]]
+
+# Hans Ernst, outside 4 (traced on the 2024 photo): not in the surface model (put up for the race): 9.5 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 9.5
+roof = false
+colour = [199, 204, 200]
+footprint = [[97.5, -192.5], [133.8, -214.5], [138.8, -202.5], [102.5, -181.2]]
+
+# Hans Ernst, approach north (traced on the 2024 photo): not in the surface model (put up for the race): 16.8 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 16.8
+roof = false
+colour = [99, 101, 104]
+footprint = [[173.8, -212.5], [242.5, -190.0], [235.0, -170.0], [166.3, -186.2]]
+
+# Hans Ernst, approach south 1 (traced on the 2024 photo): not in the surface model (put up for the race): 17.9 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 17.9
+roof = false
+colour = [67, 81, 104]
+footprint = [[103.8, -340.5], [210.0, -290.0], [200.0, -262.0], [92.0, -315.5]]
+
+# Hans Ernst, approach south 2 (traced on the 2024 photo): not in the surface model (put up for the race): 17.9 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 17.9
+roof = false
+colour = [79, 90, 111]
+footprint = [[210.0, -290.0], [313.8, -240.0], [311.0, -215.5], [200.0, -262.0]]
+
+# Hans Ernst, approach south 3 (traced on the 2024 photo): not in the surface model (put up for the race): 16.2 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 16.2
+roof = false
+colour = [164, 162, 157]
+footprint = [[313.8, -238.7], [390.0, -226.2], [387.5, -200.0], [310.0, -213.7]]
+
+# Hans Ernst exit, west (traced on the 2024 photo): not in the surface model (put up for the race): 15.2 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 15.2
+roof = false
+colour = [136, 137, 134]
+footprint = [[30.0, -406.0], [53.8, -405.0], [28.8, -235.0], [3.8, -231.0]]
+
+# Hans Ernst exit, east (traced on the 2024 photo): not in the surface model (put up for the race): 15.0 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 15.0
+roof = false
+colour = [57, 70, 81]
+footprint = [[90.0, -403.7], [113.8, -402.5], [110.0, -353.7], [86.3, -356.0]]
+
+# Kumhobocht approach (traced on the 2024 photo): not in the surface model (put up for the race): 13.6 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 13.6
+roof = false
+colour = [132, 128, 126]
+footprint = [[30.0, -497.5], [50.8, -496.7], [45.0, -423.7], [24.2, -425.8]]
+
+# After Mastersbocht (traced on the 2024 photo): not in the surface model (put up for the race): 13.7 m from its depth and rake [est]
+[[building]]
+kind = "grandstand"
+height = 13.7
+roof = false
+colour = [108, 111, 111]
+footprint = [[545.8, -255.8], [619.2, -240.0], [615.0, -220.3], [541.7, -235.0]]
+
+# Hospitality, north (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+[[building]]
+kind = "block"
+height = 8.0
+colour = [255, 255, 255]
+footprint = [[-39.0, 119.0], [-21.0, 112.0], [27.0, 226.4], [8.0, 233.0]]
+
+# Hospitality, north, cabins (traced on the 2024 photo): not in the surface model (put up for the race): 4.0 m [est]
+[[building]]
+kind = "block"
+height = 4.0
+colour = [255, 255, 255]
+footprint = [[15.0, 233.0], [21.0, 231.0], [37.4, 271.0], [31.0, 273.0]]
+
+# Hospitality, middle (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+[[building]]
+kind = "block"
+height = 8.0
+colour = [255, 255, 255]
+footprint = [[-90.0, 4.0], [-72.0, -7.0], [-29.0, 90.0], [-52.0, 96.4]]
+
+# Hospitality, south (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+[[building]]
+kind = "block"
+height = 8.0
+colour = [255, 255, 255]
+footprint = [[-143.0, -128.0], [-123.0, -136.0], [-96.4, -71.6], [-117.0, -63.6]]
+
+# Hospitality behind the main grandstand, cabins (traced on the 2024 photo): not in the surface model (put up for the race): 4.0 m [est]
+[[building]]
+kind = "block"
+height = 4.0
+colour = [250, 252, 250]
+footprint = [[-110.0, -61.9], [-100.6, -65.0], [-81.2, -7.2], [-90.6, -4.1]]
+
+# Tarzan, hospitality (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+[[building]]
+kind = "block"
+height = 8.0
+colour = [255, 255, 255]
+footprint = [[120.0, 152.5], [135.0, 149.2], [152.0, 219.0], [148.0, 227.0], [138.0, 231.0], [125.0, 228.0], [119.0, 221.0], [95.0, 167.5]]
+
+# The ground's cover measured in the 2024 aerial photo (APE-359): the dunes' sand, marram
+# grass and scrub, and the paving, on a grid over the photo (track-import's cover.rs).
+[ground]
+file = "zandvoort.ground"
+origin = [-474.9, -867.0]
+cell = 2.0
+cols = 792
+rows = 716
 
 # The far land round the track (APE-130), and where this track's frame is on it:
 # Easting and northing on the Dutch grid, Amersfoort / RD New (EPSG:28992), and height above NAP [m].

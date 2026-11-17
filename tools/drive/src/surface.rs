@@ -16,6 +16,7 @@
 use crate::scene::WheelState;
 use apex_core::math::Vec3;
 use apex_render::{Decal, GroundMap, TrackMap};
+use apex_track::scenery::GroundCover;
 use apex_track::{RacingLine, SpeedProfile, Track};
 
 /// Track map texel along the lap [m] (coarser on laps too long for a
@@ -97,7 +98,7 @@ const EXPOSURE_SCALE: f64 = 0.8;
 
 /// The ground map of the track's terrain, one texel per grid node (None
 /// for flat ground).
-pub fn ground_map(track: &Track) -> Option<GroundMap> {
+pub fn ground_map(track: &Track, cover: Option<&GroundCover>) -> Option<GroundMap> {
     let terrain = track.terrain();
     let (cols, rows, origin, cell) = terrain.grid();
     if cols < 4 || rows < 4 || cell <= 0.0 {
@@ -150,16 +151,20 @@ pub fn ground_map(track: &Track) -> Option<GroundMap> {
             .collect();
         jobs.into_iter().flat_map(|j| j.join().expect("ground map thread panicked")).collect()
     });
+    // What covers the ground at each node (APE-359), if measured.
+    let cover = cover.map_or_else(Vec::new, |c| {
+        (0..rows).flat_map(|iy| (0..cols).map(move |ix| (ix, iy))).map(|(ix, iy)| c.at(origin.0 + ix as f64 * cell, origin.1 + iy as f64 * cell).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect()
+    });
     // Texel (ix, iy) is centred on node (ix, iy).
-    Some(GroundMap { origin: [origin.0 - 0.5 * cell, origin.1 - 0.5 * cell], cell, columns: cols, rows, texels })
+    Some(GroundMap { origin: [origin.0 - 0.5 * cell, origin.1 - 0.5 * cell], cell, columns: cols, rows, texels, cover })
 }
 
 /// The maps the renderer lays on a track: the ground map (None for flat
 /// ground) and the rubbered-in line along the racing robot's line for
 /// `def`'s car. Slow on long tracks (the racing line): build it off the
 /// render thread.
-pub fn track_maps(track: &Track, def: &apex_vehicle::CarDefinition) -> (Option<GroundMap>, TrackMap) {
-    let ground = ground_map(track);
+pub fn track_maps(track: &Track, def: &apex_vehicle::CarDefinition, cover: Option<&GroundCover>) -> (Option<GroundMap>, TrackMap) {
+    let ground = ground_map(track, cover);
     let p = &def.params;
     let plan = crate::autopilot::Plan::racing(track, def);
     let half_track = 0.25 * (p.geometry.track_front + p.geometry.track_rear);
@@ -317,10 +322,34 @@ mod tests {
         }
     }
 
+    /// The ground's cover (APE-359) rides in the ground map, a texel a
+    /// node, as the scenery file measures it: the mown verge lawn, the
+    /// dunes beyond it sand and marram grass.
+    #[test]
+    fn ground_map_carries_the_cover() {
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        let file = apex_track::Scenery::load_file(&data(), "tracks/zandvoort.toml").unwrap();
+        let cover = apex_track::Scenery::load_ground(&data(), "tracks/zandvoort.toml", &file).unwrap().expect("Zandvoort's cover");
+        let map = ground_map(&track, Some(&cover)).expect("measured terrain");
+        assert_eq!(map.cover.len(), map.texels.len());
+        let (cols, _, origin, cell) = track.terrain().grid();
+        for (k, t) in map.cover.iter().enumerate().step_by(97) {
+            let c = cover.at(origin.0 + (k % cols) as f64 * cell, origin.1 + (k / cols) as f64 * cell);
+            assert!(t.iter().zip(c).all(|(&a, b)| (f32::from(a) / 255.0 - b).abs() < 0.003));
+        }
+        // Beside the start line, on the mown verge: lawn.
+        let st = track.stations()[0];
+        let verge = st.centre + st.left * (st.half_width + 2.0);
+        assert_eq!(cover.at(verge.x, verge.y), [0.0; 4]);
+        let sand = map.cover.iter().filter(|t| t[0] > 128).count() as f64 / map.cover.len() as f64;
+        let marram = map.cover.iter().filter(|t| t[1] > 128).count() as f64 / map.cover.len() as f64;
+        assert!(sand > 0.02 && marram > 0.3, "sand {sand:.2}, marram {marram:.2}");
+    }
+
     #[test]
     fn ground_map_follows_the_measured_terrain() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
-        let map = ground_map(&track).expect("measured terrain");
+        let map = ground_map(&track, None).expect("measured terrain");
         let (cols, rows, origin, cell) = track.terrain().grid();
         assert_eq!((map.columns, map.rows), (cols, rows));
         assert_eq!(map.texels.len(), cols * rows);
@@ -356,7 +385,7 @@ mod tests {
             "name = \"flat\"\nwidth = 10.0\nterrain = false\npoints = [[0.0, 0.0, 0.0], [200.0, 0.0, 0.0], [200.0, 150.0, 0.0], [0.0, 150.0, 0.0]]\n",
         )
         .unwrap();
-        assert!(ground_map(&track).is_none());
+        assert!(ground_map(&track, None).is_none());
     }
 
     fn wheel(contact: Vec3, skid: f64) -> WheelState {

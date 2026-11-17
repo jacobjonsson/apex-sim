@@ -54,6 +54,12 @@ pub enum LandUse {
     Water = 7,
     /// Sand: beaches and the dunes' bare sand (APE-355).
     Sand = 8,
+    /// The dunes' grassland and heath (APE-361): marram grass, heather,
+    /// dry dune grass; grey-green, straw in summer.
+    Dune = 9,
+    /// Low scrub (APE-361): the dunes' sea buckthorn, creeping willow and
+    /// bramble, dark olive.
+    Scrub = 10,
 }
 
 impl LandUse {
@@ -67,6 +73,8 @@ impl LandUse {
             6 => Self::Bare,
             7 => Self::Water,
             8 => Self::Sand,
+            9 => Self::Dune,
+            10 => Self::Scrub,
             _ => Self::Unmapped,
         }
     }
