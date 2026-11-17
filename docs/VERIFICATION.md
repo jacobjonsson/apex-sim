@@ -148,6 +148,8 @@ What verification judges against is listed in
 | `invariant_limits` | `crates/vehicle/src/invariants.rs` (`Limits`) | policy |
 | `property_tolerances` | `tools/props/src/lib.rs` (`PROPERTIES`: assumptions, tolerances) | policy |
 | `kept_property_cases` | `data/props/cases/` | baseline |
+| `ff1600_provenance` | `data/provenance/ff1600_placeholder.toml` (APE-370) | mixed (reg, pub, inf, est, model per parameter) |
+| `ff1600_envelope` | `data/reference/ff1600_v1.toml` (APE-372) | mixed (each banded metric's basis; the rest our V1 baseline) |
 | `registry` | the list itself | policy |
 
 The rules:

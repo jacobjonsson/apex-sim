@@ -242,6 +242,24 @@ finish this, the tires need to be measured or fitted. A flat-track or
 trailer test of an ACB10 front and rear at 3-4 loads, 2-3 cambers and race
 pressures is enough for MF 5.2.
 
+## Reference envelope v1 (APE-372)
+
+The V1 car is frozen as a reference envelope,
+`data/reference/ff1600_v1.toml` (governed). `cargo xtask envelope` runs
+its cases headless and judges 376 named metrics against it: chassis-rig
+(75, among them the validation table below), tire-rig front and rear (56
+each), ffb-replay hands-off (22) and parking (17), `drive lap 3` at
+Zandvoort (119: times, sectors, the rim torque per lap of APE-371, tire
+and brake temperatures) and the four `ff1600_*` scenarios (31). The set-up
+is frozen by SHA-256 (car, tires, wheels, this provenance file, the track
+and the scenario specs) and so are the conditions: air 20 degC, road 25
+degC, dry, no fuel, new pads, fresh fluid, tires and brakes at ambient,
+the default robot. 22 metrics carry a band with its basis (the 9 targets
+below and 13 scenario assertions) and fail outside it; the other 354 are
+the V1 car's own numbers, a regression reference and not truth: a value
+that moves needs review. `--twice` checks that two runs agree bit for
+bit (they do: 0 of 376 differ).
+
 ## Validation targets and results
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-17):

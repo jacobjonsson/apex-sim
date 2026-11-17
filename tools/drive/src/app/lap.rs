@@ -19,7 +19,7 @@ use super::racing::{QUALIFYING_GRACE, finish_session, format_lap, marshal_focus,
 use super::shared::PHYSICS_HZ;
 use super::steer_stats::{SteeringLap, SteeringWatch};
 use apex_platform::ffb::FfbConfig;
-use super::summary::LapSession;
+use super::summary::{LapSession, ThermalLap};
 use super::venue::{Robot, Venue, save_replay, surface_text};
 
 /// The robot drives `laps` timed laps headless, as fast as the CPU
@@ -114,6 +114,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     // The rim torque per lap (APE-371).
     let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), FfbConfig::default().ramp_in.as_secs_f64());
     let mut steering_laps: Vec<SteeringLap> = Vec::new();
+    let mut thermal_laps: Vec<ThermalLap> = Vec::new();
     let mut timer = LapTimer::new();
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let mut out = CarOutput::default();
@@ -231,7 +232,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             race.update(track, t, &car, contact.as_ref().is_some_and(|c| !c.contacts.is_empty()), &field);
         }
         if let Some(lap) = ev.lap {
-            println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap.time), tires.take(&car));
+            let (text, thermal) = tires.take(&car);
+            println!("  lap {}: {}  {text}", timer.laps.len(), format_lap(lap.time));
+            thermal_laps.push(thermal);
             let steer = steering.take();
             println!("         {}", steer.text());
             steering_laps.push(steer);
@@ -259,7 +262,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
-            log.push(LapSession::of(qualifying, &timer, &steering_laps, t, wall, worst_offset, worst_line, outermost));
+            log.push(LapSession::of(qualifying, &timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
             return Err("robot stopped making progress".into());
         }
     }
@@ -271,7 +274,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_offset,
         worst_line
     );
-    log.push(LapSession::of(qualifying, &timer, &steering_laps, t, wall, worst_offset, worst_line, outermost));
+    log.push(LapSession::of(qualifying, &timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(
@@ -401,9 +404,20 @@ impl TireLapStats {
         }
     }
 
-    /// The lap's summary; starts the next lap. `car` as the lap ends.
-    fn take(&mut self, car: &Car) -> String {
+    /// The lap's summary, for the console and `--summary`; starts the
+    /// next lap. `car` as the lap ends.
+    fn take(&mut self, car: &Car) -> (String, ThermalLap) {
         let n = self.steps.max(1.0);
+        let c = |k: f64| k - ZERO_CELSIUS;
+        let thermal = ThermalLap {
+            tire_surface_c: [0, 1].map(|a| c(self.sums[a][0] / n)),
+            tire_carcass_c: [0, 1].map(|a| c(self.sums[a][1] / n)),
+            tire_pressure_kpa: [0, 1].map(|a| self.sums[a][2] / n / 1e3),
+            thermal_grip: [0, 1].map(|a| self.sums[a][3] / n),
+            lowest_thermal_grip: self.lowest,
+            disc_mean_c: self.brakes.map(|b| [0, 1].map(|a| c(b.disc_sum[a] / n))),
+            disc_hottest_c: self.brakes.map(|b| [0, 1].map(|a| c(b.hottest[a]))),
+        };
         let axle = |a: usize| {
             let s = self.sums[a];
             format!(
@@ -451,6 +465,6 @@ impl TireLapStats {
             line += &format!("\n         plank {text}");
         }
         *self = Self::default();
-        line
+        (line, thermal)
     }
 }

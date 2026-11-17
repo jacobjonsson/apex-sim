@@ -56,6 +56,7 @@
 //! (ab/mod.rs; `cargo xtask ab --help`).
 
 mod ab;
+mod envelope;
 mod perf;
 mod refs;
 
@@ -71,15 +72,19 @@ const OUT: &str = "out/verify";
 /// Where the evidence bundles go (one directory per run).
 const EVIDENCE: &str = "out/evidence";
 
-const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
+const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--envelope] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
 
   steps: clippy, test, build, lap, preview; with --perf also bench, perf;
-         always refs last (baselines and thresholds changed against main)
+         with --long the long-run scenarios; with --envelope the FF1600's
+         reference envelope (`cargo xtask envelope`); always refs last
+         (baselines and thresholds changed against main)
   --quick           clippy, lap 1, preview 5 (no tests)
   --perf            also the bench and the field preview, gated against
                     this machine's baseline (data/perf/baseline.toml)
   --save-baseline   write this run's perf numbers as the machine's baseline
                     (working tree: needs review until approved on main)
+  --envelope        also the FF1600 reference envelope: the rigs, laps and
+                    scenarios against data/reference/ff1600_v1.toml (~2 min)
   --only STEPS      just these steps (comma list)
   --track ID        lap, preview, bench and perf on this track
   --repeats N       field previews for the perf medians (default 3)
@@ -95,7 +100,11 @@ Exit 0 pass, 1 fail, 3 needs review.
 
        cargo xtask ab BASE_REF [RUN ...] [--repeats N] [--profile P] [-- ARGS]
   before -> after: the same runs on BASE_REF and the working tree
-  (`cargo xtask ab --help`).";
+  (`cargo xtask ab --help`).
+
+       cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
+  the FF1600's frozen validation cases against its reference envelope
+  (`cargo xtask envelope --help`).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -108,6 +117,7 @@ fn main() -> ExitCode {
             }
         },
         Some("ab") => ab::main(&args[1..]),
+        Some("envelope") => envelope::main(&args[1..]),
         Some("report") => report(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
@@ -128,13 +138,14 @@ struct Options {
     quick: bool,
     perf: bool,
     long: bool,
+    envelope: bool,
     save_baseline: bool,
     only: Option<Vec<String>>,
     track: Option<String>,
     repeats: usize,
 }
 
-const STEPS: [&str; 8] = ["clippy", "test", "build", "lap", "preview", "bench", "perf", "long"];
+const STEPS: [&str; 9] = ["clippy", "test", "build", "lap", "preview", "bench", "perf", "long", "envelope"];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
@@ -146,6 +157,7 @@ impl Options {
                 "--quick" => o.quick = true,
                 "--perf" => o.perf = true,
                 "--long" => o.long = true,
+                "--envelope" => o.envelope = true,
                 "--save-baseline" => o.save_baseline = true,
                 "--only" => {
                     let steps: Vec<String> = value("a list of steps")?.split(',').map(|s| s.trim().to_string()).collect();
@@ -172,6 +184,7 @@ impl Options {
     fn steps(&self) -> Vec<&'static str> {
         let wanted = |s: &str| match &self.only {
             Some(only) => only.iter().any(|o| o == s),
+            None if s == "envelope" => self.envelope,
             None if self.quick => !matches!(s, "test" | "bench" | "perf" | "long") || (s == "long" && self.long),
             None if s == "long" => self.long,
             None => !matches!(s, "bench" | "perf") || self.perf,
@@ -274,6 +287,7 @@ fn verify(o: &Options) -> ExitCode {
                 drive_exe = exe;
                 outcome
             }
+            "envelope" => envelope_step(&log),
             step => match &drive_exe {
                 Some(exe) => drive_step(step, exe, &log, o, &mut perf_runs, &approved),
                 None => Outcome::failed(name, &log, "not run: the release build of apex-drive failed"),
@@ -315,6 +329,50 @@ fn verify(o: &Options) -> ExitCode {
         g.print();
     }
     finish(&report)
+}
+
+/// The `envelope` step: `cargo xtask envelope` as a child (it builds its
+/// own rigs), judged by its result: its failures fail the step, its
+/// reviews are the step's.
+fn envelope_step(log: &str) -> Outcome {
+    let result = "out/envelope/result.json";
+    let _ = fs::remove_file(result);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xtask"));
+    run_logged(Command::new(exe).arg("envelope"), log);
+    let report = match fs::read_to_string(result).map_err(|e| e.to_string()).and_then(|t| Report::from_json(&t)) {
+        Ok(r) => r,
+        Err(e) => return Outcome::failed("envelope", log, &format!("no {result}: {e}\n{}", tail(&read_log(log), 20))),
+    };
+    let not = |s: Status| report.checks.iter().filter(|c| c.status == s).collect::<Vec<_>>();
+    let (failed, review) = (not(Status::Fail), not(Status::NeedsReview));
+    let metrics: usize = report.checks.iter().filter_map(|c| c.details["metrics"].as_u64()).sum::<u64>() as usize;
+    let line = format!(
+        "{metrics} metrics, {} checks: {} pass, {} fail, {} need review",
+        report.checks.len(),
+        report.count(Status::Pass),
+        failed.len(),
+        review.len()
+    );
+    let failure = (!failed.is_empty()).then(|| {
+        failed.iter().map(|c| format!("{}: {}\n{}", c.id, c.summary, c.failure.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n")
+    });
+    let mut reasons: Vec<String> = review.iter().flat_map(|c| c.review.iter().take(5).map(move |r| format!("{}: {r}", c.id))).collect();
+    let total: usize = review.iter().map(|c| c.review.len()).sum();
+    if total > reasons.len() {
+        reasons.push(format!("... {} more in {result}", total - reasons.len()));
+    }
+    Outcome {
+        name: "envelope",
+        pass: failed.is_empty(),
+        numbers: json!({ "status": report.status.word(), "checks": report.checks.len() }),
+        line,
+        log: log.into(),
+        failure,
+        evidence: vec![Artifact::new("summary", result), Artifact::new("summary", "out/envelope/envelope.md")],
+        review: reasons,
+        rerun: Some("cargo xtask envelope".into()),
+        ..Outcome::default()
+    }
 }
 
 /// A step's status, as its check has it.

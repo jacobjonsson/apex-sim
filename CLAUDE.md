@@ -227,6 +227,26 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   iterating. Run the full verify before committing. `--only
   STEP[,STEP]`, `--track ID`.
 
+### The FF1600 reference envelope
+
+```bash
+cargo xtask envelope
+```
+
+Runs the FF1600's frozen validation cases headless (chassis-rig,
+tire-rig front and rear, ffb-replay hands-off and parking, `drive lap 3`
+at Zandvoort in fixed conditions, the `ff1600_*` scenarios), about 2
+minutes, and checks every named metric (~380) against
+`data/reference/ff1600_v1.toml` as approved on main: out of its band
+fails, a value that moved or a changed frozen input (car, tire, wheel,
+track, spec files by SHA-256) needs review. `--twice` also checks the
+two runs agree bit for bit; `--save` rewrites the reference (governed:
+needs Jacob's approval, like a baseline); `--only CASE`. `cargo xtask
+verify --envelope` runs it as a step: use it for changes to the car's
+physics, tires, FFB or the robot. The rigs' own `--summary FILE`
+(chassis-rig, tire-rig, ffb-replay hands-off|parking) write the named
+metrics as JSON (`apex_core::rig_summary`).
+
 ### Before -> after numbers
 
 ```bash

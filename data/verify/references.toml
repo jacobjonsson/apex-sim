@@ -84,6 +84,13 @@ kind = "mixed"
 about = "where each FF1600 car, tire and wheel parameter comes from (reg, pub, inf, est, model) and the source registry (APE-370; docs/VALIDATION.md)"
 
 [[reference]]
+id = "ff1600_envelope"
+path = "data/reference/ff1600_v1.toml"
+format = "file"
+kind = "mixed"
+about = "the FF1600 reference envelope v1: every rig, lap and scenario metric of the V1 car, its frozen inputs and conditions, bands tagged by basis (APE-372; `cargo xtask envelope`)"
+
+[[reference]]
 id = "scenario_specs"
 path = "data/scenarios"
 format = "scenario_specs"
