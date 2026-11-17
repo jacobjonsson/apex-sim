@@ -130,6 +130,32 @@ each with its own empty `target/`. What helps them, measured on the Ryzen 7
   `ffb-spike` and `git push` are denied. These rules match command text,
   not programs. They are a guard, not a sandbox.
 
+## Videos
+
+`drive preview` records a robot lap as an MP4 without touching a device
+(APE-352). Each frame is piped raw into ffmpeg (`winget install
+Gyan.FFmpeg`; found on the PATH or in winget's folder, or name it with
+`--ffmpeg PATH` or `APEX_FFMPEG`), in lockstep with physics at 60 frames
+per simulated second, so the video plays at real speed however slowly it
+is drawn. `--clip FROM,TO` keeps only that stretch of simulated time and
+ends the run there. The FF1600's flying lap of Zandvoort, from the
+cockpit, 2 s either side of the line:
+
+```bash
+cargo run --release -p apex-drive -- preview 251 --track zandvoort --camera cockpit --size 1920x1080 --video out/video/zandvoort-lap.mp4 --clip 124.5,250.5
+```
+
+That is 7,561 frames (126 s, H.264 at CRF 18, about 425 MB), drawn in about
+65 s. `--camera chase|tv` for another view (the preview no longer switches
+to chase halfway when recording), `--no-hud` without the HUD, `--fps N`
+another rate. `--frames DIR` writes the frames as `frame_000000.png` ...
+instead (or as well): 8 MB each at 1920x1080, so give it a `--clip`; turn
+them into a video with `ffmpeg -framerate 60 -i DIR/frame_%06d.png -c:v
+libx264 -crf 18 -pix_fmt yuv420p lap.mp4`. To find a lap's line, `drive lap
+2 --track zandvoort` prints the same lap times as the preview's robot
+(at Zandvoort its timer starts 1.45 s into the run, so lap 1 ends at
+126.8 s and lap 2 at 248.3 s).
+
 ## Tracks
 
 The track library, `data/tracks/library.toml`, lists every track with its

@@ -28,7 +28,7 @@ use super::playback::Playback;
 use super::racing::{format_lap, recover, suggested_level, touch_after, touch_before, traffic};
 use super::render_loop::next_followed;
 use super::session::{StarterButton, column_feel};
-use super::shared::{PHYSICS_HZ, REPEATABLE_FRAME_STEPS, Shared, repeatable_steps};
+use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, lockstep_steps, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
 use super::venue::{PadsArg, Robot, TireStart, Venue, track_mismatch};
 
@@ -1020,6 +1020,52 @@ fn the_documented_command_lines_parse() {
         cli(&["textures", "fetch", "--force", "--optional", "asphalt", "grass"]),
         Ok(Cli::Textures(Action::Fetch(f))) if f.force && f.optional && f.only == ["asphalt", "grass"]
     ));
+}
+
+/// APE-352: `preview --video` / `--frames` record in lockstep (they
+/// imply --repeatable), 60 frames a simulated second unless --fps says
+/// otherwise; only the preview records, and a clip must lie in the run.
+#[test]
+fn a_preview_records_a_video_or_frames() {
+    let (mode, o) = runs(&[
+        "preview", "251", "--track", "zandvoort", "--camera", "cockpit", "--size", "1920x1080", "--no-hud", "--video", "out/video/lap.mp4", "--clip",
+        "124.5,250.5",
+    ]);
+    assert_eq!(mode, Mode::Preview { seconds: 251.0 });
+    let (d, r) = (&o.display, &o.display.record);
+    assert!(d.repeatable && d.no_hud && d.size == Some((1920, 1080)) && d.camera.as_deref() == Some("cockpit"));
+    assert!(r.on() && r.video == Some(PathBuf::from("out/video/lap.mp4")) && r.frames.is_none() && r.fps() == 60 && r.clip == Some((124.5, 250.5)));
+    assert!(!r.wants(124.49) && r.wants(124.5) && r.wants(250.5) && !r.past(250.5) && r.past(250.52));
+    let (_, o) = runs(&["preview", "20", "--frames", "DIR", "--fps", "30", "--ffmpeg", "C:/ffmpeg/bin/ffmpeg.exe"]);
+    let r = &o.display.record;
+    assert!(r.frames == Some(PathBuf::from("DIR")) && r.fps() == 30 && r.clip.is_none() && r.wants(0.0) && !r.past(1e6));
+    assert!(o.display.repeatable && r.ffmpeg == Some(PathBuf::from("C:/ffmpeg/bin/ffmpeg.exe")));
+    // Without them nothing is recorded and the run is as before.
+    let (_, o) = runs(&["preview", "20"]);
+    assert!(!o.display.record.on() && !o.display.repeatable);
+    for args in [
+        &["lap", "--video", "a.mp4"][..],
+        &["bench", "--frames", "DIR"],
+        &["--video", "a.mp4"],
+        &["preview", "--video"],
+        &["preview", "--fps", "60"],
+        &["preview", "--clip", "1,2"],
+        &["preview", "--ffmpeg", "ffmpeg.exe"],
+        &["preview", "--video", "a.mp4", "--fps", "5"],
+        &["preview", "--video", "a.mp4", "--fps", "sixty"],
+        &["preview", "--video", "a.mp4", "--clip", "5"],
+        &["preview", "--video", "a.mp4", "--clip", "5,2"],
+        &["preview", "--video", "a.mp4", "--clip", "-1,2"],
+        &["preview", "10", "--video", "a.mp4", "--clip", "2,11"],
+        &["preview", "--video", "a.mp4", "--shots", "DIR"],
+    ] {
+        refused(args);
+    }
+    // Frame k shows the nearest physics step to k / fps: 4 a frame as
+    // --repeatable always did, 16 or 17 at 60 fps.
+    assert!((0..1000).all(|k| lockstep_steps(k, REPEATABLE_FPS) == k * REPEATABLE_FRAME_STEPS));
+    assert_eq!((1..=6).map(|k| lockstep_steps(k, 60)).collect::<Vec<_>>(), [17, 33, 50, 67, 83, 100]);
+    assert_eq!(lockstep_steps(60 * 125, 60), 125 * u64::from(PHYSICS_HZ));
 }
 
 /// Every option in the usage header, with its value.

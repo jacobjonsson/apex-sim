@@ -70,6 +70,17 @@ struct Lockstep {
 /// simulated second, near the rig's 240 Hz, so the spray, the spokes'
 /// blur and the exposure's adapting look as in a normal run.
 pub(crate) const REPEATABLE_FRAME_STEPS: u64 = 4;
+/// `--repeatable`: frames per simulated second (250).
+pub(crate) const REPEATABLE_FPS: u32 = PHYSICS_HZ / REPEATABLE_FRAME_STEPS as u32;
+
+/// The physics steps frame `frame` shows in lockstep at `fps` frames
+/// per simulated second: `frame` * [`REPEATABLE_FRAME_STEPS`] at
+/// [`REPEATABLE_FPS`]; at a video's 60 the nearest step to each
+/// 1/60 s (16 or 17 steps a frame, APE-352).
+pub(crate) fn lockstep_steps(frame: u64, fps: u32) -> u64 {
+    let fps = u64::from(fps.max(1));
+    (frame * u64::from(PHYSICS_HZ) + fps / 2) / fps
+}
 
 /// `--repeatable`: the physics steps in a run of `seconds`.
 pub(crate) fn repeatable_steps(seconds: f64) -> u64 {

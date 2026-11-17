@@ -176,6 +176,19 @@
 //!                        rubber maps. The run takes as long as its frames
 //!                        do (about real time at 240 Hz); its latency
 //!                        figures mean nothing
+//!          --video FILE  preview: record the view as an H.264 MP4 (APE-352):
+//!                        each frame is piped raw into ffmpeg (on the PATH,
+//!                        or --ffmpeg PATH, or APEX_FFMPEG), in lockstep
+//!                        with physics at --fps (default 60) frames per
+//!                        simulated second, so it plays at real speed
+//!                        however slowly it was drawn. Implies
+//!                        --repeatable; the camera stays as --camera puts
+//!                        it (no switch to chase halfway). --size sets the
+//!                        frame, --no-hud hides the HUD
+//!          --frames DIR  preview: the same frames as PNGs, DIR/frame_000000.png
+//!                        ... (8 MB each at 1920x1080: give --clip)
+//!          --clip FROM,TO   with --video or --frames: only the frames from
+//!                        FROM to TO s of simulated time; the run ends at TO
 //!          --textures DIR   photo-scanned texture sets from DIR (default
 //!                        data/raw/textures, where `drive textures fetch`
 //!                        puts them; out/textures/standin for the
@@ -478,6 +491,7 @@ mod app {
     mod summary;
     mod telemetry;
     mod venue;
+    mod video;
     #[cfg(test)]
     mod tests;
 
@@ -709,6 +723,22 @@ mod app {
                 "--shots" => display.shots = Some(PathBuf::from(value(&mut it, flag, "a directory")?)),
                 "--test-scene" => display.test_scene = true,
                 "--repeatable" => display.repeatable = true,
+                "--video" => display.record.video = Some(PathBuf::from(value(&mut it, flag, "a file, e.g. out/video/lap.mp4")?)),
+                "--frames" => display.record.frames = Some(PathBuf::from(value(&mut it, flag, "a directory")?)),
+                "--ffmpeg" => display.record.ffmpeg = Some(PathBuf::from(value(&mut it, flag, "ffmpeg's executable")?)),
+                "--fps" => {
+                    let n = parsed(flag, value(&mut it, flag, "frames per second")?, "10 .. 250 frames per second")?;
+                    if !(10..=250).contains(&n) {
+                        return Err(format!("--fps {n}: expected 10 .. 250 frames per second"));
+                    }
+                    display.record.fps = Some(n);
+                }
+                "--clip" => {
+                    let v = value(&mut it, flag, "FROM,TO in seconds")?;
+                    let (a, b) = v.split_once(',').ok_or(format!("--clip {v:?}: expected FROM,TO in seconds, e.g. 122,247"))?;
+                    let a = real(flag, a, "FROM, 0 or more seconds", |a| a >= 0.0)?;
+                    display.record.clip = Some((a, real(flag, b, "TO, seconds after FROM", |b| b > a)?));
+                }
                 "--count-pixels" => display.count_pixels = true,
                 "--lap" => display.lap = true,
                 "--test-library" => display.test_library = true,
@@ -809,6 +839,22 @@ mod app {
                 ""
             };
             return Err(format!("unexpected argument {extra:?} after {after}{hint}"));
+        }
+        // Recording (APE-352): the preview's, in lockstep with physics.
+        let rec = &display.record;
+        if rec.on() {
+            let Mode::Preview { seconds } = mode else {
+                return Err("--video and --frames are for drive preview".into());
+            };
+            if display.shots.is_some() {
+                return Err("--shots and --video or --frames: one at a time".into());
+            }
+            if let Some((_, to)) = rec.clip.filter(|&(_, to)| to > seconds) {
+                return Err(format!("--clip ends at {to} s, after the run's {seconds} s (drive preview SECONDS)"));
+            }
+            display.repeatable = true;
+        } else if rec.fps.is_some() || rec.clip.is_some() || rec.ffmpeg.is_some() {
+            return Err("--fps, --clip and --ffmpeg go with --video or --frames".into());
         }
         Ok(Cli::Run(
             mode,
