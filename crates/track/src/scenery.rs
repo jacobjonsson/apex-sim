@@ -142,9 +142,17 @@ pub struct TracksideSettings {
     /// A grandstand opposite the pits (unless the file maps grandstands).
     #[serde(default = "yes")]
     pub grandstand: bool,
-    /// Guard rails along the verges where nothing is mapped.
+    /// Guard rails along the verges where nothing is mapped, the pit wall
+    /// and the rest of the placed barriers.
     #[serde(default = "yes")]
     pub barriers: bool,
+    /// The guard rails, tyre walls and catch fences placed along the
+    /// verges (with `barriers`). Off where the file's barriers are measured
+    /// round the whole lap (APE-357): a rail placed at the verge would
+    /// stand in the run-off, in front of the real one. The pit wall is
+    /// still placed where none is mapped.
+    #[serde(default = "yes")]
+    pub rails: bool,
     /// Procedural woods when the file has no trees.
     #[serde(default = "yes")]
     pub woods: bool,
@@ -156,7 +164,7 @@ fn yes() -> bool {
 
 impl Default for TracksideSettings {
     fn default() -> Self {
-        Self { pit_side: None, pits: true, grandstand: true, barriers: true, woods: true }
+        Self { pit_side: None, pits: true, grandstand: true, barriers: true, rails: true, woods: true }
     }
 }
 
@@ -167,6 +175,10 @@ pub struct BarrierDef {
     pub kind: BarrierKind,
     /// [x, y] [m].
     pub points: Vec<[f64; 2]>,
+    /// A car can hit it (default). Not where it stands behind another
+    /// barrier or out of reach of the track: drawn, not hit (APE-357).
+    #[serde(default = "yes")]
+    pub solid: bool,
 }
 
 /// A mapped building.
@@ -187,6 +199,8 @@ pub struct BuildingDef {
 pub struct Barrier {
     pub kind: BarrierKind,
     pub points: Vec<Vec3>,
+    /// A car can hit it ([`BarrierDef::solid`]; placed barriers always).
+    pub solid: bool,
 }
 
 /// A building as placed.
@@ -383,15 +397,20 @@ impl Scenery {
         let ground = |x: f64, y: f64| ground_height(track, x, y);
         let mut sc = Scenery::default();
 
-        // Mapped barriers, dropped where they would cross the track mesh.
+        // Mapped barriers, dropped where they would cross the asphalt or a
+        // kerb (on the verge's grass, or a run-off's, they stand: the verge
+        // runs on behind them).
+        let beside_track = |p: &Vec3| {
+            matches!(track.material_at(Vec3::new(p.x, p.y, 1e6)), crate::Material::Grass | crate::Material::Gravel | crate::Material::RunoffAsphalt) && near.clearance(p.x, p.y, 1.0) >= 0.0
+        };
         for def in &file.barrier {
             if def.points.len() < 2 {
                 continue;
             }
             let pts: Vec<Vec3> = def.points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect();
-            for run in split_runs(&densify(track, &pts, 2.0), |p| !track.on_mesh(p.x, p.y)) {
+            for run in split_runs(&densify(track, &pts, 2.0), beside_track) {
                 if run.len() >= 2 {
-                    sc.barriers.push(Barrier { kind: def.kind, points: run });
+                    sc.barriers.push(Barrier { kind: def.kind, points: run, solid: def.solid });
                 }
             }
         }
@@ -455,7 +474,7 @@ impl Scenery {
                 Some(side) => settings.pits.then_some(PitWall::Lane(side)),
                 None => straight.filter(|_| settings.pits).map(|r| PitWall::Straight(pit_side, r)),
             };
-            let placed = place_barriers(track, &near, &mapped_grid, pit_wall, straight);
+            let placed = place_barriers(track, &near, &mapped_grid, pit_wall, straight, settings.rails);
             sc.barriers.extend(placed);
         }
 
@@ -838,7 +857,7 @@ enum PitWall {
     Straight(Side, (f64, f64)),
 }
 
-fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall: Option<PitWall>, straight: Option<(f64, f64)>) -> Vec<Barrier> {
+fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall: Option<PitWall>, straight: Option<(f64, f64)>, rails: bool) -> Vec<Barrier> {
     let st = track.stations();
     let n = st.len();
     let length = track.length();
@@ -905,6 +924,9 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                     Some(r) if in_range(s.s, r) => BarrierKind::PitWall,
                     _ => BarrierKind::GuardRail,
                 };
+                if !rails && kind == BarrierKind::GuardRail {
+                    return None;
+                }
                 Some((Vec3::new(x, y, ground_height(track, x, y)), kind))
             })
             .collect();
@@ -916,7 +938,7 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
             if let Some(kind) = kind
                 && run.len() >= 3
             {
-                out.push(Barrier { kind, points: std::mem::take(run) });
+                out.push(Barrier { kind, points: std::mem::take(run), solid: true });
             }
             run.clear();
         };
@@ -964,7 +986,7 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
             .collect();
         for r in split_runs_opt(&tyres) {
             if r.len() >= 3 {
-                out.push(Barrier { kind: BarrierKind::TyreWall, points: r });
+                out.push(Barrier { kind: BarrierKind::TyreWall, points: r, solid: true });
             }
         }
         // Catch fences behind the rail along the start straight (the
@@ -984,7 +1006,7 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 .collect();
             for r in split_runs_opt(&fence) {
                 if r.len() >= 3 {
-                    out.push(Barrier { kind: BarrierKind::CatchFence, points: r });
+                    out.push(Barrier { kind: BarrierKind::CatchFence, points: r, solid: true });
                 }
             }
         }
@@ -1575,8 +1597,8 @@ mod tests {
         let file = SceneryFile {
             trees: vec![[tree.x, tree.y, 15.0, 4.0], [s.centre.x, s.centre.y, 15.0, 4.0]],
             barrier: vec![
-                BarrierDef { kind: BarrierKind::Fence, points: across.to_vec() },
-                BarrierDef { kind: BarrierKind::GuardRail, points: beside },
+                BarrierDef { kind: BarrierKind::Fence, points: across.to_vec(), solid: true },
+                BarrierDef { kind: BarrierKind::GuardRail, points: beside, solid: true },
             ],
             building: vec![
                 BuildingDef { kind: BuildingKind::Block, height: 6.0, footprint: house.to_vec() },
@@ -1605,6 +1627,45 @@ mod tests {
             .flat_map(|b| b.points.iter())
             .any(|q| (q.x - mapped_mid.x).hypot(q.y - mapped_mid.y) < 2.0);
         assert!(!placed_near);
+    }
+
+    /// Measured barriers (APE-357): a mapped rail on the verge's grass
+    /// stands (the verge runs on behind it), one that is not solid stays
+    /// so, and with `rails = false` the sim places no guard rails, tyre
+    /// walls or catch fences of its own, only the pit wall.
+    #[test]
+    fn measured_barriers_stand_on_the_verge_and_replace_the_placed_rails() {
+        let track = zandvoort();
+        let st = track.stations();
+        let i0 = 3300;
+        // On the verge's grass, 2 m beyond the kerb strip, on the left.
+        let at = |i: usize, o: f64| {
+            let s = st[i];
+            let d = s.half_width + track.kerb_strip(i)[1] + o;
+            [s.centre.x + s.left.x * d, s.centre.y + s.left.y * d]
+        };
+        let on_verge: Vec<[f64; 2]> = (0..20).map(|k| at(i0 - 10 + k, 2.0)).collect();
+        assert!(on_verge.iter().all(|p| track.on_mesh(p[0], p[1])), "on the verge's mesh");
+        let behind: Vec<[f64; 2]> = (0..20).map(|k| at(i0 - 10 + k, 2.5)).collect();
+        let mut file = SceneryFile {
+            barrier: vec![
+                BarrierDef { kind: BarrierKind::Wall, points: on_verge, solid: true },
+                BarrierDef { kind: BarrierKind::CatchFence, points: behind, solid: false },
+            ],
+            ..SceneryFile::default()
+        };
+        file.trackside.rails = false;
+        let sc = Scenery::build(&track, &file);
+        check_clear_of_track(&track, &sc);
+        let wall: f64 = sc.barriers.iter().filter(|b| b.kind == BarrierKind::Wall).map(|b| polyline_length(&b.points)).sum();
+        assert!(wall > 15.0, "the wall on the verge stands: {wall:.1} m");
+        assert!(sc.barriers.iter().filter(|b| b.kind == BarrierKind::Wall).all(|b| b.solid));
+        assert!(sc.barriers.iter().filter(|b| b.kind == BarrierKind::CatchFence).all(|b| !b.solid), "the fence stays loose, none placed");
+        assert!(!sc.barriers.iter().any(|b| matches!(b.kind, BarrierKind::GuardRail | BarrierKind::TyreWall)), "no placed rails");
+        assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::PitWall && b.solid), "the pit wall still");
+        // The default places them.
+        let sc = Scenery::build(&track, &SceneryFile::default());
+        assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::GuardRail) && sc.barriers.iter().all(|b| b.solid));
     }
 
     /// Every library track's scenery loads and places with nothing on the
