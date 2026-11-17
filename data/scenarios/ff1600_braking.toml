@@ -1,0 +1,68 @@
+# 100-0 km/h at full pedal on Zandvoort's main straight, the steering
+# holding the centreline: the chassis rig's braking test (FF1600_TARGETS
+# BrakingDistance100 and MeanBrakingDecel) on the real track's surface.
+name = "ff1600_braking"
+about = "FF1600 at 100 km/h, 150 m into Zandvoort's main straight, full brake pedal to a stop"
+track = "zandvoort"
+limit = 10.0
+
+[start]
+straight = 0
+into = 150.0
+offset = "centre"
+speed = 27.7778
+
+[[input]]
+t = 0.0
+brake = 1.0
+lane = "centre"
+
+[stop]
+when = "speed <= 0.3"
+after = 0.5
+
+[[assert]]
+name = "100-0 km/h stopping distance"
+metric = "distance"
+to = "speed <= 0.3"
+min = 26.0
+max = 36.0
+unit = "m"
+source = "estimated"
+note = "v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS BrakingDistance100, docs/VALIDATION.md"
+
+[[assert]]
+name = "mean decel 90-20 km/h"
+metric = "mean"
+channel = "long_g"
+from = "speed_kmh <= 90"
+to = "speed_kmh <= 20"
+min = -1.55
+max = -1.1
+unit = "g"
+source = "estimated"
+note = "tire mu, no downforce; FF1600_TARGETS MeanBrakingDecel (as deceleration, so negative here)"
+
+[[assert]]
+name = "heading held"
+metric = "max"
+channel = "abs_slip"
+max = 5.0
+unit = "deg"
+source = "policy"
+note = "a straight stop at full pedal does not turn the car (0 under 1 m/s)"
+
+[[assert]]
+name = "drift across"
+metric = "max"
+channel = "abs_offset"
+unit = "m"
+source = "estimated"
+note = "reported, not judged: locked front wheels cannot steer, and the straight's cross slope moves the car"
+
+[[assert]]
+name = "no spin"
+metric = "count"
+event = "spin"
+max = 0.0
+source = "policy"

@@ -97,7 +97,9 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- scenario NAME|all|list
     [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE]`: named
     headless scenarios (two_car_pass, standing_start_12, barrier_hit_25,
-    side_contact, spin_recovery), each checked, scenarios x seeds on every
+    side_contact, spin_recovery, and the TOML specs in `data/scenarios/`:
+    ff1600_launch, ff1600_braking, ff1600_skidpad, ff1600_kerb;
+    docs/SCENARIOS.md), each checked, scenarios x seeds on every
     core; a table, `out/scenario/summary.txt` and `summary.jsonl`, and a
     trace per run in `out/scenario/<name>/<seed>.trace`: one line per
     robot decision (follow, room, room.wait and why, defend, recover...),
@@ -105,7 +107,10 @@ We track the project in Linear, team **APE**
     than adding debug prints; add events in `trace.rs` where a decision
     is made (hooks read only: tracing must not change the cars). `--set`
     tries a scenario's number, `contact.*` or `driver.*` without editing
-    code (`scenario list` lists the keys)
+    code (`scenario list` lists the keys; a spec takes any number in its
+    file by its path, `--set start.speed=20`). A new situation to check
+    is a spec file (start, input timeline, weather, assertions with their
+    band's source), not code; `--file PATH` runs one from anywhere
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,

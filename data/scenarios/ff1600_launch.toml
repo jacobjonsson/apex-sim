@@ -1,0 +1,56 @@
+# Standing start on Zandvoort's main straight: full throttle on the
+# automatic clutch, upshifts at 6500 rpm (as the chassis rig's 0-100 km/h,
+# crates/vehicle/src/validation.rs), the steering holding the centreline.
+name = "ff1600_launch"
+about = "FF1600 standing start, full throttle, upshifts at 6500 rpm, 20 m into Zandvoort's main straight: 0-100 km/h"
+track = "zandvoort"
+limit = 15.0
+
+[start]
+straight = 0
+into = 20.0
+offset = "centre"
+speed = 0.0
+
+[[input]]
+t = 0.0
+throttle = 1.0
+lane = "centre"
+shift_up_rpm = 6500.0
+
+[stop]
+when = "speed_kmh >= 120"
+
+[[assert]]
+name = "0-100 km/h"
+metric = "time"
+to = "speed_kmh >= 100"
+min = 4.8
+max = 6.5
+unit = "s"
+source = "published"
+note = "secondary listings ~6.0 s (low confidence); FF1600_TARGETS ZeroTo100, docs/VALIDATION.md"
+
+[[assert]]
+name = "0-60 km/h"
+metric = "time"
+to = "speed_kmh >= 60"
+unit = "s"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "drives straight"
+metric = "max"
+channel = "abs_offset"
+max = 0.5
+unit = "m"
+source = "policy"
+note = "the lane holder keeps a launch within half a metre of the centreline"
+
+[[assert]]
+name = "no spin"
+metric = "count"
+event = "spin"
+max = 0.0
+source = "policy"

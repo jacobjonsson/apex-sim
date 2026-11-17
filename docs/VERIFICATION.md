@@ -143,6 +143,7 @@ What verification judges against is listed in
 | `gpu_budget` | `tools/drive/src/quality.rs` (`TARGET_HZ`, `GPU_SHARE`, `PASS_SHARES`) | policy |
 | `latency_targets` | `crates/core/src/latency.rs` | policy |
 | `ff1600_targets` | `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`) | mixed ([reg], [pub], [est]) |
+| `scenario_specs` | `data/scenarios/` (each spec's `[[assert]]` bands, docs/SCENARIOS.md) | mixed (each assertion's `source`) |
 | `registry` | the list itself | policy |
 
 The rules:
@@ -158,7 +159,8 @@ The rules:
   classified so an improvement can be told from an accepted regression:
   `tightened` (a better baseline number, a narrower window), `loosened`
   (a worse number, a wider window: a regression accepted), `shifted`,
-  `added`, `removed`, `changed` (a code item). `out/verify/refs.log`
+  `added`, `removed`, `changed` (a code item; a scenario spec's set-up).
+  A scenario spec's bands are classified one by one. `out/verify/refs.log`
   has each change and the `git diff`.
 - **Missing references need review.** No approved baseline for this
   machine and track, a metric without one, no approved `robot_lap`

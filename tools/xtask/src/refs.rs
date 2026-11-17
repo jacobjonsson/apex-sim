@@ -16,7 +16,9 @@
 //! tell an improvement from an accepted regression: `tightened` (a
 //! faster baseline, a narrower window), `loosened` (a slower baseline, a
 //! wider window: a regression accepted), `shifted`, `added`, `removed`,
-//! `changed` (code items). Any change makes the check needs_review, never
+//! `changed` (code items), and per assertion of a declarative scenario
+//! (APE-333: `data/scenarios`, a narrower band tightened, a wider one
+//! loosened). Any change makes the check needs_review, never
 //! pass: a branch cannot bless its own numbers. It becomes the reference
 //! when Jacob approves it and it lands on `main`. A missing reference
 //! (no `main`, no registry) is needs_review too.
@@ -44,7 +46,7 @@ struct Entry {
     id: String,
     path: String,
     /// How to compare it: "perf_baseline", "robot_lap", "rust_items",
-    /// "file".
+    /// "file", "scenario_specs" (a directory of scenario specs).
     #[serde(default = "file")]
     format: String,
     /// For rust_items: the items' first lines' starts (`pub const X`).
@@ -139,9 +141,13 @@ pub(crate) fn check(approved: &Approved) -> Outcome {
     let mut changed: Vec<(Entry, Vec<Change>)> = Vec::new();
     if approved.commit.is_some() {
         for e in entries.values() {
-            let now = fs::read_to_string(&e.path).ok().map(|t| t.replace("\r\n", "\n"));
-            let base = approved.text(&e.path);
-            let c = compare(e, base.as_deref(), now.as_deref());
+            let c = if e.format == "scenario_specs" {
+                scenario_dir(e, approved)
+            } else {
+                let now = fs::read_to_string(&e.path).ok().map(|t| t.replace("\r\n", "\n"));
+                let base = approved.text(&e.path);
+                compare(e, base.as_deref(), now.as_deref())
+            };
             if !c.is_empty() {
                 changed.push((e.clone(), c));
             }
@@ -206,6 +212,119 @@ fn compare(e: &Entry, base: Option<&str>, now: Option<&str>) -> Vec<Change> {
             _ => lines_changed(b, n),
         },
     }
+}
+
+/// A directory of scenario specs (APE-333): every file in it, approved
+/// against the working tree; a spec's assertions band by band.
+fn scenario_dir(e: &Entry, approved: &Approved) -> Vec<Change> {
+    let dir = e.path.trim_end_matches('/');
+    let mut files: Vec<String> = approved
+        .commit
+        .as_deref()
+        .and_then(|c| git(&["ls-tree", "-r", "--name-only", c, "--", &format!("{dir}/")]))
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    files.extend(files_under(std::path::Path::new(dir)));
+    files.sort();
+    files.dedup();
+    let mut out = Vec::new();
+    for f in &files {
+        let now = fs::read_to_string(f).ok().map(|t| t.replace("\r\n", "\n"));
+        let base = approved.text(f);
+        let spec = f.ends_with(".toml") && f.rsplit_once('/').is_some_and(|(d, _)| d == dir);
+        let name = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
+        match (base.as_deref(), now.as_deref()) {
+            (None, None) => {}
+            (None, Some(n)) if spec => {
+                let bands = asserts(n).map_or(0, |a| a.len());
+                out.push(change(Class::Added, format!("{name}: a new scenario ({bands} assertions)")));
+            }
+            (None, Some(_)) => out.push(change(Class::Added, format!("{name} is new on this branch"))),
+            (Some(_), None) => out.push(change(Class::Removed, format!("{name} was deleted"))),
+            (Some(b), Some(n)) if b == n => {}
+            (Some(b), Some(n)) if spec => out.extend(scenario_spec(name, b, n)),
+            (Some(b), Some(n)) => out.extend(lines_changed(b, n).into_iter().map(|c| change(c.class, format!("{name}: {}", c.what)))),
+        }
+    }
+    out
+}
+
+/// Every file under `dir`, with slashes.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    out
+}
+
+/// A spec's assertions: name -> (min, max, source).
+type Bands = BTreeMap<String, (Option<f64>, Option<f64>, String)>;
+
+fn asserts(text: &str) -> Option<Bands> {
+    let v: toml::Value = toml::from_str(text).ok()?;
+    let num = |x: Option<&toml::Value>| x.and_then(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64)));
+    let mut out = BTreeMap::new();
+    for a in v.get("assert").and_then(toml::Value::as_array).map_or(&[][..], |a| a.as_slice()) {
+        let name = a.get("name").and_then(toml::Value::as_str).unwrap_or("?").to_string();
+        out.insert(name, (num(a.get("min")), num(a.get("max")), a.get("source").and_then(toml::Value::as_str).unwrap_or("?").to_string()));
+    }
+    Some(out)
+}
+
+/// One spec's changes: each assertion's band (narrower tightened, wider
+/// loosened, else shifted; a band given or dropped), its source, and
+/// anything else in the file (the scenario itself: changed).
+fn scenario_spec(name: &str, b: &str, n: &str) -> Vec<Change> {
+    let (Some(ba), Some(na)) = (asserts(b), asserts(n)) else { return lines_changed(b, n) };
+    let mut out = Vec::new();
+    let show = |lo: Option<f64>, hi: Option<f64>| format!("[{}, {}]", lo.map_or("-".into(), |x| x.to_string()), hi.map_or("-".into(), |x| x.to_string()));
+    for (a, &(lo, hi, ref src)) in &na {
+        let Some(&(olo, ohi, ref osrc)) = ba.get(a) else {
+            out.push(change(Class::Added, format!("{name}: assertion {a:?} {} ({src})", show(lo, hi))));
+            continue;
+        };
+        if (olo, ohi) != (lo, hi) {
+            // Containment, an open end being infinitely wide.
+            let within = |l: Option<f64>, h: Option<f64>, ol: Option<f64>, oh: Option<f64>| ol.is_none_or(|ol| l.is_some_and(|l| l >= ol)) && oh.is_none_or(|oh| h.is_some_and(|h| h <= oh));
+            let class = if within(lo, hi, olo, ohi) {
+                Class::Tightened
+            } else if within(olo, ohi, lo, hi) {
+                Class::Loosened
+            } else {
+                Class::Shifted
+            };
+            out.push(change(class, format!("{name}: {a:?} {} -> {}", show(olo, ohi), show(lo, hi))));
+        }
+        if src != osrc {
+            out.push(change(Class::Changed, format!("{name}: {a:?} source {osrc} -> {src}")));
+        }
+    }
+    for a in ba.keys().filter(|a| !na.contains_key(*a)) {
+        out.push(change(Class::Removed, format!("{name}: assertion {a:?} (no longer checked)")));
+    }
+    // The rest of the file: the scenario the bands are about.
+    let strip = |t: &str| toml::from_str::<toml::Value>(t).ok().map(|mut v| {
+        if let Some(t) = v.as_table_mut() {
+            t.remove("assert");
+        }
+        v
+    });
+    let (sb, sn) = (strip(b), strip(n));
+    if sb != sn {
+        out.push(change(Class::Changed, format!("{name}: the scenario itself (start, inputs, conditions, ...): {}", lines_changed(b, n).into_iter().next().map_or(String::new(), |c| c.what))));
+    }
+    if out.is_empty() {
+        // Comments or notes alone.
+        out.extend(lines_changed(b, n).into_iter().map(|c| change(c.class, format!("{name}: {}", c.what))));
+    }
+    out
 }
 
 /// Lines only in one or the other (a short summary).
@@ -374,6 +493,23 @@ mod tests {
         let other = base.replace("machine = \"m\"", "machine = \"n\"");
         let c = perf_baseline(base, &format!("{base}\n{}", other));
         assert!(c.iter().any(|x| x.class == Class::Added && x.what.contains("n / t")), "{c:?}");
+    }
+
+    #[test]
+    fn scenario_bands_are_classified() {
+        let spec = |lo: &str, hi: &str, src: &str| format!("name = \"x\"\nlimit = 5.0\n[[assert]]\nname = \"a\"\nmin = {lo}\nmax = {hi}\nsource = \"{src}\"\n[[assert]]\nname = \"b\"\nmax = 0\nsource = \"policy\"\n");
+        let base = spec("1.0", "2.0", "estimated");
+        let class = |n: &str| scenario_spec("x.toml", &base, n).iter().map(|c| c.class).collect::<Vec<_>>();
+        assert_eq!(class(&spec("1.2", "2.0", "estimated")), [Class::Tightened]);
+        assert_eq!(class(&spec("0.5", "2.0", "estimated")), [Class::Loosened]);
+        assert_eq!(class(&spec("1.5", "2.5", "estimated")), [Class::Shifted]);
+        assert_eq!(class(&spec("1.0", "2.0", "measured")), [Class::Changed]);
+        assert_eq!(class(&base.replace("limit = 5.0", "limit = 6.0")), [Class::Changed]);
+        assert_eq!(class(&base.replace("max = 0\n", "max = 1\n")), [Class::Loosened]);
+        assert_eq!(class(&base.replace("[[assert]]\nname = \"b\"\nmax = 0\nsource = \"policy\"\n", "")), [Class::Removed]);
+        assert!(class(&base).is_empty());
+        // An open end is infinitely wide: dropping a max loosens.
+        assert_eq!(class(&base.replace("max = 0\n", "")), [Class::Loosened]);
     }
 
     #[test]

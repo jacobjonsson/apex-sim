@@ -12,7 +12,9 @@
 #           and metric: tightened = a better number, loosened = a worse
 #           one accepted), robot_lap (per track window: narrower =
 #           tightened, wider = loosened, moved = shifted), rust_items
-#           (the named items' text), file (any line)
+#           (the named items' text), file (any line), scenario_specs
+#           (a directory of scenario specs: each assertion's band, narrower
+#           = tightened, wider = loosened; any other edit = changed)
 #   items   rust_items: how each item's first line starts
 #   kind    what kind of truth it stands for: measured, regulatory,
 #           published, estimated, baseline (our own earlier results),
@@ -73,3 +75,10 @@ format = "rust_items"
 items = ["pub const FF1600_TARGETS"]
 kind = "mixed"
 about = "the FF1600 validation bands, each tagged [reg], [pub] or [est] (docs/VALIDATION.md)"
+
+[[reference]]
+id = "scenario_specs"
+path = "data/scenarios"
+format = "scenario_specs"
+kind = "mixed"
+about = "the declarative scenarios' assertion bands, each with its source kind (APE-333; docs/SCENARIOS.md)"

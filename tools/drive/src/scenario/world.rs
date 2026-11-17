@@ -20,9 +20,22 @@ use std::sync::Arc;
 /// The physics step [s].
 pub const DT: f64 = field::STEP;
 
-/// Controls for car 0 at time `t` [s] (None: its robot drives).
-/// `traffic`: every car where it was after the last step (car 0 first).
-pub type Script = fn(t: f64, car: &Car, track: &Track, traffic: &[Traffic], params: &Params) -> Option<Controls>;
+/// Controls for car 0 (None: its robot drives), from what [`Ctx`] shows.
+pub type Script = Box<dyn FnMut(&mut Ctx<'_>) -> Option<Controls>>;
+
+/// What a [`Script`] sees before each step: the time [s], car 0 (mutable,
+/// to shift its gears), its last step's output, the track, every car where
+/// it was after the last step (car 0 first; empty for a car alone), the
+/// run's parameters and the site (the reference robot's plan).
+pub struct Ctx<'a> {
+    pub t: f64,
+    pub car: &'a mut Car,
+    pub out: &'a CarOutput,
+    pub track: &'a Track,
+    pub traffic: &'a [Traffic],
+    pub params: &'a Params,
+    pub site: &'a Site,
+}
 
 /// The cars before the start: placed, their robots chosen.
 pub struct Setup {
@@ -110,8 +123,8 @@ impl Setup {
     }
 
     /// Car 0 drives by `script` while it gives controls.
-    pub fn script(&mut self, script: Script) {
-        self.script = Some(script);
+    pub fn script(&mut self, script: impl FnMut(&mut Ctx<'_>) -> Option<Controls> + 'static) {
+        self.script = Some(Box::new(script));
     }
 
     /// A race (lights, flags) for the whole field.
@@ -132,12 +145,14 @@ impl Setup {
         let contact_params = params.contact(ContactParams::default());
         let contact = field::touching_with(&focus, &mut field, &site.def, &site.track, site.walls.clone(), contact_params);
         let n = 1 + field.len();
+        let scripted = script.is_some();
         let starts: Vec<Traffic> = (0..n).map(|k| locate(&site.track, if k == 0 { &focus } else { &field.rivals[k - 1].car }, None).0).collect();
         World {
             site,
             focus,
             pilot,
             out: CarOutput::default(),
+            controls: Controls::default(),
             script,
             marshal: Marshal::default(),
             timer: LapTimer::new(),
@@ -156,7 +171,7 @@ impl Setup {
             marks: Vec::new(),
             spins: Vec::new(),
             values: Vec::new(),
-            scripted: script.is_some(),
+            scripted,
         }
     }
 }
@@ -196,6 +211,8 @@ pub struct World {
     pub focus: Car,
     pub pilot: Autopilot,
     out: CarOutput,
+    /// What car 0 was last driven with (its script's or its robot's).
+    controls: Controls,
     script: Option<Script>,
     marshal: Marshal,
     pub timer: LapTimer,
@@ -233,6 +250,17 @@ impl World {
 
     pub fn car(&self, k: usize) -> &Car {
         if k == 0 { &self.focus } else { &self.field.rivals[k - 1].car }
+    }
+
+    /// Car `k`, to change (its surface, as the weather changes).
+    pub fn car_mut(&mut self, k: usize) -> &mut Car {
+        if k == 0 { &mut self.focus } else { &mut self.field.rivals[k - 1].car }
+    }
+
+    /// Car 0's last step: what it put out, and the controls it was driven
+    /// with.
+    pub fn focus_step(&self) -> (&CarOutput, &Controls) {
+        (&self.out, &self.controls)
     }
 
     pub fn track(&self) -> &Arc<Track> {
@@ -310,7 +338,10 @@ impl World {
             self.focus.place(x, y, yaw);
             self.pilot.reset();
         }
-        let scripted = self.script.and_then(|s| s(self.t, &self.focus, &track, &self.contact.traffic, &self.params));
+        let site = Arc::clone(&self.site);
+        let scripted = self.script.as_mut().and_then(|s| {
+            s(&mut Ctx { t: self.t, car: &mut self.focus, out: &self.out, track: &track, traffic: &self.contact.traffic, params: &self.params, site: &site })
+        });
         if self.scripted && scripted.is_none() {
             trace::emit(0, What::Note("script over: the robot drives".into()));
         }
@@ -319,6 +350,7 @@ impl World {
             Some(c) => c,
             None => self.pilot.controls_in_traffic(&track, &mut self.focus, &self.out, &self.contact.traffic, 0, DT),
         };
+        self.controls = controls;
         self.out = self.focus.step(&controls, DT);
         self.contact.after_step(&self.focus);
         let ev = self.timer.update(&track, self.focus.position, Some(&wheel_contacts(&self.focus, &self.out)), self.t);
