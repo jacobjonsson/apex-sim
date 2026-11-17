@@ -28,8 +28,9 @@ use std::time::Instant;
 use super::config::{ControlsConfig, DEFAULT_YEAR, Place};
 use super::display::{DisplayArgs, SPARKS_BEHIND, SPARKS_SHOT, Shot, ShotView, frame_screens};
 use super::AnyResult;
-use super::shared::{PHYSICS_HZ, REPEATABLE_FRAME_STEPS, Shared, repeatable_steps};
+use super::shared::{REPEATABLE_FPS, Shared, lockstep_steps, repeatable_steps};
 use super::venue::Venue;
+use super::video::Recorder;
 
 /// The scene pass per draw group: each group's GPU time per frame over
 /// all views, and with `--count-pixels` the pixels it shades.
@@ -244,6 +245,9 @@ pub(crate) fn render_loop(
     preview_seconds: Option<f64>,
 ) -> AnyResult<RenderReport> {
     let display = args.apply(cfg.display.clone());
+    // `preview --video`/`--frames` (APE-352): ffmpeg found and the
+    // folders made before the run, not after it.
+    let mut recorder = Recorder::new(&args.record)?;
     let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
     let (ww, wh) = args.size.unwrap_or((1600, 900));
     let mut window = Window::new("apex-sim", ww, wh)?;
@@ -469,7 +473,8 @@ pub(crate) fn render_loop(
         _ => (false, false),
     };
     let mut tv_cameras = venue.track.as_ref().map(|t| crate::tv::TvCameras::new(t));
-    let mut chase_from = preview_seconds.map(|s| 0.5 * s);
+    // Not while recording: the camera stays as `--camera` puts it.
+    let mut chase_from = preview_seconds.map(|s| 0.5 * s).filter(|_| recorder.is_none());
     let mut head = Head::new(display.head_movement);
     let start = Instant::now();
     shared.rendering.store(true, Ordering::SeqCst);
@@ -490,9 +495,11 @@ pub(crate) fn render_loop(
     // k showing the car after k * REPEATABLE_FRAME_STEPS of them and
     // this loop's clock simulated time, so the shots (timed on it) and
     // everything that moves with time (the spokes' blur, the spray,
-    // rain, the exposure adapting) come out the same every run.
+    // rain, the exposure adapting) come out the same every run. A
+    // recording's frames are the video's, 1/60 s apart (`--fps`).
     let lockstep = preview_seconds.filter(|_| args.repeatable).map(repeatable_steps);
-    let frame_time = REPEATABLE_FRAME_STEPS as f64 / f64::from(PHYSICS_HZ);
+    let fps = recorder.as_ref().map_or(REPEATABLE_FPS, Recorder::fps);
+    let frame_time = 1.0 / f64::from(fps);
     let mut frame = 0u64;
     if lockstep.is_some() {
         shutter = frame_time;
@@ -514,9 +521,11 @@ pub(crate) fn render_loop(
         // came, or its time had not come when physics stopped) is taken
         // before leaving. In lockstep, the run is over once a frame has
         // asked for its last step.
-        let wanted = lockstep.map(|total| (frame * REPEATABLE_FRAME_STEPS).min(total));
-        let finished = physics_thread.is_finished() || lockstep.is_some_and(|total| frame * REPEATABLE_FRAME_STEPS >= total);
+        let wanted = lockstep.map(|total| lockstep_steps(frame, fps).min(total));
         let elapsed = if lockstep.is_some() { frame as f64 * frame_time } else { start.elapsed().as_secs_f64() };
+        let finished = physics_thread.is_finished()
+            || lockstep.is_some_and(|total| lockstep_steps(frame, fps) >= total)
+            || recorder.as_ref().is_some_and(|r| r.past(elapsed));
         frame += 1;
         if let Some(w) = wanted {
             shared.want_steps(w);
@@ -562,7 +571,10 @@ pub(crate) fn render_loop(
             chase_from = None;
             chase = !chase;
         }
-        if let Some((w, h)) = window.take_resize() {
+        // A recording keeps its frame size.
+        if let Some((w, h)) = window.take_resize()
+            && recorder.is_none()
+        {
             renderer.resize(w, h)?;
         }
         // Wait for the swapchain first, then take the newest physics
@@ -676,6 +688,11 @@ pub(crate) fn render_loop(
             pending_shot = Some(&shots[i]);
             taken[i] = true;
         }
+        // A video frame: the live view, copied out and shown.
+        let capture = pending_shot.is_none() && recorder.as_ref().is_some_and(|r| r.wants(elapsed));
+        if capture {
+            renderer.request_capture();
+        }
         // Triple screens: each third of the window is one monitor (not
         // for a shot from its own camera, see `frame_screens`).
         let screens = frame_screens(triple, pending_shot.map(|s| s.view), f64::from(w) / 3.0 / f64::from(h));
@@ -745,6 +762,7 @@ pub(crate) fn render_loop(
         // counted apart, as the GPU's times are (APE-137).
         let cpu = (cpu_start.elapsed().as_secs_f64() * 1e3) as f32;
         match pending_shot {
+            _ if capture => shot_cpu_ms.push(cpu),
             None if cpu_ms.len() < 1 << 20 => cpu_ms.push(cpu),
             Some(_) => shot_cpu_ms.push(cpu),
             None => {}
@@ -769,6 +787,10 @@ pub(crate) fn render_loop(
                 }
                 None => stretch_from = Some((elapsed, s, g)),
             }
+        }
+        if capture && let Some(r) = &mut recorder {
+            let img = renderer.take_screenshot()?.ok_or("recording: a frame was not captured")?;
+            r.push(elapsed, img)?;
         }
         if let Some(shot) = pending_shot.take() {
             match renderer.take_screenshot()? {
@@ -803,6 +825,9 @@ pub(crate) fn render_loop(
                 }
             }
         }
+    }
+    if let Some(r) = recorder {
+        r.finish()?;
     }
     sound::print_stats(audio.as_ref());
     let gpu = renderer.gpu_times();

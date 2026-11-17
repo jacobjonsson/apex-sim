@@ -62,6 +62,9 @@ pub(crate) struct DisplayArgs {
     /// preview: physics in lockstep with the frames, each frame a
     /// fixed step of simulated time (`--repeatable`, APE-148).
     pub(crate) repeatable: bool,
+    /// preview: the frames to a video or PNGs (`--video`, `--frames`,
+    /// APE-352).
+    pub(crate) record: super::video::Record,
 }
 
 /// A preview screenshot: when, where to, and from which camera.

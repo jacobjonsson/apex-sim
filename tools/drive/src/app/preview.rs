@@ -320,11 +320,16 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     report.timing = RunTiming::new(&ffb_stats, &rows, busy, field_timing);
     write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)?;
     let budget = display.gpu_budget.map_or_else(Budget::default, |frame_ms| Budget { frame_ms });
+    // A recording's frames wait for the copy out and the encoder: not
+    // the rig's frame rate, so no budget (APE-352).
     let checks = match &report.gpu {
+        _ if display.record.on() => Vec::new(),
         Some(g) => budget.check(g.frame_p99_ms, [g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.depth_ms, g.ao_ms, g.ssr_ms, g.post_ms]),
         None => Vec::new(),
     };
-    if checks.is_empty() {
+    if display.record.on() {
+        println!("gpu budget: not checked (recording)");
+    } else if checks.is_empty() {
         println!("gpu budget: not checked (no GPU timestamps)");
     } else {
         println!("gpu budget ({:.3} ms per frame at p99, half a {:.0} Hz frame; passes their share on the mean):", budget.frame_ms, crate::quality::TARGET_HZ);

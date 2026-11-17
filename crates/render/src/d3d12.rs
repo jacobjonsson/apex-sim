@@ -1279,6 +1279,9 @@ pub struct Renderer {
     /// Per-frame upload buffers for overlay vertices.
     overlay_buffers: Vec<ID3D12Resource>,
     screenshot_requested: bool,
+    /// The capture asked for is a video frame (`request_capture`): shown
+    /// like any other frame, not drawn apart.
+    capture_shown: bool,
     readback: Option<Readback>,
     /// The readback buffer of the last screenshot taken, for the next one
     /// (25 MB on triple screens: not made again for every shot).
@@ -1777,6 +1780,7 @@ impl Renderer {
                 ibv,
                 overlay_buffers,
                 screenshot_requested: false,
+                capture_shown: false,
                 readback: None,
                 spare_readback: None,
                 fence,
@@ -2548,6 +2552,16 @@ impl Renderer {
     /// window keeps the last frame shown until the next `render`.
     pub fn request_screenshot(&mut self) {
         self.screenshot_requested = true;
+    }
+
+    /// Capture the next rendered frame as a video frame (`drive preview
+    /// --video`, APE-352); collect it with `take_screenshot`. Unlike a
+    /// screenshot the frame is presented and the next one goes on from
+    /// it (the reflections' history), so a run of captures is the view
+    /// as shown. Its GPU time is counted apart, with the copy.
+    pub fn request_capture(&mut self) {
+        self.screenshot_requested = true;
+        self.capture_shown = true;
     }
 
     /// The frame captured after `request_screenshot`, once it has been
@@ -3726,6 +3740,7 @@ impl Renderer {
             }
 
             let mut readback = None;
+            let shown_capture = std::mem::take(&mut self.capture_shown);
             if std::mem::take(&mut self.screenshot_requested) {
                 let desc = back.GetDesc();
                 let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -3808,7 +3823,7 @@ impl Renderer {
             // over its reflections).
             if !reflections {
                 self.ssr_history.valid = false;
-            } else if readback.is_none() {
+            } else if readback.is_none() || shown_capture {
                 self.ssr_history =
                     SsrHistory { valid: true, in_b: ssr_now_in_b, camera: Some(cam), views: views.clone(), frames: ssr_frame.wrapping_add(1) };
             }
@@ -3819,7 +3834,7 @@ impl Renderer {
             // current and the next frame draws over it. Nothing went to the
             // swapchain, so the latency waitable will not signal for it:
             // the next frame must not wait on it again.
-            if readback.is_none() {
+            if readback.is_none() || shown_capture {
                 apex_core::profile_scope!("present");
                 self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
                 self.frames += 1;
