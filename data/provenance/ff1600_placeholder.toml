@@ -98,6 +98,34 @@ url = "https://en.wikipedia.org/wiki/Ford_Kent_engine"
 kind = "reference"
 access = "encyclopedia article; bore and stroke agree with period listings (80.96 x 77.62 mm)"
 
+[[source]]
+id = "S11"
+title = "Kent Formula Ford 1600 engine, racecarsdirect.com advert 68538 (Paul Simms), with its dyno sheet 'RPM, BHP and Torque Run 1', 23 Nov 2015"
+url = "https://racecarsdirect.com/Advert/Details/68538/kent-formula-ford-1600-engine"
+kind = "builder"
+access = "sale advert with a photographed in-house dyno sheet (table: lb ft and bhp at 4000-6500 rpm, correction factor 0.979, standard not named); 107 bhp peak"
+
+[[source]]
+id = "S12"
+title = "FF1600 Engine, racecarsdirect.com advert 149365, 'FF1600 Crossflow Power Chart' (built to the 2023 HSCC Classic FF winning spec)"
+url = "https://racecarsdirect.com/Advert/Details/149365"
+kind = "builder"
+access = "sale advert with a builder's power chart (hp against rpm, 4000-6800, no correction stated), read to ~1 hp; 110 bhp at 5900 rpm"
+
+[[source]]
+id = "S13"
+title = "FF1600 Engine, racecarsdirect.com advert 143203, 'FF1600 Power Chart' (same builder as S12)"
+url = "https://www.racecarsdirect.com/Advert/Details/143203/ff1600-engine"
+kind = "builder"
+access = "sale advert with a raw dyno trace (hp against rpm, 3000-6750, no correction stated), read to ~1-2 hp; 108 bhp at 6250 rpm"
+
+[[source]]
+id = "S14"
+title = "Minister Power, Formula Ford 1600 Kent engine data page"
+url = "http://www.bikerhouse.com/testsite/minister2011/Engine%20Data%20Pages/ff1600_kent_DataPage.php"
+kind = "builder"
+access = "engine builder's web page: maximum power at 6400 rpm, maximum torque at 4200 rpm, no values"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
@@ -175,7 +203,14 @@ note = "Motul RBF 600 Factory Line: 205 degC wet (was 216, from an older RBF600 
 files = ["cars/ff1600_placeholder.toml"]
 key = "engine"
 kind = "est"
-note = "inertia, idle, torque curve shape (peak 80 kW between S3's 105 PS and S4-S6's 110-116 hp), friction, starter, compression ratio and loss"
+note = "inertia, idle, friction, starter, compression ratio and loss"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine.torque_curve"
+kind = "inf"
+sources = ["S11", "S12", "S13", "S14"]
+note = "4000-6500 rpm the mean of three race Kents' dyno sheets (S12, S13 power read off the charts, T = P / omega), each within 7 N m of it; 3500 from S13; 7000 the 6000-6500 fall extended to S12 / S13's ~106 N m at 6750-6800; 1000-3000 rpm est (no sheet below 3000). Peak 141 N m at 4500 (S14: 4200), 79.8 kW at 6000 (sheets 107-110 bhp at 5900-6250)"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]

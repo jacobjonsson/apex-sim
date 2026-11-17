@@ -3767,7 +3767,8 @@ mod tests {
         for _ in 0..10_000 {
             let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
             let d = out.drivetrain;
-            if (6450.0..6550.0).contains(&rpm) && !d.limiter && d.clutch_slip_rpm.abs() < 1.0 {
+            // Peak power: 6000 rpm on the dyno-sheet curve (APE-378).
+            if (5950.0..6050.0).contains(&rpm) && !d.limiter && d.clutch_slip_rpm.abs() < 1.0 {
                 let brake_power = d.engine_torque * rpm * std::f64::consts::TAU / 60.0;
                 at_peak = Some(out.fuel_flow / brake_power * 3.6e9);
                 break;

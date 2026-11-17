@@ -48,6 +48,10 @@ on a FAIL.
 | S8 | EN 228 unleaded petrol, quoted on a supplier's sheet for IS EN 228:2012 ([PDF](https://inverenergy.ie/wp-content/uploads/2019/11/Petrol.pdf)) | Density at 15 degC 720-775 kg/m^3: the fuel's 0.745 kg/l is its middle. The standard itself is sold by CEN members |
 | S9 | Motul, *RBF 600 Factory Line* technical data sheet, 2025-09-11 ([PDF](https://azupim01.motul.com/media/motulData/DO/base/rbf_600_factory_line_en_za_motul_48100_20250911.pdf)) | Brake fluid: dry boiling point 312 degC, wet 205 degC (3 % water). Until APE-370 the car had 216 wet, from an older "RBF600 Competition" sheet |
 | S10 | *Ford Kent engine*, Wikipedia ([page](https://en.wikipedia.org/wiki/Ford_Kent_engine)) | The 1.6 crossflow: 1599 cc, 81.0 x 77.6 mm, inline four (period listings give 80.96 x 77.62 mm) |
+| S11 | Kent Formula Ford 1600 engine, racecarsdirect.com advert 68538 (Paul Simms), its dyno sheet "RPM, BHP and Torque Run 1", 23 Nov 2015 ([advert](https://racecarsdirect.com/Advert/Details/68538/kent-formula-ford-1600-engine)) | **Builder's dyno sheet**, a table: 107.69 / 106.71 / 102.8 / 99.86 / 93.98 / 84.68 lb ft at 4000-6500 rpm in 500 rpm steps, 107.37 bhp at 6000. Correction factor 0.979, standard not named |
+| S12 | FF1600 Engine, racecarsdirect.com advert 149365, "FF1600 Crossflow Power Chart" ([advert](https://racecarsdirect.com/Advert/Details/149365)) | **Builder's power chart** (hp against rpm, 4000-6800), read to ~1 hp: 75 hp at 4000, 100.7 at 5100, 110 at 5900, 107 at 6250, 103 at 6800. No correction stated |
+| S13 | FF1600 Engine, racecarsdirect.com advert 143203, "FF1600 Power Chart", same builder as S12 ([advert](https://www.racecarsdirect.com/Advert/Details/143203/ff1600-engine)) | **Raw dyno trace** (hp against rpm, 3000-6750), read to ~1-2 hp: 61-70 hp at 3200-3750, 78 at 4000, 98 at 5000, 105 at 6000, 108 peak at 6250, 100 at 6750. No correction stated |
+| S14 | Minister Power, *Formula Ford 1600 Kent engine data page* ([page](http://www.bikerhouse.com/testsite/minister2011/Engine%20Data%20Pages/ff1600_kent_DataPage.php)) | Engine builder: maximum power at 6400 rpm, maximum torque at 4200 rpm (no values) |
 
 Chassis dimensions vary between makes and eras. The rules leave wheelbase
 and track free, and a period Alexis was quoted (on an unsourced web page) at
@@ -242,6 +246,55 @@ finish this, the tires need to be measured or fitted. A flat-track or
 trailer test of an ACB10 front and rear at 3-4 loads, 2-3 cambers and race
 pressures is enough for MF 5.2.
 
+## Engine torque curve from dyno sheets (APE-378)
+
+The Kent's full-throttle torque curve was a hand-drawn shape (138 N m at
+4500 rpm, 80 kW at 6500). Published race-FF1600 dyno data turned up in
+three builders' sale adverts, the only full curves found: no magazine
+test or builder's data page gives one (S7 and S14 give only the peak's
+rpm; forum quotes of 99-117 bhp come without a curve). S11 is a table of
+torque and power; S12 and S13 are power charts, read off to about 1 hp
+and turned into torque, `T = P / omega`. From 4000 to 6500 rpm the three
+agree within 7 N m of their mean at every point, and the curve is that
+mean **[inf]**:
+
+| rpm | S11 | S12 | S13 | Curve (N m) | Before |
+|-----|-----|-----|-----|-------------|--------|
+| 3500 | | | 134 | 134 | 125 (interpolated) |
+| 4000 | 146.0 | 133.5 | 139.3 | 140 | 132 |
+| 4500 | 144.7 | 136.1 | 142.8 | 141 | 138 |
+| 5000 | 139.4 | 140.4 | 139.6 | 140 | 137 |
+| 5500 | 135.4 | 133.9 | 132 | 134 | 133 |
+| 6000 | 127.4 | 128.8 | 125 | 127 | 127 |
+| 6500 | 114.8 | 114.9 | 111 | 114 | 118 |
+| 7000 | | | | 100 | 105 |
+
+The 7000 rpm point extends the 6000-6500 fall so that the limiter (6800)
+sees S12 / S13's ~106 N m at 6750-6800. Below 3500 nothing is published
+(S13 starts at 3000 with a transient), so 1000-3000 rpm stays **[est]**
+(3000 raised 118 -> 128 N m to meet S13). Peak power is now 79.8 kW
+(107 bhp) at 6000 rpm, where the sheets give 107-110 bhp at 5900-6250;
+peak torque 141 N m at 4500 rpm (S14 says 4200). What remains uncertain: the
+sheets' correction standards are not stated (S11 applies 0.979), the
+charts may be in metric hp (1.4 % less torque), and engines differ by
+builder and by dyno ("one dyno's 106 bhp is another's 110").
+
+Before -> after (`cargo xtask ab main lap chassis-rig scenario:ff1600_launch`):
+
+| | Before | After |
+|-|--------|-------|
+| Peak power | 80.3 kW at 6500 rpm | 79.8 kW at 6000 rpm |
+| 0-100 km/h, validation (upshift 6500) | 5.22 s | 5.12 s |
+| 0-50 / 0-160 km/h, chassis-rig | 2.62 / 11.51 s | 2.55 / 11.38 s |
+| Top speed after 40 s | 196 km/h | 196 km/h |
+| `ff1600_launch` 0-100 / 0-60 km/h | 5.126 / 3.005 s | 5.037 / 2.926 s |
+| Zandvoort robot laps 1 / 2 / 3 (`drive lap 3`) | 125.66 / 121.70 / 120.86 s | 125.17 / 121.29 / 120.47 s |
+
+The rest of the validation table is unchanged. Provenance: 2 reg, 8 pub,
+7 inf, 443 est, 19 model (the curve est -> inf). A dyno run of a sealed
+Kent from 2500 rpm, with its correction standard, would replace the low
+end and settle the correction.
+
 ## Reference envelope v1 (APE-372)
 
 The V1 car is frozen as a reference envelope,
@@ -271,8 +324,8 @@ it no fuel, so the table is the same with the tank in the file.
 | Target | Band | Basis | Result |
 |--------|------|-------|--------|
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
-| Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
-| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.22 s |
+| Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 79.8 kW at 6000 rpm (dyno-sheet curve, APE-378; 80.3 at 6500 before) |
+| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.12 s (5.22 before APE-378) |
 | Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
 | Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.53 deg/g (steering stiffness, APE-252; +0.37 rigid) |
 | Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 63 ms |
