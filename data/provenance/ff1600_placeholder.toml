@@ -1,0 +1,356 @@
+# Where every number of the FF1600 comes from (APE-370; crates/vehicle/src/provenance.rs).
+#
+# Each numeric parameter of the car, tire and wheel files resolves to the
+# [[param]] whose key pattern matches it most specifically (dotted path, `*`
+# for any one segment; a pattern covers everything under it). Kinds:
+#   reg    fixed by the class regulations
+#   pub    published for a real car or part (manufacturer, datasheet, standard, listing)
+#   inf    worked out from reg / pub values by the arithmetic or physics in the note
+#   est    our estimate for the class: plausible, NOT measured
+#   model  a modelling or numerical choice, no property of the real car
+# reg, pub and inf cite sources from the registry below. `cargo test -p
+# apex-vehicle provenance` fails on a parameter without an entry, an entry
+# that resolves nothing, an unknown source, or an inline tag in a data file
+# (`# ... [est]` on a parameter's line or its table header) that disagrees.
+# `chassis-rig` prints the counts and the sourced list. The sources are
+# described in docs/VALIDATION.md.
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/ff1600_placeholder.toml"
+files = [
+  "cars/ff1600_placeholder.toml",
+  "tires/ff1600_front_placeholder.toml",
+  "tires/ff1600_rear_placeholder.toml",
+  "wheels/ff1600_front_placeholder.toml",
+  "wheels/ff1600_rear_placeholder.toml",
+]
+
+# ---------------------------------------------------------------- sources
+
+[[source]]
+id = "S1"
+title = "Ford Motor Company, Formula Ford 1600 Kent Technical Regulations, published copy 22 Mar 2023"
+url = "https://www.sbf.se/download/18.3824262719a1556a66b6e8d4/1761564835477/2023-FF1600-KENT-TECHNICAL-PUBLISHED-22.03.2023-1.pdf"
+kind = "regulation"
+access = "public PDF (hosted by the Swedish federation); primary"
+
+[[source]]
+id = "S2"
+title = "BRSCC, 2023 National Formula Ford 1600 Championship Sporting & Technical Regulations, 29 Mar 2023"
+url = "https://brscc.co.uk/wp-content/uploads/2023/03/2023-National-Formula-Ford-Championship-Sporting-and-Technical-Regulations-PUBLISHED-29.03.2023.pdf"
+kind = "regulation"
+access = "public PDF; primary"
+
+[[source]]
+id = "S3"
+title = "Ford press release on the Kent and Duratec Formula Ford engines, 2012"
+url = "https://ophelia.sdsu.edu:8443/ford/03-03-2012/news-center/press-releases-detail/pr-legendary-kent-formula-ford-engine-31216.html"
+kind = "manufacturer"
+access = "web mirror of a manufacturer release; primary for the 105 PS figure"
+
+[[source]]
+id = "S4"
+title = "Ray FF1600 car listing, iracebuddy.com"
+url = "https://iracebuddy.com/cars/ray-ff1600"
+kind = "secondary"
+access = "web page describing the car as modelled in iRacing; a typical modern chassis, not a measurement"
+
+[[source]]
+id = "S5"
+title = "iRacing coaching notes for the Ray FF1600 (iracing-adaptive-coach)"
+url = "https://github.com/leonvanbokhorst/iracing-adaptive-coach/blob/main/cars/car-ray-ff1600.md"
+kind = "secondary"
+access = "public repository; approximate sim-racing figures, low confidence"
+
+[[source]]
+id = "S6"
+title = "lapmeta.com Ford F1600 entry"
+url = "https://lapmeta.com/de/model/412/ford-f1600"
+kind = "secondary"
+access = "unsourced database, low confidence"
+
+[[source]]
+id = "S7"
+title = "Motor Sport magazine, June 1985, The Constructors: 5 Formula Ford 1600 engine builders"
+url = "https://www.motorsportmagazine.com/archive/article/june-1985/29/the-constructors-5-formula-ford-1600-engine-buil/"
+kind = "secondary"
+access = "magazine archive; context for the race Kent's power"
+
+[[source]]
+id = "S8"
+title = "EN 228 unleaded petrol: density at 15 degC 720-775 kg/m^3 (Inver Energy product sheet, IS EN 228:2012)"
+url = "https://inverenergy.ie/wp-content/uploads/2019/11/Petrol.pdf"
+kind = "standard"
+access = "supplier's public sheet quoting the standard's limits (the standard itself is sold by CEN members)"
+
+[[source]]
+id = "S9"
+title = "Motul RBF 600 Factory Line technical data sheet (en-ZA, 2025-09-11)"
+url = "https://azupim01.motul.com/media/motulData/DO/base/rbf_600_factory_line_en_za_motul_48100_20250911.pdf"
+kind = "datasheet"
+access = "manufacturer PDF: dry boiling point 312 degC, wet 205 degC (3 % water)"
+
+[[source]]
+id = "S10"
+title = "Ford Kent engine (Wikipedia): 1599 cc crossflow, 81.0 x 77.6 mm"
+url = "https://en.wikipedia.org/wiki/Ford_Kent_engine"
+kind = "reference"
+access = "encyclopedia article; bore and stroke agree with period listings (80.96 x 77.62 mm)"
+
+# ---------------------------------------------------------------- car
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "mass"
+kind = "est"
+note = "CG height, weight split and inertias: no FF1600 measured on scales or a swing"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "mass.mass"
+kind = "reg"
+sources = ["S1", "S2"]
+note = "minimum 500 kg with driver (and fuel), S1 art. 13, S2 5.14"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "fuel"
+kind = "est"
+note = "tank size and place, fuel CG, BSFC and the tank's box and pickup: no FF1600 tank published"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "fuel.density_kg_per_l"
+kind = "pub"
+sources = ["S8"]
+note = "0.745 kg/l, the middle of EN 228's 0.720-0.775"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "geometry"
+kind = "pub"
+sources = ["S4"]
+note = "Ray FF1600: wheelbase 96.5 in, tracks 60 / 59 in (secondary listing)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*"
+kind = "est"
+note = "suspension: rates, dampers, bars, camber, linkage, hardpoints, travel limits, compliance; no FF1600 setup or hardpoint sheet published"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "steering"
+kind = "est"
+note = "rack travel, lock, Ackermann, caster, KPI, trail, scrub, stiffness; ratio and Ackermann are derived from the [est] hardpoints and checked at load"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "steering.column"
+kind = "est"
+note = "inertia from the parts; friction 0.3 and damping 0.5 N m s/rad set by feel on the wheel (2026-11-12) and the hands-off rig"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes"
+kind = "est"
+note = "pedal, balance bar, master cylinders, calipers, discs, pads (sizes, heat, friction and wear curves): no FF1600 brake hardware published; S4's 10 in disc sets the disc's size"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.fluid.dry_boiling_point_c"
+kind = "pub"
+sources = ["S9"]
+note = "Motul RBF 600 Factory Line: 312 degC dry"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.fluid.wet_boiling_point_c"
+kind = "pub"
+sources = ["S9"]
+note = "Motul RBF 600 Factory Line: 205 degC wet (was 216, from an older RBF600 Competition sheet)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine"
+kind = "est"
+note = "inertia, idle, torque curve shape (peak 80 kW between S3's 105 PS and S4-S6's 110-116 hp), friction, starter, compression ratio and loss"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine.rev_limit_rpm"
+kind = "reg"
+sources = ["S1"]
+note = "parts list: recommended red line 6800 rpm with the steel crank"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine.compression.cylinders"
+kind = "pub"
+sources = ["S10"]
+note = "inline four"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine.compression.displacement"
+kind = "pub"
+sources = ["S10"]
+note = "1599 cc, 81.0 x 77.6 mm"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "engine.compression.firing_pulses"
+kind = "model"
+note = "switch for the per-cylinder gas torque about the mean (APE-245)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "clutch"
+kind = "est"
+note = "capacity and pedal travel"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.auto_engage_rpm"
+kind = "model"
+note = "the sim's automatic clutch when no pedal is found"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "gearbox"
+kind = "est"
+note = "ratios and final drive are free (S1 art. 11: at most four forward gears and reverse, H-pattern), so club-circuit gearing; input inertia, drag and dog limit estimated"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "gearbox.shift_time"
+kind = "model"
+note = "the sim's sequential mode (paddles, the robot); the rules require an H-pattern"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "gearbox.engage_time"
+kind = "model"
+note = "the sim's sequential mode"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "gearbox.barrel"
+kind = "model"
+note = "the sim's sequential mode as a shift barrel (APE-230)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "driveline"
+kind = "est"
+note = "inertia, half-shaft stiffness and damping, efficiency, spin losses, spider gears; open differential by S1 art. 11 (no [lsd])"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "aero"
+kind = "est"
+note = "drag area: no FF1600 coast-down or wind-tunnel figure found; no downforce, aerofoils prohibited by S1 appendix B"
+
+# ---------------------------------------------------------------- tires
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "*"
+kind = "est"
+note = "Magic Formula 5.2 coefficients hand-picked for a cross-ply club tire (peak mu 1.40 / 1.45 at Fz0), not fitted: no ACB10 force-and-moment data is public (docs/VALIDATION.md); terms at 0 are unused"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "nominal_load"
+kind = "est"
+note = "the coefficients' reference load"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "unloaded_radius"
+kind = "inf"
+sources = ["S1"]
+note = "half the approved Avon size's overall diameter: 6.0/21.0-13 front, 7.0/22.0-13 rear (S1 appendix C)"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "structure"
+kind = "est"
+note = "carcass stiffnesses, rolling resistance, patch twist and radius"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "structure.tread_width"
+kind = "inf"
+sources = ["S1"]
+note = "the approved size's section width: 6.0 in front, 7.0 in rear"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "enveloping"
+kind = "est"
+note = "tandem cam shape: car-tire values from the literature, not fitted to this tire"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "enveloping.max_step"
+kind = "model"
+note = "tallest step searched for (sets the sample window)"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "enveloping.sample_spacing"
+kind = "model"
+note = "road samples along the patch"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "thermal"
+kind = "est"
+note = "heat capacities, conductances, window and pressures: no thermal data for the ACB10"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "brush"
+kind = "est"
+note = "the opt-in brush, fitted to the [est] MF (APE-195); its friction law's knobs by hand and by fit to [est] targets (APE-168, APE-207)"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "brush.elements"
+kind = "model"
+note = "bristles along the patch"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "brush.friction.contact_width"
+kind = "inf"
+sources = ["S1"]
+note = "the tread width: the approved size's section width"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "brush.friction.reference_speed"
+kind = "model"
+note = "the speed the law is fitted and checked at"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "targets"
+kind = "est"
+note = "the brush's own acceptance targets: what it fitted to the [est] MF does (APE-198), each with its source string"
+
+# ---------------------------------------------------------------- wheels
+
+[[param]]
+files = ["wheels/ff1600_front_placeholder.toml", "wheels/ff1600_rear_placeholder.toml"]
+key = "inertia"
+kind = "est"
+note = "13 x 5.5 in steel rim (S1 art. 10), tire, hub and disc: not measured"
+
+[[param]]
+files = ["wheels/ff1600_front_placeholder.toml", "wheels/ff1600_rear_placeholder.toml"]
+key = "*"
+kind = "model"
+note = "low-speed carcass damping that settles the wheel at rest, faded out by low_speed_threshold"

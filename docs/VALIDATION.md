@@ -3,11 +3,31 @@
 What the bundled FF1600 (`data/cars/ff1600_placeholder.toml`) is checked
 against, where each number comes from, and what is still missing.
 
-Every value in the car and tire files carries a tag:
+Every numeric parameter of the car, tire and wheel files has a kind in
+the car's provenance file, `data/provenance/ff1600_placeholder.toml`
+(APE-370), which also holds the source registry (S1, S2, ... below):
 
 - **[reg]** fixed by the class regulations
-- **[pub]** published for a real FF1600 (manufacturer or a secondary listing)
+- **[pub]** published for a real car or part (manufacturer, datasheet,
+  standard or a secondary listing)
+- **[inf]** worked out from reg / pub values by stated arithmetic or
+  physics (a tire's radius from its approved size)
 - **[est]** our estimate. Plausible for the class, **not measured**
+- **[model]** a modelling or numerical choice, no property of the real car
+  (sample spacing, solver elements, the sim's sequential gearbox)
+
+`cargo test -p apex-vehicle provenance` fails on a parameter without an
+entry, an entry that resolves nothing, a reg / pub / inf entry without a
+known source, or an inline tag in a data file (`# ... [est]` on a
+parameter's line or its table header) that disagrees with the file.
+`cargo run --release -p apex-chassis-rig -- provenance` prints the counts
+and the sourced list (chassis-rig also prints it first on every run). At
+APE-370: 479 parameters, **2 reg, 8 pub, 6 inf, 444 est, 19 model**. The
+sourced ones: the mass (S1, S2), the red line (S1), the tire radii and
+tread widths from the approved sizes (inf, S1), wheelbase and tracks (S4),
+the Kent's cylinders and displacement (S10), the fuel's density (S8) and
+the brake fluid's boiling points (S9). Everything else that shapes the
+handling (tires, suspension, inertias, brakes, engine curve) is estimated.
 
 The targets live in `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`).
 `cargo test -p apex-vehicle validation` fails when the car leaves a band, and
@@ -25,6 +45,9 @@ on a FAIL.
 | S5 | iRacing coaching notes for the Ray FF1600 ([GitHub](https://github.com/leonvanbokhorst/iracing-adaptive-coach/blob/main/cars/car-ray-ff1600.md)) | 116 hp at ~6500 rpm, 0-100 km/h ~6.0 s, ~232 km/h top speed. **Approximate figures from a sim-racing guide: low confidence** |
 | S6 | lapmeta.com Ford F1600 entry ([page](https://lapmeta.com/de/model/412/ford-f1600)) | 115 hp, 0-60 mph 5 s. **Unsourced database: low confidence** |
 | S7 | Motor Sport magazine, June 1985, "The Constructors: 5 Formula Ford 1600 engine builders" ([archive](https://www.motorsportmagazine.com/archive/article/june-1985/29/the-constructors-5-formula-ford-1600-engine-buil/)) | Context only: tuners add about 20 bhp to the standard Kent's 85 bhp, so race Kents sit near 105 bhp |
+| S8 | EN 228 unleaded petrol, quoted on a supplier's sheet for IS EN 228:2012 ([PDF](https://inverenergy.ie/wp-content/uploads/2019/11/Petrol.pdf)) | Density at 15 degC 720-775 kg/m^3: the fuel's 0.745 kg/l is its middle. The standard itself is sold by CEN members |
+| S9 | Motul, *RBF 600 Factory Line* technical data sheet, 2025-09-11 ([PDF](https://azupim01.motul.com/media/motulData/DO/base/rbf_600_factory_line_en_za_motul_48100_20250911.pdf)) | Brake fluid: dry boiling point 312 degC, wet 205 degC (3 % water). Until APE-370 the car had 216 wet, from an older "RBF600 Competition" sheet |
+| S10 | *Ford Kent engine*, Wikipedia ([page](https://en.wikipedia.org/wiki/Ford_Kent_engine)) | The 1.6 crossflow: 1599 cc, 81.0 x 77.6 mm, inline four (period listings give 80.96 x 77.62 mm) |
 
 Chassis dimensions vary between makes and eras. The rules leave wheelbase
 and track free, and a period Alexis was quoted (on an unsourced web page) at
@@ -64,8 +87,10 @@ before and after).
 
 What is new and not validated: the pads' cold bite (0.37 at 20 degC
 against 0.45 in the 200-550 degC window: 82 %) and fade (0.26 by 850
-degC), and the discs' temperatures: 380-515 degC at the fronts over a
-settled robot lap. A real car's disc temperatures (thermal paint or an IR
+degC), and the discs' temperatures: 353-490 degC at the fronts (mean
+429), 249-333 at the rears, over settled robot laps of Zandvoort (`drive
+lap 8`). The fluid's boiling points are Motul RBF 600 Factory Line's
+(S9). A real car's disc temperatures (thermal paint or an IR
 sensor) and its pad supplier's friction curve would replace them.
 
 ## Suspension hardpoints (APE-73)
@@ -92,15 +117,15 @@ unloading curve from its maker would set it.
 
 ## Steering through the rack (APE-223)
 
-Both cars steer through their rack: the pinion moves the rack, the rack
+The FF1600 steers through its rack: the pinion moves the rack, the rack
 the tie rods' inner joints, so the gear's change with lock, the Ackermann
 and the bump steer at lock come from the hardpoints. `[steering] ratio`
 (on centre) and `ackermann` (at the lock) are derived and checked at load.
-The rack travel (FF1600 62.5 mm per turn, AV-21 35.9) and the steering
-arms are **[est]**: APE-73's arms (joint 110 / 120 mm inboard of the
-patch) steered anti-Ackermann through the rack (-1.3 to -2.1), so the
-arm's joint was moved outboard of the steering axis (26 / 17 mm) for the
-files' 0.5 / 0.3, the rack ends re-placed for the flattest bump steer.
+The rack travel (62.5 mm per turn) and the steering arms are **[est]**:
+APE-73's arms (joint 110 mm inboard of the patch) steered anti-Ackermann
+through the rack (-1.3 to -2.1), so the arm's joint was moved 26 mm
+outboard of the steering axis for the file's 0.5, the rack ends re-placed
+for the flattest bump steer.
 `chassis-rig` prints Ackermann (FF1600 43 % on centre to 50 % at lock)
 and the gear per wheel (inside 8.0 -> 6.2, outside 8.0 -> 8.2). The
 validation table is unchanged but for step-steer overshoot 13.20 ->
@@ -116,10 +141,10 @@ the frame narrowing to the footbox): anti-dive now falls in bump, 17.3 /
 16.3 / 14.5 % at -22 / 0 / +40 mm (unswept 16.4 / 16.3 / 16.2). Compliance
 steer and camber from rose joints, steel arms and the rack's mounts: front
 0.03 deg/kN toe-out per kN pushing the tire inboard, 0.02 deg/kN under
-braking, 0.04 deg/kN camber; rear 0.01 / 0.01 / 0.03 (AV-21 0.02 / 0.02 /
-0.03 and 0.01 / 0.01 / 0.03; road cars on rubber bushes give ~0.1-0.3
-deg/kN of toe). The bump rubbers damp with their rate, 50 N s/m as they
-touch (AV-21 80), from a loss factor of ~0.2 at the wheel hop. The
+braking, 0.04 deg/kN camber; rear 0.01 / 0.01 / 0.03 (road cars on
+rubber bushes give ~0.1-0.3 deg/kN of toe). The bump rubbers damp with
+their rate, 50 N s/m as they touch, from a loss factor of ~0.2 at the
+wheel hop. The
 validation table is unchanged but for the understeer gradient 0.36 ->
 0.37 deg/g and step-steer overshoot 13.25 -> 13.30 %. A K&C rig (toe and
 camber against lateral and longitudinal force at the patch), a hardpoint
@@ -133,13 +158,12 @@ the kingpin moments' force along the rack, so the road wheels lag the
 rim; the column still feels the moments' virtual work. FF1600: column
 700 N m/rad (a 19 mm steel tube with two universal joints), rack mounts
 1.0e7 N/m, tie rods 1.5e7 N/m each: 7.2 N m per degree at the rim, 0.28
-deg of toe per 100 N m of one wheel's kingpin moment. AV-21: 1500 N m/rad,
-2.0e7, 2.0e7 (7.9 N m/deg at the motor). The front `[front.compliance]`
-toe that APE-237 had put on the rack's mounts moves here: FF1600 0.03 /
-0.02 -> 0.01 / 0.01 deg/kN (lateral / braking), AV-21 0.02 / 0.02 -> 0.01
-/ 0.01. On the 2 deg skidpad the FF1600's rack yields 0.13 mm, 0.09 deg
+deg of toe per 100 N m of one wheel's kingpin moment. The front
+`[front.compliance]` toe that APE-237 had put on the rack's mounts moves
+here: 0.03 / 0.02 -> 0.01 / 0.01 deg/kN (lateral / braking). On the 2 deg
+skidpad the FF1600's rack yields 0.13 mm, 0.09 deg
 of road wheel (0.74 deg of rim): rim to wheel 8.38:1 against 7.99 rigid.
-Understeer gradient 0.37 -> 0.53 deg/g (AV-21 0.34 -> 0.45), step-steer
+Understeer gradient 0.37 -> 0.53 deg/g, step-steer
 yaw rate 24.2 -> 23.3 deg/s, overshoot 13.30 -> 13.01 %; the ramp-steer
 torque peak stays 9.6 N m at 1.18 g. A steering-system stiffness test
 (rim locked, a torque on each wheel about its kingpin; or the rim's angle
@@ -220,7 +244,7 @@ pressures is enough for MF 5.2.
 
 ## Validation targets and results
 
-Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-12):
+Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-17):
 
 The car is measured as its `[mass]` weighs it: with driver, the fuel tank
 (APE-189) empty, as ballasted to the minimum after a race. The rig gives
@@ -230,19 +254,19 @@ it no fuel, so the table is the same with the tank in the file.
 |--------|------|-------|--------|
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
 | Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 80.3 kW at 6500 rpm |
-| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.23 s |
+| 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.22 s |
 | Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
 | Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.53 deg/g (steering stiffness, APE-252; +0.37 rigid) |
-| Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 64 ms |
-| Step steer yaw rate overshoot | 0-30 % | est | 13.5 % |
-| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.00 m |
+| Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 63 ms |
+| Step steer yaw rate overshoot | 0-30 % | est | 13.0 % |
+| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.01 m |
 | Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.13 g (fronts lock at full pedal) |
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
 response, braking distances and lap times for a real FF1600. Lap records
-exist but only for real circuits, and until APE-314 the sim ran on the
-fictional Apex Park; Zandvoort is real, and checking the robot's lap there
-(2:01.1) against published FF1600 times is open (APE-351). Top speed
+exist for real circuits; the sim's only track is Zandvoort (APE-314), and
+checking the robot's lap there (2:00.9 on lap 3, 1:59.1 by lap 8 as the
+tires warm) against published FF1600 times is open (APE-351). Top speed
 (S5's ~232 km/h) depends on gearing, which is free and set per track. Ours
 is club-circuit gearing at about 195 km/h on the limiter.
 
@@ -265,7 +289,6 @@ chassis-rig:
 - 0-100 km/h 5.62 -> 5.21 s (11 % lighter); top speed 189 -> 196 km/h
   (taller rear tire); 30-0 m/s full braking 37.3 -> 38.0 m, the fronts
   still lock at full pedal
-- Robot lap of Apex Park 1:11.00 -> 1:10.33
 
 Steering torque (what the wheel will feel):
 

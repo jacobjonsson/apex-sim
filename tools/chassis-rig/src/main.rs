@@ -119,6 +119,10 @@
 //! its band and basis (reg = class rules, pub = published, est = our
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
 //! The targets are the FF1600's: another car skips the table.
+//!
+//! First it prints where the car's numbers come from (its provenance file,
+//! APE-370: parameters per kind, the regulation, published and inferred
+//! ones with their sources); `chassis-rig provenance [CAR]` prints only that.
 
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
@@ -163,6 +167,19 @@ fn main() -> ExitCode {
             positional.push(a);
         }
     }
+    // `chassis-rig provenance [CAR]`: only where the car's numbers come
+    // from (APE-370), then exit.
+    if positional.first().map(String::as_str) == Some("provenance") {
+        let car_file = positional.get(1).cloned().unwrap_or_else(|| DEFAULT_CAR.into());
+        return match provenance(&car_file) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("chassis-rig: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut positional = positional.into_iter();
     let car_file = positional.next().unwrap_or_else(|| DEFAULT_CAR.into());
     let default_out = match layout {
@@ -190,6 +207,8 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
         println!("car: {car_file}, driving {} (--layout, built in code)\n", layout_name(def.params.layout()));
     } else {
         println!("car: {car_file}\n");
+        provenance(car_file)?;
+        println!();
     }
 
     kinematics(&def);
@@ -222,6 +241,22 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
         }
     };
     validate(&def, car_file, targets, variant)
+}
+
+/// Prints the car's provenance summary (APE-370): its parameters per kind
+/// and the sourced ones. Ok(false) when the provenance file has problems
+/// (`cargo test` fails on them too); a car without one says so.
+fn provenance(car_file: &str) -> Result<bool, Box<dyn Error>> {
+    use apex_vehicle::provenance::{self, Provenance};
+    let data = Path::new("data");
+    let file = provenance::path_for(car_file);
+    let Some(p) = Provenance::for_car(data, car_file) else {
+        println!("provenance: no {file} (every number unsourced)");
+        return Ok(true);
+    };
+    let audit = provenance::audit(data, p?)?;
+    println!("{}", audit.summary(&file));
+    Ok(audit.problems.is_empty())
 }
 
 /// Driver aids (APE-264): ABS, traction control and ESC, each against the
