@@ -1,8 +1,12 @@
-# Formula Ford 1600 (Kent) class car. Each value is tagged:
-#   [reg]  set by the class regulations (sources in docs/VALIDATION.md)
-#   [pub]  published for a real FF1600 chassis (secondary source, see VALIDATION.md)
-#   [est]  our estimate: plausible for the class, NOT measured
-# Untagged numbers are estimates. Paths are relative to data/.
+# Formula Ford 1600 (Kent) class car. Where every number comes from is in
+# data/provenance/ff1600_placeholder.toml (APE-370), checked by `cargo test`:
+#   [reg]    set by the class regulations
+#   [pub]    published for a real car or part (manufacturer, datasheet, listing)
+#   [inf]    worked out from reg / pub values (the note says how)
+#   [est]    our estimate: plausible for the class, NOT measured
+#   [model]  a modelling or numerical choice, no property of the real car
+# Tags in the comments here must agree with that file; the sources are in
+# docs/VALIDATION.md. Paths are relative to data/.
 
 # The car as weighed: with its driver, the tank empty. The fuel in [fuel]
 # adds to it (crates/vehicle/src/params.rs, MassParams).
@@ -214,16 +218,17 @@ force = 557.09   # N at full pedal (57 kgf) [est]
 ratio = 3.5      # pedal leverage [est]
 balance = 0.51783 # share of the push-rod force on the front master cylinder
 
-# Racing DOT 4 fluid (APE-222): 312 degC dry, 216 wet, as the makers publish
-# for the common racing fluids (Motul RBF 600, AP 600) [pub]; DOT 4's
-# minimum is 230/155 and DOT 5.1's 260/180 [FMVSS 116]. Fresh. Vapour per
+# Racing DOT 4 fluid (APE-222): Motul RBF 600 Factory Line, 312 degC dry,
+# 205 wet (3 % water) on its 2025 data sheet [pub] (216 wet, from an older
+# RBF600 Competition sheet, until APE-370); DOT 4's minimum is 230/155 and
+# DOT 5.1's 260/180 (FMVSS 116). Fresh. Vapour per
 # kelvin over boiling [est]: a caliper 7 K over its boiling point holds
 # ~1 cm^3, which with the other front caliper's takes the pedal from 40 %
 # of the master cylinder's stroke to 80 % at full push; 10 K over, the
 # pedal is on the floor.
 [brakes.fluid]
 dry_boiling_point_c = 312.0
-wet_boiling_point_c = 216.0
+wet_boiling_point_c = 205.0
 water_percent = 0.0
 vapour_cm3_per_kelvin = 0.15
 
@@ -256,8 +261,9 @@ to_hub = 0.8            # W/K through the bell and studs into the hub [est]
 # Friction [est, the published shape for club iron-disc compounds]: 0.37
 # cold (82 % of the window's), the window 200-550 degC at 0.45, fading
 # above it to 0.26 at 850. Settled over 8 robot laps (`drive lap 8`) the
-# fronts run 380-515 degC and the rears 260-355 at Cadwell Park and Apex
-# Park; 20 hard stops on the rig (chassis-rig) take the fronts to 735.
+# front discs run 353-490 degC (mean 429) and the rears 249-333 at
+# Zandvoort (laps 4-8 alike); 20 hard stops on the rig (chassis-rig) take
+# the fronts to 735.
 # Convection: the pads' edges and backing plates (the caliper body is its
 # own node below).
 # Wear (APE-222): 12 mm of friction material new [est: club pads 12-15 mm].

@@ -77,6 +77,13 @@ kind = "mixed"
 about = "the FF1600 validation bands, each tagged [reg], [pub] or [est] (docs/VALIDATION.md)"
 
 [[reference]]
+id = "ff1600_provenance"
+path = "data/provenance/ff1600_placeholder.toml"
+format = "file"
+kind = "mixed"
+about = "where each FF1600 car, tire and wheel parameter comes from (reg, pub, inf, est, model) and the source registry (APE-370; docs/VALIDATION.md)"
+
+[[reference]]
 id = "scenario_specs"
 path = "data/scenarios"
 format = "scenario_specs"

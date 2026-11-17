@@ -20,7 +20,7 @@
 # Coefficient names follow the TNO .tir convention (lower-cased), MF 5.2.
 
 nominal_load = 1500.0 # N, reference load of the coefficients [est] (static front corner ~980 N at 500 kg)
-unloaded_radius = 0.2667 # m [reg] 6.0/21.0-13: 21.0 in / 2
+unloaded_radius = 0.2667 # m [inf: S1] 6.0/21.0-13: 21.0 in / 2
 
 [structure]
 vertical_stiffness = 180000.0             # N/m
@@ -30,10 +30,11 @@ rolling_resistance = 0.012
 torsional_stiffness = 1500.0  # N m/rad, contact patch twist
 torsional_damping = 50.0      # N m s/rad
 patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
-tread_width = 0.152             # m [reg] 6.0/21.0-13: 6.0 in (track limits only)
+tread_width = 0.152             # m [inf: S1] 6.0/21.0-13: 6.0 in (track limits only)
 
-[enveloping] # tandem elliptical cams (apex-vehicle::envelope), all [est]: car-tire
-# values, not fitted to this tire (needs a cleat or step test)
+[enveloping] # tandem elliptical cams (apex-vehicle::envelope): the cams' shape is
+# estimated, car-tire values not fitted to this tire (needs a cleat or step
+# test); the sampling is a numerical setting
 length = 1.0          # cam half-length / R0
 height = 1.0          # cam height / R0
 order = 1.8           # super-ellipse exponent
