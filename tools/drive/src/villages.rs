@@ -576,9 +576,8 @@ mod tests {
     }
 
     /// The library tracks with measured far land (a `.far` file named by
-    /// their scenery). None today: the old tracks' (APE-130, APE-155) went
-    /// with them (APE-314), and Zandvoort's is still to be measured
-    /// (APE-315). The tests over them start running when it is.
+    /// their scenery): Zandvoort's (APE-355; the old tracks', APE-130 and
+    /// APE-155, went with them, APE-314).
     fn measured_ids() -> Vec<String> {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let lib = apex_track::TrackLibrary::load(&data).unwrap();

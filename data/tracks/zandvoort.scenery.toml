@@ -3220,3 +3220,9 @@ footprint = [[787.0, -583.0], [794.0, -583.0], [794.0, -575.0], [787.0, -575.0]]
 kind = "block"
 height = 6.8
 footprint = [[-217.2, -509.2], [-202.3, -503.6], [-205.0, -496.4], [-219.9, -502.0]]
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# Easting and northing on the Dutch grid, Amersfoort / RD New (EPSG:28992), and height above NAP [m].
+[far]
+file = "zandvoort.far.toml"
+frame = [97408.947, 489403.048, -0.824]

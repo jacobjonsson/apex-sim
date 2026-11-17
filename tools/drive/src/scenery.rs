@@ -90,7 +90,14 @@ pub(crate) enum Look {
     /// The far land's buildings (APE-154): vertex colours on a rough
     /// dielectric, as `Matte`, no shadow.
     Village,
+    /// The far land's water (APE-355): the sea and lakes, vertex colours (the
+    /// water's own, dark) on a smooth dielectric that mirrors the sky at a
+    /// low angle, no shadow.
+    Water,
 }
+
+/// The far land's water's roughness (APE-355).
+const WATER_ROUGHNESS: f32 = 0.18;
 
 impl Look {
     pub(crate) fn material(self, season: Season) -> Material {
@@ -111,11 +118,14 @@ impl Look {
             Look::Land => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Grass),
             Look::Canopy => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
             Look::Village => Look::Matte.material(season),
+            // Rippled: the sun's glitter spread, the sky's reflection
+            // blurred a little.
+            Look::Water => Material::glossy([1.0; 3], WATER_ROUGHNESS),
         }
     }
 
     fn casts_shadows(self) -> bool {
-        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze | Look::Village | Look::FarBark)
+        !matches!(self, Look::Fence | Look::Asphalt | Look::Land | Look::Canopy | Look::Haze | Look::Village | Look::FarBark | Look::Water)
     }
 
     fn shadow_only(self) -> bool {
@@ -1796,9 +1806,16 @@ mod tests {
             ranges.dedup();
             assert_eq!(ranges[0][0], 0.0, "{ranges:?}");
             // Leaf cards stop where the far level's plain lump takes over;
-            // the far land's smallest buildings (APE-154) far out.
-            if !key.2.contains("Leaves") && !key.2.starts_with("village") {
-                assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?}");
+            // the far land's smallest buildings (APE-154) far out, and its
+            // ponds under the far level's 80 m cells (APE-355: ground
+            // there).
+            // So are the far land's sparse woods (crowns under a quarter of
+            // the far level's 80 m blocks, APE-153): a patch of scattered
+            // dune scrub has only near ones (APE-355).
+            let water = format!("{:?}", Look::Water.material(Season::default()));
+            let sparse = ranges.as_slice() == [[0.0, crate::horizon::LAND_NEAR]] && key.2.contains("Foliage");
+            if !key.2.contains("Leaves") && !key.2.starts_with("village") && !key.2.ends_with(&water) && !sparse {
+                assert_eq!(ranges.last().unwrap()[1], f64::INFINITY, "{ranges:?} {} at ({}, {})", key.2, f64::from_bits(key.0), f64::from_bits(key.1));
             }
             for w in ranges.windows(2) {
                 assert_eq!(w[0][1], w[1][0], "gap or overlap: {ranges:?}");
@@ -1834,9 +1851,11 @@ mod tests {
         assert_eq!(built.lamps.len(), 12);
         for m in &built.statics {
             assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
-            // The far land's patches are bigger.
+            // The far land's patches are bigger; the sea beyond its grid
+            // (APE-355) runs on 40 km, level (a few mm in f32 there).
             let patch = if m.cast_shadows { PATCH } else { 1000.0 } as f32;
-            assert!(m.vertices.iter().all(|v| v.position[..2].iter().all(|c| c.abs() < 2.0 * patch + 100.0)), "relative to the patch");
+            let reach = if m.material == Look::Water.material(Season::default()) { (apex_track::horizon::SEA_REACH + 15_000.0) as f32 } else { 2.0 * patch + 100.0 };
+            assert!(m.vertices.iter().all(|v| v.position[..2].iter().all(|c| c.abs() < reach)), "relative to the patch");
         }
         assert!(built.triangles > 50_000, "{}", built.triangles);
         let lit: Vec<&Lamp> = built.lamps.iter().filter(|l| l.lit(StartLights { reds: 3, green: false })).collect();

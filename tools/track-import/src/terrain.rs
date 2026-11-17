@@ -6,8 +6,8 @@
 //! A source gives `fetch` the terrain (DTM) download for a grid box and,
 //! where it has one, the first-return surface (DSM) for the scenery; the
 //! build its grid, height datum and credits. The LiDAR intensity tiles
-//! (asphalt edges) and the far land (`[far]`) are the Environment
-//! Agency's alone so far.
+//! (asphalt edges) are the Environment Agency's alone so far; the far land
+//! (`[far]`) its and AHN4's (APE-355).
 //!
 //! Italy (Monza): Regione Lombardia's DTM 5 m, from the region's ArcGIS
 //! ImageServer (`exportImage` over a box, an LZW GeoTIFF of floats on
@@ -259,10 +259,70 @@ impl Source {
         }
     }
 
-    /// Whether it has the LiDAR intensity tiles and the far land's coarse
-    /// grids (the Environment Agency's alone so far).
-    pub fn has_intensity_and_far(self) -> bool {
+    /// Whether it has the LiDAR intensity tiles (the Environment Agency's
+    /// alone so far).
+    pub fn has_intensity(self) -> bool {
         self == Self::EnvironmentAgency
+    }
+
+    /// Whether it serves the far land's coarse grids (`[far]`): the ground
+    /// and surface over a box kilometres wide, scaled down on the server
+    /// (the WCS scaling extension) to the far land's cell. The Environment
+    /// Agency's (APE-130) and AHN4's (APE-355).
+    pub fn has_far(self) -> bool {
+        matches!(self, Self::EnvironmentAgency | Self::Ahn4)
+    }
+
+    /// The far land's ground (`surface` false) or first-return surface over
+    /// grid box `g`, scaled down on the server to `cell` [m]; None for a
+    /// source without far grids.
+    pub fn far_coverage(self, g: [f64; 4], cell: f64, surface: bool) -> Option<Coverage> {
+        let (w, h) = crate::fetch::far_size(g, cell);
+        match self {
+            // About 6.5 bytes a cell (Brands Hatch's 1210 x 1200 were 9.4 MB).
+            Self::EnvironmentAgency => Some(if surface {
+                Coverage { what: "far surface (EA LIDAR first return DSM, scaled down, GeoTIFF)", url: crate::fetch::scaled_url(crate::fetch::DSM_WCS, crate::fetch::DSM_COVERAGE, g, cell), estimate: w * h * 13 / 2 }
+            } else {
+                Coverage { what: "far terrain (EA LIDAR DTM, scaled down, GeoTIFF)", url: crate::fetch::scaled_url(crate::fetch::WCS, crate::fetch::COVERAGE, g, cell), estimate: w * h * 13 / 2 }
+            }),
+            // MapServer names the axes x and y; nearest neighbour, so water
+            // and the ground under buildings stay without data. About 2.4
+            // bytes a cell (12 x 12 km round Zandvoort at 10 m: 3.5 MB, a
+            // third of it sea).
+            Self::Ahn4 => {
+                let (what, coverage) = if surface { ("far surface (AHN4 DSM, scaled down to the far cell, GeoTIFF)", AHN_DSM) } else { ("far terrain (AHN4 DTM, scaled down to the far cell, GeoTIFF)", AHN_DTM) };
+                Some(Coverage { what, url: format!("{}&SCALESIZE=x({w}),y({h})", ahn_url(coverage, g)), estimate: w * h * 3 })
+            }
+            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+        }
+    }
+
+    /// How much OpenStreetMap's far-land answers take a square kilometre
+    /// [bytes]: the land use, and the buildings and roads. Kent's farmland
+    /// and villages ~35 and ~80 KB; the Netherlands are mapped field by
+    /// field and house by house: round Zandvoort and Haarlem 24 and 88 MB
+    /// over 147 km^2 (163 and 600 KB, a third of it sea).
+    pub fn far_osm_density(self) -> (f64, f64) {
+        match self {
+            Self::Ahn4 => (200e3, 700e3),
+            _ => (35e3, 80e3),
+        }
+    }
+
+    /// The far file's credit for its ground and canopy, as comment lines.
+    pub fn far_credit(self) -> Vec<String> {
+        match self {
+            Self::Ahn4 => vec![
+                "Ground and canopy: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM scaled to 10 m,".into(),
+                "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0). CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/".into(),
+                "  Water (the North Sea, lakes): where AHN4 has neither ground nor surface.".into(),
+            ],
+            _ => vec![
+                "Ground and canopy: Environment Agency LIDAR Composite DTM 2022 and First Return DSM, scaled to 10 m.".into(),
+                "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.".into(),
+                "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/".into(),
+            ],
+        }
     }
 
     /// Whether the aerial photo (`photo`, PDOK's) covers its region: the
@@ -297,7 +357,7 @@ mod tests {
         );
         // 660 x 880 cells: ~2.6 MB.
         assert!((2_000_000..3_000_000).contains(&c.estimate), "{}", c.estimate);
-        assert!(src.dsm(g).is_none() && !src.has_intensity_and_far());
+        assert!(src.dsm(g).is_none() && !src.has_intensity() && !src.has_far());
         assert_eq!(src.time_zone(), "Europe/Rome");
         assert!(crate::fetch::check_bbox(src, [45.604, 9.270, 45.636, 9.299]).is_ok());
         assert!(crate::fetch::check_bbox(src, [51.356, 0.255, 51.3615, 0.266]).is_err());
@@ -338,7 +398,12 @@ mod tests {
         assert!(tiles.iter().all(|t| t[2] - t[0] <= AHN_TILE && t[3] - t[1] <= AHN_TILE));
         assert_eq!(ahn_tiles([0.0, 0.0, 2000.0, 100.0]).len(), 1);
         assert_eq!((src.datum(), src.time_zone()), ("NAP", "Europe/Amsterdam"));
-        assert!(!src.has_intensity_and_far());
+        assert!(!src.has_intensity() && src.has_far());
+        // The far land's grids (APE-355): scaled down on the server, its
+        // axes x and y.
+        let far = src.far_coverage(g, 10.0, true).unwrap();
+        assert!(far.url.contains("coverageId=dsm_05m") && far.url.ends_with("&SCALESIZE=x(280),y(350)"), "{}", far.url);
+        assert!(Source::LombardiaDtm5.far_coverage(g, 10.0, false).is_none());
         assert!(crate::fetch::check_bbox(src, [52.383, 4.535, 52.395, 4.552]).is_ok());
         assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_err());
         #[derive(serde::Deserialize)]
@@ -359,7 +424,7 @@ mod tests {
         let c = src.dtm([711_000.0, 5_588_000.0, 713_000.0, 5_590_800.0]);
         assert_eq!(c.url, crate::profile::PROFIL);
         assert!((75_000_000..90_000_000).contains(&c.estimate), "{}", c.estimate);
-        assert!(src.dsm([0.0; 4]).is_none() && !src.has_intensity_and_far());
+        assert!(src.dsm([0.0; 4]).is_none() && !src.has_intensity() && !src.has_far());
         assert_eq!(src.time_zone(), "Europe/Brussels");
         assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_ok());
         assert!(crate::fetch::check_bbox(src, [45.604, 9.270, 45.636, 9.299]).is_err());

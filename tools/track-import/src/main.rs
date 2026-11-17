@@ -209,8 +209,11 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>
 fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
     fetch::check_bbox(recipe.terrain, recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
-    if !recipe.terrain.has_intensity_and_far() && (recipe.intensity || recipe.far.is_some()) {
-        return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity or far-land grids yet; drop `intensity` and `[far]`", recipe.terrain).into());
+    if !recipe.terrain.has_intensity() && recipe.intensity {
+        return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity tiles yet; drop `intensity`", recipe.terrain).into());
+    }
+    if !recipe.terrain.has_far() && recipe.far.is_some() {
+        return Err(format!("{path}: the terrain source {:?} has no far-land grids yet; drop `[far]`", recipe.terrain).into());
     }
     if recipe.photo && !recipe.terrain.has_photo() {
         return Err(format!("{path}: no aerial photo is served for the terrain source {:?}'s region; drop `photo`", recipe.terrain).into());
@@ -253,7 +256,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             features: raw.join(&recipe.features),
             intensity: recipe.intensity.then(|| raw.clone()),
             photo: recipe.photo.then(|| raw.join(photo::file_name())),
-            far: recipe.far.as_ref().map(|f| fetch::FarSources { grid: f.grid, cell: f.cell, dtm: raw.join(&f.dtm), dsm: raw.join(&f.dsm), landuse: raw.join(&f.landuse), built: raw.join(&f.built) }),
+            far: recipe.far.as_ref().map(|f| fetch::FarSources {
+                terrain: recipe.terrain,
+                grid: f.grid,
+                cell: f.cell,
+                dtm: raw.join(&f.dtm),
+                dsm: raw.join(&f.dsm),
+                landuse: raw.join(&f.landuse),
+                built: raw.join(&f.built),
+            }),
         };
         return fetch::run(&sources, data, opts);
     }
@@ -437,8 +448,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (Ok(fdtm), Ok(fdsm), Ok(landuse)) => {
                     let fdtm = geotiff::Raster::read(&fdtm).map_err(|e| format!("{}: {e}", f.dtm))?;
                     let fdsm = geotiff::Raster::read(&fdsm).map_err(|e| format!("{}: {e}", f.dsm))?;
-                    if fdtm.epsg != Some(27700) || fdsm.epsg != Some(27700) {
-                        return Err(format!("{} and {}: expected British National Grid (EPSG:27700)", f.dtm, f.dsm).into());
+                    if !fdtm.epsg.is_some_and(|e| grid.is_epsg(e)) || !fdsm.epsg.is_some_and(|e| grid.is_epsg(e)) {
+                        return Err(format!("{} and {}: expected {}, found EPSG {:?} and {:?}", f.dtm, f.dsm, grid.name(), fdtm.epsg, fdsm.epsg).into());
                     }
                     let text = String::from_utf8_lossy(&landuse);
                     let (ways, relations) = (osm::parse(&text)?, osm::parse_relations(&text)?);
@@ -450,25 +461,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Vec::new()
                         }
                     };
-                    let inputs = far::Inputs { dtm: &fdtm, dsm: &fdsm, ways: &ways, relations: &relations, built: &built_ways, grid: f.grid, to_grid: &to_grid, outline: &outline, unmapped: f.unmapped.clone() };
+                    let inputs = far::Inputs {
+                        dtm: &fdtm,
+                        dsm: &fdsm,
+                        ways: &ways,
+                        relations: &relations,
+                        built: &built_ways,
+                        grid: f.grid,
+                        to_grid: &to_grid,
+                        outline: &outline,
+                        unmapped: f.unmapped.clone(),
+                        sea: f.sea,
+                    };
                     let fb = far::build(&inputs)?;
                     for line in &fb.report {
                         println!("  {line}");
                     }
-                    let header = [
-                        format!("The far land round {}, built from public data for apex-sim (APE-130).", recipe.library.as_ref().map_or(recipe.name.as_str(), |l| l.name.as_str())),
-                        String::new(),
-                        "Ground and canopy: Environment Agency LIDAR Composite DTM 2022 and First Return DSM, scaled to 10 m.".into(),
-                        "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.".into(),
-                        "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/".into(),
+                    let mut header = vec![format!("The far land round {}, built from public data for apex-sim (APE-130).", recipe.library.as_ref().map_or(recipe.name.as_str(), |l| l.name.as_str())), String::new()];
+                    header.extend(recipe.terrain.far_credit());
+                    header.extend([
                         "Land use, woods, hedges, building footprints and roads: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
                         "  This file and its samples are derived from OpenStreetMap data and are available".into(),
                         "  under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/".into(),
                         String::new(),
                         "Generated by track-import from the [far] table of the recipes in data/tracks/import/ that name it; edit those, not this file.".into(),
-                        "Frame: the British National Grid (x east, y north) and heights above Ordnance Datum;".into(),
+                        format!("Frame: {} (x east, y north) and heights above {datum};", grid.name()),
                         "each track's scenery file says where its own frame is ([far] frame).".into(),
-                    ];
+                    ]);
                     std::fs::write(far_out.with_file_name(&far_name), far::bytes(&fb))?;
                     std::fs::write(far_out.with_file_name(format!("{far_name}.toml")), far::file_text(&fb, &header, &far_name))?;
                     std::fs::create_dir_all(&dir)?;
@@ -522,7 +541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut text = scenery::file_text(&sc, &header);
             if let Some(file) = &far_ref {
                 let _ = writeln!(text, "\n# The far land round the track (APE-130), and where this track's frame is on it:");
-                let _ = writeln!(text, "# National Grid easting and northing, and height above Ordnance Datum [m].");
+                let _ = writeln!(text, "# Easting and northing on {}, and height above {datum} [m].", grid.name());
                 let _ = writeln!(text, "[far]\nfile = {file:?}\nframe = [{:.3}, {:.3}, {:.3}]", built.origin.0, built.origin.1, built.origin.2);
             }
             std::fs::write(out.with_file_name(&scenery_name), text)?;

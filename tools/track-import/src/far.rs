@@ -32,6 +32,16 @@
 //!   deck's height from the LiDAR surface ([`deck`]).
 //! - **Unmapped land** (APE-160): split into fields and taken as crops or
 //!   grass ([`infer_unmapped`]) at the region's share (`[far] unmapped`).
+//! - **Water** (APE-355): where the source has neither ground nor surface
+//!   (AHN4 leaves water out of both; [`find_water`]): the sea, at the
+//!   recipe's `[far] sea` level, where such a gap kilometres wide reaches
+//!   the box's edge; lakes where a smaller one is at least [`LAKE_MIN`].
+//!   The ground's other gaps (under buildings) are filled from round about,
+//!   and so are the lakes'.
+//!
+//! The grids come on the recipe's terrain source's grid (the British
+//! National Grid's, or RD New's for AHN4, APE-355) and heights above its
+//! datum.
 
 use crate::geotiff::Raster;
 use crate::osm::{Relation, Way};
@@ -43,7 +53,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
-    /// National Grid box [e0, n0, e1, n1] [m].
+    /// Box on the terrain source's grid [e0, n0, e1, n1] [m].
     pub grid: [f64; 4],
     /// The grids are fetched at this cell [m].
     pub cell: f64,
@@ -63,6 +73,11 @@ pub struct Recipe {
     /// What the land OpenStreetMap leaves unmapped is (APE-160).
     #[serde(default)]
     pub unmapped: Unmapped,
+    /// The sea's level above the datum [m], where the box reaches the sea
+    /// (APE-355): the gaps in the grids kilometres wide at the box's edge
+    /// are the sea, at this level.
+    #[serde(default)]
+    pub sea: Option<f64>,
 }
 
 fn default_dtm() -> String {
@@ -106,6 +121,16 @@ const SMALL_ROOF_RANGE: (f64, f64) = (3.0, 12.0);
 const SMALL: f64 = 250.0;
 /// Roads are simplified to within this [m].
 const ROAD_TOLERANCE: f64 = 1.5;
+/// A gap in the grids at least this big [m^2] that reaches the box's edge
+/// is the sea (APE-355); one at least [`LAKE_MIN`] elsewhere a lake; an
+/// island in the sea under [`ISLAND_MAX`] (a boat, a buoy, a wave the
+/// LiDAR caught) the sea.
+pub const SEA_MIN: f64 = 1.0e6;
+pub const LAKE_MIN: f64 = 2000.0;
+const ISLAND_MAX: f64 = 1000.0;
+/// Unmapped land joined to the sea and under this over it is its shore,
+/// sand [m] (Zandvoort's beach rises about 3 m to the dunes' foot).
+const SHORE_RISE: f64 = 3.0;
 
 /// (lat, lon) to grid easting and northing.
 pub type ToGrid<'a> = &'a dyn Fn(&(f64, f64)) -> (f64, f64);
@@ -125,6 +150,8 @@ pub struct Inputs<'a> {
     pub outline: &'a [(f64, f64)],
     /// What the unmapped land is taken to be (APE-160).
     pub unmapped: Unmapped,
+    /// The sea's level (the recipe's `[far] sea`, APE-355).
+    pub sea: Option<f64>,
 }
 
 /// The result.
@@ -143,6 +170,8 @@ pub struct Built {
     /// Buildings and roads, [m] from `origin`.
     pub buildings: Vec<FarBuilding>,
     pub roads: Vec<Road>,
+    /// The sea's level, when the box reaches it (APE-355).
+    pub sea: Option<f64>,
     pub report: Vec<String>,
     /// Overlay image (10 m a pixel, north up).
     pub image: (usize, usize, Vec<u8>),
@@ -150,8 +179,13 @@ pub struct Built {
 
 /// What a mapped area's tags make it.
 pub fn classify(tag: impl Fn(&str) -> Option<String>) -> Option<LandUse> {
-    if tag("natural").as_deref() == Some("wood") {
-        return Some(LandUse::Wood);
+    // The coast's and the dunes' natural areas (APE-355), and woods.
+    match tag("natural").as_deref() {
+        Some("wood") => return Some(LandUse::Wood),
+        Some("water") => return Some(LandUse::Water),
+        Some("beach" | "sand" | "dune") => return Some(LandUse::Sand),
+        Some("heath" | "scrub" | "grassland" | "wetland") if tag("landuse").is_none() => return Some(LandUse::Pasture),
+        _ => {}
     }
     Some(match tag("landuse")?.as_str() {
         "forest" => LandUse::Wood,
@@ -169,9 +203,10 @@ pub fn classify(tag: impl Fn(&str) -> Option<String>) -> Option<LandUse> {
 /// Priority when the cells round a sample split evenly.
 fn rank(l: LandUse) -> u8 {
     match l {
-        LandUse::Wood => 7,
-        LandUse::Built => 6,
-        LandUse::Water => 5,
+        LandUse::Wood => 8,
+        LandUse::Built => 7,
+        LandUse::Water => 6,
+        LandUse::Sand => 5,
         LandUse::Orchard => 4,
         LandUse::Arable => 3,
         LandUse::Pasture => 2,
@@ -269,6 +304,11 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         north - rows10 as f64 * fetched
     ));
 
+    // Water (APE-355); the ground's other gaps filled, so the canopy, the
+    // roofs and the bridges read off it (the Environment Agency's has none).
+    let (water, filled) = find_water(i, &mut report);
+    let i = &Inputs { dtm: &filled, unmapped: i.unmapped.clone(), ..*i };
+
     // Land use on the 10 m cells.
     let segments = |pts: &[(f64, f64)]| -> Vec<[(f64, f64); 2]> {
         let g: Vec<(f64, f64)> = pts.iter().map(i.to_grid).collect();
@@ -308,6 +348,30 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         fill(&mut cells, cols10, rows10, west, north, fetched, a);
     }
     report.push(format!("land use: {ways_used} mapped ways and {relations_used} multipolygons filled"));
+    // The water the grids show over what is mapped (APE-355).
+    for (c, &w) in cells.iter_mut().zip(&water) {
+        if w != DRY {
+            *c = LandUse::Water as u8;
+        }
+    }
+    // The shore: the unmapped land the sea washes (the beach below the
+    // mapped one, wet sand to the waterline), sand.
+    if let Some(z) = i.sea {
+        let low = |k: usize, cells: &[u8]| LandUse::from_code(cells[k]) == LandUse::Unmapped && i.dtm.at((k % cols10) as isize, (k / cols10) as isize).is_some_and(|g| g < z + SHORE_RISE);
+        let mut stack: Vec<usize> = (0..cells.len()).filter(|&k| water[k] == SEA).collect();
+        let mut shore = 0usize;
+        while let Some(k) = stack.pop() {
+            let (c, r) = (k % cols10, k / cols10);
+            for (ok, j) in [(c > 0, k.wrapping_sub(1)), (c + 1 < cols10, k + 1), (r > 0, k.wrapping_sub(cols10)), (r + 1 < rows10, k + cols10)] {
+                if ok && low(j, &cells) {
+                    cells[j] = LandUse::Sand as u8;
+                    shore += 1;
+                    stack.push(j);
+                }
+            }
+        }
+        report.push(format!("shore: {:.2} km^2 of unmapped land along the sea under {SHORE_RISE} m over it taken as sand", shore as f64 * fetched * fetched / 1e6));
+    }
 
     // Canopy on the 10 m cells.
     let chm: Vec<f64> = (0..cols10 * rows10)
@@ -334,8 +398,16 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         for i2 in 0..cols {
             // Cells (column, row from the north).
             let quad = [(2 * i2, rows10 - 1 - 2 * j), (2 * i2 + 1, rows10 - 1 - 2 * j), (2 * i2, rows10 - 2 - 2 * j), (2 * i2 + 1, rows10 - 2 - 2 * j)];
-            let zs: Vec<f64> = quad.iter().filter_map(|&(c, r)| i.dtm.at(c as isize, r as isize)).collect();
             let k = j * cols + i2;
+            // The sea (APE-355): a sample half of whose cells are sea is
+            // the sea, at its level; beside it the land's own cells.
+            let at_sea = |&(c, r): &(usize, usize)| water[r * cols10 + c] == SEA;
+            if let Some(z) = i.sea.filter(|_| quad.iter().filter(|q| at_sea(q)).count() >= 2) {
+                ground[k] = z;
+                land[k] = LandUse::Water as u8;
+                continue;
+            }
+            let zs: Vec<f64> = quad.iter().filter(|q| !at_sea(q)).filter_map(|&(c, r)| i.dtm.at(c as isize, r as isize)).collect();
             if zs.is_empty() {
                 missing += 1;
             } else {
@@ -375,17 +447,20 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         report.push(format!("ground: {missing} samples without data, filled from the nearest"));
     }
     let (lo, hi) = ground.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
-    report.push(format!("ground: {cols} x {rows} samples {CELL} m apart, {lo:.1} .. {hi:.1} m above OD"));
+    report.push(format!("ground: {cols} x {rows} samples {CELL} m apart, {lo:.1} .. {hi:.1} m above the datum"));
+    let sea_samples = i.sea.map_or(0, |z| ground.iter().zip(&land).filter(|&(&g, &l)| g == z && LandUse::from_code(l) == LandUse::Water).count());
     let share = |l: LandUse| 100.0 * land.iter().filter(|&&c| LandUse::from_code(c) == l).count() as f64 / land.len() as f64;
     report.push(format!(
-        "land: pasture {:.0} %, arable {:.0} %, wood {:.0} %, orchard {:.0} %, built {:.0} %, bare {:.0} %, water {:.0} %, unmapped {:.0} %",
+        "land: pasture {:.0} %, arable {:.0} %, wood {:.0} %, orchard {:.0} %, built {:.0} %, bare {:.0} %, sand {:.0} %, water {:.0} % (the sea {:.0} %), unmapped {:.0} %",
         share(LandUse::Pasture),
         share(LandUse::Arable),
         share(LandUse::Wood),
         share(LandUse::Orchard),
         share(LandUse::Built),
         share(LandUse::Bare),
+        share(LandUse::Sand),
         share(LandUse::Water),
+        100.0 * sea_samples as f64 / land.len() as f64,
         share(LandUse::Unmapped)
     ));
     let treed = canopy.iter().filter(|&&c| c > 0.0).count();
@@ -453,6 +528,7 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
                 LandUse::Built => [190.0, 120.0, 120.0],
                 LandUse::Bare => [230.0, 230.0, 220.0],
                 LandUse::Water => [80.0, 130.0, 220.0],
+                LandUse::Sand => [235.0, 220.0, 170.0],
             };
             // Inferred land (APE-160) paler.
             if inferred[r * cols10 + c] {
@@ -518,7 +594,124 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
         line([a.0, a.1], [b.0, b.1], [255, 255, 255], &mut dot);
     }
 
-    Ok(Built { origin, cols, rows, ground, canopy, land, hedges, hedge_trees, buildings, roads, report, image: (cols10, rows10, rgb) })
+    let sea = i.sea.filter(|_| sea_samples > 0);
+    Ok(Built { origin, cols, rows, ground, canopy, land, hedges, hedge_trees, buildings, roads, sea, report, image: (cols10, rows10, rgb) })
+}
+
+/// What a fetched cell is (APE-355, [`find_water`]).
+const DRY: u8 = 0;
+const LAKE: u8 = 1;
+const SEA: u8 = 2;
+
+/// The 4-connected runs of the cells where `mask` is: each cell's run
+/// (`u32::MAX` outside them), and each run's size [cells] and whether it
+/// reaches the grid's edge.
+fn components(mask: &[bool], cols: usize, rows: usize) -> (Vec<u32>, Vec<(usize, bool)>) {
+    let mut label = vec![u32::MAX; mask.len()];
+    let mut runs = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..mask.len() {
+        if !mask[start] || label[start] != u32::MAX {
+            continue;
+        }
+        let id = runs.len() as u32;
+        let (mut size, mut edge) = (0usize, false);
+        label[start] = id;
+        stack.push(start);
+        while let Some(k) = stack.pop() {
+            size += 1;
+            let (c, r) = (k % cols, k / cols);
+            edge |= c == 0 || r == 0 || c + 1 == cols || r + 1 == rows;
+            for (ok, j) in [(c > 0, k.wrapping_sub(1)), (c + 1 < cols, k + 1), (r > 0, k.wrapping_sub(cols)), (r + 1 < rows, k + cols)] {
+                if ok && mask[j] && label[j] == u32::MAX {
+                    label[j] = id;
+                    stack.push(j);
+                }
+            }
+        }
+        runs.push((size, edge));
+    }
+    (label, runs)
+}
+
+/// The water on the fetched cells (APE-355): [`DRY`], [`LAKE`] or [`SEA`]
+/// per cell; and the ground with its other gaps filled from round about
+/// (`Raster::fill_holes`: under buildings, and the lakes' beds, which read
+/// as their shores), the sea's at its level.
+///
+/// Water is where the grids have neither ground nor surface (AHN4 leaves
+/// water out of both; a building has a roof). A gap of at least
+/// [`SEA_MIN`] reaching the box's edge is the sea when the recipe gives
+/// its level (`[far] sea`), with the islands in it under [`ISLAND_MAX`]
+/// (cells with data and only the sea round them); a gap of at least
+/// [`LAKE_MIN`] otherwise is a lake.
+fn find_water(i: &Inputs, report: &mut Vec<String>) -> (Vec<u8>, Raster) {
+    let (cols, rows) = (i.dtm.cols, i.dtm.rows);
+    let n = cols * rows;
+    let area = i.dtm.pixel.0 * i.dtm.pixel.1;
+    let gap: Vec<bool> = (0..n)
+        .map(|k| {
+            let (c, r) = ((k % cols) as isize, (k / cols) as isize);
+            i.dtm.at(c, r).is_none() && i.dsm.at(c, r).is_none()
+        })
+        .collect();
+    let (gl, gaps) = components(&gap, cols, rows);
+    let kind = |g: usize| {
+        let (size, edge) = gaps[g];
+        let a = size as f64 * area;
+        if i.sea.is_some() && edge && a >= SEA_MIN {
+            SEA
+        } else if a >= LAKE_MIN {
+            LAKE
+        } else {
+            DRY
+        }
+    };
+    let kinds: Vec<u8> = (0..gaps.len()).map(kind).collect();
+    let mut water: Vec<u8> = (0..n).map(|k| if gap[k] { kinds[gl[k] as usize] } else { DRY }).collect();
+    // Islands in the sea: small runs of cells with data, off the edge,
+    // with nothing but the sea round them.
+    let dry: Vec<bool> = gap.iter().map(|g| !g).collect();
+    let (ll, lands) = components(&dry, cols, rows);
+    let mut ashore = vec![false; lands.len()];
+    for k in (0..n).filter(|&k| dry[k]) {
+        let (c, r) = (k % cols, k / cols);
+        for (ok, j) in [(c > 0, k.wrapping_sub(1)), (c + 1 < cols, k + 1), (r > 0, k.wrapping_sub(cols)), (r + 1 < rows, k + cols)] {
+            if ok && !dry[j] && water[j] != SEA {
+                ashore[ll[k] as usize] = true;
+            }
+        }
+    }
+    let mut islands = 0usize;
+    if i.sea.is_some() {
+        for k in 0..n {
+            let id = if dry[k] { ll[k] as usize } else { continue };
+            let (size, edge) = lands[id];
+            if !edge && !ashore[id] && size as f64 * area < ISLAND_MAX {
+                water[k] = SEA;
+                islands += 1;
+            }
+        }
+    }
+    let mut filled = i.dtm.clone();
+    let holes = filled.fill_holes();
+    if let Some(z) = i.sea {
+        for (d, _) in filled.data.iter_mut().zip(&water).filter(|(_, w)| **w == SEA) {
+            *d = z as f32;
+        }
+    }
+    let count = |w: u8| water.iter().filter(|&&x| x == w).count();
+    let lakes = kinds.iter().filter(|&&k| k == LAKE).count();
+    let (sea, lake) = (count(SEA), count(LAKE));
+    let wet_gaps = (0..n).filter(|&k| gap[k] && water[k] != DRY).count();
+    report.push(format!(
+        "water (neither ground nor surface in the grids): the sea {:.1} % of the box{} ({islands} cells of islands in it), {lakes} lakes {:.2} %; the ground's other gaps filled from round about, {:.1} % of the box",
+        100.0 * sea as f64 / n as f64,
+        i.sea.map_or(String::new(), |z| format!(" at {z:.2} m")),
+        100.0 * lake as f64 / n as f64,
+        100.0 * holes.saturating_sub(wet_gaps) as f64 / n as f64
+    ));
+    (water, filled)
 }
 
 /// What the land OpenStreetMap leaves unmapped is taken to be (APE-160):
@@ -1033,6 +1226,10 @@ pub fn file_text(b: &Built, header: &[String], file: &str) -> String {
     let _ = writeln!(t, "rows = {}", b.rows);
     let _ = writeln!(t, "scale = {SCALE}");
     let _ = writeln!(t, "canopy_scale = {CANOPY_SCALE}");
+    if let Some(z) = b.sea {
+        let _ = writeln!(t, "# The sea's level [m above the datum] (APE-355): its samples are water at it.");
+        let _ = writeln!(t, "sea = {z:.2}");
+    }
     let _ = writeln!(t, "# Building blocks after the samples (APE-154).");
     let _ = writeln!(t, "buildings = {}", b.buildings.len());
     let _ = writeln!(t, "\n# Hedges: [x, y] [m] from the origin.");
@@ -1101,6 +1298,79 @@ mod tests {
         assert_eq!(classify(tags("landuse", "residential")), Some(LandUse::Built));
         assert_eq!(classify(tags("landuse", "meadow")), Some(LandUse::Pasture));
         assert_eq!(classify(tags("barrier", "hedge")), None);
+        // The coast and the dunes (APE-355).
+        assert_eq!(classify(tags("natural", "water")), Some(LandUse::Water));
+        assert_eq!(classify(tags("natural", "beach")), Some(LandUse::Sand));
+        assert_eq!(classify(tags("natural", "sand")), Some(LandUse::Sand));
+        assert_eq!(classify(tags("natural", "heath")), Some(LandUse::Pasture));
+        assert_eq!(classify(tags("natural", "coastline")), None);
+    }
+
+    /// Water from the grids' gaps (APE-355), on 200 x 150 cells of 10 m:
+    /// the sea in the west, 1.2 km^2 reaching the edge, a boat in it, a
+    /// pond inland, a building (no ground, a roof) and a speck of no data.
+    /// The sea at its level, the boat in it; the pond a lake, its bed
+    /// filled from its shore; the building's ground filled, its roof over
+    /// it; the speck land. The far land's samples over the sea at the sea's
+    /// level and water, the low unmapped land by it sand (the beach), the
+    /// land inland neither; without a sea level, the sea is a lake.
+    #[test]
+    fn finds_the_sea_and_the_lakes() {
+        let (cols, rows) = (200, 150);
+        // The beach rises from the waterline at x = 800 m, 1 m in 50.
+        let ground = |x: f64| 0.5 + 0.02 * (x - 800.0);
+        let sea = |c: usize| c < 80;
+        let boat = |c: usize, r: usize| (c, r) == (40, 75);
+        let pond = |c: usize, r: usize| (120..125).contains(&c) && (50..55).contains(&r);
+        let house = |c: usize, r: usize| (160..162).contains(&c) && (100..102).contains(&r);
+        let speck = |c: usize, r: usize| (c, r) == (100, 10);
+        let mut dtm = raster(cols, rows, |x, _| ground(x));
+        let mut dsm = raster(cols, rows, |x, _| ground(x));
+        let nodata = -9999.0f32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let k = r * cols + c;
+                if (sea(c) && !boat(c, r)) || pond(c, r) || speck(c, r) {
+                    dtm.data[k] = nodata;
+                    dsm.data[k] = nodata;
+                } else if house(c, r) {
+                    dtm.data[k] = nodata;
+                    dsm.data[k] += 8.0;
+                }
+            }
+        }
+        dtm.nodata = Some(nodata);
+        dsm.nodata = Some(nodata);
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        let i = Inputs { sea: Some(-0.5), ..inputs(&dtm, &dsm, &to_grid, Unmapped::default()) };
+        let mut report = Vec::new();
+        let (water, filled) = find_water(&i, &mut report);
+        let at = |c: usize, r: usize| water[r * cols + c];
+        assert_eq!((at(0, 0), at(79, 149), at(40, 75)), (SEA, SEA, SEA), "the sea and the boat in it: {report:?}");
+        assert_eq!((at(122, 52), at(100, 10), at(160, 100), at(80, 75)), (LAKE, DRY, DRY, DRY), "{report:?}");
+        assert_eq!((filled.at(5, 5), filled.at(40, 75)), (Some(-0.5), Some(-0.5)));
+        // The pond's bed from its shore, the house's ground from round it.
+        let bed = filled.at(122, 52).unwrap();
+        assert!(bed > ground(1195.0) - 0.1 && bed < ground(1255.0) + 0.1, "{bed}");
+        assert!(filled.at(160, 100).is_some_and(|z| (z - ground(1605.0)).abs() < 0.3), "{:?}", filled.at(160, 100));
+        assert!(report[0].starts_with("water (") && report[0].contains("1 lakes") && report[0].contains("(1 cells of islands"), "{report:?}");
+        // No sea level: the sea is a lake, the boat land.
+        let (water, _) = find_water(&inputs(&dtm, &dsm, &to_grid, Unmapped::default()), &mut Vec::new());
+        assert_eq!((water[0], water[75 * cols + 40]), (LAKE, DRY));
+
+        // The far land's 20 m samples: sample (i, j) at cells 2i, 2i + 1,
+        // counted from the south.
+        let b = build(&i).unwrap();
+        let sample = |i: usize, j: usize| (b.ground[j * b.cols + i], LandUse::from_code(b.land[j * b.cols + i]));
+        assert_eq!(b.sea, Some(-0.5));
+        assert_eq!(sample(20, 30), (-0.5, LandUse::Water));
+        assert_eq!(sample(39, 30), (-0.5, LandUse::Water));
+        // The beach: under 3 m over the sea from x = 800 to 900 m.
+        let (z, land) = sample(42, 30);
+        assert!(land == LandUse::Sand && (z - ground(850.0)).abs() < 0.01, "{z} {land:?}");
+        assert!(!matches!(sample(70, 30).1, LandUse::Sand | LandUse::Water), "{:?}", sample(70, 30));
+        assert!(b.report.iter().any(|l| l.starts_with("shore: 0.15 km^2")), "{:?}", b.report);
+        assert!(file_text(&b, &[], "x.far").contains("\nsea = -0.50\n"));
     }
 
     /// The smallest rectangle round a footprint: a rotated rectangle comes
@@ -1159,7 +1429,7 @@ mod tests {
     }
 
     fn inputs<'a>(dtm: &'a Raster, dsm: &'a Raster, to_grid: ToGrid<'a>, unmapped: Unmapped) -> Inputs<'a> {
-        Inputs { dtm, dsm, ways: &[], relations: &[], built: &[], grid: [0.0, 0.0, 10.0 * dtm.cols as f64, 10.0 * dtm.rows as f64], to_grid, outline: &[], unmapped }
+        Inputs { dtm, dsm, ways: &[], relations: &[], built: &[], grid: [0.0, 0.0, 10.0 * dtm.cols as f64, 10.0 * dtm.rows as f64], to_grid, outline: &[], unmapped, sea: None }
     }
 
     /// A bridge's deck (APE-160): over a valley 10 m deep, at the surface

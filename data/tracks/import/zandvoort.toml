@@ -3,8 +3,9 @@
 #
 #   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
 #
-# writes data/tracks/zandvoort.toml, .height and .scenery.toml, and the
-# library entry. Download the inputs into
+# writes data/tracks/zandvoort.toml, .height and .scenery.toml, the far
+# land's .far and .far.toml (APE-355), and the library entry. Download the
+# inputs into
 # the git-ignored data/raw/zandvoort/ first (it shows each file, URL and
 # size and asks; --dry-run only shows) with:
 #
@@ -106,6 +107,32 @@ notes = [
 # south end, 10.5 m north of them.
 [pit_lane]
 width = 11.5
+
+# The far land (APE-355): 12 x 12 km on RD New round the circuit, the
+# start line 6 km from its north and south edges and 3.8 km from its west
+# one, out over the North Sea (3 km of it in the box), and 8.2 km east,
+# over the dunes, Bentveld, Aerdenhout, Heemstede and Haarlem to the
+# Spaarne. AHN4's DTM and DSM scaled down on PDOK's server to 10 m (nearest
+# neighbour: water and the ground under buildings stay without data), and
+# OpenStreetMap's land use, the dunes' and the coast's natural areas,
+# buildings and major roads over it. Fetch with:
+#
+#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/zandvoort.toml
+#
+# The sea: where AHN4 has neither ground nor surface, kilometres of it
+# reaching the box's edge, at NAP 0 m (mean sea level on this coast is
+# within 0.1 m of NAP). It runs on beyond the box in the sim.
+[far]
+grid = [93600.0, 483400.0, 105600.0, 495400.0]
+cell = 10.0
+output = "tracks/zandvoort"
+dtm = "far_dtm_10m.tif"
+dsm = "far_dsm_10m.tif"
+sea = 0.0
+# What OpenStreetMap leaves unmapped here: scraps of dune grass and verges
+# (the farmland round Haarlem is mapped, as bulb fields and pasture); few
+# crops, small fields.
+unmapped = { arable = 0.1, field = 150.0 }
 
 # The entry in data/tracks/library.toml (written by the build).
 [library]

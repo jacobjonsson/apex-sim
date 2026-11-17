@@ -36,6 +36,10 @@
 //!   out (`scenery::add_far_tree`).
 //! - Villages and roads: the mapped buildings and major roads
 //!   ([`crate::villages`], APE-154).
+//! - Water (APE-355): the cells whose corners are all water as water
+//!   (`Look::Water`: the sky mirrored at a low angle), the sea's in runs
+//!   along each row; the sea beyond the grid, a quad over each of
+//!   `Measured::sea_beyond`'s rectangles.
 
 use crate::scenery::{BARE, Batches, Look, Range, Season, Species, add_far_tree, f32x3, foliage_tone, in_leaf, lump, needles, push, rand};
 use apex_core::math::Vec3;
@@ -433,9 +437,16 @@ fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
         // Roofs, roads and gardens.
         LandUse::Built => mix([0.065, 0.062, 0.058], pasture(seed, season), 0.35).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
         LandUse::Bare => [0.12, 0.11, 0.09],
-        LandUse::Water => [0.015, 0.025, 0.03],
+        // The North Sea's own colour under its reflection (APE-355): a
+        // grey green, dark.
+        LandUse::Water => WATER,
+        // Dry dune sand (APE-355), pale.
+        LandUse::Sand => [0.26, 0.235, 0.175].map(|c| c * (0.92 + 0.16 * rand(seed, 4))),
     }
 }
+
+/// Water's colour under the sky's reflection (APE-355).
+const WATER: [f64; 3] = [0.018, 0.03, 0.032];
 
 /// The lattice of a patch's level of detail: every `step` samples from
 /// `lo` to `hi`, `hi` always in.
@@ -469,7 +480,22 @@ fn measured_land(h: &Horizon, m: &Measured, terrain: &apex_track::Terrain, seaso
     }
     // Its villages and roads (APE-154).
     crate::villages::villages(&mut b, h, m, terrain);
+    sea_beyond(&mut b, m);
     b.into_static()
+}
+
+/// The sea beyond the grid (APE-355, `Measured::sea_beyond`): a level
+/// quad over each of its rectangles, to the haze.
+fn sea_beyond(b: &mut Batches, m: &Measured) {
+    let Some(z) = m.land.sea.map(f64::from) else { return };
+    for r in m.sea_beyond() {
+        let mut w = Mesh::new();
+        for [x, y] in [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]] {
+            push(&mut w, Vec3::new(x, y, z), Vec3::Z, WATER.map(|c| c as f32));
+        }
+        w.indices.extend([0, 1, 2, 0, 2, 3]);
+        b.add(Look::Water, Range::All, Vec3::new(0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3]), 0.0), &w);
+    }
 }
 
 fn inside(r: &[f64; 4], p: [f64; 2]) -> bool {
@@ -525,12 +551,43 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         push(&mut g, at, normal(is[a] as isize, js[c] as isize, &|_, _| 0.0), color.map(|x| x as f32));
     }
     let w = nx as u32;
+    // Water (APE-355): a cell whose four corners are water is drawn as
+    // water, not ground; a run of them along a row all at the sea's level
+    // as one quad.
+    let water = |a: usize, c: usize| [(a, c), (a + 1, c), (a + 1, c + 1), (a, c + 1)].iter().all(|&(x, y)| l.land_use(is[x], js[y]).0 == LandUse::Water);
+    let sea = |a: usize, c: usize| [(a, c), (a + 1, c), (a + 1, c + 1), (a, c + 1)].iter().all(|&(x, y)| l.is_sea(is[x], js[y]));
+    let mut wm = Mesh::new();
+    let water_color = WATER.map(|x| x as f32);
     for c in 0..ny - 1 {
-        for a in 0..nx - 1 {
-            if drawn(a, c) {
-                let (a0, b0, c0, d0) = (c as u32 * w + a as u32, c as u32 * w + a as u32 + 1, (c as u32 + 1) * w + a as u32 + 1, (c as u32 + 1) * w + a as u32);
-                g.indices.extend([a0, b0, c0, a0, c0, d0]);
+        let mut a = 0;
+        while a < nx - 1 {
+            if !drawn(a, c) {
+                a += 1;
+                continue;
             }
+            if water(a, c) {
+                // Its run along the row: sea cells while they last, else
+                // the one cell.
+                let mut end = a + 1;
+                if sea(a, c) {
+                    while end < nx - 1 && drawn(end, c) && sea(end, c) {
+                        end += 1;
+                    }
+                }
+                let base = wm.vertices.len() as u32;
+                for (x, y) in [(a, c), (end, c), (end, c + 1), (a, c + 1)] {
+                    let k = y * nx + x;
+                    let p = points[k];
+                    let n = g.vertices[k].normal;
+                    push(&mut wm, p, if sea(a, c) { Vec3::Z } else { Vec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2])) }, water_color);
+                }
+                wm.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                a = end;
+                continue;
+            }
+            let (a0, b0, c0, d0) = (c as u32 * w + a as u32, c as u32 * w + a as u32 + 1, (c as u32 + 1) * w + a as u32 + 1, (c as u32 + 1) * w + a as u32);
+            g.indices.extend([a0, b0, c0, a0, c0, d0]);
+            a += 1;
         }
     }
     // Skirts along the patch's edges, under drawn cells, seen from
@@ -542,7 +599,7 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         .chain((0..ny - 1).flat_map(|c| [((0, c), (0, c + 1), (0, c)), ((nx - 1, c), (nx - 1, c + 1), (nx - 2, c))]))
         .collect();
     for (p, q, cell) in edges {
-        if !drawn(cell.0, cell.1) {
+        if !drawn(cell.0, cell.1) || water(cell.0, cell.1) {
             continue;
         }
         let (vp, vq) = (c_index(p, nx), c_index(q, nx));
@@ -556,6 +613,9 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         g.indices.extend([vp, vq, dq, vp, dq, dp, vp, dq, vq, vp, dp, dq]);
     }
     b.add(Look::Land, range, centre, &g);
+    if !wm.indices.is_empty() {
+        b.add(Look::Water, range, centre, &wm);
+    }
 
     // The woods (APE-153): a hazy crown over each lattice vertex under
     // trees, as wide as the samples it stands for and a little more (the
@@ -705,9 +765,9 @@ mod tests {
     /// over the ground of their level), near and far levels both there,
     /// the hedgerows and the hazy crowns of its woods and trees (APE-153)
     /// on the ground, no taller than the LiDAR's tallest trees; none of it
-    /// casts a shadow. Over every library track with a `.far` file: none
-    /// today (the old tracks' went with them, APE-314; Zandvoort's is
-    /// still to be measured, APE-315).
+    /// casts a shadow; its water (APE-355) on the far land's ground, and
+    /// where the grid reaches the sea, the sea beyond it at its level. Over
+    /// every library track with a `.far` file: Zandvoort's (APE-355).
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -731,8 +791,8 @@ mod tests {
         let measured = h.measured.as_ref().expect("measured far land");
         let season = Season { day: 172.0 };
         let meshes = far_land(&h, track.terrain(), season);
-        let (land, haze) = (Look::Land.material(season), Look::Haze.material(season));
-        let (mut near, mut far, mut hazes, mut triangles) = (0, 0, 0, 0);
+        let (land, haze, water) = (Look::Land.material(season), Look::Haze.material(season), Look::Water.material(season));
+        let (mut near, mut far, mut hazes, mut triangles, mut wet, mut beyond) = (0, 0, 0, 0, 0, 0);
         for m in &meshes {
             triangles += m.indices.len() / 3;
             assert!(!m.cast_shadows);
@@ -740,9 +800,11 @@ mod tests {
             if m.material == land {
                 let level = m.draw_range[0] > 0.0;
                 if level { far += 1 } else { near += 1 }
+                let e = measured.extent();
                 for v in &m.vertices {
                     let (x, y, z) = at(v);
-                    let g = h.height(x, y);
+                    // (On the grid's edge, within the vertices' rounding.)
+                    let g = h.height(x.clamp(e[0], e[2]), y.clamp(e[1], e[3]));
                     let road = crate::villages::drawn_ground(&h, measured, track.terrain(), level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
                     // A bridge's road (APE-160) over it.
                     let bridge = || measured.land.roads.iter().filter(|r| !r.deck.is_empty()).any(|r| r.line.iter().any(|p| (p[0] - x).hypot(p[1] - y) < r.width + 6.0)) && z > road - 0.02;
@@ -762,13 +824,29 @@ mod tests {
                     assert!(z >= g - 25.0 && z <= g + 50.0, "haze at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}");
                     hazes += 1;
                 }
+            } else if m.material == water {
+                // Water (APE-355): on the far land's ground, or beyond the
+                // grid at the sea's level.
+                let e = measured.extent();
+                for v in &m.vertices {
+                    let (x, y, z) = at(v);
+                    if x >= e[0] - 1e-2 && x <= e[2] + 1e-2 && y >= e[1] - 1e-2 && y <= e[3] + 1e-2 && (z - h.height(x.clamp(e[0], e[2]), y.clamp(e[1], e[3]))).abs() < 0.02 {
+                        wet += 1;
+                    } else {
+                        let sea = measured.land.sea.map(f64::from).expect("water beyond the grid is the sea");
+                        assert!((z - sea).abs() < 1e-3, "water at ({x:.0}, {y:.0}) {z:.2}, the sea at {sea:.2}");
+                        beyond += 1;
+                    }
+                }
             } else if m.material != haze {
                 // Nothing else but the trees' trunks and the villages.
                 assert!(m.material == Look::FarBark.material(season) || m.material == Look::Village.material(season), "{:?}", m.material);
             }
         }
-        eprintln!("{} meshes, {near} near and {far} far ground patches, {hazes} near haze vertices, {triangles} triangles", meshes.len());
+        eprintln!("{} meshes, {near} near and {far} far ground patches, {hazes} near haze vertices, {triangles} triangles; {wet} water vertices on the far land, {beyond} beyond it ({} rectangles of sea)", meshes.len(), measured.sea_beyond().len());
         assert!(near > 100 && far > 100 && hazes > 100_000);
+        // Where the grid reaches the sea, it runs on beyond (APE-355).
+        assert_eq!(measured.land.sea.is_some(), wet > 0 && beyond > 0, "{wet} water vertices, {beyond} beyond the grid");
     }
 
     /// Without measured far land (APE-130), the procedural far land's
