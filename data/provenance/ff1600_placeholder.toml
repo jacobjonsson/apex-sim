@@ -147,6 +147,34 @@ url = "https://firmtec.wordpress.com/2015/07/12/achieving-a-handling-balance-for
 kind = "secondary"
 access = "a racer's blog on a Mondiale M89S on Avon ACB10s: 400 lb springs front and rear as delivered, then 425 rear and 450 front; both bars in their softest holes"
 
+[[source]]
+id = "S18"
+title = "Reynard 83FF / 84FF Technical Manual (transcribed factory text), Monoposto Racing Club"
+url = "https://monoposto.co.uk/wp-content/uploads/2025/06/8384_reynard_tech_man.pdf"
+kind = "builder"
+access = "builder's manual for an FF1600 chassis, public PDF: section 12.0 item 9, 'Fit the 0.625\" master cylinder to the front brakes and 0.7\" to the rear'; the balance bar's assembly but no setting"
+
+[[source]]
+id = "S19"
+title = "Reynard 88F Technical Manual, Monoposto Racing Club"
+url = "https://monoposto.co.uk/wp-content/uploads/2025/06/88_reynard_tech_man.pdf"
+kind = "builder"
+access = "builder's manual, public PDF: section 4.0, 'The front brake master cylinder is 5/8\" diameter'; the rear's size and a bar setting not given"
+
+[[source]]
+id = "S20"
+title = "AP Racing, CP2505 cast iron lug-mounted two-piston caliper, 41.3 mm bore"
+url = "https://apracing.com/race-car/brake-calipers/2-piston-range/cast-iron-lug-mounted-cp2505-o413mm-bore"
+kind = "manufacturer"
+access = "maker's product page: piston 41.3 mm, suits a 254 x 7.1 mm solid disc, pad area 22.4 cm^2, application 'Formula Ford'; which axle it is fitted to, and the rear caliper, not stated"
+
+[[source]]
+id = "S21"
+title = "High Performance Academy, Brake System Design and Optimization: brake calculator and pedal box notes"
+url = "https://hpacademy.com/courses/brake-system-design-and-optimization/brake-calculator"
+kind = "secondary"
+access = "training course page: '50kg is also a good starting point for a race car but anywhere between 20kg to 80kg could be acceptable' as the design pedal force; race pedal boxes about 3:1 to 6.5:1 (with Tilton's guidance); a general guide, not an FF1600 measurement"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
@@ -246,7 +274,42 @@ note = "inertia from the parts; friction 0.3 and damping 0.5 N m s/rad set by fe
 files = ["cars/ff1600_placeholder.toml"]
 key = "brakes"
 kind = "est"
-note = "pedal, balance bar, master cylinders, calipers, discs, pads (sizes, heat, friction and wear curves): no FF1600 brake hardware published; S4's 10 in disc sets the disc's size"
+note = "pedal, balance bar, master cylinders, calipers, discs, pads (sizes, heat, friction and wear curves): the pedal force, rear caliper, discs and pads: not published for an FF1600; S4's 10 in disc sets the disc's size (S20's CP2505 takes a 254 x 7.1 mm disc, this one is 10 mm: APE-382)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.front.master_cylinder_mm"
+kind = "pub"
+sources = ["S18", "S19"]
+note = "5/8 in (0.625 in) front master cylinder in Reynard's 83/84FF and 88F manuals (APE-375)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.rear.master_cylinder_mm"
+kind = "pub"
+sources = ["S18"]
+note = "0.70 in rear master cylinder in Reynard's 83/84FF manual (APE-375; 5/8 in [est] before)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.front.pistons_mm"
+kind = "pub"
+sources = ["S20"]
+note = "AP Racing CP2505, the two-pot cast-iron caliper listed for Formula Ford: 41.3 mm pistons (1 5/8 in = 41.275 mm) (APE-375)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.pedal.balance"
+kind = "inf"
+sources = ["S18", "S20"]
+note = "no setting published; set as a driver sets it, the fronts locking just before the rears at the limit: a sweep has the rears lock first at 52.8 % front torque, the fronts from 53.9 %, the shortest 100-0 stop at 54.9 % = a bar of 0.41 with S18's cylinders (APE-375; 0.518, 60 % front, before)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "brakes.pedal.ratio"
+kind = "inf"
+sources = ["S21"]
+note = "no FF1600 pedal ratio published; the ratio that puts the limit (the shortest stop's pedal) at S21's 50 kgf design pedal force with the cylinders and calipers above: 4.25, inside S21's 3:1-6.5:1 (APE-375; 3.5 [est] before)"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]

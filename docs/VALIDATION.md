@@ -86,11 +86,12 @@ The brakes are described as hardware (`[brakes]`, see
 two-pot opposed calipers on solid 254 mm iron discs (S4's 10 in [pub]),
 club pads. No FF1600 brake drawing or pad data is published, so every
 size, heat capacity, cooling coefficient and the friction curve is
-**[est]**. The pedal force and balance bar are set so full pedal with the
-pads in their window gives the 2150 N m, 60 % front that the car was
-validated with, so the chassis-rig validation table is unchanged (`Car::new`, which the
-validation uses, starts the brakes warm in the window: 100-0 km/h 34.00 m
-before and after).
+**[est]**. The pedal force and balance bar were set so full pedal with the
+pads in their window gave the 2150 N m, 60 % front that the car was
+validated with (`Car::new`, which the validation uses, starts the brakes
+warm in the window: 100-0 km/h 34.00 m before and after). APE-375 (below)
+replaced the master cylinders, bar and pedal ratio with published sizes
+and a balanced bar.
 
 What is new and not validated: the pads' cold bite (0.37 at 20 degC
 against 0.45 in the 200-550 degC window: 82 %) and fade (0.26 by 850
@@ -337,6 +338,42 @@ a real FF1600 on corner-weight scales with a tilt test or a pendulum
 for the CG, and a motion-ratio measurement (wheel against spring travel
 on the jig), which would turn S15's springs into wheel rates **[inf]**.
 
+### Brake balance and pedal (APE-375)
+
+Published: Reynard's 83/84FF manual fits a 0.625 in master cylinder to
+the front brakes and 0.70 in to the rear (S18; the 88F's front is 5/8 in,
+S19); AP Racing's CP2505, the cast-iron two-pot caliper listed for
+Formula Ford, has 41.3 mm pistons and takes a 254 x 7.1 mm disc (S20).
+Ours had 5/8 in at both ends and the same front piston; the rear
+cylinder is now 0.70 in **[pub]**. Not published for an FF1600: a
+balance-bar setting, the pedal ratio, the pedal force and the rear
+caliper. (The discs are 10 mm thick here: APE-382.)
+
+The bar **[inf]** is set as a driver sets it, the fronts locking just
+before the rears at the limit. Swept on the rig (100-0 km/h, the best
+constant pedal in steps of 0.01, a strong pedal so the limit is in
+reach): the rears lock first up to 52.8 % of the torque on the front, the
+fronts from 53.9 %; the stop is shortest at 54.9 % (27.4 m, 1.45 g), a
+bar of 0.41 with these cylinders. The old 60 % stopped in 31.1 m at its
+best. The pedal ratio **[inf]** puts the limit at the 50 kgf (490 N)
+that HP Academy gives as a race car's design pedal force (S21, a general
+guide, 20-80 kg): 4.25:1 (3.5 [est] before), inside the 3:1-6.5:1 race
+pedal boxes run. The full-pedal force stays the driver's hardest push,
+557 N [est]: the limit is at 88 % of the pedal.
+
+Before -> after (chassis-rig, `Car::new`'s warm brakes):
+
+| | before | after |
+|-|-|-|
+| front share of the brake torque | 60.0 % | 54.9 % |
+| line pressure at full pedal, front / rear | 51.0 / 47.5 bar | 49.0 / 56.3 bar |
+| 100-0 km/h, best constant pedal (0.05 steps) | 31.12 m at 0.80, 1.26 g | 28.22 m at 0.85, 1.40 g |
+| 100-0 km/h, full pedal | 34.01 m, 1.13 g | 35.25 m, 1.05 g |
+| 30-0 m/s full pedal: first lock | FL at 245 ms | FL at 291 ms |
+| `ff1600_braking` on Zandvoort's straight | 33.90 m, 1.14 g (full pedal) | 29.65 m, 1.32 g (pedal 0.85) |
+| Zandvoort lap 3 (robot) | 2:00.485 | 2:00.484 |
+| lap 3 discs front / rear, mean | 426 / 290 degC | 398 / 323 degC |
+
 ### Rear anti-roll bar (APE-380)
 
 Every published set-up runs a rear bar in the dry, so the FF1600 has
@@ -397,12 +434,18 @@ it no fuel, so the table is the same with the tank in the file.
 | Mass with driver | 500-510 kg | reg (S1, S2) | 500 kg |
 | Peak engine power | 75-87 kW | pub (S3 105 PS, S4-S6 110-116 hp) | 79.8 kW at 6000 rpm (dyno-sheet curve, APE-378; 80.3 at 6500 before) |
 | 0-100 km/h (full throttle, upshift 6500 rpm) | 4.8-6.5 s | pub, low confidence (S5 ~6.0 s, S6 0-60 mph 5 s) | 5.12 s (5.22 before APE-378) |
-| Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.32 g |
-| Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.53 deg/g (steering stiffness, APE-252; +0.37 rigid) |
-| Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 63 ms |
-| Step steer yaw rate overshoot | 0-30 % | est | 13.0 % |
-| 100-0 km/h, full pedal | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 34.01 m |
-| Mean decel 90-20 km/h, full pedal | 1.1-1.55 g | est | 1.13 g (fronts lock at full pedal) |
+| Max steady lateral, ramp steer at 72 km/h | 1.2-1.5 g | est: no aero, mu 1.3-1.45 | 1.33 g |
+| Understeer gradient, 0.1-0.4 g | 0-1.5 deg/g | est: stable club setup | +0.61 deg/g (steering stiffness, APE-252; static toe, APE-381; +0.44 rigid) |
+| Step steer 3 deg at 90 km/h, yaw rate 90 % rise | 40-150 ms | est | 62 ms |
+| Step steer yaw rate overshoot | 0-30 % | est | 12.6 % |
+| 100-0 km/h, best constant pedal (APE-375) | 26-36 m | est: v^2 / (2 mu g), mu 1.1-1.5 | 28.22 m (pedal 0.85) |
+| Mean decel 90-20 km/h, best constant pedal (APE-375) | 1.1-1.55 g | est | 1.40 g |
+
+Until APE-375 the two braking targets judged the stop at full pedal
+(34.01 m, 1.13 g with the fronts locking). With the bar balanced a
+full-pedal stab past the limit locks all four wheels and measures the
+tires sliding (35.25 m, 1.05 g); it is still measured, unbanded
+(`validation.braking_distance_100`, `mean_braking_decel`).
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
 response, braking distances and lap times for a real FF1600. Lap records
