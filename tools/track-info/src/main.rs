@@ -3,9 +3,9 @@
 //! terrain (its range and steepest slope, and the steepest verge against
 //! the old flat z = 0 ground), and a centreline CSV for plotting.
 //!
-//! Usage: track-info [TRACK]   (a library id such as brands_hatch_indy, or a
+//! Usage: track-info [TRACK]   (a library id such as zandvoort, or a
 //!                              track file relative to data/; default: the
-//!                              library's first track, apex_park)
+//!                              library's first track, zandvoort)
 //! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
 
 use apex_core::telemetry::{Channel, Recorder};

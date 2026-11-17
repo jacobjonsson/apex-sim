@@ -15,7 +15,8 @@
 //! 3. **Falloff:** multiplied by a smoothstep of the distance to the nearest
 //!    sample, 1 within 60 m and 0 beyond 260 m, so the far landscape is still
 //!    the z = 0 plane (and the renderer's ground plane still meets it).
-//!    On Apex Park that is at most ~5 m over 200 m.
+//!    On a club circuit with ~5 m of elevation that is at most ~5 m over
+//!    200 m.
 //! 4. **Grid:** sampled every 4 m and interpolated with bicubic Catmull-Rom,
 //!    so height and slope are continuous (no kinks at grid lines for a tire
 //!    to ring on).

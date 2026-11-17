@@ -47,7 +47,7 @@ Options:
   --out DIR           write here instead of out/ab/<date>-<time>-<sha>
   --clean             remove every cached base build, then exit
   -- ARGS...          appended to every run's command, e.g.
-                      `-- --track brands_hatch_indy`, `-- --seeds 3`
+                      `-- --track zandvoort`, `-- --seeds 3`
 
 Judging: lap, scenario and rig numbers are deterministic, so any change is
 flagged; timing numbers are flagged beyond the perf gate's noise tolerance
@@ -852,9 +852,9 @@ mod tests {
         assert_eq!(o.base_ref, "main");
         assert_eq!(o.runs.iter().map(RunSpec::name).collect::<Vec<_>>(), ["lap:3", "preview:10"]);
         assert_eq!(o.profile, "release");
-        let o = opts(&["HEAD", "lap:1", "perf", "scenario:two_car_pass", "--repeats", "2", "--profile", "fast-release", "--", "--track", "brands_hatch_indy"]).unwrap();
+        let o = opts(&["HEAD", "lap:1", "perf", "scenario:two_car_pass", "--repeats", "2", "--profile", "fast-release", "--", "--track", "zandvoort"]).unwrap();
         assert_eq!(o.runs.iter().map(RunSpec::name).collect::<Vec<_>>(), ["lap:1", "perf", "scenario:two_car_pass"]);
-        assert_eq!(o.extra, ["--track", "brands_hatch_indy"]);
+        assert_eq!(o.extra, ["--track", "zandvoort"]);
         assert_eq!((o.repeats(&o.runs[0]), o.repeats(&o.runs[1])), (1, 2));
         assert_eq!(opts(&["main", "perf"]).unwrap().repeats(&RunSpec::parse("perf").unwrap()), 3);
         assert!(opts(&[]).is_err());

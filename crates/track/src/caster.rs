@@ -263,12 +263,12 @@ mod tests {
         (track, horizon)
     }
 
-    /// On Cadwell Park's hills: the caster lies under the terrain as drawn
+    /// Over Zandvoort's dunes: the caster lies under the terrain as drawn
     /// everywhere (at the render lattice's vertices, and halfway between),
     /// yet close to it, and it reaches out over the far land.
     #[test]
     fn the_caster_lies_just_under_the_ground() {
-        let (track, horizon) = library_track("cadwell_park");
+        let (track, horizon) = library_track("zandvoort");
         let tiles = ground_caster(&track, &horizon);
         let surface = CasterSurface::new(&tiles);
         let l = track.terrain_render_lattice().unwrap();
@@ -276,7 +276,9 @@ mod tests {
         for j in (0..l.rows - 1).step_by(3) {
             for i in (0..l.cols - 1).step_by(3) {
                 let (x, y) = (l.origin.0 + i as f64 * l.step, l.origin.1 + j as f64 * l.step);
-                if horizon.covers(x, y) {
+                // Where the far land is laid over either end of the diagonal
+                // the ground drawn is the higher of the two: not checked.
+                if horizon.covers(x, y) || horizon.covers(x + l.step, y + l.step) {
                     continue;
                 }
                 // The lattice's own vertex, and the middle of its diagonal.
@@ -291,7 +293,9 @@ mod tests {
         }
         let mean = gap / checked as f64;
         assert!(checked > 5000, "{checked}");
-        assert!(mean < 0.4, "the caster is {mean:.2} m under the ground on average");
+        // The dunes' relief within the caster's 8 m cells lowers it by 0.65
+        // m on average (Cadwell Park's smoother hills: under 0.4).
+        assert!(mean < 0.8, "the caster is {mean:.2} m under the ground on average");
         // The far land beyond the heightmap.
         let far = tiles.iter().any(|t| t.origin.x > horizon.core[2] + 100.0 || t.origin.x < horizon.core[0] - 300.0);
         assert!(far, "no tile over the far land");
@@ -299,21 +303,16 @@ mod tests {
         eprintln!("{} tiles, {triangles} triangles, {checked} points {mean:.3} m under the ground", tiles.len());
     }
 
-    /// Where the far land is measured (Brands Hatch, APE-130; Cadwell Park,
-    /// Oulton Park and Snetterton, APE-155) the caster follows it: under
-    /// it everywhere it reaches beyond the track's own ground (the far land
-    /// is drawn as its samples' triangles, which `height` follows), within
-    /// a few metres, and on its real hills it keeps triangles that cast.
+    /// The caster follows the far land: under it everywhere it reaches
+    /// beyond the track's own ground (a measured far land is drawn as its
+    /// samples' triangles, which `height` follows), within a few metres.
+    /// Zandvoort's far land is the procedural one until it is measured
+    /// (APE-315); the measured case ran on the old tracks' `.far` files
+    /// (APE-130, APE-155), removed with them (APE-314).
     #[test]
-    fn the_caster_follows_the_measured_far_land() {
-        for id in ["brands_hatch_gp", "cadwell_park", "oulton_park_island", "snetterton_300"] {
-            caster_follows_the_far_land(id);
-        }
-    }
-
-    fn caster_follows_the_far_land(id: &str) {
+    fn the_caster_follows_the_far_land() {
+        let id = "zandvoort";
         let (track, horizon) = library_track(id);
-        assert!(horizon.measured.is_some(), "{id}");
         let tiles = ground_caster(&track, &horizon);
         let surface = CasterSurface::new(&tiles);
         let c = horizon.core;
@@ -333,14 +332,16 @@ mod tests {
         }
         let mean = gap / checked.max(1) as f64;
         eprintln!("{id}: {checked} points, the caster {mean:.2} m under the far land on average, {worst:.2} m at most");
-        assert!(checked > 1000 && mean < 2.0, "{id}: {checked} points, {mean:.2} m under on average");
+        // The made-up far land is gentle: only its steeper triangles cast
+        // (some 650 of the 20,000 points).
+        assert!(checked > 300 && mean < 2.0, "{id}: {checked} points, {mean:.2} m under on average");
     }
 
     /// Every triangle kept faces up and is steep enough to cast for some
     /// sun above [`LEVEL`].
     #[test]
     fn every_triangle_kept_can_cast() {
-        let (track, horizon) = library_track("apex_park");
+        let (track, horizon) = library_track("zandvoort");
         let tiles = ground_caster(&track, &horizon);
         for t in &tiles {
             for tri in t.indices.as_chunks::<3>().0 {

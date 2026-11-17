@@ -260,8 +260,9 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
             }
             // The cockpit with the steering wheel turned as the robot
-            // drives: left past 40 deg, right past 20 deg (Apex Park's
-            // right-handers are open); each taken at its end if never.
+            // drives: left past 40 deg, right past 20 deg (set on the old
+            // Apex Park, whose right-handers were open); each taken at its
+            // end if never.
             let cockpit = [(0.15, 0.97, 0.7, true, "preview_cockpit_left.png"), (0.15, 0.97, -0.35, false, "preview_cockpit_right.png")];
             for (at, until, min_steer, wheel_left, name) in cockpit {
                 shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view: ShotView::Cockpit, wheel_left });

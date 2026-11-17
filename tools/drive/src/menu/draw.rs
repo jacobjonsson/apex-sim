@@ -893,7 +893,7 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let tracks = crate::menu::TrackInfo::library(&data).unwrap();
         let cars = crate::menu::CarInfo::all(&data).unwrap();
-        Menu::new(tracks, cars, Some("wheel_device = \"SIMAGIC\"\nffb_gain = 0.5\n"), Some("brands_hatch_gp")).unwrap()
+        Menu::new(tracks, cars, Some("wheel_device = \"SIMAGIC\"\nffb_gain = 0.5\n"), Some("zandvoort")).unwrap()
     }
 
     /// Every screen at 1600 x 900, 1920 x 1080 and the centre of three:

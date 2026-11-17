@@ -128,7 +128,7 @@ mod tests {
     /// asphalt, heading along the track; the frame moves smoothly.
     #[test]
     fn the_track_frame_sits_on_the_surface_and_follows_it() {
-        let t = track("brands_hatch_gp");
+        let t = track("zandvoort");
         let mut last: Option<(Vec3, Quat)> = None;
         let step = 0.25;
         let mut s = 0.0;
@@ -149,11 +149,12 @@ mod tests {
     }
 
     /// The field: each car on the track, at the robot's height above it,
-    /// clear of the robot and of each other.
+    /// clear of the robot and of each other. On Zandvoort's back straight
+    /// (s 2700 m), where the lap is level and runs straight.
     #[test]
     fn the_field_sits_round_the_robot() {
-        let t = track("brands_hatch_gp");
-        let (base, q) = frame(&t, 900.0, 0.7);
+        let t = track("zandvoort");
+        let (base, q) = frame(&t, 2700.0, 0.7);
         let mut robot = Snapshot {
             position: base + q.rotate(Vec3::new(0.0, 0.0, 0.31)),
             orientation: q * Quat::from_axis_angle(Vec3::Y, -0.01),

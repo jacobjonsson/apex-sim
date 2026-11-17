@@ -13,8 +13,8 @@ weight_front = 0.40            # static fraction on the front axle [est]
 inertia = [55.0, 330.0, 350.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z) [est]
 
 # Fuel tank (APE-189) [est]: no FF1600 tank is published. Club races are
-# 15-20 minutes, 5-6 l at the ~17 l/h this engine burns at racing pace
-# (0.28 l a lap of Apex Park, `drive lap 3 --fuel full`); chassis carry a
+# 15-20 minutes, 5-6 l at the ~17-19 l/h this engine burns at racing pace
+# (0.65 l a 2:01 lap of Zandvoort, `drive lap 3 --fuel full`); chassis carry a
 # small safety bag behind the seat back, ahead of the engine. Pump petrol (super
 # unleaded): 0.745 kg/l, mid EN 228's 0.720-0.775 [pub]. A full tank
 # (18.6 kg) moves the CG 3 mm back and 2 mm down.

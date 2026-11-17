@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn lap_summaries_become_metrics() {
-        let d = json!({ "pass": true, "track": "apex_park", "checks": [{ "name": "laps_valid", "pass": true }],
+        let d = json!({ "pass": true, "track": "zandvoort", "checks": [{ "name": "laps_valid", "pass": true }],
             "sessions": [{ "qualifying": false, "laps": [{ "lap": 1, "time_s": 81.5, "sectors_s": [20.0, 30.0, 31.5], "valid": true, "validity": "valid" }], "valid": 1, "best_s": 81.5, "real_time_factor": 27.0 }] });
         let e = lap_entries(&d);
         let get = |n: &str| e.iter().find(|e| e.name == n).map(|e| (e.class, e.value.clone()));

@@ -132,7 +132,7 @@ mod tests {
 
     fn setup() -> (Arc<Track>, Car) {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
+        let track = Arc::new(Track::load(&data, "tracks/zandvoort.toml").unwrap());
         let def = apex_vehicle::CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
         let mut car = Car::new(def);
         car.set_surface(track.clone());

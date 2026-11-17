@@ -131,9 +131,10 @@ mod tests {
     }
 
     /// The whole chain as the physics loop runs it (APE-29, APE-30): a
-    /// car run off Apex Park's tightest bend at 25 m/s into the barrier,
-    /// through `FocusContact`, stops; the hit kicks the steering (within
-    /// its cap) and its impulse crunches in the car's sound.
+    /// car run off Zandvoort's tightest bend (the Hans Ernst chicane) at
+    /// 25 m/s into the barrier, through `FocusContact`, stops; the hit
+    /// kicks the steering (within its cap) and its impulse crunches in the
+    /// car's sound.
     ///
     /// The kick goes into the step with the tires' kingpin moments
     /// (APE-275, APE-277): the FF1600's rim gets the rack's torque, kick
@@ -148,8 +149,8 @@ mod tests {
     fn barrier_hit(car_file: &str) {
         use crate::field::board::{FocusContact, MAX_KICK, Touch};
         let data = data();
-        let track = std::sync::Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
-        let walls = std::sync::Arc::new(of_track(&data, "tracks/apex_park.toml", &track).unwrap());
+        let track = std::sync::Arc::new(Track::load(&data, "tracks/zandvoort.toml").unwrap());
+        let walls = std::sync::Arc::new(of_track(&data, "tracks/zandvoort.toml", &track).unwrap());
         let def = CarDefinition::load(&data, car_file).unwrap();
         let assisted = def.params.steering.assist.is_some();
         let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
@@ -234,13 +235,13 @@ mod tests {
         );
     }
 
-    /// A car leaving Apex Park at speed where it bends ends against a
+    /// A car leaving Zandvoort at speed where it bends ends against a
     /// barrier, stopped, upright, not through it.
     #[test]
     fn a_car_off_the_track_is_stopped_by_a_barrier() {
         let data = data();
-        let track = std::sync::Arc::new(Track::load(&data, "tracks/apex_park.toml").unwrap());
-        let walls = of_track(&data, "tracks/apex_park.toml", &track).unwrap();
+        let track = std::sync::Arc::new(Track::load(&data, "tracks/zandvoort.toml").unwrap());
+        let walls = of_track(&data, "tracks/zandvoort.toml", &track).unwrap();
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
         let shape = ContactShape::new(&def);
         let params = ContactParams::default();

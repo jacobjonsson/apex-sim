@@ -491,8 +491,9 @@ mod tests {
         r
     }
 
-    /// A car into Apex Park's tightest bend's barrier at 25 m/s: hit, off
-    /// it within half a second, most of its speed gone, upright.
+    /// A car into Zandvoort's tightest bend's barrier (the Hans Ernst
+    /// chicane's tyre wall) at 25 m/s: hit, off it within half a second,
+    /// most of its speed gone, upright.
     #[test]
     fn barrier_hit_25_passes() {
         let r = passes("barrier_hit_25", 1);
@@ -502,11 +503,9 @@ mod tests {
     /// Two cars side by side, one swerving into the other: they touch,
     /// briefly, at most twice, and both race on.
     ///
-    /// Seed 2: seed 1 grazes a third time since the vehicle-dynamics
-    /// backlog (APE-252's steering yield, APE-277's contact kick inside
-    /// the step): 2.7 N s, 0.3 kN, 0 mm deep at 0.06 m/s closing. The
-    /// check is seed-sensitive either way (at the defaults, 12 seeds: 3
-    /// pass before the merge, 4 after; seed 2 passes both, 2 touches).
+    /// Seed 2. The check is seed-sensitive: on Apex Park 3-4 of 12 seeds
+    /// passed (APE-252, APE-277); on Zandvoort's main straight, 300 m in
+    /// (APE-314), 9 of 12 do (seeds 3, 6 and 11 graze a third time).
     #[test]
     fn side_contact_passes() {
         let r = passes("side_contact", 2);

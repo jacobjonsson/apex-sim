@@ -700,19 +700,34 @@ mod tests {
         d.finish()
     }
 
-    /// Brands Hatch's measured far land (APE-130): the ground lies on the
-    /// far land's surface (its skirts `SKIRT` under it; its roads, APE-154,
-    /// lifted over the ground of their level), near and far levels both
-    /// there, the hedgerows and the hazy crowns of its woods and trees
-    /// (APE-153) on the ground, no taller than the LiDAR's tallest trees;
-    /// none of it casts a shadow.
+    /// Measured far land (APE-130): the ground lies on the far land's
+    /// surface (its skirts `SKIRT` under it; its roads, APE-154, lifted
+    /// over the ground of their level), near and far levels both there,
+    /// the hedgerows and the hazy crowns of its woods and trees (APE-153)
+    /// on the ground, no taller than the LiDAR's tallest trees; none of it
+    /// casts a shadow. Over every library track with a `.far` file: none
+    /// today (the old tracks' went with them, APE-314; Zandvoort's is
+    /// still to be measured, APE-315).
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let file = "tracks/brands_hatch_gp.toml";
-        let track = apex_track::Track::load(&data, file).unwrap();
-        let scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
-        let h = Horizon::build(&track, &scenery);
+        let lib = apex_track::TrackLibrary::load(&data).unwrap();
+        let mut measured_tracks = 0;
+        for t in &lib.tracks {
+            let file = t.file.as_str();
+            let track = apex_track::Track::load(&data, file).unwrap();
+            let scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
+            if scenery.far.is_none() {
+                continue;
+            }
+            measured_tracks += 1;
+            measured_far_land_on_its_ground(&track, &scenery);
+        }
+        eprintln!("{measured_tracks} library tracks with measured far land");
+    }
+
+    fn measured_far_land_on_its_ground(track: &apex_track::Track, scenery: &apex_track::Scenery) {
+        let h = Horizon::build(track, scenery);
         let measured = h.measured.as_ref().expect("measured far land");
         let season = Season { day: 172.0 };
         let meshes = far_land(&h, track.terrain(), season);
@@ -757,26 +772,21 @@ mod tests {
     }
 
     /// Without measured far land (APE-130), the procedural far land's
-    /// meshes and its shadow caster are exactly as before (digests from
-    /// the build before it), in June and January; the colours of APE-193's
-    /// olive pasture (the shadow caster, colourless, as before). The
-    /// caster follows the track mesh, so it changed with the pit lanes
-    /// (APE-100) and their heights along the lap's grade (APE-243). Apex
-    /// Park's changed with its run-off (APE-296): its terrain is blended
-    /// from the verge ends, which the zones moved.
+    /// meshes and its shadow caster do not change by accident, in June
+    /// and January (digests taken on Zandvoort when it became the only
+    /// track, APE-314; the old tracks' had held since APE-130, changing
+    /// only with the pit lanes, APE-100 and APE-243, and run-off,
+    /// APE-296).
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        for (file, want) in [("tracks/cadwell_park.toml", [0x24a6_0518_8f6b_8610u64, 0xac10_e16a_1a4f_fc3e, 0xb029_ba88_163b_48fe]), ("tracks/apex_park.toml", [0x6172_2d4f_38d4_249c, 0x43fb_151a_65ab_c440, 0x6f4c_9eec_a964_b5f1])] {
-            let track = apex_track::Track::load(&data, file).unwrap();
-            let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
-            // Cadwell Park's far land is measured now (APE-155): without it,
-            // the procedural one.
-            scenery.far = None;
-            let h = Horizon::build(&track, &scenery);
-            let got = [digest(&far_land(&h, track.terrain(), Season { day: 172.0 })), digest(&far_land(&h, track.terrain(), Season { day: 15.0 })), digest(&ground_caster(&track, &h))];
-
-            assert_eq!(got, want, "{file}: the procedural far land's meshes changed");
-        }
+        let (file, want) = ("tracks/zandvoort.toml", [0xd856_8b63_c605_8405u64, 0xd468_8122_eac8_66c8, 0x9c0e_6c6c_1732_043b]);
+        let track = apex_track::Track::load(&data, file).unwrap();
+        let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
+        // The procedural far land, also once a measured one is added.
+        scenery.far = None;
+        let h = Horizon::build(&track, &scenery);
+        let got = [digest(&far_land(&h, track.terrain(), Season { day: 172.0 })), digest(&far_land(&h, track.terrain(), Season { day: 15.0 })), digest(&ground_caster(&track, &h))];
+        assert_eq!(got, want, "{file}: the procedural far land's meshes changed");
     }
 }

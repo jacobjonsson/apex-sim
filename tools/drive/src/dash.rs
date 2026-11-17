@@ -483,16 +483,16 @@ mod tests {
     #[test]
     fn static_fields_land_at_acs_offsets() {
         let mut b = [0u8; PAGE_BYTES];
-        let s = Session { car: "ff1600_placeholder".into(), track: "brands_hatch_indy".into(), rev_limit_rpm: 6800.0, track_length: 1944.0, max_fuel_l: 25.0 };
+        let s = Session { car: "ff1600_placeholder".into(), track: "zandvoort".into(), rev_limit_rpm: 6800.0, track_length: 4257.0, max_fuel_l: 25.0 };
         encode_static(&mut b, &s);
         assert_eq!(wstr_at(&b, 0, 15), "1.7");
         assert_eq!(i32_at(&b, 60), 1); // numberOfSessions
         assert_eq!(wstr_at(&b, 68, 33), "ff1600_placeholder"); // carModel
-        assert_eq!(wstr_at(&b, 134, 33), "brands_hatch_indy"); // track
+        assert_eq!(wstr_at(&b, 134, 33), "zandvoort"); // track
         assert_eq!(i32_at(&b, 400), 3); // sectorCount
         assert_eq!(i32_at(&b, 412), 6800); // maxRpm
         assert_eq!(f32_at(&b, 416), 25.0); // maxFuel
-        assert_eq!(f32_at(&b, 520), 1944.0); // trackSPlineLength
+        assert_eq!(f32_at(&b, 520), 4257.0); // trackSPlineLength
     }
 
     #[test]
