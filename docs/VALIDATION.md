@@ -52,6 +52,9 @@ on a FAIL.
 | S12 | FF1600 Engine, racecarsdirect.com advert 149365, "FF1600 Crossflow Power Chart" ([advert](https://racecarsdirect.com/Advert/Details/149365)) | **Builder's power chart** (hp against rpm, 4000-6800), read to ~1 hp: 75 hp at 4000, 100.7 at 5100, 110 at 5900, 107 at 6250, 103 at 6800. No correction stated |
 | S13 | FF1600 Engine, racecarsdirect.com advert 143203, "FF1600 Power Chart", same builder as S12 ([advert](https://www.racecarsdirect.com/Advert/Details/143203/ff1600-engine)) | **Raw dyno trace** (hp against rpm, 3000-6750), read to ~1-2 hp: 61-70 hp at 3200-3750, 78 at 4000, 98 at 5000, 105 at 6000, 108 peak at 6250, 100 at 6750. No correction stated |
 | S14 | Minister Power, *Formula Ford 1600 Kent engine data page* ([page](http://www.bikerhouse.com/testsite/minister2011/Engine%20Data%20Pages/ff1600_kent_DataPage.php)) | Engine builder: maximum power at 6400 rpm, maximum torque at 4200 rpm (no values) |
+| S15 | Swift Racing Cars, *SC92F 1600 Kent Technical Guide* (draft, 1990s) ([PDF](http://www.swiftcooper.com/uploads/6/8/2/8/6828352/swift_sc92f_technical_guide_draft.pdf)) | **Builder's manual, FF1600 Kent.** Springs at the spring 150 lb/in front (limits 130-250), 325 rear (200-350); no motion ratios. Front and rear bars, the rear reconnected once the track is dry; a 0.65-0.70 in rear bar with the stiff bellcrank hole. Sachs dampers "Front 90/28 0.13m/s, Rear 230/90 0.39m/s" (units not stated). Corner weights equal side to side (or 5 lb heavy on the inside front); front zero droop, rear 25 +-3 mm of droop; up to 2 mm toe-in per wheel at fast circuits. Its set-up sheet (ride heights, camber) is not in the PDF |
+| S16 | Van Diemen / Group Four, *Formula Zetec - Formula Continental Users Manual* (RF98-RF03) ([scanned PDF](https://www.surfaceexploration.com/documents/zetec.pdf)) | **Importer's manual for the sister Formula Zetec car** (Van Diemen pushrod chassis, 2.58 m wheelbase, 2.0 Zetec). Suggested set-up with the driver and 3 gal of fuel, by tyre (Avon FC / Avon Z / Goodyear / Hoosier): ride height front 32 / 36 / 32 / 32 mm, rear 40 / 44 / 40 / 40; camber front 2 / 3.5 / 1.75 / 1.5 deg, rear 1.5 / 2.5 / 1.25 / 1; toe 2 mm out front, 3 mm in rear (both wheels); springs 400 front, 800 rear (900 Avon Z) lb/in; bars 5/8 in front at 50 %, 1/2 in rear at 5 mm. No weights, motion ratios or damper settings |
+| S17 | "Achieving a Handling Balance, Formula Ford 1600", firmtec.wordpress.com, 12 Jul 2015 ([blog](https://firmtec.wordpress.com/2015/07/12/achieving-a-handling-balance-formula-ford-1600/)) | A racer's Mondiale M89S on ACB10s: 400 lb springs front and rear as delivered, then 425 rear and 450 front; both bars in their softest holes. **Secondary** |
 
 Chassis dimensions vary between makes and eras. The rules leave wheelbase
 and track free, and a period Alexis was quoted (on an unsourced web page) at
@@ -294,6 +297,45 @@ The rest of the validation table is unchanged. Provenance: 2 reg, 8 pub,
 7 inf, 443 est, 19 model (the curve est -> inf). A dyno run of a sealed
 Kent from 2500 rpm, with its correction standard, would replace the low
 end and settle the correction.
+
+## Chassis set-up against published sheets (APE-379)
+
+The FF1600's handling set-up values were checked against every published
+FF1600 set-up sheet or builder's manual we could find. Only three are
+usable: Swift's SC92F Kent guide (S15), Van Diemen's manual for the
+sister Formula Zetec car (S16) and a racer's blog on a Mondiale (S17).
+Nothing found in them could be entered: they give springs at the spring
+but no motion ratios, bars by size and lever setting but no rates, and
+no weights. So **no value changed** and every one stays **[est]**; the
+provenance entries now cite what each was checked against.
+
+| Parameter | Ours | Published | Verdict |
+|-----------|------|-----------|---------|
+| Weight on the front | 40 % | nothing (S15: equal corner weights side to side) | not found |
+| CG height | 0.30 m | nothing | not found |
+| Wheel rates | 35 / 40 kN/m (ride 3.2 / 2.75 Hz) | springs at the spring: S15 150 / 325 lb/in (26 / 57 kN/m: 2.8 / 3.3 Hz if the motion ratio were 1), S16 400 / 800, S17 400-450 / 400-425 | can't infer without a motion ratio; Swift's and Van Diemen's rear springs are about twice the front's, ours 1.14 at the wheel |
+| Dampers | 1800 / 2700, 2000 / 3000 N s/m at the wheel | S15 Sachs "90/28 at 0.13 m/s" front, "230/90 at 0.39 m/s" rear, units not stated | can't compare |
+| Anti-roll bars | front 10 kN/m, **no rear bar** | S16 5/8 in front at 50 %, 1/2 in rear at 5 mm; S15 rear bar connected in the dry; S17 both bars | rates not published; the missing rear bar is a discrepancy (APE-380) |
+| Static camber | -1.5 / -1.0 deg | S16 1.5-2 / 1-1.5 deg by tyre (Hoosier 1.5 / 1.0, Avon Z 3.5 / 2.5) | inside the sister car's baselines |
+| Ride height | ~40 mm (bump rubbers' gap) | S16 32-36 front, 40-44 rear | not a parameter of the model (it follows from the geometry); the builders run 8 mm of rake |
+| Toe | none (not modelled) | S16 2 mm out front, 3 mm in rear (both wheels); S15 up to 2 mm in per wheel | not modelled (APE-381) |
+| Unsprung mass | 14 / 16 kg | nothing | not found |
+
+Searched and not usable: formulaford.tech (Robby Bork Racing's set-up
+notes, the domain is gone); forum threads on apexspeed, tentenths and
+vcmc.ca that refused fetching (their search excerpts quote RF89 springs of
+200 / 225 lb/in with a ~0.5 rear motion ratio, and "top US Formula Ford
+runners" at 300 / 430 lb/in at the contact patch, unverified); the Mygale
+M13-SJ manual (the winged EcoBoost car); a Reynard Formula Continental
+post; a TU/e report (a Formula Student car). The Ray, Spectrum and modern
+Van Diemen FF1600 set-up sheets are not public.
+
+Before -> after: the validation table, the envelope's metrics and the
+Zandvoort laps are unchanged (no value moved); the envelope reference is
+re-saved for the provenance file's new SHA-256. What would close the gap:
+a real FF1600 on corner-weight scales with a tilt test or a pendulum
+for the CG, and a motion-ratio measurement (wheel against spring travel
+on the jig), which would turn S15's springs into wheel rates **[inf]**.
 
 ## Reference envelope v1 (APE-372)
 

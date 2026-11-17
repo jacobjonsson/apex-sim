@@ -51,6 +51,11 @@ wheelbase = 2.45   # m [pub: Ray FF1600, 96.5 in]
 track_front = 1.52 # m [pub: Ray FF1600, 60 in]
 track_rear = 1.50  # m [pub: Ray FF1600, 59 in]
 
+# Checked against published set-ups (APE-379, docs/VALIDATION.md): builders
+# give springs at the spring (Swift SC92F 150 / 325 lb/in, Van Diemen Zetec
+# 400 / 800) but no motion ratios, so the wheel rates stay [est]; the camber
+# is inside Van Diemen's baselines; every set-up found runs a rear bar too
+# (APE-380), and toe (2 mm out front, 3 mm in rear) is not modelled (APE-381).
 [front]
 tire = "tires/ff1600_front_placeholder.toml"
 wheel = "wheels/ff1600_front_placeholder.toml"

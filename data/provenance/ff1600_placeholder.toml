@@ -126,13 +126,34 @@ url = "http://www.bikerhouse.com/testsite/minister2011/Engine%20Data%20Pages/ff1
 kind = "builder"
 access = "engine builder's web page: maximum power at 6400 rpm, maximum torque at 4200 rpm, no values"
 
+[[source]]
+id = "S15"
+title = "Swift Racing Cars, SC92F 1600 Kent Technical Guide (draft)"
+url = "http://www.swiftcooper.com/uploads/6/8/2/8/6828352/swift_sc92f_technical_guide_draft.pdf"
+kind = "builder"
+access = "builder's manual for an FF1600 Kent chassis, undated (1990s), public PDF: springs at the spring 150 lb/in front (130-250), 325 rear (200-350), no motion ratios; front and rear bars, the rear connected in the dry; Sachs dampers 'Front 90/28 0.13m/s, Rear 230/90 0.39m/s' (units not stated); corner weights equal side to side; no camber, ride-height or weight figures (they are on a set-up sheet not in the PDF)"
+
+[[source]]
+id = "S16"
+title = "Van Diemen / Group Four, Formula Zetec - Formula Continental Users Manual (RF98-RF03), suggested set-up"
+url = "https://www.surfaceexploration.com/documents/zetec.pdf"
+kind = "builder"
+access = "importer's manual for the sister Formula Zetec car (2.58 m wheelbase, pushrods, Zetec engine), scanned PDF: by tyre, ride height 32-36 / 40-44 mm, camber 1.5-3.5 / 1-2.5 deg (Hoosier 1.5 / 1, Avon FC 2 / 1.5), toe 2 mm out / 3 mm in (both wheels), springs 400 / 800-900 lb/in, bars 5/8 in at 50 % / 1/2 in at 5 mm; no weights, motion ratios or dampers"
+
+[[source]]
+id = "S17"
+title = "Achieving a Handling Balance, Formula Ford 1600, firmtec.wordpress.com, 12 Jul 2015"
+url = "https://firmtec.wordpress.com/2015/07/12/achieving-a-handling-balance-formula-ford-1600/"
+kind = "secondary"
+access = "a racer's blog on a Mondiale M89S on Avon ACB10s: 400 lb springs front and rear as delivered, then 425 rear and 450 front; both bars in their softest holes"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
 key = "mass"
 kind = "est"
-note = "CG height, weight split and inertias: no FF1600 measured on scales or a swing"
+note = "CG height, weight split and inertias: no FF1600 measured on scales or a swing; no builder's sheet or manual found gives a weight split or CG height (APE-379: S15 only asks for equal corner weights side to side)"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
@@ -166,6 +187,41 @@ files = ["cars/ff1600_placeholder.toml"]
 key = "*"
 kind = "est"
 note = "suspension: rates, dampers, bars, camber, linkage, hardpoints, travel limits, compliance; no FF1600 setup or hardpoint sheet published"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*.wheel_rate"
+kind = "est"
+sources = ["S15", "S16", "S17"]
+note = "springs are published at the spring (S15 Swift FF1600 150 / 325 lb/in = 26 / 57 kN/m, S16 Van Diemen Zetec 400 / 800, S17 Mondiale 400-450 / 400-425) but no motion ratio is, so no wheel rate can be inferred (APE-379)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*.bump_damping"
+kind = "est"
+sources = ["S15"]
+note = "S15 gives only Sachs settings ('Front 90/28 0.13m/s, Rear 230/90 0.39m/s', units not stated) and no motion ratio (APE-379)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*.rebound_damping"
+kind = "est"
+sources = ["S15"]
+note = "as bump_damping (APE-379)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*.anti_roll_rate"
+kind = "est"
+sources = ["S15", "S16", "S17"]
+note = "no bar rate published (S16: 5/8 in front, 1/2 in rear, lever settings only); S15-S17 all run a rear bar in the dry where the car has none (APE-380)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "*.static_camber_deg"
+kind = "est"
+sources = ["S16"]
+note = "-1.5 / -1.0 is S16's Hoosier column and inside its 1.5-2 / 1-1.5 deg for every tyre but the Avon Z (3.5 / 2.5) on the sister Zetec car; no Kent sheet gives camber (APE-379)"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
