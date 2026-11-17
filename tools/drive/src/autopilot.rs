@@ -1882,6 +1882,8 @@ mod kerb_tests {
         slow_load: f64,
         /// Column torque magnitude [N m].
         torque: f64,
+        /// Column torque magnitude averaged over the lap [N m].
+        mean_torque: f64,
         /// Time the front-left tire spent on kerb [s].
         kerb_time: f64,
         /// Column torque rumble while the front left is on a kerb: rms of
@@ -1912,11 +1914,12 @@ mod kerb_tests {
         pilot.corner_accel = 0.5 * GRAVITY;
         let mut out = CarOutput::default();
         let mut timer = LapTimer::new();
-        let mut peaks = Peaks { load: 0.0, slow_load: 0.0, torque: 0.0, kerb_time: 0.0, kerb_rumble: 0.0, kerb_ripple: 0.0, kerb_load_ripple: 0.0 };
+        let mut peaks = Peaks { load: 0.0, slow_load: 0.0, torque: 0.0, mean_torque: 0.0, kerb_time: 0.0, kerb_rumble: 0.0, kerb_ripple: 0.0, kerb_load_ripple: 0.0 };
         let (mut recent, mut sum) = ([0.0; WINDOW], 0.0);
         let (mut torques, mut loads) = ([0.0; SHORT], [0.0; SHORT]);
         let (mut torque_sum, mut load_sum) = (0.0, 0.0);
         let (mut rumble, mut ripple, mut load_ripple, mut on_kerb) = (0.0, 0.0, 0.0, 0usize);
+        let (mut abs_torque, mut counted) = (0.0, 0usize);
         let mut prev_torque = 0.0;
         // Front-left contact patch in body coordinates (design ride height).
         let fl = apex_core::math::Vec3::new(
@@ -1944,6 +1947,8 @@ mod kerb_tests {
                 peaks.load = peaks.load.max(fz);
                 peaks.slow_load = peaks.slow_load.max(sum / WINDOW as f64);
                 peaks.torque = peaks.torque.max(torque.abs());
+                abs_torque += torque.abs();
+                counted += 1;
                 let patch = car.pose().transform_point(fl);
                 if track.material_at(patch) == apex_track::Material::Kerb {
                     on_kerb += 1;
@@ -1960,6 +1965,7 @@ mod kerb_tests {
         assert!(!timer.laps.is_empty(), "no lap at offset {offset}");
         let n = on_kerb.max(1) as f64;
         peaks.kerb_time = on_kerb as f64 * 1e-3;
+        peaks.mean_torque = abs_torque / counted.max(1) as f64;
         peaks.kerb_rumble = (rumble / n).sqrt();
         peaks.kerb_ripple = (ripple / n).sqrt();
         peaks.kerb_load_ripple = (load_ripple / n).sqrt();
@@ -2000,9 +2006,10 @@ mod kerb_tests {
         println!("kerb line,   point contact: {point:?}");
         println!("kerb line,   enveloping:    {cams:?}");
         let near = |a: f64, b: f64, tol: f64| (a / b - 1.0).abs() < tol;
-        // The torque within 2 %: a single step's peak, which the rear
-        // anti-roll bar (APE-380) took to 1.0 % (10.25 vs 10.36 N m).
-        assert!(near(cams_c.load, point_c.load, 0.01) && near(cams_c.torque, point_c.torque, 0.02), "centre line changed");
+        // The column torque over the lap, not its peak: a single step's
+        // peak follows the robot's line, which any change to the car tips
+        // a few percent either way (3 % in APE-375 with APE-366's banking).
+        assert!(near(cams_c.load, point_c.load, 0.01) && near(cams_c.mean_torque, point_c.mean_torque, 0.01), "centre line changed");
         // (Zandvoort's kerbs are only round its bends, and its width
         // changes: the 4.6 m line rides them for some 7 s of the lap.)
         assert!(cams.kerb_time > 5.0, "kerb lap spent {:.1} s on kerbs", cams.kerb_time);
