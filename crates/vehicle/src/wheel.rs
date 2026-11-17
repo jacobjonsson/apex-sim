@@ -63,7 +63,7 @@
 //! adhering part of the patch.
 
 use apex_core::surface::SurfaceProperties;
-use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatInput, ThermalState, Tire, TireForces, TireInput};
+use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatFlows, HeatInput, ThermalState, Tire, TireForces, TireInput};
 use serde::Deserialize;
 use std::f64::consts::PI;
 use std::fmt;
@@ -216,6 +216,8 @@ pub struct WheelOutput {
     /// Contact-patch friction power |Fx Vsx| + |Fy Vy| [W] (part of it heats
     /// the tire).
     pub slip_power: f64,
+    /// Where the tire's heat went this step [W] (logs and heat budgets).
+    pub heat: HeatFlows,
 }
 
 #[derive(Debug, Clone)]
@@ -387,7 +389,7 @@ impl Wheel {
         let mut out = WheelOutput {
             loaded_radius: r_loaded,
             effective_radius: r_eff,
-            rolling_resistance: tire.structure.rolling_resistance + input.surface.rolling_resistance,
+            rolling_resistance: tire.structure.rolling_resistance_at(speed) + input.surface.rolling_resistance,
             thermal_grip,
             ..Default::default()
         };
@@ -421,15 +423,23 @@ impl Wheel {
         // they don't store is friction at the road (APE-208).
         let work = (out.forces.fx * slip_velocity_x).abs() + (out.forces.fy * input.vy).abs();
         out.slip_power = work;
+        // The carcass's rolling loss works on the horizontal forces too
+        // (APE-383): the tire's coefficient grows by their share, so the
+        // drag on the spin carries the heat it makes.
+        let crr = tire.structure.rolling_resistance_at(speed);
+        let hysteresis_load = tire.structure.hysteresis_load(out.forces.fx, out.forces.fy, fz, speed);
+        if fz > 0.0 {
+            out.rolling_resistance += crr * (hysteresis_load / fz - 1.0);
+        }
         let heat = HeatInput {
             slip_power: work,
-            rolling_power: tire.structure.rolling_resistance * fz * speed,
+            rolling_power: crr * hysteresis_load * speed,
             speed,
             fz,
             nominal_load: tire.mf.nominal_load,
             road_contact,
         };
-        tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
+        out.heat = tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
         out
     }
 
@@ -786,8 +796,11 @@ mod tests {
             last = c.step(0.0, 0.0, 1e-3);
         }
         assert!(last.slip_ratio.abs() < 2e-3, "slip ratio {}", last.slip_ratio);
+        // Rolling resistance only: ~crr(v) g deceleration (APE-383's
+        // speed-dependent crr, 0.019 at ~30 m/s).
         let lost = 30.0 - c.vx;
-        assert!((0.2..0.5).contains(&lost), "lost {lost} m/s in 3 s");
+        let expected = crate::GRAVITY * c.wheel.tire().structure.rolling_resistance_at(29.7) * 3.0;
+        assert!((lost / expected - 1.0).abs() < 0.15, "lost {lost} m/s in 3 s, expected ~{expected}");
         let mut c = brush_car(0.0);
         for _ in 0..5000 {
             assert!(c.step(0.0, 0.0, 1e-3).forces.fx.is_finite());
@@ -987,9 +1000,11 @@ mod tests {
             last = c.step(0.0, 0.0, dt);
         }
         assert!(last.slip_ratio.abs() < 2e-3, "slip ratio {}", last.slip_ratio);
-        // Rolling resistance only: ~crr * g deceleration.
+        // Rolling resistance only: ~crr(v) g deceleration (APE-383's
+        // speed-dependent crr, 0.019 at ~30 m/s).
         let lost = 30.0 - c.vx;
-        assert!((0.2..0.5).contains(&lost), "lost {lost} m/s in 3 s");
+        let expected = crate::GRAVITY * c.wheel.tire().structure.rolling_resistance_at(29.7) * 3.0;
+        assert!((lost / expected - 1.0).abs() < 0.15, "lost {lost} m/s in 3 s, expected ~{expected}");
     }
 
     #[test]

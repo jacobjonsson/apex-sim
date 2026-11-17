@@ -270,20 +270,28 @@ vapour_cm3_per_kelvin = 0.15
 [brakes.front]
 master_cylinder_mm = 15.875 # 5/8 in [pub: S18, S19]
 pistons_mm = [41.275]       # one 1 5/8 in piston a side [pub: S20, 41.3 mm]
-effective_radius = 0.105    # m: 254 mm disc, 45 mm pads [est]
+effective_radius = 0.106    # m: AP's CP2195D38 pads (38.4 mm deep) on DBA's 42 mm swept band [inf: S20, S25, S26]
 master_cylinder_stroke_mm = 25.4 # [est]
 full_pedal_cm3 = 2.0        # [est]
 
-# Solid grey-iron disc, 254 x 10 mm, ring to ~150 mm: 2.4 kg x 500 J/(kg K)
-# (iron's specific heat rises from 460 to ~600 between 20 and 600 degC).
+# Solid grey-iron disc, 254 x 7.1 mm (APE-382): AP's CP2505, the two-pot
+# caliper it lists for Formula Ford, "suits 254mm x 7.1mm solid disc"
+# (S20). Mass [inf]: DBA's Formula Ford disc, 254 x 9.65 mm, solid, six
+# bolt holes, weighs 2.06 kg (S25); at 7.1 mm, 2.06 x 7.1 / 9.65 = 1.52 kg
+# (its 248 x 7 mm FF disc weighs 1.45). x 500 J/(kg K): 760 J/K (iron's
+# specific heat rises from 460 to ~600 between 20 and 600 degC). The same
+# mass as a plain ring is 254 mm to 164 mm across: both faces and the rim
+# 0.065 m^2 to radiate and cool.
 # Convection: a + b v^0.8 W/K; b from a turbulent flat plate on both faces
-# and the rim (0.074 m^2, ~170 W/(m^2 K) at 40 m/s in the open wheel's
-# airflow), a for still air. Machined iron that has oxidised, eps ~0.55.
-# All [est]. In a long stop it radiates ~1 kW at 500 degC, 2.5 kW at 700.
+# and the rim (~170 W/(m^2 K) at 40 m/s in the open wheel's airflow), a for
+# still air [est]. Machined iron that has oxidised, eps ~0.55 [est]. In a
+# long stop it radiates ~0.7 kW at 500 degC, 1.8 kW at 700.
+# Before APE-382: 254 x 10 mm, ring to 150 mm, 2.4 kg [est]: 1200 J/K,
+# 0.074 m^2, convection [0.7, 0.65].
 [brakes.front.disc]
-heat_capacity = 1200.0  # J/K
-convection = [0.7, 0.65] # W/K: 13 W/K at 40 m/s
-radiating_area = 0.074  # m^2
+heat_capacity = 760.0   # J/K
+convection = [0.6, 0.57] # W/K: 11.5 W/K at 40 m/s
+radiating_area = 0.065  # m^2
 emissivity = 0.55
 to_hub = 0.8            # W/K through the bell and studs into the hub [est]
 
@@ -292,17 +300,21 @@ to_hub = 0.8            # W/K through the bell and studs into the hub [est]
 # Friction [est, the published shape for club iron-disc compounds]: 0.37
 # cold (82 % of the window's), the window 200-550 degC at 0.45, fading
 # above it to 0.26 at 850. Settled over 8 robot laps (`drive lap 8`) the
-# front discs run 353-490 degC (mean 429) and the rears 249-333 at
-# Zandvoort (laps 4-8 alike); 20 hard stops on the rig (chassis-rig) take
-# the fronts to 735.
+# front discs run 342-535 degC (mean 449) and the rears 284-434 (mean 368)
+# at Zandvoort (laps 4-8 alike); 20 hard stops on the rig (chassis-rig) take
+# the fronts to 766 (APE-382's 7.1 mm discs; 10 mm before: 405 / 331 mean,
+# 707).
 # Convection: the pads' edges and backing plates (the caliper body is its
 # own node below).
-# Wear (APE-222): 12 mm of friction material new [est: club pads 12-15 mm].
+# Wear (APE-222): 12 mm of friction material new [est: club pads 12-15 mm;
+# AP lists the CP2195D38 pad 10.5 mm thick, S26, not saying whether the
+# backing plate is in that].
 # The rate per megajoule through the brake [est]: Archard's law with the
 # specific wear rates published for semi-metallic pads (~1e-13 m^3/(N m) at
-# mu 0.45 over two 30 cm^2 pads: 0.04 mm/MJ) below 300 degC, then
-# doubling about every 60 K as the resin binder breaks down (the
-# exponential term of Rhee's wear law).
+# mu 0.45 over two of AP's 22.4 cm^2 pads, S26: 0.05 mm/MJ) below 300 degC,
+# then doubling about every 60 K as the resin binder breaks down (the
+# exponential term of Rhee's wear law). Before APE-382 the pads were 30 cm^2
+# [est] and every rate 30 / 22.4 times lower (0.04 mm/MJ cold).
 [brakes.front.pad]
 heat_capacity = 200.0     # J/K
 to_disc = 1.5             # W/K through the friction faces
@@ -310,7 +322,7 @@ convection = [0.15, 0.06] # W/K
 heat_share = 0.08
 mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
 thickness_mm = 12.0
-wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [300.0, 0.05], [400.0, 0.15], [500.0, 0.5], [600.0, 1.5], [700.0, 4.0]]
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.05], [300.0, 0.067], [400.0, 0.2], [500.0, 0.67], [600.0, 2.0], [700.0, 5.4]]
 
 # The caliper body with its fluid (APE-222): a two-pot alloy caliper,
 # ~0.7 kg x 900 J/(kg K), and ~10 cm^3 of fluid in it. Heat reaches it from
@@ -326,14 +338,14 @@ fluid_cm3 = 10.0
 [brakes.rear]
 master_cylinder_mm = 17.78  # 0.70 in [pub: S18] (5/8 in, as the front, before APE-375)
 pistons_mm = [34.925]       # 1 3/8 in [est]
-effective_radius = 0.105
+effective_radius = 0.106
 master_cylinder_stroke_mm = 25.4
 full_pedal_cm3 = 1.6        # smaller pistons [est]
 
 [brakes.rear.disc]
-heat_capacity = 1200.0
-convection = [0.7, 0.65]
-radiating_area = 0.074
+heat_capacity = 760.0
+convection = [0.6, 0.57]
+radiating_area = 0.065
 emissivity = 0.55
 to_hub = 0.8
 
@@ -344,7 +356,7 @@ convection = [0.15, 0.06]
 heat_share = 0.08
 mu_by_temperature_c = [[20.0, 0.37], [100.0, 0.41], [200.0, 0.45], [550.0, 0.45], [650.0, 0.41], [750.0, 0.33], [850.0, 0.26]]
 thickness_mm = 12.0
-wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [300.0, 0.05], [400.0, 0.15], [500.0, 0.5], [600.0, 1.5], [700.0, 4.0]]
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.05], [300.0, 0.067], [400.0, 0.2], [500.0, 0.67], [600.0, 2.0], [700.0, 5.4]]
 
 [brakes.rear.caliper]
 heat_capacity = 300.0

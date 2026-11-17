@@ -26,7 +26,17 @@ unloaded_radius = 0.2667 # m [inf: S1] 6.0/21.0-13: 21.0 in / 2
 vertical_stiffness = 180000.0             # N/m
 longitudinal_carcass_stiffness = 350000.0 # N/m -> sigma_x ~0.15 m at Fz0
 lateral_carcass_stiffness = 120000.0      # N/m -> sigma_y ~0.35 m at Fz0
-rolling_resistance = 0.012
+# Rolling loss (APE-383): Wong's fit to bias-ply car tires at rated load and
+# pressure, fr = 0.0169 + 0.19e-6 V^2 (V in km/h, measured to 150; S28),
+# here per (m/s)^2: 0.19e-6 x 3.6^2 = 2.46e-6; 0.020 at 128 km/h (the lap's
+# mean), 0.024 at 200 (extrapolated). No cross-ply racing tire's is
+# published; a radial loses as little as 60 % of a bias-ply (S28). The loss
+# works on Fz + 0.1 (|Fx| + |Fy|): Kelly & Sharp's carcass heat with
+# Tremlett & Limebeer's k1 = k2 = 0.1, k3 = 1 (S27). Before: 0.012 [est] at
+# any speed, on Fz alone.
+rolling_resistance = 0.0169
+rolling_resistance_speed = 2.46e-6  # s^2/m^2
+hysteresis_force_share = 0.1
 torsional_stiffness = 1500.0  # N m/rad, contact patch twist
 torsional_damping = 50.0      # N m s/rad
 patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest
@@ -57,7 +67,7 @@ gas_to_rim = 3.0                # W/K: rim at air temperature (no brake heat yet
 road_conductance = 10.0         # W/K at the nominal load, ~ sqrt(Fz)
 surface_convection = [1.5, 0.8] # W/K: a + b v^0.8 (tread, ~13 W/K at 25 m/s)
 carcass_convection = [1.5, 0.8] # W/K: sidewalls
-optimum_temperature_c = 65.0    # degC, surface; cross-ply club tire, works low
+optimum_temperature_c = 65.0    # degC, surface; the ACB10 works at 70-110 (bulk): kept, APE-374 / APE-383
 cold_window = 50.0              # K below the optimum where grip is down window_grip_loss
 hot_window = 35.0               # K above it
 window_grip_loss = 0.05         # -> 4 % down at 20 degC, 5 % at 100 degC (conservative)

@@ -4087,13 +4087,14 @@ mod tests {
     /// The hardware brakes (APE-188) with the pads in their window brake as
     /// the compact form with the same torque and bias does, and a compact
     /// `[brakes]` has constant friction and no temperatures. (The FF1600's
-    /// 2259 N m, 54.9 % front since APE-375; 2150 N m, 60 % before.)
+    /// 2280 N m, 54.9 % front since APE-382's 106 mm pad radius; 2259 N m
+    /// at 105 mm, 2150 N m and 60 % before APE-375.)
     #[test]
     fn warm_brakes_stop_as_the_compact_form_and_compact_has_no_temperatures() {
         let warm = new_car();
         let b = &warm.definition().params.brakes;
         let (torque, bias) = (b.max_torque(), b.front_bias());
-        assert!((torque - 2259.0).abs() < 1.0 && (bias - 0.549).abs() < 1e-3, "{torque} {bias}");
+        assert!((torque - 2280.0).abs() < 1.0 && (bias - 0.549).abs() < 1e-3, "{torque} {bias}");
         let compact = car_with(|p| p.brakes = crate::BrakeParams::constant(torque, bias));
         assert_eq!(compact.brake_temperatures(), None);
         let (d_warm, _, _) = stop(warm, 100.0, 0.6, 1e-3);
