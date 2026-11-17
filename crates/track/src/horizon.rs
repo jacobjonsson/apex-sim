@@ -20,6 +20,10 @@
 //!   flat world beyond, which lies under all of it
 //!   ([`Horizon::plane_level`]; the renderer puts its ground plane there).
 //! - **Fields and towns** are the samples' land use, drawn by the renderer.
+//! - **The sea** (APE-355), where the grid reaches it: its samples stay at
+//!   its level (neither pulled to the track's ground nor sunk at the
+//!   grid's edge), and it runs on beyond the grid to the haze
+//!   ([`Measured::sea_beyond`]).
 //! - **Woods** ([`Measured::woods`]) are the canopy where it stands in a
 //!   mass: in a mapped wood, or among [`WOOD_NEIGHBOURS`] or more treed
 //!   samples round it.
@@ -326,7 +330,65 @@ impl Measured {
     pub fn extent(&self) -> Rect {
         self.land.extent()
     }
+
+    /// The sea beyond the grid (APE-355): rectangles out to [`SEA_REACH`]
+    /// from its edges, at the sea's level ([`FarLand::sea`]). Each run of
+    /// sea samples along an edge runs on straight out from it, and a
+    /// corner that is sea fills the square beyond it, so the sea reaches
+    /// the haze where the grid's edge meets it (a coast runs on roughly
+    /// straight beyond a grid kilometres wide). Empty without a sea.
+    pub fn sea_beyond(&self) -> Vec<Rect> {
+        let l = &self.land;
+        if l.sea.is_none() {
+            return Vec::new();
+        }
+        let e = l.extent();
+        let r = SEA_REACH;
+        let mut out = Vec::new();
+        // Runs of sea samples along an edge: (first, last) sample index.
+        let runs = |n: usize, sea: &dyn Fn(usize) -> bool| -> Vec<(usize, usize)> {
+            let mut v = Vec::new();
+            let mut start = None;
+            for k in 0..=n {
+                match (k < n && sea(k), start) {
+                    (true, None) => start = Some(k),
+                    (false, Some(s)) => {
+                        if k - 1 > s {
+                            v.push((s, k - 1));
+                        }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            v
+        };
+        let (cols, rows) = (l.cols, l.rows);
+        for (a, b) in runs(rows, &|j| l.is_sea(0, j)) {
+            out.push([e[0] - r, l.position(0, a)[1], e[0], l.position(0, b)[1]]);
+        }
+        for (a, b) in runs(rows, &|j| l.is_sea(cols - 1, j)) {
+            out.push([e[2], l.position(0, a)[1], e[2] + r, l.position(0, b)[1]]);
+        }
+        for (a, b) in runs(cols, &|i| l.is_sea(i, 0)) {
+            out.push([l.position(a, 0)[0], e[1] - r, l.position(b, 0)[0], e[1]]);
+        }
+        for (a, b) in runs(cols, &|i| l.is_sea(i, rows - 1)) {
+            out.push([l.position(a, 0)[0], e[3], l.position(b, 0)[0], e[3] + r]);
+        }
+        for (i, j, x, y) in [(0, 0, e[0] - r, e[1] - r), (cols - 1, 0, e[2], e[1] - r), (0, rows - 1, e[0] - r, e[3]), (cols - 1, rows - 1, e[2], e[3])] {
+            if l.is_sea(i, j) {
+                out.push([x, y, x + r, y + r]);
+            }
+        }
+        out
+    }
 }
+
+/// The sea runs on this far beyond the far land's grid [m] (APE-355): to
+/// the haze, as the renderer's ground plane does (an 80 km square under
+/// the eye).
+pub const SEA_REACH: f64 = 40_000.0;
 
 impl Horizon {
     /// The far land round `track` and its `scenery`.
@@ -406,11 +468,16 @@ impl Horizon {
         };
         let l = m.land.clone();
         let mut z = m.z.clone();
+        // The sea (APE-355) stays level: neither pulled nor sunk (it runs on
+        // beyond the grid at its level, `Measured::sea_beyond`).
+        let sea: Vec<bool> = (0..l.rows).flat_map(|j| (0..l.cols).map(move |i| (i, j))).map(|(i, j)| l.is_sea(i, j)).collect();
         for j in 0..l.rows {
             for i in 0..l.cols {
                 let [x, y] = l.position(i, j);
                 let (q, d) = nearest_edge(&r, x, y);
-                z[l.index(i, j)] += pull_at(q) * (1.0 - smooth(0.0, SEAM, d));
+                if !sea[l.index(i, j)] {
+                    z[l.index(i, j)] += pull_at(q) * (1.0 - smooth(0.0, SEAM, d));
+                }
             }
         }
         // The world beyond: below every sample.
@@ -422,7 +489,9 @@ impl Horizon {
                 let [x, y] = l.position(i, j);
                 let inside = (x - e[0]).min(e[2] - x).min(y - e[1]).min(e[3] - y);
                 let k = l.index(i, j);
-                z[k] = m.level + (z[k] - m.level) * smooth(0.0, MEASURED_TAPER, inside);
+                if !sea[k] {
+                    z[k] = m.level + (z[k] - m.level) * smooth(0.0, MEASURED_TAPER, inside);
+                }
             }
         }
         m.z = z;
@@ -883,9 +952,8 @@ mod tests {
     }
 
     /// The library tracks with measured far land (a `.far` file named by
-    /// their scenery). None today: the old tracks' (APE-130, APE-155) went
-    /// with them (APE-314), and Zandvoort's is still to be measured
-    /// (APE-315). The tests over them start running when it is.
+    /// their scenery): Zandvoort's (APE-355; the old tracks', APE-130 and
+    /// APE-155, went with them, APE-314).
     fn measured() -> Vec<String> {
         let lib = TrackLibrary::load(&data()).unwrap();
         let files: Vec<String> = lib.tracks.iter().filter(|t| load(&t.file).1.far.is_some()).map(|t| t.file.clone()).collect();
@@ -917,9 +985,9 @@ mod tests {
     }
 
     /// Out across the edge of `inner` every 1 m, 64 times round it: no
-    /// step over 1.5 m from the track's ground onto the far land's (the 20
-    /// m grid meets the 2 m one within its sampling, as the made-up land
-    /// did). The largest step [m].
+    /// step over [`STEP_MAX`] from the track's ground onto the far land's
+    /// (the 20 m grid meets the 2 m one within its sampling, as the made-up
+    /// land did). The largest step [m].
     fn seamless(file: &str, track: &Track, h: &Horizon) -> f64 {
         let r = h.inner;
         let mut worst: f64 = 0.0;
@@ -932,7 +1000,7 @@ mod tests {
             for s in -29..400 {
                 let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
                 let z = if h.covers(x, y) { h.height(x, y) } else { track.terrain().height(x, y) };
-                assert!((z - last).abs() < 1.5, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
+                assert!((z - last).abs() < STEP_MAX, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
                 worst = worst.max((z - last).abs());
                 last = z;
             }
@@ -940,8 +1008,54 @@ mod tests {
         worst
     }
 
+    /// The largest step [`seamless`] allows [m]: Kent's chalk downs kept
+    /// under 1.5 m; Zandvoort's edge crosses the dunes' faces, 1.83 m where
+    /// it crosses one north of the circuit (APE-355; 5 of 27,456 steps over
+    /// 1.3 m).
+    const STEP_MAX: f64 = 2.0;
+
     fn area(c: &[[f64; 2]; 4]) -> f64 {
         crate::scenery::polygon_area(c)
+    }
+
+    /// The sea beyond the grid (APE-355): a coast running north through a
+    /// 6 x 5 grid, sea west of it and in the north-west corner's square; a
+    /// lake (water above the sea's level) and a lone sea sample on an edge
+    /// run on nowhere.
+    #[test]
+    fn the_sea_runs_on_beyond_the_grid() {
+        let (cols, rows) = (6, 5);
+        let mut land = FarLand { origin: [100.0, 200.0], cell: 20.0, cols, rows, sea: Some(-3.0), ..FarLand::default() };
+        for j in 0..rows {
+            for i in 0..cols {
+                // Sea in the two western columns, and the third in the
+                // north row; a lake at (4, 0) on the south edge.
+                let sea = i < 2 || (i == 2 && j == rows - 1);
+                let lake = (i, j) == (4, 0);
+                land.ground.push(if sea { -3.0 } else if lake { 1.0 } else { 4.0 });
+                land.canopy.push(0.0);
+                land.land.push(if sea || lake { LandUse::Water as u8 } else { LandUse::Sand as u8 });
+            }
+        }
+        let m = Measured { z: land.ground.iter().map(|&z| f64::from(z)).collect(), land: Arc::new(land), woods: Vec::new(), level: -5.0, clear: Vec::new() };
+        let r = SEA_REACH;
+        let mut got = m.sea_beyond();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut want = vec![
+            // The west edge, all of it; the south edge's two sea samples
+            // and the north edge's three; the two western corners.
+            [100.0 - r, 200.0, 100.0, 280.0],
+            [100.0, 200.0 - r, 120.0, 200.0],
+            [100.0, 280.0, 140.0, 280.0 + r],
+            [100.0 - r, 200.0 - r, 100.0, 200.0],
+            [100.0 - r, 280.0, 100.0, 280.0 + r],
+        ];
+        want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(got, want);
+        assert!(m.land.is_sea(0, 0) && !m.land.is_sea(4, 0) && !m.land.is_sea(3, 2));
+        // No sea, none beyond.
+        let dry = Measured { land: Arc::new(FarLand { sea: None, ..(*m.land).clone() }), ..m.clone() };
+        assert!(dry.sea_beyond().is_empty());
     }
 
     #[test]
@@ -1001,10 +1115,12 @@ mod tests {
     /// beyond (z = 0, or below the measured far land), rises and falls
     /// into hills, and sinks to that plane at its edge; the rim
     /// it covers is clear of the track (nothing on the asphalt is lifted).
+    /// The procedural far land's (Zandvoort's measured one, APE-355, meets
+    /// the ground as `every_measured_far_land_meets_its_track` checks).
     #[test]
     fn the_far_land_continues_the_measured_ground() {
         let file = "tracks/zandvoort.toml";
-        let (track, scenery) = load(file);
+        let (track, scenery) = load_procedural(file);
         let h = Horizon::build(&track, &scenery);
         let r = h.inner;
         let terrain = track.terrain();
@@ -1080,10 +1196,11 @@ mod tests {
         assert_eq!(got, want, "{file}: the procedural far land changed");
     }
 
-    /// Every measured far land (Brands Hatch, APE-130; Cadwell Park, Oulton
-    /// Park and Snetterton, APE-155), 12 km square at 20 m: as stored away
-    /// from the edges, the track's ground running on into it without a
-    /// step (at most 1.5 m between 1 m samples out across the heightmap's
+    /// Every measured far land (Zandvoort's, APE-355; the old tracks' were
+    /// Brands Hatch's, APE-130, and Cadwell Park's, Oulton Park's and
+    /// Snetterton's, APE-155), 12 km square at 20 m: as stored away from
+    /// the edges, the track's ground running on into it without a step (at
+    /// most [`STEP_MAX`] between 1 m samples out across the heightmap's
     /// edge), the plane beyond under all of it, the hedgerows outside the
     /// track's own scenery, and its villages and roads (APE-154) on it.
     /// Every measured far land's canopy is split into woods and trees
@@ -1177,8 +1294,11 @@ mod tests {
             let c = h.core;
             let in_core = |p: [f64; 2]| p[0] > c[0] && p[0] < c[2] && p[1] > c[1] && p[1] < c[3];
             let (mut near, mut kept) = (0, 0);
+            // A far building stands down for each the track's own scenery
+            // maps (Zandvoort's town reaches the circuit: 327 for its 321,
+            // APE-355), and a few more by its trees and barriers.
             let all = m.clear.iter().filter(|&&c| c).count();
-            assert!(all + 200 > l.buildings.len(), "{file}: {all} of {} far buildings clear", l.buildings.len());
+            assert!(all + 200 + scenery.buildings.len() > l.buildings.len(), "{file}: {all} of {} far buildings clear", l.buildings.len());
             for (b, &clear) in l.buildings.iter().zip(&m.clear) {
                 if !in_core(b.centre) {
                     continue;

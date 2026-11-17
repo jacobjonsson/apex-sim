@@ -4,15 +4,16 @@
 //! [`crate::horizon`] to draw in place of its made-up land.
 //!
 //! A far file (`<venue>.far.toml`, with its samples in `<venue>.far` next
-//! to it) is on the British National Grid with heights above Ordnance
-//! Datum, so the layouts of one venue share it; each layout's scenery file
+//! to it) is on its terrain source's grid with heights above its datum
+//! (the British National Grid and Ordnance Datum; RD New and NAP for
+//! AHN4's, APE-355), so the layouts of one venue share it; each layout's scenery file
 //! names it and says where its own frame is (`[far]` in
 //! `<track>.scenery.toml`, [`FarRef`]). It is drawn only: it is not part of
 //! the track's data digest, and nothing the physics touches comes from it.
 //!
 //! The samples are a grid, row by row from the south-west (x east, then y
 //! north), four bytes each: the ground (`i16`, little-endian, x `scale` m
-//! above Ordnance Datum), the canopy over it (`u8`, x `canopy_scale` m;
+//! above the datum), the canopy over it (`u8`, x `canopy_scale` m;
 //! zero where no trees stand) and the land (`u8`: its use in the low four
 //! bits, [`LandUse`], and a tone in the high four, the same over one
 //! mapped area so each field reads as one).
@@ -22,6 +23,10 @@
 //! ([`FarBuilding`]: its oriented rectangle and roof height, little-endian
 //! u16 and u8 fields); the major roads are lines in the far file
 //! ([`Road`]), a bridge's with its deck's heights (APE-160).
+//!
+//! The sea (APE-355): where the grid reaches it, the far file gives its
+//! level (`sea`), and its samples are water at that level
+//! ([`FarLand::is_sea`]); `horizon` runs it on beyond the grid.
 
 use crate::TrackError;
 use serde::Deserialize;
@@ -45,8 +50,10 @@ pub enum LandUse {
     Built = 5,
     /// Quarries and landfill: bare earth or chalk.
     Bare = 6,
-    /// Reservoirs and basins.
+    /// Water: the sea, lakes, reservoirs and basins.
     Water = 7,
+    /// Sand: beaches and the dunes' bare sand (APE-355).
+    Sand = 8,
 }
 
 impl LandUse {
@@ -59,6 +66,7 @@ impl LandUse {
             5 => Self::Built,
             6 => Self::Bare,
             7 => Self::Water,
+            8 => Self::Sand,
             _ => Self::Unmapped,
         }
     }
@@ -70,7 +78,8 @@ impl LandUse {
 pub struct FarFile {
     /// The samples' file, relative to this file's directory.
     pub file: String,
-    /// National Grid easting and northing of sample (0, 0) [m].
+    /// Easting and northing of sample (0, 0) on the source's grid (the
+    /// British National Grid, RD New for AHN4) [m].
     pub origin: [f64; 2],
     /// Sample spacing [m].
     pub cell: f64,
@@ -91,6 +100,11 @@ pub struct FarFile {
     /// The major roads: [x, y] [m] from `origin`.
     #[serde(default)]
     pub roads: Vec<Road>,
+    /// The sea's level above the datum [m], when the grid reaches the sea
+    /// (APE-355): its samples are water at this height, and it runs on
+    /// beyond the grid's edge where they meet it.
+    #[serde(default)]
+    pub sea: Option<f64>,
 }
 
 /// A major road on the far land (APE-154): its line and width, and on a
@@ -102,7 +116,7 @@ pub struct Road {
     pub width: f64,
     /// Its line, [x, y] [m].
     pub line: Vec<[f64; 2]>,
-    /// A bridge's deck at each point of its line [m]: above Ordnance Datum
+    /// A bridge's deck at each point of its line [m]: above the datum
     /// in the far file, in the track's frame in [`FarLand`]; empty on the
     /// ground (the road lies on it).
     #[serde(default)]
@@ -176,8 +190,8 @@ fn decode_building(s: &[u8]) -> FarBuilding {
 pub struct FarRef {
     /// The far file, relative to the scenery file's directory.
     pub file: String,
-    /// National Grid easting and northing of the track frame's origin and
-    /// its height above Ordnance Datum [m] (the track file's `Frame:`).
+    /// Easting and northing of the track frame's origin on the far file's
+    /// grid and its height above its datum [m] (the track file's `Frame:`).
     pub frame: [f64; 3],
 }
 
@@ -202,6 +216,8 @@ pub struct FarLand {
     pub buildings: Vec<FarBuilding>,
     /// The major roads, their lines [m].
     pub roads: Vec<Road>,
+    /// The sea's level [m, track frame], when the grid reaches it (APE-355).
+    pub sea: Option<f32>,
 }
 
 impl std::fmt::Debug for FarLand {
@@ -266,6 +282,7 @@ impl FarLand {
             ground: Vec::with_capacity(n),
             canopy: Vec::with_capacity(n),
             land: Vec::with_capacity(n),
+            sea: file.sea.map(|z| (z - frame[2]) as f32),
             ..Self::default()
         };
         for s in bytes.as_chunks::<SAMPLE_BYTES>().0 {
@@ -319,6 +336,13 @@ impl FarLand {
         let l = self.land[self.index(i, j)];
         (LandUse::from_code(l), l >> 4)
     }
+
+    /// Whether sample (i, j) is the sea (APE-355): water at the sea's level
+    /// (within the samples' rounding).
+    pub fn is_sea(&self, i: usize, j: usize) -> bool {
+        let k = self.index(i, j);
+        self.sea.is_some_and(|s| LandUse::from_code(self.land[k]) == LandUse::Water && (self.ground[k] - s).abs() < 0.03)
+    }
 }
 
 #[cfg(test)]
@@ -343,6 +367,7 @@ mod tests {
                 Road { width: 7.5, line: vec![[0.0, 0.0], [40.0, 20.0]], deck: Vec::new() },
                 Road { width: 9.0, line: vec![[0.0, 0.0], [40.0, 20.0]], deck: vec![101.0, 103.5] },
             ],
+            sea: None,
         };
         let ground = [100.0, 101.05, 99.9, 120.0, 80.0, 100.0];
         let canopy = [0.0, 12.5, 0.0, 30.0, 0.0, 70.0];
@@ -369,6 +394,13 @@ mod tests {
         );
         assert!(f.buildings.is_empty());
         assert!(FarLand::from_file(&file, &bytes[4..], [0.0; 3]).is_err());
+        // The sea (APE-355): its level into the frame; its samples water
+        // at that level, not water elsewhere nor land at it.
+        assert!(f.sea.is_none() && !f.is_sea(2, 1));
+        let f = FarLand::from_file(&FarFile { sea: Some(100.0), ..file.clone() }, &bytes, [1100.0, 1900.0, 90.0]).unwrap();
+        assert_eq!(f.sea, Some(10.0));
+        assert!(f.is_sea(2, 1) && !f.is_sea(0, 0) && !f.is_sea(2, 0));
+        assert_eq!(LandUse::from_code(0x58), LandUse::Sand);
 
         // Buildings (APE-154) after the samples, to their units.
         let houses = [

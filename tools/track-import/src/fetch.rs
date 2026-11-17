@@ -23,9 +23,11 @@
 //!   decoded and assembled into one RGB GeoTIFF (see `photo`);
 //! - with a `[far]` table (APE-130): the far land, a grid box kilometres
 //!   round the circuit, as the same DTM and DSM scaled down on the server
-//!   (the WCS scaling extension's `SCALESIZE`) to the table's cell, and an
-//!   Overpass query for the land use (`landuse=*`, `natural=wood`, ways
-//!   and multipolygons) and `barrier=hedge` ways over it. These answers
+//!   (the WCS scaling extension's `SCALESIZE`) to the table's cell (the
+//!   Environment Agency's, or AHN4's, APE-355), and an Overpass query for
+//!   the land use (`landuse=*`; `natural=wood` and the coast's and dunes'
+//!   `natural` areas, beach, sand, heath, water...; ways and multipolygons)
+//!   and `barrier=hedge` ways over it. These answers
 //!   are capped at [`FAR_CAP`] x their estimate, so a server that ignored
 //!   the scaling (and sent the full 1 m grid) is cut off. With it, the
 //!   villages and roads (APE-154): an Overpass query for the building
@@ -97,9 +99,11 @@ pub struct Sources {
 /// The far land's inputs (APE-130).
 #[derive(Debug, Clone)]
 pub struct FarSources {
-    /// National Grid box [e0, n0, e1, n1] [m].
+    /// Who serves its grids (the recipe's terrain source).
+    pub terrain: terrain::Source,
+    /// Box on the source's grid [e0, n0, e1, n1] [m].
     pub grid: [f64; 4],
-    /// Cell the WCS scales the 1 m grids down to [m].
+    /// Cell the WCS scales the grids down to [m].
     pub cell: f64,
     pub dtm: PathBuf,
     pub dsm: PathBuf,
@@ -213,12 +217,16 @@ pub fn grid_to_bbox(grid: Grid, [e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
     [lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1)]
 }
 
-/// The far land's use: land use and woods (ways and multipolygons) and
-/// hedges, in the bbox.
+/// The `natural` areas the far land draws (`far::classify`): woods, and
+/// the coast's and dunes' sand, heath, scrub and water (APE-355).
+pub const FAR_NATURAL: &str = "^(wood|water|beach|sand|dune|heath|scrub|grassland|wetland)$";
+
+/// The far land's use: land use, woods and the other natural areas (ways
+/// and multipolygons) and hedges, in the bbox.
 pub fn landuse_query(bbox: [f64; 4]) -> String {
     let b = overpass_bbox(bbox);
     format!(
-        "[out:json][timeout:180];(way[\"landuse\"]{b};relation[\"landuse\"]{b};way[\"natural\"=\"wood\"]{b};relation[\"natural\"=\"wood\"]{b};way[\"barrier\"=\"hedge\"]{b};);out geom;"
+        "[out:json][timeout:180];(way[\"landuse\"]{b};relation[\"landuse\"]{b};way[\"natural\"~\"{FAR_NATURAL}\"]{b};relation[\"natural\"~\"{FAR_NATURAL}\"]{b};way[\"barrier\"=\"hedge\"]{b};);out geom;"
     )
 }
 
@@ -232,43 +240,46 @@ pub fn built_query(bbox: [f64; 4]) -> String {
     )
 }
 
-/// The far land's downloads. The scaled grids come to about 6.5 bytes a
-/// cell (Brands Hatch's 1210 x 1200 were 9.4 MB each); Overpass land use
-/// runs ~25-40 KB/km^2 in Kent's farmland (5.6 MB over 154 km^2). The
-/// buildings run ~500 bytes each as bare geometry; at ~160 a km^2 (Kent's
-/// villages and Swanley's edge) about 80 KB/km^2.
+/// The far land's downloads. The scaled grids' sizes are the source's
+/// (`terrain::Source::far_coverage`); Overpass land use runs ~25-40
+/// KB/km^2 in Kent's farmland (5.6 MB over 154 km^2). The buildings run
+/// ~500 bytes each as bare geometry; at ~160 a km^2 (Kent's villages and
+/// Swanley's edge) about 80 KB/km^2. None for a source without far grids.
 pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let (w, h) = far_size(f.grid, f.cell);
-    let bbox = grid_to_bbox(Grid::Osgb, f.grid);
+    let source_grid = f.terrain.grid();
+    let bbox = grid_to_bbox(source_grid, f.grid);
     let km2 = area_km2(bbox);
     let [s, we, n, e] = bbox;
     let grid = |what: &str| format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} at {} m ({w} x {h}){what}", f.grid[0], f.grid[2], f.grid[1], f.grid[3], f.cell);
-    let estimate = w * h * 13 / 2;
-    let landuse = (km2 * 35e3) as u64;
-    let built = (km2 * 80e3) as u64;
+    let (Some(dtm), Some(dsm)) = (f.terrain.far_coverage(f.grid, f.cell, false), f.terrain.far_coverage(f.grid, f.cell, true)) else {
+        return Vec::new();
+    };
+    let (landuse, built) = f.terrain.far_osm_density();
+    let (landuse, built) = ((km2 * landuse) as u64, (km2 * built) as u64);
     vec![
         Download {
-            what: "far terrain (EA LIDAR DTM, scaled down, GeoTIFF)",
-            kind: Kind::Terrain(Grid::Osgb),
+            what: dtm.what,
+            kind: Kind::Terrain(source_grid),
             path: f.dtm.clone(),
-            url: scaled_url(WCS, COVERAGE, f.grid, f.cell),
+            url: dtm.url,
             query: None,
-            estimate,
+            estimate: dtm.estimate,
             area: grid(""),
-            cap: Some(FAR_CAP * estimate),
+            cap: Some(FAR_CAP * dtm.estimate),
         },
         Download {
-            what: "far surface (EA LIDAR first return DSM, scaled down, GeoTIFF)",
-            kind: Kind::Terrain(Grid::Osgb),
+            what: dsm.what,
+            kind: Kind::Terrain(source_grid),
             path: f.dsm.clone(),
-            url: scaled_url(DSM_WCS, DSM_COVERAGE, f.grid, f.cell),
+            url: dsm.url,
             query: None,
-            estimate,
+            estimate: dsm.estimate,
             area: grid(", as the far terrain"),
-            cap: Some(FAR_CAP * estimate),
+            cap: Some(FAR_CAP * dsm.estimate),
         },
         Download {
-            what: "far land use (OSM landuse, natural=wood, barrier=hedge, Overpass JSON)",
+            what: "far land use (OSM landuse, natural=wood/water/beach/heath..., barrier=hedge, Overpass JSON)",
             kind: Kind::OverpassMaybeEmpty,
             path: f.landuse.clone(),
             url: OVERPASS.into(),
@@ -845,13 +856,16 @@ pub struct Options {
 /// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     check_bbox(src.terrain, src.bbox)?;
-    if !src.terrain.has_intensity_and_far() && (src.far.is_some() || src.intensity.is_some()) {
-        return Err(format!("the terrain source {:?} has no LiDAR intensity or far-land grids yet: drop `intensity` and `[far]` from the recipe", src.terrain).into());
+    if !src.terrain.has_intensity() && src.intensity.is_some() {
+        return Err(format!("the terrain source {:?} has no LiDAR intensity tiles yet: drop `intensity` from the recipe", src.terrain).into());
+    }
+    if !src.terrain.has_far() && src.far.is_some() {
+        return Err(format!("the terrain source {:?} has no far-land grids yet: drop `[far]` from the recipe", src.terrain).into());
     }
     let mut all = if opts.far_only { Vec::new() } else { plan(src) };
     match &src.far {
         Some(f) => {
-            check_bbox(src.terrain, grid_to_bbox(Grid::Osgb, f.grid))?;
+            check_bbox(src.terrain, grid_to_bbox(src.terrain.grid(), f.grid))?;
             all.extend(far_plan(f));
         }
         None if opts.far_only => return Err("--far: the recipe has no [far] table".into()),
@@ -1070,6 +1084,7 @@ mod tests {
     #[test]
     fn far_plan_scales_down_and_caps() {
         let f = FarSources {
+            terrain: terrain::Source::EnvironmentAgency,
             grid: [551_400.0, 158_600.0, 563_500.0, 170_600.0],
             cell: 10.0,
             dtm: "d/a.tif".into(),
@@ -1107,10 +1122,42 @@ mod tests {
         }
         assert!(check_bbox(terrain::Source::EnvironmentAgency, b).is_ok());
         let q = p[2].query.as_deref().unwrap();
-        for part in ["way[\"landuse\"]", "relation[\"landuse\"]", "way[\"natural\"=\"wood\"]", "relation[\"natural\"=\"wood\"]", "way[\"barrier\"=\"hedge\"]", "out geom;"] {
+        for part in ["way[\"landuse\"]", "relation[\"landuse\"]", "way[\"natural\"~\"^(wood|water|beach|", "relation[\"natural\"~\"^(wood|", "way[\"barrier\"=\"hedge\"]", "out geom;"] {
             assert!(q.contains(part), "{part}: {q}");
         }
         assert!(matches!(classify(63, 200), Attempt::Fail(_)));
+    }
+
+    /// Zandvoort's far land (APE-355): AHN4's ground and surface over a
+    /// 12 km box on RD New, scaled down on PDOK's server to 10 m (its axes
+    /// x and y), on the Dutch grid; the Overpass queries over the box's
+    /// lat/lon bounds, in the Netherlands.
+    #[test]
+    fn far_plan_from_ahn4() {
+        let f = FarSources {
+            terrain: terrain::Source::Ahn4,
+            grid: [93_600.0, 483_400.0, 105_600.0, 495_400.0],
+            cell: 10.0,
+            dtm: "d/a.tif".into(),
+            dsm: "d/b.tif".into(),
+            landuse: "d/c.json".into(),
+            built: "d/e.json".into(),
+        };
+        let p = far_plan(&f);
+        assert_eq!(p.len(), 4);
+        assert_eq!(
+            p[0].url,
+            format!("{}?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dtm_05m&format=image/tiff&subset=x(93600,105600)&subset=y(483400,495400)&SCALESIZE=x(1200),y(1200)", terrain::AHN_WCS)
+        );
+        assert_eq!(p[1].url, p[0].url.replace("dtm_05m", "dsm_05m"));
+        assert!(p[..2].iter().all(|d| d.kind == Kind::Terrain(Grid::Rd) && d.cap == Some(FAR_CAP * d.estimate)));
+        // 1200 x 1200 cells: the 3.5 MB it was, under the estimate.
+        assert!((3_500_000..6_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
+        let b = grid_to_bbox(Grid::Rd, f.grid);
+        assert!(check_bbox(terrain::Source::Ahn4, b).is_ok(), "{b:?}");
+        assert!(p[2].area.contains(&format!("lat {}..{}", b[0], b[2])), "{}", p[2].area);
+        // A source without far grids plans none.
+        assert!(far_plan(&FarSources { terrain: terrain::Source::WalloniaMnt, ..f }).is_empty());
     }
 
     /// The photo (APE-316): one download over the box round the raceway
