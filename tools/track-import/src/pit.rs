@@ -10,8 +10,9 @@
 //!    (sigma 3 m); each end is moved onto the built lap's centreline (the
 //!    lap's was moved onto the middle of its asphalt), the move fading out
 //!    over [`END_BLEND`].
-//! 3. **Width:** the asphalt edges either side in the LiDAR intensity, as
-//!    for the lap (`build::intensity_edge`), away from the ends (where the
+//! 3. **Width:** the asphalt edges either side in the LiDAR intensity (or
+//!    the aerial photo), as for the lap (`build::intensity_edge`), away
+//!    from the ends (where the
 //!    lap's asphalt lies beside): the median of the widths where both are
 //!    found, or the recipe's, or [`DEFAULT_WIDTH`]. Over the last
 //!    [`END_TAPER`] at each end the lane narrows to fit on the lap's
@@ -209,7 +210,7 @@ impl Lap<'_> {
 /// height).
 /// `buildings`: mapped footprints (grid coordinates), which the lane keeps
 /// clear of.
-pub fn build(points: &[P], dtm: &Raster, intensity: &[Raster], lap: &Lap, origin: (f64, f64, f64), width_setting: Option<f64>, buildings: &[Vec<P>]) -> Result<Built, String> {
+pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, lap: &Lap, origin: (f64, f64, f64), width_setting: Option<f64>, buildings: &[Vec<P>]) -> Result<Built, String> {
     let clear = WALL_ROOM;
     let mut report = Vec::new();
     let mut centre = smooth_open(&resample_open(points, 1.0), OUTLINE_SIGMA);
@@ -259,7 +260,8 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &[Raster], lap: &Lap, origin
         (None, true) => (
             widths[widths.len() / 2],
             format!(
-                "measured in the LiDAR intensity at {:.0} % of the lane ({:.1} .. {:.1} m, 10/90 %)",
+                "measured in the {} at {:.0} % of the lane ({:.1} .. {:.1} m, 10/90 %)",
+                intensity.what,
                 100.0 * widths.len() as f64 / eligible.max(1) as f64,
                 widths[widths.len() / 10],
                 widths[widths.len() * 9 / 10]

@@ -6,8 +6,10 @@
 //!    sigma 5 m) to take the corners off the mapped polyline.
 //! 2. **Edges:** left and right of every station, the asphalt edge in the
 //!    LiDAR intensity where the recipe has it (`intensity_edge`: asphalt
-//!    returns little of the laser, grass, paint and kerbs much more), else a
-//!    ray to the nearest mapped grass edge 3-9 m away. Where both sides are found, the width
+//!    returns little of the laser, grass, paint and kerbs much more), or in
+//!    the aerial photo's asphalt-ness band (`photo`, APE-316: the same
+//!    search with the band's own levels), else a ray to the nearest mapped
+//!    grass edge 3-9 m away. Where both sides are found, the width
 //!    is their sum and the centre is shifted to their middle; where one is,
 //!    the centre is placed half the typical width from it. The typical
 //!    width is the median of the two-sided widths; with fewer than 10 % of
@@ -78,6 +80,43 @@ const INTENSITY_MAX: f64 = 9.0;
 const ASPHALT_MAX: f64 = 120.0;
 const BRIGHTER_FACTOR: f64 = 2.5;
 const BRIGHTER_BY: f64 = 25.0;
+
+/// The levels `intensity_edge` tells asphalt from its border by, in a band
+/// where asphalt reads low: the asphalt level at most `asphalt_max`, the
+/// border brighter by `brighter_factor` times it or `brighter_by` more,
+/// whichever is more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeTuning {
+    pub asphalt_max: f64,
+    pub brighter_factor: f64,
+    pub brighter_by: f64,
+}
+
+impl EdgeTuning {
+    /// The Environment Agency's LiDAR intensity.
+    pub const LIDAR: Self = Self { asphalt_max: ASPHALT_MAX, brighter_factor: BRIGHTER_FACTOR, brighter_by: BRIGHTER_BY };
+}
+
+/// What the asphalt edges are measured in besides the mapped grass: bands
+/// where asphalt reads low (LiDAR intensity tiles, or the aerial photo's
+/// `photo::asphaltness`), with their own levels.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeSource<'a> {
+    pub rasters: &'a [Raster],
+    pub tuning: EdgeTuning,
+    /// What they are, for the report ("LiDAR intensity").
+    pub what: &'static str,
+}
+
+impl EdgeSource<'_> {
+    /// Nothing: the mapped grass alone.
+    pub const NONE: EdgeSource<'static> = EdgeSource { rasters: &[], tuning: EdgeTuning::LIDAR, what: "nothing" };
+
+    pub fn is_empty(&self) -> bool {
+        self.rasters.is_empty()
+    }
+}
+
 /// Width and centre-shift smoothing [m].
 const EDGE_SIGMA: f64 = 15.0;
 /// Largest centre shift [m].
@@ -132,8 +171,14 @@ pub struct Built {
     pub width_measured: (f64, f64),
     /// The typical width is the recipe's, not measured.
     pub width_from_recipe: bool,
-    /// Fraction of station sides whose edge came from LiDAR intensity.
+    /// Fraction of station sides whose edge came from the edge source
+    /// (LiDAR intensity or the photo), and with any edge found.
     pub edges_from_intensity: f64,
+    pub edges_found: f64,
+    /// What the edge source is ("LiDAR intensity"), and the fraction of
+    /// sides the mapped grass alone finds (the build without it).
+    pub edges_what: &'static str,
+    pub edges_from_grass_alone: Option<f64>,
     /// Local frame origin: grid easting, northing and height [m].
     pub origin: (f64, f64, f64),
     pub heightmap: Heightmap,
@@ -169,7 +214,7 @@ impl Heightmap {
     }
 }
 
-pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster, settings: &Settings) -> Result<Built, String> {
+pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Raster, settings: &Settings) -> Result<Built, String> {
     let mut report = Vec::new();
     let raw_length: f64 = (0..outline.len()).map(|i| dist(outline[i], outline[(i + 1) % outline.len()])).sum();
 
@@ -192,9 +237,19 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster
         let shift: Vec<f64> = (0..n).map(|i| (first.shift[i] + second.shift[i]).clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
         (second, shift)
     };
-    let EdgePass { width, typical, measured, both, one_side, from_intensity, width_10_90, .. } = pass;
+    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, .. } = pass;
+    // Against the mapped grass alone (the first pass without the edge
+    // source; None if that could not measure a width).
+    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, settings.width, n).ok().map(|g| g.found) };
     if !intensity.is_empty() {
-        report.push(format!("edges from LiDAR intensity at {:.0} % of station sides, the rest from mapped grass", 100.0 * from_intensity));
+        report.push(format!(
+            "edges from {} at {:.0} % of station sides, from mapped grass at {:.0} %, none at {:.0} % (mapped grass alone: {})",
+            intensity.what,
+            100.0 * from_intensity,
+            100.0 * (found - from_intensity),
+            100.0 * (1.0 - found),
+            grass_alone.map_or("too few to measure".to_string(), |g| format!("{:.0} %", 100.0 * g))
+        ));
     }
     if measured {
         report.push(format!(
@@ -333,7 +388,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &[Raster], dtm: &Raster
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
-    Ok(Built { knots, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
+    Ok(Built { knots, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
 }
 
 /// A closed series with the values more than `limit` off the median of
@@ -470,10 +525,11 @@ struct EdgePass {
     /// Enough stations have both edges for `typical` to be measured.
     measured: bool,
     /// Fractions of stations with both edges and with one, and of station
-    /// sides whose edge came from intensity.
+    /// sides whose edge came from intensity and with any edge.
     both: f64,
     one_side: f64,
     from_intensity: f64,
+    found: f64,
     /// 10th and 90th percentile of the measured widths [m].
     width_10_90: (f64, f64),
 }
@@ -483,7 +539,7 @@ struct EdgePass {
 /// centre shift moves the station to their middle (or half the typical
 /// width from the one found); both are interpolated over gaps, smoothed
 /// and limited.
-fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &[Raster], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
+fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
     let mut from_intensity = 0usize;
     let hits: Vec<[Option<f64>; 2]> = (0..n)
         .map(|i| {
@@ -501,6 +557,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &[Raster], wi
     let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
     both.sort_by(f64::total_cmp);
     let one_side = hits.iter().filter(|h| h[0].is_some() != h[1].is_some()).count();
+    let found = hits.iter().flatten().filter(|h| h.is_some()).count();
     let measured = both.len() >= n / 10;
     let typical = match (measured, width_setting) {
         (true, _) => both[both.len() / 2],
@@ -531,18 +588,21 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &[Raster], wi
         both: both.len() as f64 / n as f64,
         one_side: one_side as f64 / n as f64,
         from_intensity: 0.5 * from_intensity as f64 / n as f64,
+        found: 0.5 * found as f64 / n as f64,
         width_10_90,
     })
 }
 
-/// The asphalt edge along `dir` from `p` in LiDAR intensity [m], if clear.
-/// The asphalt level is the median over the first 2 m; the first point
-/// beyond 1.5 m that stays clearly brighter (BRIGHTER_FACTOR times the
-/// level, or BRIGHTER_BY more) for 1.25 m is the step to grass, paint or
-/// kerb; the grass level is the median 1.5-4 m beyond it; and the edge is
+/// The asphalt edge along `dir` from `p` in LiDAR intensity (or another
+/// band where asphalt reads low, with its own levels) [m], if clear.
+/// The asphalt level is the median over the first 2 m (at most
+/// `asphalt_max`); the first point beyond 1.5 m that stays clearly
+/// brighter (`brighter_factor` times the level, or `brighter_by` more) for
+/// 1.25 m is the step to grass, paint or kerb; the grass level is the median 1.5-4 m beyond it; and the edge is
 /// where the profile crosses half-way between the two levels, searched back
 /// from the step (a blurred step's middle: the 1 m pixels smear it).
-pub(crate) fn intensity_edge(p: P, dir: P, rasters: &[Raster]) -> Option<f64> {
+pub(crate) fn intensity_edge(p: P, dir: P, source: &EdgeSource) -> Option<f64> {
+    let (rasters, t) = (source.rasters, source.tuning);
     if rasters.is_empty() {
         return None;
     }
@@ -555,10 +615,10 @@ pub(crate) fn intensity_edge(p: P, dir: P, rasters: &[Raster]) -> Option<f64> {
         v[v.len() / 2]
     };
     let level = median(&prof[..9]);
-    if level > ASPHALT_MAX {
+    if level > t.asphalt_max {
         return None;
     }
-    let bright = (BRIGHTER_FACTOR * level).max(level + BRIGHTER_BY);
+    let bright = (t.brighter_factor * level).max(level + t.brighter_by);
     let step = (6..prof.len() - 16).find(|&k| prof[k..k + 5].iter().all(|&v| v > bright))?;
     let half = 0.5 * (level + median(&prof[step + 6..step + 16]));
     let mut j = step;
@@ -730,7 +790,7 @@ mod tests {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
         let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None };
-        let b = build(&circle(101.0, 64), &edges, &[], &dtm, &settings).unwrap();
+        let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,
         // on the west border of the heightmap.

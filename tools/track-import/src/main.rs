@@ -27,7 +27,10 @@
 //!   Agency's LIDAR Composite DTM from its WCS, on the British National
 //!   Grid, EPSG:27700);
 //! - outline and edges: Overpass API answers in JSON with `out geom;`.
-//!   Edges are the `landuse=grass` ways (the asphalt's mapped border).
+//!   Edges are the `landuse=grass` ways (the asphalt's mapped border);
+//! - the asphalt's edges measured in LiDAR intensity tiles (`intensity`)
+//!   or in an aerial photo (`photo`, the Netherlands: an RGB GeoTIFF that
+//!   `fetch` assembles from PDOK's JPEG tiles; see `photo`).
 
 mod build;
 mod diagnostics;
@@ -36,10 +39,12 @@ mod fetch;
 mod geotiff;
 mod grid;
 mod inflate;
+mod jpeg;
 mod json;
 mod lap;
 mod library;
 mod osm;
+mod photo;
 mod pit;
 mod profile;
 mod scenery;
@@ -99,6 +104,10 @@ struct Recipe {
     /// Programme intensity tiles (`intensity_*.tif` in `raw`, from `fetch`).
     #[serde(default)]
     intensity: bool,
+    /// Measure the asphalt edges in the aerial photo instead (APE-316; the
+    /// Netherlands: PDOK's, `photo_<layer>.tif` in `raw`, from `fetch`).
+    #[serde(default)]
+    photo: bool,
     /// Typical asphalt width [m] where OpenStreetMap maps too few grass
     /// edges to measure it (approximate; set from published figures).
     width: Option<f64>,
@@ -181,6 +190,12 @@ fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     if !recipe.terrain.has_intensity_and_far() && (recipe.intensity || recipe.far.is_some()) {
         return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity or far-land grids yet; drop `intensity` and `[far]`", recipe.terrain).into());
     }
+    if recipe.photo && !recipe.terrain.has_photo() {
+        return Err(format!("{path}: no aerial photo is served for the terrain source {:?}'s region; drop `photo`", recipe.terrain).into());
+    }
+    if recipe.photo && recipe.intensity {
+        return Err(format!("{path}: measure the edges in `intensity` or `photo`, not both").into());
+    }
     Ok(recipe)
 }
 
@@ -212,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dsm: raw.join(&recipe.dsm),
             features: raw.join(&recipe.features),
             intensity: recipe.intensity.then(|| raw.clone()),
+            photo: recipe.photo.then(|| raw.join(photo::file_name())),
             far: recipe.far.as_ref().map(|f| fetch::FarSources { grid: f.grid, cell: f.cell, dtm: raw.join(&f.dtm), dsm: raw.join(&f.dsm), landuse: raw.join(&f.landuse), built: raw.join(&f.built) }),
         };
         return fetch::run(&sources, data, opts);
@@ -274,8 +290,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
     let (intensity, intensity_years) = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { (Vec::new(), Vec::new()) };
+    let photo = if recipe.photo { Some(photo::read(&raw, grid, &recipe_path)?) } else { None };
+    let photo_band: Vec<geotiff::Raster> = photo.iter().map(|p| p.band(photo::asphaltness)).collect();
+    if let Some(p) = &photo {
+        println!("photo: {}, {} x {} at {} m", photo::file_name(), p.cols, p.rows, p.pixel);
+    }
+    let edge_source = if recipe.photo {
+        build::EdgeSource { rasters: &photo_band, tuning: photo::TUNING, what: "the aerial photo" }
+    } else {
+        build::EdgeSource { rasters: &intensity, tuning: build::EdgeTuning::LIDAR, what: "LiDAR intensity" }
+    };
     let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
-    let mut built = build::build(&outline, &edges, &intensity, &dtm, &settings)?;
+    let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
     let pit_lane = match &found_pit {
         Some(found) => {
             let points: Vec<(f64, f64)> = found.points.iter().map(to_grid).collect();
@@ -288,7 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect(),
                 Err(_) => Vec::new(),
             };
-            let lane = pit::build(&points, &dtm, &intensity, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings)?;
+            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings)?;
             built.report.extend(lane.report.iter().cloned());
             Some(lane)
         }
@@ -474,7 +500,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         name: &recipe.name,
         dtm: &dtm,
         datum,
-        intensity: &intensity,
+        intensity: &edge_source,
+        photo: photo.as_ref(),
         outline: &outline,
         edges: &edges,
         grass: &grass,
@@ -500,7 +527,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(info), Ok(f)) => {
             let path = data.join(apex_track::TrackLibrary::FILE);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { terrain: recipe.terrain, intensity_years }, (built.origin.0, built.origin.1));
+            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { terrain: recipe.terrain, intensity_years, photo: recipe.photo }, (built.origin.0, built.origin.1));
             let (new_text, change) = library::upsert(&text, &entry)?;
             if change != library::Change::Unchanged {
                 std::fs::write(&path, new_text)?;
@@ -637,6 +664,23 @@ fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zandvoort's edges come from the aerial photo; a recipe may not ask
+    /// for the photo where none is served, or for both photo and intensity.
+    #[test]
+    fn zandvoort_measures_its_edges_in_the_photo() {
+        let r = load_recipe("../../data/tracks/import/zandvoort.toml").unwrap();
+        assert!(r.photo && !r.intensity && r.terrain.has_photo());
+        let dir = std::env::temp_dir().join(format!("track-import-recipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = std::fs::read_to_string("../../data/tracks/import/zandvoort.toml").unwrap();
+        for (name, edit) in [("both", text.replace("photo = true", "photo = true\nintensity = true")), ("gb", text.replace("terrain = \"ahn4\"", "").replace("bbox = [52.3820, 4.5340, 52.3960, 4.5570]", "bbox = [51.3560, 0.2550, 51.3615, 0.2660]"))] {
+            let path = dir.join(format!("{name}.toml"));
+            std::fs::write(&path, edit).unwrap();
+            assert!(load_recipe(path.to_str().unwrap()).is_err(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The Brands Hatch recipe finds its lap from the start node, with no
     /// hand-listed ways.

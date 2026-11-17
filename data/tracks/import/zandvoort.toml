@@ -9,8 +9,9 @@
 #
 #   cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
 #
-# Draft: the sources only. The lap (start line, layout, pit lane), the
-# notes and the library entry come with APE-313.
+# Draft: the sources, and a lap that builds so the edges can be checked
+# (APE-316). The start/finish line, layout check, pit lane, notes and
+# library entry come with APE-313.
 
 name = "Circuit Zandvoort"
 output = "tracks/zandvoort"
@@ -28,6 +29,21 @@ terrain = "ahn4"
 dtm = "dtm_05m.tif"
 dsm = "dsm_05m.tif"
 
+# The lap: provisional. From this node, where Arie Luyendykbocht runs onto
+# the main straight, the importer follows the raceway ways round (the one
+# loop there is: Tarzan, Hugenholtz, Scheivlak, Arie Luyendyk); the build
+# puts its start line here. APE-313 moves it onto the real start/finish
+# line.
+start_node = 4770795826
+
+# Asphalt edges from PDOK's aerial photo (APE-316): AHN serves no LiDAR
+# intensity outside its point clouds. fetch gets the 2024 photo (8 cm,
+# Luchtfoto 2024 Ortho, CC BY 4.0) over the raceway ways as JPEG tiles and
+# assembles photo_2024_orthoHR.tif (0.2 m RGB); the edges are measured in
+# its asphalt-ness band (tools/track-import/src/photo.rs), else from the
+# mapped grass.
+photo = true
+
 kerb_width = 1.0
 verge_width = 8.0
 grid_offset = 15.0
@@ -39,7 +55,9 @@ notes = [
     "",
     "Ground and surface heights: Actueel Hoogtebestand Nederland (AHN4), 0.5 m DTM and DSM,",
     "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0). CC0 1.0.",
-    "Centreline and track edges: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland,",
+    "  via PDOK (https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0). CC BY 4.0.",
+    "Centreline (and track edges where the photo shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
 ]
