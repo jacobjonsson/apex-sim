@@ -377,6 +377,10 @@ struct Corner {
     anti_roll: f64,
     /// Static ISO inclination relative to the body [rad].
     camber: f64,
+    /// Static toe as an ISO steer angle [rad] (positive turns the wheel's
+    /// front to the left): toe-in is negative on the left, positive on
+    /// the right (APE-381).
+    toe: f64,
     /// Loaded radius at static load [m].
     radius: f64,
     /// Steering geometry at ride height (front corners).
@@ -534,6 +538,7 @@ impl Car {
             let y = if left { 0.5 * track } else { -0.5 * track };
             let static_load = def.static_load(front);
             let camber = axle.static_camber_deg.to_radians() * if left { 1.0 } else { -1.0 };
+            let toe = axle.static_toe_deg.to_radians() * if left { -1.0 } else { 1.0 };
             let radius = tire.loaded_radius(static_load);
             let kingpin = front.then(|| p.steering.kingpin());
             // Driven fronts through CV joints: the inner joint from the
@@ -558,6 +563,7 @@ impl Car {
                 rebound: axle.rebound_damping,
                 anti_roll: axle.anti_roll_rate,
                 camber,
+                toe,
                 radius,
                 kingpin,
                 axis: kingpin.map(|g| KingpinAxis::new(&g, left, camber, radius)),
@@ -1333,10 +1339,11 @@ impl Car {
             let mut pose = c.kinematics.pose_with_rack(c.travel, rack_at);
             pitch_rate[i] = pose.pitch_rate;
 
-            // Wheel orientation: steer (driver + bump steer) and camber
-            // relative to the body, then the body's attitude. The spin axis
-            // gives heading and inclination relative to the ground.
-            steer[i] = driver_steer[i] + pose.steer + self.damage.toe[i];
+            // Wheel orientation: steer (driver + static toe + bump steer)
+            // and camber relative to the body, then the body's attitude.
+            // The spin axis gives heading and inclination relative to the
+            // ground.
+            steer[i] = driver_steer[i] + c.toe + pose.steer + self.damage.toe[i];
             // Compliance (APE-237): the bushes and links have yielded to
             // the tire's forces so far; the upright leans with the camber
             // part as if the suspension had put it there.
@@ -1826,6 +1833,18 @@ mod tests {
         Car::new(def)
     }
 
+    /// The car with its wheels set straight (no static toe, APE-381), for
+    /// tests of the geometry alone: toe turns each wheel about its kingpin
+    /// or toe-link axis, which moves its patch and lifts the car a trace.
+    fn no_toe(p: &mut crate::CarParams) {
+        p.front.static_toe_deg = 0.0;
+        p.rear.static_toe_deg = 0.0;
+    }
+
+    fn untoed_car() -> Car {
+        car_with(no_toe)
+    }
+
     fn weight(car: &Car) -> f64 {
         car.definition().params.mass.mass * GRAVITY
     }
@@ -2010,6 +2029,28 @@ mod tests {
         assert!(flat(other) < 0.02 * flat(expected), "{name}: RR moved {other:?}");
     }
 
+    /// Static toe (APE-381), + = in on both sides: parked, the FF1600's
+    /// rear wheels point in (RL steered right, RR left) and its fronts out,
+    /// mirror images of each other, by the car file's angle (compliance
+    /// and the rest travel move them by a few thousandths of a degree).
+    #[test]
+    fn static_toe_points_both_wheels_in_or_out() {
+        let mut car = new_car();
+        let mut out = CarOutput::default();
+        for _ in 0..1000 {
+            out = car.step(&Controls::default(), 1e-3);
+        }
+        let p = &car.definition().params;
+        let steer = |i: usize| out.corners[i].steer_angle.to_degrees();
+        for (l, r, set) in [(FL, FR, p.front.static_toe_deg), (RL, RR, p.rear.static_toe_deg)] {
+            println!("toe {set:+.3} deg: left steer {:+.4}, right {:+.4}", steer(l), steer(r));
+            assert!(set != 0.0);
+            assert!((-steer(l) - set).abs() < 0.01 && (steer(r) - set).abs() < 0.01, "{set}: {} / {}", steer(l), steer(r));
+            assert!((steer(l) + steer(r)).abs() < 1e-9, "mirror: {} / {}", steer(l), steer(r));
+        }
+        assert!(p.front.static_toe_deg < 0.0 && p.rear.static_toe_deg > 0.0);
+    }
+
     /// Each wheel stands on its lowest point (APE-227): braking, the anti
     /// geometry pitches the uprights, and the point the tire force acts at
     /// stays under the hub fore and aft. Before, it was the upright's
@@ -2017,7 +2058,7 @@ mod tests {
     /// (1.5 mm at 20 mm of travel).
     #[test]
     fn wheels_stand_on_their_lowest_point() {
-        let mut car = new_car();
+        let mut car = untoed_car();
         car.set_speed(25.0);
         for k in 0..400 {
             let pose = car.pose();
@@ -2647,7 +2688,10 @@ mod tests {
     fn compliance_rests_quietly_at_a_standstill() {
         let road = Compliance { lateral_toe_deg_per_kn: 0.3, braking_toe_deg_per_kn: 0.2, lateral_camber_deg_per_kn: 0.2 };
         for dt in [1e-4, 1e-3, 1.0 / 360.0] {
-            let mut car = car_with(|p| (p.front.compliance, p.rear.compliance) = (Some(road), Some(road)));
+            let mut car = car_with(|p| {
+                no_toe(p);
+                (p.front.compliance, p.rear.compliance) = (Some(road), Some(road));
+            });
             let mut out = CarOutput::default();
             for _ in 0..(1.0 / dt) as usize {
                 out = car.step(&Controls::default(), dt);
@@ -2868,8 +2912,9 @@ mod tests {
             assert!(out.acceleration.x < -5.0);
             (out.corners[FL].travel, out.corners[RL].travel)
         };
-        let base = brake(&mut new_car());
+        let base = brake(&mut untoed_car());
         let full = brake(&mut car_with(|p| {
+            no_toe(p);
             // Links carry each axle's whole share of M ax h / L when the
             // side-view force line slope x (brake force less the unsprung
             // masses' inertia) equals it.
@@ -2893,8 +2938,9 @@ mod tests {
             assert!(out.acceleration.x > 3.0);
             out.corners[RL].travel
         };
-        let base = squat(&mut new_car());
+        let base = squat(&mut untoed_car());
         let full = squat(&mut car_with(|p| {
+            no_toe(p);
             // Drive force F at the wheel centre (radius R): the links carry
             // ((F - m_u ax) h_ic - F R) / l per wheel; all of M ax h / L when
             // h_ic = M (R + h l / L) / (M - 2 m_u).
@@ -3493,8 +3539,15 @@ mod tests {
             assert!((y.travel - x.travel).abs() < 0.2e-3, "corner {i}: {} vs {} m", y.travel, x.travel);
             assert!((y.camber - x.camber).abs() < 0.01_f64.to_radians(), "corner {i}");
         }
-        // And at rest: same ride height and loads.
-        let (mut lin, mut non) = (linear_car(), new_car());
+        // And at rest: same ride height and loads (without toe, which
+        // turns the linkage's wheels about their kingpins and lifts the car
+        // a trace: 0.1 deg is ~2e-6 m).
+        let (mut lin, mut non) = (car_with(|p| {
+            no_toe(p);
+            for axle in [&mut p.front, &mut p.rear] {
+                axle.make_linear();
+            }
+        }), untoed_car());
         for _ in 0..2000 {
             lin.step(&Controls::default(), 1e-3);
             non.step(&Controls::default(), 1e-3);

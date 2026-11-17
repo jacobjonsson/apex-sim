@@ -225,6 +225,13 @@ note = "-1.5 / -1.0 is S16's Hoosier column and inside its 1.5-2 / 1-1.5 deg for
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "*.static_toe_deg"
+kind = "inf"
+sources = ["S16"]
+note = "S16's baseline for the sister Zetec car, 2 mm toe-out front and 3 mm toe-in rear over both wheels, as an angle across the tire's diameter (533 / 559 mm, S1 sizes): atan(1 / 533) = 0.107 deg out, atan(1.5 / 559) = 0.154 deg in a wheel; S15 asks for up to 2 mm in a wheel at fast circuits (APE-381)"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "steering"
 kind = "est"
 note = "rack travel, lock, Ackermann, caster, KPI, trail, scrub, stiffness; ratio and Ackermann are derived from the [est] hardpoints and checked at load"

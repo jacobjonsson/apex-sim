@@ -318,7 +318,7 @@ provenance entries now cite what each was checked against.
 | Anti-roll bars | front 10 kN/m, **no rear bar** | S16 5/8 in front at 50 %, 1/2 in rear at 5 mm; S15 rear bar connected in the dry; S17 both bars | rates not published; the missing rear bar is a discrepancy (APE-380) |
 | Static camber | -1.5 / -1.0 deg | S16 1.5-2 / 1-1.5 deg by tyre (Hoosier 1.5 / 1.0, Avon Z 3.5 / 2.5) | inside the sister car's baselines |
 | Ride height | ~40 mm (bump rubbers' gap) | S16 32-36 front, 40-44 rear | not a parameter of the model (it follows from the geometry); the builders run 8 mm of rake |
-| Toe | none (not modelled) | S16 2 mm out front, 3 mm in rear (both wheels); S15 up to 2 mm in per wheel | not modelled (APE-381) |
+| Toe | -0.107 / +0.154 deg a wheel (+ = in) since APE-381 | S16 2 mm out front, 3 mm in rear (both wheels); S15 up to 2 mm in per wheel | **[inf]** from S16 across the tire's diameter (APE-381, below) |
 | Unsprung mass | 14 / 16 kg | nothing | not found |
 
 Searched and not usable: formulaford.tech (Robby Bork Racing's set-up
@@ -336,6 +336,20 @@ re-saved for the provenance file's new SHA-256. What would close the gap:
 a real FF1600 on corner-weight scales with a tilt test or a pendulum
 for the CG, and a motion-ratio measurement (wheel against spring travel
 on the jig), which would turn S15's springs into wheel rates **[inf]**.
+
+### Static toe (APE-381)
+
+The car file takes `static_toe_deg` per axle (+ = toe-in on both
+sides), set with the tie rod at ride height: the linkage, bump steer and
+compliance turn the wheel from it. The FF1600 has S16's baseline for the
+sister Formula Zetec car, 2 mm out at the front and 3 mm in at the rear
+over both wheels, turned into an angle across the tire's diameter (533 /
+559 mm): 0.107 deg out a front wheel, 0.154 deg in a rear one **[inf]**.
+Measured across the 13 in rim it would be about 1.6 times as much; S16
+does not say where it measures. Before -> after: understeer gradient
+0.53 -> 0.61 deg/g, step steer 63 -> 61 ms rise and 13.0 -> 13.5 %
+overshoot, maximum lateral 1.323 -> 1.322 g, Zandvoort lap 3 2:00.473 ->
+2:00.483.
 
 ## Reference envelope v1 (APE-372)
 

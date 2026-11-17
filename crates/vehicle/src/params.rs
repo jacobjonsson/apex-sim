@@ -197,6 +197,12 @@ pub struct AxleParams {
     pub rebound_damping: f64,
     pub anti_roll_rate: f64,
     pub static_camber_deg: f64,
+    /// Static toe per wheel [deg], + = toe-in (the wheel's front towards
+    /// the centreline) on both sides (APE-381): set with the tie rod's
+    /// length at ride height, so the linkage, the bump steer and the
+    /// compliance turn the wheel from it. Absent = 0.
+    #[serde(default)]
+    pub static_toe_deg: f64,
     /// Mass that moves with the wheel per corner [kg]: wheel, tire, upright,
     /// brake, half the links. Part of `mass.mass`.
     pub unsprung_mass: f64,

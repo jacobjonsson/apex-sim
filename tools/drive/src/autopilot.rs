@@ -1670,8 +1670,9 @@ mod traction_tests {
     use std::path::Path;
 
     /// What the robot measures of its car (APE-215): the FF1600's
-    /// understeer gradient is the chassis rig's 0.53 deg/g (with the
-    /// steering's yield, APE-252: 0.36 rigid); it has no downforce, and
+    /// understeer gradient is the chassis rig's 0.61 deg/g (with the
+    /// steering's yield, APE-252, and the static toe, APE-381: 0.53
+    /// before the toe, 0.44 rigid); it has no downforce, and
     /// its fronts peak at a few degrees.
     #[test]
     fn the_robot_measures_its_car() {
@@ -1680,7 +1681,7 @@ mod traction_tests {
         let ff = CarFeel::of(&CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
         let ff = CarFeel { drive: Arc::from([]), ..ff };
         println!("FF1600 {ff:?}, {:.3} deg/g", deg_per_g(ff.understeer));
-        assert!((deg_per_g(ff.understeer) - 0.53).abs() < 0.03, "{ff:?}");
+        assert!((deg_per_g(ff.understeer) - 0.61).abs() < 0.03, "{ff:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
     }

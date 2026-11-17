@@ -1124,6 +1124,16 @@ fn kinematics(def: &CarDefinition) {
             g.camber_gain().to_degrees() * 0.01,
             axle.bump_steer_deg_per_m * 0.01,
         );
+        // Static toe (APE-381), + = in, and the left wheel's at rest (its
+        // ISO steer, negated: compliance and the rest travel on top).
+        let at_rest = -rest.corners[if front { FL } else { RL }].steer_angle.to_degrees();
+        metric(format!("kinematics.toe_at_rest_{}", if front { "front" } else { "rear" }), "deg", at_rest);
+        println!(
+            "        static camber {:+.2} deg, toe {:+.3} deg a wheel (+ = in; {:+.2} mm over both wheels at the tire's diameter), {at_rest:+.3} at rest",
+            axle.static_camber_deg,
+            axle.static_toe_deg,
+            2.0 * axle.static_toe_deg.to_radians().tan() * 2.0 * tire.mf.unloaded_radius * 1e3,
+        );
         hardpoints(def, front);
         curves(def, &car, front);
         compliance_table(axle);
