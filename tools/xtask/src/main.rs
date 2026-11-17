@@ -28,11 +28,16 @@
 //! baseline. `--track ID` drives the lap, preview, bench and perf steps
 //! there.
 //!
-//! Writes `out/verify/summary.json` (each step: name, pass, seconds, key
-//! numbers, log, failure excerpt; the perf gate's comparisons), prints a
-//! table and exits non-zero if any step failed. Never runs `drive`
-//! itself, `drive menu`, `calibrate` or `ffb-spike`: only the modes that
-//! touch no device.
+//! Writes `out/verify/summary.json`, a report in the shared verification
+//! schema (apex-evidence, APE-330): the overall status (pass, fail or
+//! needs_review), the provenance (commit, branch, uncommitted files,
+//! machine, compiler), and a check per step (and per failing test) with
+//! its metrics (units, thresholds and where each threshold comes from),
+//! evidence (logs, summaries, shots), failure excerpt and the command
+//! that reruns it. `cargo xtask report` reads it. Prints a table and
+//! exits 0 on pass, 1 on a failure, 3 when something needs review.
+//! Never runs `drive` itself, `drive menu`, `calibrate` or `ffb-spike`:
+//! only the modes that touch no device.
 //!
 //! `cargo xtask ab BASE_REF [RUN ...]` runs the same commands on a base
 //! commit (built once in a shared cache) and on the working tree and
@@ -42,6 +47,7 @@
 mod ab;
 mod perf;
 
+use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -62,7 +68,12 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseli
   --track ID        lap, preview, bench and perf on this track
   --repeats N       field previews for the perf medians (default 3)
 
-Results: out/verify/summary.json, logs out/verify/<step>.log.
+Results: out/verify/summary.json (apex-evidence schema), logs
+out/verify/<step>.log. Exit 0 pass, 1 fail, 3 needs review.
+
+       cargo xtask report [PATH]
+  read a result (summary.json, result.json, a bundle directory) and print
+  its checks, why each non-passing one failed and how to rerun it.
 
        cargo xtask ab BASE_REF [RUN ...] [--repeats N] [--profile P] [-- ARGS]
   before -> after: the same runs on BASE_REF and the working tree
@@ -79,6 +90,7 @@ fn main() -> ExitCode {
             }
         },
         Some("ab") => ab::main(&args[1..]),
+        Some("report") => report(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -93,6 +105,8 @@ fn main() -> ExitCode {
 /// `verify`'s command line.
 #[derive(Debug, Default)]
 struct Options {
+    /// The arguments as given (for the rerun command).
+    args: Vec<String>,
     quick: bool,
     perf: bool,
     save_baseline: bool,
@@ -105,7 +119,7 @@ const STEPS: [&str; 7] = ["clippy", "test", "build", "lap", "preview", "bench", 
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut o = Self { repeats: 3, ..Self::default() };
+        let mut o = Self { args: args.to_vec(), repeats: 3, ..Self::default() };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut value = |what: &str| it.next().filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{a} needs {what}"));
@@ -154,7 +168,7 @@ impl Options {
 const DRIVE_STEPS: [&str; 4] = ["lap", "preview", "bench", "perf"];
 
 /// What a step did.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Outcome {
     name: &'static str,
     pass: bool,
@@ -165,11 +179,37 @@ struct Outcome {
     line: String,
     log: String,
     failure: Option<String>,
+    /// Its numbers with units and thresholds.
+    metrics: Vec<Metric>,
+    assertions: Vec<Assertion>,
+    /// Files that show it, besides the log.
+    evidence: Vec<Artifact>,
+    /// Why it needs review (a reference missing or changed).
+    review: Vec<String>,
+    /// The command that reruns just it.
+    rerun: Option<String>,
+    /// What decides it besides the code (track, laps, seconds).
+    inputs: Value,
+    /// Further checks it found (one per failing test).
+    extra: Vec<Check>,
 }
 
 impl Outcome {
-    fn json(&self) -> Value {
-        json!({ "name": self.name, "pass": self.pass, "seconds": round(self.seconds, 1), "numbers": self.numbers, "log": self.log, "failure": self.failure })
+    /// The step as checks in the shared schema: its own, then the extras.
+    fn checks(&self) -> Vec<Check> {
+        let mut c = Check::new(format!("verify.{}", self.name));
+        c.summary = self.line.clone();
+        c.seconds = Some(round(self.seconds, 1));
+        c.inputs = self.inputs.clone();
+        c.metrics = self.metrics.clone();
+        c.assertions = self.assertions.clone();
+        c.evidence = std::iter::once(Artifact::new("log", &self.log)).chain(self.evidence.iter().cloned()).collect();
+        c.failure = self.failure.clone();
+        c.review = self.review.clone();
+        c.rerun = self.rerun.clone();
+        c.details = self.numbers.clone();
+        c.settle(!self.pass);
+        std::iter::once(c).chain(self.extra.iter().cloned()).collect()
     }
 }
 
@@ -191,6 +231,8 @@ fn verify(o: &Options) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let started = Instant::now();
+    let started_utc = apex_evidence::utc_now();
+    let provenance = Provenance::collect("main");
     let steps = o.steps();
     println!("verify: {}{}", steps.join(", "), if o.quick { " (quick)" } else { "" });
     let mut outcomes: Vec<Outcome> = Vec::new();
@@ -216,57 +258,100 @@ fn verify(o: &Options) -> ExitCode {
             },
         };
         out.seconds = t0.elapsed().as_secs_f64();
-        println!("{} in {:.0} s  {}", if out.pass { "PASS" } else { "FAIL" }, out.seconds, out.line);
+        println!("{} in {:.0} s  {}", step_status(&out).word(), out.seconds, out.line);
         outcomes.push(out);
     }
     let gate = (!perf_runs.is_empty()).then(|| perf::gate(&perf_runs, o.save_baseline));
     if let Some(g) = &gate {
-        outcomes.push(g.outcome());
+        outcomes.push(g.outcome(o));
     }
-    let pass = outcomes.iter().all(|s| s.pass);
-    let summary = json!({
-        "pass": pass,
-        "seconds": round(started.elapsed().as_secs_f64(), 1),
-        "options": { "quick": o.quick, "perf": o.perf, "only": o.only, "track": o.track, "save_baseline": o.save_baseline, "repeats": o.repeats },
-        "git": git_state(),
-        "steps": outcomes.iter().map(Outcome::json).collect::<Vec<_>>(),
-        "perf": gate.as_ref().map(perf::Gate::json),
-    });
+    let checks: Vec<Check> = outcomes.iter().flat_map(Outcome::checks).collect();
+    let config = json!({ "quick": o.quick, "perf": o.perf, "only": o.only, "track": o.track, "save_baseline": o.save_baseline, "repeats": o.repeats, "steps": steps, "perf_gate": gate.as_ref().map(perf::Gate::json) });
+    let command = shell_join(&["cargo", "xtask", "verify"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
+    let mut report = Report::new("xtask verify", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
+    report.provenance.machine.gpu = outcomes.iter().find_map(|s| s.numbers["adapter"].as_str().map(String::from));
     let path = format!("{OUT}/summary.json");
-    if let Err(e) = fs::write(&path, serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n") {
+    if let Err(e) = fs::write(&path, report.to_json()) {
         eprintln!("xtask verify: cannot write {path}: {e}");
     }
-    print_table(&outcomes, started.elapsed().as_secs_f64(), &path);
+    print_table(&outcomes, &report, &path);
     if let Some(g) = &gate {
         g.print();
     }
-    let failed: Vec<&Outcome> = outcomes.iter().filter(|s| !s.pass).collect();
-    if failed.is_empty() {
-        println!("verify: PASS");
-        ExitCode::SUCCESS
-    } else {
-        println!("verify: FAIL ({})", failed.iter().map(|s| s.name).collect::<Vec<_>>().join(", "));
-        for s in failed {
-            if let Some(f) = &s.failure {
-                println!("\n--- {} ({}) ---\n{}", s.name, s.log, f.trim_end());
-            }
-        }
-        ExitCode::FAILURE
-    }
+    finish(&report)
 }
 
-fn print_table(outcomes: &[Outcome], seconds: f64, path: &str) {
-    println!("\n  step      result   time  numbers");
+/// A step's status, as its check has it.
+fn step_status(s: &Outcome) -> Status {
+    s.checks().first().map_or(Status::Fail, |c| c.status)
+}
+
+fn print_table(outcomes: &[Outcome], report: &Report, path: &str) {
+    println!("\n  step       result        time  numbers");
     for s in outcomes {
-        println!("  {:<9} {:<6} {:>5.0} s  {}", s.name, if s.pass { "PASS" } else { "FAIL" }, s.seconds, s.line);
+        println!("  {:<10} {:<12} {:>5.0} s  {}", s.name, step_status(s).word(), s.seconds, s.line);
     }
-    println!("  {:<9} {:<6} {:>5.0} s  {path}", "total", if outcomes.iter().all(|s| s.pass) { "PASS" } else { "FAIL" }, seconds);
+    println!("  {:<10} {:<12} {:>5.0} s  {path}", "total", report.status.word(), report.seconds);
+}
+
+/// The verdict line, then each check that did not pass (why, and how to
+/// rerun it); the exit code.
+fn finish(report: &Report) -> ExitCode {
+    let not = |s: Status| report.checks.iter().filter(|c| c.status == s).map(|c| c.id.as_str()).collect::<Vec<_>>();
+    let (failed, review) = (not(Status::Fail), not(Status::NeedsReview));
+    match report.status {
+        Status::Pass => println!("verify: PASS"),
+        Status::Fail => println!("verify: FAIL ({}){}", failed.join(", "), if review.is_empty() { String::new() } else { format!("; needs review: {}", review.join(", ")) }),
+        Status::NeedsReview => println!("verify: NEEDS REVIEW ({}): not a pass; a person decides", review.join(", ")),
+    }
+    for c in report.checks.iter().filter(|c| c.status != Status::Pass) {
+        println!("\n--- {} {} ---", c.id, c.status.word());
+        if let Some(f) = &c.failure {
+            println!("{}", f.trim_end());
+        }
+        for r in &c.review {
+            println!("review: {r}");
+        }
+        if let Some(r) = &c.rerun {
+            println!("rerun: {r}");
+        }
+    }
+    ExitCode::from(report.status.exit_code())
+}
+
+/// `cargo xtask report [PATH]`: read a result in the shared schema and
+/// print it; exits with its status.
+fn report(args: &[String]) -> ExitCode {
+    let _ = std::env::set_current_dir(root());
+    let path = match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            println!("usage: cargo xtask report [PATH]\n\n  PATH: a result JSON (out/verify/summary.json, out/scenario/result.json)\n  or a directory holding one; default out/verify/summary.json.");
+            return ExitCode::SUCCESS;
+        }
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(format!("{OUT}/summary.json")),
+    };
+    match Report::read(&path) {
+        Ok((r, _)) => {
+            print!("{}", r.render());
+            ExitCode::from(r.status.exit_code())
+        }
+        Err(e) => {
+            eprintln!("xtask report: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 impl Outcome {
     fn failed(name: &'static str, log: &str, why: &str) -> Self {
-        Self { name, pass: false, seconds: 0.0, numbers: json!({}), line: why.to_string(), log: log.to_string(), failure: Some(why.to_string()) }
+        Self { name, numbers: json!({}), line: why.to_string(), log: log.to_string(), failure: Some(why.to_string()), ..Self::default() }
     }
+}
+
+/// Zero of a count, by policy.
+fn none_allowed(name: &str, n: usize, why: &str) -> Metric {
+    Metric::judged(name, Some(n as f64), "count", Threshold::at_most(0.0, Source::new(SourceKind::Policy, why)))
 }
 
 /// Runs `cmd` with its output (both streams) into `log`; its exit status
@@ -328,8 +413,10 @@ fn cargo() -> Command {
     Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
 }
 
+const CLIPPY: [&str; 7] = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"];
+
 fn clippy(log: &str) -> Outcome {
-    let ok = run_logged(cargo().args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]), log);
+    let ok = run_logged(cargo().args(&CLIPPY[1..]), log);
     let lines = read_log(log);
     let count = |p: &str| lines.iter().filter(|l| l.starts_with(p) && !l.contains("generated") && !l.starts_with("error: could not compile") && !l.starts_with("warning: build failed")).count();
     let (errors, warnings) = (count("error"), count("warning"));
@@ -337,7 +424,17 @@ fn clippy(log: &str) -> Outcome {
         let d = diagnostics(&lines, 40);
         if d.is_empty() { tail(&lines, 20) } else { d }
     });
-    Outcome { name: "clippy", pass: ok, seconds: 0.0, numbers: json!({ "errors": errors, "warnings": warnings }), line: format!("{errors} errors, {warnings} warnings (-D warnings)"), log: log.into(), failure }
+    Outcome {
+        name: "clippy",
+        pass: ok,
+        numbers: json!({ "errors": errors, "warnings": warnings }),
+        line: format!("{errors} errors, {warnings} warnings (-D warnings)"),
+        log: log.into(),
+        failure,
+        metrics: vec![none_allowed("errors", errors, "CLAUDE.md#Build and test: clippy -D warnings"), none_allowed("warnings", warnings, "CLAUDE.md#Build and test: clippy -D warnings")],
+        rerun: Some(CLIPPY.join(" ")),
+        ..Outcome::default()
+    }
 }
 
 /// `cargo test --workspace`.
@@ -371,15 +468,88 @@ fn test(log: &str) -> Outcome {
             }
         }
     });
+    let extra = failing_tests(&lines, log);
     Outcome {
         name: "test",
         pass: ok,
-        seconds: 0.0,
         numbers: json!({ "passed": passed, "failed": failed, "ignored": ignored, "failing": failing }),
         line: format!("{passed} passed, {failed} failed, {ignored} ignored"),
         log: log.into(),
         failure,
+        metrics: vec![Metric::info("passed", Some(passed as f64), "count"), none_allowed("failed", failed as usize, "every test passes"), Metric::info("ignored", Some(ignored as f64), "count")],
+        rerun: Some("cargo test --workspace".into()),
+        extra,
+        ..Outcome::default()
     }
+}
+
+/// A check per failing test in a `cargo test` log, each with the command
+/// that reruns just it: the package from the test binary's name (cargo
+/// metadata maps targets to packages).
+fn failing_tests(lines: &[String], log: &str) -> Vec<Check> {
+    // The test binary running (its target's name, whether doc tests).
+    type Target = Option<(String, bool)>;
+    let mut target: Target = None;
+    // (its binary, the test, its output)
+    let mut found: Vec<(Target, String, Option<String>)> = Vec::new();
+    for (k, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("Running ") {
+            // "Running unittests src\\lib.rs (target\\debug\\deps\\apex_core-1a2b.exe)"
+            let exe = rest.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(')');
+            let stem = exe.trim_end_matches(".exe");
+            let name = stem.rsplit_once('-').map_or(stem, |(n, _)| n);
+            target = Some((name.to_string(), false));
+        } else if let Some(name) = t.strip_prefix("Doc-tests ") {
+            target = Some((name.to_string(), true));
+        } else if let Some(name) = l.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")) {
+            // Its output: the "---- name stdout ----" block.
+            let head = format!("---- {name} stdout ----");
+            let output = lines[k..].iter().position(|x| x.trim() == head).map(|p| {
+                let from = k + p + 1;
+                lines[from..].iter().take_while(|x| !x.starts_with("---- ") && x.trim() != "failures:").take(25).cloned().collect::<Vec<_>>().join("\n")
+            });
+            found.push((target.clone(), name.to_string(), output));
+        }
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let packages = target_packages();
+    found
+        .into_iter()
+        .map(|(target, name, output)| {
+            let package = target.as_ref().and_then(|(t, _)| packages.iter().find(|(n, _)| n.replace('-', "_") == *t).map(|(_, p)| p.clone()));
+            let doc = target.as_ref().is_some_and(|t| t.1);
+            let mut c = Check::new(format!("test.{}.{name}", package.as_deref().unwrap_or("?")));
+            c.summary = format!("{name} failed");
+            c.failure = Some(output.unwrap_or_else(|| format!("{name} failed (see {log})")));
+            c.evidence = vec![Artifact::new("log", log)];
+            c.rerun = Some(match (&package, doc) {
+                (Some(p), true) => shell_join(&["cargo", "test", "-p", p, "--doc", "--", &name]),
+                (Some(p), false) => shell_join(&["cargo", "test", "-p", p, "--", &name, "--exact"]),
+                (None, _) => shell_join(&["cargo", "test", "--workspace", "--", &name, "--exact"]),
+            });
+            c.settle(true);
+            c
+        })
+        .collect()
+}
+
+/// Every target in the workspace and its package (`cargo metadata`).
+fn target_packages() -> Vec<(String, String)> {
+    let out = cargo().args(["metadata", "--no-deps", "--format-version", "1"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let Some(v) = out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { return Vec::new() };
+    let mut all = Vec::new();
+    for p in v["packages"].as_array().into_iter().flatten() {
+        let package = p["name"].as_str().unwrap_or_default().to_string();
+        for t in p["targets"].as_array().into_iter().flatten() {
+            if let Some(n) = t["name"].as_str() {
+                all.push((n.to_string(), package.clone()));
+            }
+        }
+    }
+    all
 }
 
 /// `cargo build --release -p apex-drive`, and where the `drive`
@@ -407,7 +577,24 @@ fn build(log: &str) -> (Outcome, Option<PathBuf>) {
         Some(e) => e.strip_prefix(std::env::current_dir().unwrap_or_default()).unwrap_or(e).display().to_string(),
         None => "no drive executable".into(),
     };
-    (Outcome { name: "build", pass, seconds: 0.0, numbers: json!({ "drive": exe }), line, log: log.into(), failure }, exe)
+    (Outcome { name: "build", pass, numbers: json!({ "drive": exe }), line, log: log.into(), failure, rerun: Some("cargo build --release -p apex-drive".into()), ..Outcome::default() }, exe)
+}
+
+/// `drive ARGS --summary FILE` (and `--track`) as arguments.
+fn drive_args(args: &[&str], summary: &str, o: &Options) -> Vec<String> {
+    let mut all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    all.extend(["--summary".into(), summary.into()]);
+    if let Some(t) = &o.track {
+        all.extend(["--track".into(), t.clone()]);
+    }
+    all
+}
+
+/// The command that reruns `drive ARGS` from the workspace root.
+fn drive_rerun(args: &[&str], summary: &str, o: &Options) -> String {
+    let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--"].iter().map(|s| s.to_string()).collect();
+    all.extend(drive_args(args, summary, o));
+    shell_join(&all)
 }
 
 /// Runs `drive ARGS --summary FILE` (and `--track`); its summary, or why
@@ -415,13 +602,33 @@ fn build(log: &str) -> (Outcome, Option<PathBuf>) {
 fn run_drive(exe: &Path, args: &[&str], summary: &str, log: &str, o: &Options) -> (bool, Option<Value>) {
     let _ = fs::remove_file(summary);
     let mut cmd = Command::new(exe);
-    cmd.args(args).args(["--summary", summary]);
-    if let Some(t) = &o.track {
-        cmd.args(["--track", t]);
-    }
+    cmd.args(drive_args(args, summary, o));
     let ok = run_logged(&mut cmd, log);
     let doc = fs::read_to_string(summary).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
     (ok, doc)
+}
+
+/// A drive summary's files (`files`: replay, CSVs) as evidence, and the
+/// summary itself.
+fn drive_evidence(doc: Option<&Value>, summary: &str) -> Vec<Artifact> {
+    let mut e = vec![Artifact::new("summary", summary)];
+    if let Some(files) = doc.and_then(|d| d["files"].as_object()) {
+        for (role, p) in files {
+            if let Some(p) = p.as_str() {
+                e.push(Artifact::new(role, p));
+            }
+        }
+    }
+    e
+}
+
+/// The venue a drive summary ran at, and `extra`.
+fn drive_inputs(doc: Option<&Value>, extra: Value) -> Value {
+    let mut v = json!({ "track": doc.map(|d| d["track"].clone()), "car": doc.map(|d| d["car"].clone()) });
+    if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
+        m.extend(e);
+    }
+    v
 }
 
 /// The drive summary's failure, else the log's end.
@@ -442,13 +649,27 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             let pass = ok && doc.as_ref().is_some_and(|d| d["pass"] == true);
             let numbers = doc.as_ref().map_or(json!({}), lap_numbers);
             let line = lap_line(&numbers);
-            Outcome { name: step, pass, seconds: 0.0, numbers, line, log: log.into(), failure: (!pass).then(|| drive_failure(doc.as_ref(), log)) }
+            Outcome {
+                name: step,
+                pass,
+                metrics: lap_metrics(&numbers),
+                assertions: drive_assertions(doc.as_ref()),
+                evidence: drive_evidence(doc.as_ref(), &summary),
+                rerun: Some(drive_rerun(&["lap", laps], &summary, o)),
+                inputs: drive_inputs(doc.as_ref(), json!({ "laps": laps.parse::<u32>().unwrap_or(0) })),
+                numbers,
+                line,
+                log: log.into(),
+                failure: (!pass).then(|| drive_failure(doc.as_ref(), log)),
+                ..Outcome::default()
+            }
         }
         "preview" => {
             let seconds = if o.quick { "5" } else { "10" };
             let summary = format!("{OUT}/preview.json");
             let shots = format!("{OUT}/shots");
-            let (ok, doc) = run_drive(exe, &["preview", seconds, "--shots", &shots, "--volume", "0"], &summary, log, o);
+            let args = ["preview", seconds, "--shots", &shots, "--volume", "0"];
+            let (ok, doc) = run_drive(exe, &args, &summary, log, o);
             let pass = ok && doc.as_ref().is_some_and(|d| d["pass"] == true);
             let numbers = doc.as_ref().map_or(json!({}), |d| {
                 let mut n = preview_numbers(&d["preview"]);
@@ -457,11 +678,26 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                 n
             });
             let line = preview_line(&numbers);
-            Outcome { name: step, pass, seconds: 0.0, numbers, line, log: log.into(), failure: (!pass).then(|| drive_failure(doc.as_ref(), log)) }
+            let mut evidence = drive_evidence(doc.as_ref(), &summary);
+            evidence.extend(doc.as_ref().and_then(|d| d["shots"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(|p| Artifact::new("shot", p)));
+            Outcome {
+                name: step,
+                pass,
+                metrics: doc.as_ref().map_or_else(Vec::new, |d| render_metrics(&d["preview"])),
+                evidence,
+                rerun: Some(drive_rerun(&args, &summary, o)),
+                inputs: drive_inputs(doc.as_ref(), json!({ "seconds": seconds.parse::<u32>().unwrap_or(0) })),
+                numbers,
+                line,
+                log: log.into(),
+                failure: (!pass).then(|| drive_failure(doc.as_ref(), log)),
+                ..Outcome::default()
+            }
         }
         "bench" => {
             let summary = format!("{OUT}/bench.json");
-            let (ok, doc) = run_drive(exe, &["bench", perf::BENCH_SECONDS, "--skies", "june"], &summary, log, o);
+            let args = ["bench", perf::BENCH_SECONDS, "--skies", "june"];
+            let (ok, doc) = run_drive(exe, &args, &summary, log, o);
             let presets: Vec<Value> = doc.as_ref().and_then(|d| d["runs"].as_array()).map_or_else(Vec::new, |r| r.iter().map(preview_numbers).collect());
             // The bench is here for the gate: a run that finished every
             // preset passes, its own GPU budget (triple screens, 24 cars,
@@ -482,7 +718,28 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             if over_budget {
                 line += "; the budget is reported, not gated";
             }
-            Outcome { name: step, pass, seconds: 0.0, numbers: json!({ "presets": presets }), line, log: log.into(), failure: (!pass).then(|| drive_failure(doc.as_ref(), log)) }
+            // The budget is reported here, not gated: no status on them.
+            let metrics = doc.as_ref().and_then(|d| d["runs"].as_array()).into_iter().flatten().flat_map(|r| {
+                let q = r["quality"].as_str().unwrap_or("?").to_string();
+                render_metrics(r).into_iter().map(move |mut m| {
+                    m.name = format!("{q}.{}", m.name);
+                    m.status = None;
+                    m
+                })
+            });
+            Outcome {
+                name: step,
+                pass,
+                numbers: json!({ "presets": presets }),
+                line,
+                log: log.into(),
+                failure: (!pass).then(|| drive_failure(doc.as_ref(), log)),
+                metrics: metrics.collect(),
+                evidence: drive_evidence(doc.as_ref(), &summary),
+                rerun: Some(drive_rerun(&args, &summary, o)),
+                inputs: drive_inputs(doc.as_ref(), json!({ "seconds": perf::BENCH_SECONDS.parse::<u32>().unwrap_or(0), "skies": "june" })),
+                ..Outcome::default()
+            }
         }
         "perf" => {
             let mut pass = true;
@@ -509,11 +766,89 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                 Some(l) => format!("{} runs, {} cars: {l}", numbers.len(), perf::PERF_FIELD),
                 None => "no run measured".into(),
             };
+            let evidence = (1..=o.repeats).flat_map(|k| [Artifact::new("summary", format!("{OUT}/perf-{k}.json")), Artifact::new("log", format!("{OUT}/perf-{k}.log"))]).collect();
+            let inputs = drive_inputs(each.first(), json!({ "seconds": perf::PERF_SECONDS.parse::<u32>().unwrap_or(0), "field": perf::PERF_FIELD.parse::<u32>().unwrap_or(0), "repeats": o.repeats }));
             runs.previews = each;
-            Outcome { name: step, pass: pass && !runs.previews.is_empty(), seconds: 0.0, numbers: json!({ "runs": numbers }), line, log: log.into(), failure }
+            Outcome {
+                name: step,
+                pass: pass && !runs.previews.is_empty(),
+                numbers: json!({ "runs": numbers }),
+                line,
+                log: log.into(),
+                failure,
+                evidence,
+                inputs,
+                rerun: Some(xtask_rerun(&["perf"], o)),
+                ..Outcome::default()
+            }
         }
         _ => Outcome::failed(step, log, "unknown step"),
     }
+}
+
+/// `cargo xtask verify --only STEPS` with this run's track and repeats.
+fn xtask_rerun(steps: &[&str], o: &Options) -> String {
+    let mut a: Vec<String> = ["cargo", "xtask", "verify", "--only"].iter().map(|s| s.to_string()).collect();
+    a.push(steps.join(","));
+    if let Some(t) = &o.track {
+        a.extend(["--track".into(), t.clone()]);
+    }
+    if o.repeats != 3 && steps.contains(&"perf") {
+        a.extend(["--repeats".into(), o.repeats.to_string()]);
+    }
+    shell_join(&a)
+}
+
+/// A drive summary's own checks (`lap`'s laps driven, valid, in window).
+fn drive_assertions(doc: Option<&Value>) -> Vec<Assertion> {
+    doc.and_then(|d| d["checks"].as_array())
+        .into_iter()
+        .flatten()
+        .map(|c| Assertion { name: c["name"].as_str().unwrap_or("?").into(), pass: c["pass"] == true, detail: c["detail"].as_str().unwrap_or("").into() })
+        .collect()
+}
+
+/// A lap run's numbers: each lap's time, and lap 2 against the track's
+/// robot lap window (a regression reference from the robot's own laps).
+fn lap_metrics(n: &Value) -> Vec<Metric> {
+    let mut m = Vec::new();
+    let laps = n["laps"].as_array().cloned().unwrap_or_default();
+    let window = n["robot_lap_window_s"].as_array().map(|w| w.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).filter(|w| w.len() == 2);
+    let track = n["track"].as_str().unwrap_or("?");
+    for l in &laps {
+        let k = l["lap"].as_u64().unwrap_or(0);
+        let t = l["time_s"].as_f64();
+        match &window {
+            Some(w) if k == 2 => m.push(Metric::judged("lap_2_time", t, "s", Threshold::between(w[0], w[1], Source::new(SourceKind::Baseline, format!("data/tracks/library.toml#{track}.robot_lap")).note("the robot's measured lap +- 0.5 s")))),
+            _ => m.push(Metric::info(format!("lap_{k}_time"), t, "s")),
+        }
+    }
+    m.push(Metric::judged("valid_laps", n["valid"].as_f64(), "count", Threshold::at_least(laps.len() as f64, Source::new(SourceKind::Policy, "every lap driven is valid"))));
+    m.push(Metric::info("real_time_factor", n["real_time_factor"].as_f64(), "x"));
+    m
+}
+
+/// A rendered run's numbers: the GPU against its budget (gated), the
+/// latency chains against their targets (reported: the preview drives no
+/// wheel), and the rest.
+fn render_metrics(r: &Value) -> Vec<Metric> {
+    let mut m = vec![Metric::info("fps", r["fps"].as_f64(), "fps")];
+    for b in r["budget_ms"].as_array().into_iter().flatten() {
+        let name = b["name"].as_str().unwrap_or("?");
+        let item = if name == "frame" { "GPU_SHARE" } else { "PASS_SHARES" };
+        let source = Source::new(SourceKind::Policy, format!("tools/drive/src/quality.rs#{item}")).note("share of a 240 Hz frame");
+        m.push(Metric::judged(format!("gpu_{name}_{}", b["statistic"].as_str().unwrap_or("?")), b["measured"].as_f64(), "ms", Threshold::at_most(b["budget"].as_f64().unwrap_or(f64::NAN), source)));
+    }
+    for (key, item) in [("set_torque_to_write", "SET_TO_FORCE"), ("input_to_force_write", "INPUT_TO_FORCE")] {
+        let c = &r["latency_ms"][key];
+        let threshold = c["target_p99"].as_f64().map(|t| Threshold::at_most(t, Source::new(SourceKind::Policy, format!("crates/core/src/latency.rs#{item}")).note("reported, not gated")));
+        m.push(Metric { name: format!("{key}_p99"), value: c["p99"].as_f64(), unit: "ms".into(), threshold, status: None });
+    }
+    m.push(Metric::info("physics_busy_p99", r["physics_busy_us"]["p99"].as_f64(), "us"));
+    m.push(Metric::info("cpu_render_p99", r["cpu_render_p99_ms"].as_f64(), "ms"));
+    m.push(Metric::info("ffb_late_ticks", r["ffb"]["late_ticks"].as_f64(), "count"));
+    m.push(Metric::info("audio_underruns", r["audio_underruns"].as_f64(), "count"));
+    m
 }
 
 /// A preview run's key numbers (the preview, a bench run, a field run).
@@ -625,6 +960,51 @@ mod tests {
         assert!(opts(&["--save-baseline"]).is_err());
         assert!(opts(&["--only", "perf", "--save-baseline"]).is_ok());
         assert!(opts(&["--track"]).is_err());
+    }
+
+    #[test]
+    fn a_failing_test_becomes_a_check_that_reruns_just_it() {
+        let log: Vec<String> = [
+            "     Running unittests src\\lib.rs (target\\debug\\deps\\apex_evidence-0123abcd.exe)",
+            "test sha256::tests::the_standard_test_vectors ... ok",
+            "test tests::the_worst_check_decides ... FAILED",
+            "",
+            "failures:",
+            "",
+            "---- tests::the_worst_check_decides stdout ----",
+            "thread 'tests::the_worst_check_decides' panicked at tools\\evidence\\src\\lib.rs:1:1:",
+            "assertion failed",
+            "",
+            "failures:",
+            "    tests::the_worst_check_decides",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let checks = failing_tests(&log, "out/verify/test.log");
+        assert_eq!(checks.len(), 1);
+        let c = &checks[0];
+        assert_eq!(c.id, "test.apex-evidence.tests::the_worst_check_decides");
+        assert_eq!(c.status, Status::Fail);
+        assert_eq!(c.rerun.as_deref(), Some("cargo test -p apex-evidence -- tests::the_worst_check_decides --exact"));
+        assert!(c.failure.as_deref().unwrap().contains("assertion failed"));
+    }
+
+    #[test]
+    fn a_step_becomes_a_check_in_the_schema() {
+        let numbers = json!({ "track": "zandvoort", "laps": [{ "lap": 1, "time_s": 125.0, "valid": true }, { "lap": 2, "time_s": 123.0, "valid": true }], "valid": 2, "robot_lap_window_s": [120.94, 121.94], "real_time_factor": 40.0 });
+        let out = Outcome { name: "lap", pass: false, metrics: lap_metrics(&numbers), log: "out/verify/lap.log".into(), ..Outcome::default() };
+        let c = &out.checks()[0];
+        assert_eq!((c.id.as_str(), c.status), ("verify.lap", Status::Fail));
+        let lap2 = c.metrics.iter().find(|m| m.name == "lap_2_time").unwrap();
+        assert_eq!(lap2.status, Some(Status::Fail));
+        let t = lap2.threshold.as_ref().unwrap();
+        assert_eq!((t.min, t.max, t.source.kind), (Some(120.94), Some(121.94), SourceKind::Baseline));
+        assert_eq!(t.source.reference, "data/tracks/library.toml#zandvoort.robot_lap");
+        assert_eq!(c.evidence[0].path, "out/verify/lap.log");
+        let o = opts(&["--only", "perf", "--track", "zandvoort"]).unwrap();
+        assert_eq!(xtask_rerun(&["bench", "perf"], &o), "cargo xtask verify --only bench,perf --track zandvoort");
+        assert_eq!(drive_rerun(&["lap", "3"], "out/verify/lap.json", &o), "cargo run --release -p apex-drive -- lap 3 --summary out/verify/lap.json --track zandvoort");
     }
 
     #[test]

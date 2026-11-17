@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 apex-audio = { path = "crates/audio" }
 apex-core = { path = "crates/core" }
+apex-evidence = { path = "tools/evidence" }
 apex-tire = { path = "crates/tire" }
 apex-vehicle = { path = "crates/vehicle" }
 serde = { version = "1", features = ["derive"] }

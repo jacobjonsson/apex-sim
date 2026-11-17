@@ -31,12 +31,14 @@
 //! +15 %, the bench's FFB p99 +25 %, render thread p50 +30 %), and the
 //! physics p99 only catches a doubling; its p50 (+15 %) catches the rest.
 
+use apex_evidence::provenance::cpu_name;
+use apex_evidence::{Metric, Source, SourceKind, Status, Threshold};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
-use super::{Outcome, round};
+use super::{Options, Outcome, round, xtask_rerun};
 
 /// `drive bench` for the gate: the three presets under one sky [s each].
 pub(crate) const BENCH_SECONDS: &str = "8";
@@ -95,17 +97,6 @@ impl Runs {
         }
         m
     }
-}
-
-/// The CPU's name (from the registry), else what Windows' environment
-/// says.
-fn cpu_name() -> String {
-    let reg = Command::new("reg").args(["query", r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "/v", "ProcessorNameString"]).output();
-    let from_reg = reg.ok().and_then(|o| {
-        let text = String::from_utf8_lossy(&o.stdout).to_string();
-        text.lines().find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim().to_string()))
-    });
-    from_reg.filter(|s| !s.is_empty()).or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok()).unwrap_or_else(|| "unknown CPU".into())
 }
 
 /// A run's gated numbers: a field preview's, or a bench run's. The bench
@@ -359,7 +350,28 @@ impl Gate {
         self.comparisons.iter().filter(|c| c.pass == Some(false)).collect()
     }
 
-    pub(crate) fn outcome(&self) -> Outcome {
+    /// Each comparison as a metric: its median, the limit the baseline and
+    /// tolerance give, and where they come from.
+    fn metrics(&self) -> Vec<Metric> {
+        let reference = format!("{BASELINE_PATH}#{} / {}", self.machine, self.track);
+        self.comparisons
+            .iter()
+            .map(|c| {
+                let base = c.baseline.map_or("-".into(), |b| b.to_string());
+                let tolerance = match c.spec.worse {
+                    Worse::Up => format!("baseline {base} +{:.0} % (at least +{}), tolerance tools/xtask/src/perf.rs#spec", c.spec.share * 100.0, c.spec.floor),
+                    Worse::Down => format!("baseline {base} -{:.0} %, tolerance tools/xtask/src/perf.rs#spec", c.spec.share * 100.0),
+                };
+                let source = Source::new(SourceKind::Baseline, reference.clone()).note(tolerance);
+                let threshold = c.limit.map(|l| if c.spec.worse == Worse::Up { Threshold::at_most(round(l, 4), source) } else { Threshold::at_least(round(l, 4), source) });
+                let status = c.pass.map(|p| if p { Status::Pass } else { Status::Fail });
+                let unit = if c.spec.unit.is_empty() { "count" } else { c.spec.unit };
+                Metric { name: c.name.clone(), value: c.now.map(|x| round(x, 4)), unit: unit.into(), threshold, status }
+            })
+            .collect()
+    }
+
+    pub(crate) fn outcome(&self, o: &Options) -> Outcome {
         let failing = self.failing();
         let judged = self.comparisons.iter().filter(|c| c.pass.is_some()).count();
         let saved_failed = matches!(&self.saved, Some(Err(_)));
@@ -382,7 +394,18 @@ impl Gate {
             }
             text
         });
-        Outcome { name: "perf-gate", pass, seconds: 0.0, numbers: json!({ "judged": judged, "failing": failing.len() }), line, log: BASELINE_PATH.into(), failure }
+        Outcome {
+            name: "perf-gate",
+            pass,
+            numbers: json!({ "judged": judged, "failing": failing.len(), "machine": self.machine, "track": self.track }),
+            line,
+            log: BASELINE_PATH.into(),
+            failure,
+            metrics: self.metrics(),
+            rerun: Some(xtask_rerun(&["bench", "perf"], o)),
+            inputs: json!({ "machine": self.machine, "track": self.track }),
+            ..Outcome::default()
+        }
     }
 
     pub(crate) fn json(&self) -> Value {

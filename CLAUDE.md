@@ -174,13 +174,17 @@ cargo xtask verify
 ```
 
 Runs clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
-10 --shots out/verify/shots` in order, then prints a table and exits
-non-zero if any step failed. Use it (in the foreground, it returns when
+10 --shots out/verify/shots` in order, then prints a table. It exits 0
+on pass, 1 on a failure and 3 on needs review (a reference missing or
+changed: not a pass, say so). Use it (in the foreground, it returns when
 done) instead of starting `preview`, `bench` or `lap` in the background
-and polling their output. Read `out/verify/summary.json` for the results
-(each step's pass, time, key numbers, log under `out/verify/` and failure
-excerpt); `drive preview|bench|lap --summary FILE` writes the same JSON
-for a single run.
+and polling their output. Results are in `out/verify/summary.json`, in
+the shared result schema (docs/VERIFICATION.md): a check per step and
+per failing test, with status, metrics (unit, threshold, the threshold's
+source), evidence, failure excerpt and the command that reruns just that
+check. `cargo xtask report [PATH]` prints any result (also
+`out/scenario/result.json` from `drive scenario`); `drive
+preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
   a short `drive bench` and three `preview --field 12` runs, their

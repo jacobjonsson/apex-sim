@@ -1,7 +1,12 @@
 //! Scenarios x seeds on worker threads, one run per thread at a time
 //! (each traces on its own thread), then one table, a trace per run and a
-//! summary.
+//! summary: `summary.txt`, `summary.jsonl` (a line per run, what `cargo
+//! xtask ab` compares) and `result.json`, the same runs in the shared
+//! verification schema (apex-evidence: a check per run with its seed,
+//! inputs, assertions, the trace's SHA-256 and the command that reruns
+//! it; `cargo xtask report out/scenario` reads it).
 
+use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Status, shell_join};
 use super::{COMMON, Params, Run, Scenario, run};
 use std::fmt::Write as _;
 use std::fs;
@@ -98,7 +103,8 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
     let cpu: f64 = runs.iter().map(|r| r.wall).sum();
     let line = format!("{} runs, {} passed; {simulated:.0} s simulated, {cpu:.1} s of runs in {wall:.1} s on {workers} threads", runs.len(), runs.iter().filter(|r| r.passed()).count());
     println!("{line}");
-    let out = write_files(batch, &runs, &format!("{table}\n{failures}\n{line}\n"))?;
+    let started_utc = apex_evidence::utc(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs().saturating_sub(wall as u64)));
+    let out = write_files(batch, &runs, &format!("{table}\n{failures}\n{line}\n"), &started_utc, wall)?;
     println!("traces: {}", out.display());
     Ok(runs.iter().all(Run::passed))
 }
@@ -224,7 +230,7 @@ fn json_line(r: &Run, trace: &Path) -> String {
 
 /// Each run's trace and the summary (table, and a JSON line a run);
 /// where they went.
-fn write_files(batch: &Batch, runs: &[Run], table: &str) -> Result<PathBuf, String> {
+fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall: f64) -> Result<PathBuf, String> {
     let single = runs.len() == 1;
     let root = match &batch.trace {
         // One run and a file name: the trace there, the summary beside it.
@@ -233,6 +239,7 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str) -> Result<PathBuf, Stri
         None => super::default_out(),
     };
     let mut lines = Vec::new();
+    let mut checks = Vec::new();
     for r in runs {
         let path = match &batch.trace {
             Some(p) if single && p.extension().is_some() => p.clone(),
@@ -243,11 +250,68 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str) -> Result<PathBuf, Stri
         }
         fs::write(&path, trace_text(r)).map_err(|e| format!("{}: {e}", path.display()))?;
         lines.push(json_line(r, &path));
+        checks.push(check(r, &path));
     }
     fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     fs::write(root.join("summary.txt"), table).map_err(|e| e.to_string())?;
     fs::write(root.join("summary.jsonl"), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    let config = serde_json::json!({ "scenarios": batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>(), "seeds": batch.seeds, "jobs": batch.jobs, "set": batch.set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
+    let report = Report::new("drive scenario", batch_command(batch), started_utc.to_string(), (wall * 10.0).round() / 10.0, config, Provenance::collect("main"), checks);
+    fs::write(root.join("result.json"), report.to_json()).map_err(|e| e.to_string())?;
     Ok(root)
+}
+
+/// `cargo run` of `drive scenario NAMES ARGS` from the workspace root.
+fn command<S: AsRef<str>>(args: &[S]) -> String {
+    let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario"].iter().map(|s| s.to_string()).collect();
+    all.extend(args.iter().map(|a| a.as_ref().to_string()));
+    shell_join(&all)
+}
+
+/// `--set K=V` for each of `set`.
+fn set_args(set: &[(String, f64)]) -> Vec<String> {
+    set.iter().flat_map(|(k, v)| ["--set".to_string(), format!("{k}={v}")]).collect()
+}
+
+/// The command that runs `batch` again.
+fn batch_command(batch: &Batch) -> String {
+    let mut a = vec![batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>().join(",")];
+    match batch.seeds.as_slice() {
+        [1] => {}
+        [k] => a.extend(["--seed".into(), k.to_string()]),
+        s if s.iter().copied().eq(1..=s.len() as u64) => a.extend(["--seeds".into(), s.len().to_string()]),
+        s => a.extend(["--seed".into(), s.iter().map(u64::to_string).collect::<Vec<_>>().join(",")]),
+    }
+    a.extend(set_args(&batch.set));
+    if let Some(t) = &batch.trace {
+        a.extend(["--trace".into(), apex_evidence::slash(t)]);
+    }
+    command(&a)
+}
+
+/// A run as a check in the shared schema: its seed, parameters, checks as
+/// assertions, the trace (hashed) and the command that reruns just it.
+fn check(r: &Run, trace: &Path) -> Check {
+    let mut c = Check::new(format!("scenario.{}.seed-{}", r.scenario.name, r.seed));
+    c.seed = Some(r.seed);
+    c.seconds = Some((r.wall * 100.0).round() / 100.0);
+    let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
+    c.inputs = serde_json::json!({ "track": r.scenario.track, "car": super::CAR, "set": set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
+    c.assertions = r.verdicts.iter().map(|(n, ok, what)| Assertion { name: n.to_string(), pass: *ok, detail: what.clone() }).collect();
+    c.metrics = vec![Metric::info("simulated", Some(r.t), "s"), Metric::info("contacts", Some(r.contacts().len() as f64), "count"), Metric::info("max_impulse", Some(r.max_impulse()), "N s")];
+    let mut t = Artifact::new("trace", trace);
+    t.hash_in_place(Path::new("."));
+    c.evidence = vec![t];
+    c.summary = r.error.clone().unwrap_or_else(|| (r.scenario.numbers)(r));
+    let failed: Vec<String> = r.verdicts.iter().filter(|v| !v.1).map(|(n, _, w)| format!("{n}: {w}")).collect();
+    c.failure = r.error.clone().or_else(|| (!failed.is_empty()).then(|| failed.join("\n")));
+    let mut args = vec![r.scenario.name.to_string(), "--seed".into(), r.seed.to_string()];
+    args.extend(set_args(&set));
+    c.rerun = Some(command(&args));
+    c.details = serde_json::json!({ "marks": r.marks.iter().map(|(t, m)| serde_json::json!({ "mark": m, "t": t })).collect::<Vec<_>>() });
+    c.settle(r.error.is_some() || !r.passed());
+    debug_assert!(c.status != Status::NeedsReview);
+    c
 }
 
 /// `drive scenario list`: every scenario, its checks, parameters and
