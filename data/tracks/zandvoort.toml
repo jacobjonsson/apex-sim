@@ -8,8 +8,9 @@
 #   This file and its .height file are derived from OpenStreetMap data and are
 #   available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/
 # 
-# Approximate: the width (photo and mapped grass edges), the kerbs (placed by curvature, not
-# surveyed), and the ground as flown for AHN4 (2020-2022). The banking is a plane fitted
+# Approximate: the width (photo and mapped grass edges), the kerbs (where and how wide from the
+# photo; their heights and shapes estimated), and the ground as flown for AHN4 (2020-2022).
+# The banking is a plane fitted
 # across the asphalt: Hugenholtzbocht's rises from about 5 deg on the inside to 17-19 deg
 # on the outside, which the flat cross-section averages to 10 deg; Arie Luyendykbocht's is
 # even, 17 deg. The start line is placed by hand from the aerial photo (the chequered
@@ -1299,3 +1300,187 @@ points = [
     [135.60, 111.57, 5.379, 11.50],
     [134.82, 108.70, 5.383, 11.50],
 ]
+
+# Kerbs (APE-354): measured in the aerial photo (side, start and end, width from the
+# asphalt edge, the paint's mean colour); flat if wider than 1.5 m, else raised. Heights and
+# shapes are estimates (the photo shows none). "by curvature": the generic rule's, where
+# the photo cannot be read (shade).
+[[kerb]] # before Tarzanbocht, 39 m, by curvature
+side = "right"
+from = 240.0
+to = 278.0
+kind = "raised"
+[[kerb]] # Tarzanbocht, 55 m, photo, rgb [246, 224, 204]
+side = "right"
+from = 297.0
+to = 351.0
+width = 1.4
+kind = "raised"
+[[kerb]] # after Tarzanbocht, 75 m, photo, rgb [250, 211, 173]
+side = "left"
+from = 384.0
+to = 458.0
+width = 2.4
+kind = "flat"
+[[kerb]] # before CM.com Circuit Zandvoort, 57 m, photo, rgb [245, 225, 206]
+side = "left"
+from = 542.0
+to = 598.0
+width = 1.4
+kind = "raised"
+[[kerb]] # Gerlachbocht, 25 m, photo, rgb [235, 211, 192]
+side = "right"
+from = 634.0
+to = 658.0
+width = 1.2
+kind = "raised"
+[[kerb]] # after Gerlachbocht, 40 m, photo, rgb [252, 215, 178]
+side = "left"
+from = 672.0
+to = 711.0
+width = 3.1
+kind = "flat"
+[[kerb]] # Hugenholtzbocht, 109 m, photo, rgb [250, 231, 208]
+side = "left"
+from = 750.0
+to = 858.0
+width = 0.7
+kind = "raised"
+[[kerb]] # Hunserug, 79 m, photo, rgb [239, 202, 166]
+side = "right"
+from = 845.0
+to = 923.0
+width = 1.7
+kind = "flat"
+[[kerb]] # Slotemakerbocht, 41 m, photo, rgb [248, 227, 208]
+side = "left"
+from = 1198.0
+to = 1238.0
+width = 0.9
+kind = "raised"
+[[kerb]] # Slotemakerbocht, 24 m, photo, rgb [251, 234, 214]
+side = "right"
+from = 1326.0
+to = 1349.0
+width = 0.7
+kind = "raised"
+[[kerb]] # after Slotemakerbocht, 18 m, photo, rgb [249, 239, 214]
+side = "left"
+from = 1452.0
+to = 1469.0
+width = 0.7
+kind = "raised"
+[[kerb]] # Scheivlak, 45 m, photo, rgb [245, 225, 203]
+side = "right"
+from = 1653.0
+to = 1697.0
+width = 0.8
+kind = "raised"
+[[kerb]] # after Scheivlak, 47 m, photo, rgb [252, 220, 176]
+side = "left"
+from = 1752.0
+to = 1798.0
+width = 1.9
+kind = "flat"
+[[kerb]] # -, 38 m, photo, rgb [238, 219, 197]
+side = "left"
+from = 1842.0
+to = 1879.0
+width = 0.8
+kind = "raised"
+[[kerb]] # Mastersbocht, 18 m, photo, rgb [241, 217, 184]
+side = "right"
+from = 1968.0
+to = 1985.0
+width = 1.7
+kind = "raised"
+[[kerb]] # after Mastersbocht, 163 m, photo, rgb [252, 224, 179]
+side = "left"
+from = 2032.0
+to = 2194.0
+width = 2.4
+kind = "flat"
+[[kerb]] # -, 19 m, photo, rgb [245, 227, 210]
+side = "right"
+from = 2197.0
+to = 2215.0
+width = 0.8
+kind = "raised"
+[[kerb]] # -, 29 m, photo, rgb [248, 231, 208]
+side = "left"
+from = 2284.0
+to = 2312.0
+width = 1.4
+kind = "raised"
+[[kerb]] # -, 62 m, photo, rgb [235, 214, 184]
+side = "left"
+from = 2434.0
+to = 2495.0
+width = 3.2
+kind = "raised"
+[[kerb]] # -, 54 m, photo, rgb [245, 212, 173]
+side = "right"
+from = 2535.0
+to = 2588.0
+width = 2.7
+kind = "flat"
+[[kerb]] # -, 18 m, photo, rgb [249, 234, 208]
+side = "left"
+from = 2733.9
+to = 2750.9
+width = 1.4
+kind = "raised"
+[[kerb]] # before Hans Ernst chicane, 40 m, photo, rgb [247, 228, 206]
+side = "left"
+from = 2953.9
+to = 2992.9
+width = 1.3
+kind = "raised"
+[[kerb]] # Hans Ernst chicane, 19 m, photo, rgb [242, 221, 200]
+side = "right"
+from = 3034.9
+to = 3052.9
+width = 0.6
+kind = "raised"
+[[kerb]] # Hans Ernst chicane, 77 m, photo, rgb [237, 220, 202]
+side = "left"
+from = 3072.9
+to = 3148.9
+width = 1.3
+kind = "raised"
+[[kerb]] # after Hans Ernst chicane, 78 m, photo, rgb [249, 214, 172]
+side = "right"
+from = 3158.9
+to = 3235.9
+width = 2.3
+kind = "flat"
+[[kerb]] # -, 7 m, photo, rgb [242, 209, 183]
+side = "left"
+from = 3402.9
+to = 3408.9
+width = 2.0
+kind = "raised"
+[[kerb]] # -, 23 m, photo, rgb [223, 206, 185]
+side = "right"
+from = 3432.9
+to = 3454.9
+width = 1.3
+kind = "raised"
+[[kerb]] # -, 26 m, photo, rgb [235, 218, 195]
+side = "right"
+from = 3470.9
+to = 3495.9
+width = 1.4
+kind = "raised"
+[[kerb]] # before Arie Luyendykbocht, 76 m, photo, rgb [250, 226, 191]
+side = "left"
+from = 3502.9
+to = 3577.9
+width = 2.7
+kind = "flat"
+[[kerb]] # Arie Luyendykbocht, 50 m, photo, rgb [250, 232, 211]
+side = "right"
+from = 3732.9
+to = 3781.9
+width = 1.9
+kind = "raised"

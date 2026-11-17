@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  {name:<5}: {}", if runs.is_empty() { "none".to_string() } else { runs.join(", ") });
     }
 
-    let reach = wide + def.kerb_width;
+    let reach = wide + track.widest_kerb_strip();
     let close = track.close_approaches(2.0 * (reach + def.verge_width));
     if !close.is_empty() {
         println!("\nverges overlap at (s1, s2, distance): {close:.0?}");

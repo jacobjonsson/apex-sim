@@ -41,6 +41,7 @@ mod grid;
 mod inflate;
 mod jpeg;
 mod json;
+mod kerbs;
 mod lap;
 mod library;
 mod osm;
@@ -116,6 +117,11 @@ struct Recipe {
     /// `build::Settings::despike`). Off by default.
     #[serde(default)]
     despike: bool,
+    /// Where the kerbs come from (APE-354): `apex_track`'s rule by
+    /// curvature (the default), or measured in the aerial photo
+    /// (`"photo"`, needs `photo`; see `kerbs`).
+    #[serde(default)]
+    kerbs: KerbSource,
     /// Passed through to the track file.
     kerb_width: f64,
     verge_width: f64,
@@ -136,6 +142,17 @@ struct Recipe {
     /// The far land kilometres round the circuit (APE-130), from coarse
     /// LiDAR and OpenStreetMap land use; layouts of one venue share it.
     far: Option<far::Recipe>,
+}
+
+/// Where a recipe's kerbs come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KerbSource {
+    /// None in the track file: `apex_track` puts them on the bends.
+    #[default]
+    Curvature,
+    /// Measured in the aerial photo (`kerbs`), listed in the track file.
+    Photo,
 }
 
 fn default_dtm() -> String {
@@ -197,6 +214,9 @@ fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     }
     if recipe.photo && !recipe.terrain.has_photo() {
         return Err(format!("{path}: no aerial photo is served for the terrain source {:?}'s region; drop `photo`", recipe.terrain).into());
+    }
+    if recipe.kerbs == KerbSource::Photo && !recipe.photo {
+        return Err(format!("{path}: kerbs = \"photo\" needs the aerial photo (`photo = true`)").into());
     }
     if recipe.photo && recipe.intensity {
         return Err(format!("{path}: measure the edges in `intensity` or `photo`, not both").into());
@@ -337,15 +357,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(out.with_extension("height"), built.heightmap.bytes())?;
-    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, found_pit.as_ref().zip(pit_lane.as_ref())))?;
+    let pit_pair = found_pit.as_ref().zip(pit_lane.as_ref());
+    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &[]))?;
     println!("wrote {} ({} points) and {height_name}", toml_path.display(), built.knots.len());
 
     // Check: load it as the sim will.
     let rel = toml_path.strip_prefix(data)?.to_string_lossy().replace('\\', "/");
-    let loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+    let mut loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+
+    // Kerbs measured in the photo (APE-354): the track file again with
+    // them, loaded again.
+    if recipe.kerbs == KerbSource::Photo {
+        let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("kerbs = \"photo\": the track did not load, or there is no photo".into()) };
+        let names: Vec<(String, Vec<(f64, f64)>)> = lap_ways
+            .iter()
+            .filter_map(|id| ways.iter().find(|w| w.id == *id))
+            .filter_map(|w| w.tag("name").map(|n| (n.to_string(), w.points.iter().map(to_grid).collect())))
+            .collect();
+        let origin = (built.origin.0, built.origin.1);
+        let measured = kerbs::measure(track, p, origin, &names);
+        let rule = track.kerbs().to_vec();
+        for line in &measured.report {
+            println!("  {line}");
+        }
+        built.report.extend(measured.report.iter().cloned());
+        let diag_dir = Path::new("out").join("track-import").join(&stem);
+        std::fs::create_dir_all(&diag_dir)?;
+        let (w, h, rgb) = kerbs::straightened(track, p, origin, &rule, &measured);
+        std::fs::write(diag_dir.join("kerbs.png"), diagnostics::png(w, h, &rgb))?;
+        std::fs::write(diag_dir.join("kerbs.txt"), kerbs::text(&measured, &rule, track.length() / rule.len() as f64))?;
+        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &measured.kerbs))?;
+        println!("wrote {} again with {} kerbs (kerbs.png and kerbs.txt in {})", toml_path.display(), measured.kerbs.len(), diag_dir.display());
+        loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+    }
+    let kerb_lines = loaded.as_ref().map_or_else(|_| Vec::new(), |track| kerb_outlines(track, (built.origin.0, built.origin.1)));
     let facts = loaded.as_ref().map_err(Clone::clone).map(|track| {
         let (lo, hi) = track.edge_offset_range();
-        let reach = hi + recipe.kerb_width;
+        let reach = hi + track.widest_kerb_strip();
         let asphalt_overlaps = track.close_approaches(2.0 * hi);
         let kerb_overlaps = if asphalt_overlaps.is_empty() { track.close_approaches(2.0 * reach) } else { Vec::new() };
         let centre_off_mesh = track
@@ -517,6 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         track: &facts,
         pit: pit_lane.as_ref(),
         pit_wanted: !recipe.pit_lane.none,
+        kerbs: &kerb_lines,
     };
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
     println!("checks (diagnostics in {}):", dir.display());
@@ -591,7 +640,36 @@ fn find_lap(recipe: &Recipe, ways: &[osm::Way]) -> Result<FoundLap, String> {
     Ok(FoundLap { points: lap.points, lines, start, ways: lap.legs.iter().map(|l| l.id).collect() })
 }
 
-fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>) -> String {
+/// The kerbs' outer edges on the grid (for the overlays), each with its
+/// colour: yellow raised, orange flat.
+fn kerb_outlines(track: &Track, origin: (f64, f64)) -> Vec<diagnostics::Outline> {
+    let st = track.stations();
+    let kinds = track.kerb_kinds();
+    let n = st.len();
+    let mut out = Vec::new();
+    for side in 0..2 {
+        let sign = if side == 1 { 1.0 } else { -1.0 };
+        let Some(start) = (0..n).find(|&i| kinds[i][side].is_none()) else { continue };
+        let mut line: Vec<(f64, f64)> = Vec::new();
+        let mut kind = None;
+        for k in 1..=n {
+            let i = (start + k) % n;
+            if kinds[i][side] != kind && !line.is_empty() {
+                let color = if kind == Some(apex_track::KerbKind::Flat) { [255, 120, 0] } else { [255, 240, 0] };
+                out.push((std::mem::take(&mut line), color));
+            }
+            kind = kinds[i][side];
+            if kind.is_some() {
+                let s = &st[i];
+                let d = sign * (s.half_width + track.kerb_strip(i)[side]) * s.bank.cos();
+                line.push((origin.0 + s.centre.x + s.left.x * d, origin.1 + s.centre.y + s.left.y * d));
+            }
+        }
+    }
+    out
+}
+
+fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb]) -> String {
     let mut t = String::new();
     for line in &recipe.notes {
         let _ = writeln!(t, "# {line}");
@@ -644,6 +722,7 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
         }
         let _ = writeln!(t, "]");
     }
+    t.push_str(&kerbs::toml(kerbs));
     t.push_str(&runoff_toml(&recipe.runoff));
     t
 }

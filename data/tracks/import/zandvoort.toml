@@ -60,6 +60,13 @@ photo = true
 # bridges such dips in the lap's heights and bank (build::Settings::despike).
 despike = true
 
+# Kerbs measured in the same photo (APE-354): red, orange and white paint
+# along the edges, their side, start, end and width
+# (tools/track-import/src/kerbs.rs). The narrow serrated kerbs come out
+# raised, the wide painted blocks flat; heights are estimates. Where the
+# photo is in shade the kerbs placed by curvature stand. kerb_width is the
+# strip beside the asphalt where there is no kerb.
+kerbs = "photo"
 kerb_width = 1.0
 verge_width = 8.0
 # The pole box's front line is about 2 m behind the start line on the
@@ -80,8 +87,9 @@ notes = [
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
     "",
-    "Approximate: the width (photo and mapped grass edges), the kerbs (placed by curvature, not",
-    "surveyed), and the ground as flown for AHN4 (2020-2022). The banking is a plane fitted",
+    "Approximate: the width (photo and mapped grass edges), the kerbs (where and how wide from the",
+    "photo; their heights and shapes estimated), and the ground as flown for AHN4 (2020-2022).",
+    "The banking is a plane fitted",
     "across the asphalt: Hugenholtzbocht's rises from about 5 deg on the inside to 17-19 deg",
     "on the outside, which the flat cross-section averages to 10 deg; Arie Luyendykbocht's is",
     "even, 17 deg. The start line is placed by hand from the aerial photo (the chequered",
