@@ -171,6 +171,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     // When the engine first ran, and its oil reached the thermostat [s].
     let (mut engine_ran, mut engine_warm) = (None, None);
     println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
+    println!("           mean heat a tire takes (slip into the surface + into the carcass + rolling) and loses (air from the surface + from the carcass + road + rim)");
     if car.brake_temperatures().is_some() {
         println!(
             "           mean brake disc temperature (coolest..hottest) [degC], lowest pad friction on the brakes against the window's; front | rear; brakes {}",
@@ -328,6 +329,11 @@ struct TireLapStats {
     steps: f64,
     /// Per axle: surface, carcass, gas pressure, grip sums; lowest grip.
     sums: [[f64; 4]; 2],
+    /// Per axle, a tire's mean heat flows summed over the steps [W]
+    /// (APE-383): slip into the surface, slip into the carcass, rolling;
+    /// to the air from the surface, from the carcass, to the road, to the
+    /// rim.
+    heat: [[f64; 7]; 2],
     lowest: [f64; 2],
     /// Per axle (APE-188): disc temperature sum, hottest and coolest
     /// disc [K], lowest pad friction relative to the window's; None for
@@ -371,6 +377,11 @@ impl TireLapStats {
             s[1] += 0.5 * w.thermal().carcass;
             s[2] += 0.5 * w.pressure();
             s[3] += 0.5 * out.corners[i].wheel.thermal_grip;
+            let h = &out.corners[i].wheel.heat;
+            let flows = [h.slip_to_surface, h.slip_to_carcass, h.rolling, h.surface_to_air, h.carcass_to_air, h.to_road, h.to_rim];
+            for (sum, f) in self.heat[axle].iter_mut().zip(flows) {
+                *sum += 0.5 * f;
+            }
             self.lowest[axle] = self.lowest[axle].min(out.corners[i].wheel.thermal_grip);
         }
         if let Some(temps) = car.brake_temperatures() {
@@ -430,6 +441,12 @@ impl TireLapStats {
             )
         };
         let mut line = format!("{} | {}", axle(0), axle(1));
+        let heat = |a: usize| {
+            let h = self.heat[a].map(|x| x / n);
+            format!("in {:.0} + {:.0} + {:.0} W, out {:.0} + {:.0} + {:.0} + {:.0} W", h[0], h[1], h[2], h[3], h[4], h[5], h[6])
+        };
+        line += &format!("
+         tire heat {} | {}", heat(0), heat(1));
         if let Some(b) = &self.brakes {
             let axle = |a: usize| {
                 let friction = if b.friction[a].is_finite() { format!("{:.3}", b.friction[a]) } else { "-".into() };

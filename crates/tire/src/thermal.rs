@@ -15,8 +15,9 @@
 //!   it; the rest heats the road), cooled by the air (more with speed), by
 //!   the road it touches and into the carcass. It sets the grip.
 //! - **carcass**: the rest of the tread and the plies, heated by rolling
-//!   hysteresis (the tire's rolling resistance power) and from the surface;
-//!   slow (minutes).
+//!   hysteresis (the tire's rolling resistance power, growing with speed
+//!   and with the horizontal forces: `Structure::hysteresis_load`,
+//!   APE-383) and from the surface; slow (minutes).
 //! - **gas**: the inflation air at constant volume, so its absolute pressure
 //!   follows its temperature (ideal gas): `p = p_set (T_gas / T_set)`.
 //!
@@ -184,7 +185,8 @@ pub struct HeatInput {
     /// Contact-patch friction power [W] (all of it; `slip_heat_share`
     /// goes into the tire).
     pub slip_power: f64,
-    /// Rolling-hysteresis power [W]: rolling resistance x speed.
+    /// Rolling-hysteresis power [W]: rolling resistance x speed, on the
+    /// load the hysteresis works on (`Structure::hysteresis_load`).
     pub rolling_power: f64,
     /// Wheel speed over the ground [m/s], for convection.
     pub speed: f64,
@@ -197,6 +199,23 @@ pub struct HeatInput {
     /// over the nominal length). `None`: sqrt(fz / nominal_load), the patch
     /// length of a fully adhering patch.
     pub road_contact: Option<f64>,
+}
+
+/// Where a step's heat went [W]: what came in (slip heat into the surface
+/// and the carcass, rolling hysteresis into the carcass) and what left
+/// (to the air from the surface and the carcass, to the road, through the
+/// gas to the rim, as smoke). At the step's end temperatures; for logs and
+/// heat budgets, not used by the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeatFlows {
+    pub slip_to_surface: f64,
+    pub slip_to_carcass: f64,
+    pub rolling: f64,
+    pub surface_to_air: f64,
+    pub to_road: f64,
+    pub carcass_to_air: f64,
+    pub to_rim: f64,
+    pub smoke: f64,
 }
 
 /// Node temperatures [K].
@@ -335,8 +354,8 @@ impl Thermal {
         (tire * (1.0 - self.slip_heat_to_carcass), tire * self.slip_heat_to_carcass)
     }
 
-    /// Advance `state` by `dt`.
-    pub fn step(&self, state: &mut ThermalState, heat: &HeatInput, ambient: &Ambient, dt: f64) {
+    /// Advance `state` by `dt`; returns where the heat went.
+    pub fn step(&self, state: &mut ThermalState, heat: &HeatInput, ambient: &Ambient, dt: f64) -> HeatFlows {
         apex_core::profile_scope!("tire thermal");
         let (h_surface, h_carcass) = self.convection(heat.speed);
         let road = self.road(heat);
@@ -360,6 +379,16 @@ impl Thermal {
             dt,
         );
         s.gas = relax(s.gas, self.gas_heat_capacity, 0.0, &[(self.carcass_to_gas, s.carcass), (self.gas_to_rim, ambient.air)], dt);
+        HeatFlows {
+            slip_to_surface: to_surface,
+            slip_to_carcass: to_carcass,
+            rolling: heat.rolling_power.max(0.0),
+            surface_to_air: h_surface * (s.surface - ambient.air),
+            to_road: road * (s.surface - ambient.road),
+            carcass_to_air: h_carcass * (s.carcass - ambient.air),
+            to_rim: self.gas_to_rim * (s.gas - ambient.air),
+            smoke: self.decomposition_conductance * (s.surface - onset).max(0.0),
+        }
     }
 
     /// Steady state under constant `heat` (solves the three node balances
@@ -443,6 +472,22 @@ mod tests {
         assert!((out - inp).abs() < 1e-6 * inp, "{out} vs {inp}");
         // Less road contact: a hotter surface.
         assert!(s.surface > t.steady_state(&HeatInput { road_contact: Some(1.0), ..brush }, &amb).surface);
+    }
+
+    /// The flows a step reports balance at steady state: what came in
+    /// left through the air, the road and the rim (APE-383's heat budget).
+    #[test]
+    fn heat_flows_balance_at_steady_state() {
+        let t = Thermal::default();
+        let amb = Ambient::default();
+        let heat = cornering();
+        let mut s = t.steady_state(&heat, &amb);
+        let f = t.step(&mut s, &heat, &amb, 1e-3);
+        let inp = f.slip_to_surface + f.slip_to_carcass + f.rolling;
+        let out = f.surface_to_air + f.to_road + f.carcass_to_air + f.to_rim + f.smoke;
+        assert!((inp - (t.slip_heat_share * heat.slip_power + heat.rolling_power)).abs() < 1e-9, "{f:?}");
+        assert!((out - inp).abs() < 1e-3 * inp, "{out} vs {inp}: {f:?}");
+        assert_eq!(f.smoke, 0.0);
     }
 
     #[test]

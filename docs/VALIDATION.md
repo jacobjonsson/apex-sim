@@ -468,6 +468,68 @@ at the 8 % grip floor all session (robot lap 3 +0.09 s). Jacob chose to
 keep the 65 degC window until APE-383 finds the heat; nothing changed in
 the car. Sources S22-S24 are in the provenance file.
 
+### Heat input against the literature (APE-383)
+
+`drive lap` now prints each lap's heat budget per tire, front | rear:
+what comes in (slip heat into the surface + into the carcass + rolling
+hysteresis) and what leaves (air from the surface + from the carcass +
+road + rim), from `Thermal::step`'s `HeatFlows`. On robot lap 8 before
+APE-383: in 461 + 198 + 416 W, out 378 + 436 + 165 + 63 W at the front;
+727 + 312 + 659 W in, 590 + 688 + 282 + 95 W out at the rear (about 1.1 and
+1.7 kW, lost at ~39 W/K: a passenger tire on a motorway, ~1.4 kW of
+rolling loss at ~25 K over the air, is about the same).
+
+What the literature gives, and what it does here (lap 8, surface /
+carcass, front | rear):
+
+| change, each on top of the one above | lap 8, front \| rear | |
+|-|-|-|
+| before | 45/49 \| 52/56 degC | |
+| Wong's bias-ply rolling resistance, as a constant 0.020 (S28) | 50/58 \| 57/68 | heat in |
+| and TRT's tread convection, 2.2 x ours (S27) | 40/52 \| 46/62 | cooling |
+| and the published road contact, ~110 / 140 W/K (ours 10 / 12) | 31/47 \| 33/54 | cooling |
+| all of it at the grip limit (`--pace 1.35`) | 35/53 \| 38/62 | |
+
+The published cooling is stronger than ours: TRT's forced convection on
+the tread, h = (k/L) 0.0239 Re^0.805 with L = 1/(1/D + 1/W), is 7.0
+v^0.805 W/(m^2 K) on the front (b = 1.79 W/K over its 0.25 m^2 against
+our 0.8), and the tire-road contact of 12,000 W/(m^2 K) (Tremlett &
+Limebeer; Cattani et al., Appl. Sci. 13(21) 11996, 2023: sqrt(lambda C v / FL) gives 13,900 at 35 m/s
+over a 94 mm patch) in series with the 0.5 mm skin's own conduction is
+~110 W/K at the front. With them the tires would run colder than they do.
+No published heat term makes up the difference: the only fit with enough
+carcass heat is West's to F1 telemetry (S27, Q2 = p2 u mc / D (...),
+p2 from 0 to 0.0125 over the four tires), too loose to carry over. Jacob
+chose to implement the heat terms the literature supports and keep the
+cooling and the 65 degC window as they were:
+
+- **Rolling resistance grows with speed** (`structure.rolling_resistance_speed`):
+  Wong's fit to bias-ply car tires, fr = 0.0169 + 0.19e-6 V^2 (V in
+  km/h, measured to 150; S28), 0.0169 + 2.46e-6 v^2 in m/s (0.012 at any
+  speed before). It is drag too: the car loses the heat it makes.
+- **The carcass loss works on the horizontal forces too**
+  (`structure.hysteresis_force_share`): on Fz + 0.1 (|Fx| + |Fy|), Kelly &
+  Sharp's carcass damping heat with Tremlett & Limebeer's anisotropy
+  (k1 = k2 = 0.1, k3 = 1; S27), faded in over the first 1 m/s of rolling.
+  Its scale is the rolling resistance.
+
+Before -> after (robot, Zandvoort, air 20 degC, road 25 degC):
+
+| | before | after |
+|-|-|-|
+| lap 3 tire surface / carcass, front \| rear | 40/40 \| 45/46 degC | 44/48 \| 51/57 degC |
+| lap 8 | 45/49 \| 52/56 degC | 51/60 \| 59/72 degC |
+| lap 8 rolling heat a tire, front \| rear | 416 \| 659 W | 765 \| 1243 W |
+| lap 8 lowest thermal grip, front \| rear | 0.980 \| 0.988 | 0.987 \| 0.993 |
+| lap 3 / lap 8 time | 2:00.476 / 1:59.295 | 2:00.959 / 1:59.499 |
+| tire-rig warm-up, 2 deg at 25 m/s, 240 s (surface / carcass) | 47.3/44.3 degC | 50.9/51.2 degC |
+
+The bulk is 11-16 K warmer by lap 8 but still under the ACB10's 70-110
+degC (best 85-105): the window stays at 65 degC. At the grip limit
+(`--pace 1.35`, where the robot leaves the track on most laps) its clean
+laps 4-6 reach 62-69 / 75-83 degC in the bulk. The rest of the heat is
+open (APE-385).
+
 ## Tire surface in a burnout (APE-369)
 
 Held at full throttle against a fence, the FF1600's inside rear spins at
