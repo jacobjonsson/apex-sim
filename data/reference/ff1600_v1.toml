@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-17"
-commit = "8fbedb2"
+commit = "e48798e"
 
 [conditions]
 air_c = 20.0
@@ -41,7 +41,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
 "data/cars/ff1600_placeholder.toml" = "57a2a80095d802cbe58f738cd6917b40a29e383f3c163f36687800e96572b2c8"
-"data/provenance/ff1600_placeholder.toml" = "53676596ae4612eb6c337e4accce323240796f06f7fed2a7d6c424ca93741da9"
+"data/provenance/ff1600_placeholder.toml" = "fab84d4d53ce5b03902beecacdae2dbf3d764586d3aa8a9bc3d3ba36a0af49cd"
 "data/scenarios/ff1600_braking.toml" = "ec49702d71efbc2338a8084e3ac2a84eac0260ac8c1fb45b66c0551a51e78311"
 "data/scenarios/ff1600_kerb.toml" = "b2b76f3c8ba6799f33a28ce12d284f19e5fab374a202b3ecec327c3025be7b25"
 "data/scenarios/ff1600_launch.toml" = "b64c0b718f0a1a4aca080431dd762a3e2537a2356bc344f18d0c16019c9ceafd"

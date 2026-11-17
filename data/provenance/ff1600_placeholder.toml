@@ -175,6 +175,27 @@ url = "https://hpacademy.com/courses/brake-system-design-and-optimization/brake-
 kind = "secondary"
 access = "training course page: '50kg is also a good starting point for a race car but anywhere between 20kg to 80kg could be acceptable' as the design pedal force; race pedal boxes about 3:1 to 6.5:1 (with Tilton's guidance); a general guide, not an FF1600 measurement"
 
+[[source]]
+id = "S22"
+title = "Nova Motorsport (Avon Motorsport range), Tyre Brochure 2025-26: compound operating temperature chart"
+url = "https://novamotorsport.com/wp-content/uploads/2025/02/Nova-Motorsport-Tyre-Brochure-2025-26-Low-Res.pdf"
+kind = "manufacturer"
+access = "maker's brochure, public PDF: compound A29 'Very hard, primarily for patterned (Formula Ford ACB10)' tyres, its bar on the 'Compound Operating Temperature (degC)' axis 70-110 degC (fully in its window ~85-105, read off the chart to ~2 K); A46 and A37 (historic) 65-100; ACB10 sizes 6.0/21.0-13 and 7.0/22.0-13"
+
+[[source]]
+id = "S23"
+title = "Avon Tyres Motorsport, track tyre guide (2021), on tyre temperatures and pressures"
+url = "https://forum.caterhamcar.club/uploads/short-url/k1Egihy8TD8JUYjPFRHtDteFpgW.pdf"
+kind = "manufacturer"
+access = "maker's guide for its ZZS/ZZR track tyres, hosted on a club forum: temperatures are 'a measurement taken at the base of the tread. This shows the bulk of rubber temperature rather than surface temperature'; most Avon circuit tyres grip well at 60-90 degC, the highest should not exceed 110 degC"
+
+[[source]]
+id = "S24"
+title = "Formula Vee Association of Australia, 2020 Formula Vee tyre information pack (Dunlop CR82)"
+url = "https://www.fvee.org.au/other/2020-formula-vee-tyre-information-pack/"
+kind = "secondary"
+access = "class association's tyre notes for a club cross-ply racing tyre: 'The operating temperature of the tyres should be between 65 and 90 degC', readings within 5 degC across the tread; hot pressures up to 22 / 23 psi"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
@@ -470,6 +491,13 @@ files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.t
 key = "thermal"
 kind = "est"
 note = "heat capacities, conductances, window and pressures: no thermal data for the ACB10"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "thermal.optimum_temperature_c"
+kind = "est"
+sources = ["S22", "S23", "S24"]
+note = "65 degC kept (APE-374): the ACB10's compound works at 70-110 degC, best ~85-105, as bulk at the base of the tread (S22, S23; Dunlop's CR82 65-90, S24), but the thermal model can't bring the tires there (bulk 49/56 degC by robot lap 8 at Zandvoort), so the window moves with the heat-input fix (APE-383)"
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
