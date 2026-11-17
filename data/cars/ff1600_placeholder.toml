@@ -55,7 +55,11 @@ track_rear = 1.50  # m [pub: Ray FF1600, 59 in]
 # give springs at the spring (Swift SC92F 150 / 325 lb/in, Van Diemen Zetec
 # 400 / 800) but no motion ratios, so the wheel rates stay [est]; the camber
 # is inside Van Diemen's baselines; every set-up found runs a rear bar too
-# (APE-380), and toe (2 mm out front, 3 mm in rear) is not modelled (APE-381).
+# (APE-380). Toe (APE-381) [inf: S16]: Van Diemen's baseline, 2 mm out at
+# the front and 3 mm in at the rear over both wheels, taken across the
+# tire's diameter (533 / 559 mm): 1 mm / 533 mm = 0.107 deg out a front
+# wheel, 1.5 mm / 559 mm = 0.154 deg in a rear one. (Measured across the
+# 13 in rim instead it would be ~1.6x as much.)
 [front]
 tire = "tires/ff1600_front_placeholder.toml"
 wheel = "wheels/ff1600_front_placeholder.toml"
@@ -64,6 +68,7 @@ bump_damping = 1800.0     # N s/m at the wheel
 rebound_damping = 2700.0  # N s/m at the wheel
 anti_roll_rate = 10000.0  # N/m per wheel of left-right travel difference
 static_camber_deg = -1.5  # negative = top of wheel leans inboard
+static_toe_deg = -0.107   # a wheel, + = toe-in: 2 mm out over both [inf: S16]
 unsprung_mass = 14.0      # kg per corner: wheel, tire, upright, brake, half the links
 # Double-wishbone kinematics (see crates/vehicle/src/suspension.rs).
 roll_centre_height = 0.035  # m above ground
@@ -141,6 +146,7 @@ bump_damping = 2000.0
 rebound_damping = 3000.0
 anti_roll_rate = 0.0
 static_camber_deg = -1.0
+static_toe_deg = 0.154    # 3 mm in over both [inf: S16]
 unsprung_mass = 16.0
 roll_centre_height = 0.07   # m
 fv_swing_arm_length = 2.0   # m -> camber gain 0.29 deg per 10 mm
