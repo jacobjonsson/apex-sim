@@ -245,6 +245,12 @@ impl Source {
     pub fn has_intensity_and_far(self) -> bool {
         self == Self::EnvironmentAgency
     }
+
+    /// Whether the aerial photo (`photo`, PDOK's) covers its region: the
+    /// Netherlands'.
+    pub fn has_photo(self) -> bool {
+        self == Self::Ahn4
+    }
 }
 
 /// AHN's ground and surface coverages.

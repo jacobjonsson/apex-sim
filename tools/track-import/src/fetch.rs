@@ -17,6 +17,10 @@
 //!   cover the bbox, the latest survey of each, found through the survey
 //!   catalogue's search and unzipped with the system `tar` to
 //!   `intensity_<tile>_<year>.tif` (the year goes into the credits);
+//! - with `photo = true` (APE-316, the Netherlands): PDOK's aerial photo
+//!   over the raceway ways' extent (from the outline, fetched first; the
+//!   bbox's grid box until it is), in JPEG tiles of at most 2500 pixels,
+//!   decoded and assembled into one RGB GeoTIFF (see `photo`);
 //! - with a `[far]` table (APE-130): the far land, a grid box kilometres
 //!   round the circuit, as the same DTM and DSM scaled down on the server
 //!   (the WCS scaling extension's `SCALESIZE`) to the table's cell, and an
@@ -41,7 +45,7 @@
 //! with exponential backoff. Each answer is checked (a readable GeoTIFF on
 //! EPSG:27700, Overpass JSON with elements) before it replaces the file.
 
-use crate::{geotiff, grid::Grid, json::Json, osm, profile, terrain};
+use crate::{geotiff, grid::Grid, json::Json, osm, photo, profile, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -84,6 +88,8 @@ pub struct Sources {
     pub features: PathBuf,
     /// Folder for the intensity tiles, when the recipe uses them.
     pub intensity: Option<PathBuf>,
+    /// The aerial photo's file, when the recipe uses it.
+    pub photo: Option<PathBuf>,
     /// The far land's inputs, when the recipe has a `[far]` table.
     pub far: Option<FarSources>,
 }
@@ -120,6 +126,12 @@ pub enum Kind {
     /// metres, fetched tile by tile (`terrain::ahn_tiles`) and assembled
     /// into one GeoTIFF; `fill`: its gaps filled (the ground).
     Mosaic { grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
+    /// The aerial photo on this grid, fetched in JPEG tiles over the box
+    /// round the raceway ways (`photo_box`) and assembled into an RGB
+    /// GeoTIFF.
+    Photo(Grid),
+    /// One of its tiles: a JPEG.
+    PhotoTile,
 }
 
 /// One file to download.
@@ -369,6 +381,30 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             cap: None,
         });
     }
+    if let Some(path) = &src.photo {
+        let (g, from) = photo_box(src);
+        p.push(Download {
+            what: "aerial photo (PDOK Luchtfoto 8 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
+            kind: Kind::Photo(grid),
+            path: path.clone(),
+            url: photo::url(photo::tiles(g)[0]),
+            query: None,
+            estimate: photo::estimate(g),
+            area: format!(
+                "grid E {:.0}..{:.0}, N {:.0}..{:.0} ({from}), {} x {} m at {} m in {} tiles (the first's URL), kept at {} m",
+                g[0],
+                g[2],
+                g[1],
+                g[3],
+                g[2] - g[0],
+                g[3] - g[1],
+                photo::FETCH_CELL,
+                photo::tiles(g).len(),
+                photo::CELL
+            ),
+            cap: None,
+        });
+    }
     // The barriers and buildings are only for the scenery, which needs
     // the surface model.
     if src.terrain.dsm(g).is_none() {
@@ -559,7 +595,13 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
         },
         // Checked row by row as it comes (`profile::place`), or tile by
         // tile (`fetch_mosaic`).
-        Kind::Profiles { .. } | Kind::Mosaic { .. } => Attempt::Ok,
+        Kind::Profiles { .. } | Kind::Mosaic { .. } | Kind::Photo(_) => Attempt::Ok,
+        // Decoded as it is placed (`fetch_photo`); a WMS error is XML.
+        Kind::PhotoTile if bytes.starts_with(&[0xFF, 0xD8]) => Attempt::Ok,
+        Kind::PhotoTile => {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
+            Attempt::Fail(format!("not a JPEG; the server said: {head}"))
+        }
         Kind::Zip if bytes.starts_with(b"PK\x03\x04") => Attempt::Ok,
         Kind::Zip => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
@@ -748,6 +790,48 @@ fn fetch_mosaic(grid: Grid, g: [f64; 4], coverage: &'static str, fill: bool, par
     std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
+/// The aerial photo's box: round the raceway ways in the outline file, if
+/// it is on disk (it is fetched before the photo), else the bbox's grid
+/// box; and which it is.
+pub fn photo_box(src: &Sources) -> ([f64; 4], &'static str) {
+    let grid = src.terrain.grid();
+    let ways = std::fs::read(&src.outline).ok().and_then(|b| osm::parse(&String::from_utf8_lossy(&b)).ok()).unwrap_or_default();
+    let points: Vec<(f64, f64)> = ways.iter().flat_map(|w| w.points.iter().map(|&(lat, lon)| grid.to_grid(lat, lon))).collect();
+    match photo::box_around(&points) {
+        Some(g) => (g, "round the raceway ways"),
+        None => (grid_box(grid, src.bbox, 0.0), "the bbox, until the outline is fetched"),
+    }
+}
+
+/// Fetches the aerial photo over grid box `g` tile by tile (each checked
+/// and retried like a download), decodes and assembles the tiles, and
+/// writes the photo to `part` as an RGB GeoTIFF.
+fn fetch_photo(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
+    let mut all = photo::blank(g, grid);
+    let tiles = photo::tiles(g);
+    let tile_part = part.with_extension("jpg.part");
+    for (k, t) in tiles.iter().enumerate() {
+        let d = Download { what: "photo tile", kind: Kind::PhotoTile, path: tile_part.clone(), url: photo::url(*t), query: None, estimate: 0, area: String::new(), cap: None };
+        let got = with_backoff(
+            ATTEMPTS,
+            FIRST_WAIT,
+            |_| curl_once(&d, &tile_part),
+            |wait, why| {
+                println!("  {why}; trying again in {} s", wait.as_secs());
+                std::thread::sleep(wait);
+            },
+        );
+        let placed = got.and_then(|_| {
+            let bytes = std::fs::read(&tile_part).map_err(|e| format!("{}: {e}", tile_part.display()))?;
+            photo::place(&mut all, *t, &bytes)
+        });
+        let _ = std::fs::remove_file(&tile_part);
+        placed.map_err(|e| format!("tile E {:.0}..{:.0}, N {:.0}..{:.0}: {e}", t[0], t[2], t[1], t[3]))?;
+        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0}", k + 1, tiles.len(), t[0], t[2], t[1], t[3]);
+    }
+    std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
+}
+
 /// Command-line options of `fetch`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -797,8 +881,9 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("  action: {state}");
     }
     println!(
-        "Licences: {}; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0.",
-        src.terrain.licence_line()
+        "Licences: {}; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0{}.",
+        src.terrain.licence_line(),
+        if src.photo.is_some() { "; aerial photo (c) Beeldmateriaal Nederland via PDOK, CC BY 4.0" } else { "" }
     );
     if todo.is_empty() {
         println!("Nothing to download.");
@@ -826,6 +911,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         let result = match d.kind {
             Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
             Kind::Mosaic { grid, area, coverage, fill } => fetch_mosaic(grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
+            Kind::Photo(grid) => fetch_photo(grid, photo_box(src).0, &part).map(|()| 1),
             _ => with_backoff(
                 ATTEMPTS,
                 FIRST_WAIT,
@@ -863,7 +949,7 @@ mod tests {
     const BRANDS: [f64; 4] = [51.3560, 0.2550, 51.3615, 0.2660];
 
     fn sources() -> Sources {
-        Sources { bbox: BRANDS, terrain: terrain::Source::EnvironmentAgency, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None, far: None }
+        Sources { bbox: BRANDS, terrain: terrain::Source::EnvironmentAgency, dtm_margin: 600.0, dtm: "d/t.tif".into(), outline: "d/o.json".into(), edges: "d/e.json".into(), dsm: "d/s.tif".into(), features: "d/f.json".into(), intensity: None, photo: None, far: None }
     }
 
     #[test]
@@ -1025,6 +1111,39 @@ mod tests {
             assert!(q.contains(part), "{part}: {q}");
         }
         assert!(matches!(classify(63, 200), Attempt::Fail(_)));
+    }
+
+    /// The photo (APE-316): one download over the box round the raceway
+    /// ways, or the bbox's grid box until the outline is on disk; a tile
+    /// answer must be a JPEG.
+    #[test]
+    fn plans_the_photo_round_the_raceway() {
+        let dir = std::env::temp_dir().join(format!("track-import-photo-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Sources {
+            bbox: [52.3820, 4.5340, 52.3960, 4.5570],
+            terrain: terrain::Source::Ahn4,
+            outline: dir.join("osm_raceway.json"),
+            photo: Some(dir.join("photo.tif")),
+            ..sources()
+        };
+        let before = plan(&src);
+        let p = before.iter().find(|d| matches!(d.kind, Kind::Photo(Grid::Rd))).unwrap();
+        assert!(p.area.contains("the bbox, until the outline is fetched"), "{}", p.area);
+        let raceway = br#"{"elements": [{"type": "way", "id": 1, "nodes": [1, 2], "geometry": [{"lat": 52.385, "lon": 4.540}, {"lat": 52.392, "lon": 4.552}]}]}"#;
+        std::fs::write(&src.outline, raceway).unwrap();
+        let (g, from) = photo_box(&src);
+        assert_eq!(from, "round the raceway ways");
+        let (a, b) = (Grid::Rd.to_grid(52.385, 4.540), Grid::Rd.to_grid(52.392, 4.552));
+        assert!(g[0] <= a.0 - photo::MARGIN && g[2] >= b.0 + photo::MARGIN && g[1] <= a.1 - photo::MARGIN && g[3] >= b.1 + photo::MARGIN, "{g:?}");
+        assert!(g[0] > a.0 - photo::MARGIN - 10.0 && g[3] < b.1 + photo::MARGIN + 10.0, "{g:?}");
+        let after = plan(&src);
+        let p = after.iter().find(|d| matches!(d.kind, Kind::Photo(_))).unwrap();
+        assert_eq!(p.url, photo::url(photo::tiles(g)[0]));
+        assert!(plan(&Sources { photo: None, ..src.clone() }).iter().all(|d| !matches!(d.kind, Kind::Photo(_))));
+        assert_eq!(check(Kind::PhotoTile, &[0xFF, 0xD8, 0xFF, 0xE0]), Attempt::Ok);
+        assert!(matches!(check(Kind::PhotoTile, b"<?xml version=\"1.0\"?><ServiceExceptionReport>"), Attempt::Fail(_)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

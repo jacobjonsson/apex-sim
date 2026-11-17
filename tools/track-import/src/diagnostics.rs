@@ -10,13 +10,19 @@
 //! - `intensity.png` (when the recipe uses LiDAR intensity): the same
 //!   lines on the intensity (dark asphalt, bright grass, paint and kerbs),
 //!   to check the measured edges against the asphalt;
+//! - with the aerial photo (APE-316): `photo.png`, the lines on the photo;
+//!   `photo_band.png`, on its asphalt-ness band (what the edges are
+//!   measured in: dark asphalt, bright verges, lines and kerbs); and
+//!   `photo_closeups.png`, 80 m squares at 0.2 m a pixel round the
+//!   start/finish line and the five tightest corners, the photo above its
+//!   band;
 //! - `profile.svg`: elevation, bank and width along the lap;
 //! - `report.txt`: the build's numbers and a checklist (loads, no
 //!   self-overlap, centreline on asphalt, start line, length, heights,
 //!   grade, bank, width, LiDAR coverage), each `ok`, `WARN` or `FAIL`.
 
-use crate::build::Built;
-use crate::geotiff::Raster;
+use crate::build::{Built, EdgeSource};
+use crate::geotiff::{Photo, Raster};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -49,8 +55,11 @@ pub struct Inputs<'a> {
     pub dtm: &'a Raster,
     /// What the terrain's heights are measured from (e.g. Ordnance Datum).
     pub datum: &'a str,
-    /// LiDAR intensity tiles (empty when the recipe does not use them).
-    pub intensity: &'a [Raster],
+    /// What the edges are measured in besides the mapped grass: LiDAR
+    /// intensity tiles, or the photo's band (empty: neither).
+    pub intensity: &'a EdgeSource<'a>,
+    /// The aerial photo, when the edges were measured in it.
+    pub photo: Option<&'a Photo>,
     /// The raw OpenStreetMap lap, grid coordinates.
     pub outline: &'a [P],
     /// Mapped grass edge segments and closed grass areas, grid coordinates.
@@ -148,7 +157,7 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     let (both, one) = b.width_measured;
     let source = if b.width_from_recipe { "the recipe's width" } else { "interpolated" };
     let what = if b.edges_from_intensity > 0.0 {
-        format!("edges found (LiDAR intensity {:.0} % of sides, else mapped grass)", 100.0 * b.edges_from_intensity)
+        format!("edges found ({} {:.0} % of sides, else mapped grass)", b.edges_what, 100.0 * b.edges_from_intensity)
     } else {
         "mapped grass".to_string()
     };
@@ -156,6 +165,19 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
         if both >= 0.3 { Ok } else { Warn },
         format!("width measured: {what} on both sides at {:.0} % of the lap, one side {:.0} %; elsewhere {source}", 100.0 * both, 100.0 * one),
     );
+    if let Some(alone) = b.edges_from_grass_alone {
+        add(
+            if b.edges_found >= alone { Ok } else { Warn },
+            format!(
+                "edges found at {:.0} % of station sides ({} {:.0} %, mapped grass {:.0} %); mapped grass alone {:.0} %",
+                100.0 * b.edges_found,
+                b.edges_what,
+                100.0 * b.edges_from_intensity,
+                100.0 * (b.edges_found - b.edges_from_intensity),
+                100.0 * alone
+            ),
+        );
+    }
     add(if b.fit_residual <= 0.3 { Ok } else { Warn }, format!("surface plane fit residual up to {:.0} mm", 1e3 * b.fit_residual));
     add(if b.missing_ground == 0 { Ok } else { Warn }, format!("LiDAR coverage: {} ground samples outside the tile", b.missing_ground));
     add(if i.outside_bbox == 0 { Ok } else { Warn }, format!("bbox: {} outline points outside it", i.outside_bbox));
@@ -167,9 +189,15 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
 pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Status, String)>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let save = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).map_err(|e| format!("{}: {e}", dir.join(name).display()));
-    save("overlay.png", &overlay(i, false))?;
-    if !i.intensity.is_empty() {
-        save("intensity.png", &overlay(i, true))?;
+    save("overlay.png", &overlay(i, Background::Relief))?;
+    match i.photo {
+        Some(photo) => {
+            save("photo.png", &overlay(i, Background::Photo(photo)))?;
+            save("photo_band.png", &overlay(i, Background::Band(crate::photo::BAND_WHITE)))?;
+            save("photo_closeups.png", &closeups(i, photo))?;
+        }
+        None if !i.intensity.is_empty() => save("intensity.png", &overlay(i, Background::Band(INTENSITY_WHITE)))?,
+        None => {}
     }
     save("profile.svg", profile(i.name, &i.built.stations).as_bytes())?;
     let checks = checklist(i);
@@ -189,7 +217,11 @@ pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Sta
     }
     let _ = writeln!(t, "\noverlay.png: hillshade of the LiDAR; green mapped grass edges, yellow raw OpenStreetMap outline,");
     let _ = writeln!(t, "cyan built asphalt edges, red centreline, magenta start/finish line, orange pit lane. North up.");
-    if !i.intensity.is_empty() {
+    if i.photo.is_some() {
+        let _ = writeln!(t, "photo.png: the same lines on the aerial photo; photo_band.png: on its asphalt-ness band (dark asphalt,");
+        let _ = writeln!(t, "bright verges, lines and kerbs), where the edges are measured. photo_closeups.png: 80 m round the");
+        let _ = writeln!(t, "start/finish line and the five tightest corners (left to right, by distance along the lap), photo above band.");
+    } else if !i.intensity.is_empty() {
         let _ = writeln!(t, "intensity.png: the same lines on the LiDAR intensity (dark asphalt, bright grass, paint and kerbs).");
     }
     save("report.txt", t.as_bytes())?;
@@ -288,17 +320,84 @@ const INTENSITY_WHITE: f64 = 500.0;
 /// Relief around the track [m].
 const OVERLAY_MARGIN: f64 = 60.0;
 
-/// The lines on the LiDAR hillshade, or (`intensity`) on the intensity.
-fn overlay(i: &Inputs, intensity: bool) -> Vec<u8> {
+/// What the lines are drawn on.
+#[derive(Clone, Copy)]
+enum Background<'a> {
+    /// The LiDAR hillshade.
+    Relief,
+    /// The edge source's band, white at this value.
+    Band(f64),
+    /// The aerial photo.
+    Photo(&'a Photo),
+}
+
+/// The lines over the whole track.
+fn overlay(i: &Inputs, bg: Background) -> Vec<u8> {
     let st = &i.built.stations;
     let (x_lo, x_hi) = min_max(&st.iter().map(|s| s[0]).collect::<Vec<_>>());
     let (y_lo, y_hi) = min_max(&st.iter().map(|s| s[1]).collect::<Vec<_>>());
     let (x0, y1) = (x_lo - OVERLAY_MARGIN, y_hi + OVERLAY_MARGIN);
     let (span_x, span_y) = (x_hi - x_lo + 2.0 * OVERLAY_MARGIN, y_hi - y_lo + 2.0 * OVERLAY_MARGIN);
-    let scale = (span_x.max(span_y) / MAX_SIDE).max(1.0);
+    // The photo's finer than the LiDAR's 1 m: down to the side's limit.
+    let floor = if matches!(bg, Background::Relief) || i.photo.is_none() { 1.0 } else { 0.0 };
+    let scale = (span_x.max(span_y) / MAX_SIDE).max(floor);
     let (w, h) = ((span_x / scale).ceil() as usize, (span_y / scale).ceil() as usize);
-    let mut c = Canvas { w, h, rgb: vec![0; 3 * w * h], x0, y1, scale };
+    png(w, h, &draw(i, bg, Canvas { w, h, rgb: vec![0; 3 * w * h], x0, y1, scale }).rgb)
+}
 
+/// A closeup's side [m] and pixel [m].
+const CLOSEUP: f64 = 80.0;
+const CLOSEUP_PIXEL: f64 = 0.2;
+/// Tight corners at least this far apart along the lap [m].
+const CORNER_APART: f64 = 150.0;
+
+/// The start/finish line and the five tightest corners (the sharpest
+/// heading change over 40 m, at least CORNER_APART apart), by distance:
+/// the photo above its band, side by side.
+fn closeups(i: &Inputs, photo: &Photo) -> Vec<u8> {
+    let st = &i.built.stations;
+    let n = st.len();
+    let heading = |k: usize| {
+        let (a, b) = (st[(k + n - 1) % n], st[(k + 1) % n]);
+        (b[1] - a[1]).atan2(b[0] - a[0])
+    };
+    let turn = |k: usize| {
+        let d = heading((k + 20) % n) - heading((k + n - 20) % n);
+        (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+    };
+    let mut by_turn: Vec<(f64, usize)> = (0..n).map(|k| (turn(k).abs(), k)).collect();
+    by_turn.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let apart = |a: usize, b: usize| a.abs_diff(b).min(n - a.abs_diff(b)) as f64 >= CORNER_APART;
+    let mut picks = vec![0usize];
+    for &(_, k) in &by_turn {
+        if picks.len() == 6 {
+            break;
+        }
+        if picks.iter().all(|&p| apart(p, k)) {
+            picks.push(k);
+        }
+    }
+    picks.sort_unstable();
+    let side = (CLOSEUP / CLOSEUP_PIXEL).round() as usize;
+    let (w, h) = (side * picks.len(), 2 * side);
+    let mut sheet = vec![0u8; 3 * w * h];
+    for (col, &k) in picks.iter().enumerate() {
+        for (row, bg) in [Background::Photo(photo), Background::Band(crate::photo::BAND_WHITE)].into_iter().enumerate() {
+            let (x0, y1) = (st[k][0] - 0.5 * CLOSEUP, st[k][1] + 0.5 * CLOSEUP);
+            let c = draw(i, bg, Canvas { w: side, h: side, rgb: vec![0; 3 * side * side], x0, y1, scale: CLOSEUP_PIXEL });
+            for y in 0..side {
+                let at = 3 * ((row * side + y) * w + col * side);
+                sheet[at..at + 3 * side].copy_from_slice(&c.rgb[3 * y * side..3 * (y + 1) * side]);
+            }
+        }
+    }
+    png(w, h, &sheet)
+}
+
+/// The background and the lines on canvas `c`.
+fn draw(i: &Inputs, bg: Background, mut c: Canvas) -> Canvas {
+    let st = &i.built.stations;
+    let (w, h, x0, y1, scale) = (c.w, c.h, c.x0, c.y1, c.scale);
     // Hillshade: light from the north-west, 45 degrees up.
     let light = {
         let v = (-1.0f64, 1.0f64, std::f64::consts::SQRT_2);
@@ -309,16 +408,23 @@ fn overlay(i: &Inputs, intensity: bool) -> Vec<u8> {
     for py in 0..h {
         for px in 0..w {
             let (x, y) = (x0 + (px as f64 + 0.5) * scale, y1 - (py as f64 + 0.5) * scale);
-            if intensity {
-                let col = match i.intensity.iter().find_map(|r| r.sample(x, y)) {
-                    Some(v) => {
-                        let g = (255.0 * v / INTENSITY_WHITE).clamp(0.0, 255.0) as u8;
-                        [g, g, g]
-                    }
-                    None => [20, 30, 70],
-                };
-                c.dot(px as i64, py as i64, col);
-                continue;
+            match bg {
+                Background::Band(white) => {
+                    let col = match i.intensity.rasters.iter().find_map(|r| r.sample(x, y)) {
+                        Some(v) => {
+                            let g = (255.0 * v / white).clamp(0.0, 255.0) as u8;
+                            [g, g, g]
+                        }
+                        None => [20, 30, 70],
+                    };
+                    c.dot(px as i64, py as i64, col);
+                    continue;
+                }
+                Background::Photo(photo) => {
+                    c.dot(px as i64, py as i64, photo.at(x, y).unwrap_or([20, 30, 70]));
+                    continue;
+                }
+                Background::Relief => {}
             }
             let shade = (|| {
                 let (e, wv, n, s) = (i.dtm.sample(x + d, y)?, i.dtm.sample(x - d, y)?, i.dtm.sample(x, y + d)?, i.dtm.sample(x, y - d)?);
@@ -372,7 +478,7 @@ fn overlay(i: &Inputs, intensity: bool) -> Vec<u8> {
         let r = 0.5 * s[4] + 6.0;
         c.line((s[0] - r * l.0, s[1] - r * l.1), (s[0] + r * l.0, s[1] + r * l.1), [240, 40, 240], 3);
     }
-    png(w, h, &c.rgb)
+    c
 }
 
 // ---- PNG (stored deflate: no compression, no dependencies) ----
@@ -563,6 +669,9 @@ mod tests {
             width_measured: (1.0, 0.0),
             width_from_recipe: false,
             edges_from_intensity: 0.0,
+            edges_found: 1.0,
+            edges_what: "nothing",
+            edges_from_grass_alone: None,
             origin: (0.0, 0.0, 40.0),
             heightmap: Heightmap { origin: (0.0, 0.0), cell: 2.0, cols: 1, rows: 1, z: vec![0] },
             report: Vec::new(),
@@ -580,7 +689,7 @@ mod tests {
         let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0, pit: None });
         let grass = vec![inner.clone()];
         let mut i = Inputs { name: "square", dtm: &dtm, datum: "Ordnance Datum",
-            intensity: &[], outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false };
+            intensity: &EdgeSource::NONE, photo: None, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false };
         let checks = checklist(&i);
         assert!(checks.iter().all(|(s, _)| *s == Status::Ok), "{checks:?}");
 

@@ -5,6 +5,8 @@
 //! returns for its LIDAR composites (uncompressed), what its National LIDAR
 //! Programme tiles hold (LZW, e.g. intensity), and what PDOK's AHN coverage
 //! service returns (deflate with the floating-point predictor, APE-312).
+//! Also an RGB photo of 8-bit samples (`Photo`), uncompressed: the aerial
+//! photo `fetch` assembles from PDOK's JPEG tiles (APE-316).
 
 /// A north-up raster in a projected CRS.
 #[derive(Debug, Clone)]
@@ -35,6 +37,7 @@ const TAG_TILE_HEIGHT: u16 = 323;
 const TAG_TILE_OFFSETS: u16 = 324;
 const TAG_TILE_BYTES: u16 = 325;
 const TAG_PREDICTOR: u16 = 317;
+const TAG_PLANAR: u16 = 284;
 const TAG_SAMPLE_FORMAT: u16 = 339;
 const TAG_PIXEL_SCALE: u16 = 33550;
 const TAG_TIEPOINT: u16 = 33922;
@@ -115,8 +118,19 @@ impl Reader<'_> {
     }
 }
 
-impl Raster {
-    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+/// A map position or a pixel size: (x, y).
+type Xy = (f64, f64);
+
+/// A TIFF's first IFD: its numeric tags, and the two text ones we use.
+struct Ifd {
+    big: bool,
+    numbers: Vec<(u16, Vec<f64>)>,
+    nodata_text: Option<String>,
+    geo_ascii: String,
+}
+
+impl Ifd {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
         let big = match bytes.get(0..2) {
             Some(b"II") => false,
             Some(b"MM") => true,
@@ -138,8 +152,53 @@ impl Raster {
                 (_, Value::Text(_)) => {}
             }
         }
-        let get = |tag: u16| numbers.iter().find(|(t, _)| *t == tag).map(|(_, v)| v.as_slice());
-        let one = |tag: u16, default: Option<f64>| get(tag).and_then(|v| v.first().copied()).or(default).ok_or(format!("TIFF: tag {tag} missing"));
+        Ok(Self { big, numbers, nodata_text, geo_ascii })
+    }
+
+    fn get(&self, tag: u16) -> Option<&[f64]> {
+        self.numbers.iter().find(|(t, _)| *t == tag).map(|(_, v)| v.as_slice())
+    }
+
+    fn one(&self, tag: u16, default: Option<f64>) -> Result<f64, String> {
+        self.get(tag).and_then(|v| v.first().copied()).or(default).ok_or(format!("TIFF: tag {tag} missing"))
+    }
+
+    /// Map position of the top-left corner and the pixel size.
+    fn georef(&self) -> Result<(Xy, Xy), String> {
+        if let Some(m) = self.get(TAG_TRANSFORMATION) {
+            if m.len() < 8 || m[1] != 0.0 || m[4] != 0.0 {
+                return Err("TIFF: rotated or sheared rasters are not supported".into());
+            }
+            Ok(((m[3], m[7]), (m[0], -m[5])))
+        } else if let (Some(t), Some(s)) = (self.get(TAG_TIEPOINT), self.get(TAG_PIXEL_SCALE)) {
+            if t.len() < 6 || s.len() < 2 {
+                return Err("TIFF: short tie point or pixel scale".into());
+            }
+            Ok(((t[3] - t[0] * s[0], t[4] + t[1] * s[1]), (s[0], s[1])))
+        } else {
+            Err("TIFF: no georeferencing (not a GeoTIFF)".into())
+        }
+    }
+
+    /// The projected CRS's EPSG code, if the file names one. Fails on
+    /// PixelIsPoint rasters.
+    fn epsg(&self) -> Result<Option<u32>, String> {
+        let geokey = |key: f64| self.get(TAG_GEOKEYS).and_then(|g| g.as_chunks::<4>().0.iter().skip(1).find(|k| k[0] == key).map(|k| k[3]));
+        if geokey(GEOKEY_RASTER_TYPE) == Some(2.0) {
+            return Err("TIFF: PixelIsPoint rasters are not supported".into());
+        }
+        // A user-defined CRS (32767) named as the British National Grid (the
+        // National LIDAR Programme tiles) is EPSG:27700.
+        Ok(geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32).map(|e| if e == 32767 && self.geo_ascii.contains("British_National_Grid") { 27700 } else { e }))
+    }
+}
+
+impl Raster {
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let ifd = Ifd::parse(bytes)?;
+        let big = ifd.big;
+        let get = |tag: u16| ifd.get(tag);
+        let one = |tag: u16, default: Option<f64>| ifd.one(tag, default);
         let cols = one(TAG_WIDTH, None)? as usize;
         let rows = one(TAG_HEIGHT, None)? as usize;
         let (bits, compression, samples, format) =
@@ -216,28 +275,9 @@ impl Raster {
             }
         }
 
-        // Georeferencing.
-        let (origin, pixel) = if let Some(m) = get(TAG_TRANSFORMATION) {
-            if m.len() < 8 || m[1] != 0.0 || m[4] != 0.0 {
-                return Err("TIFF: rotated or sheared rasters are not supported".into());
-            }
-            ((m[3], m[7]), (m[0], -m[5]))
-        } else if let (Some(t), Some(s)) = (get(TAG_TIEPOINT), get(TAG_PIXEL_SCALE)) {
-            if t.len() < 6 || s.len() < 2 {
-                return Err("TIFF: short tie point or pixel scale".into());
-            }
-            ((t[3] - t[0] * s[0], t[4] + t[1] * s[1]), (s[0], s[1]))
-        } else {
-            return Err("TIFF: no georeferencing (not a GeoTIFF)".into());
-        };
-        let geokey = |key: f64| get(TAG_GEOKEYS).and_then(|g| g.as_chunks::<4>().0.iter().skip(1).find(|k| k[0] == key).map(|k| k[3]));
-        if geokey(GEOKEY_RASTER_TYPE) == Some(2.0) {
-            return Err("TIFF: PixelIsPoint rasters are not supported".into());
-        }
-        // A user-defined CRS (32767) named as the British National Grid (the
-        // National LIDAR Programme tiles) is EPSG:27700.
-        let epsg = geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32).map(|e| if e == 32767 && geo_ascii.contains("British_National_Grid") { 27700 } else { e });
-        let nodata = nodata_text.and_then(|t| t.trim().parse::<f64>().ok()).map(|v| v as f32);
+        let (origin, pixel) = ifd.georef()?;
+        let epsg = ifd.epsg()?;
+        let nodata = ifd.nodata_text.as_ref().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| v as f32);
         Ok(Self { cols, rows, origin, pixel, data, nodata, epsg })
     }
 
@@ -404,6 +444,150 @@ impl Raster {
 }
 
 
+/// A north-up RGB image in a projected CRS: the aerial photo (APE-316),
+/// written by `fetch` and read by the build. Stored as a GeoTIFF of three
+/// 8-bit samples a pixel, uncompressed, in strips.
+#[derive(Debug, Clone)]
+pub struct Photo {
+    pub cols: usize,
+    pub rows: usize,
+    /// Map position of the top-left corner of pixel (0, 0).
+    pub origin: (f64, f64),
+    /// Pixel size [map units]; rows run south.
+    pub pixel: f64,
+    /// Row-major from the top-left, 3 bytes a pixel.
+    pub rgb: Vec<u8>,
+    pub epsg: Option<u32>,
+}
+
+impl Photo {
+    /// `cols` x `rows` black pixels of `pixel` metres, the top-left corner
+    /// at `origin`.
+    pub fn blank(cols: usize, rows: usize, origin: (f64, f64), pixel: f64, epsg: Option<u32>) -> Self {
+        Self { cols, rows, origin, pixel, rgb: vec![0; 3 * cols * rows], epsg }
+    }
+
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let ifd = Ifd::parse(bytes)?;
+        let cols = ifd.one(TAG_WIDTH, None)? as usize;
+        let rows = ifd.one(TAG_HEIGHT, None)? as usize;
+        let bits = ifd.get(TAG_BITS).unwrap_or(&[]);
+        let (samples, compression, planar) = (ifd.one(TAG_SAMPLES, Some(1.0))?, ifd.one(TAG_COMPRESSION, Some(1.0))?, ifd.one(TAG_PLANAR, Some(1.0))?);
+        if samples != 3.0 || bits != [8.0; 3] || compression != 1.0 || planar != 1.0 {
+            return Err(format!(
+                "TIFF: need an uncompressed RGB photo of 8-bit samples; got {samples} samples of {bits:?} bits, compression {compression}, planar {planar}"
+            ));
+        }
+        let strip_rows = ifd.one(TAG_ROWS_PER_STRIP, Some(rows as f64))? as usize;
+        let (offsets, lengths) = (ifd.get(TAG_STRIP_OFFSETS).ok_or("TIFF: no strips")?, ifd.get(TAG_STRIP_BYTES).ok_or("TIFF: no strip byte counts")?);
+        if strip_rows == 0 || offsets.len() != rows.div_ceil(strip_rows) || lengths.len() != offsets.len() {
+            return Err("TIFF: strip layout does not match the image size".into());
+        }
+        let mut rgb = Vec::with_capacity(3 * cols * rows);
+        for (k, &off) in offsets.iter().enumerate() {
+            let size = 3 * cols * strip_rows.min(rows - k * strip_rows);
+            rgb.extend_from_slice(bytes.get(off as usize..off as usize + size).ok_or_else(|| format!("TIFF: strip {k} past the end"))?);
+        }
+        let (origin, pixel) = ifd.georef()?;
+        if (pixel.0 - pixel.1).abs() > 1e-9 * pixel.0 {
+            return Err(format!("TIFF: photo pixels must be square, got {pixel:?}"));
+        }
+        Ok(Self { cols, rows, origin, pixel: pixel.0, rgb, epsg: ifd.epsg()? })
+    }
+
+    /// The photo as a GeoTIFF that `read` reads back: little-endian, RGB,
+    /// strips of 64 rows, a tie point and pixel scale, PixelIsArea, the
+    /// EPSG code (if any).
+    pub fn write(&self) -> Vec<u8> {
+        const STRIP: usize = 64;
+        let strips = self.rows.div_ceil(STRIP);
+        let mut out: Vec<u8> = b"II".to_vec();
+        out.extend(42u16.to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // IFD offset, patched below
+        let scale_at = out.len() as u32;
+        for v in [self.pixel, self.pixel, 0.0] {
+            out.extend(v.to_le_bytes());
+        }
+        let tie_at = out.len() as u32;
+        for v in [0.0, 0.0, 0.0, self.origin.0, self.origin.1, 0.0] {
+            out.extend(v.to_le_bytes());
+        }
+        let mut keys: Vec<u16> = vec![1, 1, 0, 0, 1024, 0, 1, 1, 1025, 0, 1, 1];
+        if let Some(e) = self.epsg {
+            keys.extend([3072, 0, 1, e as u16]);
+        }
+        keys[3] = (keys.len() / 4 - 1) as u16;
+        let keys_at = out.len() as u32;
+        for k in &keys {
+            out.extend(k.to_le_bytes());
+        }
+        let bits_at = out.len() as u32;
+        for _ in 0..3 {
+            out.extend(8u16.to_le_bytes());
+        }
+        let row = 3 * self.cols;
+        let (offsets_at, counts_at) = (out.len() as u32, (out.len() + 4 * strips) as u32);
+        let data_at = counts_at as usize + 4 * strips;
+        for k in 0..strips {
+            out.extend(((data_at + k * STRIP * row) as u32).to_le_bytes());
+        }
+        for k in 0..strips {
+            out.extend(((STRIP.min(self.rows - k * STRIP) * row) as u32).to_le_bytes());
+        }
+        out.extend(&self.rgb);
+        let ifd_at = out.len() as u32;
+        out[4..8].copy_from_slice(&ifd_at.to_le_bytes());
+        let short = |v: u16| {
+            let mut b = [0u8; 4];
+            b[..2].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        let long = |v: u32| v.to_le_bytes();
+        // One strip's offset and count fit in the entry itself.
+        let (offsets, counts) = if strips == 1 { (long(data_at as u32), long((row * self.rows) as u32)) } else { (long(offsets_at), long(counts_at)) };
+        let entries: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (TAG_WIDTH, 4, 1, long(self.cols as u32)),
+            (TAG_HEIGHT, 4, 1, long(self.rows as u32)),
+            (TAG_BITS, 3, 3, long(bits_at)),
+            (TAG_COMPRESSION, 3, 1, short(1)),
+            (262, 3, 1, short(2)), // photometric: RGB
+            (TAG_STRIP_OFFSETS, 4, strips as u32, offsets),
+            (TAG_SAMPLES, 3, 1, short(3)),
+            (TAG_ROWS_PER_STRIP, 4, 1, long(STRIP as u32)),
+            (TAG_STRIP_BYTES, 4, strips as u32, counts),
+            (TAG_PLANAR, 3, 1, short(1)),
+            (TAG_PIXEL_SCALE, 12, 3, long(scale_at)),
+            (TAG_TIEPOINT, 12, 6, long(tie_at)),
+            (TAG_GEOKEYS, 3, keys.len() as u32, long(keys_at)),
+        ];
+        out.extend((entries.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in &entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value);
+        }
+        out.extend(0u32.to_le_bytes());
+        out
+    }
+
+    /// The RGB of the pixel holding map position (x, y), None outside.
+    pub fn at(&self, x: f64, y: f64) -> Option<[u8; 3]> {
+        let (c, r) = (((x - self.origin.0) / self.pixel).floor(), ((self.origin.1 - y) / self.pixel).floor());
+        if c < 0.0 || r < 0.0 || c >= self.cols as f64 || r >= self.rows as f64 {
+            return None;
+        }
+        let k = 3 * (r as usize * self.cols + c as usize);
+        Some([self.rgb[k], self.rgb[k + 1], self.rgb[k + 2]])
+    }
+
+    /// One band made from each pixel's RGB, on the same pixels.
+    pub fn band(&self, f: impl Fn([u8; 3]) -> f32) -> Raster {
+        let data = self.rgb.as_chunks::<3>().0.iter().map(|&p| f(p)).collect();
+        Raster { cols: self.cols, rows: self.rows, origin: self.origin, pixel: (self.pixel, self.pixel), data, nodata: None, epsg: self.epsg }
+    }
+}
+
 /// TIFF LZW: codes MSB first, 9 to 12 bits wide, Clear 256, End 257, the
 /// width growing one code early (as libtiff writes it). Every string is a
 /// range of the output: a new entry is the previous string plus the next
@@ -502,7 +686,7 @@ fn lzw_decode(input: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Raster, lzw_decode};
+    use super::{Photo, Raster, lzw_decode};
 
     /// A little-endian, stripped, tie-point GeoTIFF and a big-endian tiled
     /// one with a model transformation, both 3 x 2.
@@ -785,5 +969,33 @@ mod tests {
         let bare = Raster { nodata: None, epsg: None, ..r };
         let back = Raster::read(&bare.write()).unwrap();
         assert_eq!((back.epsg, back.nodata, back.data.len()), (None, None, 6));
+    }
+
+    /// An RGB photo round-trips through its GeoTIFF, in one strip and in
+    /// several (the last one short); its pixels are found by map position
+    /// and turned into a band; the float reader refuses it.
+    #[test]
+    fn photo_writes_what_it_reads() {
+        for rows in [5, 130] {
+            let mut p = Photo::blank(3, rows, (97_170.0, 489_730.0), 0.2, Some(28992));
+            for (k, v) in p.rgb.iter_mut().enumerate() {
+                *v = (k * 7 % 251) as u8;
+            }
+            let bytes = p.write();
+            let back = Photo::read(&bytes).unwrap();
+            assert_eq!((back.cols, back.rows, back.origin, back.pixel, back.epsg), (3, rows, p.origin, 0.2, Some(28992)));
+            assert_eq!(back.rgb, p.rgb);
+            assert!(Raster::read(&bytes).unwrap_err().contains("32-bit floats"));
+        }
+        let mut p = Photo::blank(2, 2, (100.0, 200.0), 0.5, None);
+        p.rgb = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        assert_eq!(p.at(100.6, 199.9), Some([4, 5, 6]));
+        assert_eq!(p.at(100.1, 199.4), Some([7, 8, 9]));
+        assert_eq!((p.at(99.9, 199.9), p.at(100.1, 200.1), p.at(101.0, 199.9)), (None, None, None));
+        let band = p.band(|[r, g, b]| f32::from(r) + f32::from(g) + f32::from(b));
+        assert_eq!((band.data, band.pixel, band.origin), (vec![6.0, 15.0, 24.0, 33.0], (0.5, 0.5), (100.0, 200.0)));
+        // A float raster is not a photo.
+        let r = Raster { cols: 1, rows: 1, origin: (0.0, 1.0), pixel: (1.0, 1.0), data: vec![1.0], nodata: None, epsg: None };
+        assert!(Photo::read(&r.write()).unwrap_err().contains("RGB"));
     }
 }

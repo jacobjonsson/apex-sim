@@ -37,6 +37,8 @@ pub struct Sources {
     pub terrain: crate::terrain::Source,
     /// Survey years of the LiDAR intensity tiles (empty: not used).
     pub intensity_years: Vec<String>,
+    /// The asphalt edges were measured in the aerial photo (APE-316).
+    pub photo: bool,
 }
 
 /// One library entry, as the build knows it.
@@ -72,6 +74,9 @@ impl Entry {
                 list(years, ", ")
             ));
         }
+        if sources.photo {
+            credits.push_str(&crate::photo::credits());
+        }
         credits.push_str(" Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey");
         if let Some(note) = &info.note {
             credits.push_str("; ");
@@ -79,6 +84,7 @@ impl Entry {
         }
         credits.push('.');
         let data = if years.is_empty() { "Terrain data" } else { "Terrain and intensity data" };
+        let photo = if sources.photo { format!(" Aerial photo: {}.", crate::photo::LICENCE) } else { String::new() };
         Self {
             id: id.into(),
             file: file.into(),
@@ -87,7 +93,7 @@ impl Entry {
             length_m: length_m.round() as u64,
             country: info.country.clone(),
             credits,
-            licence: format!("Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). {data}: {}.", sources.terrain.licence()),
+            licence: format!("Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). {data}: {}.{photo}", sources.terrain.licence()),
             location,
             true_north_deg,
             time_zone: sources.terrain.time_zone(),
