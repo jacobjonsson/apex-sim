@@ -80,7 +80,8 @@ pub struct Source {
     pub id: String,
     pub title: String,
     pub url: String,
-    /// regulation, manufacturer, datasheet, standard, reference or
+    /// regulation, manufacturer, builder (a race-engine or chassis
+    /// builder's sheet or manual), datasheet, standard, reference or
     /// secondary.
     pub kind: String,
     /// How the source can be had (a public PDF, a web page, ...) and how

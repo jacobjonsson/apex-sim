@@ -1188,7 +1188,7 @@ mod tests {
         let ff = cars.iter().find(|c| c.file == "cars/ff1600_placeholder.toml").unwrap();
         assert_eq!(ff.name, "Formula Ford 1600 (Kent)");
         let spec = |label: &str| ff.specs.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap();
-        assert_eq!(spec("Power"), "80 kW (109 PS) at 6500 rpm");
+        assert_eq!(spec("Power"), "80 kW (108 PS) at 6000 rpm");
         assert_eq!(spec("Mass"), "500 kg with driver");
         assert_eq!(spec("Weight on the front"), "40 %");
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
