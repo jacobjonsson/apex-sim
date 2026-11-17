@@ -403,6 +403,44 @@ does not say where it measures. Before -> after: understeer gradient
 overshoot, maximum lateral 1.323 -> 1.322 g, Zandvoort lap 3 2:00.473 ->
 2:00.483.
 
+## Tire temperatures against published windows (APE-374)
+
+The FF1600's tires run cold at Zandvoort: on the robot's laps (`drive
+lap 8`, air 20 degC, road 25 degC) the surface averages 40/45 degC front /
+rear on lap 3 and 45/52 by lap 8, the bulk of the tread (the carcass
+node) 40/46 and 49/56, still rising ~0.7 K a lap. Jacob's logged session
+(141 s from cold) warms no faster than the robot's first lap.
+
+Published:
+
+| Source | Tire | Window |
+|--------|------|--------|
+| S22 Nova / Avon brochure 2025-26 | ACB10, compound A29 "very hard", for Formula Ford | 70-110 degC, best ~85-105 (read off the chart) |
+| S23 Avon track tyre guide | Avon circuit tyres | grip 60-90 degC, not over 110; measured as bulk at the base of the tread, not the surface |
+| S24 Formula Vee tyre pack | Dunlop CR82 club cross-ply | 65-90 degC, within 5 degC across the tread |
+
+No pyrometer readings from an FF1600 on track were found, nor Avon's
+ACB10 pressures (a forum snippet's "19 psi hot" could not be opened).
+
+So our window (optimum 65 degC on the surface **[est]**) is ~30 K below
+the ACB10's, and the model's tires run ~20-30 K below even the bottom of
+the published one. The heat balance was checked against the racing-tire
+thermal literature (Farroni et al.'s TRT model and others, by search):
+they put the tread's forced convection at ~100 W/(m^2 K) (a Nu =
+0.0239 Re^0.805 correlation) and the tire-road contact at 12,000-30,000
+W/(m^2 K); ours are ~55 (1.5 + 0.8 v^0.8 W/K over 0.25 m^2 at 30 m/s) and
+~830 (10 W/K over a ~0.012 m^2 patch). The cooling is not too strong, if
+anything too weak: cutting the convection to a quarter would take the
+bulk to 76/90 degC by lap 8, but against the published coefficients. The
+missing part is heat input (the carcass's hysteresis under load and slip:
+the model puts only rolling resistance and 24 % of the slip power into
+the bulk), which no published data here pins down: APE-383.
+
+With the published window and today's heat balance, the tires would sit
+at the 8 % grip floor all session (robot lap 3 +0.09 s). Jacob chose to
+keep the 65 degC window until APE-383 finds the heat; nothing changed in
+the car. Sources S22-S24 are in the provenance file.
+
 ## Tire surface in a burnout (APE-369)
 
 Held at full throttle against a fence, the FF1600's inside rear spins at
