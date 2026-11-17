@@ -28,6 +28,9 @@ use std::path::Path;
 
 type P = (f64, f64);
 
+/// A line on the grid and its colour (the kerbs' outer edges).
+pub type Outline = (Vec<P>, [u8; 3]);
+
 /// What the loaded track says about itself (from `apex_track`).
 #[derive(Debug, Clone)]
 pub struct TrackFacts {
@@ -75,6 +78,8 @@ pub struct Inputs<'a> {
     /// The pit lane as built, and whether the recipe wants one.
     pub pit: Option<&'a crate::pit::Built>,
     pub pit_wanted: bool,
+    /// The kerbs' outer edges (grid) and their colours.
+    pub kerbs: &'a [Outline],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -471,6 +476,9 @@ fn draw(i: &Inputs, bg: Background, mut c: Canvas) -> Canvas {
         }
         c.polyline(&p.centre, false, [250, 150, 30], 2);
     }
+    for (line, color) in i.kerbs {
+        c.polyline(line, false, *color, 1);
+    }
     let centre: Vec<P> = st.iter().map(|s| (s[0], s[1])).collect();
     c.polyline(&centre, true, [230, 40, 40], 2);
     if n > 0 {
@@ -689,7 +697,7 @@ mod tests {
         let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0, pit: None });
         let grass = vec![inner.clone()];
         let mut i = Inputs { name: "square", dtm: &dtm, datum: "Ordnance Datum",
-            intensity: &EdgeSource::NONE, photo: None, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false };
+            intensity: &EdgeSource::NONE, photo: None, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false, kerbs: &[] };
         let checks = checklist(&i);
         assert!(checks.iter().all(|(s, _)| *s == Status::Ok), "{checks:?}");
 

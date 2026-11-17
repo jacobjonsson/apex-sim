@@ -108,6 +108,11 @@ pub struct TrackDefinition {
     /// run-off in place of the verge's flat grass. None: grass all round.
     #[serde(default)]
     pub runoff: Vec<RunoffDefinition>,
+    /// Kerbs placed by hand or measured (`[[kerb]]`, after `points`). When
+    /// the file lists any, they are the track's kerbs; with none, bends
+    /// tighter than `kerb_radius` get them (see `Track::build`).
+    #[serde(default, rename = "kerb")]
+    pub kerbs: Vec<KerbDefinition>,
     /// Closed centreline through these points, in driving order:
     /// [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width] (bank:
     /// positive raises the left edge; width: the asphalt width there,
@@ -224,6 +229,80 @@ impl RunoffSide {
         }
     }
 }
+
+/// A kerb (`[[kerb]]` in the track file, APE-354): along one side (or
+/// both) of the lap from `from` to `to`, `width` out from the asphalt edge,
+/// of a `kind` (its height, ridges and paint). Its ends ramp up over
+/// [`KERB_END_RAMP`] and narrow to the track's `kerb_width` there. Kerbs on
+/// one side may not overlap. Where the pit lane joins the lap the kerb
+/// gives way to it, as the curvature rule's do.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KerbDefinition {
+    pub side: RunoffSide,
+    /// Where it starts and ends along the lap [m from the start/finish
+    /// line], each in [0, lap length); `to` below `from` runs across the line.
+    pub from: f64,
+    pub to: f64,
+    /// Its width beyond the asphalt edge [m], `KERB_WIDTH` range (default:
+    /// the track's `kerb_width`).
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub kind: KerbKind,
+}
+
+/// A kerb's shape and paint ([`KerbDefinition`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KerbKind {
+    /// A narrow serrated kerb: raised [`KERB_HEIGHT`] at its outer edge,
+    /// rumble ridges across it, red and white stripes. The curvature
+    /// rule's kerbs are these.
+    #[default]
+    Raised,
+    /// A wide flat kerb: painted concrete level with the asphalt but for
+    /// [`FLAT_KERB_HEIGHT`], smooth, in long orange and white blocks.
+    Flat,
+}
+
+impl KerbKind {
+    /// Its name in a track file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Raised => "raised",
+            Self::Flat => "flat",
+        }
+    }
+
+    /// Height of its outer part above the asphalt [m].
+    pub fn height(self) -> f64 {
+        match self {
+            Self::Raised => KERB_HEIGHT,
+            Self::Flat => FLAT_KERB_HEIGHT,
+        }
+    }
+
+    /// Amplitude of the ridges across it [m].
+    fn ridge(self) -> f64 {
+        match self {
+            Self::Raised => KERB_RIDGE,
+            Self::Flat => 0.0,
+        }
+    }
+
+    /// Length of each stripe or block of paint [m], and its two colours
+    /// [linear RGB].
+    fn paint(self) -> (f64, [[f32; 3]; 2]) {
+        match self {
+            Self::Raised => (STRIPE, [[0.55, 0.03, 0.02], [0.7, 0.7, 0.68]]),
+            Self::Flat => (FLAT_KERB_BLOCK, [[0.62, 0.2, 0.02], [0.7, 0.7, 0.68]]),
+        }
+    }
+}
+
+/// Narrowest and widest kerb [m].
+pub const KERB_WIDTH: [f64; 2] = [0.3, 4.0];
 
 /// Run-off at one station and side: its material, how far its flat
 /// reaches beyond the kerb's outer edge there [m] (less towards the
@@ -410,6 +489,12 @@ fn material_table(conditions: &SurfaceConditions) -> [SurfaceProperties; Materia
 
 /// Kerb profile: rises this much over its first `KERB_RAMP` metres.
 const KERB_HEIGHT: f64 = 0.03;
+/// A flat kerb's (`KerbKind::Flat`) rise [m, est]: painted concrete laid
+/// level with the asphalt, a centimetre proud of it at its outer side.
+const FLAT_KERB_HEIGHT: f64 = 0.01;
+/// A flat kerb's blocks of paint [m]: about 7 m each at Zandvoort in the
+/// 2024 aerial photo (APE-354).
+const FLAT_KERB_BLOCK: f64 = 7.0;
 const KERB_RAMP: f64 = 0.25;
 /// Rumble ridges across the kerb: amplitude and wavelength [m].
 const KERB_RIDGE: f64 = 0.006;
@@ -455,8 +540,9 @@ const TERRAIN_COLOR: [f32; 3] = ROUGH_GRASS_COLOR;
 /// beside the asphalt where there is no kerb, and the inner edge of the
 /// flat verge, fading to [`GRASS_COLOR`] across it.
 const WORN_COLOR: [f32; 3] = [0.10, 0.092, 0.058];
-/// Kerb stripe length [m].
-const STRIPE: f64 = 1.5;
+/// A raised kerb's stripes [m]: about a metre each at Zandvoort in the
+/// 2024 aerial photo (APE-354: 0.7-1.5 m, mostly 0.8-1.0).
+const STRIPE: f64 = 1.0;
 /// Fraction of a bend's radius the inside of the cross-section may use, so
 /// tight bends don't fold the mesh over itself.
 const INNER_LIMIT: f64 = 0.8;
@@ -683,6 +769,12 @@ pub struct Track {
     triangles: Vec<Triangle>,
     /// Kerb flag per station: [right, left].
     kerbs: Vec<[bool; 2]>,
+    /// The kerb's kind per station [right, left] (where there is one).
+    kerb_kinds: Vec<[Option<KerbKind>; 2]>,
+    /// Width of the strip beyond the asphalt edge per station [right,
+    /// left] [m]: the kerb's (narrowing to `kerb_width` at its ends), or
+    /// `kerb_width` where there is none.
+    kerb_strip: Vec<[f64; 2]>,
     grid: Grid,
     terrain: Terrain,
     /// Start of each sector [m]; the first is the start/finish line.
@@ -849,89 +941,29 @@ impl Track {
             None => vec![[f64::INFINITY; 2]; n],
         };
 
-        // Kerbs, apex and exit. A bend is where the curvature (averaged over
-        // 6 m) is tighter than kerb_radius one way, carried on (hysteresis)
-        // while it stays tighter than twice that radius the same way, so a
-        // bend whose curvature dips for a moment is still one bend; bends
-        // the same way within KERB_MERGE are joined. The inside gets a kerb
-        // through the whole bend (the apex kerb), the outside one from the
-        // apex (its tightest point) to KERB_EXIT past its end (the exit
-        // kerb, where the car runs out). Both reach far enough that their
-        // ramped ends lie outside the bend.
-        let window = (3.0 / ds).ceil() as isize;
-        let smooth: Vec<f64> = (0..n as isize)
-            .map(|i| {
-                let sum: f64 = (-window..=window).map(|k| stations[(i + k).rem_euclid(n as isize) as usize].curvature).sum();
-                sum / (2 * window + 1) as f64
-            })
-            .collect();
-        let at = |i: isize| smooth[i.rem_euclid(n as isize) as usize];
-        let way = |i: isize, radius: f64| if at(i).abs() > 1.0 / radius { at(i).signum() as i8 } else { 0 };
-        // Grow each core (tighter than kerb_radius) while it stays tighter
-        // than twice the radius the same way.
-        let mut dir = vec![0i8; n];
-        for i in 0..n as isize {
-            let d = way(i, def.kerb_radius);
-            if d == 0 || dir[i as usize] != 0 {
-                continue;
-            }
-            for step in [-1isize, 1] {
-                let mut j = i;
-                for _ in 0..n {
-                    if way(j, 2.0 * def.kerb_radius) != d {
-                        break;
-                    }
-                    dir[j.rem_euclid(n as isize) as usize] = d;
-                    j += step;
-                }
-            }
-        }
-        // Runs of one direction: (first, last, direction), first < n.
-        let start = (0..n).find(|&i| dir[i] != dir[(i + n - 1) % n]).unwrap_or(0);
-        let mut runs: Vec<(isize, isize, i8)> = Vec::new();
-        let mut i = 0;
-        while i < n {
-            let d = dir[(start + i) % n];
-            let mut len = 1;
-            while i + len < n && dir[(start + i + len) % n] == d {
-                len += 1;
-            }
-            if d != 0 {
-                let a = (start + i) as isize;
-                match runs.last_mut() {
-                    Some(last) if last.2 == d && a - last.1 <= (KERB_MERGE / ds) as isize => last.1 = a + len as isize - 1,
-                    _ => runs.push((a, a + len as isize - 1, d)),
-                }
-            }
-            i += len;
-        }
-        if runs.len() > 1 {
-            let (first, last) = (runs[0], runs[runs.len() - 1]);
-            if first.2 == last.2 && first.0 + n as isize - last.1 <= (KERB_MERGE / ds) as isize {
-                runs[0].0 = last.0 - n as isize;
-                runs.pop();
-            }
-        }
-        let mut kerbs = vec![[false; 2]; n];
-        let (ramp, exit) = ((KERB_END_RAMP / ds).ceil() as isize, (KERB_EXIT / ds).ceil() as isize);
-        for (a, b, d) in runs {
-            let apex = (a..=b).max_by(|&p, &q| at(p).abs().total_cmp(&at(q).abs())).unwrap_or(a);
-            // Left bend (k > 0): the inside is the left (side 1).
-            let inside = usize::from(d > 0);
-            for (from, to, side) in [(a - ramp, b + ramp, inside), (apex, b + exit, 1 - inside)] {
-                for k in from..=to {
-                    kerbs[k.rem_euclid(n as isize) as usize][side] = true;
-                }
-            }
-        }
+        // Kerbs: the track file's, else by curvature (`curvature_kerbs`).
+        let mut kerb_kinds = if def.kerbs.is_empty() {
+            curvature_kerbs(&stations, ds, def.kerb_radius).into_iter().map(|k| k.map(|on| on.then_some(KerbKind::Raised))).collect()
+        } else {
+            kerb_stations(&def.kerbs, &stations, length).map_err(TrackError::Invalid)?
+        };
+        let kerb_width = |i: usize, side: usize| {
+            let st = &stations[i];
+            def.kerbs
+                .iter()
+                .filter(|k| k.side.sides().contains(&side) && (st.s - k.from).rem_euclid(length) <= (k.to - k.from).rem_euclid(length))
+                .find_map(|k| k.width)
+                .unwrap_or(def.kerb_width)
+        };
         // No kerb where the pit lane joins the lap: it gives way to the lane.
         for (i, near) in pit_near.iter().enumerate() {
             for side in 0..2 {
-                if near[side] < stations[i].half_width + def.kerb_width + PIT_KERB_CLEAR {
-                    kerbs[i][side] = false;
+                if kerb_kinds[i][side].is_some() && near[side] < stations[i].half_width + kerb_width(i, side) + PIT_KERB_CLEAR {
+                    kerb_kinds[i][side] = None;
                 }
             }
         }
+        let kerbs: Vec<[bool; 2]> = kerb_kinds.iter().map(|k| k.map(|k| k.is_some())).collect();
 
         // Run-off per station and side, and the flat verge's reach.
         let runoff = runoff_stations(&def.runoff, &stations, length).map_err(TrackError::Invalid)?;
@@ -956,11 +988,17 @@ impl Track {
                 })
             })
             .collect();
+        // The strip beyond the edge: the kerb's width, narrowing to the
+        // track's kerb_width at its ends as it ramps down.
+        let kerb_strip: Vec<[f64; 2]> = (0..n)
+            .map(|i| std::array::from_fn(|side| if kerbs[i][side] { def.kerb_width + (kerb_width(i, side) - def.kerb_width) * kerb_height[i][side] } else { def.kerb_width }))
+            .collect();
+        let widest_strip = kerb_strip.iter().flatten().fold(def.kerb_width, |a, &b| a.max(b));
 
         // Inner limit: the tightest curvature within the cross-section's
         // reach along the track, on the side the track bends towards.
         let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
-        let outer = widest + def.kerb_width + deepest + verge_slope;
+        let outer = widest + widest_strip + deepest + verge_slope;
         let span = (outer / ds).ceil() as isize;
         let mut inner_limit = vec![[f64::INFINITY; 2]; n];
         for i in 0..n as isize {
@@ -976,7 +1014,7 @@ impl Track {
 
         for (i, lim) in inner_limit.iter().enumerate() {
             let tight = lim[0].min(lim[1]);
-            if tight < stations[i].half_width + def.kerb_width {
+            if tight < stations[i].half_width + kerb_strip[i][0].max(kerb_strip[i][1]) {
                 return invalid(format!(
                     "bend at s = {:.0} m is too tight: radius ~{:.1} m for a {:.1} m wide track",
                     stations[i].s,
@@ -992,7 +1030,7 @@ impl Track {
         // kerbs. Otherwise one part's verge lies over the other's asphalt,
         // and where it is a little higher the surface lookup (highest
         // surface wins) reads grass on the other part's racing line.
-        let mut neighbour_limit = neighbour_limits(&stations, ds, def.kerb_width, outer);
+        let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer);
         // Beside the pit lane the verge stops short of it, leaving room for
         // the pit wall.
         let mut pit_clipped = vec![[false; 2]; n];
@@ -1000,7 +1038,7 @@ impl Track {
             for side in 0..2 {
                 let limit = pit_near[i][side] - PIT_WALL_ROOM;
                 let flat = runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
-                if limit < neighbour_limit[i][side] && limit < stations[i].half_width + def.kerb_width + flat + verge_slope {
+                if limit < neighbour_limit[i][side] && limit < stations[i].half_width + kerb_strip[i][side] + flat + verge_slope {
                     neighbour_limit[i][side] = limit;
                     pit_clipped[i][side] = true;
                 }
@@ -1013,11 +1051,11 @@ impl Track {
             let st = stations[i % n];
             let s = if i == n { length } else { st.s };
             let half = st.half_width;
-            let kerb_end = half + def.kerb_width;
-            let banked_left = st.left * st.bank.cos() + Vec3::Z * st.bank.sin();
             let raise = kerb_height[i % n];
             let mut ring = [Vec3::ZERO; RING];
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
+                let kerb_end = half + kerb_strip[i % n][side];
+                let kerb_top = kerb_kinds[i % n][side].map_or(0.0, KerbKind::height);
                 // The flat verge (grass, or the run-off) and how far below
                 // the asphalt it lies; the kerb strip, where there is no
                 // kerb, is grass or the paved run-off.
@@ -1048,9 +1086,9 @@ impl Track {
                         _ => d0,
                     };
                     let d = d0.min(inner_limit[i % n][side]);
-                    let mut p = st.centre + banked_left * (sign * d);
+                    let mut p = st.centre + banked_left_of(&st) * (sign * d);
                     match j {
-                        2 | 3 => p.z += -strip_drop + (KERB_HEIGHT + strip_drop) * raise[side],
+                        2 | 3 => p.z += -strip_drop + (kerb_top + strip_drop) * raise[side],
                         4 => {
                             // Run-off deeper than the grass verge's flat
                             // continues level beyond it (a banked plane
@@ -1062,7 +1100,7 @@ impl Track {
                             // the grass verge's depth, so it starts as the
                             // verge does).
                             let banked = d.min(kerb_end + VERGE_FLAT);
-                            p = st.centre + banked_left * (sign * banked) + st.left * (sign * (d - banked));
+                            p = st.centre + banked_left_of(&st) * (sign * banked) + st.left * (sign * (d - banked));
                             p.z -= flat_drop;
                             if let Some(ground) = terrain.as_ref().filter(|_| d > banked) {
                                 let x = ((d - banked) / RUNOFF_GROUND_BLEND).clamp(0.0, 1.0);
@@ -1093,7 +1131,7 @@ impl Track {
             // The pit lane's edges too, where it runs clear of the lap.
             if let Some(p) = &pit {
                 for (k, ps) in p.stations.iter().enumerate().step_by(stride) {
-                    if p.near_edge(k) > stations[ps.lap_index].half_width + def.kerb_width {
+                    if p.near_edge(k) > stations[ps.lap_index].half_width + kerb_strip[ps.lap_index][0].max(kerb_strip[ps.lap_index][1]) {
                         samples.extend([-1.0, 1.0].map(|sign| ps.centre + ps.left * (sign * (ps.half_width + PIT_SKIRT))));
                     }
                 }
@@ -1175,6 +1213,8 @@ impl Track {
             nodes,
             triangles,
             kerbs,
+            kerb_kinds,
+            kerb_strip,
             grid,
             terrain,
             sector_starts,
@@ -1257,6 +1297,23 @@ impl Track {
         &self.kerbs
     }
 
+    /// The kerb's kind per station: [right, left] (None: no kerb).
+    pub fn kerb_kinds(&self) -> &[[Option<KerbKind>; 2]] {
+        &self.kerb_kinds
+    }
+
+    /// Width of the strip beyond the asphalt edge at station `index`
+    /// [right, left] [m]: the kerb's where there is one (narrowing to the
+    /// track's `kerb_width` at its ends), else `kerb_width` of grass.
+    pub fn kerb_strip(&self, index: usize) -> [f64; 2] {
+        self.kerb_strip[index % self.stations.len()]
+    }
+
+    /// The widest kerb strip round the lap [m].
+    pub fn widest_kerb_strip(&self) -> f64 {
+        self.kerb_strip.iter().flatten().fold(self.definition.kerb_width, |a, &b| a.max(b))
+    }
+
     /// Run-off at station `index` [right, left] (None: the grass verge).
     pub fn runoff_at(&self, index: usize) -> [Option<Runoff>; 2] {
         self.runoff[index % self.stations.len()]
@@ -1267,7 +1324,7 @@ impl Track {
     /// border rows hold no rubber.
     pub fn track_map_half_width(&self) -> f64 {
         let widest = self.stations.iter().map(|s| s.half_width).fold(0.0, f64::max);
-        widest + self.definition.kerb_width + TRACK_MAP_MARGIN
+        widest + self.widest_kerb_strip() + TRACK_MAP_MARGIN
     }
 
     /// How far the track mesh reaches from the centreline at station
@@ -1293,7 +1350,7 @@ impl Track {
         let i = index % self.stations.len();
         let st = &self.stations[i];
         let flat = |side: usize| self.runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
-        let full = |side: usize| st.half_width + self.definition.kerb_width + flat(side) + self.definition.verge_width - VERGE_FLAT;
+        let full = |side: usize| st.half_width + self.kerb_strip[i][side] + flat(side) + self.definition.verge_width - VERGE_FLAT;
         let outer = self.verge_outer(i);
         std::array::from_fn(|side| {
             // The bend's own limit: 0.8 of its radius on the inside.
@@ -1462,7 +1519,7 @@ impl Track {
         // The lane passes the line where the lap's distance wraps.
         let line = st.windows(2).position(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * self.length).map(|k| k + 1);
         let target = line.map_or(0.5 * pit.length(), |k| st[k].s + PIT_BOX_PAST_LINE);
-        let clear = |k: usize| pit.near_edge(k) > self.stations[st[k].lap_index].half_width + self.definition.kerb_width + PIT_BOX_CLEAR;
+        let clear = |k: usize| { let i = st[k].lap_index; pit.near_edge(k) > self.stations[i].half_width + self.kerb_strip[i][0].max(self.kerb_strip[i][1]) + PIT_BOX_CLEAR };
         let k = (line.unwrap_or(0)..st.len()).filter(|&k| clear(k)).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
         let p = &st[k];
         let spot = p.centre + p.left * (pit.side() * (p.half_width - PIT_BOX_FROM_EDGE).max(0.0));
@@ -1608,7 +1665,11 @@ impl Track {
                     }
                     // The kerb stripes by the station's s; the wear by the
                     // node's, so neighbouring quads meet in the same colour.
-                    let color = if material == Material::Grass { vertex_color(j, material, self.nodes[k[c]].s, c) } else { strip_color(j, material, s) };
+                    let color = match material {
+                        Material::Grass => vertex_color(j, material, self.nodes[k[c]].s, c),
+                        Material::Kerb => kerb_color(self.kerb_kinds[i][usize::from(j > 5)].unwrap_or_default(), s),
+                        _ => strip_color(j, material, s),
+                    };
                     RenderVertex { position: q[c], normal, color, material, offset, s: self.nodes[k[c]].s }
                 }));
                 indices.extend(order.map(|k| base + k));
@@ -1737,8 +1798,16 @@ impl Track {
 
 impl Surface for Track {
     fn contact(&self, p: Vec3) -> SurfaceContact {
-        let (material, mut z, normal, s) = match self.triangle_at(p) {
+        let (material, mut z, normal, s, ridge) = match self.triangle_at(p) {
             Some((tri, w, _flat)) => {
+                // A lap triangle's station and side (strips 0-5 right,
+                // 6-10 left), for its kerb's ridges.
+                let ridge = if tri.material == Material::Kerb && !tri.pit {
+                    let a = tri.v[0] as usize;
+                    self.kerb_kinds[(a / RING) % self.stations.len()][usize::from(a % RING > 5)].map_or(0.0, KerbKind::ridge)
+                } else {
+                    0.0
+                };
                 let s = tri.v.iter().zip(w).map(|(&k, wk)| self.nodes[k as usize].s * wk).sum::<f64>();
                 let normal = tri
                     .v
@@ -1747,16 +1816,16 @@ impl Surface for Track {
                     .fold(Vec3::ZERO, |acc, (&k, wk)| acc + self.nodes[k as usize].normal * wk)
                     .try_normalize()
                     .unwrap_or(tri.normal);
-                (tri.material, self.smooth_height(tri, w, p), normal, s)
+                (tri.material, self.smooth_height(tri, w, p), normal, s, ridge)
             }
             None => {
                 let (h, gx, gy) = self.terrain.height_and_gradient(p.x, p.y);
-                (Material::Grass, h, Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z), 0.0)
+                (Material::Grass, h, Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z), 0.0, 0.0)
             }
         };
         z += self.definition.roughness * material.roughness_scale() * roughness(p.x, p.y);
-        if material == Material::Kerb {
-            z += KERB_RIDGE * 0.5 * (1.0 - (TAU * s / KERB_RIDGE_LENGTH).cos());
+        if ridge > 0.0 {
+            z += ridge * 0.5 * (1.0 - (TAU * s / KERB_RIDGE_LENGTH).cos());
         }
         // The plane through the surface point with the interpolated normal.
         SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: self.properties(material) }
@@ -1982,17 +2051,17 @@ fn vertex_color(j: usize, material: Material, s: f64, corner: usize) -> [f32; 3]
     std::array::from_fn(|k| base[k] + (WORN_COLOR[k] - base[k]) * wear)
 }
 
+/// A kerb's paint at `s` along the lap: its kind's stripes or blocks.
+fn kerb_color(kind: KerbKind, s: f64) -> [f32; 3] {
+    let (length, colors) = kind.paint();
+    colors[((s / length).floor() as i64).rem_euclid(2) as usize]
+}
+
 fn strip_color(j: usize, material: Material, s: f64) -> [f32; 3] {
     match material {
         Material::Grass if j == 0 || j == 10 => ROUGH_GRASS_COLOR,
         Material::Grass => GRASS_COLOR,
-        Material::Kerb => {
-            if (s / STRIPE).floor() as i64 % 2 == 0 {
-                [0.55, 0.03, 0.02]
-            } else {
-                [0.7, 0.7, 0.68]
-            }
-        }
+        Material::Kerb => kerb_color(KerbKind::Raised, s),
         Material::Line => [0.6, 0.6, 0.58],
         Material::Asphalt => [0.045, 0.045, 0.05],
         Material::Gravel => GRAVEL_COLOR,
@@ -2149,6 +2218,123 @@ impl Grid {
 }
 
 
+/// The generic kerbs, for a track file that lists none: per station
+/// [right, left], whether a kerb is there.
+///
+/// Kerbs, apex and exit. A bend is where the curvature (averaged over
+/// 6 m) is tighter than kerb_radius one way, carried on (hysteresis)
+/// while it stays tighter than twice that radius the same way, so a
+/// bend whose curvature dips for a moment is still one bend; bends
+/// the same way within KERB_MERGE are joined. The inside gets a kerb
+/// through the whole bend (the apex kerb), the outside one from the
+/// apex (its tightest point) to KERB_EXIT past its end (the exit
+/// kerb, where the car runs out). Both reach far enough that their
+/// ramped ends lie outside the bend.
+fn curvature_kerbs(stations: &[Station], ds: f64, kerb_radius: f64) -> Vec<[bool; 2]> {
+    let n = stations.len();
+    let window = (3.0 / ds).ceil() as isize;
+    let smooth: Vec<f64> = (0..n as isize)
+        .map(|i| {
+            let sum: f64 = (-window..=window).map(|k| stations[(i + k).rem_euclid(n as isize) as usize].curvature).sum();
+            sum / (2 * window + 1) as f64
+        })
+        .collect();
+    let at = |i: isize| smooth[i.rem_euclid(n as isize) as usize];
+    let way = |i: isize, radius: f64| if at(i).abs() > 1.0 / radius { at(i).signum() as i8 } else { 0 };
+    // Grow each core (tighter than kerb_radius) while it stays tighter
+    // than twice the radius the same way.
+    let mut dir = vec![0i8; n];
+    for i in 0..n as isize {
+        let d = way(i, kerb_radius);
+        if d == 0 || dir[i as usize] != 0 {
+            continue;
+        }
+        for step in [-1isize, 1] {
+            let mut j = i;
+            for _ in 0..n {
+                if way(j, 2.0 * kerb_radius) != d {
+                    break;
+                }
+                dir[j.rem_euclid(n as isize) as usize] = d;
+                j += step;
+            }
+        }
+    }
+    // Runs of one direction: (first, last, direction), first < n.
+    let start = (0..n).find(|&i| dir[i] != dir[(i + n - 1) % n]).unwrap_or(0);
+    let mut runs: Vec<(isize, isize, i8)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let d = dir[(start + i) % n];
+        let mut len = 1;
+        while i + len < n && dir[(start + i + len) % n] == d {
+            len += 1;
+        }
+        if d != 0 {
+            let a = (start + i) as isize;
+            match runs.last_mut() {
+                Some(last) if last.2 == d && a - last.1 <= (KERB_MERGE / ds) as isize => last.1 = a + len as isize - 1,
+                _ => runs.push((a, a + len as isize - 1, d)),
+            }
+        }
+        i += len;
+    }
+    if runs.len() > 1 {
+        let (first, last) = (runs[0], runs[runs.len() - 1]);
+        if first.2 == last.2 && first.0 + n as isize - last.1 <= (KERB_MERGE / ds) as isize {
+            runs[0].0 = last.0 - n as isize;
+            runs.pop();
+        }
+    }
+    let mut kerbs = vec![[false; 2]; n];
+    let (ramp, exit) = ((KERB_END_RAMP / ds).ceil() as isize, (KERB_EXIT / ds).ceil() as isize);
+    for (a, b, d) in runs {
+        let apex = (a..=b).max_by(|&p, &q| at(p).abs().total_cmp(&at(q).abs())).unwrap_or(a);
+        // Left bend (k > 0): the inside is the left (side 1).
+        let inside = usize::from(d > 0);
+        for (from, to, side) in [(a - ramp, b + ramp, inside), (apex, b + exit, 1 - inside)] {
+            for k in from..=to {
+                kerbs[k.rem_euclid(n as isize) as usize][side] = true;
+            }
+        }
+    }
+    kerbs
+}
+
+/// Kerb kind per station [right, left] from the track file's kerbs (see
+/// [`KerbDefinition`]).
+fn kerb_stations(kerbs: &[KerbDefinition], stations: &[Station], length: f64) -> Result<Vec<[Option<KerbKind>; 2]>, String> {
+    let mut out = vec![[None; 2]; stations.len()];
+    for (k, kerb) in kerbs.iter().enumerate() {
+        if !((0.0..length).contains(&kerb.from) && (0.0..length).contains(&kerb.to) && kerb.from != kerb.to) {
+            return Err(format!("[[kerb]] {k}: from {} and to {} must differ, each in [0, {length:.0}) m", kerb.from, kerb.to));
+        }
+        let [narrowest, widest] = KERB_WIDTH;
+        if let Some(w) = kerb.width.filter(|w| !(narrowest..=widest).contains(w)) {
+            return Err(format!("[[kerb]] {k}: width {w} must be in [{narrowest}, {widest}] m"));
+        }
+        let span = (kerb.to - kerb.from).rem_euclid(length);
+        for (i, st) in stations.iter().enumerate() {
+            if (st.s - kerb.from).rem_euclid(length) > span {
+                continue;
+            }
+            for &side in kerb.side.sides() {
+                if out[i][side].is_some() {
+                    let name = if side == 0 { "right" } else { "left" };
+                    return Err(format!("[[kerb]] {k}: overlaps another kerb on the {name} at s = {:.0} m", st.s));
+                }
+                out[i][side] = Some(kerb.kind);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A station's left vector tilted by its bank: across the banked plane.
+fn banked_left_of(st: &Station) -> Vec3 {
+    st.left * st.bank.cos() + Vec3::Z * st.bank.sin()
+}
+
 /// Per station and side ([right, left]), how far the cross-section may
 /// reach before it meets the grass of another part of the lap passing
 /// beside it [m]: the edge of its own kerb plus half the free grass
@@ -2157,7 +2343,7 @@ impl Grid {
 /// as other when they are more than twice that far apart along the lap,
 /// as in [`Track::close_approaches`]; nearer ones are the same stretch of
 /// track round a bend, which the inner limit handles.
-fn neighbour_limits(stations: &[Station], ds: f64, kerb_width: f64, reach: f64) -> Vec<[f64; 2]> {
+fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reach: f64) -> Vec<[f64; 2]> {
     let n = stations.len();
     let length = ds * n as f64;
     let span = 2.0 * reach;
@@ -2193,9 +2379,10 @@ fn neighbour_limits(stations: &[Station], ds: f64, kerb_width: f64, reach: f64) 
                     if lateral.abs() > span {
                         continue;
                     }
-                    let (own, other) = (a.half_width + kerb_width, b.half_width + kerb_width);
-                    let free = (lateral.abs() - own - other).max(0.0);
                     let side = usize::from(lateral > 0.0);
+                    // The other part faces this one with whichever side.
+                    let (own, other) = (a.half_width + kerb_strip[i][side], b.half_width + kerb_strip[j][0].max(kerb_strip[j][1]));
+                    let free = (lateral.abs() - own - other).max(0.0);
                     limits[i][side] = limits[i][side].min(own + 0.5 * free);
                 }
             }
@@ -2470,6 +2657,54 @@ mod tests {
         assert_eq!(side(100.0, 0.0, -1.0), Material::Grass);
     }
 
+    /// A track file's kerbs (`[[kerb]]`, APE-354) replace the curvature
+    /// rule's: on the oval, a flat kerb 2.4 m wide on the left of the
+    /// bottom straight (s 60 .. 140 m) and a raised one 0.8 m wide on the
+    /// right across the start line; the bends have none. The flat kerb
+    /// stands its height without ridges, narrows to `kerb_width` at its
+    /// ends and widens the strip (the verge starts beyond it); the raised
+    /// one has the ridges.
+    #[test]
+    fn listed_kerbs_replace_the_curvature_rule() {
+        let text = format!(
+            "{OVAL}\n[[kerb]]\nside = \"left\"\nfrom = 60.0\nto = 140.0\nwidth = 2.4\nkind = \"flat\"\n\
+             [[kerb]]\nside = \"right\"\nfrom = 700.0\nto = 20.0\nwidth = 0.8\n"
+        );
+        let t = Track::from_toml_str(&text).unwrap();
+        let length = t.length();
+        let at = |s: f64, offset: f64| {
+            let st = t.stations()[t.station_index(s)];
+            st.centre + st.left * offset + Vec3::Z
+        };
+        // The flat kerb: the strip is 2.4 m in its middle, kerb all across.
+        let i = t.station_index(100.0);
+        assert_eq!(t.kerb_kinds()[i], [None, Some(KerbKind::Flat)]);
+        assert!((t.kerb_strip(i)[1] - 2.4).abs() < 1e-9 && (t.kerb_strip(i)[0] - t.definition.kerb_width).abs() < 1e-9, "{:?}", t.kerb_strip(i));
+        for offset in [5.3, 6.5, 7.2] {
+            let c = t.contact(at(100.3, offset));
+            assert_eq!(c.properties, Material::Kerb.properties(), "{offset}");
+            assert!((c.point.z - FLAT_KERB_HEIGHT).abs() < 2e-3, "flat kerb at {offset}: {}", c.point.z);
+        }
+        assert_eq!(t.material_at(at(100.3, 7.6)), Material::Grass, "the verge beyond it");
+        // Its ends narrow to kerb_width (1.2 m by default).
+        assert!((t.kerb_strip(t.station_index(60.0))[1] - t.definition.kerb_width).abs() < 1e-9);
+        // The raised kerb across the line: ridges (heights vary along it).
+        let st = t.stations()[t.station_index(length - 10.0)];
+        let zs: Vec<f64> = (0..8).map(|k| t.contact(st.centre + st.tangent * (0.1 * f64::from(k)) - st.left * 5.4 + Vec3::Z).point.z).collect();
+        assert!(zs.iter().all(|&z| z > 0.02), "{zs:?}");
+        assert!(zs.iter().fold(0.0f64, |a, &z| a.max(z)) - zs.iter().fold(1.0f64, |a, &z| a.min(z)) > 0.003, "ridges {zs:?}");
+        assert_eq!(t.kerb_kinds()[t.station_index(10.0)][0], Some(KerbKind::Raised));
+        // None in the bends, where the curvature rule put them.
+        let rule = Track::from_toml_str(OVAL).unwrap();
+        let bend = t.station_index(330.0);
+        assert!(rule.kerbs()[bend].iter().any(|&k| k) && t.kerbs()[bend] == [false, false]);
+        // Kerbs out of range, or overlapping on one side, are refused.
+        for bad in ["side = \"right\"\nfrom = 60.0\nto = 140.0\nwidth = 5.0", "side = \"both\"\nfrom = 120.0\nto = 150.0", "side = \"right\"\nfrom = 60.0\nto = 1e4"] {
+            let text = format!("{OVAL}\n[[kerb]]\nside = \"left\"\nfrom = 60.0\nto = 140.0\n[[kerb]]\n{bad}\n");
+            assert!(matches!(Track::from_toml_str(&text), Err(TrackError::Invalid(_))), "{bad}");
+        }
+    }
+
     /// Two parts of the lap side by side (the waist of a figure-of-eight
     /// that does not cross: the straights 12 m apart, the upper one 0.4 m
     /// higher), as at Cadwell Park. Each part's verge stops halfway across
@@ -2501,7 +2736,7 @@ mod tests {
         assert!(low < 0.1 && high > 0.25, "grass {low:.3} / {high:.3} m either side of the midline");
         // Parts far apart are untouched: the oval is the same as before.
         let oval = Track::from_toml_str(OVAL).unwrap();
-        assert!(neighbour_limits(oval.stations(), oval.length() / oval.stations().len() as f64, 1.0, 20.0).iter().all(|l| l[0].is_infinite() && l[1].is_infinite()));
+        assert!(neighbour_limits(oval.stations(), oval.length() / oval.stations().len() as f64, &vec![[1.0; 2]; oval.stations().len()], 20.0).iter().all(|l| l[0].is_infinite() && l[1].is_infinite()));
     }
 
     #[test]
@@ -2853,25 +3088,29 @@ mod terrain_tests {
     #[test]
     fn track_surface_is_unchanged() {
         let (flat, terrain) = (zandvoort(false), zandvoort(true));
-        let kerb = flat.definition.kerb_width;
+        let n = flat.stations().len();
         let mut checked = 0;
         // Lean of the flat grass's contact normal from its facet's normal.
         let mut lean = [0.0f64; 2];
         for (i, st) in flat.stations().iter().enumerate().step_by(3) {
-            let next = flat.stations()[(i + 1) % flat.stations().len()];
+            let next = flat.stations()[(i + 1) % n];
             // Zandvoort's width changes along the lap: the kerbs end, and the
             // flat grass (VERGE_FLAT wide) starts, at each station's own.
             let (narrow, wide) = (st.half_width.min(next.half_width), st.half_width.max(next.half_width));
             // Across a bank (Arie Luyendyk's 17 deg) the kerb and the flat
             // grass end nearer the centreline seen from above.
             let level = st.bank.abs().max(next.bank.abs()).cos();
-            let kerb_end = (narrow + kerb) * level;
-            let flat_end = (narrow + kerb + VERGE_FLAT) * level - 0.2;
+            // The kerb strip's width on each side (a measured kerb's, or
+            // kerb_width), narrowest and widest of the two stations.
+            let strip = |side: usize, f: fn(f64, f64) -> f64| f(flat.kerb_strip(i)[side], flat.kerb_strip((i + 1) % n)[side]);
             for along in [0.0, 0.37, 0.81] {
                 let centre = st.centre + (next.centre - st.centre) * along;
                 let left = (st.left + (next.left - st.left) * along).try_normalize().unwrap();
                 for k in -60..=60 {
                     let offset = 0.2 * f64::from(k); // out to the flat grass's end
+                    let side = usize::from(offset > 0.0);
+                    let kerb_end = (narrow + strip(side, f64::min)) * level;
+                    let flat_end = (narrow + strip(side, f64::min) + VERGE_FLAT) * level - 0.2;
                     if offset.abs() > flat_end {
                         continue;
                     }
@@ -2883,7 +3122,7 @@ mod terrain_tests {
                     // stations' nodes: 15 cm in from it to be on the kerb.)
                     if offset.abs() < kerb_end - 0.15 {
                         assert_eq!(a.normal, b.normal, "s = {} offset {offset}", st.s);
-                    } else if offset.abs() > wide + kerb + 1e-6 {
+                    } else if offset.abs() > wide + strip(side, f64::max) + 1e-6 {
                         for (lean, (t, c)) in lean.iter_mut().zip([(&flat, a), (&terrain, b)]) {
                             let facet = t.triangle_at(p).unwrap().0.normal;
                             *lean = lean.max((c.normal - facet).length());
@@ -2962,15 +3201,12 @@ mod terrain_tests {
     #[test]
     fn verge_meets_terrain_continuously() {
         let t = zandvoort(true);
-        let kerb = t.definition.kerb_width;
         assert!(t.verge_edge_step() < 0.002, "step {} mm", 1e3 * t.verge_edge_step());
         let st = t.stations();
         let n = st.len();
         let mut worst: f64 = 0.0;
         for i in (0..n).step_by(5) {
             let (a, b) = (st[i], st[(i + 1) % n]);
-            // From the end of the flat grass: each station's width on.
-            let start = a.half_width.max(b.half_width) + kerb + VERGE_FLAT;
             let centre = (a.centre + b.centre) * 0.5;
             let left = (a.left + b.left).try_normalize().unwrap();
             for (j, side) in [-1.0, 1.0].into_iter().enumerate() {
@@ -2979,6 +3215,9 @@ mod terrain_tests {
                 if t.verge_meets_neighbour(i)[j] || t.verge_meets_neighbour((i + 1) % n)[j] {
                     continue;
                 }
+                // From the end of the flat grass: each station's width and
+                // kerb strip on.
+                let start = (a.half_width + t.kerb_strip(i)[j]).max(b.half_width + t.kerb_strip((i + 1) % n)[j]) + VERGE_FLAT;
                 let mut prev: Option<f64> = None;
                 for k in 0..1000 {
                     let d = start + 0.02 * f64::from(k); // 20 m out

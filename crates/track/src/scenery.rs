@@ -541,9 +541,11 @@ impl<'a> NearTrack<'a> {
     /// Distance from (x, y) to the nearest track edge (the asphalt plus
     /// its kerbs), negative on it; `reach` if nothing is that close.
     fn clearance(&self, x: f64, y: f64, reach: f64) -> f64 {
-        let kerb = self.track.definition.kerb_width;
         match self.nearest(x, y, reach + 20.0) {
-            Some((i, d)) => (d - self.track.stations()[i].half_width - kerb).min(reach),
+            Some((i, d)) => {
+                let kerb = self.track.kerb_strip(i);
+                (d - self.track.stations()[i].half_width - kerb[0].max(kerb[1])).min(reach)
+            }
             None => reach,
         }
     }
@@ -1206,7 +1208,7 @@ fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &
 fn place_gantry(track: &Track) -> Option<Gantry> {
     let st = track.stations()[0];
     // A post on the pit wall where the pit lane runs closer.
-    let half_span = track.pit_wall_offset(0).iter().flatten().fold(st.half_width + track.definition.kerb_width + 1.2, |a, &o| a.min(o));
+    let half_span = track.pit_wall_offset(0).iter().flatten().fold(st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) + 1.2, |a, &o| a.min(o));
     // Both posts on this part of the lap's own ground.
     let ok = |side: f64| {
         let p = st.centre + st.left * (side * half_span);
@@ -1242,7 +1244,7 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
             let t = st[i];
             let o = offset + MARSHAL_BEHIND;
             let (x, y) = (t.centre.x + t.left.x * side.sign() * o, t.centre.y + t.left.y * side.sign() * o);
-            let own = o - t.half_width - track.definition.kerb_width;
+            let own = o - t.half_width - track.kerb_strip(i)[side.index()];
             if track.on_mesh(x, y) || near.clearance(x, y, own + 20.0) < own - 0.5 || blocked.hits(x, y, 2.0) {
                 continue;
             }
@@ -1298,8 +1300,9 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
             let i = (e + n - ((d / ds).round() as usize % n)) % n;
             let t = st[i];
             let outer = track.verge_outer(i)[side.index()];
-            let o = (t.half_width + track.definition.kerb_width + 2.5).min(outer - 0.8);
-            if o < t.half_width + track.definition.kerb_width + 0.8 {
+            let kerb = track.kerb_strip(i)[side.index()];
+            let o = (t.half_width + kerb + 2.5).min(outer - 0.8);
+            if o < t.half_width + kerb + 0.8 {
                 continue;
             }
             let (x, y) = (t.centre.x + t.left.x * side.sign() * o, t.centre.y + t.left.y * side.sign() * o);
@@ -1540,7 +1543,7 @@ mod tests {
             // the kerb's width (the verge narrows to a strip beside the
             // lane, as on Spa's start straight); off the asphalt either way.
             let on_pit_wall = track.pit_wall_offset(0).iter().flatten().any(|&o| (o - g.half_span).abs() < 1e-9);
-            assert!(g.half_span > st.half_width + track.definition.kerb_width || (on_pit_wall && g.half_span > st.half_width + 0.5), "gantry posts {:.2} m out", g.half_span);
+            assert!(g.half_span > st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) || (on_pit_wall && g.half_span > st.half_width + 0.5), "gantry posts {:.2} m out", g.half_span);
             assert!(g.clearance >= 5.0);
         }
         for p in sc.marshal_posts.iter().chain(sc.brake_boards.iter().map(|b| &b.at)) {

@@ -295,13 +295,17 @@ mod tests {
             // Park's start straight and the run up to the Mountain: about 2 m
             // between kerbs).
             let (_, wide) = track.edge_offset_range();
-            let kerb = track.definition.kerb_width;
             let stations = track.stations();
-            let half = |s: f64| stations[(s / track.length() * stations.len() as f64).round() as usize % stations.len()].half_width;
+            let index = |s: f64| (s / track.length() * stations.len() as f64).round() as usize % stations.len();
+            // The asphalt and its kerb strip there (the wider side).
+            let reach = |s: f64| {
+                let strip = track.kerb_strip(index(s));
+                stations[index(s)].half_width + strip[0].max(strip[1])
+            };
             let overlaps: Vec<_> = track
-                .close_approaches(2.0 * (wide + kerb) + 1.0)
+                .close_approaches(2.0 * (wide + track.widest_kerb_strip()) + 1.0)
                 .into_iter()
-                .filter(|&(s1, s2, d)| d < half(s1) + half(s2) + 2.0 * kerb + 1.0)
+                .filter(|&(s1, s2, d)| d < reach(s1) + reach(s2) + 1.0)
                 .collect();
             assert!(overlaps.is_empty(), "{}: separate parts of the lap closer than 1 m between kerbs at (s1, s2, distance) {overlaps:.0?}", t.id);
             let paint = [Material::Asphalt.properties(), Material::Line.properties()];
@@ -344,7 +348,7 @@ mod tests {
                         assert_eq!(c.properties, paint[0], "{}: pit box corner off the lane's asphalt", t.id);
                         assert!((c.point.z - near.centre.z).abs() < 0.3, "{}: pit box corner at {:.2} m, lane at {:.2} m", t.id, c.point.z, near.centre.z);
                         let at = track.locate(p, None);
-                        assert!(at.offset.abs() > track.edge_offset_at(at.index) + kerb, "{}: pit box on the lap", t.id);
+                        assert!(at.offset.abs() > track.edge_offset_at(at.index) + track.kerb_strip(at.index)[0].max(track.kerb_strip(at.index)[1]), "{}: pit box on the lap", t.id);
                     }
                     let st = pit.stations();
                     let lap_s = |p: &crate::PitStation| track.stations()[p.lap_index].s;
