@@ -174,20 +174,34 @@ cargo xtask verify
 ```
 
 Runs clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
-10 --shots out/verify/shots` in order, then prints a table and exits
-non-zero if any step failed. Use it (in the foreground, it returns when
+10 --shots out/verify/shots` in order, then prints a table. It exits 0
+on pass, 1 on a failure and 3 on needs review (a reference missing or
+changed: not a pass, say so). Use it (in the foreground, it returns when
 done) instead of starting `preview`, `bench` or `lap` in the background
-and polling their output. Read `out/verify/summary.json` for the results
-(each step's pass, time, key numbers, log under `out/verify/` and failure
-excerpt); `drive preview|bench|lap --summary FILE` writes the same JSON
-for a single run.
+and polling their output. Results are in `out/verify/summary.json`, in
+the shared result schema (docs/VERIFICATION.md): a check per step and
+per failing test, with status, metrics (unit, threshold, the threshold's
+source), evidence, failure excerpt and the command that reruns just that
+check. Each run is also bundled in `out/evidence/<id>/` (manifest,
+copies of every log, summary, shot and trace with SHA-256, and the
+uncommitted changes as a diff), enough to rebuild the tree and rerun any
+failed check. `cargo xtask report [PATH|latest]` prints any result or
+bundle (also `out/scenario/result.json` from `drive scenario`); `drive
+preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
   a short `drive bench` and three `preview --field 12` runs, their
   medians gated against this machine's baseline in
   `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
-  pass, fps, audio underruns). `--save-baseline` replaces the baseline:
-  only when a change is meant to cost time, and say so in the commit.
+  pass, fps, audio underruns). `--save-baseline` writes this machine's
+  baseline into the working tree: only when a change is meant to cost
+  time (or there is none yet), in a commit of its own that says so.
+- Baselines and thresholds are governed (`data/verify/references.toml`):
+  verify judges against them as approved on `main`, never the branch's
+  copy, and its `refs` check marks any change a branch makes to them
+  needs review, classified (tightened, loosened, shifted, added,
+  removed). Jacob approves such changes when they land. Never loosen a
+  reference to make a check pass, and report needs review as such.
 - `--quick` (no tests; under a minute with the release build warm, about
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only

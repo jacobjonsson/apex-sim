@@ -1,0 +1,75 @@
+# What verification judges against (APE-332; tools/xtask/src/refs.rs,
+# docs/VERIFICATION.md). `cargo xtask verify` reads each of these as
+# approved on `main` (at the merge base of HEAD and main), never the
+# branch's copy, and its `refs` check flags any change a branch makes to
+# them as needs_review: a person approves it, and it becomes the
+# reference once merged to main.
+#
+# Per reference:
+#   id      short name, used in the report (`refs` check)
+#   path    the file, from the workspace root
+#   format  how a change is classified: perf_baseline (per machine, track
+#           and metric: tightened = a better number, loosened = a worse
+#           one accepted), robot_lap (per track window: narrower =
+#           tightened, wider = loosened, moved = shifted), rust_items
+#           (the named items' text), file (any line)
+#   items   rust_items: how each item's first line starts
+#   kind    what kind of truth it stands for: measured, regulatory,
+#           published, estimated, baseline (our own earlier results),
+#           policy (a rule we set), mixed (tagged per value in the file)
+#   about   one line for the report
+#
+# This file is itself governed: a branch that edits it needs review.
+
+[[reference]]
+id = "registry"
+path = "data/verify/references.toml"
+format = "file"
+kind = "policy"
+about = "this list of governed references"
+
+[[reference]]
+id = "perf_baseline"
+path = "data/perf/baseline.toml"
+format = "perf_baseline"
+kind = "baseline"
+about = "per-machine timing baselines for `verify --perf` (FFB, physics, GPU, fps)"
+
+[[reference]]
+id = "perf_tolerances"
+path = "tools/xtask/src/perf.rs"
+format = "rust_items"
+items = ["pub(crate) fn spec"]
+kind = "policy"
+about = "how far each perf metric may drift from its baseline"
+
+[[reference]]
+id = "robot_lap_windows"
+path = "data/tracks/library.toml"
+format = "robot_lap"
+kind = "baseline"
+about = "where the robot's flying lap must land per track (`drive lap`, the track tests)"
+
+[[reference]]
+id = "gpu_budget"
+path = "tools/drive/src/quality.rs"
+format = "rust_items"
+items = ["pub const TARGET_HZ", "pub const GPU_SHARE", "pub const PASS_SHARES"]
+kind = "policy"
+about = "the GPU frame budget and each pass's share, which the preview fails on"
+
+[[reference]]
+id = "latency_targets"
+path = "crates/core/src/latency.rs"
+format = "rust_items"
+items = ["pub const INPUT_TO_FORCE", "pub const SET_TO_FORCE", "pub const INPUT_TO_PRESENT", "pub fn input_to_vblank"]
+kind = "policy"
+about = "the FFB and display latency targets"
+
+[[reference]]
+id = "ff1600_targets"
+path = "crates/vehicle/src/validation.rs"
+format = "rust_items"
+items = ["pub const FF1600_TARGETS"]
+kind = "mixed"
+about = "the FF1600 validation bands, each tagged [reg], [pub] or [est] (docs/VALIDATION.md)"

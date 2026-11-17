@@ -18,6 +18,7 @@ tracy = ["apex-core/tracy"]
 [dependencies]
 apex-audio.workspace = true
 apex-core.workspace = true
+apex-evidence.workspace = true
 apex-platform.workspace = true
 apex-render.workspace = true
 apex-tire.workspace = true
