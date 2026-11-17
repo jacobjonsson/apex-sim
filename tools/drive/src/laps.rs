@@ -208,7 +208,10 @@ mod tests {
             -closest
         );
         assert!(lap.valid());
-        assert!(outermost > 0.5 && closest < -0.3, "{outermost} {closest}");
+        // (With the gravel traps and paved run-off beyond the left edge,
+        // APE-356, the outer tire runs up to 1.3 m wide and the inner one
+        // comes to 0.2 m inside.)
+        assert!(outermost > 0.5 && closest < -0.15, "{outermost} {closest}");
     }
 
     /// The FF1600 rolling into a gravel trap at 25 m/s (clutch in, no

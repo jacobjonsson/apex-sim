@@ -1484,3 +1484,175 @@ from = 3732.9
 to = 3781.9
 width = 1.9
 kind = "raised"
+
+# Run-off (APE-356): gravel traps and paved run-off measured in the aerial photo (side,
+# start and end, depth beyond the kerb strip: the median of the zone's stations', with
+# their 10-90 % range). The zones widen at 45 degrees from their ends.
+[[runoff]] # Tarzanbocht, 41 m, depth 7-46 m
+surface = "asphalt"
+side = "left"
+from = 262.0
+to = 302.0
+depth = 18.0
+[[runoff]] # Tarzanbocht, 76 m, depth 14-35 m
+surface = "gravel"
+side = "left"
+from = 303.0
+to = 378.0
+depth = 26.5
+[[runoff]] # after Tarzanbocht, 47 m, depth 8-10 m
+surface = "asphalt"
+side = "left"
+from = 379.0
+to = 425.0
+depth = 8.5
+[[runoff]] # after Tarzanbocht, 15 m, depth 6-8 m
+surface = "gravel"
+side = "left"
+from = 426.0
+to = 440.0
+depth = 6.5
+[[runoff]] # -, 39 m, depth 2-6 m
+surface = "asphalt"
+side = "left"
+from = 446.0
+to = 484.0
+depth = 5.0
+[[runoff]] # Gerlachbocht, 16 m, depth 4-12 m
+surface = "asphalt"
+side = "left"
+from = 633.0
+to = 648.0
+depth = 11.0
+[[runoff]] # after Gerlachbocht, 95 m, depth 5-21 m
+surface = "gravel"
+side = "left"
+from = 649.0
+to = 743.0
+depth = 11.0
+[[runoff]] # Hugenholtzbocht, 112 m, depth 3-5 m
+surface = "asphalt"
+side = "right"
+from = 745.0
+to = 856.0
+depth = 4.0
+[[runoff]] # Hunserug, 54 m, depth 4-6 m
+surface = "asphalt"
+side = "left"
+from = 878.0
+to = 931.0
+depth = 5.0
+[[runoff]] # Hunserug, 14 m, depth 4-6 m
+surface = "gravel"
+side = "left"
+from = 1010.0
+to = 1023.0
+depth = 5.0
+[[runoff]] # Slotemakerbocht, 12 m, depth 3-3 m
+surface = "gravel"
+side = "right"
+from = 1324.0
+to = 1335.0
+depth = 3.0
+[[runoff]] # Slotemakerbocht, 46 m, depth 3-10 m
+surface = "asphalt"
+side = "right"
+from = 1336.0
+to = 1381.0
+depth = 9.5
+[[runoff]] # Scheivlak, 322 m, depth 10-31 m
+surface = "gravel"
+side = "left"
+from = 1505.0
+to = 1826.0
+depth = 22.0
+[[runoff]] # Mastersbocht, 92 m, depth 17-44 m
+surface = "gravel"
+side = "left"
+from = 1979.0
+to = 2070.0
+depth = 27.5
+[[runoff]] # Mastersbocht, 25 m, depth 8-14 m
+surface = "asphalt"
+side = "left"
+from = 2071.0
+to = 2095.0
+depth = 11.0
+[[runoff]] # -, 34 m, depth 22-36 m
+surface = "gravel"
+side = "left"
+from = 2202.0
+to = 2235.0
+depth = 27.0
+[[runoff]] # -, 172 m, depth 8-23 m
+surface = "gravel"
+side = "right"
+from = 2425.0
+to = 2596.0
+depth = 17.5
+[[runoff]] # -, 15 m, depth 3-4 m
+surface = "gravel"
+side = "right"
+from = 2626.0
+to = 2640.0
+depth = 3.0
+[[runoff]] # -, 35 m, depth 3-3 m
+surface = "asphalt"
+side = "right"
+from = 2655.0
+to = 2689.0
+depth = 3.0
+[[runoff]] # -, 17 m, depth 3-10 m
+surface = "gravel"
+side = "right"
+from = 2690.0
+to = 2706.0
+depth = 3.0
+[[runoff]] # Hans Ernst chicane, 16 m, depth 12-37 m
+surface = "asphalt"
+side = "left"
+from = 3040.9
+to = 3055.9
+depth = 32.5
+[[runoff]] # Hans Ernst chicane, 94 m, depth 28-33 m
+surface = "gravel"
+side = "left"
+from = 3056.9
+to = 3149.9
+depth = 29.5
+[[runoff]] # Hans Ernst chicane, 15 m, depth 2-28 m
+surface = "asphalt"
+side = "left"
+from = 3150.9
+to = 3164.9
+depth = 27.5
+[[runoff]] # -, 30 m, depth 9-16 m
+surface = "gravel"
+side = "right"
+from = 3382.9
+to = 3411.9
+depth = 13.5
+[[runoff]] # -, 144 m, depth 9-24 m
+surface = "gravel"
+side = "left"
+from = 3442.9
+to = 3585.9
+depth = 18.0
+[[runoff]] # -, 24 m, depth 4-5 m
+surface = "gravel"
+side = "left"
+from = 3921.9
+to = 3944.9
+depth = 4.0
+[[runoff]] # -, 18 m, depth 4-4 m
+surface = "asphalt"
+side = "left"
+from = 3945.9
+to = 3962.9
+depth = 4.0
+[[runoff]] # -, 34 m, depth 4-7 m
+surface = "asphalt"
+side = "left"
+from = 4246.9
+to = 23.0
+depth = 5.5

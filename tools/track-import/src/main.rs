@@ -49,6 +49,7 @@ mod osm;
 mod photo;
 mod pit;
 mod profile;
+mod runoff;
 mod scenery;
 mod terrain;
 
@@ -143,6 +144,11 @@ struct Recipe {
     /// lap (`from`, `to` in metres from its start/finish line).
     #[serde(default)]
     runoff: Vec<apex_track::RunoffDefinition>,
+    /// Where the run-off zones come from (APE-356): the recipe's
+    /// `[[runoff]]` (the default), or measured in the aerial photo
+    /// (`"photo"`, needs `photo` and `kerbs = "photo"`; see `runoff`).
+    #[serde(default)]
+    runoff_zones: RunoffSource,
     /// Ground margin around the track [m] and its sample spacing [m].
     margin: f64,
     cell: f64,
@@ -178,6 +184,17 @@ enum BarrierSource {
     /// Those and the barriers the surface model shows that are not
     /// mapped: all there is round the lap.
     Measured,
+}
+
+/// Where a recipe's run-off zones come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RunoffSource {
+    /// The recipe's `[[runoff]]` tables, placed by hand.
+    #[default]
+    Recipe,
+    /// Measured in the aerial photo (`runoff`), listed in the track file.
+    Photo,
 }
 
 fn default_dtm() -> String {
@@ -245,6 +262,12 @@ fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     }
     if recipe.kerbs == KerbSource::Photo && !recipe.photo {
         return Err(format!("{path}: kerbs = \"photo\" needs the aerial photo (`photo = true`)").into());
+    }
+    if recipe.runoff_zones == RunoffSource::Photo && !(recipe.photo && recipe.kerbs == KerbSource::Photo) {
+        return Err(format!("{path}: runoff_zones = \"photo\" needs the aerial photo and its kerbs (`photo = true`, `kerbs = \"photo\"`)").into());
+    }
+    if recipe.runoff_zones == RunoffSource::Photo && !recipe.runoff.is_empty() {
+        return Err(format!("{path}: runoff_zones = \"photo\" measures the run-off; drop the [[runoff]] tables").into());
     }
     if recipe.photo && recipe.intensity {
         return Err(format!("{path}: measure the edges in `intensity` or `photo`, not both").into());
@@ -394,7 +417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::write(out.with_extension("height"), built.heightmap.bytes())?;
     let pit_pair = found_pit.as_ref().zip(pit_lane.as_ref());
-    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &[]))?;
+    let hand_runoff = runoff_toml(&recipe.runoff);
+    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &[], &hand_runoff))?;
     println!("wrote {} ({} points) and {height_name}", toml_path.display(), built.knots.len());
 
     // Check: load it as the sim will.
@@ -403,13 +427,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Kerbs measured in the photo (APE-354): the track file again with
     // them, loaded again.
+    let mut kerb_list = Vec::new();
+    let diag_dir = Path::new("out").join("track-import").join(&stem);
+    let names: Vec<(String, Vec<(f64, f64)>)> = lap_ways
+        .iter()
+        .filter_map(|id| ways.iter().find(|w| w.id == *id))
+        .filter_map(|w| w.tag("name").map(|n| (n.to_string(), w.points.iter().map(to_grid).collect())))
+        .collect();
     if recipe.kerbs == KerbSource::Photo {
         let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("kerbs = \"photo\": the track did not load, or there is no photo".into()) };
-        let names: Vec<(String, Vec<(f64, f64)>)> = lap_ways
-            .iter()
-            .filter_map(|id| ways.iter().find(|w| w.id == *id))
-            .filter_map(|w| w.tag("name").map(|n| (n.to_string(), w.points.iter().map(to_grid).collect())))
-            .collect();
         let origin = (built.origin.0, built.origin.1);
         let measured = kerbs::measure(track, p, origin, &names);
         let rule = track.kerbs().to_vec();
@@ -417,16 +443,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  {line}");
         }
         built.report.extend(measured.report.iter().cloned());
-        let diag_dir = Path::new("out").join("track-import").join(&stem);
         std::fs::create_dir_all(&diag_dir)?;
         let (w, h, rgb) = kerbs::straightened(track, p, origin, &rule, &measured);
         std::fs::write(diag_dir.join("kerbs.png"), diagnostics::png(w, h, &rgb))?;
         std::fs::write(diag_dir.join("kerbs.txt"), kerbs::text(&measured, &rule, track.length() / rule.len() as f64))?;
-        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &measured.kerbs))?;
+        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &measured.kerbs, &hand_runoff))?;
         println!("wrote {} again with {} kerbs (kerbs.png and kerbs.txt in {})", toml_path.display(), measured.kerbs.len(), diag_dir.display());
         loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+        kerb_list = measured.kerbs;
     }
-    let kerb_lines = loaded.as_ref().map_or_else(|_| Vec::new(), |track| kerb_outlines(track, (built.origin.0, built.origin.1)));
+
+    // Run-off measured in the photo (APE-356), beyond the kerbs: the track
+    // file again with its zones, loaded again.
+    if recipe.runoff_zones == RunoffSource::Photo {
+        let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("runoff_zones = \"photo\": the track did not load, or there is no photo".into()) };
+        let origin = (built.origin.0, built.origin.1);
+        // The barriers that bound it, and OpenStreetMap's sand areas (in the
+        // far land's land use, where fetched) to check it against.
+        let barriers: Vec<(String, Vec<(f64, f64)>)> = match std::fs::read(raw.join(&recipe.features)) {
+            Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?.iter().filter_map(|w| w.tag("barrier").map(|t| (t.to_string(), w.points.iter().map(to_grid).collect()))).collect(),
+            Err(_) => Vec::new(),
+        };
+        let sand: Vec<Vec<(f64, f64)>> = match recipe.far.as_ref().map(|f| std::fs::read(raw.join(&f.landuse))) {
+            Some(Ok(b)) => osm::parse(&String::from_utf8_lossy(&b))?
+                .iter()
+                .filter(|w| w.tag("natural") == Some("sand") && w.points.len() > 3 && w.points.first() == w.points.last())
+                .map(|w| w.points.iter().map(to_grid).collect())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let inputs = runoff::Inputs { track, photo: p, origin, names: &names, barriers: &barriers, sand: &sand };
+        let measured = runoff::measure(&inputs);
+        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &kerb_list, &runoff::toml(&measured.zones)))?;
+        loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+        let track = loaded.as_ref().map_err(|e| format!("the track with its run-off: {e}"))?;
+        for line in &measured.report {
+            println!("  {line}");
+        }
+        built.report.extend(measured.report.iter().cloned());
+        std::fs::create_dir_all(&diag_dir)?;
+        let (w, h, rgb) = runoff::straightened(track, p, origin, &measured);
+        std::fs::write(diag_dir.join("runoff.png"), diagnostics::png(w, h, &rgb))?;
+        std::fs::write(diag_dir.join("runoff.txt"), runoff::text(&measured, track))?;
+        println!("wrote {} again with {} run-off zones (runoff.png and runoff.txt in {})", toml_path.display(), measured.zones.len(), diag_dir.display());
+    }
+    let mut kerb_lines = loaded.as_ref().map_or_else(|_| Vec::new(), |track| kerb_outlines(track, (built.origin.0, built.origin.1)));
+    if let Ok(track) = &loaded {
+        kerb_lines.extend(runoff::outlines(track, (built.origin.0, built.origin.1)));
+    }
     let facts = loaded.as_ref().map_err(Clone::clone).map(|track| {
         let (lo, hi) = track.edge_offset_range();
         let reach = hi + track.widest_kerb_strip();
@@ -735,7 +799,9 @@ fn kerb_outlines(track: &Track, origin: (f64, f64)) -> Vec<diagnostics::Outline>
     out
 }
 
-fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb]) -> String {
+/// The track file. `runoff`: its `[[runoff]]` tables (the recipe's, or
+/// measured).
+fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb], runoff: &str) -> String {
     let mut t = String::new();
     for line in &recipe.notes {
         let _ = writeln!(t, "# {line}");
@@ -789,7 +855,7 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
         let _ = writeln!(t, "]");
     }
     t.push_str(&kerbs::toml(kerbs));
-    t.push_str(&runoff_toml(&recipe.runoff));
+    t.push_str(runoff);
     t
 }
 
@@ -817,7 +883,8 @@ mod tests {
     use super::*;
 
     /// Zandvoort's edges come from the aerial photo; a recipe may not ask
-    /// for the photo where none is served, or for both photo and intensity.
+    /// for the photo where none is served, for both photo and intensity, or
+    /// for run-off both measured and placed by hand.
     #[test]
     fn zandvoort_measures_its_edges_in_the_photo() {
         let r = load_recipe("../../data/tracks/import/zandvoort.toml").unwrap();
@@ -825,7 +892,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("track-import-recipe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let text = std::fs::read_to_string("../../data/tracks/import/zandvoort.toml").unwrap();
-        for (name, edit) in [("both", text.replace("photo = true", "photo = true\nintensity = true")), ("gb", text.replace("terrain = \"ahn4\"", "").replace("bbox = [52.3820, 4.5340, 52.3960, 4.5570]", "bbox = [51.3560, 0.2550, 51.3615, 0.2660]"))] {
+        let hand = format!("{text}\n[[runoff]]\nsurface = \"gravel\"\nside = \"left\"\nfrom = 10.0\nto = 20.0\ndepth = 5.0\n");
+        for (name, edit) in [("both", text.replace("photo = true", "photo = true\nintensity = true")), ("hand and photo run-off", hand), ("gb", text.replace("terrain = \"ahn4\"", "").replace("bbox = [52.3820, 4.5340, 52.3960, 4.5570]", "bbox = [51.3560, 0.2550, 51.3615, 0.2660]"))] {
             let path = dir.join(format!("{name}.toml"));
             std::fs::write(&path, edit).unwrap();
             assert!(load_recipe(path.to_str().unwrap()).is_err(), "{name}");
@@ -846,8 +914,8 @@ mod tests {
     }
 
     /// Run-off zones come out in the track file as they went in, and every
-    /// generated track file carries its recipe's zones (none yet at
-    /// Zandvoort: APE-315).
+    /// generated track file carries its recipe's zones, or, measured in the
+    /// photo (Zandvoort, APE-356), the photo's.
     #[test]
     fn runoff_passes_through_to_the_track_file() {
         #[derive(serde::Deserialize)]
@@ -865,8 +933,12 @@ mod tests {
         for entry in std::fs::read_dir("../../data/tracks/import").unwrap() {
             let path = entry.unwrap().path();
             let r = load_recipe(path.to_str().unwrap()).unwrap();
-            let text = runoff_toml(&r.runoff);
             let file = std::fs::read_to_string(format!("../../data/{}.toml", r.output)).unwrap().replace("\r\n", "\n");
+            if r.runoff_zones == RunoffSource::Photo {
+                assert!(r.runoff.is_empty() && file.contains("# Run-off (APE-356)") && file.contains("[[runoff]]"), "{}: no measured run-off in the track file", path.display());
+                continue;
+            }
+            let text = runoff_toml(&r.runoff);
             assert!(file.ends_with(&text), "{}: the track file's run-off is not its recipe's (rebuild it, or copy the recipe's)", path.display());
         }
         assert_eq!(runoff_toml(&[]), "");

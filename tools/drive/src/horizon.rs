@@ -855,11 +855,12 @@ mod tests {
     /// track, APE-314; the old tracks' had held since APE-130, changing
     /// only with the pit lanes, APE-100 and APE-243, and run-off,
     /// APE-296). The caster follows the track's verges: it changed with
-    /// Zandvoort's measured kerbs (APE-354), whose wide strips move them.
+    /// Zandvoort's measured kerbs (APE-354), whose wide strips move them,
+    /// and with its run-off zones (APE-356), which take them out.
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let (file, want) = ("tracks/zandvoort.toml", [0xd856_8b63_c605_8405u64, 0xd468_8122_eac8_66c8, 0x3944_5525_f70a_d029]);
+        let (file, want) = ("tracks/zandvoort.toml", [0xd856_8b63_c605_8405u64, 0xd468_8122_eac8_66c8, 0x0c54_9a81_f0ae_67d0]);
         let track = apex_track::Track::load(&data, file).unwrap();
         let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
         // The procedural far land, also once a measured one is added.

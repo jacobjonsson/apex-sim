@@ -89,11 +89,11 @@ fn paint([r, g, b]: [u8; 3]) -> bool {
 }
 
 /// Grass (green or straw-green): the road's border, not the road.
-fn green([r, g, b]: [u8; 3]) -> bool {
+pub(crate) fn green([r, g, b]: [u8; 3]) -> bool {
     g > r.saturating_add(3) && g > b.saturating_add(3)
 }
 
-fn luma([r, g, b]: [u8; 3]) -> f64 {
+pub(crate) fn luma([r, g, b]: [u8; 3]) -> f64 {
     0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)
 }
 
@@ -362,7 +362,7 @@ pub fn curvature_runs(rule: &[[bool; 2]], ds: f64) -> Vec<(usize, f64, f64, f64)
 /// Runs of `true` round the lap as (first, last) station, first in
 /// [0, n), last possibly past n (across the line); gaps of up to `gap`
 /// stations closed.
-fn runs(on: &[bool], gap: isize) -> Vec<(isize, isize)> {
+pub(crate) fn runs(on: &[bool], gap: isize) -> Vec<(isize, isize)> {
     let n = on.len() as isize;
     let at = |i: isize| on[i.rem_euclid(n) as usize];
     if !on.iter().any(|&b| b) {
@@ -398,7 +398,7 @@ fn runs(on: &[bool], gap: isize) -> Vec<(isize, isize)> {
         .collect()
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+pub(crate) fn median(mut v: Vec<f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
@@ -408,7 +408,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Each named way's stretch of the lap: (name, start, end) [m], its nodes'
 /// nearest stations, `end` below `start` across the line.
-fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)]) -> Vec<(String, f64, f64)> {
+pub(crate) fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)]) -> Vec<(String, f64, f64)> {
     let st = track.stations();
     let length = track.length();
     let s_of = |p: &(f64, f64)| {
@@ -433,7 +433,7 @@ fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, Vec<(f64, f6
 /// The corner a kerb at `s` belongs to: the named way whose stretch holds
 /// it, else the nearest within NAME_WITHIN along the lap ("after X",
 /// "before X"), else "-".
-fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) -> String {
+pub(crate) fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) -> String {
     let within = |a: f64, b: f64| (s - a).rem_euclid(length) <= (b - a).rem_euclid(length);
     if let Some((name, _, _)) = ranges.iter().find(|(_, a, b)| within(*a, *b)) {
         return name.clone();
