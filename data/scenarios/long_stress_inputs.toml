@@ -1,0 +1,182 @@
+# Long run (APE-335): car 0 driven by a timeline meant to stress the car
+# rather than drive it well: noisy steering and pedals round the racing
+# line, a stop with the engine off and a restart (a rest), resets, gear
+# hunting on top of the noise, full-lock doughnuts both ways, the clutch
+# dumped. Checked every step and run twice.
+name = "long_stress_inputs"
+about = "car 0 on Zandvoort under noisy steering and pedals, rests with the engine off, resets, gear hunting, full-lock doughnuts and clutch dumps for 4 minutes"
+track = "zandvoort"
+limit = 240.0
+suite = "long"
+repeat = true
+sample_hz = 50.0
+seeds = "the input noise"
+
+[start]
+straight = 0
+into = 50.0
+speed = "line"
+speed_share = 0.7
+
+# Round the line at 70 % of the robot's speed, noisy.
+[[input]]
+t = 0.0
+lane = "line"
+speed = "line"
+speed_share = 0.7
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+noise_steer_deg = 25.0
+noise_pedal = 0.3
+noise_hz = 6.0
+
+# A rest: stop, engine off, wait, starter, go again.
+[[input]]
+t = 50.0
+brake = 1.0
+noise_pedal = 0.0
+noise_steer_deg = 0.0
+
+[[input]]
+t = 55.0
+engine_off = true
+auto_start = false
+
+[[input]]
+t = 62.0
+starter = true
+clutch = 1.0
+
+[[input]]
+t = 64.0
+starter = false
+auto_start = true
+clutch = -1.0
+speed = "line"
+speed_share = 0.6
+
+# A reset, then gear hunting with heavy noise.
+[[input]]
+t = 90.0
+reset = true
+speed = "line"
+speed_share = 0.8
+shift_up_rpm = 4200.0
+shift_down_rpm = 4000.0
+noise_steer_deg = 60.0
+noise_pedal = 0.6
+noise_hz = 10.0
+
+# Reset, then doughnuts at full lock each way.
+[[input]]
+t = 140.0
+reset = true
+noise_steer_deg = 0.0
+noise_pedal = 0.0
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[[input]]
+t = 141.0
+throttle = 1.0
+steer_deg = 270.0
+
+[[input]]
+t = 151.0
+throttle = 1.0
+steer_deg = -270.0
+ramp = 1.0
+
+[[input]]
+t = 161.0
+throttle = 0.0
+brake = 1.0
+steer_deg = 0.0
+
+# Clutch dumps: revs up with the clutch in on the brake, then let go at
+# once; twice, reset before each.
+[[input]]
+t = 166.0
+reset = true
+clutch = 1.0
+throttle = 1.0
+lane = "line"
+
+[[input]]
+t = 168.0
+clutch = 0.0
+brake = 0.0
+
+[[input]]
+t = 172.0
+throttle = 0.0
+brake = 1.0
+
+[[input]]
+t = 175.0
+reset = true
+clutch = 1.0
+throttle = 1.0
+
+[[input]]
+t = 177.0
+clutch = 0.0
+brake = 0.0
+
+[[input]]
+t = 181.0
+throttle = 0.0
+brake = 1.0
+clutch = -1.0
+
+# Round the line again to the end.
+[[input]]
+t = 185.0
+reset = true
+speed = "line"
+speed_share = 0.8
+
+[[assert]]
+name = "distance driven"
+metric = "final"
+channel = "distance"
+unit = "m"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "engine off in the rest"
+metric = "min"
+channel = "rpm"
+from = 58.0
+to = 61.0
+max = 10.0
+unit = "rpm"
+source = "policy"
+note = "the rest happened: the engine stopped"
+
+[[assert]]
+name = "engine restarted"
+metric = "max"
+channel = "rpm"
+from = 62.0
+to = 90.0
+min = 1500.0
+unit = "rpm"
+source = "policy"
+note = "it runs again after the rest"
+
+[[assert]]
+name = "hottest tire"
+metric = "max"
+channel = "tire_temp"
+unit = "degC"
+source = "estimated"
+note = "reported, not judged (APE-369)"
+
+[[assert]]
+name = "spins"
+metric = "count"
+event = "spin"
+source = "estimated"
+note = "reported, not judged"

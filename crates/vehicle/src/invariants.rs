@@ -33,7 +33,7 @@ pub const INVARIANTS: [(&str, &str); 12] = [
     ("load.nonnegative", "the tires push on the ground, never pull: no wheel load below -1 N"),
     ("load.bound", "every wheel load under `max_load_g` times the car's weight (kerbs and barriers stay well under)"),
     ("accel.bound", "the acceleration felt under `max_accel_g` (a barrier hit peaks near 70 g)"),
-    ("rpm.bound", "the engine turns forwards and under 1.5 times its rev limit"),
+    ("rpm.bound", "the engine under 1.5 times its rev limit, either way (a stalled engine turns backwards when the car rolls back in gear: APE-335)"),
     ("temperature.bound", "every tire node between `min_temp` and `max_temp`"),
 ];
 
@@ -173,8 +173,8 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
         }
         let rev = car.definition().params.engine.rev_limit_rpm;
         let rpm = out.drivetrain.rpm;
-        if !(-50.0..=1.5 * rev).contains(&rpm) {
-            fail("rpm.bound", rpm, 1.5 * rev, format!("{rpm:.0} rpm, outside -50..{:.0}", 1.5 * rev));
+        if rpm.abs() > 1.5 * rev {
+            fail("rpm.bound", rpm, 1.5 * rev, format!("{rpm:.0} rpm, beyond +-{:.0}", 1.5 * rev));
         }
     }
     v
@@ -192,10 +192,13 @@ pub enum Fault {
     Sink,
     /// The attitude quaternion scaled off unit length.
     Skew,
+    /// The velocity nudged by 1 um/s: no invariant breaks; only running
+    /// the same case twice and comparing (a repeat) can tell.
+    Nudge,
 }
 
 impl Fault {
-    pub const ALL: [(Fault, &'static str); 4] = [(Fault::Nan, "nan"), (Fault::Spin, "spin"), (Fault::Sink, "sink"), (Fault::Skew, "skew")];
+    pub const ALL: [(Fault, &'static str); 5] = [(Fault::Nan, "nan"), (Fault::Spin, "spin"), (Fault::Sink, "sink"), (Fault::Skew, "skew"), (Fault::Nudge, "nudge")];
 
     pub fn word(self) -> &'static str {
         Self::ALL.iter().find(|f| f.0 == self).map_or("?", |f| f.1)
@@ -208,6 +211,7 @@ impl Fault {
             Fault::Spin => car.angular_velocity.z = 1000.0,
             Fault::Sink => car.position.z -= 5000.0,
             Fault::Skew => car.orientation.w *= 1.001,
+            Fault::Nudge => car.velocity.x += 1e-6,
         }
     }
 }
@@ -223,8 +227,8 @@ pub struct Inject {
 impl Inject {
     /// `KIND@STEP` (`nan@1500`).
     pub fn parse(s: &str) -> Result<Self, String> {
-        let (k, step) = s.split_once('@').ok_or(format!("--inject {s:?}: expected KIND@STEP (nan, spin, sink, skew)"))?;
-        let fault = Fault::ALL.iter().find(|f| f.1 == k).map(|f| f.0).ok_or(format!("--inject {s:?}: no fault {k:?} (nan, spin, sink, skew)"))?;
+        let (k, step) = s.split_once('@').ok_or(format!("--inject {s:?}: expected KIND@STEP (nan, spin, sink, skew, nudge)"))?;
+        let fault = Fault::ALL.iter().find(|f| f.1 == k).map(|f| f.0).ok_or(format!("--inject {s:?}: no fault {k:?} (nan, spin, sink, skew, nudge)"))?;
         let step = step.parse().map_err(|_| format!("--inject {s:?}: {step:?} is not a step number"))?;
         Ok(Self { fault, step })
     }

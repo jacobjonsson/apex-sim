@@ -110,7 +110,11 @@ We track the project in Linear, team **APE**
     code (`scenario list` lists the keys; a spec takes any number in its
     file by its path, `--set start.speed=20`). A new situation to check
     is a spec file (start, input timeline, weather, assertions with their
-    band's source), not code; `--file PATH` runs one from anywhere
+    band's source), not code; `--file PATH` runs one from anywhere.
+    `drive scenario long` (or `cargo xtask verify --long`) runs the
+    long-run suite, ~2.5 min: laps, a pack, rests, resets, barrier
+    strikes, wet and dry, each run twice and compared; a failing run
+    leaves `<seed>.min.trace`
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,
@@ -215,6 +219,9 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   needs review, classified (tightened, loosened, shifted, added,
   removed). Jacob approves such changes when they land. Never loosen a
   reference to make a check pass, and report needs review as such.
+- `--long`: also the long-run scenario suite (`drive scenario long`,
+  ~2.5 min) as a step, each run a check in the report. For changes to
+  physics, the robot, contacts or the scenario world.
 - `--quick` (no tests; under a minute with the release build warm, about
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only

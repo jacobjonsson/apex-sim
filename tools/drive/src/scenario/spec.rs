@@ -46,6 +46,13 @@
 //! `input.0.brake`, `assert.0.max`), so a run can be varied without
 //! editing it; the result lists what was set. Seeds other than 1 move the
 //! start by `[start.jitter]`'s amplitudes.
+//!
+//! The long-run suite (APE-335, `suite = "long"`, `drive scenario long`)
+//! adds robots around car 0 (`[field]`, a race from the grid), rests and
+//! resets, seeded input noise, and `repeat = true`: the run is done twice
+//! and the cars' states compared every `checkpoint_s`, so a run that does
+//! not reproduce fails, with a minimal trace of where the two first part.
+//! A broken invariant gets a minimal trace too: the seconds before it.
 
 use super::list::jitter;
 use super::world::{Ctx, DT, Setup, World};
@@ -101,6 +108,23 @@ pub struct Spec {
     pub car: String,
     /// Time limit [s].
     pub limit: f64,
+    /// Which suite: "quick" (the default; `drive scenario all`, `cargo
+    /// test`) or "long" (`drive scenario long`: minutes each).
+    #[serde(default = "quick")]
+    pub suite: String,
+    /// Run it twice and compare the cars' states every `checkpoint_s` [s]:
+    /// the same seed must give the same run.
+    #[serde(default)]
+    pub repeat: bool,
+    #[serde(default = "one")]
+    pub checkpoint_s: f64,
+    /// Robots beside car 0.
+    #[serde(default)]
+    pub field: Option<FieldSpec>,
+    /// The marshal may put car 0 back while the timeline drives it (default
+    /// false: the timeline has `reset`; a scripted car resting stays put).
+    #[serde(default)]
+    pub marshal: bool,
     /// Telemetry kept per second [Hz] (default every step, 1000): lower
     /// it for long runs (peaks between samples are then missed).
     #[serde(default)]
@@ -115,6 +139,28 @@ pub struct Spec {
     pub stop: Option<Stop>,
     #[serde(default, rename = "assert")]
     pub asserts: Vec<Assert>,
+}
+
+fn quick() -> String {
+    "quick".into()
+}
+
+/// Robots beside car 0: `cars` more on the grid behind it, each its own
+/// driver by its number (as `drive lap --field`), racing `race_laps` from
+/// the lights if given.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldSpec {
+    pub cars: usize,
+    #[serde(default)]
+    pub race_laps: Option<u32>,
+    /// Every robot's `driver.mistakes`, `driver.wander`, `driver.gap`.
+    #[serde(default)]
+    pub mistakes: Option<f64>,
+    #[serde(default)]
+    pub wander: Option<f64>,
+    #[serde(default)]
+    pub gap: Option<f64>,
 }
 
 /// The weather.
@@ -232,6 +278,13 @@ pub struct Start {
     /// temperature.
     #[serde(default = "yes")]
     pub warm: bool,
+    /// Stay in grid slot 1 (with a `[field]`, the grid's first) rather
+    /// than be placed.
+    #[serde(default)]
+    pub grid: bool,
+    /// Car 0's robot plans at this pace [g] (default the reference's).
+    #[serde(default)]
+    pub pace_g: Option<f64>,
     #[serde(default)]
     pub jitter: Jitter,
 }
@@ -282,6 +335,22 @@ pub struct Key {
     pub shift_up_rpm: Option<f64>,
     /// Shift down below this engine speed [rpm] (in 2nd and above); 0 never.
     pub shift_down_rpm: Option<f64>,
+    /// Once, when the key comes: car 0 put back at rest on the racing line
+    /// where it is (a reset).
+    pub reset: Option<bool>,
+    /// Once, when the key comes: the engine switched off (a rest).
+    pub engine_off: Option<bool>,
+    /// The starter button held (true) or not.
+    pub starter: Option<bool>,
+    /// The engine restarts by itself when stalled (true, the car's
+    /// default) or only on the starter.
+    pub auto_start: Option<bool>,
+    /// Seeded noise on the timeline's inputs (not the robot's): the
+    /// steering-wheel angle +- this [deg], the pedals +- this, each a new
+    /// value `noise_hz` times a second (default 4).
+    pub noise_steer_deg: Option<f64>,
+    pub noise_pedal: Option<f64>,
+    pub noise_hz: Option<f64>,
 }
 
 /// End the run once `when` holds, `after` [s] later.
@@ -308,7 +377,8 @@ pub enum Measure {
     Time,
     /// Distance driven through the window [m].
     Distance,
-    /// Events of the trace named `event` in the window (any car).
+    /// Events of the trace named `event` in the window (any car, or
+    /// `car`).
     Count,
     /// How long `when` held in the window [s].
     Duration,
@@ -333,6 +403,9 @@ pub struct Assert {
     pub channel: Option<String>,
     #[serde(default)]
     pub event: Option<String>,
+    /// For `count`: only this car's events.
+    #[serde(default)]
+    pub car: Option<u32>,
     /// The window (default the whole run): from the first sample at or
     /// after `from` to the first at or after it where `to` holds.
     #[serde(default)]
@@ -373,7 +446,7 @@ pub struct Loaded {
 // ----------------------------------------------------------------- channels
 
 /// Car 0's telemetry channels: name, unit, what.
-pub const CHANNELS: [(&str, &str, &str); 31] = [
+pub const CHANNELS: [(&str, &str, &str); 34] = [
     ("t", "s", "simulated time"),
     ("speed", "m/s", "speed"),
     ("speed_kmh", "km/h", "speed"),
@@ -387,6 +460,8 @@ pub const CHANNELS: [(&str, &str, &str); 31] = [
     ("offset", "m", "across from the centreline, left positive"),
     ("abs_offset", "m", "across from the centreline, either side"),
     ("progress", "m", "distance covered along the lap since the start"),
+    ("laps", "", "laps covered since the start (progress over the lap's length)"),
+    ("rescues", "count", "times the marshal put car 0 back"),
     ("distance", "m", "distance driven since the start (path length)"),
     ("rpm", "rpm", "engine speed"),
     ("gear", "", "gear (0 neutral)"),
@@ -405,6 +480,7 @@ pub const CHANNELS: [(&str, &str, &str); 31] = [
     ("wetness", "", "water on the track, 0..1"),
     ("rim_torque", "N m", "steering torque at the rim, left positive"),
     ("slip_max", "", "largest wheel slip ratio, either sign"),
+    ("tire_temp", "degC", "hottest tire surface"),
 ];
 
 const N: usize = CHANNELS.len();
@@ -493,6 +569,17 @@ impl Spec {
         if !(self.limit > 0.0 && self.limit.is_finite()) {
             return Err(format!("limit {}: expected a time over 0 s", self.limit));
         }
+        if !["quick", "long"].contains(&self.suite.as_str()) {
+            return Err(format!("suite {:?}: expected \"quick\" or \"long\"", self.suite));
+        }
+        if !(self.checkpoint_s >= DT && self.checkpoint_s.is_finite()) {
+            return Err(format!("checkpoint_s {}: expected at least {DT} s", self.checkpoint_s));
+        }
+        if let Some(f) = &self.field
+            && f.cars > 29
+        {
+            return Err(format!("field.cars {}: at most 29 beside car 0", f.cars));
+        }
         if let Some(hz) = self.sample_hz
             && !(hz > 0.0 && hz <= 1.0 / DT)
         {
@@ -544,6 +631,18 @@ impl Spec {
             }
             if k.speed.is_some() && (k.throttle.is_some() || k.brake.is_some()) {
                 return Err(format!("input {i}: speed and throttle/brake both set: one works the pedals"));
+            }
+            for (what, v) in [("noise_steer_deg", k.noise_steer_deg), ("noise_pedal", k.noise_pedal)] {
+                if let Some(v) = v
+                    && !(v >= 0.0 && v.is_finite())
+                {
+                    return Err(format!("input {i}: {what} {v}: expected 0 or more"));
+                }
+            }
+            if let Some(hz) = k.noise_hz
+                && !(hz > 0.0 && hz <= 1.0 / DT)
+            {
+                return Err(format!("input {i}: noise_hz {hz}: expected over 0, at most {}", 1.0 / DT));
             }
         }
         if let Some(s) = &self.stop {
@@ -776,6 +875,28 @@ struct Timeline {
     /// it was last updated [s] (None: not holding a lane).
     lane_i: f64,
     lane_t: Option<f64>,
+    /// The run's seed (the input noise).
+    seed: u64,
+}
+
+/// Seeded noise in [-1, 1): interval `k` of channel `ch` (SplitMix64).
+fn noise(seed: u64, k: u64, ch: u64) -> f64 {
+    let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ ch.wrapping_mul(0x94D0_49BB_1331_11EB);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    2.0 * ((z >> 11) as f64 / (1u64 << 53) as f64) - 1.0
+}
+
+/// Car 0 put back at rest on the racing line where it is, facing along it.
+fn reset(cx: &mut Ctx<'_>) {
+    let loc = cx.track.locate(cx.car.position, None);
+    let st = cx.track.stations()[loc.index];
+    let (off, _) = cx.site.line_at(loc.s);
+    let p = st.centre + st.left * off;
+    let yaw = st.tangent.y.atan2(st.tangent.x) + cx.site.line_yaw(loc.s);
+    cx.car.place(p.x, p.y, yaw);
+    trace::emit(0, What::Note(format!("reset at s={:.1} m", loc.s)));
 }
 
 /// How far ahead the lane holder aims [m].
@@ -824,8 +945,23 @@ impl Timeline {
         let t = cx.t;
         let keys = &self.keys;
         while self.noted < keys.len() && keys[self.noted].t <= t {
-            trace::emit(0, What::Note(format!("input {}: {}", self.noted, describe(&keys[self.noted]))));
+            let k = &keys[self.noted];
+            trace::emit(0, What::Note(format!("input {}: {}", self.noted, describe(k))));
+            // One-shot actions, when the key comes.
+            if k.reset == Some(true) {
+                reset(cx);
+                (self.lane_i, self.lane_t) = (0.0, None);
+            }
+            if k.engine_off == Some(true) {
+                cx.car.stop_engine();
+            }
             self.noted += 1;
+        }
+        if let Some(on) = latest(keys, t, |k| k.starter) {
+            cx.car.set_starter(on);
+        }
+        if let Some(on) = latest(keys, t, |k| k.auto_start) {
+            cx.car.set_auto_start(on);
         }
         if latest(keys, t, |k| k.robot).unwrap_or(false) {
             return None;
@@ -883,7 +1019,16 @@ impl Timeline {
             _ => (value_at(keys, t, |k| k.throttle, 0.0), value_at(keys, t, |k| k.brake, 0.0)),
         };
         let clutch = value_at(keys, t, |k| k.clutch, -1.0);
-        Some(Controls { steering_wheel_angle, throttle, brake, clutch: (clutch >= 0.0).then(|| clutch.min(1.0)) })
+        let mut c = Controls { steering_wheel_angle, throttle, brake, clutch: (clutch >= 0.0).then(|| clutch.min(1.0)) };
+        // Seeded noise on top.
+        let (ns, np) = (latest(keys, t, |k| k.noise_steer_deg).unwrap_or(0.0), latest(keys, t, |k| k.noise_pedal).unwrap_or(0.0));
+        if ns > 0.0 || np > 0.0 {
+            let k = (t * latest(keys, t, |k| k.noise_hz).unwrap_or(4.0)).floor() as u64;
+            c.steering_wheel_angle += ns.to_radians() * noise(self.seed, k, 1);
+            c.throttle = (c.throttle + np * noise(self.seed, k, 2)).clamp(0.0, 1.0);
+            c.brake = (c.brake + np * noise(self.seed, k, 3)).clamp(0.0, 1.0);
+        }
+        Some(c)
     }
 }
 
@@ -903,6 +1048,9 @@ fn describe(k: &Key) -> String {
     num("kerb_overlap", k.kerb_overlap);
     num("shift_up_rpm", k.shift_up_rpm);
     num("shift_down_rpm", k.shift_down_rpm);
+    num("noise_steer_deg", k.noise_steer_deg);
+    num("noise_pedal", k.noise_pedal);
+    num("noise_hz", k.noise_hz);
     if let Some(l) = k.lane {
         parts.push(format!("lane={}", lane_word(l)));
     }
@@ -915,6 +1063,12 @@ fn describe(k: &Key) -> String {
     if let Some(r) = k.robot {
         parts.push(format!("robot={r}"));
     }
+    for (name, v) in [("reset", k.reset), ("engine_off", k.engine_off), ("starter", k.starter), ("auto_start", k.auto_start)] {
+        if let Some(v) = v {
+            parts.push(format!("{name}={v}"));
+        }
+    }
+
     if k.ramp > 0.0 {
         parts.push(format!("over {} s", k.ramp));
     }
@@ -935,7 +1089,30 @@ fn lane_word(l: Lane) -> String {
 /// Set the cars up as `spec` says; with a line for the trace's header on
 /// where car 0 starts.
 fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(Setup, String), String> {
-    let mut s = Setup::grid(site, 1, spec.start.warm, params);
+    let n = 1 + spec.field.as_ref().map_or(0, |f| f.cars);
+    let mut s = Setup::grid(site, n, spec.start.warm, params);
+    if let Some(f) = &spec.field {
+        // Car k + 1 in slot k for seed 1; else the numbers shuffled.
+        let mut grid: Vec<u32> = (1..=n as u32).collect();
+        if seed != 1 {
+            for i in (1..n).rev() {
+                let j = ((jitter(seed, 100 + i as u64) + 1.0) * 0.5 * (i + 1) as f64) as usize;
+                grid.swap(i, j.min(i));
+            }
+        }
+        s.drivers(&grid);
+        if let Some(laps) = f.race_laps {
+            s.race(crate::race::RaceSetup::race(laps, seed));
+        }
+        for (key, v) in [("driver.mistakes", f.mistakes), ("driver.wander", f.wander), ("driver.gap", f.gap)] {
+            if let Some(v) = v {
+                s.set_param(key, v);
+            }
+        }
+    }
+    if let Some(g) = spec.start.pace_g {
+        s.pace(0, g);
+    }
     let st = &spec.start;
     let track = &site.track;
     let kerbs = site.kerbs();
@@ -969,8 +1146,11 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
             Speed::Line(_) => site.line_at(at).1,
         }
         + st.jitter.speed * jitter(seed, 4);
-    s.place(0, at, offset, yaw, speed.max(0.0));
+    if !st.grid {
+        s.place(0, at, offset, yaw, speed.max(0.0));
+    }
     let place = match (st.straight, st.corner, st.kerb) {
+        _ if st.grid => "grid slot 1".into(),
         (Some(i), _, _) => format!("straight {i} (by length) + {:.1} m", st.into),
         (_, Some(i), _) => format!("bend {i} + {:.1} m", st.into),
         (_, _, Some(i)) => format!("{} + {:.1} m", kerb_line(i, &kerbs[i]), st.into),
@@ -979,14 +1159,19 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
     let where_ = format!("start: {place}: s={at:.1} m, {offset:.2} m across, turned {:.1} deg, {:.2} m/s; wetness {}, air {} degC", yaw.to_degrees(), speed.max(0.0), spec.conditions.wetness, spec.conditions.air_c);
     let air = apex_tire::Ambient::from_celsius(spec.conditions.air_c, spec.conditions.road_c);
     let surface = site.track_at(spec.conditions.wetness).map_err(|e| e.to_string())?;
-    let car = s.car(0);
-    car.set_ambient(air);
-    car.set_surface(surface);
-    if !st.warm {
-        car.set_tire_temperatures(air.air);
-        car.set_brake_temperatures(air.air);
+    for k in 0..n {
+        let car = s.car(k);
+        car.set_ambient(air);
+        car.set_surface(Arc::clone(&surface) as Arc<dyn apex_core::surface::Surface>);
+        if !st.warm {
+            car.set_tire_temperatures(air.air);
+            car.set_brake_temperatures(air.air);
+        }
     }
-    let mut timeline = Timeline { keys: spec.inputs.clone(), kerb, half_track, noted: 0, lane_i: 0.0, lane_t: None };
+    let mut timeline = Timeline { keys: spec.inputs.clone(), kerb, half_track, noted: 0, lane_i: 0.0, lane_t: None, seed };
+    // The timeline has its own resets: no marshal while it drives, unless
+    // the spec asks for one.
+    s.marshal_scripted(spec.marshal);
     s.script(move |cx| timeline.controls(cx));
     Ok((s, where_))
 }
@@ -1019,6 +1204,8 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         at.offset,
         at.offset.abs(),
         w.progress(0),
+        w.progress(0) / track.length(),
+        f64::from(w.rescues(0)),
         distance,
         out.drivetrain.rpm,
         f64::from(out.drivetrain.gear),
@@ -1037,10 +1224,30 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         wetness,
         out.steering_torque,
         out.corners.iter().map(|c| c.wheel.slip_ratio.abs()).fold(0.0, f64::max),
+        car.tire_temperatures().iter().map(|t| t.surface).fold(f64::NEG_INFINITY, f64::max) - 273.15,
     ]
 }
 
-/// Run a spec with `seed` and `params` on this thread, the trace on.
+/// One simulation of a spec: what the run keeps.
+struct Sim {
+    events: Vec<trace::Event>,
+    telemetry: Telemetry,
+    t: f64,
+    cars: Vec<super::CarEnd>,
+    roster: Vec<String>,
+    breach: Option<super::world::Breach>,
+    /// (time [s], digest of every car's state) every `checkpoint_s`.
+    checkpoints: Vec<(f64, u64)>,
+    failed: Option<String>,
+}
+
+/// Every car's state as one digest.
+fn world_digest(w: &World) -> u64 {
+    apex_core::digest::debug_digest(&(w.focus.state_digest(), w.field.digest()))
+}
+
+/// Run a spec with `seed` and `params` on this thread, the trace on
+/// (done twice with `repeat`, the second without `--inject`).
 pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, params: Params, data: &Path) -> Run {
     let wall = Instant::now();
     let mut run = Run::new(scenario, seed, params);
@@ -1051,18 +1258,69 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
             return run;
         }
     };
-    let setup = Site::get(data, &spec.track, &spec.car).map_err(|e| e.to_string()).and_then(|site| set_up(&site, &spec, &run.params, seed).map(|s| (site, s)));
-    let (site, (setup, where_)) = match setup {
+    let site = match Site::get(data, &spec.track, &spec.car) {
         Ok(s) => s,
         Err(e) => {
             run.error = Some(format!("set-up: {e}"));
             return run;
         }
     };
+    let a = match simulate(&site, &spec, &run.params, seed) {
+        Ok(s) => s,
+        Err(e) => {
+            run.error = Some(format!("set-up: {e}"));
+            return run;
+        }
+    };
+    let b = if spec.repeat {
+        let mut p = run.params.clone();
+        p.inject = None;
+        match simulate(&site, &spec, &p, seed) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                run.error = Some(format!("repeat: {e}"));
+                return run;
+            }
+        }
+    } else {
+        None
+    };
+    run.events = a.events.clone();
+    run.t = a.t;
+    run.cars = a.cars.clone();
+    run.roster = a.roster.clone();
+    run.error = a.failed.clone();
+    for x in &spec.asserts {
+        let (metric, verdict) = judge(x, &a.telemetry, &run, &loaded.file);
+        run.verdicts.push((Box::leak(x.name.clone().into_boxed_str()), verdict.0, verdict.1));
+        run.metrics.push(metric);
+    }
+    run.breach = a.breach.clone();
+    run.verdicts.push(super::invariants_verdict(&run));
+    if let Some(br) = &a.breach {
+        run.min_trace = Some(breach_trace(&run, &a, br));
+    }
+    if let Some(b) = &b {
+        let (verdict, min) = reproduced(&run, &a, b);
+        run.verdicts.push(verdict);
+        if let Some(m) = min {
+            run.min_trace = Some(m);
+        }
+    }
+    run.telemetry = Some(a.telemetry);
+    run.wall = wall.elapsed().as_secs_f64();
+    run
+}
+
+/// Simulate `spec` once.
+fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<Sim, String> {
+    let (setup, where_) = set_up(site, spec, params, seed)?;
     trace::start();
     let mut w = setup.start();
-    run.roster = super::roster(&w);
-    run.roster.push(where_);
+    let mut roster = super::roster(&w);
+    roster.push(where_);
+    let check_every = ((spec.checkpoint_s / DT).round() as u64).max(1);
+    let mut checkpoints = vec![(0.0, world_digest(&w))];
     let steps = (spec.limit / DT).round() as u64;
     let every = spec.sample_hz.map_or(1, |hz| ((1.0 / (hz * DT)).round() as u64).max(1));
     let stop = spec.stop.as_ref().and_then(|s| Cond::parse(&s.when).ok().map(|c| (c, s.after)));
@@ -1097,6 +1355,9 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
         if w.breach.is_some() {
             break;
         }
+        if w.steps % check_every == 0 {
+            checkpoints.push((w.t, world_digest(&w)));
+        }
         distance += w.focus.velocity.length() * DT;
         let row = sample(&w, distance, wetness, &site.track);
         if w.steps % every == 0 {
@@ -1114,20 +1375,86 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
             }
         }
     }
-    run.events = trace::finish();
-    run.t = w.t;
-    run.cars = super::car_ends(&w);
-    run.error = failed;
-    for a in &spec.asserts {
-        let (metric, verdict) = judge(a, &telemetry, &run, &loaded.file);
-        run.verdicts.push((Box::leak(a.name.clone().into_boxed_str()), verdict.0, verdict.1));
-        run.metrics.push(metric);
+    if w.breach.is_none() && checkpoints.last().is_some_and(|c| c.0 < w.t) {
+        checkpoints.push((w.t, world_digest(&w)));
     }
-    run.breach = w.breach.clone();
-    run.verdicts.push(super::invariants_verdict(&run));
-    run.telemetry = Some(telemetry);
-    run.wall = wall.elapsed().as_secs_f64();
-    run
+    Ok(Sim { events: trace::finish(), telemetry, t: w.t, cars: super::car_ends(&w), roster, breach: w.breach.clone(), checkpoints, failed })
+}
+
+/// How long before a broken invariant a minimal trace starts [s].
+const BEFORE_BREACH: f64 = 3.0;
+
+/// The trace's header lines for a minimal trace of `run`.
+fn min_header(run: &Run, why: &str) -> String {
+    let mut s = format!("# minimal trace: scenario {} seed {} on {}\n# {why}\n", run.scenario.name, run.seed, run.scenario.track);
+    if let Some(l) = run.scenario.spec {
+        s += &format!("# spec {} sha256 {}\n", l.file, l.sha256);
+    }
+    if let Some(i) = run.params.inject {
+        s += &format!("# fault injected: {i} (--inject)\n");
+    }
+    if !run.params.set.is_empty() {
+        s += &format!("# set: {}\n", run.params.changed());
+    }
+    s
+}
+
+/// The seconds before a broken invariant: the events, car 0's channels as
+/// they changed, and the car's state when it broke.
+fn breach_trace(run: &Run, a: &Sim, br: &super::world::Breach) -> String {
+    let from = br.t - BEFORE_BREACH;
+    let mut s = min_header(run, &format!("{br}; the {BEFORE_BREACH} s before it"));
+    s += &format!("# state: {}\n#     time car  event           details\n", br.state);
+    for e in a.events.iter().filter(|e| e.t >= from - 1e-9) {
+        s += &format!("{e}\n");
+    }
+    s += "# car 0, last samples:\n";
+    s += &rows_text(a.telemetry.rows.iter().filter(|r| r[0] >= br.t - 0.5).collect::<Vec<_>>().as_slice());
+    s
+}
+
+/// Telemetry rows as a small table (time and the channels that move).
+fn rows_text(rows: &[&[f64; N]]) -> String {
+    let names: Vec<&str> = CHANNELS.iter().map(|c| c.0).collect();
+    let mut s = format!("# {}\n", names.join(" "));
+    for r in rows.iter().rev().take(25).rev() {
+        s += &format!("# {}\n", r.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(" "));
+    }
+    s
+}
+
+/// The repeat's verdict: whether the second run had the same state at
+/// every checkpoint, and if not a minimal trace of where they parted.
+fn reproduced(run: &Run, a: &Sim, b: &Sim) -> ((&'static str, bool, String), Option<String>) {
+    const NAME: &str = "reproducible";
+    let n = a.checkpoints.len().min(b.checkpoints.len());
+    let first = (0..n).find(|&i| a.checkpoints[i] != b.checkpoints[i]).or((a.checkpoints.len() != b.checkpoints.len()).then_some(n));
+    let Some(i) = first else {
+        return ((NAME, true, format!("{} checkpoints identical, every {} s to {:.1} s", n, if n > 1 { a.checkpoints[1].0 - a.checkpoints[0].0 } else { 0.0 }, a.t)), None);
+    };
+    let same = if i > 0 { a.checkpoints[i - 1].0 } else { 0.0 };
+    let at = a.checkpoints.get(i).or(b.checkpoints.get(i)).map_or(a.t.min(b.t), |c| c.0);
+    // The first telemetry sample that differs, and in which channels.
+    let di = a.telemetry.rows.iter().zip(&b.telemetry.rows).position(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.to_bits() != q.to_bits()));
+    let diff = di.map(|i| (&a.telemetry.rows[i], &b.telemetry.rows[i]));
+    let channels = diff.map_or(String::new(), |(x, y)| {
+        CHANNELS.iter().enumerate().filter(|(c, _)| x[*c].to_bits() != y[*c].to_bits()).map(|(c, ch)| format!("{} {} vs {}", ch.0, x[c], y[c])).take(6).collect::<Vec<_>>().join(", ")
+    });
+    let first_sample = diff.map_or(at, |(x, _)| x[0]);
+    let why = format!("the two runs' states first differ by the checkpoint at {at:.3} s (identical at {same:.3} s); car 0's telemetry first differs at {first_sample:.3} s: {}", if channels.is_empty() { "no channel (another car, or state not sampled)".into() } else { channels.clone() });
+    let mut s = min_header(run, &why);
+    s += "#     time car  event           details (run A, then run B: the events from the last identical checkpoint)\n";
+    let window = |sim: &Sim, tag: &str| sim.events.iter().filter(|e| e.t >= same - 1e-9 && e.t <= at + 1e-9).map(|e| format!("{tag} {e}\n")).collect::<String>();
+    s += &window(a, "A");
+    s += &window(b, "B");
+    if let Some(i) = di {
+        s += "# car 0 at the samples around the first that differs, run A then run B:\n";
+        for sim in [a, b] {
+            s += &rows_text(&sim.telemetry.rows.iter().skip(i.saturating_sub(2)).take(5).collect::<Vec<_>>());
+        }
+    }
+    let detail = format!("not reproduced: {why}");
+    ((NAME, false, detail), Some(s))
 }
 
 // ---------------------------------------------------------------- judging
@@ -1235,7 +1562,8 @@ fn measure(a: &Assert, tel: &Telemetry, run: &Run) -> (Option<f64>, String) {
         Measure::Count => {
             let name = a.event.as_deref().unwrap_or_default();
             let end = if a.to.is_none() { f64::INFINITY } else { t1 };
-            (Some(run.events.iter().filter(|e| e.name() == name && e.t >= t0 - 1e-9 && e.t <= end + 1e-9).count() as f64), String::new())
+            let car = |e: &trace::Event| a.car.is_none_or(|c| e.car == c);
+            (Some(run.events.iter().filter(|e| e.name() == name && car(e) && e.t >= t0 - 1e-9 && e.t <= end + 1e-9).count() as f64), String::new())
         }
         m => {
             let Some(c) = a.channel.as_deref().and_then(channel) else { return (None, "no channel".into()) };
@@ -1339,22 +1667,16 @@ mod tests {
         super::super::run(sc, seed, Params::of(sc, set), &data())
     }
 
-    /// Every spec in data/scenarios loads and passes every assertion with
-    /// seed 1 (each on its own thread). The FF1600 examples are there.
-    #[test]
-    fn every_spec_passes() {
-        let specs = all(&data()).expect("the specs load");
-        for name in ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"] {
-            assert!(specs.iter().any(|s| s.name == name), "{name} is missing");
-        }
+    /// Run `specs` with seed 1, each on its own thread; every failure.
+    fn failures_of(specs: Vec<&'static Scenario>) -> Vec<String> {
         let runs: Vec<_> = specs
-            .iter()
-            .map(|&sc| std::thread::Builder::new().stack_size(16 << 20).spawn(move || super::super::run(sc, 1, Params::of(sc, &[]), &data())).expect("a thread"))
+            .into_iter()
+            .map(|sc| std::thread::Builder::new().stack_size(16 << 20).spawn(move || super::super::run(sc, 1, Params::of(sc, &[]), &data())).expect("a thread"))
             .collect();
         let mut bad = Vec::new();
         for h in runs {
             let r = h.join().expect("the run finished");
-            println!("{}: {}", r.scenario.name, (r.scenario.numbers)(&r));
+            println!("{}: {:.0} s simulated in {:.1} s: {}", r.scenario.name, r.t, r.wall, (r.scenario.numbers)(&r));
             if let Some(e) = &r.error {
                 bad.push(format!("{}: {e}", r.scenario.name));
             }
@@ -1364,8 +1686,80 @@ mod tests {
                 }
             }
         }
-        assert!(bad.is_empty(), "{}", bad.join("
-"));
+        bad
+    }
+
+    /// The long-run suite (APE-335; minutes in a test build, so only on
+    /// request: `cargo test -p apex-drive long_suite -- --ignored`, or
+    /// `drive scenario long`): many laps, a pack, rests, resets, barrier
+    /// strikes, wet and dry, each run twice and compared.
+    #[test]
+    #[ignore = "minutes: cargo test -p apex-drive long_suite -- --ignored"]
+    fn long_suite_passes() {
+        let long = super::super::long_in(&data()).expect("the specs load");
+        assert!(long.len() >= 4, "{} long specs", long.len());
+        assert!(long.iter().all(|s| s.spec.is_some_and(|l| l.spec.repeat)), "every long spec is run twice");
+        let bad = failures_of(long);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// A spec that runs twice and compares (`repeat`) finds a run that does
+    /// not reproduce: a 1 um/s nudge at step 700, which breaks no
+    /// invariant, fails `reproducible` with a minimal trace that names the
+    /// first sample and the channels that differ.
+    #[test]
+    fn a_repeat_finds_a_run_that_does_not_reproduce() {
+        let text = std::fs::read_to_string(data().join("scenarios/ff1600_braking.toml")).unwrap().replace("name = \"ff1600_braking\"", "name = \"x_repeat\"").replace("limit = 10.0", "limit = 10.0\nrepeat = true\ncheckpoint_s = 0.5");
+        let sc = scenario(parse(&text, "x_repeat.toml", "x_repeat").unwrap());
+        let r = super::super::run(sc, 1, Params::of(sc, &[]), &data());
+        assert!(r.verdicts.iter().any(|v| v.0 == "reproducible" && v.1), "{:?}", r.verdicts);
+        let mut p = Params::of(sc, &[]);
+        p.inject = Some(apex_vehicle::invariants::Inject::parse("nudge@700").unwrap());
+        let r = super::super::run(sc, 1, p, &data());
+        let v = r.verdicts.iter().find(|v| v.0 == "reproducible").expect("the check");
+        assert!(!v.1 && v.2.contains("first differs at 0.701 s"), "{}", v.2);
+        assert!(r.verdicts.iter().any(|v| v.0 == super::super::INVARIANTS_CHECK && v.1), "a nudge breaks no invariant");
+        let m = r.min_trace.expect("a minimal trace");
+        assert!(m.contains("fault injected: nudge@700") && m.contains("identical at 0.500 s"), "{m}");
+    }
+
+    /// A broken invariant in a spec leaves a minimal trace: the seconds
+    /// before it, and the car's state.
+    #[test]
+    fn a_broken_invariant_leaves_a_minimal_trace() {
+        let sc = super::super::find_in(&data(), "ff1600_launch").unwrap();
+        let mut p = Params::of(sc, &[]);
+        p.inject = Some(apex_vehicle::invariants::Inject::parse("nan@4000").unwrap());
+        let r = super::super::run(sc, 1, p, &data());
+        let m = r.min_trace.expect("a minimal trace");
+        assert!(m.contains("c0 state.finite at 4.000 s (step 4000)") && m.contains("# state: pos ("), "{m}");
+        // Only the seconds before it: no event from the start.
+        assert!(!m.contains("input 0:"), "{m}");
+    }
+
+    /// An assertion that cannot be measured fails: a window that never
+    /// opens, or a run that ends before it.
+    #[test]
+    fn an_unmeasured_assertion_fails() {
+        let text = std::fs::read_to_string(data().join("scenarios/ff1600_launch.toml")).unwrap().replace("name = \"ff1600_launch\"", "name = \"x_missed\"").replace("to = \"speed_kmh >= 100\"", "to = \"speed_kmh >= 400\"");
+        let sc = scenario(parse(&text, "x_missed.toml", "x_missed").unwrap());
+        let r = super::super::run(sc, 1, Params::of(sc, &[]), &data());
+        let v = r.verdicts.iter().find(|v| v.0 == "0-100 km/h").expect("the check");
+        assert!(!v.1 && v.2.contains("not measured: never speed_kmh >= 400"), "{}", v.2);
+        assert_eq!(r.metrics[0].status, Some(apex_evidence::Status::Fail));
+    }
+
+    /// Every quick spec in data/scenarios loads and passes every assertion
+    /// with seed 1 (each on its own thread). The FF1600 examples are there.
+    #[test]
+    fn every_spec_passes() {
+        let specs = all(&data()).expect("the specs load");
+        for name in ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"] {
+            assert!(specs.iter().any(|s| s.name == name), "{name} is missing");
+        }
+        let quick: Vec<&'static Scenario> = specs.iter().copied().filter(|s| s.spec.is_some_and(|l| l.spec.suite == "quick")).collect();
+        let bad = failures_of(quick);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// A spec run is deterministic: the same seed gives the same telemetry

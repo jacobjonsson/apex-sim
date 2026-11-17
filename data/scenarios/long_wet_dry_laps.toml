@@ -1,0 +1,76 @@
+# Long run (APE-335): the robot alone for eight laps of Zandvoort while
+# the track goes from dry to fully wet and back. Its plan is for the dry
+# (it does not slow for the wet), so it slides, runs off and is put back
+# by the marshal: a stress of the tires' wet grip, the surface swaps under
+# moving cars and the marshal, checked every step and run twice.
+name = "long_wet_dry_laps"
+about = "the robot alone for 8 laps of Zandvoort at 0.95 of its pace, the track dry, then 0.3, 0.7, fully wet, 0.4 and dry again"
+track = "zandvoort"
+limit = 1000.0
+suite = "long"
+repeat = true
+sample_hz = 20.0
+
+[conditions]
+wetness = 0.0
+
+[[conditions.change]]
+t = 250.0
+wetness = 0.3
+
+[[conditions.change]]
+t = 380.0
+wetness = 0.7
+
+[[conditions.change]]
+t = 500.0
+wetness = 1.0
+
+[[conditions.change]]
+t = 640.0
+wetness = 0.4
+
+[[conditions.change]]
+t = 780.0
+wetness = 0.0
+
+[start]
+straight = 0
+into = 100.0
+speed = "line"
+pace_g = 1.045
+
+[[input]]
+t = 0.0
+robot = true
+
+[[assert]]
+name = "laps"
+metric = "final"
+channel = "laps"
+unit = "laps"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "marshal resets"
+metric = "final"
+channel = "rescues"
+unit = "count"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "hottest tire"
+metric = "max"
+channel = "tire_temp"
+unit = "degC"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "spins"
+metric = "count"
+event = "spin"
+source = "estimated"
+note = "reported, not judged"

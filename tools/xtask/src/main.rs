@@ -1,7 +1,7 @@
 //! Project tasks, run as `cargo xtask TASK` (the alias is in
 //! .cargo/config.toml).
 //!
-//! `cargo xtask verify [--quick] [--perf] [--save-baseline] [--only
+//! `cargo xtask verify [--quick] [--perf] [--long] [--save-baseline] [--only
 //! STEP[,STEP]] [--track ID] [--repeats N]` checks a change in one
 //! command, in order, each step logged to `out/verify/<step>.log`:
 //!
@@ -20,6 +20,10 @@
 //!   preview 12 --field 12` three times (`--repeats`), the medians of its
 //!   FFB, physics, render and audio timings; then the gate compares them
 //!   with this machine's baseline in data/perf/baseline.toml (see perf.rs)
+//! - with `--long`, `long`: `drive scenario long` (APE-335), the long-run
+//!   suite (many laps, a pack, rests, resets, barrier strikes, wet and
+//!   dry; every car's invariants every step, each run done twice and
+//!   compared): a few minutes; each run's check joins the report
 //!
 //! `--quick` (under a minute when the release build is warm, about two
 //! after a change to drive): clippy, `drive lap 1` and `drive preview 5`;
@@ -123,13 +127,14 @@ struct Options {
     args: Vec<String>,
     quick: bool,
     perf: bool,
+    long: bool,
     save_baseline: bool,
     only: Option<Vec<String>>,
     track: Option<String>,
     repeats: usize,
 }
 
-const STEPS: [&str; 7] = ["clippy", "test", "build", "lap", "preview", "bench", "perf"];
+const STEPS: [&str; 8] = ["clippy", "test", "build", "lap", "preview", "bench", "perf", "long"];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
@@ -140,6 +145,7 @@ impl Options {
             match a.as_str() {
                 "--quick" => o.quick = true,
                 "--perf" => o.perf = true,
+                "--long" => o.long = true,
                 "--save-baseline" => o.save_baseline = true,
                 "--only" => {
                     let steps: Vec<String> = value("a list of steps")?.split(',').map(|s| s.trim().to_string()).collect();
@@ -166,7 +172,8 @@ impl Options {
     fn steps(&self) -> Vec<&'static str> {
         let wanted = |s: &str| match &self.only {
             Some(only) => only.iter().any(|o| o == s),
-            None if self.quick => !matches!(s, "test" | "bench" | "perf"),
+            None if self.quick => !matches!(s, "test" | "bench" | "perf" | "long") || (s == "long" && self.long),
+            None if s == "long" => self.long,
             None => !matches!(s, "bench" | "perf") || self.perf,
         };
         let mut steps: Vec<&'static str> = STEPS.into_iter().filter(|s| wanted(s)).collect();
@@ -179,7 +186,7 @@ impl Options {
     }
 }
 
-const DRIVE_STEPS: [&str; 4] = ["lap", "preview", "bench", "perf"];
+const DRIVE_STEPS: [&str; 5] = ["lap", "preview", "bench", "perf", "long"];
 
 /// What a step did.
 #[derive(Debug, Default)]
@@ -833,7 +840,40 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                 ..Outcome::default()
             }
         }
+        "long" => long_suite(exe, log),
         _ => Outcome::failed(step, log, "unknown step"),
+    }
+}
+
+/// The `long` step (APE-335): `drive scenario long`, its result's checks
+/// (one per run) joined to the report.
+fn long_suite(exe: &Path, log: &str) -> Outcome {
+    let dir = format!("{OUT}/long");
+    let result = format!("{dir}/result.json");
+    let _ = fs::remove_file(&result);
+    let mut cmd = Command::new(exe);
+    cmd.args(["scenario", "long", "--trace", &dir]);
+    let ok = run_logged(&mut cmd, log);
+    let rerun = format!("cargo run --release -p apex-drive -- scenario long --trace {dir}");
+    let report = fs::read_to_string(&result).ok().and_then(|t| Report::from_json(&t).ok());
+    let Some(report) = report else {
+        return Outcome { rerun: Some(rerun), ..Outcome::failed("long", log, &format!("no {result}: {}", tail(&read_log(log), 12))) };
+    };
+    let passed = report.count(Status::Pass);
+    let simulated: f64 = report.checks.iter().flat_map(|c| c.metrics.iter()).filter(|m| m.name == "simulated").filter_map(|m| m.value).sum();
+    let failing: Vec<String> = report.checks.iter().filter(|c| c.status != Status::Pass).map(|c| format!("{}: {}", c.id, c.failure.as_deref().unwrap_or(&c.summary))).collect();
+    Outcome {
+        name: "long",
+        pass: ok && failing.is_empty() && !report.checks.is_empty(),
+        line: format!("{} runs, {passed} passed; {simulated:.0} s simulated, every run twice", report.checks.len()),
+        log: log.into(),
+        failure: (!failing.is_empty()).then(|| failing.join("\n")),
+        numbers: json!({ "runs": report.checks.len(), "passed": passed, "simulated_s": round(simulated, 1), "bundle": report.bundle.as_ref().map(|b| b.id.clone()) }),
+        evidence: vec![Artifact::new("summary", &result), Artifact::new("summary", format!("{dir}/summary.txt"))],
+        inputs: json!({ "suite": "long" }),
+        rerun: Some(rerun),
+        extra: report.checks,
+        ..Outcome::default()
     }
 }
 
@@ -1014,6 +1054,8 @@ mod tests {
     #[test]
     fn the_steps_follow_the_flags() {
         assert_eq!(opts(&[]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview"]);
+        assert_eq!(opts(&["--long"]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview", "long"]);
+        assert_eq!(opts(&["--only", "long"]).unwrap().steps(), ["build", "long"]);
         assert_eq!(opts(&["--perf"]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview", "bench", "perf"]);
         // The drive steps bring the build with them.
         assert_eq!(opts(&["--only", "perf,clippy"]).unwrap().steps(), ["clippy", "build", "perf"]);

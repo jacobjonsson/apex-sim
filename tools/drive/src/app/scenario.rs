@@ -2,8 +2,10 @@
 //! run in parallel (`crate::scenario`). No window, no GPU, no devices.
 //!
 //!   drive scenario list                  the scenarios, checks, parameters
-//!   drive scenario NAME[,NAME..] | all   run them (in code, and the specs
-//!                                        in data/scenarios/*.toml)
+//!   drive scenario NAME[,NAME..] | all   run them (in code, and the quick
+//!                                        specs in data/scenarios/*.toml)
+//!   drive scenario long                  the long-run suite (APE-335:
+//!                                        the specs with suite = "long")
 //!   drive scenario --file SPEC.toml      run a spec from anywhere
 //!       --seeds N      seeds 1..=N (default 1)
 //!       --seed K       seed K alone
@@ -74,6 +76,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
         None if !files.is_empty() => Vec::new(),
         None => return Err("drive scenario needs `list`, a scenario's name (or several, NAME,NAME), `all` or --file SPEC".into()),
         Some("all") => scenario::all_in(&data)?,
+        Some("long") => scenario::long_in(&data)?,
         Some(names) => names.split(',').map(|n| scenario::find_in(&data, n.trim())).collect::<Result<Vec<_>, _>>()?,
     };
     for f in &files {

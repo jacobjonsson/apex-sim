@@ -434,6 +434,9 @@ pub struct Run {
     pub metrics: Vec<apex_evidence::Metric>,
     /// Car 0's telemetry ([`spec::Telemetry`]), for a spec.
     pub telemetry: Option<spec::Telemetry>,
+    /// A short trace of where the run went wrong, for a spec (APE-335): the
+    /// seconds before a broken invariant, or where a repeat parted.
+    pub min_trace: Option<String>,
     /// The first physical invariant a car broke (APE-334).
     pub breach: Option<world::Breach>,
     /// The run could not be set up, or panicked.
@@ -443,7 +446,7 @@ pub struct Run {
 impl Run {
     /// A run not yet run.
     pub fn new(scenario: &'static Scenario, seed: u64, params: Params) -> Self {
-        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, breach: None, error: None }
+        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, min_trace: None, breach: None, error: None }
     }
 
     pub fn passed(&self) -> bool {
@@ -602,11 +605,18 @@ pub fn find_in(data: &Path, name: &str) -> Result<&'static Scenario, String> {
     spec::all(data)?.iter().copied().find(|s| s.name == name).ok_or_else(|| format!("no scenario {name:?} (`drive scenario list` lists them)"))
 }
 
-/// Every scenario: those in code, then the specs in `data`'s `scenarios/`.
+/// Every quick scenario: those in code, then the quick specs in `data`'s
+/// `scenarios/` (`drive scenario all`).
 pub fn all_in(data: &Path) -> Result<Vec<&'static Scenario>, String> {
     let mut v: Vec<&'static Scenario> = list::ALL.iter().collect();
-    v.extend(spec::all(data)?.iter().copied());
+    v.extend(spec::all(data)?.iter().copied().filter(|s| s.spec.is_some_and(|l| l.spec.suite == "quick")));
     Ok(v)
+}
+
+/// The long-run suite (APE-335): the specs with `suite = "long"`
+/// (`drive scenario long`).
+pub fn long_in(data: &Path) -> Result<Vec<&'static Scenario>, String> {
+    Ok(spec::all(data)?.iter().copied().filter(|s| s.spec.is_some_and(|l| l.spec.suite == "long")).collect())
 }
 
 #[cfg(test)]
