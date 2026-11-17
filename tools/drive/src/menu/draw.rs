@@ -174,27 +174,12 @@ fn header(ui: &mut Ui, kicker: &str, title: &str) {
     ui.text(120.0, 108.0, style, title, INK);
 }
 
-fn laps_text(laps: u32) -> String {
-    match laps {
-        0 => "Practice".into(),
-        1 => "1 lap".into(),
-        n => format!("{n} laps"),
-    }
-}
-
-/// The session in a line: "Qualifying 10 min, 5 laps, 11 opponents at
-/// 95 %".
+/// The session in a line: "Practice", or "Practice, 20 % fuel".
 fn session_text(m: &Menu) -> String {
-    let mut s = String::new();
-    if m.qualifying > 0 {
-        s.push_str(&format!("Qualifying {} min, ", m.qualifying));
+    match m.fuel {
+        0 => "Practice".into(),
+        f => format!("Practice, {f} % fuel"),
     }
-    s.push_str(&laps_text(m.laps));
-    match m.opponents {
-        0 => s.push_str(", alone"),
-        n => s.push_str(&format!(", {n} opponent{} at {} %", if n == 1 { "" } else { "s" }, m.ai_level)),
-    }
-    s
 }
 
 fn main_menu(ui: &mut Ui, m: &Menu) {
@@ -245,10 +230,9 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
     let value = ui.style(16.0, 0.12);
     ui.text(x + 30.0, y + 162.0, value, &car.name, INK);
     ui.kicker(x + 30.0, y + 198.0, "SESSION", SOFT);
-    let laps = if m.qualifying > 0 { format!("Q {} min + {}", m.qualifying, laps_text(m.laps)) } else { laps_text(m.laps) };
-    ui.text(x + 30.0, y + 218.0, value, &laps, INK);
-    let field = if m.opponents == 0 { "Alone".to_string() } else { format!("{} cars \u{b7} AI {} %", m.opponents + 1, m.ai_level) };
-    ui.text(x + 30.0, y + 244.0, ui.style(13.0, 0.11), &field, SOFT);
+    ui.text(x + 30.0, y + 218.0, value, "Practice", INK);
+    let fuel = if m.fuel == 0 { "No fuel aboard".to_string() } else { format!("{} % of the tank", m.fuel) };
+    ui.text(x + 30.0, y + 244.0, ui.style(13.0, 0.11), &fuel, SOFT);
     track_map(ui, track, [x + 400.0, y + 40.0, 200.0, 200.0], 0.55);
 }
 
@@ -342,14 +326,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
             ui.highlight(lx + 12.0, y, lw - 24.0, 38.0);
         }
         let (c, value) = match opt {
-            TrackOption::Laps => (INK, laps_text(m.laps)),
-            TrackOption::Qualifying if m.qualifying == 0 => (INK, "None".to_string()),
-            TrackOption::Qualifying => (INK, format!("{} min", m.qualifying)),
-            TrackOption::Opponents if m.opponents == 0 => (INK, "None".to_string()),
-            TrackOption::Opponents => (INK, m.opponents.to_string()),
-            TrackOption::AiLevel if m.opponents == 0 => (FAINT, format!("{} %", m.ai_level)),
-            TrackOption::AiLevel => (INK, format!("{} %", m.ai_level)),
-            TrackOption::Fuel if m.fuel == 0 => (INK, "Auto".to_string()),
+            TrackOption::Fuel if m.fuel == 0 => (INK, "None".to_string()),
             TrackOption::Fuel => (INK, format!("{} % of the tank", m.fuel)),
             TrackOption::Pads => (INK, if m.pads_carried { "Carried over" } else { "New" }.to_string()),
             TrackOption::Fluid => (INK, super::fluid_text(m.fluid_months)),
@@ -373,7 +350,7 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
     let stats = [
         ("LENGTH", format!("{:.2} km", t.length_m / 1e3)),
         ("ELEVATION CHANGE", format!("{:.0} m", t.elevation[1] - t.elevation[0])),
-        ("SESSION", if m.qualifying > 0 { format!("Q + {}", laps_text(m.laps)) } else { laps_text(m.laps) }),
+        ("SESSION", "Practice".to_string()),
         ("COUNTRY", t.country_name().to_string()),
     ];
     let big = ui.style(22.0, 0.13);

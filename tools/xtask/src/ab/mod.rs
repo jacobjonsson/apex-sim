@@ -31,10 +31,10 @@ RUN (default: lap preview):
                       FFB and input latency, physics, audio; each shot pair
                       diffed (base | now | heat map, one PNG each)
   bench[:SECONDS]     drive bench SECONDS (8) --skies june: per preset
-  perf                verify --perf's field previews (preview 12 --field 12),
+  perf                verify --perf's perf previews (preview 12),
                       3 repeats unless --repeats
   scenario[:NAMES]    drive scenario NAMES (all): each scenario and seed's
-                      result, checks, contacts, marks
+                      result, checks, marks
   chassis-rig         chassis-rig's printed numbers, line by line
   tire-rig            tire-rig's printed numbers, line by line
   parking             ffb-replay parking's printed numbers, line by line
@@ -247,7 +247,7 @@ impl RunSpec {
                 }
                 a
             }
-            Kind::Perf => vec![s("preview"), s(crate::perf::PERF_SECONDS), s("--field"), s(crate::perf::PERF_FIELD), s("--volume"), s("0")],
+            Kind::Perf => vec![s("preview"), s(crate::perf::PERF_SECONDS), s("--volume"), s("0")],
             Kind::Scenario => vec![s("scenario"), self.param.clone(), s("--trace"), p(&files.trace)],
             Kind::ChassisRig | Kind::TireRig => Vec::new(),
             Kind::Parking => vec![s("parking")],
@@ -852,8 +852,8 @@ mod tests {
         assert_eq!(o.base_ref, "main");
         assert_eq!(o.runs.iter().map(RunSpec::name).collect::<Vec<_>>(), ["lap:3", "preview:10"]);
         assert_eq!(o.profile, "release");
-        let o = opts(&["HEAD", "lap:1", "perf", "scenario:two_car_pass", "--repeats", "2", "--profile", "fast-release", "--", "--track", "zandvoort"]).unwrap();
-        assert_eq!(o.runs.iter().map(RunSpec::name).collect::<Vec<_>>(), ["lap:1", "perf", "scenario:two_car_pass"]);
+        let o = opts(&["HEAD", "lap:1", "perf", "scenario:spin_recovery", "--repeats", "2", "--profile", "fast-release", "--", "--track", "zandvoort"]).unwrap();
+        assert_eq!(o.runs.iter().map(RunSpec::name).collect::<Vec<_>>(), ["lap:1", "perf", "scenario:spin_recovery"]);
         assert_eq!(o.extra, ["--track", "zandvoort"]);
         assert_eq!((o.repeats(&o.runs[0]), o.repeats(&o.runs[1])), (1, 2));
         assert_eq!(opts(&["main", "perf"]).unwrap().repeats(&RunSpec::parse("perf").unwrap()), 3);
@@ -887,7 +887,7 @@ mod tests {
         let bench = RunSpec::parse("bench:4").unwrap();
         assert_eq!(&bench.args(&b, false, &[])[..4], ["bench", "4", "--skies", "june"]);
         assert_eq!(bench.args(&b, false, &["--skies".into(), "all".into()]), ["bench", "4", "--skies", "all"]);
-        assert_eq!(RunSpec::parse("perf").unwrap().args(&b, false, &[]), ["preview", "12", "--field", "12", "--volume", "0"]);
+        assert_eq!(RunSpec::parse("perf").unwrap().args(&b, false, &[]), ["preview", "12", "--volume", "0"]);
         assert_eq!(RunSpec::parse("scenario:a,b").unwrap().dir_name(), "scenario-a-b");
     }
 }

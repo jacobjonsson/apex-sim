@@ -5,8 +5,8 @@ use apex_core::math::Vec3;
 use apex_core::latency::{self, Histogram, Measured, PresentLog, RefreshEstimate};
 use apex_core::{profile, profile_frame, profile_scope};
 use apex_platform::console;
-use crate::hud::{self, HudData};
-use crate::car_model::{CarMeshes, CarModel, Lod};
+use crate::hud;
+use crate::car_model::{CarMeshes, CarModel};
 use crate::cockpit::CockpitMeshes;
 use crate::head::Head;
 use crate::effects::WheelEffects;
@@ -62,10 +62,6 @@ pub(crate) struct RenderReport {
     /// The render thread's time per frame, from the swapchain's go to
     /// the frame submitted [ms]: median, 99th percentile.
     pub(crate) cpu_ms: (f64, f64),
-    /// Cars on the track, the driven one's included, and the others
-    /// drawn per frame at each level of detail (mean): full, mid, far.
-    pub(crate) field: usize,
-    pub(crate) field_lods: [f64; 3],
     /// The window's size [px].
     pub(crate) size: (u32, u32),
     /// The sun's elevation [deg].
@@ -197,36 +193,6 @@ impl PhotonMeter {
     }
 }
 
-/// The numbers of the cars in the field as last published.
-fn field_numbers(shared: &Shared) -> Vec<u32> {
-    shared.field.lock().map(|f| f.iter().map(|s| s.number).collect()).unwrap_or_default()
-}
-
-/// The car to follow after `now` (by number), next up or down the
-/// numbers of `own` and `others`, round the ends.
-pub(crate) fn next_followed(own: u32, others: Vec<u32>, now: u32, up: bool) -> u32 {
-    let mut all = others;
-    all.push(own);
-    all.sort_unstable();
-    all.dedup();
-    let now = if now == 0 { own } else { now };
-    let i = all.iter().position(|&n| n == now).unwrap_or(0);
-    let n = all.len();
-    all[if up { (i + 1) % n } else { (i + n - 1) % n }]
-}
-
-/// The HUD for a followed car: what its snapshot tells (no lap
-/// times or pedals: those are the recorded car's).
-fn followed_hud(s: &Snapshot) -> HudData {
-    HudData {
-        speed_kmh: s.orientation.inverse_rotate(s.velocity).x * 3.6,
-        gear: s.gear,
-        rpm: s.rpm,
-        rev_limit: s.rev_limit,
-        steering_deg: s.steering_wheel_angle.to_degrees(),
-        ..HudData::default()
-    }
-}
 
 /// Main thread: window, renderer, keys. Returns the average frame rate.
 /// `shots`: PNG screenshots to take. `preview_seconds`: the preview's
@@ -292,7 +258,7 @@ pub(crate) fn render_loop(
     // Sound lives as long as the window; dropping it stops the stream.
     // The config's volume unless --volume set one.
     let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
-    let audio = sound::start_output(Arc::clone(&shared.sound), Arc::clone(&shared.field_sound), sound_args);
+    let audio = sound::start_output(Arc::clone(&shared.sound), sound_args);
     println!(
         "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
         display.quality.name(),
@@ -429,8 +395,8 @@ pub(crate) fn render_loop(
     let car_started = Instant::now();
     let model = CarModel::new(&venue.def);
     let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
-    // Every car's race number in the field (APE-25).
-    let mut car = CarMeshes::new(&mut renderer, model, venue.field as u32)?;
+    // The one car, its livery's race number 1 (APE-25).
+    let mut car = CarMeshes::new(&mut renderer, model, 1)?;
     // Seen from the eye the car is drawn with (a model's own, APE-192).
     let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
     // Rain lights on in the wet.
@@ -455,19 +421,6 @@ pub(crate) fn render_loop(
         startup.elapsed().as_secs_f64() * 1e3
     );
     let mut meshes = Vec::new();
-    // The other cars on the track (`--field`, APE-24), as physics
-    // publishes them.
-    let field_cars = venue.field;
-    if let (None, Some(n)) = (&venue.track, args.field)
-        && n > 1
-    {
-        println!("field: only on a track; the proving ground has the one car");
-    }
-    if field_cars > 1 {
-        println!("field: {field_cars} cars from a staggered grid, this car in slot {} (simulated, robots driving)", venue.grid_slot.map_or(1, |k| k + 1));
-    }
-    let mut ghosts: Vec<Snapshot> = Vec::with_capacity(field_cars);
-    let mut lod_counts = [0u64; 3];
     let mut cpu_ms: Vec<f32> = Vec::new();
     let mut shot_cpu_ms: Vec<f32> = Vec::new();
     let fov = cfg.vertical_fov_deg.to_radians();
@@ -563,11 +516,6 @@ pub(crate) fn render_loop(
                 keys::DOWN => {
                     shared.shift_down.fetch_add(1, Ordering::SeqCst);
                 }
-                keys::LEFT | keys::RIGHT if shared.can_follow.load(Ordering::SeqCst) => {
-                    let follow = next_followed(venue.number(), field_numbers(shared), shared.follow.load(Ordering::SeqCst), key == keys::RIGHT);
-                    shared.follow.store(follow, Ordering::SeqCst);
-                    println!("following #{follow}");
-                }
                 _ => {}
             }
         }
@@ -611,22 +559,7 @@ pub(crate) fn render_loop(
             track_maps = None;
             println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
         }
-        let mut snap = Snapshot { number: venue.number(), ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
-        // The other cars; following one of them (a replay), it is the
-        // car in view and the recorded car one of the others.
-        if field_cars > 1 {
-            if let Ok(f) = shared.field.lock() {
-                ghosts.clear();
-                ghosts.extend_from_slice(&f);
-            }
-            let follow = shared.follow.load(Ordering::SeqCst);
-            if let Some(k) = ghosts.iter().position(|g| g.number == follow && follow != snap.number) {
-                let own = snap;
-                snap = ghosts[k];
-                snap.hud = followed_hud(&snap);
-                ghosts[k] = own;
-            }
-        }
+        let snap = Snapshot { number: 1, ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
         if let (Some(marks), Some(track)) = (&mut skid_marks, &venue.track) {
             new_marks.clear();
             marks.update(track, &snap.wheels, &mut new_marks);
@@ -650,13 +583,9 @@ pub(crate) fn render_loop(
             meshes.extend(t.instances(if lockstep.is_some() { elapsed } else { start.elapsed().as_secs_f64() }));
         }
         if let Some((sc, lamp)) = &scenery {
-            // A race's own lights; else the preview runs the start
-            // sequence once, a second in.
-            let lights = match snap.hud.race {
-                Some(r) => r.lights,
-                None if preview_seconds.is_some() => StartLights::sequence(elapsed - 1.0),
-                None => StartLights::default(),
-            };
+            // The preview runs the start sequence once, a second in (for
+            // its gantry shot); else the lights are dark.
+            let lights = if preview_seconds.is_some() { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
             sc.light_instances(*lamp, lights, &mut meshes);
         }
         let car_from = meshes.len();
@@ -721,23 +650,8 @@ pub(crate) fn render_loop(
                 cockpit.instances(&posed, &mut meshes);
             }
         }
-        // The other cars, each at the level of detail its distance from
-        // this frame's camera calls for (the view's pixels per radian:
-        // the centre screen's on triple screens).
-        if field_cars > 1 {
-            let pixels_per_radian = match &screens {
-                Some(s) => 0.5 * f64::from(h) * s[1].eye_distance() / s[1].half_height,
-                None => 0.5 * f64::from(h) / (0.5 * camera.vertical_fov).tan(),
-            };
-            for g in &ghosts {
-                let lod = Lod::pick((g.position - camera.position).length(), pixels_per_radian, preset.car_detail);
-                lod_counts[lod as usize] += 1;
-                car.instances_at(g, shutter, lod, false, &mut meshes);
-            }
-        }
-        // What every car's wheels throw, the budget split by distance
-        // from this frame's camera.
-        wheel_effects.update(venue.track.as_deref(), wetness, std::iter::once(&snap).chain(&ghosts), camera.position, camera.orientation.rotate(Vec3::X));
+        // What the wheels throw.
+        wheel_effects.update(venue.track.as_deref(), wetness, std::iter::once(&snap), camera.position, camera.orientation.rotate(Vec3::X));
 
         // The view: through the visor in the cockpit, riding with the car
         // unless a fixed camera took over.
@@ -881,19 +795,8 @@ pub(crate) fn render_loop(
         );
     }
 
-    let frames_drawn = (cpu_ms.len() + shot_cpu_ms.len()).max(1) as f64;
-    let field_lods = lod_counts.map(|c| c as f64 / frames_drawn);
-    if field_cars > 1 {
-        println!(
-            "field: {} other cars per frame: {:.1} in full, {:.1} mid, {:.1} far (mean)",
-            field_cars - 1,
-            field_lods[0],
-            field_lods[1],
-            field_lods[2]
-        );
-    }
     if wheel_effects.peak() > 0 {
-        println!("particles: at most {} alive at once ({} cars; budget {:.0}: the player's {:.0}, the others' {:.0})", wheel_effects.peak(), field_cars, wheel_effects.budget().total(), wheel_effects.budget().own, wheel_effects.budget().others);
+        println!("particles: at most {} alive at once (budget {:.0})", wheel_effects.peak(), wheel_effects.budget().own);
         if wheel_effects.peak_sparks() > 0 {
             println!("sparks (APE-236): at most {} in the air at once", wheel_effects.peak_sparks());
         }
@@ -923,8 +826,6 @@ pub(crate) fn render_loop(
         scene_profile: renderer.scene_profile(),
         draws,
         cpu_ms: cpu,
-        field: field_cars,
-        field_lods,
         size: renderer.size(),
         sun_elevation_deg: sky.sun_elevation.to_degrees(),
         stretches,

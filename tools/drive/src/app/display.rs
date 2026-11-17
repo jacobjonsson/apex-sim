@@ -39,10 +39,6 @@ pub(crate) struct DisplayArgs {
     pub(crate) test_scene: bool,
     /// menu-preview: long lists made from the library (`--test-library`).
     pub(crate) test_library: bool,
-    /// Cars on the track, the robot's included (`field.rs`).
-    pub(crate) field: Option<usize>,
-    /// `drive replay`: follow this car number from the start (APE-27).
-    pub(crate) follow: Option<u32>,
     /// The view to start in (`--camera`): cockpit, chase or tv.
     pub(crate) camera: Option<String>,
     /// The GPU's budget per frame [ms] instead of the default.

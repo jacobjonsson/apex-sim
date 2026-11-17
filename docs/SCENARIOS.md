@@ -41,16 +41,17 @@ the real track's surface rather than the chassis rig's flat ground.
 
 Specs with `suite = "long"` run only on request: `drive scenario long`,
 `cargo xtask verify --long`, or `cargo test -p apex-drive long_suite --
---ignored`. Each runs for minutes of simulated time, every car's
+--ignored`. Each runs for minutes of simulated time, the car's
 invariants checked every step (docs/PROPERTIES.md), and with `repeat =
-true` it is run twice and every car's state compared each second: a run
-that does not reproduce fails `reproducible`. About 2.5 minutes on 16
-threads.
+true` it is run twice and the car's state compared each second: a run
+that does not reproduce fails `reproducible`. About 2 minutes on 16
+threads. One car on the track: the pack race went with the robot
+opponents (APE-386).
 
 | Spec | What | Measured (seed 1) |
 |---|---|---|
 | `long_wet_dry_laps` | the robot alone, 8 laps (1000 s), the track dry, 0.3, 0.7, fully wet, 0.4 and dry again | 7.5 laps, 1 marshal reset, 5 spins, tires to 192 degC |
-| `long_pack_race` | 5 robots race 2 laps from the lights (gap 0.6, mistakes 0.4); car 0, scripted, chases them from behind the grid at 1.12 of the robot's speed for a minute, giving way to nobody | 22 car-to-car contacts, 4 marshal resets |
+
 | `long_stress_inputs` | noisy steering and pedals, a rest with the engine off and a restart, resets, gear hunting, full-lock doughnuts, clutch dumps (240 s) | 3.4 km, 4 spins, engine off 0 rpm then restarted |
 | `long_barrier_strikes` | 16 strikes into the barriers, alternating sides at up to 25 m/s, braking after each and reset | 26 barrier hits, never over 36 m from the centreline |
 
@@ -82,12 +83,6 @@ checkpoint_s = 1.0
 marshal = false                  # true: the marshal may put car 0 back while the timeline drives
 ```
 
-### `[field]` (optional)
-
-Robots beside car 0, on the grid behind it, each its own driver by its
-number: `cars` (up to 29), `race_laps` (a race from the lights),
-`mistakes`, `wander`, `gap` (every robot's `driver.*`). Seeds other than
-1 shuffle the grid.
 
 ### `[conditions]` (optional)
 
@@ -149,7 +144,7 @@ condition first holds.
 | Key | |
 |---|---|
 | `name` | unique in the file; the check's name |
-| `metric` | `max`, `min`, `mean`, `first`, `final` (of `channel`), `time` (the window's length), `distance` (driven through the window), `count` (trace events named `event`: spin, off, barrier, contact, marshal.reset, ...; `car` for one car's), `duration` (how long `when` held) |
+| `metric` | `max`, `min`, `mean`, `first`, `final` (of `channel`), `time` (the window's length), `distance` (driven through the window), `count` (trace events named `event`: spin, off, barrier, marshal.reset, recover, ...; `car` for one car's), `duration` (how long `when` held) |
 | `channel` | for max, min, mean, first, final |
 | `from`, `to` | the window: a time [s], or a condition (the first sample where it holds; `to` searched from `from`). Default the whole run |
 | `when` | only the samples where this holds (and what `duration` times) |

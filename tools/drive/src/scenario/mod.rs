@@ -1,15 +1,14 @@
-//! Named, deterministic headless scenarios (`drive scenario`): a few cars
-//! set up for one situation (a pass on a straight, a standing start, a
-//! car into a barrier, two cars side by side touching, a spin), run for a
-//! time limit with the event trace on (`trace.rs`), and checked.
+//! Named, deterministic headless scenarios (`drive scenario`): the car set
+//! up for one situation (into a barrier, a spin), run for a time limit
+//! with the event trace on (`trace.rs`), and checked. One car on the
+//! track, as the sim is practice only (APE-386).
 //!
 //! Scenarios are defined in code ([`list`]), each with its checks right
-//! next to it: a setup places cars, picks their robots and may script car
-//! 0's first seconds, which a data file could only describe with a little
+//! next to it: a setup places the car, picks its robot and may script its
+//! first seconds, which a data file could only describe with a little
 //! language of its own; the checks are predicates over the run. Their
 //! numbers are parameters with defaults ([`Param`]) that `--set key=value`
-//! overrides, as are the contact constants (`contact.*`) and every robot's
-//! driver (`driver.gap`, `driver.wander`, `driver.mistakes`).
+//! overrides, as are the barrier contact constants (`contact.*`).
 //!
 //! Scenarios can also be written as data ([`spec`], APE-333): a TOML file
 //! in `data/scenarios/` gives the car and track, where it starts, a
@@ -19,7 +18,7 @@
 //!
 //! A run is deterministic: the same scenario, seed and parameters give
 //! the same trace to the byte, on one thread or many. The seed changes
-//! what each scenario says it changes (a gap, an angle, the grid's order);
+//! what each scenario says it changes (an angle, a speed);
 //! seed 1 is the scenario as described.
 
 pub mod list;
@@ -27,7 +26,7 @@ pub mod runner;
 pub mod spec;
 pub mod world;
 
-use crate::autopilot::{Driver, Plan, Traffic};
+use crate::autopilot::{OnTrack, Plan};
 use crate::trace::{self, Event, What};
 use apex_track::{Track, TrackLibrary};
 use apex_vehicle::contact::{ContactParams, WallMap};
@@ -39,7 +38,7 @@ use world::{Setup, World};
 
 pub type AnyResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The car every scenario runs (the robots' reference car).
+/// The car every scenario runs (the robot's reference car).
 pub const CAR: &str = "cars/ff1600_placeholder.toml";
 
 /// A track and car, its barriers and the racing robot's plan there:
@@ -272,20 +271,13 @@ pub struct Params {
     pub inject: Option<apex_vehicle::invariants::Inject>,
 }
 
-/// Keys every scenario takes: the contact constants and the robots'
-/// drivers (`--set contact.stiffness=2e6`).
-pub const COMMON: [(&str, &str); 11] = [
-    ("contact.stiffness", "car-to-car spring per capsule pair [N/m] (4e6)"),
-    ("contact.damping", "car-to-car damping [N s/m] (4e3)"),
-    ("contact.friction", "car-to-car sliding friction (0.5)"),
+/// Keys every scenario takes: the barrier contact constants (`--set
+/// contact.wheel_stiffness=1e6`).
+pub const COMMON: [(&str, &str); 4] = [
     ("contact.slip_speed", "friction is full above this sliding speed [m/s] (0.3)"),
-    ("contact.max_force", "one pair's force cap [N] (1e6)"),
-    ("contact.unload", "body spring's share as the overlap shrinks (0.05)"),
+    ("contact.max_force", "one capsule's force cap [N] (1e6)"),
     ("contact.wheel_stiffness", "a wheel's own stiffness [N/m] (2e6)"),
     ("contact.wheel_unload", "a wheel spring's share as it unloads (0.4)"),
-    ("driver.gap", "every robot's follow gap over the default (1: the reference robot; field drivers 0.7..1.3)"),
-    ("driver.wander", "every robot's speed wander, a share (0: the reference robot)"),
-    ("driver.mistakes", "every robot's chance of a late braking zone (0: the reference robot)"),
 ];
 
 impl Params {
@@ -314,29 +306,9 @@ impl Params {
         self.opt(key).unwrap_or_else(|| panic!("scenario parameter {key:?} has no value"))
     }
 
-    /// Set `key` (not as a `--set` change).
-    pub fn put(&mut self, key: &str, value: f64) {
-        match self.values.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = value,
-            None => self.values.push((key.to_string(), value)),
-        }
-    }
 
     pub fn opt(&self, key: &str) -> Option<f64> {
         self.values.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
-    }
-
-    /// `driver.*` on `d`.
-    pub fn driver(&self, d: &mut Driver) {
-        if let Some(v) = self.opt("driver.gap") {
-            d.gap = v;
-        }
-        if let Some(v) = self.opt("driver.wander") {
-            d.wander = v;
-        }
-        if let Some(v) = self.opt("driver.mistakes") {
-            d.mistakes = v;
-        }
     }
 
     /// `contact.*` over `p`.
@@ -346,12 +318,8 @@ impl Params {
                 *x = v;
             }
         };
-        set("contact.stiffness", &mut p.stiffness);
-        set("contact.damping", &mut p.damping);
-        set("contact.friction", &mut p.friction);
         set("contact.slip_speed", &mut p.slip_speed);
         set("contact.max_force", &mut p.max_force);
-        set("contact.unload", &mut p.unload);
         set("contact.wheel_stiffness", &mut p.wheel_stiffness);
         set("contact.wheel_unload", &mut p.wheel_unload);
         p
@@ -381,7 +349,7 @@ pub struct Scenario {
     pub track: &'static str,
     /// Its parameters; `limit` (the time limit [s]) among them.
     pub params: &'static [Param],
-    /// The cars before the start, for this seed.
+    /// The car before the start, for this seed.
     pub setup: fn(&Arc<Site>, &Params, u64) -> AnyResult<Setup>,
     /// After each step: marks what happened; true ends the run early.
     pub watch: fn(&mut World) -> bool,
@@ -398,15 +366,12 @@ impl std::fmt::Debug for Scenario {
     }
 }
 
-/// A car as a run left it.
+/// The car as a run left it.
 #[derive(Debug, Clone)]
 pub struct CarEnd {
-    pub number: u32,
-    pub at: Traffic,
-    /// Distance covered along the lap [m], and where it is counted from
-    /// the line (see `World::lap_position`).
+    pub at: OnTrack,
+    /// Distance covered along the lap [m].
     pub progress: f64,
-    pub lap_position: f64,
     pub speed: f64,
     pub upright: bool,
     pub on_track: bool,
@@ -423,10 +388,9 @@ pub struct Run {
     pub wall: f64,
     pub events: Vec<Event>,
     pub marks: Vec<(f64, &'static str)>,
-    pub values: Vec<(&'static str, f64)>,
-    pub passes: Vec<(f64, usize, usize)>,
-    pub cars: Vec<CarEnd>,
-    /// The cars at the start, one line each, for the trace's header.
+    /// The car as the run left it (None: it never ran).
+    pub end: Option<CarEnd>,
+    /// The car at the start, for the trace's header.
     pub roster: Vec<String>,
     /// Each check: its name, passed, what it found.
     pub verdicts: Vec<(&'static str, bool, String)>,
@@ -437,7 +401,7 @@ pub struct Run {
     /// A short trace of where the run went wrong, for a spec (APE-335): the
     /// seconds before a broken invariant, or where a repeat parted.
     pub min_trace: Option<String>,
-    /// The first physical invariant a car broke (APE-334).
+    /// The first physical invariant the car broke (APE-334).
     pub breach: Option<world::Breach>,
     /// The run could not be set up, or panicked.
     pub error: Option<String>,
@@ -446,44 +410,29 @@ pub struct Run {
 impl Run {
     /// A run not yet run.
     pub fn new(scenario: &'static Scenario, seed: u64, params: Params) -> Self {
-        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, min_trace: None, breach: None, error: None }
+        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), end: None, roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, min_trace: None, breach: None, error: None }
     }
 
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.verdicts.iter().all(|v| v.1)
     }
 
-    pub fn value(&self, name: &str) -> Option<f64> {
-        self.values.iter().find(|v| v.0 == name).map(|v| v.1)
-    }
 
     pub fn mark(&self, what: &str) -> Option<f64> {
         self.marks.iter().find(|m| m.1 == what).map(|m| m.0)
     }
 
-    /// The events named `name` ("contact.end", "room", ...).
+    /// The events named `name` ("barrier.end", "spin", ...).
     pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Event> + 'a {
         self.events.iter().filter(move |e| e.name() == name)
     }
 
-    /// Car-to-car contact episodes as they ended: (time, car, other car,
-    /// duration [s], impulse [N s], peak [N]).
-    pub fn contacts(&self) -> Vec<(f64, u32, u32, f64, f64, f64)> {
-        self.events
-            .iter()
-            .filter_map(|e| match e.what {
-                What::ContactEnd { other, dur, impulse, peak, .. } => Some((e.t, e.car, other, dur, impulse, peak)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The largest impulse of any contact or barrier episode [N s].
+    /// The largest impulse of any barrier episode [N s].
     pub fn max_impulse(&self) -> f64 {
         self.events
             .iter()
             .filter_map(|e| match e.what {
-                What::ContactEnd { impulse, .. } | What::BarrierEnd { impulse, .. } => Some(impulse),
+                What::BarrierEnd { impulse, .. } => Some(impulse),
                 _ => None,
             })
             .fold(0.0, f64::max)
@@ -520,9 +469,8 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
     run.events = trace::finish();
     run.t = w.t;
     run.marks = w.marks.clone();
-    run.values = w.values.clone();
-    run.passes = w.passes.clone();
-    run.cars = car_ends(&w);
+
+    run.end = Some(car_end(&w));
     run.verdicts = scenario
         .checks
         .iter()
@@ -537,11 +485,11 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
     run
 }
 
-/// The check every run gets (APE-334): every car's physical invariants
+/// The check every run gets (APE-334): the car's physical invariants
 /// held at every step.
 pub fn invariants_verdict(run: &Run) -> (&'static str, bool, String) {
     match &run.breach {
-        None => (INVARIANTS_CHECK, true, "every car, every step".into()),
+        None => (INVARIANTS_CHECK, true, "every step".into()),
         Some(b) => (INVARIANTS_CHECK, false, format!("{b}; state: {}", b.state)),
     }
 }
@@ -549,41 +497,27 @@ pub fn invariants_verdict(run: &Run) -> (&'static str, bool, String) {
 /// Its name.
 pub const INVARIANTS_CHECK: &str = "invariants hold";
 
-/// Every car as `w` left it.
-fn car_ends(w: &World) -> Vec<CarEnd> {
-    (0..w.len())
-        .map(|k| {
-            let at = w.at(k);
-            let st = w.track().stations()[w.track().station_index(at.s)];
-            CarEnd {
-                number: if k == 0 { w.field.focus_number.max(1) } else { w.field.rivals[k - 1].number },
-                at,
-                progress: w.progress(k),
-                lap_position: w.lap_position(k),
-                speed: w.car(k).velocity.length(),
-                upright: w.upright(k),
-                on_track: at.offset.abs() < st.half_width + 0.5,
-                rescues: w.rescues(k),
-            }
-        })
-        .collect()
+/// The car as `w` left it.
+fn car_end(w: &World) -> CarEnd {
+    let at = w.at();
+    let st = w.track().stations()[w.track().station_index(at.s)];
+    CarEnd {
+        at,
+        progress: w.progress(),
+
+        speed: w.focus.velocity.length(),
+        upright: w.upright(),
+        on_track: at.offset.abs() < st.half_width + 0.5,
+        rescues: w.rescues(),
+    }
 }
 
-/// The cars at the start: index, number, who drives, where.
+/// The car at the start: who drives, where.
 fn roster(w: &World) -> Vec<String> {
-    (0..w.len())
-        .map(|k| {
-            let (pilot, number) = if k == 0 { (&w.pilot, w.field.focus_number.max(1)) } else { (&w.field.rivals[k - 1].pilot, w.field.rivals[k - 1].number) };
-            let pace = pilot.plan().map_or(0.0, |p| p.grip.lateral / GRAVITY);
-            let d = pilot.driver;
-            let at = w.at(k);
-            let script = if k == 0 && w.scripted { ", scripted at first" } else { "" };
-            format!(
-                "c{k} #{number}: robot at {pace:.3} g (gap {:.2}, wander {:.3}, mistakes {:.3}){script}; s={:.1} m, {:.2} m across, {:.1} m/s",
-                d.gap, d.wander, d.mistakes, at.s, at.offset, w.car(k).velocity.length()
-            )
-        })
-        .collect()
+    let pace = w.pilot.plan().map_or(0.0, |p| p.grip.lateral / GRAVITY);
+    let at = w.at();
+    let script = if w.scripted { ", scripted at first" } else { "" };
+    vec![format!("c0: robot at {pace:.3} g{script}; s={:.1} m, {:.2} m across, {:.1} m/s", at.s, at.offset, w.focus.velocity.length())]
 }
 
 /// Where traces go: `out/scenario`.
@@ -648,24 +582,12 @@ mod tests {
         assert_eq!(r.named("barrier").count(), 1, "one hit");
     }
 
-    /// Two cars side by side, one swerving into the other: they touch,
-    /// briefly, at most twice, and both race on.
-    ///
-    /// Seed 2. The check is seed-sensitive: on Apex Park 3-4 of 12 seeds
-    /// passed (APE-252, APE-277); on Zandvoort's main straight, 300 m in
-    /// (APE-314), 9 of 12 do (seeds 3, 6 and 11 graze a third time).
-    #[test]
-    fn side_contact_passes() {
-        let r = passes("side_contact", 2);
-        assert!(r.named("contact").count() >= 1);
-    }
-
     /// The trace only reads: the same run with it on and off ends with
-    /// every car in the same state to the bit; and the same run twice
+    /// the car in the same state to the bit; and the same run twice
     /// gives the same trace to the byte.
     #[test]
     fn tracing_changes_nothing_and_repeats() {
-        let sc = find_in(&data(), "side_contact").expect("a scenario");
+        let sc = find_in(&data(), "barrier_hit_25").expect("a scenario");
         let params = Params::of(sc, &[]);
         let site = Site::get(&data(), sc.track, CAR).unwrap();
         let digests = |traced: bool| {
@@ -678,30 +600,30 @@ mod tests {
                 w.step();
             }
             let events = if traced { trace::finish() } else { Vec::new() };
-            (w.focus.state_digest(), w.field.digest(), events.len())
+            (w.focus.state_digest(), events.len())
         };
         let (on, off) = (digests(true), digests(false));
-        assert!(on.2 > 0, "nothing traced");
-        assert_eq!((on.0, on.1), (off.0, off.1), "tracing changed the cars");
+        assert!(on.1 > 0, "nothing traced");
+        assert_eq!(on.0, off.0, "tracing changed the car");
         let a = runner::trace_text(&run(sc, 2, params.clone(), &data()));
         let b = runner::trace_text(&run(sc, 2, params, &data()));
         let strip = |t: &str| t.lines().filter(|l| !l.starts_with("# end at")).collect::<Vec<_>>().join("\n");
         assert_eq!(strip(&a), strip(&b));
     }
 
-    /// Every car's invariants are checked every step (APE-334): a fault
-    /// put into car 0 before step 1500 ends the run there, failing
+    /// The car's invariants are checked every step (APE-334): a fault
+    /// put into it before step 1500 ends the run there, failing
     /// "invariants hold" with the step, what broke and the car's state.
     #[test]
     fn a_broken_invariant_ends_the_run_where_it_happens() {
         use apex_vehicle::invariants::Inject;
         for (fault, invariant) in [("nan", "state.finite"), ("spin", "spin.bound")] {
-            let sc = find_in(&data(), "side_contact").expect("a scenario");
+            let sc = find_in(&data(), "barrier_hit_25").expect("a scenario");
             let mut params = Params::of(sc, &[]);
             params.inject = Some(Inject::parse(&format!("{fault}@1500")).unwrap());
             let r = run(sc, 1, params, &data());
             let b = r.breach.clone().expect("caught");
-            assert_eq!((b.car, b.step, b.invariant), (0, 1500, invariant));
+            assert_eq!((b.step, b.invariant), (1500, invariant));
             assert!((r.t - 1.5).abs() < 1e-9, "the run ended at {}", r.t);
             let v = r.verdicts.iter().find(|v| v.0 == INVARIANTS_CHECK).expect("the check");
             assert!(!v.1 && v.2.contains("step 1500") && v.2.contains("state: pos ("), "{}", v.2);
@@ -709,16 +631,16 @@ mod tests {
         }
     }
 
-    /// `--set` reaches the run: contact stiffness and a scenario number.
+    /// `--set` reaches the run: a contact constant and a scenario number.
     #[test]
     fn set_overrides_defaults() {
-        let sc = find_in(&data(), "side_contact").expect("a scenario");
-        let p = Params::of(sc, &[("contact.stiffness".into(), 2e6), ("speed".into(), 25.0), ("slow_g".into(), 1.0)]);
-        assert_eq!(p.get("speed"), 25.0);
-        assert_eq!(p.contact(ContactParams::default()).stiffness, 2e6);
+        let sc = find_in(&data(), "barrier_hit_25").expect("a scenario");
+        let p = Params::of(sc, &[("contact.wheel_stiffness".into(), 1e6), ("speed".into(), 20.0), ("slow_g".into(), 1.0)]);
+        assert_eq!(p.get("speed"), 20.0);
+        assert_eq!(p.contact(ContactParams::default()).wheel_stiffness, 1e6);
         // A key this scenario does not take is left out.
         assert!(p.opt("slow_g").is_none());
-        assert_eq!(p.changed(), "contact.stiffness=2000000 speed=25");
+        assert_eq!(p.changed(), "contact.wheel_stiffness=1000000 speed=20");
         assert!(runner::check_set(&[sc], &[("nonsense".into(), 1.0)]).is_err());
     }
 }

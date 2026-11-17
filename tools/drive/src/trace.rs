@@ -1,32 +1,31 @@
-//! The event trace: what the robots, the field, the contacts, the walls
-//! and the marshals decided, and when, as one line per event (for `drive
-//! scenario`, which writes them to `out/scenario/<name>/<seed>.trace`).
+//! The event trace: what the robot, the barriers and the marshal did,
+//! and when, as one line per event (for `drive scenario`, which writes
+//! them to `out/scenario/<name>/<seed>.trace`).
 //!
 //! The sink is per thread and off by default: every hook asks [`on`] (one
 //! thread-local read) and does nothing more when it is off, so the
-//! physics thread allocates nothing and the cars do exactly what they did
-//! without it. A scenario steps its whole field inline on one thread
-//! ([`start`] there, [`tick`] once a step, [`finish`] at the end); a field
-//! stepped on threads of its own (`drive`, the preview) reports nothing.
-//! Tracing only reads: the robots and the physics come out bit-identical
-//! with it on or off (`drive lap 3` and its replay were checked byte for
-//! byte).
+//! physics thread allocates nothing and the car does exactly what it did
+//! without it. A scenario steps its car inline on one thread ([`start`]
+//! there, [`tick`] once a step, [`finish`] at the end); `drive` and the
+//! preview report nothing. Tracing only reads: the robot and the physics
+//! come out bit-identical with it on or off (`drive lap 3` and its replay
+//! were checked byte for byte).
 //!
-//! Each event has the simulated time, the car (its index on the contact
-//! board: 0 the car in focus, 1.. the field's robots, as the robots'
-//! traffic counts them) and what happened, with its reason and numbers:
+//! Each event has the simulated time, the car (`c0`, the only one; `--`
+//! for a scenario's own notes) and what happened, with its reason and
+//! numbers:
 //!
 //! ```text
-//!    52.717 c1   room                for=c0 side=left shift=2.35 to_brake=375 pressure=31.3
+//!    41.237 c0   recover             why="facing the wrong way" heading=171 speed=0.4
 //! ```
 //!
-//! States that last (following a car, side by side, pressed, in a tow)
-//! are reported as they begin and as they end (`follow` ... `follow.end
-//! dur=3.21`); an end counts once the state has been gone [`DEBOUNCE`], so
-//! a state flickering at its threshold does not fill the trace. Contacts
-//! are episodes: from the first step two cars (or a car and a barrier)
-//! touch to the first step they do not, with the impulse, peak force,
-//! deepest overlap and the capsules that touched.
+//! States that last (a recovery's moves blocked) are reported as they
+//! begin and as they end (`recover.blocked` ... `recover.blocked.end
+//! dur=3.21`); an end counts once the state has been gone [`DEBOUNCE`],
+//! so a state flickering at its threshold does not fill the trace.
+//! Barrier hits are episodes: from the first step the car touches a
+//! barrier to the first step it does not, with the impulse, peak force,
+//! deepest overlap and the capsule that touched.
 
 use apex_vehicle::contact::{Contact, Part, WallMap};
 use std::cell::{Cell, RefCell};
@@ -37,7 +36,7 @@ thread_local! {
     static SINK: RefCell<Sink> = const { RefCell::new(Sink::new()) };
 }
 
-/// Cars beyond this index (a robot alone, `usize::MAX`) keep no states.
+/// Cars beyond this index keep no states.
 const MAX_CAR: usize = 1 << 12;
 
 /// A state is over once it has been gone this long [s].
@@ -70,7 +69,7 @@ pub fn finish() -> Vec<Event> {
     })
 }
 
-/// The simulated time of the step about to be taken [s]; closes contact
+/// The simulated time of the step about to be taken [s]; closes barrier
 /// episodes that did not touch in the step before.
 pub fn tick(t: f64) {
     if on() {
@@ -87,9 +86,9 @@ pub fn emit(car: usize, what: What) {
 }
 
 /// A state that lasts, for car `car`: `now` is it this step (Some((key,
-/// event)): on, the key telling one such state from another, e.g. the car
-/// followed; None: off). Reported as it begins (or its key changes) and
-/// as it ends.
+/// event)): on, the key telling one such state from another, e.g. its
+/// reason; None: off). Reported as it begins (or its key changes) and as
+/// it ends.
 #[inline]
 pub fn level(car: usize, slot: Slot, now: Option<(u64, What)>) {
     if on() {
@@ -117,13 +116,6 @@ pub fn key(text: &str) -> u64 {
     text.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
-/// Cars `a` < `b` touching this step: their `contacts` (on `a`).
-pub fn pair(a: usize, b: usize, contacts: &[Contact]) {
-    if on() && !contacts.is_empty() {
-        SINK.with_borrow_mut(|s| s.touch(a, Other::Car(b as u32), contacts, 0.0));
-    }
-}
-
 /// Car `car`, at `speed` [m/s], against the barriers of `walls` this step:
 /// `contacts` (on the car).
 pub fn walls(car: usize, contacts: &[Contact], walls: &WallMap, speed: f64) {
@@ -131,7 +123,7 @@ pub fn walls(car: usize, contacts: &[Contact], walls: &WallMap, speed: f64) {
         // The deepest contact's barrier, by its numbers.
         let deepest = contacts.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)).expect("not empty");
         let kind = wall_kind(walls, deepest);
-        SINK.with_borrow_mut(|s| s.touch(car, Other::Barrier(kind), contacts, speed));
+        SINK.with_borrow_mut(|s| s.touch(car, kind, contacts, speed));
     }
 }
 
@@ -155,58 +147,21 @@ fn wall_kind(walls: &WallMap, c: &Contact) -> &'static str {
 /// A state that lasts (see [`level`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
-    /// Its speed capped by the car ahead in its path.
-    Follow,
-    /// A car alongside moves its line across.
-    Alongside,
-    /// A car close behind in its path (the pressure builds).
-    Pressed,
-    /// Pressed long enough to make room, but not making it (and why).
-    RoomWait,
-    /// In another car's slipstream.
-    Tow,
     /// Turning round: its moves end before they begin.
     RecoverBlocked,
-    /// Turning round: holding still for traffic.
-    RecoverHeld,
 }
 
 impl Slot {
-    const ALL: usize = 7;
+    const ALL: usize = 1;
 
     fn index(self) -> usize {
         self as usize
     }
 }
 
-/// What happened. Cars are their indices on the board (`c0`, `c1`, ...).
+/// What happened.
 #[derive(Debug, Clone, PartialEq)]
 pub enum What {
-    /// Its speed capped by car `ahead`, `gap` [m] bumper to bumper (it
-    /// keeps `keep` [m]), at `cap` [m/s] against the `want` [m/s] it would
-    /// drive.
-    Follow { ahead: u32, gap: f64, keep: f64, cap: f64, want: f64 },
-    /// Car `other` alongside, `across` [m] (left positive): its line moved
-    /// `shift` [m] away.
-    Alongside { other: u32, across: f64, shift: f64 },
-    /// Car `by` close behind in its path, `gap` [m] centre to centre.
-    Pressed { by: u32, gap: f64 },
-    /// The pressure from car `by` reached the time that makes room [s].
-    PressureFull { by: u32, pressure: f64 },
-    /// Pressed long enough, but no room made yet: `why`, with `value` (the
-    /// distance travelled, to the braking zone, the time to wait).
-    RoomWait { by: u32, why: &'static str, value: f64 },
-    /// Making room for car `by`: `shift` [m] off its line, `to_brake` [m]
-    /// to the next braking zone.
-    Room { by: u32, shift: f64, to_brake: f64, pressure: f64 },
-    /// Done making room for `by`: `why`, the car `gap` [m] ahead (centre to
-    /// centre, ahead positive), after `held` [s].
-    RoomEnd { by: u32, why: &'static str, gap: f64, held: f64 },
-    /// Covering the inside against car `against`, `shift` [m].
-    Defend { against: u32, shift: f64, to_brake: f64 },
-    DefendEnd { why: &'static str },
-    /// In car `ahead`'s slipstream, `gap` [m] behind it: drag at `share`.
-    Tow { ahead: u32, gap: f64, share: f64 },
     /// Turning round under its own power (APE-234): `why`, facing
     /// `heading` [deg] off the lap at `speed` [m/s].
     Recover { why: &'static str, heading: f64, speed: f64 },
@@ -215,9 +170,7 @@ pub enum What {
     RecoverMove { dir: f64, why: &'static str, moved: f64, heading: f64 },
     /// Its moves end before they begin: `why`.
     RecoverBlocked { why: &'static str, heading: f64 },
-    /// Holding still for the cars near or coming.
-    RecoverHeld,
-    /// Turned round (within 35 deg of the lap): waiting for a gap.
+    /// Turned round (within 35 deg of the lap): into first to go.
     RecoverTurned { heading: f64, after: f64 },
     /// Rolled off again while waiting: turning again.
     RecoverRedo { heading: f64 },
@@ -225,16 +178,10 @@ pub enum What {
     RecoverGo { offset: f64, after: f64 },
     /// Gave up turning round: on the brake for the marshal.
     RecoverGiveUp { after: f64 },
-    /// The marshal will put it back once there is a gap: `why`.
+    /// The marshal will put it back: `why`.
     MarshalWait { why: &'static str },
     /// Put back on the track at `s` [m] after waiting `waited` [s].
     MarshalReset { s: f64, waited: f64 },
-    /// Touching car `other`: its part `mine` on their `theirs`, closing at
-    /// `closing` [m/s].
-    Contact { other: u32, mine: Part, theirs: Part, closing: f64 },
-    /// Apart again after `dur` [s]: `impulse` [N s], `peak` [N], `deepest`
-    /// [m] overlap; the parts at the peak.
-    ContactEnd { other: u32, dur: f64, impulse: f64, peak: f64, deepest: f64, mine: Part, theirs: Part },
     /// Into a barrier of `kind` at `speed` [m/s], closing at `closing`
     /// [m/s], `angle` [deg] off square (0 head-on), with `part`.
     Barrier { kind: &'static str, part: Part, speed: f64, closing: f64, angle: f64 },
@@ -253,11 +200,7 @@ pub enum What {
     Spin { slip: f64, speed: f64 },
     /// The spin is over after `dur` [s]: caught, or `stopped`.
     SpinEnd { dur: f64, stopped: bool },
-    /// It passed car `passed`, `across` [m] from it (left positive).
-    Pass { passed: u32, across: f64 },
-    /// The race director's news.
-    Race(String),
-    /// Anything else a scenario wants to mark.
+    /// Anything a scenario wants to mark.
     Note(String),
     /// A physical invariant broken (APE-334: `apex_vehicle::invariants`):
     /// which, and what exactly. The run ends here.
@@ -276,31 +219,18 @@ pub struct Event {
 }
 
 impl Event {
-    /// The event's name, as the trace prints it ("room", "contact.end").
+    /// The event's name, as the trace prints it ("recover", "barrier.end").
     pub fn name(&self) -> &'static str {
         match &self.what {
-            What::Follow { .. } => "follow",
-            What::Alongside { .. } => "alongside",
-            What::Pressed { .. } => "pressed",
-            What::PressureFull { .. } => "pressure.full",
-            What::RoomWait { .. } => "room.wait",
-            What::Room { .. } => "room",
-            What::RoomEnd { .. } => "room.end",
-            What::Defend { .. } => "defend",
-            What::DefendEnd { .. } => "defend.end",
-            What::Tow { .. } => "tow",
             What::Recover { .. } => "recover",
             What::RecoverMove { .. } => "recover.move",
             What::RecoverBlocked { .. } => "recover.blocked",
-            What::RecoverHeld => "recover.held",
             What::RecoverTurned { .. } => "recover.turned",
             What::RecoverRedo { .. } => "recover.redo",
             What::RecoverGo { .. } => "recover.go",
             What::RecoverGiveUp { .. } => "recover.giveup",
             What::MarshalWait { .. } => "marshal.wait",
             What::MarshalReset { .. } => "marshal.reset",
-            What::Contact { .. } => "contact",
-            What::ContactEnd { .. } => "contact.end",
             What::Barrier { .. } => "barrier",
             What::BarrierEnd { .. } => "barrier.end",
             What::Lap { .. } => "lap",
@@ -309,18 +239,10 @@ impl Event {
             What::OffEnd { .. } => "off.end",
             What::Spin { .. } => "spin",
             What::SpinEnd { .. } => "spin.end",
-            What::Pass { .. } => "pass",
-            What::Race(_) => "race",
             What::Note(_) => "note",
             What::Invariant { .. } => "invariant",
             What::End { slot, .. } => match slot {
-                Slot::Follow => "follow.end",
-                Slot::Alongside => "alongside.end",
-                Slot::Pressed => "pressed.end",
-                Slot::RoomWait => "room.wait.end",
-                Slot::Tow => "tow.end",
                 Slot::RecoverBlocked => "recover.blocked.end",
-                Slot::RecoverHeld => "recover.held.end",
             },
         }
     }
@@ -341,44 +263,23 @@ pub fn part_name(p: Part) -> &'static str {
 }
 
 impl fmt::Display for Event {
-    /// `   41.237 c1  room            for=c0 side=left shift=2.35 ...`
+    /// `   41.237 c0   recover             why="facing the wrong way" ...`
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.car == u32::MAX {
             write!(f, "{:9.3} {:<4} {:<19} ", self.t, "--", self.name())?;
         } else {
             write!(f, "{:9.3} c{:<3} {:<19} ", self.t, self.car, self.name())?;
         }
-        let side = |x: f64| if x >= 0.0 { "left" } else { "right" };
         match &self.what {
-            What::Follow { ahead, gap, keep, cap, want } => write!(f, "ahead=c{ahead} gap={gap:.1} keep={keep:.1} cap={cap:.1} want={want:.1}"),
-            What::Alongside { other, across, shift } => write!(f, "other=c{other} on_its={} across={across:.2} shift={shift:.2}", side(*across)),
-            What::Pressed { by, gap } => write!(f, "by=c{by} gap={gap:.1}"),
-            What::PressureFull { by, pressure } => write!(f, "by=c{by} pressure={pressure:.1}"),
-            What::RoomWait { by, why, value } => write!(f, "by=c{by} why=\"{why}\" value={value:.1}"),
-            What::Room { by, shift, to_brake, pressure } => write!(f, "for=c{by} side={} shift={shift:.2} to_brake={to_brake:.0} pressure={pressure:.1}", side(*shift)),
-            What::RoomEnd { by, why, gap, held } => write!(f, "for=c{by} why={why} gap={gap:.1} held={held:.2}"),
-            What::Defend { against, shift, to_brake } => write!(f, "against=c{against} side={} shift={shift:.2} to_brake={to_brake:.0}", side(*shift)),
-            What::DefendEnd { why } => write!(f, "why=\"{why}\""),
-            What::Tow { ahead, gap, share } => write!(f, "ahead=c{ahead} gap={gap:.1} drag={share:.3}"),
             What::Recover { why, heading, speed } => write!(f, "why=\"{why}\" heading={heading:.0} speed={speed:.1}"),
             What::RecoverMove { dir, why, moved, heading } => write!(f, "ended_by=\"{why}\" moved={moved:.2} heading={heading:.0} next={}", if *dir > 0.0 { "forward" } else { "reverse" }),
             What::RecoverBlocked { why, heading } => write!(f, "why=\"{why}\" heading={heading:.0}"),
-            What::RecoverHeld => write!(f, "for traffic"),
             What::RecoverTurned { heading, after } => write!(f, "heading={heading:.0} after={after:.2}"),
             What::RecoverRedo { heading } => write!(f, "heading={heading:.0}"),
             What::RecoverGo { offset, after } => write!(f, "offset={offset:.2} after={after:.2}"),
             What::RecoverGiveUp { after } => write!(f, "after={after:.2}"),
             What::MarshalWait { why } => write!(f, "why=\"{why}\""),
             What::MarshalReset { s, waited } => write!(f, "s={s:.0} waited={waited:.2}"),
-            What::Contact { other, mine, theirs, closing } => write!(f, "other=c{other} parts={}/{} closing={closing:.2}", part_name(*mine), part_name(*theirs)),
-            What::ContactEnd { other, dur, impulse, peak, deepest, mine, theirs } => write!(
-                f,
-                "other=c{other} dur={dur:.3} impulse={impulse:.1} peak_kN={:.1} deepest_mm={:.0} parts={}/{}",
-                peak / 1e3,
-                deepest * 1e3,
-                part_name(*mine),
-                part_name(*theirs)
-            ),
             What::Barrier { kind, part, speed, closing, angle } => write!(f, "kind={kind} part={} speed={speed:.1} closing={closing:.1} angle={angle:.0}", part_name(*part)),
             What::BarrierEnd { kind, dur, impulse, peak, deepest, speed } => {
                 write!(f, "kind={kind} dur={dur:.3} impulse={impulse:.0} peak_kN={:.1} deepest_mm={:.0} speed={speed:.1}", peak / 1e3, deepest * 1e3)
@@ -389,26 +290,19 @@ impl fmt::Display for Event {
             What::OffEnd { dur } => write!(f, "dur={dur:.2}"),
             What::Spin { slip, speed } => write!(f, "slip={slip:.0} speed={speed:.1}"),
             What::SpinEnd { dur, stopped } => write!(f, "dur={dur:.2} {}", if *stopped { "stopped" } else { "caught" }),
-            What::Pass { passed, across } => write!(f, "passed=c{passed} across={across:.2}"),
-            What::Race(text) | What::Note(text) => write!(f, "\"{text}\""),
+            What::Note(text) => write!(f, "\"{text}\""),
             What::Invariant { name, detail } => write!(f, "{name} \"{detail}\""),
             What::End { dur, .. } => write!(f, "dur={dur:.2}"),
         }
     }
 }
 
-/// What a contact episode is with.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Other {
-    Car(u32),
-    Barrier(&'static str),
-}
-
-/// A contact episode while it lasts.
+/// A barrier episode while it lasts.
 #[derive(Debug, Clone, Copy)]
 struct Episode {
     car: u32,
-    other: Other,
+    /// The barrier's kind.
+    kind: &'static str,
     since: f64,
     /// The last step it touched, and its time [s].
     last: u64,
@@ -416,7 +310,7 @@ struct Episode {
     impulse: f64,
     peak: f64,
     deepest: f64,
-    parts: (Part, Part),
+    part: Part,
     speed: f64,
 }
 
@@ -481,7 +375,6 @@ impl Sink {
     }
 
     fn level(&mut self, car: usize, slot: Slot, now: Option<(u64, What)>) {
-        // A robot driving alone (no traffic) has no index.
         if car > MAX_CAR {
             return;
         }
@@ -508,45 +401,36 @@ impl Sink {
         }
     }
 
-    fn touch(&mut self, car: usize, other: Other, contacts: &[Contact], speed: f64) {
+    fn touch(&mut self, car: usize, kind: &'static str, contacts: &[Contact], speed: f64) {
         let car = car as u32;
         let push: f64 = contacts.iter().map(|c| c.force_on_a.dot(c.normal).max(0.0)).sum();
         let deepest = contacts.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)).expect("not empty");
         let (t, step, dt) = (self.t, self.step, self.dt);
-        if let Some(e) = self.episodes.iter_mut().find(|e| e.car == car && e.other == other) {
+        if let Some(e) = self.episodes.iter_mut().find(|e| e.car == car && e.kind == kind) {
             e.last = step;
             e.last_t = t;
             e.impulse += push * dt;
             if push > e.peak {
                 e.peak = push;
-                e.parts = (deepest.part_a, deepest.part_b);
+                e.part = deepest.part_a;
             }
             e.deepest = e.deepest.max(deepest.depth);
             e.speed = speed;
             return;
         }
         let closing = contacts.iter().map(|c| c.closing_speed).fold(f64::NEG_INFINITY, f64::max);
-        self.episodes.push(Episode { car, other, since: t, last: step, last_t: t, impulse: push * dt, peak: push, deepest: deepest.depth, parts: (deepest.part_a, deepest.part_b), speed });
-        let what = match other {
-            Other::Car(b) => What::Contact { other: b, mine: deepest.part_a, theirs: deepest.part_b, closing },
-            Other::Barrier(kind) => {
-                // Off square: the angle between the push and straight back
-                // along the car's way in (0: head-on).
-                let angle = if speed > 0.1 { (closing / speed).clamp(-1.0, 1.0).acos().to_degrees() } else { 90.0 };
-                What::Barrier { kind, part: deepest.part_a, speed, closing, angle }
-            }
-        };
-        self.push(car as usize, what);
+        self.episodes.push(Episode { car, kind, since: t, last: step, last_t: t, impulse: push * dt, peak: push, deepest: deepest.depth, part: deepest.part_a, speed });
+        // Off square: the angle between the push and straight back along
+        // the car's way in (0: head-on).
+        let angle = if speed > 0.1 { (closing / speed).clamp(-1.0, 1.0).acos().to_degrees() } else { 90.0 };
+        self.push(car as usize, What::Barrier { kind, part: deepest.part_a, speed, closing, angle });
     }
 
     fn end_episode(&mut self, e: Episode) {
         // It ended in the step after its last touch.
         let end = e.last_t + self.dt;
         let dur = end - e.since;
-        let what = match e.other {
-            Other::Car(b) => What::ContactEnd { other: b, dur, impulse: e.impulse, peak: e.peak, deepest: e.deepest, mine: e.parts.0, theirs: e.parts.1 },
-            Other::Barrier(kind) => What::BarrierEnd { kind, dur, impulse: e.impulse, peak: e.peak, deepest: e.deepest, speed: e.speed },
-        };
+        let what = What::BarrierEnd { kind: e.kind, dur, impulse: e.impulse, peak: e.peak, deepest: e.deepest, speed: e.speed };
         self.events.push(Event { t: end, car: e.car, what });
     }
 
@@ -568,7 +452,7 @@ impl Sink {
     }
 }
 
-const SLOTS: [Slot; Slot::ALL] = [Slot::Follow, Slot::Alongside, Slot::Pressed, Slot::RoomWait, Slot::Tow, Slot::RecoverBlocked, Slot::RecoverHeld];
+const SLOTS: [Slot; Slot::ALL] = [Slot::RecoverBlocked];
 
 #[cfg(test)]
 mod tests {
@@ -576,11 +460,11 @@ mod tests {
     use apex_core::math::Vec3;
 
     fn contact(force: f64) -> Contact {
-        Contact { point: Vec3::ZERO, normal: Vec3::X, depth: 0.01, force_on_a: Vec3::X * force, part_a: Part::Wheel(1), part_b: Part::Sidepod(1), closing_speed: 2.0 }
+        Contact { point: Vec3::ZERO, normal: Vec3::X, depth: 0.01, force_on_a: Vec3::X * force, part_a: Part::Wheel(1), part_b: Part::Tub, closing_speed: 2.0 }
     }
 
     /// Off, nothing is kept; on, states report their begin and (debounced)
-    /// end, contact episodes their begin and end with the impulse, and the
+    /// end, barrier episodes their begin and end with the impulse, and the
     /// trace comes back in time order.
     #[test]
     fn states_and_episodes_begin_and_end() {
@@ -590,21 +474,21 @@ mod tests {
         for k in 0..2000 {
             t = f64::from(k) * 1e-3;
             tick(t);
-            // Following from 0.1 s to 0.5 s, with one step's flicker.
-            let following = (100..500).contains(&k) && k != 300;
-            level(1, Slot::Follow, following.then_some((2, What::Follow { ahead: 2, gap: 5.0, keep: 3.0, cap: 30.0, want: 35.0 })));
-            // Touching from 1.0 s for 10 steps at 1 kN.
+            // Blocked from 0.1 s to 0.5 s, with one step's flicker.
+            let blocked = (100..500).contains(&k) && k != 300;
+            level(0, Slot::RecoverBlocked, blocked.then_some((2, What::RecoverBlocked { why: "the edge", heading: 170.0 })));
+            // Against a barrier from 1.0 s for 10 steps at 1 kN.
             if (1000..1010).contains(&k) {
-                pair(1, 2, &[contact(1000.0)]);
+                SINK.with_borrow_mut(|s| s.touch(0, "guard rail", &[contact(1000.0)], 10.0));
             }
         }
         let events = finish();
         assert!(!on());
         let names: Vec<&str> = events.iter().map(Event::name).collect();
-        assert_eq!(names, ["follow", "follow.end", "contact", "contact.end"], "{events:#?}");
+        assert_eq!(names, ["recover.blocked", "recover.blocked.end", "barrier", "barrier.end"], "{events:#?}");
         assert!((events[1].t - 0.5).abs() < 1e-9 && matches!(events[1].what, What::End { dur, .. } if (dur - 0.4).abs() < 1e-9));
         match events[3].what {
-            What::ContactEnd { impulse, dur, peak, .. } => {
+            What::BarrierEnd { impulse, dur, peak, .. } => {
                 assert!((impulse - 10.0).abs() < 1e-6 && (dur - 0.01).abs() < 1e-9 && peak == 1000.0, "{:?}", events[3]);
             }
             ref w => panic!("{w:?}"),

@@ -6,12 +6,12 @@
 //! `apex_render::particles` on the simulation's clock, so a paused replay
 //! holds still. Rendering only: nothing here feeds back into physics.
 //!
-//! Every car has its own emitter ([`CarEmitter`]): the robot, the field
-//! round it (`field.rs`), and the AI cars to come, from their
-//! [`Snapshot`]s. A wet pack would throw tens of thousands of particles, so
-//! they share a budget ([`ParticleBudget`], by quality preset). The
-//! player's car comes first: its spray is the look. The rest is split each
-//! frame between the others by their distance from the camera
+//! Every car has its own emitter ([`CarEmitter`]), from its [`Snapshot`]:
+//! today the one car on the track (practice only, APE-386). A wet pack
+//! would throw tens of thousands of particles, so cars share a budget
+//! ([`ParticleBudget`], by quality preset). The player's car comes first:
+//! its spray is the look. The rest is split each frame between the
+//! others (none now) by their distance from the camera
 //! ([`allocate`]), the nearest getting most, and each car throws its share
 //! of what its wheels would, each particle denser and bigger for the ones
 //! it stands in for, and shorter lived. A car far off, or behind the camera (in the mirrors at most),
@@ -122,13 +122,7 @@ impl ParticleBudget {
         };
         Self { own: 2400.0, others }
     }
-
-    /// The cap on every car's together.
-    pub fn total(&self) -> f64 {
-        self.own + self.others
-    }
 }
-
 
 /// A car throwing `share` of its particles draws each this many times as
 /// dense, at most [`MAX_DENSER`]: by the square root, so a thinned plume
@@ -662,7 +656,7 @@ mod tests {
     fn the_presets_scale_the_budget() {
         let [low, medium, high] = Quality::ALL.map(ParticleBudget::of);
         assert!(low.others < medium.others && medium.others < high.others);
-        assert!(low.total() < medium.total() && medium.total() < high.total() && high.total() <= MAX_PARTICLES as f64);
+        assert!((low.own + low.others) < (medium.own + medium.others) && (medium.own + medium.others) < (high.own + high.others) && (high.own + high.others) <= MAX_PARTICLES as f64);
         // The robot's own wet spray (about 1700 alive at 40 m/s) fits
         // whole at every preset.
         assert!(Quality::ALL.iter().all(|&q| ParticleBudget::of(q).own > 2000.0));
@@ -772,87 +766,5 @@ mod tests {
         assert_eq!(run(0.0, 40.0, 5.0).2, 0, "nothing lost, no sparks");
         assert_eq!(run(rate, 1.0, 5.0).2, 0, "too slow to light");
         assert_eq!(run(rate, 40.0, 100.0).2, 0, "far off");
-    }
-
-    /// A wet 24-car field for two seconds, seen from the robot's cockpit:
-    /// every car in view throws spray, the nearest the most and the far
-    /// mist only; all of it inside the preset's budget, less at low than
-    /// at high; and the robot's own spray as thick as it is alone.
-    #[test]
-    fn a_wet_field_throws_spray_inside_the_budget() {
-        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
-        let run = |q: Quality, n: usize| {
-            let mut fx = WheelEffects::new([0.27; 4], q);
-            let (mut hint, mut field) = (None, Vec::new());
-            let mut s = car_at(&track, 0.0);
-            let mut most = 0;
-            for k in 0..480 {
-                s = car_at(&track, f64::from(k) / 240.0);
-                crate::field::pack::place(&track, &s, n, &mut hint, &mut field);
-                let fwd = s.orientation.rotate(Vec3::X);
-                fx.update(Some(&track), 1.0, std::iter::once(&s).chain(&field), s.position + Vec3::Z * 0.5, fwd);
-                most = most.max(fx.particles().len());
-            }
-            let ps = fx.particles().to_vec();
-            (fx, s, field, ps, most)
-        };
-        // Where a particle is from the car `c`: (metres behind it, across).
-        let rel = |c: &Snapshot, p: &Particle| {
-            let d = p.position - c.position;
-            (-d.dot(c.orientation.rotate(Vec3::X)), d.dot(c.orientation.rotate(Vec3::Y)).abs())
-        };
-        // The robot's trail: up to 10 m behind it, between its wheels.
-        let trail = |s: &Snapshot, ps: &[Particle]| {
-            ps.iter()
-                .filter(|p| {
-                    let (back, across) = rel(s, p);
-                    (-1.5..10.0).contains(&back) && across < 1.0
-                })
-                .count()
-        };
-        let (_, s, _, alone, _) = run(Quality::Low, 1);
-        let alone = trail(&s, &alone);
-        let mut totals = Vec::new();
-        for q in Quality::ALL {
-            let (fx, s, field, ps, most) = run(q, 24);
-            assert!(most as f64 <= 1.1 * fx.budget().total(), "{}: {most} alive, budget {:?}", q.name(), fx.budget());
-            totals.push(most);
-            // The robot's own spray, whole.
-            assert!(trail(&s, &ps) as f64 > 0.9 * alone as f64, "{}: robot's trail {} of {alone} alone", q.name(), trail(&s, &ps));
-            // Each particle to the car it trails nearest (more across than
-            // behind: the cars run two abreast).
-            let mut cars = vec![s];
-            cars.extend(&field);
-            let mut by_car = vec![[0usize; 5]; cars.len()];
-            let score = |c: &Snapshot, p: &Particle| match rel(c, p) {
-                (back, across) if back > -1.5 => back + 4.0 * across,
-                _ => f64::INFINITY,
-            };
-            for p in &ps {
-                let i = (0..cars.len()).min_by(|&a, &b| score(&cars[a], p).total_cmp(&score(&cars[b], p))).unwrap();
-                by_car[i][p.kind.id() as usize] += 1;
-            }
-            let fwd = s.orientation.rotate(Vec3::X);
-            let ahead = |c: &Snapshot| (c.position - s.position).dot(fwd);
-            let count = |i: usize| by_car[i].iter().sum::<usize>();
-            // The first row throws spray, more than any car further
-            // ahead; the last rows a few puffs of mist only, together.
-            let near = (1..cars.len()).filter(|&i| (ahead(&cars[i]) - 12.0).abs() < 1.0).map(count).max().unwrap();
-            let first = (1..cars.len()).filter(|&i| (0.0..20.0).contains(&ahead(&cars[i]))).collect::<Vec<_>>();
-            assert_eq!(first.len(), 3);
-            for &i in &first {
-                assert!(by_car[i][SPRAY] > 0, "{}: car {i} at {:.0} m throws no spray: {:?}", q.name(), ahead(&cars[i]), by_car[i]);
-            }
-            for i in 1..cars.len() {
-                if ahead(&cars[i]) > 20.0 {
-                    assert!(count(i) < near, "{}: car {i} at {:.0} m: {:?}, first row {near}", q.name(), ahead(&cars[i]), by_car[i]);
-                }
-            }
-            let last = (1..cars.len()).filter(|&i| ahead(&cars[i]) > 50.0).collect::<Vec<_>>();
-            assert!(last.len() >= 4);
-            assert!(last.iter().all(|&i| by_car[i][SPRAY] == 0), "{}: far cars throw spray", q.name());
-            assert!(last.iter().map(|&i| by_car[i][MIST]).sum::<usize>() > 0, "{}: far cars throw nothing", q.name());
-        }
-        assert!(totals[0] < totals[1] && totals[1] < totals[2], "low, medium, high: {totals:?}");
     }
 }

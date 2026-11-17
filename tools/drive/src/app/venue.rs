@@ -1,10 +1,9 @@
-//! The track, car and field a session runs in (`Venue`), the robot
-//! driver's settings, the weekend's sessions, and the track library list.
+//! The track and car a session runs in (`Venue`), the robot driver's
+//! settings, a practice session run again on F5, and the track library
+//! list.
 
 use crate::autopilot::{Autopilot, Plan};
-use crate::race::{self, RaceSetup};
 use crate::replay::{self, TapeWriter};
-use crate::field::{Field, Focus};
 use crate::pads;
 use apex_track::{Material, Track, TrackLibrary};
 use apex_tire::Ambient;
@@ -16,46 +15,16 @@ use std::sync::Arc;
 use super::{AnyResult, FuelArg};
 use super::shared::PHYSICS_HZ;
 
-/// The sessions of a weekend in `venue`: qualifying (if any), then the
-/// race (if any; else, without qualifying, practice) on the grid
-/// qualifying set. `run(venue, qualifying?)` runs one and hands back
-/// how it ended.
-/// A session restarted (F5) runs again from the start: the race from
-/// the same grid (its lights held a different while).
-pub(crate) fn sessions(venue: &Venue, qualifying: Option<RaceSetup>, race: Option<RaceSetup>, mut run: impl FnMut(&Venue, bool) -> AnyResult<Ended>) -> AnyResult<()> {
+/// A practice session in `venue`: `run(venue)` runs it and hands back
+/// how it ended; restarted (F5), it runs again from the start, the
+/// carried pads (APE-238) read again as the session before left them.
+pub(crate) fn practice(venue: &Venue, mut run: impl FnMut(&Venue) -> AnyResult<Ended>) -> AnyResult<()> {
     let mut venue = venue.clone();
-    // Carried pads as the session before left them (APE-238): read
-    // again once a session has run.
-    let mut ran = false;
-    let mut again = |venue: Venue| -> AnyResult<Venue> { if std::mem::replace(&mut ran, true) { venue.resolve_pads() } else { Ok(venue) } };
-    if let Some(q) = qualifying {
-        venue.race = Some(q);
-        venue = venue.refuel()?;
-        let ended = loop {
-            venue = again(venue)?;
-            let ended = run(&venue, true)?;
-            if !ended.restart {
-                break ended;
-            }
-        };
-        if race.is_none() {
-            return Ok(());
-        }
-        if let Some(grid) = ended.race.map(|d| d.grid()) {
-            println!("grid: {}", grid.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" "));
-            venue = venue.with_grid(grid);
-        }
-    }
-    venue.race = race;
-    venue = venue.refuel()?;
     loop {
-        venue = again(venue)?;
-        if !run(&venue, false)?.restart {
+        if !run(&venue)?.restart {
             return Ok(());
         }
-        if let Some(r) = &mut venue.race {
-            r.seed = r.seed.wrapping_add(1);
-        }
+        venue = venue.resolve_pads()?;
     }
 }
 
@@ -75,17 +44,15 @@ pub(crate) enum PadsArg {
 pub(crate) struct Robot {
     /// The old centreline robot instead of the racing line.
     pub(crate) centreline: bool,
-    /// Planned lateral (and racing-line braking) acceleration [g].
+    /// Planned lateral (and racing-line braking) acceleration [g]; None:
+    /// the car's reference pace.
     pub(crate) pace: Option<f64>,
-    /// Without a `pace`: a share of the car's reference pace
-    /// (`--ai-level`, the menu's AI level; 1 when absent).
-    pub(crate) level: Option<f64>,
 }
 
 impl Robot {
     /// The racing-line pace in the car of `def` [g].
     pub(crate) fn pace_for(self, def: &CarDefinition) -> f64 {
-        self.pace.unwrap_or_else(|| Autopilot::reference_pace(def) * self.level.unwrap_or(1.0))
+        self.pace.unwrap_or_else(|| Autopilot::reference_pace(def))
     }
 
     pub(crate) fn pilot(self, venue: &Venue) -> Autopilot {
@@ -119,26 +86,14 @@ pub(crate) struct Venue {
     /// library does not list).
     pub(crate) track_id: Option<String>,
     pub(crate) wet: Option<f64>,
-    /// Cars on the track, this one included (`--field`; 1 alone).
-    pub(crate) field: usize,
-    /// This car's grid slot when it shares the grid (`Track::grid_slot`);
-    /// None: the track's start position.
-    pub(crate) grid_slot: Option<usize>,
-    /// Who drives the other cars.
-    pub(crate) robots: Robot,
-    /// Hits bend the cars (`--damage`, APE-31).
+    /// Barrier hits bend the car (`--damage`, APE-31).
     pub(crate) damage: bool,
-    /// A race (`--race`, APE-37), or qualifying (`--qualify`, APE-39).
-    pub(crate) race: Option<RaceSetup>,
-    /// The grid qualifying set: the car number in each slot (None: car
-    /// k + 1 in slot k).
-    pub(crate) grid: Option<Vec<u32>>,
     /// The track's barriers as walls (APE-29), built on first use.
     pub(crate) walls: Arc<std::sync::OnceLock<Option<Arc<apex_vehicle::contact::WallMap>>>>,
-    /// `--fuel` (APE-189); None: what the session needs.
+    /// `--fuel` (APE-189); None: none.
     pub(crate) fuel_arg: Option<FuelArg>,
-    /// Every car's fuel at the start [kg] ([`Self::refuel`]); None:
-    /// none carried, the car as its `[mass]` weighs it.
+    /// The car's fuel at the start [kg] ([`Self::refuel`]); None: none
+    /// carried, the car as its `[mass]` weighs it.
     pub(crate) fuel: Option<f64>,
     /// The reference robot's fuel per lap [kg] and predicted lap [s]
     /// here, planned on first use (None off a track or without a tank).
@@ -146,21 +101,22 @@ pub(crate) struct Venue {
     /// `--pads` (APE-238); resolved into [`Self::pads`] before each
     /// session ([`Self::resolve_pads`]).
     pub(crate) pads_arg: Option<PadsArg>,
-    /// The driver's pads at the start [m]; None: new. The robots
-    /// always start on new pads.
+    /// The driver's pads at the start [m]; None: new. The robot always
+    /// starts on new pads.
     pub(crate) pads: Option<[f64; 4]>,
     /// What the driver's brake pedal measures (the config's
-    /// `brake_long_pedal`); the robots' is force.
+    /// `brake_long_pedal`); the robot's is force.
     pub(crate) brake_pedal: PedalSensor,
     /// The driver's aids switched on (the config's `abs`,
-    /// `traction_control` and `stability_control`, APE-264); the robots
-    /// drive with every aid their car has.
+    /// `traction_control` and `stability_control`, APE-264); the robot
+    /// drives with every aid its car has.
     pub(crate) aids: DriverAids,
-    /// Water in every car's brake fluid [%] (`--fluid-age`), set into
+    /// Water in the car's brake fluid [%] (`--fluid-age`), set into
     /// `def`; None: the car file's.
     pub(crate) fluid_water: Option<f64>,
     /// Practice starts the driver in the pit lane ([`Self::pit_box`]):
-    /// `drive` and the front end; the robot modes start on the grid.
+    /// `drive` and the front end; the robot modes start at the track's
+    /// start position.
     pub(crate) pit_start: bool,
 }
 
@@ -177,7 +133,7 @@ pub(crate) struct TireStart {
     pub(crate) warm_brakes: bool,
     /// The driver's engine starts off, its oil and coolant at the
     /// air's temperature (APE-259; `--cold-engine`), instead of warm
-    /// and idling. The robots' engines start warm.
+    /// and idling. The robot's engine starts warm.
     pub(crate) cold_engine: bool,
     /// Temperature and pressure change the grip.
     pub(crate) thermal_grip: bool,
@@ -210,7 +166,7 @@ impl Venue {
         }
         let track = track.map(Arc::new);
         let (track_file, track_id) = selection.map_or((None, None), |s| (Some(s.file), s.id));
-        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, field: 1, grid_slot: None, robots: Robot::default(), damage: false, race: None, grid: None, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None, pit_start: false })
+        Ok(Self { def, track, tires, auto_start, car_file: car_file.to_string(), track_file, track_id, wet, damage: false, walls: Arc::default(), fuel_arg: None, fuel: None, fuel_plan: Arc::default(), pads_arg: None, pads: None, brake_pedal: PedalSensor::Force, aids: DriverAids::default(), fluid_water: None, pit_start: false })
     }
 
     /// The reference robot's fuel per lap [kg] and its predicted lap
@@ -223,12 +179,8 @@ impl Venue {
         })
     }
 
-    /// Every car's fuel for this session (APE-189): `--fuel` (litres,
-    /// or a full tank); else a race's laps and the cool-down lap, or
-    /// qualifying's minutes (laps at the robot's predicted pace) and
-    /// two laps more (out of the grid, and the lap the flag catches),
-    /// each 5 % over the reference robot's estimate, up to a full
-    /// tank; practice: none (the car as `[mass]` weighs it).
+    /// The car's fuel for this session (APE-189): `--fuel` (litres, a
+    /// share or a full tank); else none (the car as `[mass]` weighs it).
     pub(crate) fn refuel(mut self) -> AnyResult<Self> {
         let tank = self.def.params.fuel;
         self.fuel = match (self.fuel_arg, tank) {
@@ -238,33 +190,19 @@ impl Venue {
             (Some(FuelArg::Share(x)), Some(t)) => Some(x.clamp(0.0, 1.0) * t.capacity()),
             (Some(FuelArg::Litres(l)), Some(t)) if l <= t.capacity_l => Some(l * t.density_kg_per_l),
             (Some(FuelArg::Litres(l)), Some(t)) => return Err(format!("--fuel {l}: the tank of {} holds {} l", self.car_file, t.capacity_l).into()),
-            (None, Some(t)) => match (self.race, self.fuel_estimate()) {
-                (Some(r), Some((per_lap, lap))) => {
-                    let laps = if r.is_qualifying() { f64::from(r.qualifying) / lap + 2.0 } else { f64::from(r.laps) + 1.0 };
-                    let need = 1.05 * laps * per_lap;
-                    if need > t.capacity() {
-                        eprintln!(
-                            "warning: the session needs {:.1} l of fuel, the tank holds {} l: it starts full and may run dry (no pit stops yet, APE-248)",
-                            need / t.density_kg_per_l,
-                            t.capacity_l
-                        );
-                    }
-                    Some(need.min(t.capacity()))
-                }
-                _ => None,
-            },
+            (None, Some(_)) => None,
         };
         Ok(self)
     }
 
-    /// The brakes as set up (APE-238): every car's fluid `fluid_age`
+    /// The brakes as set up (APE-238): the car's fluid `fluid_age`
     /// months old, and the driver's pads.
     pub(crate) fn with_brakes(self, pads: Option<PadsArg>, fluid_age: Option<f64>) -> AnyResult<Self> {
         let water = fluid_age.map(apex_vehicle::brakes::FluidParams::water_after_months);
         Self { pads_arg: pads, ..self.with_fluid_water(water) }.resolve_pads()
     }
 
-    /// Every car's brake fluid with `water` [%] in it (None: the car
+    /// The car's brake fluid with `water` [%] in it (None: the car
     /// file's).
     fn with_fluid_water(mut self, water: Option<f64>) -> Self {
         let Some(w) = water else { return self };
@@ -341,18 +279,6 @@ impl Venue {
         }
     }
 
-    /// `n` cars on the grid, this one in `focus`'s slot, the others
-    /// driven by `robots` (APE-24). One car, or the proving ground:
-    /// this car alone, at the start.
-    pub(crate) fn with_field(mut self, n: usize, focus: Focus, robots: Robot) -> Self {
-        if self.track.is_some() && n > 1 {
-            self.field = n;
-            self.grid_slot = Some(focus.slot(n));
-            self.robots = robots;
-        }
-        self
-    }
-
     /// The track's barriers as walls (None on the proving ground, or if
     /// its scenery would not build), built once.
     pub(crate) fn walls(&self) -> Option<Arc<apex_vehicle::contact::WallMap>> {
@@ -370,34 +296,10 @@ impl Venue {
             .clone()
     }
 
-    /// This car's race number: its grid slot's (1 alone), or the one
-    /// qualifying put in its slot.
-    pub(crate) fn number(&self) -> u32 {
-        match (&self.grid, self.grid_slot) {
-            (Some(g), Some(k)) => g.get(k).copied().unwrap_or(k as u32 + 1),
-            (_, k) => k.map_or(1, |k| k as u32 + 1),
-        }
-    }
-
-    /// The cars in the order of `grid` (car numbers, pole first): this
-    /// car to the slot of its number.
-    pub(crate) fn with_grid(mut self, grid: Vec<u32>) -> Self {
-        let me = self.number();
-        if let Some(slot) = grid.iter().position(|&n| n == me) {
-            self.grid_slot = Some(slot);
-            self.grid = Some(grid);
-        }
-        self
-    }
-
-    /// The robots round this car (empty with one car).
-    pub(crate) fn new_field(&self, pilot: &Autopilot) -> Field {
-        match (&self.track, self.grid_slot) {
-            // Each robot its own driver, round the field's pace.
-            (Some(track), Some(slot)) => Field::new(track, self.field, slot, || self.robot_car(), pilot).numbered(self.grid.as_deref()).with_drivers(pilot, &self.def, self.robots.pace_for(&self.def)),
-            _ => Field::default(),
-        }
-        .racing(self.race, self.number())
+    /// The barriers' contact on the car, on a track (None on the proving
+    /// ground).
+    pub(crate) fn barriers(&self) -> Option<crate::walls::Barriers> {
+        self.track.as_ref().map(|_| crate::walls::Barriers::new(&self.def, self.walls(), apex_vehicle::contact::ContactParams::default()))
     }
 
     /// The driver's fresh car: [`Self::driver_car`], its engine off and
@@ -411,14 +313,14 @@ impl Venue {
         car
     }
 
-    /// Where the driver starts a practice session (no race or
-    /// qualifying) with [`Self::pit_start`]: the track's pit box
-    /// (`Track::pit_start`); None: on the grid, or without a pit lane.
+    /// Where the driver starts a practice session with
+    /// [`Self::pit_start`]: the track's pit box (`Track::pit_start`);
+    /// None: at the track's start position, or without a pit lane.
     pub(crate) fn pit_box(&self) -> Option<(f64, f64, f64)> {
-        (self.pit_start && self.race.is_none()).then(|| self.track.as_ref()?.pit_start()).flatten()
+        self.pit_start.then(|| self.track.as_ref()?.pit_start()).flatten()
     }
 
-    /// [`Self::robot_car`] with the pads the driver starts on and
+    /// A fresh car ([`Self::car_at`]) with the pads the driver starts on and
     /// their brake pedal (APE-238), in the pit box in practice.
     pub(crate) fn driver_car(&self) -> Car {
         let mut car = self.car_at(self.pit_box());
@@ -428,20 +330,15 @@ impl Venue {
         car
     }
 
-    /// A fresh car on the grid (or at the proving ground's origin),
-    /// tires and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`),
+    /// A fresh car at `pose` (x, y, yaw) on the track (None: the track's
+    /// start position; the proving ground's origin off a track), tires
+    /// and brakes at ambient (or warm, `--warm-tires`, `--warm-brakes`),
     /// new pads.
-    pub(crate) fn robot_car(&self) -> Car {
-        self.car_at(None)
-    }
-
-    /// [`Self::robot_car`] at `pose` (x, y, yaw) on the track; None: on
-    /// the grid.
     fn car_at(&self, pose: Option<(f64, f64, f64)>) -> Car {
         let mut car = Car::new(self.def.clone());
         if let Some(track) = &self.track {
             car.set_surface(track.clone());
-            let (x, y, yaw) = pose.unwrap_or_else(|| self.grid_slot.map_or_else(|| track.start_position(), |k| track.grid_slot(k)));
+            let (x, y, yaw) = pose.unwrap_or_else(|| track.start_position());
             car.place(x, y, yaw);
         }
         car.set_ambient(self.tires.ambient);
@@ -459,8 +356,8 @@ impl Venue {
         car
     }
 
-    /// Back to the start (the grid, or the pit box in practice), the
-    /// engine idling; the tires, brakes and engine
+    /// Back to the start (the track's start position, or the pit box),
+    /// the engine idling; the tires, brakes and engine
     /// keep their temperatures, the pads and the plank their wear.
     pub(crate) fn reset_car(&self, old: &Car) -> Car {
         let mut car = self.driver_car();
@@ -473,17 +370,11 @@ impl Venue {
     }
 
     /// Where a car that left the track goes back on it (APE-31): the
-    /// centreline where it is, facing along the lap, moved back 10 m
-    /// at a time (up to 150 m) while another car of `traffic` is
-    /// within 12 m of the spot. None off a track.
-    pub(crate) fn recovery_pose(&self, car: &Car, traffic: &[crate::autopilot::Traffic]) -> Option<(f64, f64, f64)> {
+    /// centreline where it is, facing along the lap. None off a track.
+    pub(crate) fn recovery_pose(&self, car: &Car) -> Option<(f64, f64, f64)> {
         let track = self.track.as_ref()?;
-        let len = track.length();
         let here = track.locate(car.position, None).s;
-        let clear = |s: f64| traffic.iter().skip(1).all(|t| ((t.s - s + 0.5 * len).rem_euclid(len) - 0.5 * len).abs() > 12.0 || t.offset.abs() > 6.0);
-        let s = (0..=15).map(|k| (here - 10.0 * f64::from(k)).rem_euclid(len)).find(|&s| clear(s)).unwrap_or(here);
-        let st = track.stations()[track.station_index(s)];
-        Some((st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x)))
+        Some(crate::marshal::rejoin(track, here))
     }
 
     /// A replay header for a session in this venue, driven by `source`.
@@ -506,13 +397,6 @@ impl Venue {
             brush_tires: self.tires.model == TireModel::Brush,
             source: source.into(),
             start_digest: self.new_car().state_digest(),
-            grid_slot: self.grid_slot.map(|k| k as u32),
-            field: self.field as u32,
-            robots_centreline: self.robots.centreline,
-            // A level is stored as the pace it gave in this car.
-            robots_pace: self.robots.pace.or(self.robots.level.map(|_| self.robots.pace_for(&self.def))),
-            race: self.race,
-            grid: self.grid.clone(),
             fuel: self.fuel,
             pads: self.pads,
             fluid_water: self.fluid_water,
@@ -544,13 +428,7 @@ impl Venue {
             track_file: h.track.clone(),
             track_id: h.track_id.clone(),
             wet: h.wetness,
-            // The other cars drive again, from their setup.
-            field: h.field as usize,
-            grid_slot: h.grid_slot.map(|k| k as usize),
-            robots: Robot { centreline: h.robots_centreline, pace: h.robots_pace, level: None },
             damage: h.damage,
-            race: h.race,
-            grid: h.grid.clone(),
             walls: Arc::default(),
             fuel_arg: None,
             fuel: h.fuel,
@@ -566,12 +444,8 @@ impl Venue {
     }
 }
 
-/// Finish a recording (with the other cars' digest, if any) and say
-/// where it went.
-pub(crate) fn save_replay(mut tape: TapeWriter, car: &Car, field: Option<u64>, path: &Path) {
-    if let Some(d) = field {
-        tape.field_end(d);
-    }
+/// Finish a recording and say where it went.
+pub(crate) fn save_replay(tape: TapeWriter, car: &Car, path: &Path) {
     let steps = tape.steps();
     match tape.save(car, path) {
         Ok(bytes) => println!(
@@ -631,9 +505,43 @@ pub(crate) fn surface_text(track: &Track) -> String {
     )
 }
 
-/// How a session ended: its race (or qualifying), and whether a
-/// restart was asked for (F5).
+/// How a session ended: whether a restart was asked for (F5).
 pub(crate) struct Ended {
-    pub(crate) race: Option<race::Director>,
     pub(crate) restart: bool,
+}
+
+/// A lap time as m:ss.sss.
+pub(crate) fn format_lap(t: f64) -> String {
+    format!("{}:{:06.3}", (t / 60.0).floor(), t % 60.0)
+}
+
+/// R or the wheel's reset button (APE-31): back on the track where the
+/// car is, at rest, tires and damage kept; on the proving ground, back to
+/// the start. Recorded for the replay.
+pub(crate) fn recover(venue: &Venue, car: &mut Car, tape: &mut TapeWriter) {
+    match venue.recovery_pose(car) {
+        Some((x, y, yaw)) => {
+            tape.command(replay::Command::Recover(x, y, yaw));
+            car.place(x, y, yaw);
+            let s = venue.track.as_ref().map_or(0.0, |t| t.locate(car.position, None).s);
+            println!("-- back on the track at s = {s:.0} m --");
+        }
+        None => {
+            tape.command(replay::Command::Reset);
+            *car = venue.reset_car(car);
+            println!("-- reset --");
+        }
+    }
+}
+
+/// The robot stuck, beached or spun round (APE-36): back on the track
+/// by its marshal; recorded for the replay. Only on a track.
+pub(crate) fn marshal_robot(m: &mut crate::marshal::Marshal, venue: &Venue, car: &mut Car, tape: &mut TapeWriter, pilot: &mut Autopilot, dt: f64) {
+    let Some(track) = &venue.track else { return };
+    let (here, _) = crate::autopilot::OnTrack::of(track, car, None);
+    if let Some((x, y, yaw)) = m.step(track, car, &here, pilot.self_help(), dt) {
+        tape.command(replay::Command::Recover(x, y, yaw));
+        car.place(x, y, yaw);
+        pilot.reset();
+    }
 }

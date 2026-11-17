@@ -1,6 +1,8 @@
 //! Drivable build: the car on a track (or the flat proving ground), driven
 //! with your wheel and pedals, felt through force feedback, seen through the
-//! Direct3D 12 renderer.
+//! Direct3D 12 renderer. Practice only: one car on the track, yours (or
+//! the robot's in the headless and preview modes); races, qualifying and
+//! robot opponents went (APE-386).
 //!
 //!   drive calibrate [DEVICE]   detect pedal axes, write config/controls.toml
 //!                              (DEVICE: part of the pedals' name, default
@@ -17,8 +19,7 @@
 //!                              percentile, see quality.rs): over it, the
 //!                              run fails (exit code 1)
 //!   drive bench [SECONDS]      the preview (default 20 s) on triple
-//!                              screens (5760x1080 unless --size) with a
-//!                              24-car field (unless --field), once per
+//!                              screens (5760x1080 unless --size), once per
 //!                              quality preset, low to high, under a June
 //!                              afternoon's sun and January's low one
 //!                              (`--skies all` adds a summer evening's;
@@ -39,23 +40,17 @@
 //!                              (peak, p99, slew, 10 ms steps, spikes; on
 //!                              kerbs apart; app/steer_stats.rs, APE-371)
 //!   drive audio [SECONDS]      the robot drives SECONDS (default 70) headless
-//!                              and its sound goes to out/audio/robot.wav;
-//!                              with --field N the other cars' too, heard
-//!                              from its seat (it starts mid-grid), or from
-//!                              trackside with --listen-at S (6 m beyond
-//!                              the left edge at S m along the lap): then
-//!                              it lists each car's pass, its level and
-//!                              Doppler
+//!                              and its sound goes to out/audio/robot.wav
 //!   drive audio FILE [SECONDS] a recorded session's sound to a WAV file
 //!                              (--record sets the WAV path for both)
 //!   drive tracks               lists the track library (data/tracks/
 //!                              library.toml) and exits: no devices
-//!   drive scenario NAME|all|list   named headless scenarios (a pass, a
-//!                              standing start, a barrier hit, side contact,
-//!                              a spin), each checked, scenarios x seeds
-//!                              (`--seeds N`) on `--jobs N` threads, with an
-//!                              event trace per run (robots' decisions,
-//!                              contacts, barriers, marshals) under
+//!   drive scenario NAME|all|list   named headless scenarios (a barrier
+//!                              hit, a spin, and the specs in
+//!                              data/scenarios), each checked, scenarios x
+//!                              seeds (`--seeds N`) on `--jobs N` threads,
+//!                              with an event trace per run (the robot's
+//!                              recoveries, barriers, the marshal) under
 //!                              out/scenario/<name>/<seed>.trace (`--trace
 //!                              PATH`); `--set K=V` a parameter. No window,
 //!                              no GPU, no devices (app/scenario.rs,
@@ -92,15 +87,11 @@
 //!                              Checks that it ends bit-identical to the
 //!                              recording (`--headless`: no window, as fast
 //!                              as the CPU allows; `--speed X`: X times real
-//!                              time). A session with a field (`--field`)
-//!                              drives its robots again from their setup
-//!                              and checks they end where they did too;
-//!                              Left/Right arrows follow the previous/next
-//!                              car (`--follow N`: car N from the start;
-//!                              `--camera tv` starts on the TV cameras,
-//!                              `chase` behind the car, any mode);
-//!                              C cycles cockpit, chase and TV cameras, P
-//!                              pauses, F5 plays it again from the start
+//!                              time). `--camera tv` starts on the TV
+//!                              cameras, `chase` behind the car (any
+//!                              mode); C cycles cockpit, chase and TV
+//!                              cameras, P pauses, F5 plays it again from
+//!                              the start
 //!
 //! The command comes first, then the options. Anything else on the command
 //! line (an unknown command or option, a stray argument, an option's
@@ -203,21 +194,6 @@
 //!                        14:00) and evening (06-20 20:00), or all;
 //!                        default june,january
 //!          --lap         bench: each run a whole lap, timed by stretch
-//!          --field N     drive/preview/bench/lap: N cars on the track
-//!                        (1 .. 60, default 1), from a staggered grid
-//!                        (Track::grid_slot): your car (or the robot the
-//!                        camera follows) and N - 1 robots, each its own
-//!                        car with its own tires and lap timer (APE-24,
-//!                        field/mod.rs). Yours starts last in `drive`,
-//!                        mid-grid in the preview and bench, on pole in
-//!                        `drive lap` (which lists every robot's laps). The
-//!                        robots step on threads of their own (12 each),
-//!                        so your force feedback's timing is unchanged.
-//!                        The cars touch (APE-28: wheels, nose, tub and
-//!                        sidepods; field/board.rs); the robots see the
-//!                        others (APE-32): they follow at a safe gap and
-//!                        keep clear of a car alongside, but do not yet
-//!                        overtake
 //!          --gpu-budget MS   preview/bench: the GPU's budget per frame at
 //!                        the 99th percentile [ms] (default 2.083: half a
 //!                        240 Hz frame); each pass gets its share
@@ -232,47 +208,17 @@
 //!                        400-1000 degC (renderer check; with --shots
 //!                        the preview also shoots them from fixed cameras
 //!                        at 5 %, 8 % and 9 % of the run)
-//!          --ai-level P  the robots' pace, P % of the reference robot's
-//!                        (50 .. 110; default 100): each robot drives at
-//!                        96-100 % of it, with its own consistency, gap
-//!                        and mistakes (APE-34, autopilot::Driver)
-//!          --race N      a race of N laps (APE-37): the cars on the
-//!                        grid, the start lights (a red a second, then
-//!                        out after a random hold), the robots launch at
-//!                        lights out; the chequered flag when the leader
-//!                        has done N laps, everyone else finishing as they
-//!                        next cross the line, then a cool-down lap.
-//!                        Moving before the lights go out is a jump start
-//!                        (5 s penalty). Flags (APE-40): yellow up to
-//!                        250 m before a stopped car (the robots slow and
-//!                        do not pass), blue for a car a lap down with
-//!                        the leader closing (the robots make room); track
-//!                        limits (the car's centre 0.9 m past the edge):
-//!                        two warnings, the black and white flag, then 5 s
-//!                        a time. `lap --race N` prints the results
-//!          --fuel L      every car's fuel at the start, L litres or
-//!                        `full` (APE-189), burned as the engines work
+//!          --fuel L      the car's fuel at the start, L litres or
+//!                        `full` (APE-189), burned as the engine works
 //!                        (the tank in the car file's [fuel]; dry, the
-//!                        engine starves). Without it a race carries
-//!                        fuel for its laps and the cool-down lap, and
-//!                        qualifying for its minutes and two laps more,
-//!                        each 5 % over the robot's estimate
-//!                        (`Plan::fuel_per_lap`); practice (and `drive
-//!                        lap`, the reference laps) carries none: the car
-//!                        as its [mass] weighs it, never running dry
-//!          --qualify M   qualifying for M minutes (APE-39) before the
-//!                        race (`drive` and `lap`; alone in the other
-//!                        modes): the cars leave the grid 2 s apart and
-//!                        lap; at the time the flag is out and each car
-//!                        finishes its lap. The best lap within the track
-//!                        limits sets the grid. Results go to
-//!                        out/drive/qualifying.csv (the race's to
-//!                        out/drive/results.csv) and on the screen
-//!          --damage      hits bend the cars (APE-31): a wheel hit harder
-//!                        than 60 kN bends its toe (up to 4.6 deg); off
-//!                        by default. R (or the wheel's reset button)
+//!                        engine starves). Without it the car carries
+//!                        none: the car as its [mass] weighs it, never
+//!                        running dry (`drive lap`'s reference laps too)
+//!          --damage      barrier hits bend the car (APE-31): a wheel hit
+//!                        harder than 60 kN bends its toe (up to 4.6 deg);
+//!                        off by default. R (or the wheel's reset button)
 //!                        puts the car back on the track where it is,
-//!                        clear of other cars, damage and tires kept
+//!                        damage and tires kept
 //!          --ambient C   air temperature [degC], default 20; the tires
 //!                        and brakes start at it (cold), pressures as set
 //!                        cold
@@ -293,8 +239,8 @@
 //!                        in out/drive/brakes.toml, `pads.rs`; new if
 //!                        none) or a thickness in mm, all four. `drive`
 //!                        writes the pads it ends with either way; the
-//!                        robots always start on new pads
-//!          --fluid-age M every car's brake fluid M months old (APE-238):
+//!                        robot always starts on new pads
+//!          --fluid-age M the car's brake fluid M months old (APE-238):
 //!                        it takes up water (2 % a year) and boils lower,
 //!                        from the dry boiling point to the wet one in
 //!                        under two years; default the car file's
@@ -359,7 +305,7 @@
 //! renderer only the latest car pose. Keys: Up/Down arrows shift, R back on the track,
 //! S starter, C cycles the camera (cockpit, chase, TV: posts along the
 //! track that follow and zoom on the car, `tv.rs`), P pauses (the force
-//! at zero, the field held; `pause = N` under `[buttons]` for a wheel
+//! at zero; `pause = N` under `[buttons]` for a wheel
 //! button), F5 restarts the session (in a replay: plays it from the
 //! start), F11 fullscreen, Esc or Ctrl+C quits. Wheel buttons for shifting and reset come from drive
 //! calibrate-buttons, which also asks for optional starter and pause
@@ -446,8 +392,7 @@ mod effects;
 #[cfg(windows)]
 mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
-mod field;
-mod race;
+mod marshal;
 mod tv;
 mod horizon;
 mod villages;
@@ -489,7 +434,6 @@ mod app {
     mod cli;
     mod config;
     mod display;
-    mod racing;
     mod render_loop;
     mod shared;
     mod steer_stats;
@@ -501,9 +445,7 @@ mod app {
     mod tests;
 
     use apex_core::telemetry::stream;
-    use crate::race::RaceSetup;
     use crate::dash;
-    use crate::field::Focus;
     use crate::quality::Quality;
     use apex_render::sun::DateTime;
     use apex_tire::Ambient;
@@ -520,7 +462,7 @@ mod app {
     use self::playback::play;
     use self::preview::{budget_verdict, preview};
     use self::session::drive;
-    use self::venue::{Ended, PadsArg, Robot, TireStart, Venue, list_tracks, sessions};
+    use self::venue::{PadsArg, Robot, TireStart, Venue, list_tracks, practice};
 
     pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -583,21 +525,13 @@ mod app {
         headless: bool,
         speed: f64,
         no_dash: bool,
-        /// `drive audio`: listen from trackside here [m along the lap].
-        listen_at: Option<f64>,
-        /// Hits bend the cars.
+        /// Barrier hits bend the car.
         damage: bool,
-        /// `--race N`: a race of N laps.
-        race: Option<u32>,
-        /// `--qualify M`: qualifying for M minutes first.
-        qualify: Option<f64>,
-        /// The robots' pace, percent of the reference robot's.
-        ai_level: Option<f64>,
-        /// `--fuel`: every car's fuel at the start.
+        /// `--fuel`: the car's fuel at the start.
         fuel: Option<FuelArg>,
         /// `--pads`: your car's brake pads at the start (APE-238).
         pads: Option<PadsArg>,
-        /// `--fluid-age`: every car's brake fluid's age [months].
+        /// `--fluid-age`: the car's brake fluid's age [months].
         fluid_age: Option<f64>,
     }
 
@@ -656,11 +590,7 @@ mod app {
         let mut headless = false;
         let mut speed = 1.0;
         let mut no_dash = false;
-        let mut listen_at = None;
         let mut damage = false;
-        let mut race = None;
-        let mut qualify = None;
-        let mut ai_level = None;
         let mut fuel = None;
         let mut pads = None;
         let mut fluid_age = None;
@@ -709,14 +639,6 @@ mod app {
                 }
                 "--msaa" => display.msaa = Some(parsed(flag, value(&mut it, flag, "a sample count")?, "a sample count, e.g. 4")?),
                 "--quality" => display.quality = Some(Quality::parse(value(&mut it, flag, "low, medium or high")?)?),
-                "--field" => {
-                    let n = parsed(flag, value(&mut it, flag, "a number of cars")?, "1 .. 60 cars")?;
-                    if !(1..=60).contains(&n) {
-                        return Err(format!("--field {n}: expected 1 .. 60 cars"));
-                    }
-                    display.field = Some(n);
-                }
-                "--follow" => display.follow = Some(parsed(flag, value(&mut it, flag, "a car number")?, "a car number 1 .. 60")?),
                 "--camera" => {
                     let v = value(&mut it, flag, "cockpit, chase or tv")?;
                     if !["cockpit", "chase", "tv"].contains(&v) {
@@ -780,14 +702,6 @@ mod app {
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
                 "--damage" => damage = true,
-                "--race" => {
-                    let n = parsed(flag, value(&mut it, flag, "a number of laps")?, "1 .. 200 laps")?;
-                    if !(1..=200).contains(&n) {
-                        return Err(format!("--race {n}: expected 1 .. 200 laps"));
-                    }
-                    race = Some(n);
-                }
-                "--qualify" => qualify = Some(real(flag, value(&mut it, flag, "minutes")?, "minutes, 0.5 .. 60", |m| (0.5..=60.0).contains(&m))?),
                 "--fuel" => {
                     fuel = Some(match value(&mut it, flag, "litres or full")? {
                         "full" => FuelArg::Full,
@@ -802,8 +716,6 @@ mod app {
                     });
                 }
                 "--fluid-age" => fluid_age = Some(real(flag, value(&mut it, flag, "months")?, "months, 0 .. 120", |m| (0.0..=120.0).contains(&m))?),
-                "--ai-level" => ai_level = Some(real(flag, value(&mut it, flag, "a percentage")?, "a percentage 50 .. 110", |p| (50.0..=110.0).contains(&p))?),
-                "--listen-at" => listen_at = Some(real(flag, value(&mut it, flag, "metres along the lap")?, "metres along the lap", |m| m >= 0.0)?),
                 // A negative number is an argument (and then a bad one).
                 other if !other.starts_with('-') || other.parse::<f64>().is_ok() => positional.push(other),
                 other => return Err(format!("unknown option {other:?}")),
@@ -872,18 +784,14 @@ mod app {
                 stream_port,
                 tires,
                 auto_start,
-                robot: Robot { centreline, pace, level: None },
+                robot: Robot { centreline, pace },
                 wet,
                 record,
                 summary,
                 headless,
                 speed,
                 no_dash,
-                listen_at,
                 damage,
-                race,
-                qualify,
-                ai_level,
                 fuel,
                 pads,
                 fluid_age,
@@ -913,23 +821,8 @@ mod app {
             Cli::Run(mode, options) => (mode, options),
         };
         let display = &o.display;
-        // A race's start differs every time you drive; the headless and
-        // preview runs keep one, so their measurements repeat.
-        let seed = match mode {
-            Mode::Drive | Mode::Menu => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64),
-            _ => 1,
-        };
-        let race = o.race.map(|laps| RaceSetup::race(laps, seed));
-        let qualifying = o.qualify.map(|m| RaceSetup::qualifying((m * 60.0).round() as u32));
-        // One session (the race, else qualifying); `drive` and `lap` run
-        // qualifying, then the race on the grid it set (`sessions`).
-        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, race: race.or(qualifying), fuel_arg: o.fuel, ..v }.refuel()).and_then(|v| v.with_brakes(o.pads, o.fluid_age));
+        let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, fuel_arg: o.fuel, ..v }.refuel()).and_then(|v| v.with_brakes(o.pads, o.fluid_age));
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
-        // Who drives the field: `--ai-level` sets their pace (APE-34).
-        let field_robots = |base: Robot| match o.ai_level {
-            Some(level) => Robot { pace: None, level: Some(level / 100.0), ..base },
-            None => base,
-        };
         // A person driving never waits for the GPU lock; their mark tells
         // a preview or bench beside them its timings are off (`gpu_lock`).
         let _live = matches!(mode, Mode::Drive | Mode::Menu).then(apex_platform::gpu_lock::DriveLive::hold);
@@ -952,7 +845,7 @@ mod app {
             Mode::CalibrateButtons => calibrate_buttons(),
             Mode::CalibrateShifter => calibrate_shifter(&venue()?),
             Mode::Preview { seconds } => {
-                let venue = Venue { robots: field_robots(o.robot), ..venue()? };
+                let venue = venue()?;
                 let record = record_to("preview.replay");
                 let result = preview(&venue, seconds, display, o.stream_port, &record, o.robot);
                 let verdict = match &result {
@@ -964,14 +857,14 @@ mod app {
                 }
                 verdict
             }
-            Mode::Bench { seconds } => bench(&Venue { robots: field_robots(o.robot), ..venue()? }, seconds, display, &record_to("bench.replay"), o.robot, summary.as_ref()),
+            Mode::Bench { seconds } => bench(&venue()?, seconds, display, &record_to("bench.replay"), o.robot, summary.as_ref()),
             Mode::Lap { laps } => {
-                let venue = venue()?.with_field(display.field.unwrap_or(1), Focus::Pole, field_robots(o.robot));
+                let venue = venue()?;
                 let mut log = Vec::new();
-                let result = sessions(&venue, qualifying, race, |v, q| headless_laps(v, laps, o.robot, &record_to(if q { "qualifying.replay" } else { "lap.replay" }), &mut log).map(|race| Ended { race, restart: false }));
+                let result = headless_laps(&venue, laps, o.robot, &record_to("lap.replay"), &mut log);
                 if let Some(s) = &summary {
                     // The robot as `cargo test` checks its lap window.
-                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && venue.field <= 1 && venue.race.is_none() && !o.tires.warm && !o.tires.warm_brakes && !o.tires.cold_engine && o.pads.is_none() && o.fluid_age.is_none() && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
+                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && !o.tires.warm && !o.tires.warm_brakes && !o.tires.cold_engine && o.pads.is_none() && o.fluid_age.is_none() && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
                     s.lap(&venue, laps, as_tested, &log, &record_to("lap.replay"), &result)?;
                 }
                 result
@@ -981,36 +874,33 @@ mod app {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
                     Some(file) => render_replay_audio(&file, seconds, &out, display.sound.volume),
-                    None => render_robot_audio(&venue()?.with_field(display.field.unwrap_or(1), Focus::Middle, field_robots(o.robot)), seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume, o.listen_at),
+                    None => render_robot_audio(&venue()?, seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume),
                 }
             }
             Mode::CalibrateMenu => calibrate_menu(),
             Mode::MenuPreview => menu_preview(display, o.track.as_deref()),
             Mode::Menu => match front_end(display, o.track.as_deref())? {
                 // The front end's window is closed (and the wheel it read
-                // buttons from let go) before driving opens its own.
-                // The menu sets up the session (APE-41): its laps,
-                // qualifying, robots and their level; the command line's
+                // buttons from let go) before driving opens its own. The
+                // menu sets up the practice session; the command line's
                 // flags stand where the menu was left alone.
                 Some(sel) => {
-                    let race = sel.laps.map(|laps| RaceSetup::race(laps, seed)).or(race);
-                    let qualifying = sel.qualifying.map(|m| RaceSetup::qualifying(m * 60)).or(qualifying);
-                    let robots = Robot { level: Some(f64::from(sel.ai_level) / 100.0), ..Robot::default() };
                     // The menu's fuel (APE-220) over --fuel, as the rest.
                     let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
-                    let venue = Venue { damage: o.damage, race: race.or(qualifying), fuel_arg, pit_start: true, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.with_field(sel.opponents as usize + 1, Focus::Back, robots).refuel()?;
+                    let venue = Venue { damage: o.damage, fuel_arg, pit_start: true, ..Venue::open(Path::new("data"), &sel.car_file, Some(Some(&sel.track_id)), o.tires, o.auto_start, o.wet)? }.refuel()?;
                     // The menu's pads and fluid (APE-238), as the fuel.
                     let pads = if sel.pads_carried { Some(PadsArg::Carried) } else { o.pads };
                     let fluid_age = if sel.fluid_months > 0 { Some(f64::from(sel.fluid_months)) } else { o.fluid_age };
                     let venue = venue.with_brakes(pads, fluid_age)?;
-                    sessions(&venue, qualifying, race, |v, q| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
+                    practice(&venue, |v| drive(v, &sel.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")))
                 }
                 None => Ok(()),
             },
             Mode::Drive => {
-                // Practice from the pit box; the robot modes keep the grid.
-                let venue = Venue { pit_start: true, ..venue()? }.with_field(display.field.unwrap_or(1), Focus::Back, field_robots(Robot::default()));
-                sessions(&venue, qualifying, race, |v, q| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to(if q { "qualifying.replay" } else { "session.replay" })))
+                // Practice from the pit box; the robot modes start at the
+                // track's start position.
+                let venue = Venue { pit_start: true, ..venue()? };
+                practice(&venue, |v| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")))
             }
         }
         })();

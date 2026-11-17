@@ -82,8 +82,8 @@ pub(crate) struct FfbCounters {
 }
 
 /// What a preview run timed off the render thread: the FFB thread, the
-/// latency chains (input to force, input to photon), the physics loop
-/// and the field's threads.
+/// latency chains (input to force, input to photon) and the physics
+/// loop.
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct RunTiming {
     ffb: Option<FfbCounters>,
@@ -91,12 +91,10 @@ pub(crate) struct RunTiming {
     /// `input_to_present` [ms].
     latency_ms: BTreeMap<String, Chain>,
     physics_busy_us: Option<BusyTime>,
-    /// The field's step times as the console prints them (None alone).
-    field: Option<String>,
 }
 
 impl RunTiming {
-    pub(crate) fn new(ffb: &FfbStats, chains: &[Measured], busy: Option<BusyTime>, field: Option<String>) -> Self {
+    pub(crate) fn new(ffb: &FfbStats, chains: &[Measured], busy: Option<BusyTime>) -> Self {
         Self {
             ffb: Some(FfbCounters {
                 ticks: ffb.ticks,
@@ -108,7 +106,6 @@ impl RunTiming {
             }),
             latency_ms: chains.iter().map(|m| (key(m.name), Chain::of(m))).collect(),
             physics_busy_us: busy,
-            field,
         }
     }
 }
@@ -146,7 +143,6 @@ struct Run {
     sky: Option<String>,
     quality: &'static str,
     size: [u32; 2],
-    cars: usize,
     adapter: Option<String>,
     sun_elevation_deg: f64,
     fps: f64,
@@ -173,7 +169,7 @@ impl Run {
             sky: sky.map(str::to_string),
             quality: r.quality,
             size: [r.size.0, r.size.1],
-            cars: r.field,
+
             adapter: r.adapter.clone(),
             sun_elevation_deg: r.sun_elevation_deg,
             fps: r.fps,
@@ -236,10 +232,9 @@ pub(crate) struct ThermalLap {
     pub(crate) disc_hottest_c: Option<[f64; 2]>,
 }
 
-/// One session of `drive lap` (qualifying, then the race, with them).
+/// `drive lap`'s session.
 #[derive(Debug, Serialize)]
 pub(crate) struct LapSession {
-    qualifying: bool,
     laps: Vec<LapRow>,
     valid: usize,
     best_s: Option<f64>,
@@ -254,7 +249,7 @@ pub(crate) struct LapSession {
 
 impl LapSession {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn of(qualifying: bool, timer: &LapTimer, steering: &[SteeringLap], thermal: &[ThermalLap], simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
+    pub(crate) fn of(timer: &LapTimer, steering: &[SteeringLap], thermal: &[ThermalLap], simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
         let row = |(k, l): (usize, &Lap)| LapRow {
             lap: k + 1,
             time_s: l.time,
@@ -266,7 +261,6 @@ impl LapSession {
         };
         let wall_s = wall.elapsed().as_secs_f64();
         Self {
-            qualifying,
             laps: timer.laps.iter().enumerate().map(row).collect(),
             valid: timer.laps.iter().filter(|l| l.valid()).count(),
             best_s: timer.best(),
@@ -366,13 +360,13 @@ impl Context {
 
     /// `drive lap`'s summary, with its checks: every lap driven, every
     /// lap valid and, for the robot as `cargo test` checks it (default
-    /// car, pace and air, alone, no race), the first flying lap inside
+    /// car, pace and air), the first flying lap inside
     /// the track's `robot_lap` window.
     pub(crate) fn lap(&self, venue: &Venue, laps_asked: usize, as_tested: bool, sessions: &[LapSession], record: &Path, result: &AnyResult<()>) -> AnyResult<()> {
         let mut checks = Vec::new();
         let mut failure = result.as_ref().err().map(ToString::to_string);
         let window = venue.track_id.as_deref().and_then(|id| TrackLibrary::load(Path::new("data")).ok()?.get(id)?.robot_lap);
-        if let Some(s) = sessions.last().filter(|_| venue.race.is_none()) {
+        if let Some(s) = sessions.last() {
             let n = s.laps.len();
             checks.push(LapCheck { name: "laps_driven", pass: n >= laps_asked, detail: format!("{n} of {laps_asked}") });
             let invalid: Vec<String> = s.laps.iter().filter(|l| !l.valid).map(|l| format!("lap {} {}", l.lap, l.validity)).collect();

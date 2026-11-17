@@ -48,10 +48,10 @@
 //! start by `[start.jitter]`'s amplitudes.
 //!
 //! The long-run suite (APE-335, `suite = "long"`, `drive scenario long`)
-//! adds robots around car 0 (`[field]`, a race from the grid), rests and
-//! resets, seeded input noise, and `repeat = true`: the run is done twice
-//! and the cars' states compared every `checkpoint_s`, so a run that does
-//! not reproduce fails, with a minimal trace of where the two first part.
+//! adds rests and resets, seeded input noise, and `repeat = true`: the run
+//! is done twice and the car's states compared every `checkpoint_s`, so a
+//! run that does not reproduce fails, with a minimal trace of where the
+//! two first part.
 //! A broken invariant gets a minimal trace too: the seconds before it.
 
 use super::list::jitter;
@@ -118,9 +118,6 @@ pub struct Spec {
     pub repeat: bool,
     #[serde(default = "one")]
     pub checkpoint_s: f64,
-    /// Robots beside car 0.
-    #[serde(default)]
-    pub field: Option<FieldSpec>,
     /// The marshal may put car 0 back while the timeline drives it (default
     /// false: the timeline has `reset`; a scripted car resting stays put).
     #[serde(default)]
@@ -145,23 +142,6 @@ fn quick() -> String {
     "quick".into()
 }
 
-/// Robots beside car 0: `cars` more on the grid behind it, each its own
-/// driver by its number (as `drive lap --field`), racing `race_laps` from
-/// the lights if given.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FieldSpec {
-    pub cars: usize,
-    #[serde(default)]
-    pub race_laps: Option<u32>,
-    /// Every robot's `driver.mistakes`, `driver.wander`, `driver.gap`.
-    #[serde(default)]
-    pub mistakes: Option<f64>,
-    #[serde(default)]
-    pub wander: Option<f64>,
-    #[serde(default)]
-    pub gap: Option<f64>,
-}
 
 /// The weather.
 #[derive(Debug, Clone, Deserialize)]
@@ -278,8 +258,7 @@ pub struct Start {
     /// temperature.
     #[serde(default = "yes")]
     pub warm: bool,
-    /// Stay in grid slot 1 (with a `[field]`, the grid's first) rather
-    /// than be placed.
+    /// Stay in grid slot 1 rather than be placed.
     #[serde(default)]
     pub grid: bool,
     /// Car 0's robot plans at this pace [g] (default the reference's).
@@ -575,11 +554,7 @@ impl Spec {
         if !(self.checkpoint_s >= DT && self.checkpoint_s.is_finite()) {
             return Err(format!("checkpoint_s {}: expected at least {DT} s", self.checkpoint_s));
         }
-        if let Some(f) = &self.field
-            && f.cars > 29
-        {
-            return Err(format!("field.cars {}: at most 29 beside car 0", f.cars));
-        }
+
         if let Some(hz) = self.sample_hz
             && !(hz > 0.0 && hz <= 1.0 / DT)
         {
@@ -661,7 +636,7 @@ impl Spec {
                     channel(c).ok_or_else(|| at(format!("no channel {c:?}")))?;
                 }
                 Measure::Count => {
-                    a.event.as_deref().ok_or_else(|| at("metric count needs an event (spin, off, barrier, contact, ...)".into()))?;
+                    a.event.as_deref().ok_or_else(|| at("metric count needs an event (spin, off, barrier, marshal.reset, ...)".into()))?;
                 }
                 Measure::Duration => {
                     a.when.as_deref().ok_or_else(|| at("metric duration needs when (the condition to time)".into()))?;
@@ -1086,32 +1061,12 @@ fn lane_word(l: Lane) -> String {
 
 // ------------------------------------------------------------------ running
 
-/// Set the cars up as `spec` says; with a line for the trace's header on
-/// where car 0 starts.
+/// Set the car up as `spec` says; with a line for the trace's header on
+/// where it starts.
 fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(Setup, String), String> {
-    let n = 1 + spec.field.as_ref().map_or(0, |f| f.cars);
-    let mut s = Setup::grid(site, n, spec.start.warm, params);
-    if let Some(f) = &spec.field {
-        // Car k + 1 in slot k for seed 1; else the numbers shuffled.
-        let mut grid: Vec<u32> = (1..=n as u32).collect();
-        if seed != 1 {
-            for i in (1..n).rev() {
-                let j = ((jitter(seed, 100 + i as u64) + 1.0) * 0.5 * (i + 1) as f64) as usize;
-                grid.swap(i, j.min(i));
-            }
-        }
-        s.drivers(&grid);
-        if let Some(laps) = f.race_laps {
-            s.race(crate::race::RaceSetup::race(laps, seed));
-        }
-        for (key, v) in [("driver.mistakes", f.mistakes), ("driver.wander", f.wander), ("driver.gap", f.gap)] {
-            if let Some(v) = v {
-                s.set_param(key, v);
-            }
-        }
-    }
+    let mut s = Setup::new(site, spec.start.warm, params);
     if let Some(g) = spec.start.pace_g {
-        s.pace(0, g);
+        s.pace(g);
     }
     let st = &spec.start;
     let track = &site.track;
@@ -1147,7 +1102,7 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
         }
         + st.jitter.speed * jitter(seed, 4);
     if !st.grid {
-        s.place(0, at, offset, yaw, speed.max(0.0));
+        s.place(at, offset, yaw, speed.max(0.0));
     }
     let place = match (st.straight, st.corner, st.kerb) {
         _ if st.grid => "grid slot 1".into(),
@@ -1159,14 +1114,12 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
     let where_ = format!("start: {place}: s={at:.1} m, {offset:.2} m across, turned {:.1} deg, {:.2} m/s; wetness {}, air {} degC", yaw.to_degrees(), speed.max(0.0), spec.conditions.wetness, spec.conditions.air_c);
     let air = apex_tire::Ambient::from_celsius(spec.conditions.air_c, spec.conditions.road_c);
     let surface = site.track_at(spec.conditions.wetness).map_err(|e| e.to_string())?;
-    for k in 0..n {
-        let car = s.car(k);
-        car.set_ambient(air);
-        car.set_surface(Arc::clone(&surface) as Arc<dyn apex_core::surface::Surface>);
-        if !st.warm {
-            car.set_tire_temperatures(air.air);
-            car.set_brake_temperatures(air.air);
-        }
+    let car = &mut s.focus;
+    car.set_ambient(air);
+    car.set_surface(Arc::clone(&surface) as Arc<dyn apex_core::surface::Surface>);
+    if !st.warm {
+        car.set_tire_temperatures(air.air);
+        car.set_brake_temperatures(air.air);
     }
     let mut timeline = Timeline { keys: spec.inputs.clone(), kerb, half_track, noted: 0, lane_i: 0.0, lane_t: None, seed };
     // The timeline has its own resets: no marshal while it drives, unless
@@ -1183,7 +1136,7 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
     let v = car.velocity;
     let speed = v.length();
     let bv = car.body_velocity();
-    let at = w.at(0);
+    let at = w.at();
     let fz = out.corners.map(|c| c.fz);
     let materials = out.corners.map(|c| track.material_at(c.contact));
     let fwd = car.orientation.rotate(apex_core::math::Vec3::X);
@@ -1203,9 +1156,9 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         at.s,
         at.offset,
         at.offset.abs(),
-        w.progress(0),
-        w.progress(0) / track.length(),
-        f64::from(w.rescues(0)),
+        w.progress(),
+        w.progress() / track.length(),
+        f64::from(w.rescues()),
         distance,
         out.drivetrain.rpm,
         f64::from(out.drivetrain.gear),
@@ -1220,7 +1173,7 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         out.corners.iter().map(|c| c.stop_force.abs()).fold(0.0, f64::max),
         level(fwd),
         level(left),
-        if w.upright(0) { 1.0 } else { 0.0 },
+        if w.upright() { 1.0 } else { 0.0 },
         wetness,
         out.steering_torque,
         out.corners.iter().map(|c| c.wheel.slip_ratio.abs()).fold(0.0, f64::max),
@@ -1233,17 +1186,17 @@ struct Sim {
     events: Vec<trace::Event>,
     telemetry: Telemetry,
     t: f64,
-    cars: Vec<super::CarEnd>,
+    end: super::CarEnd,
     roster: Vec<String>,
     breach: Option<super::world::Breach>,
-    /// (time [s], digest of every car's state) every `checkpoint_s`.
+    /// (time [s], digest of the car's state) every `checkpoint_s`.
     checkpoints: Vec<(f64, u64)>,
     failed: Option<String>,
 }
 
-/// Every car's state as one digest.
+/// The car's state as one digest.
 fn world_digest(w: &World) -> u64 {
-    apex_core::digest::debug_digest(&(w.focus.state_digest(), w.field.digest()))
+    apex_core::digest::debug_digest(&w.focus.state_digest())
 }
 
 /// Run a spec with `seed` and `params` on this thread, the trace on
@@ -1287,7 +1240,7 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
     };
     run.events = a.events.clone();
     run.t = a.t;
-    run.cars = a.cars.clone();
+    run.end = Some(a.end.clone());
     run.roster = a.roster.clone();
     run.error = a.failed.clone();
     for x in &spec.asserts {
@@ -1339,9 +1292,7 @@ fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result
             next_change += 1;
             match site.track_at(c.wetness) {
                 Ok(track) => {
-                    for k in 0..w.len() {
-                        w.car_mut(k).set_surface(Arc::clone(&track) as Arc<dyn apex_core::surface::Surface>);
-                    }
+                    w.focus.set_surface(Arc::clone(&track) as Arc<dyn apex_core::surface::Surface>);
                     wetness = c.wetness;
                     trace::emit(super::world::NO_CAR, What::Note(format!("wetness {wetness}")));
                 }
@@ -1378,7 +1329,7 @@ fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result
     if w.breach.is_none() && checkpoints.last().is_some_and(|c| c.0 < w.t) {
         checkpoints.push((w.t, world_digest(&w)));
     }
-    Ok(Sim { events: trace::finish(), telemetry, t: w.t, cars: super::car_ends(&w), roster, breach: w.breach.clone(), checkpoints, failed })
+    Ok(Sim { events: trace::finish(), telemetry, t: w.t, end: super::car_end(&w), roster, breach: w.breach.clone(), checkpoints, failed })
 }
 
 /// How long before a broken invariant a minimal trace starts [s].

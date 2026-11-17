@@ -1,7 +1,6 @@
 //! What the physics thread hands the render thread (`Shared`), the
 //! lockstep for repeatable frames, and the HUD from the physics state.
 
-use crate::race;
 use crate::hud::{self, FfbMeter, HudData};
 use crate::laps;
 use crate::scene::Snapshot;
@@ -20,12 +19,6 @@ pub(crate) const PHYSICS_HZ: u32 = 1000;
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     pub(crate) snapshot: Mutex<Snapshot>,
-    /// The other cars (`field::Field`), published with the snapshot.
-    pub(crate) field: Mutex<Vec<Snapshot>>,
-    /// The view may follow another car (`drive replay` of a field), and
-    /// the car number it follows (0: the recorded car's own view).
-    pub(crate) can_follow: AtomicBool,
-    pub(crate) follow: AtomicU32,
     pub(crate) stop: AtomicBool,
     pub(crate) reset: AtomicBool,
     /// Keyboard shift requests, counted on the render thread.
@@ -43,10 +36,6 @@ pub(crate) struct Shared {
     lockstep_moved: Condvar,
     /// Latest sound frame, physics to the audio thread.
     pub(crate) sound: Arc<sound::SoundLink>,
-    /// The other cars' sound, field threads to the audio thread.
-    pub(crate) field_sound: Arc<sound::FieldSoundLink>,
-    /// How the session (race or qualifying) ended, from physics.
-    pub(crate) session: Mutex<Option<race::Director>>,
     /// Paused (P, APE-42): no physics steps; and a restart asked for
     /// (F5).
     pub(crate) paused: AtomicBool,
@@ -171,7 +160,6 @@ pub(crate) fn hud_data(
         steering_lock_deg,
         ffb,
         lap: laps::lap_info(timer, sim_time),
-        race: None,
         paused: false,
         fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
         brakes: brake_hud(car, out),

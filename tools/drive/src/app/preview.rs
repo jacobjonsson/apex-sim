@@ -8,7 +8,6 @@ use apex_platform::ffb::{FfbConfig, ForceFeedback, SimulatedAxis};
 use crate::hud::ClipMeter;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{TapeWriter, Taped};
-use crate::field::{self, Focus, Stepper};
 use crate::quality::{Budget, Check};
 use crate::scene::Snapshot;
 use crate::sound::SoundTap;
@@ -27,11 +26,10 @@ use std::time::{Duration, Instant};
 use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
-use super::racing::{marshal_focus, print_contact, publish_field, race_step, recover, touch_after, touch_before, traffic};
 use super::render_loop::{RenderReport, render_loop};
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, hud_data, repeatable_steps, steering_lock_deg};
 use super::telemetry::{FFB_LANE, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
-use super::venue::{Robot, Venue, save_replay};
+use super::venue::{Robot, Venue, marshal_robot, recover, save_replay};
 use super::summary::{BusyTime, RunTiming};
 
 /// `drive preview`'s latency summary.
@@ -40,8 +38,6 @@ pub(crate) const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
     // Other runs on this machine's GPU wait for this one (`gpu_lock`).
     let gpu = apex_platform::gpu_lock::acquire("drive preview")?;
-    // The robot mid-grid, cars ahead of it and behind (APE-24).
-    let venue = &venue.clone().with_field(display.field.unwrap_or(1), Focus::Middle, venue.robots);
     let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
     // The FFB meter shows what the configured wheel would get (nothing
     // is sent to any device).
@@ -62,7 +58,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     let repeatable = display.repeatable;
     let physics_thread = {
         let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
-        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<(Option<BusyTime>, Option<String>)> {
+        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<Option<BusyTime>> {
             profile::thread_name("physics");
             if let Err(e) = set_current_thread_time_critical() {
                 eprintln!("warning: could not raise thread priority: {e}");
@@ -73,24 +69,11 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             let mut sound_tap = SoundTap::new(&car);
             let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));
             let mut pilot = robot.pilot(&venue);
-            let mut field = venue.new_field(&pilot);
-            let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
-            let mut marshal = field::marshal::Marshal::default();
-            let mut field_shots = Vec::with_capacity(field.len());
-            let mut field_sounds = Vec::with_capacity(field.len());
-            field.snapshots(&mut field_shots);
-            field.sounds(&mut field_sounds);
-            publish_field(&shared, 0, &field_shots, &field_sounds);
-            // On its own thread (see field.rs), but in step with the
-            // frames under --repeatable.
-            let mut field = {
-                let shared = Arc::clone(&shared);
-                Stepper::new(field, venue.track.as_ref(), 1.0 / f64::from(PHYSICS_HZ), repeatable, move |first, s, a| publish_field(&shared, first, s, a))?
-            };
+            let mut barriers = venue.barriers();
+            let mut marshal = crate::marshal::Marshal::default();
             let mut timer = LapTimer::new();
             let mut clip = ClipMeter::new();
             let mut meter = None;
-            let mut race_view = None;
             let mut c = Controls::default();
             let dt = 1.0 / f64::from(PHYSICS_HZ);
             // The car where it stands, then wait for the render loop's
@@ -124,7 +107,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 let (_, wheel_stamp) = ffb.wheel_position_stamped();
                 let input_stamp = latency::oldest(wheel_stamp, latency::stamp(now));
                 if shared.reset.swap(false, Ordering::SeqCst) {
-                    recover(&venue, &mut car, &mut tape, &contact);
+                    recover(&venue, &mut car, &mut tape);
                     pilot.reset();
                     timer.abort();
                 }
@@ -138,11 +121,10 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 };
                 let busy = Instant::now();
                 while steps < target {
-                    touch_before(&mut contact, &mut car);
-                    race_view = race_step(&mut contact, Some(&mut pilot));
-                    marshal_focus(&mut marshal, &venue, &mut car, &contact, &mut tape, &mut pilot, dt);
+                    crate::walls::before_step(&mut barriers, &mut car);
+                    marshal_robot(&mut marshal, &venue, &mut car, &mut tape, &mut pilot, dt);
                     c = match &venue.track {
-                        Some(track) => pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt),
+                        Some(track) => pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt),
                         None => {
                             let err = 15.0 - car.body_velocity().x;
                             Controls { steering_wheel_angle: 0.6, throttle: (0.5 * err).clamp(0.0, 1.0), brake: 0.0, clutch: None }
@@ -150,7 +132,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     };
                     tape.step(&c);
                     out = car.step(&c, dt);
-                    let (impulse, scrape) = touch_after(&mut contact, &car, dt);
+                    let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
                     sound_tap.touch(impulse, scrape);
                     shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                     steps += 1;
@@ -171,19 +153,13 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                         for line in laps::event_lines(&ev, &timer) {
                             println!("robot {line}");
                         }
-                        // The others after the robot's force went out.
-                        field.stepped(track, steps, dt);
                     }
                 }
                 step_time.add(busy.elapsed());
                 if let Ok(mut s) = shared.snapshot.lock() {
                     *s = Snapshot::of(&car, &out, &c, steps as f64 * dt, &s);
                     s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
-                    s.hud.race = race_view;
                     s.input_stamp = input_stamp;
-                }
-                if field.snapshots(&mut field_shots, &mut field_sounds) {
-                    publish_field(&shared, 0, &field_shots, &field_sounds);
                 }
                 if repeatable {
                     // The frame waiting for these steps may go on.
@@ -196,19 +172,12 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             }
             let busy = step_time.percentiles();
             step_time.print(streamer.is_some());
-            let finished = field.finish();
-            let field_digest = finished.digest;
-            let field_timing = finished.timing.clone();
-            if let Some(t) = finished.timing {
-                println!("field: {t}");
-            }
-            print_contact(&contact);
             print_stream_stats(streamer.as_ref());
             if streamer.is_some() && steps > 0 {
                 println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
             }
-            save_replay(tape, &car, field_digest, &record);
-            Ok((busy, field_timing))
+            save_replay(tape, &car, &record);
+            Ok(busy)
         })?
     };
     let cfg_for_render = render_only_config(cfg.as_ref());
@@ -304,7 +273,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     };
     let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, Some(seconds));
     shared.stop.store(true, Ordering::SeqCst);
-    let (busy, field_timing) = physics_thread.join().map_err(|_| "physics thread panicked")??;
+    let busy = physics_thread.join().map_err(|_| "physics thread panicked")??;
     let ffb_latency = ffb.latency();
     let ffb_stats = ffb.stats();
     drop(ffb);
@@ -317,7 +286,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     report.photon.print();
     let mut rows = ffb_measured(&ffb_latency);
     rows.extend(report.photon.measured());
-    report.timing = RunTiming::new(&ffb_stats, &rows, busy, field_timing);
+    report.timing = RunTiming::new(&ffb_stats, &rows, busy);
     write_latency_summary(Path::new(PREVIEW_LATENCY_PATH), &rows)?;
     let budget = display.gpu_budget.map_or_else(Budget::default, |frame_ms| Budget { frame_ms });
     // A recording's frames wait for the copy out and the encoder: not

@@ -473,9 +473,6 @@ pub struct Car {
     /// Bent suspension and steering from big hits (APE-31; only when
     /// damage is on).
     damage: Damage,
-    /// The share of its drag the air leaves it for the next step only (a
-    /// car ahead's wake, APE-33); 1 in clean air.
-    drag_share: f64,
     /// The rack the front wheels are steered through (APE-223); None:
     /// `[steering] ratio` and `ackermann` steer them.
     rack: Option<Rack>,
@@ -610,7 +607,6 @@ impl Car {
             enveloping: true,
             external: (Vec3::ZERO, Vec3::ZERO),
             damage: Damage::default(),
-            drag_share: 1.0,
             rack: def.rack(),
             steer_compliance: def.rack().zip(p.steering.stiffness.filter(|k| !k.is_rigid())).map(|(r, k)| k.compliance(r.per_rad)),
             column_compliance: def.rack().zip(p.steering.stiffness).map_or(0.0, |(r, k)| k.column_compliance(r.per_rad)),
@@ -844,12 +840,6 @@ impl Car {
     /// Mass, CG and inertia now (with the fuel aboard).
     pub fn mass_properties(&self) -> &MassProperties {
         &self.mass
-    }
-
-    /// The share of its drag it meets over its next step only (another
-    /// car's wake: under 1), clamped to 0.3 .. 1.
-    pub fn set_drag_share(&mut self, share: f64) {
-        self.drag_share = share.clamp(0.3, 1.0);
     }
 
     /// Damage on or off (off by default: hits bend nothing).
@@ -1697,14 +1687,13 @@ impl Car {
         // `drag_height`; downforce along the body's -z above each axle. The
         // map (if any) sets the coefficients from this step's attitude.
         let speed = self.velocity.length();
-        let share = std::mem::replace(&mut self.drag_share, 1.0);
         let (attitude, axle_line) =
             if p.aero.map.is_some() { self.aero_attitude(&contact, &normal) } else { (AeroAttitude::default(), [0.0; 2]) };
         let coefficients = p.aero.coefficients(&attitude);
         out.aero.attitude = attitude;
         out.aero.axle_line_height = axle_line;
         out.aero.coefficients = coefficients;
-        let drag = self.velocity * (-0.5 * AIR_DENSITY * coefficients.drag * share * speed);
+        let drag = self.velocity * (-0.5 * AIR_DENSITY * coefficients.drag * speed);
         out.aero.drag = drag.length();
         force += drag;
         if let Some(h) = p.aero.drag_height {
