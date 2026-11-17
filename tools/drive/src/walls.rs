@@ -159,6 +159,9 @@ mod tests {
     /// the bend, the car crossed tens of metres of gravel and grass first
     /// and reached the barrier slowly, nose or tail first by chance: the
     /// cross-section profile's few centimetres, APE-358, turned it round.)
+    /// The driver brakes once it touches: coasting on, it drifted off the
+    /// wall at 2-6 m/s for seconds, and whether it was under 3 m/s at the
+    /// end hung on centimetres of the track nearby (APE-366).
     ///
     /// The kick goes into the step with the tires' kingpin moments
     /// (APE-275, APE-277): the FF1600's rim gets the rack's torque, kick
@@ -201,9 +204,11 @@ mod tests {
         let mut at_kick = (0.0f64, 0.0f64);
         let mut stats = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut frame = apex_audio::AudioFrame { stalled: true, ..Default::default() };
+        // The driver stands on the brake once the car touches the wall.
+        let mut controls = Controls::default();
         for step in 0..5000 {
             contact.before_step(&mut car);
-            let out = car.step(&Controls::default(), 1e-3);
+            let out = car.step(&controls, 1e-3);
             contact.after_step(&car);
             let k = out.kick_torque;
             if assisted {
@@ -228,6 +233,9 @@ mod tests {
             }
             let (i, scrape) = contact.impulse_and_scrape(&car, 1e-3);
             impulse += i;
+            if impulse > 0.0 {
+                controls.brake = 1.0;
+            }
             frame.impacts += i;
             frame.scrape = scrape;
             if step % 10 == 9 {
