@@ -36,6 +36,35 @@ The physical bands are the FF1600 validation targets
 (`crates/vehicle/src/validation.rs`, docs/VALIDATION.md), measured here on
 the real track's surface rather than the chassis rig's flat ground.
 
+## The long-run suite (APE-335)
+
+Specs with `suite = "long"` run only on request: `drive scenario long`,
+`cargo xtask verify --long`, or `cargo test -p apex-drive long_suite --
+--ignored`. Each runs for minutes of simulated time, every car's
+invariants checked every step (docs/PROPERTIES.md), and with `repeat =
+true` it is run twice and every car's state compared each second: a run
+that does not reproduce fails `reproducible`. About 2.5 minutes on 16
+threads.
+
+| Spec | What | Measured (seed 1) |
+|---|---|---|
+| `long_wet_dry_laps` | the robot alone, 8 laps (1000 s), the track dry, 0.3, 0.7, fully wet, 0.4 and dry again | 7.5 laps, 1 marshal reset, 5 spins, tires to 192 degC |
+| `long_pack_race` | 5 robots race 2 laps from the lights (gap 0.6, mistakes 0.4); car 0, scripted, chases them from behind the grid at 1.12 of the robot's speed for a minute, giving way to nobody | 22 car-to-car contacts, 4 marshal resets |
+| `long_stress_inputs` | noisy steering and pedals, a rest with the engine off and a restart, resets, gear hunting, full-lock doughnuts, clutch dumps (240 s) | 3.4 km, 4 spins, engine off 0 rpm then restarted |
+| `long_barrier_strikes` | 16 strikes into the barriers, alternating sides at up to 25 m/s, braking after each and reset | 26 barrier hits, never over 36 m from the centreline |
+
+When a run goes wrong, a **minimal trace** sits beside its trace
+(`<seed>.min.trace`, also in the evidence bundle): for a broken invariant
+the seconds before it and the car's state; for a run that did not
+reproduce, the events of both runs from the last identical checkpoint, and
+car 0's channels at the first sample that differs. `--inject nudge@N`
+(the velocity nudged by 1 um/s, which breaks no invariant) shows a repeat
+catching it.
+
+The suite found that a rear tire spinning against a wall or in a pile
+heats past 600 degC with nothing to stop it (APE-369); the specs brake
+after a hit until that is fixed, and report their hottest tire.
+
 ## The file
 
 ```toml
@@ -46,7 +75,18 @@ track = "zandvoort"              # a library id, or a track file under data/
 car = "cars/ff1600_placeholder.toml"         # optional, the default
 limit = 10.0                     # time limit [s]
 sample_hz = 1000.0               # optional: telemetry kept per second (default every step)
+suite = "quick"                  # or "long": run by `drive scenario long` only
+repeat = false                   # true: run twice, states compared every checkpoint_s
+checkpoint_s = 1.0
+marshal = false                  # true: the marshal may put car 0 back while the timeline drives
 ```
+
+### `[field]` (optional)
+
+Robots beside car 0, on the grid behind it, each its own driver by its
+number: `cars` (up to 29), `race_laps` (a race from the lights),
+`mistakes`, `wander`, `gap` (every robot's `driver.*`). Seeds other than
+1 shuffle the grid.
 
 ### `[conditions]` (optional)
 
@@ -72,6 +112,8 @@ trace's header says which), plus:
 | `speed` | 0 | m/s, or `"line"`: the robot's planned speed there |
 | `speed_share` | 1 | a share of `speed` |
 | `warm` | true | tires and brakes warm, else at the air's temperature |
+| `grid` | false | stay in grid slot 1 rather than be placed |
+| `pace_g` | | car 0's robot plans at this pace [g] |
 | `[start.jitter]` | | `into`, `across`, `yaw_deg`, `speed`: seeds other than 1 move the start by up to +- this |
 
 ### `[[input]]`: the timeline
@@ -91,6 +133,10 @@ Keys in time order. Each value holds until a later key sets it again;
 | `speed`, `speed_share` | hold a speed with the pedals: m/s or `"line"` |
 | `robot` | true: the reference robot drives; false: the timeline again |
 | `shift_up_rpm`, `shift_down_rpm` | shift above / below these [rpm]; 0 never |
+| `reset` | once: car 0 put back at rest on the racing line where it is |
+| `engine_off` | once: the engine switched off (a rest) |
+| `starter`, `auto_start` | the starter held; the engine restarting by itself when stalled (the car's default) |
+| `noise_steer_deg`, `noise_pedal`, `noise_hz` | seeded noise on the timeline's inputs (not the robot's): steering +- deg, pedals +-, a new value `noise_hz` times a second (4) |
 
 ### `[stop]` (optional)
 
@@ -102,7 +148,7 @@ condition first holds.
 | Key | |
 |---|---|
 | `name` | unique in the file; the check's name |
-| `metric` | `max`, `min`, `mean`, `first`, `final` (of `channel`), `time` (the window's length), `distance` (driven through the window), `count` (trace events named `event`: spin, off, barrier, contact, ...), `duration` (how long `when` held) |
+| `metric` | `max`, `min`, `mean`, `first`, `final` (of `channel`), `time` (the window's length), `distance` (driven through the window), `count` (trace events named `event`: spin, off, barrier, contact, marshal.reset, ...; `car` for one car's), `duration` (how long `when` held) |
 | `channel` | for max, min, mean, first, final |
 | `from`, `to` | the window: a time [s], or a condition (the first sample where it holds; `to` searched from `from`). Default the whole run |
 | `when` | only the samples where this holds (and what `duration` times) |
@@ -121,10 +167,14 @@ Conditions are `CHANNEL OP NUMBER` with `>=`, `<=`, `>` or `<`
 
 `drive scenario list` prints them with units: `t`, `speed`, `speed_kmh`,
 `vx`, `long_g`, `lat_g`, `yaw_rate`, `slip_deg`, `abs_slip`, `lap_s`,
-`offset`, `abs_offset`, `progress`, `distance`, `rpm`, `gear`,
+`offset`, `abs_offset`, `progress`, `laps`, `rescues`, `distance`, `rpm`, `gear`,
 `throttle`, `brake`, `steer_deg` (as applied, the robot's too), `fz_min`,
 `fz_max`, `airborne`, `on_kerb`, `off_track`, `stop_force`, `pitch_deg`,
-`roll_deg`, `upright`, `wetness`, `rim_torque`, `slip_max`.
+`roll_deg`, `upright`, `wetness`, `rim_torque`, `slip_max`, `tire_temp`.
+
+While the timeline drives car 0 the marshal leaves it alone (the
+timeline has `reset`; `marshal = true` changes that); once `robot =
+true`, the marshal looks after it as in `drive lap`.
 
 ## `--set`
 

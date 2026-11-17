@@ -1,0 +1,77 @@
+# Long run (APE-335): five robots race two laps of Zandvoort from the
+# grid and the lights, each its own driver, following close and braking
+# late now and then; car 0, scripted, starts behind them and chases the
+# pack on the racing line at 112 % of the robot's speed for its first
+# minute without giving way, then its robot drives: car-to-car contacts
+# again and again, offs and the marshal (car 0's too), checked every step
+# and run twice. (Pushing a pile at full throttle for longer, a spinning
+# rear tire cooks: APE-369.)
+name = "long_pack_race"
+about = "5 robots (field drivers, gap 0.6, mistakes 0.4) race 2 laps of Zandvoort from the lights; car 0, scripted, chases them from behind the grid on the line at 1.12 of the robot's speed for a minute, giving way to nobody, then its robot drives"
+track = "zandvoort"
+limit = 300.0
+suite = "long"
+repeat = true
+sample_hz = 20.0
+seeds = "the lights' hold and the grid order"
+marshal = true
+
+[field]
+cars = 5
+race_laps = 2
+mistakes = 0.4
+gap = 0.6
+
+[start]
+s = -80.0
+offset = "line"
+speed = 0.0
+warm = false
+
+[[input]]
+t = 0.0
+brake = 1.0
+lane = "line"
+
+[[input]]
+t = 9.0
+speed = "line"
+speed_share = 1.12
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[[input]]
+t = 70.0
+robot = true
+
+[[assert]]
+name = "car-to-car contacts"
+metric = "count"
+event = "contact"
+min = 3.0
+unit = "count"
+source = "policy"
+note = "the scenario happened: the chaser runs into the pack again and again"
+
+[[assert]]
+name = "car 0 laps"
+metric = "final"
+channel = "laps"
+unit = "laps"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "hottest tire"
+metric = "max"
+channel = "tire_temp"
+unit = "degC"
+source = "estimated"
+note = "reported, not judged (APE-369)"
+
+[[assert]]
+name = "marshal resets"
+metric = "count"
+event = "marshal.reset"
+source = "estimated"
+note = "reported, not judged"

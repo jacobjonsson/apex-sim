@@ -1,0 +1,204 @@
+# Long run (APE-335): car 0 steered into the barriers again and again,
+# left then right, braking 5 s after each start and put back on the line:
+# repeated contacts with walls of every kind along the lap. Checked every
+# step and run twice. (Held at full throttle against a wall instead, a
+# spinning rear tire heats past 600 degC: APE-369.)
+name = "long_barrier_strikes"
+about = "car 0 driven into Zandvoort's barriers 16 times, alternating sides at up to 25 m/s, braking after each hit and reset onto the line"
+track = "zandvoort"
+limit = 192.0
+suite = "long"
+repeat = true
+sample_hz = 50.0
+
+[start]
+straight = 1
+into = 0.0
+speed = 20.0
+
+[[input]]
+t = 0.0
+lane = 25.0
+speed = 25.0
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[[input]]
+t = 5.0
+brake = 1.0
+
+[[input]]
+t = 12.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 17.0
+brake = 1.0
+
+[[input]]
+t = 24.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 29.0
+brake = 1.0
+
+[[input]]
+t = 36.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 41.0
+brake = 1.0
+
+[[input]]
+t = 48.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 53.0
+brake = 1.0
+
+[[input]]
+t = 60.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 65.0
+brake = 1.0
+
+[[input]]
+t = 72.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 77.0
+brake = 1.0
+
+[[input]]
+t = 84.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 89.0
+brake = 1.0
+
+[[input]]
+t = 96.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 101.0
+brake = 1.0
+
+[[input]]
+t = 108.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 113.0
+brake = 1.0
+
+[[input]]
+t = 120.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 125.0
+brake = 1.0
+
+[[input]]
+t = 132.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 137.0
+brake = 1.0
+
+[[input]]
+t = 144.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 149.0
+brake = 1.0
+
+[[input]]
+t = 156.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 161.0
+brake = 1.0
+
+[[input]]
+t = 168.0
+reset = true
+lane = 25.0
+speed = 25.0
+
+[[input]]
+t = 173.0
+brake = 1.0
+
+[[input]]
+t = 180.0
+reset = true
+lane = -25.0
+speed = 25.0
+
+[[input]]
+t = 185.0
+brake = 1.0
+
+[[assert]]
+name = "barrier hits"
+metric = "count"
+event = "barrier"
+min = 12.0
+unit = "count"
+source = "policy"
+note = "the scenario happened: it hit the barriers again and again"
+
+[[assert]]
+name = "never through a barrier"
+metric = "max"
+channel = "abs_offset"
+max = 60.0
+unit = "m"
+source = "policy"
+note = "Zandvoort's barriers stand at most ~40 m from the centreline"
+
+[[assert]]
+name = "hottest tire"
+metric = "max"
+channel = "tire_temp"
+unit = "degC"
+source = "estimated"
+note = "reported, not judged (APE-369)"

@@ -281,8 +281,22 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
             }
             None => None,
         };
+        // Where it went wrong, short (APE-335).
+        let min = match &r.min_trace {
+            Some(m) => {
+                let p = path.with_extension("min.trace");
+                fs::write(&p, m).map_err(|e| format!("{}: {e}", p.display()))?;
+                Some(p)
+            }
+            None => None,
+        };
         lines.push(json_line(r, &path));
         let mut c = check(r, &path, csv.as_deref());
+        if let Some(p) = min {
+            let mut a = Artifact::new("trace", &p);
+            a.hash_in_place(Path::new("."));
+            c.evidence.insert(0, a);
+        }
         if from_file(batch, r.scenario) {
             let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
             let mut args = vec!["--file".to_string(), r.scenario.spec.map_or(String::new(), |l| l.file.clone()), "--seed".into(), r.seed.to_string()];
@@ -418,7 +432,7 @@ pub fn list_text(data: &Path) -> String {
     for (k, about) in COMMON {
         let _ = writeln!(s, "    --set {k}=X : {about}");
     }
-    let _ = writeln!(s, "\nspecs ({}/{}/*.toml, docs/SCENARIOS.md):", data.display(), super::spec::DIR);
+    let _ = writeln!(s, "\nspecs ({}/{}/*.toml, docs/SCENARIOS.md; `long`: the suite = \"long\" ones):", data.display(), super::spec::DIR);
     match super::spec::all(data) {
         Ok(specs) => {
             for sc in specs {

@@ -49,6 +49,9 @@ pub struct Setup {
     script: Option<Script>,
     race: Option<RaceSetup>,
     params: Params,
+    /// The marshal may put car 0 back while its script drives it (true:
+    /// the scenarios in code; specs leave a scripted car to its timeline).
+    marshal_scripted: bool,
 }
 
 impl Setup {
@@ -62,7 +65,7 @@ impl Setup {
         let (x, y, yaw) = track.grid_slot(0);
         focus.place(x, y, yaw);
         let field = Field::new(track, n.max(1), 0, || site.new_car(warm), &pilot);
-        Self { site: Arc::clone(site), focus, pilot, field, script: None, race: None, params: params.clone() }
+        Self { site: Arc::clone(site), focus, pilot, field, script: None, race: None, params: params.clone(), marshal_scripted: true }
     }
 
     pub fn car(&mut self, k: usize) -> &mut Car {
@@ -130,6 +133,11 @@ impl Setup {
         self.script = Some(Box::new(script));
     }
 
+    /// Whether the marshal may put car 0 back while its script drives it.
+    pub fn marshal_scripted(&mut self, on: bool) {
+        self.marshal_scripted = on;
+    }
+
     /// A race (lights, flags) for the whole field.
     pub fn race(&mut self, setup: RaceSetup) {
         self.race = Some(setup);
@@ -137,7 +145,7 @@ impl Setup {
 
     /// The cars as set up, touching each other and the barriers.
     pub fn start(self) -> World {
-        let Setup { site, focus, mut pilot, field, script, race, params } = self;
+        let Setup { site, focus, mut pilot, field, script, race, params, marshal_scripted } = self;
         let number = field.focus_number.max(1);
         let mut field = field.racing(race, number);
         // `--set driver.*`: every robot.
@@ -157,6 +165,7 @@ impl Setup {
             pilot,
             breach: None,
             inject,
+            marshal_scripted,
             out: CarOutput::default(),
             controls: Controls::default(),
             script,
@@ -206,6 +215,9 @@ const CAUGHT_SLIP: f64 = 12.0;
 /// car's width and a little: all four wheels off); back within this.
 const OFF_BEYOND: f64 = 1.0;
 const ON_BEYOND: f64 = 0.6;
+/// A car further than this beyond the edge of its hinted stretch [m] is
+/// looked for over the whole lap.
+const REHINT: f64 = 20.0;
 /// Two cars swapping places within this distance [m] is a pass, once the
 /// one behind is this far ahead [m].
 const PASS_NEAR: f64 = 20.0;
@@ -251,6 +263,8 @@ pub struct World {
     pub breach: Option<Breach>,
     /// A fault put into car 0 before a step (`--inject`).
     inject: Option<invariants::Inject>,
+    /// The marshal may put car 0 back while its script drives it.
+    marshal_scripted: bool,
 }
 
 /// An invariant broken: when, by which car, which and what exactly, and
@@ -392,7 +406,8 @@ impl World {
         let here = others.first().copied().unwrap_or_else(|| locate(&track, &self.focus, None).0);
         let alone = [here];
         let traffic = if others.is_empty() { &alone[..] } else { others };
-        if let Some((x, y, yaw)) = self.marshal.step(&track, &self.focus, &here, traffic, 0, self.pilot.self_help(), DT) {
+        let marshal = self.marshal_scripted || !self.scripted;
+        if marshal && let Some((x, y, yaw)) = self.marshal.step(&track, &self.focus, &here, traffic, 0, self.pilot.self_help(), DT) {
             self.focus.place(x, y, yaw);
             self.pilot.reset();
         }
@@ -426,7 +441,16 @@ impl World {
         let len = track.length();
         for k in 0..self.len() {
             let car = if k == 0 { &self.focus } else { &self.field.rivals[k - 1].car };
-            let (at, index) = locate(&track, car, self.hints[k]);
+            let (mut at, mut index) = locate(&track, car, self.hints[k]);
+            // Far off the hinted stretch (put back somewhere else, or
+            // between two stretches of the lap that run side by side): the
+            // nearest station over the whole lap, if nearer (APE-335).
+            if at.offset.abs() > track.stations()[index].half_width + REHINT {
+                let (g, gi) = locate(&track, car, None);
+                if g.offset.abs() < at.offset.abs() {
+                    (at, index) = (g, gi);
+                }
+            }
             self.hints[k] = Some(index);
             let d = (at.s - self.at[k].s + 0.5 * len).rem_euclid(len) - 0.5 * len;
             self.progress[k] += d;

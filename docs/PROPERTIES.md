@@ -25,7 +25,7 @@ simulation failed, not the driving:
 | `load.nonnegative` | no wheel load under -1 N (tires push, never pull) |
 | `load.bound` | each wheel under 40 times the car's weight |
 | `accel.bound` | under 300 g |
-| `rpm.bound` | -50 .. 1.5 times the rev limit |
+| `rpm.bound` | within 1.5 times the rev limit either way (a stalled engine turns backwards as the car rolls back in gear) |
 | `temperature.bound` | every tire node 150 .. 900 K |
 
 **Every scenario checks them** (`drive scenario`, code and specs): every
