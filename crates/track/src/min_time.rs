@@ -148,6 +148,7 @@ struct Geometry {
     curvature: f64,
     grade: f64,
     vertical_curvature: f64,
+    bank: f64,
     corner: f64,
 }
 
@@ -225,7 +226,7 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
         for i in g0..=g1 {
             let k = self.idx(i);
             let l = &self.line;
-            let old = Geometry { offset: l.offsets[k], point: l.points[k], tangent: l.tangents[k], curvature: l.curvature[k], grade: l.grade[k], vertical_curvature: l.vertical_curvature[k], corner: self.corner[k] };
+            let old = Geometry { offset: l.offsets[k], point: l.points[k], tangent: l.tangents[k], curvature: l.curvature[k], grade: l.grade[k], vertical_curvature: l.vertical_curvature[k], bank: l.bank[k], corner: self.corner[k] };
             self.geometry.push((k, old));
         }
         let mut moved = false;
@@ -236,6 +237,7 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
             moved |= (o - self.line.offsets[k]).abs() > 1e-9;
             self.line.offsets[k] = o;
             self.line.points[k] = line_point(&self.stations[k], o);
+            self.line.bank[k] = self.stations[k].bank_at(o);
         }
         if !moved {
             return None;
@@ -320,6 +322,7 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
             self.line.curvature[k] = g.curvature;
             self.line.grade[k] = g.grade;
             self.line.vertical_curvature[k] = g.vertical_curvature;
+            self.line.bank[k] = g.bank;
             self.corner[k] = g.corner;
             self.seg[k] = self.seg_kept[k];
         }

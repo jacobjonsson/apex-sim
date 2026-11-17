@@ -118,7 +118,20 @@ pub struct TrackDefinition {
     /// positive raises the left edge; width: the asphalt width there,
     /// default `width`). The first point is the start/finish line.
     pub points: Vec<Vec<f64>>,
+    /// The asphalt's cross-section profile (APE-358), one row per point,
+    /// or none (the default) for the banked plane alone: the asphalt's
+    /// height above the point's banked plane [m] at [`PROFILE_KNOTS`]
+    /// places across it, from the right edge to the left (a quarter of the
+    /// width apart: the right edge, a quarter across, the centreline,
+    /// three quarters, the left edge). Interpolated along the lap as the
+    /// points are, and straight across between the places.
+    #[serde(default)]
+    pub profile: Vec<[f64; PROFILE_KNOTS]>,
 }
+
+/// Places across the asphalt a track file's `profile` gives the height at,
+/// evenly from the right edge to the left ([`TrackDefinition::profile`]).
+pub const PROFILE_KNOTS: usize = 5;
 
 /// A heightfield file next to the track file: little-endian `i16` heights,
 /// row by row from the south-west corner (x east, then y north), height =
@@ -618,6 +631,59 @@ pub struct Station {
     /// Half the asphalt width here [m]: the track edge (the limit) is this
     /// far either side of the centreline.
     pub half_width: f64,
+    /// The asphalt's height above the banked plane [m] at [`PROFILE_KNOTS`]
+    /// places evenly across it, right edge to left (all zero: the plane).
+    pub profile: [f64; PROFILE_KNOTS],
+}
+
+impl Station {
+    /// Whether the cross-section has a profile (else it is the plane).
+    pub fn has_profile(&self) -> bool {
+        self.profile != [0.0; PROFILE_KNOTS]
+    }
+
+    /// The profile's height above the banked plane [m] at `d` along the
+    /// plane from the centreline (positive left), straight between its
+    /// places; held at the edge's beyond the asphalt. Zero without one.
+    pub fn profile_height(&self, d: f64) -> f64 {
+        if !self.has_profile() {
+            return 0.0;
+        }
+        let x = ((d / self.half_width).clamp(-1.0, 1.0) + 1.0) * 0.5 * (PROFILE_KNOTS - 1) as f64;
+        let k = (x.floor() as usize).min(PROFILE_KNOTS - 2);
+        self.profile[k] + (self.profile[k + 1] - self.profile[k]) * (x - k as f64)
+    }
+
+    /// The profile's slope at the edge on side `sign` (+1 left, -1 right),
+    /// outwards: its rise per metre along the plane over the outermost
+    /// quarter of the asphalt.
+    fn profile_edge_slope(&self, sign: f64) -> f64 {
+        let (edge, inner) = if sign > 0.0 { (PROFILE_KNOTS - 1, PROFILE_KNOTS - 2) } else { (0, 1) };
+        (self.profile[edge] - self.profile[inner]) * (PROFILE_KNOTS - 1) as f64 / (2.0 * self.half_width)
+    }
+
+    /// Height of the asphalt above the centre [m] at `offset` (horizontal,
+    /// positive left): the banked plane and the profile.
+    pub fn surface_rise(&self, offset: f64) -> f64 {
+        let plane = offset * self.bank.tan();
+        if !self.has_profile() {
+            return plane;
+        }
+        plane + self.profile_height(offset / self.bank.cos())
+    }
+
+    /// The asphalt's bank angle [rad] at `offset` (horizontal, positive
+    /// left): the plane's, tilted by the profile's slope over a metre
+    /// either side. The plane's without a profile.
+    pub fn bank_at(&self, offset: f64) -> f64 {
+        if !self.has_profile() {
+            return self.bank;
+        }
+        const SPAN: f64 = 1.0;
+        let d = offset / self.bank.cos();
+        let slope = (self.profile_height(d + SPAN) - self.profile_height(d - SPAN)) / (2.0 * SPAN);
+        (self.bank.tan() + slope / self.bank.cos()).atan()
+    }
 }
 
 /// Heights on a regular lattice: node (i, j) at origin + (i, j) * step,
@@ -766,6 +832,8 @@ pub struct Track {
     /// Ring of cross-section nodes per station, plus a closing copy of the
     /// first ring at s = length.
     nodes: Vec<Node>,
+    /// Nodes per ring: [`RING`], or [`PROFILE_RING`] with a profile.
+    ring: usize,
     triangles: Vec<Triangle>,
     /// Kerb flag per station: [right, left].
     kerbs: Vec<[bool; 2]>,
@@ -810,8 +878,14 @@ pub struct VergeSlope {
     pub p95: f64,
 }
 
-/// Nodes per cross-section, right outer edge to left outer edge.
+/// Nodes per cross-section, right outer edge to left outer edge, on the
+/// banked plane: six a side (see `Track::build`).
 const RING: usize = 12;
+/// With a profile, the nodes between the edge lines' inner nodes too: the
+/// profile's places inside the asphalt ([`PROFILE_KNOTS`] less the edges).
+const PROFILE_RING: usize = RING + PROFILE_KNOTS - 2;
+/// A profile's heights stay within this of the plane [m].
+const PROFILE_LIMIT: f64 = 1.0;
 
 
 /// Feeds a track file's text to the digest with CRLF line endings as LF.
@@ -889,14 +963,23 @@ impl Track {
         if !(def.width > 0.0 && def.kerb_width > 0.0 && def.verge_width > VERGE_FLAT && def.spacing > 0.0) {
             return invalid("width, kerb_width, spacing must be > 0 and verge_width > 3 m".into());
         }
-        let mut knots: Vec<Knot> = Vec::with_capacity(def.points.len());
+        if !def.profile.is_empty() && def.profile.len() != def.points.len() {
+            return invalid(format!("profile: {} rows for {} points (one per point, or none)", def.profile.len(), def.points.len()));
+        }
+        // Each point's knot, then its profile (zero without one).
+        let mut knots: Vec<[f64; 5 + PROFILE_KNOTS]> = Vec::with_capacity(def.points.len());
         for (i, p) in def.points.iter().enumerate() {
-            match p.as_slice() {
-                [x, y, z] => knots.push([*x, *y, *z, 0.0, def.width]),
-                [x, y, z, bank] => knots.push([*x, *y, *z, bank.to_radians(), def.width]),
-                [x, y, z, bank, width] if *width > 2.0 * LINE_WIDTH => knots.push([*x, *y, *z, bank.to_radians(), *width]),
+            let knot: Knot = match p.as_slice() {
+                [x, y, z] => [*x, *y, *z, 0.0, def.width],
+                [x, y, z, bank] => [*x, *y, *z, bank.to_radians(), def.width],
+                [x, y, z, bank, width] if *width > 2.0 * LINE_WIDTH => [*x, *y, *z, bank.to_radians(), *width],
                 _ => return invalid(format!("point {i}: expected [x, y, z], [x, y, z, bank_deg] or [x, y, z, bank_deg, width > 0.4]")),
+            };
+            let profile = def.profile.get(i).copied().unwrap_or([0.0; PROFILE_KNOTS]);
+            if profile.iter().any(|h| !h.is_finite() || h.abs() > PROFILE_LIMIT) {
+                return invalid(format!("profile row {i}: heights must be within {PROFILE_LIMIT} m of the plane"));
             }
+            knots.push(std::array::from_fn(|k| if k < 5 { knot[k] } else { profile[k - 5] }));
         }
         let (samples, length) = spline::resample_closed(&knots, def.spacing);
         let sector_starts = match def.sectors.as_slice() {
@@ -921,7 +1004,8 @@ impl Track {
             .map(|(i, k)| {
                 let tangent = (at(i + 1) - at(i + n - 1)).try_normalize().unwrap_or(Vec3::X);
                 let left = Vec3::new(-tangent.y, tangent.x, 0.0).try_normalize().unwrap_or(Vec3::Y);
-                Station { s: i as f64 * ds, centre: at(i), tangent, left, bank: k[3], curvature: 0.0, half_width: 0.5 * k[4] }
+                let profile = std::array::from_fn(|j| k[5 + j]);
+                Station { s: i as f64 * ds, centre: at(i), tangent, left, bank: k[3], curvature: 0.0, half_width: 0.5 * k[4], profile }
             })
             .collect();
         let headings: Vec<f64> = stations.iter().map(|st| st.tangent.y.atan2(st.tangent.x)).collect();
@@ -1058,14 +1142,28 @@ impl Track {
             }
         }
 
-        // Cross-section nodes.
-        let mut nodes = Vec::with_capacity((n + 1) * RING);
+        // Cross-section nodes. With a profile (APE-358) the asphalt between
+        // the edge lines' inner nodes has nodes at the profile's places too,
+        // and every node from the edge lines out to the flat verge stands
+        // at the profile's height above the plane: the edges' height, its
+        // outermost quarter's slope carried on across the kerb strip (a
+        // banked apron goes on rising), then held.
+        let profiled = stations.iter().any(Station::has_profile);
+        let ring_len = if profiled { PROFILE_RING } else { RING };
+        let inside = ring_len - RING;
+        let mut nodes = Vec::with_capacity((n + 1) * ring_len);
         for i in 0..=n {
             let st = stations[i % n];
             let s = if i == n { length } else { st.s };
             let half = st.half_width;
             let raise = kerb_height[i % n];
-            let mut ring = [Vec3::ZERO; RING];
+            let mut ring = [Vec3::ZERO; PROFILE_RING];
+            for m in 1..=inside {
+                let d = half * (2.0 * m as f64 / (PROFILE_KNOTS - 1) as f64 - 1.0);
+                let mut p = st.centre + banked_left_of(&st) * d;
+                p.z += st.profile_height(d);
+                ring[5 + m] = p;
+            }
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
                 let kerb_end = half + kerb_strip[i % n][side];
                 let kerb_top = kerb_kinds[i % n][side].map_or(0.0, KerbKind::height);
@@ -1091,6 +1189,13 @@ impl Track {
                 let floor = if pit_clipped[i % n][side] { half + PIT_MIN_STRIP } else { kerb_end + 0.1 };
                 let near = neighbour_limit[i % n][side].max(floor);
                 let strip_end = kerb_end.min(near - 0.1);
+                let rise = |d: f64| {
+                    if d <= half {
+                        st.profile_height(sign * d)
+                    } else {
+                        st.profile_height(sign * half) + st.profile_edge_slope(sign) * (d.min(kerb_end) - half)
+                    }
+                };
                 for (j, &d0) in offsets.iter().enumerate() {
                     let d0 = match j {
                         3 => d0.min(strip_end),
@@ -1100,6 +1205,9 @@ impl Track {
                     };
                     let d = d0.min(inner_limit[i % n][side]);
                     let mut p = st.centre + banked_left_of(&st) * (sign * d);
+                    if profiled && j < 4 {
+                        p.z += rise(d);
+                    }
                     match j {
                         2 | 3 => p.z += -strip_drop + (kerb_top + strip_drop) * raise[side],
                         4 => {
@@ -1115,6 +1223,9 @@ impl Track {
                             let banked = d.min(kerb_end + VERGE_FLAT);
                             p = st.centre + banked_left_of(&st) * (sign * banked) + st.left * (sign * (d - banked));
                             p.z -= flat_drop;
+                            if profiled {
+                                p.z += rise(d);
+                            }
                             if let Some(ground) = terrain.as_ref().filter(|_| d > banked) {
                                 let x = ((d - banked) / RUNOFF_GROUND_BLEND).clamp(0.0, 1.0);
                                 p.z += (ground.height(p.x, p.y) - p.z) * x * x * (3.0 - 2.0 * x);
@@ -1126,11 +1237,11 @@ impl Track {
                         _ => {}
                     }
                     // Right side outer-to-inner, then left inner-to-outer.
-                    let idx = if side == 0 { 5 - j } else { 6 + j };
+                    let idx = if side == 0 { 5 - j } else { 6 + inside + j };
                     ring[idx] = p;
                 }
             }
-            nodes.extend(ring.iter().map(|&position| Node { position, s, normal: Vec3::Z, render_drop: 0.0 }));
+            nodes.extend(ring[..ring_len].iter().map(|&position| Node { position, s, normal: Vec3::Z, render_drop: 0.0 }));
         }
 
         // Terrain from the grass heights at the ends of the flat verges
@@ -1140,7 +1251,7 @@ impl Track {
         } else if def.terrain {
             let stride = (2.0 / ds).round().max(1.0) as usize;
             let mut samples: Vec<Vec3> =
-                (0..n).step_by(stride).flat_map(|i| [nodes[i * RING + 1].position, nodes[i * RING + RING - 2].position]).collect();
+                (0..n).step_by(stride).flat_map(|i| [nodes[i * ring_len + 1].position, nodes[i * ring_len + ring_len - 2].position]).collect();
             // The pit lane's edges too, where it runs clear of the lap.
             if let Some(p) = &pit {
                 for (k, ps) in p.stations.iter().enumerate().step_by(stride) {
@@ -1154,7 +1265,7 @@ impl Track {
             Terrain::flat()
         };
         for i in 0..=n {
-            for k in [i * RING, i * RING + RING - 1] {
+            for k in [i * ring_len, i * ring_len + ring_len - 1] {
                 let p = nodes[k].position;
                 nodes[k].position.z = terrain.height(p.x, p.y);
             }
@@ -1166,7 +1277,7 @@ impl Track {
             nodes.extend(pit_nodes(p, &stations, &terrain));
         }
 
-        let mut triangles = Vec::with_capacity(n * (RING - 1) * 2);
+        let mut triangles = Vec::with_capacity(n * (ring_len - 1) * 2);
         let mut quad = |a: u32, ring: usize, material: Material, pit: bool, rank: u8, nodes: &[Node]| {
             let (b, c, d) = (a + 1, a + 1 + ring as u32, a + ring as u32);
             for (second, v) in [(false, [a, b, c]), (true, [a, c, d])] {
@@ -1179,10 +1290,10 @@ impl Track {
             }
         };
         for (i, &kerb) in kerbs.iter().enumerate() {
-            for j in 0..RING - 1 {
-                let material = strip_material(j, kerb, runoff[i], i == 0);
+            for j in 0..ring_len - 1 {
+                let material = strip_material(plane_strip(j, inside), kerb, runoff[i], i == 0);
                 let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
-                quad((i * RING + j) as u32, RING, material, false, rank, &nodes);
+                quad((i * ring_len + j) as u32, ring_len, material, false, rank, &nodes);
             }
         }
         if let Some(p) = &pit {
@@ -1208,10 +1319,10 @@ impl Track {
                 sums[k as usize] += weighted;
             }
         }
-        for j in 0..RING {
-            let total = sums[j] + sums[n * RING + j];
+        for j in 0..ring_len {
+            let total = sums[j] + sums[n * ring_len + j];
             sums[j] = total;
-            sums[n * RING + j] = total;
+            sums[n * ring_len + j] = total;
         }
         for (node, sum) in nodes.iter_mut().zip(sums) {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
@@ -1223,6 +1334,7 @@ impl Track {
             definition: def,
             stations,
             length,
+            ring: ring_len,
             nodes,
             triangles,
             kerbs,
@@ -1350,10 +1462,10 @@ impl Track {
         let i = index % self.stations.len();
         let c = self.stations[i].centre;
         let d = |k: usize| {
-            let p = self.nodes[i * RING + k].position;
+            let p = self.nodes[i * self.ring + k].position;
             (p.x - c.x).hypot(p.y - c.y)
         };
-        [d(0), d(RING - 1)]
+        [d(0), d(self.ring - 1)]
     }
 
     /// Whether the verge at station `index` stops where another part of
@@ -1417,11 +1529,11 @@ impl Track {
         let mut all = Vec::with_capacity(2 * n);
         let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
         for i in 0..n {
-            for (side, inner, outer) in [(-1.0, 1, 0), (1.0, RING - 2, RING - 1)] {
+            for (side, inner, outer) in [(-1.0, 1, 0), (1.0, self.ring - 2, self.ring - 1)] {
                 if self.pit_clipped[i][usize::from(side > 0.0)] {
                     continue;
                 }
-                let (a, b) = (self.nodes[i * RING + inner].position, self.nodes[i * RING + outer].position);
+                let (a, b) = (self.nodes[i * self.ring + inner].position, self.nodes[i * self.ring + outer].position);
                 let slope = (b.z - a.z).abs().atan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
                 all.push(slope);
                 if slope > worst.max {
@@ -1450,14 +1562,14 @@ impl Track {
         let n = self.stations.len();
         let mut worst: f64 = 0.0;
         for i in 0..n {
-            for (side, (inner, outer)) in [(1, 0), (RING - 2, RING - 1)].into_iter().enumerate() {
+            for (side, (inner, outer)) in [(1, 0), (self.ring - 2, self.ring - 1)].into_iter().enumerate() {
                 // (Nor next to it, where the verge narrows to it in a metre.)
                 if (0..4).any(|k| self.pit_clipped[(i + n + k - 1) % n][side]) {
                     continue;
                 }
-                let at = |k: usize| self.nodes[(i + k) * RING + outer].position;
+                let at = |k: usize| self.nodes[(i + k) * self.ring + outer].position;
                 let edge = (at(0) + at(1)) * 0.5;
-                let inward = (self.nodes[i * RING + inner].position - at(0)).try_normalize().unwrap_or(Vec3::ZERO);
+                let inward = (self.nodes[i * self.ring + inner].position - at(0)).try_normalize().unwrap_or(Vec3::ZERO);
                 let p = Vec3::new(edge.x + 1e-3 * inward.x, edge.y + 1e-3 * inward.y, 1e6);
                 let Some((tri, w, _)) = self.triangle_at(p) else { continue };
                 let mesh = self.smooth_height(tri, w, p);
@@ -1652,17 +1764,20 @@ impl Track {
     /// flat-shaded with its material's colour.
     pub fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
         let n = self.stations.len();
-        let mut vertices = Vec::with_capacity(n * (RING - 1) * 4);
-        let mut indices = Vec::with_capacity(n * (RING - 1) * 6);
+        let ring = self.ring;
+        let inside = ring - RING;
+        let mut vertices = Vec::with_capacity(n * (ring - 1) * 4);
+        let mut indices = Vec::with_capacity(n * (ring - 1) * 6);
         // Paved run-off is drawn as asphalt, which takes the rubber from the
         // track map at the vertex's track coordinates, and the map wraps
         // across: its vertices keep to the map's border (no rubber).
         let map_edge = self.track_map_half_width();
         for i in 0..n {
             let s = self.stations[i].s;
-            for j in 0..RING - 1 {
-                let material = strip_material(j, self.kerbs[i], self.runoff[i], i == 0);
-                let k = [i * RING + j, i * RING + j + 1, (i + 1) * RING + j + 1, (i + 1) * RING + j];
+            for j in 0..ring - 1 {
+                let strip = plane_strip(j, inside);
+                let material = strip_material(strip, self.kerbs[i], self.runoff[i], i == 0);
+                let k = [i * ring + j, i * ring + j + 1, (i + 1) * ring + j + 1, (i + 1) * ring + j];
                 let q = k.map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
                 // Wind every triangle counter-clockwise seen from above (the
@@ -1679,9 +1794,9 @@ impl Track {
                     // The kerb stripes by the station's s; the wear by the
                     // node's, so neighbouring quads meet in the same colour.
                     let color = match material {
-                        Material::Grass => vertex_color(j, material, self.nodes[k[c]].s, c),
-                        Material::Kerb => kerb_color(self.kerb_kinds[i][usize::from(j > 5)].unwrap_or_default(), s),
-                        _ => strip_color(j, material, s),
+                        Material::Grass => vertex_color(strip, material, self.nodes[k[c]].s, c),
+                        Material::Kerb => kerb_color(self.kerb_kinds[i][usize::from(strip > 5)].unwrap_or_default(), s),
+                        _ => strip_color(strip, material, s),
                     };
                     RenderVertex { position: q[c], normal, color, material, offset, s: self.nodes[k[c]].s }
                 }));
@@ -1725,7 +1840,7 @@ impl Track {
     /// verge) stay sharp. Straight, level track gives the facets exactly.
     fn smooth_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3) -> f64 {
         let a = tri.v[0] as usize;
-        let (base, ring_len) = if tri.pit { (self.pit_base, PIT_RING) } else { (0, RING) };
+        let (base, ring_len) = if tri.pit { (self.pit_base, PIT_RING) } else { (0, self.ring) };
         // Quad coordinates, u across (a -> b) and v along (a -> d): invert
         // the quad's bilinear map in plan view (Newton, from the triangle's
         // estimate, exact for a parallelogram). The estimate alone kinks
@@ -1757,7 +1872,7 @@ impl Track {
             if tri.pit {
                 r.clamp(0, ((self.nodes.len() - self.pit_base) / PIT_RING) as isize - 1) as usize
             } else {
-                r.rem_euclid((self.pit_base / RING - 1) as isize) as usize
+                r.rem_euclid((self.pit_base / self.ring - 1) as isize) as usize
             }
         };
         let along = |j: usize| {
@@ -1817,7 +1932,7 @@ impl Surface for Track {
                 // 6-10 left), for its kerb's ridges.
                 let ridge = if tri.material == Material::Kerb && !tri.pit {
                     let a = tri.v[0] as usize;
-                    self.kerb_kinds[(a / RING) % self.stations.len()][usize::from(a % RING > 5)].map_or(0.0, KerbKind::ridge)
+                    self.kerb_kinds[(a / self.ring) % self.stations.len()][usize::from(plane_strip(a % self.ring, self.ring - RING) > 5)].map_or(0.0, KerbKind::ridge)
                 } else {
                     0.0
                 };
@@ -1842,6 +1957,19 @@ impl Surface for Track {
         }
         // The plane through the surface point with the interpolated normal.
         SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: self.properties(material) }
+    }
+}
+
+/// Strip `j` of a ring with `inside` nodes inside the asphalt (a profile's,
+/// see [`PROFILE_RING`]) as the strip of the plane's ring ([`RING`]) it
+/// is part of: those between the edge lines are all its asphalt (5).
+fn plane_strip(j: usize, inside: usize) -> usize {
+    if j <= 5 {
+        j
+    } else if j <= 5 + inside {
+        5
+    } else {
+        j - inside
     }
 }
 
@@ -2021,7 +2149,7 @@ fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> 
             // cross-section (3 cm on Spa's 6 % run down to Eau Rouge).
             let flat = Vec3::new(st.tangent.x, st.tangent.y, 0.0);
             let along = Vec3::new(q.x - st.centre.x, q.y - st.centre.y, 0.0).dot(flat) / flat.length_squared().max(1e-12);
-            let lap_z = st.centre.z + along * st.tangent.z + lateral * st.bank.tan();
+            let lap_z = st.centre.z + along * st.tangent.z + st.surface_rise(lateral);
             let lane_z = lap_z + (ps.centre.z - lap_z) * w;
             let skirt = j == 0 || j == PIT_RING - 1;
             q.z = if skirt {
@@ -2452,6 +2580,56 @@ mod tests {
         // Far away: terrain.
         let far = t.contact(Vec3::new(5000.0, 5000.0, 0.5));
         assert_eq!(far.point.z, 0.0);
+    }
+
+    /// The oval with a cross-section profile at every point (APE-358).
+    fn oval_with_profile(row: &str) -> String {
+        format!("{OVAL}\nprofile = [{}]\n", [row; 8].join(", "))
+    }
+
+    /// A track whose profile is all zero is the plane: the same mesh, node
+    /// for node, as without one.
+    #[test]
+    fn a_zero_profile_is_the_plane() {
+        let plain = Track::from_toml_str(OVAL).unwrap();
+        let zero = Track::from_toml_str(&oval_with_profile("[0, 0, 0, 0, 0]")).unwrap();
+        assert_eq!(zero.ring, RING);
+        assert_eq!(plain.track_render_mesh(), zero.track_render_mesh());
+        for p in [Vec3::new(100.0, 2.0, 1.0), Vec3::new(230.0, 30.0, 1.0), Vec3::new(100.0, -5.5, 1.0)] {
+            assert_eq!(plain.contact(p).point, zero.contact(p).point);
+        }
+    }
+
+    /// With a profile the surface the tires feel follows it across the
+    /// asphalt, out over the kerb strip at its edge's slope, and the
+    /// layering (asphalt, lines, kerbs, grass) is the plane's.
+    #[test]
+    fn the_surface_follows_the_profile() {
+        // A concave cross-section: both edges 0.2 m up, the centre 0.1 m
+        // down, the quarters level with the plane.
+        let t = Track::from_toml_str(&oval_with_profile("[0.2, 0.0, -0.1, 0.0, 0.2]")).unwrap();
+        assert_eq!(t.ring, PROFILE_RING);
+        let st = t.stations()[100];
+        assert!((st.profile_height(0.0) + 0.1).abs() < 1e-9 && (st.profile_height(-5.0) - 0.2).abs() < 1e-9);
+        let at = |offset: f64| t.contact(st.centre + st.left * offset + Vec3::Z);
+        for (offset, z) in [(0.0, -0.1), (2.5, 0.0), (-2.5, 0.0), (1.25, -0.05), (-3.75, 0.1), (4.7, 0.176)] {
+            let c = at(offset);
+            assert!((c.point.z - z).abs() < 1e-6, "{offset} m: {} vs {z}", c.point.z);
+            assert!(matches!(t.material_at(c.point), Material::Asphalt | Material::Line), "{offset} m");
+        }
+        // The outer quarter rises 0.08 m per metre: on across the kerb
+        // strip, then held.
+        let plain = Track::from_toml_str(OVAL).unwrap();
+        let rise = |offset: f64| at(offset).point.z - plain.contact(st.centre + st.left * offset + Vec3::Z).point.z;
+        assert!((rise(5.5) - (0.2 + 0.08 * 0.5)).abs() < 1e-6, "{}", rise(5.5));
+        assert!((rise(-7.0) - (0.2 + 0.08 * t.definition.kerb_width)).abs() < 1e-6, "{}", rise(-7.0));
+        // The normal leans with the profile: away from the centre.
+        assert!(at(3.75).normal.y < -0.03 && at(-3.75).normal.y > 0.03, "{:?} {:?}", at(3.75).normal, at(-3.75).normal);
+        // The racing line's bank and height there.
+        assert!((st.bank_at(3.75) - 0.08f64.atan()).abs() < 1e-9 && st.bank_at(0.0).abs() < 1e-9);
+        assert!((st.surface_rise(-3.75) - 0.1).abs() < 1e-9);
+        // Not one row per point: refused.
+        assert!(Track::from_toml_str(&format!("{OVAL}\nprofile = [[0, 0, 0, 0, 0]]\n")).is_err());
     }
 
     /// The edge lines (0.2 m inside each asphalt edge) and the start/finish
@@ -2893,7 +3071,8 @@ mod tests {
         for st in t.stations().iter().skip(3).step_by(7) {
             let c = t.contact(st.centre + Vec3::Z * 0.3);
             assert_eq!(c.properties, Material::Asphalt.properties(), "s = {}", st.s);
-            assert!((c.point.z - st.centre.z).abs() < 0.02, "s = {}: {} vs {}", st.s, c.point.z, st.centre.z);
+            let z = st.centre.z + st.profile_height(0.0);
+            assert!((c.point.z - z).abs() < 0.02, "s = {}: {} vs {z}", st.s, c.point.z);
         }
         let tightest = t.stations().iter().map(|s| s.curvature.abs()).fold(0.0, f64::max);
         let grade = t
@@ -2998,7 +3177,8 @@ mod tests {
         for st in t.stations().iter().skip(3).step_by(7) {
             let c = t.contact(st.centre + Vec3::Z * 0.3);
             assert_eq!(c.properties, Material::Asphalt.properties(), "s = {}", st.s);
-            assert!((c.point.z - st.centre.z).abs() < 0.02, "s = {}: {} vs {}", st.s, c.point.z, st.centre.z);
+            let z = st.centre.z + st.profile_height(0.0);
+            assert!((c.point.z - z).abs() < 0.02, "s = {}: {} vs {z}", st.s, c.point.z);
         }
         let (lo, hi) = t.stations().iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
         assert!((hi - lo - 8.6).abs() < 1.0, "elevation {lo:.1} .. {hi:.1} m");
@@ -3168,11 +3348,11 @@ mod terrain_tests {
         let mut all = Vec::with_capacity(2 * n);
         let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
         for i in 0..n {
-            for (k, (side, inner, outer)) in [(-1.0, 1, 0), (1.0, RING - 2, RING - 1)].into_iter().enumerate() {
+            for (k, (side, inner, outer)) in [(-1.0, 1, 0), (1.0, t.ring - 2, t.ring - 1)].into_iter().enumerate() {
                 if t.pit_clipped[i][k] || t.verge_meets_neighbour(i)[k] {
                     continue;
                 }
-                let (a, b) = (t.nodes[i * RING + inner].position, t.nodes[i * RING + outer].position);
+                let (a, b) = (t.nodes[i * t.ring + inner].position, t.nodes[i * t.ring + outer].position);
                 let across = Vec3::new(b.x - a.x, b.y - a.y, 0.0).length();
                 if across < 0.05 {
                     continue;

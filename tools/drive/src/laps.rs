@@ -183,11 +183,15 @@ mod tests {
         // A robot lap on the left kerbs. Gently: the left wheels run on the
         // grass, and powering out of the right-handers on it at 0.5 g ran
         // the car 0.27 m wider once the tires' combined grip stopped
-        // exceeding the friction ellipse (APE-204).
+        // exceeding the friction ellipse (APE-204). At 0.4 g, with the
+        // cross-section profile's few millimetres there (APE-358), the
+        // left wheels' run over Scheivlak's run-off took the car to 0.03 m
+        // of all four off; 0.38 g keeps the margins it had (1.3 m out, the
+        // inner tire 0.2 m in).
         let mut car = new_car(0.0);
         let mut pilot = Autopilot::new();
         pilot.offset = 4.1;
-        pilot.corner_accel = 0.4 * apex_vehicle::GRAVITY;
+        pilot.corner_accel = 0.38 * apex_vehicle::GRAVITY;
         let mut timer = LapTimer::new();
         let mut out = CarOutput::default();
         let (mut t, mut outermost, mut closest) = (0.0, f64::NEG_INFINITY, f64::NEG_INFINITY);

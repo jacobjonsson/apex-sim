@@ -314,7 +314,9 @@ mod tests {
                 let c = track.contact(st.centre + Vec3::Z * 0.3);
                 assert!(paint.contains(&c.properties), "{}: centreline off the asphalt at s = {:.1} m", t.id, st.s);
                 lines += usize::from(c.properties == paint[1]);
-                assert!((c.point.z - st.centre.z).abs() < 0.02, "{}: s = {:.1} m: surface {:.3} m vs centreline {:.3} m", t.id, st.s, c.point.z, st.centre.z);
+                // (The centre's height, and the cross-section profile's there.)
+                let z = st.centre.z + st.profile_height(0.0);
+                assert!((c.point.z - z).abs() < 0.02, "{}: s = {:.1} m: surface {:.3} m vs centreline {z:.3} m", t.id, st.s, c.point.z);
             }
             // Paint only at the start/finish line, not along the lap.
             assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);

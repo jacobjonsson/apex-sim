@@ -24,7 +24,14 @@
 //!    redone on the samples on the dominant plane (`robust_line`). Heights are smoothed with sigma
 //!    3 m and banks with 8 m: the 1 m composite is accurate to ~0.15 m,
 //!    so shorter features are noise (the track file adds its own fine
-//!    roughness). On **coarse terrain** (cells over a third of the asphalt's
+//!    roughness). What the plane leaves is the **cross-section profile**
+//!    (APE-358): the same samples' heights off the plane, fitted with a
+//!    line straight between [`apex_track::PROFILE_KNOTS`] places evenly
+//!    across the asphalt (its edges extrapolated from the fit 0.6 m in),
+//!    smoothed along the lap as the bank is. It carries a banking that
+//!    steepens towards the outside (Hugenholtzbocht: 4 deg on the inside,
+//!    17 on the outside, which the plane averages to 10) and the crown of
+//!    the straights. On **coarse terrain** (cells over a third of the asphalt's
 //!    width, e.g. a 5 m DTM under an 11 m track: APE-174) the cross slope
 //!    is mostly the ground beside the road, so the bank is not measured
 //!    (left level), and the heights are first despiked: a station more
@@ -139,9 +146,14 @@ const FIT_INSET: f64 = 0.6;
 /// A station whose surface fit leaves an RMS residual above this [m] is
 /// refitted robustly (see `robust_line`).
 const ROBUST_ABOVE: f64 = 0.2;
-/// Height and bank smoothing [m].
+/// Height and bank smoothing [m] (the bank's for the profile too).
 const HEIGHT_SIGMA: f64 = 3.0;
 const BANK_SIGMA: f64 = 8.0;
+/// Places across the asphalt the profile is measured at.
+const PROFILE: usize = apex_track::PROFILE_KNOTS;
+/// Where the robust refit leaves samples off the plane, the profile is
+/// fitted on those within this of it [m].
+const PROFILE_KEEP: f64 = 0.15;
 /// Terrain is coarse when its cell is over this fraction of the typical width.
 const COARSE_CELL: f64 = 1.0 / 3.0;
 /// Coarse terrain's height despike: the window either side [m] and how far
@@ -184,6 +196,10 @@ type P = (f64, f64);
 pub struct Built {
     /// [x, y, z, bank_deg, width] in the local frame.
     pub knots: Vec<[f64; 5]>,
+    /// Each knot's cross-section profile: heights above its banked plane
+    /// [m] at [`PROFILE`] places across, right edge to left. Empty on
+    /// coarse terrain (not measured).
+    pub profile: Vec<[f64; PROFILE]>,
     /// Typical asphalt width [m] (median where both edges are mapped).
     pub width: f64,
     /// Fraction of stations with grass edges mapped on both sides (width
@@ -311,6 +327,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let mut slope = Vec::with_capacity(m);
     let mut residual: f64 = 0.0;
     let mut refitted = 0usize;
+    let mut profile: Vec<Option<[f64; PROFILE]>> = Vec::with_capacity(m);
     for j in 0..m {
         let (p, l, half) = (centre[j], lefts[j], 0.5 * width[j] - FIT_INSET);
         let t = (l.1, -l.0); // forward
@@ -331,6 +348,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         }
         let (mut z0, mut g) = (sum / count, sum_d / sum_dd.max(1e-9));
         let mut rms = (samples.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / count).sqrt();
+        let mut keep = f64::INFINITY;
         if rms > ROBUST_ABOVE {
             // Something other than the road is under the fit (an earth bank,
             // a wall, a pit lane at another height): refit on the samples that
@@ -338,9 +356,12 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
             if let Some((z, gr, r)) = robust_line(&samples) {
                 (z0, g, rms) = (z, gr, r);
                 refitted += 1;
+                keep = PROFILE_KEEP;
             }
         }
         residual = residual.max(rms);
+        let off: Vec<(f64, f64)> = samples.iter().map(|&(d, z)| (d / (0.5 * width[j]), z - z0 - g * d)).filter(|o| o.1.abs() <= keep).collect();
+        profile.push(fit_profile(&off));
         height.push(z0);
         slope.push(g);
     }
@@ -348,26 +369,36 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         report.push(format!("surface fit: {refitted} stations refitted without outlying ground (residual over {:.0} mm)", 1e3 * ROBUST_ABOVE));
     }
     let coarse = dtm.pixel.0.max(dtm.pixel.1) > COARSE_CELL * typical;
-    let (height, bank) = if coarse {
+    let (height, bank, profile) = if coarse {
         let (height, replaced) = despike_closed(&height, (DESPIKE_HALF / DS).round() as usize, DESPIKE_LIMIT, (DESPIKE_PAD / DS).round() as usize);
         report.push(format!(
             "coarse terrain ({:.0} m cells under {typical:.1} m of asphalt): bank not measured (level); {replaced} stations bridged (spikes over {DESPIKE_LIMIT} m off the median of {DESPIKE_HALF:.0} m either side, and {DESPIKE_PAD:.0} m round them); heights smoothed over {:.0} m",
             dtm.pixel.0,
             COARSE_SIGMA_CELLS * dtm.pixel.0
         ));
-        (smooth_closed(&height, HEIGHT_SIGMA.max(COARSE_SIGMA_CELLS * dtm.pixel.0) / DS), vec![0.0; m])
+        (smooth_closed(&height, HEIGHT_SIGMA.max(COARSE_SIGMA_CELLS * dtm.pixel.0) / DS), vec![0.0; m], Vec::new())
     } else {
+        // The profile per place across, over the stations it could not be
+        // fitted at (too few samples) too.
+        let mut across: Vec<Vec<f64>> = (0..PROFILE).map(|k| fill_gaps(&profile.iter().map(|p| p.map(|p| p[k])).collect::<Vec<_>>(), 0.0)).collect();
         let (height, slope) = if settings.despike {
             let mask = spikes_closed(&height, (FINE_DESPIKE_HALF / DS).round() as usize, FINE_DESPIKE_LIMIT, (FINE_DESPIKE_PAD / DS).round() as usize);
             let replaced = mask.iter().filter(|&&s| s).count();
             report.push(format!(
                 "despike: {replaced} stations bridged in height and bank (over {FINE_DESPIKE_LIMIT} m off the median of {FINE_DESPIKE_HALF:.0} m either side, and {FINE_DESPIKE_PAD:.0} m round them)"
             ));
+            for v in &mut across {
+                *v = bridge_closed(v, &mask);
+            }
             (bridge_closed(&height, &mask), bridge_closed(&slope, &mask))
         } else {
             (height, slope)
         };
-        (smooth_closed(&height, HEIGHT_SIGMA / DS), smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect())
+        let across: Vec<Vec<f64>> = across.iter().map(|v| smooth_closed(v, BANK_SIGMA / DS)).collect();
+        let profile: Vec<[f64; PROFILE]> = (0..m).map(|j| std::array::from_fn(|k| across[k][j])).collect();
+        let bank: Vec<f64> = smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect();
+        report.extend(profile_report(&profile, &bank, &width, &centre));
+        (smooth_closed(&height, HEIGHT_SIGMA / DS), bank, profile)
     };
 
     // Ground box and its raw heights; the lowest is the frame's z = 0.
@@ -401,6 +432,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         .step_by(KNOT_EVERY)
         .map(|j| [centre[j].0 - origin.0, centre[j].1 - origin.1, height[j] - origin.2, bank[j], width[j]])
         .collect();
+    let profile: Vec<[f64; PROFILE]> = profile.iter().step_by(KNOT_EVERY).copied().collect();
 
     // 5. Ground.
     let mut z = Vec::with_capacity(cols * rows);
@@ -418,7 +450,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
-    Ok(Built { knots, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
+    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
 }
 
 /// A closed series with the values more than `limit` off the median of
@@ -695,6 +727,230 @@ fn fill_gaps(v: &[Option<f64>], default: f64) -> Vec<f64> {
     out
 }
 
+/// The cross-section profile through `samples` (place across the asphalt,
+/// -1 at its right edge to 1 at its left; height off the plane [m]): the
+/// least-squares line straight between [`PROFILE`] places evenly across
+/// (hat functions), or None with too few samples to fix each place. The
+/// samples stop short of the edges, so the edges' heights carry on the
+/// slope of the quarter next to them.
+fn fit_profile(samples: &[(f64, f64)]) -> Option<[f64; PROFILE]> {
+    let step = 2.0 / (PROFILE - 1) as f64;
+    let mut a = [[0.0; PROFILE]; PROFILE];
+    let mut b = [0.0; PROFILE];
+    let mut support = [0usize; PROFILE - 1];
+    for &(f, z) in samples {
+        let x = ((f.clamp(-1.0, 1.0) + 1.0) / step).min((PROFILE - 1) as f64 - 1e-9);
+        let k = x.floor() as usize;
+        let t = x - k as f64;
+        support[k] += 1;
+        for (p, wp) in [(k, 1.0 - t), (k + 1, t)] {
+            b[p] += wp * z;
+            for (q, wq) in [(k, 1.0 - t), (k + 1, t)] {
+                a[p][q] += wp * wq;
+            }
+        }
+    }
+    if support.iter().any(|&c| c < 3) {
+        return None;
+    }
+    // Gaussian elimination (the matrix is tridiagonal and well conditioned
+    // with every quarter sampled).
+    for c in 0..PROFILE {
+        let pivot = a[c][c];
+        if pivot.abs() < 1e-9 {
+            return None;
+        }
+        for r in c + 1..PROFILE {
+            let f = a[r][c] / pivot;
+            for k in c..PROFILE {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut out = [0.0; PROFILE];
+    for r in (0..PROFILE).rev() {
+        out[r] = (b[r] - (r + 1..PROFILE).map(|k| a[r][k] * out[k]).sum::<f64>()) / a[r][r];
+    }
+    Some(out)
+}
+
+/// The surface's height above the centre [m] at `f` across the asphalt
+/// (-1 right edge .. 1 left), half-width `half`: the plane of `bank_deg`
+/// and the profile.
+pub fn surface_at(profile: &[f64; PROFILE], bank_deg: f64, half: f64, f: f64) -> f64 {
+    let x = (f.clamp(-1.0, 1.0) + 1.0) * 0.5 * (PROFILE - 1) as f64;
+    let k = (x.floor() as usize).min(PROFILE - 2);
+    let h = profile[k] + (profile[k + 1] - profile[k]) * (x - k as f64);
+    f * half * bank_deg.to_radians().tan() + h
+}
+
+/// What the profile adds, for the report: how far it stands off the plane,
+/// and the crown on the straights (stations bending less than 1/500 m and
+/// banked less than 3 deg): each half's cross fall from the centreline
+/// to its edge (positive falling away), and the centre above the edges'
+/// mean, median over those stations.
+fn profile_report(profile: &[[f64; PROFILE]], bank: &[f64], width: &[f64], centre: &[P]) -> Vec<String> {
+    let m = profile.len();
+    let off = profile.iter().flatten().fold(0.0f64, |a, h| a.max(h.abs()));
+    let mut lines = vec![format!("cross-section profile: {PROFILE} places across, up to {:.0} mm off the plane", 1e3 * off)];
+    let heading = |j: usize| {
+        let (a, b) = (centre[(j + m - 1) % m], centre[(j + 1) % m]);
+        (b.1 - a.1).atan2(b.0 - a.0)
+    };
+    let (mut right, mut left, mut crown) = (Vec::new(), Vec::new(), Vec::new());
+    for j in 0..m {
+        let turn = ((heading((j + 5) % m) - heading((j + m - 5) % m) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI) / 10.0;
+        if turn.abs() > 1.0 / 500.0 || bank[j].abs() > 3.0 {
+            continue;
+        }
+        let half = 0.5 * width[j];
+        let z = |f: f64| surface_at(&profile[j], bank[j], half, f);
+        right.push((z(0.0) - z(-1.0)) / half);
+        left.push((z(0.0) - z(1.0)) / half);
+        crown.push(z(0.0) - 0.5 * (z(-1.0) + z(1.0)));
+    }
+    if right.is_empty() {
+        return lines;
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let steep: Vec<f64> = right.iter().chain(&left).map(|f| f.abs()).collect();
+    let crowned = (0..right.len()).filter(|&k| right[k] > 0.0 && left[k] > 0.0).count();
+    let n = right.len();
+    lines.push(format!(
+        "crown on the straights ({n} m): typical cross fall {:.1} % (median of each half's, either way; 90 % under {:.1} %); a crown (both halves falling away from the centreline) at {:.0} % of them, elsewhere one-way; centre {:.0} mm above the edges' mean (median); median fall to the right edge {:.1} %, to the left {:.1} %",
+        100.0 * percentile(&steep, 0.5),
+        100.0 * percentile(&steep, 0.9),
+        100.0 * crowned as f64 / n as f64,
+        1e3 * median(&mut crown),
+        100.0 * median(&mut right),
+        100.0 * median(&mut left),
+    ));
+    lines
+}
+
+/// A corner is banked where the track's plane leans more than this [deg].
+const BANKED: f64 = 8.0;
+/// Its cross-sections are compared where the plane leans at least this
+/// share of the corner's most.
+const BANKED_CORE: f64 = 0.85;
+
+/// The banked corners' cross-sections, the LiDAR against the loaded
+/// track (APE-358), for the report: per corner (named after the nearest
+/// mapped way), the bank rising to the outside [deg] over the inside,
+/// middle and outside thirds of the asphalt (0.6 m in from each edge) and
+/// over its outer 3 m, in the LiDAR (heights averaged over 1 m either
+/// side along the lap) and in the track's surface (the mesh the tires and
+/// the renderer use) at the same places, and the plane's alone; the
+/// median over the stations where the plane leans at least
+/// [`BANKED_CORE`] of the corner's most.
+pub fn banked_corners(track: &apex_track::Track, dtm: &Raster, origin: (f64, f64), names: &[(String, Vec<P>)]) -> Vec<String> {
+    let st = track.stations();
+    let n = st.len();
+    let banked: Vec<bool> = st.iter().map(|s| s.bank.to_degrees().abs() > BANKED).collect();
+    let Some(start) = (0..n).find(|&i| !banked[i]) else { return Vec::new() };
+    // Runs of banked stations, from an unbanked one round the lap.
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for k in 1..=n {
+        let i = (start + k) % n;
+        if banked[i] {
+            if !banked[(i + n - 1) % n] {
+                runs.push(Vec::new());
+            }
+            if let Some(r) = runs.last_mut() {
+                r.push(i);
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for run in runs {
+        let most = run.iter().map(|&i| st[i].bank.abs()).fold(0.0, f64::max);
+        let core: Vec<usize> = run.iter().copied().filter(|&i| st[i].bank.abs() >= BANKED_CORE * most).collect();
+        // Per station: [inside, middle, outside, outer 3 m] for the LiDAR,
+        // the track, and the plane.
+        let mut rows: Vec<[[f64; 4]; 3]> = Vec::new();
+        for &i in &core {
+            let s = &st[i];
+            // The corner's outside: away from the way it bends (the plane
+            // leans up to it; positive left).
+            let out = if s.curvature > 0.0 { -1.0 } else { 1.0 };
+            let edge = s.half_width * s.bank.cos() - FIT_INSET;
+            let lidar = |o: f64| {
+                let p = s.centre + s.left * o;
+                let z: Option<f64> = [-1.0, -0.5, 0.0, 0.5, 1.0].iter().map(|a| dtm.sample(origin.0 + p.x + s.tangent.x * a, origin.1 + p.y + s.tangent.y * a)).sum();
+                z.map(|z| z / 5.0)
+            };
+            let mesh = |o: f64| {
+                let p = s.centre + s.left * o;
+                track.render_surface(apex_core::math::Vec3::new(p.x, p.y, s.centre.z + 5.0)).map(|(z, _)| z)
+            };
+            let plane = |o: f64| Some(s.centre.z + o * s.bank.tan());
+            // Bands as [from, to] in distance towards the outside [m].
+            let third = 2.0 * edge / 3.0;
+            let bands = [[-edge, -edge + third], [-edge + third, edge - third], [edge - third, edge], [edge - 3.0, edge]];
+            let slope = |f: &dyn Fn(f64) -> Option<f64>, [a, b]: [f64; 2]| -> Option<f64> {
+                let pts: Vec<(f64, f64)> = (0..=((b - a) / 0.25).round() as usize).map(|k| a + 0.25 * k as f64).map(|x| f(out * x).map(|z| (x, z))).collect::<Option<_>>()?;
+                let (mx, mz) = (pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64);
+                let g = pts.iter().map(|p| (p.0 - mx) * (p.1 - mz)).sum::<f64>() / pts.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>().max(1e-9);
+                Some(g.atan().to_degrees())
+            };
+            let row = |f: &dyn Fn(f64) -> Option<f64>| -> Option<[f64; 4]> {
+                let v: Vec<f64> = bands.iter().map(|&b| slope(f, b)).collect::<Option<_>>()?;
+                Some([v[0], v[1], v[2], v[3]])
+            };
+            if let (Some(l), Some(m), Some(p)) = (row(&lidar), row(&mesh), row(&plane)) {
+                rows.push([l, m, p]);
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let med = |src: usize, k: usize| {
+            let mut v: Vec<f64> = rows.iter().map(|r| r[src][k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let fmt = |src: usize| format!("{:.1} / {:.1} / {:.1} / {:.1}", med(src, 0), med(src, 1), med(src, 2), med(src, 3));
+        let most_outer = |src: usize| rows.iter().map(|r| r[src][3]).fold(f64::MIN, f64::max);
+        let mid = &st[core[core.len() / 2]];
+        let at = (origin.0 + mid.centre.x, origin.1 + mid.centre.y);
+        let name = names
+            .iter()
+            .map(|(name, pts)| (name, pts.windows(2).map(|w| segment_distance(at, w[0], w[1])).fold(f64::MAX, f64::min)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or("a banked corner", |(name, _)| name.as_str());
+        lines.push(format!(
+            "{name} (s {:.0}..{:.0} m, {} cross-sections where the plane leans {:.1} deg or more): bank rising outwards over the inside / middle / outside third and the outer 3 m: LiDAR {}, track {} deg (the plane alone {:.1}); the outer 3 m up to {:.1} in the LiDAR, {:.1} in the track",
+            st[core[0]].s,
+            st[core[core.len() - 1]].s,
+            rows.len(),
+            BANKED_CORE * most.to_degrees(),
+            fmt(0),
+            fmt(1),
+            med(2, 1),
+            most_outer(0),
+            most_outer(1)
+        ));
+    }
+    lines
+}
+
+/// Distance from `p` to the segment a-b.
+fn segment_distance(p: P, a: P, b: P) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
+fn percentile(v: &[f64], q: f64) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    s[((s.len() - 1) as f64 * q).round() as usize]
+}
+
 /// Linear interpolation in a closed sequence at fractional index `u`.
 fn interp_closed(v: &[f64], u: f64) -> f64 {
     let n = v.len();
@@ -894,6 +1150,9 @@ mod tests {
             let expected = (-0.05 * x / r).atan().to_degrees();
             assert!((k[3] - expected).abs() < 0.3, "bank {} vs {expected} at ({x:.0}, {y:.0})", k[3]);
         }
+        // A plane leaves no profile.
+        assert_eq!(b.profile.len(), b.knots.len());
+        assert!(b.profile.iter().flatten().all(|h| h.abs() < 0.01), "{:?}", b.profile.iter().flatten().fold(0.0f64, |a, h| a.max(h.abs())));
         // Ground: faded to zero at the border, the plane inside.
         let h = &b.heightmap;
         assert!(h.z[0] == 0 && h.z[h.z.len() - 1] == 0);
@@ -905,6 +1164,20 @@ mod tests {
             t * t * (3.0 - 2.0 * t)
         };
         assert!((f64::from(h.z[mid]) * HEIGHT_SCALE - fade * (100.0 + 0.05 * x - b.origin.2)).abs() < 0.02);
+    }
+
+    /// A cross-section straight between the profile's places is found
+    /// exactly from samples that stop short of the edges; too few samples
+    /// in a quarter give none.
+    #[test]
+    fn the_profile_fits_a_cross_section() {
+        let truth = [0.3, 0.0, -0.1, 0.05, 0.2];
+        let samples: Vec<(f64, f64)> = (-18..=18).map(|k| 0.05 * f64::from(k)).map(|f| (f, surface_at(&truth, 0.0, 6.0, f))).collect();
+        let fit = fit_profile(&samples).unwrap();
+        assert!(fit.iter().zip(truth).all(|(a, b)| (a - b).abs() < 1e-9), "{fit:?}");
+        // Banked: the plane's part is the bank's, the profile's on top.
+        assert!((surface_at(&truth, 10.0, 6.0, 1.0) - (6.0 * 10f64.to_radians().tan() + 0.2)).abs() < 1e-12);
+        assert!(fit_profile(&samples[..20]).is_none());
     }
 
     #[test]

@@ -152,10 +152,13 @@ mod tests {
     }
 
     /// The whole chain as the physics loop runs it (APE-29, APE-30): a
-    /// car run off Zandvoort's tightest bend (the Hans Ernst chicane) at
-    /// 25 m/s into the barrier, through `FocusContact`, stops; the hit
-    /// kicks the steering (within its cap) and its impulse crunches in the
-    /// car's sound.
+    /// car aimed at 25 m/s at the barrier nearest Zandvoort's tightest bend
+    /// (the Hans Ernst chicane), 20 deg off square from 15 m out, through
+    /// `FocusContact`, stops; the hit kicks the steering (within its cap)
+    /// and its impulse crunches in the car's sound. (Run straight on from
+    /// the bend, the car crossed tens of metres of gravel and grass first
+    /// and reached the barrier slowly, nose or tail first by chance: the
+    /// cross-section profile's few centimetres, APE-358, turned it round.)
     ///
     /// The kick goes into the step with the tires' kingpin moments
     /// (APE-275, APE-277): the FF1600's rim gets the rack's torque, kick
@@ -174,15 +177,24 @@ mod tests {
         let walls = std::sync::Arc::new(of_track(&data, "tracks/zandvoort.toml", &track).unwrap());
         let def = CarDefinition::load(&data, car_file).unwrap();
         let assisted = def.params.steering.assist.is_some();
-        let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
-        let mut contact = FocusContact::new(None, touch, track.clone());
         let st = track.stations();
         let k = (0..st.len()).max_by(|&a, &b| st[a].curvature.abs().total_cmp(&st[b].curvature.abs())).unwrap();
-        let entry = st[(k + st.len() - 15) % st.len()];
+        // The nearest point of a wall to the bend's centre, and the way to it.
+        let apex = st[k].centre;
+        let near = |w: &apex_vehicle::contact::Wall| {
+            let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
+            let t = (((apex.x - w.a[0]) * dx + (apex.y - w.a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+            Vec3::new(w.a[0] + t * dx, w.a[1] + t * dy, 0.0)
+        };
+        let flat = |p: Vec3| Vec3::new(p.x - apex.x, p.y - apex.y, 0.0).length();
+        let hit = walls.walls.iter().map(near).min_by(|a, b| flat(*a).total_cmp(&flat(*b))).unwrap();
+        let yaw = (hit.y - apex.y).atan2(hit.x - apex.x) + 20f64.to_radians();
+        let start = hit - Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 15.0;
+        let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
+        let mut contact = FocusContact::new(None, touch, track.clone());
         let mut car = Car::new(def);
         car.set_surface(track.clone());
-        let yaw = entry.tangent.y.atan2(entry.tangent.x);
-        car.place(entry.centre.x, entry.centre.y, yaw);
+        car.place(start.x, start.y, yaw);
         car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
         // The biggest kick's step: the rack's torque and the rim's.
