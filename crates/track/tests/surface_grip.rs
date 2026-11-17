@@ -106,7 +106,7 @@ fn braking_on_painted_lines_is_longer_than_on_asphalt() {
     assert!((1.08..1.18).contains(&ratio), "line / asphalt stopping distance {ratio:.3}");
 }
 
-/// Wet against dry, on the Apex Park-like wide straight: fully wet asphalt
+/// Wet against dry, on a wide test straight: fully wet asphalt
 /// keeps 0.70 of its grip, damp (0.5) 0.775 (`wet_blend`); stopping
 /// distance grows about as 1 / grip.
 #[test]

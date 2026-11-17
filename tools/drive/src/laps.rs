@@ -86,13 +86,13 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// The robot laps Apex Park inside the track limits: every lap valid,
+    /// The robot laps Zandvoort inside the track limits: every lap valid,
     /// three sectors adding up to the lap, the best sectors and ideal lap
     /// reported, and the HUD and console follow along.
     #[test]
     fn robot_laps_are_valid_with_sectors() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
+        let track = Arc::new(Track::load(&data, "tracks/zandvoort.toml").expect("track"));
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
         let mut car = Car::new(def);
         car.set_surface(track.clone());
@@ -105,7 +105,7 @@ mod tests {
         let mut closest = f64::NEG_INFINITY;
         let mut lines = Vec::new();
         let mut mid_lap = None;
-        while timer.laps.len() < 2 && t < 300.0 {
+        while timer.laps.len() < 2 && t < 400.0 {
             let c = pilot.controls(&track, &mut car, &out, dt);
             out = car.step(&c, dt);
             t += dt;
@@ -124,7 +124,8 @@ mod tests {
         for lap in &timer.laps {
             assert!(lap.valid() && lap.excursions == 0, "{lap:?}");
             assert!((lap.sectors.iter().sum::<f64>() - lap.time).abs() < 1e-9);
-            assert!(lap.sectors.iter().all(|&s| (15.0..35.0).contains(&s)), "{:?}", lap.sectors);
+            // Thirds of the lap (Zandvoort's file names no sector lines).
+            assert!(lap.sectors.iter().all(|&s| (45.0..60.0).contains(&s)), "{:?}", lap.sectors);
         }
         // Never close to all four tires off (the robot follows the centreline).
         assert!(closest < -2.0, "{closest}");
@@ -143,13 +144,15 @@ mod tests {
     }
 
     /// The real car and its tires (tread widths from the tire files):
-    /// started on the grass 6.5 m left of the grid and driven straight
-    /// down the verge, its lap is invalid from the line; riding the left
-    /// kerbs all lap (robot line 4.6 m left) is legal.
+    /// started on the grass 8.5 m left of the grid (the start straight is
+    /// 12.4 m wide there) and driven straight down the verge, its lap is
+    /// invalid from the line; riding the left kerbs all lap (robot line
+    /// 4.1 m left: Zandvoort narrows to 9.6 m, where a wider line puts the
+    /// inner tires on the edge) is legal.
     #[test]
     fn real_car_off_the_edge_invalidates_its_lap() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
+        let track = Arc::new(Track::load(&data, "tracks/zandvoort.toml").expect("track"));
         let new_car = |offset: f64| {
             let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
             let mut car = Car::new(def);
@@ -159,7 +162,7 @@ mod tests {
             car
         };
         // Straight down the grass beside the start straight for 8 s.
-        let mut car = new_car(6.5);
+        let mut car = new_car(8.5);
         let mut timer = LapTimer::new();
         let mut events = Vec::new();
         let dt = 1e-3;
@@ -183,7 +186,7 @@ mod tests {
         // exceeding the friction ellipse (APE-204).
         let mut car = new_car(0.0);
         let mut pilot = Autopilot::new();
-        pilot.offset = 4.6;
+        pilot.offset = 4.1;
         pilot.corner_accel = 0.4 * apex_vehicle::GRAVITY;
         let mut timer = LapTimer::new();
         let mut out = CarOutput::default();
@@ -296,15 +299,15 @@ mod tests {
     /// Painted lines (grip 0.9, apex_track::Material::Line) change the
     /// robot's laps only where a tire is on one: bit-identical up to the
     /// first step with a contact point on paint (the start/finish line; the
-    /// robot never reaches the edge lines), lap times within two
-    /// milliseconds (the robot carries the crossing's tiny difference on:
-    /// lap 1 0.97 ms apart, then 1.37 ms once the driveline solved with the
-    /// brakes, APE-261; lap 2 0.45 / 0.15 ms).
+    /// robot never reaches the edge lines), lap times within three
+    /// milliseconds (the robot carries the crossing's tiny difference on
+    /// round Zandvoort's 2:32 lap: lap 1 0.22 ms apart, lap 2 2.18 ms;
+    /// round the old 0:57 Apex Park lap it stayed under 1.4 ms).
     #[test]
     fn painted_lines_change_the_robot_lap_only_at_the_lines() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let painted = Track::load(&data, "tracks/apex_park.toml").expect("track");
-        let mut unpainted = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        let painted = Track::load(&data, "tracks/zandvoort.toml").expect("track");
+        let mut unpainted = Track::load(&data, "tracks/zandvoort.toml").expect("track");
         unpainted.set_conditions(apex_track::SurfaceConditions { line_grip: 1.0, ..painted.conditions() });
         let run = |track: Track| {
             let track = Arc::new(track);
@@ -318,7 +321,7 @@ mod tests {
             let mut out = CarOutput::default();
             let (dt, mut t) = (1e-3, 0.0);
             let (mut path, mut on_line) = (Vec::new(), Vec::new());
-            while timer.laps.len() < 2 && t < 300.0 {
+            while timer.laps.len() < 2 && t < 400.0 {
                 let c = pilot.controls(&track, &mut car, &out, dt);
                 out = car.step(&c, dt);
                 t += dt;
@@ -342,7 +345,7 @@ mod tests {
         );
         assert_eq!(laps_a.len(), 2);
         for (a, b) in laps_a.iter().zip(&laps_b) {
-            assert!((a - b).abs() < 2e-3, "lap {a} vs {b}");
+            assert!((a - b).abs() < 3e-3, "lap {a} vs {b}");
         }
         // Only the three start/finish line crossings: 1 m of paint plus the
         // 2.45 m wheelbase, the first slowly out of the grid.

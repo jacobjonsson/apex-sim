@@ -256,7 +256,7 @@ impl TrackInfo {
             .collect()
     }
 
-    /// "Brands Hatch Grand Prix"-style title: name and layout.
+    /// "Zandvoort Grand Prix"-style title: name and layout.
     pub fn title(&self) -> String {
         format!("{} {}", self.name, self.layout)
     }
@@ -1174,8 +1174,8 @@ mod tests {
     fn library_tracks_have_maps_and_the_car_its_specs() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let tracks = TrackInfo::library(&data).unwrap();
-        assert!(tracks.len() >= 6);
-        assert_eq!(tracks[0].id, "apex_park");
+        assert!(!tracks.is_empty());
+        assert_eq!(tracks[0].id, "zandvoort");
         for t in &tracks {
             // The map's length is the lap's, near enough (the library's is
             // the built track's).

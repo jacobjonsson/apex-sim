@@ -575,6 +575,20 @@ mod tests {
         (track, h)
     }
 
+    /// The library tracks with measured far land (a `.far` file named by
+    /// their scenery). None today: the old tracks' (APE-130, APE-155) went
+    /// with them (APE-314), and Zandvoort's is still to be measured
+    /// (APE-315). The tests over them start running when it is.
+    fn measured_ids() -> Vec<String> {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let lib = apex_track::TrackLibrary::load(&data).unwrap();
+        let ids: Vec<String> = lib.tracks.iter().filter(|t| horizon(&t.id).1.measured.is_some()).map(|t| t.id.clone()).collect();
+        if ids.is_empty() {
+            eprintln!("no library track has measured far land yet");
+        }
+        ids
+    }
+
     /// Track-frame positions of a mesh's triangles.
     fn triangles(m: &StaticMesh) -> Vec<[Vec3; 3]> {
         let at = |k: u32| {
@@ -597,7 +611,7 @@ mod tests {
     /// over the ground under them (they were draped over the valleys).
     #[test]
     fn villages_and_roads_lie_on_the_far_land() {
-        for id in ["brands_hatch_gp", "cadwell_park", "oulton_park_island", "snetterton_300"] {
+        for id in &measured_ids() {
             let (track, h) = horizon(id);
             let m = h.measured.as_ref().unwrap_or_else(|| panic!("{id}: no measured far land"));
             let g = Ground { h: &h, m, terrain: track.terrain() };
@@ -685,11 +699,9 @@ mod tests {
                 );
                 assert!(pieces > 20, "{id}: {pieces} road pieces");
                 assert!(by_track > 0, "{id}: no buildings round the track");
-                if id != "oulton_park_island" {
-                    // Its roads cross the track's ground (Oulton Park's
-                    // do not come near it).
-                    assert!(closest < 0.01, "{id}: the roads stop {closest:.1} m short of the track's ground");
-                }
+                // Its roads cross the track's ground (the old Oulton
+                // Park's did not come near it, APE-155).
+                assert!(closest < 0.01, "{id}: the roads stop {closest:.1} m short of the track's ground");
                 // (Far, the valleys under them are smoothed over.)
                 assert!(bridged >= 2 && (far == 1 || highest > 2.5), "{id}: {bridged} bridges, up to {highest:.1} m over the ground");
             }
@@ -697,13 +709,19 @@ mod tests {
     }
 
     /// The far level's ground as [`Ground::height`] has it is the far
-    /// patches' own triangles (Brands Hatch: the middles of the far
-    /// ground's triangles away from the track's ground); and as
-    /// [`Ground::drawn`] has it, the near and far patches' triangles
-    /// reaching into the track's ground too (APE-160).
+    /// patches' own triangles (the middles of the far ground's triangles
+    /// away from the track's ground); and as [`Ground::drawn`] has it, the
+    /// near and far patches' triangles reaching into the track's ground
+    /// too (APE-160). On every measured far land (see `measured_ids`).
     #[test]
     fn the_far_ground_is_the_far_patches() {
-        let (track, h) = horizon("brands_hatch_gp");
+        for id in &measured_ids() {
+            far_ground_is_the_far_patches(id);
+        }
+    }
+
+    fn far_ground_is_the_far_patches(id: &str) {
+        let (track, h) = horizon(id);
         let m = h.measured.as_ref().unwrap();
         let season = Season { day: 172.0 };
         let land = Look::Land.material(season);

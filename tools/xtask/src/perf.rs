@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn a_baseline_file_round_trips() {
         let file = BaselineFile {
-            baseline: vec![Baseline { machine: "GPU / CPU (16 threads)".into(), track: "apex_park".into(), saved: "2026-11-16".into(), commit: "abc".into(), metrics: BTreeMap::from([("perf.fps".into(), 120.5), ("bench.high.gpu_scene_ms".into(), 0.4)]) }],
+            baseline: vec![Baseline { machine: "GPU / CPU (16 threads)".into(), track: "zandvoort".into(), saved: "2026-11-16".into(), commit: "abc".into(), metrics: BTreeMap::from([("perf.fps".into(), 120.5), ("bench.high.gpu_scene_ms".into(), 0.4)]) }],
         };
         let text = toml::to_string(&file).unwrap();
         let back: BaselineFile = toml::from_str(&format!("{HEADER}\n{text}")).unwrap();

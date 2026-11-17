@@ -704,7 +704,7 @@ mod tests {
     /// reset) clears them.
     #[test]
     fn spray_trails_a_car_on_a_wet_track() {
-        let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         let run = |water: f64| {
             let mut fx = WheelEffects::new([0.27; 4], Quality::High);
             let mut s = car_at(&track, 0.0);
@@ -742,7 +742,7 @@ mod tests {
     /// too slowly to light the titanium, and none from a far car.
     #[test]
     fn a_scraping_plank_throws_sparks_by_what_it_loses() {
-        let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         // 0.2 s of the car at 40 m/s; its plank losing `rate` [m^3/s]
         // sliding at `slide` [m/s], seen from `eye` metres behind.
         let run = |rate: f64, slide: f64, back: f64| {
@@ -780,7 +780,7 @@ mod tests {
     /// at high; and the robot's own spray as thick as it is alone.
     #[test]
     fn a_wet_field_throws_spray_inside_the_budget() {
-        let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         let run = |q: Quality, n: usize| {
             let mut fx = WheelEffects::new([0.27; 4], q);
             let (mut hint, mut field) = (None, Vec::new());

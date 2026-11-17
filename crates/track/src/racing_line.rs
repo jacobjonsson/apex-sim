@@ -533,9 +533,9 @@ mod tests {
     use crate::Track;
     use std::path::Path;
 
-    fn apex_park() -> Track {
+    fn zandvoort() -> Track {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        Track::load(&data, "tracks/apex_park.toml").expect("track")
+        Track::load(&data, "tracks/zandvoort.toml").expect("track")
     }
 
     fn grip(g: f64) -> GripLimits {
@@ -546,12 +546,15 @@ mod tests {
     /// sides), and bends less than the centreline.
     #[test]
     fn minimum_curvature_line_is_inside_and_straighter() {
-        let track = apex_park();
-        let w = 3.8;
-        let line = RacingLine::minimum_curvature(&track, 5.0 - w); // 10 m wide: inset 1.2 m
+        let track = zandvoort();
+        let inset = 1.2;
+        let line = RacingLine::minimum_curvature(&track, inset);
         let centre = RacingLine::centreline(&track);
-        let max_off = line.offsets.iter().fold(0.0f64, |a, o| a.max(o.abs()));
-        let at_edge = line.offsets.iter().filter(|o| o.abs() > w - 0.01).count();
+        // The band: each station's own half width (Zandvoort's is 4.8 to
+        // 7.3 m) less the inset.
+        let band: Vec<f64> = track.stations().iter().map(|s| (s.half_width - inset).max(0.0)).collect();
+        let over = line.offsets.iter().zip(&band).fold(f64::MIN, |a, (o, w)| a.max(o.abs() - w));
+        let at_edge = line.offsets.iter().zip(&band).filter(|(o, w)| o.abs() > *w - 0.01).count();
         let (e_line, e_centre) = (line.curvature_energy(), centre.curvature_energy());
         let k_max = |l: &RacingLine| l.curvature.iter().fold(0.0f64, |a, k| a.max(k.abs()));
         println!(
@@ -561,15 +564,17 @@ mod tests {
             line.length,
             centre.length
         );
-        assert!(max_off <= w + 1e-12, "line {max_off} m off the centreline");
-        assert!(line.offsets.iter().any(|&o| o > w - 0.01) && line.offsets.iter().any(|&o| o < -w + 0.01), "line does not use the width");
-        // Apex Park's hairpins leave little room (radius 17.5 -> 17.2 m on
-        // the line: it trades a little there for much straighter esses), so
-        // the whole-lap energy falls by ~20 %, the esses' peak by far more.
+        assert!(over <= 1e-12, "line {over} m outside its band");
+        let uses = |sign: f64| line.offsets.iter().zip(&band).any(|(o, w)| sign * o > w - 0.01);
+        assert!(uses(1.0) && uses(-1.0), "line does not use the width");
+        // Zandvoort's hairpins leave little room (Hans Ernst: radius 14 ->
+        // 18 m on the line, Hugenholtz 32 -> 28 m: the line trades a
+        // little there for much straighter S-bends), so the whole-lap
+        // energy falls by ~24 %, the S-bends' peak by far more.
         assert!(e_line < 0.85 * e_centre, "curvature energy {e_line} vs centreline {e_centre}");
-        let esses = |l: &RacingLine| l.curvature[860..1010].iter().fold(0.0f64, |a, k| a.max(k.abs()));
-        println!("esses (s 860-1010 m) tightest radius {:.0} vs {:.0} m", 1.0 / esses(&line), 1.0 / esses(&centre));
-        assert!(esses(&line) < 0.5 * esses(&centre), "esses not straightened");
+        let esses = |l: &RacingLine| l.curvature[1250..1400].iter().fold(0.0f64, |a, k| a.max(k.abs()));
+        println!("S-bends (s 1250-1400 m) tightest radius {:.0} vs {:.0} m", 1.0 / esses(&line), 1.0 / esses(&centre));
+        assert!(esses(&line) < 0.5 * esses(&centre), "S-bends not straightened");
         // Smooth: no kinks from the solver (curvature changes slowly).
         let n = line.curvature.len();
         let jump = (0..n).map(|i| (line.curvature[(i + 1) % n] - line.curvature[i]).abs()).fold(0.0, f64::max);
@@ -580,9 +585,9 @@ mod tests {
     /// lowers the objective (first-order check against finite differences).
     #[test]
     fn solver_reaches_a_constrained_minimum() {
-        let track = apex_park();
-        let w = 3.8;
-        let line = RacingLine::minimum_curvature(&track, 5.0 - w); // 10 m wide: inset 1.2 m
+        let track = zandvoort();
+        let inset = 1.2;
+        let line = RacingLine::minimum_curvature(&track, inset);
         let st = track.stations();
         let (centre, left): (Vec<Vec3>, Vec<Vec3>) = st.iter().map(|s| (s.centre, s.left)).unzip();
         let objective = |off: &[f64]| {
@@ -600,6 +605,7 @@ mod tests {
         for k in (0..st.len()).step_by(7) {
             for d in [-0.01, 0.01] {
                 let mut o = line.offsets.clone();
+                let w = (st[k].half_width - inset).max(0.0);
                 o[k] = (o[k] + d).clamp(-w, w);
                 worst_gain = worst_gain.max(base - objective(&o));
             }
@@ -612,7 +618,7 @@ mod tests {
     /// given, and the optimised line is predicted faster than the centreline.
     #[test]
     fn speed_profile_respects_grip_and_braking() {
-        let track = apex_park();
+        let track = zandvoort();
         let line = RacingLine::minimum_curvature(&track, 1.2);
         let g = grip(1.0);
         let prof = line.speed_profile(&g, |v| 80e3 / (500.0 * v.max(1.0)), |v| 0.5 * 1.2 * 0.55 * v * v / 500.0);
@@ -645,14 +651,17 @@ mod tests {
     /// The centreline as a line reproduces the track's own geometry.
     #[test]
     fn centreline_line_matches_the_track() {
-        let track = apex_park();
+        let track = zandvoort();
         let line = RacingLine::centreline(&track);
         assert!((line.length / track.length() - 1.0).abs() < 1e-3, "{} vs {}", line.length, track.length());
-        let worst = line
-            .curvature
-            .iter()
-            .zip(track.stations())
-            .map(|(k, s)| (k - s.curvature).abs())
+        // Averaged over 5 m: Zandvoort's points are 4 m apart, and through
+        // its hairpins (radius 14 m) the track's spline curvature steps a
+        // little from knot to knot (up to 3e-3 1/m), which the line's,
+        // from its points 1 m apart, smooths.
+        let n = line.curvature.len();
+        let mean = |k: &dyn Fn(usize) -> f64, i: usize| (0..5).map(|j| k((i + n + j - 2) % n)).sum::<f64>() / 5.0;
+        let worst = (0..n)
+            .map(|i| (mean(&|j| line.curvature[j], i) - mean(&|j| track.stations()[j].curvature, i)).abs())
             .fold(0.0, f64::max);
         assert!(worst < 2e-3, "curvature differs by {worst} 1/m");
     }

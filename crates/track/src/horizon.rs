@@ -874,17 +874,26 @@ mod tests {
     }
 
     /// A track with the procedural far land: its scenery without the
-    /// measured one (APE-155 measured Cadwell Park's, Oulton Park's and
-    /// Snetterton's; the procedural land is still the fallback).
+    /// measured one (the procedural land is the fallback where a track has
+    /// no `.far` file).
     fn load_procedural(file: &str) -> (Track, Scenery) {
         let (track, mut scenery) = load(file);
         scenery.far = None;
         (track, scenery)
     }
 
-    /// The tracks with measured far land (APE-130, APE-155).
-    const MEASURED: [&str; 5] =
-        ["tracks/brands_hatch_gp.toml", "tracks/brands_hatch_indy.toml", "tracks/cadwell_park.toml", "tracks/oulton_park_island.toml", "tracks/snetterton_300.toml"];
+    /// The library tracks with measured far land (a `.far` file named by
+    /// their scenery). None today: the old tracks' (APE-130, APE-155) went
+    /// with them (APE-314), and Zandvoort's is still to be measured
+    /// (APE-315). The tests over them start running when it is.
+    fn measured() -> Vec<String> {
+        let lib = TrackLibrary::load(&data()).unwrap();
+        let files: Vec<String> = lib.tracks.iter().filter(|t| load(&t.file).1.far.is_some()).map(|t| t.file.clone()).collect();
+        if files.is_empty() {
+            eprintln!("no library track has measured far land yet");
+        }
+        files
+    }
 
     /// The measured far land as stored, away from the heightmap's edge and
     /// the grid's: how many samples were checked.
@@ -950,7 +959,7 @@ mod tests {
     /// arable all present, and hedgerows only between open fields.
     #[test]
     fn fields_tile_the_land_outside_the_core() {
-        let (track, scenery) = load_procedural("tracks/cadwell_park.toml");
+        let (track, scenery) = load_procedural("tracks/zandvoort.toml");
         let h = Horizon::build(&track, &scenery);
         assert!(h.fields.len() > 1000, "{} fields", h.fields.len());
         let core = h.core;
@@ -987,42 +996,57 @@ mod tests {
     }
 
     /// The far land meets the measured ground at the inner edge of the
-    /// heightmap's rim (within the smoothing), stays at or above the plane
+    /// heightmap's rim (within the smoothing: inside the range of the
+    /// ground the edge's average is taken over), stays at or above the plane
     /// beyond (z = 0, or below the measured far land), rises and falls
     /// into hills, and sinks to that plane at its edge; the rim
     /// it covers is clear of the track (nothing on the asphalt is lifted).
     #[test]
     fn the_far_land_continues_the_measured_ground() {
-        for file in ["tracks/brands_hatch_gp.toml", "tracks/cadwell_park.toml", "tracks/apex_park.toml"] {
-            let (track, scenery) = load(file);
-            let h = Horizon::build(&track, &scenery);
-            let r = h.inner;
-            let terrain = track.terrain();
-            let mut worst: f64 = 0.0;
-            for k in 0..400 {
-                let p = perimeter_point(&r, perimeter(&r) * f64::from(k) / 400.0);
-                worst = worst.max((h.height(p[0], p[1]) - terrain.height(p[0], p[1])).abs());
+        let file = "tracks/zandvoort.toml";
+        let (track, scenery) = load(file);
+        let h = Horizon::build(&track, &scenery);
+        let r = h.inner;
+        let terrain = track.terrain();
+        let per = perimeter(&r);
+        // The edge is averaged over EDGE_SMOOTH[0] either way of samples
+        // EDGE_STEP apart, so from this far either way.
+        let reach = (EDGE_SMOOTH[0] + EDGE_STEP) as i32;
+        let (mut worst, mut off): (f64, f64) = (0.0, 0.0);
+        for k in 0..400 {
+            let s = per * f64::from(k) / 400.0;
+            let p = perimeter_point(&r, s);
+            let (lo, hi) = (-reach..=reach)
+                .map(|j| perimeter_point(&r, (s + f64::from(j)).rem_euclid(per)))
+                .map(|q| terrain.height(q[0], q[1]))
+                .fold((f64::MAX, f64::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
+            let z = h.height(p[0], p[1]);
+            assert!(z > lo - 0.05 && z < hi + 0.05, "{file}: the far land at {z:.2} m, the measured edge {lo:.2} .. {hi:.2} m round ({:.0}, {:.0})", p[0], p[1]);
+            worst = worst.max((z - terrain.height(p[0], p[1])).abs());
+            off += (z - terrain.height(p[0], p[1])).abs() / 400.0;
+        }
+        // Zandvoort's edge crosses the dunes: up to a few metres off a dune's
+        // crest, half a metre on average.
+        eprintln!("{file}: the far land {off:.2} m off the measured edge on average, {worst:.2} m at most");
+        assert!(off < 0.5, "{file}: the far land is {off:.2} m off the measured edge on average");
+        let mut lo = f64::MAX;
+        let mut hi = f64::MIN;
+        for k in 0..2000 {
+            let a = f64::from(k) * 0.37;
+            let d = 200.0 + 3500.0 * unit(hash2(k as u64, 3));
+            let (x, y) = (h.centre[0] + d * a.cos(), h.centre[1] + d * a.sin());
+            if h.covers(x, y) {
+                let z = h.height(x, y);
+                lo = lo.min(z);
+                hi = hi.max(z);
             }
-            assert!(worst < 1.5, "{file}: the far land is {worst:.1} m off the measured edge");
-            let mut lo = f64::MAX;
-            let mut hi = f64::MIN;
-            for k in 0..2000 {
-                let a = f64::from(k) * 0.37;
-                let d = 200.0 + 3500.0 * unit(hash2(k as u64, 3));
-                let (x, y) = (h.centre[0] + d * a.cos(), h.centre[1] + d * a.sin());
-                if h.covers(x, y) {
-                    let z = h.height(x, y);
-                    lo = lo.min(z);
-                    hi = hi.max(z);
-                }
-            }
-            assert!(lo >= h.plane_level() && hi - lo > 4.0, "{file}: hills {lo:.1} .. {hi:.1} m");
-            assert_eq!(h.height(h.centre[0] + 3.0 * RADIUS, h.centre[1]), h.plane_level());
-            for s in track.stations() {
-                for side in [-1.0, 1.0] {
-                    let p = s.centre + s.left * (side * (s.half_width + 30.0));
-                    assert!(!h.covers(p.x, p.y), "{file}: the far land over the track at {p:?}");
-                }
+        }
+        assert!(lo >= h.plane_level() && hi - lo > 4.0, "{file}: hills {lo:.1} .. {hi:.1} m");
+        assert_eq!(h.height(h.centre[0] + 3.0 * RADIUS, h.centre[1]), h.plane_level());
+        for s in track.stations() {
+            for side in [-1.0, 1.0] {
+                let p = s.centre + s.left * (side * (s.half_width + 30.0));
+                assert!(!h.covers(p.x, p.y), "{file}: the far land over the track at {p:?}");
             }
         }
     }
@@ -1043,78 +1067,17 @@ mod tests {
         d.finish()
     }
 
-    /// Tracks without measured far land keep the procedural one exactly as
-    /// it was before APE-130 (digests taken from that build; Apex Park's
-    /// since APE-296, whose run-off moved the verge ends its terrain is
-    /// blended from).
+    /// The procedural far land does not change by accident (the digest
+    /// taken on Zandvoort when it became the only track, APE-314; the old
+    /// tracks' had held since APE-130).
     #[test]
     fn procedural_far_land_is_unchanged() {
-        for (file, want) in [
-            ("tracks/apex_park.toml", 0xd43c_5485_3ba0_fd3fu64),
-            ("tracks/cadwell_park.toml", 0x6729_947a_cb76_1f47),
-            ("tracks/oulton_park_island.toml", 0x9a87_4b71_5a3a_14a8),
-            ("tracks/snetterton_300.toml", 0xbc77_fda2_352b_f705),
-        ] {
-            let (track, scenery) = load_procedural(file);
-            let h = Horizon::build(&track, &scenery);
-            let got = procedural_digest(&h);
+        let (file, want) = ("tracks/zandvoort.toml", 0xe97b_bc15_b5c7_52a3u64);
+        let (track, scenery) = load_procedural(file);
+        let h = Horizon::build(&track, &scenery);
+        let got = procedural_digest(&h);
 
-            assert_eq!(got, want, "{file}: the procedural far land changed");
-        }
-    }
-
-    /// Brands Hatch's far land is measured (APE-130), and both layouts
-    /// share it: away from the heightmap's edge and the grid's edge it is
-    /// the LiDAR ground as stored; the hills are real (the Darent valley
-    /// lies 80 m under the circuit, the North Downs 130 m over); it runs on
-    /// from the measured rim without a step; the plane beyond lies under
-    /// all of it; the hedgerows stand outside the track's own scenery, with
-    /// trees from the canopy.
-    #[test]
-    fn brands_hatch_far_land_is_measured() {
-        for file in ["tracks/brands_hatch_gp.toml", "tracks/brands_hatch_indy.toml"] {
-            let (track, scenery) = load(file);
-            let h = Horizon::build(&track, &scenery);
-            let m = h.measured.as_ref().unwrap_or_else(|| panic!("{file}: no measured far land"));
-            let l = &m.land;
-            assert_eq!((l.cols, l.rows, l.cell), (605, 600, 20.0));
-            // As stored, 3 km out (past the seam, short of the taper).
-            let checked = as_stored(file, &h);
-            assert!(checked > 3000, "{checked}");
-            let (lo, hi) = m.z.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
-            assert!(lo < -60.0 && hi > 100.0 && m.level < lo + 1e-9, "{file}: {lo:.0} .. {hi:.0}, level {}", m.level);
-            // Out across the edge of `inner`: no step.
-            seamless(file, &track, &h);
-            let c = h.core;
-            let in_core = |x: f64, y: f64| x > c[0] && x < c[2] && y > c[1] && y < c[3];
-            assert!(h.hedgerows.len() > 1000, "{}", h.hedgerows.len());
-            for g in &h.hedgerows {
-                let mid = [(g.from[0] + g.to[0]) * 0.5, (g.from[1] + g.to[1]) * 0.5];
-                assert!(h.covers(mid[0], mid[1]) && !in_core(mid[0], mid[1]), "{file}: {g:?}");
-                assert!(g.trees.is_empty() && (2.0..=4.5).contains(&g.height), "{file}: {g:?}");
-            }
-            // The trees (APE-153): the mapped hedges' and those in the
-            // fields, about as many as the made-up far land had (8,223);
-            // outside the core, on the ground.
-            assert!((6000..20_000).contains(&h.trees.len()), "{file}: {} trees", h.trees.len());
-            for t in &h.trees {
-                assert!(h.covers(t.base.x, t.base.y) && !in_core(t.base.x, t.base.y), "{file}: {t:?}");
-                assert!((t.base.z - h.height(t.base.x, t.base.y)).abs() < 1e-9 && (4.0..=40.0).contains(&t.height) && t.crown > 1.0, "{file}: {t:?}");
-            }
-            // The woods: the canopy in masses, none in the core; most of the
-            // canopy, never more than it.
-            let woods = m.woods.iter().filter(|&&w| w > 0.0).count();
-            let treed = l.canopy.iter().filter(|&&w| w > 0.0).count();
-            for j in 0..l.rows {
-                for i in 0..l.cols {
-                    let (w, k) = (m.woods[l.index(i, j)], l.canopy[l.index(i, j)]);
-                    let [x, y] = l.position(i, j);
-                    assert!(w == 0.0 || (w == k && !in_core(x, y)), "{file}: woods {w} over canopy {k} at ({x:.0}, {y:.0})");
-                }
-            }
-            assert!(woods > treed * 3 / 4, "{file}: {woods} of {treed} treed samples woods");
-            eprintln!("{file}: {} hedgerows, {} trees, {woods} of {treed} treed samples woods", h.hedgerows.len(), h.trees.len());
-        }
+        assert_eq!(got, want, "{file}: the procedural far land changed");
     }
 
     /// Every measured far land (Brands Hatch, APE-130; Cadwell Park, Oulton
@@ -1129,7 +1092,7 @@ mod tests {
     /// woods.
     #[test]
     fn every_measured_far_land_has_its_trees() {
-        for file in MEASURED {
+        for file in &measured() {
             let (track, scenery) = load(file);
             let h = Horizon::build(&track, &scenery);
             let m = h.measured.as_ref().unwrap();
@@ -1163,7 +1126,7 @@ mod tests {
 
     #[test]
     fn every_measured_far_land_meets_its_track() {
-        for file in MEASURED {
+        for file in &measured() {
             let (track, scenery) = load(file);
             let h = Horizon::build(&track, &scenery);
             let m = h.measured.as_ref().unwrap_or_else(|| panic!("{file}: no measured far land"));
@@ -1205,7 +1168,7 @@ mod tests {
     /// those the track's scenery maps stand instead.
     #[test]
     fn far_buildings_stand_clear_of_the_track_and_its_scenery() {
-        for file in MEASURED {
+        for file in &measured() {
             let (track, scenery) = load(file);
             let h = Horizon::build(&track, &scenery);
             let m = h.measured.as_ref().unwrap();

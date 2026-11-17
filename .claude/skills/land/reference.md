@@ -12,7 +12,7 @@ issue. Use the sections that apply, in this order:
   estimates `[est]`.
 - **Measured, before → after:** a table, one row per metric, with
   before and after columns and units. Bold the headline numbers. Name
-  the car, track and mode (`drive lap 3` on Apex Park, `ffb-replay
+  the car, track and mode (`drive lap 3` on Zandvoort, `ffb-replay
   parking`, `bench` preset). Say which outputs were bit-identical.
   Include the `xtask ab` run id when the numbers came from it.
 - **Checks:** `cargo xtask verify` passed (with `--perf`, and the gate's

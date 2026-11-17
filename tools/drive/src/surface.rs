@@ -269,8 +269,8 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
 
-    fn apex_park() -> Track {
-        Track::load(&data(), "tracks/apex_park.toml").unwrap()
+    fn zandvoort() -> Track {
+        Track::load(&data(), "tracks/zandvoort.toml").unwrap()
     }
 
     fn rubber(map: &TrackMap, s: f64, offset: f64) -> f64 {
@@ -284,7 +284,7 @@ mod tests {
     /// and corners than on the straights.
     #[test]
     fn rubber_follows_the_racing_line() {
-        let track = apex_park();
+        let track = zandvoort();
         let line = RacingLine::minimum_curvature(&track, 1.2);
         let grip = apex_track::GripLimits::uniform(11.0, 11.0, 6.0, 60.0, 0.0);
         let speeds = line.speed_profile(&grip, |v| 300.0 / v.max(5.0), |v| 0.0004 * v * v);
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn ground_map_follows_the_measured_terrain() {
-        let track = Track::load(&data(), "tracks/brands_hatch_indy.toml").unwrap();
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         let map = ground_map(&track).expect("measured terrain");
         let (cols, rows, origin, cell) = track.terrain().grid();
         assert_eq!((map.columns, map.rows), (cols, rows));
@@ -338,7 +338,7 @@ mod tests {
             }
         }
         assert!(worst < 0.01, "normal off by {worst}");
-        assert!(steep > 10, "Brands Hatch has banks: {steep}");
+        assert!(steep > 10, "Zandvoort has dunes: {steep}");
         // The border (zero height, next to gently rising ground): about
         // level, sees all the sky.
         let edge = map.texels[0];
@@ -367,7 +367,7 @@ mod tests {
     /// on the surface, fading in and out; a rolling one lays none.
     #[test]
     fn sliding_tires_lay_marks_on_the_surface() {
-        let track = apex_park();
+        let track = zandvoort();
         let mut marks = SkidMarks::new([0.17; 4]);
         let st = track.stations();
         let mut out = Vec::new();
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn no_marks_on_grass() {
-        let track = apex_park();
+        let track = zandvoort();
         let mut marks = SkidMarks::new([0.17; 4]);
         let s = &track.stations()[100];
         let mut out = Vec::new();

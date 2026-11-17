@@ -2,9 +2,9 @@
 //! tools can pick by id, with what to show about it (display name, layout,
 //! length, country, credits and licence).
 //!
-//! Every tool's `--track` takes an id (`--track brands_hatch_indy`) or, as
+//! Every tool's `--track` takes an id (`--track zandvoort`) or, as
 //! before the library, a track file relative to `data/`
-//! (`--track tracks/brands_hatch_indy.toml`): [`TrackLibrary::select`]
+//! (`--track tracks/zandvoort.toml`): [`TrackLibrary::select`]
 //! turns either into a [`Selection`], and [`Track::open`] loads it.
 
 use crate::{Track, TrackError};
@@ -139,7 +139,7 @@ impl TrackLibrary {
         }
         let ids: Vec<&str> = self.tracks.iter().map(|t| t.id.as_str()).collect();
         Err(TrackError::Invalid(format!(
-            "unknown track {arg:?}: known ids are {} (or give a track file relative to data/, e.g. tracks/apex_park.toml)",
+            "unknown track {arg:?}: known ids are {} (or give a track file relative to data/, e.g. tracks/zandvoort.toml)",
             ids.join(", ")
         )))
     }
@@ -196,41 +196,41 @@ mod tests {
     }
 
     /// Every listed track loads, its length matches the manifest within
-    /// 1 %, its file carries a licence note, and the default is Apex Park.
+    /// 1 %, its file carries a licence note, and the default is Zandvoort.
     #[test]
     fn the_library_lists_loadable_tracks() {
         let lib = TrackLibrary::load(&data()).expect("library");
-        assert_eq!(lib.default_entry().id, "apex_park");
-        assert!(lib.get("brands_hatch_indy").is_some());
+        assert_eq!(lib.default_entry().id, "zandvoort");
         for t in &lib.tracks {
             let track = Track::load(&data(), &t.file).unwrap_or_else(|e| panic!("{}: {e}", t.id));
             let err = (track.length() - t.length_m).abs() / t.length_m;
             assert!(err < 0.01, "{}: {:.0} m built, {} m listed", t.id, track.length(), t.length_m);
             assert!(!t.credits.is_empty() && !t.licence.is_empty() && !t.name.is_empty() && !t.layout.is_empty(), "{}", t.id);
         }
-        let brands = lib.get("brands_hatch_indy").unwrap();
-        assert!(brands.licence.contains("Open Database License") && brands.licence.contains("Open Government Licence"));
+        let zandvoort = lib.get("zandvoort").unwrap();
+        assert!(zandvoort.licence.contains("Open Database License") && zandvoort.licence.contains("CC0"));
+        assert_eq!((zandvoort.country.as_str(), zandvoort.time_zone.as_deref()), ("NL", Some("Europe/Amsterdam")));
     }
 
     #[test]
     fn ids_and_files_both_select_a_track() {
         let lib = TrackLibrary::load(&data()).unwrap();
-        let by_id = lib.resolve("brands_hatch_indy").unwrap();
-        assert_eq!(by_id, Selection { id: Some("brands_hatch_indy".into()), file: "tracks/brands_hatch_indy.toml".into() });
+        let by_id = lib.resolve("zandvoort").unwrap();
+        assert_eq!(by_id, Selection { id: Some("zandvoort".into()), file: "tracks/zandvoort.toml".into() });
         // The old way, a file relative to data/: the id is found too.
-        assert_eq!(lib.resolve("tracks/brands_hatch_indy.toml").unwrap(), by_id);
-        assert_eq!(lib.resolve(".\\tracks\\brands_hatch_indy.toml").unwrap().id.as_deref(), Some("brands_hatch_indy"));
+        assert_eq!(lib.resolve("tracks/zandvoort.toml").unwrap(), by_id);
+        assert_eq!(lib.resolve(".\\tracks\\zandvoort.toml").unwrap().id.as_deref(), Some("zandvoort"));
         // A file the library does not list: no id.
         assert_eq!(lib.resolve("tracks/elsewhere.toml").unwrap(), Selection { id: None, file: "tracks/elsewhere.toml".into() });
-        let e = lib.resolve("brands").unwrap_err().to_string();
-        assert!(e.contains("apex_park") && e.contains("brands_hatch_indy"), "{e}");
-        assert_eq!(TrackLibrary::select(&data(), None).unwrap().id.as_deref(), Some("apex_park"));
-        let (sel, track) = Track::open(&data(), Some("apex_park")).unwrap();
-        assert_eq!((sel.file.as_str(), track.name()), ("tracks/apex_park.toml", "Apex Park"));
+        let e = lib.resolve("zand").unwrap_err().to_string();
+        assert!(e.contains("zandvoort") && e.contains("tracks/zandvoort.toml"), "{e}");
+        assert_eq!(TrackLibrary::select(&data(), None).unwrap().id.as_deref(), Some("zandvoort"));
+        let (sel, track) = Track::open(&data(), Some("zandvoort")).unwrap();
+        assert_eq!((sel.file.as_str(), track.name()), ("tracks/zandvoort.toml", "Circuit Zandvoort"));
         // No library: files still load, ids do not.
         let nowhere = data().join("no-such-dir");
         assert_eq!(TrackLibrary::select(&nowhere, Some("tracks/a.toml")).unwrap().id, None);
-        assert!(TrackLibrary::select(&nowhere, Some("apex_park")).is_err());
+        assert!(TrackLibrary::select(&nowhere, Some("zandvoort")).is_err());
     }
 
     /// The data digest is stable across loads, differs between tracks, sees
@@ -238,24 +238,23 @@ mod tests {
     /// line endings.
     #[test]
     fn data_digest_follows_the_data() {
-        let a = Track::load(&data(), "tracks/apex_park.toml").unwrap();
-        let b = Track::load(&data(), "tracks/brands_hatch_indy.toml").unwrap();
-        assert_eq!(a.data_digest(), Track::load(&data(), "tracks/apex_park.toml").unwrap().data_digest());
-        assert_ne!(a.data_digest(), b.data_digest());
-        let text = std::fs::read_to_string(data().join("tracks/apex_park.toml")).unwrap();
-        assert_eq!(Track::from_toml_str(&text).unwrap().data_digest(), a.data_digest());
+        const SQUARE: &str = "name = \"square\"\nwidth = 10.0\npoints = [[0, 0, 0], [100, 0, 0], [200, 0, 0.2], [260, 60, 0], [200, 120, 0], [100, 120, 0], [0, 120, 0], [-60, 60, 0]]\n";
+        let z = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        assert_eq!(z.data_digest(), Track::load(&data(), "tracks/zandvoort.toml").unwrap().data_digest());
+        let a = Track::from_toml_str(SQUARE).unwrap();
+        assert_eq!(a.data_digest(), Track::from_toml_str(SQUARE).unwrap().data_digest());
+        assert_ne!(a.data_digest(), z.data_digest());
         // Line endings do not count: an LF and a CRLF checkout agree.
-        let lf = text.replace("\r\n", "\n");
-        let crlf = lf.replace('\n', "\r\n");
-        assert_eq!(Track::from_toml_str(&lf).unwrap().data_digest(), a.data_digest());
+        let crlf = SQUARE.replace('\n', "\r\n");
         assert_eq!(Track::from_toml_str(&crlf).unwrap().data_digest(), a.data_digest());
-        let changed = text.replace("[200, 0, 0.2]", "[200, 0, 0.3]");
+        let changed = SQUARE.replace("[200, 0, 0.2]", "[200, 0, 0.3]");
         assert_ne!(Track::from_toml_str(&changed).unwrap().data_digest(), a.data_digest());
-        // Brands: more than the TOML text (the heightmap is in it).
-        let brands_text = std::fs::read_to_string(data().join("tracks/brands_hatch_indy.toml")).unwrap();
+        // Zandvoort: more than the TOML text (the heightmap is in it), and
+        // its line endings do not count either.
+        let text = std::fs::read_to_string(data().join("tracks/zandvoort.toml")).unwrap();
         let mut toml_only = apex_core::digest::Fnv64::new();
-        toml_only.bytes(brands_text.as_bytes());
-        assert_ne!(toml_only.finish(), b.data_digest());
+        toml_only.bytes(text.replace("\r\n", "\n").as_bytes());
+        assert_ne!(toml_only.finish(), z.data_digest());
     }
 
     #[test]

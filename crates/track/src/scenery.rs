@@ -1402,13 +1402,13 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
 
-    fn apex_park() -> Track {
-        Track::load(&data(), "tracks/apex_park.toml").unwrap()
+    fn zandvoort() -> Track {
+        Track::load(&data(), "tracks/zandvoort.toml").unwrap()
     }
 
     #[test]
     fn scenery_files_sit_beside_their_tracks() {
-        assert_eq!(scenery_path("tracks/apex_park.toml"), "tracks/apex_park.scenery.toml");
+        assert_eq!(scenery_path("tracks/zandvoort.toml"), "tracks/zandvoort.scenery.toml");
         assert_eq!(scenery_path("x"), "x.scenery.toml");
     }
 
@@ -1428,13 +1428,12 @@ mod tests {
         assert!(point_in_polygon(&pts, 10.0, 5.0) && !point_in_polygon(&pts, 13.0, 5.0));
     }
 
-    /// Apex Park has no scenery file: everything is placed, and nothing
-    /// stands on the track.
+    /// A track without a scenery file (Zandvoort with nothing mapped):
+    /// everything is placed, and nothing stands on the track.
     #[test]
-    fn apex_park_gets_placed_scenery() {
-        let track = apex_park();
-        let file = Scenery::load_file(&data(), "tracks/apex_park.toml").unwrap();
-        let sc = Scenery::build(&track, &file);
+    fn zandvoort_gets_placed_scenery() {
+        let track = zandvoort();
+        let sc = Scenery::build(&track, &SceneryFile::default());
         eprintln!("pits {:?} stands {} gantry {} posts {} boards {} trees {} barriers {:?}", sc.pits.as_ref().map(|p| (p.side, p.lane.len(), p.garages.is_some())), sc.grandstands.len(), sc.gantry.is_some(), sc.marshal_posts.len(), sc.brake_boards.len(), sc.trees.len(), sc.barriers.iter().map(|b| (b.kind, b.points.len())).collect::<Vec<_>>());
         assert!(!sc.measured_trees);
         let rails: f64 = sc.barriers.iter().filter(|b| b.kind == BarrierKind::GuardRail).map(|b| polyline_length(&b.points)).sum();
@@ -1458,10 +1457,12 @@ mod tests {
     /// the track's own (drawn with its surface).
     #[test]
     fn pits_follow_the_track_pit_lane() {
-        let track = apex_park();
+        let track = zandvoort();
         let sc = Scenery::build(&track, &SceneryFile::default());
         let pits = sc.pits.as_ref().expect("pits");
-        assert!(pits.in_track && pits.side == Side::Left);
+        // Zandvoort's lane is on the start straight's right.
+        assert!(pits.in_track && pits.side == Side::Right);
+        let side = pits.side.index();
         let lane = track.pit_lane().unwrap();
         let near = NearTrack::new(&track);
         let mut wall = 0.0;
@@ -1470,18 +1471,19 @@ mod tests {
             for p in &b.points {
                 let (i, _) = near.nearest(p.x, p.y, 50.0).unwrap();
                 let st = track.stations()[i];
-                let o = (*p - st.centre).with_z(0.0).dot(st.left);
+                let o = (*p - st.centre).with_z(0.0).dot(st.left) * lane.side();
                 let grass = track.material_at(Vec3::new(p.x, p.y, 1e6)) == crate::Material::Grass;
-                assert!(o > track.verge_outer(i)[1] - 0.3 && grass, "wall at {o:.2} m, verge {:.2}, at {p:?}", track.verge_outer(i)[1]);
+                assert!(o > track.verge_outer(i)[side] - 0.3 && grass, "wall at {o:.2} m, verge {:.2}, at {p:?}", track.verge_outer(i)[side]);
             }
         }
-        // Along the straight and round the inside of the final corner.
+        // Along the straight and round the inside of Tarzan.
         assert!(wall > 250.0, "{wall:.0} m of pit wall");
         let g = pits.garages.expect("garages behind the lane");
         assert!(g.length > 100.0, "{:.0} m of garages", g.length);
-        let k = lane.stations().len() / 2;
-        let far = lane.stations()[k].centre.y + lane.stations()[k].half_width;
-        assert!(g.front.y > far + crate::PIT_SKIRT && g.front.y < far + crate::PIT_SKIRT + 1.0, "garages {:.1} m behind the lane", g.front.y - far);
+        // Just behind the lane's far edge and its grass skirt, there.
+        let ps = lane.stations().iter().min_by(|a, b| (a.centre - g.front).with_z(0.0).length().total_cmp(&(b.centre - g.front).with_z(0.0).length())).unwrap();
+        let behind = (g.front - ps.centre).with_z(0.0).dot(g.back) - ps.half_width;
+        assert!(behind > crate::PIT_SKIRT && behind < crate::PIT_SKIRT + 1.0, "garages {behind:.1} m behind the lane");
     }
 
     fn polyline_length(p: &[Vec3]) -> f64 {
@@ -1553,13 +1555,17 @@ mod tests {
     /// placed guard rails give way next to a mapped one.
     #[test]
     fn mapped_scenery_is_placed_and_kept_off_the_track() {
-        let track = apex_park();
+        let track = zandvoort();
         let st = track.stations();
-        let s = st[300];
+        // On the back straight, on level ground either side.
+        let i0 = 3300;
+        let s = st[i0];
         let out = |o: f64| s.centre + s.left * o;
         let p = |v: Vec3| [v.x, v.y];
         let across = [p(out(-40.0)), p(out(40.0))];
-        let beside: Vec<[f64; 2]> = (0..20).map(|k| p(st[290 + k].centre + st[290 + k].left * (s.half_width + 9.0))).collect();
+        // A mapped rail where a placed one would stand, beyond the verge.
+        let rail = |i: usize| st[i].centre + st[i].left * (track.verge_outer(i)[1] + BARRIER_GAP);
+        let beside: Vec<[f64; 2]> = (0..20).map(|k| p(rail(i0 - 10 + k))).collect();
         let house = [p(out(60.0)), p(out(60.0) + s.tangent * 10.0), p(out(70.0) + s.tangent * 10.0), p(out(70.0))];
         let stand = [p(out(-45.0) - s.tangent * 30.0), p(out(-45.0) + s.tangent * 30.0), p(out(-55.0) + s.tangent * 30.0), p(out(-55.0) - s.tangent * 30.0)];
         let tree = out(-80.0) + s.tangent * 40.0;
@@ -1587,7 +1593,8 @@ mod tests {
         assert!((g.length - 60.0).abs() < 0.1 && (g.depth - 10.0).abs() < 0.1, "{g:?}");
         assert!(sc.measured_trees && sc.trees.len() == 1, "the tree on the track is dropped");
         // No placed rail next to the mapped one.
-        let mapped_mid = st[300].centre + st[300].left * (s.half_width + 9.0);
+        let mapped_mid = rail(i0);
+        assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::GuardRail && b.points.len() == 20), "the mapped rail is kept");
         let placed_near = sc
             .barriers
             .iter()
@@ -1611,8 +1618,9 @@ mod tests {
             assert!(sc.barriers.len() >= 4, "{}", t.id);
             assert!(sc.gantry.is_some(), "{}: no start gantry", t.id);
             assert!(!sc.trees.is_empty(), "{}", t.id);
-            // Imported from a source with a surface model: measured. (Monza's
-            // 5 m terrain has none, so no scenery file: all placed, APE-174.)
+            // Imported from a source with a surface model: measured. (A
+            // terrain without one gives no scenery file: all placed,
+            // APE-174.)
             if t.country != "--" && data().join(scenery_path(&t.file)).exists() {
                 assert!(sc.measured_trees && !file.trees.is_empty(), "{}: imported, but no measured trees (run track-import)", t.id);
                 assert!(!sc.buildings.is_empty(), "{}", t.id);
@@ -1635,7 +1643,7 @@ mod tests {
     /// between them, not two.
     #[test]
     fn one_barrier_between_parts_side_by_side() {
-        let track = Track::load(&data(), "tracks/brands_hatch_indy.toml").unwrap();
+        let track = zandvoort();
         let sc = Scenery::build(&track, &SceneryFile::default());
         check_clear_of_track(&track, &sc);
         let shared: Vec<Vec3> = sc

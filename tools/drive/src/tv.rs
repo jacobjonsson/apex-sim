@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn the_post_ahead_looks_at_the_car() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Track::load(&data, "tracks/apex_park.toml").unwrap();
+        let track = Track::load(&data, "tracks/zandvoort.toml").unwrap();
         let mut tv = TvCameras::new(&track);
         let n = tv.posts.len();
         assert!(n >= 6 && (track.length() / n as f64 - SPACING).abs() < 0.5 * SPACING, "{n} posts");

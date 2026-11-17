@@ -49,9 +49,9 @@
 //!        ffb-replay track [SESSION_CSV] [--car FILE] [--track TRACK]
 //!                         [--max-offset M] [--suspension | --lines]
 //!                         [--wet W]
-//! TRACK: a track library id (`brands_hatch_indy`, see
+//! TRACK: a track library id (`zandvoort`, see
 //! data/tracks/library.toml) or a track file relative to data/; default
-//! the library's first track (apex_park).
+//! the library's first track (zandvoort).
 //! --damping and --friction override the car's column (all modes); --linear
 //! drops the car's linkage (or hardpoints), bump stops and droop limits
 //! (kinematics linearised about ride height). track --suspension compares that linear

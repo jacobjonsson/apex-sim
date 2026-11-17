@@ -3,7 +3,7 @@
 //! Usage:
 //!   track-import fetch [--dry-run] [--force] [--far] RECIPE   download the inputs
 //!     (--far: only the far land's)
-//!   track-import [RECIPE]   build (default data/tracks/import/brands_hatch_indy.toml)
+//!   track-import [RECIPE]   build (default data/tracks/import/zandvoort.toml)
 //!
 //! A build whose recipe has a `[library]` table also adds or refreshes the
 //! track's entry in `data/tracks/library.toml` (see `library`).
@@ -240,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() > 1 || args.first().is_some_and(|a| a.starts_with('-')) {
         return Err(USAGE.into());
     }
-    let recipe_path = args.first().cloned().unwrap_or_else(|| "data/tracks/import/brands_hatch_indy.toml".into());
+    let recipe_path = args.first().cloned().unwrap_or_else(|| "data/tracks/import/zandvoort.toml".into());
     let recipe = load_recipe(&recipe_path)?;
     let raw = data.join(&recipe.raw);
     let read = |name: &str| {
@@ -688,33 +688,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The Brands Hatch recipe finds its lap from the start node, with no
-    /// hand-listed ways.
+    /// The Zandvoort recipe finds its lap from the start node (placed by
+    /// hand), with no hand-listed ways: the shortest lap through its
+    /// named corners.
     #[test]
-    fn brands_recipe_uses_the_start_node() {
-        let r = load_recipe("../../data/tracks/import/brands_hatch_indy.toml").unwrap();
-        assert_eq!(r.start_node, Some(1_825_805_766));
+    fn zandvoort_recipe_uses_the_start_node() {
+        let r = load_recipe("../../data/tracks/import/zandvoort.toml").unwrap();
+        assert_eq!(r.start_node, Some(12_148_116_709));
         assert!(r.ways.is_none() && r.start.is_none());
-        assert_eq!(r.layout.via, ["McLaren"]);
+        assert_eq!(r.layout.via, ["Hugenholtzbocht", "Scheivlak", "Mastersbocht", "Hans Ernst chicane", "Arie Luyendykbocht"]);
         assert_eq!(r.layout.pick, lap::Pick::Shortest);
-        assert!(!r.runoff.is_empty(), "Paddock Hill's gravel and the rest");
     }
 
-    /// The recipe's run-off zones come out in the track file as they went
-    /// in, and the generated track files carry their recipes' zones.
+    /// Run-off zones come out in the track file as they went in, and every
+    /// generated track file carries its recipe's zones (none yet at
+    /// Zandvoort: APE-315).
     #[test]
     fn runoff_passes_through_to_the_track_file() {
         #[derive(serde::Deserialize)]
         struct Zones {
             runoff: Vec<apex_track::RunoffDefinition>,
         }
-        for name in ["brands_hatch_indy", "brands_hatch_gp", "monza"] {
-            let r = load_recipe(&format!("../../data/tracks/import/{name}.toml")).unwrap();
+        let zones: Zones = toml::from_str(
+            "[[runoff]]\nsurface = \"gravel\"\nside = \"right\"\nfrom = 385.0\nto = 560.0\ndepth = 30.0\n\n\
+             [[runoff]]\nsurface = \"asphalt\"\nside = \"left\"\nfrom = 4200.0\nto = 40.0\ndepth = 12.5\n",
+        )
+        .unwrap();
+        let text = runoff_toml(&zones.runoff);
+        let back: Zones = toml::from_str(&text).unwrap();
+        assert_eq!(back.runoff, zones.runoff);
+        for entry in std::fs::read_dir("../../data/tracks/import").unwrap() {
+            let path = entry.unwrap().path();
+            let r = load_recipe(path.to_str().unwrap()).unwrap();
             let text = runoff_toml(&r.runoff);
-            let back: Zones = toml::from_str(&text).unwrap();
-            assert_eq!(back.runoff, r.runoff, "{name}");
-            let file = std::fs::read_to_string(format!("../../data/tracks/{name}.toml")).unwrap().replace("\r\n", "\n");
-            assert!(file.ends_with(&text), "{name}: the track file's run-off is not its recipe's (rebuild it, or copy the recipe's)");
+            let file = std::fs::read_to_string(format!("../../data/{}.toml", r.output)).unwrap().replace("\r\n", "\n");
+            assert!(file.ends_with(&text), "{}: the track file's run-off is not its recipe's (rebuild it, or copy the recipe's)", path.display());
         }
         assert_eq!(runoff_toml(&[]), "");
     }

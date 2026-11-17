@@ -86,7 +86,7 @@ We track the project in Linear, team **APE**
     machine-wide GPU lock (it prints who holds it and how long it waited;
     `APEX_GPU_LOCK=0` skips it, `APEX_GPU_LOCK_TIMEOUT=S` bounds the wait)
   - `cargo run --release -p apex-drive -- lap [LAPS]`: headless robot laps
-    (any of these take `--track ID`, e.g. `--track brands_hatch_indy`)
+    (any of these take `--track ID`, e.g. `--track zandvoort`)
   - `cargo run --release -p apex-ffb-replay`: replays a logged session
     (`out/drive/session.csv`) and splits steering torque by source;
     `ffb-replay parking [--car FILE] [--brake B] [--cycles N]` sweeps the wheel at
@@ -206,7 +206,7 @@ the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
 `preview[:S]` (each shot pair as one PNG, base | now | heat map, most
 changed first), `bench[:S]`, `perf` (verify's field previews),
 `scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`; arguments after
-`--` go to every run (`-- --track brands_hatch_indy`). Lap, scenario and
+`--` go to every run (`-- --track zandvoort`). Lap, scenario and
 rig numbers are deterministic, so any change is flagged; timing is flagged
 beyond the perf gate's tolerances, so give timed runs `--repeats 3`
 (alternating base and now). The base is built once per commit into a

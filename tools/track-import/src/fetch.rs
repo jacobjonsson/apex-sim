@@ -1155,8 +1155,8 @@ mod tests {
             {"product":{"id":"national_lidar_programme_intensity"},"year":{"id":"2018"},"tile":{"id":"TL9585","label":"TL98ne"},"uri":"https://x/tl"}]}"#;
         let tiles = intensity_tiles(answer).unwrap();
         assert_eq!(tiles.iter().map(|t| (t.id.as_str(), t.year.as_str())).collect::<Vec<_>>(), [("TL9585", "2018"), ("TM0080", "2021")]);
-        let d = intensity_downloads(&tiles, Path::new("raw/snetterton"));
-        assert_eq!(d[1].path, Path::new("raw/snetterton").join("intensity_TM0080_2021.tif"));
+        let d = intensity_downloads(&tiles, Path::new("raw/an_ea_track"));
+        assert_eq!(d[1].path, Path::new("raw/an_ea_track").join("intensity_TM0080_2021.tif"));
         assert_eq!((d[1].url.as_str(), d[1].kind), ("https://x/i2021", Kind::Zip));
         assert_eq!(check(Kind::Zip, b"PK\x03\x04rest"), Attempt::Ok);
         assert!(matches!(check(Kind::Zip, b"<html>"), Attempt::Fail(_)));

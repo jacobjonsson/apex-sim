@@ -240,7 +240,9 @@ it no fuel, so the table is the same with the tank in the file.
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
 response, braking distances and lap times for a real FF1600. Lap records
-exist but only for real circuits, and Apex Park is fictional. Top speed
+exist but only for real circuits, and until APE-314 the sim ran on the
+fictional Apex Park; Zandvoort is real, and checking the robot's lap there
+(2:01.1) against published FF1600 times is open (APE-351). Top speed
 (S5's ~232 km/h) depends on gearing, which is free and set per track. Ours
 is club-circuit gearing at about 195 km/h on the limiter.
 

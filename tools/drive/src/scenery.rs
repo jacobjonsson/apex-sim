@@ -1755,15 +1755,14 @@ mod tests {
     #[test]
     #[ignore]
     fn build_timing() {
-        for file in ["tracks/apex_park.toml", "tracks/brands_hatch_gp.toml"] {
-            for (name, season) in [("summer", Season::default()), ("winter", Season::new(1, 15, 51.0))] {
-                let track = Track::load(&data(), file).unwrap();
-                let t0 = std::time::Instant::now();
-                let sc = Scenery::load(&data(), file, &track).unwrap();
-                let t1 = t0.elapsed();
-                let built = SceneryMeshes::build(&track, sc, season);
-                println!("{file} ({name}): placed in {:.0} ms, meshes in {:.0} ms, {} meshes, {:.3} M triangles", t1.as_secs_f64() * 1e3, (t0.elapsed() - t1).as_secs_f64() * 1e3, built.statics.len(), built.triangles as f64 / 1e6);
-            }
+        let file = "tracks/zandvoort.toml";
+        for (name, season) in [("summer", Season::default()), ("winter", Season::new(1, 15, 51.0))] {
+            let track = Track::load(&data(), file).unwrap();
+            let t0 = std::time::Instant::now();
+            let sc = Scenery::load(&data(), file, &track).unwrap();
+            let t1 = t0.elapsed();
+            let built = SceneryMeshes::build(&track, sc, season);
+            println!("{file} ({name}): placed in {:.0} ms, meshes in {:.0} ms, {} meshes, {:.3} M triangles", t1.as_secs_f64() * 1e3, (t0.elapsed() - t1).as_secs_f64() * 1e3, built.statics.len(), built.triangles as f64 / 1e6);
         }
     }
 
@@ -1772,7 +1771,7 @@ mod tests {
     /// range from the origin: APE-102).
     #[test]
     fn levels_of_detail_tile_each_patch() {
-        let file = "tracks/brands_hatch_gp.toml";
+        let file = "tracks/zandvoort.toml";
         let track = Track::load(&data(), file).unwrap();
         let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap(), Season::default());
         let mut patches: HashMap<(u64, u64, String), Vec<[f64; 2]>> = HashMap::new();
@@ -1827,9 +1826,9 @@ mod tests {
     /// Every piece of every library track's scenery builds into closed
     /// meshes where it should, and the start lights light up in order.
     #[test]
-    fn scenery_meshes_for_apex_park() {
-        let track = Track::load(&data(), "tracks/apex_park.toml").unwrap();
-        let sc = Scenery::load(&data(), "tracks/apex_park.toml", &track).unwrap();
+    fn scenery_meshes_for_zandvoort() {
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        let sc = Scenery::load(&data(), "tracks/zandvoort.toml", &track).unwrap();
         let built = SceneryMeshes::build(&track, sc, Season::default());
         assert!(!built.statics.is_empty());
         assert_eq!(built.lamps.len(), 12);
@@ -2072,20 +2071,20 @@ mod tests {
     }
 
     /// The far land comes with the scenery: its ground and hedgerows cast
-    /// no shadow, lie on or above the plane beyond (Brands Hatch's is
-    /// measured and reaches 84 m under its datum, APE-130; its patches'
-    /// skirts hang a little under), and the trees in the heightmap's faded
-    /// rim stand on it (not buried under it).
+    /// no shadow, lie on or above the plane beyond (z = 0 for Zandvoort's
+    /// made-up far land; a measured one's lies under all of it, APE-130;
+    /// its patches' skirts hang a little under), and the trees in the
+    /// heightmap's faded rim stand on it (not buried under it).
     #[test]
     fn far_land_comes_with_the_scenery() {
-        let file = "tracks/brands_hatch_gp.toml";
+        let file = "tracks/zandvoort.toml";
         let track = Track::load(&data(), file).unwrap();
         let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap(), Season::default());
         let land: Vec<&StaticMesh> = built.statics.iter().filter(|m| m.material.detail == Detail::Grass).collect();
         assert!(land.len() > 50, "{} land meshes", land.len());
         let mut lifted = 0;
         let lowest = (built.horizon.plane_level() - crate::horizon::SKIRT - 0.6) as f32;
-        assert!(built.horizon.plane_level() < -80.0);
+        assert!(built.horizon.plane_level() <= 0.0);
         for m in &land {
             assert!(!m.cast_shadows);
             for v in &m.vertices {

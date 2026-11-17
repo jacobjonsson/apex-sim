@@ -353,7 +353,7 @@ mod tests {
     /// profile does, for bumps anywhere (across the start line too).
     #[test]
     fn a_bump_costs_what_a_whole_profile_says() {
-        let track = track("apex_park");
+        let track = track("zandvoort");
         let line = RacingLine::minimum_curvature(&track, 1.2);
         let (grip, power, drag) = car();
         let base = line.speed_profile(&grip, &power, &drag).lap_time(&line);
@@ -375,20 +375,19 @@ mod tests {
     /// found in well under a second.
     #[test]
     fn the_refined_line_is_faster_and_inside() {
-        for id in ["apex_park", "brands_hatch_indy"] {
-            let track = track(id);
-            let line = RacingLine::minimum_curvature(&track, 1.2);
-            let (grip, power, drag) = car();
-            let t = Instant::now();
-            let (fast, r) = line.minimum_time(&track, 1.2, &grip, &power, &drag);
-            let took = t.elapsed().as_secs_f64();
-            println!("{id}: {r:?} in {took:.3} s");
-            assert!(r.after < r.before - 0.05, "{r:?}");
-            let check = fast.speed_profile(&grip, &power, &drag).lap_time(&fast);
-            assert!((check - r.after).abs() < 1e-9);
-            for (s, o) in track.stations().iter().zip(&fast.offsets) {
-                assert!(o.abs() <= (s.half_width - 1.2).max(0.0) + 1e-9);
-            }
+        let id = "zandvoort";
+        let track = track(id);
+        let line = RacingLine::minimum_curvature(&track, 1.2);
+        let (grip, power, drag) = car();
+        let t = Instant::now();
+        let (fast, r) = line.minimum_time(&track, 1.2, &grip, &power, &drag);
+        let took = t.elapsed().as_secs_f64();
+        println!("{id}: {r:?} in {took:.3} s");
+        assert!(r.after < r.before - 0.05, "{r:?}");
+        let check = fast.speed_profile(&grip, &power, &drag).lap_time(&fast);
+        assert!((check - r.after).abs() < 1e-9);
+        for (s, o) in track.stations().iter().zip(&fast.offsets) {
+            assert!(o.abs() <= (s.half_width - 1.2).max(0.0) + 1e-9);
         }
     }
 }

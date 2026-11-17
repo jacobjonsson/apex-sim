@@ -41,7 +41,7 @@ fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     for t in &library.tracks {
         let place = Place::of(&data, Some(&t.id)).unwrap_or_else(|e| panic!("{}: {e}", t.id));
         let [lat, lon] = place.location;
-        // Great Britain and Italy so far: Europe.
+        // The Netherlands so far: Europe.
         assert!((35.0..61.0).contains(&lat) && (-10.0..20.0).contains(&lon), "{}: {lat} {lon}", t.id);
         assert!(place.true_north_deg.abs() < 5.0, "{}", t.id);
     }
@@ -49,32 +49,26 @@ fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     assert_eq!(Place::of(&data, None).unwrap().id, library.tracks[0].id);
     assert_eq!(Place::of(&data, Some("no_such_track")).unwrap().id, library.tracks[0].id);
 
-    // 20 June, 14:00 BST at Brands Hatch: an hour past the sun's
-    // highest (about 62 deg, due south at 13:00 BST), so a little
-    // lower and west of south.
-    let brands = Place::of(&data, Some("brands_hatch_gp")).unwrap();
-    let (sky, from) = SkyConfig::default().settings(&brands).unwrap();
-    let (e, b) = (sky.sun_elevation.to_degrees(), (sky.sun_bearing.to_degrees() - brands.true_north_deg).rem_euclid(360.0));
-    assert!((56.0..61.0).contains(&e) && (200.0..225.0).contains(&b), "{e} up at {b}");
-    assert!(from.starts_with("2026-06-20 14:00 local at brands_hatch_gp (51.36 N, 0.26 E)"), "{from}");
-    // Monza (APE-174) keeps Italy's clocks: 14:00 CEST is ~36 min
-    // past the sun's highest there (90 - 45.6 + 23.4 = 67.8 deg, at
-    // about 13:24 CEST at 9.28 E), so just below it, west of south.
-    let monza = Place::of(&data, Some("monza")).unwrap();
-    let (it_sky, it_from) = SkyConfig::default().settings(&monza).unwrap();
-    let (it_e, it_b) = (it_sky.sun_elevation.to_degrees(), (it_sky.sun_bearing.to_degrees() - monza.true_north_deg).rem_euclid(360.0));
-    assert!((64.0..68.0).contains(&it_e) && (190.0..225.0).contains(&it_b), "{it_e} up at {it_b}");
-    assert!(it_from.starts_with("2026-06-20 14:00 local at monza (45.62 N, 9.28 E)"), "{it_from}");
+    // 20 June, 14:00 CEST at Zandvoort (Dutch clocks, Central European):
+    // ~16 min past the sun's highest there (90 - 52.4 + 23.4 = 61.0 deg,
+    // at about 13:44 CEST at 4.54 E), so just below it (60.9 deg), a
+    // little west of south (188 deg).
+    let zandvoort = Place::of(&data, Some("zandvoort")).unwrap();
+    let (sky, from) = SkyConfig::default().settings(&zandvoort).unwrap();
+    let (e, b) = (sky.sun_elevation.to_degrees(), (sky.sun_bearing.to_degrees() - zandvoort.true_north_deg).rem_euclid(360.0));
+    assert!((59.5..61.5).contains(&e) && (182.0..195.0).contains(&b), "{e} up at {b}");
+    assert!(from.starts_with("2026-06-20 14:00 local at zandvoort (52.39 N, 4.54 E)"), "{from}");
     // In the track's frame the bearing is turned by true north's.
-    assert!((sky.sun_bearing.to_degrees() - (b + brands.true_north_deg)).abs() < 1e-9);
-    // The evening is lower and to the west; by hand overrides it.
-    let evening = SkyConfig { time: "20:00".into(), ..SkyConfig::default() }.settings(&brands).unwrap().0;
+    assert!((sky.sun_bearing.to_degrees() - (b + zandvoort.true_north_deg)).abs() < 1e-9);
+    // The evening is lower and to the west (21:00 CEST: ~8 deg up, in
+    // the north-west); by hand overrides it.
+    let evening = SkyConfig { time: "21:00".into(), ..SkyConfig::default() }.settings(&zandvoort).unwrap().0;
     assert!(evening.sun_elevation.to_degrees() < 15.0 && evening.sun_bearing.to_degrees().rem_euclid(360.0) > 280.0);
     let by_hand = SkyConfig { sun_elevation_deg: Some(30.0), sun_bearing_deg: Some(90.0), ..SkyConfig::default() };
-    let (sky, from) = by_hand.settings(&brands).unwrap();
+    let (sky, from) = by_hand.settings(&zandvoort).unwrap();
     assert!((sky.sun_elevation.to_degrees() - 30.0).abs() < 1e-9 && from == "placed by hand");
-    assert!(SkyConfig { sun_elevation_deg: Some(30.0), ..SkyConfig::default() }.settings(&brands).is_err());
-    assert!(SkyConfig { time: "25:00".into(), ..SkyConfig::default() }.settings(&brands).is_err());
+    assert!(SkyConfig { sun_elevation_deg: Some(30.0), ..SkyConfig::default() }.settings(&zandvoort).is_err());
+    assert!(SkyConfig { time: "25:00".into(), ..SkyConfig::default() }.settings(&zandvoort).is_err());
     // The command line: --time puts the sun by the clock over a
     // config that placed it by hand; --sun places it by hand.
     let config = DisplayConfig { sky: by_hand.clone(), ..DisplayConfig::default() };
@@ -85,13 +79,13 @@ fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     // Rain clouds the sky over and shortens the view; dry, the
     // config's sky stands.
     let rainy = DisplayArgs { rain: Some(1.0), ..DisplayArgs::default() }.apply(DisplayConfig::default());
-    let (wet, _) = rainy.sky.settings(&brands).unwrap();
+    let (wet, _) = rainy.sky.settings(&zandvoort).unwrap();
     assert!(wet.cloud_cover >= 0.999 && wet.visibility <= 3500.0, "{wet:?}");
-    let light = SkyConfig { rain: 0.2, ..SkyConfig::default() }.settings(&brands).unwrap().0;
+    let light = SkyConfig { rain: 0.2, ..SkyConfig::default() }.settings(&zandvoort).unwrap().0;
     assert!(light.cloud_cover >= 0.88 && light.visibility < 12_000.0 && light.visibility > 8_000.0, "{light:?}");
-    let dry = SkyConfig::default().settings(&brands).unwrap().0;
+    let dry = SkyConfig::default().settings(&zandvoort).unwrap().0;
     assert_eq!((dry.cloud_cover, dry.visibility), (0.25, 30_000.0));
-    assert!(SkyConfig { rain: 1.5, ..SkyConfig::default() }.settings(&brands).is_err());
+    assert!(SkyConfig { rain: 1.5, ..SkyConfig::default() }.settings(&zandvoort).is_err());
 }
 
 fn venue(tires: TireStart) -> Venue {
@@ -416,8 +410,8 @@ fn aero_channels_reach_the_session_log() {
 #[test]
 fn replay_header_rebuilds_the_venue_and_plays_back() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    // By id, as `--track apex_park`.
-    let (sel, mut track) = Track::open(&data, Some("apex_park")).unwrap();
+    // By id, as `--track zandvoort`.
+    let (sel, mut track) = Track::open(&data, Some("zandvoort")).unwrap();
     track.set_wetness(0.35);
     let digest = track.data_digest();
     let v = Venue {
@@ -431,13 +425,13 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
         ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, cold_engine: true, thermal_grip: false, model: TireModel::MagicFormula })
     };
     let h = v.replay_header("test");
-    assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/apex_park.toml"), Some("apex_park"), Some(digest)));
+    assert_eq!((h.track.as_deref(), h.track_id.as_deref(), h.track_digest), (Some("tracks/zandvoort.toml"), Some("zandvoort"), Some(digest)));
     let bytes = TapeWriter::new(&h).finish(&v.new_car());
     let tape = Tape::parse(bytes).unwrap();
     assert_eq!(tape.header, h);
     let back = Venue::from_replay(&tape.header, &data).unwrap();
     assert_eq!((&back.car_file, &back.track_file, back.wet, back.auto_start), (&v.car_file, &v.track_file, v.wet, false));
-    assert_eq!(back.track_id.as_deref(), Some("apex_park"));
+    assert_eq!(back.track_id.as_deref(), Some("zandvoort"));
     assert_eq!(track_mismatch(&tape.header, &back), None);
     let changed = replay::Header { track_digest: Some(digest ^ 1), ..tape.header.clone() };
     assert!(track_mismatch(&changed, &back).is_some_and(|w| w.contains("track data changed")));
@@ -493,13 +487,13 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
 #[test]
 fn the_session_sets_the_fuel() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) };
     let tank = v.def.params.fuel.unwrap();
     let fuel = |race: Option<RaceSetup>, arg: Option<FuelArg>| Venue { race, fuel_arg: arg, ..v.clone() }.refuel().map(|v| v.fuel);
     assert_eq!(fuel(None, None).unwrap(), None, "practice: the car as weighed");
     let (per_lap, lap) = v.fuel_estimate().unwrap();
-    assert!((0.15..0.3).contains(&per_lap) && (50.0..65.0).contains(&lap), "{per_lap} kg a lap, {lap} s");
+    assert!((0.4..0.6).contains(&per_lap) && (110.0..130.0).contains(&lap), "{per_lap} kg a lap, {lap} s");
     let race = fuel(Some(RaceSetup::race(10, 1)), None).unwrap().unwrap();
     assert!((race - 1.05 * 11.0 * per_lap).abs() < 1e-9, "{race} kg");
     let qualifying = fuel(Some(RaceSetup::qualifying(600)), None).unwrap().unwrap();
@@ -525,7 +519,7 @@ fn the_session_sets_the_fuel() {
 #[test]
 fn qualifying_sets_the_grid() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let robots = Robot { centreline: false, pace: Some(1.0), level: None };
     let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
     assert_eq!((v.grid_slot, v.number()), (Some(3), 4));
@@ -551,11 +545,11 @@ fn qualifying_sets_the_grid() {
 #[test]
 fn practice_starts_in_the_pit_lane() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let track = Arc::new(track);
     let robots = Robot { centreline: false, pace: Some(1.0), level: None };
     let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
-    let (x, y, _) = track.pit_start().expect("apex_park has a pit lane");
+    let (x, y, _) = track.pit_start().expect("zandvoort has a pit lane");
     let from = |car: &Car, (x, y): (f64, f64)| (car.position.x - x).hypot(car.position.y - y);
     let at = |car: &Car| from(car, (x, y));
     let mut car = v.new_car();
@@ -592,7 +586,7 @@ fn practice_starts_in_the_pit_lane() {
 #[test]
 fn a_field_replays_bit_identical_and_a_changed_one_is_caught() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("apex_park")).unwrap();
+    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let robots = Robot { centreline: false, pace: Some(1.0), level: None };
     let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Middle, robots);
     assert_eq!((v.field, v.grid_slot, v.number()), (4, Some(2), 3));
@@ -885,7 +879,7 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
     assert!(refused(&["bench", "--quality", "ultra"]).contains("\"ultra\""));
     // A command after the options, or a second one.
     assert!(refused(&["--triple", "menu"]).contains("comes first"));
-    assert!(refused(&["--track", "brands_hatch_gp", "preview"]).contains("comes first"));
+    assert!(refused(&["--track", "zandvoort", "preview"]).contains("comes first"));
     assert!(refused(&["menu", "drive"]).contains("comes first"));
     assert!(refused(&["preview", "10", "lap"]).contains("comes first"));
     for args in [
@@ -957,10 +951,10 @@ fn the_documented_command_lines_parse() {
     assert_eq!(mode, Mode::Drive);
     assert!(o.track.is_none() && !o.proving_ground && o.car_file == DEFAULT_CAR && o.stream_port == Some(stream::DEFAULT_PORT));
     assert!(o.robot.pace.is_none() && !o.robot.centreline && o.auto_start && o.speed == 1.0);
-    let (mode, o) = runs(&["--track", "brands_hatch_gp", "--triple"]);
-    assert!(mode == Mode::Drive && o.track.as_deref() == Some("brands_hatch_gp") && o.display.triple);
+    let (mode, o) = runs(&["--track", "zandvoort", "--triple"]);
+    assert!(mode == Mode::Drive && o.track.as_deref() == Some("zandvoort") && o.display.triple);
 
-    let (mode, o) = runs(&["preview", "20", "--track", "brands_hatch_gp", "--shots", "DIR", "--repeatable"]);
+    let (mode, o) = runs(&["preview", "20", "--track", "zandvoort", "--shots", "DIR", "--repeatable"]);
     assert_eq!(mode, Mode::Preview { seconds: 20.0 });
     assert!(o.display.shots == Some(PathBuf::from("DIR")) && o.display.repeatable);
     assert_eq!(runs(&["preview"]).0, Mode::Preview { seconds: 10.0 });
@@ -979,8 +973,8 @@ fn the_documented_command_lines_parse() {
     assert_eq!(runs(&["lap"]).0, Mode::Lap { laps: 2 });
     let (_, o) = runs(&["lap", "--race", "5", "--qualify", "10", "--camera", "tv"]);
     assert!(o.race == Some(5) && o.qualify == Some(10.0) && o.display.camera.as_deref() == Some("tv"));
-    let (mode, o) = runs(&["lap", "3", "--track", "cadwell_park"]);
-    assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("cadwell_park"));
+    let (mode, o) = runs(&["lap", "3", "--track", "zandvoort"]);
+    assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("zandvoort"));
     let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);
     assert!(o.robot.pace == Some(0.9) && o.robot.centreline);
     assert_eq!(runs(&["lap", "--fuel", "full"]).1.fuel, Some(FuelArg::Full));
@@ -998,7 +992,7 @@ fn the_documented_command_lines_parse() {
     assert!(mode == Mode::Replay { file: PathBuf::from("out/drive/session.replay") } && o.headless && o.speed == 4.0);
 
     assert_eq!(runs(&["menu"]).0, Mode::Menu);
-    assert_eq!(runs(&["menu", "--track", "brands_hatch_indy", "--triple"]).0, Mode::Menu);
+    assert_eq!(runs(&["menu", "--track", "zandvoort", "--triple"]).0, Mode::Menu);
     let (mode, o) = runs(&["menu-preview", "--shots", "DIR", "--triple", "--test-library"]);
     assert!(mode == Mode::MenuPreview && o.display.shots.is_some() && o.display.triple && o.display.test_library);
     assert_eq!(runs(&["calibrate"]).0, Mode::Calibrate { device: None });

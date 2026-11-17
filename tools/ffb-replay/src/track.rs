@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn on_track_and_ahead_agree_with_locate() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Track::load(&data, "tracks/apex_park.toml").expect("track");
+        let track = Track::load(&data, "tracks/zandvoort.toml").expect("track");
         for (s, o) in [(10.0, 0.0), (500.3, 3.2), (1200.0, -4.5)] {
             let p = on_track(&track, s, o);
             let loc = track.locate(p, None);

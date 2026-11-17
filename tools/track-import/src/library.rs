@@ -204,9 +204,9 @@ pub fn upsert(text: &str, entry: &Entry) -> Result<(String, Change), String> {
 mod tests {
     use super::*;
 
-    const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"apex_park\"\nfile = \"tracks/apex_park.toml\"\nname = \"Apex Park\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\nrobot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"brands_hatch_indy\"\nfile = \"tracks/brands_hatch_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\nrobot_lap = [56.87, 57.87] # measured 0:57.373\n";
+    const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\"\nfile = \"tracks/club.toml\"\nname = \"Club\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\nrobot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\"\nfile = \"tracks/kent_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\nrobot_lap = [56.87, 57.87] # measured 0:57.373\n";
 
-    /// Brands Hatch's start/finish line on the National Grid.
+    /// An English start/finish line on the National Grid (Brands Hatch's).
     const BRANDS: (f64, f64) = (557_450.4, 164_775.6);
 
     fn info(note: Option<&str>) -> Info {
@@ -232,19 +232,19 @@ mod tests {
 
     #[test]
     fn upsert_replaces_one_block_and_keeps_the_rest() {
-        let e = Entry::new("brands_hatch_indy", "tracks/brands_hatch_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()], ..Sources::default() }, BRANDS);
+        let e = Entry::new("kent_indy", "tracks/kent_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()], ..Sources::default() }, BRANDS);
         let (out, change) = upsert(LIB, &e).unwrap();
         assert_eq!(change, Change::Updated);
         // Header and the other entry untouched; robot_lap and its comment kept.
-        assert!(out.starts_with("# The track library.\n# (header comments)\n\n[[track]]\nid = \"apex_park\""));
-        assert!(out.contains("robot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"brands_hatch_indy\""));
+        assert!(out.starts_with("# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\""));
+        assert!(out.contains("robot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\""));
         assert!(out.contains("length_m = 1931\n") && !out.contains("credits = \"old\""));
         assert!(out.ends_with("robot_lap = [56.87, 57.87] # measured 0:57.373\n"), "{out}");
         // Again: nothing to change.
         let (again, change) = upsert(&out, &e).unwrap();
         assert_eq!((again.as_str(), change), (out.as_str(), Change::Unchanged));
         // A new id is appended, without a robot_lap.
-        let new = Entry::new("brands_hatch_gp", "tracks/brands_hatch_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default(), BRANDS);
+        let new = Entry::new("kent_gp", "tracks/kent_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default(), BRANDS);
         let (added, change) = upsert(&out, &new).unwrap();
         assert_eq!(change, Change::Added);
         assert!(added.starts_with(&out) && added.ends_with("Terrain data: Open Government Licence v3.0.\"\n"), "{added}");
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn upsert_refuses_a_broken_result() {
         // The same file as another id: the library parser rejects it.
-        let clash = Entry::new("other", "tracks/apex_park.toml", &info(None), 100.0, &Sources::default(), BRANDS);
+        let clash = Entry::new("other", "tracks/club.toml", &info(None), 100.0, &Sources::default(), BRANDS);
         assert!(upsert(LIB, &clash).unwrap_err().contains("would not load"));
         assert_eq!(quote("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\"");
     }

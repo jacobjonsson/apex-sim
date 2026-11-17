@@ -842,8 +842,8 @@ mod tests {
         Header {
             dt: 1e-3,
             car: "cars/ff1600_placeholder.toml".into(),
-            track: Some("tracks/apex_park.toml".into()),
-            track_id: Some("apex_park".into()),
+            track: Some("tracks/zandvoort.toml".into()),
+            track_id: Some("zandvoort".into()),
             track_digest: Some(0x0123_4567_89ab_cdef),
             wetness: None,
             air: 293.15,
@@ -874,7 +874,7 @@ mod tests {
 
     fn setup() -> (Arc<Track>, impl Fn() -> Car) {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let track = Arc::new(Track::load(&data, "tracks/apex_park.toml").expect("track"));
+        let track = Arc::new(Track::load(&data, "tracks/zandvoort.toml").expect("track"));
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
         let t = track.clone();
         let new_car = move || {
@@ -1092,7 +1092,7 @@ mod tests {
         let v4 = w.finish(&Car::new(setup_def()));
         let tape = Tape::parse(v4.clone()).unwrap();
         assert_eq!(tape.header, h);
-        assert_eq!((tape.header.track_id.as_deref(), tape.header.track_digest), (Some("apex_park"), Some(0x0123_4567_89ab_cdef)));
+        assert_eq!((tape.header.track_id.as_deref(), tape.header.track_digest), (Some("zandvoort"), Some(0x0123_4567_89ab_cdef)));
         assert_eq!(tape.header.grid_slot, Some(5));
         assert_eq!((tape.header.field, tape.header.robots_pace, tape.field_digest), (12, Some(1.05), Some(0xFEED)));
 
@@ -1191,7 +1191,7 @@ mod tests {
         // Version 1: the same file without the id and digest fields.
         let at = 8 + 2 + 8 + (2 + h.car.len()) + (2 + h.track.as_ref().unwrap().len());
         let mut v1 = v2[..at].to_vec();
-        v1.extend_from_slice(&v2[at + 2 + "apex_park".len() + 1 + 8..]);
+        v1.extend_from_slice(&v2[at + 2 + "zandvoort".len() + 1 + 8..]);
         v1[8] = 1;
         let old = Tape::parse(v1).expect("version 1 reads");
         assert_eq!(old.header, Header { track_id: None, track_digest: None, grid_slot: None, field: 1, robots_pace: None, race: None, grid: None, ..h });

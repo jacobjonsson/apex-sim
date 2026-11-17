@@ -136,7 +136,7 @@ The track library, `data/tracks/library.toml`, lists every track with its
 id, display name, layout, length, country, credits and licence. Every tool
 (`drive`, `drive preview`, `drive lap`, `drive audio`, `track-info`,
 `ffb-replay track`) takes `--track ID` (`track-info ID`); a track file
-relative to `data/` (`--track tracks/brands_hatch_indy.toml`) still works.
+relative to `data/` (`--track tracks/zandvoort.toml`) still works.
 `drive tracks` lists the library (it touches no devices). A track needs
 an entry there to be picked by id: `track-import` writes an imported
 track's entry itself (from the recipe's `[library]` table: venue, layout,
@@ -306,45 +306,41 @@ vapour_cm3_per_kelvin = 0.15
 # [brakes.rear] likewise
 ```
 
-- `apex_park` (the default): an original 1.9 km club circuit.
-- `brands_hatch_indy`: the Brands Hatch Indy circuit, built by
-  `track-import` from public data: Environment Agency 1 m LiDAR terrain
-  (Open Government Licence) and an OpenStreetMap outline (ODbL; the track
-  file and its `.height` file are under the ODbL). Approximate, not a
-  survey: see the notes at the top of the file.
-- `brands_hatch_gp`: the 3.9 km Brands Hatch Grand Prix circuit, from the
-  same sources and the same terrain tile.
-- `oulton_park_island`, `snetterton_300`, `cadwell_park`: Oulton Park
-  (Island, 3.6 km), Snetterton (300, 4.8 km) and Cadwell Park (full
-  circuit, 3.5 km), from the same kinds of sources. Their widths are
-  measured in LiDAR intensity like the others (OpenStreetMap maps few
-  grass edges at Oulton Park and none at Snetterton), and Cadwell Park's
-  start/finish line is placed by hand (none is mapped).
-
-All imported tracks have the same licences and the same caveat.
+- `zandvoort` (the default, and the only track since APE-314): Circuit
+  Zandvoort, the 4.26 km Grand Prix circuit, built by `track-import` from
+  public data: AHN4 0.5 m LiDAR ground and surface models via PDOK (CC0),
+  asphalt edges from PDOK's 2024 aerial photo (CC BY 4.0) and an
+  OpenStreetMap outline (ODbL; the track file and its `.height` file are
+  under the ODbL). The banking (Hugenholtzbocht, Arie Luyendykbocht) is
+  measured. Approximate, not a survey: see the notes at the top of the
+  file. It has no measured far land yet (the made-up one stands in) and
+  its run-off, kerbs and barriers are placed, not mapped (APE-315).
 
 ```bash
 cargo run --release -p apex-drive -- tracks
-cargo run --release -p apex-drive -- preview 60 --track brands_hatch_indy
+cargo run --release -p apex-drive -- preview 60 --track zandvoort
 ```
 
-To rebuild one (here Brands Hatch Indy; each has a recipe in
-`data/tracks/import/`), fetch the inputs into its git-ignored `data/raw/` folder
-(`fetch` builds the Environment Agency WCS and Overpass requests from the
+To rebuild it (its recipe is `data/tracks/import/zandvoort.toml`), fetch
+the inputs into its git-ignored `data/raw/` folder (`fetch` builds the
+terrain service's requests (AHN4 via PDOK here; the Environment Agency,
+Regione Lombardia and Wallonia sources are still there for other
+recipes), the aerial photo's tiles and the Overpass query from the
 recipe's bbox, shows each file's name, URL and estimated size and asks
-before downloading; `--dry-run` only shows, `--force` fetches files already
-on disk again), then build:
+before downloading; `--dry-run` only shows, `--force` fetches files
+already on disk again), then build:
 
 ```bash
-cargo run --release -p apex-track-import -- fetch --dry-run data/tracks/import/brands_hatch_indy.toml
-cargo run --release -p apex-track-import -- fetch data/tracks/import/brands_hatch_indy.toml
-cargo run --release -p apex-track-import -- data/tracks/import/brands_hatch_indy.toml
+cargo run --release -p apex-track-import -- fetch --dry-run data/tracks/import/zandvoort.toml
+cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
+cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
 ```
 
 A new recipe needs a `bbox` ([south, west, north, east]), a `raw` folder,
 the OpenStreetMap node of the start/finish line (`start_node`, the node
-tagged `raceway=start-finish`), a layout hint and options; see the Brands
-Hatch recipe. The importer walks the connected raceway ways from that node
+tagged `raceway=start-finish`, or one placed by hand where none is, as at
+Zandvoort), a layout hint and options; see the Zandvoort recipe. The
+importer walks the connected raceway ways from that node
 until they close the lap, leaving out pit lanes and disused or unpaved
 ways; the hint picks the layout where loops branch (`via` / `avoid`: way
 names or ids; `pick = "shortest"` (default) or `"longest"`). It prints the
@@ -352,21 +348,24 @@ ways it chained and the other loops it found. A recipe can still list the
 way ids itself (`ways`, with `start = [lat, lon]`). Where OpenStreetMap
 maps too few grass edges to measure the width (under 10 % of the lap with
 both sides mapped), the build needs `width` (metres) in the recipe and uses
-that one width. Where two parts of a lap run side by side (Cadwell Park's
-start straight and the run up to the Mountain, 13 m apart), each part's
-verge stops halfway across the grass between their kerbs.
+that one width. Where two parts of a lap run side by side (the two legs of
+Zandvoort's Hans Ernst chicane), each part's verge stops halfway across
+the grass between their kerbs.
 Where something other than the road (an earth bank, a pit lane at another
 height) falls under the surface fit, the importer refits that station on
 the dominant plane and says how many it refitted.
 
-With `intensity = true` (all imported tracks use it), the asphalt edges
+With `photo = true` (Zandvoort, APE-316) the asphalt edges are measured in
+the aerial photo (`tools/track-import/src/photo.rs`), else taken from the
+mapped grass. With `intensity = true` (for Environment Agency terrain;
+the old English tracks used it), the asphalt edges
 come from the Environment Agency's National LIDAR Programme intensity (1 m,
 OGL): asphalt returns little of the laser and grass, paint and kerbs much
 more, so the edge is the middle of that step across the track. `fetch` asks
 the Environment Agency's survey catalogue which 5 km tiles cover the bbox,
 downloads the latest survey of each (a ~40 MB zip) and unzips it to
 `intensity_<tile>_<year>.tif` (the year goes into the credits). Where the intensity shows no clear edge, the mapped
-grass edge is used. Measured this way the imported tracks are 8-10 m wide
+grass edge is used. Measured this way the English tracks were 8-10 m wide
 (typical), about 1 m narrower than the grass edges made them: OpenStreetMap's
 grass starts beyond the kerb.
 
@@ -381,21 +380,21 @@ overlay before trusting a new import.
 
 The build also writes the track's scenery, `data/tracks/<track>.scenery.toml`
 (next to the track file; same licences), when the recipe's surface model and
-features are on disk (`fetch` downloads both: the Environment Agency LIDAR
-Composite First Return DSM, 1 m, over the terrain's box, and an Overpass
-query for `barrier` and `building` ways). Trees are the local maxima of the
+features are on disk (`fetch` downloads both: the terrain source's surface
+model over the terrain's box, AHN4's 0.5 m DSM at Zandvoort, and an
+Overpass query for `barrier` and `building` ways). Trees are the local maxima of the
 canopy height (surface minus ground), buildings the OpenStreetMap footprints
 at their LiDAR roof height (plus smooth raised patches the map lacks),
 barriers the mapped fences, guard rails and walls. `scenery.png` in the
 diagnostics shows them on the canopy height. The sim adds what it places
 from the track itself (guard rails along the verges where nothing is mapped,
 tyre walls, the pit wall and lane, start gantry, marshal posts, braking
-boards; procedural woods for a track without a scenery file, such as Apex
-Park); `cargo test` checks every library track's scenery keeps off the
-track.
+boards; procedural woods for a track without a scenery file); `cargo test`
+checks every library track's scenery keeps off the track.
 
-A recipe's `[far]` table (every imported track has one: 12 x 12 km round
-its start line) adds the far land kilometres round the circuit (`grid`: a
+A recipe's `[far]` table (12 x 12 km round its start line; Environment
+Agency terrain only so far, and none yet for Zandvoort: APE-315) adds the
+far land kilometres round the circuit (`grid`: a
 National Grid box; `cell`: 10 m; `output`: the far file, shared by layouts
 of one venue). `fetch` asks the Environment Agency WCS for the same DTM and
 first-return DSM scaled down to `cell` on the server (`SCALESIZE`; each

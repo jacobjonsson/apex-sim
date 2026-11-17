@@ -39,20 +39,24 @@ fn no_contact(run: &Run) -> Result<String, String> {
 
 // ------------------------------------------------------------- two_car_pass
 
-/// A slower robot ahead, a faster one close behind, coming up to the
-/// longest straight: the faster car presses until the slower one makes
-/// room (APE-33), and goes by.
+/// A slower robot ahead, a faster one close behind, coming up to a long
+/// straight: the faster car presses until the slower one makes room
+/// (APE-33), and goes by. At Zandvoort the back straight into the Hans
+/// Ernst chicane (300 m): on the main straight into Tarzan (560 m, the
+/// longest) the slower car makes room in time in only about half the
+/// seeds (APE-348).
 pub const TWO_CAR_PASS: Scenario = Scenario {
     name: "two_car_pass",
-    about: "c1 (slow_g) ahead, c0 (fast_g) gap m behind, both on the line `lead` m before Apex Park's longest straight; c0 must get by",
+    about: "c1 (slow_g) ahead, c0 (fast_g) gap m behind, both on the line `lead` m before Zandvoort's back straight (`straight`); c0 must get by",
     seeds: "the gap (+-4 m) and the slow car's pace (+-0.01 g)",
-    track: "apex_park",
+    track: "zandvoort",
     params: &[
         Param { key: "limit", default: 150.0, about: "time limit [s]" },
         Param { key: "slow_g", default: 1.0, about: "the car ahead's pace [g]" },
         Param { key: "fast_g", default: 1.1, about: "the car behind's pace [g]" },
         Param { key: "gap", default: 15.0, about: "start gap, centre to centre [m]" },
         Param { key: "lead", default: 1700.0, about: "start this far before the straight [m] (the robots make room only after 1500 m)" },
+        Param { key: "straight", default: 1.0, about: "which straight, by length: 0 the longest (the main straight), 1 the next (the back straight)" },
         Param { key: "pass_by", default: 120.0, about: "the pass must be done by [s]" },
         Param { key: "after", default: 15.0, about: "run on after the pass [s]" },
     ],
@@ -89,7 +93,8 @@ fn two_car_pass_setup(site: &Arc<Site>, p: &Params, seed: u64) -> AnyResult<Setu
     let mut s = Setup::grid(site, 2, true, p);
     s.pace(0, p.get("fast_g"));
     s.pace(1, p.get("slow_g") + 0.01 * jitter(seed, 1));
-    let (straight, _) = site.straights()[0];
+    let straights = site.straights();
+    let (straight, _) = straights[(p.get("straight").max(0.0) as usize).min(straights.len() - 1)];
     let ahead = straight - p.get("lead");
     let gap = p.get("gap") + 4.0 * jitter(seed, 2);
     // Both at the slower car's speed (the car behind gains on it anyway).
@@ -109,14 +114,14 @@ fn two_car_pass_watch(w: &mut World) -> bool {
 
 // --------------------------------------------------------- standing_start_12
 
-/// Twelve robots, each its own driver, from Brands Hatch Indy's grid
-/// through Paddock Hill, Druids and Graham Hill: away cleanly, no jumps,
-/// no touching.
+/// Twelve robots, each its own driver, from Zandvoort's grid through
+/// Tarzan, the Gerlachbocht and the Hugenholtzbocht: away cleanly, no
+/// jumps, no touching.
 pub const STANDING_START_12: Scenario = Scenario {
     name: "standing_start_12",
-    about: "12 robots (field drivers, cold tires) race from Brands Hatch Indy's grid; all must reach turn 3 without contact",
+    about: "12 robots (field drivers, cold tires) race from Zandvoort's grid; all must reach turn 3 (the Hugenholtzbocht) without contact",
     seeds: "the start lights' hold and the grid order (who drives which slot)",
-    track: "brands_hatch_indy",
+    track: "zandvoort",
     params: &[
         Param { key: "limit", default: 60.0, about: "time limit [s]" },
         Param { key: "cars", default: 12.0, about: "cars on the grid" },
@@ -202,9 +207,9 @@ const STOPPED: f64 = 3.0;
 /// stop, not sit in the barrier, not go through.
 pub const BARRIER_HIT_25: Scenario = Scenario {
     name: "barrier_hit_25",
-    about: "c0 alone, coasting at `speed` straight on from `run_up` m before one of Apex Park's bends into its barrier",
-    seeds: "which bend (seed k: the k-th tightest), so another barrier and angle",
-    track: "apex_park",
+    about: "c0 alone, coasting at `speed` straight on from `run_up` m before one of Zandvoort's tight, flat bends into its barrier",
+    seeds: "which bend (seed k: the k-th tightest of the bends under 50 m radius and 8 deg of banking; 7 at Zandvoort, seed 8 is seed 1's), so another barrier and angle",
+    track: "zandvoort",
     params: &[
         Param { key: "limit", default: 8.0, about: "time limit [s]" },
         Param { key: "speed", default: 25.0, about: "speed at the start [m/s]" },
@@ -214,7 +219,12 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
     ],
     setup: |site, p, seed| {
         let mut s = Setup::grid(site, 1, true, p);
-        let mut bends = site.corners();
+        // The tight bends (radius under 50 m), not steeply banked: on such a one
+        // (Zandvoort's Hugenholtzbocht, 10 deg) the banking turns the car
+        // along before it reaches the barrier, a glancing blow that keeps
+        // most of its speed.
+        let flat = |s: f64| site.track.stations()[site.track.station_index(s)].bank.abs() < 8f64.to_radians();
+        let mut bends: Vec<(f64, f64)> = site.corners().into_iter().filter(|&(s, k)| k.abs() > 1.0 / 50.0 && flat(s)).collect();
         bends.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
         let (apex, _) = bends.get((seed as usize - 1) % bends.len().max(1)).copied().ok_or("no bends")?;
         s.place(0, apex - p.get("run_up"), 0.0, 0.0, p.get("speed"));
@@ -275,9 +285,9 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
 /// on.
 pub const SIDE_CONTACT: Scenario = Scenario {
     name: "side_contact",
-    about: "c0 (scripted) beside the robot c1 on Apex Park's longest straight, `across` m apart at `speed`, swerves into it for steer_for s, then holds its lane (handover=1: its robot drives on)",
+    about: "c0 (scripted) beside the robot c1 on Zandvoort's main straight, `into` m along it, `across` m apart at `speed`, swerves into it for steer_for s, then holds its lane (handover=1: its robot drives on)",
     seeds: "how far apart (+-0.25 m) and how hard it steers (+-3 deg)",
-    track: "apex_park",
+    track: "zandvoort",
     params: &[
         Param { key: "limit", default: 10.0, about: "time limit [s]" },
         Param { key: "speed", default: 30.0, about: "both cars' speed at the start [m/s]" },
@@ -286,11 +296,14 @@ pub const SIDE_CONTACT: Scenario = Scenario {
         Param { key: "steer_for", default: 0.6, about: "c0 steers into c1 for this long, then its robot drives [s]" },
         Param { key: "max_touch", default: 0.3, about: "longest one touch may last [s]" },
         Param { key: "handover", default: 0.0, about: "1: c0's robot takes over after the swerve (0: c0 holds its lane)" },
+        Param { key: "straight", default: 0.0, about: "which straight, by length: 0 the longest (the main straight), 1 the next (the back straight)" },
+        Param { key: "into", default: 300.0, about: "this far into the straight [m]: past the main straight's kink, 40 m before the line" },
     ],
     setup: |site, p, seed| {
         let mut s = Setup::grid(site, 2, true, p);
-        let (straight, _) = site.straights()[0];
-        let at = straight + 40.0;
+        let straights = site.straights();
+        let (straight, _) = straights[(p.get("straight").max(0.0) as usize).min(straights.len() - 1)];
+        let at = straight + p.get("into");
         let st = site.track.stations()[site.track.station_index(at)];
         let (line, _) = site.line_at(at);
         // c0 on the side of c1 with more room.
@@ -375,19 +388,22 @@ fn hold_lane(car: &apex_vehicle::Car, track: &apex_track::Track, offset: f64, sp
 /// race on, nobody touching.
 pub const SPIN_RECOVERY: Scenario = Scenario {
     name: "spin_recovery",
-    about: "c0 sliding at `speed` along Apex Park's longest straight, turned `yaw_deg` off it, ends up facing the wrong way; c1, c2 on the line 120 and 220 m behind",
+    about: "c0 sliding at `speed` along Zandvoort's main straight, `into` m along it, turned `yaw_deg` off it, ends up facing the wrong way; c1, c2 on the line 120 and 220 m behind",
     seeds: "the angle (+-25 deg) and which way",
-    track: "apex_park",
+    track: "zandvoort",
     params: &[
         Param { key: "limit", default: 60.0, about: "time limit [s]" },
         Param { key: "speed", default: 12.0, about: "c0's speed at the start [m/s]" },
         Param { key: "yaw_deg", default: 150.0, about: "c0 turned this far off the lap [deg]" },
         Param { key: "racing_by", default: 40.0, about: "racing again (10 m/s along the lap) by [s]" },
+        Param { key: "straight", default: 0.0, about: "which straight, by length: 0 the longest (the main straight), 1 the next (the back straight)" },
+        Param { key: "into", default: 60.0, about: "this far into the straight [m]" },
     ],
     setup: |site, p, seed| {
         let mut s = Setup::grid(site, 3, true, p);
-        let (straight, _) = site.straights()[0];
-        let at = straight + 60.0;
+        let straights = site.straights();
+        let (straight, _) = straights[(p.get("straight").max(0.0) as usize).min(straights.len() - 1)];
+        let at = straight + p.get("into");
         let (line, _) = site.line_at(at);
         let sign = if jitter(seed, 2) < 0.0 { -1.0 } else { 1.0 };
         let yaw = sign * (p.get("yaw_deg") + 25.0 * jitter(seed, 1)).to_radians();

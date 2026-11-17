@@ -106,9 +106,9 @@
 //!
 //! Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
 //!          --track TRACK a track library id (`drive tracks` lists them,
-//!                        e.g. brands_hatch_indy) or a track file relative
-//!                        to data/ (tracks/brands_hatch_indy.toml); default
-//!                        the library's first track, apex_park
+//!                        e.g. zandvoort) or a track file relative
+//!                        to data/ (tracks/zandvoort.toml); default
+//!                        the library's first track, zandvoort
 //!          --proving-ground   the flat proving ground instead of a track
 //!          --gain F      override ffb_gain from the config
 //!          --triple      triple-screen projection (geometry from
@@ -129,8 +129,9 @@
 //!          --date D      the day, MM-DD or YYYY-MM-DD, and
 //!          --time HH:MM  the local time at the track: the sun is where it
 //!                        is then, seen from the track's place in the
-//!                        library (Apex Park's for the proving ground);
-//!                        override [display.sky]; default 06-20 14:00
+//!                        library (the default track's for the proving
+//!                        ground); override [display.sky]; default 06-20
+//!                        14:00
 //!          --sun E,B     the sun E deg above the horizon at bearing B deg
 //!                        (clockwise from true north) instead
 //!          --clouds C    share of the sky in cloud, 0 (clear) .. 1,
