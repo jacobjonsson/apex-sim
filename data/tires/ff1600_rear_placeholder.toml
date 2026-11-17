@@ -27,7 +27,17 @@ unloaded_radius = 0.2794 # m [inf: S1] 7.0/22.0-13: 22.0 in / 2
 vertical_stiffness = 180000.0             # N/m
 longitudinal_carcass_stiffness = 350000.0 # N/m -> sigma_x ~0.15 m at Fz0
 lateral_carcass_stiffness = 120000.0      # N/m -> sigma_y ~0.35 m at Fz0
-rolling_resistance = 0.012
+# Rolling loss (APE-383): Wong's fit to bias-ply car tires at rated load and
+# pressure, fr = 0.0169 + 0.19e-6 V^2 (V in km/h, measured to 150; S28),
+# here per (m/s)^2: 0.19e-6 x 3.6^2 = 2.46e-6; 0.020 at 128 km/h (the lap's
+# mean), 0.024 at 200 (extrapolated). No cross-ply racing tire's is
+# published; a radial loses as little as 60 % of a bias-ply (S28). The loss
+# works on Fz + 0.1 (|Fx| + |Fy|): Kelly & Sharp's carcass heat with
+# Tremlett & Limebeer's k1 = k2 = 0.1, k3 = 1 (S27). Before: 0.012 [est] at
+# any speed, on Fz alone.
+rolling_resistance = 0.0169
+rolling_resistance_speed = 2.46e-6  # s^2/m^2
+hysteresis_force_share = 0.1
 torsional_stiffness = 1500.0  # N m/rad, contact patch twist
 torsional_damping = 50.0      # N m s/rad
 patch_radius = 0.035           # m -> bore torque limit ~36 N m per front tire at rest

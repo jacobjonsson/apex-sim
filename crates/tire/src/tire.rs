@@ -17,8 +17,20 @@ pub struct Structure {
     pub longitudinal_carcass_stiffness: f64,
     /// Lateral carcass stiffness [N/m].
     pub lateral_carcass_stiffness: f64,
-    /// Rolling resistance coefficient [-] (resisting moment / (Fz * R_loaded)).
+    /// Rolling resistance coefficient [-] (resisting moment / (Fz * R_loaded)),
+    /// at a standstill: see [`Self::rolling_resistance_at`].
     pub rolling_resistance: f64,
+    /// Growth of the rolling resistance coefficient with speed [s^2/m^2]:
+    /// `rolling_resistance + rolling_resistance_speed v^2` (APE-383, the
+    /// form of Wong's fits to measured car tires). 0 when absent.
+    #[serde(default)]
+    pub rolling_resistance_speed: f64,
+    /// Carcass hysteresis from the horizontal forces, relative to the
+    /// vertical load's [-] (APE-383): the rolling loss works on
+    /// `Fz + k (|Fx| + |Fy|)` (Kelly & Sharp's carcass damping heat;
+    /// Tremlett & Limebeer's k1 = k2 = 0.1 x k3). 0 when absent.
+    #[serde(default)]
+    pub hysteresis_force_share: f64,
     /// Torsional stiffness of the contact patch about the vertical [N m/rad].
     pub torsional_stiffness: f64,
     /// Torsional damping of the contact patch [N m s/rad].
@@ -39,6 +51,8 @@ impl Structure {
             (self.longitudinal_carcass_stiffness > 0.0, "structure.longitudinal_carcass_stiffness must be > 0"),
             (self.lateral_carcass_stiffness > 0.0, "structure.lateral_carcass_stiffness must be > 0"),
             (self.rolling_resistance >= 0.0, "structure.rolling_resistance must be >= 0"),
+            (self.rolling_resistance_speed >= 0.0, "structure.rolling_resistance_speed must be >= 0"),
+            (self.hysteresis_force_share >= 0.0, "structure.hysteresis_force_share must be >= 0"),
             (self.torsional_stiffness > 0.0, "structure.torsional_stiffness must be > 0"),
             (self.torsional_damping >= 0.0, "structure.torsional_damping must be >= 0"),
             (self.patch_radius > 0.0, "structure.patch_radius must be > 0"),
@@ -49,7 +63,29 @@ impl Structure {
             None => Ok(()),
         }
     }
+
+    /// Rolling resistance coefficient at `speed` over the ground [m/s] [-],
+    /// on the vertical load alone.
+    pub fn rolling_resistance_at(&self, speed: f64) -> f64 {
+        self.rolling_resistance + self.rolling_resistance_speed * speed * speed
+    }
+
+    /// The load the rolling hysteresis works on [N]: `Fz + k (|Fx| + |Fy|)`
+    /// with `k` = `hysteresis_force_share`, the horizontal part faded in
+    /// over the first [`HYSTERESIS_FADE_SPEED`] of rolling (a tire at rest
+    /// cycles no rubber); zero off the ground.
+    pub fn hysteresis_load(&self, fx: f64, fy: f64, fz: f64, speed: f64) -> f64 {
+        if fz <= 0.0 {
+            return 0.0;
+        }
+        let fade = (speed.abs() / HYSTERESIS_FADE_SPEED).min(1.0);
+        fz + fade * self.hysteresis_force_share * (fx.abs() + fy.abs())
+    }
 }
+
+/// Speed over which the horizontal forces' share of the rolling
+/// hysteresis fades in from a standstill [m/s] [model].
+pub const HYSTERESIS_FADE_SPEED: f64 = 1.0;
 
 /// Axle height above the road [m] of a tire of unloaded radius `r0` on a
 /// radial spring `vertical_stiffness` under load `fz`.
@@ -230,6 +266,32 @@ impl Tire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// APE-383: the rolling loss grows with speed (Wong's v^2 term) and
+    /// with the horizontal forces (k (|Fx| + |Fy|) on Fz), the forces'
+    /// part only once rolling; nothing off the ground.
+    #[test]
+    fn rolling_loss_grows_with_speed_and_force() {
+        let s = Structure {
+            vertical_stiffness: 180e3,
+            longitudinal_carcass_stiffness: 350e3,
+            lateral_carcass_stiffness: 120e3,
+            rolling_resistance: 0.0169,
+            rolling_resistance_speed: 2.46e-6,
+            hysteresis_force_share: 0.1,
+            torsional_stiffness: 1500.0,
+            torsional_damping: 50.0,
+            patch_radius: 0.035,
+            tread_width: 0.15,
+        };
+        assert_eq!(s.rolling_resistance_at(0.0), 0.0169);
+        // Wong: 0.0169 + 0.19e-6 x 150^2 = 0.0212 at 150 km/h.
+        assert!((s.rolling_resistance_at(150.0 / 3.6) - 0.0212).abs() < 1e-4);
+        assert_eq!(s.hysteresis_load(500.0, -1400.0, 1000.0, 30.0), 1000.0 + 0.1 * 1900.0);
+        assert_eq!(s.hysteresis_load(500.0, -1400.0, 1000.0, 0.0), 1000.0);
+        assert_eq!(s.hysteresis_load(500.0, -1400.0, 1000.0, 0.5), 1000.0 + 0.05 * 1900.0);
+        assert_eq!(s.hysteresis_load(500.0, -1400.0, 0.0, 30.0), 0.0);
+    }
 
     const DATA: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");
 

@@ -196,6 +196,20 @@ url = "https://www.fvee.org.au/other/2020-formula-vee-tyre-information-pack/"
 kind = "secondary"
 access = "class association's tyre notes for a club cross-ply racing tyre: 'The operating temperature of the tyres should be between 65 and 90 degC', readings within 5 degC across the tread; hot pressures up to 22 / 23 psi"
 
+[[source]]
+id = "S27"
+title = "W. J. West, Optimal tyre management for a Formula One car, MEng dissertation, University of Pretoria, 2020 (after Tremlett & Limebeer, Vehicle System Dynamics 54(10), 2016)"
+url = "https://repository.up.ac.za/items/e6e24303-5b62-43c0-a749-9f96d2e43bed"
+kind = "secondary"
+access = "dissertation, eq. 3.74 and table B.1: carcass deflection heat Q2 = p2 u mc / D (k1 |Fx| + k2 |Fy| + k3 |Fz|), k1 = k2 = 0.1, k3 = 1.0 (Tremlett & Limebeer's); p2 fitted to F1 telemetry, 0 to 0.0125 over the four tires; tread convection h = (k/L) 0.0239 (u L / nu)^0.805, L = 1 / (1/D + 1/W); track-tread conduction 12 kW/(m^2 K) on the patch's adhering part"
+
+[[source]]
+id = "S28"
+title = "J. Y. Wong, Theory of Ground Vehicles, 4th ed., Wiley 2008, chapter 1 (publisher's excerpt)"
+url = "https://catalogimages.wiley.com/images/db/pdf/9780470170380.excerpt.pdf"
+kind = "secondary"
+access = "textbook, section 1.2: rolling resistance of bias-ply car tires at rated load and pressure fr = 0.0169 + 0.19e-6 V^2 (V km/h, to 150 km/h; eq. 1.2), radial 0.0136 + 0.40e-7 V^2; 90-95 % of the loss is hysteresis in the tire at 128-152 km/h; a radial's loss as low as 60 % of a bias-ply's; at -10 degC shoulder temperature 2.3 x that at 60 degC"
+
 # ---------------------------------------------------------------- car
 
 [[param]]
@@ -459,7 +473,28 @@ note = "half the approved Avon size's overall diameter: 6.0/21.0-13 front, 7.0/2
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
 key = "structure"
 kind = "est"
-note = "carcass stiffnesses, rolling resistance, patch twist and radius"
+note = "carcass stiffnesses, patch twist and radius"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "structure.rolling_resistance"
+kind = "pub"
+sources = ["S28"]
+note = "Wong's bias-ply car tire fit at rest, 0.0169 (APE-383; 0.012 [est] before); no cross-ply racing tire's is published"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "structure.rolling_resistance_speed"
+kind = "inf"
+sources = ["S28"]
+note = "Wong's 0.19e-6 per (km/h)^2 in (m/s)^2: x 3.6^2 = 2.46e-6 (APE-383); measured to 150 km/h, extrapolated above"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "structure.hysteresis_force_share"
+kind = "pub"
+sources = ["S27"]
+note = "Tremlett & Limebeer's anisotropy of the carcass deflection heat, k1 = k2 = 0.1 of k3 (APE-383); its scale p2 is too loosely fitted to use (0 on two of four tires), so the rolling resistance sets it"
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
@@ -497,7 +532,7 @@ files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.t
 key = "thermal.optimum_temperature_c"
 kind = "est"
 sources = ["S22", "S23", "S24"]
-note = "65 degC kept (APE-374): the ACB10's compound works at 70-110 degC, best ~85-105, as bulk at the base of the tread (S22, S23; Dunlop's CR82 65-90, S24), but the thermal model can't bring the tires there (bulk 49/56 degC by robot lap 8 at Zandvoort), so the window moves with the heat-input fix (APE-383)"
+note = "65 degC kept (APE-374, APE-383): the ACB10's compound works at 70-110 degC, best ~85-105, as bulk at the base of the tread (S22, S23; Dunlop's CR82 65-90, S24), but the thermal model can't bring the tires there: bulk 49/56 degC by robot lap 8 at Zandvoort before APE-383's published heat terms, 58/68 after; the window moves when the rest of the heat is found"
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
