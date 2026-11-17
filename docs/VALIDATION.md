@@ -84,9 +84,9 @@ Ford's 105 PS (S3) and the 110-116 hp listings (S4-S6); no aero downforce
 The brakes are described as hardware (`[brakes]`, see
 `crates/vehicle/src/brakes.rs`): pedal and balance bar, master cylinders,
 two-pot opposed calipers on solid 254 mm iron discs (S4's 10 in [pub]),
-club pads. No FF1600 brake drawing or pad data is published, so every
-size, heat capacity, cooling coefficient and the friction curve is
-**[est]**. The pedal force and balance bar were set so full pedal with the
+club pads. No FF1600 brake drawing or pad friction data is published, so
+the cooling coefficients and the friction curve are **[est]**; the disc and
+pad sizes came from AP's Formula Ford caliper with APE-382 (below). The pedal force and balance bar were set so full pedal with the
 pads in their window gave the 2150 N m, 60 % front that the car was
 validated with (`Car::new`, which the validation uses, starts the brakes
 warm in the window: 100-0 km/h 34.00 m before and after). APE-375 (below)
@@ -95,9 +95,9 @@ and a balanced bar.
 
 What is new and not validated: the pads' cold bite (0.37 at 20 degC
 against 0.45 in the 200-550 degC window: 82 %) and fade (0.26 by 850
-degC), and the discs' temperatures: 353-490 degC at the fronts (mean
-429), 249-333 at the rears, over settled robot laps of Zandvoort (`drive
-lap 8`). The fluid's boiling points are Motul RBF 600 Factory Line's
+degC), and the discs' temperatures: 342-535 degC at the fronts (mean
+449), 284-434 at the rears (mean 368), over settled robot laps of
+Zandvoort (`drive lap 8`, laps 4-8; APE-382). The fluid's boiling points are Motul RBF 600 Factory Line's
 (S9). A real car's disc temperatures (thermal paint or an IR
 sensor) and its pad supplier's friction curve would replace them.
 
@@ -388,6 +388,33 @@ gradient 0.87 -> 0.81 deg/g, ramp-steer grip 1.322 -> 1.326 g, skidpad
 the understeer gradient stays 0.61 deg/g (0.1-0.4 g, where the tires'
 load sensitivity is too weak for the roll-stiffness split to move it);
 Zandvoort lap 3 2:00.483 -> 2:00.485.
+
+### Discs and pads (APE-382)
+
+AP Racing's CP2505, the two-pot cast-iron caliper it lists for Formula
+Ford, "suits Ø254mm x 7.1mm solid disc" (S20), and its pad is the
+CP2195D38: 38.4 mm deep, 22.4 cm^2 (S26). The discs were 10 mm thick, 2.4
+kg **[est]**. The mass is now **[inf]** from DBA's catalogue (S25): its
+254 x 9.65 mm solid Formula Ford disc weighs 2.06 kg (its 248 x 7 mm one
+1.45 kg), so 1.52 kg at 7.1 mm, 760 J/K at 500 J/(kg K) (1200 before).
+That mass as a plain ring runs from 254 to 164 mm: 0.065 m^2 of faces and
+rim to radiate and cool (0.074), the convection scaled with it **[est]**.
+The pad centred on DBA's 42 mm swept band puts the effective radius at
+106 mm (105 for 45 mm pads [est]). Pad wear per megajoule rises by 30 /
+22.4 (the same Archard volume on a smaller pad).
+
+| | before | after |
+|-|-|-|
+| 20 stops from 155 km/h, front disc peak (stop 20) | 707 degC | 766 degC |
+| the same, friction / decel on stop 20 | 0.811, 0.898 g | 0.708, 0.806 g |
+| wet fluid, worn pads: first stop with vapour, pedal on the floor from | 12 (1.2 cm^3), 13 | 11 (1.9 cm^3), 12 |
+| Zandvoort lap 3, front / rear discs mean | 397 / 322 degC | 448 / 365 degC |
+| laps 4-8, front / rear discs mean (range) | 405 (337-460) / 331 degC | 449 (342-535) / 368 degC |
+| lap 8 front pad wear per lap | 58.9 um | 96.0 um |
+| Zandvoort lap 3 / lap 8 (robot) | 2:00.48 / 1:59.30 | 2:00.47 / 1:59.29 |
+
+AP lists the pad 10.5 mm thick without saying whether the backing plate is
+in that; the model's 12 mm of friction material **[est]** stays.
 
 ### Static toe (APE-381)
 

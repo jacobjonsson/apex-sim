@@ -1304,8 +1304,11 @@ mod tests {
         assert!((8..18).contains(&first_boil), "boiled at stop {}: {wet:#?}", first_boil + 1);
         let floored = wet.iter().position(|s| s.travel_peak == 1.0).expect("never on the floor");
         assert!(floored >= first_boil, "{wet:#?}");
-        let worst = wet.iter().map(|s| s.distance).fold(0.0, f64::max);
+        let (at, worst) = wet.iter().enumerate().map(|(i, s)| (i, s.distance)).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         assert!(worst > 1.8 * dry[floored].distance, "{worst} vs {}", dry[floored].distance);
-        assert!(wet.last().unwrap().distance < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
+        // It comes back as the fluid condenses (with APE-382's thinner
+        // discs it boils again in the later stops: stop 19 holds, 20 not).
+        let back = wet[at + 1..].iter().map(|s| s.distance).fold(f64::INFINITY, f64::min);
+        assert!(back < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
     }
 }
