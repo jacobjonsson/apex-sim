@@ -4096,14 +4096,16 @@ mod tests {
     }
 
     /// The hardware brakes (APE-188) with the pads in their window brake as
-    /// the compact form with the same torque and bias did, and a compact
-    /// `[brakes]` has constant friction and no temperatures.
+    /// the compact form with the same torque and bias does, and a compact
+    /// `[brakes]` has constant friction and no temperatures. (The FF1600's
+    /// 2259 N m, 54.9 % front since APE-375; 2150 N m, 60 % before.)
     #[test]
     fn warm_brakes_stop_as_the_compact_form_and_compact_has_no_temperatures() {
         let warm = new_car();
         let b = &warm.definition().params.brakes;
-        assert!((b.max_torque() - 2150.0).abs() < 0.5 && (b.front_bias() - 0.6).abs() < 1e-4, "{} {}", b.max_torque(), b.front_bias());
-        let compact = car_with(|p| p.brakes = crate::BrakeParams::constant(2150.0, 0.6));
+        let (torque, bias) = (b.max_torque(), b.front_bias());
+        assert!((torque - 2259.0).abs() < 1.0 && (bias - 0.549).abs() < 1e-3, "{torque} {bias}");
+        let compact = car_with(|p| p.brakes = crate::BrakeParams::constant(torque, bias));
         assert_eq!(compact.brake_temperatures(), None);
         let (d_warm, _, _) = stop(warm, 100.0, 0.6, 1e-3);
         let (d_compact, heat, mut after) = stop(compact, 100.0, 0.6, 1e-3);
@@ -4112,7 +4114,8 @@ mod tests {
         after.set_brake_temperatures(1000.0);
         let out = after.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
         assert_eq!(after.brake_temperatures(), None);
-        assert_eq!((out.corners[FL].brake.capacity, out.corners[FL].brake.friction, out.corners[FL].brake.temperatures), (645.0, 1.0, None));
+        let fl = &out.corners[FL].brake;
+        assert!((fl.capacity - 0.5 * torque * bias).abs() < 1e-9 && fl.friction == 1.0 && fl.temperatures.is_none(), "{fl:?}");
     }
 
     /// The brakes take the car's kinetic energy (less drag and rolling)

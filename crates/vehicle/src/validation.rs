@@ -81,6 +81,8 @@ pub enum Metric {
     /// ([`threshold_braking`]): a stand-in for the ABS a road car's
     /// published stops are made with [m].
     ThresholdBraking100,
+    /// Mean deceleration from 90 to 20 km/h in that stop [g].
+    ThresholdDecel,
 }
 
 /// Validation targets for the Formula Ford 1600 (Kent).
@@ -148,18 +150,22 @@ pub const FF1600_TARGETS: &[Target] = &[
         basis: Basis::Estimate,
         source: "well-damped yaw mode",
     },
+    // The stop at the best constant pedal, as a driver brakes (APE-375):
+    // with no ABS a full-pedal stab past the limit locks the wheels and
+    // measures the tires sliding, not the car's braking. The full-pedal
+    // stop is still measured (`braking_distance_100`, unbanded).
     Target {
-        key: Metric::BrakingDistance100,
-        name: "100-0 km/h, full pedal",
+        key: Metric::ThresholdBraking100,
+        name: "100-0 km/h, best constant pedal",
         unit: "m",
         min: 26.0,
         max: 36.0,
         basis: Basis::Estimate,
-        source: "v^2 / (2 mu g) with mu 1.1-1.5 (fronts may lock at full pedal)",
+        source: "v^2 / (2 mu g) with mu 1.1-1.5",
     },
     Target {
-        key: Metric::MeanBrakingDecel,
-        name: "mean decel 90-20 km/h, full pedal",
+        key: Metric::ThresholdDecel,
+        name: "mean decel 90-20 km/h, best constant pedal",
         unit: "g",
         min: 1.1,
         max: 1.55,
@@ -377,6 +383,7 @@ impl Measurements {
             Metric::TorqueSteer => self.torque_steer.mean.abs(),
             Metric::ZeroTo100Launched => self.zero_to_100_launched,
             Metric::ThresholdBraking100 => self.threshold_braking.distance,
+            Metric::ThresholdDecel => self.threshold_braking.mean_decel,
         }
     }
 }
@@ -1255,7 +1262,9 @@ mod tests {
         let (first, last) = (stops[0], stops[stops.len() - 1]);
         assert!((best.friction - 1.0).abs() < 1e-9 && (best.mean_decel - 1.0).abs() < 0.03, "{best:?}");
         assert!(first.distance > 1.08 * best.distance && first.friction < 0.85, "{first:?} vs {best:?}");
-        assert!(last.distance > 1.08 * best.distance && last.friction < 0.8, "{last:?} vs {best:?}");
+        // Into fade: the fronts' friction 0.81 by the last stop with 54.9 %
+        // of the braking on them (APE-375; under 0.8 at 60 %).
+        assert!(last.distance > 1.08 * best.distance && last.friction < 0.85, "{last:?} vs {best:?}");
         for w in stops.windows(2) {
             assert!(w[1].disc_peak > w[0].disc_peak, "{stops:#?}");
         }

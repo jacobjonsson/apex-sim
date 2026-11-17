@@ -227,16 +227,27 @@ friction_speed = 0.3  # rad/s over which friction builds up (tanh)
 # Brakes (APE-188; crates/vehicle/src/brakes.rs). Unassisted, a pedal on a
 # balance bar between two master cylinders; a two-pot (opposed) caliper on a
 # solid cast-iron disc at each wheel, outboard on the uprights, club racing
-# pads. No FF1600 brake hardware is published: the sizes are [est] for the
-# class (S4: 10 in discs [pub]). The pedal force and the balance bar are set
-# so full pedal, the pads in their window, gives what the car was validated
-# with before this model: 2150 N m on all four wheels, 60 % on the front
-# [est: scaled with mass from 2400 at 560 kg, so the fronts lock only near
-# full pedal]. 51 bar in the front line, 47.5 bar in the rear's.
+# pads. Published (APE-375): Reynard's 83/84FF manual fits a 0.625 in master
+# cylinder to the front brakes and a 0.70 in one to the rear (S18; the 88F's
+# front is 5/8 in too, S19); AP Racing's CP2505, a cast-iron two-pot caliper
+# listed for Formula Ford, has 41.3 mm pistons for a 254 mm solid disc (S20,
+# S4: 10 in discs). No FF1600 balance-bar setting, pedal ratio or pedal force
+# is published.
+# The bar [inf, APE-375]: set as a driver sets it, the fronts locking just
+# before the rears at the limit. A sweep of the bar (100-0 km/h, the best
+# constant pedal) has the rears lock first at 52.8 % of the brake torque on
+# the front and the fronts from 53.9 %; the shortest stop is at 54.9 %,
+# a bar of 0.41 with these cylinders (27.4 m, 1.45 g). Before APE-375 the
+# bar put 60 % on the front (31.1 m at its best pedal, 1.26 g).
+# The pedal ratio [inf, APE-375]: the limit at the ~50 kgf (490 N) HP
+# Academy gives as a race car's design pedal force (S21, a general guide:
+# 20-80 kg); with these cylinders and calipers that is 4.25:1, inside the
+# 3:1-6.5:1 race pedal boxes run (S21). The force at full pedal stays the
+# driver's hardest push [est]: 57 kgf, the limit at 88 % of it.
 [brakes.pedal]
 force = 557.09   # N at full pedal (57 kgf) [est]
-ratio = 3.5      # pedal leverage [est]
-balance = 0.51783 # share of the push-rod force on the front master cylinder
+ratio = 4.25     # pedal leverage [inf: S21]
+balance = 0.41   # share of the push-rod force on the front master cylinder [inf]
 
 # Racing DOT 4 fluid (APE-222): Motul RBF 600 Factory Line, 312 degC dry,
 # 205 wet (3 % water) on its 2025 data sheet [pub] (216 wet, from an older
@@ -257,8 +268,8 @@ vapour_cm3_per_kelvin = 0.15
 # 2.0 cm^3 at full pedal (hoses swelling, seals, calipers and pads giving)
 # [est], 40 % of the stroke.
 [brakes.front]
-master_cylinder_mm = 15.875 # 5/8 in [est]
-pistons_mm = [41.275]       # one 1 5/8 in piston a side [est]
+master_cylinder_mm = 15.875 # 5/8 in [pub: S18, S19]
+pistons_mm = [41.275]       # one 1 5/8 in piston a side [pub: S20, 41.3 mm]
 effective_radius = 0.105    # m: 254 mm disc, 45 mm pads [est]
 master_cylinder_stroke_mm = 25.4 # [est]
 full_pedal_cm3 = 2.0        # [est]
@@ -313,7 +324,7 @@ fluid_cm3 = 10.0
 
 # The rear: the same disc, pads and caliper, a smaller piston [est].
 [brakes.rear]
-master_cylinder_mm = 15.875 # 5/8 in [est]
+master_cylinder_mm = 17.78  # 0.70 in [pub: S18] (5/8 in, as the front, before APE-375)
 pistons_mm = [34.925]       # 1 3/8 in [est]
 effective_radius = 0.105
 master_cylinder_stroke_mm = 25.4

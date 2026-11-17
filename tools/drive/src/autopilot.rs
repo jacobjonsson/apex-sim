@@ -1987,9 +1987,10 @@ mod kerb_tests {
     /// ridges (0.5 m) and the kerb and verge ramps are longer than the
     /// ~8 cm contact patch, so enveloping only takes the edge off the
     /// ridges; off the kerbs the track has nothing short enough for it to
-    /// change. Round Zandvoort's kerbs it takes 6.5 % off the load ripple,
-    /// under 1 % off the column's rumble and ripple (round the old Apex
-    /// Park's: ~7 % off all three).
+    /// change. Round Zandvoort's kerbs it takes 7 % off the load ripple,
+    /// 10 % off the column's ripple and 21 % off its rumble (with the
+    /// balanced brakes of APE-375, which change the robot's speed over
+    /// them; 16 % before, round the old Apex Park's ~7 % off all three).
     #[test]
     fn enveloping_on_kerbs() {
         let (point, cams) = (lap_peaks(4.6, false), lap_peaks(4.6, true));
@@ -2010,7 +2011,7 @@ mod kerb_tests {
             ("torque ripple", cams.kerb_ripple, point.kerb_ripple, 1.0),
             ("load ripple", cams.kerb_load_ripple, point.kerb_load_ripple, 0.97),
         ] {
-            assert!(c < most * p && c > 0.8 * p, "kerb {what}: {c:.3} enveloping vs {p:.3} point contact");
+            assert!(c < most * p && c > 0.75 * p, "kerb {what}: {c:.3} enveloping vs {p:.3} point contact");
         }
         assert!(cams.load <= point.load, "kerb peak load {:.0} vs {:.0}", cams.load, point.load);
     }

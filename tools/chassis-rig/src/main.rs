@@ -740,9 +740,11 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
         ("step_steer_torque", "N m", s.torque),
         ("step_steer_yaw_rate", "deg/s", s.yaw_rate),
         ("braking_100_time", "s", m.braking.time),
+        // The full-pedal stop, unbanded since APE-375 (the targets judge
+        // the best constant pedal's: `threshold_braking_100`, `_decel`).
+        ("braking_distance_100", "m", m.braking.distance),
+        ("mean_braking_decel", "g", m.braking.mean_decel),
         ("threshold_pedal", "-", m.threshold_pedal),
-        ("threshold_braking_100", "m", m.threshold_braking.distance),
-        ("threshold_decel", "g", m.threshold_braking.mean_decel),
         ("zero_to_100_launched", "s", m.zero_to_100_launched),
         ("understeer_speed_held", "deg/g", m.on_power.held),
         ("understeer_on_power", "deg/g", m.on_power.pulled),
