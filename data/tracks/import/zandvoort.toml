@@ -68,6 +68,22 @@ despike = true
 # photo is in shade the kerbs placed by curvature stand. kerb_width is the
 # strip beside the asphalt where there is no kerb.
 kerbs = "photo"
+
+# Barriers (APE-357): OpenStreetMap's barrier ways checked against the AHN4
+# surface model (present, moved onto it, or missing), and the ones it shows
+# that are not mapped (the pit wall, the walls at Tarzan and Arie
+# Luyendykbocht) added; solid where a car leaving the track can reach them
+# (tools/track-import/src/barriers.rs). Measured all round the lap, so the
+# sim places no guard rails of its own. barriers.txt and barriers.png (the
+# close-ups below: name, m along the lap, m left of the centreline, size)
+# in out/track-import/zandvoort/.
+barriers = "measured"
+barrier_closeups = [
+    ["Tarzan", 300.0, 25.0, 120.0],
+    ["pit wall", 60.0, -12.0, 100.0],
+    ["Arie Luyendyk", 3760.0, 0.0, 120.0],
+    ["Hans Ernst", 3130.0, 0.0, 120.0],
+]
 kerb_width = 1.0
 verge_width = 8.0
 # The pole box's front line is about 2 m behind the start line on the

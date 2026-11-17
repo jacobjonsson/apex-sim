@@ -19,9 +19,10 @@
 //!   wider); the crown's radius is where the canopy falls to half the
 //!   top's height, averaged over eight directions, and at least 0.55 of
 //!   the way to the nearest other tree (in a wood the crowns touch).
-//! - **Barriers:** the mapped `barrier` ways: fences (debris fences within
-//!   40 m of the track, plain fences further out), guard rails, walls.
-//!   Hedges are left to the LiDAR (they come out as rows of small trees).
+//! - **Barriers:** the mapped `barrier` ways checked against the surface
+//!   model, and those it shows that are not mapped, solid or not (see
+//!   `barriers`, APE-357). Hedges are left to the LiDAR (they come out as
+//!   rows of small trees).
 //!
 //! Everything is in the track's frame (x east, y north from the start
 //! line). The placed scenery (guard rails along the verges, pits, gantry,
@@ -30,6 +31,7 @@
 use crate::geotiff::Raster;
 use crate::osm::Way;
 use apex_track::Track;
+use crate::barriers::Status;
 use apex_track::scenery::{BarrierKind, BuildingKind, convex_hull, min_area_rect, point_in_polygon, polygon_area};
 use std::fmt::Write as _;
 
@@ -44,8 +46,6 @@ const ROOF_SHARE: f64 = 0.75;
 /// Smallest unmapped building [m^2] and how much of its rectangle it fills.
 const BUILDING_MIN_AREA: usize = 40;
 const BUILDING_FILL: f64 = 0.55;
-/// Fences within this of the track's edge are debris fences [m].
-const CATCH_FENCE_REACH: f64 = 40.0;
 /// Nothing within this of the heightmap's border (it fades to z = 0 there) [m].
 const BORDER: f64 = 10.0;
 
@@ -65,6 +65,8 @@ pub struct Inputs<'a> {
     pub track: &'a Track,
     /// (lat, lon) to grid.
     pub to_grid: ToGrid<'a>,
+    /// The barriers, measured (`barriers::measure`).
+    pub barriers: &'a crate::barriers::Measured,
 }
 
 /// A building found or mapped: kind, height above the ground [m],
@@ -81,7 +83,8 @@ pub struct FoundBuilding {
 pub struct Built {
     pub trees: Vec<[f64; 4]>,
     pub buildings: Vec<FoundBuilding>,
-    pub barriers: Vec<(BarrierKind, Vec<[f64; 2]>)>,
+    /// Kind, points, solid, and a note on where it comes from.
+    pub barriers: Vec<(BarrierKind, Vec<[f64; 2]>, bool, String)>,
     pub report: Vec<String>,
     /// Overlay image (1 px per metre, north up) and its size.
     pub image: (usize, usize, Vec<u8>),
@@ -342,43 +345,31 @@ pub fn build(i: &Inputs) -> Built {
     }
     report.push(format!("trees: {} from the LiDAR canopy (tallest {:.0} m)", trees.len(), trees.iter().map(|t| t[2]).fold(0.0, f64::max)));
 
-    // Barriers.
-    let mut barriers = Vec::new();
-    let st = i.track.stations();
-    for w in i.features {
-        let Some(tag) = w.tag("barrier") else { continue };
-        let pts: Vec<[f64; 2]> = w.points.iter().map(to_local).collect();
-        if pts.len() < 2 {
-            continue;
-        }
-        let near_track = pts.iter().any(|p| {
-            let loc = i.track.locate(apex_core::math::Vec3::new(p[0], p[1], 0.0), None);
-            loc.offset.abs() - st[loc.index].half_width < CATCH_FENCE_REACH
-        });
-        let kind = match tag {
-            "fence" | "wire_fence" | "chain_link" => {
-                if near_track {
-                    BarrierKind::CatchFence
-                } else {
-                    BarrierKind::Fence
-                }
-            }
-            "guard_rail" => BarrierKind::GuardRail,
-            "wall" | "retaining_wall" | "jersey_barrier" | "concrete_barrier" => BarrierKind::Wall,
-            "tyres" => BarrierKind::TyreWall,
-            _ => continue,
-        };
-        barriers.push((kind, pts));
-    }
-    let count = |k: BarrierKind| barriers.iter().filter(|b| b.0 == k).count();
-    report.push(format!(
-        "barriers (OpenStreetMap): {} debris fences, {} fences, {} guard rails, {} walls",
-        count(BarrierKind::CatchFence),
-        count(BarrierKind::Fence),
-        count(BarrierKind::GuardRail),
-        count(BarrierKind::Wall)
-    ));
-
+    // Barriers: measured.
+    let barriers: Vec<(BarrierKind, Vec<[f64; 2]>, bool, String)> = i
+        .barriers
+        .barriers
+        .iter()
+        .map(|b| {
+            let c = &i.barriers.checks[b.check];
+            let what = match c.status {
+                Status::Present => "in the DSM".to_string(),
+                Status::Moved => format!("moved {:.1} m onto the DSM's ridge", c.shift.abs()),
+                Status::Missing => "not in the DSM".to_string(),
+                Status::Found | Status::Far => format!("over {:.0} m from the track, not checked", crate::barriers::REACH),
+            };
+            let on = match (c.on_fence, b.kind) {
+                (false, _) => String::new(),
+                (true, BarrierKind::CatchFence) => format!(", standing on a {}", if c.kind == Some(BarrierKind::Wall) { "wall" } else { "guard rail" }),
+                (true, _) => ", under its debris fence".to_string(),
+            };
+            let note = match c.way {
+                Some(id) => format!("way {id} ({}): {what}{on}", c.tags),
+                None => format!("not mapped, found in the DSM: a ridge {:.1} m high", c.height),
+            };
+            (b.kind, b.points.clone(), b.solid, note)
+        })
+        .collect();
     let image = overlay(&g, &trees, &buildings, &barriers, i.track);
     Built { trees, buildings, barriers, report, image }
 }
@@ -450,8 +441,9 @@ fn dilate(mask: &[bool], cols: usize, rows: usize, k: isize) -> Vec<bool> {
     out
 }
 
-/// The scenery file's text.
-pub fn file_text(b: &Built, header: &[String]) -> String {
+/// The scenery file's text; `measured_barriers`: the barriers are
+/// measured round the whole lap, so the sim places no rails of its own.
+pub fn file_text(b: &Built, header: &[String], measured_barriers: bool) -> String {
     let mut t = String::new();
     for l in header {
         let _ = writeln!(t, "# {l}");
@@ -462,8 +454,19 @@ pub fn file_text(b: &Built, header: &[String]) -> String {
         let _ = writeln!(t, "    [{:.1}, {:.1}, {:.1}, {:.1}],", tr[0], tr[1], tr[2], tr[3]);
     }
     let _ = writeln!(t, "]");
-    for (kind, pts) in &b.barriers {
-        let _ = writeln!(t, "\n[[barrier]]\nkind = \"{}\"", kind_name(*kind));
+    if measured_barriers {
+        let _ = writeln!(t, "\n# The barriers are measured round the whole lap: no guard rails, tyre walls or");
+        let _ = writeln!(t, "# catch fences placed along the verges (the pit wall still, where none is here).");
+        let _ = writeln!(t, "[trackside]\nrails = false");
+    }
+    let _ = writeln!(t, "\n# Barriers: OpenStreetMap's, checked against the LiDAR surface, and those it shows that");
+    let _ = writeln!(t, "# are not mapped (APE-357). solid = false: behind another barrier or out of reach of the");
+    let _ = writeln!(t, "# track (drawn, not hit).");
+    for (kind, pts, solid, note) in &b.barriers {
+        let _ = writeln!(t, "\n# {note}\n[[barrier]]\nkind = \"{}\"", crate::barriers::kind_name(*kind));
+        if !solid {
+            let _ = writeln!(t, "solid = false");
+        }
         let _ = writeln!(t, "points = [{}]", pts.iter().map(|p| format!("[{:.1}, {:.1}]", p[0], p[1])).collect::<Vec<_>>().join(", "));
     }
     for bl in &b.buildings {
@@ -477,21 +480,10 @@ pub fn file_text(b: &Built, header: &[String]) -> String {
     t
 }
 
-fn kind_name(k: BarrierKind) -> &'static str {
-    match k {
-        BarrierKind::GuardRail => "guard_rail",
-        BarrierKind::TyreWall => "tyre_wall",
-        BarrierKind::Wall => "wall",
-        BarrierKind::PitWall => "pit_wall",
-        BarrierKind::CatchFence => "catch_fence",
-        BarrierKind::Fence => "fence",
-    }
-}
-
 /// The overlay: canopy height in grey (black ground, white 25 m), the
 /// track in dark red, mapped buildings red, found ones orange, tree crowns
 /// green rings, barriers blue (debris fences cyan). North up, 1 px per m.
-fn overlay(g: &Grid, trees: &[[f64; 4]], buildings: &[FoundBuilding], barriers: &[(BarrierKind, Vec<[f64; 2]>)], track: &Track) -> (usize, usize, Vec<u8>) {
+fn overlay(g: &Grid, trees: &[[f64; 4]], buildings: &[FoundBuilding], barriers: &[(BarrierKind, Vec<[f64; 2]>, bool, String)], track: &Track) -> (usize, usize, Vec<u8>) {
     let (w, h) = (g.cols, g.rows);
     let mut img = vec![0u8; w * h * 3];
     for r in 0..h {
@@ -532,7 +524,7 @@ fn overlay(g: &Grid, trees: &[[f64; 4]], buildings: &[FoundBuilding], barriers: 
             line(b.footprint[k], b.footprint[(k + 1) % b.footprint.len()], rgb, &mut put);
         }
     }
-    for (kind, pts) in barriers {
+    for (kind, pts, _, _) in barriers {
         let rgb = if *kind == BarrierKind::CatchFence { [0, 230, 255] } else { [60, 90, 255] };
         for p in pts.windows(2) {
             line(p[0], p[1], rgb, &mut put);

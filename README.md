@@ -411,12 +411,18 @@ model over the terrain's box, AHN4's 0.5 m DSM at Zandvoort, and an
 Overpass query for `barrier` and `building` ways). Trees are the local maxima of the
 canopy height (surface minus ground), buildings the OpenStreetMap footprints
 at their LiDAR roof height (plus smooth raised patches the map lacks),
-barriers the mapped fences, guard rails and walls. `scenery.png` in the
-diagnostics shows them on the canopy height. The sim adds what it places
-from the track itself (guard rails along the verges where nothing is mapped,
-tyre walls, the pit wall and lane, start gantry, marshal posts, braking
-boards; procedural woods for a track without a scenery file); `cargo test`
-checks every library track's scenery keeps off the track.
+barriers the mapped walls, guard rails, tyre walls and fences, each checked
+against the surface model (present, moved onto it, or missing; a debris fence
+on a solid ridge stands on a guard rail or wall) and solid only where a car
+leaving the track can reach it (APE-357: `barriers.txt` lists every way and
+`barriers.png` shows the recipe's `barrier_closeups`; with `barriers =
+"measured"` the ridges the surface model shows that are not mapped are added
+too). `scenery.png` in the diagnostics shows them on the canopy height. The
+sim adds what it places from the track itself (guard rails and tyre walls
+along the verges where nothing is mapped, unless the barriers are measured,
+the pit wall and lane, start gantry, marshal posts, braking boards;
+procedural woods for a track without a scenery file); `cargo test` checks
+every library track's scenery keeps off the track.
 
 A recipe's `[far]` table (12 x 12 km round its start line; Environment
 Agency terrain only so far, and none yet for Zandvoort: APE-315) adds the

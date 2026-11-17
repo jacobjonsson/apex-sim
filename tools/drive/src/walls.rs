@@ -1,7 +1,8 @@
-//! The track's barriers as walls a car can hit (APE-29): every barrier of
-//! the scenery (`apex_track::Scenery`: mapped from OpenStreetMap where the
-//! track has a scenery file, and the guard rails, tyre walls, pit wall and
-//! catch fences placed from the track itself) cut into
+//! The track's barriers as walls a car can hit (APE-29): every solid
+//! barrier of the scenery (`apex_track::Scenery`: mapped from OpenStreetMap
+//! and measured in the LiDAR where the track has a scenery file, APE-357,
+//! and the guard rails, tyre walls, pit wall and catch fences placed from
+//! the track itself) cut into
 //! `apex_vehicle::contact::Wall`s, one per segment of its polyline, as
 //! thick, tall, hard and damped as what it is made of.
 //!
@@ -64,7 +65,9 @@ const FENCE_UNLOAD: f64 = 0.2;
 /// The walls of `scenery`'s barriers.
 pub fn of_scenery(scenery: &Scenery) -> WallMap {
     let mut walls = Vec::new();
-    for b in &scenery.barriers {
+    // Only what a car can reach (APE-357): a fence behind a rail, or one
+    // out in the dunes, is drawn but not hit.
+    for b in scenery.barriers.iter().filter(|b| b.solid) {
         let (half_thickness, stiffness, damping, friction, unload) = answer(b.kind);
         for w in b.points.windows(2) {
             let (p, q) = (w[0], w[1]);
@@ -128,6 +131,24 @@ mod tests {
                 assert!(on.is_empty(), "{}: a wall on the track at s = {:.0} m", t.id, st.s);
             }
         }
+    }
+
+    /// Only what a car can reach is hit (APE-357): Zandvoort's fences out
+    /// in the dunes and behind its rails are drawn, not walls; its
+    /// measured tyre walls, rails and concrete are.
+    #[test]
+    fn only_solid_barriers_are_walls() {
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        let file = Scenery::load_file(&data(), "tracks/zandvoort.toml").unwrap();
+        let sc = Scenery::build(&track, &file);
+        let segments = |solid: bool| sc.barriers.iter().filter(|b| b.solid == solid).map(|b| b.points.len() - 1).sum::<usize>();
+        assert!(segments(false) > 100, "loose: {}", segments(false));
+        let walls = of_scenery(&sc);
+        assert_eq!(walls.walls.len(), segments(true));
+        for kind in ["tyre_wall", "guard_rail", "wall", "pit_wall", "fence"] {
+            assert!(walls.walls.iter().any(|w| kind_of(w) == kind), "no {kind}");
+        }
+        assert!(!sc.barriers.iter().any(|b| b.kind == BarrierKind::Fence && b.solid), "plain fences are all out of reach");
     }
 
     /// The whole chain as the physics loop runs it (APE-29, APE-30): a
