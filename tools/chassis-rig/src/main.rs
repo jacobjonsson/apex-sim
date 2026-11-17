@@ -15,7 +15,7 @@
 //! unless OUT_DIR is given; the FF1600's variants have validation tables
 //! of their own (estimates, `validation::FWD_TARGETS`, `AWD_TARGETS`).
 //! A car file with targets of its own (`validation::car_targets`: the
-//! FF1600's, the Golf GTI's, APE-250) ends with its validation table and
+//! FF1600's) ends with its validation table and
 //! exits non-zero on a FAIL.
 //!
 //! Torque steer (APE-218), for a car driving its fronts through CV joints:
@@ -217,7 +217,7 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<()
         (true, _) if car_file == DEFAULT_CAR => validation::targets(def.params.layout()),
         _ => {
             let other = if variant { " driven through other wheels" } else { "" };
-            println!("\nvalidation: targets exist for {DEFAULT_CAR} (and its --layout variants) and cars/golf_gti_mk7.toml; none for {car_file}{other}");
+            println!("\nvalidation: targets exist for {DEFAULT_CAR} (and its --layout variants); none for {car_file}{other}");
             return Ok(());
         }
     };

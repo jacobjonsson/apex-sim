@@ -975,16 +975,15 @@ mod tests {
         assert_eq!((loaded[0].steering_deg[3], loaded[0].throttle[3], loaded[0].brake[3]), (5.0, 0.0, 0.0));
 
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let av21 = CarDefinition::load(&data, "cars/av21.toml").unwrap();
-        replay(&loaded[1], &av21, Losses::new(&av21), "aero", &dir).unwrap();
+        let car = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        replay(&loaded[1], &car, Losses::new(&car), "aero", &dir).unwrap();
         let text = fs::read_to_string(dir.join("aero.csv")).unwrap();
         let header: Vec<&str> = text.lines().next().unwrap().split(',').collect();
         let last: Vec<f64> = text.lines().last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
         let col = |name: &str| last[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
-        // At rest on its design ride height, 30 / 50 mm (the map's).
-        assert!((col("ride_height_front") - 30.0).abs() < 2.0, "{}", col("ride_height_front"));
-        assert!((col("ride_height_rear") - 50.0).abs() < 2.0, "{}", col("ride_height_rear"));
-        assert!(col("cla_front") > 0.0 && col("downforce_rear") >= 0.0);
+        // The FF1600 has no downforce; the ride heights are logged.
+        assert!(col("ride_height_front").is_finite() && col("ride_height_rear").is_finite());
+        assert_eq!((col("cla_front"), col("downforce_rear")), (0.0, 0.0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1139,53 +1138,5 @@ mod tests {
         assert!(new.settle.is_some(), "{new:?}");
         assert!(new.residual < 0.5, "{new:?}");
         assert!(new.overshoot <= old.overshoot + 0.5, "new {new:?} old {old:?}");
-    }
-
-    /// The Golf's parking effort (APE-278): through the progressive rack the
-    /// rack's torque at the rim keeps rising to the lock, but the boost
-    /// keeps the driver's share turning out near 3 N m all the way, and
-    /// the rim never above the rack nor against it.
-    #[test]
-    fn golf_parking_stays_light_to_the_lock() {
-        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
-        let (out_ramp, _, _) = parking_sweep(&d, 90f64.to_radians(), 0.0);
-        let lock = d.params.steering.lock().to_degrees();
-        for (sw, p) in &out_ramp {
-            let deg = sw.to_degrees();
-            let rack = p.rack + p.assist;
-            assert!(p.rack * rack >= 0.0 && p.rack.abs() <= rack.abs() + 1e-9, "{deg:.0} deg: rim {} rack {rack}", p.rack);
-            if deg > 75.0 {
-                assert!((2.8..3.5).contains(&-p.rack), "{deg:.0} deg of {lock:.0}: driver {}", p.rack);
-            }
-        }
-        let last = out_ramp.last().unwrap().1;
-        assert!(-(last.rack + last.assist) > 55.0, "rack at the lock {}", last.rack + last.assist);
-    }
-
-    /// The Golf's power steering (APE-265): let go at 100 km/h, its wheel
-    /// comes back and settles, with physics at 1 kHz and at 360 Hz. Without
-    /// the assist the heavy rack torque holds it in a limit cycle.
-    #[test]
-    fn golf_released_wheel_settles_with_power_steering() {
-        let d = CarDefinition::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")), "cars/golf_gti_mk7.toml").expect("car");
-        for physics_hz in [1000.0, 360.0] {
-            let rig = HandsOff {
-                speed: 100.0 / 3.6,
-                release: 10f64.to_radians(),
-                rim_inertia: 0.04,
-                gain: 0.5,
-                physics_delay_ms: PHYSICS_DELAY_MS,
-                ffb_delay_ms: FFB_DELAY_MS,
-                physics_hz,
-            };
-            let r = hands_off(&d, rig, Placement::Ffb(Losses::new(&d)));
-            assert!(r.settle.is_some_and(|s| s < 2.5) && r.residual < 0.3 && r.overshoot < 10.0, "{physics_hz} Hz: {r:?}");
-            if physics_hz == 1000.0 {
-                let mut bare = d.clone();
-                bare.params.steering.assist = None;
-                let b = hands_off(&bare, rig, Placement::Ffb(Losses::new(&bare)));
-                assert!(b.settle.is_none(), "{b:?}");
-            }
-        }
     }
 }

@@ -1194,18 +1194,7 @@ mod tests {
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
         assert_eq!(spec("Aero"), "No wings\nCdA 0.55 m\u{b2}");
         assert_eq!(spec("Gearbox"), "4-speed dog box");
-        // The front-drive road car (APE-250): a manual, its driven wheels
-        // on the note line.
-        let golf = cars.iter().find(|c| c.file == "cars/golf_gti_mk7.toml").unwrap();
-        assert_eq!(golf.name, "VW Golf VII GTI Performance");
-        let golf_spec = |label: &str| golf.specs.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap();
-        assert_eq!(golf_spec("Gearbox"), "6-speed manual\nFront-wheel drive");
-        assert_eq!(golf_spec("Power"), "169 kW (230 PS) at 4700 rpm");
-        // The AV-21's aero map: the design-height values and a note that
-        // they vary (APE-212).
-        let av21 = cars.iter().find(|c| c.file == "cars/av21.toml").unwrap();
-        let aero = av21.specs.iter().find(|s| s.0 == AERO_MAP_LABEL).map(|s| s.1.clone()).unwrap();
-        assert_eq!(aero, format!("ClA 1.83 m\u{b2}, 36 % front\nCdA 0.86 m\u{b2}; {AERO_MAP_NOTE}"));
+        assert_eq!(cars.len(), 1, "the FF1600 is the only car");
         assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
         assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
     }

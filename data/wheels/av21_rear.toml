@@ -1,8 +1,0 @@
-# Dallara AV-21 rear wheel: 15 in forged rim + slick + hub + brake disc.
-# Inertia [est], not measured. Damping as the FF1600's.
-
-inertia = 1.1 # kg m^2
-
-low_speed_damping_x = 3000.0 # N s/m
-low_speed_damping_y = 6000.0 # N s/m
-low_speed_threshold = 3.0    # m/s

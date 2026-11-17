@@ -136,16 +136,13 @@ mod tests {
     /// its cap) and its impulse crunches in the car's sound.
     ///
     /// The kick goes into the step with the tires' kingpin moments
-    /// (APE-275, APE-277): the FF1600's and AV-21's rims get the rack's
-    /// torque, kick included, and their steering yields to it; the Golf's
-    /// power steering assists it, so at every step the torque for the
-    /// force feedback is never more than the rack's (what the rim would
-    /// carry unassisted, kick included) nor against it.
+    /// (APE-275, APE-277): the FF1600's rim gets the rack's torque, kick
+    /// included, and its steering yields to it. With power steering the
+    /// torque for the force feedback is never more than the rack's (what
+    /// the rim would carry unassisted, kick included) nor against it.
     #[test]
     fn a_barrier_hit_shows_in_the_steering_and_the_sound() {
-        for car_file in ["cars/ff1600_placeholder.toml", "cars/golf_gti_mk7.toml", "cars/av21.toml"] {
-            barrier_hit(car_file);
-        }
+        barrier_hit("cars/ff1600_placeholder.toml");
     }
 
     fn barrier_hit(car_file: &str) {
