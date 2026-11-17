@@ -257,7 +257,8 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         (Some(a), _) => match toml::from_str::<Reference>(a) {
             Ok(r) => {
                 ref_check.summary = format!("{} saved {} at {}, approved at {}", r.version, r.saved, r.commit, approved.short());
-                if tree_text.as_deref() != Some(a.as_str()) {
+                // `git show` comes back with its trailing newline trimmed.
+                if tree_text.as_deref().map(str::trim_end) != Some(a.trim_end()) {
                     ref_check.review.push(format!("{REFERENCE} differs on this branch from main ({}): the approved one judges this run", approved.short()));
                 }
                 Some(r)
