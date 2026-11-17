@@ -13,7 +13,7 @@ pub static ALL: [Scenario; 5] = [TWO_CAR_PASS, STANDING_START_12, BARRIER_HIT_25
 
 /// A number in [-1, 1) from `seed` and `k`; 0 for seed 1 (the scenario as
 /// described).
-fn jitter(seed: u64, k: u64) -> f64 {
+pub fn jitter(seed: u64, k: u64) -> f64 {
     if seed == 1 {
         return 0.0;
     }
@@ -87,6 +87,7 @@ pub const TWO_CAR_PASS: Scenario = Scenario {
             r.cars[0].lap_position - r.cars[1].lap_position
         )
     },
+    spec: None,
 };
 
 fn two_car_pass_setup(site: &Arc<Site>, p: &Params, seed: u64) -> AnyResult<Setup> {
@@ -185,6 +186,7 @@ pub const STANDING_START_12: Scenario = Scenario {
             r.named("spin").count()
         )
     },
+    spec: None,
 };
 
 /// Where turn 3's apex is on the lap [m] (the third bend from the line).
@@ -228,7 +230,7 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         bends.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
         let (apex, _) = bends.get((seed as usize - 1) % bends.len().max(1)).copied().ok_or("no bends")?;
         s.place(0, apex - p.get("run_up"), 0.0, 0.0, p.get("speed"));
-        s.script(|_, _, _, _, _| Some(Controls::default()));
+        s.script(|_| Some(Controls::default()));
         Ok(s)
     },
     watch: |w| {
@@ -276,6 +278,7 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         }
         None => "no hit".into(),
     },
+    spec: None,
 };
 
 // -------------------------------------------------------------- side_contact
@@ -314,7 +317,8 @@ pub const SIDE_CONTACT: Scenario = Scenario {
         s.place(1, at, c1, 0.0, p.get("speed"));
         s.place(0, at, c0, 0.0, p.get("speed"));
         s.set_param("lane", c0);
-        s.script(|t, car, track, traffic, p| {
+        s.script(|cx| {
+            let (t, car, track, traffic, p) = (cx.t, &*cx.car, cx.track, cx.traffic, cx.params);
             if t >= p.get("steer_for") {
                 // Its lane again at its speed, or its robot drives.
                 return (p.get("handover") == 0.0).then(|| hold_lane(car, track, p.get("lane"), p.get("speed")));
@@ -363,6 +367,7 @@ pub const SIDE_CONTACT: Scenario = Scenario {
             None => "no touch".into(),
         }
     },
+    spec: None,
 };
 
 /// A scripted driver keeping `offset` [m] across the track at `speed`
@@ -444,4 +449,5 @@ pub const SPIN_RECOVERY: Scenario = Scenario {
         let at = |name: &str| r.events.iter().find(|e| e.car == 0 && e.name() == name).map_or("--".into(), |e| format!("{:.1}", e.t));
         format!("recover {} s, turned {} s, go {} s, racing {}; others' follows {}", at("recover"), at("recover.turned"), at("recover.go"), r.mark("racing again").map_or("--".into(), |t| format!("{t:.1} s")), r.events.iter().filter(|e| e.car > 0 && e.name() == "follow").count())
     },
+    spec: None,
 };

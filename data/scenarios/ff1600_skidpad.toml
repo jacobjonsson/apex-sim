@@ -1,0 +1,55 @@
+# Steady-state cornering on a 40 m skidpad (scenarios/tracks/skidpad.toml):
+# the lane holder keeps the centreline while the speed rises slowly from
+# 10 m/s, until the car can no longer hold the circle and runs wide.
+name = "ff1600_skidpad"
+about = "FF1600 round a 40 m-radius skidpad, the speed rising 0.25 m/s every second from 10 m/s until it runs 4 m wide: the most lateral g it holds the circle at"
+track = "scenarios/tracks/skidpad.toml"
+limit = 70.0
+
+[start]
+s = 0.0
+offset = "centre"
+speed = 10.0
+
+[[input]]
+t = 0.0
+lane = "centre"
+speed = 10.0
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[[input]]
+t = 2.0
+speed = 26.0
+ramp = 64.0
+
+[stop]
+when = "abs_offset >= 4"
+
+[[assert]]
+name = "max steady lateral"
+metric = "max"
+channel = "lat_g"
+smooth = 1.0
+when = "abs_offset <= 1"
+min = 1.2
+max = 1.5
+unit = "g"
+source = "estimated"
+note = "no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad); FF1600_TARGETS MaxLateral, docs/VALIDATION.md"
+
+[[assert]]
+name = "speed at the limit"
+metric = "max"
+channel = "speed_kmh"
+when = "abs_offset <= 1"
+unit = "km/h"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "upright"
+metric = "min"
+channel = "upright"
+min = 1.0
+source = "policy"

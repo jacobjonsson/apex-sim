@@ -31,6 +31,8 @@ pub struct Batch {
     pub trace: Option<PathBuf>,
     /// The data directory.
     pub data: PathBuf,
+    /// Specs run from files given by path (`--file`), for the rerun command.
+    pub files: Vec<PathBuf>,
 }
 
 /// Every `--set` key one of `scenarios` takes (else an error naming the
@@ -111,7 +113,7 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
 }
 
 fn empty(scenario: &'static Scenario, seed: u64, params: Params) -> Run {
-    Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), error: None }
+    Run::new(scenario, seed, params)
 }
 
 fn verdict(r: &Run) -> String {
@@ -170,8 +172,16 @@ fn failures(runs: &[Run]) -> String {
 pub fn trace_text(r: &Run) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# scenario {} seed {} on {}: {}", r.scenario.name, r.seed, r.scenario.track, r.scenario.about);
-    let params: Vec<String> = r.scenario.params.iter().map(|p| format!("{}={}", p.key, r.params.get(p.key))).collect();
-    let _ = writeln!(s, "# params {}{}", params.join(" "), if r.params.set.is_empty() { String::new() } else { format!(" (set: {})", r.params.changed()) });
+    match r.scenario.spec {
+        // A spec's numbers are its file's: name it and its hash.
+        Some(l) => {
+            let _ = writeln!(s, "# spec {} sha256 {}{}", l.file, l.sha256, if r.params.set.is_empty() { String::new() } else { format!(" (set: {})", r.params.changed()) });
+        }
+        None => {
+            let params: Vec<String> = r.scenario.params.iter().map(|p| format!("{}={}", p.key, r.params.get(p.key))).collect();
+            let _ = writeln!(s, "# params {}{}", params.join(" "), if r.params.set.is_empty() { String::new() } else { format!(" (set: {})", r.params.changed()) });
+        }
+    }
     for line in &r.roster {
         let _ = writeln!(s, "# {line}");
     }
@@ -214,8 +224,10 @@ fn json_line(r: &Run, trace: &Path) -> String {
     let checks: Vec<String> = r.verdicts.iter().map(|(n, ok, w)| format!("{{\"name\":{},\"pass\":{ok},\"detail\":{}}}", json(n), json(w))).collect();
     let set: Vec<String> = r.params.set.iter().map(|k| format!("{}:{}", json(k), r.params.get(k))).collect();
     let marks: Vec<String> = r.marks.iter().map(|(t, m)| format!("{}:{t:.3}", json(m))).collect();
+    // A spec's assertions' numbers (`cargo xtask ab` compares each).
+    let metrics: Vec<String> = r.metrics.iter().filter_map(|m| m.value.map(|v| format!("{}:{}", json(&format!("{} [{}]", m.name, m.unit)), v))).collect();
     format!(
-        "{{\"scenario\":{},\"seed\":{},\"result\":{},\"sim_s\":{:.3},\"wall_s\":{:.3},\"contacts\":{},\"max_impulse\":{:.1},\"set\":{{{}}},\"marks\":{{{}}},\"numbers\":{},\"checks\":[{}],\"error\":{},\"trace\":{}}}",
+        "{{\"scenario\":{},\"seed\":{},\"result\":{},\"sim_s\":{:.3},\"wall_s\":{:.3},\"contacts\":{},\"max_impulse\":{:.1},\"set\":{{{}}},\"marks\":{{{}}},\"metrics\":{{{}}},\"numbers\":{},\"checks\":[{}],\"error\":{},\"trace\":{}}}",
         json(r.scenario.name),
         r.seed,
         json(if r.error.is_some() { "error" } else if r.passed() { "pass" } else { "fail" }),
@@ -225,6 +237,7 @@ fn json_line(r: &Run, trace: &Path) -> String {
         r.max_impulse(),
         set.join(","),
         marks.join(","),
+        metrics.join(","),
         json(&if r.error.is_some() { String::new() } else { (r.scenario.numbers)(r) }),
         checks.join(","),
         r.error.as_deref().map_or("null".into(), json),
@@ -253,8 +266,24 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         fs::write(&path, trace_text(r)).map_err(|e| format!("{}: {e}", path.display()))?;
+        // A spec's telemetry beside its trace, 100 rows a second.
+        let csv = match &r.telemetry {
+            Some(t) => {
+                let csv = path.with_extension("csv");
+                fs::write(&csv, t.csv(CSV_HZ)).map_err(|e| format!("{}: {e}", csv.display()))?;
+                Some(csv)
+            }
+            None => None,
+        };
         lines.push(json_line(r, &path));
-        checks.push(check(r, &path));
+        let mut c = check(r, &path, csv.as_deref());
+        if from_file(batch, r.scenario) {
+            let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
+            let mut args = vec!["--file".to_string(), r.scenario.spec.map_or(String::new(), |l| l.file.clone()), "--seed".into(), r.seed.to_string()];
+            args.extend(set_args(&set));
+            c.rerun = Some(command(&args));
+        }
+        checks.push(c);
     }
     fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     fs::write(root.join("summary.txt"), table).map_err(|e| e.to_string())?;
@@ -274,6 +303,9 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
     Ok(root)
 }
 
+/// Telemetry rows a second in a spec run's CSV.
+const CSV_HZ: f64 = 100.0;
+
 /// `cargo run` of `drive scenario NAMES ARGS` from the workspace root.
 fn command<S: AsRef<str>>(args: &[S]) -> String {
     let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario"].iter().map(|s| s.to_string()).collect();
@@ -288,7 +320,14 @@ fn set_args(set: &[(String, f64)]) -> Vec<String> {
 
 /// The command that runs `batch` again.
 fn batch_command(batch: &Batch) -> String {
-    let mut a = vec![batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>().join(",")];
+    let named: Vec<&str> = batch.scenarios.iter().filter(|s| !from_file(batch, s)).map(|s| s.name).collect();
+    let mut a = Vec::new();
+    if !named.is_empty() {
+        a.push(named.join(","));
+    }
+    for f in &batch.files {
+        a.extend(["--file".to_string(), apex_evidence::slash(f)]);
+    }
     match batch.seeds.as_slice() {
         [1] => {}
         [k] => a.extend(["--seed".into(), k.to_string()]),
@@ -302,19 +341,35 @@ fn batch_command(batch: &Batch) -> String {
     command(&a)
 }
 
+/// Whether `s` was given as `--file`.
+fn from_file(batch: &Batch, s: &Scenario) -> bool {
+    s.spec.is_some_and(|l| batch.files.iter().any(|f| apex_evidence::slash(f) == l.file))
+}
+
 /// A run as a check in the shared schema: its seed, parameters, checks as
-/// assertions, the trace (hashed) and the command that reruns just it.
-fn check(r: &Run, trace: &Path) -> Check {
+/// assertions (a spec's as metrics judged against their sourced bands),
+/// the trace and telemetry (hashed) and the command that reruns just it.
+fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
     let mut c = Check::new(format!("scenario.{}.seed-{}", r.scenario.name, r.seed));
     c.seed = Some(r.seed);
     c.seconds = Some((r.wall * 100.0).round() / 100.0);
     let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
-    c.inputs = serde_json::json!({ "track": r.scenario.track, "car": super::CAR, "set": set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
+    let set_map = set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>();
+    c.inputs = match r.scenario.spec {
+        Some(l) => serde_json::json!({ "track": l.spec.track, "car": l.spec.car, "spec": l.file, "spec_sha256": l.sha256, "set": set_map }),
+        None => serde_json::json!({ "track": r.scenario.track, "car": super::CAR, "set": set_map }),
+    };
     c.assertions = r.verdicts.iter().map(|(n, ok, what)| Assertion { name: n.to_string(), pass: *ok, detail: what.clone() }).collect();
     c.metrics = vec![Metric::info("simulated", Some(r.t), "s"), Metric::info("contacts", Some(r.contacts().len() as f64), "count"), Metric::info("max_impulse", Some(r.max_impulse()), "N s")];
+    c.metrics.extend(r.metrics.iter().cloned());
     let mut t = Artifact::new("trace", trace);
     t.hash_in_place(Path::new("."));
     c.evidence = vec![t];
+    if let Some(csv) = csv {
+        let mut a = Artifact::new("csv", csv);
+        a.hash_in_place(Path::new("."));
+        c.evidence.push(a);
+    }
     c.summary = r.error.clone().unwrap_or_else(|| (r.scenario.numbers)(r));
     let failed: Vec<String> = r.verdicts.iter().filter(|v| !v.1).map(|(n, _, w)| format!("{n}: {w}")).collect();
     c.failure = r.error.clone().or_else(|| (!failed.is_empty()).then(|| failed.join("\n")));
@@ -327,9 +382,9 @@ fn check(r: &Run, trace: &Path) -> Check {
     c
 }
 
-/// `drive scenario list`: every scenario, its checks, parameters and
-/// seeds.
-pub fn list_text() -> String {
+/// `drive scenario list`: every scenario (in code, then the specs in
+/// `data`), its checks, parameters and seeds; the spec format's channels.
+pub fn list_text(data: &Path) -> String {
     let mut s = String::new();
     for sc in super::list::ALL.iter() {
         let _ = writeln!(s, "{} ({}): {}", sc.name, sc.track, sc.about);
@@ -344,6 +399,23 @@ pub fn list_text() -> String {
     let _ = writeln!(s, "every scenario also takes:");
     for (k, about) in COMMON {
         let _ = writeln!(s, "    --set {k}=X : {about}");
+    }
+    let _ = writeln!(s, "\nspecs ({}/{}/*.toml, docs/SCENARIOS.md):", data.display(), super::spec::DIR);
+    match super::spec::all(data) {
+        Ok(specs) => {
+            for sc in specs {
+                if let Some(l) = sc.spec {
+                    s += &super::spec::list_lines(sc, l);
+                }
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(s, "    not read: {e}");
+        }
+    }
+    let _ = writeln!(s, "a spec's channels (assertions, conditions):");
+    for (name, unit, about) in super::spec::CHANNELS {
+        let _ = writeln!(s, "    {name}{}: {about}", if unit.is_empty() { String::new() } else { format!(" [{unit}]") });
     }
     s
 }

@@ -572,6 +572,14 @@ pub(crate) fn scenario_entries(jsonl: &str) -> Vec<Entry> {
                 }
             }
         }
+        // A spec's assertions' numbers (APE-333).
+        if let Some(metrics) = r["metrics"].as_object() {
+            for (m, v) in metrics {
+                if let Some(v) = v.as_f64() {
+                    out.push(num(format!("{id}: {m}"), Class::Exact, false, v));
+                }
+            }
+        }
         if let Some(n) = r["numbers"].as_str().filter(|n| !n.is_empty()) {
             out.push(text(format!("{id}: numbers"), Class::Exact, true, n));
         }

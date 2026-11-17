@@ -11,6 +11,12 @@
 //! overrides, as are the contact constants (`contact.*`) and every robot's
 //! driver (`driver.gap`, `driver.wander`, `driver.mistakes`).
 //!
+//! Scenarios can also be written as data ([`spec`], APE-333): a TOML file
+//! in `data/scenarios/` gives the car and track, where it starts, a
+//! timeline of inputs, the weather, and named assertions over the run's
+//! telemetry, each with the kind of truth its band stands for. They run
+//! through the same runner, trace and evidence as the scenarios in code.
+//!
 //! A run is deterministic: the same scenario, seed and parameters give
 //! the same trace to the byte, on one thread or many. The seed changes
 //! what each scenario says it changes (a gap, an angle, the grid's order);
@@ -18,6 +24,7 @@
 
 pub mod list;
 pub mod runner;
+pub mod spec;
 pub mod world;
 
 use crate::autopilot::{Driver, Plan, Traffic};
@@ -44,14 +51,21 @@ pub struct Site {
     pub def: CarDefinition,
     /// The reference robot's plan (`Plan::racing`, as `drive lap`'s).
     pub plan: Arc<Plan>,
+    /// The data directory and the track file, relative to it.
+    data: PathBuf,
+    file: String,
+    /// The track under other weather, loaded when first asked for:
+    /// (wetness's bits, the track).
+    wet: Mutex<Vec<(u64, Arc<Track>)>>,
 }
 
 type SiteCell = Arc<OnceLock<Result<Arc<Site>, String>>>;
 
 impl Site {
-    /// The site of library track `track_id` (under `data`) with the car
-    /// `car`, from the process's cache (the first asker loads and plans;
-    /// others asking meanwhile wait for it).
+    /// The site of library track `track_id` (under `data`; or a track file
+    /// relative to it, `scenarios/tracks/skidpad.toml`) with the car `car`,
+    /// from the process's cache (the first asker loads and plans; others
+    /// asking meanwhile wait for it).
     pub fn get(data: &Path, track_id: &str, car: &str) -> AnyResult<Arc<Site>> {
         static SITES: Mutex<Vec<(String, SiteCell)>> = Mutex::new(Vec::new());
         let key = format!("{} {track_id} {car}", data.display());
@@ -70,13 +84,72 @@ impl Site {
     }
 
     fn load(data: &Path, track_id: &str, car: &str) -> AnyResult<Site> {
-        let lib = TrackLibrary::load(data)?;
-        let entry = lib.tracks.iter().find(|t| t.id == track_id).ok_or_else(|| format!("no track {track_id:?} in the library"))?;
-        let track = Arc::new(Track::load(data, &entry.file)?);
-        let walls = Some(Arc::new(crate::walls::of_track(data, &entry.file, &track)?));
+        let file = if track_id.ends_with(".toml") {
+            track_id.to_string()
+        } else {
+            let lib = TrackLibrary::load(data)?;
+            lib.tracks.iter().find(|t| t.id == track_id).ok_or_else(|| format!("no track {track_id:?} in the library"))?.file.clone()
+        };
+        let track = Arc::new(Track::load(data, &file)?);
+        let walls = Some(Arc::new(crate::walls::of_track(data, &file, &track)?));
         let def = CarDefinition::load(data, car)?;
         let plan = Arc::new(Plan::racing(&track, &def));
-        Ok(Site { track, walls, def, plan })
+        Ok(Site { track, walls, def, plan, data: data.to_path_buf(), file, wet: Mutex::new(Vec::new()) })
+    }
+
+    /// The track with `wetness` (0 dry .. 1 wet) on it: the site's own when
+    /// that is its wetness, else loaded once and kept.
+    pub fn track_at(&self, wetness: f64) -> AnyResult<Arc<Track>> {
+        let wetness = wetness.clamp(0.0, 1.0);
+        if wetness == self.track.conditions().wetness {
+            return Ok(Arc::clone(&self.track));
+        }
+        let mut wet = self.wet.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, t)) = wet.iter().find(|(w, _)| *w == wetness.to_bits()) {
+            return Ok(Arc::clone(t));
+        }
+        let mut t = Track::load(&self.data, &self.file)?;
+        t.set_wetness(wetness);
+        let t = Arc::new(t);
+        wet.push((wetness.to_bits(), Arc::clone(&t)));
+        Ok(t)
+    }
+
+    /// The reference robot's line's heading at `s` [m], from the
+    /// centreline's [rad] (left positive).
+    pub fn line_yaw(&self, s: f64) -> f64 {
+        let i = self.track.station_index(s.rem_euclid(self.track.length()));
+        let (t, st) = (self.plan.line.tangents[i], self.track.stations()[i]);
+        (st.tangent.x * t.y - st.tangent.y * t.x).atan2(st.tangent.x * t.x + st.tangent.y * t.y)
+    }
+
+    /// The kerbs in lap order, each side's run of kerbed stations one
+    /// (a run across the line counted where it begins).
+    pub fn kerbs(&self) -> Vec<KerbRun> {
+        let st = self.track.stations();
+        let flags = self.track.kerbs();
+        let n = st.len();
+        let ds = self.ds();
+        let mut out = Vec::new();
+        for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
+            let on = |i: usize| flags[i % n][side];
+            // Start where there is none, so no run is cut in two at station 0.
+            let Some(first) = (0..n).find(|&i| !on(i)) else { continue };
+            let mut i = first;
+            while i < first + n {
+                if on(i) {
+                    let from = i;
+                    while i < first + n && on(i) {
+                        i += 1;
+                    }
+                    out.push(KerbRun { from: (from % n) as f64 * ds, length: (i - from) as f64 * ds, side: sign });
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        out.sort_by(|a, b| a.from.total_cmp(&b.from));
+        out
     }
 
     /// A car on this track (at the origin until placed): tires and brakes
@@ -158,6 +231,16 @@ impl Site {
         }
         out.into_iter().map(|(i, k)| (st[i].s, k)).collect()
     }
+}
+
+/// A kerb along one side of the lap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KerbRun {
+    /// Where it begins along the lap [m], and its length [m].
+    pub from: f64,
+    pub length: f64,
+    /// Its side: +1 left, -1 right.
+    pub side: f64,
 }
 
 /// Linear interpolation in a closed per-station sequence at fractional
@@ -285,6 +368,8 @@ pub struct Check {
 }
 
 /// A named situation, its time limit, checks and what its seed changes.
+/// One written as data ([`spec`]) has `spec`, and its set-up, watch and
+/// checks come from there instead.
 pub struct Scenario {
     pub name: &'static str,
     pub about: &'static str,
@@ -301,6 +386,8 @@ pub struct Scenario {
     pub checks: &'static [Check],
     /// The run's key numbers for the table.
     pub numbers: fn(&Run) -> String,
+    /// The data file it was read from (None: defined in code).
+    pub spec: Option<&'static spec::Loaded>,
 }
 
 impl std::fmt::Debug for Scenario {
@@ -341,11 +428,20 @@ pub struct Run {
     pub roster: Vec<String>,
     /// Each check: its name, passed, what it found.
     pub verdicts: Vec<(&'static str, bool, String)>,
+    /// What a spec's assertions measured, judged against their bands.
+    pub metrics: Vec<apex_evidence::Metric>,
+    /// Car 0's telemetry ([`spec::Telemetry`]), for a spec.
+    pub telemetry: Option<spec::Telemetry>,
     /// The run could not be set up, or panicked.
     pub error: Option<String>,
 }
 
 impl Run {
+    /// A run not yet run.
+    pub fn new(scenario: &'static Scenario, seed: u64, params: Params) -> Self {
+        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, error: None }
+    }
+
     pub fn passed(&self) -> bool {
         self.error.is_none() && self.verdicts.iter().all(|v| v.1)
     }
@@ -390,8 +486,11 @@ impl Run {
 /// Run `scenario` with `seed` and `params` on this thread, the trace on;
 /// the track and car from `data`.
 pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) -> Run {
+    if let Some(loaded) = scenario.spec {
+        return spec::run(scenario, loaded, seed, params, data);
+    }
     let wall = Instant::now();
-    let mut run = Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), error: None };
+    let mut run = Run::new(scenario, seed, params);
     let setup = Site::get(data, scenario.track, CAR).and_then(|site| (scenario.setup)(&site, &run.params, seed));
     let setup = match setup {
         Ok(s) => s,
@@ -416,7 +515,22 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
     run.marks = w.marks.clone();
     run.values = w.values.clone();
     run.passes = w.passes.clone();
-    run.cars = (0..w.len())
+    run.cars = car_ends(&w);
+    run.verdicts = scenario
+        .checks
+        .iter()
+        .map(|c| match (c.test)(&run) {
+            Ok(found) => (c.name, true, found),
+            Err(wrong) => (c.name, false, wrong),
+        })
+        .collect();
+    run.wall = wall.elapsed().as_secs_f64();
+    run
+}
+
+/// Every car as `w` left it.
+fn car_ends(w: &World) -> Vec<CarEnd> {
+    (0..w.len())
         .map(|k| {
             let at = w.at(k);
             let st = w.track().stations()[w.track().station_index(at.s)];
@@ -431,17 +545,7 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
                 rescues: w.rescues(k),
             }
         })
-        .collect();
-    run.verdicts = scenario
-        .checks
-        .iter()
-        .map(|c| match (c.test)(&run) {
-            Ok(found) => (c.name, true, found),
-            Err(wrong) => (c.name, false, wrong),
-        })
-        .collect();
-    run.wall = wall.elapsed().as_secs_f64();
-    run
+        .collect()
 }
 
 /// The cars at the start: index, number, who drives, where.
@@ -466,9 +570,25 @@ pub fn default_out() -> PathBuf {
     PathBuf::from("out/scenario")
 }
 
-/// Every scenario by name.
-pub fn find(name: &str) -> Option<&'static Scenario> {
-    list::ALL.iter().find(|s| s.name == name)
+/// The data directory the tools run with.
+pub fn default_data() -> PathBuf {
+    PathBuf::from("data")
+}
+
+/// The scenario called `name`: in code, or a spec in `data`'s
+/// `scenarios/`.
+pub fn find_in(data: &Path, name: &str) -> Result<&'static Scenario, String> {
+    if let Some(s) = list::ALL.iter().find(|s| s.name == name) {
+        return Ok(s);
+    }
+    spec::all(data)?.iter().copied().find(|s| s.name == name).ok_or_else(|| format!("no scenario {name:?} (`drive scenario list` lists them)"))
+}
+
+/// Every scenario: those in code, then the specs in `data`'s `scenarios/`.
+pub fn all_in(data: &Path) -> Result<Vec<&'static Scenario>, String> {
+    let mut v: Vec<&'static Scenario> = list::ALL.iter().collect();
+    v.extend(spec::all(data)?.iter().copied());
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -481,7 +601,7 @@ mod tests {
 
     /// Run `name` with `seed` and assert every check passed.
     fn passes(name: &str, seed: u64) -> Run {
-        let sc = find(name).expect("a scenario");
+        let sc = find_in(&data(), name).expect("a scenario");
         let r = run(sc, seed, Params::of(sc, &[]), &data());
         println!("{}", runner::trace_text(&r));
         assert!(r.error.is_none(), "{:?}", r.error);
@@ -517,7 +637,7 @@ mod tests {
     /// gives the same trace to the byte.
     #[test]
     fn tracing_changes_nothing_and_repeats() {
-        let sc = find("side_contact").expect("a scenario");
+        let sc = find_in(&data(), "side_contact").expect("a scenario");
         let params = Params::of(sc, &[]);
         let site = Site::get(&data(), sc.track, CAR).unwrap();
         let digests = |traced: bool| {
@@ -544,7 +664,7 @@ mod tests {
     /// `--set` reaches the run: contact stiffness and a scenario number.
     #[test]
     fn set_overrides_defaults() {
-        let sc = find("side_contact").expect("a scenario");
+        let sc = find_in(&data(), "side_contact").expect("a scenario");
         let p = Params::of(sc, &[("contact.stiffness".into(), 2e6), ("speed".into(), 25.0), ("slow_g".into(), 1.0)]);
         assert_eq!(p.get("speed"), 25.0);
         assert_eq!(p.contact(ContactParams::default()).stiffness, 2e6);
