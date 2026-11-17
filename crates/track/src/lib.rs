@@ -570,6 +570,13 @@ const PIT_WALL_ROOM: f64 = PIT_SKIRT;
 /// asphalt edge [m] (its kerb strip narrows to it), so the lane can run
 /// as close as this plus [`PIT_WALL_ROOM`] to the lap's asphalt.
 const PIT_MIN_STRIP: f64 = 0.5;
+/// Beside the ends of a clipped stretch (where the lane joins the lap) the
+/// verge's reach narrows to the clip by this much per metre along [m/m].
+const PIT_VERGE_TAPER: f64 = 0.5;
+/// The flat verge drops from the kerb strip's height to its own over at
+/// least this width [m]; narrower (squeezed against the pit wall), it drops
+/// in proportion, so the kerb's edge never stands as a vertical step.
+const VERGE_DROP_MIN_WIDTH: f64 = 0.1;
 /// The lap's kerbs give way to the pit lane where it comes within this far
 /// of the kerb's outer edge [m] (at its entry and exit).
 const PIT_KERB_CLEAR: f64 = 1.0;
@@ -1141,6 +1148,39 @@ impl Track {
                 }
             }
         }
+        // Where the lane ends on the lap's asphalt the clip starts or stops
+        // in one station, and the verge would jump from its full reach to
+        // the lane's skirt: a steep ramp a metre long from the terrain up to
+        // the asphalt (APE-347). Beside a clipped stretch the verge narrows
+        // to it at PIT_VERGE_TAPER instead. (Where the lane comes alongside
+        // gradually the clip already meets the full reach; nothing changes.)
+        let clip_outer: Vec<[Option<f64>; 2]> = (0..n)
+            .map(|i| std::array::from_fn(|side| pit_clipped[i][side].then(|| neighbour_limit[i][side].max(stations[i].half_width + PIT_MIN_STRIP))))
+            .collect();
+        // Where the pit lane set the verge's reach (clipped or tapered), its
+        // outer edge is not on the terrain but blended to it as the lane's
+        // skirt is (see `pit_nodes`), so the two meet at the seam; where the
+        // lane still lies across the verge, the terrain under it (a tunnel's
+        // cutting under Zandvoort's pit entry) would pull it metres down.
+        let mut pit_shaped = pit_clipped.clone();
+        let taper_span = (outer / (PIT_VERGE_TAPER * ds)).ceil() as isize;
+        for i in 0..n {
+            for side in 0..2 {
+                if pit_clipped[i][side] {
+                    continue;
+                }
+                let flat = runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
+                let own = neighbour_limit[i][side].min(stations[i].half_width + kerb_strip[i][side] + flat + verge_slope);
+                let taper = (1..=taper_span)
+                    .flat_map(|k| [i as isize - k, i as isize + k].map(|j| clip_outer[j.rem_euclid(n as isize) as usize][side].map(|o| o + k as f64 * ds * PIT_VERGE_TAPER)))
+                    .flatten()
+                    .fold(f64::INFINITY, f64::min);
+                if taper < own {
+                    neighbour_limit[i][side] = taper;
+                    pit_shaped[i][side] = true;
+                }
+            }
+        }
 
         // Cross-section nodes. With a profile (APE-358) the asphalt between
         // the edge lines' inner nodes has nodes at the profile's places too,
@@ -1196,6 +1236,8 @@ impl Track {
                         st.profile_height(sign * half) + st.profile_edge_slope(sign) * (d.min(kerb_end) - half)
                     }
                 };
+                // The kerb strip's outer node (offset, height), j = 3.
+                let mut kerb_edge = (0.0, 0.0);
                 for (j, &d0) in offsets.iter().enumerate() {
                     let d0 = match j {
                         3 => d0.min(strip_end),
@@ -1236,6 +1278,14 @@ impl Track {
                         5 => p = Vec3::new(st.centre.x + st.left.x * sign * d, st.centre.y + st.left.y * sign * d, 0.0),
                         _ => {}
                     }
+                    match j {
+                        3 => kerb_edge = (d, p.z),
+                        4 => {
+                            let w = ((d - kerb_edge.0) / VERGE_DROP_MIN_WIDTH).clamp(0.0, 1.0);
+                            p.z = kerb_edge.1 + (p.z - kerb_edge.1) * w;
+                        }
+                        _ => {}
+                    }
                     // Right side outer-to-inner, then left inner-to-outer.
                     let idx = if side == 0 { 5 - j } else { 6 + inside + j };
                     ring[idx] = p;
@@ -1265,9 +1315,18 @@ impl Track {
             Terrain::flat()
         };
         for i in 0..=n {
-            for k in [i * ring_len, i * ring_len + ring_len - 1] {
+            let st = &stations[i % n];
+            for (side, k, flat_end) in [(0, i * ring_len, i * ring_len + 1), (1, i * ring_len + ring_len - 1, i * ring_len + ring_len - 2)] {
                 let p = nodes[k].position;
-                nodes[k].position.z = terrain.height(p.x, p.y);
+                let ground = terrain.height(p.x, p.y);
+                nodes[k].position.z = if pit_shaped[i % n][side] {
+                    let beyond = (p - st.centre).dot(st.left).abs() - st.half_width;
+                    let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
+                    let edge = nodes[flat_end].position.z;
+                    edge + (ground - edge) * t * t * (3.0 - 2.0 * t)
+                } else {
+                    ground
+                };
             }
         }
 
@@ -2114,7 +2173,11 @@ fn pit_beside(p: &PitLane, stations: &[Station]) -> Vec<[f64; 2]> {
                             continue;
                         }
                         let lateral = d.dot(st.left);
-                        let side = usize::from(lateral > 0.0);
+                        // A cross-section across the centreline (the lane's
+                        // ends lie on the lap's asphalt) is on the lane's
+                        // side, not whichever its centre falls a millimetre
+                        // to (which clipped the far verge at one station).
+                        let side = if lateral.abs() < ps.half_width { usize::from(p.side > 0.0) } else { usize::from(lateral > 0.0) };
                         near[side] = near[side].min(lateral.abs() - ps.half_width);
                     }
                 }
@@ -2987,32 +3050,24 @@ mod tests {
     fn render_mesh_triangles_wind_counter_clockwise_from_above() {
         for t in [Track::from_toml_str(OVAL).unwrap(), Track::load(&data(), "tracks/zandvoort.toml").unwrap()] {
             let (v, idx) = t.render_mesh();
-            // Known (APE-347), and only there: the verge folds where
-            // Zandvoort's pit lane leaves the lap, and where the pit wall
-            // comes up to Tarzan's inside kerb the verge is clipped away
-            // and the kerb's edge drops to the ground in a vertical sliver
-            // a few centimetres tall.
-            let lane_ends: Vec<Vec3> = t.pit_lane().map(|p| vec![p.stations()[0].centre, p.stations()[p.stations().len() - 1].centre]).unwrap_or_default();
-            let (mut checked, mut known) = (0, 0);
+            let mut checked = 0;
             for tri in idx.chunks(3) {
                 let [a, b, c] = [0, 1, 2].map(|k| v[tri[k] as usize]);
                 let n = (b.position - a.position).cross(c.position - a.position);
                 if n.length() < 1e-9 {
                     continue; // degenerate sliver
                 }
-                if n.dot(a.normal) <= 0.0 || a.normal.z <= 0.0 {
-                    let loc = t.locate(a.position, None);
-                    let zs = [a, b, c].map(|w| w.position.z);
-                    let tall = zs.iter().fold(f64::MIN, |m, &z| m.max(z)) - zs.iter().fold(f64::MAX, |m, &z| m.min(z));
-                    let sliver = t.pit_wall_offset(loc.index)[usize::from(loc.offset > 0.0)].is_some() && n.z.abs() < 1e-6 * n.length() && tall < 0.08;
-                    let fold = lane_ends.iter().any(|e| (a.position.x - e.x).hypot(a.position.y - e.y) < 20.0);
-                    assert!(sliver || fold, "{}: triangle {tri:?} winds clockwise from its normal or faces down: normal {:?} at {:?} ({:?})", t.name(), a.normal, a.position, a.material);
-                    known += 1;
-                    continue;
-                }
+                assert!(
+                    n.dot(a.normal) > 0.0 && a.normal.z > 0.0,
+                    "{}: triangle {tri:?} winds clockwise from its normal or faces down: normal {:?} at {:?} ({:?})",
+                    t.name(),
+                    a.normal,
+                    a.position,
+                    a.material
+                );
                 checked += 1;
             }
-            assert!(checked > 1000 && known <= 30, "{checked} triangles, {known} known bad");
+            assert!(checked > 1000, "{checked} triangles");
         }
     }
 
@@ -3543,6 +3598,35 @@ mod pit_tests {
         // The lap's own asphalt wins where the lane lies on it.
         let p = Vec3::new(ends[0].centre.x, ends[0].centre.y, ends[0].centre.z + 1.0);
         assert_eq!(track.material_at(p), Material::Asphalt);
+    }
+
+    /// Where the lane joins the lap (APE-347) the verge on its side narrows
+    /// to it gradually, and the far side is left whole: no one-station jump
+    /// in the verge's reach, no notch. Its outer edge stays near the lap's
+    /// height rather than dropping into the tunnel cutting under the pit
+    /// entry.
+    #[test]
+    fn verge_narrows_gradually_where_the_lane_joins() {
+        let track = zandvoort();
+        let pit = track.pit_lane().unwrap();
+        let n = track.stations().len();
+        let side = usize::from(pit.side() > 0.0);
+        for e in [pit.stations()[0], pit.stations()[pit.stations().len() - 1]] {
+            for k in -25..25 {
+                let i = (e.lap_index as isize + k).rem_euclid(n as isize) as usize;
+                let j = (i + 1) % n;
+                let (a, b) = (track.verge_outer(i), track.verge_outer(j));
+                // The taper, and at the clip's edge the narrower strip a
+                // clipped station may keep (0.11 m more at the entry); the
+                // reach jumped 8.5 m there before.
+                assert!((a[side] - b[side]).abs() <= PIT_VERGE_TAPER + 0.2, "verge's reach {:.2} -> {:.2} m at s = {:.0}", a[side], b[side], track.stations()[i].s);
+                assert!(track.pit_near[i][1 - side].is_infinite(), "the lane counted on the far side at s = {:.0}", track.stations()[i].s);
+                let ring = track.ring;
+                let outer = track.nodes[i * ring + if side == 0 { 0 } else { ring - 1 }].position.z;
+                let flat_end = track.nodes[i * ring + if side == 0 { 1 } else { ring - 2 }].position.z;
+                assert!(outer > flat_end - 1.0, "verge's outer edge {:.2} m below its flat at s = {:.0}", flat_end - outer, track.stations()[i].s);
+            }
+        }
     }
 
     /// Crossing from the lap onto the lane where it leaves, the surface is
