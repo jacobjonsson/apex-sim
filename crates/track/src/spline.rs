@@ -5,20 +5,21 @@
 //! centreline stays well-behaved.
 
 /// A control point: x, y, z [m], bank [rad] and asphalt width [m]. Only
-/// xyz set the spacing.
+/// xyz set the spacing. The resampling takes any number of values per
+/// point after xyz (the lap's carry its cross-section profile too).
 pub type Knot = [f64; 5];
 
-fn dist(a: &Knot, b: &Knot) -> f64 {
+fn dist<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-fn lerp(a: &Knot, b: &Knot, ta: f64, tb: f64, u: f64) -> Knot {
+fn lerp<const N: usize>(a: &[f64; N], b: &[f64; N], ta: f64, tb: f64, u: f64) -> [f64; N] {
     let w = if (tb - ta).abs() < 1e-12 { 0.0 } else { (u - ta) / (tb - ta) };
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * w)
 }
 
 /// Point at `t` in [0, 1] on the segment p1 -> p2 (Barry-Goldman pyramid).
-fn segment(p: [&Knot; 4], t: f64) -> Knot {
+fn segment<const N: usize>(p: [&[f64; N]; 4], t: f64) -> [f64; N] {
     let t0 = 0.0;
     let t1 = t0 + dist(p[0], p[1]).sqrt().max(1e-6);
     let t2 = t1 + dist(p[1], p[2]).sqrt().max(1e-6);
@@ -35,7 +36,7 @@ fn segment(p: [&Knot; 4], t: f64) -> Knot {
 /// Samples of the closed curve through `knots`, `spacing` apart along the
 /// curve (adjusted so a whole number fit). Returns the samples (the first
 /// is the first knot; the last is one spacing before it) and the length.
-pub fn resample_closed(knots: &[Knot], spacing: f64) -> (Vec<Knot>, f64) {
+pub fn resample_closed<const N: usize>(knots: &[[f64; N]], spacing: f64) -> (Vec<[f64; N]>, f64) {
     const SUB: usize = 64;
     let n = knots.len();
     let mut dense = Vec::with_capacity(n * SUB + 1);

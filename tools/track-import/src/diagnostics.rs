@@ -673,6 +673,7 @@ mod tests {
         }
         let built = Built {
             knots: Vec::new(),
+            profile: Vec::new(),
             width: 10.0,
             width_measured: (1.0, 0.0),
             width_from_recipe: false,

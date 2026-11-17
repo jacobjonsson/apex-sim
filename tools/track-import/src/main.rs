@@ -487,6 +487,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(diag_dir.join("runoff.txt"), runoff::text(&measured, track))?;
         println!("wrote {} again with {} run-off zones (runoff.png and runoff.txt in {})", toml_path.display(), measured.zones.len(), diag_dir.display());
     }
+    // The banked corners' cross-sections against the LiDAR (APE-358).
+    if let Ok(track) = &loaded {
+        let corners = build::banked_corners(track, &dtm, (built.origin.0, built.origin.1), &names);
+        for line in &corners {
+            println!("  {line}");
+        }
+        built.report.extend(corners);
+    }
     let mut kerb_lines = loaded.as_ref().map_or_else(|_| Vec::new(), |track| kerb_outlines(track, (built.origin.0, built.origin.1)));
     if let Ok(track) = &loaded {
         kerb_lines.extend(runoff::outlines(track, (built.origin.0, built.origin.1)));
@@ -832,6 +840,17 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
         let _ = writeln!(t, "    [{:.2}, {:.2}, {:.3}, {:.2}, {:.2}],", k[0], k[1], k[2], k[3], k[4]);
     }
     let _ = writeln!(t, "]\n");
+    if !b.profile.is_empty() {
+        let _ = writeln!(t, "# Cross-section profile (APE-358), per point: the asphalt's height above its banked plane [m]");
+        let _ = writeln!(t, "# at the right edge, a quarter across, the centreline, three quarters across and the left edge.");
+        let _ = writeln!(t, "profile = [");
+        // (No "-0.000".)
+        let mm = |h: f64| if (h * 1e3).round() == 0.0 { 0.0 } else { h };
+        for p in &b.profile {
+            let _ = writeln!(t, "    [{:.3}, {:.3}, {:.3}, {:.3}, {:.3}],", mm(p[0]), mm(p[1]), mm(p[2]), mm(p[3]), mm(p[4]));
+        }
+        let _ = writeln!(t, "]\n");
+    }
     let h = &b.heightmap;
     let _ = writeln!(t, "# Measured ground: {} x {} samples, {} m apart, centimetres.", h.cols, h.rows, h.cell);
     let _ = writeln!(t, "[heightmap]");

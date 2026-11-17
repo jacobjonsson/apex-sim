@@ -38,4 +38,4 @@ true_north_deg = 0.67
 time_zone = "Europe/Amsterdam"
 credits = "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0. Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: CC0 1.0 (Actueel Hoogtebestand Nederland). Aerial photo: Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)."
-robot_lap = [120.94, 121.94] # measured 2:01.435 (APE-313)
+robot_lap = [121.20, 122.20] # measured 2:01.702 (APE-358)

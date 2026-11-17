@@ -355,7 +355,7 @@ impl RacingLine {
             d += run_at(&points, i);
         }
         let (grade, vertical_curvature) = (0..n).map(|i| slope_at(&points, i)).unzip();
-        let bank = st.iter().map(|s| s.bank).collect();
+        let bank = st.iter().zip(&offsets).map(|(s, &o)| s.bank_at(o)).collect();
         Self { offsets, points, tangents, curvature, distance, grade, vertical_curvature, bank, length: d }
     }
 
@@ -423,7 +423,7 @@ impl RacingLine {
 /// horizontal, banking raises the left edge.
 pub(crate) fn line_point(s: &crate::Station, offset: f64) -> Vec3 {
     let p = s.centre + s.left * offset;
-    Vec3::new(p.x, p.y, s.centre.z + offset * s.bank.tan())
+    Vec3::new(p.x, p.y, s.centre.z + s.surface_rise(offset))
 }
 
 /// Curvature from the circle through points this many stations either
