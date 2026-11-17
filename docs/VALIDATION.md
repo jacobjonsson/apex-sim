@@ -315,7 +315,7 @@ provenance entries now cite what each was checked against.
 | CG height | 0.30 m | nothing | not found |
 | Wheel rates | 35 / 40 kN/m (ride 3.2 / 2.75 Hz) | springs at the spring: S15 150 / 325 lb/in (26 / 57 kN/m: 2.8 / 3.3 Hz if the motion ratio were 1), S16 400 / 800, S17 400-450 / 400-425 | can't infer without a motion ratio; Swift's and Van Diemen's rear springs are about twice the front's, ours 1.14 at the wheel |
 | Dampers | 1800 / 2700, 2000 / 3000 N s/m at the wheel | S15 Sachs "90/28 at 0.13 m/s" front, "230/90 at 0.39 m/s" rear, units not stated | can't compare |
-| Anti-roll bars | front 10 kN/m, **no rear bar** | S16 5/8 in front at 50 %, 1/2 in rear at 5 mm; S15 rear bar connected in the dry; S17 both bars | rates not published; the missing rear bar is a discrepancy (APE-380) |
+| Anti-roll bars | front 10 kN/m, rear 5 kN/m since APE-380 (none before) | S16 5/8 in front at 50 %, 1/2 in rear at 5 mm; S15 rear bar connected in the dry; S17 both bars | rates not published; the rear is a 1/2 in bar's rate with assumed levers **[est]** (APE-380, below) |
 | Static camber | -1.5 / -1.0 deg | S16 1.5-2 / 1-1.5 deg by tyre (Hoosier 1.5 / 1.0, Avon Z 3.5 / 2.5) | inside the sister car's baselines |
 | Ride height | ~40 mm (bump rubbers' gap) | S16 32-36 front, 40-44 rear | not a parameter of the model (it follows from the geometry); the builders run 8 mm of rake |
 | Toe | -0.107 / +0.154 deg a wheel (+ = in) since APE-381 | S16 2 mm out front, 3 mm in rear (both wheels); S15 up to 2 mm in per wheel | **[inf]** from S16 across the tire's diameter (APE-381, below) |
@@ -336,6 +336,21 @@ re-saved for the provenance file's new SHA-256. What would close the gap:
 a real FF1600 on corner-weight scales with a tilt test or a pendulum
 for the CG, and a motion-ratio measurement (wheel against spring travel
 on the jig), which would turn S15's springs into wheel rates **[inf]**.
+
+### Rear anti-roll bar (APE-380)
+
+Every published set-up runs a rear bar in the dry, so the FF1600 has
+one: 5.0 kN/m per wheel of left-right travel difference **[est]**. No
+rate is published; it is a 1/2 in solid steel bar (S16's size): G J =
+79 GPa x pi (12.7 mm)^4 / 32 = 202 N m^2, over an assumed 0.45 m between
+its arms (448 N m/rad), 0.15 m arms and a 0.5 motion ratio from the
+wheel: 448 x 0.5^2 / 0.15^2 = 5.0 kN/m. The front's 10 kN/m as a 5/8 in
+bar with the same levers would be 12 kN/m. Before -> after: roll
+gradient 0.87 -> 0.81 deg/g, ramp-steer grip 1.322 -> 1.326 g, skidpad
+1.309 -> 1.314 g, step-steer overshoot 13.5 -> 12.6 % (rise 61 -> 62 ms);
+the understeer gradient stays 0.61 deg/g (0.1-0.4 g, where the tires'
+load sensitivity is too weak for the roll-stiffness split to move it);
+Zandvoort lap 3 2:00.483 -> 2:00.485.
 
 ### Static toe (APE-381)
 

@@ -2956,8 +2956,9 @@ mod tests {
 
     #[test]
     fn wheel_hops_at_its_natural_frequency() {
-        // Kick a rear wheel (no anti-roll bar) upward and time its bounce.
-        let mut car = new_car();
+        // Kick a rear wheel upward and time its bounce, without the rear
+        // anti-roll bar (APE-380), which would add to its rate.
+        let mut car = car_with(|p| p.rear.anti_roll_rate = 0.0);
         for _ in 0..1000 {
             car.step(&Controls::default(), 1e-4);
         }
