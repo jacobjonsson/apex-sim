@@ -1670,26 +1670,19 @@ mod traction_tests {
     use std::path::Path;
 
     /// What the robot measures of its car (APE-215): the FF1600's
-    /// understeer gradient is the chassis rig's 0.53 deg/g, the AV-21's
-    /// 0.45 (with the steering's yield, APE-252: 0.36 and 0.34 rigid); the AV-21's downforce grows with speed (front less than
-    /// rear, as the rig's running car shows: +5 % / +14 % at 75 m/s) and
-    /// the FF1600 has none; both cars' fronts peak at a few degrees.
+    /// understeer gradient is the chassis rig's 0.53 deg/g (with the
+    /// steering's yield, APE-252: 0.36 rigid); it has no downforce, and
+    /// its fronts peak at a few degrees.
     #[test]
     fn the_robot_measures_its_car() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let deg_per_g = |rad: f64| rad.to_degrees() * GRAVITY;
         let ff = CarFeel::of(&CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
-        let av = CarFeel::of(&CarDefinition::load(&data, "cars/av21.toml").unwrap());
-        let (ff, av) = (CarFeel { drive: Arc::from([]), ..ff }, CarFeel { drive: Arc::from([]), ..av });
-        println!("FF1600 {ff:?}, {:.3} deg/g; AV-21 {av:?}, {:.3} deg/g", deg_per_g(ff.understeer), deg_per_g(av.understeer));
+        let ff = CarFeel { drive: Arc::from([]), ..ff };
+        println!("FF1600 {ff:?}, {:.3} deg/g", deg_per_g(ff.understeer));
         assert!((deg_per_g(ff.understeer) - 0.53).abs() < 0.03, "{ff:?}");
-        assert!((deg_per_g(av.understeer) - 0.45).abs() < 0.03, "{av:?}");
         assert_eq!(ff.growth, [0.0; 2]);
-        let at75 = av.growth.map(|g| g * 75.0 * 75.0);
-        assert!((0.02..0.08).contains(&at75[0]) && (0.08..0.2).contains(&at75[1]), "{at75:?}");
-        for f in [&ff, &av] {
-            assert!((2f64.to_radians()..10f64.to_radians()).contains(&f.front_peak_slip), "{f:?}");
-        }
+        assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
     }
 
     /// The measured drive (APE-20): through the gears the car's power at
@@ -1700,20 +1693,19 @@ mod traction_tests {
     #[test]
     fn the_drive_is_what_the_car_does() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        for car in ["cars/ff1600_placeholder.toml", "cars/av21.toml"] {
-            let def = CarDefinition::load(&data, car).unwrap();
-            let feel = CarFeel::of(&def);
-            let (peak_kw, _) = apex_vehicle::validation::peak_power(&def);
-            let m = def.params.mass.mass;
-            let top = (1..200).map(f64::from).find(|&v| feel.drive_force(v) / m <= resistance(&def, v)).unwrap();
-            let power = |v: f64| feel.drive_force(v) * v / 1e3;
-            let best = (20..top as u32).map(|v| power(f64::from(v))).fold(0.0, f64::max);
-            println!("{car}: {} m/s measured, top speed {top} m/s, best {best:.0} kW at the wheels of {peak_kw:.0} kW", feel.drive.len());
-            assert!((0.75..1.0).contains(&(best / peak_kw)), "{car}: {best:.0} of {peak_kw:.0} kW");
-            assert!(top < feel.drive.len() as f64 + 3.0, "{car}: top speed {top} beyond what was measured ({})", feel.drive.len());
-            let v = feel.drive.len() as f64 + 10.0;
-            assert!((power(v) - power(v + 10.0)).abs() < 1e-9, "power over speed beyond the measurement");
-        }
+        let car = "cars/ff1600_placeholder.toml";
+        let def = CarDefinition::load(&data, car).unwrap();
+        let feel = CarFeel::of(&def);
+        let (peak_kw, _) = apex_vehicle::validation::peak_power(&def);
+        let m = def.params.mass.mass;
+        let top = (1..200).map(f64::from).find(|&v| feel.drive_force(v) / m <= resistance(&def, v)).unwrap();
+        let power = |v: f64| feel.drive_force(v) * v / 1e3;
+        let best = (20..top as u32).map(|v| power(f64::from(v))).fold(0.0, f64::max);
+        println!("{car}: {} m/s measured, top speed {top} m/s, best {best:.0} kW at the wheels of {peak_kw:.0} kW", feel.drive.len());
+        assert!((0.75..1.0).contains(&(best / peak_kw)), "{car}: {best:.0} of {peak_kw:.0} kW");
+        assert!(top < feel.drive.len() as f64 + 3.0, "{car}: top speed {top} beyond what was measured ({})", feel.drive.len());
+        let v = feel.drive.len() as f64 + 10.0;
+        assert!((power(v) - power(v + 10.0)).abs() < 1e-9, "power over speed beyond the measurement");
     }
 
     /// A locking wheel eases the brake at once, a little just past the
@@ -1744,9 +1736,9 @@ mod traction_tests {
     fn the_plan_follows_the_fuel_aboard() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let track = Track::load(&data, "tracks/apex_park.toml").unwrap();
-        let def = CarDefinition::load(&data, "cars/av21.toml").unwrap();
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
         let plan = Plan::reference(&track, &def);
-        let (cap, full) = plan.full.as_ref().expect("the AV-21 has a tank");
+        let (cap, full) = plan.full.as_ref().expect("the FF1600 has a tank");
         let n = full.speed.len();
         assert!((0..n).all(|i| full.speed[i] <= plan.profile.speed[i] + 1e-9));
         let lap = |p: &SpeedProfile| p.lap_time(&plan.line);
@@ -1819,20 +1811,19 @@ mod tests {
 
     /// The fuel estimate a session is fuelled with (APE-189) is a little
     /// over what the reference robot burns on a flying lap of Apex Park
-    /// (`drive lap 3 --fuel full`, lap 3: 0.207 kg in the FF1600, 0.746 kg
-    /// in the AV-21), never under it.
+    /// (`drive lap 3 --fuel full`, lap 3: 0.207 kg in the FF1600), never
+    /// under it.
     #[test]
     fn fuel_estimate_is_a_little_over_the_robots_use() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let track = Track::load(&data, "tracks/apex_park.toml").expect("track");
-        for (car, used) in [("cars/ff1600_placeholder.toml", 0.207), ("cars/av21.toml", 0.746)] {
-            let def = CarDefinition::load(&data, car).expect("car");
-            let estimate = Plan::reference(&track, &def).fuel_per_lap(&def).expect("a tank");
-            assert!((1.0..1.15).contains(&(estimate / used)), "{car}: {estimate:.3} kg against {used}");
-            let mut bare = def.clone();
-            bare.params.fuel = None;
-            assert_eq!(Plan::reference(&track, &bare).fuel_per_lap(&bare), None);
-        }
+        let (car, used) = ("cars/ff1600_placeholder.toml", 0.207);
+        let def = CarDefinition::load(&data, car).expect("car");
+        let estimate = Plan::reference(&track, &def).fuel_per_lap(&def).expect("a tank");
+        assert!((1.0..1.15).contains(&(estimate / used)), "{car}: {estimate:.3} kg against {used}");
+        let mut bare = def.clone();
+        bare.params.fuel = None;
+        assert_eq!(Plan::reference(&track, &bare).fuel_per_lap(&bare), None);
     }
 
     /// The robot laps the bundled track: the car, surface queries, kerbs,

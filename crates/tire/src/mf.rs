@@ -692,14 +692,12 @@ mod tests {
     /// The bundled tires' combined slip stays on the friction ellipse set by
     /// their own pure-slip peaks (APE-204): within 3 % on every ray from
     /// half to twice the nominal load. Before the refit the FF1600 front
-    /// reached 1.11x at the nominal load, the AV-21 1.20x.
+    /// reached 1.11x at the nominal load.
     #[test]
     fn bundled_tires_combine_within_the_friction_ellipse() {
         for (name, data) in [
             ("ff1600 front", DATA),
             ("ff1600 rear", include_str!("../../../data/tires/ff1600_rear_placeholder.toml")),
-            ("av21 front", include_str!("../../../data/tires/av21_front.toml")),
-            ("av21 rear", include_str!("../../../data/tires/av21_rear.toml")),
         ] {
             let t = crate::Tire::from_toml_str(data).unwrap().mf;
             for load in [0.5, 1.0, 2.0] {

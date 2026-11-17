@@ -651,7 +651,7 @@ mod tests {
             assert!(r.passed(), "{}:\n{}", path.display(), r.to_text());
             checked += 1;
         }
-        assert!(checked >= 4, "the FF1600 and AV-21 tires carry targets");
+        assert!(checked >= 2, "the FF1600 tires carry targets");
     }
 
     const FRONT: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");

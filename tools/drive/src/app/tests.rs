@@ -128,27 +128,21 @@ fn venue(tires: TireStart) -> Venue {
 /// as `drive lap 3 --track ID` runs it (racing robot at the car's
 /// default pace, 20 degC air, tires at ambient), all three laps are
 /// valid. In the default car the flying laps (2 and 3) land in the
-/// track's `robot_lap` window in data/tracks/library.toml; in the
-/// AV-21 (APE-171) they agree within 0.1 s and beat the FF1600's
-/// fastest. The AV-21 laps cleanly at 1.6 g too (APE-215: it used
-/// to understeer off Apex Park and Snetterton there, the robot
-/// planning one grip for both axles). The runs go in parallel; the
-/// track crate checks the rest (loads, no self-overlap, centreline
+/// track's `robot_lap` window in data/tracks/library.toml. The runs
+/// go in parallel; the track crate checks the rest (loads, no self-overlap, centreline
 /// on asphalt).
 #[test]
 fn every_library_track_has_a_valid_robot_lap() {
     const LAPS: usize = 3;
-    const AV21: &str = "cars/av21.toml";
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let library = TrackLibrary::load(&data).expect("library");
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
-    const AV21_FAST: f64 = 1.6;
     // From lap to lap the robot learns (APE-233): a lap may be at
     // most this much slower than the one before [s].
     const LEARNED_SLOWER: f64 = 0.05;
     let wall = Instant::now();
     let results: Vec<_> = thread::scope(|s| {
-        let runs: Vec<_> = [(DEFAULT_CAR, None), (AV21, None), (AV21, Some(AV21_FAST))]
+        let runs: Vec<_> = [(DEFAULT_CAR, None::<f64>)]
             .into_iter()
             .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
             .map(|(car_file, pace, entry)| {
@@ -200,9 +194,6 @@ fn every_library_track_has_a_valid_robot_lap() {
             // (APE-233): never slower.
             if k == 1 && *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
                 failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", k + 1, format_lap(lap.time)));
-            }
-            if *car_file == AV21 && lap.time >= fastest {
-                failures.push(format!("{id}: lap {} {} (the FF1600's fastest {fastest:.3} s)", k + 1, format_lap(lap.time)));
             }
             if k > 1 && lap.time > laps[k - 1].time + LEARNED_SLOWER {
                 failures.push(format!("{id}: lap {} {} slower than lap {} {} (learning)", k + 1, format_lap(lap.time), k, format_lap(laps[k - 1].time)));
@@ -365,55 +356,7 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(row[row.len() - 2..], [3.0, 2.0]);
 }
 
-/// Over Cadwell Park's sharpest crest (s ~ 2668 m, after Mansfield:
-/// the Mountain, R ~ 104 m) the AV-21's
-/// floor sees the ground under it (APE-211): with reference points
-/// a third of the way in from each axle, the ride height over the
-/// ground is below the one against the axle line by the crest's
-/// sagitta there, x (wb - x) k / 2 with the profile's vertical
-/// curvature k (the track's own, smoothed over ~10 stations).
-#[test]
-fn the_floor_sees_cadwells_mountain_crest() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let track = Arc::new(Track::load(&data, "tracks/cadwell_park.toml").unwrap());
-    let line = apex_track::RacingLine::centreline(&track);
-    let (i, k) = line.vertical_curvature.iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-    let mut def = CarDefinition::load(&data, "cars/av21.toml").unwrap();
-    let p = &mut def.params;
-    let wb = p.geometry.wheelbase;
-    let front_axle = wb * (1.0 - p.mass.weight_front);
-    let xs = [wb / 3.0, 2.0 * wb / 3.0];
-    p.aero.map.as_mut().unwrap().reference_x = Some(xs);
-    let mut car = Car::new(def);
-    car.set_surface(track.clone());
-    // Midway between the axles over the crest.
-    let (at, ahead) = (line.points[i], line.tangents[i]);
-    let cg = at + ahead * (front_axle - 0.5 * wb);
-    car.place(cg.x, cg.y, ahead.y.atan2(ahead.x));
-    let mut out = CarOutput::default();
-    for _ in 0..2000 {
-        out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-    }
-    let s = track.locate(car.position, None).s;
-    println!("sharpest crest at s = {s:.0} m: radius {:.0} m", -1.0 / k);
-    assert!((2500.0..2800.0).contains(&s), "the Mountain, after Mansfield: s = {s}");
-    for r in 0..2 {
-        let sagitta = -k * xs[r] * (wb - xs[r]) / 2.0;
-        let a = &out.aero;
-        let seen = a.axle_line_height[r] - a.attitude.ride_height[r];
-        println!(
-            "  {} reference: {:.1} mm over the ground, {:.1} mm against the axle line, sagitta {:.1} mm",
-            ["front", "rear"][r],
-            a.attitude.ride_height[r] * 1e3,
-            a.axle_line_height[r] * 1e3,
-            sagitta * 1e3
-        );
-        // The road's roughness (~1.5 mm) is under the floor too.
-        assert!((seen - sagitta).abs() < 0.35 * sagitta + 1.5e-3, "{seen} against {sagitta}");
-    }
-}
-
-/// The aero channels (APE-212) reach session.csv: the AV-21 at
+/// The aero channels (APE-212) reach session.csv: the car at
 /// speed logged as `drive` logs it, written and read back by name.
 /// They are appended, so the older columns keep their positions,
 /// and no new name starts like a column the readers find by prefix
@@ -435,7 +378,7 @@ fn aero_channels_reach_the_session_log() {
     }
 
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let mut car = Car::new(CarDefinition::load(&data, "cars/av21.toml").unwrap());
+    let mut car = Car::new(CarDefinition::load(&data, DEFAULT_CAR).unwrap());
     car.set_speed(60.0);
     let c = Controls { throttle: 1.0, ..Default::default() };
     let mut rec = Recorder::new(channels.clone());
@@ -455,19 +398,15 @@ fn aero_channels_reach_the_session_log() {
     let values: Vec<f64> = lines.last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
     let col = |name: &str| values[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
     let a = &last.aero;
-    // At 60 m/s the AV-21 sits below its 30 / 50 mm design height
-    // and carries kilonewtons of downforce, the balance the axles'.
-    let (front, rear) = (col("ride_height_front"), col("ride_height_rear"));
-    assert!(front > 5.0 && front < 30.0 && rear > 5.0 && rear < 50.0, "ride heights {front} / {rear} mm");
-    assert_eq!(front, a.attitude.ride_height[0] * 1e3);
+    // The FF1600 has drag and no downforce.
+    assert_eq!(col("ride_height_front"), a.attitude.ride_height[0] * 1e3);
+    assert_eq!(col("ride_height_rear"), a.attitude.ride_height[1] * 1e3);
     assert_eq!(col("downforce_front"), a.downforce[0]);
     assert_eq!(col("downforce_rear"), a.downforce[1]);
-    assert!(a.downforce[0] + a.downforce[1] > 3000.0, "downforce {:?}", a.downforce);
+    assert!(a.drag > 0.0, "drag {}", a.drag);
     assert_eq!(col("drag"), a.drag);
     assert_eq!(col("cla_front"), a.coefficients.front);
     assert_eq!(col("cda"), a.coefficients.drag);
-    let balance = 100.0 * a.downforce[0] / (a.downforce[0] + a.downforce[1]);
-    assert!((col("aero_balance") - balance).abs() < 1e-9, "{} vs {balance}", col("aero_balance"));
     assert!(col("aero_yaw") >= 0.0 && col("aero_roll") >= 0.0);
 }
 

@@ -1896,405 +1896,24 @@ mod tests {
         assert!((car.position.z - 0.30).abs() < 1e-3, "ride height {}", car.position.z);
     }
 
-    fn av21() -> Car {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        Car::new(CarDefinition::load(&data, "cars/av21.toml").expect("av21"))
-    }
-
-    /// Both car files solve their suspension in 3D (APE-73): the FF1600
+    /// The car file solves its suspension in 3D (APE-73): the FF1600
     /// builds its hardpoints from its linkage and tie rods (ride height its
-    /// linear values to 1e-9), the AV-21 gives them as points (within the
-    /// loader's tolerance of its linear values). Given points must also put
-    /// the steering axis where `[steering]` says.
+    /// linear values to 1e-9).
     #[test]
     fn car_files_solve_their_suspension_in_3d() {
-        for (car, tol) in [(new_car(), 1e-9), (av21(), 2e-3)] {
-            let p = &car.definition().params;
-            for i in 0..4 {
-                let k = car.corner_kinematics(i);
-                assert!(k.is_spatial(), "corner {i}");
-                let (front, left) = (i < RL, i % 2 == 0);
-                let axle = if front { &p.front } else { &p.rear };
-                let lin = axle.geometry(if front { p.geometry.track_front } else { p.geometry.track_rear }).corner(front, left);
-                let (a, b) = (lin.pose(0.0), k.pose(0.0));
-                assert!((a.contact_rate - b.contact_rate).length() < tol, "corner {i}: {:?} vs {:?}", a.contact_rate, b.contact_rate);
-                assert!((a.camber_rate - b.camber_rate).abs() < tol && (a.pitch_rate - b.pitch_rate).abs() < tol);
-                assert!((a.steer_rate - b.steer_rate).abs() < tol, "corner {i}: bump steer {} vs {}", a.steer_rate, b.steer_rate);
-            }
+        let (car, tol) = (new_car(), 1e-9);
+        let p = &car.definition().params;
+        for i in 0..4 {
+            let k = car.corner_kinematics(i);
+            assert!(k.is_spatial(), "corner {i}");
+            let (front, left) = (i < RL, i % 2 == 0);
+            let axle = if front { &p.front } else { &p.rear };
+            let lin = axle.geometry(if front { p.geometry.track_front } else { p.geometry.track_rear }).corner(front, left);
+            let (a, b) = (lin.pose(0.0), k.pose(0.0));
+            assert!((a.contact_rate - b.contact_rate).length() < tol, "corner {i}: {:?} vs {:?}", a.contact_rate, b.contact_rate);
+            assert!((a.camber_rate - b.camber_rate).abs() < tol && (a.pitch_rate - b.pitch_rate).abs() < tol);
+            assert!((a.steer_rate - b.steer_rate).abs() < tol, "corner {i}: bump steer {} vs {}", a.steer_rate, b.steer_rate);
         }
-        let mut def = av21().definition().clone();
-        assert!(def.params.front.hardpoints.is_some() && def.check_steering_axis().is_ok());
-        def.params.steering.caster_deg += 1.0;
-        let e = def.check_steering_axis().unwrap_err();
-        assert!(e.contains("caster_deg = 7.99") && e.contains("[steering] must match"), "{e}");
-    }
-
-    /// The AV-21 (APE-171): static corner loads from its weight split, and
-    /// at 75 m/s each axle carries its own downforce plus the drag's
-    /// pitching moment (drag above the CG lifts the nose, loading the rear).
-    /// The downforce is the aero map's at the ride height the car measured.
-    #[test]
-    fn av21_downforce_loads_each_axle() {
-        let mut car = av21();
-        let p = car.definition().params.clone();
-        let w = weight(&car);
-        let mut out = CarOutput::default();
-        for _ in 0..3000 {
-            out = car.step(&Controls::default(), 1e-3);
-        }
-        let f = fz(&out);
-        let (front, rear) = (f[FL] + f[FR], f[RL] + f[RR]);
-        println!("static per wheel: front {:.0} N, rear {:.0} N", front / 2.0, rear / 2.0);
-        assert!((front / (w * p.mass.weight_front) - 1.0).abs() < 2e-3, "front {front}");
-        assert!((rear / (w * (1.0 - p.mass.weight_front)) - 1.0).abs() < 2e-3, "rear {rear}");
-
-        // Coast at 75 m/s, clutch down, and average the last 100 ms.
-        car.set_speed(75.0);
-        let coast = Controls { clutch: Some(1.0), ..Default::default() };
-        let (mut sum, mut speed, mut area, mut n) = ([0.0; 2], 0.0, [0.0; 3], 0.0);
-        for i in 0..600 {
-            let o = car.step(&coast, 1e-3);
-            if i >= 500 {
-                sum[0] += o.corners[FL].fz + o.corners[FR].fz;
-                sum[1] += o.corners[RL].fz + o.corners[RR].fz;
-                speed += car.body_velocity().x;
-                let c = o.aero.coefficients;
-                area = [area[0] + c.front, area[1] + c.rear, area[2] + c.drag];
-                n += 1.0;
-            }
-        }
-        let (front, rear, v) = (sum[0] / n, sum[1] / n, speed / n);
-        let area = area.map(|c| c / n);
-        let q = 0.5 * AIR_DENSITY * v * v;
-        let drag = q * area[2];
-        let pitch = drag * (p.aero.drag_height.unwrap() - p.mass.cg_height) / p.geometry.wheelbase;
-        let want_front = w * p.mass.weight_front + q * area[0] - pitch;
-        let want_rear = w * (1.0 - p.mass.weight_front) + q * area[1] + pitch;
-        println!(
-            "at {v:.1} m/s per wheel: front {:.0} N (want {:.0}), rear {:.0} N (want {:.0}); drag {drag:.0} N; ClA {:.3} / {:.3}",
-            front / 2.0,
-            want_front / 2.0,
-            rear / 2.0,
-            want_rear / 2.0,
-            area[0],
-            area[1]
-        );
-        assert!((front / want_front - 1.0).abs() < 0.02, "front {front} want {want_front}");
-        assert!((rear / want_rear - 1.0).abs() < 0.02, "rear {rear} want {want_rear}");
-    }
-
-    /// APE-187: at rest the AV-21 measures its design ride heights and sees
-    /// the car file's coefficients; at 75 m/s the downforce squashes it, so
-    /// it rides lower with more downforce; full braking from there pitches
-    /// it nose down and moves the balance forward.
-    #[test]
-    fn av21_aero_follows_ride_height_and_pitch() {
-        let mut car = av21();
-        let p = car.definition().params.clone();
-        let map = p.aero.map.clone().expect("the AV-21 has an aero map");
-        let mut out = CarOutput::default();
-        for _ in 0..3000 {
-            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
-        }
-        let a = out.aero.attitude;
-        println!("at rest: ride height {:.2} / {:.2} mm", a.ride_height[0] * 1e3, a.ride_height[1] * 1e3);
-        for k in 0..2 {
-            assert!((a.ride_height[k] - map.ride_height[k]).abs() < 2e-4, "ride height {:?}", a.ride_height);
-        }
-        assert!(a.yaw < 1e-3 && a.roll < 1e-6, "{a:?}");
-        let rest = out.aero.coefficients;
-        assert!((rest.total() / p.aero.downforce_area() - 1.0).abs() < 0.01, "{rest:?}");
-
-        car.set_speed(75.0);
-        for _ in 0..600 {
-            out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
-        }
-        let (fast, c) = (out.aero.attitude, out.aero.coefficients);
-        println!(
-            "75 m/s: ride height {:.1} / {:.1} mm, ClA {:.3} ({:.1} % front)",
-            fast.ride_height[0] * 1e3,
-            fast.ride_height[1] * 1e3,
-            c.total(),
-            c.front_share() * 100.0
-        );
-        assert!(fast.ride_height[0] < a.ride_height[0] - 0.005 && fast.ride_height[1] < a.ride_height[1] - 0.005);
-        assert!(c.total() > 1.03 * rest.total(), "{c:?}");
-
-        let mut balance: f64 = 0.0;
-        for _ in 0..500 {
-            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-            balance = balance.max(out.aero.coefficients.front_share());
-        }
-        let b = out.aero.attitude;
-        println!(
-            "braking: ride height {:.1} / {:.1} mm, balance up to {:.1} % front",
-            b.ride_height[0] * 1e3,
-            b.ride_height[1] * 1e3,
-            balance * 100.0
-        );
-        assert!(b.ride_height[0] < fast.ride_height[0] && b.ride_height[1] > fast.ride_height[1], "pitches nose down");
-        assert!(balance > c.front_share() + 0.01, "balance {balance}");
-    }
-
-    /// A crest of radius `radius` [m] over x = 0, running along x.
-    #[derive(Debug)]
-    struct Crest {
-        radius: f64,
-    }
-
-    impl Surface for Crest {
-        fn contact(&self, p: Vec3) -> SurfaceContact {
-            SurfaceContact {
-                point: Vec3::new(p.x, p.y, -p.x * p.x / (2.0 * self.radius)),
-                normal: Vec3::new(p.x / self.radius, 0.0, 1.0).try_normalize().unwrap(),
-                properties: apex_core::surface::SurfaceProperties::ASPHALT,
-            }
-        }
-    }
-
-    /// The floor sees the ground under it (APE-211): over a crest the
-    /// ride height between the axles is lower than the line through the
-    /// axles' contact patches says, by the crest's sagitta there; at the
-    /// axles the two agree.
-    #[test]
-    fn ride_height_sees_a_crest_between_the_axles() {
-        let radius = 60.0;
-        let mut def = av21().definition().clone();
-        let wb = def.params.geometry.wheelbase;
-        let xs = [wb / 3.0, 2.0 * wb / 3.0];
-        let map = def.params.aero.map.as_mut().expect("map");
-        map.reference_x = Some(xs);
-        let mut car = Car::new(def);
-        car.set_surface(Arc::new(Crest { radius }));
-        // The crest's top midway between the axles.
-        let front_axle = wb * (1.0 - car.definition().params.mass.weight_front);
-        car.place(0.5 * wb - front_axle, 0.0, 0.0);
-        let mut out = CarOutput::default();
-        for _ in 0..2000 {
-            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-        }
-        let a = &out.aero;
-        for k in 0..2 {
-            // The parabola's sagitta below the chord between the axles.
-            let sagitta = xs[k] * (wb - xs[k]) / (2.0 * radius);
-            let seen = a.axle_line_height[k] - a.attitude.ride_height[k];
-            println!(
-                "{} reference: {:.1} mm over the ground, {:.1} mm against the axle line; sagitta {:.1} mm",
-                ["front", "rear"][k],
-                a.attitude.ride_height[k] * 1e3,
-                a.axle_line_height[k] * 1e3,
-                sagitta * 1e3
-            );
-            assert!((seen - sagitta).abs() < 5e-4, "{seen} against {sagitta}");
-        }
-        assert_eq!(a.plank_skids, 0, "clear of the crest at rest");
-
-        // At the axles (the AV-21's own reference points) they agree.
-        let mut car = av21();
-        car.set_surface(Arc::new(Crest { radius }));
-        car.place(0.5 * wb - front_axle, 0.0, 0.0);
-        for _ in 0..2000 {
-            out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-        }
-        for k in 0..2 {
-            let gap = out.aero.axle_line_height[k] - out.aero.attitude.ride_height[k];
-            assert!(gap.abs() < 5e-4, "{gap}");
-        }
-    }
-
-    /// A car pushed onto its floor rests on the plank (APE-211): the
-    /// skids carry what the tires do not, the floor stops ~2 mm into the
-    /// ground and the skids drag at their friction; without a plank it
-    /// sinks through the road.
-    #[test]
-    fn pushed_onto_its_floor_it_rests_on_the_plank() {
-        let push = 30_000.0; // N, down through the reference point
-        let run = |plank: bool| {
-            let mut def = av21().definition().clone();
-            if !plank {
-                def.params.plank = None;
-            }
-            let mut car = Car::new(def);
-            let mut out = CarOutput::default();
-            for _ in 0..1000 {
-                out = car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
-            }
-            let rest = out.aero.attitude.ride_height;
-            for _ in 0..2000 {
-                car.apply_external(Vec3::new(0.0, 0.0, -push), Vec3::ZERO);
-                out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-            }
-            (car, out, rest)
-        };
-        let (car, out, rest) = run(true);
-        let a = &out.aero;
-        let tires: f64 = out.corners.iter().map(|c| c.fz).sum();
-        println!(
-            "pushed {push:.0} N: ride height {:.1} / {:.1} mm (rest {:.1} / {:.1}), tires {tires:.0} N, plank {:.0} N on {} skids",
-            a.attitude.ride_height[0] * 1e3,
-            a.attitude.ride_height[1] * 1e3,
-            rest[0] * 1e3,
-            rest[1] * 1e3,
-            a.plank_force,
-            a.plank_skids
-        );
-        assert!(a.plank_skids >= 2 && a.plank_force > 5000.0, "{a:?}");
-        // At rest: the tires and the plank carry the weight and the push.
-        let weight = weight(&car);
-        assert!(((tires + a.plank_force) / (weight + push) - 1.0).abs() < 0.01, "{tires} + {} against {}", a.plank_force, weight + push);
-        assert!(a.attitude.ride_height.iter().all(|h| *h > -0.004), "{:?}", a.attitude.ride_height);
-        assert!(car.velocity.length() < 0.01);
-
-        let (_, sunk, _) = run(false);
-        println!("without a plank: {:.1} / {:.1} mm", sunk.aero.attitude.ride_height[0] * 1e3, sunk.aero.attitude.ride_height[1] * 1e3);
-        assert_eq!((sunk.aero.plank_force, sunk.aero.plank_skids), (0.0, 0));
-        let lowest = |o: &CarOutput| o.aero.attitude.ride_height[0].min(o.aero.attitude.ride_height[1]);
-        assert!(lowest(&sunk) < lowest(&out) - 0.003, "sinks lower without the plank");
-    }
-
-    /// Scraping along, the skids drag at their friction coefficient.
-    #[test]
-    fn a_scraping_plank_drags() {
-        let mut car = av21();
-        let coast = Controls { clutch: Some(1.0), ..Default::default() };
-        for _ in 0..1000 {
-            car.step(&coast, 1e-3);
-        }
-        car.set_speed(10.0);
-        let mut out = CarOutput::default();
-        for _ in 0..300 {
-            car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
-            out = car.step(&coast, 1e-3);
-        }
-        let a = &out.aero;
-        let mu = car.definition().params.plank.as_ref().unwrap().friction;
-        assert!(a.plank_force > 5000.0, "{a:?}");
-        assert!((a.plank_friction / (mu * a.plank_force) - 1.0).abs() < 0.01, "{} against {}", a.plank_friction, mu * a.plank_force);
-    }
-
-    /// A scraping plank wears by Archard's law (APE-236): the volume lost
-    /// is k times the load times the distance slid, the friction power
-    /// over mu; the scrape is reported where the skids touch the ground,
-    /// sliding the way the car goes. A worn skid stands higher: pushed
-    /// onto its plank, a car with 2 mm worn off every skid sits ~2 mm
-    /// lower. The wear is state (in the digest) and survives a restore.
-    #[test]
-    fn a_scraping_plank_wears_and_stands_higher() {
-        let mut car = av21();
-        let plank = car.definition().params.plank.clone().unwrap();
-        let coast = Controls { clutch: Some(1.0), ..Default::default() };
-        for _ in 0..1000 {
-            car.step(&coast, 1e-3);
-        }
-        assert_eq!(car.plank_wear(), &[0.0; 3]);
-        let digest = car.state_digest();
-        car.set_speed(30.0);
-        let (mut slid_work, mut steps_touching) = (0.0, 0);
-        let mut out = CarOutput::default();
-        for _ in 0..300 {
-            car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
-            out = car.step(&coast, 1e-3);
-            // Load times sliding speed: friction power over mu (the creep
-            // smoothing is ~1e-6 of it at these speeds).
-            slid_work += out.aero.plank_power / plank.friction * 1e-3;
-            steps_touching += usize::from(out.aero.plank_skids > 0);
-        }
-        let lost = car.plank_lost();
-        let expected = plank.wear_mm3_per_n_m.unwrap() * 1e-9 * slid_work;
-        println!("scraped {steps_touching} ms: lost {:.2} mm^3 (expected {:.2}), wear {:?} um", lost * 1e9, expected * 1e9, car.plank_wear().iter().map(|w| w * 1e6).collect::<Vec<_>>());
-        assert!(steps_touching > 200 && lost > 0.0, "{steps_touching} {lost}");
-        assert!((lost / expected - 1.0).abs() < 0.01, "{lost} against {expected}");
-        let a = &out.aero;
-        assert!((a.plank_wear - car.plank_wear().iter().copied().fold(0.0, f64::max)).abs() < 1e-15);
-        assert!(a.plank_point.z.abs() < 0.005, "the scrape is on the ground: {:?}", a.plank_point);
-        let along = (a.plank_point - car.position).dot(car.orientation.rotate(Vec3::X));
-        assert!(along.abs() < 2.0, "between the skids: {along}");
-        assert!(a.plank_slide.x > 20.0 && a.plank_slide.y.abs() < 1.0, "slides the way the car goes: {:?}", a.plank_slide);
-        assert_ne!(car.state_digest(), digest);
-        // A restore of another car's (length) changes nothing; its own does.
-        let worn = car.plank_wear().to_vec();
-        let mut fresh = av21();
-        fresh.set_plank_wear(&[1.0]);
-        assert_eq!(fresh.plank_wear(), &[0.0; 3]);
-        fresh.set_plank_wear(&worn);
-        assert_eq!(fresh.plank_wear(), &worn[..]);
-
-        // Worn skids stand higher: resting on them, the car sits lower.
-        let rest = |wear: f64| {
-            let mut car = av21();
-            car.set_plank_wear(&[wear; 3]);
-            let mut out = CarOutput::default();
-            for _ in 0..1000 {
-                out = car.step(&coast, 1e-3);
-            }
-            for _ in 0..2000 {
-                car.apply_external(Vec3::new(0.0, 0.0, -30_000.0), Vec3::ZERO);
-                out = car.step(&Controls { brake: 1.0, clutch: Some(1.0), ..Default::default() }, 1e-3);
-            }
-            assert!(out.aero.plank_skids > 0);
-            out.aero.attitude.ride_height
-        };
-        let (new, worn) = (rest(0.0), rest(0.002));
-        println!("resting on the plank: new {:.2} / {:.2} mm, 2 mm worn {:.2} / {:.2} mm", new[0] * 1e3, new[1] * 1e3, worn[0] * 1e3, worn[1] * 1e3);
-        // Not the whole 2 mm: lower, the tires take more of the push.
-        for k in 0..2 {
-            assert!((0.75..1.05).contains(&((new[k] - worn[k]) / 0.002)), "{new:?} {worn:?}");
-        }
-    }
-
-    /// A map of ones is the degenerate map: the car moves bit for bit as
-    /// with the fixed coefficients.
-    #[test]
-    fn aero_map_of_ones_changes_nothing() {
-        let fixed = {
-            let mut def = av21().definition().clone();
-            def.params.aero.map = None;
-            def
-        };
-        let mut ones = fixed.clone();
-        let mut map = av21().definition().params.aero.map.clone().expect("map");
-        for t in [&mut map.front, &mut map.rear] {
-            t.iter_mut().flatten().for_each(|f| *f = 1.0);
-        }
-        (map.drag, map.yaw, map.roll) = (None, None, None);
-        ones.params.aero.map = Some(map);
-        let (mut a, mut b) = (Car::new(fixed), Car::new(ones));
-        let c = Controls { steering_wheel_angle: 0.6, throttle: 1.0, ..Default::default() };
-        for _ in 0..3000 {
-            a.step(&c, 1e-3);
-            b.step(&c, 1e-3);
-        }
-        assert!(a.velocity.length() > 5.0, "{:?}", a.velocity);
-        assert_eq!(a.state_digest(), b.state_digest());
-    }
-
-    /// The AV-21 brakes harder at speed than slow, on its downforce: full
-    /// pedal from 250 km/h, the first 50 km/h lost against the last 50.
-    #[test]
-    fn av21_brakes_harder_at_speed() {
-        let mut car = av21();
-        car.set_speed(250.0 / 3.6);
-        let (mut t, mut distance, mut fast, mut slow) = (0.0, 0.0, None, None);
-        while car.body_velocity().x > 0.05 && t < 10.0 {
-            car.step(&Controls { brake: 1.0, ..Default::default() }, 1e-3);
-            let kmh = car.body_velocity().x * 3.6;
-            distance += car.body_velocity().x * 1e-3;
-            t += 1e-3;
-            if fast.is_none() && kmh <= 200.0 {
-                fast = Some(t);
-            }
-            if slow.is_none() && kmh <= 60.0 {
-                slow = Some(t);
-            }
-            if kmh <= 10.0 {
-                slow = slow.map(|s| -(t - s));
-                break;
-            }
-        }
-        let decel = |dt: f64| 50.0 / 3.6 / dt / GRAVITY;
-        let (fast, slow) = (decel(fast.unwrap()), decel(-slow.unwrap()));
-        println!("250 km/h -> 10 km/h in {distance:.0} m, {t:.2} s; 250-200 km/h at {fast:.2} g, 60-10 km/h at {slow:.2} g");
-        assert!(fast > 1.3 * slow, "250-200 km/h {fast:.2} g against 60-10 km/h {slow:.2} g");
     }
 
     #[test]
@@ -2334,25 +1953,23 @@ mod tests {
     /// The rear patch moves with the bump steer (APE-240): the toe link
     /// turns the upright about its ball joints, and the patch swings with
     /// it. In normal running it is tiny: under 0.03 mm over +-30 mm of
-    /// travel on either car (FF1600 0.18 mrad of bump steer at 30 mm,
-    /// AV-21 0.03 mrad).
+    /// travel (FF1600 0.18 mrad of bump steer at 30 mm).
     #[test]
     fn rear_patch_moves_with_bump_steer() {
-        for (name, car) in [("FF1600", new_car()), ("AV-21", av21())] {
-            for i in [RL, RR] {
-                let mut worst: f64 = 0.0;
-                for k in -6..=6 {
-                    let q = f64::from(k) * 5e-3;
-                    let pose = car.corners[i].kinematics.pose(q);
-                    let unsteered = rear_contact(&car, i, q, 0.0);
-                    let d = rear_contact(&car, i, q, pose.steer) - unsteered;
-                    if i == RL && k % 2 == 0 {
-                        println!("{name} RL {:+3.0} mm: bump steer {:+.3} mrad, patch {:+.4} {:+.4} {:+.5} mm", q * 1e3, pose.steer * 1e3, d.x * 1e3, d.y * 1e3, d.z * 1e3);
-                    }
-                    worst = worst.max(d.length());
+        let (name, car) = ("FF1600", new_car());
+        for i in [RL, RR] {
+            let mut worst: f64 = 0.0;
+            for k in -6..=6 {
+                let q = f64::from(k) * 5e-3;
+                let pose = car.corners[i].kinematics.pose(q);
+                let unsteered = rear_contact(&car, i, q, 0.0);
+                let d = rear_contact(&car, i, q, pose.steer) - unsteered;
+                if i == RL && k % 2 == 0 {
+                    println!("{name} RL {:+3.0} mm: bump steer {:+.3} mrad, patch {:+.4} {:+.4} {:+.5} mm", q * 1e3, pose.steer * 1e3, d.x * 1e3, d.y * 1e3, d.z * 1e3);
                 }
-                assert!(worst > 1e-8 && worst < 3e-5, "{name} corner {i}: patch moved {worst} m");
+                worst = worst.max(d.length());
             }
+            assert!(worst > 1e-8 && worst < 3e-5, "{name} corner {i}: patch moved {worst} m");
         }
     }
 
@@ -2363,35 +1980,34 @@ mod tests {
     /// body settles on the moved patch by under 0.1 mm).
     #[test]
     fn rear_patch_swings_with_a_bent_toe_link() {
-        for (name, mut car) in [("FF1600", new_car()), ("AV-21", av21())] {
-            let held = Controls { brake: 0.5, ..Default::default() };
-            let mut out = CarOutput::default();
-            for _ in 0..2000 {
-                out = car.step(&held, 1e-3);
-            }
-            let patch = |car: &Car, out: &CarOutput, i: usize| {
-                car.pose().inverse_transform_point(out.corners[i].contact) - car.corners[i].kinematics.pose(out.corners[i].travel).contact
-            };
-            let before = [patch(&car, &out, RL), patch(&car, &out, RR)];
-            let toe = 3f64.to_radians();
-            car.set_damage(true);
-            car.bend(RL, toe);
-            for _ in 0..3000 {
-                out = car.step(&held, 1e-3);
-            }
-            let moved = patch(&car, &out, RL) - before[0];
-            let other = patch(&car, &out, RR) - before[1];
-            let q = out.corners[RL].travel;
-            let heading = car.corners[RL].kinematics.pose(q).steer;
-            let expected = rear_contact(&car, RL, q, heading + toe) - rear_contact(&car, RL, q, heading);
-            println!("{name}: 3 deg of toe moves the RL patch {:.3?} mm (axis {:.3?} mm); RR {:.4?} mm", moved * 1e3, expected * 1e3, other * 1e3);
-            assert!(expected.x.hypot(expected.y) > 1e-3, "{name}: {expected:?}");
-            // Along the ground: the body settles a little on the moved
-            // patch, and the contact point reported is on the ground.
-            let flat = |v: Vec3| v.x.hypot(v.y);
-            assert!(flat(moved - expected) < 0.05 * flat(expected), "{name}: moved {moved:?}, axis {expected:?}");
-            assert!(flat(other) < 0.02 * flat(expected), "{name}: RR moved {other:?}");
+        let (name, mut car) = ("FF1600", new_car());
+        let held = Controls { brake: 0.5, ..Default::default() };
+        let mut out = CarOutput::default();
+        for _ in 0..2000 {
+            out = car.step(&held, 1e-3);
         }
+        let patch = |car: &Car, out: &CarOutput, i: usize| {
+            car.pose().inverse_transform_point(out.corners[i].contact) - car.corners[i].kinematics.pose(out.corners[i].travel).contact
+        };
+        let before = [patch(&car, &out, RL), patch(&car, &out, RR)];
+        let toe = 3f64.to_radians();
+        car.set_damage(true);
+        car.bend(RL, toe);
+        for _ in 0..3000 {
+            out = car.step(&held, 1e-3);
+        }
+        let moved = patch(&car, &out, RL) - before[0];
+        let other = patch(&car, &out, RR) - before[1];
+        let q = out.corners[RL].travel;
+        let heading = car.corners[RL].kinematics.pose(q).steer;
+        let expected = rear_contact(&car, RL, q, heading + toe) - rear_contact(&car, RL, q, heading);
+        println!("{name}: 3 deg of toe moves the RL patch {:.3?} mm (axis {:.3?} mm); RR {:.4?} mm", moved * 1e3, expected * 1e3, other * 1e3);
+        assert!(expected.x.hypot(expected.y) > 1e-3, "{name}: {expected:?}");
+        // Along the ground: the body settles a little on the moved
+        // patch, and the contact point reported is on the ground.
+        let flat = |v: Vec3| v.x.hypot(v.y);
+        assert!(flat(moved - expected) < 0.05 * flat(expected), "{name}: moved {moved:?}, axis {expected:?}");
+        assert!(flat(other) < 0.02 * flat(expected), "{name}: RR moved {other:?}");
     }
 
     /// Each wheel stands on its lowest point (APE-227): braking, the anti
@@ -2452,8 +2068,8 @@ mod tests {
     /// and the rack's work against the vertical-load moments is what that
     /// stores (gravity, springs, tires). Before, the moment was there and
     /// the lift was not: the work went nowhere. Back at centre it all
-    /// returns. Any car: the FF1600 in 3D, linear and front-driven; the
-    /// AV-21. The contact point the car reports swings as the kingpin
+    /// returns. Any car: the FF1600 in 3D, linear and front-driven. The
+    /// contact point the car reports swings as the kingpin
     /// geometry puts it. With the moment on the ground normal and the
     /// wheel standing on its lowest point towards the ground (APE-227) the
     /// work and the energy agree to 0.03 % (0.8 % with the ground taken
@@ -2464,7 +2080,6 @@ mod tests {
             ("FF1600", new_car()),
             ("FF1600 linear", linear_car()),
             ("FF1600 front drive", layout_car(DriveLayout::Front)),
-            ("AV-21", av21()),
         ] {
             car.set_surface(ice());
             let s = &car.definition().params.steering;
@@ -2556,15 +2171,14 @@ mod tests {
     /// not a ratchet.
     #[test]
     fn steering_lock_to_lock_at_rest_returns_the_car() {
-        for (name, mut car) in [("FF1600", new_car()), ("AV-21", av21())] {
-            let (steps, d, slipping) = lock_to_lock(&mut car, 0.8, 10);
-            println!("{name}: {:?} mm a cycle, {:?} mm net", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
-            assert_eq!(slipping, [0.0; 4], "{name}: a brake slipped");
-            assert!(d.x.hypot(d.y) < 6e-4 && d.z.abs() < 4e-4, "{name}: moved {:?} mm", d * 1e3);
-            assert!(steps.windows(2).all(|w| w[1] < w[0]), "{name}: moved {steps:?} m a cycle");
-            assert!(steps[9] < 2e-5 && steps[9] < 0.25 * steps[0], "{name}: moved {steps:?} m a cycle");
-            assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
-        }
+        let (name, mut car) = ("FF1600", new_car());
+        let (steps, d, slipping) = lock_to_lock(&mut car, 0.8, 10);
+        println!("{name}: {:?} mm a cycle, {:?} mm net", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
+        assert_eq!(slipping, [0.0; 4], "{name}: a brake slipped");
+        assert!(d.x.hypot(d.y) < 6e-4 && d.z.abs() < 4e-4, "{name}: moved {:?} mm", d * 1e3);
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{name}: moved {steps:?} m a cycle");
+        assert!(steps[9] < 2e-5 && steps[9] < 0.25 * steps[0], "{name}: moved {steps:?} m a cycle");
+        assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
     }
 
     /// The same on a light brake (pedal 0.3, APE-235): the patch drag on the
@@ -2575,23 +2189,20 @@ mod tests {
     /// Mostly backwards (both patches move forward at lock with the trail,
     /// t (1 - cos delta)), and less each time: through the rack (APE-223,
     /// the inside wheel turns further at lock) the FF1600 moves 0.74 mm the
-    /// first cycle and 0.52 mm the tenth, the AV-21 0.12 and 0.09 mm. With a
-    /// fixed ratio and Ackermann it was 0.61 / 0.36 mm and ~0.04 mm, and
-    /// 0.71 / 0.53 and 0.1 mm before the rolling resistance held a tire at
-    /// rest (APE-227). With the steering yielding (APE-252) the FF1600
-    /// moves 0.62 / 0.43 mm and the AV-21 0.04 / 0.003 (0.72 / 0.51 and
-    /// 0.07 / 0.06 just before, rigid).
+    /// first cycle and 0.52 mm the tenth. With a fixed ratio and Ackermann
+    /// it was 0.61 / 0.36 mm, and 0.71 / 0.53 before the rolling resistance
+    /// held a tire at rest (APE-227). With the steering yielding (APE-252)
+    /// it moves 0.62 / 0.43 mm (0.72 / 0.51 just before, rigid).
     #[test]
     fn steering_lock_to_lock_on_a_light_brake_shuffles_the_car() {
-        for (name, mut car, most) in [("FF1600", new_car(), 8e-4), ("AV-21", av21(), 1.5e-4)] {
-            let (steps, d, slipping) = lock_to_lock(&mut car, 0.3, 10);
-            println!("{name}: {:?} mm a cycle, {:?} mm net, brakes slipped {slipping:?} s", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
-            assert!(slipping[FL] > 1.0 && slipping[FR] > 1.0, "{name}: brakes slipped {slipping:?} s");
-            let max = steps.iter().copied().fold(0.0, f64::max);
-            assert!(max < most && steps[9] < 0.8 * max, "{name}: moved {steps:?} m a cycle");
-            assert!(d.length() < 10.0 * most, "{name}: moved {:?} mm", d * 1e3);
-            assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
-        }
+        let (name, mut car, most) = ("FF1600", new_car(), 8e-4);
+        let (steps, d, slipping) = lock_to_lock(&mut car, 0.3, 10);
+        println!("{name}: {:?} mm a cycle, {:?} mm net, brakes slipped {slipping:?} s", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
+        assert!(slipping[FL] > 1.0 && slipping[FR] > 1.0, "{name}: brakes slipped {slipping:?} s");
+        let max = steps.iter().copied().fold(0.0, f64::max);
+        assert!(max < most && steps[9] < 0.8 * max, "{name}: moved {steps:?} m a cycle");
+        assert!(d.length() < 10.0 * most, "{name}: moved {:?} mm", d * 1e3);
+        assert!(car.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.velocity);
     }
 
     /// The patch swings about the steering axis as the wheel turns: at rest
@@ -3360,36 +2971,35 @@ mod tests {
     /// by `ratio` and `ackermann` as before.
     #[test]
     fn rack_gives_the_files_ratio_and_ackermann() {
-        for car in [new_car(), av21()] {
-            let def = car.definition().clone();
-            let s = &def.params.steering;
-            let (ratio, ackermann) = def.rack_values().expect("a rack");
-            assert!((ratio / s.ratio - 1.0).abs() < 0.01 && (ackermann - s.ackermann).abs() < 0.02, "{ratio} {ackermann}");
-            // Through the rack the inner wheel turns more, increasingly
-            // so towards the lock.
-            let [(l, _), (r, _)] = def.rack_steer(0.5 * car.rack().unwrap().lock).unwrap();
-            assert!(l > r && r > 0.0, "{l} {r}");
-            let mut wrong = def.clone();
-            wrong.params.steering.ratio *= 1.05;
-            let e = wrong.check_rack().unwrap_err();
-            assert!(e.contains(&format!("ratio = {ratio:.3}")), "{e}");
-            let mut wrong = def.clone();
-            wrong.params.steering.ackermann += 0.1;
-            assert!(wrong.check_rack().is_err());
+        let car = new_car();
+        let def = car.definition().clone();
+        let s = &def.params.steering;
+        let (ratio, ackermann) = def.rack_values().expect("a rack");
+        assert!((ratio / s.ratio - 1.0).abs() < 0.01 && (ackermann - s.ackermann).abs() < 0.02, "{ratio} {ackermann}");
+        // Through the rack the inner wheel turns more, increasingly
+        // so towards the lock.
+        let [(l, _), (r, _)] = def.rack_steer(0.5 * car.rack().unwrap().lock).unwrap();
+        assert!(l > r && r > 0.0, "{l} {r}");
+        let mut wrong = def.clone();
+        wrong.params.steering.ratio *= 1.05;
+        let e = wrong.check_rack().unwrap_err();
+        assert!(e.contains(&format!("ratio = {ratio:.3}")), "{e}");
+        let mut wrong = def.clone();
+        wrong.params.steering.ackermann += 0.1;
+        assert!(wrong.check_rack().is_err());
 
-            // No rack data: ratio and Ackermann, the gear exactly 1 / ratio.
-            let mut fixed = def.clone();
-            fixed.params.steering.rack_travel_per_rev = None;
-            let fixed = Car::new(fixed);
-            assert!(fixed.rack().is_none());
-            for (angle, rate) in fixed.front_steer(0.0) {
-                assert!(angle == 0.0 && (rate * s.ratio - 1.0).abs() < 1e-12);
-            }
-            // Linear suspension (no tie rod): no rack to steer through.
-            let mut linear = def.clone();
-            linear.params.front.make_linear();
-            assert!(linear.rack().is_none() && linear.check_rack().is_err());
+        // No rack data: ratio and Ackermann, the gear exactly 1 / ratio.
+        let mut fixed = def.clone();
+        fixed.params.steering.rack_travel_per_rev = None;
+        let fixed = Car::new(fixed);
+        assert!(fixed.rack().is_none());
+        for (angle, rate) in fixed.front_steer(0.0) {
+            assert!(angle == 0.0 && (rate * s.ratio - 1.0).abs() < 1e-12);
         }
+        // Linear suspension (no tie rod): no rack to steer through.
+        let mut linear = def.clone();
+        linear.params.front.make_linear();
+        assert!(linear.rack().is_none() && linear.check_rack().is_err());
     }
 
     #[test]

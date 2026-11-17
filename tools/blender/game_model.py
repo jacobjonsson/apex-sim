@@ -3,8 +3,10 @@ tools/blender/*_render.py scripts, reduced, unwrapped, its procedural
 materials baked into images, and written as glTF 2.0 (.glb) for the sim
 to draw (tools/drive/src/car_model.rs, `[visual] model` in the car file).
 
-    blender -b --factory-startup -P tools/blender/av21_render.py -- --export [--quick]
-    blender -b --factory-startup -P tools/blender/golf_gti_render.py -- --export [--quick]
+    blender -b --factory-startup -P tools/blender/<car>_render.py -- --export [--quick]
+
+(No car script calls it now; the AV-21 and Golf scripts that did were
+removed with those cars.)
 
 What the file holds (the naming rules the sim reads, `apex_render::gltf`
 and `car_model::ModelParts`):
