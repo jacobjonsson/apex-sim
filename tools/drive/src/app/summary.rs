@@ -21,6 +21,7 @@ use super::AnyResult;
 use super::bench::{BENCH_PATH, BENCH_SCENE_PATH};
 use super::preview::{PREVIEW_GPU_PATH, PREVIEW_LATENCY_PATH};
 use super::render_loop::RenderReport;
+use super::steer_stats::SteeringLap;
 use super::venue::Venue;
 
 /// The physics thread's busy time per loop [us].
@@ -216,6 +217,8 @@ struct LapRow {
     valid: bool,
     /// "valid", or why not.
     validity: String,
+    /// The rim torque over the lap (APE-371; `steer_stats`).
+    steering: Option<SteeringLap>,
 }
 
 /// One session of `drive lap` (qualifying, then the race, with them).
@@ -236,8 +239,15 @@ pub(crate) struct LapSession {
 
 impl LapSession {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn of(qualifying: bool, timer: &LapTimer, simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
-        let row = |(k, l): (usize, &Lap)| LapRow { lap: k + 1, time_s: l.time, sectors_s: l.sectors.to_vec(), valid: l.valid(), validity: laps::validity_text(l) };
+    pub(crate) fn of(qualifying: bool, timer: &LapTimer, steering: &[SteeringLap], simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
+        let row = |(k, l): (usize, &Lap)| LapRow {
+            lap: k + 1,
+            time_s: l.time,
+            sectors_s: l.sectors.to_vec(),
+            valid: l.valid(),
+            validity: laps::validity_text(l),
+            steering: steering.get(k).copied(),
+        };
         let wall_s = wall.elapsed().as_secs_f64();
         Self {
             qualifying,
