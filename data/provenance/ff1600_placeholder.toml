@@ -214,7 +214,7 @@ files = ["cars/ff1600_placeholder.toml"]
 key = "*.anti_roll_rate"
 kind = "est"
 sources = ["S15", "S16", "S17"]
-note = "no bar rate published (S16: 5/8 in front, 1/2 in rear, lever settings only); S15-S17 all run a rear bar in the dry where the car has none (APE-380)"
+note = "no bar rate published (S16: 5/8 in front, 1/2 in rear, lever settings only); S15-S17 all run a rear bar in the dry. The rear's 5 kN/m (APE-380) is a 1/2 in solid steel bar (G J 202 N m^2) over an assumed 0.45 m, with assumed 0.15 m arms at a 0.5 motion ratio to the wheel"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
