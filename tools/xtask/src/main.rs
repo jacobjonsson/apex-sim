@@ -12,6 +12,9 @@
 //!   `robot_lap` window
 //! - `preview`: `drive preview 10 --shots out/verify/shots`: renders, the
 //!   GPU within its budget
+//! - `refs`, always, last: the governed baselines and thresholds
+//!   (data/verify/references.toml) against their approved versions on
+//!   `main`; any change needs review (refs.rs, APE-332)
 //! - with `--perf`, `bench`: `drive bench 8 --skies june` (the three
 //!   quality presets on triple screens with 24 cars), and `perf`: `drive
 //!   preview 12 --field 12` three times (`--repeats`), the medians of its
@@ -50,6 +53,7 @@
 
 mod ab;
 mod perf;
+mod refs;
 
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
 use serde_json::{Value, json};
@@ -65,11 +69,13 @@ const EVIDENCE: &str = "out/evidence";
 
 const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
 
-  steps: clippy, test, build, lap, preview; with --perf also bench, perf
+  steps: clippy, test, build, lap, preview; with --perf also bench, perf;
+         always refs last (baselines and thresholds changed against main)
   --quick           clippy, lap 1, preview 5 (no tests)
   --perf            also the bench and the field preview, gated against
                     this machine's baseline (data/perf/baseline.toml)
-  --save-baseline   store this run's perf numbers as the baseline
+  --save-baseline   write this run's perf numbers as the machine's baseline
+                    (working tree: needs review until approved on main)
   --only STEPS      just these steps (comma list)
   --track ID        lap, preview, bench and perf on this track
   --repeats N       field previews for the perf medians (default 3)
@@ -137,8 +143,8 @@ impl Options {
                 "--save-baseline" => o.save_baseline = true,
                 "--only" => {
                     let steps: Vec<String> = value("a list of steps")?.split(',').map(|s| s.trim().to_string()).collect();
-                    if let Some(bad) = steps.iter().find(|s| !STEPS.contains(&s.as_str())) {
-                        return Err(format!("--only: no step {bad:?} (steps: {})", STEPS.join(", ")));
+                    if let Some(bad) = steps.iter().find(|s| !STEPS.contains(&s.as_str()) && *s != "refs") {
+                        return Err(format!("--only: no step {bad:?} (steps: {}, refs)", STEPS.join(", ")));
                     }
                     o.only = Some(steps);
                 }
@@ -241,6 +247,7 @@ fn verify(o: &Options) -> ExitCode {
     let started = Instant::now();
     let started_utc = apex_evidence::utc_now();
     let provenance = Provenance::collect("main");
+    let approved = refs::Approved::of(provenance.reference_commit.as_deref());
     let steps = o.steps();
     println!("verify: {}{}", steps.join(", "), if o.quick { " (quick)" } else { "" });
     let mut outcomes: Vec<Outcome> = Vec::new();
@@ -261,7 +268,7 @@ fn verify(o: &Options) -> ExitCode {
                 outcome
             }
             step => match &drive_exe {
-                Some(exe) => drive_step(step, exe, &log, o, &mut perf_runs),
+                Some(exe) => drive_step(step, exe, &log, o, &mut perf_runs, &approved),
                 None => Outcome::failed(name, &log, "not run: the release build of apex-drive failed"),
             },
         };
@@ -269,10 +276,16 @@ fn verify(o: &Options) -> ExitCode {
         println!("{} in {:.0} s  {}", step_status(&out).word(), out.seconds, out.line);
         outcomes.push(out);
     }
-    let gate = (!perf_runs.is_empty()).then(|| perf::gate(&perf_runs, o.save_baseline));
+    let gate = (!perf_runs.is_empty()).then(|| perf::gate(&perf_runs, o.save_baseline, &approved));
     if let Some(g) = &gate {
         outcomes.push(g.outcome(o));
     }
+    // Last, so it sees a baseline this run saved.
+    let t0 = Instant::now();
+    let mut governed = refs::check(&approved);
+    governed.seconds = t0.elapsed().as_secs_f64();
+    println!("  {:<8} ... {} in {:.0} s  {}", governed.name, step_status(&governed).word(), governed.seconds, governed.line);
+    outcomes.push(governed);
     let checks: Vec<Check> = outcomes.iter().flat_map(Outcome::checks).collect();
     let config = json!({ "quick": o.quick, "perf": o.perf, "only": o.only, "track": o.track, "save_baseline": o.save_baseline, "repeats": o.repeats, "steps": steps, "perf_gate": gate.as_ref().map(perf::Gate::json) });
     let command = shell_join(&["cargo", "xtask", "verify"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
@@ -676,7 +689,7 @@ fn drive_failure(doc: Option<&Value>, log: &str) -> String {
     }
 }
 
-fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut perf::Runs) -> Outcome {
+fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut perf::Runs, approved: &refs::Approved) -> Outcome {
     match step {
         "lap" => {
             let laps = if o.quick { "1" } else { "3" };
@@ -685,10 +698,12 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             let pass = ok && doc.as_ref().is_some_and(|d| d["pass"] == true);
             let numbers = doc.as_ref().map_or(json!({}), lap_numbers);
             let line = lap_line(&numbers);
+            let (metrics, review) = lap_metrics(&numbers, approved);
             Outcome {
                 name: step,
                 pass,
-                metrics: lap_metrics(&numbers),
+                metrics,
+                review,
                 assertions: drive_assertions(doc.as_ref()),
                 evidence: drive_evidence(doc.as_ref(), &summary),
                 rerun: Some(drive_rerun(&["lap", laps], &summary, o)),
@@ -845,24 +860,36 @@ fn drive_assertions(doc: Option<&Value>) -> Vec<Assertion> {
 }
 
 /// A lap run's numbers: each lap's time, and lap 2 against the track's
-/// robot lap window (a regression reference from the robot's own laps).
-fn lap_metrics(n: &Value) -> Vec<Metric> {
+/// robot lap window as approved on main (a regression reference from the
+/// robot's own laps; the branch's own window does not count, APE-332);
+/// why it needs review (no approved window).
+fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String>) {
     let mut m = Vec::new();
+    let mut review = Vec::new();
     let laps = n["laps"].as_array().cloned().unwrap_or_default();
-    let window = n["robot_lap_window_s"].as_array().map(|w| w.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).filter(|w| w.len() == 2);
     let track = n["track"].as_str().unwrap_or("?");
+    let window = approved.text(LIBRARY).and_then(|t| refs::robot_lap_windows(&t)).and_then(|w| w.get(track).copied());
+    if window.is_none() && laps.len() >= 2 {
+        review.push(match &approved.commit {
+            Some(_) => format!("no approved robot_lap window for {track} in {LIBRARY} at {} (main): lap 2 not judged", approved.short()),
+            None => "no approved references (not a git checkout, or no `main`): lap 2 not judged".into(),
+        });
+    }
     for l in &laps {
         let k = l["lap"].as_u64().unwrap_or(0);
         let t = l["time_s"].as_f64();
-        match &window {
-            Some(w) if k == 2 => m.push(Metric::judged("lap_2_time", t, "s", Threshold::between(w[0], w[1], Source::new(SourceKind::Baseline, format!("data/tracks/library.toml#{track}.robot_lap")).note("the robot's measured lap +- 0.5 s")))),
+        match window {
+            Some([lo, hi]) if k == 2 => m.push(Metric::judged("lap_2_time", t, "s", Threshold::between(lo, hi, Source::new(SourceKind::Baseline, format!("{LIBRARY}#{track}.robot_lap")).at(approved.commit.clone()).note("the robot's measured lap +- 0.5 s")))),
             _ => m.push(Metric::info(format!("lap_{k}_time"), t, "s")),
         }
     }
     m.push(Metric::judged("valid_laps", n["valid"].as_f64(), "count", Threshold::at_least(laps.len() as f64, Source::new(SourceKind::Policy, "every lap driven is valid"))));
     m.push(Metric::info("real_time_factor", n["real_time_factor"].as_f64(), "x"));
-    m
+    (m, review)
 }
+
+/// The track library: the robot lap windows.
+const LIBRARY: &str = "data/tracks/library.toml";
 
 /// A rendered run's numbers: the GPU against its budget (gated), the
 /// latency chains against their targets (reported: the preview drives no
@@ -1029,15 +1056,17 @@ mod tests {
     #[test]
     fn a_step_becomes_a_check_in_the_schema() {
         let numbers = json!({ "track": "zandvoort", "laps": [{ "lap": 1, "time_s": 125.0, "valid": true }, { "lap": 2, "time_s": 123.0, "valid": true }], "valid": 2, "robot_lap_window_s": [120.94, 121.94], "real_time_factor": 40.0 });
-        let out = Outcome { name: "lap", pass: false, metrics: lap_metrics(&numbers), log: "out/verify/lap.log".into(), ..Outcome::default() };
+        // No approved references: lap 2 is not judged, and needs review.
+        let (metrics, review) = lap_metrics(&numbers, &refs::Approved::default());
+        assert!(metrics.iter().all(|m| m.name != "lap_2_time" || m.status.is_none()));
+        let out = Outcome { name: "lap", pass: true, metrics, review, log: "out/verify/lap.log".into(), ..Outcome::default() };
         let c = &out.checks()[0];
-        assert_eq!((c.id.as_str(), c.status), ("verify.lap", Status::Fail));
-        let lap2 = c.metrics.iter().find(|m| m.name == "lap_2_time").unwrap();
-        assert_eq!(lap2.status, Some(Status::Fail));
-        let t = lap2.threshold.as_ref().unwrap();
-        assert_eq!((t.min, t.max, t.source.kind), (Some(120.94), Some(121.94), SourceKind::Baseline));
-        assert_eq!(t.source.reference, "data/tracks/library.toml#zandvoort.robot_lap");
+        assert_eq!((c.id.as_str(), c.status), ("verify.lap", Status::NeedsReview));
+        assert!(c.review[0].contains("no approved references"));
         assert_eq!(c.evidence[0].path, "out/verify/lap.log");
+        // A failed step stays failed whatever needs review.
+        let failed = Outcome { name: "lap", pass: false, review: vec!["x".into()], ..Outcome::default() };
+        assert_eq!(failed.checks()[0].status, Status::Fail);
         let o = opts(&["--only", "perf", "--track", "zandvoort"]).unwrap();
         assert_eq!(xtask_rerun(&["bench", "perf"], &o), "cargo xtask verify --only bench,perf --track zandvoort");
         assert_eq!(drive_rerun(&["lap", "3"], "out/verify/lap.json", &o), "cargo run --release -p apex-drive -- lap 3 --summary out/verify/lap.json --track zandvoort");

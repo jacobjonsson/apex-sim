@@ -193,8 +193,15 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   a short `drive bench` and three `preview --field 12` runs, their
   medians gated against this machine's baseline in
   `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
-  pass, fps, audio underruns). `--save-baseline` replaces the baseline:
-  only when a change is meant to cost time, and say so in the commit.
+  pass, fps, audio underruns). `--save-baseline` writes this machine's
+  baseline into the working tree: only when a change is meant to cost
+  time (or there is none yet), in a commit of its own that says so.
+- Baselines and thresholds are governed (`data/verify/references.toml`):
+  verify judges against them as approved on `main`, never the branch's
+  copy, and its `refs` check marks any change a branch makes to them
+  needs review, classified (tightened, loosened, shifted, added,
+  removed). Jacob approves such changes when they land. Never loosen a
+  reference to make a check pass, and report needs review as such.
 - `--quick` (no tests; under a minute with the release build warm, about
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only

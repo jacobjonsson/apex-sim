@@ -56,8 +56,19 @@ set the issue Done.
      sides and say so in the summary.
 4. **Verify** the merged tree: `cargo xtask verify`. Add `--perf` if
    `git diff --name-only $BASE` touches a hot path (see below). Results
-   go to `out/verify/summary.json`. On failure, `git merge --abort` and
-   report the failed step with its excerpt.
+   go to `out/verify/summary.json` (`cargo xtask report` prints them).
+   On failure (exit 1), `git merge --abort` and report the failed step
+   with its excerpt. On needs review (exit 3) it is not a pass:
+   - `verify.refs` lists references the branch changed (baselines, lap
+     windows, budgets, targets, tolerances; docs/VERIFICATION.md). Do
+     not commit the merge: `git merge --abort`, show Jacob each change
+     with its class (tightened, loosened, ...) and ask him to approve
+     them in chat. Land only on his explicit yes, and quote it in the
+     closing comment. Never edit a reference to make verify pass.
+   - A missing reference (no approved perf baseline for this machine and
+     track, no lap window): nothing to compare with. The land may go on,
+     but say "needs review: <reason>" in the closing comment and the
+     summary, never "verify passed".
 5. **Commit the merge.** Use `git commit -m "Merge <what> (APE-N[, APE-M])"`.
    `<what>` is a short lower-case phrase, like
    `Merge progressive steering rack for the Golf (APE-274)` (see

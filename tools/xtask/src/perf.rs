@@ -5,8 +5,12 @@
 //! and its threads: timings only compare on the same hardware) and
 //! track. The file is checked in, not under out/: every worktree on the
 //! machine then gates against the same numbers, and a new baseline shows
-//! in review like any other change. `--save-baseline` writes this run's
-//! numbers over the machine's entry.
+//! in review like any other change. The gate reads it as approved on
+//! `main` (refs.rs, APE-332), never the branch's copy. `--save-baseline`
+//! writes this run's numbers over the machine's entry in the working
+//! tree: the run then needs review, and the numbers judge later runs only
+//! once approved and merged to main. No approved baseline for the
+//! machine and track, or a metric without one, needs review too.
 //!
 //! Timing is noisy (other agents share the machine), so the field
 //! preview runs several times and its medians count, and each metric's
@@ -38,6 +42,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
+use super::refs::Approved;
 use super::{Options, Outcome, round, xtask_rerun};
 
 /// `drive bench` for the gate: the three presets under one sky [s each].
@@ -204,17 +209,23 @@ struct BaselineFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Baseline {
-    machine: String,
-    track: String,
+pub(crate) struct Baseline {
+    pub(crate) machine: String,
+    pub(crate) track: String,
     /// When and at which commit it was saved.
     saved: String,
     commit: String,
-    metrics: BTreeMap<String, f64>,
+    pub(crate) metrics: BTreeMap<String, f64>,
 }
 
+/// The working tree's baselines (what `--save-baseline` writes into).
 fn load() -> BaselineFile {
     fs::read_to_string(BASELINE_PATH).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The baselines in a baseline file's text.
+pub(crate) fn parse_baselines(text: &str) -> Option<Vec<Baseline>> {
+    toml::from_str::<BaselineFile>(text).ok().map(|f| f.baseline)
 }
 
 const HEADER: &str = "# Performance baselines for `cargo xtask verify --perf` (tools/xtask/src/perf.rs):
@@ -281,13 +292,16 @@ pub(crate) struct Gate {
     comparisons: Vec<Comparison>,
     /// Saved as the new baseline (`--save-baseline`), or why not.
     saved: Option<Result<(), String>>,
+    /// The commit the baseline was read at.
+    approved_at: Option<String>,
 }
 
-pub(crate) fn gate(runs: &Runs, save_baseline: bool) -> Gate {
+pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gate {
     let machine = runs.machine();
     let track = runs.track();
     let mut file = load();
-    let baseline = file.baseline.iter().find(|b| b.machine == machine && b.track == track).cloned();
+    // Judged against the baseline as approved on main, not the branch's.
+    let baseline = approved.text(BASELINE_PATH).and_then(|t| parse_baselines(&t)).unwrap_or_default().into_iter().find(|b| b.machine == machine && b.track == track);
     let metrics = runs.metrics();
     // Only the steps that ran are judged.
     let ran = |name: &str| (name.starts_with("perf.") && !runs.previews.is_empty()) || (name.starts_with("bench.") && runs.bench.is_some());
@@ -316,7 +330,8 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool) -> Gate {
         .collect();
     let saved = save_baseline.then(|| {
         let commit = Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let mut entry = baseline.clone().unwrap_or(Baseline { machine: machine.clone(), track: track.clone(), saved: String::new(), commit: String::new(), metrics: BTreeMap::new() });
+        let mine = file.baseline.iter().find(|b| b.machine == machine && b.track == track).cloned();
+        let mut entry = mine.or_else(|| baseline.clone()).unwrap_or(Baseline { machine: machine.clone(), track: track.clone(), saved: String::new(), commit: String::new(), metrics: BTreeMap::new() });
         // The steps that ran replace their numbers; the others' stay.
         entry.metrics.retain(|k, _| !ran(k));
         entry.metrics.extend(metrics.iter().map(|(k, v)| (k.clone(), round(median(v), 4))));
@@ -326,7 +341,7 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool) -> Gate {
         file.baseline.push(entry);
         save(&file)
     });
-    Gate { machine, track, baseline, comparisons, saved }
+    Gate { machine, track, baseline, comparisons, saved, approved_at: approved.commit.clone() }
 }
 
 /// Today's date (UTC), YYYY-MM-DD.
@@ -362,7 +377,7 @@ impl Gate {
                     Worse::Up => format!("baseline {base} +{:.0} % (at least +{}), tolerance tools/xtask/src/perf.rs#spec", c.spec.share * 100.0, c.spec.floor),
                     Worse::Down => format!("baseline {base} -{:.0} %, tolerance tools/xtask/src/perf.rs#spec", c.spec.share * 100.0),
                 };
-                let source = Source::new(SourceKind::Baseline, reference.clone()).note(tolerance);
+                let source = Source::new(SourceKind::Baseline, reference.clone()).at(self.approved_at.clone()).note(tolerance);
                 let threshold = c.limit.map(|l| if c.spec.worse == Worse::Up { Threshold::at_most(round(l, 4), source) } else { Threshold::at_least(round(l, 4), source) });
                 let status = c.pass.map(|p| if p { Status::Pass } else { Status::Fail });
                 let unit = if c.spec.unit.is_empty() { "count" } else { c.spec.unit };
@@ -378,12 +393,26 @@ impl Gate {
         let line = match (&self.saved, &self.baseline) {
             (Some(Ok(())), _) => format!("baseline saved: {} metrics to {BASELINE_PATH}", self.comparisons.len()),
             (Some(Err(e)), _) => format!("could not save the baseline: {e}"),
-            (None, None) => "no baseline for this machine and track: run `cargo xtask verify --perf --save-baseline`".into(),
+            (None, None) => "no approved baseline for this machine and track: not judged".into(),
             (None, Some(_)) if failing.is_empty() => format!("{judged} metrics within tolerance"),
             (None, Some(_)) => format!("{} of {judged} metrics over tolerance: {}", failing.len(), failing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
         };
-        // A saved baseline is the new reference: nothing to fail against.
+        // A saved baseline is not judged against: it needs review instead.
         let pass = if self.saved.is_some() { !saved_failed } else { failing.is_empty() };
+        let at = self.approved_at.as_deref().map_or("-", |c| &c[..c.len().min(10)]);
+        let mut review = Vec::new();
+        if self.approved_at.is_none() {
+            review.push("no approved references (not a git checkout, or no `main`): the timings are not judged".to_string());
+        } else if self.baseline.is_none() {
+            review.push(format!("no approved baseline for {} / {} in {BASELINE_PATH} at {at} (main): the timings are not judged. To set one: `cargo xtask verify --perf --save-baseline` on a branch of its own, commit only {BASELINE_PATH}, and have it approved when it lands", self.machine, self.track));
+        }
+        let new: Vec<&str> = self.comparisons.iter().filter(|c| c.pass.is_none() && c.now.is_some()).map(|c| c.name.as_str()).collect();
+        if self.baseline.is_some() && !new.is_empty() {
+            review.push(format!("{} metrics have no approved baseline: {}", new.len(), new.join(", ")));
+        }
+        if matches!(self.saved, Some(Ok(()))) {
+            review.push(format!("this run wrote its numbers to {BASELINE_PATH} in the working tree: a person approves them; they judge later runs once merged to main"));
+        }
         let failure = (!pass).then(|| {
             let mut text = format!("slower than the baseline ({}, {}):\n", self.machine, self.track);
             for c in &failing {
@@ -403,7 +432,8 @@ impl Gate {
             failure,
             metrics: self.metrics(),
             rerun: Some(xtask_rerun(&["bench", "perf"], o)),
-            inputs: json!({ "machine": self.machine, "track": self.track }),
+            inputs: json!({ "machine": self.machine, "track": self.track, "approved_at": self.approved_at }),
+            review,
             ..Outcome::default()
         }
     }
@@ -413,6 +443,7 @@ impl Gate {
             "machine": self.machine,
             "track": self.track,
             "baseline_file": BASELINE_PATH,
+            "approved_at": self.approved_at,
             "baseline_saved": self.baseline.as_ref().map(|b| format!("{} at {}", b.saved, b.commit)),
             "saved_now": self.saved.as_ref().map(|s| s.is_ok()),
             "metrics": self.comparisons.iter().map(|c| json!({

@@ -129,3 +129,44 @@ cp -r <bundle>/inputs/untracked/. .
 Scenario traces are deterministic (no wall time in them), so a rerun's
 trace has the bundled SHA-256. The newest 5 bundles per tool are kept
 (`APEX_EVIDENCE_KEEP=N`); a preview's shots are about 160 MB.
+
+## Reference governance (APE-332)
+
+What verification judges against is listed in
+`data/verify/references.toml`, each with the kind of truth it stands for:
+
+| id | file | kind |
+|---|---|---|
+| `perf_baseline` | `data/perf/baseline.toml` | baseline |
+| `perf_tolerances` | `tools/xtask/src/perf.rs` (`spec`) | policy |
+| `robot_lap_windows` | `data/tracks/library.toml` (`robot_lap`) | baseline |
+| `gpu_budget` | `tools/drive/src/quality.rs` (`TARGET_HZ`, `GPU_SHARE`, `PASS_SHARES`) | policy |
+| `latency_targets` | `crates/core/src/latency.rs` | policy |
+| `ff1600_targets` | `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`) | mixed ([reg], [pub], [est]) |
+| `registry` | the list itself | policy |
+
+The rules:
+
+- **Approved means on `main`.** References are read at the merge base of
+  HEAD and `main` (`provenance.reference_commit`). The perf gate takes
+  its baseline, and the lap step its `robot_lap` window, from there,
+  never from the branch. Each threshold's `source.revision` names the
+  commit. On `main` itself (a merge being landed), that is HEAD.
+- **A branch's changes need review.** The `refs` check (always run, last;
+  `--only refs` alone) compares every reference with its approved
+  version. A change makes it `needs_review`, never `pass`, and is
+  classified so an improvement can be told from an accepted regression:
+  `tightened` (a better baseline number, a narrower window), `loosened`
+  (a worse number, a wider window: a regression accepted), `shifted`,
+  `added`, `removed`, `changed` (a code item). `out/verify/refs.log`
+  has each change and the `git diff`.
+- **Missing references need review.** No approved baseline for this
+  machine and track, a metric without one, no approved `robot_lap`
+  window, no `main` to read from: not judged, so `needs_review`, never
+  `pass`.
+- **Saving is not approving.** `--save-baseline` writes the working
+  tree's file; the run needs review, and the numbers judge later runs
+  only once Jacob approves them and they land on `main`.
+
+To change a reference, commit it on its own, say why in the commit, and
+have it approved when it lands (the land skill asks Jacob).
