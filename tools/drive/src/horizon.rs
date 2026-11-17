@@ -442,7 +442,25 @@ fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
         LandUse::Water => WATER,
         // Dry dune sand (APE-355), pale.
         LandUse::Sand => [0.26, 0.235, 0.175].map(|c| c * (0.92 + 0.16 * rand(seed, 4))),
+        // The dunes' grassland and heath, and their scrub (APE-361): a
+        // mosaic, as the 2024 aerial photo shows OpenStreetMap's scrub
+        // round the circuit (track-import's cover.txt): marram grass 72 %,
+        // bare sand 14 %, scrub 9 %, lawn 5 %, in the near ground's tones
+        // (APE-359, `shaders.hlsl`'s DUNE_*); the heath and grassland as
+        // much sand, less scrub.
+        LandUse::Dune => dune_mosaic([0.14, 0.76, 0.05, 0.05]).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
+        LandUse::Scrub => dune_mosaic([0.14, 0.72, 0.09, 0.05]).map(|c| c * (0.88 + 0.24 * rand(seed, 4))),
     }
+}
+
+/// The near ground's cover tones [linear albedo] (APE-359): dune sand,
+/// marram grass, scrub, and the lawn (the track's terrain colour).
+const DUNE_TONES: [[f64; 3]; 4] = [[0.26, 0.235, 0.175], [0.095, 0.095, 0.05], [0.03, 0.04, 0.016], [0.066, 0.09, 0.026]];
+
+/// The dunes' mosaic's colour: shares of sand, marram grass, scrub and
+/// lawn.
+fn dune_mosaic(share: [f64; 4]) -> [f64; 3] {
+    std::array::from_fn(|k| (0..4).map(|q| share[q] * DUNE_TONES[q][k]).sum())
 }
 
 /// Water's colour under the sky's reflection (APE-355).

@@ -339,8 +339,12 @@ vapour_cm3_per_kelvin = 0.15
   OpenStreetMap outline (ODbL; the track file and its `.height` file are
   under the ODbL). The banking (Hugenholtzbocht, Arie Luyendykbocht) is
   measured. Approximate, not a survey: see the notes at the top of the
-  file. It has no measured far land yet (the made-up one stands in) and
-  its run-off, kerbs and barriers are placed, not mapped (APE-315).
+  file. Its kerbs, gravel traps and paved run-off are measured in the
+  aerial photo (APE-354, APE-356), its barriers are OpenStreetMap's checked
+  against the surface model (APE-357), its far land is coarse AHN4 out to
+  the North Sea (APE-355), and its trackside (the 2024 race's grandstands
+  and hospitality buildings traced on the photo, the pit building, the
+  dunes' sand, marram grass and scrub) is measured too (APE-359).
 
 ```bash
 cargo run --release -p apex-drive -- tracks
@@ -417,7 +421,16 @@ on a solid ridge stands on a guard rail or wall) and solid only where a car
 leaving the track can reach it (APE-357: `barriers.txt` lists every way and
 `barriers.png` shows the recipe's `barrier_closeups`; with `barriers =
 "measured"` the ridges the surface model shows that are not mapped are added
-too). `scenery.png` in the diagnostics shows them on the canopy height. The
+too). `scenery.png` in the diagnostics shows them on the canopy height.
+A recipe's `[[stand]]` tables add the grandstands and big buildings that
+OpenStreetMap lacks, traced on the aerial photo (Zandvoort's race-week
+stands are not in the winter surface model either): their height from the
+surface model where it shows them, else estimated (`stands.txt`,
+`stands.png`: the photo with a 10 m grid in the track frame for tracing).
+With the photo, the build also measures what covers the ground (APE-359):
+bare sand, marram grass, scrub, paving or lawn, pixel by pixel, on a 2 m
+grid over the heightmap (`<track>.ground`, named in the scenery file;
+beyond the photo, the far land's land use; `cover.png`, `cover.txt`). The
 sim adds what it places from the track itself (guard rails and tyre walls
 along the verges where nothing is mapped, unless the barriers are measured,
 the pit wall and lane, start gantry, marshal posts, braking boards;
@@ -425,7 +438,7 @@ procedural woods for a track without a scenery file); `cargo test` checks
 every library track's scenery keeps off the track.
 
 A recipe's `[far]` table (12 x 12 km round its start line; Environment
-Agency terrain only so far, and none yet for Zandvoort: APE-315) adds the
+Agency terrain, or AHN4 for Zandvoort: APE-355) adds the
 far land kilometres round the circuit (`grid`: a
 National Grid box; `cell`: 10 m; `output`: the far file, shared by layouts
 of one venue). `fetch` asks the Environment Agency WCS for the same DTM and

@@ -328,10 +328,15 @@ pub(crate) fn render_loop(
             // (the racing line): built alongside and uploaded there,
             // laid when ready.
             let (shared_track, def, packer) = (Arc::clone(track), venue.def.clone(), renderer.packer());
+            // The ground's cover the scenery file names (APE-359).
+            let cover = match &venue.track_file {
+                Some(f) => apex_track::Scenery::load_ground(Path::new("data"), f, &apex_track::Scenery::load_file(Path::new("data"), f)?)?,
+                None => None,
+            };
             let (tx, rx) = std::sync::mpsc::channel();
             thread::Builder::new().name("track maps".into()).spawn(move || {
                 let built = Instant::now();
-                let (ground, rubber) = surface::track_maps(&shared_track, &def);
+                let (ground, rubber) = surface::track_maps(&shared_track, &def, cover.as_ref());
                 let packed = ground.as_ref().map(|m| packer.pack_ground_map(m)).transpose().and_then(|g| Ok((g, packer.pack_track_map(&rubber)?)));
                 let _ = tx.send((packed, built.elapsed()));
             })?;

@@ -184,7 +184,10 @@ pub fn classify(tag: impl Fn(&str) -> Option<String>) -> Option<LandUse> {
         Some("wood") => return Some(LandUse::Wood),
         Some("water") => return Some(LandUse::Water),
         Some("beach" | "sand" | "dune") => return Some(LandUse::Sand),
-        Some("heath" | "scrub" | "grassland" | "wetland") if tag("landuse").is_none() => return Some(LandUse::Pasture),
+        // The dunes' grassland and heath, and their scrub (APE-361).
+        Some("heath" | "grassland") if tag("landuse").is_none() => return Some(LandUse::Dune),
+        Some("scrub") if tag("landuse").is_none() => return Some(LandUse::Scrub),
+        Some("wetland") if tag("landuse").is_none() => return Some(LandUse::Pasture),
         _ => {}
     }
     Some(match tag("landuse")?.as_str() {
@@ -203,11 +206,13 @@ pub fn classify(tag: impl Fn(&str) -> Option<String>) -> Option<LandUse> {
 /// Priority when the cells round a sample split evenly.
 fn rank(l: LandUse) -> u8 {
     match l {
-        LandUse::Wood => 8,
-        LandUse::Built => 7,
-        LandUse::Water => 6,
-        LandUse::Sand => 5,
-        LandUse::Orchard => 4,
+        LandUse::Wood => 10,
+        LandUse::Built => 9,
+        LandUse::Water => 8,
+        LandUse::Sand => 7,
+        LandUse::Scrub => 6,
+        LandUse::Orchard => 5,
+        LandUse::Dune => 4,
         LandUse::Arable => 3,
         LandUse::Pasture => 2,
         LandUse::Bare => 1,
@@ -451,8 +456,10 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
     let sea_samples = i.sea.map_or(0, |z| ground.iter().zip(&land).filter(|&(&g, &l)| g == z && LandUse::from_code(l) == LandUse::Water).count());
     let share = |l: LandUse| 100.0 * land.iter().filter(|&&c| LandUse::from_code(c) == l).count() as f64 / land.len() as f64;
     report.push(format!(
-        "land: pasture {:.0} %, arable {:.0} %, wood {:.0} %, orchard {:.0} %, built {:.0} %, bare {:.0} %, sand {:.0} %, water {:.0} % (the sea {:.0} %), unmapped {:.0} %",
+        "land: pasture {:.0} %, dune grassland and heath {:.0} %, scrub {:.0} %, arable {:.0} %, wood {:.0} %, orchard {:.0} %, built {:.0} %, bare {:.0} %, sand {:.0} %, water {:.0} % (the sea {:.0} %), unmapped {:.0} %",
         share(LandUse::Pasture),
+        share(LandUse::Dune),
+        share(LandUse::Scrub),
         share(LandUse::Arable),
         share(LandUse::Wood),
         share(LandUse::Orchard),
@@ -529,6 +536,8 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
                 LandUse::Bare => [230.0, 230.0, 220.0],
                 LandUse::Water => [80.0, 130.0, 220.0],
                 LandUse::Sand => [235.0, 220.0, 170.0],
+                LandUse::Dune => [170.0, 170.0, 120.0],
+                LandUse::Scrub => [70.0, 95.0, 50.0],
             };
             // Inferred land (APE-160) paler.
             if inferred[r * cols10 + c] {
@@ -1302,7 +1311,11 @@ mod tests {
         assert_eq!(classify(tags("natural", "water")), Some(LandUse::Water));
         assert_eq!(classify(tags("natural", "beach")), Some(LandUse::Sand));
         assert_eq!(classify(tags("natural", "sand")), Some(LandUse::Sand));
-        assert_eq!(classify(tags("natural", "heath")), Some(LandUse::Pasture));
+        // Their grassland, heath and scrub (APE-361).
+        assert_eq!(classify(tags("natural", "heath")), Some(LandUse::Dune));
+        assert_eq!(classify(tags("natural", "grassland")), Some(LandUse::Dune));
+        assert_eq!(classify(tags("natural", "scrub")), Some(LandUse::Scrub));
+        assert_eq!(classify(tags("natural", "wetland")), Some(LandUse::Pasture));
         assert_eq!(classify(tags("natural", "coastline")), None);
     }
 

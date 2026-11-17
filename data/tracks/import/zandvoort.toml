@@ -122,6 +122,114 @@ notes = [
     "finish line is 55 m further back). Not an official or surveyed model.",
 ]
 
+# Grandstands and the paddock's big buildings (APE-359), traced by hand on the
+# 2024 photo (corners on RD New, metres): OpenStreetMap maps the main
+# grandstand only (Hoofdtribune, building=grandstand, 18.1 m in the DSM), and
+# the stands the photo shows were put up for the 2024 Grand Prix, after AHN4's
+# winter flights, so the DSM does not show them: their height is estimated
+# from their depth (tools/track-import/src/stands.rs: a temporary stand's
+# rake). Open: the photo shows their seats, which give their colour. The
+# hospitality buildings (kind = "block"): the photo's white roofs; their
+# heights estimated, two storeys (8 m) or a row of cabins (4 m). The photo
+# shows no stands at Hugenholtz's dune or at Scheivlak in 2024. stands.png
+# in out/track-import/zandvoort/ draws them on the photo with a 10 m grid in
+# the track frame, stands.txt lists them.
+[[stand]]
+name = "Main straight, north"
+corners = [[97481.3, 489702.0], [97504.5, 489693.0], [97452.9, 489544.7], [97426.9, 489556.0]]
+
+[[stand]]
+name = "Main straight, middle"
+corners = [[97426.9, 489556.0], [97452.9, 489544.7], [97386.9, 489397.8], [97358.9, 489405.4]]
+
+[[stand]]
+name = "Main straight, south"
+corners = [[97321.9, 489321.4], [97350.9, 489313.0], [97288.9, 489168.0], [97262.9, 489179.0]]
+
+[[stand]]
+name = "Hans Ernst, outside 1"
+corners = [[97413.9, 489177.0], [97433.9, 489208.0], [97454.4, 489190.5], [97436.4, 489168.0]]
+
+[[stand]]
+name = "Hans Ernst, outside 2"
+corners = [[97443.9, 489210.5], [97473.9, 489223.0], [97476.4, 489199.3], [97452.7, 489190.5]]
+
+[[stand]]
+name = "Hans Ernst, outside 3"
+corners = [[97477.7, 489226.0], [97508.2, 489226.0], [97508.2, 489201.8], [97478.4, 489200.5]]
+
+[[stand]]
+name = "Hans Ernst, outside 4"
+corners = [[97511.4, 489221.8], [97547.7, 489200.5], [97542.7, 489188.5], [97506.4, 489210.5]]
+
+[[stand]]
+name = "Hans Ernst, approach north"
+corners = [[97575.2, 489216.8], [97643.9, 489233.0], [97651.4, 489213.0], [97582.7, 489190.5]]
+
+[[stand]]
+name = "Hans Ernst, approach south 1"
+corners = [[97500.9, 489087.5], [97608.9, 489141.0], [97618.9, 489113.0], [97512.7, 489062.5]]
+
+[[stand]]
+name = "Hans Ernst, approach south 2"
+corners = [[97608.9, 489141.0], [97719.9, 489187.5], [97722.7, 489163.0], [97618.9, 489113.0]]
+
+[[stand]]
+name = "Hans Ernst, approach south 3"
+corners = [[97718.9, 489189.3], [97796.4, 489203.0], [97798.9, 489176.8], [97722.7, 489164.3]]
+
+[[stand]]
+name = "Hans Ernst exit, west"
+corners = [[97412.7, 489172.0], [97437.7, 489168.0], [97462.7, 488998.0], [97438.9, 488997.0]]
+
+[[stand]]
+name = "Hans Ernst exit, east"
+corners = [[97495.2, 489047.0], [97518.9, 489049.3], [97522.7, 489000.5], [97498.9, 488999.3]]
+
+[[stand]]
+name = "Kumhobocht approach"
+corners = [[97433.1, 488977.2], [97453.9, 488979.3], [97459.7, 488906.3], [97438.9, 488905.5]]
+
+[[stand]]
+name = "After Mastersbocht"
+corners = [[97950.6, 489168.0], [98023.9, 489182.7], [98028.1, 489163.0], [97954.7, 489147.2]]
+
+[[stand]]
+name = "Hospitality, north"
+kind = "block"
+height = 8.0
+corners = [[97416.9, 489636.0], [97435.9, 489629.4], [97387.9, 489515.0], [97369.9, 489522.0]]
+
+[[stand]]
+name = "Hospitality, north, cabins"
+kind = "block"
+height = 4.0
+corners = [[97439.9, 489676.0], [97446.3, 489674.0], [97429.9, 489634.0], [97423.9, 489636.0]]
+
+[[stand]]
+name = "Hospitality, middle"
+kind = "block"
+height = 8.0
+corners = [[97356.9, 489499.4], [97379.9, 489493.0], [97336.9, 489396.0], [97318.9, 489407.0]]
+
+[[stand]]
+name = "Hospitality, south"
+kind = "block"
+height = 8.0
+corners = [[97291.9, 489339.4], [97312.5, 489331.4], [97285.9, 489267.0], [97265.9, 489275.0]]
+
+[[stand]]
+name = "Hospitality behind the main grandstand, cabins"
+kind = "block"
+height = 4.0
+corners = [[97318.3, 489398.9], [97327.7, 489395.8], [97308.3, 489338.0], [97298.9, 489341.1]]
+
+[[stand]]
+name = "Tarzan, hospitality"
+kind = "block"
+height = 8.0
+corners = [[97503.9, 489570.5], [97527.9, 489624.0], [97533.9, 489631.0], [97546.9, 489634.0], [97556.9, 489630.0], [97560.9, 489622.0], [97543.9, 489552.2], [97528.9, 489555.5]]
+
 # The pit lane (APE-100): found in the raceway ways, Pitstraat (way
 # 38144527), from the main straight just past Arie Luyendykbocht, behind
 # the pit wall and past the garages, to the run from Tarzan to

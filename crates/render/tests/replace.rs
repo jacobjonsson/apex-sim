@@ -100,7 +100,7 @@ fn switching_tracks_leaves_nothing_behind() {
 
     let decal = Decal { corners: [Vec3::new(3.0, -0.2, 0.0), Vec3::new(3.0, 0.2, 0.0), Vec3::new(4.0, 0.2, 0.0), Vec3::new(4.0, -0.2, 0.0)], opacity: [1.0; 2], distance: [0.0, 1.0] };
     let rubber = TrackMap { length: 1000.0, half_width: 8.0, columns: 512, rows: 16, rubber: vec![80; 512 * 16] };
-    let ground = GroundMap { origin: [-500.0, -500.0], cell: 2.0, columns: 500, rows: 500, texels: vec![[128, 128, 128, 255]; 500 * 500] };
+    let ground = GroundMap { origin: [-500.0, -500.0], cell: 2.0, columns: 500, rows: 500, texels: vec![[128, 128, 128, 255]; 500 * 500], cover: Vec::new() };
     let car = sphere(0.3, 16);
     let mut car_ids = Vec::new();
     let mut held = Vec::new();
@@ -109,7 +109,7 @@ fn switching_tracks_leaves_nothing_behind() {
         renderer.clear_track().unwrap();
         let cleared = renderer.resources();
         assert_eq!((cleared.static_meshes, cleared.static_buffers, cleared.static_bytes, cleared.decals), (0, 0, 0, 0), "lap {lap}");
-        assert_eq!(cleared.map_texels, 2, "the 1-texel stand-ins");
+        assert_eq!(cleared.map_texels, 3, "the 1-texel stand-ins (the ground map's two halves: its shape and its cover, APE-359)");
         // Every other track packed on a worker, as the front end does.
         if lap % 2 == 1 {
             let packer = renderer.packer();
@@ -137,7 +137,7 @@ fn switching_tracks_leaves_nothing_behind() {
     let r = held[0];
     eprintln!("held per track: {r:?}; video memory {:?} MB", memory.iter().map(|m| m / (1 << 20)).collect::<Vec<_>>());
     assert_eq!((r.static_meshes, r.static_buffers, r.decals, r.meshes), (301, 1, 1, 20));
-    assert_eq!(r.map_texels, 512 * 16 + 500 * 500);
+    assert_eq!(r.map_texels, 512 * 16 + 2 * 500 * 500);
     for h in &held[1..] {
         assert_eq!(*h, r, "the same held after every switch");
     }

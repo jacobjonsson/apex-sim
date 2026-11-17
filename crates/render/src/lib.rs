@@ -428,6 +428,10 @@ pub struct GroundMap {
     /// normal x and y (as `0.5 + 0.5 v`), how exposed it is (0 in a hollow,
     /// 0.5 level, 1 on a crest) and how much of the sky it sees (1: all).
     pub texels: Vec<[u8; 4]>,
+    /// What covers the ground there (APE-359), on the same texels: the
+    /// share of bare sand, marram grass, low scrub and paving (mown lawn
+    /// the rest). Empty: lawn all over.
+    pub cover: Vec<[u8; 4]>,
 }
 
 /// A mark on a surface (a skid mark): a quad laid on it, drawn over it

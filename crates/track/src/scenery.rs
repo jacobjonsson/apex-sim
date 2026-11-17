@@ -125,6 +125,64 @@ pub struct SceneryFile {
     /// ground in place of the made-up one.
     #[serde(default)]
     pub far: Option<crate::far::FarRef>,
+    /// The ground's cover measured in the aerial photo (APE-359), drawn on
+    /// the track's own terrain.
+    #[serde(default)]
+    pub ground: Option<GroundRef>,
+}
+
+/// A scenery file's `[ground]`: the cover file beside it and its grid.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundRef {
+    pub file: String,
+    /// Texel (0, 0)'s centre, in the track frame [m].
+    pub origin: [f64; 2],
+    pub cell: f64,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// What covers the ground (APE-359), per texel of a grid in the track
+/// frame: the share of bare sand, marram grass, scrub and paving (mown
+/// lawn the rest), from the aerial photo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundCover {
+    pub origin: [f64; 2],
+    pub cell: f64,
+    pub cols: usize,
+    pub rows: usize,
+    /// Row by row from the south-west: [sand, marram, scrub, paved], each
+    /// 0 .. 1.
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl GroundCover {
+    /// From the file's bytes: two a texel, sand and marram in the first's
+    /// low and high nibble, scrub and paving in the second's, each in
+    /// fifteenths.
+    pub fn from_bytes(r: &GroundRef, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != 2 * r.cols * r.rows || r.cell.is_nan() || r.cell <= 0.0 {
+            return Err(format!("ground cover {}: {} bytes for {} x {} texels (need {})", r.file, bytes.len(), r.cols, r.rows, 2 * r.cols * r.rows));
+        }
+        let q = |v: u8| f32::from(v) / 15.0;
+        let texels = bytes.as_chunks::<2>().0.iter().map(|b| [q(b[0] & 15), q(b[0] >> 4), q(b[1] & 15), q(b[1] >> 4)]).collect();
+        Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels })
+    }
+
+    /// The cover at (x, y), bilinear between texel centres; none (lawn)
+    /// outside the grid.
+    pub fn at(&self, x: f64, y: f64) -> [f32; 4] {
+        let (fx, fy) = ((x - self.origin[0]) / self.cell, (y - self.origin[1]) / self.cell);
+        if self.cols < 2 || self.rows < 2 || fx < 0.0 || fy < 0.0 || fx > (self.cols - 1) as f64 || fy > (self.rows - 1) as f64 {
+            return [0.0; 4];
+        }
+        let (c, r) = ((fx.floor() as usize).min(self.cols - 2), (fy.floor() as usize).min(self.rows - 2));
+        let (u, v) = ((fx - c as f64) as f32, (fy - r as f64) as f32);
+        let t = |c: usize, r: usize| self.texels[r * self.cols + c];
+        let (a, b, cc, d) = (t(c, r), t(c + 1, r), t(c, r + 1), t(c + 1, r + 1));
+        std::array::from_fn(|k| (a[k] * (1.0 - u) + b[k] * u) * (1.0 - v) + (cc[k] * (1.0 - u) + d[k] * u) * v)
+    }
 }
 
 /// How the placed scenery is laid out.
@@ -187,11 +245,19 @@ pub struct BarrierDef {
 pub struct BuildingDef {
     #[serde(default)]
     pub kind: BuildingKind,
-    /// Roof height above the ground [m].
+    /// Roof height above the ground [m] (an open grandstand's: the top of
+    /// its back).
     pub height: f64,
     /// Outline [x, y] [m], either way round, not closed (the last point is
     /// not the first).
     pub footprint: Vec<[f64; 2]>,
+    /// A grandstand's seats are under a roof (default); false: open, as
+    /// the stands put up for a race are (APE-359).
+    #[serde(default = "yes")]
+    pub roof: bool,
+    /// Its colour from above in the aerial photo [sRGB]: an open
+    /// grandstand's seats, a building's roof (APE-359).
+    pub colour: Option<[u8; 3]>,
 }
 
 /// A barrier as placed: a polyline standing on the ground.
@@ -212,6 +278,12 @@ pub struct Building {
     pub base: f64,
     /// The roof [m].
     pub top: f64,
+    /// The outline's edges (edge k runs from point k to the next) that face
+    /// the pit lane across its far edge: a pit building's garage fronts
+    /// (APE-359). Empty for other buildings.
+    pub garages: Vec<usize>,
+    /// Its roof's colour in the aerial photo [sRGB], if measured.
+    pub colour: Option<[u8; 3]>,
 }
 
 /// A box on the ground with a front: grandstands and the pit garages.
@@ -229,6 +301,10 @@ pub struct Block {
     pub depth: f64,
     /// Height above `front.z` [m].
     pub height: f64,
+    /// A roof over it (a grandstand's seats; garages always).
+    pub roof: bool,
+    /// An open grandstand's seats' colour [sRGB], if measured.
+    pub colour: Option<[u8; 3]>,
 }
 
 impl Block {
@@ -319,6 +395,8 @@ pub struct Scenery {
     pub measured_trees: bool,
     /// The measured far land, if the scenery file names one ([`Scenery::load`]).
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
+    /// The ground's cover, if the scenery file names one ([`Scenery::load`]).
+    pub ground: Option<std::sync::Arc<GroundCover>>,
 }
 
 /// Placed barriers are sampled this often along the lap [m].
@@ -348,6 +426,11 @@ const PIT_MIN_LENGTH: f64 = 90.0;
 const PIT_LANE_WIDTH: f64 = 11.0;
 const GARAGE_DEPTH: f64 = 14.0;
 const GARAGE_HEIGHT: f64 = 5.0;
+/// A mapped building's wall faces the pit lane when the lane's asphalt is
+/// within this of it [m] (beyond the lane's grass skirt), and it is the pit
+/// building when such walls run this long in all [m].
+const GARAGE_REACH: f64 = 4.0;
+const GARAGE_MIN: f64 = 30.0;
 /// Placed grandstand: length, depth, height [m].
 const STAND_LENGTH: f64 = 55.0;
 const STAND_DEPTH: f64 = 11.0;
@@ -376,7 +459,7 @@ impl Scenery {
     /// Load a track's scenery file and place everything around `track`.
     pub fn load(data_dir: &Path, track_file: &str, track: &Track) -> Result<Self, TrackError> {
         let file = Self::load_file(data_dir, track_file)?;
-        Self::build(track, &file).with_far(data_dir, track_file, &file)
+        Self::build(track, &file).with_far(data_dir, track_file, &file)?.with_ground(data_dir, track_file, &file)
     }
 
     /// With the measured far land `file` (the track file's scenery file,
@@ -388,6 +471,20 @@ impl Scenery {
             self.far = Some(std::sync::Arc::new(crate::far::FarLand::load(dir, far)?));
         }
         Ok(self)
+    }
+
+    /// With the ground's cover `file` names, if any (APE-359).
+    pub fn with_ground(mut self, data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Self, TrackError> {
+        self.ground = Self::load_ground(data_dir, track_file, file)?.map(std::sync::Arc::new);
+        Ok(self)
+    }
+
+    /// The ground's cover a track's scenery file names, if any (APE-359).
+    pub fn load_ground(data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Option<GroundCover>, TrackError> {
+        let Some(g) = &file.ground else { return Ok(None) };
+        let path = data_dir.join(scenery_path(track_file));
+        let bytes = std::fs::read(path.parent().unwrap_or(data_dir).join(&g.file)).map_err(TrackError::Io)?;
+        GroundCover::from_bytes(g, &bytes).map(Some).map_err(TrackError::Invalid)
     }
 
     /// Place the scenery around `track` from `file` (see the module docs).
@@ -432,14 +529,39 @@ impl Scenery {
             let base = zs.iter().copied().fold(f64::INFINITY, f64::min);
             let mean = zs.iter().sum::<f64>() / zs.len() as f64;
             match def.kind {
-                BuildingKind::Block => sc.buildings.push(Building { footprint: fp.clone(), base, top: mean + def.height }),
+                BuildingKind::Block => sc.buildings.push(Building { footprint: fp.clone(), base, top: mean + def.height, garages: Vec::new(), colour: def.colour }),
                 BuildingKind::Grandstand => {
                     if let Some(b) = grandstand_from_footprint(&fp, &near, base, mean + def.height - base) {
-                        sc.grandstands.push(b);
+                        sc.grandstands.push(Block { roof: def.roof, colour: def.colour, ..b });
                     }
                 }
             }
             footprints.push(fp);
+        }
+
+        // The mapped building along the pit lane's far side is the pit
+        // building: its garages open onto the lane.
+        if let Some(lane) = track.pit_lane() {
+            let near_lane = lane.stations().iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| {
+                let w = p.half_width + GARAGE_REACH;
+                [r[0].min(p.centre.x - w), r[1].min(p.centre.y - w), r[2].max(p.centre.x + w), r[3].max(p.centre.y + w)]
+            });
+            // The one with the longest fronts (a hospitality building may
+            // stand by the lane's ends too).
+            let mut best: Option<(usize, Vec<usize>, f64)> = None;
+            for (k, b) in sc.buildings.iter().enumerate() {
+                if b.footprint.iter().any(|&[x, y]| x >= near_lane[0] && y >= near_lane[1] && x <= near_lane[2] && y <= near_lane[3]) {
+                    let fronts = garage_fronts(lane, &b.footprint);
+                    let n = b.footprint.len();
+                    let length: f64 = fronts.iter().map(|&e| (b.footprint[(e + 1) % n][0] - b.footprint[e][0]).hypot(b.footprint[(e + 1) % n][1] - b.footprint[e][1])).sum();
+                    if length > 0.0 && best.as_ref().is_none_or(|b| length > b.2) {
+                        best = Some((k, fronts, length));
+                    }
+                }
+            }
+            if let Some((k, fronts, _)) = best {
+                sc.buildings[k].garages = fronts;
+            }
         }
 
         // The pits and the grandstand opposite: beside the track's pit
@@ -718,6 +840,42 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     hull
 }
 
+/// The edges of a counter-clockwise outline that face the pit lane: their
+/// middle within [`GARAGE_REACH`] of the lane's asphalt, straight out from
+/// the wall, and at least [`GARAGE_MIN`] of them in all (else none: a
+/// building beside the lane's end or its entry is no pit building).
+fn garage_fronts(lane: &crate::PitLane, fp: &[[f64; 2]]) -> Vec<usize> {
+    let st = lane.stations();
+    let on_lane = |x: f64, y: f64| {
+        st.iter().any(|p| {
+            let (dx, dy) = (x - p.centre.x, y - p.centre.y);
+            (dx * p.tangent.x + dy * p.tangent.y).abs() <= 1.5 && (dx * p.left.x + dy * p.left.y).abs() <= p.half_width
+        })
+    };
+    let n = fp.len();
+    let mut fronts = Vec::new();
+    let mut length = 0.0;
+    for k in 0..n {
+        let (a, b) = (fp[k], fp[(k + 1) % n]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy);
+        if len < 3.0 {
+            continue;
+        }
+        // Outward (the outline is counter-clockwise): to the right.
+        let out = [dy / len, -dx / len];
+        let faces = [0.25, 0.5, 0.75].iter().filter(|&&t| {
+            let (x, y) = (a[0] + dx * t, a[1] + dy * t);
+            (1..=(GARAGE_REACH as usize)).any(|d| on_lane(x + out[0] * d as f64, y + out[1] * d as f64))
+        });
+        if faces.count() >= 2 {
+            fronts.push(k);
+            length += len;
+        }
+    }
+    if length >= GARAGE_MIN { fronts } else { Vec::new() }
+}
+
 /// A mapped grandstand as a block facing the nearest part of the track.
 fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, height: f64) -> Option<Block> {
     let (c, u, h) = min_area_rect(fp)?;
@@ -737,6 +895,8 @@ fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, heigh
         length: 2.0 * h[0],
         depth: 2.0 * h[1],
         height: height.max(3.0),
+        roof: true,
+        colour: None,
     })
 }
 
@@ -1129,7 +1289,7 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
             let out = t.left * side.sign();
             let o = offset + 0.4 + width + 0.5;
             let front_xy = Vec3::new(t.centre.x + out.x * o, t.centre.y + out.y * o, 0.0);
-            let mut block = Block { front: front_xy, along: t.tangent.with_z(0.0).normalized(), back: out, length: b - a - 2.0 * ends, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT };
+            let mut block = Block { front: front_xy, along: t.tangent.with_z(0.0).normalized(), back: out, length: b - a - 2.0 * ends, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT, roof: true, colour: None };
             let base = block.corners().iter().map(|c| track.terrain().height(c.x, c.y)).fold(f64::INFINITY, f64::min);
             block.front.z = base;
             block
@@ -1195,7 +1355,7 @@ fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints
             let mid = Vec3::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y), 0.0);
             // Beyond the far edge and its grass skirt wherever the lane bends.
             let reach = (a..=b).map(|k| (edge(k, false) - mid).with_z(0.0).dot(back)).fold(f64::MIN, f64::max);
-            let mut block = Block { front: mid + back * (reach + crate::PIT_SKIRT + 0.2), along, back, length, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT };
+            let mut block = Block { front: mid + back * (reach + crate::PIT_SKIRT + 0.2), along, back, length, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT, roof: true, colour: None };
             block.front.z = block.corners().iter().map(|c| track.terrain().height(c.x, c.y)).fold(f64::INFINITY, f64::min);
             Some(block)
         })
@@ -1222,6 +1382,8 @@ fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &
         length: STAND_LENGTH.min(to - from),
         depth: STAND_DEPTH,
         height: STAND_HEIGHT,
+        roof: true,
+        colour: None,
     };
     block.front.z = block.corners().iter().map(|c| track.terrain().height(c.x, c.y)).fold(f64::INFINITY, f64::min);
     clear_of(track, footprints, &block.corners()).then_some(block)
@@ -1511,6 +1673,57 @@ mod tests {
         assert!(behind > crate::PIT_SKIRT && behind < crate::PIT_SKIRT + 1.0, "garages {behind:.1} m behind the lane");
     }
 
+    /// Zandvoort's trackside (APE-359): the main grandstand mapped and
+    /// the stands traced on the photo, open, with their seats' colour, all
+    /// placed facing the track; the pit building's garage fronts on the
+    /// pit lane, along the garages' length, and no other building's; the
+    /// ground's cover loaded over the heightmap.
+    #[test]
+    fn zandvoort_has_its_stands_pit_building_and_dunes() {
+        let track = zandvoort();
+        let sc = Scenery::load(&data(), "tracks/zandvoort.toml", &track).unwrap();
+        let open: Vec<&Block> = sc.grandstands.iter().filter(|g| !g.roof).collect();
+        assert!(sc.grandstands.len() >= 12 && open.len() + 1 == sc.grandstands.len(), "{} stands, {} open", sc.grandstands.len(), open.len());
+        assert!(open.iter().all(|g| g.colour.is_some() && g.height > 8.0 && g.height < 25.0 && g.depth > 10.0));
+        let near = NearTrack::new(&track);
+        for g in &sc.grandstands {
+            // The front nearer the track than the back.
+            let back = g.front + g.back * g.depth;
+            let (_, df) = near.nearest(g.front.x, g.front.y, 600.0).unwrap();
+            let (_, db) = near.nearest(back.x, back.y, 600.0).unwrap();
+            assert!(df < db, "a stand at {:?} faces away", g.front);
+        }
+        let pit: Vec<&Building> = sc.buildings.iter().filter(|b| !b.garages.is_empty()).collect();
+        assert_eq!(pit.len(), 1, "one pit building");
+        let fp = &pit[0].footprint;
+        let fronts: f64 = pit[0].garages.iter().map(|&k| {
+            let (a, b) = (fp[k], fp[(k + 1) % fp.len()]);
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        }).sum();
+        assert!(fronts > 150.0, "{fronts:.0} m of garage fronts");
+        let ground = sc.ground.as_ref().expect("the ground's cover");
+        let (cols, rows, origin, cell) = track.terrain().grid();
+        assert_eq!((ground.cols, ground.rows), (cols, rows), "a texel a node");
+        assert!((ground.origin[0] - origin.0).abs() < 1e-6 && (ground.origin[1] - origin.1).abs() < 1e-6 && (ground.cell - cell).abs() < 1e-9);
+        // The dunes north of the circuit: mostly marram grass, some sand.
+        let n = ground.texels.len() as f32;
+        let mean = |q: usize| ground.texels.iter().map(|t| t[q]).sum::<f32>() / n;
+        assert!(mean(1) > 0.3 && mean(0) > 0.05 && mean(0) < 0.4, "sand {:.2}, marram {:.2}", mean(0), mean(1));
+    }
+
+    #[test]
+    fn ground_cover_unpacks_and_blends() {
+        let r = GroundRef { file: "x".into(), origin: [10.0, 20.0], cell: 2.0, cols: 2, rows: 2 };
+        // Sand full at (0, 0), marram full at (1, 0), scrub at (0, 1), paving at (1, 1).
+        let bytes = [0x0F, 0x00, 0xF0, 0x00, 0x00, 0x0F, 0x00, 0xF0];
+        let g = GroundCover::from_bytes(&r, &bytes).unwrap();
+        assert_eq!(g.at(10.0, 20.0), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(g.at(12.0, 22.0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(g.at(11.0, 21.0), [0.25; 4]);
+        assert_eq!(g.at(9.0, 20.0), [0.0; 4], "lawn outside");
+        assert!(GroundCover::from_bytes(&r, &bytes[..6]).is_err());
+    }
+
     fn polyline_length(p: &[Vec3]) -> f64 {
         p.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
     }
@@ -1601,11 +1814,12 @@ mod tests {
                 BarrierDef { kind: BarrierKind::GuardRail, points: beside, solid: true },
             ],
             building: vec![
-                BuildingDef { kind: BuildingKind::Block, height: 6.0, footprint: house.to_vec() },
-                BuildingDef { kind: BuildingKind::Grandstand, height: 9.0, footprint: stand.to_vec() },
+                BuildingDef { kind: BuildingKind::Block, height: 6.0, footprint: house.to_vec(), roof: true, colour: None },
+                BuildingDef { kind: BuildingKind::Grandstand, height: 9.0, footprint: stand.to_vec(), roof: true, colour: None },
             ],
             trackside: TracksideSettings::default(),
             far: None,
+            ground: None,
         };
         let sc = Scenery::build(&track, &file);
         check_clear_of_track(&track, &sc);

@@ -817,8 +817,17 @@ fn add_building(b: &mut Batches, building: &Building) {
     let centre = fp.iter().fold(Vec3::ZERO, |a, p| a + Vec3::new(p[0] / n, p[1] / n, building.base));
     let seed = (centre.x.to_bits() ^ centre.y.to_bits().rotate_left(17)) as u32;
     let r = rand(seed, 1);
-    // Big sheds: grey cladding; small ones: brick or render.
-    let (wall, roof) = if area > 600.0 {
+    if !building.garages.is_empty() {
+        add_pit_building(b, building, centre);
+        return;
+    }
+    // Big sheds: grey cladding; small ones: brick or render; one traced
+    // on the photo (APE-359): its roof's colour there, its walls a little
+    // darker.
+    let (wall, roof) = if let Some(c) = building.colour {
+        let roof = photo_albedo(c);
+        (roof.map(|v| v * 0.85), roof)
+    } else if area > 600.0 {
         ([0.28 + 0.06 * r as f32, 0.3 + 0.05 * r as f32, 0.31], [0.22, 0.23, 0.24])
     } else if r < 0.5 {
         ([0.24, 0.11, 0.07], [0.09, 0.075, 0.07])
@@ -832,6 +841,47 @@ fn add_building(b: &mut Batches, building: &Building) {
         b.add(Look::Matte, Range::All, centre, &band);
     }
 }
+
+/// Pit building (APE-359): white walls under a pale roof, its fronts on
+/// the pit lane ([`Building::garages`]) a row of garage doors under a
+/// dark band, the glazed floor above them.
+fn add_pit_building(b: &mut Batches, building: &Building, centre: Vec3) {
+    let fp = &building.footprint;
+    let (z0, z1) = (building.base, building.top);
+    b.add(Look::Matte, Range::All, centre, &prism(fp, z0 - 0.5, z1, PIT_WHITE, [0.3, 0.31, 0.32]));
+    b.add(Look::Matte, Range::All, centre, &prism(&grown(fp, 0.1), z1 - 0.45, z1 - 0.15, [0.1, 0.1, 0.11], [0.3, 0.31, 0.32]));
+    let n = fp.len();
+    for &k in &building.garages {
+        let (a, c) = (fp[k], fp[(k + 1) % n]);
+        let along = Vec3::new(c[0] - a[0], c[1] - a[1], 0.0);
+        let len = along.length();
+        let Some(u) = along.try_normalize() else { continue };
+        // Outward: right of the counter-clockwise edge.
+        let out = Vec3::new(u.y, -u.x, 0.0);
+        let yaw = yaw_of(u);
+        let ground = |t: f64| Vec3::new(a[0], a[1], z0) + u * t + out * 0.04;
+        let mid = ground(0.5 * len);
+        // Doors 4.4 m wide, 3.4 m high, a 1.2 m pier between.
+        let doors = ((len - 1.2) / 5.6).floor().max(0.0) as usize;
+        let margin = 0.5 * (len - doors as f64 * 5.6 + 1.2);
+        for d in 0..doors {
+            let t = margin + 2.2 + 5.6 * d as f64;
+            b.add(Look::Matte, Range::All, mid, &block(ground(t) + Vec3::Z * 1.7, yaw, Vec3::new(4.4, 0.06, 3.4), GARAGE_DOOR));
+        }
+        let height = z1 - z0;
+        if height > 5.5 {
+            // The band over the doors, and the glazing of the floor above.
+            b.add(Look::Matte, Range::All, mid, &block(ground(0.5 * len) + Vec3::Z * 3.9, yaw, Vec3::new(len, 0.08, 0.7), [0.03, 0.09, 0.26]));
+            let glass = (4.6, height - 0.9);
+            if glass.1 > glass.0 + 0.8 {
+                b.add(Look::Steel, Range::All, mid, &block(ground(0.5 * len) + Vec3::Z * (0.5 * (glass.0 + glass.1)), yaw, Vec3::new(len - 1.0, 0.07, glass.1 - glass.0), [0.05, 0.06, 0.07]));
+            }
+        }
+    }
+}
+
+const PIT_WHITE: [f32; 3] = [0.6, 0.6, 0.58];
+const GARAGE_DOOR: [f32; 3] = [0.1, 0.105, 0.11];
 
 /// A counter-clockwise polygon pushed out by `d` (vertex normals).
 fn grown(fp: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
@@ -860,6 +910,10 @@ fn frame(block: &Block) -> (Vec3, Vec3) {
 }
 
 fn add_grandstand(b: &mut Batches, stand: &Block) {
+    if !stand.roof {
+        add_open_stand(b, stand);
+        return;
+    }
     let (along, back) = frame(stand);
     let half = 0.5 * stand.length;
     let (a, z0) = (stand.front, stand.front.z);
@@ -902,6 +956,93 @@ fn add_grandstand(b: &mut Batches, stand: &Block) {
         let p = a + along * x + back * 0.4;
         b.add(Look::Steel, Range::All, a, &tube(p, p + Vec3::Z * (top - z0), 0.12, 8));
     }
+}
+
+/// An open stand, as those put up for a race (APE-359): rows of seats in
+/// bays between light stair aisles, on a raking frame clad in dark sheeting
+/// at the back and the ends, a fascia at the front; the seats in the colour
+/// the aerial photo shows, else a dark blue.
+fn add_open_stand(b: &mut Batches, stand: &Block) {
+    let (along, _) = frame(stand);
+    let a = stand.front;
+    let z0 = a.z;
+    let depth = stand.depth;
+    let rows = ((depth - 1.0) / OPEN_ROW).floor().max(1.0) as usize;
+    let d = |k: usize| 1.0 + (depth - 1.0) * k as f64 / rows as f64;
+    // The front row over the fascia; the back rail on top of the last.
+    let rail = 1.1;
+    let front = (stand.height - rail - 0.4 * rows as f64).clamp(1.0, 2.5);
+    let rise = ((stand.height - rail - front) / (rows - 1).max(1) as f64).clamp(0.15, 0.6);
+    let z = |k: usize| front + rise * k as f64;
+    let top = z(rows - 1) + rail;
+    // (back, up), counter-clockwise from ahead: the base (edge 0, also the
+    // ends' colour), the back up to the rail, the rows down to the front.
+    let mut profile = vec![[0.0, -0.5], [depth, -0.5], [depth, top]];
+    for k in (0..rows).rev() {
+        profile.push([d(k + 1) - 0.15, z(k)]);
+        profile.push([d(k), z(k)]);
+    }
+    profile.push([0.0, front]);
+    let seat = stand.colour.map_or([0.02, 0.05, 0.18], photo_albedo);
+    // Edges: 0 the base, 1 the back, 2 the rail's inner face, then each
+    // row's tread and the riser below it, the front walkway, the fascia.
+    let edge_kind = |e: usize| match e {
+        0 | 1 => Part::Frame,
+        _ if e == 2 * rows + 3 => Part::Fascia,
+        _ if e == 2 * rows + 2 => Part::Walkway,
+        _ if e >= 3 && (e - 3).is_multiple_of(2) => Part::Tread,
+        _ => Part::Riser,
+    };
+    let half = 0.5 * stand.length;
+    let bays = (stand.length / OPEN_BAY).round().max(1.0) as usize;
+    let bay = (stand.length - OPEN_AISLE * (bays - 1) as f64) / bays as f64;
+    let ground = |t: f64| Vec3::new(a.x, a.y, z0) + along * t;
+    for k in 0..(2 * bays - 1) {
+        let aisle = k % 2 == 1;
+        let t0 = -half + (k / 2) as f64 * (bay + OPEN_AISLE) + if aisle { bay } else { 0.0 };
+        let t1 = t0 + if aisle { OPEN_AISLE } else { bay };
+        let colour = |e: usize| match (edge_kind(e), aisle) {
+            (Part::Frame, _) => OPEN_FRAME,
+            (Part::Fascia, _) => OPEN_FASCIA,
+            (Part::Tread, false) => seat,
+            (Part::Riser, false) => seat.map(|c| c * 0.6),
+            _ => OPEN_AISLE_COLOUR,
+        };
+        b.add(Look::Matte, Range::All, a, &sweep(&[ground(t0), ground(t1)], &profile, &colour));
+    }
+}
+
+/// The parts of an open stand's profile.
+#[derive(Clone, Copy)]
+enum Part {
+    Frame,
+    Tread,
+    Riser,
+    Walkway,
+    Fascia,
+}
+
+/// An open stand's rows [m], its bays between aisles [m] and the aisles'
+/// width [m]; its frame's cladding, front fascia and aisles' colours.
+const OPEN_ROW: f64 = 0.8;
+const OPEN_BAY: f64 = 16.0;
+const OPEN_AISLE: f64 = 1.4;
+const OPEN_FRAME: [f32; 3] = [0.045, 0.048, 0.052];
+const OPEN_FASCIA: [f32; 3] = [0.035, 0.045, 0.085];
+const OPEN_AISLE_COLOUR: [f32; 3] = [0.42, 0.42, 0.4];
+
+/// An albedo from the aerial photo's colour of it (sRGB): linear, scaled as
+/// the photo's lawn (about (101, 122, 81)) is to the sim's grass (APE-359:
+/// the photo is hazy and bright).
+fn photo_albedo(c: [u8; 3]) -> [f32; 3] {
+    c.map(|v| (srgb_to_linear(v) * PHOTO_TO_ALBEDO).clamp(0.015, 0.6))
+}
+
+const PHOTO_TO_ALBEDO: f32 = 0.55;
+
+fn srgb_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
 fn add_pits(b: &mut Batches, pits: &Pits) {
@@ -1838,6 +1979,39 @@ mod tests {
         closed(&m);
         assert!((m.signed_volume() - 60.0 * 6.5).abs() < 1e-3, "{}", m.signed_volume());
         assert_eq!(triangulate(&l).len(), 4);
+    }
+
+    /// An open stand (APE-359): closed bays rising row by row from the
+    /// fascia to its back rail at the stand's height, with no roof; the
+    /// seats in the photo's colour (linear, dimmed), the aisles light.
+    #[test]
+    fn an_open_stand_rakes_up_to_its_height() {
+        let stand = Block {
+            front: Vec3::new(10.0, 5.0, 2.0),
+            along: Vec3::X,
+            back: Vec3::Y,
+            length: 50.0,
+            depth: 24.0,
+            height: 14.0,
+            roof: false,
+            colour: Some([60, 80, 150]),
+        };
+        let mut b = Batches::new(PATCH, Season::default());
+        add_open_stand(&mut b, &stand);
+        let meshes: Vec<&Mesh> = b.map.values().collect();
+        assert!(b.map.keys().all(|k| k.0 == Look::Matte), "no steel: no roof or columns");
+        let all: Vec<[f32; 3]> = meshes.iter().flat_map(|m| m.vertices.iter().map(|v| v.position)).collect();
+        let top = all.iter().map(|p| p[2]).fold(f32::MIN, f32::max);
+        assert!((f64::from(top) - (stand.front.z + stand.height)).abs() < 0.05, "top {top}");
+        let bays = (stand.length / OPEN_BAY).round() as usize;
+        let seat = photo_albedo([60, 80, 150]);
+        let (seats, aisles) = meshes.iter().flat_map(|m| m.vertices.iter()).fold((0, 0), |(s, a), v| (s + usize::from(v.color == seat), a + usize::from(v.color == OPEN_AISLE_COLOUR)));
+        assert!(seats > 0 && aisles > 0 && bays == 3);
+        let mut whole = Mesh::new();
+        for m in meshes {
+            whole.append(m);
+        }
+        assert!(whole.signed_volume() > 0.0);
     }
 
     /// Every piece of every library track's scenery builds into closed

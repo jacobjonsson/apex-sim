@@ -103,7 +103,7 @@ Texture2D<float2> ao_tex : register(t4); // x: ambient occlusion, y: view depth 
 Texture2DArray<float4> albedo_tex : register(t5); // per layer: sRGB albedo, roughness (BC3)
 Texture2DArray<float4> detail_tex : register(t6); // per layer: normal xy, paint, cavity; layer 4: macro noise
 Texture2D<float> track_tex : register(t7);        // rubber: x along the lap, y across
-Texture2D<float4> ground_tex : register(t8);      // normal xy, exposure, sky visibility
+Texture2D<float4> ground_tex : register(t8);      // lower half: normal xy, exposure, sky visibility; upper half: cover (sand, marram, scrub, paved)
 Texture2D<float4> sky_view_tex : register(t9);    // clear sky radiance: x azimuth from the sun, y sqrt(elevation / 90 deg)
 Texture3D<float4> aerial_tex : register(t10);     // haze light: azimuth from the sun, elevation, sqrt(distance / range)
 Texture2D<float> cloud_tex : register(t11);       // the cloud map's noise, repeating
@@ -898,6 +898,15 @@ bool of_kinds(uint left, uint kind, uint set)
 // seen low, as from a car; faded out where a band is under a couple of
 // pixels, so it never shimmers. A factor on the grass's albedo.
 static const float MOW_WIDTH = 1.6;
+// The ground's cover's tones [linear albedo] (APE-359), set from the 2024
+// aerial photo's class colours at Zandvoort (track-import's cover.txt),
+// scaled as its lawn is to the sim's: dry dune sand (as the far land's,
+// APE-355), marram grass grey-green and straw, low scrub dark olive, the
+// paddock's mixed asphalt and concrete.
+static const float3 DUNE_SAND = float3(0.26, 0.235, 0.175);
+static const float3 DUNE_MARRAM = float3(0.095, 0.095, 0.05);
+static const float3 DUNE_SCRUB = float3(0.03, 0.04, 0.016);
+static const float3 GROUND_PAVED = float3(0.09, 0.09, 0.088);
 static const float MOW_STRENGTH = 0.2;
 static const float2 MOW_LAWN = float2(0.927, 0.375);
 
@@ -1010,6 +1019,17 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
     }
     else
     {
+        // The ground's cover (APE-359), on the measured terrain and the
+        // verges that lead into it: the share of bare sand, marram grass,
+        // low scrub and paving (mown lawn the rest), from the ground map's
+        // upper half.
+        bool mapped = of_kinds(kinds, kind, KIND(DETAIL_TERRAIN)) && detail_params.y > 0.5;
+        float2 guv = (wpos.xy + ground_params.xy) * ground_params.zw;
+        float4 cover = float4(0.0, 0.0, 0.0, 0.0);
+        [branch] if (mapped)
+            cover = ground_tex.Sample(linear_clamp, float2(guv.x, 0.5 + 0.5 * guv.y));
+        float lawn = saturate(1.0 - cover.r - cover.g - cover.b - cover.a);
+        float plants = lawn + cover.g + cover.b;
         // Grass (and the terrain's): the near tile, and further away a
         // five times larger one blended in, so the distance shows clumps
         // and patches rather than an even, repeating carpet; the macro
@@ -1035,9 +1055,13 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
         // Over tens of metres from drier and yellower to lusher, never
         // bluer (APE-193: the blue end read as emerald).
         float3 tint = lerp(float3(1.15, 1.02, 0.72), float3(0.88, 1.03, 0.98), m.z) * lerp(0.82, 1.12, m.w);
-        g.albedo = col * g.albedo / mean.rgb * tint;
+        // The plants' tone: the lawn's (the vertex colour), marram grass's
+        // and scrub's, by their shares.
+        float3 tone = plants > 1e-3 ? (col * lawn + DUNE_MARRAM * cover.g + DUNE_SCRUB * cover.b) / plants : col;
+        g.albedo = tone * g.albedo / mean.rgb * tint;
+        // Only the lawn is mown.
         if (of_kinds(kinds, kind, KIND(DETAIL_TERRAIN)))
-            g.albedo *= mowing(track, f.p, wpos, m.y);
+            g.albedo *= lerp(1.0, mowing(track, f.p, wpos, m.y), plants > 1e-3 ? lawn / plants : 1.0);
         g.roughness = roughness * g.roughness / mean.a;
         t = g;
         float3 base_n = ng;
@@ -1047,7 +1071,7 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
         {
             // The ground map: the measured ground's normal (finer than the
             // mesh, so no facets), how exposed it is, how much sky it sees.
-            float4 gm = ground_tex.Sample(linear_clamp, (wpos.xy + ground_params.xy) * ground_params.zw);
+            float4 gm = ground_tex.Sample(linear_clamp, float2(guv.x, 0.5 * guv.y));
             float2 gxy = gm.xy * 2.0 - 1.0;
             base_n = normalize(float3(gxy, sqrt(saturate(1.0 - dot(gxy, gxy)))));
             sky = gm.w;
@@ -1060,11 +1084,28 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
             // macro noise.
             float slope = 1.0 - base_n.z;
             float soil = smoothstep(0.08, 0.2, slope + 0.08 * (m.y - 0.5) + 0.05 * max(exposure, 0.0));
+            // Where the dunes are, bare ground is their sand.
+            float dune = saturate(2.0 * (1.0 - lawn));
             [branch] if (soil > 0.0)
             {
                 Texel s = layer_at(LAYER_SOIL, f, m.z, 1.0);
-                s.albedo *= lerp(0.8, 1.1, m.w);
+                s.albedo = lerp(s.albedo, DUNE_SAND * s.albedo / layer_mean[LAYER_SOIL].rgb, dune) * lerp(0.8, 1.1, m.w);
                 t = mix_texel(t, s, soil);
+            }
+            // Bare sand and paving by their shares: the soil's grain
+            // in the sand's colour, the concrete's in the paving's.
+            float bare = cover.r + cover.a;
+            [branch] if (bare > 0.004)
+            {
+                Texel sd = layer_at(LAYER_SOIL, f, m.z, 1.0);
+                sd.albedo = DUNE_SAND * sd.albedo / layer_mean[LAYER_SOIL].rgb * lerp(0.9, 1.08, m.w);
+                [branch] if (cover.a > 0.004)
+                {
+                    Texel pv = layer_at(LAYER_CONCRETE, f, m.x, 1.0);
+                    pv.albedo = GROUND_PAVED * pv.albedo / layer_mean[LAYER_CONCRETE].rgb * lerp(0.85, 1.1, m.y);
+                    sd = mix_texel(sd, pv, cover.a / bare);
+                }
+                t = mix_texel(t, sd, saturate(bare));
             }
         }
         ns = detail_normal(base_n, t.nxy, 0.8);
