@@ -111,6 +111,11 @@ struct Recipe {
     /// Typical asphalt width [m] where OpenStreetMap maps too few grass
     /// edges to measure it (approximate; set from published figures).
     width: Option<f64>,
+    /// Bridge dips in the heights along the lap where the ground model has
+    /// a filled gap under the track (a tunnel beneath it; see
+    /// `build::Settings::despike`). Off by default.
+    #[serde(default)]
+    despike: bool,
     /// Passed through to the track file.
     kerb_width: f64,
     verge_width: f64,
@@ -300,7 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         build::EdgeSource { rasters: &intensity, tuning: build::EdgeTuning::LIDAR, what: "LiDAR intensity" }
     };
-    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width };
+    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike };
     let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
     let pit_lane = match &found_pit {
         Some(found) => {
@@ -448,12 +453,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for line in &sc.report {
                 println!("  {line}");
             }
+            let surface = recipe.terrain.scenery_credit().ok_or("scenery: the terrain source has no surface model")?;
             let mut header = vec![
                 format!("Scenery around {}: trees, buildings and barriers, built from public data for apex-sim.", recipe.name),
                 String::new(),
-                "Trees and building heights: Environment Agency LIDAR Composite First Return DSM, 1 m, minus the DTM.".into(),
-                "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.".into(),
-                "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/".into(),
+                surface[0].into(),
+                surface[1].into(),
+                surface[2].into(),
                 "Barriers and building footprints: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
                 "  This file is derived from OpenStreetMap data and is available under the".into(),
                 "  Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/".into(),

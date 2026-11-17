@@ -136,3 +136,17 @@ time_zone = "Europe/Brussels"
 credits = "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start/finish line placed by hand."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Creative Commons Attribution 4.0 (Service public de Wallonie)."
 robot_lap = [175.59, 176.59] # measured 2:56.090 (APE-232: minimum-time line)
+
+[[track]]
+id = "zandvoort"
+file = "tracks/zandvoort.toml"
+name = "Zandvoort"
+layout = "Grand Prix"
+length_m = 4257
+country = "NL"
+location = [52.38945, 4.54119]
+true_north_deg = 0.67
+time_zone = "Europe/Amsterdam"
+credits = "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0. Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: CC0 1.0 (Actueel Hoogtebestand Nederland). Aerial photo: Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)."
+robot_lap = [120.94, 121.94] # measured 2:01.435 (APE-313)
