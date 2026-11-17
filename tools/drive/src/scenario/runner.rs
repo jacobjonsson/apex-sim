@@ -33,6 +33,8 @@ pub struct Batch {
     pub data: PathBuf,
     /// Specs run from files given by path (`--file`), for the rerun command.
     pub files: Vec<PathBuf>,
+    /// A fault put into car 0 of every run (`--inject KIND@STEP`, APE-334).
+    pub inject: Option<apex_vehicle::invariants::Inject>,
 }
 
 /// Every `--set` key one of `scenarios` takes (else an error naming the
@@ -69,7 +71,7 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
     let jobs = Arc::new(jobs);
     let threads: Vec<_> = (0..workers)
         .map(|w| {
-            let (next, results, jobs, set, data) = (Arc::clone(&next), Arc::clone(&results), Arc::clone(&jobs), batch.set.clone(), batch.data.clone());
+            let (next, results, jobs, set, data, inject) = (Arc::clone(&next), Arc::clone(&results), Arc::clone(&jobs), batch.set.clone(), batch.data.clone(), batch.inject);
             std::thread::Builder::new()
                 .name(format!("scenario {w}"))
                 .stack_size(16 << 20)
@@ -77,7 +79,8 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(scenario, seed)) = jobs.get(i) else { break };
-                        let params = Params::of(scenario, &set);
+                        let mut params = Params::of(scenario, &set);
+                        params.inject = inject;
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(scenario, seed, params.clone(), &data))).unwrap_or_else(|p| {
                             let what = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                             Run { error: Some(format!("panicked: {what}")), ..empty(scenario, seed, params) }
@@ -199,6 +202,9 @@ pub fn trace_text(r: &Run) -> String {
     for (name, ok, what) in &r.verdicts {
         let _ = writeln!(s, "# check {}: {name}: {what}", if *ok { "pass" } else { "FAIL" });
     }
+    if let Some(i) = r.params.inject {
+        let _ = writeln!(s, "# fault injected: {i} (--inject)");
+    }
     s
 }
 
@@ -281,6 +287,9 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
             let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
             let mut args = vec!["--file".to_string(), r.scenario.spec.map_or(String::new(), |l| l.file.clone()), "--seed".into(), r.seed.to_string()];
             args.extend(set_args(&set));
+            if let Some(i) = r.params.inject {
+                args.extend(["--inject".into(), i.to_string()]);
+            }
             c.rerun = Some(command(&args));
         }
         checks.push(c);
@@ -335,6 +344,9 @@ fn batch_command(batch: &Batch) -> String {
         s => a.extend(["--seed".into(), s.iter().map(u64::to_string).collect::<Vec<_>>().join(",")]),
     }
     a.extend(set_args(&batch.set));
+    if let Some(i) = batch.inject {
+        a.extend(["--inject".into(), i.to_string()]);
+    }
     if let Some(t) = &batch.trace {
         a.extend(["--trace".into(), apex_evidence::slash(t)]);
     }
@@ -375,7 +387,13 @@ fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
     c.failure = r.error.clone().or_else(|| (!failed.is_empty()).then(|| failed.join("\n")));
     let mut args = vec![r.scenario.name.to_string(), "--seed".into(), r.seed.to_string()];
     args.extend(set_args(&set));
+    if let Some(i) = r.params.inject {
+        args.extend(["--inject".into(), i.to_string()]);
+    }
     c.rerun = Some(command(&args));
+    if let Some(b) = &r.breach {
+        c.details["invariant"] = serde_json::json!({ "car": b.car, "invariant": b.invariant, "t": b.t, "step": b.step, "detail": b.detail, "state": b.state });
+    }
     c.details = serde_json::json!({ "marks": r.marks.iter().map(|(t, m)| serde_json::json!({ "mark": m, "t": t })).collect::<Vec<_>>() });
     c.settle(r.error.is_some() || !r.passed());
     debug_assert!(c.status != Status::NeedsReview);

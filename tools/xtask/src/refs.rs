@@ -235,7 +235,7 @@ fn scenario_dir(e: &Entry, approved: &Approved) -> Vec<Change> {
         let name = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
         match (base.as_deref(), now.as_deref()) {
             (None, None) => {}
-            (None, Some(n)) if spec => {
+            (None, Some(n)) if spec && asserts(n).is_some_and(|a| !a.is_empty()) => {
                 let bands = asserts(n).map_or(0, |a| a.len());
                 out.push(change(Class::Added, format!("{name}: a new scenario ({bands} assertions)")));
             }
@@ -510,6 +510,22 @@ mod tests {
         assert!(class(&base).is_empty());
         // An open end is infinitely wide: dropping a max loosens.
         assert_eq!(class(&base.replace("max = 0\n", "")), [Class::Loosened]);
+    }
+
+    /// The governed code items are cut out whole: they end where their
+    /// brackets close.
+    #[test]
+    fn governed_items_are_found_whole() {
+        let props = include_str!("../../props/src/lib.rs").replace("
+", "
+");
+        let item = rust_item(&props, "pub static PROPERTIES").expect("the properties");
+        assert!(item.trim_end().ends_with("];") && item.contains("name: \"standstill\""), "{}", &item[item.len().saturating_sub(200)..]);
+        let inv = include_str!("../../../crates/vehicle/src/invariants.rs").replace("
+", "
+");
+        let item = rust_item(&inv, "impl Default for Limits").expect("the limits");
+        assert!(item.contains("max_speed: 150.0") && item.trim_end().ends_with('}'), "{item}");
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //!       --jobs N       worker threads (default: every core)
 //!       --trace PATH   traces under PATH/<name>/<seed>.trace (default
 //!                      out/scenario); one run: PATH may be a file
+//!       --inject K@N   break car 0 before step N (nan, spin, sink, skew):
+//!                      the invariants check must catch it (APE-334)
 //!       --set K=V      a parameter (repeatable; `list` shows the keys;
 //!                      a spec takes any number in its file by its path)
 
@@ -33,6 +35,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
     let mut trace = None;
     let mut set = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut inject = None;
     let data = scenario::default_data();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -49,6 +52,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
             "--jobs" => jobs = parsed::<usize>(a, value("a number of threads")?, "a number of threads")?.max(1),
             "--trace" => trace = Some(PathBuf::from(value("a file or directory")?)),
             "--file" => files.push(PathBuf::from(value("a spec file (.toml)")?)),
+            "--inject" => inject = Some(apex_vehicle::invariants::Inject::parse(value("KIND@STEP")?)?),
             "--set" => {
                 let kv = value("KEY=VALUE")?;
                 let (k, v) = kv.split_once('=').ok_or(format!("--set {kv:?}: expected KEY=VALUE"))?;
@@ -81,7 +85,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
         scenarios.push(s);
     }
     runner::check_set(&scenarios, &set)?;
-    Ok(Action::Run(runner::Batch { scenarios, seeds, jobs, set, trace, data, files }))
+    Ok(Action::Run(runner::Batch { scenarios, seeds, jobs, set, trace, data, files, inject }))
 }
 
 /// Run what was asked: Err when a run failed its checks.

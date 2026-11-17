@@ -14,6 +14,7 @@ Every validator writes a report in one JSON schema,
 |---|---|
 | `cargo xtask verify` | `out/verify/summary.json` |
 | `drive scenario ...` | `out/scenario/result.json` (or beside `--trace`) |
+| `props run ...` | `out/props/result.json` (docs/PROPERTIES.md) |
 
 One reader handles all of them:
 
@@ -144,6 +145,9 @@ What verification judges against is listed in
 | `latency_targets` | `crates/core/src/latency.rs` | policy |
 | `ff1600_targets` | `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`) | mixed ([reg], [pub], [est]) |
 | `scenario_specs` | `data/scenarios/` (each spec's `[[assert]]` bands, docs/SCENARIOS.md) | mixed (each assertion's `source`) |
+| `invariant_limits` | `crates/vehicle/src/invariants.rs` (`Limits`) | policy |
+| `property_tolerances` | `tools/props/src/lib.rs` (`PROPERTIES`: assumptions, tolerances) | policy |
+| `kept_property_cases` | `data/props/cases/` | baseline |
 | `registry` | the list itself | policy |
 
 The rules:

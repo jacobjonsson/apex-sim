@@ -268,6 +268,8 @@ pub struct Params {
     values: Vec<(String, f64)>,
     /// The keys `--set` changed.
     pub set: Vec<String>,
+    /// A fault put into car 0 before a step (`--inject`, APE-334).
+    pub inject: Option<apex_vehicle::invariants::Inject>,
 }
 
 /// Keys every scenario takes: the contact constants and the robots'
@@ -304,7 +306,7 @@ impl Params {
             }
             changed.push(k.clone());
         }
-        Self { values, set: changed }
+        Self { values, set: changed, inject: None }
     }
 
     /// The value of `key` (a scenario's own keys always have one).
@@ -432,6 +434,8 @@ pub struct Run {
     pub metrics: Vec<apex_evidence::Metric>,
     /// Car 0's telemetry ([`spec::Telemetry`]), for a spec.
     pub telemetry: Option<spec::Telemetry>,
+    /// The first physical invariant a car broke (APE-334).
+    pub breach: Option<world::Breach>,
     /// The run could not be set up, or panicked.
     pub error: Option<String>,
 }
@@ -439,7 +443,7 @@ pub struct Run {
 impl Run {
     /// A run not yet run.
     pub fn new(scenario: &'static Scenario, seed: u64, params: Params) -> Self {
-        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, error: None }
+        Run { scenario, seed, params, t: 0.0, wall: 0.0, events: Vec::new(), marks: Vec::new(), values: Vec::new(), passes: Vec::new(), cars: Vec::new(), roster: Vec::new(), verdicts: Vec::new(), metrics: Vec::new(), telemetry: None, breach: None, error: None }
     }
 
     pub fn passed(&self) -> bool {
@@ -506,7 +510,7 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
     let steps = (limit / world::DT).round() as u64;
     while w.steps < steps {
         w.step();
-        if (scenario.watch)(&mut w) {
+        if w.breach.is_some() || (scenario.watch)(&mut w) {
             break;
         }
     }
@@ -524,9 +528,23 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
             Err(wrong) => (c.name, false, wrong),
         })
         .collect();
+    run.breach = w.breach.clone();
+    run.verdicts.push(invariants_verdict(&run));
     run.wall = wall.elapsed().as_secs_f64();
     run
 }
+
+/// The check every run gets (APE-334): every car's physical invariants
+/// held at every step.
+pub fn invariants_verdict(run: &Run) -> (&'static str, bool, String) {
+    match &run.breach {
+        None => (INVARIANTS_CHECK, true, "every car, every step".into()),
+        Some(b) => (INVARIANTS_CHECK, false, format!("{b}; state: {}", b.state)),
+    }
+}
+
+/// Its name.
+pub const INVARIANTS_CHECK: &str = "invariants hold";
 
 /// Every car as `w` left it.
 fn car_ends(w: &World) -> Vec<CarEnd> {
@@ -659,6 +677,26 @@ mod tests {
         let b = runner::trace_text(&run(sc, 2, params, &data()));
         let strip = |t: &str| t.lines().filter(|l| !l.starts_with("# end at")).collect::<Vec<_>>().join("\n");
         assert_eq!(strip(&a), strip(&b));
+    }
+
+    /// Every car's invariants are checked every step (APE-334): a fault
+    /// put into car 0 before step 1500 ends the run there, failing
+    /// "invariants hold" with the step, what broke and the car's state.
+    #[test]
+    fn a_broken_invariant_ends_the_run_where_it_happens() {
+        use apex_vehicle::invariants::Inject;
+        for (fault, invariant) in [("nan", "state.finite"), ("spin", "spin.bound")] {
+            let sc = find_in(&data(), "side_contact").expect("a scenario");
+            let mut params = Params::of(sc, &[]);
+            params.inject = Some(Inject::parse(&format!("{fault}@1500")).unwrap());
+            let r = run(sc, 1, params, &data());
+            let b = r.breach.clone().expect("caught");
+            assert_eq!((b.car, b.step, b.invariant), (0, 1500, invariant));
+            assert!((r.t - 1.5).abs() < 1e-9, "the run ended at {}", r.t);
+            let v = r.verdicts.iter().find(|v| v.0 == INVARIANTS_CHECK).expect("the check");
+            assert!(!v.1 && v.2.contains("step 1500") && v.2.contains("state: pos ("), "{}", v.2);
+            assert!(runner::trace_text(&r).contains(&format!("invariant           {invariant}")));
+        }
     }
 
     /// `--set` reaches the run: contact stiffness and a scenario number.

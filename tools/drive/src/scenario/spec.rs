@@ -1094,6 +1094,9 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
             break;
         }
         w.step();
+        if w.breach.is_some() {
+            break;
+        }
         distance += w.focus.velocity.length() * DT;
         let row = sample(&w, distance, wetness, &site.track);
         if w.steps % every == 0 {
@@ -1120,6 +1123,8 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
         run.verdicts.push((Box::leak(a.name.clone().into_boxed_str()), verdict.0, verdict.1));
         run.metrics.push(metric);
     }
+    run.breach = w.breach.clone();
+    run.verdicts.push(super::invariants_verdict(&run));
     run.telemetry = Some(telemetry);
     run.wall = wall.elapsed().as_secs_f64();
     run
