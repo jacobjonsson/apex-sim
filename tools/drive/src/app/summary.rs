@@ -219,6 +219,21 @@ struct LapRow {
     validity: String,
     /// The rim torque over the lap (APE-371; `steer_stats`).
     steering: Option<SteeringLap>,
+    /// Tire and brake temperatures over the lap (APE-372).
+    thermal: Option<ThermalLap>,
+}
+
+/// One lap's tire and brake temperatures, per axle `[front, rear]`: lap
+/// means, the lowest thermal grip and the hottest disc (APE-372).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct ThermalLap {
+    pub(crate) tire_surface_c: [f64; 2],
+    pub(crate) tire_carcass_c: [f64; 2],
+    pub(crate) tire_pressure_kpa: [f64; 2],
+    pub(crate) thermal_grip: [f64; 2],
+    pub(crate) lowest_thermal_grip: [f64; 2],
+    pub(crate) disc_mean_c: Option<[f64; 2]>,
+    pub(crate) disc_hottest_c: Option<[f64; 2]>,
 }
 
 /// One session of `drive lap` (qualifying, then the race, with them).
@@ -239,7 +254,7 @@ pub(crate) struct LapSession {
 
 impl LapSession {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn of(qualifying: bool, timer: &LapTimer, steering: &[SteeringLap], simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
+    pub(crate) fn of(qualifying: bool, timer: &LapTimer, steering: &[SteeringLap], thermal: &[ThermalLap], simulated_s: f64, wall: Instant, centreline: f64, line: f64, outermost: f64) -> Self {
         let row = |(k, l): (usize, &Lap)| LapRow {
             lap: k + 1,
             time_s: l.time,
@@ -247,6 +262,7 @@ impl LapSession {
             valid: l.valid(),
             validity: laps::validity_text(l),
             steering: steering.get(k).copied(),
+            thermal: thermal.get(k).copied(),
         };
         let wall_s = wall.elapsed().as_secs_f64();
         Self {

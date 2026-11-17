@@ -66,6 +66,7 @@
 
 mod track;
 
+use apex_core::rig_summary::RigSummary;
 use apex_core::telemetry::{Channel, Recorder};
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_tire::{Ambient, Tire};
@@ -76,9 +77,9 @@ use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
@@ -605,8 +606,12 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
         ("new column model, in the physics loop", Placement::Physics(Losses { velocity_tau: OLD_VELOCITY_TAU, ..new })),
         ("new column model, on the FFB thread", Placement::Ffb(new)),
     ];
-    for (name, p) in rows {
+    for ((name, p), key) in rows.into_iter().zip(["none", "old_physics", "physics", "ffb_thread"]) {
         let r = hands_off(def, rig, p);
+        metric(format!("hands_off.{key}.crossings"), "count", r.crossings as f64);
+        metric(format!("hands_off.{key}.overshoot"), "deg", r.overshoot);
+        metric(format!("hands_off.{key}.settle"), "s", r.settle.unwrap_or(f64::NAN));
+        metric(format!("hands_off.{key}.residual"), "deg", r.residual);
         let settle = r.settle.map_or("never".to_string(), |s| format!("{s:.2} s"));
         println!(
             "  {name:<44} {:>9} {:>8.1} deg {settle:>9} {:>6.2} deg",
@@ -618,7 +623,10 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
     for fs in [new.column.friction_speed, 0.1, 0.05] {
         let l = Losses { column: ColumnParams { friction_speed: fs, ..new.column }, ..new };
         let physics = spin_down(rig, Placement::Physics(Losses { velocity_tau: OLD_VELOCITY_TAU, ..l }));
-        println!("  {fs:<44} {physics:>9} {:>9}", spin_down(rig, Placement::Ffb(l)));
+        let ffb = spin_down(rig, Placement::Ffb(l));
+        metric(format!("hands_off.flick_fs_{fs}.reversals_physics"), "count", physics as f64);
+        metric(format!("hands_off.flick_fs_{fs}.reversals_ffb_thread"), "count", ffb as f64);
+        println!("  {fs:<44} {physics:>9} {ffb:>9}");
     }
 }
 
@@ -707,6 +715,8 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let rate = rate_deg_s.to_radians();
     let (out_ramp, back, car) = parking_sweep(def, rate, brake);
     let column = def.params.steering.felt_column().torque(rate);
+    metric("parking.peak_out", "N m", out_ramp.iter().map(|(_, x)| x.rack.abs()).fold(0.0, f64::max));
+    metric("parking.column_losses", "N m", column.abs());
     let s = &def.params.steering;
     let lock_deg = s.lock().to_degrees();
     println!(
@@ -739,6 +749,13 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let mut deg = 0.0;
     while deg <= lock_deg + 1e-9 {
         if let (Some(o), Some(b)) = (at(&out_ramp, deg), at(&back, deg)) {
+            if [25.0, 100.0, 175.0].contains(&deg) {
+                metric(format!("parking.deg_{deg:.0}.out"), "N m", o.rack);
+                metric(format!("parking.deg_{deg:.0}.back"), "N m", b.rack);
+                metric(format!("parking.deg_{deg:.0}.hysteresis"), "N m", 0.5 * (o.rack - b.rack));
+                metric(format!("parking.deg_{deg:.0}.bore"), "N m", o.s.bore);
+                metric(format!("parking.deg_{deg:.0}.front_rise"), "mm", o.front_rise);
+            }
             println!(
                 "  {deg:>5.0} {:>7.2} {:>7.2} {:>9.2} {:>10.2} | {:>8.2} {:>6.2} {:>8.2} | {:>9.2} {:>8.3}{}",
                 o.rack,
@@ -823,6 +840,24 @@ lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {bra
     println!("  net {:.3} mm forward, {:.3} left, {:.3} up; brake capacity {:.0} / {:.0} N m front / rear", d.x, d.y, d.z, capacity[0], capacity[2]);
 }
 
+/// The numbers `hands-off` and `parking` write with `--summary FILE`
+/// (APE-372; `apex_core::rig_summary`), gathered as they print them.
+static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
+
+fn metric(name: impl Into<String>, unit: &str, value: f64) {
+    if let Ok(mut s) = SUMMARY.lock() {
+        s.add(name, unit, value);
+    }
+}
+
+/// Write `--summary`'s file for `mode`.
+fn write_summary(path: &Path, mode: &str, car: &str) -> AnyResult<()> {
+    let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
+    s.write(path, &format!("ffb-replay {mode}"), Some(car), None, &[])?;
+    println!("summary: {}", path.display());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match try_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -860,6 +895,7 @@ fn try_main() -> AnyResult<()> {
     let mut track_arg = None;
     let mut max_offset = 7.0;
     let mut ambient_c = 20.0;
+    let mut summary: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |what: &str| -> AnyResult<f64> {
@@ -867,6 +903,7 @@ fn try_main() -> AnyResult<()> {
         };
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
+            "--summary" => summary = Some(PathBuf::from(args.next().ok_or("--summary needs a file")?)),
             "parking" => parking_mode = true,
             "--rate" => parking_rate = value("--rate")?,
             "--brake" => parking_brake = value("--brake")?,
@@ -903,6 +940,9 @@ fn try_main() -> AnyResult<()> {
     column.friction = friction.unwrap_or(column.friction);
     if hands_off_mode {
         run_hands_off(&variant(&def, &geometry, ambient_c)?.0, rig);
+        if let Some(p) = &summary {
+            write_summary(p, "hands-off", &car_file)?;
+        }
         return Ok(());
     }
     if parking_mode {
@@ -911,7 +951,13 @@ fn try_main() -> AnyResult<()> {
         if parking_cycles > 0 {
             run_lock_to_lock(&def, parking_rate, parking_brake, parking_cycles);
         }
+        if let Some(p) = &summary {
+            write_summary(p, "parking", &car_file)?;
+        }
         return Ok(());
+    }
+    if summary.is_some() {
+        return Err("--summary is for the hands-off and parking rigs".into());
     }
     if track_mode {
         let sel = apex_track::TrackLibrary::select(Path::new("data"), track_arg.as_deref())?;

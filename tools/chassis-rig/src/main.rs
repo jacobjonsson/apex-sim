@@ -120,12 +120,18 @@
 //! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
 //! The targets are the FF1600's: another car skips the table.
 //!
+//! `--summary FILE` (APE-372) also writes the key numbers by name as JSON
+//! (`apex_core::rig_summary`): the validation table with its bands, the
+//! kinematics, skidpad, braking, acceleration, kerb strips, driveline and
+//! brake fade; `cargo xtask envelope` reads it.
+//!
 //! First it prints where the car's numbers come from (its provenance file,
 //! APE-370: parameters per kind, the regulation, published and inferred
 //! ones with their sources); `chassis-rig provenance [CAR]` prints only that.
 
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
+use apex_core::rig_summary::{RigSummary, RigTarget};
 use apex_core::telemetry::{Channel, Recorder};
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
@@ -143,6 +149,7 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
 const DEFAULT_OUT: &str = "out/chassis-rig";
@@ -151,9 +158,16 @@ const PHYSICS_HZ: u32 = 1000;
 fn main() -> ExitCode {
     let mut positional = Vec::new();
     let mut layout = None;
+    let mut summary = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--layout" {
+        if a == "--summary" {
+            let Some(path) = args.next() else {
+                eprintln!("chassis-rig: --summary needs a file");
+                return ExitCode::FAILURE;
+            };
+            summary = Some(PathBuf::from(path));
+        } else if a == "--layout" {
             layout = match args.next().as_deref() {
                 Some("rwd" | "rear") => Some(DriveLayout::Rear),
                 Some("fwd" | "front") => Some(DriveLayout::Front),
@@ -187,13 +201,59 @@ fn main() -> ExitCode {
         _ => DEFAULT_OUT.into(),
     };
     let out_dir = PathBuf::from(positional.next().unwrap_or(default_out));
-    match run(&car_file, layout, &out_dir) {
+    let result = run(&car_file, layout, &out_dir);
+    if let Some(path) = summary {
+        let failure = result.as_ref().err().map(ToString::to_string);
+        let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
+        let layout = layout.map_or("null".to_string(), |l| apex_core::rig_summary::quote(layout_name(l)));
+        match s.write(&path, "chassis-rig", Some(&car_file), failure.as_deref(), &[("layout", layout)]) {
+            Ok(()) => println!("summary: {}", path.display()),
+            Err(e) => eprintln!("chassis-rig: writing {}: {e}", path.display()),
+        }
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("chassis-rig: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The numbers `--summary` writes, gathered as each section prints them
+/// (APE-372).
+static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
+
+/// One of `--summary`'s numbers: `group.name`.
+fn metric(name: impl Into<String>, unit: &str, value: f64) {
+    if let Ok(mut s) = SUMMARY.lock() {
+        s.add(name, unit, value);
+    }
+}
+
+/// `ZeroTo100` -> `zero_to_100`.
+fn snake(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            if !out.is_empty() {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+            prev_lower = false;
+        } else if c.is_ascii_digit() {
+            if prev_lower {
+                out.push('_');
+            }
+            out.push(c);
+            prev_lower = false;
+        } else {
+            out.push(c);
+            prev_lower = true;
+        }
+    }
+    out
 }
 
 fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -256,6 +316,10 @@ fn provenance(car_file: &str) -> Result<bool, Box<dyn Error>> {
     };
     let audit = provenance::audit(data, p?)?;
     println!("{}", audit.summary(&file));
+    for (kind, n) in audit.counts() {
+        metric(format!("provenance.{}", kind.label()), "count", n as f64);
+    }
+    metric("provenance.problems", "count", audit.problems.len() as f64);
     Ok(audit.problems.is_empty())
 }
 
@@ -503,6 +567,15 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         row(&format!("{}", n + 1), s);
     }
     row("warm", &warm);
+    for (k, s) in [(1, stops.first()), (stops.len(), stops.last())] {
+        let Some(s) = s else { continue };
+        metric(format!("brakes.fade.stop_{k}.distance"), "m", s.distance);
+        metric(format!("brakes.fade.stop_{k}.mean_decel"), "g", s.mean_decel);
+        metric(format!("brakes.fade.stop_{k}.disc_peak"), "degC", s.disc_peak - ZERO_CELSIUS);
+        metric(format!("brakes.fade.stop_{k}.pad_peak"), "degC", s.pad_peak - ZERO_CELSIUS);
+    }
+    metric("brakes.fade.hottest_disc", "degC", stops.iter().map(|s| s.disc_peak).fold(f64::NEG_INFINITY, f64::max) - ZERO_CELSIUS);
+    metric("brakes.fade.longest_stop", "m", stops.iter().map(|s| s.distance).fold(0.0, f64::max));
 
     // APE-222: the same with fluid that has taken up water and pads worn
     // to 2 mm: the calipers run hotter and the fluid boils sooner.
@@ -517,6 +590,9 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
             car.set_pad_thickness(Some([2e-3; 4]));
         }
         let stops = validation::repeated_stops(car, &test, |_, _, _, _| {});
+        let floored = stops.iter().position(|s| s.travel_peak >= 0.99).map_or(f64::NAN, |k| (k + 1) as f64);
+        metric("brakes.wet_worn.first_floored_stop", "stop", floored);
+        metric("brakes.wet_worn.longest_stop", "m", stops.iter().map(|s| s.distance).fold(0.0, f64::max));
         println!(
             "  the same, the fluid wet ({:.1} % water: boils at {:.0} degC) and the pads worn to 2 mm:",
             apex_vehicle::brakes::WET_WATER_PERCENT,
@@ -560,6 +636,8 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
             }
             vapour = vapour.max(s.vapour);
         }
+        metric("brakes.soak.caliper_peak", "degC", caliper - ZERO_CELSIUS);
+        metric("brakes.soak.vapour_peak", "cm3", vapour * 1e6);
         println!(
             "  parked after the 20 stops (heat soak, 300 s): FL caliper peaks at {:.0} degC after {at:.0} s, vapour up to {:.1} cm3",
             caliper - ZERO_CELSIUS,
@@ -639,6 +717,10 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
     let mut failed = 0;
     for (t, v, ok) in validation::check(targets, &m) {
         failed += usize::from(!ok);
+        if let Ok(mut s) = SUMMARY.lock() {
+            let target = RigTarget { min: t.min, max: t.max, basis: t.basis.label().into(), source: t.source.into() };
+            s.add_judged(format!("validation.{}", snake(&format!("{:?}", t.key))), t.unit, v, target);
+        }
         println!(
             "  {:<42} {v:>8.2} {:<6} [{:>6.2}, {:>6.2}] {}  {}",
             t.name,
@@ -650,6 +732,23 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
         );
     }
     let (r, s) = (&m.ramp, &m.step);
+    for (name, unit, v) in [
+        ("ramp_torque_half_g", "N m", r.torque_at_half_g),
+        ("ramp_torque_1g", "N m", r.torque_at_1g),
+        ("ramp_torque_peak", "N m", r.torque_peak),
+        ("ramp_torque_peak_at", "g", r.torque_peak_ay),
+        ("step_steer_torque", "N m", s.torque),
+        ("step_steer_yaw_rate", "deg/s", s.yaw_rate),
+        ("braking_100_time", "s", m.braking.time),
+        ("threshold_pedal", "-", m.threshold_pedal),
+        ("threshold_braking_100", "m", m.threshold_braking.distance),
+        ("threshold_decel", "g", m.threshold_braking.mean_decel),
+        ("zero_to_100_launched", "s", m.zero_to_100_launched),
+        ("understeer_speed_held", "deg/g", m.on_power.held),
+        ("understeer_on_power", "deg/g", m.on_power.pulled),
+    ] {
+        metric(format!("validation.{name}"), unit, v);
+    }
     println!(
         "  peak power at {:.0} rpm; steering torque {:.1} N m at 0.5 g, {:.1} N m at 1.0 g, peak {:.1} N m at {:.2} g (grip {:.2} g); step steer {:.1} N m",
         m.peak_power_rpm, r.torque_at_half_g, r.torque_at_1g, r.torque_peak, r.torque_peak_ay, r.max_ay, s.torque
@@ -913,6 +1012,10 @@ fn braking(mut car: Car) -> Recorder {
         format!("{} locked first at {:.0} ms", ["FL", "FR", "RL", "RR"][i], t * 1e3)
     });
     println!("full braking from {SPEED} m/s: stopped in {distance:.1} m / {t:.2} s, peak {:.2} g, {lock}", -peak);
+    metric("braking_30.distance", "m", distance);
+    metric("braking_30.time", "s", t);
+    metric("braking_30.peak_decel", "g", -peak);
+    metric("braking_30.first_lock", "ms", first_lock.map_or(f64::NAN, |(_, t)| t * 1e3));
     rec
 }
 
@@ -952,12 +1055,14 @@ fn acceleration(mut car: Car) -> Recorder {
             && kmh >= m
         {
             marks.push(format!("0-{m:.0} km/h {t:.2} s"));
+            metric(format!("acceleration.zero_to_{m:.0}"), "s", t);
             next_mark.next();
         }
         rec.record(&[t, kmh, out.drivetrain.rpm, out.drivetrain.gear as f64, out.acceleration.x / GRAVITY, out.corners[lead].wheel.slip_ratio]);
         t += dt;
     }
     println!("acceleration: {}; top speed after 40 s {:.0} km/h", marks.join(", "), car.body_velocity().x * 3.6);
+    metric("acceleration.top_speed_40s", "km/h", car.body_velocity().x * 3.6);
     rec
 }
 /// The car at rest after settling: the reference loads and spring forces.
@@ -993,6 +1098,7 @@ fn kinematics(def: &CarDefinition) {
     ] {
         let g = def.axle_geometry(front);
         let hop = ((axle.wheel_rate + tire.structure.vertical_stiffness) / axle.unsprung_mass).sqrt() / std::f64::consts::TAU;
+        metric(format!("kinematics.wheel_hop_{}", if front { "front" } else { "rear" }), "Hz", hop);
         let driven = p.layout().drives(usize::from(!front));
         let anti = if front {
             let mut a = format!("anti-dive {:.0}%", 100.0 * g.anti_brake(bias, h, l));
@@ -1432,6 +1538,20 @@ fn travel_limits(def: &CarDefinition) {
                 s.peak_load,
                 if s.rack_range.is_nan() { "-".to_string() } else { format!("{:.2}", s.rack_range) },
             );
+            if label == "car file" {
+                let key = match (kerb, brake) {
+                    (false, _) => "travel.braking_30",
+                    (true, false) => "travel.kerb_25",
+                    (true, true) => "travel.kerb_25_braking",
+                };
+                metric(format!("{key}.fl_bump"), "mm", s.fl.1 * 1e3);
+                metric(format!("{key}.rl_bump"), "mm", s.rl.1 * 1e3);
+                metric(format!("{key}.on_rubber"), "ms", s.rubber_time * 1e3);
+                metric(format!("{key}.fl_load_peak"), "N", s.peak_load);
+                if kerb {
+                    metric(format!("{key}.rack_peak_to_peak"), "N m", s.rack_range);
+                }
+            }
         }
     }
     println!("  (on rubber: time any corner's bump rubber carries load; rack: peak-to-peak steering torque on the kerb)\n");
@@ -1547,6 +1667,9 @@ fn skidpad(mut car: Car) -> Recorder {
     let transfer = (c[FR].fz + c[RR].fz) - (c[FL].fz + c[RL].fz);
     let expected = 2.0 * p.mass.mass * ay * p.mass.cg_height / track;
     let roll = car.orientation.rotate(Vec3::Y).z.asin();
+    metric("skidpad.lateral", "g", ay / GRAVITY);
+    metric("skidpad.roll_gradient", "deg/g", roll.to_degrees() / (ay / GRAVITY));
+    metric("skidpad.load_transfer", "N", transfer);
     println!(
         "skidpad 2 deg at {SPEED} m/s: ay {:.2} g, roll {:.2} deg/g; lateral load transfer {transfer:.0} N vs 2 m ay h / t {expected:.0} N ({:+.1}%)",
         ay / GRAVITY,
@@ -1790,6 +1913,9 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         let g = p.overall_ratio(gear);
         // Both axles' springs on all-wheel drive (APE-249).
         let held = (p.shunt_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
+        metric(format!("driveline.tip_in_gear_{gear}.shunt"), "Hz", f);
+        metric(format!("driveline.tip_in_gear_{gear}.shaft_overshoot"), "%", overshoot * 100.0);
+        metric(format!("driveline.tip_in_gear_{gear}.settle"), "s", settle);
         println!(
             "  tip-in in {gear} at {:.0} km/h: shunt {f:.1} Hz (rigid-wheel model {held:.1} Hz), shaft torque overshoot {:.0}%, accel overshoot {:.0}%, settles (5%) in {:.2} s",
             speed * 3.6,

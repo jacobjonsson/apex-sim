@@ -1,6 +1,6 @@
 //! Headless tire test rig, the software equivalent of a flat-track tire tester.
 //!
-//! Usage: tire-rig [TIRE_TOML] [WHEEL_TOML] [OUT_DIR]
+//! Usage: tire-rig [TIRE_TOML] [WHEEL_TOML] [OUT_DIR] [--summary FILE]
 //!        tire-rig report [TIRE_TOML] [WHEEL_TOML] [OUT_DIR]
 //!        tire-rig fit [TIRE_TOML] [MAX_LOAD_FACTOR]
 //!        tire-rig fit-brush [TIRE_TOML] [PATCH_LENGTH_FACTOR] [MAX_LOAD_FACTOR]
@@ -57,6 +57,7 @@
 //! temperature, with mu_x, mu_y calibrated to the MF peaks there.
 
 use apex_core::clock::FixedStep;
+use apex_core::rig_summary::{RigSummary, quote};
 use apex_core::telemetry::{Channel, Recorder};
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_tire::targets::{self, Targets, TuningTire};
@@ -64,7 +65,7 @@ use apex_tire::{brush_fit, target_fit};
 use apex_tire::{Brush, BrushInput, BrushState, Carcass, FrictionLaw, MagicFormula, ThermalState, Tire, TireInput};
 use apex_vehicle::quarter_car::QuarterCar;
 use apex_vehicle::{TireModel, Wheel, WheelInput, WheelParams};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -84,8 +85,32 @@ const BRUSH_LOAD_FACTORS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 /// Camber angles the brush's camber thrust is compared at [deg].
 const CAMBERS_DEG: [f64; 7] = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
 
+/// The numbers `--summary FILE` writes (APE-372; `apex_core::rig_summary`),
+/// gathered as the default run prints them.
+static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
+
+fn metric(name: impl Into<String>, unit: &str, value: f64) {
+    if let Ok(mut s) = SUMMARY.lock() {
+        s.add(name, unit, value);
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1).peekable();
+    // `--summary FILE` anywhere: the default run's numbers as JSON.
+    let mut all: Vec<String> = std::env::args().skip(1).collect();
+    let summary = match all.iter().position(|a| a == "--summary") {
+        Some(i) if i + 1 < all.len() => {
+            let path = PathBuf::from(all.remove(i + 1));
+            all.remove(i);
+            Some(path)
+        }
+        Some(_) => {
+            eprintln!("tire-rig: --summary needs a file");
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+    let mut args = all.into_iter().peekable();
     let result = if args.peek().map(String::as_str) == Some("report") {
         args.next();
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
@@ -114,7 +139,17 @@ fn main() -> ExitCode {
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
         let wheel_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_WHEEL.into()));
         let out_dir = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_OUT.into()));
-        run(&tire_path, &wheel_path, &out_dir)
+        let result = run(&tire_path, &wheel_path, &out_dir);
+        if let Some(path) = &summary {
+            let failure = result.as_ref().err().map(ToString::to_string);
+            let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
+            let files = [("tire", quote(&tire_path.display().to_string())), ("wheel", quote(&wheel_path.display().to_string()))];
+            match s.write(path, "tire-rig", None, failure.as_deref(), &files) {
+                Ok(()) => println!("summary: {}", path.display()),
+                Err(e) => eprintln!("tire-rig: writing {}: {e}", path.display()),
+            }
+        }
+        result
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -147,10 +182,10 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
     save(&transient(&new_wheel, brush.is_some()), out_dir, "transient.csv")?;
 
     let new_car = |model, vx| QuarterCar::new(new_wheel(model), CORNER_MASS, vx);
-    save(&lockup(new_car(TireModel::MagicFormula, 20.0)), out_dir, "lockup.csv")?;
-    save(&launch(new_car(TireModel::MagicFormula, 0.0)), out_dir, "launch.csv")?;
+    save(&lockup(new_car(TireModel::MagicFormula, 20.0), "mf"), out_dir, "lockup.csv")?;
+    save(&launch(new_car(TireModel::MagicFormula, 0.0), "mf"), out_dir, "launch.csv")?;
     let window = |w: &Wheel| w.tire().thermal.grip(w.thermal());
-    save(&thermal(new_wheel(TireModel::MagicFormula), &window), out_dir, "thermal.csv")?;
+    save(&thermal(new_wheel(TireModel::MagicFormula), &window, "mf"), out_dir, "thermal.csv")?;
 
     if let Some(brush) = brush {
         let beta = brush.shape_compliance(full_tire.brush_half_length(tire.nominal_load));
@@ -162,9 +197,9 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
         save(&brush_vs_mf(&full_tire, &brush, &brush_loads), out_dir, "brush_vs_mf.csv")?;
         save(&camber_brush(&full_tire, &brush), out_dir, "camber_brush.csv")?;
         print!("brush ");
-        save(&lockup(new_car(TireModel::Brush, 20.0)), out_dir, "lockup_brush.csv")?;
+        save(&lockup(new_car(TireModel::Brush, 20.0), "brush"), out_dir, "lockup_brush.csv")?;
         print!("brush ");
-        save(&launch(new_car(TireModel::Brush, 0.0)), out_dir, "launch_brush.csv")?;
+        save(&launch(new_car(TireModel::Brush, 0.0), "brush"), out_dir, "launch_brush.csv")?;
         save(&slope(new_wheel(TireModel::Brush)), out_dir, "slope_brush.csv")?;
         if let Some(law) = brush.friction {
             let (rec, curve) = temperature_sweep(&full_tire, &brush, &law);
@@ -175,7 +210,7 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
             // times the pressure factor: the equivalent of the MF's window.
             let grip = move |w: &Wheel| brush_fit::interpolate(&curve, w.thermal().surface - ZERO_CELSIUS) * w.tire().thermal.pressure_grip_of(w.thermal());
             print!("\nbrush");
-            save(&thermal(new_wheel(TireModel::Brush), &grip), out_dir, "thermal_brush.csv")?;
+            save(&thermal(new_wheel(TireModel::Brush), &grip, "brush"), out_dir, "thermal_brush.csv")?;
         }
         cost(&new_wheel);
     }
@@ -197,6 +232,7 @@ fn range(lo: f64, hi: f64, n: usize) -> impl Iterator<Item = f64> {
 /// Prints the peak of each force column (column 0 is the sweep variable).
 fn report_peaks(title: &str, rec: &Recorder, loads: &[f64], x_label: &str) {
     println!("{title}");
+    let group = if title.contains("lateral") { "lateral" } else { "longitudinal" };
     let x: Vec<f64> = rec.column(0).collect();
     for (i, fz) in loads.iter().enumerate() {
         let (at, f) = x
@@ -204,6 +240,8 @@ fn report_peaks(title: &str, rec: &Recorder, loads: &[f64], x_label: &str) {
             .zip(rec.column(i + 1))
             .fold((0.0, 0.0), |best, (&xv, f)| if f > best.1 { (xv, f) } else { best });
         println!("  Fz {fz:6.0} N: peak {f:7.0} N  mu {:.3}  at {x_label} {at:.2}", f / fz);
+        metric(format!("{group}.fz_{fz:.0}.mu"), "-", f / fz);
+        metric(format!("{group}.fz_{fz:.0}.peak_at"), if group == "lateral" { "deg" } else { "%" }, at);
     }
 }
 
@@ -261,6 +299,9 @@ fn aligning_sweep(tire: &MagicFormula, loads: &[f64]) -> Recorder {
             "  Fz {fz:6.0} N: trail {:4.1} mm, peak |Mz| {mz:5.1} N m at {mz_at:.2} deg (Fy peaks at {fy_at:.2} deg)",
             tire.pneumatic_trail(fz, 0.0, 0.0) * 1e3
         );
+        metric(format!("aligning.fz_{fz:.0}.trail"), "mm", tire.pneumatic_trail(fz, 0.0, 0.0) * 1e3);
+        metric(format!("aligning.fz_{fz:.0}.mz_peak"), "N m", mz);
+        metric(format!("aligning.fz_{fz:.0}.mz_peak_at"), "deg", mz_at);
     }
     rec
 }
@@ -327,7 +368,7 @@ fn first_row(rec: &Recorder, ch: &str, pred: impl Fn(f64) -> bool) -> Option<usi
     rec.column(rec.channel_index(ch).expect("channel exists")).position(pred)
 }
 
-fn lockup(car: QuarterCar) -> Recorder {
+fn lockup(car: QuarterCar, model: &str) -> Recorder {
     const BRAKE: f64 = 5000.0; // N m, far beyond what the tire can react
     let rec = run_quarter_car(car, 0.0, BRAKE, 4.0);
     let time = |i: usize| rec.row(i)[0];
@@ -343,10 +384,12 @@ fn lockup(car: QuarterCar) -> Recorder {
         stop.map_or(f64::NAN, time),
         tail_max * 1e3
     );
+    metric(format!("lockup.{model}.lock_time"), "ms", lock.map_or(f64::NAN, |i| time(i) * 1e3));
+    metric(format!("lockup.{model}.distance"), "m", distance);
     rec
 }
 
-fn launch(car: QuarterCar) -> Recorder {
+fn launch(car: QuarterCar, model: &str) -> Recorder {
     // Just under the traction limit (~515 N m for this load). Excess torque
     // with no engine to limit it just spins the wheel up without bound; that
     // case is covered by the wheel tests and comes back with the drivetrain.
@@ -362,6 +405,7 @@ fn launch(car: QuarterCar) -> Recorder {
         );
     }
     println!("launch peak accel {peak_g:.3} g");
+    metric(format!("launch.{model}.peak_accel"), "g", peak_g);
     rec
 }
 
@@ -428,6 +472,8 @@ fn transient(new_wheel: &dyn Fn(TireModel) -> Wheel, with_brush: bool) -> Record
             t63.unwrap_or(f64::NAN) * 1e3,
             t63.unwrap_or(f64::NAN) * SPEED
         );
+        metric(format!("transient.{m}.relaxation_length"), "m", delay);
+        metric(format!("transient.{m}.t63"), "ms", t63.unwrap_or(f64::NAN) * 1e3);
     }
     rec
 }
@@ -986,7 +1032,7 @@ fn report_temperature(t: &TuningTire, brush: &Brush) -> Recorder {
 /// thermal factor on the peak.
 /// `grip` is the tire's grip factor (relative peak force) in the wheel's
 /// state: the thermal window on the MF, the friction law on the brush.
-fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64) -> Recorder {
+fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64, model: &str) -> Recorder {
     const SPEED: f64 = 25.0;
     /// (name, slip angle [deg], duration [s])
     const PHASES: [(&str, f64, f64); 4] = [
@@ -1049,7 +1095,11 @@ fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64) -> Recorder {
         }
         if alpha_deg == 7.0 {
             println!("  peak grip in this phase {peak_grip:.3}, at its end {:.3}", grip(&wheel));
+            metric(format!("thermal.{model}.overheat.peak_grip"), "-", peak_grip);
         }
+        let phase = name.split(',').next().unwrap_or(name).replace([' ', '-'], "_");
+        metric(format!("thermal.{model}.{phase}.surface_end"), "degC", wheel.thermal().surface - ZERO_CELSIUS);
+        metric(format!("thermal.{model}.{phase}.grip_end"), "-", grip(&wheel));
     }
     rec
 }
