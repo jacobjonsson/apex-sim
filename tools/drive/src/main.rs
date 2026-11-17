@@ -34,7 +34,10 @@
 //!                              out/drive/bench_lap.csv
 //!   drive lap [LAPS]           headless: the robot drives laps, as fast as
 //!                              the CPU allows, and reports lap and sector
-//!                              times and whether each lap is valid
+//!                              times and whether each lap is valid, and
+//!                              per lap the rim torque the FFB would get
+//!                              (peak, p99, slew, 10 ms steps, spikes; on
+//!                              kerbs apart; app/steer_stats.rs, APE-371)
 //!   drive audio [SECONDS]      the robot drives SECONDS (default 70) headless
 //!                              and its sound goes to out/audio/robot.wav;
 //!                              with --field N the other cars' too, heard
@@ -489,6 +492,7 @@ mod app {
     mod racing;
     mod render_loop;
     mod shared;
+    mod steer_stats;
     mod summary;
     mod telemetry;
     mod venue;

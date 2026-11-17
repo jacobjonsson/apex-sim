@@ -8,7 +8,7 @@ use crate::laps::{self, wheel_contacts};
 use crate::replay::{TapeWriter, Taped};
 use crate::field::board::FocusContact;
 use crate::field::{self, Field};
-use apex_track::LapTimer;
+use apex_track::{LapTimer, Material};
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::{Car, CarOutput, TireModel, GRAVITY};
@@ -17,6 +17,8 @@ use std::time::Instant;
 use super::AnyResult;
 use super::racing::{QUALIFYING_GRACE, finish_session, format_lap, marshal_focus, print_contact, race_step, touch_after, touch_before, traffic};
 use super::shared::PHYSICS_HZ;
+use super::steer_stats::{SteeringLap, SteeringWatch};
+use apex_platform::ffb::FfbConfig;
 use super::summary::LapSession;
 use super::venue::{Robot, Venue, save_replay, surface_text};
 
@@ -109,6 +111,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     // lap is done (lap 1 includes joining the line from the grid) [m].
     let mut worst_line: f64 = 0.0;
     let mut tires = TireLapStats::default();
+    // The rim torque per lap (APE-371).
+    let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), FfbConfig::default().ramp_in.as_secs_f64());
+    let mut steering_laps: Vec<SteeringLap> = Vec::new();
     let mut timer = LapTimer::new();
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let mut out = CarOutput::default();
@@ -211,6 +216,8 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         }
         tires.add(&car, &out);
         floor.add(&out);
+        let on_kerb = [FL, FR].iter().any(|&i| track.material_at(out.corners[i].contact) == Material::Kerb);
+        steering.add(out.steering_torque, on_kerb);
         let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), t);
         if timer.in_progress().is_some() {
             lap_margin = lap_margin.max(timer.limits().margin());
@@ -225,6 +232,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         }
         if let Some(lap) = ev.lap {
             println!("  lap {}: {}  {}", timer.laps.len(), format_lap(lap.time), tires.take(&car));
+            let steer = steering.take();
+            println!("         {}", steer.text());
+            steering_laps.push(steer);
             println!(
                 "         sectors {}  {}, most-inside tire {:.2} m inside the edge",
                 laps::sectors_text(&lap.sectors),
@@ -249,7 +259,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
-            log.push(LapSession::of(qualifying, &timer, t, wall, worst_offset, worst_line, outermost));
+            log.push(LapSession::of(qualifying, &timer, &steering_laps, t, wall, worst_offset, worst_line, outermost));
             return Err("robot stopped making progress".into());
         }
     }
@@ -261,7 +271,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_offset,
         worst_line
     );
-    log.push(LapSession::of(qualifying, &timer, t, wall, worst_offset, worst_line, outermost));
+    log.push(LapSession::of(qualifying, &timer, &steering_laps, t, wall, worst_offset, worst_line, outermost));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(
