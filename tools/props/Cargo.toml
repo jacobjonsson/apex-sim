@@ -1,0 +1,22 @@
+[package]
+name = "apex-props"
+description = "Property and metamorphic tests of the car's physics: seeded random cases on the flat proving ground, invariants every step, shrinking to a minimal repro (APE-334)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "props"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-evidence.workspace = true
+apex-vehicle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

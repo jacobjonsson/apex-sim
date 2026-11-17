@@ -259,6 +259,9 @@ pub enum What {
     Race(String),
     /// Anything else a scenario wants to mark.
     Note(String),
+    /// A physical invariant broken (APE-334: `apex_vehicle::invariants`):
+    /// which, and what exactly. The run ends here.
+    Invariant { name: &'static str, detail: String },
     /// A state that lasts is over (see [`level`]).
     End { slot: Slot, dur: f64 },
 }
@@ -309,6 +312,7 @@ impl Event {
             What::Pass { .. } => "pass",
             What::Race(_) => "race",
             What::Note(_) => "note",
+            What::Invariant { .. } => "invariant",
             What::End { slot, .. } => match slot {
                 Slot::Follow => "follow.end",
                 Slot::Alongside => "alongside.end",
@@ -387,6 +391,7 @@ impl fmt::Display for Event {
             What::SpinEnd { dur, stopped } => write!(f, "dur={dur:.2} {}", if *stopped { "stopped" } else { "caught" }),
             What::Pass { passed, across } => write!(f, "passed=c{passed} across={across:.2}"),
             What::Race(text) | What::Note(text) => write!(f, "\"{text}\""),
+            What::Invariant { name, detail } => write!(f, "{name} \"{detail}\""),
             What::End { dur, .. } => write!(f, "dur={dur:.2}"),
         }
     }

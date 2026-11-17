@@ -3,7 +3,9 @@
 //! stepped inline on this thread in the order `drive lap` steps them, so
 //! they drive exactly as they do there. Watchers on every car report what
 //! no decision in the code reports by itself: off the track and back,
-//! spins, passes.
+//! spins, passes; and after every step every car's physical invariants
+//! are checked (APE-334, `apex_vehicle::invariants`): the first broken one
+//! ends the run, with the step, the car and its state.
 
 use super::{Params, Site};
 use crate::autopilot::{Autopilot, Driver, Traffic};
@@ -14,6 +16,7 @@ use crate::trace::{self, What};
 use apex_core::math::Vec3;
 use apex_track::{LapTimer, Track};
 use apex_vehicle::contact::ContactParams;
+use apex_vehicle::invariants::{self, Limits};
 use apex_vehicle::{Car, CarOutput, Controls};
 use std::sync::Arc;
 
@@ -147,10 +150,13 @@ impl Setup {
         let n = 1 + field.len();
         let scripted = script.is_some();
         let starts: Vec<Traffic> = (0..n).map(|k| locate(&site.track, if k == 0 { &focus } else { &field.rivals[k - 1].car }, None).0).collect();
+        let inject = params.inject;
         World {
             site,
             focus,
             pilot,
+            breach: None,
+            inject,
             out: CarOutput::default(),
             controls: Controls::default(),
             script,
@@ -241,6 +247,29 @@ pub struct World {
     pub values: Vec<(&'static str, f64)>,
     /// Car 0 is still on its script.
     pub scripted: bool,
+    /// The first invariant a car broke (the run ends there).
+    pub breach: Option<Breach>,
+    /// A fault put into car 0 before a step (`--inject`).
+    inject: Option<invariants::Inject>,
+}
+
+/// An invariant broken: when, by which car, which and what exactly, and
+/// the car's state then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breach {
+    pub t: f64,
+    /// Steps taken when it was found.
+    pub step: u64,
+    pub car: usize,
+    pub invariant: &'static str,
+    pub detail: String,
+    pub state: String,
+}
+
+impl std::fmt::Display for Breach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "c{} {} at {:.3} s (step {}): {}", self.car, self.invariant, self.t, self.step, self.detail)
+    }
 }
 
 impl World {
@@ -315,8 +344,37 @@ impl World {
         self.marks.iter().find(|m| m.1 == what).map(|m| m.0)
     }
 
-    /// One physics step for every car.
+    /// Check every car's invariants (car 0 with `out` if given, the
+    /// others with their last step's); keep the first broken.
+    fn check_invariants(&mut self, focus_out: Option<CarOutput>) {
+        let limits = Limits::default();
+        for k in 0..self.len() {
+            let (car, out) = if k == 0 { (&self.focus, focus_out.as_ref()) } else { (&self.field.rivals[k - 1].car, Some(&self.field.rivals[k - 1].out)) };
+            if let Some(v) = invariants::check(car, out, &limits).into_iter().next() {
+                let b = Breach { t: self.t, step: self.steps, car: k, invariant: v.invariant, detail: v.detail.clone(), state: invariants::snapshot(car, out) };
+                trace::emit(k, What::Invariant { name: v.invariant, detail: v.detail });
+                self.breach = Some(b);
+                return;
+            }
+        }
+    }
+
+    /// One physics step for every car (none once an invariant is broken).
     pub fn step(&mut self) {
+        if self.breach.is_some() {
+            return;
+        }
+        if let Some(i) = self.inject
+            && i.step == self.steps
+        {
+            i.fault.apply(&mut self.focus);
+            trace::emit(0, What::Note(format!("fault injected: {i}")));
+            // Seen before the step would carry it on.
+            self.check_invariants(None);
+            if self.breach.is_some() {
+                return;
+            }
+        }
         self.steps += 1;
         self.t = self.steps as f64 * DT;
         trace::tick(self.t);
@@ -356,7 +414,10 @@ impl World {
         let ev = self.timer.update(&track, self.focus.position, Some(&wheel_contacts(&self.focus, &self.out)), self.t);
         trace::timing(0, &self.timer, &ev);
         self.field.step(&track, DT);
-        self.watch_all();
+        self.check_invariants(Some(self.out));
+        if self.breach.is_none() {
+            self.watch_all();
+        }
     }
 
     /// Where every car is now; spins, offs and passes.

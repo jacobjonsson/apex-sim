@@ -1,0 +1,20 @@
+# A case kept from a campaign (APE-334, docs/PROPERTIES.md): `cargo test -p
+# apex-props` and `props kept` rerun it. It must hold or fall outside its
+# property's assumptions; it must never fail again.
+# rerun: cargo run --release -p apex-props -- run --case data/props/cases/brake_lock_from_10ms.toml
+property = "brake_monotone"
+note = "Found by the first campaign (APE-334): from 10 m/s pedal 0.772 (under the 100 km/h lock pedal) locked a wheel and stopped 0.45 m longer than pedal 0.714. The lock pedal from 100 km/h does not hold at low speed, so the property now leaves stops with a locking wheel out; this case is kept to show it does (n/a, not a failure)."
+
+[case]
+seed = 317
+speed = 10.0
+yaw_rate = 0.0
+drop = 0.0
+shift = [0.0, 0.0, 0.0]
+other = 0.9578691741735986
+
+[[case.segments]]
+dur = 12.0
+throttle = 0.0
+brake = 0.8706634195860095
+steer = 0.0

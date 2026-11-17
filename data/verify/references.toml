@@ -82,3 +82,26 @@ path = "data/scenarios"
 format = "scenario_specs"
 kind = "mixed"
 about = "the declarative scenarios' assertion bands, each with its source kind (APE-333; docs/SCENARIOS.md)"
+
+[[reference]]
+id = "invariant_limits"
+path = "crates/vehicle/src/invariants.rs"
+format = "rust_items"
+items = ["impl Default for Limits"]
+kind = "policy"
+about = "the physical invariants' plausibility bounds, checked every step of every scenario and property case (APE-334)"
+
+[[reference]]
+id = "property_tolerances"
+path = "tools/props/src/lib.rs"
+format = "rust_items"
+items = ["pub static PROPERTIES"]
+kind = "policy"
+about = "each property's assumptions, case ranges and tolerance (APE-334; docs/PROPERTIES.md)"
+
+[[reference]]
+id = "kept_property_cases"
+path = "data/props/cases"
+format = "scenario_specs"
+kind = "baseline"
+about = "cases a property campaign once failed, rerun by cargo test (APE-334)"

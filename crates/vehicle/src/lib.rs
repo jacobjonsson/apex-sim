@@ -16,6 +16,7 @@ pub mod contact;
 pub mod drivetrain;
 pub mod envelope;
 pub mod fuel;
+pub mod invariants;
 pub mod params;
 pub mod quarter_car;
 pub mod steering;

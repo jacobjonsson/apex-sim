@@ -130,6 +130,14 @@ We track the project in Linear, team **APE**
     [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
     OUT [--side]` (heat map; mean / max difference, share changed, bbox);
     `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`)
+  - `cargo run --release -p apex-props -- run all [--cases N]`: property
+    and metamorphic tests of the car's physics (docs/PROPERTIES.md):
+    seeded random cases on the flat proving ground, the invariants every
+    step (finite state, physical bounds), mirror, translation, rotation,
+    coasting, braking, free fall, standstill; a failing case shrinks to a
+    minimal repro in `out/props/<property>/<seed>.toml`. Every
+    `drive scenario` run checks the same invariants on every car, every
+    step (`--inject nan@1500` shows a break caught)
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
   - `track-import`: rebuilds an imported track from the files in
     `data/raw/` (downloading new source data needs the user's OK). It
