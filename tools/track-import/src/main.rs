@@ -495,7 +495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // The banked corners' cross-sections against the LiDAR (APE-358).
     if let Ok(track) = &loaded {
-        let corners = build::banked_corners(track, &dtm, (built.origin.0, built.origin.1), &names);
+        let corners = build::banked_corners(track, &dtm, (built.origin.0, built.origin.1), &names, &built.stations);
         for line in &corners {
             println!("  {line}");
         }

@@ -49,7 +49,9 @@
 //!    under the deck (Zandvoort's main straight).
 //! 4. **Knots** every 4 m: [x, y, z, bank, width] in a frame with its
 //!    horizontal origin on the start/finish line (x east, y north) and z
-//!    up from the lowest ground in the heightmap.
+//!    up from the lowest ground in the heightmap. The width is the
+//!    asphalt's along the banked plane (the measured level width over
+//!    cos bank), as the track lays it.
 //! 5. **Ground:** the LiDAR resampled every 2 m over the track's extent
 //!    plus a margin, faded down to that lowest height (z = 0) over the
 //!    outermost 150 m so it meets the flat world beyond. Measuring from the
@@ -427,10 +429,13 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         1e3 * residual
     ));
 
-    // 4. Knots.
+    // 4. Knots. The width was measured level (seen from above); the track
+    // lays it along the banked plane, so it is written as that slant width,
+    // which seen from above is the measured one (APE-366: on Arie
+    // Luyendykbocht's 17 deg the level width put each edge 0.28 m inside).
     let knots: Vec<[f64; 5]> = (0..m)
         .step_by(KNOT_EVERY)
-        .map(|j| [centre[j].0 - origin.0, centre[j].1 - origin.1, height[j] - origin.2, bank[j], width[j]])
+        .map(|j| [centre[j].0 - origin.0, centre[j].1 - origin.1, height[j] - origin.2, bank[j], width[j] / bank[j].to_radians().cos()])
         .collect();
     let profile: Vec<[f64; PROFILE]> = profile.iter().step_by(KNOT_EVERY).copied().collect();
 
@@ -847,7 +852,7 @@ const BANKED_CORE: f64 = 0.85;
 /// the renderer use) at the same places, and the plane's alone; the
 /// median over the stations where the plane leans at least
 /// [`BANKED_CORE`] of the corner's most.
-pub fn banked_corners(track: &apex_track::Track, dtm: &Raster, origin: (f64, f64), names: &[(String, Vec<P>)]) -> Vec<String> {
+pub fn banked_corners(track: &apex_track::Track, dtm: &Raster, origin: (f64, f64), names: &[(String, Vec<P>)], measured: &[[f64; 5]]) -> Vec<String> {
     let st = track.stations();
     let n = st.len();
     let banked: Vec<bool> = st.iter().map(|s| s.bank.to_degrees().abs() > BANKED).collect();
@@ -872,6 +877,26 @@ pub fn banked_corners(track: &apex_track::Track, dtm: &Raster, origin: (f64, f64
         // Per station: [inside, middle, outside, outer 3 m] for the LiDAR,
         // the track, and the plane.
         let mut rows: Vec<[[f64; 4]; 3]> = Vec::new();
+        // The asphalt's width seen from above, the track's against the
+        // width measured at the nearest station (APE-366), and the most
+        // either edge lies inside or outside the measured one [m].
+        let (mut track_w, mut measured_w, mut gap) = (0.0, 0.0, 0.0f64);
+        for &i in &core {
+            let s = &st[i];
+            let at = (origin.0 + s.centre.x, origin.1 + s.centre.y);
+            if let Some(m) = measured.iter().min_by(|a, b| dist(at, (a[0], a[1])).total_cmp(&dist(at, (b[0], b[1])))) {
+                let half = s.half_width * s.bank.cos();
+                track_w += 2.0 * half;
+                measured_w += m[4];
+                gap = gap.max((half - 0.5 * m[4]).abs());
+            }
+        }
+        let width_note = format!(
+            "; asphalt from above {:.2} m wide against {:.2} m measured, edges within {:.2} m of it",
+            track_w / core.len() as f64,
+            measured_w / core.len() as f64,
+            gap
+        );
         for &i in &core {
             let s = &st[i];
             // The corner's outside: away from the way it bends (the plane
@@ -923,7 +948,7 @@ pub fn banked_corners(track: &apex_track::Track, dtm: &Raster, origin: (f64, f64
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or("a banked corner", |(name, _)| name.as_str());
         lines.push(format!(
-            "{name} (s {:.0}..{:.0} m, {} cross-sections where the plane leans {:.1} deg or more): bank rising outwards over the inside / middle / outside third and the outer 3 m: LiDAR {}, track {} deg (the plane alone {:.1}); the outer 3 m up to {:.1} in the LiDAR, {:.1} in the track",
+            "{name} (s {:.0}..{:.0} m, {} cross-sections where the plane leans {:.1} deg or more): bank rising outwards over the inside / middle / outside third and the outer 3 m: LiDAR {}, track {} deg (the plane alone {:.1}); the outer 3 m up to {:.1} in the LiDAR, {:.1} in the track{width_note}",
             st[core[0]].s,
             st[core[core.len() - 1]].s,
             rows.len(),
@@ -1164,6 +1189,25 @@ mod tests {
             t * t * (3.0 - 2.0 * t)
         };
         assert!((f64::from(h.z[mid]) * HEIGHT_SCALE - fade * (100.0 + 0.05 * x - b.origin.2)).abs() < 0.02);
+    }
+
+    /// On a bowl banked 17 deg (Arie Luyendykbocht's) the knots' width is
+    /// the asphalt's along the bank, so the track, which lays it along the
+    /// banked plane, is as wide from above as the edges measured (APE-366).
+    #[test]
+    fn banked_width_is_written_along_the_bank() {
+        let bank = 17.0f64.to_radians();
+        let dtm = raster(|x, y| 100.0 + bank.tan() * ((x - 200.0).hypot(y - 200.0) - 99.0));
+        let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false };
+        let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
+        for k in &b.knots {
+            assert!((k[3].abs() - 17.0).abs() < 0.3, "bank {}", k[3]);
+            assert!((k[4] - 12.0 / bank.cos()).abs() < 0.1, "width along the bank {}", k[4]);
+            assert!((k[4] * k[3].to_radians().cos() - 12.0).abs() < 0.05, "width from above {}", k[4] * k[3].to_radians().cos());
+        }
+        // The stations (diagnostics, the pit lane) keep the level width.
+        assert!(b.stations.iter().all(|s| (s[4] - 12.0).abs() < 0.1));
     }
 
     /// A cross-section straight between the profile's places is found
