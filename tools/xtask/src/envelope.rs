@@ -585,7 +585,10 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
         _ => {
             for x in doc["metrics"].as_array().into_iter().flatten() {
                 let t = &x["target"];
-                let key = format!("{case}.{}", x["name"].as_str().unwrap_or("?"));
+                // `hands_off.settle` from the hands_off case is
+                // `hands_off.settle`, not `hands_off.hands_off.settle`.
+                let name = x["name"].as_str().unwrap_or("?");
+                let key = if name.starts_with(&format!("{case}.")) { name.to_string() } else { format!("{case}.{name}") };
                 m.insert(
                     key,
                     Entry {
