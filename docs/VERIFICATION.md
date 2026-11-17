@@ -81,3 +81,51 @@ Within a version fields are only added; readers ignore fields they do
 not know and default the ones that are missing. Renaming or removing a
 field, or changing what one means, takes a new `schema_version`, and the
 reader refuses versions newer than its own.
+
+## Evidence bundles (APE-331)
+
+Each `cargo xtask verify` and `drive scenario` run is also kept as a
+bundle, one directory holding everything needed to judge it and to
+reproduce every failed check:
+
+```text
+out/evidence/
+  latest                      the newest bundle's id
+  verify-20261117T011853Z-af02512-dirty-1a2b3c4d/
+    manifest.json             the report, its paths relative to here
+    report.txt                the same for people
+    files/<check id>/<name>   each check's evidence, copied: logs, drive
+                              summaries, shots, replays, CSVs, traces
+    inputs/worktree.diff      `git diff HEAD --binary`: what was not committed
+    inputs/untracked/<path>   untracked files (up to 20 MB in all)
+```
+
+The id is the tool, the start time (UTC), the commit (`-dirty` with
+uncommitted changes) and the first 8 hex digits of the manifest's
+SHA-256. Every artifact in the manifest has its `sha256` and `bytes`, so
+`sha256:<hex>` names it wherever the bundle goes, and `source` says where
+it was copied from. The run's own `summary.json` / `result.json` carry
+the same hashes and the bundle's id.
+
+```bash
+cargo xtask report latest                 # the newest bundle
+cargo xtask report out/evidence/<id>      # any bundle
+```
+
+A bundle is checked against its hashes when read: a changed or missing
+file, or an edited manifest, is reported.
+
+To reproduce a failed check, follow the manifest's `reproduce.steps`
+(`<bundle>` is the bundle's directory):
+
+```bash
+git worktree add --detach <dir> <commit>
+cd <dir>
+git apply --binary <bundle>/inputs/worktree.diff
+cp -r <bundle>/inputs/untracked/. .
+<the check's rerun command>
+```
+
+Scenario traces are deterministic (no wall time in them), so a rerun's
+trace has the bundled SHA-256. The newest 5 bundles per tool are kept
+(`APEX_EVIDENCE_KEEP=N`); a preview's shots are about 160 MB.

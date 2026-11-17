@@ -34,7 +34,11 @@
 //! machine, compiler), and a check per step (and per failing test) with
 //! its metrics (units, thresholds and where each threshold comes from),
 //! evidence (logs, summaries, shots), failure excerpt and the command
-//! that reruns it. `cargo xtask report` reads it. Prints a table and
+//! that reruns it. Each run is also bundled (APE-331) in
+//! `out/evidence/<id>/`: the manifest, copies of the logs, summaries,
+//! shots and replays with their SHA-256, and the uncommitted changes,
+//! enough to rebuild the tree and rerun every failed check
+//! (apex_evidence::bundle). `cargo xtask report` reads either. Prints a table and
 //! exits 0 on pass, 1 on a failure, 3 when something needs review.
 //! Never runs `drive` itself, `drive menu`, `calibrate` or `ffb-spike`:
 //! only the modes that touch no device.
@@ -56,6 +60,8 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 const OUT: &str = "out/verify";
+/// Where the evidence bundles go (one directory per run).
+const EVIDENCE: &str = "out/evidence";
 
 const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
 
@@ -69,7 +75,9 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--save-baseli
   --repeats N       field previews for the perf medians (default 3)
 
 Results: out/verify/summary.json (apex-evidence schema), logs
-out/verify/<step>.log. Exit 0 pass, 1 fail, 3 needs review.
+out/verify/<step>.log, and the run's evidence bundle out/evidence/<id>
+(manifest.json, every file the checks name, the uncommitted changes).
+Exit 0 pass, 1 fail, 3 needs review.
 
        cargo xtask report [PATH]
   read a result (summary.json, result.json, a bundle directory) and print
@@ -270,11 +278,19 @@ fn verify(o: &Options) -> ExitCode {
     let command = shell_join(&["cargo", "xtask", "verify"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
     let mut report = Report::new("xtask verify", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
     report.provenance.machine.gpu = outcomes.iter().find_map(|s| s.numbers["adapter"].as_str().map(String::from));
+    // The evidence bundle (APE-331): copies of every file the checks
+    // name, hashed, with the uncommitted changes; summary.json gets the
+    // hashes and the bundle's id.
+    let bundle = apex_evidence::bundle::write(&mut report, Path::new("."), Path::new(EVIDENCE), "verify", apex_evidence::bundle::keep());
     let path = format!("{OUT}/summary.json");
     if let Err(e) = fs::write(&path, report.to_json()) {
         eprintln!("xtask verify: cannot write {path}: {e}");
     }
     print_table(&outcomes, &report, &path);
+    match &bundle {
+        Ok((_, dir)) => println!("  evidence   {} (`cargo xtask report latest`)", apex_evidence::slash(dir)),
+        Err(e) => println!("  evidence   not bundled: {e}"),
+    }
     if let Some(g) = &gate {
         g.print();
     }
@@ -325,15 +341,35 @@ fn report(args: &[String]) -> ExitCode {
     let _ = std::env::set_current_dir(root());
     let path = match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
-            println!("usage: cargo xtask report [PATH]\n\n  PATH: a result JSON (out/verify/summary.json, out/scenario/result.json)\n  or a directory holding one; default out/verify/summary.json.");
+            println!("usage: cargo xtask report [PATH]\n\n  PATH: a result JSON (out/verify/summary.json, out/scenario/result.json),\n  a directory holding one, or an evidence bundle (out/evidence/<id>, checked\n  against its hashes; `latest` for the newest); default out/verify/summary.json.");
             return ExitCode::SUCCESS;
         }
+        Some("latest") => match apex_evidence::bundle::latest(Path::new(EVIDENCE)) {
+            Some(d) => d,
+            None => {
+                eprintln!("xtask report: no bundle in {EVIDENCE}");
+                return ExitCode::from(2);
+            }
+        },
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(format!("{OUT}/summary.json")),
     };
     match Report::read(&path) {
-        Ok((r, _)) => {
+        Ok((r, dir)) => {
             print!("{}", r.render());
+            // A bundle: check it against its manifest too.
+            if dir.join("manifest.json").is_file() {
+                match apex_evidence::bundle::check(&dir) {
+                    Ok(p) if p.is_empty() => println!("\nbundle {}: intact, every artifact matches its SHA-256", apex_evidence::slash(&dir)),
+                    Ok(p) => {
+                        println!("\nbundle {}: {} problems", apex_evidence::slash(&dir), p.len());
+                        for x in &p {
+                            println!("  {x}");
+                        }
+                    }
+                    Err(e) => println!("\nbundle not checked: {e}"),
+                }
+            }
             ExitCode::from(r.status.exit_code())
         }
         Err(e) => {

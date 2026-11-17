@@ -4,7 +4,8 @@
 //! xtask ab` compares) and `result.json`, the same runs in the shared
 //! verification schema (apex-evidence: a check per run with its seed,
 //! inputs, assertions, the trace's SHA-256 and the command that reruns
-//! it; `cargo xtask report out/scenario` reads it).
+//! it; `cargo xtask report out/scenario` reads it), also bundled with the
+//! traces and the uncommitted changes in `out/evidence/scenario-<id>`.
 
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Status, shell_join};
 use super::{COMMON, Params, Run, Scenario, run};
@@ -178,7 +179,10 @@ pub fn trace_text(r: &Run) -> String {
     for e in &r.events {
         let _ = writeln!(s, "{e}");
     }
-    let _ = writeln!(s, "# end at {:.3} s simulated ({:.2} s wall): {}", r.t, r.wall, verdict(r));
+    // No wall time here (it is in summary.jsonl and result.json): the
+    // same run gives the same trace to the byte, so its SHA-256 in an
+    // evidence bundle can be checked against a rerun.
+    let _ = writeln!(s, "# end at {:.3} s simulated: {}", r.t, verdict(r));
     for (k, c) in r.cars.iter().enumerate() {
         let _ = writeln!(s, "#   c{k} #{}: s={:.1} m, {:.2} m across, {:.1} m/s, covered {:.0} m, upright {}, on track {}, marshal {}", c.number, c.at.s, c.at.offset, c.speed, c.progress, c.upright, c.on_track, c.rescues);
     }
@@ -256,7 +260,16 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
     fs::write(root.join("summary.txt"), table).map_err(|e| e.to_string())?;
     fs::write(root.join("summary.jsonl"), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
     let config = serde_json::json!({ "scenarios": batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>(), "seeds": batch.seeds, "jobs": batch.jobs, "set": batch.set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
-    let report = Report::new("drive scenario", batch_command(batch), started_utc.to_string(), (wall * 10.0).round() / 10.0, config, Provenance::collect("main"), checks);
+    let mut report = Report::new("drive scenario", batch_command(batch), started_utc.to_string(), (wall * 10.0).round() / 10.0, config, Provenance::collect("main"), checks);
+    // An evidence bundle too (out/evidence/scenario-...): the traces, the
+    // table and the uncommitted changes, by hash.
+    for c in &mut report.checks {
+        c.evidence.push(Artifact::new("summary", root.join("summary.txt")));
+    }
+    match apex_evidence::bundle::write(&mut report, Path::new("."), Path::new("out/evidence"), "scenario", apex_evidence::bundle::keep()) {
+        Ok((_, dir)) => println!("evidence: {}", apex_evidence::slash(&dir)),
+        Err(e) => eprintln!("evidence: not bundled: {e}"),
+    }
     fs::write(root.join("result.json"), report.to_json()).map_err(|e| e.to_string())?;
     Ok(root)
 }

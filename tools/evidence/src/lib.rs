@@ -27,6 +27,7 @@
 //! meaning, takes a new version, and [`Report::from_json`] refuses
 //! versions newer than it knows.
 
+pub mod bundle;
 pub mod provenance;
 pub mod sha256;
 
@@ -351,6 +352,9 @@ pub struct BundleInfo {
     pub id: String,
     /// SHA-256 of the manifest without this block: names the content.
     pub digest: String,
+    /// Where it was written, relative to the workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
 }
 
 impl Report {

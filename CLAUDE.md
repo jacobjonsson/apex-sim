@@ -182,8 +182,11 @@ and polling their output. Results are in `out/verify/summary.json`, in
 the shared result schema (docs/VERIFICATION.md): a check per step and
 per failing test, with status, metrics (unit, threshold, the threshold's
 source), evidence, failure excerpt and the command that reruns just that
-check. `cargo xtask report [PATH]` prints any result (also
-`out/scenario/result.json` from `drive scenario`); `drive
+check. Each run is also bundled in `out/evidence/<id>/` (manifest,
+copies of every log, summary, shot and trace with SHA-256, and the
+uncommitted changes as a diff), enough to rebuild the tree and rerun any
+failed check. `cargo xtask report [PATH|latest]` prints any result or
+bundle (also `out/scenario/result.json` from `drive scenario`); `drive
 preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
