@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-17"
-commit = "aff9222"
+commit = "aeae686"
 
 [conditions]
 air_c = 20.0
@@ -134,28 +134,28 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.validation.zero_to_100" = { value = 5.215000000000076, unit = "s", case = "chassis", min = 4.8, max = 6.5, basis = "pub", source = "secondary listings: ~6.0 s 0-100 km/h, ~5 s 0-60 mph (low confidence)" }
 "chassis.validation.zero_to_100_launched" = { value = 5.248000000000087, unit = "s", case = "chassis" }
 # hands_off
-"hands_off.hands_off.ffb_thread.crossings" = { value = 8.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.ffb_thread.overshoot" = { value = 11.811946730566005, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.ffb_thread.residual" = { value = 0.012838416867382544, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.ffb_thread.settle" = { value = 1.634, unit = "s", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.05.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.05.reversals_physics" = { value = 5.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.1.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.1.reversals_physics" = { value = 1.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.3.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.flick_fs_0.3.reversals_physics" = { value = 0.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.none.crossings" = { value = 5.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.none.overshoot" = { value = 13073.177040572597, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.none.residual" = { value = 5223.172966031834, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.none.settle" = { unit = "s", case = "hands_off" }
-"hands_off.hands_off.old_physics.crossings" = { value = 17.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.old_physics.overshoot" = { value = 96.44645459184204, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.old_physics.residual" = { value = 196.04145095274487, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.old_physics.settle" = { unit = "s", case = "hands_off" }
-"hands_off.hands_off.physics.crossings" = { value = 6.0, unit = "count", case = "hands_off" }
-"hands_off.hands_off.physics.overshoot" = { value = 12.125865267513284, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.physics.residual" = { value = 0.0010664522827966655, unit = "deg", case = "hands_off" }
-"hands_off.hands_off.physics.settle" = { value = 1.31, unit = "s", case = "hands_off" }
+"hands_off.ffb_thread.crossings" = { value = 8.0, unit = "count", case = "hands_off" }
+"hands_off.ffb_thread.overshoot" = { value = 11.811946730566005, unit = "deg", case = "hands_off" }
+"hands_off.ffb_thread.residual" = { value = 0.012838416867382544, unit = "deg", case = "hands_off" }
+"hands_off.ffb_thread.settle" = { value = 1.634, unit = "s", case = "hands_off" }
+"hands_off.flick_fs_0.05.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
+"hands_off.flick_fs_0.05.reversals_physics" = { value = 5.0, unit = "count", case = "hands_off" }
+"hands_off.flick_fs_0.1.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
+"hands_off.flick_fs_0.1.reversals_physics" = { value = 1.0, unit = "count", case = "hands_off" }
+"hands_off.flick_fs_0.3.reversals_ffb_thread" = { value = 0.0, unit = "count", case = "hands_off" }
+"hands_off.flick_fs_0.3.reversals_physics" = { value = 0.0, unit = "count", case = "hands_off" }
+"hands_off.none.crossings" = { value = 5.0, unit = "count", case = "hands_off" }
+"hands_off.none.overshoot" = { value = 13073.177040572597, unit = "deg", case = "hands_off" }
+"hands_off.none.residual" = { value = 5223.172966031834, unit = "deg", case = "hands_off" }
+"hands_off.none.settle" = { unit = "s", case = "hands_off" }
+"hands_off.old_physics.crossings" = { value = 17.0, unit = "count", case = "hands_off" }
+"hands_off.old_physics.overshoot" = { value = 96.44645459184204, unit = "deg", case = "hands_off" }
+"hands_off.old_physics.residual" = { value = 196.04145095274487, unit = "deg", case = "hands_off" }
+"hands_off.old_physics.settle" = { unit = "s", case = "hands_off" }
+"hands_off.physics.crossings" = { value = 6.0, unit = "count", case = "hands_off" }
+"hands_off.physics.overshoot" = { value = 12.125865267513284, unit = "deg", case = "hands_off" }
+"hands_off.physics.residual" = { value = 0.0010664522827966655, unit = "deg", case = "hands_off" }
+"hands_off.physics.settle" = { value = 1.31, unit = "s", case = "hands_off" }
 # lap
 "lap.best" = { value = 120.8640279050378, unit = "s", case = "lap" }
 "lap.lap_1.disc_hottest_c_front" = { value = 359.4505918127436, unit = "degC", case = "lap" }
@@ -277,23 +277,23 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "lap.lap_3.valid" = { value = 1.0, unit = "bool", case = "lap" }
 "lap.valid_laps" = { value = 3.0, unit = "count", case = "lap" }
 # parking
-"parking.parking.column_losses" = { value = 1.085381172443129, unit = "N m", case = "parking" }
-"parking.parking.deg_100.back" = { value = 7.814591835435898, unit = "N m", case = "parking" }
-"parking.parking.deg_100.bore" = { value = -8.33598903103151, unit = "N m", case = "parking" }
-"parking.parking.deg_100.front_rise" = { value = 0.10319991573015665, unit = "mm", case = "parking" }
-"parking.parking.deg_100.hysteresis" = { value = -8.660325438434846, unit = "N m", case = "parking" }
-"parking.parking.deg_100.out" = { value = -9.506059041433794, unit = "N m", case = "parking" }
-"parking.parking.deg_175.back" = { value = 6.570928763235919, unit = "N m", case = "parking" }
-"parking.parking.deg_175.bore" = { value = -8.868481096144414, unit = "N m", case = "parking" }
-"parking.parking.deg_175.front_rise" = { value = 0.34176767640176076, unit = "mm", case = "parking" }
-"parking.parking.deg_175.hysteresis" = { value = -9.250700032353537, unit = "N m", case = "parking" }
-"parking.parking.deg_175.out" = { value = -11.930471301471156, unit = "N m", case = "parking" }
-"parking.parking.deg_25.back" = { value = 8.258561203880825, unit = "N m", case = "parking" }
-"parking.parking.deg_25.bore" = { value = -8.128979770397013, unit = "N m", case = "parking" }
-"parking.parking.deg_25.front_rise" = { value = -0.0024821570325239684, unit = "mm", case = "parking" }
-"parking.parking.deg_25.hysteresis" = { value = -8.41043606825879, unit = "N m", case = "parking" }
-"parking.parking.deg_25.out" = { value = -8.562310932636752, unit = "N m", case = "parking" }
-"parking.parking.peak_out" = { value = 13.298210801849836, unit = "N m", case = "parking" }
+"parking.column_losses" = { value = 1.085381172443129, unit = "N m", case = "parking" }
+"parking.deg_100.back" = { value = 7.814591835435898, unit = "N m", case = "parking" }
+"parking.deg_100.bore" = { value = -8.33598903103151, unit = "N m", case = "parking" }
+"parking.deg_100.front_rise" = { value = 0.10319991573015665, unit = "mm", case = "parking" }
+"parking.deg_100.hysteresis" = { value = -8.660325438434846, unit = "N m", case = "parking" }
+"parking.deg_100.out" = { value = -9.506059041433794, unit = "N m", case = "parking" }
+"parking.deg_175.back" = { value = 6.570928763235919, unit = "N m", case = "parking" }
+"parking.deg_175.bore" = { value = -8.868481096144414, unit = "N m", case = "parking" }
+"parking.deg_175.front_rise" = { value = 0.34176767640176076, unit = "mm", case = "parking" }
+"parking.deg_175.hysteresis" = { value = -9.250700032353537, unit = "N m", case = "parking" }
+"parking.deg_175.out" = { value = -11.930471301471156, unit = "N m", case = "parking" }
+"parking.deg_25.back" = { value = 8.258561203880825, unit = "N m", case = "parking" }
+"parking.deg_25.bore" = { value = -8.128979770397013, unit = "N m", case = "parking" }
+"parking.deg_25.front_rise" = { value = -0.0024821570325239684, unit = "mm", case = "parking" }
+"parking.deg_25.hysteresis" = { value = -8.41043606825879, unit = "N m", case = "parking" }
+"parking.deg_25.out" = { value = -8.562310932636752, unit = "N m", case = "parking" }
+"parking.peak_out" = { value = 13.298210801849836, unit = "N m", case = "parking" }
 # scenarios
 "scenarios.ff1600_braking.100_0_km_h_stopping_distance" = { value = 33.90187937302301, unit = "m", case = "scenarios", min = 26.0, max = 36.0, basis = "est", source = "data/scenarios/ff1600_braking.toml#100-0 km/h stopping distance: v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS BrakingDistance100, docs/VALIDATION.md" }
 "scenarios.ff1600_braking.contacts" = { value = 0.0, unit = "count", case = "scenarios" }
