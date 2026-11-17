@@ -208,6 +208,25 @@ impl Source {
         }
     }
 
+    /// The scenery file's credit for its trees and building heights (the
+    /// surface model minus the ground), as comment lines; None for a source
+    /// without a surface model.
+    pub fn scenery_credit(self) -> Option<[&'static str; 3]> {
+        match self {
+            Self::EnvironmentAgency => Some([
+                "Trees and building heights: Environment Agency LIDAR Composite First Return DSM, 1 m, minus the DTM.",
+                "  (c) Environment Agency copyright and/or database right 2022. All rights reserved.",
+                "  Open Government Licence v3.0: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+            ]),
+            Self::Ahn4 => Some([
+                "Trees and building heights: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DSM minus the DTM,",
+                "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0).",
+                "  CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/",
+            ]),
+            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+        }
+    }
+
     /// The terrain's credit in the track library.
     pub fn credits(self) -> String {
         match self {

@@ -35,7 +35,11 @@
 //!    main straight and its old banking); a circuit has no 2 m dip over
 //!    30 m. Heights are then smoothed with sigma [`COARSE_SIGMA_CELLS`]
 //!    cells: such a grid is stitched from surveys, with steps of a metre
-//!    or so at the seams.
+//!    or so at the seams. With the recipe's `despike`, fine terrain's
+//!    heights are despiked too, on a shorter window and a smaller limit
+//!    ([`FINE_DESPIKE_LIMIT`]), the bank bridged over the same stations:
+//!    where the lap crosses a tunnel the ground model has a filled gap
+//!    under the deck (Zandvoort's main straight).
 //! 4. **Knots** every 4 m: [x, y, z, bank, width] in a frame with its
 //!    horizontal origin on the start/finish line (x east, y north) and z
 //!    up from the lowest ground in the heightmap.
@@ -59,6 +63,10 @@ pub struct Settings {
     /// Typical asphalt width [m] to use when too few stations have grass
     /// edges mapped on both sides to measure it.
     pub width: Option<f64>,
+    /// Bridge dips in fine terrain's heights along the lap (the recipe's
+    /// `despike`: a gap in the ground under a deck, filled from a tunnel
+    /// below; see [`FINE_DESPIKE_LIMIT`]).
+    pub despike: bool,
 }
 
 /// Station spacing [m].
@@ -147,6 +155,18 @@ const DESPIKE_LIMIT: f64 = 0.5;
 /// A spike's flanks lie under the limit; each run is widened by this
 /// either side before it is bridged [m].
 const DESPIKE_PAD: f64 = 10.0;
+/// Fine terrain's despike, when the recipe asks for it (`despike`): the
+/// same, on a shorter window and a smaller limit. A LiDAR ground model
+/// leaves out bridge decks, so where the lap crosses a tunnel the ground
+/// under it is a gap, filled from round about (and from the tunnel's
+/// floor): a dip of a few decimetres over ten metres at Zandvoort, which
+/// throws a car at 170 km/h into the air. A crest or dip of radius R
+/// stands about (half/2)^2 / (2R) off the median: 0.05 m at 500 m, so
+/// real road profiles are kept. The bank is bridged over the same
+/// stations.
+const FINE_DESPIKE_HALF: f64 = 20.0;
+const FINE_DESPIKE_LIMIT: f64 = 0.2;
+const FINE_DESPIKE_PAD: f64 = 5.0;
 /// Coarse terrain's height smoothing, in cells (sigma).
 const COARSE_SIGMA_CELLS: f64 = 2.0;
 /// One knot every this many stations.
@@ -337,6 +357,16 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         ));
         (smooth_closed(&height, HEIGHT_SIGMA.max(COARSE_SIGMA_CELLS * dtm.pixel.0) / DS), vec![0.0; m])
     } else {
+        let (height, slope) = if settings.despike {
+            let mask = spikes_closed(&height, (FINE_DESPIKE_HALF / DS).round() as usize, FINE_DESPIKE_LIMIT, (FINE_DESPIKE_PAD / DS).round() as usize);
+            let replaced = mask.iter().filter(|&&s| s).count();
+            report.push(format!(
+                "despike: {replaced} stations bridged in height and bank (over {FINE_DESPIKE_LIMIT} m off the median of {FINE_DESPIKE_HALF:.0} m either side, and {FINE_DESPIKE_PAD:.0} m round them)"
+            ));
+            (bridge_closed(&height, &mask), bridge_closed(&slope, &mask))
+        } else {
+            (height, slope)
+        };
         (smooth_closed(&height, HEIGHT_SIGMA / DS), smooth_closed(&slope, BANK_SIGMA / DS).into_iter().map(|g| g.atan().to_degrees()).collect())
     };
 
@@ -397,6 +427,13 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
 /// neighbours (the median itself leans toward a spike that fills part of
 /// its window); and how many were replaced.
 fn despike_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> (Vec<f64>, usize) {
+    let spike = spikes_closed(v, half, limit, pad);
+    (bridge_closed(v, &spike), spike.iter().filter(|&&s| s).count())
+}
+
+/// Where a closed series has spikes (see `despike_closed`), each run
+/// widened by `pad` either side.
+fn spikes_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> Vec<bool> {
     let n = v.len();
     let mut window = Vec::with_capacity(2 * half + 1);
     let spike: Vec<bool> = (0..n)
@@ -407,11 +444,17 @@ fn despike_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> (Vec<f64>, 
             (v[i] - window[half]).abs() > limit
         })
         .collect();
-    let spike: Vec<bool> = (0..n).map(|i| (0..=2 * pad).any(|k| spike[(i + n * (pad / n + 1) + k - pad) % n])).collect();
+    (0..n).map(|i| (0..=2 * pad).any(|k| spike[(i + n * (pad / n + 1) + k - pad) % n])).collect()
+}
+
+/// A closed series with each run of `spike` replaced by the straight line
+/// between its good neighbours (unchanged when none or all are spikes).
+fn bridge_closed(v: &[f64], spike: &[bool]) -> Vec<f64> {
+    let n = v.len();
     let replaced = spike.iter().filter(|&&s| s).count();
     let mut out = v.to_vec();
     if replaced == 0 || replaced == n {
-        return (out, replaced);
+        return out;
     }
     // Walk from a good value round the loop, filling each run of spikes.
     let first = spike.iter().position(|&s| !s).unwrap_or(0);
@@ -429,7 +472,7 @@ fn despike_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> (Vec<f64>, 
         }
         last_good = i;
     }
-    (out, replaced)
+    out
 }
 
 fn dist(a: P, b: P) -> f64 {
@@ -744,6 +787,46 @@ mod tests {
         assert_eq!(despike_closed(&base, 40, 0.5, 5), (base.clone(), 0));
     }
 
+    /// The fine despike (`Settings::despike`) takes out a Zandvoort-sized
+    /// dip (0.4 m over 10 m, a filled gap over a tunnel) and bridges the
+    /// bank over the same stations, but keeps a 7 % climb into a 500 m
+    /// crest, as steep and tight as a circuit's.
+    #[test]
+    fn fine_despike_takes_out_a_tunnel_dip_and_keeps_a_crest() {
+        let half = FINE_DESPIKE_HALF.round() as usize;
+        let pad = FINE_DESPIKE_PAD.round() as usize;
+        let n = 1000;
+        // Into a 7 % climb and out of a 7 % descent through sags of
+        // 500 m radius, over a crest of 500 m between them, then level:
+        // the grade, piecewise linear, summed metre by metre.
+        let grade = |s: f64| match s {
+            s if s < 35.0 => 0.002 * s,
+            s if s < 235.0 => 0.07,
+            s if s < 305.0 => 0.07 - 0.002 * (s - 235.0),
+            s if s < 505.0 => -0.07,
+            s if s < 540.0 => -0.07 + 0.002 * (s - 505.0),
+            _ => 0.0,
+        };
+        let base: Vec<f64> = (0..n).scan(0.0, |z, i| {
+            let here = *z;
+            *z += grade(i as f64 + 0.5);
+            Some(here)
+        }).collect();
+        assert!(spikes_closed(&base, half, FINE_DESPIKE_LIMIT, pad).iter().all(|&s| !s));
+        let mut v = base.clone();
+        let mut bank = vec![0.02; n];
+        for k in 600..610 {
+            let t = (std::f64::consts::PI * (k - 600) as f64 / 10.0).sin();
+            v[k] -= 0.4 * t;
+            bank[k] = 0.15 * t;
+        }
+        let mask = spikes_closed(&v, half, FINE_DESPIKE_LIMIT, pad);
+        assert!(mask[603] && mask[606] && !mask[580] && !mask[630]);
+        let out = bridge_closed(&v, &mask);
+        assert!(out.iter().zip(&base).all(|(a, b)| (a - b).abs() < 0.02));
+        assert!(bridge_closed(&bank, &mask).iter().all(|&b| (b - 0.02).abs() < 1e-12));
+    }
+
     #[test]
     fn robust_line_ignores_a_bank_beside_the_road() {
         // Flat road at 95.6 m from d = -1 to 3.5; an earth bank rising 1 m
@@ -789,7 +872,7 @@ mod tests {
     fn centre_width_height_and_bank_from_synthetic_data() {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,

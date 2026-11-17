@@ -3,15 +3,17 @@
 #
 #   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
 #
-# writes data/tracks/zandvoort.toml and .height. Download the inputs into
+# writes data/tracks/zandvoort.toml, .height and .scenery.toml, and the
+# library entry. Download the inputs into
 # the git-ignored data/raw/zandvoort/ first (it shows each file, URL and
 # size and asks; --dry-run only shows) with:
 #
 #   cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
 #
-# Draft: the sources, and a lap that builds so the edges can be checked
-# (APE-316). The start/finish line, layout check, pit lane, notes and
-# library entry come with APE-313.
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes overlays, plots and a checklist to out/track-import/zandvoort/ to
+# check.) Sources set up in APE-312, edges from the photo in APE-316, the
+# lap, line, pit lane and library entry in APE-313.
 
 name = "Circuit Zandvoort"
 output = "tracks/zandvoort"
@@ -29,12 +31,19 @@ terrain = "ahn4"
 dtm = "dtm_05m.tif"
 dsm = "dsm_05m.tif"
 
-# The lap: provisional. From this node, where Arie Luyendykbocht runs onto
-# the main straight, the importer follows the raceway ways round (the one
-# loop there is: Tarzan, Hugenholtz, Scheivlak, Arie Luyendyk); the build
-# puts its start line here. APE-313 moves it onto the real start/finish
-# line.
-start_node = 4770795826
+# The lap: from the start line round the connected raceway ways.
+# OpenStreetMap tags no raceway=start-finish node here, so the line is
+# placed by hand: node 12148116709 (52.38945 N 4.54118 E) on the main
+# straight (way 1311522211), where the 2024 aerial photo shows the painted
+# start line across the track at the front of the grid, about 270 m
+# before Tarzan. The chequered finish line is 55 m further back, level
+# with the end of the main grandstand; the lap is timed from the start
+# line. Clockwise: Tarzanbocht, Gerlachbocht, Hugenholtzbocht (banked),
+# Hunserug, Slotemakerbocht, Scheivlak, Mastersbocht, Hans Ernst chicane,
+# Kumhobocht, Arie Luyendykbocht (banked) and the main straight. Not the
+# club shortcuts (ways 23285808, 23285868, 24627114) or the pit lane.
+start_node = 12148116709
+layout = { via = ["Hugenholtzbocht", "Scheivlak", "Mastersbocht", "Hans Ernst chicane", "Arie Luyendykbocht"], avoid = ["23285808", "23285868", "24627114", "Pitstraat"] }
 
 # Asphalt edges from PDOK's aerial photo (APE-316): AHN serves no LiDAR
 # intensity outside its point clouds. fetch gets the 2024 photo (8 cm,
@@ -44,9 +53,19 @@ start_node = 4770795826
 # mapped grass.
 photo = true
 
+# A road tunnel runs under the main straight and the pit entry, 120 m past
+# Arie Luyendykbocht. AHN's ground model leaves the deck out, and the gap,
+# filled from round about and from the tunnel's ramps, sank the track
+# 0.4 m over 10 m there: at 170 km/h the car took off and spun. The build
+# bridges such dips in the lap's heights and bank (build::Settings::despike).
+despike = true
+
 kerb_width = 1.0
 verge_width = 8.0
-grid_offset = 15.0
+# The pole box's front line is about 2 m behind the start line on the
+# photo; the car stands a car's half-length further back. (The sim's grid:
+# 8 m from slot to slot, pole on the left, as the boxes are painted.)
+grid_offset = 5.0
 margin = 300.0
 cell = 2.0
 
@@ -60,4 +79,29 @@ notes = [
     "Centreline (and track edges where the photo shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (photo and mapped grass edges), the kerbs (placed by curvature, not",
+    "surveyed), and the ground as flown for AHN4 (2020-2022). The banking is a plane fitted",
+    "across the asphalt: Hugenholtzbocht's rises from about 5 deg on the inside to 17-19 deg",
+    "on the outside, which the flat cross-section averages to 10 deg; Arie Luyendykbocht's is",
+    "even, 17 deg. The start line is placed by hand from the aerial photo (the chequered",
+    "finish line is 55 m further back). Not an official or surveyed model.",
 ]
+
+# The pit lane (APE-100): found in the raceway ways, Pitstraat (way
+# 38144527), from the main straight just past Arie Luyendykbocht, behind
+# the pit wall and past the garages, to the run from Tarzan to
+# Gerlachbocht. Its width is set by hand: the photo's edge search finds
+# both its edges at only 53 of 678 stations (the garages' shade reads like
+# asphalt). Measured on the 2024 photo from the pit wall's inner face to
+# the garage fronts: 11.0 m at the garages' north end, 11.9 m at their
+# south end, 10.5 m north of them.
+[pit_lane]
+width = 11.5
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Zandvoort"
+layout = "Grand Prix"
+country = "NL"
+note = "start line placed by hand from the aerial photo"
