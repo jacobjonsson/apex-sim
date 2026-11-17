@@ -20,6 +20,16 @@
 //! - **gas**: the inflation air at constant volume, so its absolute pressure
 //!   follows its temperature (ideal gas): `p = p_set (T_gas / T_set)`.
 //!
+//! Above `decomposition_temperature_c` the rubber of the surface skin
+//! decomposes (APE-369): oils and polymer leave as smoke, and the
+//! pyrolysis (endothermic, ~0.4 MJ per kg of rubber lost) and the hot
+//! vapour carry the surplus heat away. Its rate grows as an Arrhenius law,
+//! doubling every ~10 K, so within a few kelvin of the onset it carries
+//! whatever the slip puts in: a stiff one-sided link to that temperature,
+//! `decomposition_conductance`, only while the surface is above it. A
+//! burnout's spinning tire smokes at about that temperature instead of
+//! running away; nothing at racing temperatures reaches it.
+//!
 //! Each node is advanced by an exact exponential step towards the
 //! temperature its neighbours and sources would hold it at (Gauss-Seidel
 //! over the three), so the update is stable at any step and agrees between
@@ -109,6 +119,12 @@ pub struct Thermal {
     /// Grip loss when the gauge pressure is 20 % off the optimum [-];
     /// quadratic in the relative error.
     pub pressure_grip_loss: f64,
+    /// Surface temperature above which the rubber decomposes and its smoke
+    /// carries the surplus heat away [degC] (APE-369).
+    pub decomposition_temperature_c: f64,
+    /// Conductance of that sink above the onset [W/K]: how many watts a
+    /// kelvin over it carries off.
+    pub decomposition_conductance: f64,
 }
 
 impl Default for Thermal {
@@ -136,6 +152,8 @@ impl Default for Thermal {
             set_temperature_c: 20.0,
             optimum_pressure_kpa: 165.0,
             pressure_grip_loss: 0.02,
+            decomposition_temperature_c: 285.0,
+            decomposition_conductance: 5000.0,
         }
     }
 }
@@ -216,6 +234,11 @@ impl Thermal {
         self.set_temperature_c + ZERO_CELSIUS
     }
 
+    /// Surface temperature above which the rubber decomposes [K].
+    pub fn decomposition_temperature(&self) -> f64 {
+        self.decomposition_temperature_c + ZERO_CELSIUS
+    }
+
     /// Tires as after an out-lap with the pressures set hot: the surface at
     /// the optimum temperature, carcass and gas at the gas temperature that
     /// gives the optimum pressure. Grip factor exactly 1.
@@ -249,6 +272,8 @@ impl Thermal {
             (self.cold_pressure_kpa > -100.0, "thermal.cold_pressure_kpa must be above vacuum"),
             (self.optimum_pressure_kpa > 0.0, "thermal.optimum_pressure_kpa must be > 0"),
             (self.set_temperature_c > -ZERO_CELSIUS, "thermal.set_temperature_c must be above absolute zero"),
+            (self.decomposition_temperature_c > self.optimum_temperature_c, "thermal.decomposition_temperature_c must be above the optimum"),
+            (self.decomposition_conductance >= 0.0, "thermal.decomposition_conductance must be >= 0"),
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, msg)) => Err((*msg).to_owned()),
@@ -317,13 +342,16 @@ impl Thermal {
         let road = self.road(heat);
         let (to_surface, to_carcass) = self.slip_heat(heat.slip_power);
         let s = state;
-        s.surface = relax(
-            s.surface,
-            self.surface_heat_capacity,
-            to_surface,
-            &[(self.surface_to_carcass, s.carcass), (h_surface, ambient.air), (road, ambient.road)],
-            dt,
-        );
+        let links = [(self.surface_to_carcass, s.carcass), (h_surface, ambient.air), (road, ambient.road)];
+        let mut surface = relax(s.surface, self.surface_heat_capacity, to_surface, &links, dt);
+        // Decomposing above the onset (one-sided): the step again with the
+        // smoke's sink when it starts or ends above it.
+        let onset = self.decomposition_temperature();
+        if surface > onset || s.surface > onset {
+            let smoke = [links[0], links[1], links[2], (self.decomposition_conductance, onset)];
+            surface = relax(s.surface, self.surface_heat_capacity, to_surface, &smoke, dt).max(surface.min(onset));
+        }
+        s.surface = surface;
         s.carcass = relax(
             s.carcass,
             self.carcass_heat_capacity,
@@ -337,6 +365,17 @@ impl Thermal {
     /// Steady state under constant `heat` (solves the three node balances
     /// exactly): what [`Self::step`] converges to.
     pub fn steady_state(&self, heat: &HeatInput, ambient: &Ambient) -> ThermalState {
+        let free = self.steady_state_with(heat, ambient, 0.0);
+        if free.surface > self.decomposition_temperature() {
+            self.steady_state_with(heat, ambient, self.decomposition_conductance)
+        } else {
+            free
+        }
+    }
+
+    /// [`Self::steady_state`] with the surface linked to the decomposition
+    /// temperature by `smoke` [W/K].
+    fn steady_state_with(&self, heat: &HeatInput, ambient: &Ambient, smoke: f64) -> ThermalState {
         let (h_surface, h_carcass) = self.convection(heat.speed);
         let road = self.road(heat);
         let (gsc, gcg, ggr) = (self.surface_to_carcass, self.carcass_to_gas, self.gas_to_rim);
@@ -344,8 +383,8 @@ impl Thermal {
         let (a_g, b_g) = if gcg + ggr > 0.0 { (gcg / (gcg + ggr), ggr * ambient.air / (gcg + ggr)) } else { (0.0, ambient.air) };
         // Surface: (gsc + hs + road) T_s = P_s + gsc T_c + hs T_a + road T_r.
         let (ps, pc) = self.slip_heat(heat.slip_power);
-        let gs = gsc + h_surface + road;
-        let (a_s, b_s) = (gsc / gs, (ps + h_surface * ambient.air + road * ambient.road) / gs);
+        let gs = gsc + h_surface + road + smoke;
+        let (a_s, b_s) = (gsc / gs, (ps + h_surface * ambient.air + road * ambient.road + smoke * self.decomposition_temperature()) / gs);
         // Carcass: (gsc + gcg + hc) T_c = P_r + gsc T_s + gcg T_g + hc T_a.
         let lhs = gsc + gcg + h_carcass - gsc * a_s - gcg * a_g;
         let carcass = (pc + heat.rolling_power.max(0.0) + gsc * b_s + gcg * b_g + h_carcass * ambient.air) / lhs;
@@ -431,6 +470,39 @@ mod tests {
         assert!(moving.carcass < still.carcass);
         let settled = run(&t, hot, &rolling, 20_000.0, 0.05);
         assert!((settled.carcass - amb.air).abs() < 0.01, "{settled:?}");
+    }
+
+    /// A burnout (APE-369): a spinning tire takes ~40 kW of slip heat at a
+    /// standstill. Without the decomposition sink its surface would settle
+    /// near 1000 degC; with it, it smokes a few kelvin over the onset (also
+    /// in the exact steady state), the same at 1 kHz and 360 Hz, and cools
+    /// from there by the ordinary links once the slip stops.
+    #[test]
+    fn a_burnout_smokes_at_the_decomposition_temperature() {
+        let t = Thermal::default();
+        let amb = Ambient::default();
+        let burnout = HeatInput { slip_power: 70_000.0, rolling_power: 0.0, speed: 0.0, fz: 1500.0, nominal_load: 1500.0, road_contact: None };
+        let onset = t.decomposition_temperature();
+        let without = Thermal { decomposition_conductance: 0.0, ..t }.steady_state(&burnout, &amb);
+        assert!(without.surface > onset + 500.0, "{without:?}");
+        let exact = t.steady_state(&burnout, &amb);
+        assert!(exact.surface > onset && exact.surface < onset + 25.0, "{:.1} degC", exact.surface - ZERO_CELSIUS);
+        // Stepped, 40 s of it (the carcass takes minutes to settle): over
+        // the onset within seconds, never far past it, alike at both rates.
+        let start = ThermalState::uniform(amb.air);
+        let (fast, slow) = (run(&t, start, &burnout, 40.0, 1e-3), run(&t, start, &burnout, 40.0, 1.0 / 360.0));
+        assert!((fast.surface - slow.surface).abs() < 0.5 && (fast.carcass - slow.carcass).abs() < 0.5, "{fast:?} vs {slow:?}");
+        for seconds in [10.0, 40.0] {
+            let s = run(&t, start, &burnout, seconds, 1e-3);
+            assert!(s.surface > onset && s.surface < onset + 25.0, "{seconds} s: {s:?}");
+        }
+        // The slip stops: the surface falls below the onset as before.
+        let idle = HeatInput { slip_power: 0.0, ..burnout };
+        let cooled = run(&t, fast, &idle, 30.0, 1e-3);
+        assert!(cooled.surface < onset - 50.0, "{cooled:?}");
+        // Cornering never reaches it: nothing changes there.
+        let heat = cornering();
+        assert_eq!(t.steady_state(&heat, &amb), Thermal { decomposition_conductance: 0.0, ..t }.steady_state(&heat, &amb));
     }
 
     #[test]

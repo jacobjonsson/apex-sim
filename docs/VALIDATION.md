@@ -403,6 +403,30 @@ does not say where it measures. Before -> after: understeer gradient
 overshoot, maximum lateral 1.323 -> 1.322 g, Zandvoort lap 3 2:00.473 ->
 2:00.483.
 
+## Tire surface in a burnout (APE-369)
+
+Held at full throttle against a fence, the FF1600's inside rear spins at
+the limiter and takes ~70 kW of slip. The tire's surface skin, cooled
+only by the carcass, the air and the road (~85 W/K), ran away by ~45 degC
+a second and broke the 900 K invariant in 14 s. Rubber decomposes long
+before: tire oils smoke from ~160-250 degC, whole-tire pyrolysis starts
+at ~285 degC in thermogravimetry and SBR's main peak is ~470 degC
+(Mettler Toledo's TGA note); the pyrolysis is endothermic (~0.41 MJ/kg of
+tire, a 2015 kinetics study) and the smoke carries the heat away. A FLIR
+camera on a road car's burnout read 19 -> 160 degC in 5 s (Engineering
+Explained); no measurement of where a burnout's surface levels off was
+found.
+
+The surface now has a one-sided sink above `decomposition_temperature_c`
+(285 degC **[est]**), `decomposition_conductance` W per kelvin over it:
+5 kW/K **[model]**, the slope of a mass-loss rate that doubles every
+~10 K (Arrhenius, E ~180 kJ/mol) at the ~70 kW a spinning rear can take.
+`data/scenarios/wall_burnout.toml`: pinned at the limiter the surface
+holds 291 degC; the peak, 306 degC, comes as the car spins into the fence
+and its own kinetic energy slides off through the tires. Nothing at
+racing temperatures reaches the onset: the laps, scenarios, rigs and
+validation are bit-identical.
+
 ## Reference envelope v1 (APE-372)
 
 The V1 car is frozen as a reference envelope,

@@ -42,7 +42,8 @@ shift = 0.8           # cam spacing / static contact length -> 0.061 m at the st
 max_step = 0.05       # m, tallest step searched for (sets the sample window)
 sample_spacing = 0.02 # m, road samples along the patch
 
-[thermal] # lumped temperatures and pressure (apex_tire::thermal), all [est]:
+[thermal] # lumped temperatures and pressure (apex_tire::thermal):
+# every value an estimate but the decomposition sink's conductance (a model choice);
 # no thermal data for the Avon ACB10. Tread 0.15 m wide x 1.68 m round
 # (0.25 m^2); rubber ~1150 kg/m^3, c ~1800 J/(kg K), k ~0.25 W/(m K).
 surface_heat_capacity = 260.0   # J/K: outer 0.5 mm of tread (0.14 kg), tau ~5 s
@@ -65,6 +66,17 @@ cold_pressure_kpa = 140.0       # gauge, set at set_temperature_c (~20 psi)
 set_temperature_c = 20.0
 optimum_pressure_kpa = 165.0    # gauge, hot (gas at ~50 degC)
 pressure_grip_loss = 0.02       # grip loss at 20 % off the optimum pressure
+# Decomposition (APE-369): above ~285 degC the surface rubber breaks down
+# (whole-tire pyrolysis starts at ~285 degC in thermogravimetry; the oils
+# smoke from ~160-250 degC), and the smoke and the endothermic pyrolysis
+# (~0.4 MJ/kg) carry the surplus heat off [est]. Its rate doubles every
+# ~10 K (an Arrhenius law, E ~180 kJ/mol), so near the onset it carries
+# whatever comes in for a few kelvin more: a stiff linear sink, its slope
+# that of a rate doubling every 10 K at the ~70 kW a spinning rear can take
+# (the engine's 80 kW less the driveline): ln 2 / 10 K x 70 kW = 4.9 kW/K
+# [model]. A burnout smokes just under 300 degC.
+decomposition_temperature_c = 285.0 # [est]
+decomposition_conductance = 5000.0 # W/K over the onset [model]
 
 
 [brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in

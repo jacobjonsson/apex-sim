@@ -1,0 +1,41 @@
+# The FF1600 steered into the fence after Zandvoort's back straight and
+# held at full throttle against it (APE-369): the inside rear spins at the
+# limiter through the open differential, ~70 kW of slip into one tire.
+# Before APE-369 its surface ran away by ~45 degC a second and broke the
+# 900 K invariant in 14 s; the rubber's decomposition above 285 degC
+# (`thermal.decomposition_*`) now holds it smoking just under 300.
+name = "wall_burnout"
+about = "FF1600 steered into the fence after Zandvoort's back straight and held at full throttle against it"
+track = "zandvoort"
+limit = 40.0
+sample_hz = 100.0
+
+[start]
+straight = 1
+speed = 20.0
+
+[[input]]
+t = 0.0
+lane = 25.0
+speed = 25.0
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[[assert]]
+name = "burnout surface"
+metric = "max"
+channel = "tire_temp"
+from = 30.0
+max = 300.0
+unit = "degC"
+source = "estimated"
+note = "pinned against the fence at the limiter from ~29 s: rubber smokes from ~200 degC and degrades past ~300 degC"
+
+[[assert]]
+name = "hottest tire surface"
+metric = "max"
+channel = "tire_temp"
+max = 320.0
+unit = "degC"
+source = "estimated"
+note = "the whole run, the spin into the fence too (~8.6 s), when the car's own kinetic energy slides off through the tires on top of the engine's power"

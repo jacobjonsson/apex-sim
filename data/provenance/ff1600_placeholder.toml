@@ -473,6 +473,18 @@ note = "heat capacities, conductances, window and pressures: no thermal data for
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "thermal.decomposition_temperature_c"
+kind = "est"
+note = "where the surface rubber decomposes and smokes (APE-369): whole-tire pyrolysis from ~285 degC in thermogravimetry, SBR's main peak ~470 degC (Mettler Toledo TGA note), the oils from ~160-250 degC; no measurement of a burnout's steady surface temperature found"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "thermal.decomposition_conductance"
+kind = "model"
+note = "a stiff one-sided sink standing in for an Arrhenius mass-loss rate that doubles every ~10 K: its slope at the ~70 kW a spinning rear can take, ln 2 / 10 K x 70 kW = 4.9 kW/K (APE-369)"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
 key = "brush"
 kind = "est"
 note = "the opt-in brush, fitted to the [est] MF (APE-195); its friction law's knobs by hand and by fit to [est] targets (APE-168, APE-207)"
