@@ -159,7 +159,10 @@ shader cache). If the build says DXC is missing, `cargo xtask dxc fetch
 --dry-run` lists the download; run `cargo xtask dxc fetch` only after
 the user has OKed it in chat. A `shaders.hlsl` edit rebuilds the crate
 (all 38 entry points at 4 sample counts, about 2.5 s); DXC's errors
-point at the line.
+point at the line. `APEX_DXC_FLAGS` adds flags to every job: a second
+build with `APEX_DXC_FLAGS=-Gis CARGO_TARGET_DIR=target/gis` (strict
+IEEE rounding) shows which parts of the picture swing with the
+compiler's rounding (compare repeatable preview shots).
 
 While iterating, build and run the tools with `--profile fast-release`
 in place of `--release` (rebuilds in ~5 s instead of ~40 s, same

@@ -15,13 +15,17 @@
 //! Release builds (no debug assertions) optimise (`-O3`) and strip the
 //! debug and reflection data; debug builds keep debug info in the
 //! bytecode (`-Zi -Od -Qembed_debug`) for PIX and the debug layer.
-//! Warnings fail the build (`-WX`). The language stays HLSL 2018
-//! (`-HV 2018`), FXC's rules.
+//! Warnings fail the build (`-WX`). The language is HLSL 2021 (`-HV
+//! 2021`, APE-407): `&&`, `||` and `?:` take scalars and short-circuit;
+//! on vectors, `and()`, `or()` and `select()`.
 //!
 //! The compiler is looked for in `APEX_DXC_DIR`, else
 //! `%LOCALAPPDATA%\apex-sim\dxc\<version>` (`cargo xtask dxc fetch` puts
-//! it there). The build reruns when the shaders, the pin, the compiler's
-//! files or `APEX_DXC_DIR` change, and only then.
+//! it there). `APEX_DXC_FLAGS` adds flags to try (`-Gis`: strict IEEE
+//! rounding), to see how far a change of the compiler's rounding moves
+//! the pictures. The build reruns when the shaders, the pin, the
+//! compiler's files, `APEX_DXC_DIR` or `APEX_DXC_FLAGS` change, and only
+//! then.
 //!
 //! Off Windows nothing is compiled (the renderer is Windows only).
 
@@ -80,13 +84,14 @@ const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 const SHADER_MODEL: &str = "6_0";
 const SOURCE: &str = "src/shaders.hlsl";
 const PIN: &str = "dxc.toml";
-/// HLSL 2018: the language rules FXC compiled these shaders with.
-const LANGUAGE: [&str; 2] = ["-HV", "2018"];
+/// HLSL 2021 (it was 2018, FXC's rules, until APE-407).
+const LANGUAGE: [&str; 2] = ["-HV", "2021"];
 
 fn main() {
     println!("cargo::rerun-if-changed={SOURCE}");
     println!("cargo::rerun-if-changed={PIN}");
     println!("cargo::rerun-if-env-changed=APEX_DXC_DIR");
+    println!("cargo::rerun-if-env-changed=APEX_DXC_FLAGS");
     println!("cargo::rerun-if-env-changed=LOCALAPPDATA");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
@@ -121,6 +126,10 @@ fn main() {
     } else {
         flags.extend(["-O3", "-Qstrip_debug", "-Qstrip_reflect"]);
     }
+    // Extra flags to try (`APEX_DXC_FLAGS="-Gis"`: strict IEEE): how
+    // much the pictures move with the compiler's rounding (APE-405).
+    let extra = std::env::var("APEX_DXC_FLAGS").unwrap_or_default();
+    flags.extend(extra.split_whitespace());
     let source = std::fs::canonicalize(SOURCE).expect("src/shaders.hlsl");
 
     let jobs: Vec<(usize, usize)> = (0..ENTRY_POINTS.len()).flat_map(|e| (0..SAMPLE_COUNTS.len()).map(move |s| (e, s))).collect();

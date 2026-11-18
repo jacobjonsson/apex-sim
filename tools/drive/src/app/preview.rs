@@ -105,6 +105,19 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             while !shared.stop.load(Ordering::SeqCst) && running(steps) {
                 profile_frame!("physics");
                 profile_scope!("physics tick");
+                // In lockstep, wait for the render loop to ask for the
+                // next frame's steps first: stamped before the wait, the
+                // input aged by however long the last frame took (the
+                // first frame's pipelines, a screenshot's copy) and the
+                // next frame's input -> present counted it (APE-406).
+                let target = if repeatable {
+                    match shared.wanted_steps(steps) {
+                        Some(wanted) => wanted.min(total),
+                        None => break,
+                    }
+                } else {
+                    (start.elapsed().as_secs_f64() / dt) as u64
+                };
                 let now = Instant::now();
                 // The robot's "pedals" are read now; the wheel was polled
                 // by the FFB thread up to a tick ago.
@@ -115,14 +128,6 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     pilot.reset();
                     timer.abort();
                 }
-                let target = if repeatable {
-                    match shared.wanted_steps(steps) {
-                        Some(wanted) => wanted.min(total),
-                        None => break,
-                    }
-                } else {
-                    (start.elapsed().as_secs_f64() / dt) as u64
-                };
                 let busy = Instant::now();
                 while steps < target {
                     step_meter.begin();

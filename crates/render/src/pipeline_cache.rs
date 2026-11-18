@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn the_key_changes_with_the_adapter_the_root_signature_the_samples_and_the_shader_build() {
         const GPU: &str = "GPU 10de:2c05:00000000:a1 driver Some(1)";
-        const RELEASE: &str = "dxc v1.9.2609 sm6_0 -HV 2018 -WX -O3";
+        const RELEASE: &str = "dxc v1.9.2609 sm6_0 -HV 2021 -WX -O3";
         let base = key(GPU, &[1, 2, 3], 4, RELEASE);
         assert_eq!(base, key(GPU, &[1, 2, 3], 4, RELEASE));
         for other in [
@@ -410,7 +410,7 @@ mod tests {
             key("GPU 10de:2c06:00000000:a1 driver Some(1)", &[1, 2, 3], 4, RELEASE),
             key(GPU, &[1, 2, 4], 4, RELEASE),
             key(GPU, &[1, 2, 3], 1, RELEASE),
-            key(GPU, &[1, 2, 3], 4, "dxc v1.9.2609 sm6_0 -HV 2018 -WX -Zi -Od"),
+            key(GPU, &[1, 2, 3], 4, "dxc v1.9.2609 sm6_0 -HV 2021 -WX -Zi -Od"),
         ] {
             assert_ne!(other, base);
         }
