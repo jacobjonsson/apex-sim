@@ -130,16 +130,27 @@ Follows it:
   generic iterator there cost 2 us a step).
 - The telemetry row (`telemetry_row` in `tools/drive/src/app/
   telemetry.rs`): one `Vec` with the channels' capacity, refilled.
+- The renderer's draw lists (`FrameLists` in `crates/render/src/
+  d3d12.rs`, APE-326): kept by the renderer and refilled every frame
+  and view, sized when the static meshes are added; the hazes and leaf
+  cards sorted in place. The HUD writes its numbers into one `String`
+  kept by the render loop.
 
 Checked by: `a_steady_car_step_allocates_nothing`
 (`crates/vehicle/tests/step_allocations.rs`) and
 `a_steady_robot_step_allocates_nothing` (`tools/drive/src/app/tests.rs`),
 which count a settled step's allocations by phase; and
 `physics_allocations` in `drive preview` and `drive lap`'s `--summary`.
+The render thread: `a_steady_frame_allocates_nothing`
+(`crates/render/tests/frame_allocations.rs`), and
+`render_allocations` per frame in `drive preview` and `bench`'s
+`--summary`.
 
-Brings the rest in line: APE-326 (the renderer's ~20 fresh lists per
-frame), APE-396 (the recorder's doubling on the physics thread), APE-397
-(the invariant check's strings every step).
+Brings the rest in line: APE-397 (the invariant check's strings every
+step). The render
+thread's last: the car's suspension posed each frame
+(`CarModel::corner_parts`, two `Vec`s a corner: 10 allocations a
+frame).
 
 ### 5. Refer to items by index, not by reference
 
@@ -152,6 +163,8 @@ container's.
 
 Follows it:
 - The track grid's `items` and `WallMap`'s ids are `u32` indices.
+- The renderer's draw lists hold `u32`s into its static meshes (kept as
+  columns, `StaticMeshes`) and the frame's instances, not references.
 - `Track::locate`'s `Location::index`, kept by its caller as the next
   query's hint.
 

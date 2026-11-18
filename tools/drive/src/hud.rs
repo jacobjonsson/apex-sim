@@ -14,6 +14,7 @@ use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
 use apex_vehicle::DriverAids;
+use std::fmt::Write;
 
 /// What the HUD shows, filled by the physics thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -64,13 +65,12 @@ pub struct AidsHud {
 impl AidsHud {
     /// Each lamp the car has, left to right: its name, whether it is on and
     /// whether it acts.
-    pub fn lamps(&self) -> Vec<(&'static str, bool, bool)> {
+    pub fn lamps(&self) -> impl DoubleEndedIterator<Item = (&'static str, bool, bool)> {
         let (f, on, a) = (self.fitted, self.on, self.acting);
         [("ABS", f.abs, on.abs, a.abs), ("TC", f.tc, on.tc, a.tc), ("ESC", f.esc, on.esc, a.esc)]
             .into_iter()
             .filter(|l| l.1)
             .map(|(name, _, on, acting)| (name, on, on && acting))
-            .collect()
     }
 }
 
@@ -200,30 +200,70 @@ impl ClipMeter {
 
 /// Lap time as m:ss.mmm, or dashes when there is none.
 pub fn lap_text(t: Option<f64>) -> String {
-    match t {
+    let mut s = String::new();
+    write_lap_text(&mut s, t);
+    s
+}
+
+/// The same, added to `out`.
+fn write_lap_text(out: &mut String, t: Option<f64>) {
+    let _ = match t {
         Some(t) => {
             let ms = (t * 1000.0).round() as u64;
-            format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+            write!(out, "{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
         }
-        None => "-:--.---".to_string(),
-    }
+        None => out.write_str("-:--.---"),
+    };
 }
 
 /// Sector time as ss.mmm (m:ss.mmm from a minute), or dashes.
 pub fn sector_text(t: Option<f64>) -> String {
-    match t {
-        Some(t) if t < 59.9995 => format!("{t:.3}"),
-        Some(_) => lap_text(t),
-        None => "--.---".to_string(),
-    }
+    let mut s = String::new();
+    write_sector_text(&mut s, t);
+    s
 }
 
+/// The same, added to `out`.
+fn write_sector_text(out: &mut String, t: Option<f64>) {
+    let _ = match t {
+        Some(t) if t < 59.9995 => write!(out, "{t:.3}"),
+        Some(_) => {
+            write_lap_text(out, t);
+            Ok(())
+        }
+        None => out.write_str("--.---"),
+    };
+}
+
+/// The gear as the HUD shows it, added to `out`.
+fn write_gear_text(out: &mut String, gear: i32) {
+    let _ = match gear {
+        0 => out.write_str("N"),
+        g if g < 0 => out.write_str("R"),
+        g => write!(out, "{g}"),
+    };
+}
+
+#[cfg(test)]
 fn gear_text(gear: i32) -> String {
-    match gear {
-        0 => "N".into(),
-        g if g < 0 => "R".into(),
-        g => g.to_string(),
-    }
+    let mut s = String::new();
+    write_gear_text(&mut s, gear);
+    s
+}
+
+/// `out` cleared and refilled by `fill`: a frame's text without a new
+/// `String` for each (APE-326).
+fn text(out: &mut String, fill: impl FnOnce(&mut String)) -> &str {
+    out.clear();
+    fill(out);
+    out
+}
+
+/// `args` into `out`, cleared first.
+fn text_of<'a>(out: &'a mut String, args: std::fmt::Arguments) -> &'a str {
+    text(out, |s| {
+        let _ = s.write_fmt(args);
+    })
 }
 
 /// Personal best (sector), the rev bar below the shift lights, throttle.
@@ -358,11 +398,12 @@ fn panel(o: &mut Overlay, [x, y, w, h]: Rect, k: f32) {
 
 /// Draw the HUD into the screen region starting at pixel column `x0`,
 /// `width` x `height` pixels (the centre screen on a triple setup), in the
-/// front end's vector font and panels.
-pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
+/// front end's vector font and panels. Its numbers are written into `t`,
+/// kept by the caller from frame to frame.
+pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, height: f32) {
     let l = Layout::new(x0, width, height);
     let k = l.k;
-    lap_panel(o, d, &l);
+    lap_panel(o, t, d, &l);
     if d.paused {
         let [x, y, w, h] = l.banner;
         let y = y + h + 16.0 * k;
@@ -371,10 +412,10 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
         font::draw_text_centred(o, x + 0.5 * w, y + 0.5 * h - 0.5 * BANNER_SIZE * k, TextStyle::new(BANNER_SIZE * k).weight(0.15).spaced(0.2), "PAUSED: P TO GO ON, F5 TO RESTART", INK);
     }
     if let Some(b) = &d.brakes {
-        brake_panel(o, b, &l);
+        brake_panel(o, t, b, &l);
     }
     if let Some(a) = &d.aids {
-        aids_panel(o, a, if d.brakes.is_some() { l.aids } else { l.aids_alone }, k);
+        aids_panel(o, t, a, if d.brakes.is_some() { l.aids } else { l.aids_alone }, k);
     }
 
     // The car panel, bottom right (clear of the car's own dash and nose).
@@ -396,22 +437,22 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
     };
     o.round_rect(bx, by, bw * fill, bh, 0.5 * bh, rev_color);
     let rpm_style = number(15.0, k);
-    let tw = font::draw_text(o, bx, y + 38.0 * k, rpm_style, &format!("{:.0}", d.rpm), INK);
+    let tw = font::draw_text(o, bx, y + 38.0 * k, rpm_style, text_of(t, format_args!("{:.0}", d.rpm)), INK);
     font::draw_text(o, bx + tw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "RPM", SOFT);
     // Fuel left, mid-row: red once dry.
     if let Some(litres) = d.fuel_l {
         let fx = x + 190.0 * k;
-        let fw = font::draw_text(o, fx, y + 38.0 * k, rpm_style, &format!("{litres:.1}"), if litres > 0.0 { INK } else { RED });
+        let fw = font::draw_text(o, fx, y + 38.0 * k, rpm_style, text_of(t, format_args!("{litres:.1}")), if litres > 0.0 { INK } else { RED });
         font::draw_text(o, fx + fw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "L FUEL", SOFT);
     }
 
     // Gear (large) and speed.
     let gear_color = if d.stalled || d.grinding || d.knocked_out { RED } else { INK };
     let [gx, gy, gw, _] = l.gear;
-    font::draw_text_centred(o, gx + 0.5 * gw, gy, TextStyle::new(GEAR_SIZE * k).weight(0.16), &gear_text(d.gear), gear_color);
+    font::draw_text_centred(o, gx + 0.5 * gw, gy, TextStyle::new(GEAR_SIZE * k).weight(0.16), text(t, |s| write_gear_text(s, d.gear)), gear_color);
     let [sx, sy, sw, sh] = l.speed;
-    let speed = format!("{:.0}", d.speed_kmh.abs());
-    font::draw_text_right(o, sx + sw, sy, TextStyle::new(SPEED_SIZE * k).weight(0.13), &speed, INK);
+    let speed = text_of(t, format_args!("{:.0}", d.speed_kmh.abs()));
+    font::draw_text_right(o, sx + sw, sy, TextStyle::new(SPEED_SIZE * k).weight(0.13), speed, INK);
     font::draw_text_right(o, sx + sw, sy + sh + 14.0 * k, label(k), "KM/H", SOFT);
     let status = if d.cranking {
         Some(("CRANK", YELLOW))
@@ -458,8 +499,8 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
             let (color, text) = if f.clipping { (RED, RED) } else { (AMBER, SOFT) };
             bar(o, l.bars[3], f.level, color, "FFB", text);
             if f.clip_share >= 0.0005 || f.clipping {
-                let text = format!("CLIP {:.1}%", f.clip_share * 100.0);
-                font::draw_text_right(o, x + w - 20.0 * k, y + 38.0 * k + 3.5 * k, label(k), &text, if f.clipping { RED } else { SOFT });
+                let text = text_of(t, format_args!("CLIP {:.1}%", f.clip_share * 100.0));
+                font::draw_text_right(o, x + w - 20.0 * k, y + 38.0 * k + 3.5 * k, label(k), text, if f.clipping { RED } else { SOFT });
             }
         }
         None => bar(o, l.bars[3], 0.0, AMBER, "FFB", SOFT),
@@ -472,7 +513,7 @@ pub fn build(o: &mut Overlay, d: &HudData, x0: f32, width: f32, height: f32) {
 /// [mm] (amber low, red worn through); the travel as a bar (amber with
 /// vapour, red on the floor). Grey otherwise: nothing to look at until
 /// something is wrong.
-fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
+fn brake_panel(o: &mut Overlay, t: &mut String, b: &BrakeHud, l: &Layout) {
     let k = l.k;
     panel(o, l.brakes, k);
     let [x, y, w, _] = l.brakes;
@@ -481,7 +522,7 @@ fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
         Some((text, color)) => font::draw_text(o, at(20.0), y + 16.0 * k, label(k), text, color),
         None => font::draw_text(o, at(20.0), y + 16.0 * k, label(k), "BRAKES", SOFT),
     };
-    font::draw_text_right(o, x + w - 20.0 * k, y + 16.0 * k, label(k), &format!("TRAVEL {:.0} %", b.pedal_travel * 100.0), SOFT);
+    font::draw_text_right(o, x + w - 20.0 * k, y + 16.0 * k, label(k), text_of(t, format_args!("TRAVEL {:.0} %", b.pedal_travel * 100.0)), SOFT);
     let value = number(17.0, k);
     let hot = b.caliper_hot();
     for (axle, name) in ["FRONT", "REAR"].into_iter().enumerate() {
@@ -497,14 +538,14 @@ fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
         } else {
             INK
         };
-        font::draw_text_right(o, at(BRAKE_CALIPER + dx), y + 62.0 * k, value, &format!("{:.0}", b.caliper_c[axle]), cal_color);
+        font::draw_text_right(o, at(BRAKE_CALIPER + dx), y + 62.0 * k, value, text_of(t, format_args!("{:.0}", b.caliper_c[axle])), cal_color);
         let (pad, pad_color) = match b.pad_mm {
-            Some(p) if p[axle] <= PAD_GONE_MM => (format!("{:.1}", p[axle]), RED),
-            Some(p) if p[axle] <= PAD_LOW * b.pad_new_mm[axle] => (format!("{:.1}", p[axle]), AMBER),
-            Some(p) => (format!("{:.1}", p[axle]), INK),
-            None => ("-".into(), SOFT),
+            Some(p) if p[axle] <= PAD_GONE_MM => (text_of(t, format_args!("{:.1}", p[axle])), RED),
+            Some(p) if p[axle] <= PAD_LOW * b.pad_new_mm[axle] => (text_of(t, format_args!("{:.1}", p[axle])), AMBER),
+            Some(p) => (text_of(t, format_args!("{:.1}", p[axle])), INK),
+            None => ("-", SOFT),
         };
-        font::draw_text_right(o, at(BRAKE_PAD + dx), y + 62.0 * k, value, &pad, pad_color);
+        font::draw_text_right(o, at(BRAKE_PAD + dx), y + 62.0 * k, value, pad, pad_color);
     }
     let [tx, ty, tw, th] = l.pedal_travel;
     track(o, l.pedal_travel, 0.5 * th);
@@ -521,50 +562,50 @@ fn brake_panel(o: &mut Overlay, b: &BrakeHud, l: &Layout) {
 
 /// The aids' lamps (APE-264): AIDS on the left, then each lamp from the
 /// right, grey waiting, amber acting, "OFF" when switched off.
-fn aids_panel(o: &mut Overlay, a: &AidsHud, r: Rect, k: f32) {
+fn aids_panel(o: &mut Overlay, t: &mut String, a: &AidsHud, r: Rect, k: f32) {
     panel(o, r, k);
     let [x, y, w, h] = r;
     let baseline = y + 0.5 * h - 0.5 * 11.5 * k;
     font::draw_text(o, x + 20.0 * k, baseline, label(k), "AIDS", SOFT);
     let mut right = x + w - 20.0 * k;
-    for (name, on, acting) in a.lamps().into_iter().rev() {
-        let text = if on { name.to_string() } else { format!("{name} OFF") };
+    for (name, on, acting) in a.lamps().rev() {
+        let text = if on { name } else { text_of(t, format_args!("{name} OFF")) };
         let color = if acting { AMBER } else { SOFT };
-        font::draw_text_right(o, right, baseline, label(k), &text, color);
-        right -= font::text_width(&text, label(k)) + 26.0 * k;
+        font::draw_text_right(o, right, baseline, label(k), text, color);
+        right -= font::text_width(text, label(k)) + 26.0 * k;
     }
 }
 
 /// Lap, its time, the last and best laps, then the sectors: this lap's so
 /// far (green when a personal best), the last lap's dimmed until replaced.
-fn lap_panel(o: &mut Overlay, d: &HudData, l: &Layout) {
+fn lap_panel(o: &mut Overlay, t: &mut String, d: &HudData, l: &Layout) {
     let k = l.k;
     panel(o, l.lap, k);
     let [x, y, w, _] = l.lap;
     let (left, right) = (x + 22.0 * k, x + w - 22.0 * k);
-    let lap = if d.lap.number == 0 { "LAP -".to_string() } else { format!("LAP {}", d.lap.number) };
-    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), &lap, ACCENT);
+    let lap = if d.lap.number == 0 { "LAP -" } else { text_of(t, format_args!("LAP {}", d.lap.number)) };
+    font::draw_text(o, left, y + 22.0 * k, label(k).weight(0.15), lap, ACCENT);
     if d.lap.invalid {
         font::draw_text_right(o, right, y + 22.0 * k, label(k).weight(0.15), "INVALID", RED);
     }
     let value = number(24.0, k);
-    for (i, (name, t)) in [("TIME", d.lap.current), ("LAST", d.lap.last), ("BEST", d.lap.best)].into_iter().enumerate() {
+    for (i, (name, time)) in [("TIME", d.lap.current), ("LAST", d.lap.last), ("BEST", d.lap.best)].into_iter().enumerate() {
         let ry = y + (50.0 + 38.0 * i as f32) * k;
         font::draw_text(o, left, ry + 6.5 * k, label(k), name, SOFT);
         let color = if i == 0 && d.lap.invalid { RED } else { INK };
-        font::draw_text_right(o, right, ry, value, &lap_text(t), color);
+        font::draw_text_right(o, right, ry, value, text(t, |s| write_lap_text(s, time)), color);
     }
     o.rect(left, y + 172.0 * k, right - left, k.max(1.0), RULE);
     let col = (right - left) / 3.0;
     for (i, s) in d.lap.sectors.iter().enumerate() {
         let sx = left + i as f32 * col;
-        font::draw_text(o, sx, y + 188.0 * k, label(k), &format!("S{}", i + 1), SOFT);
+        font::draw_text(o, sx, y + 188.0 * k, label(k), text_of(t, format_args!("S{}", i + 1)), SOFT);
         let color = match (s.this_lap, s.best) {
             (true, true) => GREEN,
             (true, false) => INK,
             (false, _) => SOFT,
         };
-        font::draw_text(o, sx, y + 208.0 * k, number(SECTOR_SIZE, k), &sector_text(s.time), color);
+        font::draw_text(o, sx, y + 208.0 * k, number(SECTOR_SIZE, k), text(t, |out| write_sector_text(out, s.time)), color);
     }
 }
 
@@ -613,8 +654,25 @@ mod tests {
     /// The HUD on one 1920 x 1080 screen.
     fn drawn(d: &HudData) -> (Overlay, Layout) {
         let mut o = Overlay::new();
-        build(&mut o, d, 0.0, 1920.0, 1080.0);
+        build(&mut o, &mut String::new(), d, 0.0, 1920.0, 1080.0);
         (o, Layout::new(0.0, 1920.0, 1080.0))
+    }
+
+    /// The text buffer kept from frame to frame (APE-326) changes nothing
+    /// drawn: whatever it held, the HUD comes out as from a fresh one.
+    #[test]
+    fn a_reused_text_buffer_draws_the_same() {
+        let mut d = sample();
+        d.ffb = Some(FfbMeter { level: 1.3, clipping: true, clip_share: 0.02 });
+        let (fresh, _) = drawn(&d);
+        let mut o = Overlay::new();
+        let mut t = String::from("left over from the last frame");
+        for _ in 0..2 {
+            o.clear();
+            build(&mut o, &mut t, &d, 0.0, 1920.0, 1080.0);
+            assert_eq!(o.quads(), fresh.quads());
+            assert_eq!(o.rects(), fresh.rects());
+        }
     }
 
     /// A gear knocked out (APE-230): the gear and a status under it in
@@ -676,7 +734,7 @@ mod tests {
         d.stalled = true;
         for (x0, w, h) in [(1920.0, 1920.0, 1080.0), (0.0, 1600.0, 900.0), (0.0, 800.0, 450.0)] {
             let mut o = Overlay::new();
-            build(&mut o, &d, x0, w, h);
+            build(&mut o, &mut String::new(), &d, x0, w, h);
             let l = Layout::new(x0, w, h);
             assert!(disjoint(l.lap, l.car) && disjoint(l.brakes, l.car) && disjoint(l.brakes, l.lap));
             assert!(disjoint(l.aids, l.brakes) && disjoint(l.aids, l.lap) && disjoint(l.aids_alone, l.car) && disjoint(l.aids_alone, l.lap));
@@ -738,7 +796,7 @@ mod tests {
         let l = Layout::new(0.0, 1920.0, 1080.0);
         let d = sample();
         let a = d.aids.unwrap();
-        assert_eq!(a.lamps(), vec![("ABS", true, true), ("TC", false, false), ("ESC", true, false)]);
+        assert_eq!(a.lamps().collect::<Vec<_>>(), vec![("ABS", true, true), ("TC", false, false), ("ESC", true, false)]);
         let amber = |d: &HudData, r: Rect| quads_in(&drawn(d).0, AMBER, r).len();
         let idle = HudData { aids: Some(AidsHud { acting: DriverAids::OFF, ..a }), ..d };
         assert!(amber(&d, l.aids) > 0 && amber(&idle, l.aids) == 0);
@@ -747,7 +805,7 @@ mod tests {
         let none = HudData { aids: None, ..d };
         assert_eq!(drawn(&none).0.quads().iter().filter(|q| within(centre(q), l.aids)).count(), 0);
         let only_esc = AidsHud { fitted: DriverAids { abs: false, tc: false, esc: true }, ..a };
-        assert_eq!(only_esc.lamps(), vec![("ESC", true, false)]);
+        assert_eq!(only_esc.lamps().collect::<Vec<_>>(), vec![("ESC", true, false)]);
         let k = l.k;
         let all_off = font::text_width("AIDS", label(k)) + ["ABS OFF", "TC OFF", "ESC OFF"].iter().map(|t| font::text_width(t, label(k)) + 26.0 * k).sum::<f32>() + 40.0 * k;
         assert!(all_off < l.aids[2], "{all_off} {}", l.aids[2]);
@@ -875,7 +933,7 @@ mod tests {
         window.pump();
         let d = HudData { throttle: 0.6, brake: 0.5, clutch: Some(0.0), ..sample() };
         let mut overlay = Overlay::new();
-        build(&mut overlay, &d, 0.0, w as f32, h as f32);
+        build(&mut overlay, &mut String::new(), &d, 0.0, w as f32, h as f32);
         let l = Layout::new(0.0, w as f32, h as f32);
         let scene = Scene {
             camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 0.9 },

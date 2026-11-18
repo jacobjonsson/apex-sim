@@ -44,16 +44,24 @@ const TRIM_BRIGHT: f64 = 0.15;
 /// The scene's key from the grid's cells (log2 luminance, weight): the
 /// trimmed weighted mean. None without any weight.
 pub fn scene_key(cells: &[[f32; 2]]) -> Option<f64> {
-    let mut cells: Vec<(f64, f64)> =
-        cells.iter().filter(|c| c[0].is_finite() && c[1] > 0.0).map(|c| (f64::from(c[0]), f64::from(c[1]))).collect();
-    let total: f64 = cells.iter().map(|c| c.1).sum();
+    scene_key_in(cells, &mut Vec::new())
+}
+
+/// The same, sorted in `by` (refilled: the caller keeps it, so a frame
+/// allocates nothing; APE-326): each cell's key, weight and index.
+pub fn scene_key_in(cells: &[[f32; 2]], by: &mut Vec<(f64, f64, u32)>) -> Option<f64> {
+    by.clear();
+    by.extend(cells.iter().enumerate().filter(|(_, c)| c[0].is_finite() && c[1] > 0.0).map(|(i, c)| (f64::from(c[0]), f64::from(c[1]), i as u32)));
+    let total: f64 = by.iter().map(|c| c.1).sum();
     if total <= 0.0 {
         return None;
     }
-    cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // By key, equal keys in the grid's order: the order a stable sort
+    // gives, from a sort that needs no buffer.
+    by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
     let (lo, hi) = (TRIM_DARK * total, (1.0 - TRIM_BRIGHT) * total);
     let (mut seen, mut sum, mut weight) = (0.0, 0.0, 0.0);
-    for (key, w) in cells {
+    for &(key, w, _) in by.iter() {
         // The part of this cell's weight inside [lo, hi].
         let kept = (seen + w).min(hi) - seen.max(lo);
         if kept > 0.0 {
@@ -113,7 +121,12 @@ impl AutoExposure {
     /// Take a measurement of the scene, `dt` [s] after the last one. The
     /// first is taken as it is (no fade in from the default).
     pub fn update(&mut self, cells: &[[f32; 2]], dt: f64) {
-        let Some(key) = scene_key(cells) else { return };
+        self.update_in(cells, &mut Vec::new(), dt);
+    }
+
+    /// The same, sorting the cells in `by` (`scene_key_in`).
+    pub fn update_in(&mut self, cells: &[[f32; 2]], by: &mut Vec<(f64, f64, u32)>, dt: f64) {
+        let Some(key) = scene_key_in(cells, by) else { return };
         let target = target_exposure(key);
         if self.key.is_none() {
             self.exposure = target;

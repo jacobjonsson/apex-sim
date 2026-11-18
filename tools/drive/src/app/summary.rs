@@ -22,7 +22,7 @@ use super::bench::{BENCH_PATH, BENCH_SCENE_PATH};
 use super::preview::{PREVIEW_GPU_PATH, PREVIEW_LATENCY_PATH};
 use super::render_loop::RenderReport;
 use super::steer_stats::SteeringLap;
-use super::step_meter::{AllocSummary, PhaseSummary, StepMeter};
+use super::step_meter::{AllocSummary, FrameAllocations, PhaseSummary, StepMeter};
 use super::venue::Venue;
 
 /// The physics thread's busy time per loop [us].
@@ -185,6 +185,8 @@ struct Run {
     /// None without sound.
     audio_underruns: Option<u64>,
     audio_blocks: Option<u64>,
+    /// The render thread's heap allocations per frame (APE-326).
+    render_allocations: Option<FrameAllocations>,
     #[serde(flatten)]
     timing: RunTiming,
 }
@@ -227,6 +229,7 @@ impl Run {
             upload_kb: r.draws.upload_bytes / 1024.0,
             audio_underruns: r.audio.map(|a| a.underruns),
             audio_blocks: r.audio.map(|a| a.blocks),
+            render_allocations: r.allocations.clone(),
             timing: r.timing.clone(),
         }
     }

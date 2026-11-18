@@ -82,6 +82,12 @@ pub(crate) struct FrameStats {
 }
 
 impl FrameStats {
+    /// With room for every frame time it keeps (1 MB): none is allocated
+    /// as frames come back (APE-326).
+    pub(crate) fn new() -> Self {
+        Self { frame_ms: Vec::with_capacity(MAX_TIMED_FRAMES), ..Self::default() }
+    }
+
     /// One frame's spans [s]: a screenshot frame's or one shown. The
     /// shadow span counts only when the pass was drawn, and its split by
     /// cascade [s] when it was timed.

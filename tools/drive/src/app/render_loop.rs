@@ -29,6 +29,7 @@ use super::config::{ControlsConfig, DEFAULT_YEAR, Place};
 use super::display::{DisplayArgs, SPARKS_BEHIND, SPARKS_SHOT, Shot, ShotView, frame_screens};
 use super::AnyResult;
 use super::shared::{REPEATABLE_FPS, RenderIn, Shared, lockstep_steps, repeatable_steps};
+use super::step_meter::{FrameAllocations, FrameMeter};
 use super::venue::Venue;
 use super::video::Recorder;
 
@@ -76,6 +77,9 @@ pub(crate) struct RenderReport {
     pub(crate) adapter: Option<String>,
     pub(crate) audio: Option<apex_platform::audio::AudioStats>,
     pub(crate) timing: super::summary::RunTiming,
+    /// The render thread's heap allocations per frame (APE-326; None
+    /// without the counting allocator).
+    pub(crate) allocations: Option<FrameAllocations>,
 }
 
 /// `bench --lap` times its runs in stretches this long [s].
@@ -389,7 +393,8 @@ pub(crate) fn render_loop(
         (Some((m, _)), Some(track)) => m.cameras(track, cfg.vertical_fov_deg.to_radians()),
         _ => Vec::new(),
     };
-    let mut new_marks = Vec::new();
+    // A mark per wheel at most each frame.
+    let mut new_marks = Vec::with_capacity(4);
     let test_scene = if args.test_scene {
         Some(test_scene::TestScene::new(&mut renderer, test_scene::anchor(venue.track.as_deref()))?)
     } else {
@@ -424,7 +429,8 @@ pub(crate) fn render_loop(
         startup.elapsed().as_secs_f64() * 1e3
     );
     let mut meshes = Vec::new();
-    let mut cpu_ms: Vec<f32> = Vec::new();
+    // Sized for every frame it keeps: no allocation as it fills.
+    let mut cpu_ms: Vec<f32> = Vec::with_capacity(MAX_CPU_FRAMES);
     let mut shot_cpu_ms: Vec<f32> = Vec::new();
     let fov = cfg.vertical_fov_deg.to_radians();
     // The TV cameras (APE-42): an outside view, so `chase` stays set.
@@ -440,6 +446,8 @@ pub(crate) fn render_loop(
     let start = Instant::now();
     shared.rendering.store(true, Ordering::SeqCst);
     let mut overlay = Overlay::new();
+    // The HUD's numbers, written into one buffer kept for the run.
+    let mut hud_text = String::with_capacity(64);
     let mut taken = vec![false; shots.len()];
     let mut pending_shot: Option<&Shot> = None;
     let mut photon = PhotonMeter::default();
@@ -472,9 +480,12 @@ pub(crate) fn render_loop(
     }
 
     profile::thread_name("render");
+    let mut frame_meter = FrameMeter::on_this_thread();
     'frames: loop {
         profile_frame!();
         profile_scope!("render frame");
+        frame_meter.begin();
+        let maps_waiting = track_maps.is_some();
         if !window.pump() || console::stop_requested() {
             break;
         }
@@ -601,7 +612,7 @@ pub(crate) fn render_loop(
         overlay.clear();
         if display.hud {
             let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
-            hud::build(&mut overlay, &snap.hud, x0, hw, h as f32);
+            hud::build(&mut overlay, &mut hud_text, &snap.hud, x0, hw, h as f32);
         }
         // A scenery view this track does not have is skipped.
         for (i, s) in shots.iter().enumerate() {
@@ -683,9 +694,10 @@ pub(crate) fn render_loop(
         // A screenshot frame (its own camera, the copy to the CPU) is
         // counted apart, as the GPU's times are (APE-137).
         let cpu = (cpu_start.elapsed().as_secs_f64() * 1e3) as f32;
+        let shot_frame = capture || pending_shot.is_some();
         match pending_shot {
             _ if capture => shot_cpu_ms.push(cpu),
-            None if cpu_ms.len() < 1 << 20 => cpu_ms.push(cpu),
+            None if cpu_ms.len() < MAX_CPU_FRAMES => cpu_ms.push(cpu),
             Some(_) => shot_cpu_ms.push(cpu),
             None => {}
         }
@@ -747,6 +759,8 @@ pub(crate) fn render_loop(
                 }
             }
         }
+        // The frame that laid the track's maps counts with the first.
+        frame_meter.end(elapsed < 1.0 || (maps_waiting && track_maps.is_none()), shot_frame);
     }
     if let Some(r) = recorder {
         r.finish()?;
@@ -798,6 +812,7 @@ pub(crate) fn render_loop(
             shot_cpu_ms.iter().fold(0.0f32, |a, &b| a.max(b))
         );
     }
+    frame_meter.print();
 
     if wheel_effects.peak() > 0 {
         println!("particles: at most {} alive at once (budget {:.0})", wheel_effects.peak(), wheel_effects.budget().own);
@@ -838,8 +853,13 @@ pub(crate) fn render_loop(
         adapter: renderer.adapter_name(),
         audio: audio.as_ref().map(|a| a.stats()),
         timing: super::summary::RunTiming::default(),
+        allocations: frame_meter.allocations(),
     })
 }
+
+/// The render thread's times kept, at most: a frame each, 4 MB (over an
+/// hour at 240 Hz), reserved before the loop.
+const MAX_CPU_FRAMES: usize = 1 << 20;
 
 #[cfg(test)]
 mod photon_tests {

@@ -1,7 +1,8 @@
 //! What each physics step costs, headless (APE-318): time per phase
 //! (`apex_core::phase`) and heap allocations (`apex_platform::alloc_count`,
 //! the drive binary's global allocator), for the preview's and the lap's
-//! `--summary` and console.
+//! `--summary` and console; and the render thread's allocations per frame
+//! (`FrameMeter`, APE-326).
 //!
 //! The preview's `physics_busy_us` is the whole loop (several steps when
 //! it catches up, the snapshot to the renderer); this is per step, split
@@ -58,6 +59,76 @@ impl AllocTally {
                 *self.by_phase.entry(p.name()).or_default() += n;
             }
         }
+    }
+}
+
+/// The render thread's heap allocations per frame (APE-326): the whole
+/// loop, from the window's messages to the shot written. The first
+/// second's frames apart (buffers growing to their size, the track's
+/// maps laid), and the screenshot and video frames (a shot is copied out
+/// and encoded). The tallies count frames where they say steps.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct FrameAllocations {
+    warmup_frames: u64,
+    warmup: AllocTally,
+    pub(crate) steady: AllocTally,
+    shots: AllocTally,
+}
+
+/// Counts the render thread's allocations frame by frame, for the
+/// summary's `render_allocations` and the console.
+#[derive(Debug)]
+pub(crate) struct FrameMeter {
+    counting: bool,
+    at_begin: Allocations,
+    frame: u64,
+    tally: FrameAllocations,
+}
+
+impl FrameMeter {
+    /// On the render thread, before its loop.
+    pub(crate) fn on_this_thread() -> Self {
+        Self { counting: alloc_count::installed(), at_begin: Allocations::default(), frame: 0, tally: FrameAllocations::default() }
+    }
+
+    #[inline]
+    pub(crate) fn begin(&mut self) {
+        self.at_begin = alloc_count::this_thread();
+    }
+
+    /// The frame ends: in the first second (or one that laid the track's
+    /// maps), a screenshot or video frame, or a steady one.
+    #[inline]
+    pub(crate) fn end(&mut self, warmup: bool, shot: bool) {
+        let made = alloc_count::this_thread() - self.at_begin;
+        let t = &mut self.tally;
+        let tally = if shot {
+            &mut t.shots
+        } else if warmup {
+            t.warmup_frames += 1;
+            &mut t.warmup
+        } else {
+            &mut t.steady
+        };
+        tally.add(self.frame, made, &[0; COUNT]);
+        self.frame += 1;
+    }
+
+    /// None unless the counting allocator is installed.
+    pub(crate) fn allocations(&self) -> Option<FrameAllocations> {
+        (self.counting && self.frame > 0).then(|| self.tally.clone())
+    }
+
+    pub(crate) fn print(&self) {
+        if !self.counting || self.frame == 0 {
+            return;
+        }
+        let (s, t) = (&self.tally.steady, &self.tally);
+        let first = s.first_allocating_step.map_or(String::new(), |k| format!(", the first in frame {k}"));
+        println!(
+            "heap allocations on the render thread: {} in {} of {} frames after the first second, {} bytes, at most {} in a frame{first}; {} in the first {} frames; {} in {} screenshot and video frames",
+            s.allocations, s.steps_allocating, s.steps, s.bytes, s.most_in_a_step, t.warmup.allocations, t.warmup_frames, t.shots.allocations, t.shots.steps
+        );
     }
 }
 

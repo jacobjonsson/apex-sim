@@ -631,14 +631,35 @@ impl Lighting {
 }
 const _: () = assert!(size_of::<FrameConstants>() as u64 <= FRAME_CONSTANTS_STRIDE);
 
-/// Per-draw object constants: world matrix, material and normal scale.
+/// Per-draw object constants: world matrix, then material and normal
+/// scale.
 #[derive(Clone, Copy)]
 struct ObjectConstants {
     world: Mat4,
+    material: MaterialConstants,
+}
+
+/// An object's constants but its world matrix: its material and normal
+/// scale (`DrawConstants` from `base` on), fixed for a static mesh and
+/// worked out once, when it is added.
+#[derive(Debug, Clone, Copy)]
+struct MaterialConstants {
     base: [f32; 4],
     emissive: [f32; 4],
     normal_scale: [f32; 4],
     surface: [f32; 4],
+}
+
+impl MaterialConstants {
+    fn new(material: &Material, normal_scale: [f32; 4]) -> Self {
+        let (b, e, n) = (material.base_color, material.emissive, normal_scale);
+        Self {
+            base: [b[0], b[1], b[2], material.roughness],
+            emissive: [e[0], e[1], e[2], material.metallic],
+            normal_scale: [n[0], n[1], n[2], material.clearcoat],
+            surface: [detail_id(material.detail), material.detail_params[0], material.detail_params[1], material.detail_params[2]],
+        }
+    }
 }
 
 /// The shaders' number for a detail kind (`DETAIL_*` in shaders.hlsl).
@@ -666,25 +687,19 @@ fn detail_id(detail: Detail) -> f32 {
 
 impl ObjectConstants {
     fn new(world: Mat4, material: &Material, normal_scale: [f32; 4]) -> Self {
-        let (b, e, n) = (material.base_color, material.emissive, normal_scale);
-        Self {
-            world,
-            base: [b[0], b[1], b[2], material.roughness],
-            emissive: [e[0], e[1], e[2], material.metallic],
-            normal_scale: [n[0], n[1], n[2], material.clearcoat],
-            surface: [detail_id(material.detail), material.detail_params[0], material.detail_params[1], material.detail_params[2]],
-        }
+        Self { world, material: MaterialConstants::new(material, normal_scale) }
     }
 
     fn with(&self, view_proj: Mat4, camera: [f32; 4]) -> DrawConstants {
+        let m = &self.material;
         DrawConstants {
             view_proj,
             world: self.world,
-            base: self.base,
-            emissive: self.emissive,
-            normal_scale: self.normal_scale,
+            base: m.base,
+            emissive: m.emissive,
+            normal_scale: m.normal_scale,
             camera,
-            surface: self.surface,
+            surface: m.surface,
         }
     }
 }
@@ -897,7 +912,7 @@ struct MirrorTargets {
 /// frame [px], parameters and kind (`OverlayQuad`; a rectangle is a solid
 /// quad).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct OverlayVertex {
     pos: [f32; 2],
     color: [f32; 4],
@@ -908,7 +923,7 @@ struct OverlayVertex {
 
 /// Mesh vertices and indices in GPU memory: a part of a buffer packed by
 /// a `MeshPacker`, which the meshes packed with it share.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct GpuMesh {
     _buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
@@ -939,17 +954,268 @@ impl GpuMesh {
     }
 }
 
-/// A static mesh: drawn every frame where it was put.
-#[derive(Debug)]
-struct GpuStaticMesh {
-    gpu: GpuMesh,
-    origin: Vec3,
-    material: Material,
-    /// Camera distance from `origin` it is drawn at [m].
-    draw_range: [f64; 2],
-    cast_shadows: bool,
+/// Which of a frame's lists a static mesh goes in, fixed when it is
+/// added (from its material and flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticRole {
     /// Only into the shadow map's [`GROUND_CASCADES`], never seen.
-    shadow_only: bool,
+    ShadowOnly,
+    /// Lit, in `draw_order` (the scenery, the track, the terrain, the far
+    /// land).
+    Opaque,
+    /// A tree's crown up close, its rim cut to leaves in its own pipeline
+    /// (APE-129).
+    Crown,
+    /// A hazy crown further out (APE-147), drawn after what is solid.
+    Haze,
+    /// Leaf cards, after what is solid, nearest first.
+    Leaves,
+    /// See-through fence fabric, after the opaque scene and the sky.
+    Fence,
+}
+
+impl StaticRole {
+    fn of(material: &Material, shadow_only: bool) -> Self {
+        // The crown's kind as the shaders read it (`surface.y`).
+        let crown = material.detail_params[0];
+        match material.detail {
+            _ if shadow_only => StaticRole::ShadowOnly,
+            Detail::Fence => StaticRole::Fence,
+            Detail::Leaves => StaticRole::Leaves,
+            Detail::Foliage if crown > 1.5 => StaticRole::Haze,
+            Detail::Foliage if crown > 0.5 => StaticRole::Crown,
+            _ => StaticRole::Opaque,
+        }
+    }
+}
+
+/// The static meshes, drawn every frame where they were put: a column
+/// per field (docs/ARCHITECTURE.md rule 1), in the order the views draw
+/// them (`draw_order`). The frame's culling reads the origins, ranges,
+/// bounding spheres and roles; a draw reads its buffers and constants.
+/// Their material constants are worked out once, here: a frame adds only
+/// each one's camera-relative translation (APE-326).
+#[derive(Debug, Default)]
+struct StaticMeshes {
+    gpu: Vec<GpuMesh>,
+    origin: Vec<Vec3>,
+    /// Camera distance from `origin` it is drawn at [m], before the
+    /// renderer's `detail_distance`.
+    draw_range: Vec<[f64; 2]>,
+    /// The world bounding sphere's centre and radius [m].
+    centre: Vec<Vec3>,
+    radius: Vec<f64>,
+    role: Vec<StaticRole>,
+    cast_shadows: Vec<bool>,
+    detail: Vec<Detail>,
+    /// `draw_order` of its detail.
+    order: Vec<u8>,
+    material: Vec<MaterialConstants>,
+}
+
+impl StaticMeshes {
+    fn len(&self) -> usize {
+        self.gpu.len()
+    }
+
+    fn push(&mut self, gpu: GpuMesh, origin: Vec3, material: &Material, draw_range: [f64; 2], cast_shadows: bool, shadow_only: bool) {
+        self.centre.push(origin + gpu.center);
+        self.radius.push(gpu.radius);
+        self.gpu.push(gpu);
+        self.origin.push(origin);
+        self.draw_range.push(draw_range);
+        self.role.push(StaticRole::of(material, shadow_only));
+        self.cast_shadows.push(cast_shadows);
+        self.detail.push(material.detail);
+        self.order.push(draw_order(material.detail));
+        self.material.push(MaterialConstants::new(material, [1.0; 4]));
+    }
+
+    /// In the order the views draw them: whatever stands on the ground
+    /// first, then the track's surfaces, then the terrain (see
+    /// [`draw_order`]). Stable, so meshes sharing a buffer stay together.
+    fn sort(&mut self) {
+        let mut by: Vec<usize> = (0..self.len()).collect();
+        by.sort_by_key(|&i| self.order[i]);
+        if by.iter().enumerate().all(|(k, &i)| k == i) {
+            return;
+        }
+        fn permute<T: Clone>(v: &mut Vec<T>, by: &[usize]) {
+            *v = by.iter().map(|&i| v[i].clone()).collect();
+        }
+        permute(&mut self.gpu, &by);
+        permute(&mut self.origin, &by);
+        permute(&mut self.draw_range, &by);
+        permute(&mut self.centre, &by);
+        permute(&mut self.radius, &by);
+        permute(&mut self.role, &by);
+        permute(&mut self.cast_shadows, &by);
+        permute(&mut self.detail, &by);
+        permute(&mut self.order, &by);
+        permute(&mut self.material, &by);
+    }
+
+    /// Mesh `i`'s constants with the camera at `camera`.
+    fn constants(&self, i: usize, camera: Vec3) -> ObjectConstants {
+        ObjectConstants { world: mesh_world(self.origin[i], camera), material: self.material[i] }
+    }
+}
+
+/// A mesh a frame draws: a static mesh (an index into `StaticMeshes`) or
+/// an instance of an uploaded mesh (into `FrameLists::instances`).
+#[derive(Debug, Clone, Copy)]
+enum Drawn {
+    Static(u32),
+    Instance(u32),
+}
+
+/// An instance of an uploaded mesh this frame: the mesh (its `MeshId`),
+/// constants, world bounding sphere, detail.
+#[derive(Clone, Copy)]
+struct InstanceDraw {
+    mesh: u32,
+    constants: ObjectConstants,
+    centre: Vec3,
+    radius: f64,
+    detail: Detail,
+}
+
+/// A box this frame: constants, world bounding sphere.
+#[derive(Clone, Copy)]
+struct BoxDraw {
+    constants: ObjectConstants,
+    centre: Vec3,
+    radius: f64,
+}
+
+/// The lists a frame draws from, kept by the renderer and refilled every
+/// frame and view (cleared, then pushed to: their capacity stays, so a
+/// steady frame allocates nothing; APE-326). They hold indices, not
+/// references (docs/ARCHITECTURE.md rule 5), so they live in the renderer
+/// between frames.
+#[derive(Default)]
+struct FrameLists {
+    /// The frame's boxes, and its instances of uploaded meshes: opaque
+    /// (with their detail), and the spoke blur discs and glass (drawn
+    /// see-through), as indices into `instances`.
+    boxes: Vec<BoxDraw>,
+    instances: Vec<InstanceDraw>,
+    opaque: Vec<u32>,
+    see_through: Vec<u32>,
+    /// Static meshes in their distance range: the ones seen, and the
+    /// ground's shadow casters apart.
+    in_range: Vec<u32>,
+    ground_casters: Vec<u32>,
+    /// The mirrors that face the camera: (mirror, view-projection, the
+    /// sky's).
+    mirrors: Vec<(u32, Mat4, Mat4)>,
+    /// The views (`views`).
+    views: Vec<(u32, u32, Mat4)>,
+    /// One view's, refilled for each.
+    view: ViewLists,
+}
+
+impl std::fmt::Debug for FrameLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameLists").field("instances", &self.instances.len()).field("in_range", &self.in_range.len()).finish_non_exhaustive()
+    }
+}
+
+impl FrameLists {
+    /// Room for `statics` static meshes in every list (when they are
+    /// added), so none grows in a frame.
+    fn reserve(&mut self, statics: usize) {
+        let v = &mut self.view;
+        for list in [&mut self.in_range, &mut self.ground_casters] {
+            room(list, statics);
+        }
+        for list in [&mut v.crowns, &mut v.rest, &mut v.hazes, &mut v.leaves, &mut v.fences] {
+            room(list, statics);
+        }
+        for list in [&mut v.haze_order, &mut v.leaf_order] {
+            room(list, statics);
+        }
+    }
+
+    /// Room for `meshes` instances of uploaded meshes in every list (each
+    /// frame: they grow only when a scene has more than ever before).
+    fn reserve_instances(&mut self, meshes: usize) {
+        room(&mut self.instances, meshes);
+        for list in [&mut self.opaque, &mut self.see_through] {
+            room(list, meshes);
+        }
+        for list in [&mut self.view.cars, &mut self.view.blurred] {
+            room(list, meshes);
+        }
+    }
+}
+
+/// `v` with room for `n` items in all.
+fn room<T>(v: &mut Vec<T>, n: usize) {
+    v.reserve(n.saturating_sub(v.len()));
+}
+
+/// What one view draws of the frame's lists (`FrameLists`).
+#[derive(Debug, Default)]
+struct ViewLists {
+    cars: Vec<Drawn>,
+    crowns: Vec<Drawn>,
+    /// The rest of the opaque statics, in `draw_order`.
+    rest: Vec<Drawn>,
+    /// Nearest first.
+    hazes: Vec<Drawn>,
+    leaves: Vec<Drawn>,
+    fences: Vec<Drawn>,
+    /// The spoke blur discs and glass.
+    blurred: Vec<Drawn>,
+    /// The hazes' and leaf cards' distances [m] and static indices, sorted
+    /// in place.
+    haze_order: Vec<(f64, u32)>,
+    leaf_order: Vec<(f64, u32)>,
+}
+
+/// Nearest first, ties in the order they were listed: the order a stable
+/// sort gives, from a sort that needs no buffer.
+fn sort_nearest_first(by: &mut [(f64, u32)]) {
+    by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+}
+
+/// What a frame's draws read: the static meshes, the uploaded meshes and
+/// the frame's instances of them, and the camera's position.
+#[derive(Clone, Copy)]
+struct Objects<'a> {
+    statics: &'a StaticMeshes,
+    meshes: &'a [Option<GpuMesh>],
+    instances: &'a [InstanceDraw],
+    camera: Vec3,
+}
+
+impl<'a> Objects<'a> {
+    /// A drawn mesh's buffers, constants and detail (None for an uploaded
+    /// mesh since removed: never listed).
+    fn get(&self, d: Drawn) -> Option<(&'a GpuMesh, ObjectConstants, Detail)> {
+        match d {
+            Drawn::Static(i) => {
+                let i = i as usize;
+                Some((&self.statics.gpu[i], self.statics.constants(i, self.camera), self.statics.detail[i]))
+            }
+            Drawn::Instance(k) => {
+                let v = &self.instances[k as usize];
+                Some((self.meshes.get(v.mesh as usize)?.as_ref()?, v.constants, v.detail))
+            }
+        }
+    }
+
+    /// Its world bounding sphere: centre and radius [m].
+    fn sphere(&self, d: Drawn) -> (Vec3, f64) {
+        match d {
+            Drawn::Static(i) => (self.statics.centre[i as usize], self.statics.radius[i as usize]),
+            Drawn::Instance(k) => {
+                let v = &self.instances[k as usize];
+                (v.centre, v.radius)
+            }
+        }
+    }
 }
 
 /// The window-sized targets. Between frames (and while the views draw)
@@ -1055,6 +1321,10 @@ struct Metering {
     readback: ID3D12Resource,
     /// Whether slot i has a grid waiting.
     pending: [bool; FRAME_COUNT],
+    /// The grid read back, and its cells sorted by key
+    /// (`AutoExposure::update_in`), reused frame to frame.
+    cells: Vec<[f32; 2]>,
+    sorted: Vec<(f64, f64, u32)>,
     exposure: AutoExposure,
     /// When the last grid was taken in.
     last: Option<std::time::Instant>,
@@ -1187,8 +1457,11 @@ pub struct Renderer {
     particle_pso: ID3D12PipelineState,
     rain_pso: ID3D12PipelineState,
     mirrors: MirrorTargets,
-    /// Per-frame upload buffers for the particles, sorted far to near.
+    /// Per-frame upload buffers for the particles, sorted far to near, and
+    /// the CPU's lists as it sorts them (`write_particles`).
     particle_buffers: Vec<ID3D12Resource>,
+    particle_order: Vec<(f64, ParticleInstance)>,
+    particle_instances: Vec<ParticleInstance>,
     /// Drops on the visor, blended over the composited image.
     visor_pso: ID3D12PipelineState,
     /// Per-frame upload buffers for the visor's drops (root SRV t17), and
@@ -1272,7 +1545,9 @@ pub struct Renderer {
     /// Per-frame constants, one 256-byte slot per frame in flight.
     frame_constants: ID3D12Resource,
     timer: Option<GpuTimer>,
-    static_meshes: Vec<GpuStaticMesh>,
+    statics: StaticMeshes,
+    /// The lists a frame draws from, refilled every frame (`render`).
+    lists: FrameLists,
     /// Uploaded with `add_mesh`, indexed by `MeshId`; `None` for an empty
     /// mesh (nothing to draw) or a removed one.
     meshes: Vec<Option<GpuMesh>>,
@@ -1292,8 +1567,10 @@ pub struct Renderer {
     _index_buffer: ID3D12Resource,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
-    /// Per-frame upload buffers for overlay vertices.
+    /// Per-frame upload buffers for overlay vertices, and the CPU's list as
+    /// it builds them (`write_overlay`).
     overlay_buffers: Vec<ID3D12Resource>,
+    overlay_vertices: Vec<OverlayVertex>,
     screenshot_requested: bool,
     /// The capture asked for is a video frame (`request_capture`): shown
     /// like any other frame, not drawn apart.
@@ -1576,7 +1853,9 @@ impl Renderer {
             let decal_index_buffer = upload_buffer(&device, as_bytes(&decal_indices))?;
             let decals = Decals {
                 origin: None,
-                ring: Vec::new(),
+                // Its whole size now: a ring that grew allocated in the
+                // frames the skid marks were laid in.
+                ring: Vec::with_capacity(MAX_DECALS),
                 written: 0,
                 synced: [0; FRAME_COUNT],
                 buffers: decal_buffers,
@@ -1737,6 +2016,8 @@ impl Renderer {
                 rain_pso,
                 mirrors,
                 particle_buffers,
+                particle_order: Vec::with_capacity(MAX_PARTICLES),
+                particle_instances: Vec::with_capacity(MAX_PARTICLES),
                 visor_pso,
                 visor_buffers,
                 visor_drops: Vec::with_capacity(MAX_VISOR_CELLS),
@@ -1783,7 +2064,8 @@ impl Renderer {
                 decals,
                 frame_constants,
                 timer,
-                static_meshes: Vec::new(),
+                statics: StaticMeshes::default(),
+                lists: FrameLists::default(),
                 meshes: Vec::new(),
                 free_meshes: Vec::new(),
                 packer,
@@ -1795,6 +2077,7 @@ impl Renderer {
                 vbv,
                 ibv,
                 overlay_buffers,
+                overlay_vertices: Vec::with_capacity(MAX_OVERLAY_RECTS * 6),
                 screenshot_requested: false,
                 capture_shown: false,
                 readback: None,
@@ -1970,6 +2253,8 @@ impl Renderer {
                 pso,
                 readback: readback.ok_or_else(Error::empty)?,
                 pending: [false; FRAME_COUNT],
+                cells: vec![[0.0; 2]; GRID * GRID],
+                sorted: Vec::with_capacity(GRID * GRID),
                 exposure: AutoExposure::default(),
                 last: None,
                 frame_time: None,
@@ -1986,24 +2271,23 @@ impl Renderer {
         }
         let first = idx * LUMINANCE_BYTES as usize;
         let range = D3D12_RANGE { Begin: first, End: first + LUMINANCE_BYTES as usize };
-        let mut cells = vec![[0.0f32; 2]; GRID * GRID];
         // SAFETY: the readback buffer holds FRAME_COUNT grids of
         // LUMINANCE_BYTES, tightly packed (rows of 512 bytes are already
         // aligned); this slot's was copied by a frame whose fence has
-        // completed.
+        // completed. `cells` holds GRID * GRID cells, LUMINANCE_BYTES.
         unsafe {
             let mut ptr: *mut c_void = std::ptr::null_mut();
             m.readback.Map(0, Some(&range), Some(&mut ptr))?;
             if ptr.is_null() {
                 return Err(Error::new(HRESULT(-1), "Map returned null"));
             }
-            std::ptr::copy_nonoverlapping((ptr as *const u8).add(first), cells.as_mut_ptr() as *mut u8, LUMINANCE_BYTES as usize);
+            std::ptr::copy_nonoverlapping((ptr as *const u8).add(first), m.cells.as_mut_ptr() as *mut u8, LUMINANCE_BYTES as usize);
             m.readback.Unmap(0, Some(&D3D12_RANGE::default()));
         }
         let now = std::time::Instant::now();
         let dt = m.frame_time.unwrap_or_else(|| m.last.map_or(0.0, |t| now.duration_since(t).as_secs_f64()));
         m.last = Some(now);
-        m.exposure.update(&cells, dt);
+        m.exposure.update_in(&m.cells, &mut m.sorted, dt);
         Ok(())
     }
 
@@ -2383,23 +2667,12 @@ impl Renderer {
             let Some(part) = part else { continue };
             let mut gpu = GpuMesh::new(&buffer, part);
             gpu.radius += f64::from(info.reach);
-            self.static_meshes.push(GpuStaticMesh {
-                gpu,
-                origin: info.origin,
-                material: info.material,
-                draw_range: info.draw_range,
-                cast_shadows: info.cast_shadows && info.material.detail != Detail::Fence,
-                shadow_only: info.shadow_only,
-            });
+            let cast_shadows = info.cast_shadows && info.material.detail != Detail::Fence;
+            self.statics.push(gpu, info.origin, &info.material, info.draw_range, cast_shadows, info.shadow_only);
         }
-        self.sort_static_meshes();
-    }
-
-    /// Static meshes in the order the views draw them: whatever stands on
-    /// the ground first, then the track's surfaces, then the terrain (see
-    /// [`draw_order`]). Stable, so meshes sharing a buffer stay together.
-    fn sort_static_meshes(&mut self) {
-        self.static_meshes.sort_by_key(|m| draw_order(m.material.detail));
+        self.statics.sort();
+        // Room in the frame's lists for every one of them.
+        self.lists.reserve(self.statics.len());
     }
 
     /// Upload a mesh to GPU memory once; draw it any number of times per
@@ -2476,8 +2749,8 @@ impl Renderer {
     /// flight are done with it, and those frames keep their own copy of the
     /// descriptors (`publish_srvs`).
     pub fn clear_track(&mut self) -> Result<()> {
-        for m in std::mem::take(&mut self.static_meshes) {
-            self.retire(m.gpu);
+        for gpu in std::mem::take(&mut self.statics).gpu {
+            self.retire(gpu);
         }
         self.clear_decals();
         self.stand_in_track_maps();
@@ -2510,7 +2783,7 @@ impl Renderer {
                 .sum();
             (seen.len(), bytes)
         };
-        let (static_buffers, static_bytes) = buffers(&mut self.static_meshes.iter().map(|m| &m.gpu));
+        let (static_buffers, static_bytes) = buffers(&mut self.statics.gpu.iter());
         let (_, mesh_bytes) = buffers(&mut self.meshes.iter().flatten());
         let map_texels = [&self._track_map, &self._ground_map]
             .into_iter()
@@ -2522,7 +2795,7 @@ impl Renderer {
             })
             .sum();
         Resources {
-            static_meshes: self.static_meshes.len(),
+            static_meshes: self.statics.len(),
             static_buffers,
             static_bytes,
             meshes: self.meshes.len() - self.free_meshes.len(),
@@ -2922,31 +3195,29 @@ impl Renderer {
     /// Write the scene's particles into this frame's upload buffer, relative
     /// to the camera and sorted far to near (they blend over each other).
     /// Returns how many.
-    fn write_particles(&self, idx: usize, scene: &Scene) -> Result<u32> {
+    fn write_particles(&mut self, idx: usize, scene: &Scene) -> Result<u32> {
         let cam = scene.camera.position;
-        let mut v: Vec<(f64, ParticleInstance)> = scene
-            .effects
-            .particles
-            .iter()
-            .filter(|p| p.opacity > 0.0 && p.radius > 0.0)
-            .take(MAX_PARTICLES)
-            .map(|p| {
-                let r = p.position - cam;
-                let i = ParticleInstance {
-                    pos_radius: [r.x as f32, r.y as f32, r.z as f32, p.radius],
-                    params: [p.opacity, p.kind.id() as f32, p.seed, 0.0],
-                    velocity: [p.velocity.x as f32, p.velocity.y as f32, p.velocity.z as f32, 0.0],
-                    glow: [p.glow[0], p.glow[1], p.glow[2], 0.0],
-                };
-                (r.length_squared(), i)
-            })
-            .collect();
+        // Into the lists kept for it: no allocation (APE-326).
+        let v = &mut self.particle_order;
+        v.clear();
+        v.extend(scene.effects.particles.iter().filter(|p| p.opacity > 0.0 && p.radius > 0.0).take(MAX_PARTICLES).map(|p| {
+            let r = p.position - cam;
+            let i = ParticleInstance {
+                pos_radius: [r.x as f32, r.y as f32, r.z as f32, p.radius],
+                params: [p.opacity, p.kind.id() as f32, p.seed, 0.0],
+                velocity: [p.velocity.x as f32, p.velocity.y as f32, p.velocity.z as f32, 0.0],
+                glow: [p.glow[0], p.glow[1], p.glow[2], 0.0],
+            };
+            (r.length_squared(), i)
+        }));
         if v.is_empty() {
             return Ok(0);
         }
         v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let instances: Vec<ParticleInstance> = v.into_iter().map(|(_, i)| i).collect();
-        let bytes = as_bytes(&instances);
+        let instances = &mut self.particle_instances;
+        instances.clear();
+        instances.extend(v.iter().map(|&(_, i)| i));
+        let bytes = as_bytes(instances);
         // SAFETY: the buffer holds MAX_PARTICLES instances and `instances`
         // at most that many; the GPU finished with this frame slot's buffer
         // (its fence was waited on before this call).
@@ -2996,14 +3267,16 @@ impl Renderer {
     /// Write the overlay's rectangles and shaped quads, in the order they
     /// were added, into this frame's upload buffer as clip-space triangles.
     /// Returns the vertex count.
-    fn write_overlay(&self, idx: usize, scene: &Scene) -> Result<u32> {
+    fn write_overlay(&mut self, idx: usize, scene: &Scene) -> Result<u32> {
         let (rects, quads) = (scene.overlay.rects(), scene.overlay.quads());
         if rects.is_empty() && quads.is_empty() {
             return Ok(0);
         }
         let (sx, sy) = (2.0 / self.width as f32, 2.0 / self.height as f32);
         let clip = |p: [f32; 2]| [p[0] * sx - 1.0, 1.0 - p[1] * sy];
-        let mut v = Vec::with_capacity((rects.len() + quads.len()).min(MAX_OVERLAY_RECTS) * 6);
+        // Into the list kept for it: no allocation (APE-326).
+        let v = &mut self.overlay_vertices;
+        v.clear();
         let quad = |v: &mut Vec<OverlayVertex>, q: &crate::OverlayQuad| {
             let p = |i: usize| OverlayVertex { pos: clip(q.corners[i]), color: q.colors[i], local: q.local[i], shape: q.params, kind: q.kind as u32 };
             v.extend([p(0), p(1), p(2), p(0), p(2), p(3)]);
@@ -3011,7 +3284,7 @@ impl Renderer {
         let mut next_quad = 0;
         for (i, r) in rects.iter().enumerate() {
             while next_quad < quads.len() && quads[next_quad].after <= i {
-                quad(&mut v, &quads[next_quad]);
+                quad(v, &quads[next_quad]);
                 next_quad += 1;
             }
             let (x0, x1) = (r.x * sx - 1.0, (r.x + r.w) * sx - 1.0);
@@ -3021,10 +3294,10 @@ impl Renderer {
             v.extend([p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y0), p(x1, y1), p(x0, y1)]);
         }
         for q in &quads[next_quad..] {
-            quad(&mut v, q);
+            quad(v, q);
         }
         v.truncate(MAX_OVERLAY_RECTS * 6);
-        let bytes = as_bytes(&v);
+        let bytes = as_bytes(v);
         // SAFETY: the buffer holds MAX_OVERLAY_RECTS * 6 vertices and `v` at
         // most that many; the GPU finished with this frame's buffer (the
         // frame fence was waited on before this call).
@@ -3177,64 +3450,75 @@ impl Renderer {
             ground[11] = (self.ground_level - cam.position.z - 0.05) as f32;
             ground[15] = 1.0;
             let ground = ObjectConstants::new(ground, &Material::default(), [1.0; 4]);
-            // Per-object constants once per frame, shared by every view and
-            // the shadow pass, with world bounding spheres (for culling
-            // shadow casters per cascade).
-            let boxes: Vec<(ObjectConstants, Vec3, f64)> = scene
-                .boxes
-                .iter()
-                .map(|b| {
-                    let c = ObjectConstants::new(box_world(b, cam.position), &Material::matte(b.color), normal_scale(b.size));
-                    (c, b.center, 0.5 * b.size.length())
-                })
-                .collect();
-            // Static meshes in their distance range: (mesh, constants,
-            // world centre, radius, casts shadows, its detail); the ground's
-            // shadow casters apart (never seen).
-            let mut ground_casters: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::new();
-            let statics: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)> = self
-                .static_meshes
-                .iter()
-                .filter_map(|m| {
-                    // From the origin, which every level of a patch shares
-                    // (not the mesh's own bounding sphere: APE-102).
-                    let range = m.draw_range.map(|d| d * self.detail_distance);
-                    if !in_draw_range(m.origin, range, cam.position) {
-                        return None;
-                    }
-                    let centre = m.origin + m.gpu.center;
-                    let c = ObjectConstants::new(mesh_world(m.origin, cam.position), &m.material, [1.0; 4]);
-                    if m.shadow_only {
-                        ground_casters.push((&m.gpu, c, centre, m.gpu.radius));
-                        return None;
-                    }
-                    Some((&m.gpu, c, centre, m.gpu.radius, m.cast_shadows, m.material.detail))
-                })
-                .collect();
+            // The frame's lists, refilled in place (APE-326); back into
+            // `self` at the end of the frame.
+            let mut lists = std::mem::take(&mut self.lists);
+            // Boxes' constants once per frame, shared by every view and the
+            // shadow pass, with world bounding spheres (for culling shadow
+            // casters per cascade).
+            lists.boxes.clear();
+            lists.boxes.extend(scene.boxes.iter().map(|b| BoxDraw {
+                constants: ObjectConstants::new(box_world(b, cam.position), &Material::matte(b.color), normal_scale(b.size)),
+                centre: b.center,
+                radius: 0.5 * b.size.length(),
+            }));
+            // Static meshes in their distance range, the ground's shadow
+            // casters apart (never seen). Their constants are made as they
+            // are drawn: only the translation moves.
+            let statics = &self.statics;
+            lists.in_range.clear();
+            lists.ground_casters.clear();
+            for (i, (&origin, range)) in statics.origin.iter().zip(&statics.draw_range).enumerate() {
+                // From the origin, which every level of a patch shares (not
+                // the mesh's own bounding sphere: APE-102).
+                if !in_draw_range(origin, range.map(|d| d * self.detail_distance), cam.position) {
+                    continue;
+                }
+                match statics.role[i] {
+                    StaticRole::ShadowOnly => lists.ground_casters.push(i as u32),
+                    _ => lists.in_range.push(i as u32),
+                }
+            }
             let decal_count = self.decals.count();
             let decal_constants = self
                 .decals
                 .origin
                 .map(|o| ObjectConstants::new(mesh_world(o, cam.position), &Material::default(), [1.0; 4]));
             let decal_vbv = self.decals.vbv(idx);
-            // Dynamic meshes: (mesh, constants, world centre, radius), the
-            // opaque ones (with their detail) and the spoke blur discs and
-            // glass (drawn see-through).
-            let mut instances: Vec<(&GpuMesh, ObjectConstants, Vec3, f64, Detail)> = Vec::with_capacity(scene.meshes.len());
-            let mut spokes: Vec<(&GpuMesh, ObjectConstants, Vec3, f64)> = Vec::new();
+            // Dynamic meshes: constants, world centre and radius, the opaque
+            // ones and the spoke blur discs and glass (drawn see-through)
+            // apart.
+            lists.instances.clear();
+            lists.opaque.clear();
+            lists.see_through.clear();
+            lists.reserve_instances(scene.meshes.len());
             for i in scene.meshes {
                 let Some(gpu) = self.meshes.get(i.mesh.0 as usize).and_then(Option::as_ref) else { continue };
                 let world = instance_world(i.position, i.orientation, i.scale, cam.position);
-                let c = ObjectConstants::new(world, &i.material, normal_scale(i.scale));
                 let s = i.scale;
-                let center = i.position + i.orientation.rotate(Vec3::new(gpu.center.x * s.x, gpu.center.y * s.y, gpu.center.z * s.z));
-                let radius = gpu.radius * s.x.abs().max(s.y.abs()).max(s.z.abs());
+                let k = lists.instances.len() as u32;
+                lists.instances.push(InstanceDraw {
+                    mesh: i.mesh.0,
+                    constants: ObjectConstants::new(world, &i.material, normal_scale(i.scale)),
+                    centre: i.position + i.orientation.rotate(Vec3::new(gpu.center.x * s.x, gpu.center.y * s.y, gpu.center.z * s.z)),
+                    radius: gpu.radius * s.x.abs().max(s.y.abs()).max(s.z.abs()),
+                    detail: i.material.detail,
+                });
                 if matches!(i.material.detail, Detail::Spokes | Detail::Glass) {
-                    spokes.push((gpu, c, center, radius));
+                    lists.see_through.push(k);
                 } else {
-                    instances.push((gpu, c, center, radius, i.material.detail));
+                    lists.opaque.push(k);
                 }
             }
+            // The mirrors' images: the scene from the camera's reflection
+            // in each glass that faces it, one above the other.
+            lists.mirrors.clear();
+            lists.mirrors.extend(scene.effects.mirrors.iter().take(MAX_MIRRORS).enumerate().filter(|(_, m)| m.faces(cam.position)).map(|(k, m)| {
+                let (vp, sky) = m.view_projection(cam.position);
+                (k as u32, vp, sky)
+            }));
+            views(scene, self.width, self.height, &mut lists.views);
+            let objects = Objects { statics, meshes: &self.meshes, instances: &lists.instances, camera: cam.position };
 
             // Shadow pass: each cascade's depth seen from the sun, with only
             // the casters that can reach it.
@@ -3253,17 +3537,19 @@ impl Renderer {
                     list.ClearDepthStencilView(shadow_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
                     list.IASetVertexBuffers(0, Some(&[self.vbv]));
                     list.IASetIndexBuffer(Some(&self.ibv));
-                    for (b, center, radius) in &boxes {
-                        if cascade.may_cast(*center, *radius) && cascade.resolves(*radius) {
-                            draw(&b.with(cascade.view_proj, camera), CUBE_INDICES, 0, 0);
+                    for b in &lists.boxes {
+                        if cascade.may_cast(b.centre, b.radius) && cascade.resolves(b.radius) {
+                            draw(&b.constants.with(cascade.view_proj, camera), CUBE_INDICES, 0, 0);
                         }
                     }
                     let mut bound: Option<*const GpuMesh> = None;
-                    let mut cast = |m: &GpuMesh, c: &ObjectConstants, center: Vec3, radius: f64, camera: [f32; 4]| {
+                    let mut cast = |d: Drawn, camera: [f32; 4]| {
                         // Off this cascade, or too small for its texels.
-                        if !cascade.may_cast(center, radius) || !cascade.resolves(radius) {
+                        let (centre, radius) = objects.sphere(d);
+                        if !cascade.may_cast(centre, radius) || !cascade.resolves(radius) {
                             return;
                         }
+                        let Some((m, c, _)) = objects.get(d) else { return };
                         let id = m as *const GpuMesh;
                         if bound != Some(id) {
                             list.IASetVertexBuffers(0, Some(&[m.vbv]));
@@ -3272,13 +3558,17 @@ impl Renderer {
                         }
                         draw(&c.with(cascade.view_proj, camera), m.index_count, 0, 0);
                     };
-                    let solid = statics.iter().filter(|s| s.4 && s.5 != Detail::Leaves).map(|s| (s.0, s.1, s.2, s.3));
-                    for (m, c, center, radius) in solid.chain(instances.iter().map(|i| (i.0, i.1, i.2, i.3))) {
-                        cast(m, &c, center, radius, camera);
+                    for &i in &lists.in_range {
+                        if statics.cast_shadows[i as usize] && statics.detail[i as usize] != Detail::Leaves {
+                            cast(Drawn::Static(i), camera);
+                        }
+                    }
+                    for &k in &lists.opaque {
+                        cast(Drawn::Instance(k), camera);
                     }
                     if GROUND_CASCADES.contains(&k) {
-                        for (m, c, center, radius) in &ground_casters {
-                            cast(m, c, *center, *radius, camera);
+                        for &i in &lists.ground_casters {
+                            cast(Drawn::Static(i), camera);
                         }
                     }
                     // Leaf cards, cut to their leaves, into the inner
@@ -3292,8 +3582,10 @@ impl Renderer {
                         list.SetPipelineState(&sm.leaves_pso);
                         let lowest = focus.z - cam.position.z - GROUND_BELOW;
                         let card_camera = [SHARP_LEAVES as f32, lowest as f32, 0.0, cascade.reach.min(1e6) as f32];
-                        for s in statics.iter().filter(|s| s.4 && s.5 == Detail::Leaves) {
-                            cast(s.0, &s.1, s.2, s.3, card_camera);
+                        for &i in &lists.in_range {
+                            if statics.cast_shadows[i as usize] && statics.detail[i as usize] == Detail::Leaves {
+                                cast(Drawn::Static(i), card_camera);
+                            }
                         }
                         list.SetPipelineState(&sm.pso);
                     }
@@ -3345,10 +3637,11 @@ impl Renderer {
             };
             // Meshes, binding buffers only when the mesh changes (the same
             // mesh drawn many times in a row binds once).
-            let draw_meshes = |meshes: &[(&GpuMesh, ObjectConstants)], view_proj: Mat4| {
+            let draw_meshes = |meshes: &[Drawn], view_proj: Mat4| {
                 let mut bound: Option<*const GpuMesh> = None;
-                for (m, c) in meshes {
-                    let id = *m as *const GpuMesh;
+                for &d in meshes {
+                    let Some((m, c, _)) = objects.get(d) else { continue };
+                    let id = m as *const GpuMesh;
                     if bound != Some(id) {
                         list.IASetVertexBuffers(0, Some(&[m.vbv]));
                         list.IASetIndexBuffer(Some(&m.ibv));
@@ -3360,16 +3653,17 @@ impl Renderer {
             // Lit meshes of draw group `group`, each drawn with the pipeline
             // whose entry point shades its detail: the group's own, unless
             // it is of a kind the group does not otherwise draw.
-            let draw_lit = |psos: &ScenePipelines, group: Lit, meshes: &[(&GpuMesh, ObjectConstants, Detail)], view_proj: Mat4| {
+            let draw_lit = |psos: &ScenePipelines, group: Lit, meshes: &[Drawn], view_proj: Mat4| {
                 let mut set: Option<Lit> = None;
                 let mut bound: Option<*const GpuMesh> = None;
-                for (m, c, detail) in meshes {
-                    let lit = group.for_detail(*detail);
+                for &d in meshes {
+                    let Some((m, c, detail)) = objects.get(d) else { continue };
+                    let lit = group.for_detail(detail);
                     if set != Some(lit) {
                         list.SetPipelineState(psos.lit_pso(lit));
                         set = Some(lit);
                     }
-                    let id = *m as *const GpuMesh;
+                    let id = m as *const GpuMesh;
                     if bound != Some(id) {
                         list.IASetVertexBuffers(0, Some(&[m.vbv]));
                         list.IASetIndexBuffer(Some(&m.ibv));
@@ -3389,9 +3683,9 @@ impl Renderer {
             // A view's opaque scene, its skid marks and its sky: `view_proj`
             // from camera-relative positions, `sky_proj` the same from the
             // view's own eye (it differs for a mirror), drawn with `psos`
-            // into the viewport (x, y, w, h); `profile`: the view's index
-            // among those profiled.
-            let draw_scene = |psos: &ScenePipelines, view_proj: Mat4, sky_proj: Mat4, rect: (u32, u32, u32, u32), profile: Option<usize>| {
+            // into the viewport (x, y, w, h), from lists `v` refilled for
+            // it; `profile`: the view's index among those profiled.
+            let draw_scene = |v: &mut ViewLists, psos: &ScenePipelines, view_proj: Mat4, sky_proj: Mat4, rect: (u32, u32, u32, u32), profile: Option<usize>| {
                 let (x, y, w, h) = rect;
                 list.IASetVertexBuffers(0, Some(&[self.vbv]));
                 list.IASetIndexBuffer(Some(&self.ibv));
@@ -3400,8 +3694,8 @@ impl Renderer {
                 // then the ground under it all.
                 mark(profile, 0);
                 list.SetPipelineState(&psos.boxes);
-                for (b, _, _) in &boxes {
-                    draw(&b.with(view_proj, camera), CUBE_INDICES, 0, 0);
+                for b in &lists.boxes {
+                    draw(&b.constants.with(view_proj, camera), CUBE_INDICES, 0, 0);
                 }
                 // What this view can see (bounding spheres against its
                 // frustum; the triple screens and mirrors each cull their
@@ -3410,32 +3704,51 @@ impl Renderer {
                 let seen = |centre: Vec3, radius: f64| sphere_in_frustum(&planes, centre - cam.position, radius);
                 // The cars; the crowns up close, their rims cut to leaves
                 // in their own pipeline (APE-129); the rest of the scenery.
-                // The hazy crowns further out (APE-147) come after it all.
-                let crown = |s: &&(&GpuMesh, ObjectConstants, Vec3, f64, bool, Detail)| s.5 == Detail::Foliage && s.1.surface[1] > 0.5;
-                let opaque = statics.iter().filter(|s| !matches!(s.5, Detail::Fence | Detail::Leaves) && !crown(s)).map(|s| (s.0, s.1, s.2, s.3, s.5));
-                let (mut hazes, crowns): (Vec<_>, Vec<_>) =
-                    statics.iter().filter(|s| crown(s) && seen(s.2, s.3)).map(|s| (s.0, s.1, (s.2 - cam.position).length() - s.3)).partition(|s| s.1.surface[1] > 1.5);
+                // The hazy crowns further out (APE-147) and the leaf cards
+                // come after it all, nearest first.
+                v.cars.clear();
+                v.cars.extend(lists.opaque.iter().filter(|&&k| seen(lists.instances[k as usize].centre, lists.instances[k as usize].radius)).map(|&k| Drawn::Instance(k)));
+                v.crowns.clear();
+                v.rest.clear();
+                v.haze_order.clear();
+                v.leaf_order.clear();
+                for &i in &lists.in_range {
+                    let (centre, radius) = (statics.centre[i as usize], statics.radius[i as usize]);
+                    let role = statics.role[i as usize];
+                    if matches!(role, StaticRole::Fence | StaticRole::ShadowOnly) || !seen(centre, radius) {
+                        continue;
+                    }
+                    let distance = || (centre - cam.position).length() - radius;
+                    match role {
+                        StaticRole::Opaque => v.rest.push(Drawn::Static(i)),
+                        StaticRole::Crown => v.crowns.push(Drawn::Static(i)),
+                        StaticRole::Haze => v.haze_order.push((distance(), i)),
+                        StaticRole::Leaves => v.leaf_order.push((distance(), i)),
+                        StaticRole::Fence | StaticRole::ShadowOnly => {}
+                    }
+                }
                 // Hazes nearest first, as the leaf cards: what they cover
                 // hides what lies behind them.
-                hazes.sort_by(|a, b| a.2.total_cmp(&b.2));
-                let hazes: Vec<(&GpuMesh, ObjectConstants)> = hazes.into_iter().map(|h| (h.0, h.1)).collect();
-                let crowns: Vec<(&GpuMesh, ObjectConstants)> = crowns.into_iter().map(|c| (c.0, c.1)).collect();
-                let cars: Vec<(&GpuMesh, ObjectConstants, Detail)> = instances.iter().filter(|v| seen(v.2, v.3)).map(|v| (v.0, v.1, v.4)).collect();
-                let (rest, orders): (Vec<(&GpuMesh, ObjectConstants, Detail)>, Vec<u8>) =
-                    opaque.filter(|v| seen(v.2, v.3)).map(|v| ((v.0, v.1, v.4), draw_order(v.4))).unzip();
-                draw_lit(psos, Lit::Car, &cars, view_proj);
+                sort_nearest_first(&mut v.haze_order);
+                v.hazes.clear();
+                v.hazes.extend(v.haze_order.iter().map(|&(_, i)| Drawn::Static(i)));
+                draw_lit(psos, Lit::Car, &v.cars, view_proj);
                 mark(profile, 1);
-                if !crowns.is_empty() {
+                if !v.crowns.is_empty() {
                     list.SetPipelineState(&psos.crowns);
-                    draw_meshes(&crowns, view_proj);
+                    draw_meshes(&v.crowns, view_proj);
                 }
                 mark(profile, 2);
                 // The rest in `draw_order` (scenery, track, terrain, far
                 // land), each a group of its own when profiled.
+                let order_of = |d: &Drawn| match *d {
+                    Drawn::Static(i) => usize::from(statics.order[i as usize]),
+                    Drawn::Instance(_) => usize::MAX,
+                };
                 let mut start = 0;
                 for (order, group) in [Lit::Scenery, Lit::Track, Lit::Terrain, Lit::Grass].into_iter().enumerate() {
-                    let end = start + orders[start..].partition_point(|&o| usize::from(o) <= order);
-                    draw_lit(psos, group, &rest[start..end], view_proj);
+                    let end = start + v.rest[start..].partition_point(|d| order_of(d) <= order);
+                    draw_lit(psos, group, &v.rest[start..end], view_proj);
                     start = end;
                     mark(profile, 3 + order);
                 }
@@ -3443,24 +3756,20 @@ impl Renderer {
                 // and drawn before the scenery, the terrain and the hills
                 // every one behind those was shaded too (0.84 times the
                 // screen's pixels on a January bench).
-                if !hazes.is_empty() {
+                if !v.hazes.is_empty() {
                     list.SetPipelineState(&psos.hazes);
-                    draw_meshes(&hazes, view_proj);
+                    draw_meshes(&v.hazes, view_proj);
                 }
                 mark(profile, 7);
                 // Leaf cards after what is solid (the crowns' cores hide
                 // most of them), nearest first, so the depth test spares
                 // what lies behind the leaves in front.
-                let mut leaves: Vec<(&GpuMesh, ObjectConstants, f64)> = statics
-                    .iter()
-                    .filter(|s| s.5 == Detail::Leaves && seen(s.2, s.3))
-                    .map(|s| (s.0, s.1, (s.2 - cam.position).length() - s.3))
-                    .collect();
-                if !leaves.is_empty() {
-                    leaves.sort_by(|a, b| a.2.total_cmp(&b.2));
-                    let leaves: Vec<(&GpuMesh, ObjectConstants)> = leaves.into_iter().map(|l| (l.0, l.1)).collect();
+                if !v.leaf_order.is_empty() {
+                    sort_nearest_first(&mut v.leaf_order);
+                    v.leaves.clear();
+                    v.leaves.extend(v.leaf_order.iter().map(|&(_, i)| Drawn::Static(i)));
                     list.SetPipelineState(&psos.leaves);
-                    draw_meshes(&leaves, view_proj);
+                    draw_meshes(&v.leaves, view_proj);
                 }
                 mark(profile, 8);
                 list.SetPipelineState(&psos.ground);
@@ -3484,47 +3793,35 @@ impl Renderer {
                 mark(profile, SCENE_GROUPS.len());
             };
             // Fence fabric this view sees, see-through over everything
-            // opaque and the sky.
-            let draw_fences = |pso: &ID3D12PipelineState, view_proj: Mat4| {
+            // opaque and the sky, into `fences` refilled for it.
+            let draw_fences = |fences: &mut Vec<Drawn>, pso: &ID3D12PipelineState, view_proj: Mat4| {
                 let planes = frustum_planes(&view_proj);
-                let fences: Vec<(&GpuMesh, ObjectConstants)> = statics
-                    .iter()
-                    .filter(|s| s.5 == Detail::Fence && sphere_in_frustum(&planes, s.2 - cam.position, s.3))
-                    .map(|s| (s.0, s.1))
-                    .collect();
+                fences.clear();
+                for &i in &lists.in_range {
+                    let i_ = i as usize;
+                    if statics.role[i_] == StaticRole::Fence && sphere_in_frustum(&planes, statics.centre[i_] - cam.position, statics.radius[i_]) {
+                        fences.push(Drawn::Static(i));
+                    }
+                }
                 if !fences.is_empty() {
                     list.SetPipelineState(pso);
-                    draw_meshes(&fences, view_proj);
+                    draw_meshes(fences, view_proj);
                 }
             };
 
-            // The mirrors' images: the scene from the camera's reflection
-            // in each glass that faces it, one above the other.
-            let mirrors: Vec<(u32, Mat4, Mat4)> = scene
-                .effects
-                .mirrors
-                .iter()
-                .take(MAX_MIRRORS)
-                .enumerate()
-                .filter(|(_, m)| m.faces(cam.position))
-                .map(|(k, m)| {
-                    let (vp, sky) = m.view_projection(cam.position);
-                    (k as u32, vp, sky)
-                })
-                .collect();
             {
                 let image = &self.mirrors.image;
                 list.ResourceBarrier(&[transition(image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                 let (mirror_rtv, mirror_dsv) = (self.rtv(MIRROR_RTV), self.dsv(DSV_MIRROR));
                 list.OMSetRenderTargets(1, Some(&mirror_rtv), false, Some(&mirror_dsv));
                 list.ClearRenderTargetView(mirror_rtv, &BLACK, None);
-                if !mirrors.is_empty() {
+                if !lists.mirrors.is_empty() {
                     list.ClearDepthStencilView(mirror_dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0, 0, None);
                     let [w, h] = MIRROR_SIZE;
-                    for &(k, vp, sky) in &mirrors {
+                    for &(k, vp, sky) in &lists.mirrors {
                         set_rect(0, k * h, w, h);
-                        draw_scene(&self.mirror_psos, vp, sky, (0, k * h, w, h), None);
-                        draw_fences(&self.mirror_psos.fence, vp);
+                        draw_scene(&mut lists.view, &self.mirror_psos, vp, sky, (0, k * h, w, h), None);
+                        draw_fences(&mut lists.view.fences, &self.mirror_psos.fence, vp);
                     }
                 }
                 list.ResourceBarrier(&[transition(image, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
@@ -3533,10 +3830,10 @@ impl Renderer {
 
             // The views: each one's opaque scene and sky.
             list.OMSetRenderTargets(1, Some(&scene_rtv), false, Some(&dsv));
-            let views = views(scene, self.width, self.height);
+            let views = &lists.views;
             for (v, &(x, w, view_proj)) in views.iter().enumerate() {
                 set_view(x, w);
-                draw_scene(&self.view_psos, view_proj, view_proj, (x, 0, w, self.height), (v < PROFILED_VIEWS).then_some(v));
+                draw_scene(&mut lists.view, &self.view_psos, view_proj, view_proj, (x, 0, w, self.height), (v < PROFILED_VIEWS).then_some(v));
             }
             let profiled_views = if scene_profiler.is_some() { views.len().min(PROFILED_VIEWS) } else { 0 };
             timestamp(3);
@@ -3555,15 +3852,21 @@ impl Renderer {
                 SizeInBytes: particle_count.max(1) * size_of::<ParticleInstance>() as u32,
                 StrideInBytes: size_of::<ParticleInstance>() as u32,
             };
-            for &(x, w, view_proj) in &views {
+            for &(x, w, view_proj) in views {
                 set_view(x, w);
-                draw_fences(&self.view_psos.fence, view_proj);
+                draw_fences(&mut lists.view.fences, &self.view_psos.fence, view_proj);
                 let planes = frustum_planes(&view_proj);
-                let blurred: Vec<(&GpuMesh, ObjectConstants)> =
-                    spokes.iter().filter(|s| sphere_in_frustum(&planes, s.2 - cam.position, s.3)).map(|s| (s.0, s.1)).collect();
+                let blurred = &mut lists.view.blurred;
+                blurred.clear();
+                for &k in &lists.see_through {
+                    let d = &lists.instances[k as usize];
+                    if sphere_in_frustum(&planes, d.centre - cam.position, d.radius) {
+                        blurred.push(Drawn::Instance(k));
+                    }
+                }
                 if !blurred.is_empty() {
                     list.SetPipelineState(&self.spokes_pso);
-                    draw_meshes(&blurred, view_proj);
+                    draw_meshes(blurred, view_proj);
                 }
                 let c = view_constants(x, 0, w, self.height, view_proj);
                 if particle_count > 0 {
@@ -3592,7 +3895,7 @@ impl Renderer {
             let reflections = self.reflections && scene.effects.weather.wetness > 0.0;
             // The last frame's reflections are blended in unless the camera
             // cut (APE-140); this frame's go to the other target.
-            let history = reflections && self.ssr_history.continues(&cam, &views);
+            let history = reflections && self.ssr_history.continues(&cam, views);
             let ssr_now_in_b = !self.ssr_history.in_b;
             let ssr_frame = self.ssr_history.frames;
             let last_ssr = (self.ssr_history.camera.map_or(cam.position, |c| c.position), &self.ssr_history.views);
@@ -3603,7 +3906,7 @@ impl Renderer {
                 let target = self.rtv(rtv);
                 list.OMSetRenderTargets(1, Some(&target), false, None);
                 list.SetPipelineState(pso);
-                for &(x, w, view_proj) in &views {
+                for &(x, w, view_proj) in views {
                     let (x0, x1) = (x / 2, (x + w).div_ceil(2));
                     set_rect(x0, 0, x1 - x0, rows);
                     full_screen(x, 0, w, self.height, view_proj);
@@ -3848,9 +4151,12 @@ impl Renderer {
             if !reflections {
                 self.ssr_history.valid = false;
             } else if readback.is_none() || shown_capture {
-                self.ssr_history =
-                    SsrHistory { valid: true, in_b: ssr_now_in_b, camera: Some(cam), views: views.clone(), frames: ssr_frame.wrapping_add(1) };
+                let h = &mut self.ssr_history;
+                (h.valid, h.in_b, h.camera, h.frames) = (true, ssr_now_in_b, Some(cam), ssr_frame.wrapping_add(1));
+                // Copied into the history's own list: no allocation.
+                h.views.clone_from(views);
             }
+            self.lists = lists;
 
             list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -3955,7 +4261,7 @@ fn create_timer(device: &ID3D12Device, queue: &ID3D12CommandQueue, count_scene_p
             pending: [false; FRAME_COUNT],
             with_shadows: [false; FRAME_COUNT],
             screenshot: [false; FRAME_COUNT],
-            stats: FrameStats::default(),
+            stats: FrameStats::new(),
             scene: create_scene_profiler(device, count_scene_pixels)?,
         })
     }
