@@ -5,7 +5,7 @@
 //! chassis exists. Also [`Wheel`]: one wheel with its own tire, for the
 //! rigs and tests that step a wheel alone.
 
-use crate::wheel::{TireModel, WheelInput, WheelOutput, WheelParams, WheelState};
+use crate::wheel::{TireModel, WheelInput, WheelOutput, WheelParams, Wheels};
 use apex_tire::{Ambient, BrushState, ThermalState, Tire};
 use std::sync::Arc;
 
@@ -40,26 +40,22 @@ impl QuarterCar {
     }
 }
 
-/// A wheel with its own tire and parameters: [`WheelState`] stepped alone,
-/// for the tire rig, the quarter car and the wheel's tests. The car keeps
-/// its four wheels' states apart from their tires (APE-392); this bundles
-/// them for a wheel on its own.
+/// A wheel with its own tire and parameters: one lane of [`Wheels`]
+/// stepped alone, for the tire rig, the quarter car and the wheel's tests.
+/// The car keeps its four wheels' states as columns apart from their tires
+/// (APE-392, APE-393); this bundles them for a wheel on its own.
 #[derive(Debug, Clone)]
 pub struct Wheel {
     tire: Arc<Tire>,
     params: WheelParams,
-    state: WheelState,
+    state: Wheels<1>,
 }
 
 impl Wheel {
     /// A wheel at rest with a warm tire (`Thermal::warm`: grip factor 1).
     pub fn new(tire: Arc<Tire>, params: WheelParams) -> Self {
-        let state = WheelState::new(&tire);
+        let state = Wheels::new([&*tire]);
         Self { tire, params, state }
-    }
-
-    pub fn state(&self) -> &WheelState {
-        &self.state
     }
 
     pub fn tire(&self) -> &Tire {
@@ -67,73 +63,73 @@ impl Wheel {
     }
 
     pub fn tire_model(&self) -> TireModel {
-        self.state.tire_model()
+        self.state.tire_model(0)
     }
 
-    /// See [`WheelState::set_tire_model`].
+    /// See [`Wheels::set_tire_model`].
     pub fn set_tire_model(&mut self, model: TireModel) -> Result<(), String> {
-        self.state.set_tire_model(&self.tire, model)
+        self.state.set_tire_model(0, &self.tire, model)
     }
 
     pub fn brush_state(&self) -> &BrushState {
-        self.state.brush_state()
+        self.state.brush_state(0)
     }
 
     pub fn thermal(&self) -> &ThermalState {
-        self.state.thermal()
+        self.state.thermal(0)
     }
 
     pub fn set_thermal(&mut self, state: ThermalState) {
-        self.state.set_thermal(state);
+        self.state.set_thermal(0, state);
     }
 
     pub fn ambient(&self) -> &Ambient {
-        self.state.ambient()
+        self.state.ambient(0)
     }
 
     pub fn set_ambient(&mut self, ambient: Ambient) {
-        self.state.set_ambient(ambient);
+        self.state.set_ambient(0, ambient);
     }
 
     pub fn set_thermal_grip(&mut self, on: bool) {
-        self.state.set_thermal_grip(on);
+        self.state.set_thermal_grip(0, on);
     }
 
     pub fn thermal_grip_enabled(&self) -> bool {
-        self.state.thermal_grip_enabled()
+        self.state.thermal_grip_enabled(0)
     }
 
     /// Gauge inflation pressure [Pa].
     pub fn pressure(&self) -> f64 {
-        self.state.pressure(&self.tire)
+        self.state.pressure(0, &self.tire)
     }
 
-    /// See [`WheelState::thermal_grip`].
+    /// See [`Wheels::thermal_grip`].
     pub fn thermal_grip(&self) -> f64 {
-        self.state.thermal_grip(&self.tire)
+        self.state.thermal_grip(0, &self.tire)
     }
 
     pub fn omega(&self) -> f64 {
-        self.state.omega()
+        self.state.omega(0)
     }
 
     pub fn set_omega(&mut self, omega: f64) {
-        self.state.set_omega(omega);
+        self.state.set_omega(0, omega);
     }
 
-    /// See [`WheelState::set_rolling`].
+    /// See [`Wheels::set_rolling`].
     pub fn set_rolling(&mut self, vx: f64, fz: f64) {
-        self.state.set_rolling(&self.tire, vx, fz);
+        self.state.set_rolling(0, &self.tire, vx, fz);
     }
 
-    /// See [`WheelState::update_contact`].
+    /// See [`Wheels::update_contact`].
     pub fn update_contact(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
-        self.state.update_contact(&self.tire, &self.params, input, dt)
+        self.state.update_contact(0, &self.tire, &self.params, input, dt)
     }
 
-    /// See [`WheelState::integrate_spin`].
+    /// See [`Wheels::integrate_spin`].
     pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) -> f64 {
-        self.state.integrate_spin(self.params.inertia, out, fz, drive_torque, brake_torque, dt)
+        self.state.integrate_spin(0, self.params.inertia, out, fz, drive_torque, brake_torque, dt)
     }
 
     pub fn inertia(&self) -> f64 {
@@ -142,6 +138,6 @@ impl Wheel {
 
     /// Contact then spin, for a wheel with no driveline coupling.
     pub fn step(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
-        self.state.step(&self.tire, &self.params, input, dt)
+        self.state.step(0, &self.tire, &self.params, input, dt)
     }
 }

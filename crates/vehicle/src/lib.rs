@@ -35,7 +35,7 @@ pub use ground::Ground;
 pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};
 pub use params::{CarDefinition, CarParams};
 pub use quarter_car::Wheel;
-pub use wheel::{TireModel, WheelInput, WheelOutput, WheelParams, WheelState};
+pub use wheel::{TireModel, WheelInput, WheelOutput, WheelParams, Wheels};
 
 /// Standard gravity [m/s^2].
 pub const GRAVITY: f64 = 9.81;

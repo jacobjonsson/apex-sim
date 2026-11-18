@@ -34,8 +34,10 @@ Use columns (a `Vec` per field) where a loop runs over many items:
 stations, scenery, telemetry. Use `[f64; 4]` lanes for per-wheel state,
 so a stage of the step runs over all four wheels at once.
 
-Why: a loop reads only the fields it needs, packed together, and the
-compiler can vectorize a lane loop.
+Why: a loop reads only the fields it needs, packed together, and a
+stage of the step reads as what it computes, without a loop around it.
+(On the x86-64 baseline, SSE2, the compiler keeps the FF1600's lanes
+scalar: the payoff is the layout, not SIMD; APE-393.)
 
 Follows it:
 - `RacingLine` (`crates/track/src/racing_line.rs`): one column per
@@ -44,9 +46,17 @@ Follows it:
   compressed rows, `starts` and `items` as `u32`s.
 - `BrushState` (`crates/tire/src/brush.rs`): fixed-size arrays per
   bristle cell.
+- The car's wheels and corners (APE-393): `Wheels<N>`
+  (`crates/vehicle/src/wheel.rs`) holds each wheel quantity as an
+  `[f64; N]` column, one lane per wheel (four on the car, one on a
+  rig's lone wheel), and `Corners` in `car.rs` the suspension's travel
+  and yield. `Car::step` runs named stages over the four lanes, each a
+  function of the model over the state (`impl CarModel` in `car.rs`):
+  suspension kinematics, ground contact, contact patches, tire forces,
+  thermal, the tires on the body, wheel spin, brakes, suspension forces,
+  unsprung masses.
 
-Brings the rest in line: APE-393 (the FF1600's wheels as 4-lane
-columns), APE-394 (`Track::locate` over station columns), APE-396 (the
+Brings the rest in line: APE-394 (`Track::locate` over station columns), APE-396 (the
 telemetry recorder as columns), APE-398 (the barrier walls' grid as
 compressed rows, not a `HashMap`).
 
