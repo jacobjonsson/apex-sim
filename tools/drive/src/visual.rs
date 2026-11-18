@@ -6,22 +6,26 @@
 //!
 //! The parts, by node name (each node with everything under it):
 //!
-//! - `body`, `body_lod1`, `body_lod2`: what rides on the sprung body, in
-//!   the car's ground frame (x forward, y left, z up, the origin on the
-//!   ground under the CG at design ride height; `apex_render::gltf` turns
-//!   glTF's +y up into it). A missing coarser level is the next finer
-//!   one. With a model body the procedural body, suspension, driver's
-//!   arms and cockpit are not drawn: the model brings its own.
-//! - `wheel_front`, `wheel_rear` (and `_lod1`, `_lod2`): the left wheel of
-//!   each axle in its own frame, as the node places it: the axle along
-//!   its y, the outboard face to +y, the origin at the wheel's centre. The
-//!   sim poses all four (`CarModel::wheel_pose`: the right ones turned
-//!   half round). Without them the procedural wheels are drawn.
+//! - `body`: what rides on the sprung body, in the car's ground frame (x
+//!   forward, y left, z up, the origin on the ground under the CG at
+//!   design ride height; `apex_render::gltf` turns glTF's +y up into it).
+//!   With a model body the procedural body, suspension, driver's arms and
+//!   cockpit are not drawn: the model brings its own.
+//! - `wheel_front`, `wheel_rear`: the left wheel of each axle in its own
+//!   frame, as the node places it: the axle along its y, the outboard face
+//!   to +y, the origin at the wheel's centre. The sim poses all four
+//!   (`CarModel::wheel_pose`: the right ones turned half round). Without
+//!   them the procedural wheels are drawn.
 //! - `steering_wheel`: turns with the steering about its node's x (along
 //!   the column, forwards), as the driver turns it: positive to the left.
 //! - `mirror_left`, `mirror_right`: the mirrors' glass. On the driver's
 //!   car their faces towards the eye show the renderer's mirror images.
 //! - `eye`: the driver's eye, for the cockpit camera.
+//!
+//! One level of detail: the coarser `body_lod1`, `wheel_front_lod2` and so
+//! on that drew the robot field's cars are not read (APE-388: one car on
+//! the track, never small in the picture); a file that has them is warned
+//! of them as nodes that are not parts.
 //!
 //! Materials as glTF's metallic-roughness ones (`Material::textured` with
 //! the file's images as layers of the car's arrays, resampled to
@@ -160,10 +164,10 @@ impl MirrorFace {
 /// A model's parts, as `CarMeshes` draws them.
 #[derive(Debug, Clone, Default)]
 pub struct VisualModel {
-    /// Full, mid and far ([`crate::car_model::Lod`]), ground frame.
-    pub body: Option<[Vec<Piece>; 3]>,
-    /// By level, then front and rear: the left wheel in its own frame.
-    pub wheels: Option<[[Vec<Piece>; 2]; 3]>,
+    /// Ground frame.
+    pub body: Option<Vec<Piece>>,
+    /// Front and rear: the left wheel in its own frame.
+    pub wheels: Option<[Vec<Piece>; 2]>,
     /// Its pivot (ground frame, x along the column) and the pieces in it.
     pub steering_wheel: Option<(Transform, Vec<Piece>)>,
     /// The glass, left then right (ground frame), and its faces.
@@ -178,21 +182,11 @@ pub struct VisualModel {
     pub warnings: Vec<String>,
 }
 
-/// Reads a part by node name, in its own frame or the scene's (see
-/// `VisualModel::from_gltf`).
-type PartReader<'a> = dyn FnMut(&str, bool, &mut VisualModel) -> Result<Option<Vec<Piece>>, String> + 'a;
-
 /// The node names that are parts (see the module docs).
-const PARTS: [&str; 12] = [
+const PARTS: [&str; 6] = [
     "body",
-    "body_lod1",
-    "body_lod2",
     "wheel_front",
-    "wheel_front_lod1",
-    "wheel_front_lod2",
     "wheel_rear",
-    "wheel_rear_lod1",
-    "wheel_rear_lod2",
     "steering_wheel",
     "mirror_left",
     "mirror_right",
@@ -249,17 +243,11 @@ impl VisualModel {
             Ok(Some(pieces))
         };
 
-        let levels = |name: &str, own: bool, out: &mut VisualModel, part: &mut PartReader| -> Result<Option<[Vec<Piece>; 3]>, String> {
-            let Some(full) = part(name, own, out)? else { return Ok(None) };
-            let mid = part(&format!("{name}_lod1"), own, out)?.unwrap_or_else(|| full.clone());
-            let far = part(&format!("{name}_lod2"), own, out)?.unwrap_or_else(|| mid.clone());
-            Ok(Some([full, mid, far]))
-        };
-        out.body = levels("body", false, &mut out, &mut part)?;
-        let front = levels("wheel_front", true, &mut out, &mut part)?;
-        let rear = levels("wheel_rear", true, &mut out, &mut part)?;
+        out.body = part("body", false, &mut out)?;
+        let front = part("wheel_front", true, &mut out)?;
+        let rear = part("wheel_rear", true, &mut out)?;
         out.wheels = match (front, rear) {
-            (Some([f0, f1, f2]), Some([r0, r1, r2])) => Some([[f0, r0], [f1, r1], [f2, r2]]),
+            (Some(f), Some(r)) => Some([f, r]),
             (None, None) => None,
             _ => return Err("a model with wheels needs both wheel_front and wheel_rear".into()),
         };
@@ -289,13 +277,12 @@ impl VisualModel {
         Ok(out)
     }
 
-    /// How many triangles each level draws, wheels four times over.
-    pub fn triangles(&self) -> [usize; 3] {
+    /// How many triangles the model draws, wheels four times over.
+    pub fn triangles(&self) -> usize {
         let count = |p: &[Piece]| p.iter().map(|p| p.mesh.triangle_count()).sum::<usize>();
-        std::array::from_fn(|l| {
-            self.body.as_ref().map_or(0, |b| count(&b[l])) + self.wheels.as_ref().map_or(0, |w| 2 * (count(&w[l][0]) + count(&w[l][1]))) + if l == 0 { self.steering_wheel.as_ref().map_or(0, |s| count(&s.1)) + count(&self.mirror_glass) } else { 0 }
-        })
+        self.body.as_ref().map_or(0, |b| count(b)) + self.wheels.as_ref().map_or(0, |w| 2 * (count(&w[0]) + count(&w[1]))) + self.steering_wheel.as_ref().map_or(0, |s| count(&s.1)) + count(&self.mirror_glass)
     }
+
 }
 
 /// `k` and every node under it.

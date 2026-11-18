@@ -665,7 +665,7 @@ pub(crate) fn render_loop(
             }
         }
         // What the wheels throw.
-        wheel_effects.update(venue.track.as_deref(), wetness, std::iter::once(&snap), camera.position, camera.orientation.rotate(Vec3::X));
+        wheel_effects.update(venue.track.as_deref(), wetness, &snap, camera.position, camera.orientation.rotate(Vec3::X));
 
         // The view: through the visor in the cockpit, riding with the car
         // unless a fixed camera took over.
@@ -815,7 +815,7 @@ pub(crate) fn render_loop(
     frame_meter.print();
 
     if wheel_effects.peak() > 0 {
-        println!("particles: at most {} alive at once (budget {:.0})", wheel_effects.peak(), wheel_effects.budget().own);
+        println!("particles: at most {} alive at once (budget {:.0})", wheel_effects.peak(), crate::effects::BUDGET);
         if wheel_effects.peak_sparks() > 0 {
             println!("sparks (APE-236): at most {} in the air at once", wheel_effects.peak_sparks());
         }

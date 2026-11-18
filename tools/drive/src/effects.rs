@@ -6,15 +6,13 @@
 //! `apex_render::particles` on the simulation's clock, so a paused replay
 //! holds still. Rendering only: nothing here feeds back into physics.
 //!
-//! Every car has its own emitter ([`CarEmitter`]), from its [`Snapshot`]:
-//! today the one car on the track (practice only, APE-386). A wet pack
-//! would throw tens of thousands of particles, so cars share a budget
-//! ([`ParticleBudget`], by quality preset). The player's car comes first:
-//! its spray is the look. The rest is split each frame between the
-//! others (none now) by their distance from the camera
-//! ([`allocate`]), the nearest getting most, and each car throws its share
-//! of what its wheels would, each particle denser and bigger for the ones
-//! it stands in for, and shorter lived. A car far off, or behind the camera (in the mirrors at most),
+//! The car has an emitter ([`CarEmitter`]), fed its [`Snapshot`]: one
+//! car on the track (practice only, APE-386; the share of the budget the
+//! robot field's cars split between them by their distance from the
+//! camera went with them, APE-388). It throws what its wheels would, up
+//! to [`BUDGET`] particles alive; past that, its share of it, each
+//! particle denser and bigger for the ones it stands in for, and shorter
+//! lived. Far off, or behind the camera (in the mirrors at most), it
 //! throws a few big puffs of mist only.
 //!
 //! A plank scraping the road throws sparks (APE-236): the titanium its
@@ -22,7 +20,7 @@
 //! follows the wear (load times sliding speed), from where the skids
 //! touch, at a share of their sliding speed. Titanium lights only when it
 //! is torn off fast ([`SPARK_IGNITION`]). Sparks are few and brief: they
-//! are outside the budget, but for the far cars (none).
+//! are outside the budget, and not thrown when the car is far off.
 
 use crate::quality::Quality;
 use crate::scene::Snapshot;
@@ -97,32 +95,9 @@ pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [
     [spray, mist, dust, grass, smoke, stones]
 }
 
-/// Particles alive at most [particles], every car's together.
-///
-/// The effects pass's cost is the pixels the puffs cover, and the other
-/// cars' are in front of the camera: from the cockpit the player's own
-/// spray is behind the eye (in the chase view it is the picture), the
-/// pack's fills the windscreen. So the player's car keeps its own, and the
-/// others share far fewer, most of them the nearest's.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ParticleBudget {
-    /// The player's car's, at most (its wet spray at full speed is about
-    /// 1700).
-    pub own: f64,
-    /// Every other car's together.
-    pub others: f64,
-}
-
-impl ParticleBudget {
-    pub fn of(q: Quality) -> Self {
-        let others = match q {
-            Quality::High => 500.0,
-            Quality::Medium => 400.0,
-            Quality::Low => 300.0,
-        };
-        Self { own: 2400.0, others }
-    }
-}
+/// The car's wheels' particles alive at most [particles], at every
+/// quality preset (its wet spray at full speed is about 1700).
+pub const BUDGET: f64 = 2400.0;
 
 /// A car throwing `share` of its particles draws each this many times as
 /// dense, at most [`MAX_DENSER`]: by the square root, so a thinned plume
@@ -158,16 +133,13 @@ pub const MAX_DENSER: f64 = 2.0;
 /// ... and its mist: a big faint puff made much denser shows as a ball
 /// hanging over the track, not a haze.
 pub const MAX_DENSER_MIST: f64 = 1.3;
-/// A car this far from the camera [m] has half the nearest's claim on the
-/// budget (it falls with the square of the distance beyond).
-pub const BUDGET_NEAR: f64 = 12.0;
 /// A car more than [`BEHIND_SLACK`] behind the camera counts as this many
 /// times as far: its spray is out of view but for the mirrors.
 pub const BEHIND: f64 = 4.0;
 /// How far behind the camera [m] a car may be and still count as in view
 /// (a car alongside is, a wheel or two back).
 pub const BEHIND_SLACK: f64 = 4.0;
-/// Beyond this distance from the camera [m] (as counted for the budget,
+/// Beyond this distance from the camera [m] (as counted with [`BEHIND`],
 /// times the preset's car detail) a car throws only mist, in a few big
 /// puffs: its spray would be a few pixels.
 pub const MIST_ONLY: f64 = 45.0;
@@ -175,50 +147,6 @@ pub const MIST_ONLY: f64 = 45.0;
 /// each this much bigger at birth [m].
 const FAR_MIST_SHARE: f64 = 0.25;
 const FAR_MIST_RADIUS: f64 = 0.7;
-
-/// A car's claim on the particle budget at `distance` [m] from the camera.
-pub fn weight(distance: f64) -> f64 {
-    1.0 / (1.0 + (distance / BUDGET_NEAR).powi(2))
-}
-
-/// Split `total` particles between cars, each `(distance, demand)`: its
-/// distance from the camera [m] (as counted: see [`BEHIND`]) and the
-/// particles alive its wheels would keep in the air. Each gets a share by
-/// its [`weight`], never more than its demand: what a car does not need
-/// goes to the others in proportion (water filling). Into `out`, one per
-/// car; they add up to at most `total`.
-pub fn allocate(total: f64, cars: &[(f64, f64)], out: &mut Vec<f64>) {
-    out.clear();
-    out.resize(cars.len(), 0.0);
-    let mut open: Vec<usize> = (0..cars.len()).filter(|&i| cars[i].1 > 0.0).collect();
-    let mut left = total.max(0.0);
-    while !open.is_empty() {
-        let sum: f64 = open.iter().map(|&i| weight(cars[i].0)).sum();
-        if sum <= 0.0 {
-            break;
-        }
-        // Everyone whose share at this level covers their demand gets it;
-        // the rest share what is left, at a higher level, until none does.
-        let level = left / sum;
-        let before = open.len();
-        open.retain(|&i| {
-            let (d, demand) = cars[i];
-            if level * weight(d) >= demand {
-                out[i] = demand;
-                left -= demand;
-                false
-            } else {
-                true
-            }
-        });
-        if open.len() == before {
-            for &i in &open {
-                out[i] = level * weight(cars[i].0);
-            }
-            break;
-        }
-    }
-}
 
 /// One wheel as this frame's emission needs it.
 #[derive(Debug, Clone, Copy, Default)]
@@ -231,8 +159,8 @@ struct WheelPlan {
     rate: [f64; 6],
 }
 
-/// What one car's four wheels throw: its tires' sizes and what it owes
-/// from frame to frame. One per car, fed its [`Snapshot`] each frame.
+/// What the car's four wheels throw: its tires' sizes and what it owes
+/// from frame to frame, fed its [`Snapshot`] each frame.
 #[derive(Debug, Clone)]
 pub struct CarEmitter {
     /// Particles owed per wheel and kind: what the rates add up to, less
@@ -454,56 +382,43 @@ impl CarEmitter {
     }
 }
 
-/// The particles every car's wheels throw, stepped on the simulation's
-/// clock, inside the preset's budget.
+/// The particles the car's wheels throw, stepped on the simulation's
+/// clock, inside [`BUDGET`].
 #[derive(Debug, Clone)]
 pub struct WheelEffects {
     particles: ParticleSystem,
-    /// One per car, in the order they are passed to `update`.
-    cars: Vec<CarEmitter>,
-    /// A new car's tires' radii [m] (the robot's car: the field is it).
-    radius: [f64; 4],
-    budget: ParticleBudget,
+    car: CarEmitter,
     /// [`MIST_ONLY`] at the preset's car detail [m].
     mist_only: f64,
     /// Simulated time of the last update.
     last: Option<f64>,
     drawn: Vec<Particle>,
-    demand: Vec<(f64, f64)>,
-    share: Vec<f64>,
     /// Most particles alive at once; most sparks among them (drawn).
     peak: usize,
     peak_sparks: usize,
 }
 
 impl WheelEffects {
-    /// Cars with tires of `radius` [m] (FL, FR, RL, RR), at quality `q`.
+    /// A car with tires of `radius` [m] (FL, FR, RL, RR), at quality `q`.
     pub fn new(radius: [f64; 4], q: Quality) -> Self {
         Self {
             particles: ParticleSystem::new(),
-            cars: Vec::new(),
-            radius,
-            budget: ParticleBudget::of(q),
+            car: CarEmitter::new(radius),
             mist_only: MIST_ONLY * q.preset().car_detail,
             last: None,
             drawn: Vec::new(),
-            demand: Vec::new(),
-            share: Vec::new(),
             peak: 0,
             peak_sparks: 0,
         }
     }
 
-    /// Emit from where the wheels of `cars` are (the same cars in the same
-    /// order every frame: the player's first, then the field) and step
-    /// everything on by the simulated time since the last update (none if
-    /// time stood still, ran back or jumped: a reset or a seek). `track`
-    /// None is the proving ground (paved); `water` the track's wetness,
-    /// 0 .. 1; `eye` and `forward` where the camera is and looks, which
-    /// the budget is split by.
-    pub fn update<'a>(&mut self, track: Option<&Track>, water: f64, cars: impl IntoIterator<Item = &'a Snapshot>, eye: Vec3, forward: Vec3) {
-        let mut cars = cars.into_iter().peekable();
-        let Some(time) = cars.peek().map(|s| s.time) else { return };
+    /// Emit from where the wheels of `s` are and step everything on by the
+    /// simulated time since the last update (none if time stood still,
+    /// ran back or jumped: a reset or a seek). `track` None is the proving
+    /// ground (paved); `water` the track's wetness, 0 .. 1; `eye` and
+    /// `forward` where the camera is and looks (far off, mist only).
+    pub fn update(&mut self, track: Option<&Track>, water: f64, s: &Snapshot, eye: Vec3, forward: Vec3) {
+        let time = s.time;
         let dt = time - self.last.unwrap_or(time);
         self.last = Some(time);
         if !(dt > 0.0 && dt < 0.25) {
@@ -512,30 +427,16 @@ impl WheelEffects {
             }
             return;
         }
-        self.demand.clear();
-        for (i, s) in cars.enumerate() {
-            if self.cars.len() <= i {
-                self.cars.push(CarEmitter::new(self.radius));
-            }
-            let to = s.position - eye;
-            let mut distance = to.length();
-            if to.dot(forward) < -BEHIND_SLACK {
-                distance *= BEHIND;
-            }
-            let demand = self.cars[i].plan(track, water, s, distance > self.mist_only);
-            self.demand.push((distance, demand));
+        let to = s.position - eye;
+        let mut distance = to.length();
+        if to.dot(forward) < -BEHIND_SLACK {
+            distance *= BEHIND;
         }
-        self.cars.truncate(self.demand.len());
-        // The player's car first, the others theirs.
-        allocate(self.budget.others, &self.demand[1..], &mut self.share);
-        self.share.insert(0, self.demand[0].1.min(self.budget.own));
-        for (i, car) in self.cars.iter_mut().enumerate() {
-            let (share, demand) = (self.share[i], self.demand[i].1);
-            if demand > 0.0 {
-                car.emit(&mut self.particles, dt, (share / demand).min(1.0));
-            }
-            car.throw_sparks(&mut self.particles, dt);
+        let demand = self.car.plan(track, water, s, distance > self.mist_only);
+        if demand > 0.0 {
+            self.car.emit(&mut self.particles, dt, (demand.min(BUDGET) / demand).min(1.0));
         }
+        self.car.throw_sparks(&mut self.particles, dt);
         self.particles.step(dt);
         self.peak = self.peak.max(self.particles.len());
     }
@@ -567,10 +468,6 @@ impl WheelEffects {
     /// Most particles alive at once so far.
     pub fn peak(&self) -> usize {
         self.peak
-    }
-
-    pub fn budget(&self) -> ParticleBudget {
-        self.budget
     }
 }
 
@@ -619,47 +516,11 @@ mod tests {
         assert_eq!(rates(Ground::Soft, 1.0, 20.0, 0.0, false)[DUST], 0.0);
     }
 
-    /// The budget: never more than the total, never more than a car asks
-    /// for, the nearer of two cars asking alike gets more, and what one
-    /// does not need goes to the others.
     #[test]
-    fn the_budget_goes_to_the_nearest_cars_first_and_never_over_the_cap() {
-        let mut out = Vec::new();
-        // A 24-car pack asking 1800 each, rows 12 m apart.
-        let pack: Vec<(f64, f64)> = (0..24).map(|i| (2.0 + 6.0 * f64::from(i), 1800.0)).collect();
-        for total in [1000.0, 3000.0, 5000.0, 8000.0] {
-            allocate(total, &pack, &mut out);
-            let sum: f64 = out.iter().sum();
-            assert!(sum <= total + 1e-6 && sum > 0.999 * total, "{total}: {sum}");
-            assert!(out.iter().zip(&pack).all(|(a, c)| *a <= c.1 + 1e-9 && *a >= 0.0));
-            for w in out.windows(2) {
-                assert!(w[0] >= w[1], "{total}: nearer got less: {out:?}");
-            }
-            assert!(out[1] > 3.0 * out[23], "{total}: {out:?}");
-        }
-        // Enough for everyone: everyone gets what they ask.
-        allocate(1e6, &pack, &mut out);
-        assert!(out.iter().all(|&a| a == 1800.0));
-        // A near car asking little: the rest of its share goes to the far.
-        let cars = [(1.0, 100.0), (30.0, 5000.0)];
-        allocate(3000.0, &cars, &mut out);
-        assert_eq!(out[0], 100.0);
-        assert!((out[1] - 2900.0).abs() < 1e-9);
-        // A car asking nothing gets nothing; none at all is fine.
-        allocate(3000.0, &[(1.0, 0.0), (50.0, 10.0)], &mut out);
-        assert_eq!(out, vec![0.0, 10.0]);
-        allocate(3000.0, &[], &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn the_presets_scale_the_budget() {
-        let [low, medium, high] = Quality::ALL.map(ParticleBudget::of);
-        assert!(low.others < medium.others && medium.others < high.others);
-        assert!((low.own + low.others) < (medium.own + medium.others) && (medium.own + medium.others) < (high.own + high.others) && (high.own + high.others) <= MAX_PARTICLES as f64);
-        // The robot's own wet spray (about 1700 alive at 40 m/s) fits
-        // whole at every preset.
-        assert!(Quality::ALL.iter().all(|&q| ParticleBudget::of(q).own > 2000.0));
+    fn the_budget_fits_the_cars_spray() {
+        // The car's wet spray (about 1700 alive at 40 m/s) fits whole,
+        // inside what the particle system holds.
+        const { assert!(BUDGET > 2000.0 && BUDGET <= MAX_PARTICLES as f64) };
         // A thinned car's particles: denser, within bounds.
         assert_eq!(denser(1.0), 1.0);
         assert!(denser(0.16) == 2.5f64.min(MAX_DENSER) && denser(0.001) == MAX_DENSER);
@@ -706,7 +567,7 @@ mod tests {
                 s = car_at(&track, f64::from(k) / 240.0);
                 // The chase camera's place.
                 let fwd = s.orientation.rotate(Vec3::X);
-                fx.update(Some(&track), water, [&s], s.position - fwd * 5.0 + Vec3::Z * 1.5, fwd);
+                fx.update(Some(&track), water, &s, s.position - fwd * 5.0 + Vec3::Z * 1.5, fwd);
             }
             (fx, s)
         };
@@ -726,7 +587,7 @@ mod tests {
         // A reset: time jumps back.
         let mut back = s;
         back.time = 1.0;
-        wet.update(Some(&track), 1.0, [&back], back.position, fwd);
+        wet.update(Some(&track), 1.0, &back, back.position, fwd);
         assert!(wet.particles().is_empty());
     }
 
@@ -747,7 +608,8 @@ mod tests {
                 s = car_at(&track, f64::from(k) / 240.0);
                 let fwd = s.orientation.rotate(Vec3::X);
                 s.plank = crate::scene::PlankScrape { lost: rate * f64::from(k) / 240.0, point: s.position - Vec3::Z * 0.3, slide: fwd * slide };
-                fx.update(Some(&track), 0.0, [&s], s.position - fwd * back + Vec3::Z * 1.5, fwd);
+                fx.update(Some(&track), 0.0, &s, s.position - fwd * back + Vec3::Z * 1.5, fwd);
+
                 most = most.max(fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).count());
             }
             let sparks: Vec<Particle> = fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).copied().collect();

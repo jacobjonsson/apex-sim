@@ -39,15 +39,11 @@
 //! and silvered mirror glass. The driver's arms and gloves hold the steering
 //! wheel (`arms.rs`).
 //!
-//! Further away the car is drawn in fewer, coarser pieces ([`Lod`]): from
-//! about 15 m the body in two (painted and the rest, the suspension, the
-//! arms and the steering wheel fixed straight ahead at ride height in it)
-//! and four whole wheels, still steered and turning, 6 draws instead of
-//! ~140; from about 60 m one piece, 1 draw. Each level draws its
-//! paintwork apart, textured in the car's livery (mid: 2 more draws, the
-//! paint and the helmet; far: 1 more). The
-//! distances scale with the view's pixels per radian, so the narrower
-//! frusta of triple screens keep detail further out.
+//! The car is built at one level of detail. The coarser levels that drew
+//! the robot field's cars from 15 and 60 m went with the field (practice
+//! only, APE-386, APE-388): the one car is seen from the cockpit, the
+//! chase camera, or a TV camera zoomed to keep it the same size in the
+//! picture near or far (`tv.rs`), never small.
 
 use crate::livery::{Livery, paint_material, tire_material};
 use crate::skin::{self, Layout};
@@ -115,10 +111,6 @@ const SEAT: Material = Material::carbon([0.045, 0.045, 0.05], 0.4);
 const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
 const LAMP_LIT: Material = Material::emissive([3.0, 0.06, 0.02]);
 const GLASS: Material = Material::metal([0.10, 0.10, 0.11], 0.3);
-const RUBBER: Material = Material::glossy([0.03, 0.03, 0.032], 0.75);
-/// The tread's scrubbed rubber is a little lighter than the sidewalls (a
-/// vertex colour over [`RUBBER`]).
-const TREAD: [f32; 3] = [1.35, 1.35, 1.32];
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
 /// The rim's barrel and hub: the same alloy turned on a lathe, in rings
 /// round the wheel's axis (its y). The spokes stay plain: their blur is
@@ -458,9 +450,7 @@ const fn sec(x: f64, half_width: f64, bottom: f64, top: f64, exponent: f64) -> S
 
 /// How finely the curved parts are built: points round each body
 /// section, segments round a tire, a rim's barrel and its hub, a ball, a
-/// tube, a cast cylinder and the helmet; every `profile`-th point of the
-/// tire's cross-section. And what a coarser level leaves out: the
-/// suspension's ball joints, the whole suspension, the spokes.
+/// tube, a cast cylinder and the helmet.
 #[derive(Debug, Clone, Copy)]
 struct Segments {
     outline: usize,
@@ -472,10 +462,6 @@ struct Segments {
     disc: usize,
     cylinder: usize,
     helmet: usize,
-    profile: usize,
-    joints: bool,
-    suspension: bool,
-    spokes: bool,
 }
 
 /// The brake disc: radius and thickness [m]. It has its own round mesh
@@ -488,7 +474,7 @@ fn disc_mesh(segments: usize) -> Mesh {
     tube(Vec3::ZERO, Vec3::new(0.0, 0.0, DISC_THICKNESS), DISC_RADIUS, segments)
 }
 
-/// The car up close, and its coarser levels of detail ([`Lod`]).
+/// The car, as finely as it is seen up close.
 const FULL: Segments = Segments {
     outline: 40,
     tire: 64,
@@ -501,40 +487,6 @@ const FULL: Segments = Segments {
     disc: 48,
     cylinder: 28,
     helmet: 32,
-    profile: 1,
-    joints: true,
-    suspension: true,
-    spokes: true,
-};
-const MID: Segments = Segments {
-    outline: 16,
-    tire: 16,
-    rim: 12,
-    hub: 8,
-    ball: 6,
-    tube: 4,
-    disc: 16,
-    cylinder: 10,
-    helmet: 12,
-    profile: 2,
-    joints: false,
-    ..FULL
-};
-/// From 60 m a wishbone and a spoke are under half a pixel thick.
-const FAR: Segments = Segments {
-    outline: 8,
-    tire: 10,
-    rim: 8,
-    hub: 6,
-    ball: 4,
-    tube: 4,
-    disc: 8,
-    cylinder: 6,
-    helmet: 6,
-    profile: 4,
-    joints: false,
-    suspension: false,
-    spokes: false,
 };
 
 /// A loft through `sections` at `y`, `outline` points round each. Each
@@ -869,32 +821,9 @@ const BODY_MATERIALS: [Material; 11] = [PAINT, DARK, FRAME, CASTING, EXHAUST, HE
 const VISOR_CENTRE: Vec3 = Vec3::new(-0.392, 0.0, 0.862);
 const VISOR_HALF: Vec3 = Vec3::new(0.128, 0.110, 0.05);
 
-/// A tire built as finely as `seg` says, its tread a little lighter than
-/// its sidewalls (vertex colours, [`TREAD`]).
-fn tire_mesh(tire: &TireShape, seg: Segments) -> Mesh {
-    let mut m = tire_shape(tire, seg);
-    for v in &mut m.vertices {
-        // The tread faces out from the axle (y in the mesh), the sidewalls
-        // along it.
-        if v.normal[1].abs() < 0.4 {
-            v.color = TREAD;
-        }
-    }
-    m
-}
-
-/// A tire's shape built as finely as `seg` says: its cross-section thinned
-/// to every `seg.profile`-th point (the bead and the tread's edges kept).
+/// A tire's shape, `seg.tire` segments round.
 fn tire_shape(tire: &TireShape, seg: Segments) -> Mesh {
-    if seg.profile <= 1 {
-        return lathe_uv(&tire.profile(), seg.tire, true).transformed(Quat::from_axis_angle(Vec3::X, -FRAC_PI_2), Vec3::ZERO);
-    }
-    // The profile is a half (bead out to the tread) and its mirror back.
-    let p = tire.profile();
-    let half = p.len() / 2;
-    let keep: Vec<usize> = (0..half).filter(|&i| i % seg.profile == 0 || i == half - 1).collect();
-    let thin: Vec<[f64; 2]> = keep.iter().map(|&i| p[i]).chain(keep.iter().rev().map(|&i| p[p.len() - 1 - i])).collect();
-    lathe_uv(&thin, seg.tire, true).transformed(Quat::from_axis_angle(Vec3::X, -FRAC_PI_2), Vec3::ZERO)
+    lathe_uv(&tire.profile(), seg.tire, true).transformed(Quat::from_axis_angle(Vec3::X, -FRAC_PI_2), Vec3::ZERO)
 }
 
 /// The rim's barrel radius and the y of its spokes' plane for `tire`.
@@ -1046,7 +975,7 @@ pub fn parts(model: &CarModel) -> Parts {
 /// tires about the y axis, like [`Parts::tires`]), each with its texture
 /// coordinates in metres over it (the tires' scaled by
 /// [`Panel::texel_scale`]); always the same parts in the same order, so
-/// one [`skin_layout`] maps every level of detail.
+/// one [`skin_layout`] maps them.
 fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     let o = seg.outline;
     let mut panels = vec![
@@ -1228,172 +1157,16 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     }
 }
 
-// ------------------------------------------------------ levels of detail
-
-/// How much of a car is drawn ([`CarMeshes::instances_at`]). The mid and
-/// far levels drew the robot field's cars (APE-24, APE-25); with one car
-/// on the track (practice only, APE-386) only the tests draw them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum Lod {
-    /// Every part, each moving as it does: ~130 draws.
-    Full,
-    /// The body in two pieces with the suspension fixed at ride height in
-    /// them, and four whole wheels, steered and turning: 6 draws.
-    Mid,
-    /// One piece, the wheels at rest: 1 draw.
-    Far,
-}
-
-
-/// The coarser levels' pieces, ground frame (wheels about the y axis like
-/// [`Parts::tires`]). Each merges parts of several materials under one, so
-/// its vertex colours carry each part's colour.
-pub struct LodParts {
-    /// [`Lod::Mid`]: the paintwork (body and helmet: each in the
-    /// car's livery), the rest of the body with the suspension at ride
-    /// height, a whole front and rear wheel (tire, rim, spokes).
-    pub mid_paint: Mesh,
-    pub mid_helmet: Mesh,
-    pub mid_rest: Mesh,
-    pub mid_wheels: [Mesh; 2],
-    /// [`Lod::Far`]: the bodywork (its texture the livery's
-    /// colour), and all the rest, the wheels at rest.
-    pub far_paint: Mesh,
-    pub far: Mesh,
-}
-
-/// What the merged pieces are shaded with: a satin finish for the rest
-/// (its metals as grey), the wheels between rubber and alloy, and the
-/// whole car in the distance. The paintwork is the livery's.
-const MID_REST: Material = Material::glossy([1.0; 3], 0.55);
-const MID_WHEEL: Material = Material::glossy([1.0; 3], 0.75);
-const FAR_CAR: Material = Material::glossy([1.0; 3], 0.5);
-/// The mirrors' faces on cars other than the driver's (whose mirrors show
-/// the images the renderer draws for them).
+/// The mirror glass a model brings ([`Shading::Mirror`]); the driver's
+/// mirror images are drawn on its faces' quads over it.
 const MIRROR_GLASS: Material = Material::metal([0.9; 3], 0.08);
-
-/// `mesh` with `material`'s colour taken into its vertex colours. A
-/// metal's colour is its reflection's; drawn as a dielectric it would be
-/// that bright all over, so it goes in at half (what a rough metal
-/// averages to under the sky, near enough at this size).
-fn tinted(mesh: &Mesh, material: &Material) -> Mesh {
-    let mut m = mesh.clone();
-    let k = 1.0 - METAL_AS_DIFFUSE * material.metallic;
-    for v in &mut m.vertices {
-        for (c, b) in v.color.iter_mut().zip(material.base_color) {
-            *c *= b * k;
-        }
-    }
-    m
-}
-
-/// How much darker a metal goes into a merged piece's colours.
-const METAL_AS_DIFFUSE: f32 = 0.5;
-
-/// The rest of the body (all but the paintwork) as one piece.
-fn body_rest(p: &Parts) -> Mesh {
-    let mut rest = Mesh::new();
-    for (m, mat) in [
-        (&p.dark, DARK),
-        (&p.frame, FRAME),
-        (&p.casting, CASTING),
-        (&p.exhaust, EXHAUST),
-        (&p.visor, VISOR),
-        (&p.suit, SUIT),
-        (&p.lamp, LAMP),
-        (&p.glass, GLASS),
-        (&p.seat, SEAT),
-    ] {
-        rest.append(&tinted(m, &mat));
-    }
-    rest
-}
-
-/// The suspension of all four corners at ride height, straight ahead
-/// (links, and joints if `seg` has them; the springs are lost in the
-/// dampers at this size); nothing if `seg` leaves it out.
-fn suspension_at_rest(model: &CarModel, seg: Segments) -> Mesh {
-    let wheels = [WheelState::default(); 4];
-    let mut m = Mesh::new();
-    if !seg.suspension {
-        return m;
-    }
-    for corner in 0..4 {
-        let parts = model.corner_parts(corner, &wheels);
-        for l in &parts.links {
-            if l.part == Part::Disc {
-                m.append(&tinted(&disc_mesh(seg.disc).transformed(z_to((l.b - l.a).try_normalize().unwrap_or(Vec3::Z)), l.a), &material(l.part)));
-            } else if (l.b - l.a).length() > 1e-6 {
-                m.append(&tinted(&tube(l.a, l.b, l.radius, seg.tube), &material(l.part)));
-            }
-        }
-        for &(p, r) in parts.joints.iter().filter(|_| seg.joints) {
-            m.append(&tinted(&sphere(r, seg.ball).transformed(Quat::IDENTITY, p), &JOINT));
-        }
-    }
-    m
-}
-
-/// A whole wheel: tire, rim and (if `seg` has them) spokes about the y
-/// axis, rim face to +y.
-fn wheel_piece(tire: &TireShape, seg: Segments) -> Mesh {
-    let mut m = tinted(&tire_mesh(tire, seg), &RUBBER);
-    m.append(&tinted(&rim(tire, seg), &ALLOY));
-    if seg.spokes {
-        m.append(&tinted(&spokes(tire), &ALLOY));
-    }
-    m
-}
-
-/// The steering wheel in one piece, its parts' colours in its vertex
-/// colours, in its own frame (`cockpit::wheel_pose`): what the other cars'
-/// drivers hold (the driver's own is `cockpit.rs`, in its materials).
-fn steering_wheel_piece(segments: usize, around: usize) -> Mesh {
-    use crate::cockpit::{ANODISED, BOSS, MARKER, SUEDE};
-    let (rim, spokes, marker) = crate::cockpit::wheel_parts(segments, around);
-    let mut m = tinted(&rim, &SUEDE);
-    m.append(&tinted(&spokes, &ANODISED));
-    m.append(&tinted(&crate::cockpit::boss().transformed(crate::cockpit::column_turn(), Vec3::ZERO), &BOSS));
-    m.append(&tinted(&marker, &MARKER));
-    m
-}
-
-/// The same, straight ahead in the ground frame.
-fn steering_wheel(segments: usize, around: usize) -> Mesh {
-    let pose = crate::cockpit::wheel_pose(0.0);
-    steering_wheel_piece(segments, around).transformed(pose.rotation, pose.translation)
-}
-
-/// Builds the coarser levels from the model's dimensions.
-pub fn lod_parts(model: &CarModel) -> LodParts {
-    let mid = parts_at(model, MID);
-    let mut mid_rest = body_rest(&mid);
-    mid_rest.append(&suspension_at_rest(model, MID));
-    // The driver's arms and the steering wheel, straight ahead.
-    mid_rest.append(&crate::arms::merged(0.0, crate::arms::MID));
-    mid_rest.append(&steering_wheel(16, 6));
-    let mid_wheels = [wheel_piece(&model.tires[0], MID), wheel_piece(&model.tires[1], MID)];
-    let far_parts = parts_at(model, FAR);
-    let far_paint = far_parts.paint.clone();
-    let mut far = body_rest(&far_parts);
-    // The helmet a few pixels across: in the first livery's colour.
-    far.append(&tinted(&far_parts.helmet, &HELMET_PAINT));
-    far.append(&suspension_at_rest(model, FAR));
-    for corner in 0..4 {
-        let t = model.wheel_pose(corner, &WheelState::default());
-        far.append(&wheel_piece(&model.tires[corner / 2], FAR).transformed(t.rotation, t.translation));
-    }
-    LodParts { mid_paint: mid.paint, mid_helmet: mid.helmet, mid_rest, mid_wheels, far_paint, far }
-}
 
 // ----------------------------------------------------------- on the GPU
 
-/// The car's meshes on the GPU, every level of detail.
+/// The car's meshes on the GPU.
 pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
-    lod: LodIds,
     /// The parts a glTF model brings (`visual.rs`, APE-192), drawn in
     /// place of the procedural ones.
     look: ModelParts<MeshId>,
@@ -1410,26 +1183,12 @@ pub struct CarMeshes {
     rain_light: bool,
 }
 
-struct LodIds {
-    mid_paint: MeshId,
-    mid_helmet: MeshId,
-    mid_rest: MeshId,
-    mid_wheels: [MeshId; 2],
-    far_paint: MeshId,
-    far: MeshId,
-}
-
 struct Ids {
     body: Vec<(MeshId, Material)>,
     /// The driver's upper arm and the forearms with their gloves, left
-    /// and right (`arms.rs`); the steering wheel the other cars' drivers
-    /// hold.
+    /// and right (`arms.rs`).
     upper_arm: MeshId,
     forearms: [MeshId; 2],
-    steering_wheel: MeshId,
-    /// The rain light a little larger than it is, for the coarser levels
-    /// (drawn over the merged body's dark one).
-    lamp: MeshId,
     tires: [MeshId; 2],
     rims: [MeshId; 2],
     spokes: [MeshId; 2],
@@ -1447,8 +1206,9 @@ type Shaded<T> = Vec<(T, Shading)>;
 /// A model's parts (`visual::VisualModel`), each mesh as `T`: its index
 /// among the meshes prepared, then its id on the GPU.
 struct ModelParts<T> {
-    body: Option<[Shaded<T>; 3]>,
-    wheels: Option<[[Shaded<T>; 2]; 3]>,
+    body: Option<Shaded<T>>,
+    /// Front and rear.
+    wheels: Option<[Shaded<T>; 2]>,
     steering_wheel: Option<(Transform, Shaded<T>)>,
     glass: Shaded<T>,
     /// The mirrors' faces and the quads the driver's car shows the mirror
@@ -1460,8 +1220,8 @@ impl<T: Copy> ModelParts<T> {
     fn map<U>(&self, f: &impl Fn(T) -> U) -> ModelParts<U> {
         let list = |l: &Vec<(T, Shading)>| l.iter().map(|&(t, s)| (f(t), s)).collect::<Vec<_>>();
         ModelParts {
-            body: self.body.as_ref().map(|b| b.each_ref().map(list)),
-            wheels: self.wheels.as_ref().map(|w| w.each_ref().map(|axles| axles.each_ref().map(list))),
+            body: self.body.as_ref().map(list),
+            wheels: self.wheels.as_ref().map(|w| w.each_ref().map(list)),
             steering_wheel: self.steering_wheel.as_ref().map(|(pivot, l)| (*pivot, list(l))),
             glass: list(&self.glass),
             mirrors: self.mirrors.map(|m| m.map(|(face, t)| (face, f(t)))),
@@ -1490,33 +1250,27 @@ impl CarMeshes {
         Ok(Self::upload(renderer, prepared))
     }
 
-    /// The CPU half and the copy: every level of detail's meshes made and
-    /// packed into one GPU buffer, in the order `upload` hands out their
+    /// The CPU half and the copy: the car's meshes made and packed into
+    /// one GPU buffer, in the order `upload` hands out their
     /// ids. A car whose file names a model (`[visual] model`) reads it
     /// here.
     pub fn prepare(packer: &MeshPacker, model: CarModel, numbers: u32) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
         let visual = model.visual.as_deref().map(VisualModel::load).transpose()?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
-            let [full, mid, far] = v.triangles();
-            println!("car model: {} ({full} triangles near, {mid} mid, {far} far)", path.display());
+            println!("car model: {} ({} triangles)", path.display(), v.triangles());
             for w in &v.warnings {
                 eprintln!("car model: {w}");
             }
         }
         let p = parts(&model);
-        let l = lod_parts(&model);
-        let (lo, hi) = p.lamp.bounds();
-        let lamp = cuboid(hi - lo + Vec3::new(0.004, 0.004, 0.004)).transformed(Quat::IDENTITY, (lo + hi) * 0.5);
         let arms = [crate::arms::upper_arm(crate::arms::FULL), crate::arms::forearm(crate::arms::FULL), crate::arms::forearm_right(crate::arms::FULL)];
-        let steering_wheel = steering_wheel_piece(48, 8);
         let mut meshes: Vec<&Mesh> = p.body().to_vec();
-        meshes.extend([&lamp, &arms[0], &arms[1], &arms[2], &steering_wheel]);
+        meshes.extend([&arms[0], &arms[1], &arms[2]]);
         for pair in [&p.tires, &p.rims, &p.spokes, &p.spoke_discs, &p.mirrors] {
             meshes.extend(pair);
         }
         let disc = disc_mesh(FULL.disc);
         meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1]]);
-        meshes.extend([&l.mid_paint, &l.mid_helmet, &l.mid_rest, &l.mid_wheels[0], &l.mid_wheels[1], &l.far_paint, &l.far]);
         // The model's meshes after the procedural car's, each named by its
         // place in the list.
         let quads = visual.as_ref().and_then(|v| v.mirrors).map(|m| m.map(|f| f.quad()));
@@ -1529,14 +1283,14 @@ impl CarMeshes {
                 next += pieces.len();
                 l
             };
-            look.body = v.body.as_ref().map(|b| b.each_ref().map(|l| take(l)));
-            look.wheels = v.wheels.as_ref().map(|w| w.each_ref().map(|axles| axles.each_ref().map(|l| take(l))));
+            look.body = v.body.as_ref().map(|l| take(l));
+            look.wheels = v.wheels.as_ref().map(|w| w.each_ref().map(|l| take(l)));
             look.steering_wheel = v.steering_wheel.as_ref().map(|(pivot, l)| (*pivot, take(l)));
             look.glass = take(&v.mirror_glass);
             if let Some(faces) = v.mirrors {
                 look.mirrors = Some([(faces[0], next), (faces[1], next + 1)]);
             }
-            let all = v.body.iter().flatten().chain(v.wheels.iter().flatten().flatten()).chain(v.steering_wheel.iter().map(|s| &s.1)).chain(std::iter::once(&v.mirror_glass));
+            let all = v.body.iter().chain(v.wheels.iter().flatten()).chain(v.steering_wheel.iter().map(|s| &s.1)).chain(std::iter::once(&v.mirror_glass));
             for pieces in all {
                 meshes.extend(pieces.iter().map(|p| &p.mesh));
             }
@@ -1581,10 +1335,8 @@ impl CarMeshes {
         let body = BODY_MATERIALS.iter().map(|&mat| (next(), mat)).collect();
         let ids = Ids {
             body,
-            lamp: next(),
             upper_arm: next(),
             forearms: [next(), next()],
-            steering_wheel: next(),
             tires: [next(), next()],
             rims: [next(), next()],
             spokes: [next(), next()],
@@ -1595,30 +1347,22 @@ impl CarMeshes {
             ball: next(),
             springs: [next(), next()],
         };
-        let lod = LodIds {
-            mid_paint: next(),
-            mid_helmet: next(),
-            mid_rest: next(),
-            mid_wheels: [next(), next()],
-            far_paint: next(),
-            far: next(),
-        };
         let look = look.map(&|k: usize| given[k]);
         let spring_length = [model.spring_length(0), model.spring_length(1)];
-        Self { model, ids, lod, look, numbers, cockpit_layers, eye, spring_length, rain_light: false }
+        Self { model, ids, look, numbers, cockpit_layers, eye, spring_length, rain_light: false }
     }
 
     /// Every mesh this car uploaded, for `Renderer::remove_meshes` when
     /// another car takes its place.
     pub fn mesh_ids(&self) -> Vec<MeshId> {
-        let (i, l) = (&self.ids, &self.lod);
+        let i = &self.ids;
         let mut ids: Vec<MeshId> = i.body.iter().map(|b| b.0).collect();
-        ids.extend([i.upper_arm, i.steering_wheel, i.lamp, i.tube, i.disc, i.ball, l.mid_paint, l.mid_helmet, l.mid_rest, l.far_paint, l.far]);
-        for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs, l.mid_wheels] {
+        ids.extend([i.upper_arm, i.tube, i.disc, i.ball]);
+        for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs] {
             ids.extend(pair);
         }
         let m = &self.look;
-        let lists = m.body.iter().flatten().chain(m.wheels.iter().flatten().flatten()).chain(m.steering_wheel.iter().map(|s| &s.1)).chain(std::iter::once(&m.glass));
+        let lists = m.body.iter().chain(m.wheels.iter().flatten()).chain(m.steering_wheel.iter().map(|s| &s.1)).chain(std::iter::once(&m.glass));
         for list in lists {
             ids.extend(list.iter().map(|p| p.0));
         }
@@ -1679,13 +1423,6 @@ impl CarMeshes {
         })
     }
 
-    /// The driver's car posed from `s`, in full, appended to `out`.
-    /// `shutter` [s] is how long a frame is seen: spokes that turn more than
-    /// [`BLUR_FROM`] in it are drawn blurred.
-    pub fn instances(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
-        self.instances_at(s, shutter, Lod::Full, true, out);
-    }
-
     /// The colour layer car `number` is painted with: its own, or (no
     /// number, or one past those prepared) the first.
     fn layer(&self, number: u32) -> u16 {
@@ -1713,71 +1450,55 @@ impl CarMeshes {
         }
     }
 
-    /// A car posed from `s` at level of detail `lod`, in the livery and
-    /// with the number of `s.number`, appended to `out`. `own`: the
-    /// driver's car, whose mirrors show the renderer's mirror images;
-    /// another car's are plain glass.
-    pub fn instances_at(&self, s: &Snapshot, shutter: f64, lod: Lod, own: bool, out: &mut Vec<MeshInstance>) {
+    /// The driver's car posed from `s`, in the livery and with the number
+    /// of `s.number`, appended to `out`; its mirrors show the renderer's
+    /// mirror images. `shutter` [s] is how long a frame is seen: spokes
+    /// that turn more than [`BLUR_FROM`] in it are drawn blurred.
+    pub fn instances(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let q = s.orientation;
         // Ground frame -> world.
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -m.cg_height);
         let world = |p: Vec3| pose.transform_point(p + lift);
-        let level = match lod {
-            Lod::Full => 0,
-            Lod::Mid => 1,
-            Lod::Far => 2,
-        };
         match &self.look.body {
             Some(body) => {
-                for &(id, sh) in &body[level] {
+                for &(id, sh) in body {
                     out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.shade(sh)));
                 }
-                if lod == Lod::Full {
-                    if let Some((pivot, pieces)) = &self.look.steering_wheel {
-                        let turn = Quat::from_axis_angle(Vec3::X, -s.steering_wheel_angle);
-                        for &(id, sh) in pieces {
-                            out.push(MeshInstance::new(id, world(pivot.translation), q * pivot.rotation * turn, self.shade(sh)));
-                        }
+                if let Some((pivot, pieces)) = &self.look.steering_wheel {
+                    let turn = Quat::from_axis_angle(Vec3::X, -s.steering_wheel_angle);
+                    for &(id, sh) in pieces {
+                        out.push(MeshInstance::new(id, world(pivot.translation), q * pivot.rotation * turn, self.shade(sh)));
                     }
-                    for &(id, sh) in &self.look.glass {
-                        out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.shade(sh)));
-                    }
-                    if own && let Some(faces) = &self.look.mirrors {
-                        for (k, (_, id)) in faces.iter().enumerate() {
-                            out.push(MeshInstance::new(*id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
-                        }
+                }
+                for &(id, sh) in &self.look.glass {
+                    out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.shade(sh)));
+                }
+                if let Some(faces) = &self.look.mirrors {
+                    for (k, (_, id)) in faces.iter().enumerate() {
+                        out.push(MeshInstance::new(*id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
                     }
                 }
             }
-            None => self.procedural_body(s, lod, own, out),
+            None => self.procedural_body(s, out),
         }
         match &self.look.wheels {
             Some(wheels) => {
                 for (i, w) in s.wheels.iter().enumerate() {
                     let t = m.wheel_pose(i, w);
-                    for &(id, sh) in &wheels[level][i / 2] {
+                    for &(id, sh) in &wheels[i / 2] {
                         out.push(MeshInstance::new(id, world(t.translation), q * t.rotation, self.shade(sh)));
                     }
                 }
             }
-            // The procedural far body has its wheels in it.
-            None if lod == Lod::Far && self.look.body.is_none() => {}
-            None if lod == Lod::Full => self.procedural_wheels(s, shutter, out),
-            None => {
-                for (i, w) in s.wheels.iter().enumerate() {
-                    let t = m.wheel_pose(i, w);
-                    out.push(MeshInstance::new(self.lod.mid_wheels[i / 2], world(t.translation), q * t.rotation, MID_WHEEL));
-                }
-            }
+            None => self.procedural_wheels(s, shutter, out),
         }
     }
 
-    /// The procedural body, at `lod`: in full, everything on the body with
-    /// the suspension, the driver's arms and the steering wheel; coarser,
-    /// its merged pieces (the far one with the wheels in it).
-    fn procedural_body(&self, s: &Snapshot, lod: Lod, own: bool, out: &mut Vec<MeshInstance>) {
+    /// The procedural body: everything on it, with the suspension and the
+    /// driver's arms (the steering wheel is the cockpit's).
+    fn procedural_body(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
         let q = s.orientation;
@@ -1786,25 +1507,6 @@ impl CarMeshes {
         let world = |p: Vec3| pose.transform_point(p + lift);
         let livery = Livery::of(s.number);
         let layer = self.layer(s.number);
-        match lod {
-            Lod::Full => {}
-            Lod::Mid => {
-                out.push(MeshInstance::new(self.lod.mid_paint, world(Vec3::ZERO), q, paint_material(layer)));
-                out.push(MeshInstance::new(self.lod.mid_helmet, world(Vec3::ZERO), q, livery.helmet_material()));
-                out.push(MeshInstance::new(self.lod.mid_rest, world(Vec3::ZERO), q, MID_REST));
-                // A lit rain light shows from far off: drawn over the
-                // merged body's.
-                if self.rain_light {
-                    out.push(MeshInstance::new(ids.lamp, world(Vec3::ZERO), q, LAMP_LIT));
-                }
-                return;
-            }
-            Lod::Far => {
-                out.push(MeshInstance::new(self.lod.far_paint, world(Vec3::ZERO), q, paint_material(layer)));
-                out.push(MeshInstance::new(self.lod.far, world(Vec3::ZERO), q, FAR_CAR));
-                return;
-            }
-        }
         for &(id, mat) in &ids.body {
             let mat = if mat == LAMP {
                 self.lamp()
@@ -1818,18 +1520,12 @@ impl CarMeshes {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, mat));
         }
         for (k, &id) in ids.mirrors.iter().enumerate() {
-            let glass = if own { Material::mirror(k as u32) } else { MIRROR_GLASS };
-            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, glass));
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
         }
-        // The driver's arms on the wheel; the other cars' drivers' wheels
-        // (the driver's own is the cockpit's).
+        // The driver's arms on the wheel.
         for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder), q * arm.upper_arm(), SUIT));
             out.push(MeshInstance::new(forearm, world(arm.elbow), q * arm.forearm, SLEEVE_AND_GLOVE));
-        }
-        if !own {
-            let wheel = crate::cockpit::wheel_pose(s.steering_wheel_angle);
-            out.push(MeshInstance::new(ids.steering_wheel, world(wheel.translation), q * wheel.rotation, MID_REST));
         }
         for i in 0..4 {
             let parts = m.corner_parts(i, &s.wheels);
@@ -1892,8 +1588,8 @@ impl ModelParts<usize> {
     fn with_layers(self, base: TextureLayers) -> Self {
         let shift = |l: Vec<(usize, Shading)>| l.into_iter().map(|(k, s)| (k, s.offset(base))).collect::<Vec<_>>();
         ModelParts {
-            body: self.body.map(|b| b.map(shift)),
-            wheels: self.wheels.map(|w| w.map(|axles| axles.map(shift))),
+            body: self.body.map(shift),
+            wheels: self.wheels.map(|w| w.map(shift)),
             steering_wheel: self.steering_wheel.map(|(p, l)| (p, shift(l))),
             glass: shift(self.glass),
             mirrors: self.mirrors,
@@ -2221,101 +1917,17 @@ mod tests {
         }
     }
 
-    /// The full car at rest as it is drawn (body, wheels, suspension), in
-    /// one mesh, and its triangles counting the springs.
-    fn assembled_full(m: &CarModel) -> (Mesh, usize) {
-        let p = parts(m);
-        let mut car = Mesh::new();
-        for b in p.body() {
-            car.append(b);
-        }
-        for corner in 0..4 {
-            let t = m.wheel_pose(corner, &WheelState::default());
-            for part in [&p.tires[corner / 2], &p.rims[corner / 2], &p.spokes[corner / 2]] {
-                car.append(&part.clone().transformed(t.rotation, t.translation));
-            }
-        }
-        car.append(&suspension_at_rest(m, FULL));
-        // The driver's arms, and the steering wheel another car's driver
-        // holds.
-        car.append(&crate::arms::merged(0.0, crate::arms::FULL));
-        car.append(&steering_wheel(48, 8));
-        let springs = 2 * (p.springs[0].triangle_count() + p.springs[1].triangle_count());
-        let triangles = car.triangle_count() + springs;
-        (car, triangles)
-    }
-
-    /// The coarser levels are closed and outward like every part, keep the
-    /// car's outline to a centimetre or two, and cost a small share of the
-    /// full car's triangles.
-    #[test]
-    fn levels_of_detail_keep_the_shape_for_a_fraction_of_the_triangles() {
-        let m = model();
-        let lod = lod_parts(&m);
-        let pieces = [
-            ("mid paint", &lod.mid_paint),
-            ("mid helmet", &lod.mid_helmet),
-            ("mid rest", &lod.mid_rest),
-            ("mid front wheel", &lod.mid_wheels[0]),
-            ("mid rear wheel", &lod.mid_wheels[1]),
-            ("far paint", &lod.far_paint),
-            ("far", &lod.far),
-        ];
-        for (name, mesh) in pieces {
-            assert!(mesh.signed_volume() > 0.0, "{name} inside out");
-            assert!(mesh.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
-            assert!(mesh.max_normal_length_error() < 1e-5, "{name}: normals not unit");
-            assert_eq!(mesh.degenerate_triangles(), 0, "{name}: degenerate triangles");
-            assert_eq!(mesh.open_edges(), 0, "{name}: not closed");
-        }
-        let (full, full_tris) = assembled_full(&m);
-        let mut mid = lod.mid_paint.clone();
-        for piece in [&lod.mid_helmet, &lod.mid_rest] {
-            mid.append(piece);
-        }
-        for corner in 0..4 {
-            let t = m.wheel_pose(corner, &WheelState::default());
-            mid.append(&lod.mid_wheels[corner / 2].clone().transformed(t.rotation, t.translation));
-        }
-        let mut far = lod.far_paint.clone();
-        far.append(&lod.far);
-        let (mid_tris, far_tris) = (mid.triangle_count(), far.triangle_count());
-        eprintln!(
-            "triangles: full {full_tris}, mid {mid_tris}, far {far_tris}; of which arms {} / {}, steering wheel {} / {}, visor {} / {}",
-            crate::arms::merged(0.0, crate::arms::FULL).triangle_count(),
-            crate::arms::merged(0.0, crate::arms::MID).triangle_count(),
-            steering_wheel(48, 8).triangle_count(),
-            steering_wheel(16, 6).triangle_count(),
-            parts_at(&m, FULL).visor.triangle_count(),
-            parts_at(&m, MID).visor.triangle_count()
-        );
-        assert!(4 * mid_tris < full_tris, "mid {mid_tris} of {full_tris}");
-        assert!(12 * far_tris < full_tris, "far {far_tris} of {full_tris}");
-        let (lo, hi) = full.bounds();
-        for (name, mesh) in [("mid", &mid), ("far", &far)] {
-            let (l, h) = mesh.bounds();
-            assert!(close(l, lo, 0.03) && close(h, hi, 0.03), "{name}: {l:?} .. {h:?} vs {lo:?} .. {hi:?}");
-        }
-        // The paint takes the livery's colours (its own are white, but for
-        // the helmet's dark visor band), the tires near black.
-        for paint in [&lod.mid_paint, &lod.mid_helmet, &lod.far_paint] {
-            let white = paint.vertices.iter().filter(|v| v.color == [1.0; 3]).count();
-            assert!(white > paint.vertices.len() / 2);
-        }
-        assert!(lod.mid_wheels[0].vertices.iter().any(|v| v.color == RUBBER.base_color));
-    }
-
     /// Every material is physically sane (albedo and roughness in range,
     /// metals metallic, only lamps lit) and each part is made of what it
     /// should be: a woven carbon seat with its weave mapped over it, brushed
     /// steel links, a smoked visor standing proud of the helmet's front only
-    /// (round the eye, so the cockpit view looks out through it), a tread
-    /// scrubbed lighter than the sidewalls, a rain light dark until it is
+    /// (round the eye, so the cockpit view looks out through it), tires
+    /// coloured by their texture, a rain light dark until it is
     /// lit red.
     #[test]
     fn materials_suit_the_parts() {
         use apex_render::Detail;
-        let all = BODY_MATERIALS.iter().chain(&[RUBBER, ALLOY, RIM, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS, MID_REST, MID_WHEEL, FAR_CAR]);
+        let all = BODY_MATERIALS.iter().chain(&[ALLOY, RIM, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS]);
         for m in all {
             assert!(m.base_color.iter().all(|c| (0.0..=1.0).contains(c)) && (0.0..=1.0).contains(&m.roughness), "{m:?}");
             assert!(m.metallic == 0.0 || m.metallic == 1.0, "{m:?}");
@@ -2334,7 +1946,6 @@ mod tests {
         assert!(paint_material(0).clearcoat == 1.0 && paint_material(3).detail == Detail::Textured && paint_material(3).detail_params[0] == 3.0);
         assert!(SEAT.detail == Detail::Carbon && SEAT.clearcoat == 1.0 && SEAT.base_color[0] < 0.1);
         const { assert!(VISOR.roughness < 0.1 && VISOR.base_color[0] < 0.03 && VISOR.metallic == 0.0) };
-        const { assert!(RUBBER.base_color[0] < 0.05 && RUBBER.roughness > 0.6 && TREAD[0] > 1.0) };
         assert!(LAMP.emissive == [0.0; 3] && LAMP_LIT.emissive[0] > 1.0 && LAMP_LIT.emissive[0] > 20.0 * LAMP_LIT.emissive[1]);
 
         let m = model();
@@ -2356,17 +1967,12 @@ mod tests {
         assert!(proud > 20, "{proud} visor vertices show");
         let e = crate::cockpit::EYE - VISOR_CENTRE;
         assert!((e.x / VISOR_HALF.x).powi(2) + (e.y / VISOR_HALF.y).powi(2) + (e.z / VISOR_HALF.z).powi(2) < 0.8, "eye outside the visor");
-        // The tires up close take their colours from the texture (white
-        // vertices), the merged wheels further off keep the tread lighter
-        // than the sidewalls in theirs.
+        // The tires take their colours from the texture (white vertices).
         assert!(p.tires[0].vertices.iter().all(|v| v.color == [1.0; 3]));
-        let mid_wheel = &lod_parts(&m).mid_wheels[0];
-        let tread = RUBBER.base_color.map(|c| c * TREAD[0]);
-        assert!(mid_wheel.vertices.iter().any(|v| (v.color[0] - tread[0]).abs() < 1e-6));
     }
 
     /// The painted parts fit the atlas finely enough, each in its own
-    /// rectangle, every level of detail inside it; and the paint printed
+    /// rectangle, each part inside it; and the paint printed
     /// there is where the livery puts it: the stripe along the nose's top,
     /// a white roundel with its dark digits on each sidepod, the maker's
     /// name on the tires, a tread lighter than the sidewalls.
@@ -2376,22 +1982,20 @@ mod tests {
         let layout = skin_layout(&m);
         assert_eq!(layout.size, SKIN_SIZE);
         assert!(layout.density > 380.0, "{} texels per metre", layout.density);
-        for seg in [FULL, MID, FAR] {
-            for (k, (panel, mesh)) in panel_meshes(&m, seg).iter().enumerate() {
-                let r = layout.regions[k];
-                let mapped = layout.map(k, mesh);
-                for v in &mapped.vertices {
-                    let (x, y) = (f64::from(v.uv[0]) * SKIN_SIZE as f64, f64::from(v.uv[1]) * SKIN_SIZE as f64);
-                    let inside = x >= r.x as f64 && x <= (r.x + r.w) as f64 && y >= r.y as f64 && y <= (r.y + r.h) as f64;
-                    assert!(inside, "{panel:?}: uv {:?} outside its rectangle {r:?}", v.uv);
-                }
+        let panels = panel_meshes(&m, FULL);
+        for (k, (panel, mesh)) in panels.iter().enumerate() {
+            let r = layout.regions[k];
+            let mapped = layout.map(k, mesh);
+            for v in &mapped.vertices {
+                let (x, y) = (f64::from(v.uv[0]) * SKIN_SIZE as f64, f64::from(v.uv[1]) * SKIN_SIZE as f64);
+                let inside = x >= r.x as f64 && x <= (r.x + r.w) as f64 && y >= r.y as f64 && y <= (r.y + r.h) as f64;
+                assert!(inside, "{panel:?}: uv {:?} outside its rectangle {r:?}", v.uv);
             }
         }
         let numbers = [7];
         let t = skin_textures(&m, &numbers);
         assert_eq!((t.color.len(), t.orm.len(), t.normal.len()), (1, 1, 1));
         t.check().unwrap();
-        let panels = panel_meshes(&m, FULL);
         let mapped: Vec<Mesh> = panels.iter().enumerate().map(|(k, (_, mesh))| layout.map(k, mesh)).collect();
         let parts: Vec<(usize, &Mesh)> = mapped.iter().enumerate().collect();
         let bake = skin::bake(&layout, &parts);
@@ -2450,78 +2054,6 @@ mod tests {
         let tread = texel(front, Vec3::new(0.0, 0.0, tire.outer_radius));
         let wall = texel(front, Vec3::new(0.0, side_y, tire.rim_radius + 0.02));
         assert!(tread[0] > wall[0] && tread[0] < 80, "tread {tread:?}, sidewall {wall:?}");
-    }
-
-
-    /// GPU check of the levels: another car seen from 25 m in full and as
-    /// [`Lod::Mid`], and from 80 m in full and as [`Lod::Far`], through a
-    /// lens that makes it fill a third of the picture: the same pixels
-    /// covered, the same colour on average. Needs a Direct3D 12 device and
-    /// a desktop; without them it passes.
-    #[test]
-    fn levels_of_detail_look_alike_on_the_gpu() {
-        let _gpu = apex_platform::gpu_lock::for_test();
-        use apex_platform::window::Window;
-        use apex_render::{Camera, Overlay, RenderOptions, Scene};
-        let (w, h) = (320u32, 200u32);
-        let mut window = match Window::new("apex car lod test", w, h) {
-            Ok(w) => w,
-            Err(e) => return eprintln!("skipped: no window ({e})"),
-        };
-        let options = RenderOptions { msaa_samples: 4, auto_exposure: false, ambient_occlusion: false, ..RenderOptions::default() };
-        let mut renderer = match Renderer::new(window.hwnd(), w, h, &options) {
-            Ok(r) => r,
-            Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
-        };
-        window.pump();
-        let model = model();
-        let car = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
-        let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, model.cg_height - 0.05), ..Default::default() };
-        snap.wheels[0].steer = 0.2;
-        snap.wheels[1].steer = 0.18;
-        let overlay = Overlay::new();
-        let mut shoot = |meshes: &[MeshInstance], distance: f64| {
-            // From ahead and to the left, 15 deg above.
-            let (yaw, up) = (0.6f64, 0.26f64);
-            let dir = Vec3::new(yaw.cos() * up.cos(), yaw.sin() * up.cos(), up.sin());
-            let orientation = Quat::from_axis_angle(Vec3::Z, yaw + PI) * Quat::from_axis_angle(Vec3::Y, up);
-            let camera = Camera { position: snap.position + dir * distance, orientation, vertical_fov: 2.0 * (2.4 / distance).atan() };
-            let scene = Scene { camera, boxes: &[], meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: Some(snap.position), effects: Default::default() };
-            renderer.request_screenshot();
-            renderer.render(&scene).unwrap();
-            renderer.take_screenshot().unwrap().expect("no screenshot")
-        };
-        for (lod, distance) in [(Lod::Mid, 25.0), (Lod::Far, 80.0)] {
-            let (mut full, mut coarse) = (Vec::new(), Vec::new());
-            car.instances_at(&snap, 1.0 / 240.0, Lod::Full, false, &mut full);
-            car.instances_at(&snap, 1.0 / 240.0, lod, false, &mut coarse);
-            assert!(full.len() > 100, "{} draws in full", full.len());
-            assert_eq!(coarse.len(), if lod == Lod::Mid { 7 } else { 2 });
-            let empty = shoot(&[], distance);
-            let (a, b) = (shoot(&full, distance), shoot(&coarse, distance));
-            // Pixels the car (or its shadow) changes, and their mean colour.
-            let covered = |shot: &apex_render::Screenshot| -> (usize, [f64; 3]) {
-                let mut n = 0;
-                let mut sum = [0.0; 3];
-                for i in (0..shot.rgba.len()).step_by(4) {
-                    if (0..3).any(|k| shot.rgba[i + k].abs_diff(empty.rgba[i + k]) > 12) {
-                        n += 1;
-                        for (k, total) in sum.iter_mut().enumerate() {
-                            *total += f64::from(shot.rgba[i + k]);
-                        }
-                    }
-                }
-                (n, sum.map(|s| s / n.max(1) as f64))
-            };
-            let ((na, ca), (nb, cb)) = (covered(&a), covered(&b));
-            eprintln!("{lod:?} at {distance} m: full covers {na} px, mean {ca:.0?}; coarse {nb} px, mean {cb:.0?}");
-            assert!(na > 3000, "the car fills the picture: {na} px");
-            let ratio = nb as f64 / na as f64;
-            assert!((0.93..1.07).contains(&ratio), "{lod:?}: covers {nb} px vs {na} in full");
-            for k in 0..3 {
-                assert!((ca[k] - cb[k]).abs() < 12.0, "{lod:?}: mean colour {cb:?} vs {ca:?} in full");
-            }
-        }
     }
 
     /// GPU smoke test: the whole car drawn from a three-quarter view, far
