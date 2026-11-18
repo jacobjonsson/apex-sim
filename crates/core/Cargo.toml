@@ -14,5 +14,9 @@ tracy = ["dep:tracy-client"]
 triple_buffer.workspace = true
 tracy-client = { workspace = true, optional = true }
 
+[dev-dependencies]
+# The counting allocator, for tests/csv_recorder_allocations.rs.
+apex-platform.workspace = true
+
 [lints]
 workspace = true

@@ -28,6 +28,7 @@ dependencies = [
 name = "apex-core"
 version = "0.1.0"
 dependencies = [
+ "apex-platform",
  "tracy-client",
  "triple_buffer",
 ]

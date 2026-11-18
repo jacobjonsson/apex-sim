@@ -324,7 +324,8 @@
 //! if it is missing or stops answering, sequential shifting takes over. The
 //! clutch pedal is used when `drive calibrate` found one, otherwise an
 //! automatic clutch.
-//! Each session is logged to out/drive/session.csv at 100 Hz and recorded
+//! Each session is logged to out/drive/session.csv at 100 Hz (written as
+//! it goes, ten seconds at a time; a crash keeps all but the last) and recorded
 //! as a replay (every step's inputs; the format is documented in
 //! `replay.rs`) to out/drive/session.replay; `drive preview` and `drive lap`
 //! record the robot to preview.replay and lap.replay.
