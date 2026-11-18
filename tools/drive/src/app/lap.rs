@@ -189,7 +189,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             engine_warm = Some(t);
             println!("  engine warm (thermostat) after {t:.0} s, lap {}", timer.laps.len() + 1);
         }
-        let loc = track.locate(car.position, hint);
+        let loc = track.locate(car.state.position, hint);
         hint = Some(loc.index);
         worst_offset = worst_offset.max(loc.offset.abs());
         if !timer.laps.is_empty() {
@@ -199,7 +199,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         floor.add(&out);
         let on_kerb = [FL, FR].iter().any(|&i| track.material_at(out.corners[i].contact) == Material::Kerb);
         steering.add(out.steering_torque, on_kerb);
-        let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), t);
+        let ev = timer.update(track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
         if timer.in_progress().is_some() {
             lap_margin = lap_margin.max(timer.limits().margin());
             outermost = timer.limits().beyond.iter().copied().fold(outermost, f64::max);

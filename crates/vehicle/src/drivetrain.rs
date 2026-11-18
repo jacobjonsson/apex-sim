@@ -1703,9 +1703,12 @@ struct AxleState {
     rate: f64,
 }
 
-#[derive(Debug, Clone)]
+/// The drivetrain's state: engine, gearbox, shafts and differentials as
+/// they move, plain fixed-size data (APE-392). Its parameters
+/// ([`DrivetrainParams`]) are the car's, borrowed by each call that needs
+/// them.
+#[derive(Debug, Clone, Copy)]
 pub struct Drivetrain {
-    params: DrivetrainParams,
     /// Engine speed [rad/s].
     omega: f64,
     /// Gearbox input shaft speed [rad/s]; `G` times the gear node's in gear.
@@ -1778,7 +1781,7 @@ enum WheelHold {
 
 /// The crank's last steps: angle swept [rad] and time [s] of each, newest
 /// last in a ring, to average its speed over a firing interval.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Sweeps {
     steps: [(f64, f64); SWEEPS],
     /// Index of the next slot to write.
@@ -2031,12 +2034,11 @@ impl DiffStep {
 impl Drivetrain {
     /// Engine idling, first gear selected (the automatic clutch is open at
     /// idle, so the car does not creep), auto-start on.
-    pub fn new(params: DrivetrainParams) -> Self {
+    pub fn new(params: &DrivetrainParams) -> Self {
         let omega = params.engine.idle_rpm * RPM_TO_RAD_S;
         let oil_temperature = params.engine.oil.warm;
         let charges = params.engine.compression.as_ref().map_or([Charge::FULL; MAX_CYLINDERS], |c| c.fresh_charges(0.0));
         Self {
-            params,
             omega,
             input_omega: 0.0,
             gear_node_omega: 0.0,
@@ -2073,8 +2075,8 @@ impl Drivetrain {
     /// Set the oil and coolant to `temperature` [K] (a cold start: the
     /// car has stood at that ambient). Above the thermostat it is held at
     /// [`OilParams::warm`].
-    pub fn set_oil_temperature(&mut self, temperature: f64) {
-        self.oil_temperature = temperature.min(self.params.engine.oil.warm);
+    pub fn set_oil_temperature(&mut self, params: &DrivetrainParams, temperature: f64) {
+        self.oil_temperature = temperature.min(params.engine.oil.warm);
     }
 
     /// The air the engine loses its heat to [K] (default 20 degC): a
@@ -2101,18 +2103,15 @@ impl Drivetrain {
 
     /// Stop the engine (switched off: dead and still, as parked). The
     /// starter, or auto-start, brings it back.
-    pub fn stop_engine(&mut self) {
+    pub fn stop_engine(&mut self, params: &DrivetrainParams) {
         self.engine = EngineState::Stalled;
         self.omega = 0.0;
         self.sweeps = Sweeps::new();
-        if let Some(c) = &self.params.engine.compression {
+        if let Some(c) = &params.engine.compression {
             self.charges = c.leaked_charges(self.crank_angle);
         }
     }
 
-    pub fn params(&self) -> &DrivetrainParams {
-        &self.params
-    }
 
     pub fn gear(&self) -> i32 {
         self.gear
@@ -2125,8 +2124,8 @@ impl Drivetrain {
     /// Crank speed averaged over the last firing interval [rpm]: what the
     /// ECU counts (see [`DrivetrainOutput::mean_rpm`]); [`Self::rpm`]
     /// without `[engine.compression]` or before the first step.
-    pub fn mean_rpm(&self) -> f64 {
-        let mean = self.params.engine.compression.as_ref().and_then(|c| self.sweeps.mean(CYCLE / f64::from(c.cylinders)));
+    pub fn mean_rpm(&self, params: &DrivetrainParams) -> f64 {
+        let mean = params.engine.compression.as_ref().and_then(|c| self.sweeps.mean(CYCLE / f64::from(c.cylinders)));
         mean.map_or(self.rpm(), |w| w / RPM_TO_RAD_S)
     }
 
@@ -2217,18 +2216,18 @@ impl Drivetrain {
     /// had been driving): highest gear above ~3500 rpm, else first. Relaxes
     /// the driveline and runs the engine (dead without fuel). Keeps the H-pattern lever mode,
     /// with the lever moved to that gear.
-    pub fn match_speed(&mut self, carrier_omega: f64) {
-        let n = self.params.forward_gears();
+    pub fn match_speed(&mut self, params: &DrivetrainParams, carrier_omega: f64) {
+        let n = params.forward_gears();
         let gear = (1..=n)
             .rev()
-            .find(|&g| carrier_omega * self.params.overall_ratio(g) / RPM_TO_RAD_S >= 3500.0)
+            .find(|&g| carrier_omega * params.overall_ratio(g) / RPM_TO_RAD_S >= 3500.0)
             .unwrap_or(1);
         self.gear = gear;
         self.shift = None;
         self.since_engage = f64::INFINITY;
         self.clutch_ramp = true;
         self.gear_node_omega = carrier_omega;
-        self.input_omega = carrier_omega * self.params.overall_ratio(gear);
+        self.input_omega = carrier_omega * params.overall_ratio(gear);
         self.axles = [AxleState::default(); 2];
         self.last_clutch_torque = 0.0;
         self.engine = if self.fuel { EngineState::Running } else { EngineState::Stalled };
@@ -2236,28 +2235,28 @@ impl Drivetrain {
         if self.lever.is_some() {
             self.lever = Some(gear);
         }
-        let idle = self.params.engine.idle_rpm * RPM_TO_RAD_S;
+        let idle = params.engine.idle_rpm * RPM_TO_RAD_S;
         self.omega = self.input_omega.max(idle);
         self.sweeps = Sweeps::new();
     }
 
     /// Sequential shift requests (ignored in H-pattern mode and while a
     /// shift is in progress).
-    pub fn shift_up(&mut self) {
-        self.request_shift(true);
+    pub fn shift_up(&mut self, params: &DrivetrainParams) {
+        self.request_shift(params, true);
     }
 
-    pub fn shift_down(&mut self) {
-        self.request_shift(false);
+    pub fn shift_down(&mut self, params: &DrivetrainParams) {
+        self.request_shift(params, false);
     }
 
-    fn request_shift(&mut self, up: bool) {
+    fn request_shift(&mut self, params: &DrivetrainParams, up: bool) {
         // One shift at a time, and not until the last one has fully bitten:
         // stops a held paddle (or a still-high rpm) from chaining shifts.
-        if self.lever.is_some() || self.shift.is_some() || self.since_engage < self.params.gearbox.engage_time {
+        if self.lever.is_some() || self.shift.is_some() || self.since_engage < params.gearbox.engage_time {
             return;
         }
-        let n = self.params.forward_gears();
+        let n = params.forward_gears();
         let slow = self.gear_node_omega.abs() < SEQUENTIAL_LOCKOUT_SPEED;
         let target = match (up, self.gear) {
             (true, g) => (g + 1).min(n),
@@ -2267,7 +2266,7 @@ impl Drivetrain {
             (false, g) => g,
         };
         if target != self.gear {
-            self.shift = Some(Shift { target, up, remaining: self.params.gearbox.shift_time });
+            self.shift = Some(Shift { target, up, remaining: params.gearbox.shift_time });
             self.gear = NEUTRAL;
         }
     }
@@ -2275,8 +2274,8 @@ impl Drivetrain {
     /// H-pattern lever position (-1 reverse, 0 neutral, 1.. gears), set every
     /// step while a shifter is in use; None returns to sequential mode with
     /// whatever gear is engaged.
-    pub fn set_lever(&mut self, lever: Option<i32>) {
-        self.lever = lever.map(|g| g.clamp(REVERSE, self.params.forward_gears()));
+    pub fn set_lever(&mut self, params: &DrivetrainParams, lever: Option<i32>) {
+        self.lever = lever.map(|g| g.clamp(REVERSE, params.forward_gears()));
         if self.lever.is_some() {
             self.shift = None;
         } else {
@@ -2285,7 +2284,7 @@ impl Drivetrain {
     }
 
     /// Whether the dogs of `target` can go in now (H-pattern).
-    fn can_engage(&self, target: i32, clutch_pedal: Option<f64>) -> bool {
+    fn can_engage(&self, params: &DrivetrainParams, target: i32, clutch_pedal: Option<f64>) -> bool {
         // Reverse is a sliding idler with no dogs to match: like the
         // sequential box, it only goes in nearly stopped.
         if target == REVERSE && self.gear_node_omega.abs() >= SEQUENTIAL_LOCKOUT_SPEED {
@@ -2294,12 +2293,12 @@ impl Drivetrain {
         let Some(pedal) = clutch_pedal else {
             return true; // no clutch pedal: aided, the auto clutch handles it
         };
-        if self.params.pedal_engagement(pedal) <= DOG_FREE_ENGAGEMENT {
+        if params.pedal_engagement(pedal) <= DOG_FREE_ENGAGEMENT {
             return true;
         }
         // Clutch engaged: the input shaft turns with the engine, and the
         // dogs only go in with the speeds across them matched.
-        let across = self.input_omega - self.params.overall_ratio(target) * self.gear_node_omega;
+        let across = self.input_omega - params.overall_ratio(target) * self.gear_node_omega;
         across.abs() < DOG_MATCH_RPM * RPM_TO_RAD_S
     }
 
@@ -2310,16 +2309,16 @@ impl Drivetrain {
     /// `barrel.ratchet_energy`), they pass the impulse of one at the limit
     /// and bounce out (or ratchet over the faces): the box is back in
     /// neutral.
-    fn engage_dogs(&mut self) -> Engagement {
-        let g = self.params.overall_ratio(self.gear);
-        let ii = self.params.gearbox.input_inertia;
-        let ig = self.params.driveline.inertia;
+    fn engage_dogs(&mut self, params: &DrivetrainParams) -> Engagement {
+        let g = params.overall_ratio(self.gear);
+        let ii = params.gearbox.input_inertia;
+        let ig = params.driveline.inertia;
         // Speed across the dogs and the two inertias in series, at the input
         // shaft: the energy a plastic engagement loses.
         let across = self.input_omega - g * self.gear_node_omega;
         let reduced = ii * ig / (ig + g * g * ii);
         let energy = 0.5 * reduced * across * across;
-        let gb = &self.params.gearbox;
+        let gb = &params.gearbox;
         let limit = if self.lever.is_some() { gb.dog_bounce_energy } else { gb.barrel.as_ref().map(|b| b.ratchet_energy) };
         if let Some(limit) = limit
             && energy > limit
@@ -2343,8 +2342,10 @@ impl Drivetrain {
     /// only the driven wheels' are read. Returns the drive torque to apply to each
     /// wheel this step. Call [`Self::integrate_twist`] once the wheels have
     /// integrated.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
+        params: &DrivetrainParams,
         throttle: f64,
         clutch_pedal: Option<f64>,
         wheel_omegas: [f64; 4],
@@ -2370,7 +2371,7 @@ impl Drivetrain {
             if target != self.gear {
                 self.gear = NEUTRAL; // the lever has left the slot
                 if target != NEUTRAL && self.bounced_slot != Some(target) {
-                    if self.can_engage(target, clutch_pedal) {
+                    if self.can_engage(params, target, clutch_pedal) {
                         self.gear = target;
                         // With a pedal the driver owns the clutch; without
                         // one, ramp it in like an aided sequential shift.
@@ -2385,8 +2386,8 @@ impl Drivetrain {
             s.remaining -= dt;
             // Through a barrel a downshift waits (up to `blip_wait`) for the
             // blip to bring the engine up to the lower gear's speed.
-            let barrel = self.params.gearbox.barrel.as_ref();
-            let wants = self.params.overall_ratio(s.target) * self.gear_node_omega;
+            let barrel = params.gearbox.barrel.as_ref();
+            let wants = params.overall_ratio(s.target) * self.gear_node_omega;
             let matched = match barrel {
                 Some(b) if !s.up && s.target > NEUTRAL => {
                     blip_to = Some(wants);
@@ -2401,7 +2402,7 @@ impl Drivetrain {
                 self.since_engage = 0.0;
                 // A flat shift keeps the clutch closed; the aided mode
                 // without a barrel ramps it back in.
-                self.clutch_ramp = self.params.gearbox.barrel.is_none();
+                self.clutch_ramp = params.gearbox.barrel.is_none();
                 barrel_up = Some(s.up);
             } else {
                 cutting = s.up;
@@ -2413,7 +2414,7 @@ impl Drivetrain {
         let mut ratchet = false;
         let dogs = if self.gear != NEUTRAL && self.gear != before {
             let target = self.gear;
-            let dogs = self.engage_dogs();
+            let dogs = self.engage_dogs(params);
             if dogs.bounced && self.lever.is_some() {
                 self.dog_bounces += 1;
                 self.bounced_slot = Some(target);
@@ -2436,7 +2437,7 @@ impl Drivetrain {
         if !self.fuel {
             self.engine = EngineState::Stalled; // starved: no combustion
         }
-        let p = &self.params;
+        let p = &params;
         let idle = p.engine.idle_rpm * RPM_TO_RAD_S;
         let in_gear = self.gear != NEUTRAL;
         let g = p.overall_ratio(self.gear);
@@ -2469,7 +2470,7 @@ impl Drivetrain {
         let rpm = self.rpm();
         // The ECU's limiter and idle governor go by its mean speed over a
         // firing interval, not the crank's swing within one.
-        let ecu_rpm = self.mean_rpm();
+        let ecu_rpm = self.mean_rpm(params);
         let limiter = ecu_rpm >= p.engine.rev_limit_rpm;
         // Idle governor: proportional, ~25 rpm droop, ~30 ms time constant.
         // Cold, the ECU fast-idles and lets the idle air valve open wider
@@ -2952,7 +2953,7 @@ impl Drivetrain {
         out.stalled = self.engine == EngineState::Stalled;
         out.knocked_out = self.knocked_out();
         out.rpm = self.rpm();
-        out.mean_rpm = self.mean_rpm();
+        out.mean_rpm = self.mean_rpm(params);
         out.input_rpm = self.input_rpm();
         out
     }
@@ -2961,15 +2962,17 @@ impl Drivetrain {
     /// RR] after they have integrated this step (implicit: the gear node,
     /// and the centre differential's outputs, are already at their
     /// end-of-step speeds).
-    pub fn integrate_twist(&mut self, wheel_omegas: [f64; 4], dt: f64) {
+    pub fn integrate_twist(&mut self, params: &DrivetrainParams, wheel_omegas: [f64; 4], dt: f64) {
         apex_core::profile_scope!("drivetrain twist");
-        let layout = self.params.driveline.layout;
+        let layout = params.driveline.layout;
+        // `x` picks the axle's state, its parameters and its two wheels.
+        #[allow(clippy::needless_range_loop)]
         for x in 0..2 {
             if !layout.drives(x) {
                 continue;
             }
             let (l, r) = (2 * x, 2 * x + 1);
-            let ax = self.params.axle(x);
+            let ax = params.axle(x);
             let a = &mut self.axles[x];
             let wm = 0.5 * (wheel_omegas[l] + wheel_omegas[r]);
             let rate = a.input_omega - wm;
@@ -3054,6 +3057,74 @@ mod tests {
     use crate::params::CarParams;
 
     const CAR: &str = include_str!("../../../data/cars/ff1600_placeholder.toml");
+
+    /// The drivetrain with its own parameters, as these tests step it: the
+    /// state ([`super::Drivetrain`]) borrows them in each call, which the
+    /// car does from its model (APE-392). Derefs to the state for its
+    /// getters and fields.
+    #[derive(Debug, Clone)]
+    struct Drivetrain {
+        p: DrivetrainParams,
+        s: super::Drivetrain,
+    }
+
+    impl std::ops::Deref for Drivetrain {
+        type Target = super::Drivetrain;
+        fn deref(&self) -> &super::Drivetrain {
+            &self.s
+        }
+    }
+
+    impl std::ops::DerefMut for Drivetrain {
+        fn deref_mut(&mut self) -> &mut super::Drivetrain {
+            &mut self.s
+        }
+    }
+
+    #[allow(dead_code)]
+    impl Drivetrain {
+        fn new(p: DrivetrainParams) -> Self {
+            let s = super::Drivetrain::new(&p);
+            Self { p, s }
+        }
+        fn params(&self) -> &DrivetrainParams {
+            &self.p
+        }
+        fn set_oil_temperature(&mut self, t: f64) {
+            self.s.set_oil_temperature(&self.p, t);
+        }
+        fn stop_engine(&mut self) {
+            self.s.stop_engine(&self.p);
+        }
+        fn mean_rpm(&self) -> f64 {
+            self.s.mean_rpm(&self.p)
+        }
+        fn match_speed(&mut self, carrier_omega: f64) {
+            self.s.match_speed(&self.p, carrier_omega);
+        }
+        fn shift_up(&mut self) {
+            self.s.shift_up(&self.p);
+        }
+        fn shift_down(&mut self) {
+            self.s.shift_down(&self.p);
+        }
+        fn set_lever(&mut self, lever: Option<i32>) {
+            self.s.set_lever(&self.p, lever);
+        }
+        fn can_engage(&self, target: i32, clutch_pedal: Option<f64>) -> bool {
+            self.s.can_engage(&self.p, target, clutch_pedal)
+        }
+        fn engage_dogs(&mut self) -> Engagement {
+            self.s.engage_dogs(&self.p)
+        }
+        fn step(&mut self, throttle: f64, clutch_pedal: Option<f64>, wheel_omegas: [f64; 4], load_torques: [f64; 4], wheel_inertias: [f64; 4], dt: f64) -> DrivetrainOutput {
+            self.s.step(&self.p, throttle, clutch_pedal, wheel_omegas, load_torques, wheel_inertias, dt)
+        }
+        fn integrate_twist(&mut self, wheel_omegas: [f64; 4], dt: f64) {
+            self.s.integrate_twist(&self.p, wheel_omegas, dt);
+        }
+    }
+
 
     fn params() -> DrivetrainParams {
         let car: crate::CarParams = toml::from_str(CAR).unwrap();

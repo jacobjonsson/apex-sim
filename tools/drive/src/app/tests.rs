@@ -146,7 +146,7 @@ fn every_library_track_has_a_valid_robot_lap() {
                         let controls = pilot.controls(&track, &mut car, &out, dt);
                         out = car.step(&controls, dt);
                         t += dt;
-                        timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+                        timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
                     }
                     (car_file, pace, entry, timer.laps)
                 })
@@ -509,14 +509,14 @@ fn practice_starts_in_the_pit_lane() {
     let track = Arc::new(track);
     let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) };
     let (x, y, _) = track.pit_start().expect("zandvoort has a pit lane");
-    let from = |car: &Car, (x, y): (f64, f64)| (car.position.x - x).hypot(car.position.y - y);
+    let from = |car: &Car, (x, y): (f64, f64)| (car.state.position.x - x).hypot(car.state.position.y - y);
     let at = |car: &Car| from(car, (x, y));
     let mut car = v.new_car();
     assert!(at(&car) < 1e-9, "the driver starts in the pit box");
     let mut timer = LapTimer::new();
     for k in 0..2000 {
         car.step(&Controls { brake: 0.3, ..Default::default() }, 1e-3);
-        let _ = timer.update(&track, car.position, None, f64::from(k) * 1e-3);
+        let _ = timer.update(&track, car.state.position, None, f64::from(k) * 1e-3);
     }
     assert!(at(&car) < 0.05, "parked: moved {:.3} m", at(&car));
     assert!(timer.in_progress().is_none(), "no lap from the pit box");

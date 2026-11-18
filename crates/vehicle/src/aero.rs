@@ -76,16 +76,59 @@ pub struct AeroMap {
     pub rear_heights: Vec<f64>,
     /// Factors on `downforce_front`, `downforce_rear` and `drag_area`, one
     /// row per front ride height. Drag absent = 1.
-    pub front: Vec<Vec<f64>>,
-    pub rear: Vec<Vec<f64>>,
+    pub front: Table,
+    pub rear: Table,
     #[serde(default)]
-    pub drag: Option<Vec<Vec<f64>>>,
+    pub drag: Option<Table>,
     /// Factors against |yaw| and against |roll| relative to the ground;
     /// absent = 1.
     #[serde(default)]
     pub yaw: Option<AngleCurve>,
     #[serde(default)]
     pub roll: Option<AngleCurve>,
+}
+
+/// A table of factors in one row-major column (APE-392): row `r` is
+/// `values[r * cols..(r + 1) * cols]`. The car file gives it as a list of
+/// rows, all the same length.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "Vec<Vec<f64>>")]
+pub struct Table {
+    rows: usize,
+    cols: usize,
+    values: Vec<f64>,
+}
+
+impl TryFrom<Vec<Vec<f64>>> for Table {
+    type Error = String;
+
+    fn try_from(rows: Vec<Vec<f64>>) -> Result<Self, String> {
+        let cols = rows.first().map_or(0, Vec::len);
+        if rows.iter().any(|r| r.len() != cols) {
+            return Err("every row of a table must have as many values".into());
+        }
+        Ok(Self { rows: rows.len(), cols, values: rows.concat() })
+    }
+}
+
+impl Table {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Row `r`'s values.
+    pub fn row(&self, r: usize) -> &[f64] {
+        &self.values[r * self.cols..(r + 1) * self.cols]
+    }
+
+    /// Every value, row after row.
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
 }
 
 /// Factors against an angle, `[aero.map.yaw]` or `[aero.map.roll]`.
@@ -220,8 +263,8 @@ impl AeroMap {
     /// Front, rear and drag factors at `attitude`.
     pub fn factors(&self, attitude: &AeroAttitude) -> Factors {
         let [hf, hr] = attitude.ride_height;
-        let grid = |t: &[Vec<f64>]| bilinear(&self.front_heights, &self.rear_heights, t, hf, hr);
-        let mut f = [grid(&self.front), grid(&self.rear), self.drag.as_deref().map_or(1.0, grid)];
+        let grid = |t: &Table| bilinear(&self.front_heights, &self.rear_heights, t, hf, hr);
+        let mut f = [grid(&self.front), grid(&self.rear), self.drag.as_ref().map_or(1.0, grid)];
         for (curve, angle) in [(&self.yaw, attitude.yaw), (&self.roll, attitude.roll)] {
             if let Some(c) = curve {
                 let g = c.factors(angle.to_degrees());
@@ -232,8 +275,8 @@ impl AeroMap {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let grid_ok = |name: &str, t: &[Vec<f64>]| -> Result<(), String> {
-            let shape = t.len() == self.front_heights.len() && t.iter().all(|r| r.len() == self.rear_heights.len());
+        let grid_ok = |name: &str, t: &Table| -> Result<(), String> {
+            let shape = t.rows() == self.front_heights.len() && t.cols() == self.rear_heights.len();
             if !shape {
                 return Err(format!(
                     "aero.map.{name} must have {} rows (front_heights) of {} (rear_heights)",
@@ -241,7 +284,7 @@ impl AeroMap {
                     self.rear_heights.len()
                 ));
             }
-            factors_ok(&format!("aero.map.{name}"), t.iter().flatten())
+            factors_ok(&format!("aero.map.{name}"), t.values().iter())
         };
         increasing("aero.map.front_heights", &self.front_heights, 2)?;
         increasing("aero.map.rear_heights", &self.rear_heights, 2)?;
@@ -339,11 +382,11 @@ fn linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     }
 }
 
-/// `table[row][col]` at (x along `rows`, y along `cols`), bilinear, held at
-/// the edges.
-fn bilinear(rows: &[f64], cols: &[f64], table: &[Vec<f64>], x: f64, y: f64) -> f64 {
+/// `table` (row, column) at (x along `rows`, y along `cols`), bilinear,
+/// held at the edges.
+fn bilinear(rows: &[f64], cols: &[f64], table: &Table, x: f64, y: f64) -> f64 {
     let (i, t) = segment(rows, x);
-    let at = |r: usize| linear(cols, &table[r], y);
+    let at = |r: usize| linear(cols, table.row(r), y);
     if t == 0.0 {
         return at(i);
     }
@@ -355,14 +398,18 @@ fn bilinear(rows: &[f64], cols: &[f64], table: &[Vec<f64>], x: f64, y: f64) -> f
 mod tests {
     use super::*;
 
+    fn table(rows: &[&[f64]]) -> Table {
+        rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>().try_into().unwrap()
+    }
+
     fn map() -> AeroMap {
         AeroMap {
             reference_x: None,
             ride_height: [0.03, 0.05],
             front_heights: vec![0.01, 0.03, 0.05],
             rear_heights: vec![0.03, 0.05],
-            front: vec![vec![1.2, 1.3], vec![0.9, 1.0], vec![0.8, 0.9]],
-            rear: vec![vec![1.1, 1.0], vec![1.1, 1.0], vec![1.0, 0.9]],
+            front: table(&[&[1.2, 1.3], &[0.9, 1.0], &[0.8, 0.9]]),
+            rear: table(&[&[1.1, 1.0], &[1.1, 1.0], &[1.0, 0.9]]),
             drag: None,
             yaw: Some(AngleCurve {
                 angles_deg: vec![0.0, 10.0],
@@ -419,9 +466,11 @@ mod tests {
             assert!(e.contains(want), "{e}");
         };
         bad(|m| m.front_heights = vec![0.03, 0.01, 0.05], "increasing");
-        bad(|m| drop(m.rear.pop()), "rows");
-        bad(|m| m.front[1][1] = 1.1, "must be 1");
-        bad(|m| m.rear[0][0] = -0.1, ">= 0");
+        bad(|m| m.rear = table(&[&[1.1, 1.0], &[1.1, 1.0]]), "rows");
+        bad(|m| m.front = table(&[&[1.2, 1.3], &[0.9, 1.1], &[0.8, 0.9]]), "must be 1");
+        bad(|m| m.rear = table(&[&[-0.1, 1.0], &[1.1, 1.0], &[1.0, 0.9]]), ">= 0");
+        // A ragged table does not parse.
+        assert!(Table::try_from(vec![vec![1.0, 1.0], vec![1.0]]).is_err());
         bad(|m| m.ride_height[0] = 0.0, "ride_height");
         bad(|m| m.reference_x = Some([2.0, 0.0]), "reference_x");
         bad(|m| m.yaw.as_mut().unwrap().angles_deg[0] = 1.0, "start at 0");

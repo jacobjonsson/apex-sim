@@ -61,7 +61,7 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         if !w.marked("hit") && !w.barriers.contacts.is_empty() {
             w.mark("hit");
         }
-        if w.marked("hit") && !w.marked("stopped") && w.focus.velocity.length() < STOPPED {
+        if w.marked("hit") && !w.marked("stopped") && w.focus.state.velocity.length() < STOPPED {
             w.mark("stopped");
         }
         w.mark_time("stopped").is_some_and(|t| w.t > t + 1.0)
@@ -133,7 +133,7 @@ pub const SPIN_RECOVERY: Scenario = Scenario {
         s.place(at, line, yaw, p.get("speed"));
         // Sliding: its velocity still along the lap.
         let st = site.track.stations()[site.track.station_index(at)];
-        s.focus.velocity = st.tangent * p.get("speed");
+        s.focus.state.velocity = st.tangent * p.get("speed");
         Ok(s)
     },
     watch: |w| {

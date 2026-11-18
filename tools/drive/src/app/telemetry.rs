@@ -160,7 +160,7 @@ pub(crate) fn telemetry_row(
         controls.brake,
         out.acceleration.y / GRAVITY,
         out.acceleration.x / GRAVITY,
-        car.angular_velocity.z.to_degrees(),
+        car.state.angular_velocity.z.to_degrees(),
         out.steering_torque,
         ffb_out,
     ]);
@@ -170,7 +170,7 @@ pub(crate) fn telemetry_row(
     row.extend([out.drivetrain.rpm, out.drivetrain.gear as f64]);
     let (s, offset) = match track {
         Some(track) => {
-            let loc = track.locate(car.position, *hint);
+            let loc = track.locate(car.state.position, *hint);
             *hint = Some(loc.index);
             (loc.s, loc.offset)
         }

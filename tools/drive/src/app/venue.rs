@@ -373,7 +373,7 @@ impl Venue {
     /// centreline where it is, facing along the lap. None off a track.
     pub(crate) fn recovery_pose(&self, car: &Car) -> Option<(f64, f64, f64)> {
         let track = self.track.as_ref()?;
-        let here = track.locate(car.position, None).s;
+        let here = track.locate(car.state.position, None).s;
         Some(crate::marshal::rejoin(track, here))
     }
 
@@ -523,7 +523,7 @@ pub(crate) fn recover(venue: &Venue, car: &mut Car, tape: &mut TapeWriter) {
         Some((x, y, yaw)) => {
             tape.command(replay::Command::Recover(x, y, yaw));
             car.place(x, y, yaw);
-            let s = venue.track.as_ref().map_or(0.0, |t| t.locate(car.position, None).s);
+            let s = venue.track.as_ref().map_or(0.0, |t| t.locate(car.state.position, None).s);
             println!("-- back on the track at s = {s:.0} m --");
         }
         None => {

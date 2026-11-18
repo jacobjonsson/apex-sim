@@ -835,10 +835,10 @@ mod tests {
     fn state(car: &Car) -> String {
         format!(
             "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-            car.position,
-            car.orientation,
-            car.velocity,
-            car.angular_velocity,
+            car.state.position,
+            car.state.orientation,
+            car.state.velocity,
+            car.state.angular_velocity,
             car.tire_temperatures(),
             (0..4).map(|i| format!("{:?}", car.wheel(i))).collect::<Vec<_>>(),
             car.drivetrain()
@@ -879,7 +879,7 @@ mod tests {
             tape.step(&c);
             out = car.step(&c, dt);
             t += dt;
-            timer.update(&track, car.position, None, t);
+            timer.update(&track, car.state.position, None, t);
             after_reset = after_reset.map(|n| n - 1);
         }
         let lap = timer.laps[0].time;
@@ -902,9 +902,9 @@ mod tests {
         assert_eq!(n, steps);
         assert_eq!(replayed.state_digest(), car.state_digest());
         assert_eq!(state(&replayed), state(&car));
-        assert_eq!(replayed.position.x.to_bits(), car.position.x.to_bits());
+        assert_eq!(replayed.state.position.x.to_bits(), car.state.position.x.to_bits());
         // A different track position than the grid: it really drove.
-        assert!((car.position - new_car().position).length() > 10.0);
+        assert!((car.state.position - new_car().state.position).length() > 10.0);
     }
 
     /// A 1e-12 rad nudge to one step's steering ends somewhere else: the

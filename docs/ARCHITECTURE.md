@@ -66,9 +66,14 @@ Follows it:
   state it does not own.
 - `AxleBrakeParams::step(&self, state: &mut BrakeTemperatures, ...)`
   (`crates/vehicle/src/brakes.rs`).
-
-Brings the rest in line: APE-392 (`Car` owns its whole `CarDefinition`,
-and each wheel clones an `Arc<Tire>` every step).
+- `Car` (`crates/vehicle/src/car.rs`, `model.rs`; APE-392): its
+  parameters are a `CarModel` (the car file and what is derived from it
+  at load: corner geometry, envelopes, drivetrain parameters, the rack),
+  shared read-only by every clone through one `ModelRef`. Everything the
+  step writes is `car.state`, a `CarState` that is `Copy` (12.6 kB):
+  corners, wheels, drivetrain, brakes, fuel, pose. The wheels'
+  (`WheelState`) and drivetrain's (`Drivetrain`) methods borrow their
+  tire and parameters in each call. A test checks it stays `Copy`.
 
 ### 3. Use concrete types in hot code
 
@@ -215,18 +220,18 @@ These modules do (APE-390):
 
 - `apex_core`: `math`, `phase`, `surface`
 - `apex_tire`: `brush`, `friction`, `mf`, `thermal`, `tire`
-- `apex_vehicle`: `aero`, `aids`, `brakes`, `drivetrain`, `envelope`,
-  `fuel`, `invariants`, `steering`, `suspension`
+- `apex_vehicle`: `aero`, `aids`, `brakes`, `car`, `drivetrain`,
+  `envelope`, `fuel`, `invariants`, `steering`, `suspension`, `wheel`
 - `apex_audio`: the whole crate
 
 A new module that runs every step starts with the same two lines.
 
 Not yet, with what brings each in:
 
-- `car.rs`, `wheel.rs`, `params.rs`: they mix load-time code, where an
-  `Arc` is fine, with the step. APE-392 splits parameters from state;
-  then they opt in.
-- `ground.rs`: holds the track as an `Arc`, set at load (above).
+- `params.rs`, `model.rs`, `ground.rs`: load-time. The car file's tires
+  are `Arc`s, the model is shared through one, and the ground holds the
+  track in one, each set when the car is made or put on a track; the
+  step borrows through them and never clones them (rule 2, rule 3).
 - `contact.rs`: its `WallMap` is a `HashMap` of cells (APE-398).
 
 `dyn` has no lint, since it isn't a type a path can name. Review catches

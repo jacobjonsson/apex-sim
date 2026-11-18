@@ -865,7 +865,7 @@ fn noise(seed: u64, k: u64, ch: u64) -> f64 {
 
 /// Car 0 put back at rest on the racing line where it is, facing along it.
 fn reset(cx: &mut Ctx<'_>) {
-    let loc = cx.track.locate(cx.car.position, None);
+    let loc = cx.track.locate(cx.car.state.position, None);
     let st = cx.track.stations()[loc.index];
     let (off, _) = cx.site.line_at(loc.s);
     let p = st.centre + st.left * off;
@@ -951,7 +951,7 @@ impl Timeline {
             cx.car.shift_down();
         }
         let car = &*cx.car;
-        let loc = cx.track.locate(car.position, None);
+        let loc = cx.track.locate(car.state.position, None);
         let vx = car.body_velocity().x;
         // Steering: open, or holding a lane.
         let steer_mode = latest(keys, t, |k| k.steer_deg.map(|_| None).or(k.lane.map(Some)));
@@ -1133,14 +1133,14 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
 fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
     let car = &w.focus;
     let (out, ctl) = w.focus_step();
-    let v = car.velocity;
+    let v = car.state.velocity;
     let speed = v.length();
     let bv = car.body_velocity();
     let at = w.at();
     let fz = out.corners.map(|c| c.fz);
     let materials = out.corners.map(|c| track.material_at(c.contact));
-    let fwd = car.orientation.rotate(apex_core::math::Vec3::X);
-    let left = car.orientation.rotate(apex_core::math::Vec3::Y);
+    let fwd = car.state.orientation.rotate(apex_core::math::Vec3::X);
+    let left = car.state.orientation.rotate(apex_core::math::Vec3::Y);
     let level = |d: apex_core::math::Vec3| d.z.atan2(d.x.hypot(d.y)).to_degrees();
     let slip = if speed > 1.0 { bv.y.atan2(bv.x).to_degrees() } else { 0.0 };
     [
@@ -1150,7 +1150,7 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         bv.x,
         out.acceleration.x / GRAVITY,
         out.acceleration.y / GRAVITY,
-        car.angular_velocity.z.to_degrees(),
+        car.state.angular_velocity.z.to_degrees(),
         slip,
         slip.abs(),
         at.s,
@@ -1309,7 +1309,7 @@ fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result
         if w.steps % check_every == 0 {
             checkpoints.push((w.t, world_digest(&w)));
         }
-        distance += w.focus.velocity.length() * DT;
+        distance += w.focus.state.velocity.length() * DT;
         let row = sample(&w, distance, wetness, &site.track);
         if w.steps % every == 0 {
             telemetry.rows.push(row);

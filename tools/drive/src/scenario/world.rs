@@ -293,7 +293,7 @@ impl World {
         };
         self.controls = controls;
         self.out = self.focus.step(&controls, DT);
-        let ev = self.timer.update(&track, self.focus.position, Some(&wheel_contacts(&self.focus, &self.out)), self.t);
+        let ev = self.timer.update(&track, self.focus.state.position, Some(&wheel_contacts(&self.focus, &self.out)), self.t);
         trace::timing(0, &self.timer, &ev);
         self.check_invariants(Some(self.out));
         if self.breach.is_none() {
@@ -357,7 +357,7 @@ impl World {
 
     /// The car upright (its roof up).
     pub fn upright(&self) -> bool {
-        self.focus.orientation.rotate(Vec3::Z).z > 0.5
+        self.focus.state.orientation.rotate(Vec3::Z).z > 0.5
     }
 }
 

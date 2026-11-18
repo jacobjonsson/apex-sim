@@ -35,7 +35,7 @@ pub(crate) fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_
         let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
         tap.touch(impulse, scrape);
         frames.push(*tap.update(&car, &out, &c, Some(track), dt));
-        let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), (step + 1) as f64 * dt);
+        let ev = timer.update(track, car.state.position, Some(&wheel_contacts(&car, &out)), (step + 1) as f64 * dt);
         for line in laps::event_lines(&ev, &timer) {
             println!("robot {line}");
         }

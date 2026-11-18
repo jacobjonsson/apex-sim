@@ -58,7 +58,7 @@ pub struct SoundTap {
 
 impl SoundTap {
     pub fn new(car: &Car) -> Self {
-        let p = car.drivetrain().params();
+        let p = car.model().drivetrain();
         let peak_torque = p.engine.torque_curve.iter().map(|c| c[1]).fold(1.0, f64::max);
         let first = p.gearbox.ratios.first().copied().unwrap_or(1.0);
         Self { frame: AudioFrame::default(), peak_torque, shaft_ref: peak_torque * first, fast: [0.0; 4], slow: [0.0; 4], steps: 0 }
@@ -93,7 +93,7 @@ impl SoundTap {
         f.crank_angle = d.crank_angle;
         f.compression = d.compression_torque;
         f.grinding = d.grinding;
-        f.speed = car.velocity.length();
+        f.speed = car.state.velocity.length();
         // The plank scraping (APE-236): its energy as a running total.
         f.plank_energy += out.aero.plank_power * dt;
         if out.aero.plank_skids > 0 {

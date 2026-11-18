@@ -109,7 +109,7 @@ mod tests {
             let c = pilot.controls(&track, &mut car, &out, dt);
             out = car.step(&c, dt);
             t += dt;
-            let ev = timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+            let ev = timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
             closest = closest.max(timer.limits().margin());
             lines.extend(event_lines(&ev, &timer));
             if timer.laps.len() == 1 && mid_lap.is_none() && timer.in_progress().is_some_and(|l| l.splits[1].is_some()) {
@@ -169,7 +169,7 @@ mod tests {
         let c = apex_vehicle::Controls { throttle: 0.4, ..Default::default() };
         for k in 1..=8000 {
             let out = car.step(&c, dt);
-            let ev = timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), f64::from(k) * dt);
+            let ev = timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), f64::from(k) * dt);
             events.extend(ev.invalidated);
         }
         let lap = timer.in_progress().expect("over the line");
@@ -199,7 +199,7 @@ mod tests {
             let c = pilot.controls(&track, &mut car, &out, dt);
             out = car.step(&c, dt);
             t += dt;
-            timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+            timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
             let l = timer.limits();
             outermost = outermost.max(l.beyond.iter().copied().fold(f64::NEG_INFINITY, f64::max));
             closest = closest.max(l.margin());
@@ -263,7 +263,7 @@ mod tests {
                 car.step(&settle, 1e-3);
             }
             car.set_speed(v0);
-            let material = track.material_at(car.position);
+            let material = track.material_at(car.state.position);
             for _ in 0..(seconds * 1e3) as usize {
                 car.step(&controls, 1e-3);
             }
@@ -332,8 +332,8 @@ mod tests {
                 let c = pilot.controls(&track, &mut car, &out, dt);
                 out = car.step(&c, dt);
                 t += dt;
-                timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
-                path.push((car.position, out.steering_torque));
+                timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
+                path.push((car.state.position, out.steering_torque));
                 on_line.push(out.corners.iter().any(|c| track.material_at(c.contact) == apex_track::Material::Line));
             }
             (timer.laps.iter().map(|l| l.time).collect::<Vec<_>>(), path, on_line)

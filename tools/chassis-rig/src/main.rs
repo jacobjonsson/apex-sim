@@ -810,7 +810,7 @@ fn record(rec: &mut Recorder, t: f64, car: &Car, c: &Controls, out: &CarOutput) 
         t,
         v.x,
         c.steering_wheel_angle.to_degrees(),
-        car.angular_velocity.z.to_degrees(),
+        car.state.angular_velocity.z.to_degrees(),
         out.acceleration.y / GRAVITY,
         out.acceleration.x / GRAVITY,
         v.y.atan2(v.x.abs().max(0.1)).to_degrees(), // sideslip beta
@@ -1596,9 +1596,9 @@ fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbSta
     // ground: 2.5 s from the start of the brakes; on the kerb from 8 m
     // before it (~20 m/s at the kerb).
     let brake_from = -2.0;
-    while (kerb && car.position.x < 12.0) || (!kerb && t < 2.5) {
+    while (kerb && car.state.position.x < 12.0) || (!kerb && t < 2.5) {
         let (throttle, _) = hold_speed(&car, speed);
-        let braking = brake && (!kerb || car.position.x > -8.0);
+        let braking = brake && (!kerb || car.state.position.x > -8.0);
         let c = Controls {
             throttle: if braking { 0.0 } else { throttle },
             brake: if braking { 1.0 } else { 0.0 },
@@ -1610,7 +1610,7 @@ fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbSta
             break;
         }
         t += dt;
-        if kerb && car.position.x < brake_from {
+        if kerb && car.state.position.x < brake_from {
             continue;
         }
         let travel = |i: usize| out.corners[i].travel;
@@ -1652,7 +1652,7 @@ fn skidpad(mut car: Car) -> Recorder {
     let track = 0.5 * (p.geometry.track_front + p.geometry.track_rear);
     let transfer = (c[FR].fz + c[RR].fz) - (c[FL].fz + c[RL].fz);
     let expected = 2.0 * p.mass.mass * ay * p.mass.cg_height / track;
-    let roll = car.orientation.rotate(Vec3::Y).z.asin();
+    let roll = car.state.orientation.rotate(Vec3::Y).z.asin();
     metric("skidpad.lateral", "g", ay / GRAVITY);
     metric("skidpad.roll_gradient", "deg/g", roll.to_degrees() / (ay / GRAVITY));
     metric("skidpad.load_transfer", "N", transfer);
@@ -2242,20 +2242,20 @@ fn cranking(def: &CarDefinition, dt: f64) {
 fn engine_heat(def: &CarDefinition) {
     let p = def.params.drivetrain();
     let (air, warm) = (20.0 + ZERO_CELSIUS, p.engine.oil.warm);
-    let mut d = Drivetrain::new(p.clone());
-    d.set_lever(Some(NEUTRAL));
+    let mut d = Drivetrain::new(&p);
+    d.set_lever(&p, Some(NEUTRAL));
     d.set_ambient_temperature(air);
-    d.set_oil_temperature(air);
+    d.set_oil_temperature(&p, air);
     let h = 1e-3;
     let (mut t, mut rpm_cold) = (0.0, None);
     while d.oil_temperature() < warm && t < 7200.0 {
-        let out = d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+        let out = d.step(&p, 0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
         t += h;
         if t >= 10.0 && rpm_cold.is_none() {
             rpm_cold = Some(out.mean_rpm);
         }
     }
-    let idle = (0..1000).map(|_| d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h).mean_rpm).sum::<f64>() / 1000.0;
+    let idle = (0..1000).map(|_| d.step(&p, 0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h).mean_rpm).sum::<f64>() / 1000.0;
     println!(
         "  warm-up idling in neutral from 20 degC air: {:.1} min to the thermostat ({:.0} degC), fast idle {:.0} rpm at first, {idle:.0} warm",
         t / 60.0,
@@ -2264,11 +2264,11 @@ fn engine_heat(def: &CarDefinition) {
     );
     // Switched off warm: dead and still, cooling in 20 degC air.
     d.set_auto_start(false);
-    d.stop_engine();
+    d.stop_engine(&p);
     let (h, mut t, mut text) = (0.01, 0.0, Vec::new());
     for hours in [1.0, 2.0, 4.0] {
         while t < hours * 3600.0 {
-            d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
+            d.step(&p, 0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
             t += h;
         }
         text.push(format!("{:.0} degC after {hours:.0} h", d.oil_temperature() - ZERO_CELSIUS));
@@ -2449,7 +2449,7 @@ fn firing(def: &CarDefinition, dt: f64) {
             car.set_lever(Some(gear));
             let [mut a, mut b] = [f64::MAX, f64::MIN];
             let mut t = 0.0;
-            while car.drivetrain().mean_rpm() < mark + 100.0 && t < 10.0 {
+            while car.drivetrain().mean_rpm(car.model().drivetrain()) < mark + 100.0 && t < 10.0 {
                 let d = car.step(&Controls { throttle: 1.0, clutch: Some(0.0), ..Default::default() }, dt).drivetrain;
                 t += dt;
                 if (d.mean_rpm - mark).abs() < 100.0 {
