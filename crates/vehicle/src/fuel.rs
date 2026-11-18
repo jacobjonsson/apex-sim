@@ -60,6 +60,9 @@
 //! when it fires again if it is still turning fast enough (a bump start in
 //! gear, or auto-start's cranking with the clutch free).
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::GRAVITY;
 use serde::Deserialize;
 use std::f64::consts::PI;

@@ -5,7 +5,9 @@ A from-scratch, physics-first racing simulator in Rust.
 The plan and its history live in Linear
 (<https://linear.app/apex-sim/team/APE/projects>): one project per area, each
 with a "Roadmap history" document of finished work. See
-[docs/CONVENTIONS.md](docs/CONVENTIONS.md) for units, axes and sign rules.
+[docs/CONVENTIONS.md](docs/CONVENTIONS.md) for units, axes and sign rules,
+and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data-oriented rules
+code that runs every step, frame or audio buffer follows.
 [docs/VALIDATION.md](docs/VALIDATION.md) lists where the car data comes from
 and the handling targets it is checked against.
 

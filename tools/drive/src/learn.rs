@@ -135,6 +135,9 @@ impl Learning {
             self.factor = vec![1.0; n];
             self.seen = vec![Seen::default(); n];
             self.reference = vec![None; n];
+            // Room for a lap's stretches and some entered twice, so
+            // seeing one does not grow it mid-lap (APE-318).
+            self.entered = Vec::with_capacity(2 * n);
             self.length = length;
         }
     }

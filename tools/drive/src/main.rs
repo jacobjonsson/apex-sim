@@ -345,6 +345,18 @@
 //! Profiling: build with `--features tracy` and connect the Tracy profiler
 //! (see `apex_core::profile`). Zones cover the physics, FFB and render
 //! threads; frames are marked per rendered frame, physics tick and FFB tick.
+//! Without Tracy, preview, lap and drive print the physics step's time
+//! per phase (car, surface, tires, drivetrain, barriers, robot, marshal,
+//! sound, telemetry, other; `apex_core::phase`) and the heap allocations
+//! each step makes, and `--summary` has them as `physics_phases_us` and
+//! `physics_allocations` (APE-318; app/step_meter.rs).
+//! `APEX_PHASE_TIMES=0` turns the phase clock off, to measure its cost.
+
+/// The system allocator, counting each thread's allocations: the preview
+/// and lap report the physics thread's per step, and the tests check a
+/// steady step makes none (APE-318).
+#[global_allocator]
+static ALLOC: apex_platform::alloc_count::CountingAlloc = apex_platform::alloc_count::CountingAlloc;
 
 #[cfg(not(windows))]
 fn main() {
@@ -437,6 +449,7 @@ mod app {
     mod render_loop;
     mod shared;
     mod steer_stats;
+    mod step_meter;
     mod summary;
     mod telemetry;
     mod venue;

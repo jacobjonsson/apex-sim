@@ -60,6 +60,9 @@
 //! thermal measurement of an FF1600 tire (Avon ACB10) is available; the
 //! effect on lap time is kept to a few per cent until one is.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use serde::Deserialize;
 
 /// 0 degC in kelvin.

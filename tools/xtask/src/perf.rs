@@ -35,6 +35,24 @@
 //! -10 %) where the spread allows, wider where it does not (GPU frame p99
 //! +15 %, the bench's FFB p99 +25 %, render thread p50 +30 %), and the
 //! physics p99 only catches a doubling; its p50 (+15 %) catches the rest.
+//!
+//! APE-320 added what the CPU asks of the GPU and the physics step by
+//! phase. Their spread over three runs (2026-11-18, one car):
+//!
+//! - bench, per preset: draws, shadow draws, triangles and upload bytes
+//!   per frame 0.0-0.1 % (the robot's path is the same each run: low
+//!   1269 draws, 509 into the shadow map, 4.21 M triangles, 182 kB),
+//!   render thread p99 1.6-4.8 %
+//! - perf previews: physics busy p50 8.5 % that day (42.6 to 46.4 us);
+//!   the step's phases per step much less: step p50 0.0 %, p99 3.6 %,
+//!   each phase's p50 0-2.5 % (percentiles fall in ~3 % buckets,
+//!   `apex_core::phase`); 1 steady allocation (the robot's learning at
+//!   the line)
+//!
+//! So draws, shadow draws and triangles get +1 %, uploads +5 %, the
+//! render thread p99 +15 %, each phase's p50 and the step's +15 % (at
+//! least 1 and 5 us), the step's p99 +30 % (at least 20 us), and steady
+//! allocations at most 5 more: a step that allocates makes thousands.
 
 use apex_evidence::provenance::cpu_name;
 use apex_evidence::{Metric, Source, SourceKind, Status, Threshold};
@@ -127,6 +145,13 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
                 add(&format!("gpu_{name}_ms"), v);
             }
         }
+        // What the CPU asks of the GPU (APE-320): a scenery change that
+        // doubles the draws fails here before the GPU time moves.
+        add("draws", &r["draws"]);
+        add("shadow_draws", &r["shadow_draws"]);
+        add("triangles_m", &r["triangles_m"]);
+        add("upload_kb", &r["upload_kb"]);
+        add("cpu_render_p99_ms", &r["cpu_render_p99_ms"]);
     } else {
         add("fps", &r["fps"]);
         add("input_to_force_write_p99_ms", &r["latency_ms"]["input_to_force_write"]["p99"]);
@@ -134,9 +159,21 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
         add("physics_busy_p99_us", &r["physics_busy_us"]["p99"]);
         add("cpu_render_p50_ms", &r["cpu_render_p50_ms"]);
         add("audio_underruns", &r["audio_underruns"]);
+        // The physics step by phase (APE-318), and what a settled step
+        // allocates.
+        let phases = &r["physics_phases_us"];
+        add("physics_step_p50_us", &phases["step"]["p50"]);
+        add("physics_step_p99_us", &phases["step"]["p99"]);
+        for phase in PHASES {
+            add(&format!("physics_{phase}_p50_us"), &phases["phases"][phase]["p50"]);
+        }
+        add("physics_steady_allocations", &r["physics_allocations"]["steady"]["allocations"]);
     }
     out
 }
+
+/// The physics step's phases the gate reads (`apex_core::phase`).
+const PHASES: [&str; 10] = ["car", "surface", "tires", "drivetrain", "barriers", "robot", "marshal", "sound", "telemetry", "other"];
 
 /// Which way a metric gets worse.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,6 +209,21 @@ pub(crate) fn spec(name: &str) -> Spec {
         "physics_busy_p99_us" => s(Worse::Up, 1.0, 50.0, "us"),
         "cpu_render_p50_ms" => s(Worse::Up, 0.30, 0.1, "ms"),
         "audio_underruns" => s(Worse::Up, 0.0, 2.0, ""),
+        // APE-320, from the spread measured (the module's header).
+        // Draws, triangles and uploads follow the robot's path, the same
+        // each run to 0.1 %: a tight band.
+        "draws" | "shadow_draws" => s(Worse::Up, 0.01, 2.0, ""),
+        "triangles_m" => s(Worse::Up, 0.01, 0.01, "M"),
+        "upload_kb" => s(Worse::Up, 0.05, 2.0, "kB"),
+        "cpu_render_p99_ms" => s(Worse::Up, 0.15, 0.05, "ms"),
+        // A step's phases, per step rather than per loop: steadier than
+        // the busy time (2.5 % against 8.5 %).
+        "physics_step_p50_us" => s(Worse::Up, 0.15, 5.0, "us"),
+        "physics_step_p99_us" => s(Worse::Up, 0.30, 20.0, "us"),
+        // One at the line per lap is the robot's learning; a step that
+        // allocates makes thousands.
+        "physics_steady_allocations" => s(Worse::Up, 0.0, 5.0, ""),
+        p if p.starts_with("physics_") && p.ends_with("_p50_us") => s(Worse::Up, 0.15, 1.0, "us"),
         // A GPU pass's mean: small numbers, so an absolute floor.
         _ => s(Worse::Up, 0.10, 0.03, "ms"),
     }
@@ -480,6 +532,31 @@ mod tests {
         let s = spec("bench.high.gpu_scene_ms");
         assert_eq!((s.worse, s.floor), (Worse::Up, 0.03));
         assert_eq!(spec("perf.fps").worse, Worse::Down);
+    }
+
+    /// The bench's draws and CPU time and the previews' physics phases
+    /// are read and gated (APE-320).
+    #[test]
+    fn draws_cpu_and_physics_phases_are_gated() {
+        let bench = json!({ "draws": 1396.0, "shadow_draws": 310.0, "triangles_m": 5.3, "upload_kb": 7.5, "cpu_render_p99_ms": 0.8, "gpu_ms": { "passes": {} } });
+        let m: BTreeMap<String, f64> = run_metrics(&bench, true).into_iter().collect();
+        for k in ["draws", "shadow_draws", "triangles_m", "upload_kb", "cpu_render_p99_ms"] {
+            assert!(m.contains_key(k), "{k}");
+        }
+        let phase = json!({ "p50": 7.0, "p99": 12.0 });
+        let preview = json!({
+            "physics_phases_us": { "step": { "p50": 50.0, "p99": 100.0 }, "phases": { "car": phase, "surface": phase } },
+            "physics_allocations": { "steady": { "allocations": 1 } },
+        });
+        let m: BTreeMap<String, f64> = run_metrics(&preview, false).into_iter().collect();
+        assert_eq!((m["physics_step_p50_us"], m["physics_car_p50_us"], m["physics_steady_allocations"]), (50.0, 7.0, 1.0));
+        assert!(!m.contains_key("physics_tires_p50_us"), "a phase the run did not report is not made up");
+        // Draws are deterministic for the camera path: a tight band.
+        let d = spec("bench.high.draws");
+        assert!(d.worse == Worse::Up && d.share <= 0.05);
+        assert_eq!(spec("perf.physics_marshal_p50_us").unit, "us");
+        let a = spec("perf.physics_steady_allocations");
+        assert_eq!((a.share, a.floor), (0.0, 5.0));
     }
 
     #[test]

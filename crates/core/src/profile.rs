@@ -26,6 +26,9 @@
 //!   per rendered frame); `profile_frame!("physics")` a secondary one.
 //! - [`profile_plot!`](crate::profile_plot)`("name", value)`: a plotted value.
 //! - [`thread_name`]: names the calling thread in the profiler.
+//!
+//! For a physics step's time per phase without Tracy (in every build, in
+//! the tools' summaries), see [`crate::phase`].
 
 /// Whether this build is instrumented (`tracy` feature).
 pub const ENABLED: bool = cfg!(feature = "tracy");

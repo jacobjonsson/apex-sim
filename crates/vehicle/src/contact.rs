@@ -396,10 +396,13 @@ fn nearest_on_wall(p: Vec3, q: Vec3, w: &Wall, cg: Vec3) -> (f64, Vec3, [f64; 2]
     best.unwrap_or((f64::INFINITY, p, w.a, Vec3::new(n.0, n.1, 0.0)))
 }
 
-/// The car's capsules against `walls`, appended to `out` as contacts on
-/// it (`part_b` means nothing for a wall). `params` caps the force.
-pub fn wall_forces(shape: &ContactShape, car: &BodyState, walls: &[&Wall], params: &ContactParams, out: &mut Vec<Contact>) {
-    for w in walls {
+/// The car's capsules against the walls `ids` picks from `walls`,
+/// appended to `out` as contacts on it (`part_b` means nothing for a
+/// wall). `params` caps the force. By index, so a step need not collect
+/// references to them (APE-318).
+pub fn wall_forces(shape: &ContactShape, car: &BodyState, walls: &[Wall], ids: &[u32], params: &ContactParams, out: &mut Vec<Contact>) {
+    for &i in ids {
+        let w = &walls[i as usize];
         // Each wheel's deepest touch on this wall.
         let from = out.len();
         for c in &shape.capsules {
@@ -486,8 +489,7 @@ impl WallMap {
         if ids.is_empty() {
             return;
         }
-        let near: Vec<&Wall> = ids.iter().map(|&i| &self.walls[i as usize]).collect();
-        wall_forces(shape, car, &near, params, out);
+        wall_forces(shape, car, &self.walls, ids, params, out);
     }
 }
 
@@ -666,7 +668,7 @@ mod tests {
         // Along x, its left wheels' axes 5 and 10 cm past the line.
         for past in [0.05, 0.10] {
             let mut on = Vec::new();
-            wall_forces(&shape, &at, &[&fence([-10.0, fl.a.y - past], [10.0, fl.a.y - past])], &params, &mut on);
+            wall_forces(&shape, &at, &[fence([-10.0, fl.a.y - past], [10.0, fl.a.y - past])], &[0], &params, &mut on);
             let wheels: Vec<_> = on.iter().filter(|c| matches!(c.part_a, Part::Wheel(0 | 2))).collect();
             assert_eq!(wheels.len(), 2, "{on:?}");
             for c in wheels {
@@ -677,7 +679,7 @@ mod tests {
         // Across x, through the nose's tip.
         let x = nose.b.x - 0.05;
         let mut on = Vec::new();
-        wall_forces(&shape, &at, &[&fence([x, -10.0], [x, 10.0])], &params, &mut on);
+        wall_forces(&shape, &at, &[fence([x, -10.0], [x, 10.0])], &[0], &params, &mut on);
         let tip = on.iter().find(|c| c.part_a == Part::Nose).unwrap();
         assert!(tip.normal.x < -0.99, "{tip:?}");
     }

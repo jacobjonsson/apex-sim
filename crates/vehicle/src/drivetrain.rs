@@ -366,6 +366,9 @@
 //! loads; the boost follows the torque curve's share of its peak rather
 //! than a turbo model.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use serde::Deserialize;
 use std::f64::consts::PI;
 

@@ -148,6 +148,9 @@
 //! No turn slip or bore torque in the brush: the wheel keeps its own twist
 //! model.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::friction::FrictionLaw;
 use crate::mf::TireForces;
 use serde::Deserialize;

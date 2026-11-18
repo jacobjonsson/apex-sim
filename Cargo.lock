@@ -170,6 +170,7 @@ name = "apex-vehicle"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-platform",
  "apex-tire",
  "serde",
  "toml",

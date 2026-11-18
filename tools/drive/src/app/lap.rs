@@ -14,6 +14,7 @@ use super::AnyResult;
 use super::shared::PHYSICS_HZ;
 use super::steer_stats::{SteeringLap, SteeringWatch};
 use apex_platform::ffb::FfbConfig;
+use super::step_meter::StepMeter;
 use super::summary::{LapSession, ThermalLap};
 use super::venue::{Robot, Venue, format_lap, marshal_robot, save_replay, surface_text};
 
@@ -167,12 +168,18 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     // Fuel aboard as the lap began [kg] (APE-189).
     let mut lap_fuel = car.fuel();
     let limit = 600.0 * laps as f64;
+    // The step as the meter sees it (APE-318): the barriers, the marshal,
+    // the robot, the tape and the car; this tool's statistics below are
+    // not in it.
+    let mut meter = StepMeter::on_this_thread();
     while timer.laps.len() < laps {
+        meter.begin();
         crate::walls::before_step(&mut barriers, &mut car);
         marshal_robot(&mut marshal, venue, &mut car, &mut tape, &mut pilot, dt);
         let controls = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
         tape.step(&controls);
         out = car.step(&controls, dt);
+        meter.end();
         t += dt;
         if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
             engine_ran = Some(t);
@@ -231,7 +238,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
-            log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
+            log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter));
             return Err("robot stopped making progress".into());
         }
     }
@@ -243,7 +250,8 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_offset,
         worst_line
     );
-    log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
+    meter.print();
+    log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(

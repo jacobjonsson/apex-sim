@@ -30,7 +30,9 @@ use super::render_loop::{RenderReport, render_loop};
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, hud_data, repeatable_steps, steering_lock_deg};
 use super::telemetry::{FFB_LANE, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Robot, Venue, marshal_robot, recover, save_replay};
-use super::summary::{BusyTime, RunTiming};
+use super::step_meter::StepMeter;
+use super::summary::{PhysicsCost, RunTiming};
+use apex_core::phase::{self, Phase};
 
 /// `drive preview`'s latency summary.
 pub(crate) const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
@@ -58,7 +60,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     let repeatable = display.repeatable;
     let physics_thread = {
         let (venue, shared, ffb, record) = (venue.clone(), Arc::clone(&shared), Arc::clone(&ffb), record.to_path_buf());
-        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<Option<BusyTime>> {
+        thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<PhysicsCost> {
             profile::thread_name("physics");
             if let Err(e) = set_current_thread_time_critical() {
                 eprintln!("warning: could not raise thread priority: {e}");
@@ -93,6 +95,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             let mut row = Vec::with_capacity(telemetry_channels().len());
             let mut track_hint = None;
             let mut step_time = PhysicsStepTime::default();
+            let mut step_meter = StepMeter::on_this_thread();
             let mut stream_time = Duration::ZERO;
             // `--repeatable`: the run is this many steps, each frame's
             // asked for by the render loop (APE-148).
@@ -121,6 +124,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 };
                 let busy = Instant::now();
                 while steps < target {
+                    step_meter.begin();
                     crate::walls::before_step(&mut barriers, &mut car);
                     marshal_robot(&mut marshal, &venue, &mut car, &mut tape, &mut pilot, dt);
                     c = match &venue.track {
@@ -142,14 +146,17 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     profile_plot!("ffb command", device);
                     meter = ffb_scale.map(|scale| clip.update(-out.steering_torque * scale, dt));
                     if let Some(s) = &streamer {
+                        let _phase = phase::enter(Phase::Telemetry);
                         let t0 = Instant::now();
                         let t = (now - start).as_secs_f64();
                         telemetry_row(&mut row, t, &car, &out, &c, device, venue.track.as_deref(), &mut track_hint);
                         s.push(&row);
                         stream_time += t0.elapsed();
                     }
-                    if let Some(track) = &venue.track {
-                        let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), steps as f64 * dt);
+                    let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), steps as f64 * dt));
+                    // The step ends before its text (a lap's lines) is built.
+                    step_meter.end();
+                    if let Some(ev) = lap_events {
                         for line in laps::event_lines(&ev, &timer) {
                             println!("robot {line}");
                         }
@@ -172,12 +179,13 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             }
             let busy = step_time.percentiles();
             step_time.print(streamer.is_some());
+            step_meter.print();
             print_stream_stats(streamer.as_ref());
             if streamer.is_some() && steps > 0 {
                 println!("telemetry on the physics thread: {:.0} ns per step (row + push)", stream_time.as_secs_f64() * 1e9 / steps as f64);
             }
             save_replay(tape, &car, &record);
-            Ok(busy)
+            Ok(PhysicsCost::of(busy, &step_meter))
         })?
     };
     let cfg_for_render = render_only_config(cfg.as_ref());

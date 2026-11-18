@@ -141,6 +141,7 @@ use crate::aids::{Aids, AidsInput, AidsOutput, DriverAids};
 use crate::brakes::{BrakeOutput, BrakeTemperatures, PedalSensor};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use crate::envelope::TireEnvelope;
+use apex_core::phase::{self, Phase};
 use crate::fuel::FuelInTank;
 use crate::params::{CarDefinition, MassProperties};
 use crate::steering::{HalfShaft, KingpinAxis, KingpinGeometry, Rack, ShaftLever};
@@ -1145,6 +1146,7 @@ impl Car {
     /// above it, as the wheels are, so that where surfaces overlap the one
     /// the car is on wins.
     fn ground_under(&self, point: Vec3) -> SurfaceContact {
+        let _phase = phase::enter(Phase::Surface);
         self.surface.contact(point + Vec3::Z * 0.3)
     }
 
@@ -1255,6 +1257,7 @@ impl Car {
 
     pub fn step(&mut self, controls: &Controls, dt: f64) -> CarOutput {
         apex_core::profile_scope!("car step");
+        let _phase = phase::enter(Phase::Car);
         self.steering_wheel_angle = controls.steering_wheel_angle;
         let p = &self.def.params;
         let mass = self.mass.mass;
@@ -1392,15 +1395,19 @@ impl Car {
             // the tire deflects. The tire envelops the road over its patch
             // along its heading (see `crate::envelope`).
             let query = self.position + rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body_up * 0.3;
-            let mut g = self.surface.contact(query);
-            let ground = g.normal;
-            if self.enveloping {
-                let (ss, cs) = steer[i].sin_cos();
-                let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
-                if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
-                    g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
+            let (g, ground) = {
+                let _phase = phase::enter(Phase::Surface);
+                let mut g = self.surface.contact(query);
+                let ground = g.normal;
+                if self.enveloping {
+                    let (ss, cs) = steer[i].sin_cos();
+                    let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
+                    if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
+                        g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
+                    }
                 }
-            }
+                (g, ground)
+            };
             // A steered wheel stands on its lowest point towards the ground
             // (with the body pitched or rolled, not along the body's z): the
             // surface's own normal, not the enveloped road's, whose slope
@@ -1478,7 +1485,10 @@ impl Car {
             };
             brakes[i] = input.brake_torque;
             corner_speed[i] = input.vx.hypot(input.vy);
-            let w = self.wheels[i].update_contact(&input, dt);
+            let w = {
+                let _phase = phase::enter(Phase::Tires);
+                self.wheels[i].update_contact(&input, dt)
+            };
 
             tire_force[i] = hx * w.forces.fx + hy * w.forces.fy + n * fz;
             if let Some(k) = &c.compliance {
@@ -1513,6 +1523,7 @@ impl Car {
 
         // Spin: undriven wheels are free; driven ones are coupled through the
         // drivetrain.
+        let driveline = phase::enter(Phase::Drivetrain);
         let driven = p.driven_wheels();
         for i in (0..4).filter(|&i| !driven[i]) {
             out.corners[i].brake.power = self.wheels[i].integrate_spin(&out.corners[i].wheel, out.corners[i].fz, 0.0, brakes[i], dt);
@@ -1543,6 +1554,7 @@ impl Car {
             }
         }
         self.drivetrain.integrate_twist(self.wheels.each_ref().map(Wheel::omega), dt);
+        drop(driveline);
         // Brakes: heated by their friction power, cooled by the air; the
         // fluid boils past its boiling point, the pads wear.
         if let Some(states) = &mut self.brakes {

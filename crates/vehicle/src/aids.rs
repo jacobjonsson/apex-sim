@@ -111,6 +111,9 @@
 //! no maker publishes its thresholds. They are set so the wheels cycle at
 //! the 4-10 Hz the handbook gives for ABS on a dry road.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::car::{FL, FR, RL, RR};
 use crate::GRAVITY;
 use serde::Deserialize;

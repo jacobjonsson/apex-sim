@@ -10,6 +10,10 @@ simulator in Rust. Start with [README.md](README.md) for the crate layout.
   measurements.
 - [docs/CONVENTIONS.md](docs/CONVENTIONS.md): units, axes and sign rules.
   Follow them in all physics code.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the data-oriented rules
+  (layout by how data is read, parameters apart from state, no `dyn`,
+  locks or allocation per step, frame or audio buffer). Follow them in
+  all code that runs every step, frame or buffer.
 
 ## Tracking work in Linear
 

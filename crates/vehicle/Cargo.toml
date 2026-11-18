@@ -12,5 +12,9 @@ apex-tire.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+# The counting allocator for tests/step_allocations.rs (APE-318).
+apex-platform.workspace = true
+
 [lints]
 workspace = true

@@ -7,6 +7,7 @@ pub mod clock;
 pub mod digest;
 pub mod latency;
 pub mod math;
+pub mod phase;
 pub mod profile;
 pub mod rig_summary;
 pub mod surface;

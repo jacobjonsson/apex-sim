@@ -1,0 +1,71 @@
+//! A car's step at steady state allocates nothing (APE-318): the FF1600
+//! driven round a circle on flat ground, its allocations counted per
+//! phase of the step after it has settled.
+//!
+//! A test binary of its own, so the counting allocator is its global one;
+//! the counts are the test thread's alone.
+
+use apex_core::phase::{self, Phase, PhaseTimes};
+use apex_platform::alloc_count::{self, CountingAlloc};
+use apex_vehicle::{Car, CarDefinition, Controls};
+use std::path::Path;
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn allocations() -> u64 {
+    alloc_count::this_thread().count
+}
+
+#[test]
+fn a_steady_car_step_allocates_nothing() {
+    assert!(alloc_count::installed());
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+    let mut car = Car::new(def);
+    let dt = 1e-3;
+    // Away, then round a circle in second gear: every corner loaded,
+    // the tires slipping, the driveline turning.
+    let mut c = Controls { steering_wheel_angle: 0.0, throttle: 0.0, brake: 0.0, clutch: None };
+    for k in 0..3000 {
+        if k == 200 {
+            car.shift_up();
+        }
+        if k == 1500 {
+            car.shift_up();
+        }
+        c.throttle = if k < 200 { 0.0 } else { 0.5 };
+        c.steering_wheel_angle = if k < 1000 { 0.0 } else { 0.8 };
+        car.step(&c, dt);
+    }
+    phase::record_on_this_thread(true);
+    phase::count_allocations_with(Some(allocations));
+    let mut times = PhaseTimes::new();
+    let mut by_phase = [0u64; phase::COUNT];
+    let before = allocations();
+    // A shift up and back down in the window: a gear change is a
+    // steady step too.
+    for k in 0..2000 {
+        if k == 500 {
+            car.shift_up();
+        }
+        if k == 1200 {
+            car.shift_down();
+        }
+        phase::begin_step();
+        car.step(&c, dt);
+        for (sum, n) in by_phase.iter_mut().zip(phase::end_step(&mut times)) {
+            *sum += n;
+        }
+    }
+    let made = allocations() - before;
+    phase::record_on_this_thread(false);
+    phase::count_allocations_with(None);
+    assert!(car.body_velocity().x > 3.0, "the car drives: {:?}", car.body_velocity());
+    let by: Vec<String> = Phase::ALL.iter().zip(by_phase).filter(|(_, n)| *n > 0).map(|(p, n)| format!("{} {n}", p.name())).collect();
+    assert_eq!(made, 0, "2000 steps allocated {made} times: {}", by.join(", "));
+    // The car's own phases were timed.
+    for p in [Phase::Car, Phase::Surface, Phase::Tires, Phase::Drivetrain] {
+        assert!(times.spread(p).mean > 0.0, "{p:?}");
+    }
+}

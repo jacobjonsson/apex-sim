@@ -537,6 +537,7 @@ pub(crate) fn recover(venue: &Venue, car: &mut Car, tape: &mut TapeWriter) {
 /// The robot stuck, beached or spun round (APE-36): back on the track
 /// by its marshal; recorded for the replay. Only on a track.
 pub(crate) fn marshal_robot(m: &mut crate::marshal::Marshal, venue: &Venue, car: &mut Car, tape: &mut TapeWriter, pilot: &mut Autopilot, dt: f64) {
+    let _phase = apex_core::phase::enter(apex_core::phase::Phase::Marshal);
     let Some(track) = &venue.track else { return };
     let (here, _) = crate::autopilot::OnTrack::of(track, car, None);
     if let Some((x, y, yaw)) = m.step(track, car, &here, pilot.self_help(), dt) {

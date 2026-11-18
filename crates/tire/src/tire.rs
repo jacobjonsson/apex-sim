@@ -1,6 +1,9 @@
 //! A complete tire: steady-state force model plus the structural properties
 //! (stiffnesses, radii) that the transient and wheel models need.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::brush::Brush;
 use crate::mf::{MagicFormula, ParamError};
 use crate::targets::Targets;

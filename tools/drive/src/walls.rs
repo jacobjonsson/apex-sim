@@ -124,6 +124,7 @@ impl Barriers {
     /// step (their force, and bent toe with damage on, APE-31), and their
     /// kick on the steering, in the step with the tires' (APE-277).
     pub fn before_step(&mut self, car: &mut Car) {
+        let _phase = apex_core::phase::enter(apex_core::phase::Phase::Barriers);
         self.contacts.clear();
         let state = BodyState::of(car);
         if let Some(w) = &self.walls {
@@ -157,6 +158,7 @@ impl Barriers {
     /// The impulse of the last contacts [N s] (normal force times the
     /// step) and their friction power [W], for the sound.
     pub fn impulse_and_scrape(&self, car: &Car, dt: f64) -> (f64, f64) {
+        let _phase = apex_core::phase::enter(apex_core::phase::Phase::Barriers);
         let speed = car.velocity.length();
         self.contacts.iter().fold((0.0, 0.0), |(i, p), c| {
             let n = c.force_on_a.dot(c.normal).max(0.0);

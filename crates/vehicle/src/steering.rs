@@ -198,6 +198,9 @@
 //! `CarOutput::steering_torque`, what the force feedback plays, is the
 //! driver's share.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::suspension::CornerPose;
 use apex_core::math::{Quat, Vec3};
 use serde::Deserialize;

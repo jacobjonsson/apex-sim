@@ -17,6 +17,9 @@
 //! - the trail term multiplies the full Fy rather than Fy evaluated at zero
 //!   camber with the vertical shift removed.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use serde::Deserialize;
 use std::f64::consts::FRAC_2_PI;
 use std::fmt;

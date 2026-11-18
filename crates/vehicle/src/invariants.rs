@@ -17,6 +17,9 @@
 //! [`Fault`]s break a car's state on purpose (`--inject nan@1500` in
 //! `drive scenario` and `props`), to check that the checks catch it.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::car::{Car, CarOutput};
 use crate::GRAVITY;
 use serde::{Deserialize, Serialize};
