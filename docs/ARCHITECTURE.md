@@ -47,6 +47,9 @@ Follows it:
 - `StationCentres` (`crates/track/src/nearest.rs`): the stations'
   centres as x and y columns, with a grid over them, for
   `Track::locate` (APE-394).
+- `WallMap` (`crates/vehicle/src/contact.rs`): the barrier walls' grid
+  as compressed rows like the track's, and each wall's centre line in a
+  compact `Span` for a distance test before the capsules' (APE-398).
 - `BrushState` (`crates/tire/src/brush.rs`): fixed-size arrays per
   bristle cell.
 - The car's wheels and corners (APE-393): `Wheels<N>`
@@ -59,8 +62,7 @@ Follows it:
   thermal, the tires on the body, wheel spin, brakes, suspension forces,
   unsprung masses.
 
-Brings the rest in line: APE-396 (the telemetry recorder as columns),
-APE-398 (the barrier walls' grid as compressed rows, not a `HashMap`).
+Brings the rest in line: APE-396 (the telemetry recorder as columns).
 
 ### 2. Keep parameters apart from state
 
@@ -232,8 +234,9 @@ These modules do (APE-390):
 
 - `apex_core`: `math`, `phase`, `surface`
 - `apex_tire`: `brush`, `friction`, `mf`, `thermal`, `tire`
-- `apex_vehicle`: `aero`, `aids`, `brakes`, `car`, `drivetrain`,
-  `envelope`, `fuel`, `invariants`, `steering`, `suspension`, `wheel`
+- `apex_vehicle`: `aero`, `aids`, `brakes`, `car`, `contact`,
+  `drivetrain`, `envelope`, `fuel`, `invariants`, `steering`,
+  `suspension`, `wheel`
 - `apex_audio`: the whole crate
 
 A new module that runs every step starts with the same two lines.
@@ -244,7 +247,6 @@ Not yet, with what brings each in:
   are `Arc`s, the model is shared through one, and the ground holds the
   track in one, each set when the car is made or put on a track; the
   step borrows through them and never clones them (rule 2, rule 3).
-- `contact.rs`: its `WallMap` is a `HashMap` of cells (APE-398).
 
 `dyn` has no lint, since it isn't a type a path can name. Review catches
 it; since APE-391 the step has none.

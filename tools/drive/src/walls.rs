@@ -216,6 +216,65 @@ mod tests {
         }
     }
 
+    /// The grid and the distance test drop only walls that cannot touch
+    /// (APE-398): a car at and through Zandvoort's barriers, at any yaw,
+    /// pitched and rolled, gets the same contacts, in the same order, as
+    /// from every wall within 10 m tested capsule by capsule (a car
+    /// reaches ~2.5 m).
+    #[test]
+    fn the_wall_map_finds_every_touch() {
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        let walls = of_track(&data(), "tracks/zandvoort.toml", &track).unwrap();
+        let def = CarDefinition::load(&data(), "cars/ff1600_placeholder.toml").unwrap();
+        let shape = ContactShape::new(&def);
+        let params = ContactParams::default();
+        let (mut ids, mut all, mut near, mut every) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut touched, mut cases) = (0, 0);
+        for w in walls.walls.iter().step_by(4) {
+            let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
+            let len = dx.hypot(dy).max(1e-9);
+            let n = (-dy / len, dx / len);
+            for _ in 0..6 {
+                // Anywhere along the wall and a little past its ends, from
+                // through it to clear of it either side.
+                let t = -0.3 + 1.6 * rand();
+                let off = (rand() - 0.5) * 2.0 * (shape.reach + 1.5);
+                let (x, y) = (w.a[0] + dx * t + n.0 * off, w.a[1] + dy * t + n.1 * off);
+                let z = w.bottom + 0.5 + 0.3 + (rand() - 0.5) * 0.4;
+                let q = apex_core::math::Quat::from_axis_angle(Vec3::Z, rand() * std::f64::consts::TAU) * apex_core::math::Quat::from_axis_angle(Vec3::X, (rand() - 0.5) * 0.6) * apex_core::math::Quat::from_axis_angle(Vec3::Y, (rand() - 0.5) * 0.6);
+                let body = BodyState {
+                    position: Vec3::new(x, y, z),
+                    orientation: q,
+                    velocity: Vec3::new(rand() - 0.5, rand() - 0.5, 0.0) * 30.0,
+                    angular_velocity: Vec3::new(0.0, 0.0, rand() - 0.5) * 2.0,
+                    wheel_spin: [rand() * 80.0; 4],
+                };
+                let flat = |w: &Wall| {
+                    let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
+                    let t = (((x - w.a[0]) * dx + (y - w.a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+                    (w.a[0] + dx * t - x).hypot(w.a[1] + dy * t - y)
+                };
+                all.clear();
+                all.extend((0..walls.walls.len() as u32).filter(|&i| flat(&walls.walls[i as usize]) < 10.0));
+                near.clear();
+                every.clear();
+                walls.forces(&shape, &body, &params, &mut ids, &mut near);
+                contact::wall_forces(&shape, &body, &walls.walls, &all, &params, &mut every);
+                assert_eq!(near, every, "at ({x:.2}, {y:.2})");
+                touched += usize::from(!every.is_empty());
+                cases += 1;
+            }
+        }
+        assert!(touched > cases / 10, "only {touched} of {cases} cases touched a wall");
+    }
+
     /// Only what a car can reach is hit (APE-357): Zandvoort's fences out
     /// in the dunes and behind its rails are drawn, not walls; its
     /// measured tyre walls, rails and concrete are.
