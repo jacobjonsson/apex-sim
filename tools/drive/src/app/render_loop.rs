@@ -769,11 +769,12 @@ pub(crate) fn render_loop(
     }
     let draws = renderer.draw_stats();
     println!(
-        "draws: {:.0} per frame ({:.0} into the shadow map), {:.2} M triangles ({:.2} M shadow)",
+        "draws: {:.0} per frame ({:.0} into the shadow map), {:.2} M triangles ({:.2} M shadow); {:.1} kB per frame into upload buffers",
         draws.draws,
         draws.shadow_draws,
         draws.triangles / 1e6,
-        draws.shadow_triangles / 1e6
+        draws.shadow_triangles / 1e6,
+        draws.upload_bytes / 1024.0
     );
     if draws.shadow_draws > 0.0 {
         let ms = gpu.map_or([0.0; 3], |g| g.cascade_ms);

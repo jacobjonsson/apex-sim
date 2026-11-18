@@ -176,8 +176,12 @@ struct Run {
     /// The render thread's time per frame [ms].
     cpu_render_p50_ms: f64,
     cpu_render_p99_ms: f64,
+    /// Per frame, all passes; of which into the shadow map.
     draws: f64,
+    shadow_draws: f64,
     triangles_m: f64,
+    /// What the CPU wrote into upload buffers per frame [kB] (APE-320).
+    upload_kb: f64,
     /// None without sound.
     audio_underruns: Option<u64>,
     audio_blocks: Option<u64>,
@@ -218,7 +222,9 @@ impl Run {
             cpu_render_p50_ms: r.cpu_ms.0,
             cpu_render_p99_ms: r.cpu_ms.1,
             draws: r.draws.draws,
+            shadow_draws: r.draws.shadow_draws,
             triangles_m: r.draws.triangles / 1e6,
+            upload_kb: r.draws.upload_bytes / 1024.0,
             audio_underruns: r.audio.map(|a| a.underruns),
             audio_blocks: r.audio.map(|a| a.blocks),
             timing: r.timing.clone(),

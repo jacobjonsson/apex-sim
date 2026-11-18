@@ -187,7 +187,7 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
     );
     println!("  sky      sun   quality  fps   frame  p99    max    shadows car   track circuit mirrors scene  effects depth  AO     SSR    post   draws  M tris  cpu p99  budget");
     let mut csv = String::from(
-        "sky,sun_elevation_deg,quality,width,height,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,budget\n",
+        "sky,sun_elevation_deg,quality,width,height,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,upload_kb,budget\n",
     );
     let mut failed = Vec::new();
     for (sky, quality, r, checks) in &runs {
@@ -227,7 +227,7 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
             r.cpu_ms.1
         );
         csv += &format!(
-            "{sky},{:.1},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{verdict}\n",
+            "{sky},{:.1},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.1},{verdict}\n",
             r.sun_elevation_deg,
             quality.name(),
             r.size.0,
@@ -253,6 +253,7 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
             d.triangles,
             r.cpu_ms.0,
             r.cpu_ms.1,
+            d.upload_bytes / 1024.0,
         );
     }
     fs::create_dir_all("out/drive")?;

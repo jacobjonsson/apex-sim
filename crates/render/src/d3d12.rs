@@ -264,6 +264,11 @@ pub struct DrawStats {
     /// Into each shadow cascade, finest first.
     pub cascade_draws: [f64; CASCADES],
     pub cascade_triangles: [f64; CASCADES],
+    /// Bytes the CPU wrote into upload buffers per frame: the frame
+    /// constants, overlay, particles, visor drops and new skid marks
+    /// (APE-320). Root constants, set per draw in the command list, are
+    /// not in it, nor textures streamed in.
+    pub upload_bytes: f64,
 }
 
 /// When the most recently displayed frame reached the screen, from DXGI's
@@ -741,8 +746,9 @@ impl Decals {
         self.ring.len() as u32
     }
 
-    /// Bring frame slot `idx`'s buffer up to date (its frame is done).
-    fn sync(&mut self, idx: usize) -> Result<()> {
+    /// Bring frame slot `idx`'s buffer up to date (its frame is done);
+    /// the quads written into it.
+    fn sync(&mut self, idx: usize) -> Result<u64> {
         let total = self.written;
         let from = self.synced[idx].max(total.saturating_sub(MAX_DECALS as u64));
         if from < total {
@@ -765,7 +771,7 @@ impl Decals {
             }
         }
         self.synced[idx] = total;
-        Ok(())
+        Ok(total.saturating_sub(from))
     }
 
     fn vbv(&self, idx: usize) -> D3D12_VERTEX_BUFFER_VIEW {
@@ -1151,6 +1157,7 @@ struct DrawCounts {
     shadow_triangles: u64,
     cascade_draws: [u64; CASCADES],
     cascade_triangles: [u64; CASCADES],
+    upload_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -1872,6 +1879,7 @@ impl Renderer {
             shadow_triangles: per(c.shadow_triangles),
             cascade_draws: c.cascade_draws.map(per),
             cascade_triangles: c.cascade_triangles.map(per),
+            upload_bytes: per(c.upload_bytes),
         }
     }
 
@@ -3101,7 +3109,13 @@ impl Renderer {
             let focus = scene.shadow_focus.unwrap_or(scene.camera.position);
             let cascades = Cascade::fit(focus, scene.camera.position, self.sky.sun, self.shadow_size);
             self.write_frame_constants(idx, &cascades, scene.camera.position, &scene.effects, visor)?;
-            self.decals.sync(idx)?;
+            let decal_quads = self.decals.sync(idx)?;
+            // What this frame wrote into upload buffers (APE-320).
+            let uploaded = size_of::<FrameConstants>() as u64
+                + u64::from(overlay_vertices) * size_of::<OverlayVertex>() as u64
+                + u64::from(particle_count) * size_of::<ParticleInstance>() as u64
+                + u64::from(visor) * size_of::<[f32; 4]>() as u64
+                + decal_quads * size_of::<[DecalVertex; 4]>() as u64;
 
             let fresh = std::mem::take(&mut self.fresh_textures);
             let alloc = &self.allocators[idx];
@@ -3812,6 +3826,7 @@ impl Renderer {
             let with_shadows = self.shadow.is_some();
             let counts = &mut self.draw_counts;
             counts.frames += 1;
+            counts.upload_bytes += uploaded;
             counts.draws += draws.get();
             counts.triangles += triangles.get();
             counts.shadow_draws += shadow_counts.0;
