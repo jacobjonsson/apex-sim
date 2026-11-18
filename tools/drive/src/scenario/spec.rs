@@ -871,7 +871,7 @@ fn reset(cx: &mut Ctx<'_>) {
     let p = st.centre + st.left * off;
     let yaw = st.tangent.y.atan2(st.tangent.x) + cx.site.line_yaw(loc.s);
     cx.car.place(p.x, p.y, yaw);
-    trace::emit(0, What::Note(format!("reset at s={:.1} m", loc.s)));
+    trace::emit(0, What::Reset { s: loc.s });
 }
 
 /// How far ahead the lane holder aims [m].
@@ -921,7 +921,9 @@ impl Timeline {
         let keys = &self.keys;
         while self.noted < keys.len() && keys[self.noted].t <= t {
             let k = &keys[self.noted];
-            trace::emit(0, What::Note(format!("input {}: {}", self.noted, describe(k))));
+            if trace::on() {
+                trace::emit(0, What::Input { n: self.noted, keys: describe(k) });
+            }
             // One-shot actions, when the key comes.
             if k.reset == Some(true) {
                 reset(cx);
@@ -1294,7 +1296,7 @@ fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result
                 Ok(track) => {
                     w.focus.set_surface(Arc::clone(&track));
                     wetness = c.wetness;
-                    trace::emit(super::world::NO_CAR, What::Note(format!("wetness {wetness}")));
+                    trace::emit(super::world::NO_CAR, What::Wetness(wetness));
                 }
                 Err(e) => failed = Some(format!("wetness {}: {e}", c.wetness)),
             }

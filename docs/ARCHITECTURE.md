@@ -135,6 +135,10 @@ Follows it:
   and view, sized when the static meshes are added; the hazes and leaf
   cards sorted in place. The HUD writes its numbers into one `String`
   kept by the render loop.
+- The scenario world (`tools/drive/src/scenario/world.rs`, APE-397):
+  the trace's buffers and the barriers' contacts sized when a run
+  starts, so a step that hits a wall or records an event allocates
+  nothing; `a_steady_scenario_step_allocates_nothing` checks it.
 
 Checked by: `a_steady_car_step_allocates_nothing`
 (`crates/vehicle/tests/step_allocations.rs`) and
@@ -146,11 +150,9 @@ The render thread: `a_steady_frame_allocates_nothing`
 `render_allocations` per frame in `drive preview` and `bench`'s
 `--summary`.
 
-Brings the rest in line: APE-397 (the invariant check's strings every
-step). The render
-thread's last: the car's suspension posed each frame
-(`CarModel::corner_parts`, two `Vec`s a corner: 10 allocations a
-frame).
+Brings the rest in line: the render thread's last, the car's suspension
+posed each frame (`CarModel::corner_parts`, two `Vec`s a corner: 10
+allocations a frame).
 
 ### 5. Refer to items by index, not by reference
 
@@ -200,9 +202,11 @@ Follows it:
   step_meter.rs`): fixed histograms per phase; the lines are built when
   the run prints them.
 - The preview and `drive` end the step before a lap's lines are built.
-
-Brings the rest in line: APE-397 (invariant checks and trace events
-without strings).
+- `apex_vehicle::invariants::check` (APE-397): reads the state as
+  numbers against fixed tables of names; a violation's text is built
+  when one is found.
+- The scenario trace's events (`What` in `tools/drive/src/trace.rs`,
+  APE-397): typed records, written as text when the trace is.
 
 ## Constraints
 

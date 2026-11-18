@@ -83,13 +83,30 @@ impl std::fmt::Display for Violation {
 
 const CORNERS: [&str; 4] = ["FL", "FR", "RL", "RR"];
 
+/// Per corner, the names of its wheel's spin and its tire's three
+/// temperature nodes, as `state.finite` reports them.
+const WHEEL_STATE: [[&str; 4]; 4] = [
+    ["wheel.FL.omega", "tire.FL.surface", "tire.FL.carcass", "tire.FL.gas"],
+    ["wheel.FR.omega", "tire.FR.surface", "tire.FR.carcass", "tire.FR.gas"],
+    ["wheel.RL.omega", "tire.RL.surface", "tire.RL.carcass", "tire.RL.gas"],
+    ["wheel.RR.omega", "tire.RR.surface", "tire.RR.carcass", "tire.RR.gas"],
+];
+
+/// Per corner, the names of its load and tire forces, as `output.finite`
+/// reports them.
+const CORNER_OUTPUT: [[&str; 3]; 4] = [["FL.fz", "FL.fx", "FL.fy"], ["FR.fz", "FR.fx", "FR.fy"], ["RL.fz", "RL.fx", "RL.fy"], ["RR.fz", "RR.fx", "RR.fy"]];
+
 /// Every invariant `car` breaks after a step that put out `out` (None: the
-/// state alone, as before the first step).
+/// state alone, as before the first step). It reads the numbers against
+/// fixed tables of names and builds text only for a violation, so a car
+/// that breaks nothing costs no allocation (APE-397).
 pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violation> {
     let mut v = Vec::new();
     let mut fail = |invariant: &'static str, value: f64, limit: f64, detail: String| v.push(Violation { invariant, value, limit, detail });
     let q = car.state.orientation;
-    let body = [
+    let temps = car.tire_temperatures();
+    let mut state = [("", 0.0); 29];
+    state[..13].copy_from_slice(&[
         ("position.x", car.state.position.x),
         ("position.y", car.state.position.y),
         ("position.z", car.state.position.z),
@@ -103,14 +120,10 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
         ("orientation.x", q.x),
         ("orientation.y", q.y),
         ("orientation.z", q.z),
-    ];
-    let temps = car.tire_temperatures();
-    let mut state: Vec<(String, f64)> = body.iter().map(|(n, x)| (n.to_string(), *x)).collect();
-    for (i, c) in CORNERS.iter().enumerate() {
-        state.push((format!("wheel.{c}.omega"), car.wheel(i).omega()));
-        state.push((format!("tire.{c}.surface"), temps[i].surface));
-        state.push((format!("tire.{c}.carcass"), temps[i].carcass));
-        state.push((format!("tire.{c}.gas"), temps[i].gas));
+    ]);
+    for (i, n) in WHEEL_STATE.iter().enumerate() {
+        let t = temps[i];
+        state[13 + 4 * i..17 + 4 * i].copy_from_slice(&[(n[0], car.wheel(i).omega()), (n[1], t.surface), (n[2], t.carcass), (n[3], t.gas)]);
     }
     if let Some((name, x)) = state.iter().find(|(_, x)| !x.is_finite()) {
         let others = state.iter().filter(|(_, x)| !x.is_finite()).count();
@@ -119,13 +132,17 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
         return v;
     }
     if let Some(out) = out {
-        let mut outs = vec![("steering_torque".to_string(), out.steering_torque), ("rpm".to_string(), out.drivetrain.rpm)];
-        outs.extend([("acceleration.x", out.acceleration.x), ("acceleration.y", out.acceleration.y), ("acceleration.z", out.acceleration.z)].map(|(n, x)| (n.to_string(), x)));
-        for (i, c) in CORNERS.iter().enumerate() {
+        let mut outs = [("", 0.0); 17];
+        outs[..5].copy_from_slice(&[
+            ("steering_torque", out.steering_torque),
+            ("rpm", out.drivetrain.rpm),
+            ("acceleration.x", out.acceleration.x),
+            ("acceleration.y", out.acceleration.y),
+            ("acceleration.z", out.acceleration.z),
+        ]);
+        for (i, n) in CORNER_OUTPUT.iter().enumerate() {
             let k = &out.corners[i];
-            outs.push((format!("{c}.fz"), k.fz));
-            outs.push((format!("{c}.fx"), k.wheel.forces.fx));
-            outs.push((format!("{c}.fy"), k.wheel.forces.fy));
+            outs[5 + 3 * i..8 + 3 * i].copy_from_slice(&[(n[0], k.fz), (n[1], k.wheel.forces.fx), (n[2], k.wheel.forces.fy)]);
         }
         if let Some((name, x)) = outs.iter().find(|(_, x)| !x.is_finite()) {
             fail("output.finite", *x, 0.0, format!("{name} = {x}"));
@@ -318,5 +335,23 @@ mod tests {
         assert_eq!(v.iter().map(|v| v.invariant).collect::<Vec<_>>(), ["load.nonnegative"]);
         assert!(v[0].detail.contains("RL"));
         assert!(snapshot(&c, Some(&out)).contains("loads [0, 0, -50, 0] N"));
+    }
+
+    /// The fixed tables name each corner's numbers as the check named
+    /// them when it built the names every step.
+    #[test]
+    fn the_name_tables_follow_the_corners() {
+        for (i, c) in CORNERS.iter().enumerate() {
+            assert_eq!(WHEEL_STATE[i], [format!("wheel.{c}.omega"), format!("tire.{c}.surface"), format!("tire.{c}.carcass"), format!("tire.{c}.gas")]);
+            assert_eq!(CORNER_OUTPUT[i], [format!("{c}.fz"), format!("{c}.fx"), format!("{c}.fy")]);
+        }
+        let mut c = car();
+        c.state.velocity.y = f64::INFINITY;
+        c.state.velocity.z = f64::NAN;
+        assert_eq!(check(&c, None, &Limits::default())[0].detail, "velocity.y = inf (and 1 more)");
+        let c = car();
+        let mut out = CarOutput::default();
+        out.corners[3].wheel.forces.fy = f64::NAN;
+        assert_eq!(check(&c, Some(&out), &Limits::default())[0].detail, "RR.fy = NaN");
     }
 }

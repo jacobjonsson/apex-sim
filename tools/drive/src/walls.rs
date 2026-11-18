@@ -117,7 +117,11 @@ pub struct Barriers {
 impl Barriers {
     /// For the car `def` describes against `walls` (None: nothing to hit).
     pub fn new(def: &CarDefinition, walls: Option<Arc<WallMap>>, params: ContactParams) -> Self {
-        Self { shape: ContactShape::new(def), params, walls, contacts: Vec::new(), ids: Vec::new() }
+        let shape = ContactShape::new(def);
+        // Sized for a hit (each capsule against a few walls), so the first
+        // one does not grow them step by step (APE-397).
+        let (contacts, ids) = (Vec::with_capacity(4 * shape.capsules.len()), Vec::with_capacity(64));
+        Self { shape, params, walls, contacts, ids }
     }
 
     /// Before its next step: the barriers' contacts on it, applied for the
