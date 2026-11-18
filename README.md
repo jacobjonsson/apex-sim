@@ -128,9 +128,34 @@ each with its own empty `target/`. What helps them, measured on the Ryzen 7
   UTF-8 (`PYTHONUTF8`, `PYTHONIOENCODING`; the console's cp1252 crashed on
   `−` and `→`), common safe commands run without asking (cargo
   build/test/clippy, the device-free tools, read-only git, `git add` and
-  `commit`), and `drive` itself, `drive menu`, `drive calibrate*`,
-  `ffb-spike` and `git push` are denied. These rules match command text,
-  not programs. They are a guard, not a sandbox.
+  `commit`). `drive` itself, `drive menu`, `drive calibrate*` and
+  `ffb-spike` are never allowed without asking. Pushing is not allowed
+  without asking either; `/land` pushes an issue branch to open its pull
+  request. These rules match command text, not programs. They are a
+  guard, not a sandbox.
+
+## Pull requests and CI
+
+Changes reach `main` through pull requests on GitHub (APE-389): `/land
+APE-N` pushes the issue branch, opens the PR, waits for CI, merges it
+with a merge commit and fast-forwards the local `main`. It needs the
+GitHub CLI, logged in (`winget install GitHub.cli`, then `gh auth
+login`).
+
+| Workflow | When | Checks |
+|---|---|---|
+| `ci.yml`, job *Clippy, tests and references* | every PR and push to `main` | `cargo xtask verify --only clippy,test`: clippy `-D warnings`, `cargo test --workspace`, the governed references |
+| `ci.yml`, job *FF1600 envelope, scenarios and properties* | every PR and push to `main` | `cargo xtask envelope`, `drive scenario all --seeds 4`, `apex-props run all` |
+| `nightly.yml` | 02:00 UTC when `main` moved that day; on demand | `cargo xtask verify --only long`, `cargo xtask envelope --twice`, `apex-props run all --cases 400` |
+
+All run on `windows-latest` (DirectInput and Direct3D 12; Linux is
+APE-387) and open no device. Each check writes its `cargo xtask report`
+to the run's summary page and uploads its `out/` results and evidence
+bundle. Exit 3, needs review (a reference changed or missing), turns the
+check red with "needs review": not a pass, Jacob approves it in chat.
+The runners have no GPU and vary, so the preview shots and the perf gate
+stay with `cargo xtask verify` on the PC. The scripts that run each
+check are in `.github/scripts/`.
 
 ## Videos
 

@@ -24,7 +24,7 @@ We track the project in Linear, team **APE**
   changes the repo (code, data, docs, tooling). Do this even when the
   user only says "work on APE-N" or "do the next issue". Don't set the
   status, branch or worktree up by hand. Finish with `/land APE-N` when
-  the user asks to land. Only questions, reviews and read-only
+  the user asks to land (it lands through a GitHub pull request). Only questions, reviews and read-only
   investigation need no `/start`.
 - **File new work when you find it.** If you spot a bug, a follow-up or
   missing work that is outside the current task, create an APE issue for it
@@ -54,25 +54,32 @@ We track the project in Linear, team **APE**
 - Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
   Tracks, Audio, Foundations and tooling, Local racing.
 - Skills (`.claude/skills/`): `/start APE-N` reads the issue, sets it In
-  Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
-  [branch]` merges the branch, runs `cargo xtask verify`, then posts the
-  closing comment, sets the issue Done and appends one Roadmap history
-  line. Always use these skills for their jobs instead of doing the
-  steps by hand.
+  Progress and branches `claude/ape-N-<slug>` from `origin/main`. `/land
+  APE-N [branch]` pushes the branch, opens its pull request, waits for
+  CI (and runs `cargo xtask verify` where the machine has a GPU), merges
+  the PR on GitHub, fast-forwards local `main`, then posts the closing
+  comment, sets the issue Done and appends one Roadmap history line.
+  Always use these skills for their jobs instead of doing the steps by
+  hand.
 
 ## Rules
 
 - **Commit only when asked.** Leave changes uncommitted unless the user says
   to commit.
 - **Always work in a worktree, never in the main checkout.** Before you
-  change any file, make a worktree on a new branch from local `main`:
+  change any file, make a worktree on a new branch from `origin/main`
+  (after `git fetch origin`):
   `git worktree add <main repo>/.claude/worktrees/<slug> -b claude/<slug>
-  main` (gitignored; for an issue `/start APE-N` does this, as
+  origin/main` (gitignored; for an issue `/start APE-N` does this, as
   `claude/ape-N-<slug>`). Do all edits, builds and tests there. If the
   session already runs in a fresh worktree made for this task, use that
   one. The main checkout (`C:\Users\jacob\code\apex-sim`) stays on a clean
-  `main`: only read it, and only `/land` merges into it (and then removes
-  the worktree and branch).
+  `main`: only read it; `/land` fast-forwards it to GitHub's `main` after
+  merging a PR (and then removes the worktree and branch).
+- **Changes reach `main` only through pull requests** (APE-389). Never
+  push to `main`, never force-push, never merge into `main` locally.
+  Pushing an issue branch and opening its PR is part of `/land`, so it
+  happens when the user asks to land.
 - **Never run force feedback while nobody is holding the wheel.** A direct
   drive wheel can spin hard and hurt someone or damage itself. Do not run
   `drive` (the driving mode), `drive calibrate*` or `ffb-spike` yourself.
@@ -225,6 +232,20 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only
   STEP[,STEP]`, `--track ID`.
+
+### CI on pull requests
+
+Every PR and every push to `main` runs `.github/workflows/ci.yml` on
+GitHub's Windows runners, in two parallel jobs: `cargo xtask verify
+--only clippy,test` (clippy, tests, the references check), and `cargo
+xtask envelope`, `drive scenario all --seeds 4` and `apex-props run all`.
+Each check's report is on the run's summary page; the `out/` results and
+evidence bundles are the run's artifacts. A needs-review result (exit 3)
+turns its check red and says "needs review": only Jacob's OK in chat lets
+`/land` merge it. `.github/workflows/nightly.yml` runs the long-run suite,
+`envelope --twice` and 400 property cases nightly when `main` moved, and
+on demand. CI has no GPU and no fixed machine, so the preview shots and
+the perf gate still come from `cargo xtask verify` on the PC.
 
 ### The FF1600 reference envelope
 

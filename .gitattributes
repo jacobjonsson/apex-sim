@@ -10,3 +10,7 @@ data/tracks/**/*.toml text eol=lf
 # Car models (APE-192): glTF binaries, never convert line endings.
 *.glb binary
 
+
+# Shell scripts (CI runs them in bash on Windows, APE-389): always LF,
+# or bash reads the CR as part of each command.
+*.sh text eol=lf

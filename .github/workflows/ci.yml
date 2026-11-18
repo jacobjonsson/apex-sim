@@ -1,5 +1,9 @@
 name: CI
 
+# Every pull request and every push to main (APE-389). Changes land
+# through pull requests: `/land` merges a PR once these checks pass.
+# The heavier suites run nightly (nightly.yml).
+
 on:
   push:
     branches: [main]
@@ -14,15 +18,21 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# Windows only: DirectInput and Direct3D 12 (Linux is APE-387). Nothing
+# here opens a device; the GPU tests pass with a note when the runner has
+# no usable adapter. No preview shots and no perf gate: those need a GPU
+# and a fixed machine, so `cargo xtask verify` on the PC still runs them.
 jobs:
   test:
-    name: Test and clippy (Windows)
-    # Windows only: DirectInput and Direct3D 12. Tests never open devices;
-    # the GPU screenshot test passes with a note when no adapter is usable.
+    name: Clippy, tests and references
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
+      # The full history: xtask judges references as approved at the
+      # merge base with main (origin/main here).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Pinned (APE-214): with -D warnings, a new stable's lints would turn
       # main red with no code change. Bump on purpose and fix the new lints
@@ -34,8 +44,69 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Test
-        run: cargo test --workspace
+      # clippy -D warnings, cargo test --workspace and the governed
+      # references (verify.refs: a branch that changes a baseline, lap
+      # window or band needs review).
+      - name: cargo xtask verify --only clippy,test
+        shell: bash
+        run: bash .github/scripts/check.sh "Clippy, tests and references" out/verify/summary.json -- cargo xtask verify --only clippy,test
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: verify
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/verify
+            out/evidence
+
+  sim:
+    name: FF1600 envelope, scenarios and properties
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The FF1600's frozen cases (chassis-rig, tire-rig, ffb-replay,
+      # `drive lap 3` at Zandvoort, the ff1600_* scenarios) against
+      # data/reference/ff1600_v1.toml as approved on main.
+      - name: cargo xtask envelope
+        shell: bash
+        env:
+          DETAILS_MD: out/envelope/envelope.md
+        run: bash .github/scripts/check.sh "FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
+
+      # Each step runs even when the one before failed, so one red run
+      # shows everything that broke.
+      - name: drive scenario all --seeds 4
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
+
+      - name: apex-props run all
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Properties" out/props/result.json -- cargo run --release -p apex-props -- run all
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sim
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/envelope/*.md
+            out/envelope/*.json
+            out/envelope/build.log
+            out/scenario
+            out/props
+            out/evidence

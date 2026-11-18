@@ -5,7 +5,7 @@
 This is plain markdown. Write short sentences in the same terms as the
 issue. Use the sections that apply, in this order:
 
-- **First line:** `Landed in merge <sha> on <target branch> (branch <name>, commit <sha>). Not pushed.`
+- **First line:** `Landed in merge <sha> on main through PR #<n> (<PR url>; branch <name>, commit <sha>). CI: <checks> passed.`
 - **Built:** bullets. What changed and where (types, files, config
   keys), and what stays the same for other cars or tracks.
 - **Sources:** where the real-world data came from, if any. Mark
@@ -15,8 +15,9 @@ issue. Use the sections that apply, in this order:
   the car, track and mode (`drive lap 3` on Zandvoort, `ffb-replay
   parking`, `bench` preset). Say which outputs were bit-identical.
   Include the `xtask ab` run id when the numbers came from it.
-- **Checks:** `cargo xtask verify` passed (with `--perf`, and the gate's
-  result), plus the new tests by name.
+- **Checks:** the PR's CI checks, `cargo xtask verify` passed (with
+  `--perf`, and the gate's result, or why it was not run), plus the new
+  tests by name.
 - **Left out / follow-ups:** each one with its issue ID.
 - **Try on the rig:** hardware checks for Jacob, as bullets of what to
   try and what to look for (never filed as issues). Leave it out if
@@ -27,10 +28,11 @@ issue. Use the sections that apply, in this order:
 
 A short landing note goes under an existing results comment. Example:
 
-> Merged as `94e4e70` into `claude/vehicle-dynamics-backlog` (branch
-> `t3/fix-abs-360hz-esc-steering-ratio`, commit `bc09b0f`). Not pushed.
-> `cargo xtask verify --perf`: clippy, test, build, lap, preview, bench,
-> perf passed; perf gate within baseline. Nothing changed in the merge.
+> Merged as `94e4e70` on main through PR #12 (branch
+> `claude/ape-360-abs-360hz`, commit `bc09b0f`). CI: clippy, tests and
+> references, envelope, scenarios, properties passed. `cargo xtask
+> verify --perf`: clippy, test, build, lap, preview, bench, perf passed;
+> perf gate within baseline. Nothing changed in the merge.
 
 ## Roadmap history line
 

@@ -1,6 +1,6 @@
 ---
 name: start
-description: Start work on an APE issue. Reads the issue and its comments, sets it In Progress, makes a worktree and a claude/ape-N-slug branch from local main, restates the acceptance criteria and the verification plan, then begins. Use when the user asks to start, pick up or work on an APE issue ("/start APE-123"), or to start the next issue.
+description: Start work on an APE issue. Reads the issue and its comments, sets it In Progress, makes a worktree and a claude/ape-N-slug branch from GitHub's main (origin/main), restates the acceptance criteria and the verification plan, then begins. Use when the user asks to start, pick up or work on an APE issue ("/start APE-123"), or to start the next issue.
 argument-hint: "[APE-123]"
 ---
 
@@ -35,19 +35,21 @@ Issue: `$ARGUMENTS`. If it is empty, pick one (step 0).
    Progress.
 2. **In Progress:** `save_issue` with `id` APE-N and `state` "In Progress".
    Do not comment yet.
-3. **Branch from local `main`** (not from the current checkout's
-   branch). Name it `claude/ape-N-<slug>`, where the slug is 2 to 5
+3. **Branch from GitHub's `main`** (not from the current checkout's
+   branch). Changes land through pull requests (APE-389), so
+   `origin/main` is the truth: run `git fetch origin` first (offline,
+   use local `main` and say so). Name it `claude/ape-N-<slug>`, where the slug is 2 to 5
    words of the title in kebab case.
    - If this session already runs in a fresh worktree made for this
      task (for example a T3 thread), with a clean `git status --short`
-     and no commits of its own, run `git switch -c claude/ape-N-<slug> main`
+     and no commits of its own, run `git switch -c claude/ape-N-<slug> origin/main`
      in it.
-   - Otherwise run `git worktree add <main repo>/.claude/worktrees/ape-N-<slug> -b claude/ape-N-<slug> main`
+   - Otherwise run `git worktree add <main repo>/.claude/worktrees/ape-N-<slug> -b claude/ape-N-<slug> origin/main`
      and work there (the repo's usual place for worktrees; gitignored).
      The main repo is the parent of
      `git rev-parse --path-format=absolute --git-common-dir`.
    - Check the base: `git log -1 --oneline` must show the same commit as
-     `git log -1 --oneline main`.
+     `git log -1 --oneline origin/main`.
    - If the issue needs work that is not on main yet (an unlanded issue
      or a named branch), ask which base to use before going on.
 4. **Restate the task**, in at most 10 lines for the user:
