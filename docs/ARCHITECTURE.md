@@ -88,10 +88,15 @@ Follows it:
   parameters are a `CarModel` (the car file and what is derived from it
   at load: corner geometry, envelopes, drivetrain parameters, the rack),
   shared read-only by every clone through one `ModelRef`. Everything the
-  step writes is `car.state`, a `CarState` that is `Copy` (12.6 kB):
+  step writes is `car.state`, a `CarState` that is `Copy` (12.3 kB):
   corners, wheels, drivetrain, brakes, fuel, pose. The wheels'
   (`WheelState`) and drivetrain's (`Drivetrain`) methods borrow their
   tire and parameters in each call. A test checks it stays `Copy`.
+- The driver aids (`crates/vehicle/src/aids.rs`, APE-399): their ABS,
+  traction control and ESC tables are an `AidsParams` on the
+  `CarModel`, and `AidsParams::step(&self, state: &mut AidsState, ...)`
+  steps the controllers, the hydraulic unit and the driver's switches
+  in `CarState`.
 
 ### 3. Use concrete types in hot code
 

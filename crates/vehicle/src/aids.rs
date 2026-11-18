@@ -117,6 +117,7 @@
 use crate::car::{FL, FR, RL, RR};
 use crate::GRAVITY;
 use serde::Deserialize;
+use std::fmt;
 
 /// How much faster than the accelerometer reads the reference speed may
 /// fall [g] [est]: the sensor's error and the slope it cannot tell from
@@ -407,12 +408,22 @@ impl Default for WheelChannel {
     }
 }
 
-/// The aids' state: the control unit and the hydraulic unit.
+/// The aids' tables a car file has (`[brakes.abs]`, `[traction_control]`,
+/// `[stability_control]`): read-only, on the car's model (APE-399). The
+/// state they step is an [`AidsState`] the car keeps.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Aids {
+pub struct AidsParams {
     abs: Option<AbsParams>,
     tc: Option<TractionParams>,
     esc: Option<StabilityParams>,
+}
+
+/// The aids' state: the control unit and the hydraulic unit, and the
+/// driver's switches. Plain `Copy` data; its tables are [`AidsParams`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AidsState {
+    /// Which aids the driver has switched on: a setting the driver may
+    /// change at any time, so state, not a table.
     on: DriverAids,
     channels: [WheelChannel; 4],
     /// Time since each controller's last sample [s]: ABS, TC, ESC.
@@ -441,13 +452,10 @@ pub struct Aids {
     split_allowance: f64,
 }
 
-impl Aids {
-    /// The aids a car file has; None with none of the tables.
-    pub fn new(abs: Option<AbsParams>, tc: Option<TractionParams>, esc: Option<StabilityParams>) -> Option<Self> {
-        (abs.is_some() || tc.is_some() || esc.is_some()).then(|| Self {
-            abs,
-            tc,
-            esc,
+impl Default for AidsState {
+    /// At rest, every aid switched on.
+    fn default() -> Self {
+        Self {
             on: DriverAids::default(),
             channels: [WheelChannel::default(); 4],
             clock: [f64::INFINITY; 3],
@@ -462,9 +470,11 @@ impl Aids {
             yaw_reference: 0.0,
             esc_relief: [1.0; 4],
             split_allowance: 0.0,
-        })
+        }
     }
+}
 
+impl AidsState {
     /// Switch aids on or off (the driver's buttons).
     pub fn set_on(&mut self, on: DriverAids) {
         self.on = on;
@@ -474,91 +484,143 @@ impl Aids {
         self.on
     }
 
+    /// Back to rest (a car placed on the grid), the switches kept.
+    pub fn reset(&mut self) {
+        *self = Self { on: self.on, ..Self::default() };
+    }
+
+    /// As `{:?}` printed the aids when they owned their tables (before
+    /// APE-399): what `Car::state_digest` hashes, so a replay recorded
+    /// then still checks.
+    pub(crate) fn legacy_debug<'a>(&'a self, params: &'a AidsParams) -> impl fmt::Debug + 'a {
+        #[derive(Debug)]
+        #[allow(dead_code)] // read by Debug alone
+        struct Aids<'a> {
+            abs: &'a Option<AbsParams>,
+            tc: &'a Option<TractionParams>,
+            esc: &'a Option<StabilityParams>,
+            on: DriverAids,
+            channels: &'a [WheelChannel; 4],
+            clock: [f64; 3],
+            reference: Option<f64>,
+            filtered: Option<[f64; 4]>,
+            tc_request: [f64; 4],
+            esc_request: [f64; 4],
+            cap: f64,
+            engine_cap: f64,
+            retard: f64,
+            tc_cutting: bool,
+            yaw_reference: f64,
+            esc_relief: [f64; 4],
+            split_allowance: f64,
+        }
+        Aids {
+            abs: &params.abs,
+            tc: &params.tc,
+            esc: &params.esc,
+            on: self.on,
+            channels: &self.channels,
+            clock: self.clock,
+            reference: self.reference,
+            filtered: self.filtered,
+            tc_request: self.tc_request,
+            esc_request: self.esc_request,
+            cap: self.cap,
+            engine_cap: self.engine_cap,
+            retard: self.retard,
+            tc_cutting: self.tc_cutting,
+            yaw_reference: self.yaw_reference,
+            esc_relief: self.esc_relief,
+            split_allowance: self.split_allowance,
+        }
+    }
+}
+
+impl AidsParams {
+    /// The aids a car file has; None with none of the tables.
+    pub fn new(abs: Option<AbsParams>, tc: Option<TractionParams>, esc: Option<StabilityParams>) -> Option<Self> {
+        (abs.is_some() || tc.is_some() || esc.is_some()).then_some(Self { abs, tc, esc })
+    }
+
     /// Which aids the car has.
     pub fn fitted(&self) -> DriverAids {
         DriverAids { abs: self.abs.is_some(), tc: self.tc.is_some(), esc: self.esc.is_some() }
     }
 
-    /// Back to rest (a car placed on the grid), the switches kept.
-    pub fn reset(&mut self) {
-        let on = self.on;
-        *self = Self::new(self.abs, self.tc, self.esc).expect("the same tables");
-        self.on = on;
-    }
-
     /// Advance the control unit and the hydraulic unit by `dt` on what the
     /// sensors read as the step begins: each wheel's pressure share (the
     /// driver's, modulated, or the pump's), the throttle that reaches the
-    /// engine, and what the aids did.
-    pub fn step(&mut self, input: &AidsInput, throttle: f64, dt: f64) -> ([f64; 4], f64, AidsOutput) {
-        let abs = self.abs.filter(|_| self.on.abs);
-        let tc = self.tc.filter(|_| self.on.tc);
-        let esc = self.esc.filter(|_| self.on.esc);
+    /// engine, and what the aids did. The tables are read, `state` is
+    /// written.
+    pub fn step(&self, state: &mut AidsState, input: &AidsInput, throttle: f64, dt: f64) -> ([f64; 4], f64, AidsOutput) {
+        let abs = self.abs.filter(|_| state.on.abs);
+        let tc = self.tc.filter(|_| state.on.tc);
+        let esc = self.esc.filter(|_| state.on.esc);
         // The reference speed: the fastest wheel, moving no faster than
         // the accelerometer says the car does (with a margin either way),
         // and falling no faster than the unit allows.
         // The sensor signals through the unit's filter.
         let a = dt / (SENSOR_FILTER + dt);
-        let speeds = match self.filtered {
+        let speeds = match state.filtered {
             None => input.wheel_speed,
             Some(f) => std::array::from_fn(|i| f[i] + a * (input.wheel_speed[i] - f[i])),
         };
-        self.filtered = Some(speeds);
+        state.filtered = Some(speeds);
         let fastest = speeds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let margin = REFERENCE_MARGIN_G * GRAVITY;
         let fall = ((-input.accel_x).max(0.0) + margin).min(abs.map_or(1.5, |a| a.reference_decel_g) * GRAVITY) * dt;
-        let braking = input.pedal.iter().any(|&p| p > 0.0) || self.channels.iter().any(|c| c.active > 0.0);
+        let braking = input.pedal.iter().any(|&p| p > 0.0) || state.channels.iter().any(|c| c.active > 0.0);
         let rise = if braking { 0.0 } else { (input.accel_x + margin).max(0.0) * dt };
-        let v_ref = match self.reference {
+        let v_ref = match state.reference {
             None => fastest,
             Some(r) => fastest.clamp(r - fall, r + rise),
         };
-        self.reference = Some(v_ref);
+        state.reference = Some(v_ref);
 
         // Traction control: the engine's cap and the brake on a spinning
         // wheel.
         match tc {
             Some(t) => {
-                self.clock[1] += dt;
-                if self.clock[1] >= t.cycle_ms * 1e-3 {
-                    let period = self.clock[1].min(t.cycle_ms * 1e-3).max(dt);
-                    self.clock[1] = 0.0;
-                    self.traction(&t, input, period);
+                state.clock[1] += dt;
+                if state.clock[1] >= t.cycle_ms * 1e-3 {
+                    let period = state.clock[1].min(t.cycle_ms * 1e-3).max(dt);
+                    state.clock[1] = 0.0;
+                    state.traction(&t, input, period);
                 }
                 let tau = t.response_ms * 1e-3;
-                self.engine_cap += (self.cap - self.engine_cap) * if tau > 0.0 { dt / (tau + dt) } else { 1.0 };
+                state.engine_cap += (state.cap - state.engine_cap) * if tau > 0.0 { dt / (tau + dt) } else { 1.0 };
             }
             None => {
-                (self.cap, self.engine_cap, self.retard, self.tc_cutting) = (1.0, 1.0, 0.0, false);
-                self.tc_request = [0.0; 4];
+                (state.cap, state.engine_cap, state.retard, state.tc_cutting) = (1.0, 1.0, 0.0, false);
+                state.tc_request = [0.0; 4];
             }
         }
         // ESC: a single wheel braked to the reference yaw rate.
         match esc {
             Some(e) => {
-                self.clock[2] += dt;
-                if self.clock[2] >= e.cycle_ms * 1e-3 {
-                    let period = self.clock[2].min(e.cycle_ms * 1e-3).max(dt);
-                    self.clock[2] = 0.0;
-                    self.stability(&e, input, v_ref, period);
+                state.clock[2] += dt;
+                if state.clock[2] >= e.cycle_ms * 1e-3 {
+                    let period = state.clock[2].min(e.cycle_ms * 1e-3).max(dt);
+                    state.clock[2] = 0.0;
+                    state.stability(&e, input, v_ref, period);
                 }
             }
             None => {
-                self.esc_request = [0.0; 4];
-                self.esc_relief = [1.0; 4];
-                self.yaw_reference = 0.0;
+                state.esc_request = [0.0; 4];
+                state.esc_relief = [1.0; 4];
+                state.yaw_reference = 0.0;
             }
         }
 
         // ABS: sample the wheels, then move each wheel's pressure.
         let mut sampled = false;
         if let Some(a) = abs {
-            self.clock[0] += dt;
-            if self.clock[0] >= a.cycle_ms * 1e-3 {
-                let period = self.clock[0].min(a.cycle_ms * 1e-3).max(dt);
-                self.clock[0] = 0.0;
+            state.clock[0] += dt;
+            if state.clock[0] >= a.cycle_ms * 1e-3 {
+                let period = state.clock[0].min(a.cycle_ms * 1e-3).max(dt);
+                state.clock[0] = 0.0;
                 sampled = true;
-                for (i, c) in self.channels.iter_mut().enumerate() {
+                for (i, c) in state.channels.iter_mut().enumerate() {
                     let v = speeds[i];
                     c.accel = c.speed.map_or(0.0, |s| (v - s) / period);
                     c.speed = Some(v);
@@ -569,12 +631,12 @@ impl Aids {
         }
         let unit = self.abs; // the hydraulic unit comes with [brakes.abs]
         let mut pressure = [0.0; 4];
-        for (i, c) in self.channels.iter_mut().enumerate() {
+        for (i, c) in state.channels.iter_mut().enumerate() {
             let axle = usize::from(i >= RL);
             let pedal = input.pedal[axle];
             let bar = input.line_pressure[axle].max(1e5) * 1e-5; // full pedal [bar]
             // The pump: towards what ESC or traction control asks.
-            let request = self.tc_request[i].max(self.esc_request[i]).clamp(0.0, 1.0);
+            let request = state.tc_request[i].max(state.esc_request[i]).clamp(0.0, 1.0);
             c.active = match unit {
                 Some(u) if request > c.active => (c.active + u.pump_bar_per_s / bar * dt).min(request),
                 Some(u) => (c.active - u.dump_bar_per_s / bar * dt).max(request),
@@ -621,32 +683,32 @@ impl Aids {
         }
         // Select low at the rear: under control, both rear wheels have the
         // lower pressure of the two (the pump's own kept).
-        if abs.is_some() && (self.channels[RL].phase != Phase::Follow || self.channels[RR].phase != Phase::Follow) {
+        if abs.is_some() && (state.channels[RL].phase != Phase::Follow || state.channels[RR].phase != Phase::Follow) {
             let low = pressure[RL].min(pressure[RR]);
             for i in [RL, RR] {
-                pressure[i] = low.max(self.channels[i].active.min(pressure[i]));
+                pressure[i] = low.max(state.channels[i].active.min(pressure[i]));
             }
         }
         // The yaw moment build-up delay: one front under control, the
         // other not.
         match abs.and_then(|a| a.yaw_moment_bar_per_s) {
-            Some(rate) if self.channels[FL].controlled || self.channels[FR].controlled => {
-                self.split_allowance += rate / (input.line_pressure[0].max(1e5) * 1e-5) * dt;
+            Some(rate) if state.channels[FL].controlled || state.channels[FR].controlled => {
+                state.split_allowance += rate / (input.line_pressure[0].max(1e5) * 1e-5) * dt;
                 let (high, low) = if pressure[FL] > pressure[FR] { (FL, FR) } else { (FR, FL) };
-                let cap = pressure[low] + self.split_allowance;
+                let cap = pressure[low] + state.split_allowance;
                 if pressure[high] > cap {
                     pressure[high] = cap;
-                    let c = &mut self.channels[high];
+                    let c = &mut state.channels[high];
                     c.pressure = c.pressure.min(cap);
                 }
             }
-            _ => self.split_allowance = 0.0,
+            _ => state.split_allowance = 0.0,
         }
         // ESC takes pressure off the inside wheels.
         if esc.is_some() {
-            for (i, share) in self.esc_relief.into_iter().enumerate() {
+            for (i, share) in state.esc_relief.into_iter().enumerate() {
                 if share < 1.0 {
-                    pressure[i] = pressure[i].min((share * pressure[i ^ 1]).max(self.channels[i].active));
+                    pressure[i] = pressure[i].min((share * pressure[i ^ 1]).max(state.channels[i].active));
                 }
             }
         }
@@ -654,21 +716,24 @@ impl Aids {
         // The engine's controller never cuts below what keeps it running.
         let cap = match tc {
             Some(_) if input.engine_rpm < STALL_GUARD * input.idle_rpm => 1.0,
-            Some(t) => (self.engine_cap - self.retard).max(t.min_torque),
+            Some(t) => (state.engine_cap - state.retard).max(t.min_torque),
             None => 1.0,
         };
         let out = AidsOutput {
             pressure,
-            abs: std::array::from_fn(|i| abs.is_some() && self.channels[i].phase != Phase::Follow),
+            abs: std::array::from_fn(|i| abs.is_some() && state.channels[i].phase != Phase::Follow),
             torque_cap: cap,
-            tc_active: (self.tc_cutting && throttle > cap) || self.tc_request.iter().any(|&q| q > 0.0),
-            esc_active: self.esc_request.iter().any(|&q| q > 0.0),
-            yaw_reference: self.yaw_reference,
+            tc_active: (state.tc_cutting && throttle > cap) || state.tc_request.iter().any(|&q| q > 0.0),
+            esc_active: state.esc_request.iter().any(|&q| q > 0.0),
+            yaw_reference: state.yaw_reference,
             reference_speed: v_ref,
         };
         (pressure, throttle.min(cap), out)
     }
 
+}
+
+impl AidsState {
     fn traction(&mut self, t: &TractionParams, input: &AidsInput, period: f64) {
         let s = &input.wheel_speed;
         // The car's speed: the undriven wheels' mean (all-wheel drive: the
@@ -750,4 +815,165 @@ fn abs_sample(c: &mut WheelChannel, a: &AbsParams, demand: f64) {
         c.pulse = 0.0;
     }
     c.phase = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::car::{Car, Controls};
+    use crate::ground::Ground;
+    use crate::params::CarDefinition;
+    use apex_core::surface::SurfaceProperties;
+    use std::path::Path;
+
+    /// The Golf GTI's tables (APE-264; the car went in 425ecff), on the
+    /// FF1600: the only car file today, and it has none.
+    const TABLES: &str = "
+[abs]
+cycle_ms = 10.0
+decel_threshold_g = 1.6
+slip_threshold = 0.10
+slip_speed = 0.5
+dump_bar_per_s = 1500.0
+build_bar_per_s = 1000.0
+step_ms = [10.0, 30.0]
+pump_bar_per_s = 250.0
+min_speed_kmh = 5.0
+reference_decel_g = 1.3
+yaw_moment_bar_per_s = 60.0
+
+[tc]
+cycle_ms = 10.0
+target_slip = 0.10
+slip_speed = 0.5
+cut_gain = 20.0
+recover_per_s = 1.0
+retard_gain = 3.0
+min_torque = 0.1
+response_ms = 80.0
+brake_gain = 0.3
+brake_slip_speed = 1.0
+brake_max_kmh = 40.0
+
+[esc]
+cycle_ms = 10.0
+understeer_deg_per_g = 1.1
+max_lateral_g = 0.95
+reference_lag_ms = 60.0
+deadband_deg_s = 3.0
+oversteer_gain = 0.08
+understeer_gain = 0.04
+max_share = 0.6
+min_speed_kmh = 20.0
+";
+
+    #[derive(Deserialize)]
+    struct Tables {
+        abs: AbsParams,
+        tc: TractionParams,
+        esc: StabilityParams,
+    }
+
+    /// The FF1600 with all three aids fitted.
+    fn aided() -> CarDefinition {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data");
+        let t: Tables = toml::from_str(TABLES).expect("the tables");
+        def.params.brakes.abs = Some(t.abs);
+        def.params.traction_control = Some(t.tc);
+        def.params.stability_control = Some(t.esc);
+        def.params.validate().expect("the FF1600 takes the aids");
+        def
+    }
+
+    /// The car with `on` switched on, driven through a stop at full pedal
+    /// from 90 km/h, a launch at full throttle on a slippery road, and a weave at speed; how
+    /// many steps each aid acted in [ABS, TC, ESC].
+    fn drive(on: DriverAids) -> (Car, [u32; 3]) {
+        let mut car = Car::new(aided());
+        car.set_aids(on);
+        let mut acted = [0; 3];
+        let mut count = |out: &AidsOutput| {
+            acted[0] += u32::from(out.abs_active());
+            acted[1] += u32::from(out.tc_active);
+            acted[2] += u32::from(out.esc_active);
+        };
+        car.set_speed(25.0);
+        for _ in 0..2500 {
+            count(&car.step(&Controls { brake: 1.0, steering_wheel_angle: 0.05, ..Default::default() }, 1e-3).aids);
+        }
+        // The launch on a slippery road, so the rears spin.
+        let road = |grip| Ground::Plane { grade: 0.0, properties: SurfaceProperties { grip, rolling_resistance: 0.0 } };
+        car.set_surface(road(0.3));
+        for _ in 0..3000 {
+            count(&car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3).aids);
+        }
+        car.set_surface(road(1.0));
+        car.set_speed(30.0);
+        for k in 0..2000 {
+            let t = k as f64 * 1e-3;
+            count(&car.step(&Controls { steering_wheel_angle: 1.2 * (std::f64::consts::TAU * 0.7 * t).sin(), throttle: 0.4, ..Default::default() }, 1e-3).aids);
+        }
+        (car, acted)
+    }
+
+    /// The aids' state hashes as it did before their tables moved to the
+    /// car's model (APE-399): a replay of a car with aids still checks.
+    /// The values were taken at 5a6f40f, before the move.
+    #[test]
+    fn aided_state_digest_is_unchanged() {
+        assert_eq!(Car::new(aided()).state_digest(), 0x455f_698b_1281_91de, "new");
+        let (mut car, acted) = drive(DriverAids::default());
+        assert_eq!(acted, [2100, 2570, 1940], "steps each aid acted in");
+        assert_eq!(car.state_digest(), 0x0a23_ca9f_7009_b4a9, "driven");
+        let (partly, _) = drive(DriverAids { tc: false, ..DriverAids::default() });
+        assert_eq!(partly.state_digest(), 0x6259_2111_5596_8358, "traction control off");
+        car.place(3.0, -2.0, 0.4);
+        assert_eq!(car.state_digest(), 0xe366_b497_47e6_943d, "placed");
+    }
+
+    /// The aids' state is part of the car's: two runs agree to the bit, a
+    /// switch changes the digest, and placing the car resets the
+    /// controllers (the driver's switches kept): at rest nothing acts and
+    /// the reference speed starts from the wheels.
+    #[test]
+    fn aids_are_state_and_reset_when_placed() {
+        let run = |on: DriverAids| {
+            let mut car = Car::new(aided());
+            car.set_aids(on);
+            car.set_speed(25.0);
+            for _ in 0..1500 {
+                car.step(&Controls { brake: 1.0, steering_wheel_angle: 0.3, ..Default::default() }, 1e-3);
+            }
+            car
+        };
+        let (a, b) = (run(DriverAids::default()), run(DriverAids::default()));
+        assert_eq!(a.state_digest(), b.state_digest());
+        let off = run(DriverAids { esc: false, ..DriverAids::default() });
+        assert_ne!(a.state_digest(), off.state_digest());
+        let switches = DriverAids { tc: false, ..DriverAids::default() };
+        let mut placed = run(switches);
+        placed.place(0.0, 0.0, 0.0);
+        assert_eq!(placed.aids(), Some((DriverAids::default(), switches)));
+        let out = placed.step(&Controls::default(), 1e-3).aids;
+        assert!(out.reference_speed.abs() < 1e-3 && out.pressure == [0.0; 4] && !out.abs_active() && !out.esc_active && out.torque_cap == 1.0, "{out:?}");
+    }
+
+    /// Switched off, the car steps as one without the aids: the driver's
+    /// pressure at every wheel, nothing acting, and a full stop locks the
+    /// fronts.
+    #[test]
+    fn aids_switched_off_leave_the_driver_alone() {
+        let mut car = Car::new(aided());
+        car.set_aids(DriverAids::OFF);
+        car.set_speed(25.0);
+        let mut locked = false;
+        for _ in 0..800 {
+            let out = car.step(&Controls { brake: 1.0, throttle: 0.0, ..Default::default() }, 1e-3);
+            assert_eq!(out.aids.pressure[0], 1.0);
+            assert!(!out.aids.abs_active() && !out.aids.esc_active && !out.aids.tc_active);
+            locked |= out.corners[0].wheel.slip_ratio < -0.9;
+        }
+        assert!(locked, "full pedal locks the fronts without ABS");
+    }
 }

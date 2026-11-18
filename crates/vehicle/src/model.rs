@@ -2,7 +2,8 @@
 //!
 //! [`CarModel`] is the car file and everything the car derives from it
 //! once, at load: each corner's geometry and rates, the tires' envelopes,
-//! the drivetrain's parameters, the rack and the steering's compliance.
+//! the drivetrain's parameters, the rack and the steering's compliance,
+//! the driver aids' tables.
 //! The step reads it and never writes it; every clone of a car shares one
 //! through a [`ModelRef`]. What the step writes is `crate::car::CarState`:
 //! plain fixed-size data (docs/ARCHITECTURE.md, rule 2).
@@ -11,6 +12,7 @@
 //! step only borrows through it, never clones it.
 
 use crate::GRAVITY;
+use crate::aids::AidsParams;
 use crate::drivetrain::DrivetrainParams;
 use crate::envelope::TireEnvelope;
 use crate::params::CarDefinition;
@@ -81,6 +83,9 @@ pub struct CarModel {
     pub(crate) sensor_radius: [f64; 4],
     /// Fuel per joule of indicated work [kg/J] (0 without a tank).
     pub(crate) isfc: f64,
+    /// The driver aids' tables, ABS, traction control and ESC (APE-264,
+    /// APE-399); None for a car file without any.
+    pub(crate) aids: Option<AidsParams>,
 }
 
 impl CarModel {
@@ -148,6 +153,7 @@ impl CarModel {
                 if i < 2 { def.front_tire.effective_rolling_radius(def.static_load(true)) } else { def.rear_tire.effective_rolling_radius(def.static_load(false)) }
             }),
             isfc: p.indicated_sfc().unwrap_or(0.0),
+            aids: AidsParams::new(p.brakes.abs, p.traction_control, p.stability_control),
             def,
         }
     }
