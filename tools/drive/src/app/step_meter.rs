@@ -7,11 +7,22 @@
 //! it catches up, the snapshot to the renderer); this is per step, split
 //! by phase. `APEX_PHASE_TIMES=0` turns the phase clock off, to measure
 //! what it costs (compare the busy time, or the lap's real-time factor).
+//!
+//! The clock times every [`TIMED_EVERY`]th step: a timed step crosses
+//! ~30 phase boundaries at a clock read each, ~2 us of a ~50 us step, so
+//! timing every step showed in the preview's busy time (+2.3 us at p50).
+//! Allocations are counted every step (two thread-local reads); which
+//! phase made them is known in the timed steps.
 
 use apex_core::phase::{self, COUNT, Phase, PhaseTimes, Spread};
 use apex_platform::alloc_count::{self, Allocations};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+/// The phase clock times one step in this many: 7, prime to the sound
+/// tap's 5-step period and the like, so no stage is always or never in
+/// the timed steps. 12 s of preview still gives ~1700 timed steps.
+pub(crate) const TIMED_EVERY: u64 = 7;
 
 /// Steps before allocations count as the steady state's: the first
 /// second, while buffers grow to their size (the robot's plan, the lap
@@ -29,8 +40,8 @@ pub(crate) struct AllocTally {
     pub(crate) most_in_a_step: u64,
     /// The first step that allocated (counted from the run's first).
     pub(crate) first_allocating_step: Option<u64>,
-    /// Where they were made: the phases that allocated (with the phase
-    /// clock on).
+    /// Where they were made, in the timed steps (one in [`TIMED_EVERY`],
+    /// with the phase clock on): the phases that allocated.
     pub(crate) by_phase: BTreeMap<&'static str, u64>,
 }
 
@@ -69,7 +80,9 @@ impl From<Spread> for PhaseSpread {
 /// The summary's `physics_phases_us`.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PhaseSummary {
+    /// Steps timed: one in `timed_every`.
     steps: u64,
+    timed_every: u64,
     /// Phase boundaries crossed per step: about as many clock reads.
     crossings_per_step: f64,
     /// Each phase's exclusive time per step; they add up to `step`.
@@ -93,6 +106,8 @@ pub(crate) struct StepMeter {
     counting: bool,
     at_begin: Allocations,
     step: u64,
+    /// This step is timed.
+    timed: bool,
     warmup: AllocTally,
     steady: AllocTally,
 }
@@ -115,6 +130,7 @@ impl StepMeter {
             counting,
             at_begin: Allocations::default(),
             step: 0,
+            timed: false,
             warmup: AllocTally::default(),
             steady: AllocTally::default(),
         }
@@ -122,14 +138,19 @@ impl StepMeter {
 
     #[inline]
     pub(crate) fn begin(&mut self) {
-        phase::begin_step();
+        // Untimed steps leave the clock stopped: their phases cost a
+        // flag read each.
+        self.timed = self.timing && self.step.is_multiple_of(TIMED_EVERY);
+        if self.timed {
+            phase::begin_step();
+        }
         self.at_begin = alloc_count::this_thread();
     }
 
     #[inline]
     pub(crate) fn end(&mut self) {
         let made = alloc_count::this_thread() - self.at_begin;
-        let by_phase = phase::end_step(&mut self.times);
+        let by_phase = if self.timed { phase::end_step(&mut self.times) } else { [0; COUNT] };
         let tally = if self.step < WARMUP_STEPS { &mut self.warmup } else { &mut self.steady };
         tally.add(self.step, made, &by_phase);
         self.step += 1;
@@ -139,6 +160,7 @@ impl StepMeter {
     pub(crate) fn phases(&self) -> Option<PhaseSummary> {
         (self.timing && self.times.steps() > 0).then(|| PhaseSummary {
             steps: self.times.steps(),
+            timed_every: TIMED_EVERY,
             crossings_per_step: self.times.crossings_per_step(),
             phases: Phase::ALL.iter().map(|&p| (p.name(), self.times.spread(p).into())).collect(),
             step: self.times.total().into(),
@@ -153,7 +175,11 @@ impl StepMeter {
     /// Both, for the console.
     pub(crate) fn print(&self) {
         if self.timing && self.times.steps() > 0 {
-            println!("physics per step by phase, exclusive ({} steps, {:.0} phase boundaries per step):", self.times.steps(), self.times.crossings_per_step());
+            println!(
+                "physics per step by phase, exclusive ({} steps timed, one in {TIMED_EVERY}; {:.0} phase boundaries per step):",
+                self.times.steps(),
+                self.times.crossings_per_step()
+            );
             for line in self.times.lines() {
                 println!("{line}");
             }

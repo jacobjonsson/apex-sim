@@ -98,8 +98,9 @@ unbounded. A growing `Vec` copies itself when it doubles.
 
 Follows it:
 - `Barriers` (`tools/drive/src/walls.rs`): keeps its `contacts` and
-  `ids` and refills them every step; `WallMap::forces` iterates the
-  nearby walls rather than collecting them (APE-318).
+  `ids` and refills them every step, and `wall_forces` takes the walls
+  and those ids rather than a fresh list of references (APE-318; a
+  generic iterator there cost 2 us a step).
 - The telemetry row (`telemetry_row` in `tools/drive/src/app/
   telemetry.rs`): one `Vec` with the channels' capacity, refilled.
 
@@ -187,8 +188,11 @@ without strings).
 (car, surface, tires, drivetrain, barriers, robot, marshal, sound,
 telemetry, other) and the heap allocations each step makes. Their
 `--summary` has these as `physics_phases_us` and `physics_allocations`.
-`apex_core::phase` explains the clock; `APEX_PHASE_TIMES=0` turns it off
-to measure its cost (about 1 us of a ~50 us step).
+`apex_core::phase` explains the clock. A timed step costs ~2 us more (a
+clock read at each of ~30 phase boundaries), so the tools time one step
+in seven and count allocations in every one; `APEX_PHASE_TIMES=0` turns
+the clock off to check its cost. `cargo xtask verify --perf` gates each
+phase's p50 (APE-320).
 
 ## Lints
 
