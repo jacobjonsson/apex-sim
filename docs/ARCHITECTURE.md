@@ -63,10 +63,13 @@ Follows it:
   unsprung masses.
 - The telemetry `Recorder` (`crates/core/src/telemetry.rs`, APE-396):
   fixed-size column chunks of 1,000 rows, each channel contiguous in a
-  chunk; a full chunk is never moved. A real-time recorder takes new
-  chunks ready from a pool a helper thread fills, through a bounded
-  channel it only `try_recv`s (rule 4). Not a power-of-two stride: that
-  put a row's values in the same few cache sets, `record` ~15x slower.
+  chunk; a full chunk is never moved. A real-time thread's log, the
+  `CsvRecorder` (APE-400), takes new chunks ready from a pool and hands
+  each full one to a helper thread, through bounded channels it only
+  `try_recv`s and `try_send`s (rule 4); the helper writes it to CSV and
+  puts it back in the pool, so `drive`'s log stays at a few chunks. Not
+  a power-of-two stride: that put a row's values in the same few cache
+  sets, `record` ~15x slower.
 
 ### 2. Keep parameters apart from state
 

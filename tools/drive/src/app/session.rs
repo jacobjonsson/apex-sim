@@ -4,7 +4,7 @@
 use apex_core::phase::{self, Phase};
 use apex_core::clock::FixedStep;
 use apex_core::latency::{self, Measured};
-use apex_core::telemetry::Recorder;
+use apex_core::telemetry::CsvRecorder;
 use apex_core::{profile, profile_frame, profile_plot, profile_scope};
 use apex_platform::console;
 use apex_platform::dinput::{Access, DirectInput};
@@ -126,6 +126,8 @@ pub(crate) fn drive(
     Ok(Ended { restart: shared.restart.load(Ordering::SeqCst) })
 }
 
+/// The session's 100 Hz log, written as the session runs.
+const SESSION_CSV: &str = "out/drive/session.csv";
 /// The session's latency summary, next to session.csv.
 const SESSION_LATENCY_PATH: &str = "out/drive/session_latency.csv";
 /// The car's column friction and damping (N m and rad/s at the car's
@@ -328,9 +330,11 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut tape = TapeWriter::new(&venue.replay_header("driver"));
     let mut timer = LapTimer::new();
     let mut track_hint = None;
-    // The 100 Hz log in column chunks from a pool a helper thread fills,
-    // its list of chunks sized for 4 hours (APE-396).
-    let mut rec = Recorder::real_time(telemetry_channels(), 100 * 3600 * 4)?;
+    // The 100 Hz log in column chunks from a pool a helper thread fills
+    // (APE-396); it writes each full chunk to session.csv and reuses it, so
+    // the log holds a few chunks however long the session (APE-400).
+    fs::create_dir_all("out/drive")?;
+    let mut rec = CsvRecorder::start(telemetry_channels(), BufWriter::new(File::create(SESSION_CSV)?))?;
     let mut row = Vec::with_capacity(telemetry_channels().len());
 
     let start = Instant::now();
@@ -536,9 +540,8 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let ffb_latency = ffb.latency();
     let ffb_device_name = ffb.device_name().to_string();
     let ffb_result = ffb.stop();
-    fs::create_dir_all("out/drive")?;
-    let path = "out/drive/session.csv";
-    rec.write_csv(BufWriter::new(File::create(path)?))?;
+    let pool_misses = rec.pool_misses();
+    rec.finish()?;
     save_replay(tape, &car, record);
     // The pads this session ends with, for the next (APE-238).
     if let Some(p) = car.pad_thickness() {
@@ -560,9 +563,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     print_ffb_stats(&stats);
     println!("latency, input to force ({}):", ffb_device_name);
     print_ffb_latency(&ffb_latency);
-    println!("telemetry: {path}");
-    if rec.pool_misses() > 0 {
-        println!("telemetry: {} chunks allocated on the physics thread (the pool was dry)", rec.pool_misses());
+    println!("telemetry: {SESSION_CSV}");
+    if pool_misses > 0 {
+        println!("telemetry: {pool_misses} chunks allocated on the physics thread (the pool was dry)");
     }
     print_stream_stats(streamer.as_ref());
     ffb_result?;
