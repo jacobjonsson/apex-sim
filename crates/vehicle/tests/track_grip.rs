@@ -46,7 +46,7 @@ fn stop_at(track: &Arc<Track>, pedal: f64) -> Stop {
         car.step(&coast, 1e-3);
     }
     car.set_speed(V0);
-    let start = car.position;
+    let start = car.state.position;
     let brake = Controls { brake: pedal, clutch: Some(1.0), ..Default::default() };
     let (mut on_lines, mut steps) = (0, 0);
     while car.body_velocity().x > 0.5 {
@@ -57,7 +57,7 @@ fn stop_at(track: &Arc<Track>, pedal: f64) -> Stop {
         }
         assert!(steps < 10_000, "never stopped");
     }
-    let d = car.position - start;
+    let d = car.state.position - start;
     Stop { distance: Vec3::new(d.x, d.y, 0.0).length(), on_lines, steps }
 }
 

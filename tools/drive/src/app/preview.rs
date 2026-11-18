@@ -153,7 +153,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                         s.push(&row);
                         stream_time += t0.elapsed();
                     }
-                    let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), steps as f64 * dt));
+                    let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.state.position, Some(&wheel_contacts(&car, &out)), steps as f64 * dt));
                     // The step ends before its text (a lap's lines) is built.
                     step_meter.end();
                     if let Some(ev) = lap_events {

@@ -408,7 +408,7 @@ impl Default for WheelChannel {
 }
 
 /// The aids' state: the control unit and the hydraulic unit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aids {
     abs: Option<AbsParams>,
     tc: Option<TractionParams>,

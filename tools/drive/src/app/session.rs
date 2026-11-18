@@ -64,7 +64,7 @@ impl StarterButton {
             self.crank_until = time + STARTER_MAX_CRANK;
         }
         let d = car.drivetrain();
-        let running = !d.stalled() && d.rpm() >= 0.5 * d.params().engine.idle_rpm;
+        let running = !d.stalled() && d.rpm() >= 0.5 * car.model().drivetrain().engine.idle_rpm;
         if running {
             self.crank_until = f64::NEG_INFINITY;
         }
@@ -453,7 +453,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
 
             steps += 1;
             let sim_time = steps as f64 * dt;
-            let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), sim_time));
+            let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.state.position, Some(&wheel_contacts(&car, &out)), sim_time));
             distance += car.body_velocity().x.abs() * dt;
             if let Some(d) = &mut dash_out
                 && steps.is_multiple_of(DASH_EVERY)

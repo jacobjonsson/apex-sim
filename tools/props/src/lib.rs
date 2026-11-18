@@ -230,16 +230,16 @@ pub fn simulate(lab: &Lab, case: &Case, frame: Frame) -> Result<Vec<Sample>, Fai
     car.place(frame.x, frame.y, frame.yaw);
     car.set_speed(case.speed);
     let sign = if frame.mirror { -1.0 } else { 1.0 };
-    car.angular_velocity.z = sign * case.yaw_rate;
-    car.position.z += case.drop;
+    car.state.angular_velocity.z = sign * case.yaw_rate;
+    car.state.position.z += case.drop;
     let mut out_last: Option<CarOutput> = None;
     let mut samples = Vec::with_capacity((case.steps() / SAMPLE + 2) as usize);
     let sample = |k: u64, car: &Car, out: Option<&CarOutput>| {
         Sample {
             step: k,
-            pos: [car.position.x, car.position.y, car.position.z],
-            vel: [car.velocity.x, car.velocity.y, car.velocity.z],
-            yaw_rate: car.orientation.rotate(car.angular_velocity).z,
+            pos: [car.state.position.x, car.state.position.y, car.state.position.z],
+            vel: [car.state.velocity.x, car.state.velocity.y, car.state.velocity.z],
+            yaw_rate: car.state.orientation.rotate(car.state.angular_velocity).z,
             digest: car.state_digest(),
             airborne: out.is_some_and(|o| o.corners.iter().all(|c| c.fz <= 0.0)),
             slip: out.map_or(0.0, |o| o.corners.iter().map(|c| c.wheel.slip_ratio.abs()).fold(0.0, f64::max)),

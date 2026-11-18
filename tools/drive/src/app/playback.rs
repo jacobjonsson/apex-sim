@@ -88,7 +88,7 @@ impl<'a> Playback<'a> {
         self.touch = crate::walls::impulse_and_scrape(&self.barriers, &self.car, self.dt);
         if let Some(track) = &self.venue.track {
             let t = self.time();
-            let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
+            let ev = self.timer.update(track, self.car.state.position, Some(&wheel_contacts(&self.car, &self.out)), t);
             lines.extend(laps::event_lines(&ev, &self.timer));
         }
         true

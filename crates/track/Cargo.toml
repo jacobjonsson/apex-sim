@@ -11,9 +11,5 @@ apex-core.workspace = true
 serde.workspace = true
 toml.workspace = true
 
-[dev-dependencies]
-# Braking tests with the real car on track surfaces (tests/surface_grip.rs).
-apex-vehicle.workspace = true
-
 [lints]
 workspace = true

@@ -144,12 +144,12 @@ impl Barriers {
     /// step; [`Car::set_kingpin_kick`] takes them through the steering,
     /// its rim torque capped at [`MAX_KICK`].
     pub fn kingpin_kick(&self, car: &Car) -> [f64; 2] {
-        let up = car.orientation.rotate(Vec3::Z);
+        let up = car.state.orientation.rotate(Vec3::Z);
         let mut moments = [0.0; 2];
         for c in &self.contacts {
             let contact::Part::Wheel(i @ (0 | 1)) = c.part_a else { continue };
             let Some(cap) = self.shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
-            let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
+            let centre = car.state.position + car.state.orientation.rotate((cap.a + cap.b) * 0.5);
             moments[i] += (c.point - centre).cross(c.force_on_a).dot(up);
         }
         moments
@@ -159,7 +159,7 @@ impl Barriers {
     /// step) and their friction power [W], for the sound.
     pub fn impulse_and_scrape(&self, car: &Car, dt: f64) -> (f64, f64) {
         let _phase = apex_core::phase::enter(apex_core::phase::Phase::Barriers);
-        let speed = car.velocity.length();
+        let speed = car.state.velocity.length();
         self.contacts.iter().fold((0.0, 0.0), |(i, p), c| {
             let n = c.force_on_a.dot(c.normal).max(0.0);
             let t = (c.force_on_a - c.normal * n).length();
@@ -279,7 +279,7 @@ mod tests {
         let mut car = Car::new(def);
         car.set_surface(track.clone());
         car.place(start.x, start.y, yaw);
-        car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
         // The biggest kick's step: the rack's torque and the rim's.
         let mut at_kick = (0.0f64, 0.0f64);
@@ -330,7 +330,7 @@ mod tests {
             stats.3,
             stats.4 * 1e3
         );
-        assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
+        assert!(car.state.velocity.length() < 3.0, "still at {:.1} m/s", car.state.velocity.length());
         assert!(impulse > 2000.0, "impulse {impulse:.0} N s");
         assert!(kick > 0.5 && kick <= MAX_KICK + 1e-9, "steering kick {kick:.2} N m");
         if assisted {
@@ -374,21 +374,21 @@ mod tests {
         car.set_surface(track.clone());
         let yaw = entry.tangent.y.atan2(entry.tangent.x);
         car.place(entry.centre.x, entry.centre.y, yaw);
-        car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut ids, mut on) = (Vec::new(), Vec::new());
         let mut hit = false;
         for _ in 0..6000 {
             on.clear();
             walls.forces(&shape, &BodyState::of(&car), &params, &mut ids, &mut on);
             hit |= !on.is_empty();
-            let (f, m) = apex_vehicle::contact::resultant(&on, car.position);
+            let (f, m) = apex_vehicle::contact::resultant(&on, car.state.position);
             car.apply_external(f, m);
             car.step(&Controls { brake: 0.0, ..Controls::default() }, 1e-3);
         }
         assert!(hit, "never reached a barrier");
-        assert!(car.velocity.length() < 3.0, "still at {:.1} m/s", car.velocity.length());
-        assert!(car.orientation.rotate(Vec3::Z).z > 0.5, "upside down");
-        let loc = track.locate(car.position, None);
+        assert!(car.state.velocity.length() < 3.0, "still at {:.1} m/s", car.state.velocity.length());
+        assert!(car.state.orientation.rotate(Vec3::Z).z > 0.5, "upside down");
+        let loc = track.locate(car.state.position, None);
         assert!(loc.offset.abs() < 60.0, "went through: {:.0} m off", loc.offset);
     }
 }

@@ -62,13 +62,15 @@
 //! them is friction at the road), and the road cools the tread through the
 //! adhering part of the patch.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use apex_core::surface::SurfaceProperties;
 use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatFlows, HeatInput, ThermalState, Tire, TireForces, TireInput};
 use serde::Deserialize;
 use std::f64::consts::PI;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 
 /// Transient slip caps at speed: far past the force peak, where the contact
 /// patch is fully sliding. The carcass deflection stops there, but the force
@@ -220,103 +222,110 @@ pub struct WheelOutput {
     pub heat: HeatFlows,
 }
 
-#[derive(Debug, Clone)]
-pub struct Wheel {
-    tire: Arc<Tire>,
-    params: WheelParams,
+/// Wheels' state as columns, one lane per wheel (APE-393): their spin,
+/// carcass and patch twist, their tires' temperatures, and the force model
+/// each runs. The car has four lanes [FL, FR, RL, RR]; a rig's lone wheel
+/// ([`crate::quarter_car::Wheel`]) has one. Plain fixed-size data
+/// (APE-392): each call borrows the lane's tire and [`WheelParams`] from
+/// whoever steps it.
+///
+/// The physics is written per lane (`i`), scalar, transcendentals and all;
+/// the car's stages run it over the four lanes in wheel order. Where a
+/// stage is plain arithmetic ([`Self::spin`]) it is written over the
+/// lanes at once.
+#[derive(Debug, Clone, Copy)]
+pub struct Wheels<const N: usize> {
     /// Spin rate [rad/s], positive = forward rolling.
-    omega: f64,
+    omega: [f64; N],
     /// Longitudinal carcass deflection [m].
-    deflection_x: f64,
+    deflection_x: [f64; N],
     /// Lateral carcass deflection [m].
-    deflection_y: f64,
+    deflection_y: [f64; N],
     /// Contact-patch twist relative to the rim [rad].
-    twist: f64,
+    twist: [f64; N],
     /// Low-passed twist rate for the patch damper [rad/s].
-    twist_rate: f64,
+    twist_rate: [f64; N],
     /// Tire temperatures [K].
-    thermal: ThermalState,
+    thermal: [ThermalState; N],
     /// Air and road temperature the tire exchanges heat with.
-    ambient: Ambient,
+    ambient: [Ambient; N],
     /// Whether temperature and pressure change the grip.
-    thermal_grip: bool,
-    model: TireModel,
+    thermal_grip: [bool; N],
+    model: [TireModel; N],
     /// Bristle and carcass deflections (brush model only).
-    brush: BrushState,
+    brush: [BrushState; N],
 }
 
-impl Wheel {
-    /// A wheel at rest with a warm tire (`Thermal::warm`: grip factor 1).
-    pub fn new(tire: Arc<Tire>, params: WheelParams) -> Self {
-        let thermal = tire.thermal.warm();
+impl<const N: usize> Wheels<N> {
+    /// Wheels at rest with their tires warm (`Thermal::warm`: grip factor
+    /// 1), lane `i` on `tires[i]`.
+    pub fn new(tires: [&Tire; N]) -> Self {
         Self {
-            tire,
-            params,
-            omega: 0.0,
-            deflection_x: 0.0,
-            deflection_y: 0.0,
-            twist: 0.0,
-            twist_rate: 0.0,
-            thermal,
-            ambient: Ambient::default(),
-            thermal_grip: true,
-            model: TireModel::MagicFormula,
-            brush: BrushState::default(),
+            omega: [0.0; N],
+            deflection_x: [0.0; N],
+            deflection_y: [0.0; N],
+            twist: [0.0; N],
+            twist_rate: [0.0; N],
+            thermal: tires.map(|t| t.thermal.warm()),
+            ambient: [Ambient::default(); N],
+            thermal_grip: [true; N],
+            model: [TireModel::MagicFormula; N],
+            brush: [BrushState::default(); N],
         }
     }
 
-    pub fn tire_model(&self) -> TireModel {
-        self.model
+    pub fn tire_model(&self, i: usize) -> TireModel {
+        self.model[i]
     }
 
-    /// Switch the force model. The brush needs a `[brush]` section in the
-    /// tire file. The transient state starts relaxed.
-    pub fn set_tire_model(&mut self, model: TireModel) -> Result<(), String> {
-        if model == TireModel::Brush && self.tire.brush.is_none() {
+    /// Switch lane `i`'s force model. The brush needs a `[brush]` section
+    /// in the tire file. The transient state starts relaxed.
+    pub fn set_tire_model(&mut self, i: usize, tire: &Tire, model: TireModel) -> Result<(), String> {
+        if model == TireModel::Brush && tire.brush.is_none() {
             return Err("the tire file has no [brush] section".into());
         }
-        self.model = model;
-        self.deflection_x = 0.0;
-        self.deflection_y = 0.0;
-        self.brush.reset();
+        self.model[i] = model;
+        self.deflection_x[i] = 0.0;
+        self.deflection_y[i] = 0.0;
+        self.brush[i].reset();
         Ok(())
     }
 
     /// Bristle and carcass deflections of the brush model.
-    pub fn brush_state(&self) -> &BrushState {
-        &self.brush
+    pub fn brush_state(&self, i: usize) -> &BrushState {
+        &self.brush[i]
     }
 
     /// Tire temperatures [K].
-    pub fn thermal(&self) -> &ThermalState {
-        &self.thermal
+    pub fn thermal(&self, i: usize) -> &ThermalState {
+        &self.thermal[i]
     }
 
-    pub fn set_thermal(&mut self, state: ThermalState) {
-        self.thermal = state;
+    pub fn set_thermal(&mut self, i: usize, state: ThermalState) {
+        self.thermal[i] = state;
     }
 
-    pub fn ambient(&self) -> &Ambient {
-        &self.ambient
+    pub fn ambient(&self, i: usize) -> &Ambient {
+        &self.ambient[i]
     }
 
-    pub fn set_ambient(&mut self, ambient: Ambient) {
-        self.ambient = ambient;
+    pub fn set_ambient(&mut self, i: usize, ambient: Ambient) {
+        self.ambient[i] = ambient;
     }
 
     /// Whether temperature and pressure scale the grip (default on). The
     /// temperatures are tracked either way.
-    pub fn set_thermal_grip(&mut self, on: bool) {
-        self.thermal_grip = on;
+    pub fn set_thermal_grip(&mut self, i: usize, on: bool) {
+        self.thermal_grip[i] = on;
     }
 
-    pub fn thermal_grip_enabled(&self) -> bool {
-        self.thermal_grip
+    pub fn thermal_grip_enabled(&self, i: usize) -> bool {
+        self.thermal_grip[i]
     }
 
-    /// Gauge inflation pressure [Pa].
-    pub fn pressure(&self) -> f64 {
-        self.tire.thermal.pressure(self.thermal.gas)
+    /// Gauge inflation pressure of lane `i`'s `tire` [Pa].
+    pub fn pressure(&self, i: usize, tire: &Tire) -> f64 {
+        tire.thermal.pressure(self.thermal[i].gas)
     }
 
     /// Grip factor from temperature and pressure [-] (1 when switched off).
@@ -325,67 +334,79 @@ impl Wheel {
     /// friction relative to its reference temperature
     /// (`FrictionLaw::temperature_grip`), for telemetry and the bore torque;
     /// its forces take only the pressure factor ([`Self::applied_grip`]).
-    pub fn thermal_grip(&self) -> f64 {
-        if !self.thermal_grip {
+    pub fn thermal_grip(&self, i: usize, tire: &Tire) -> f64 {
+        if !self.thermal_grip[i] {
             return 1.0;
         }
-        let th = &self.tire.thermal;
-        match self.friction_law() {
+        let th = &tire.thermal;
+        match self.friction_law(i, tire) {
             Some(brush) => {
                 let law = brush.friction.expect("checked");
-                th.pressure_grip_of(&self.thermal) * law.temperature_grip(self.thermal.surface, 0.5 * (brush.friction_x + brush.friction_y))
+                th.pressure_grip_of(&self.thermal[i]) * law.temperature_grip(self.thermal[i].surface, 0.5 * (brush.friction_x + brush.friction_y))
             }
-            None => th.grip(&self.thermal),
+            None => th.grip(&self.thermal[i]),
         }
     }
 
     /// The grip factor the force model applies on top of the surface's [-]:
     /// [`Self::thermal_grip`], or its pressure part alone for a brush with a
     /// friction law (which takes the temperature itself).
-    fn applied_grip(&self, thermal_grip: f64) -> f64 {
-        if self.thermal_grip && self.friction_law().is_some() { self.tire.thermal.pressure_grip_of(&self.thermal) } else { thermal_grip }
+    fn applied_grip(&self, i: usize, tire: &Tire, thermal_grip: f64) -> f64 {
+        if self.thermal_grip[i] && self.friction_law(i, tire).is_some() { tire.thermal.pressure_grip_of(&self.thermal[i]) } else { thermal_grip }
     }
 
-    /// The brush, when the forces come from a brush with a friction law.
-    fn friction_law(&self) -> Option<&apex_tire::Brush> {
-        self.tire.brush.as_ref().filter(|b| self.model == TireModel::Brush && b.friction.is_some())
+    /// The brush, when lane `i`'s forces come from a brush with a friction
+    /// law.
+    fn friction_law<'t>(&self, i: usize, tire: &'t Tire) -> Option<&'t apex_tire::Brush> {
+        tire.brush.as_ref().filter(|b| self.model[i] == TireModel::Brush && b.friction.is_some())
     }
 
-    pub fn tire(&self) -> &Tire {
-        &self.tire
+    pub fn omega(&self, i: usize) -> f64 {
+        self.omega[i]
     }
 
-    pub fn omega(&self) -> f64 {
+    /// Every lane's spin rate [rad/s].
+    pub fn omegas(&self) -> [f64; N] {
         self.omega
     }
 
-    pub fn set_omega(&mut self, omega: f64) {
-        self.omega = omega;
+    pub fn set_omega(&mut self, i: usize, omega: f64) {
+        self.omega[i] = omega;
     }
 
-    /// Set the wheel free-rolling at `vx` under load `fz` with a relaxed carcass.
-    pub fn set_rolling(&mut self, vx: f64, fz: f64) {
-        self.omega = vx / self.tire.effective_rolling_radius(fz);
-        self.deflection_x = 0.0;
-        self.deflection_y = 0.0;
-        self.twist = 0.0;
-        self.twist_rate = 0.0;
-        self.brush.reset();
+    /// Set lane `i` free-rolling at `vx` under load `fz` with a relaxed
+    /// carcass.
+    pub fn set_rolling(&mut self, i: usize, tire: &Tire, vx: f64, fz: f64) {
+        self.omega[i] = vx / tire.effective_rolling_radius(fz);
+        self.deflection_x[i] = 0.0;
+        self.deflection_y[i] = 0.0;
+        self.twist[i] = 0.0;
+        self.twist_rate[i] = 0.0;
+        self.brush[i].reset();
     }
 
-    /// Contact phase: carcass deflection, slip, tire forces and bore torque.
-    /// Does not change the spin rate (see [`Self::integrate_spin`]).
-    pub fn update_contact(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
+    /// Contact phase, then the heat (see [`Self::contact`] and
+    /// [`Self::heat`]). Does not change the spin rate (see
+    /// [`Self::integrate_spin`]).
+    pub fn update_contact(&mut self, i: usize, tire: &Tire, params: &WheelParams, input: &WheelInput, dt: f64) -> WheelOutput {
+        let (mut out, heat) = self.contact(i, tire, params, input, dt);
+        out.heat = self.heat(i, tire, &heat, dt);
+        out
+    }
+
+    /// Lane `i`'s contact: carcass deflection, slip, tire forces and bore
+    /// torque; and the heat they make, for [`Self::heat`]. Does not change
+    /// the spin rate or the temperatures.
+    pub fn contact(&mut self, i: usize, tire: &Tire, params: &WheelParams, input: &WheelInput, dt: f64) -> (WheelOutput, HeatInput) {
         apex_core::profile_scope!("tire contact");
-        let tire = Arc::clone(&self.tire);
         let fz = input.fz.max(0.0);
         let r_loaded = tire.loaded_radius(fz);
         let r_eff = tire.effective_rolling_radius(fz);
         let speed = input.vx.abs();
-        let slip_velocity_x = self.omega * r_eff - input.vx;
+        let slip_velocity_x = self.omega[i] * r_eff - input.vx;
 
-        let thermal_grip = self.thermal_grip();
-        let grip = input.surface.grip * self.applied_grip(thermal_grip);
+        let thermal_grip = self.thermal_grip(i, tire);
+        let grip = input.surface.grip * self.applied_grip(i, tire, thermal_grip);
         let mut out = WheelOutput {
             loaded_radius: r_loaded,
             effective_radius: r_eff,
@@ -397,23 +418,23 @@ impl Wheel {
         // Road contact, when the brush's friction law gives it.
         let mut road_contact = None;
         if fz > 0.0 {
-            out.forces = match self.model {
-                TireModel::MagicFormula => self.magic_formula_contact(input, fz, slip_velocity_x, grip, dt, &mut out),
+            out.forces = match self.model[i] {
+                TireModel::MagicFormula => self.magic_formula_contact(i, tire, params, input, fz, slip_velocity_x, grip, dt, &mut out),
                 TireModel::Brush => {
-                    let (forces, contact) = self.brush_contact(input, fz, slip_velocity_x, grip, dt, &mut out);
+                    let (forces, contact) = self.brush_contact(i, tire, params, input, fz, slip_velocity_x, grip, dt, &mut out);
                     road_contact = contact;
                     forces
                 }
             };
-            out.bore_torque = self.patch_twist(input, fz, input.surface.grip * thermal_grip, dt);
+            out.bore_torque = self.patch_twist(i, tire, input, fz, input.surface.grip * thermal_grip, dt);
             out.forces.mz += out.bore_torque;
         } else {
             // Airborne: the carcass springs back, no contact forces.
-            self.deflection_x = 0.0;
-            self.deflection_y = 0.0;
-            self.twist = 0.0;
-            self.twist_rate = 0.0;
-            self.brush.reset();
+            self.deflection_x[i] = 0.0;
+            self.deflection_y[i] = 0.0;
+            self.twist[i] = 0.0;
+            self.twist_rate[i] = 0.0;
+            self.brush[i].reset();
         }
 
         // Heat: friction in the patch and hysteresis in the carcass (the
@@ -439,18 +460,23 @@ impl Wheel {
             nominal_load: tire.mf.nominal_load,
             road_contact,
         };
-        out.heat = tire.thermal.step(&mut self.thermal, &heat, &self.ambient, dt);
-        out
+        (out, heat)
+    }
+
+    /// Lane `i`'s tire temperatures over the step: heated by what
+    /// [`Self::contact`] gave, cooled by the air, the road and the rim.
+    /// Where the heat went [W].
+    pub fn heat(&mut self, i: usize, tire: &Tire, heat: &HeatInput, dt: f64) -> HeatFlows {
+        tire.thermal.step(&mut self.thermal[i], heat, &self.ambient[i], dt)
     }
 
     /// Magic Formula on the carcass-deflection transient (module docs).
-    fn magic_formula_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> TireForces {
-        let tire = &*self.tire;
-        let p = &self.params;
+    #[allow(clippy::too_many_arguments)]
+    fn magic_formula_contact(&mut self, i: usize, tire: &Tire, p: &WheelParams, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> TireForces {
         let speed = input.vx.abs();
         let sigma_x = tire.relaxation_length_x(fz);
         let sigma_y = tire.relaxation_length_y(fz, input.camber);
-        let (ux0, uy0) = (self.deflection_x, self.deflection_y);
+        let (ux0, uy0) = (self.deflection_x[i], self.deflection_y[i]);
         let peak_x = tire.mf.peak_longitudinal(fz, input.camber) * grip;
         let peak_y = tire.mf.peak_lateral(fz, input.camber) * grip;
         let w = low_speed_weight(speed, p.low_speed_threshold);
@@ -464,16 +490,16 @@ impl Wheel {
         let cap_y = blend(MAX_SLIP_ANGLE.tan() * sigma_y, STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness);
         let ux_free = relax(ux0, slip_velocity_x, speed / sigma_x, dt);
         let uy_free = relax(uy0, -input.vy, speed / sigma_y, dt);
-        self.deflection_x = ux_free.clamp(-cap_x, cap_x);
-        self.deflection_y = uy_free.clamp(-cap_y, cap_y);
+        self.deflection_x[i] = ux_free.clamp(-cap_x, cap_x);
+        self.deflection_y[i] = uy_free.clamp(-cap_y, cap_y);
         // Elastic carcass speed for the damper: zero while the patch slides
         // (clamped), so cap changes never masquerade as carcass motion.
         let elastic_rate = |free: f64, clamped: f64, before: f64| if free == clamped { (clamped - before) / dt } else { 0.0 };
-        let rate_x = elastic_rate(ux_free, self.deflection_x, ux0);
-        let rate_y = elastic_rate(uy_free, self.deflection_y, uy0);
+        let rate_x = elastic_rate(ux_free, self.deflection_x[i], ux0);
+        let rate_y = elastic_rate(uy_free, self.deflection_y[i], uy0);
 
-        out.slip_ratio = self.deflection_x / sigma_x;
-        if ux_free != self.deflection_x {
+        out.slip_ratio = self.deflection_x[i] / sigma_x;
+        if ux_free != self.deflection_x[i] {
             // Sliding at the cap: follow the true slip (see
             // MAX_SLIP_RATIO), faded out towards standstill where it is
             // singular and the friction cap rules.
@@ -481,7 +507,7 @@ impl Wheel {
             let extra = (true_slip - out.slip_ratio.abs()).max(0.0) * (1.0 - w);
             out.slip_ratio += extra * out.slip_ratio.signum();
         }
-        out.slip_angle = (self.deflection_y / sigma_y).atan();
+        out.slip_angle = (self.deflection_y[i] / sigma_y).atan();
         let mut f = tire.mf.forces(&TireInput { fz, slip_angle: out.slip_angle, slip_ratio: out.slip_ratio, camber: input.camber, grip });
 
         // Carcass damping acts on the deflection *rate* (a damper in
@@ -498,9 +524,8 @@ impl Wheel {
     /// dampers as carcass damping. Reports kinematic slip. With a friction
     /// law also returns the road contact relative to the nominal patch
     /// (adhering share times patch length) for the heat.
-    fn brush_contact(&mut self, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> (TireForces, Option<f64>) {
-        let tire = &*self.tire;
-        let p = &self.params;
+    #[allow(clippy::too_many_arguments)]
+    fn brush_contact(&mut self, i: usize, tire: &Tire, p: &WheelParams, input: &WheelInput, fz: f64, slip_velocity_x: f64, grip: f64, dt: f64, out: &mut WheelOutput) -> (TireForces, Option<f64>) {
         let brush = tire.brush.as_ref().expect("set_tire_model checks for [brush]");
         let w = low_speed_weight(input.vx.abs(), p.low_speed_threshold);
         let s = &tire.structure;
@@ -515,13 +540,13 @@ impl Wheel {
         out.slip_angle = (-input.vy).atan2(reference);
         let half_length = tire.brush_half_length(fz);
         let temperature = match brush.friction {
-            Some(law) if !self.thermal_grip => law.reference_temperature(),
-            _ => self.thermal.surface,
+            Some(law) if !self.thermal_grip[i] => law.reference_temperature(),
+            _ => self.thermal[i].surface,
         };
         let brush_input = BrushInput {
             fz,
             half_length,
-            rolling_speed: self.omega * out.effective_radius,
+            rolling_speed: self.omega[i] * out.effective_radius,
             slip_velocity_x,
             lateral_velocity: input.vy,
             grip,
@@ -530,7 +555,7 @@ impl Wheel {
             camber: input.camber,
             radius: tire.mf.unloaded_radius,
         };
-        let o = brush.step(&mut self.brush, &brush_input, dt);
+        let o = brush.step(&mut self.brush[i], &brush_input, dt);
         let contact = brush.friction.map(|_| (1.0 - o.sliding) * half_length / tire.brush_half_length(tire.mf.nominal_load));
         (o.forces, contact)
     }
@@ -540,19 +565,18 @@ impl Wheel {
     /// which the patch rotates on the spot. Rolling relaxes the twist within
     /// a few cm (see `Tire::twist_relaxation_length`), so it is the weight
     /// of parking-speed steering and fades once moving.
-    fn patch_twist(&mut self, input: &WheelInput, fz: f64, grip: f64, dt: f64) -> f64 {
-        let tire = &*self.tire;
+    fn patch_twist(&mut self, i: usize, tire: &Tire, input: &WheelInput, fz: f64, grip: f64, dt: f64) -> f64 {
         let s = &tire.structure;
-        let twist0 = self.twist;
+        let twist0 = self.twist[i];
         let max_bore = tire.max_bore_torque(fz, input.camber) * grip;
         let max_twist = max_bore / s.torsional_stiffness;
         let twist_relaxation = input.vx.abs() / tire.twist_relaxation_length(fz, input.camber);
-        self.twist = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
+        self.twist[i] = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
         // The rate comes from differencing a quantised wheel position at
         // 1 kHz: smooth it (5 ms) so the damper doesn't add grain.
-        let raw_rate = (self.twist - twist0) / dt;
-        self.twist_rate += (raw_rate - self.twist_rate) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
-        -(s.torsional_stiffness * self.twist + s.torsional_damping * self.twist_rate).clamp(-max_bore, max_bore)
+        let raw_rate = (self.twist[i] - twist0) / dt;
+        self.twist_rate[i] += (raw_rate - self.twist_rate[i]) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
+        -(s.torsional_stiffness * self.twist[i] + s.torsional_damping * self.twist_rate[i]).clamp(-max_bore, max_bore)
     }
 
     /// Torque the road puts against forward spin [N m], given this step's
@@ -560,7 +584,7 @@ impl Wheel {
     /// driveline before the wheel integrates. Rolling resistance is not in
     /// it: like the brake it is Coulomb friction on the spin
     /// ([`Self::integrate_spin`]).
-    pub fn load_torque(&self, out: &WheelOutput, _fz: f64) -> f64 {
+    pub fn load_torque(out: &WheelOutput) -> f64 {
         out.forces.fx * out.loaded_radius
     }
 
@@ -569,37 +593,94 @@ impl Wheel {
         out.rolling_resistance * fz.max(0.0) * out.loaded_radius
     }
 
-    /// Spin dynamics: `I domega/dt = drive - load`, with the brake and the
-    /// rolling resistance as an implicit Coulomb clamp (holds the wheel at
-    /// exactly zero when they can). Rolling resistance is the same torque
-    /// at any speed, so a tire at rest needs it to start rolling
-    /// (break-away, APE-227); before, it faded out at a standstill and a
-    /// parked car crept on any leftover carcass wind-up.
-    /// Returns the friction power in the brake over the step [W]: its share
-    /// of the spin energy the clamp took, `I (omega_free^2 - omega^2) /
-    /// (2 dt)` (zero on a wheel already held, whose brake does not slip).
-    pub fn integrate_spin(&mut self, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) -> f64 {
+    /// Spin dynamics of the lanes in `lanes`, the others untouched:
+    /// `I domega/dt = drive - load`, with the brake and the rolling
+    /// resistance as an implicit Coulomb clamp (holds a wheel at exactly
+    /// zero when they can). Rolling resistance is the same torque at any
+    /// speed, so a tire at rest needs it to start rolling (break-away,
+    /// APE-227); before, it faded out at a standstill and a parked car
+    /// crept on any leftover carcass wind-up.
+    ///
+    /// Returns each lane's friction power in the brake over the step [W]:
+    /// its share of the spin energy the clamp took, `I (omega_free^2 -
+    /// omega^2) / (2 dt)` (zero on a wheel already held, whose brake does
+    /// not slip). Plain arithmetic over the lanes, no early exits. On the
+    /// x86-64 baseline (SSE2) the compiler unrolls the four lanes but keeps
+    /// them scalar (APE-393: `mulsd`, `divsd`; no packed ops).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spin(&mut self, lanes: [bool; N], inertia: [f64; N], out: &[WheelOutput; N], fz: [f64; N], drive_torque: [f64; N], brake_torque: [f64; N], dt: f64) -> [f64; N] {
         apex_core::profile_scope!("wheel spin");
-        let inertia = self.params.inertia;
-        let free_torque = drive_torque - self.load_torque(out, fz);
-        let omega_free = self.omega + free_torque * dt / inertia;
+        let mut power = [0.0; N];
+        for i in 0..N {
+            let free_torque = drive_torque[i] - Self::load_torque(&out[i]);
+            let omega_free = self.omega[i] + free_torque * dt / inertia[i];
+            let brake = brake_torque[i].max(0.0);
+            let friction = brake + Self::rolling_torque(&out[i], fz[i]);
+            let friction_dw = friction * dt / inertia[i];
+            let omega = if omega_free.abs() <= friction_dw { 0.0 } else { omega_free - friction_dw * omega_free.signum() };
+            let taken = 0.5 * inertia[i] * (omega_free * omega_free - omega * omega) / dt;
+            if lanes[i] {
+                self.omega[i] = omega;
+                power[i] = if friction > 0.0 { taken * brake / friction } else { 0.0 };
+            }
+        }
+        power
+    }
+
+    /// [`Self::spin`] for lane `i` alone; returns its brake's power [W].
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_spin(&mut self, i: usize, inertia: f64, out: &WheelOutput, fz: f64, drive_torque: f64, brake_torque: f64, dt: f64) -> f64 {
+        let free_torque = drive_torque - Self::load_torque(out);
+        let omega_free = self.omega[i] + free_torque * dt / inertia;
         let brake = brake_torque.max(0.0);
         let friction = brake + Self::rolling_torque(out, fz);
         let friction_dw = friction * dt / inertia;
-        self.omega = if omega_free.abs() <= friction_dw { 0.0 } else { omega_free - friction_dw * omega_free.signum() };
-        let taken = 0.5 * inertia * (omega_free * omega_free - self.omega * self.omega) / dt;
+        self.omega[i] = if omega_free.abs() <= friction_dw { 0.0 } else { omega_free - friction_dw * omega_free.signum() };
+        let taken = 0.5 * inertia * (omega_free * omega_free - self.omega[i] * self.omega[i]) / dt;
         if friction > 0.0 { taken * brake / friction } else { 0.0 }
     }
 
-    pub fn inertia(&self) -> f64 {
-        self.params.inertia
+    /// Contact then spin, for lane `i` with no driveline coupling.
+    pub fn step(&mut self, i: usize, tire: &Tire, params: &WheelParams, input: &WheelInput, dt: f64) -> WheelOutput {
+        let out = self.update_contact(i, tire, params, input, dt);
+        self.integrate_spin(i, params.inertia, &out, input.fz, input.drive_torque, input.brake_torque, dt);
+        out
     }
 
-    /// Contact then spin, for a wheel with no driveline coupling.
-    pub fn step(&mut self, input: &WheelInput, dt: f64) -> WheelOutput {
-        let out = self.update_contact(input, dt);
-        self.integrate_spin(&out, input.fz, input.drive_torque, input.brake_torque, dt);
-        out
+    /// Lane `i` as `{:?}` printed a wheel when it owned its tire (before
+    /// APE-392): what `Car::state_digest` hashes, so a replay recorded then
+    /// still checks.
+    pub(crate) fn legacy_debug<'a>(&'a self, i: usize, tire: &'a Tire, params: &'a WheelParams) -> impl fmt::Debug + 'a {
+        #[derive(Debug)]
+        #[allow(dead_code)] // read by Debug alone
+        struct Wheel<'a> {
+            tire: &'a Tire,
+            params: &'a WheelParams,
+            omega: f64,
+            deflection_x: f64,
+            deflection_y: f64,
+            twist: f64,
+            twist_rate: f64,
+            thermal: ThermalState,
+            ambient: Ambient,
+            thermal_grip: bool,
+            model: TireModel,
+            brush: &'a BrushState,
+        }
+        Wheel {
+            tire,
+            params,
+            omega: self.omega[i],
+            deflection_x: self.deflection_x[i],
+            deflection_y: self.deflection_y[i],
+            twist: self.twist[i],
+            twist_rate: self.twist_rate[i],
+            thermal: self.thermal[i],
+            ambient: self.ambient[i],
+            thermal_grip: self.thermal_grip[i],
+            model: self.model[i],
+            brush: &self.brush[i],
+        }
     }
 }
 
@@ -620,9 +701,11 @@ fn low_speed_weight(speed: f64, threshold: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
-    use crate::quarter_car::QuarterCar;
+    use crate::quarter_car::{QuarterCar, Wheel};
+    use std::sync::Arc;
 
     const TIRE: &str = include_str!("../../../data/tires/ff1600_front_placeholder.toml");
     const WHEEL: &str = include_str!("../../../data/wheels/ff1600_front_placeholder.toml");

@@ -34,21 +34,33 @@ Use columns (a `Vec` per field) where a loop runs over many items:
 stations, scenery, telemetry. Use `[f64; 4]` lanes for per-wheel state,
 so a stage of the step runs over all four wheels at once.
 
-Why: a loop reads only the fields it needs, packed together, and the
-compiler can vectorize a lane loop.
+Why: a loop reads only the fields it needs, packed together, and a
+stage of the step reads as what it computes, without a loop around it.
+(On the x86-64 baseline, SSE2, the compiler keeps the FF1600's lanes
+scalar: the payoff is the layout, not SIMD; APE-393.)
 
 Follows it:
 - `RacingLine` (`crates/track/src/racing_line.rs`): one column per
   quantity, indexed by station.
 - The track's triangle grid (`Grid` in `crates/track/src/lib.rs`):
   compressed rows, `starts` and `items` as `u32`s.
+- `StationCentres` (`crates/track/src/nearest.rs`): the stations'
+  centres as x and y columns, with a grid over them, for
+  `Track::locate` (APE-394).
 - `BrushState` (`crates/tire/src/brush.rs`): fixed-size arrays per
   bristle cell.
+- The car's wheels and corners (APE-393): `Wheels<N>`
+  (`crates/vehicle/src/wheel.rs`) holds each wheel quantity as an
+  `[f64; N]` column, one lane per wheel (four on the car, one on a
+  rig's lone wheel), and `Corners` in `car.rs` the suspension's travel
+  and yield. `Car::step` runs named stages over the four lanes, each a
+  function of the model over the state (`impl CarModel` in `car.rs`):
+  suspension kinematics, ground contact, contact patches, tire forces,
+  thermal, the tires on the body, wheel spin, brakes, suspension forces,
+  unsprung masses.
 
-Brings the rest in line: APE-393 (the FF1600's wheels as 4-lane
-columns), APE-394 (`Track::locate` over station columns), APE-396 (the
-telemetry recorder as columns), APE-398 (the barrier walls' grid as
-compressed rows, not a `HashMap`).
+Brings the rest in line: APE-396 (the telemetry recorder as columns),
+APE-398 (the barrier walls' grid as compressed rows, not a `HashMap`).
 
 ### 2. Keep parameters apart from state
 
@@ -66,9 +78,14 @@ Follows it:
   state it does not own.
 - `AxleBrakeParams::step(&self, state: &mut BrakeTemperatures, ...)`
   (`crates/vehicle/src/brakes.rs`).
-
-Brings the rest in line: APE-392 (`Car` owns its whole `CarDefinition`,
-and each wheel clones an `Arc<Tire>` every step).
+- `Car` (`crates/vehicle/src/car.rs`, `model.rs`; APE-392): its
+  parameters are a `CarModel` (the car file and what is derived from it
+  at load: corner geometry, envelopes, drivetrain parameters, the rack),
+  shared read-only by every clone through one `ModelRef`. Everything the
+  step writes is `car.state`, a `CarState` that is `Copy` (12.6 kB):
+  corners, wheels, drivetrain, brakes, fuel, pose. The wheels'
+  (`WheelState`) and drivetrain's (`Drivetrain`) methods borrow their
+  tire and parameters in each call. A test checks it stays `Copy`.
 
 ### 3. Use concrete types in hot code
 
@@ -83,9 +100,14 @@ Follows it:
 - The audio `Synth` (`crates/audio/src/lib.rs`): concrete filters in
   arrays.
 - `apex_core::phase`: per-thread `Cell`s, no lock and no `RefCell`.
+- `Ground` (`crates/vehicle/src/ground.rs`, APE-391): the car reaches
+  its ground through an enum over the grounds that exist (flat, a
+  track, the test and rig grounds as data), and the tire envelope takes
+  it as a generic `S: Surface` and asks for heights alone. The track
+  inside is an `Arc` set once when the car is put on it; the step
+  borrows it and never clones it.
 
-Brings the rest in line: APE-391 (ground queries through
-`Arc<dyn Surface>`), APE-392 (`Arc<Tire>` per wheel), APE-395 (the
+Brings the rest in line: APE-392 (`Arc<Tire>` per wheel), APE-395 (the
 render snapshot's and sound frame's `Mutex`es).
 
 ### 4. No heap allocation in a steady step, frame or audio buffer
@@ -210,19 +232,19 @@ These modules do (APE-390):
 
 - `apex_core`: `math`, `phase`, `surface`
 - `apex_tire`: `brush`, `friction`, `mf`, `thermal`, `tire`
-- `apex_vehicle`: `aero`, `aids`, `brakes`, `drivetrain`, `fuel`,
-  `invariants`, `steering`, `suspension`
+- `apex_vehicle`: `aero`, `aids`, `brakes`, `car`, `drivetrain`,
+  `envelope`, `fuel`, `invariants`, `steering`, `suspension`, `wheel`
 - `apex_audio`: the whole crate
 
 A new module that runs every step starts with the same two lines.
 
 Not yet, with what brings each in:
 
-- `car.rs`, `wheel.rs`, `params.rs`: they mix load-time code, where an
-  `Arc` is fine, with the step. APE-392 splits parameters from state;
-  then they opt in.
-- `envelope.rs`: takes the ground as `&dyn Surface` (APE-391).
+- `params.rs`, `model.rs`, `ground.rs`: load-time. The car file's tires
+  are `Arc`s, the model is shared through one, and the ground holds the
+  track in one, each set when the car is made or put on a track; the
+  step borrows through them and never clones them (rule 2, rule 3).
 - `contact.rs`: its `WallMap` is a `HashMap` of cells (APE-398).
 
 `dyn` has no lint, since it isn't a type a path can name. Review catches
-it, and APE-391 removes the last one from the step.
+it; since APE-391 the step has none.

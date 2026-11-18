@@ -88,17 +88,17 @@ const CORNERS: [&str; 4] = ["FL", "FR", "RL", "RR"];
 pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violation> {
     let mut v = Vec::new();
     let mut fail = |invariant: &'static str, value: f64, limit: f64, detail: String| v.push(Violation { invariant, value, limit, detail });
-    let q = car.orientation;
+    let q = car.state.orientation;
     let body = [
-        ("position.x", car.position.x),
-        ("position.y", car.position.y),
-        ("position.z", car.position.z),
-        ("velocity.x", car.velocity.x),
-        ("velocity.y", car.velocity.y),
-        ("velocity.z", car.velocity.z),
-        ("angular_velocity.x", car.angular_velocity.x),
-        ("angular_velocity.y", car.angular_velocity.y),
-        ("angular_velocity.z", car.angular_velocity.z),
+        ("position.x", car.state.position.x),
+        ("position.y", car.state.position.y),
+        ("position.z", car.state.position.z),
+        ("velocity.x", car.state.velocity.x),
+        ("velocity.y", car.state.velocity.y),
+        ("velocity.z", car.state.velocity.z),
+        ("angular_velocity.x", car.state.angular_velocity.x),
+        ("angular_velocity.y", car.state.angular_velocity.y),
+        ("angular_velocity.z", car.state.angular_velocity.z),
         ("orientation.w", q.w),
         ("orientation.x", q.x),
         ("orientation.y", q.y),
@@ -135,15 +135,15 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
     if (norm - 1.0).abs() > 1e-6 {
         fail("orientation.unit", norm, 1.0, format!("|q| = {norm:.9}"));
     }
-    let p = car.position;
+    let p = car.state.position;
     if p.x.abs().max(p.y.abs()) > 1e5 || p.z < -1e3 {
         fail("position.bound", p.x.abs().max(p.y.abs()), 1e5, format!("at ({:.1}, {:.1}, {:.1}) m", p.x, p.y, p.z));
     }
-    let speed = car.velocity.length();
+    let speed = car.state.velocity.length();
     if speed > limits.max_speed {
         fail("speed.bound", speed, limits.max_speed, format!("{speed:.2} m/s over {} m/s", limits.max_speed));
     }
-    let spin = car.angular_velocity.length();
+    let spin = car.state.angular_velocity.length();
     if spin > limits.max_spin {
         fail("spin.bound", spin, limits.max_spin, format!("{spin:.2} rad/s over {} rad/s", limits.max_spin));
     }
@@ -210,11 +210,11 @@ impl Fault {
     /// Break `car` this way.
     pub fn apply(self, car: &mut Car) {
         match self {
-            Fault::Nan => car.velocity.x = f64::NAN,
-            Fault::Spin => car.angular_velocity.z = 1000.0,
-            Fault::Sink => car.position.z -= 5000.0,
-            Fault::Skew => car.orientation.w *= 1.001,
-            Fault::Nudge => car.velocity.x += 1e-6,
+            Fault::Nan => car.state.velocity.x = f64::NAN,
+            Fault::Spin => car.state.angular_velocity.z = 1000.0,
+            Fault::Sink => car.state.position.z -= 5000.0,
+            Fault::Skew => car.state.orientation.w *= 1.001,
+            Fault::Nudge => car.state.velocity.x += 1e-6,
         }
     }
 }
@@ -246,10 +246,10 @@ impl std::fmt::Display for Inject {
 /// The car's state in one line: where, how fast, which way, the wheels'
 /// speeds and loads, the engine (with `out`).
 pub fn snapshot(car: &Car, out: Option<&CarOutput>) -> String {
-    let p = car.position;
-    let v = car.velocity;
-    let w = car.angular_velocity;
-    let q = car.orientation;
+    let p = car.state.position;
+    let v = car.state.velocity;
+    let w = car.state.angular_velocity;
+    let q = car.state.orientation;
     let omegas: Vec<String> = (0..4).map(|i| format!("{:.2}", car.wheel(i).omega())).collect();
     let mut s = format!(
         "pos ({:.3}, {:.3}, {:.3}) m; vel ({:.3}, {:.3}, {:.3}) m/s; ang vel ({:.4}, {:.4}, {:.4}) rad/s; q ({:.6}, {:.6}, {:.6}, {:.6}); wheels [{}] rad/s",
@@ -294,20 +294,20 @@ mod tests {
         let limits = Limits::default();
         let mut c = car();
         let out = c.step(&Controls::default(), 1e-3);
-        c.velocity.x = f64::NAN;
+        c.state.velocity.x = f64::NAN;
         let v = check(&c, Some(&out), &limits);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].invariant, "state.finite");
         assert!(v[0].detail.contains("velocity.x"), "{}", v[0].detail);
 
         let mut c = car();
-        c.angular_velocity.z = 100.0;
-        c.velocity.x = 200.0;
+        c.state.angular_velocity.z = 100.0;
+        c.state.velocity.x = 200.0;
         let names: Vec<&str> = check(&c, None, &limits).iter().map(|v| v.invariant).collect();
         assert_eq!(names, ["speed.bound", "spin.bound"]);
 
         let mut c = car();
-        c.orientation.w *= 1.01;
+        c.state.orientation.w *= 1.01;
         assert_eq!(check(&c, None, &limits)[0].invariant, "orientation.unit");
 
         let c = car();

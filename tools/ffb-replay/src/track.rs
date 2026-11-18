@@ -177,7 +177,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
     restart(&mut car, k);
     loop {
         let speed = car.body_velocity().x.max(0.0);
-        let loc = track.locate(car.position, hint);
+        let loc = track.locate(car.state.position, hint);
         hint = Some(loc.index);
         // Progress: the last recorded sample not ahead of the car (never
         // more than 50 m behind it, so a lap later is not mistaken for now).

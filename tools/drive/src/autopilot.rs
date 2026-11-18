@@ -443,9 +443,9 @@ impl OnTrack {
     /// `car` on `track` (`hint`: a station near it, for a local lookup),
     /// and the station it is at.
     pub fn of(track: &Track, car: &Car, hint: Option<usize>) -> (Self, usize) {
-        let loc = track.locate(car.position, hint);
+        let loc = track.locate(car.state.position, hint);
         let t = track.stations()[loc.index].tangent;
-        (Self { s: loc.s, offset: loc.offset, speed: car.velocity.x * t.x + car.velocity.y * t.y }, loc.index)
+        (Self { s: loc.s, offset: loc.offset, speed: car.state.velocity.x * t.x + car.state.velocity.y * t.y }, loc.index)
     }
 }
 
@@ -587,7 +587,7 @@ impl Autopilot {
         }
         let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
-        let loc = track.locate(car.position, self.hint);
+        let loc = track.locate(car.state.position, self.hint);
         self.hint = Some(loc.index);
         let stations = track.stations();
         let n = stations.len();
@@ -639,7 +639,7 @@ impl Autopilot {
     fn racing_controls(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
         let car = inputs.car();
         let speed = car.body_velocity().x.max(0.0);
-        let loc = track.locate(car.position, self.hint);
+        let loc = track.locate(car.state.position, self.hint);
         self.hint = Some(loc.index);
         let n = track.stations().len();
         let ds = track.length() / n as f64;
@@ -664,7 +664,7 @@ impl Autopilot {
         let e = loc.offset - (interp(&line.offsets, u) + self.shift);
         let t = line.tangents[(u.round() as usize) % n];
         let course = if speed > 3.0 {
-            Vec3::new(car.velocity.x, car.velocity.y, 0.0)
+            Vec3::new(car.state.velocity.x, car.state.velocity.y, 0.0)
         } else {
             car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0))
         };
@@ -684,7 +684,7 @@ impl Autopilot {
         // Yaw-rate damping: a car rotating faster than the line asks for
         // (oversteer) gets less lock, or opposite lock, at once, before the
         // course has swung round.
-        let yaw_excess = (car.angular_velocity.z - speed * k_ff) / speed.max(5.0);
+        let yaw_excess = (car.state.angular_velocity.z - speed * k_ff) / speed.max(5.0);
         let k_cmd = k_ff - e / (preview * preview) - HEADING_GAIN * heading / preview - YAW_DAMPING * yaw_excess;
         // The car's own understeer gradient at the road wheels (APE-215:
         // measured, 0.36 deg/g in the FF1600, 0.34 in the AV-21).
@@ -825,7 +825,7 @@ impl Autopilot {
         let psi = (st.tangent.x * forward.y - st.tangent.y * forward.x).atan2(st.tangent.x * forward.x + st.tangent.y * forward.y);
         self.stuck = if v.abs() < 0.5 && self.last_throttle > 0.3 { self.stuck + dt } else { 0.0 };
         if self.recovery.is_none() {
-            let wrong = psi.abs() > RECOVER_ANGLE && car.velocity.length() < RECOVER_SPEED;
+            let wrong = psi.abs() > RECOVER_ANGLE && car.state.velocity.length() < RECOVER_SPEED;
             if !(wrong || self.stuck > STUCK_TIME) {
                 return None;
             }
@@ -871,7 +871,7 @@ impl Autopilot {
         } else {
             // Turn. Room for the nose (forward) or the tail (reverse)?
             let room = |dir: f64| {
-                let probe = car.position + forward * (dir * RECOVER_REACH);
+                let probe = car.state.position + forward * (dir * RECOVER_REACH);
                 let at = track.locate(probe, Some(loc.index));
                 let edge = track.stations()[at.index].half_width - RECOVER_EDGE;
                 at.offset.abs() < edge || at.offset.abs() < loc.offset.abs() - 0.2
@@ -1246,10 +1246,10 @@ mod tests {
             let c = pilot.controls(&track, &mut car, &out, dt);
             out = car.step(&c, dt);
             t += dt;
-            let loc = track.locate(car.position, hint);
+            let loc = track.locate(car.state.position, hint);
             hint = Some(loc.index);
             worst = worst.max(loc.offset.abs());
-            timer.update(&track, car.position, None, t);
+            timer.update(&track, car.state.position, None, t);
         }
         let lap = timer.laps.first().expect("completed a lap").time;
         // ~4.3 km at a cautious 0.8 g on the centreline: between 140 and
@@ -1329,7 +1329,7 @@ mod kerb_tests {
             let c = pilot.controls(&track, &mut car, &out, 1e-3);
             out = car.step(&c, 1e-3);
             t += 1e-3;
-            timer.update(&track, car.position, None, t);
+            timer.update(&track, car.state.position, None, t);
             let fz = out.corners[0].fz;
             sum += fz - recent[step % WINDOW];
             recent[step % WINDOW] = fz;
@@ -1461,7 +1461,7 @@ mod limit_tests {
             let c = pilot.controls(&track, &mut car, &out, 1e-3);
             out = car.step(&c, 1e-3);
             t += 1e-3;
-            timer.update(&track, car.position, None, t);
+            timer.update(&track, car.state.position, None, t);
             let fz = out.corners[FL].fz;
             if t > 1.0 {
                 sum += (out.steering_torque - prev_torque).powi(2);
@@ -1546,11 +1546,11 @@ mod racing_tests {
             let c = pilot.controls(&track, &mut car, &out, dt);
             out = car.step(&c, dt);
             t += dt;
-            timer.update(&track, car.position, Some(&wheel_contacts(&car, &out)), t);
+            timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
             if timer.in_progress().is_some() {
                 outermost = timer.limits().beyond.iter().copied().fold(outermost, f64::max);
             }
-            let loc = track.locate(car.position, hint);
+            let loc = track.locate(car.state.position, hint);
             hint = Some(loc.index);
             if !timer.laps.is_empty() {
                 line_error = line_error.max(pilot.line_error(&track, loc).abs());
@@ -1624,10 +1624,10 @@ mod racing_tests {
                     reverses += 1;
                 }
                 last_gear = gear;
-                let loc = track.locate(car.position, hint);
+                let loc = track.locate(car.state.position, hint);
                 hint = Some(loc.index);
                 let t = track.stations()[loc.index].tangent;
-                if going.is_none() && car.velocity.x * t.x + car.velocity.y * t.y > 10.0 {
+                if going.is_none() && car.state.velocity.x * t.x + car.state.velocity.y * t.y > 10.0 {
                     going = Some(step as f64 * 1e-3);
                 }
                 assert!(loc.offset.abs() < track.stations()[loc.index].half_width + 1.0, "{id} start {k}: off the track at {step} ms");

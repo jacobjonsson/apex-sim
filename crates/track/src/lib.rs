@@ -35,6 +35,7 @@ pub mod far;
 mod library;
 pub mod horizon;
 mod min_time;
+mod nearest;
 pub mod racing_line;
 pub mod scenery;
 mod spline;
@@ -835,6 +836,9 @@ pub const PIT_BOX_FROM_EDGE: f64 = 2.5;
 pub struct Track {
     pub definition: TrackDefinition,
     stations: Vec<Station>,
+    /// The stations' centres as columns, with a grid over them, for
+    /// [`Track::locate`].
+    centres: nearest::StationCentres,
     length: f64,
     /// Ring of cross-section nodes per station, plus a closing copy of the
     /// first ring at s = length.
@@ -1387,11 +1391,13 @@ impl Track {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
+        let centres = nearest::StationCentres::build(stations.iter().map(|st| (st.centre.x, st.centre.y)), length / stations.len() as f64);
         let materials = material_table(&def.surface);
         let data_digest = debug_digest(&def);
         Ok(Self {
             definition: def,
             stations,
+            centres,
             length,
             ring: ring_len,
             nodes,
@@ -1639,21 +1645,11 @@ impl Track {
     }
 
     /// Nearest centreline position to `p` (horizontal). With a hint (the
-    /// previous result's index) only nearby stations are searched.
+    /// previous result's index) only the 60 stations either side of it
+    /// are searched. Of stations at equal distance, the first from the
+    /// window's start (from 0 without a hint) is chosen.
     pub fn locate(&self, p: Vec3, hint: Option<usize>) -> Location {
-        let n = self.stations.len();
-        let dist2 = |i: usize| {
-            let c = self.stations[i].centre;
-            (c.x - p.x).powi(2) + (c.y - p.y).powi(2)
-        };
-        let best = match hint {
-            Some(h) => {
-                let r = 60isize;
-                (-r..=r).map(|k| (h as isize + k).rem_euclid(n as isize) as usize).min_by(|&a, &b| dist2(a).total_cmp(&dist2(b)))
-            }
-            None => (0..n).min_by(|&a, &b| dist2(a).total_cmp(&dist2(b))),
-        }
-        .unwrap_or(0);
+        let best = self.centres.nearest(p.x, p.y, hint);
         let st = self.stations[best];
         let d = p - st.centre;
         let along = d.x * st.tangent.x + d.y * st.tangent.y;
@@ -1983,19 +1979,40 @@ impl Track {
     }
 }
 
+impl Track {
+    /// The ridge height of the kerb `tri` is part of [m] (0 off a kerb, or
+    /// in the pit lane): a lap triangle's station and side (strips 0-5
+    /// right, 6-10 left) pick its kerb's kind.
+    fn kerb_ridge(&self, tri: &Triangle) -> f64 {
+        if tri.material == Material::Kerb && !tri.pit {
+            let a = tri.v[0] as usize;
+            self.kerb_kinds[(a / self.ring) % self.stations.len()][usize::from(plane_strip(a % self.ring, self.ring - RING) > 5)].map_or(0.0, KerbKind::ridge)
+        } else {
+            0.0
+        }
+    }
+
+    /// Distance along the lap at barycentric weights `w` of `tri` [m].
+    fn distance_on(&self, tri: &Triangle, w: [f64; 3]) -> f64 {
+        tri.v.iter().zip(w).map(|(&k, wk)| self.nodes[k as usize].s * wk).sum::<f64>()
+    }
+
+    /// The tires' fine detail on a smooth height `z` at `p`: the material's
+    /// roughness, then a kerb's ridges (`ridge` high, at lap distance `s`,
+    /// asked only on a kerb).
+    fn detailed_height(&self, p: Vec3, material: Material, mut z: f64, ridge: f64, s: impl FnOnce() -> f64) -> f64 {
+        z += self.definition.roughness * material.roughness_scale() * roughness(p.x, p.y);
+        if ridge > 0.0 {
+            z += ridge * 0.5 * (1.0 - (TAU * s() / KERB_RIDGE_LENGTH).cos());
+        }
+        z
+    }
+}
+
 impl Surface for Track {
     fn contact(&self, p: Vec3) -> SurfaceContact {
-        let (material, mut z, normal, s, ridge) = match self.triangle_at(p) {
+        let (material, z, normal, s, ridge) = match self.triangle_at(p) {
             Some((tri, w, _flat)) => {
-                // A lap triangle's station and side (strips 0-5 right,
-                // 6-10 left), for its kerb's ridges.
-                let ridge = if tri.material == Material::Kerb && !tri.pit {
-                    let a = tri.v[0] as usize;
-                    self.kerb_kinds[(a / self.ring) % self.stations.len()][usize::from(plane_strip(a % self.ring, self.ring - RING) > 5)].map_or(0.0, KerbKind::ridge)
-                } else {
-                    0.0
-                };
-                let s = tri.v.iter().zip(w).map(|(&k, wk)| self.nodes[k as usize].s * wk).sum::<f64>();
                 let normal = tri
                     .v
                     .iter()
@@ -2003,19 +2020,27 @@ impl Surface for Track {
                     .fold(Vec3::ZERO, |acc, (&k, wk)| acc + self.nodes[k as usize].normal * wk)
                     .try_normalize()
                     .unwrap_or(tri.normal);
-                (tri.material, self.smooth_height(tri, w, p), normal, s, ridge)
+                (tri.material, self.smooth_height(tri, w, p), normal, self.distance_on(tri, w), self.kerb_ridge(tri))
             }
             None => {
                 let (h, gx, gy) = self.terrain.height_and_gradient(p.x, p.y);
                 (Material::Grass, h, Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z), 0.0, 0.0)
             }
         };
-        z += self.definition.roughness * material.roughness_scale() * roughness(p.x, p.y);
-        if ridge > 0.0 {
-            z += ridge * 0.5 * (1.0 - (TAU * s / KERB_RIDGE_LENGTH).cos());
-        }
+        let z = self.detailed_height(p, material, z, ridge, || s);
         // The plane through the surface point with the interpolated normal.
         SurfaceContact { point: Vec3::new(p.x, p.y, z), normal, properties: self.properties(material) }
+    }
+
+    /// The contact's height alone, bit for bit: no normal or material, and
+    /// the lap distance only on a kerb (APE-391).
+    fn height(&self, p: Vec3) -> f64 {
+        match self.triangle_at(p) {
+            Some((tri, w, _flat)) => {
+                self.detailed_height(p, tri.material, self.smooth_height(tri, w, p), self.kerb_ridge(tri), || self.distance_on(tri, w))
+            }
+            None => self.detailed_height(p, Material::Grass, self.terrain.height(p.x, p.y), 0.0, || 0.0),
+        }
     }
 }
 
@@ -3719,5 +3744,36 @@ mod library_pit_tests {
             let walled = (0..track.stations().len()).filter(|&i| track.pit_wall_offset(i).iter().any(Option::is_some)).count();
             assert!(walled as f64 > 0.25 * pit.length(), "{}: pit wall beside {walled} stations of a {:.0} m lane", t.id, pit.length());
         }
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    /// The height-only query (APE-391) is the contact's height bit for bit
+    /// everywhere a tire can be: across the lap from verge to verge (kerbs
+    /// and their ridges, lines, grass, the terrain past the mesh), on the
+    /// pit lane, and from above and below the surface.
+    #[test]
+    fn height_is_the_contacts_height_at_zandvoort() {
+        let track = zandvoort_with(|_| {});
+        let mut points = vec![];
+        for (k, st) in track.stations().iter().enumerate().step_by(3) {
+            for j in -40..=40 {
+                let across = f64::from(j) * 0.37 + 0.011 * (k % 7) as f64;
+                points.push(st.centre + st.left * across + Vec3::Z * if j % 2 == 0 { 0.3 } else { -0.2 });
+            }
+        }
+        if let Some(pit) = track.pit_lane() {
+            points.extend(pit.stations().iter().map(|st| st.centre + Vec3::Z * 0.3));
+        }
+        let mut kerbs = 0;
+        for p in &points {
+            let c = track.contact(*p);
+            assert_eq!(track.height(*p).to_bits(), c.point.z.to_bits(), "at {p:?}");
+            kerbs += usize::from(track.material_at(*p) == Material::Kerb);
+        }
+        assert!(kerbs > 1000, "only {kerbs} points on kerbs");
     }
 }

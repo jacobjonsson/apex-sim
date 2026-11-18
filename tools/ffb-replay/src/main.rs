@@ -800,14 +800,14 @@ fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: us
     for _ in 0..(2.0 / DT) as usize {
         car.step(&held, DT);
     }
-    let start = car.position;
+    let start = car.state.position;
     let n = (lock / rate_deg_s.to_radians() / DT).round() as usize;
     println!("
 lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {brake}");
     println!("  {:>5} {:>8} | {:>27} | {:>23}", "cycle", "moved mm", "wheel turning s (FL FR RL RR)", "tire / brake torque max");
     let mut capacity = [0.0; 4];
     for c in 1..=cycles {
-        let before = car.position;
+        let before = car.state.position;
         let (mut slipping, mut asked) = ([0.0; 4], [0.0f64; 4]);
         let out_and_across = (0..3 * n).map(|k| if k < n { k as f64 / n as f64 } else { 2.0 - k as f64 / n as f64 });
         let back = (0..=n).map(|k| k as f64 / n as f64 - 1.0);
@@ -825,7 +825,7 @@ lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {bra
         let ratio = std::array::from_fn::<String, 4, _>(|i| if capacity[i] > 0.0 { format!("{:.2}", asked[i] / capacity[i]) } else { "-".into() });
         println!(
             "  {c:>5} {:>8.3} | {:>6.2} {:>6.2} {:>6.2} {:>6.2} | {:>5} {:>5} {:>5} {:>5}",
-            (car.position - before).length() * 1e3,
+            (car.state.position - before).length() * 1e3,
             slipping[0],
             slipping[1],
             slipping[2],
@@ -836,7 +836,7 @@ lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {bra
             ratio[3]
         );
     }
-    let d = (car.position - start) * 1e3;
+    let d = (car.state.position - start) * 1e3;
     println!("  net {:.3} mm forward, {:.3} left, {:.3} up; brake capacity {:.0} / {:.0} N m front / rear", d.x, d.y, d.z, capacity[0], capacity[2]);
 }
 

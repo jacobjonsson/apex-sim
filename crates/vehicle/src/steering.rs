@@ -665,19 +665,21 @@ impl AssistParams {
 
     /// The boost curve at road speed `speed` [m/s]: the assist row
     /// interpolated between the two speeds about it (the end rows past
-    /// them).
-    fn curve(&self, speed: f64) -> Vec<f64> {
+    /// them), as its value at each driver torque's index. Read in place,
+    /// with no row built (APE-392: the step allocates nothing).
+    fn curve(&self, speed: f64) -> impl Fn(usize) -> f64 + '_ {
         let kmh = speed.abs() * 3.6;
         let s = &self.speeds_kmh;
         let k = s.partition_point(|&x| x <= kmh);
-        if k == 0 {
-            return self.assist[0].clone();
+        let (lo, hi) = (k.max(1) - 1, k.min(s.len() - 1));
+        let w = if k == 0 || k == s.len() { None } else { Some((kmh - s[k - 1]) / (s[k] - s[k - 1])) };
+        move |j| {
+            let a = self.assist[lo][j];
+            match w {
+                Some(w) => a + w * (self.assist[hi][j] - a),
+                None => a,
+            }
         }
-        if k == s.len() {
-            return self.assist[k - 1].clone();
-        }
-        let w = (kmh - s[k - 1]) / (s[k] - s[k - 1]);
-        self.assist[k - 1].iter().zip(&self.assist[k]).map(|(a, b)| a + w * (b - a)).collect()
     }
 
     /// Assist [N m] for a driver's torque `driver` [N m] at `speed` [m/s]:
@@ -687,7 +689,7 @@ impl AssistParams {
         let td = driver.abs();
         let n = g.len() - 1;
         let j = g.partition_point(|&x| x <= td).clamp(1, n);
-        let a = c[j - 1] + (td - g[j - 1]) * (c[j] - c[j - 1]) / (g[j] - g[j - 1]);
+        let a = c(j - 1) + (td - g[j - 1]) * (c(j) - c(j - 1)) / (g[j] - g[j - 1]);
         driver.signum() * a.min(self.max_torque)
     }
 
@@ -703,7 +705,7 @@ impl AssistParams {
     fn solve(&self, rack: f64, speed: f64) -> (f64, f64) {
         let (g, c) = (&self.driver_torque, self.curve(speed));
         let r = rack.abs();
-        let h = |j: usize| g[j] + c[j];
+        let h = |j: usize| g[j] + c(j);
         let n = g.len() - 1;
         // The segment whose rack torque spans r (the last one past its end).
         let j = (1..=n).find(|&j| h(j) > r).unwrap_or(n);
@@ -712,7 +714,7 @@ impl AssistParams {
         if assist >= self.max_torque {
             return (rack.signum() * self.max_torque, 0.0);
         }
-        (rack.signum() * assist.max(0.0), (c[j] - c[j - 1]) / (g[j] - g[j - 1]))
+        (rack.signum() * assist.max(0.0), (c(j) - c(j - 1)) / (g[j] - g[j - 1]))
     }
 
     /// Steps the assist `state` [N m] by `dt` towards the split of `rack`

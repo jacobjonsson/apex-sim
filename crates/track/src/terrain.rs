@@ -148,8 +148,27 @@ impl Terrain {
         (h, hx / self.cell, hy / self.cell)
     }
 
+    /// Height [m] at (x, y): [`Self::height_and_gradient`]'s, bit for
+    /// bit (the same terms summed in the same order), without the gradient.
     pub fn height(&self, x: f64, y: f64) -> f64 {
-        self.height_and_gradient(x, y).0
+        if self.z.is_empty() {
+            return 0.0;
+        }
+        let gx = (x - self.origin.0) / self.cell;
+        let gy = (y - self.origin.1) / self.cell;
+        if gx < 0.0 || gy < 0.0 || gx >= (self.dims.0 - 1) as f64 || gy >= (self.dims.1 - 1) as f64 {
+            return 0.0; // the border rows are zero
+        }
+        let (ix, iy) = (gx.floor() as isize, gy.floor() as isize);
+        let (u, v) = (gx - ix as f64, gy - iy as f64);
+        let (wu, wv) = (catmull_rom_weights(u), catmull_rom_weights(v));
+        let mut h = 0.0;
+        for (j, &a) in wv.iter().enumerate() {
+            for (i, &b) in wu.iter().enumerate() {
+                h += a * b * self.node(ix + i as isize - 1, iy + j as isize - 1);
+            }
+        }
+        h
     }
 
     /// Unit normal (up) at (x, y).

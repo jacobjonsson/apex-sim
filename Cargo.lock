@@ -142,7 +142,6 @@ name = "apex-track"
 version = "0.1.0"
 dependencies = [
  "apex-core",
- "apex-vehicle",
  "serde",
  "toml",
 ]
@@ -172,6 +171,7 @@ dependencies = [
  "apex-core",
  "apex-platform",
  "apex-tire",
+ "apex-track",
  "serde",
  "toml",
 ]

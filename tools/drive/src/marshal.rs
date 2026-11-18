@@ -54,9 +54,9 @@ impl Marshal {
     /// getting it going by itself (no help needed meanwhile).
     pub fn step(&mut self, track: &Track, car: &Car, here: &OnTrack, self_help: bool, dt: f64) -> Option<(f64, f64, f64)> {
         self.clock += dt;
-        let speed = car.velocity.length();
+        let speed = car.state.velocity.length();
         let st = track.stations()[track.station_index(here.s)];
-        let forward = car.orientation.rotate(apex_core::math::Vec3::X);
+        let forward = car.state.orientation.rotate(apex_core::math::Vec3::X);
         let heading = forward.x * st.tangent.x + forward.y * st.tangent.y;
         let beyond = here.offset.abs() - st.half_width;
         let grow = |t: &mut f64, on: bool| *t = if on && !self_help { *t + dt } else { 0.0 };
@@ -150,14 +150,14 @@ mod tests {
             assert!(m.step(&track, &car, &me, false, 1e-3).is_none());
         }
         // Moving along the track.
-        car.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 30.0;
+        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 30.0;
         let moving = OnTrack { speed: 30.0, ..me };
         for _ in 0..20_000 {
             assert!(m.step(&track, &car, &moving, false, 1e-3).is_none());
         }
         assert!(m.waiting.is_none());
         // Stuck the wrong way round, but its driver is turning it round.
-        car.velocity = Vec3::ZERO;
+        car.state.velocity = Vec3::ZERO;
         car.place(st.centre.x, st.centre.y, yaw + std::f64::consts::PI);
         for _ in 0..30_000 {
             assert!(m.step(&track, &car, &me, true, 1e-3).is_none());

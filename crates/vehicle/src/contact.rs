@@ -170,10 +170,10 @@ pub struct BodyState {
 impl BodyState {
     pub fn of(car: &Car) -> Self {
         Self {
-            position: car.position,
-            orientation: car.orientation,
-            velocity: car.velocity,
-            angular_velocity: car.orientation.rotate(car.angular_velocity),
+            position: car.state.position,
+            orientation: car.state.orientation,
+            velocity: car.state.velocity,
+            angular_velocity: car.state.orientation.rotate(car.state.angular_velocity),
             wheel_spin: std::array::from_fn(|i| car.wheel(i).omega()),
         }
     }
@@ -505,12 +505,12 @@ pub fn apply(car: &mut Car, shape: &ContactShape, contacts: &[Contact], dt: f64)
     if contacts.is_empty() {
         return;
     }
-    let (f, m) = resultant(contacts, car.position);
+    let (f, m) = resultant(contacts, car.state.position);
     car.apply_external(f, m);
     if !car.damage().enabled {
         return;
     }
-    let up = car.orientation.rotate(Vec3::Z);
+    let up = car.state.orientation.rotate(Vec3::Z);
     for c in contacts {
         let Part::Wheel(i) = c.part_a else { continue };
         let force = c.force_on_a.length();
@@ -518,7 +518,7 @@ pub fn apply(car: &mut Car, shape: &ContactShape, contacts: &[Contact], dt: f64)
             continue;
         }
         let Some(cap) = shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
-        let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
+        let centre = car.state.position + car.state.orientation.rotate((cap.a + cap.b) * 0.5);
         let turn = (c.point - centre).cross(c.force_on_a).dot(up);
         if turn != 0.0 {
             car.bend(i, turn.signum() * BEND_RATE * (force / BEND_FROM - 1.0) * dt);
@@ -551,7 +551,7 @@ mod tests {
         for _ in 0..1500 {
             c.step(&Controls::default(), 1e-3);
         }
-        c.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * speed;
+        c.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * speed;
         c
     }
 
@@ -565,7 +565,7 @@ mod tests {
     }
 
     fn upright(c: &Car) -> bool {
-        c.orientation.rotate(Vec3::Z).z > 0.8
+        c.state.orientation.rotate(Vec3::Z).z > 0.8
     }
 
     #[test]
@@ -601,11 +601,11 @@ mod tests {
             let mut on = Vec::new();
             walls.forces(&shape, &BodyState::of(car), &params, &mut ids, &mut on);
             deepest = on.iter().map(|c| c.depth).fold(deepest, f64::max);
-            let (f, m) = resultant(&on, car.position);
+            let (f, m) = resultant(&on, car.state.position);
             hardest = hardest.max(f.length() / car.definition().params.mass.mass);
             car.apply_external(f, m);
             car.step(&Controls { brake, ..Controls::default() }, 1e-3);
-            assert!(car.position.x.is_finite() && car.velocity.length() < 60.0);
+            assert!(car.state.position.x.is_finite() && car.state.velocity.length() < 60.0);
         }
         (deepest, hardest)
     }
@@ -618,7 +618,7 @@ mod tests {
         let mut c = car(0.0, 0.0, 0.0, 20.0);
         let walls = wall_across(6.0, 0.15, 1.5e6, 5.0e3, 0.05);
         let (deepest, hardest) = into_walls(&mut c, &walls, 1.0, 0.0);
-        assert!(c.velocity.x < 0.5 && c.velocity.x > -4.0, "came back at {:.2} m/s", c.velocity.x);
+        assert!(c.state.velocity.x < 0.5 && c.state.velocity.x > -4.0, "came back at {:.2} m/s", c.state.velocity.x);
         assert!(deepest < 0.45, "overlap {deepest:.3} m");
         assert!(hardest > 20.0 * 9.81 && hardest < 110.0 * 9.81, "peak {:.0} g", hardest / 9.81);
         assert!(upright(&c));
@@ -634,7 +634,7 @@ mod tests {
         let (d_tyres, g_tyres) = into_walls(&mut b, &wall_across(6.0, 0.6, 2.0e5, 3.0e3, 0.25), 1.5, 0.0);
         assert!(d_tyres > 1.6 * d_concrete, "tyres {d_tyres:.2} m vs concrete {d_concrete:.2} m");
         assert!(g_tyres < 0.6 * g_concrete, "tyres {:.0} g vs concrete {:.0} g", g_tyres / 9.81, g_concrete / 9.81);
-        assert!(b.velocity.x.abs() < 4.0 && upright(&b));
+        assert!(b.state.velocity.x.abs() < 4.0 && upright(&b));
     }
 
     /// Glancing along a guard rail at 30 m/s, 10 degrees in: it is turned
@@ -647,9 +647,9 @@ mod tests {
         let walls = WallMap::new(vec![Wall { a: [-50.0, 3.0], b: [200.0, 3.0], bottom: -1.0, top: 0.5, half_thickness: 0.15, stiffness: 1.0e6, damping: 4.0e3, friction: 0.4, unload: 0.15 }]);
         let (deepest, _) = into_walls(&mut c, &walls, 1.5, 0.0);
         assert!(deepest > 0.0, "never reached the rail");
-        assert!(c.position.y < 3.0, "went through: y {:.2}", c.position.y);
-        assert!(c.velocity.y < 1.0, "still heading in: {:.2} m/s across", c.velocity.y);
-        let lost = free.velocity.length() - c.velocity.length();
+        assert!(c.state.position.y < 3.0, "went through: y {:.2}", c.state.position.y);
+        assert!(c.state.velocity.y < 1.0, "still heading in: {:.2} m/s across", c.state.velocity.y);
+        let lost = free.state.velocity.length() - c.state.velocity.length();
         assert!(lost < 10.0, "lost {lost:.1} m/s more than rolling free");
         assert!(upright(&c));
     }
@@ -704,7 +704,7 @@ mod tests {
                     // Travelling +y into the wall along y = 4, heading
                     // `heading` from +y.
                     let mut car = car(0.0, 0.0, (90.0 - heading).to_radians(), 0.0);
-                    car.velocity = Vec3::new(0.0, speed, 0.0);
+                    car.state.velocity = Vec3::new(0.0, speed, 0.0);
                     let mut ids = Vec::new();
                     for _ in 0..2000 {
                         let mut on = Vec::new();
@@ -712,10 +712,10 @@ mod tests {
                         apply(&mut car, &shape, &on, 1e-3);
                         car.step(&Controls::default(), 1e-3);
                     }
-                    let furthest = shape.capsules.iter().flat_map(|k| [k.a, k.b]).map(|p| (car.position + car.orientation.rotate(p)).y).fold(f64::MIN, f64::max);
+                    let furthest = shape.capsules.iter().flat_map(|k| [k.a, k.b]).map(|p| (car.state.position + car.state.orientation.rotate(p)).y).fold(f64::MIN, f64::max);
                     let at = format!("half {half} at {heading} deg, {speed} m/s");
                     assert!(furthest < 4.0, "{at}: a part {:.2} m through", furthest - 4.0);
-                    assert!(car.velocity.y < 0.05, "{at}: still going in at {:.2} m/s", car.velocity.y);
+                    assert!(car.state.velocity.y < 0.05, "{at}: still going in at {:.2} m/s", car.state.velocity.y);
                     let mut on = Vec::new();
                     walls.forces(&shape, &BodyState::of(&car), &params, &mut ids, &mut on);
                     assert!(on.iter().all(|c| c.depth < 0.1 && matches!(c.part_a, Part::Wheel(_))), "{at}: held in: {on:?}");

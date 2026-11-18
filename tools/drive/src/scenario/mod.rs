@@ -505,7 +505,7 @@ fn car_end(w: &World) -> CarEnd {
         at,
         progress: w.progress(),
 
-        speed: w.focus.velocity.length(),
+        speed: w.focus.state.velocity.length(),
         upright: w.upright(),
         on_track: at.offset.abs() < st.half_width + 0.5,
         rescues: w.rescues(),
@@ -517,7 +517,7 @@ fn roster(w: &World) -> Vec<String> {
     let pace = w.pilot.plan().map_or(0.0, |p| p.grip.lateral / GRAVITY);
     let at = w.at();
     let script = if w.scripted { ", scripted at first" } else { "" };
-    vec![format!("c0: robot at {pace:.3} g{script}; s={:.1} m, {:.2} m across, {:.1} m/s", at.s, at.offset, w.focus.velocity.length())]
+    vec![format!("c0: robot at {pace:.3} g{script}; s={:.1} m, {:.2} m across, {:.1} m/s", at.s, at.offset, w.focus.state.velocity.length())]
 }
 
 /// Where traces go: `out/scenario`.

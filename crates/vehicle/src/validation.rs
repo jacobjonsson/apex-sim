@@ -546,7 +546,7 @@ pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
         integral = (integral + err * DT).clamp(0.0, 4.0);
         let throttle = (0.5 * err + 0.5 * integral).clamp(0.0, 1.0);
         let sw = (8.0 * (t - 3.0).max(0.0)).to_radians();
-        if let Some(back) = (-car.velocity).try_normalize() {
+        if let Some(back) = (-car.state.velocity).try_normalize() {
             car.apply_external(back * (pull_g * weight), Vec3::ZERO);
         }
         let out = car.step(&Controls { steering_wheel_angle: sw, throttle, ..Default::default() }, DT);
@@ -667,7 +667,7 @@ pub fn step_steer(def: &CarDefinition) -> StepSteer {
         let sw = if t >= STEP_AT { p.steering.steering_wheel_for(road) } else { 0.0 };
         out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         if t >= STEP_AT {
-            trace.push((t - STEP_AT, car.angular_velocity.z.to_degrees()));
+            trace.push((t - STEP_AT, car.state.angular_velocity.z.to_degrees()));
         }
         t += DT;
     }
@@ -806,6 +806,38 @@ impl apex_core::surface::Surface for SplitMu {
     }
 }
 
+/// The chassis rig's kerb: the left of the road (y > 0.3 m)
+/// carries a kerb from x = 0 to 12 m, 30 mm high with 6 mm ridges every
+/// 0.5 m, ramped up and down over 0.25 m.
+#[derive(Debug, Clone, Copy)]
+pub struct KerbStrip;
+
+impl KerbStrip {
+    fn profile(x: f64, y: f64) -> f64 {
+        if y < 0.3 || !(0.0..12.0).contains(&x) {
+            return 0.0;
+        }
+        let ramp = (x / 0.25).min((12.0 - x) / 0.25).min(1.0);
+        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).sin())
+    }
+}
+
+impl apex_core::surface::Surface for KerbStrip {
+    fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+        let (h, z) = (1e-4, Self::profile(p.x, p.y));
+        let slope = (Self::profile(p.x + h, p.y) - Self::profile(p.x - h, p.y)) / (2.0 * h);
+        apex_core::surface::SurfaceContact {
+            point: Vec3::new(p.x, p.y, z),
+            normal: Vec3::new(-slope, 0.0, 1.0).try_normalize().unwrap_or(Vec3::Z),
+            properties: apex_core::surface::SurfaceProperties::ASPHALT,
+        }
+    }
+
+    fn height(&self, p: Vec3) -> f64 {
+        Self::profile(p.x, p.y)
+    }
+}
+
 /// A full-pedal stop on a split-friction road (APE-264), the steering
 /// wheel held straight or a driver steering against the yaw.
 #[derive(Debug, Clone, Copy, Default)]
@@ -828,14 +860,14 @@ pub struct SplitStop {
 /// heading and 1.2 deg per deg/s of yaw rate, after a 0.2 s reaction).
 pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bool) -> SplitStop {
     const REACTION: f64 = 0.2;
-    car.set_surface(std::sync::Arc::new(SplitMu { left, right }));
+    car.set_surface(SplitMu { left, right });
     car.set_speed(kmh / 3.6);
     let mut s = SplitStop::default();
     let mut t = 0.0;
     let mut seen = std::collections::VecDeque::new();
-    while car.velocity.length() > 0.05 && t < 15.0 {
-        let ahead = car.orientation.rotate(Vec3::X);
-        seen.push_back((ahead.y.atan2(ahead.x), car.angular_velocity.z));
+    while car.state.velocity.length() > 0.05 && t < 15.0 {
+        let ahead = car.state.orientation.rotate(Vec3::X);
+        seen.push_back((ahead.y.atan2(ahead.x), car.state.angular_velocity.z));
         let sw = match (steer, seen.len() as f64 * DT > REACTION) {
             (true, true) => {
                 let (heading, yaw) = seen.pop_front().unwrap_or_default();
@@ -845,13 +877,13 @@ pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bo
         };
         s.correction = s.correction.max(sw.abs().to_degrees());
         car.step(&Controls { steering_wheel_angle: sw, brake: 1.0, ..Default::default() }, DT);
-        s.distance += car.velocity.length() * DT;
-        s.peak_yaw_rate = s.peak_yaw_rate.max(car.angular_velocity.z.abs().to_degrees());
+        s.distance += car.state.velocity.length() * DT;
+        s.peak_yaw_rate = s.peak_yaw_rate.max(car.state.angular_velocity.z.abs().to_degrees());
         t += DT;
     }
-    let ahead = car.orientation.rotate(Vec3::X);
+    let ahead = car.state.orientation.rotate(Vec3::X);
     s.heading = ahead.y.atan2(ahead.x).to_degrees();
-    s.lateral = car.position.y;
+    s.lateral = car.state.position.y;
     s
 }
 
@@ -904,7 +936,7 @@ pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
         let (throttle, brake) = hold_speed(&car, speed);
         car.step(&Controls { throttle, brake, ..Default::default() }, DT);
     }
-    let (y0, heading) = (car.position, car.orientation.rotate(Vec3::X));
+    let (y0, heading) = (car.state.position, car.state.orientation.rotate(Vec3::X));
     let left_of = Vec3::new(-heading.y, heading.x, 0.0);
     let quarter = 0.25 / F;
     let (dwell_at, dwell) = (3.0 * quarter, 0.5);
@@ -923,12 +955,12 @@ pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
         };
         let out = car.step(&Controls { steering_wheel_angle: sw, ..Default::default() }, DT);
         t += DT;
-        let yaw = car.angular_velocity.z.to_degrees();
+        let yaw = car.state.angular_velocity.z.to_degrees();
         if t > quarter && yaw < r.peak_yaw_rate {
             r.peak_yaw_rate = yaw;
         }
         if (t - 1.07).abs() < 0.5 * DT {
-            r.lateral_107 = (car.position - y0).dot(left_of);
+            r.lateral_107 = (car.state.position - y0).dot(left_of);
         }
         if yaw1.is_nan() && t >= end + 1.0 {
             yaw1 = yaw;

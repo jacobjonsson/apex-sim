@@ -101,7 +101,7 @@ impl Snapshot {
         // the angle is only for show, so hold it then.
         let dt = time - prev.time;
         let dt = if (0.0..=0.1).contains(&dt) { dt } else { 0.0 };
-        let spin = car.orientation.rotate(car.angular_velocity);
+        let spin = car.state.orientation.rotate(car.state.angular_velocity);
         // The physics' specific force rings with the tires and springs from
         // step to step; a short low-pass keeps the motion and drops that.
         let acceleration = if dt > 0.0 && prev.acceleration != Vec3::ZERO {
@@ -112,7 +112,7 @@ impl Snapshot {
         let brakes = car.brake_temperatures();
         let wheels = std::array::from_fn(|i| {
             let c = &out.corners[i];
-            let v = car.velocity + spin.cross(c.contact - car.position);
+            let v = car.state.velocity + spin.cross(c.contact - car.state.position);
             let (axle, side) = (if i < 2 { &p.front } else { &p.rear }, if i.is_multiple_of(2) { 1.0 } else { -1.0 });
             let omega = car.wheel(i).omega();
             let prev = &prev.wheels[i];
@@ -132,16 +132,16 @@ impl Snapshot {
             }
         });
         Self {
-            position: car.position,
-            orientation: car.orientation,
-            velocity: car.velocity,
+            position: car.state.position,
+            orientation: car.state.orientation,
+            velocity: car.state.velocity,
             acceleration,
             wheels,
             time,
             steering_wheel_angle: controls.steering_wheel_angle,
             rpm: out.drivetrain.rpm,
             gear: out.drivetrain.gear,
-            rev_limit: car.drivetrain().params().engine.rev_limit_rpm,
+            rev_limit: car.model().drivetrain().engine.rev_limit_rpm,
             hud: HudData::default(),
             input_stamp: apex_core::latency::NO_STAMP,
             number: prev.number,
