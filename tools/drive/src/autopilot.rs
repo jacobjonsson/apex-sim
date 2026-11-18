@@ -581,6 +581,7 @@ impl Autopilot {
     /// Controls for the next step of length `dt` [s]. Starter and shifts
     /// go to the car through `inputs` (a plain `Car`, or a recording one).
     pub fn controls(&mut self, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, dt: f64) -> Controls {
+        let _phase = apex_core::phase::enter(apex_core::phase::Phase::Robot);
         if let Some(plan) = self.plan.clone() {
             return self.racing_controls(&plan, track, inputs, last, dt);
         }

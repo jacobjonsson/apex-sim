@@ -6,6 +6,8 @@
 
 #![allow(unsafe_code)]
 
+pub mod alloc_count;
+
 #[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]

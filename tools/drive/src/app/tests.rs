@@ -1021,3 +1021,69 @@ fn column_feel_is_the_car_column_through_the_gain() {
         assert!((device - expected).abs() < 1e-12, "omega {omega}: {device} vs {expected}");
     }
 }
+
+/// The robot's physics step at Zandvoort allocates nothing once it has
+/// settled (APE-318): the barriers, the marshal, the robot, the tape, the
+/// car, the sound tap and a telemetry row, as `drive preview` steps them,
+/// over 4 s mid-lap. The drive binary's counting allocator counts this
+/// thread's allocations by phase, so a failure names where.
+#[test]
+fn a_steady_robot_step_allocates_nothing() {
+    use apex_core::phase::{self, Phase, PhaseTimes};
+    use apex_platform::alloc_count;
+    use crate::sound::SoundTap;
+    assert!(alloc_count::installed());
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
+    let venue = Venue::open(&data, DEFAULT_CAR, Some(Some("zandvoort")), tires, true, None).expect("venue");
+    let track = venue.track.clone().expect("track");
+    let mut car = venue.new_car();
+    let mut pilot = Robot::default().pilot(&venue);
+    let mut barriers = venue.barriers();
+    assert!(barriers.is_some(), "Zandvoort has barriers");
+    let mut marshal = crate::marshal::Marshal::default();
+    let mut tape = TapeWriter::new(&venue.replay_header("robot (allocation test)"));
+    let mut sound = SoundTap::new(&car);
+    let mut row = Vec::with_capacity(telemetry_channels().len());
+    let mut hint = None;
+    let mut out = CarOutput::default();
+    let dt = 1.0 / f64::from(PHYSICS_HZ);
+    let mut step = |k: u64, car: &mut Car, out: &mut CarOutput| {
+        crate::walls::before_step(&mut barriers, car);
+        super::venue::marshal_robot(&mut marshal, &venue, car, &mut tape, &mut pilot, dt);
+        let c = pilot.controls(&track, &mut Taped { car, tape: &mut tape }, out, dt);
+        tape.step(&c);
+        *out = car.step(&c, dt);
+        let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, car, dt);
+        sound.touch(impulse, scrape);
+        sound.update(car, out, &c, Some(&track), dt);
+        let _phase = phase::enter(Phase::Telemetry);
+        telemetry_row(&mut row, k as f64 * dt, car, out, &c, 0.0, Some(&track), &mut hint);
+    };
+    // Away from the pit lane and up to speed: buffers at their size.
+    for k in 0..6000 {
+        step(k, &mut car, &mut out);
+    }
+    let allocations = || alloc_count::this_thread().count;
+    phase::record_on_this_thread(true);
+    phase::count_allocations_with(Some(allocations));
+    let mut times = PhaseTimes::new();
+    let mut by_phase = [0u64; phase::COUNT];
+    let before = allocations();
+    for k in 6000..10_000 {
+        phase::begin_step();
+        step(k, &mut car, &mut out);
+        for (sum, n) in by_phase.iter_mut().zip(phase::end_step(&mut times)) {
+            *sum += n;
+        }
+    }
+    let made = allocations() - before;
+    phase::record_on_this_thread(false);
+    phase::count_allocations_with(None);
+    assert!(car.body_velocity().x > 20.0, "the robot is lapping: {:?}", car.body_velocity());
+    let by: Vec<String> = Phase::ALL.iter().zip(by_phase).filter(|(_, n)| *n > 0).map(|(p, n)| format!("{} {n}", p.name())).collect();
+    assert_eq!(made, 0, "4000 steps allocated {made} times: {}", by.join(", "));
+    for p in [Phase::Car, Phase::Surface, Phase::Tires, Phase::Drivetrain, Phase::Barriers, Phase::Robot, Phase::Marshal, Phase::Sound, Phase::Telemetry] {
+        assert!(times.spread(p).mean > 0.0, "{p:?} timed");
+    }
+}

@@ -1,6 +1,7 @@
 //! `drive` (and `drive menu`'s session): the live driving loop with the
 //! wheel, pedals and force feedback, and the dash.
 
+use apex_core::phase::{self, Phase};
 use apex_core::clock::FixedStep;
 use apex_core::latency::{self, Measured};
 use apex_core::telemetry::Recorder;
@@ -32,6 +33,7 @@ use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, Shifte
 use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
+use super::step_meter::StepMeter;
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, Shared, hud_data, steering_lock_deg};
 use super::telemetry::{FFB_LANE, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Ended, Venue, format_lap, recover, save_replay, surface_text};
@@ -340,6 +342,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut dropped = Duration::ZERO;
     let mut resets = 0;
     let mut steps: u64 = 0;
+    // Each step's phases and allocations, printed as the session ends
+    // (APE-318).
+    let mut meter = StepMeter::on_this_thread();
 
     let result: AnyResult<()> = loop {
         profile_frame!("physics");
@@ -431,6 +436,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             shared.sound.publish(&apex_audio::AudioFrame { stalled: true, ..Default::default() });
         }
         for _ in 0..if paused { 0 } else { plan.steps } {
+            meter.begin();
             tape.step(&controls);
             crate::walls::before_step(&mut barriers, &mut car);
             out = car.step(&controls, dt);
@@ -447,12 +453,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
 
             steps += 1;
             let sim_time = steps as f64 * dt;
-            if let Some(track) = &venue.track {
-                let ev = timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), sim_time);
-                for line in laps::event_lines(&ev, &timer) {
-                    println!("{line}");
-                }
-            }
+            let lap_events = venue.track.as_ref().map(|track| timer.update(track, car.position, Some(&wheel_contacts(&car, &out)), sim_time));
             distance += car.body_velocity().x.abs() * dt;
             if let Some(d) = &mut dash_out
                 && steps.is_multiple_of(DASH_EVERY)
@@ -462,6 +463,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             // Every step to the live stream (1 kHz), every 10th to the log.
             let log = steps.is_multiple_of(10);
             if log || streamer.is_some() {
+                let _phase = phase::enter(Phase::Telemetry);
                 let t = (now - start).as_secs_f64();
                 telemetry_row(&mut row, t, &car, &out, &controls, ffb_out, venue.track.as_deref(), &mut track_hint);
                 if let Some(s) = &streamer {
@@ -469,6 +471,13 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
                 }
                 if log {
                     rec.record(&row);
+                }
+            }
+            // The step ends before its text (a lap's lines) is built.
+            meter.end();
+            if let Some(ev) = lap_events {
+                for line in laps::event_lines(&ev, &timer) {
+                    println!("{line}");
                 }
             }
         }
@@ -543,6 +552,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         let valid = timer.laps.iter().filter(|l| l.valid()).count();
         println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
     }
+    meter.print();
     print_ffb_stats(&stats);
     println!("latency, input to force ({}):", ffb_device_name);
     print_ffb_latency(&ffb_latency);

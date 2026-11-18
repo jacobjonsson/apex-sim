@@ -73,6 +73,7 @@ impl SoundTap {
 
     /// Fold in one physics step of `dt` and return the frame.
     pub fn update(&mut self, car: &Car, out: &CarOutput, controls: &Controls, track: Option<&Track>, dt: f64) -> &AudioFrame {
+        let _phase = apex_core::phase::enter(apex_core::phase::Phase::Sound);
         let d = &out.drivetrain;
         let f = &mut self.frame;
         f.rpm = d.rpm;

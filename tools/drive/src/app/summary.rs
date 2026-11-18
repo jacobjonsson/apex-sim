@@ -22,6 +22,7 @@ use super::bench::{BENCH_PATH, BENCH_SCENE_PATH};
 use super::preview::{PREVIEW_GPU_PATH, PREVIEW_LATENCY_PATH};
 use super::render_loop::RenderReport;
 use super::steer_stats::SteeringLap;
+use super::step_meter::{AllocSummary, PhaseSummary, StepMeter};
 use super::venue::Venue;
 
 /// The physics thread's busy time per loop [us].
@@ -31,6 +32,21 @@ pub(crate) struct BusyTime {
     pub(crate) p50: f64,
     pub(crate) p99: f64,
     pub(crate) max: f64,
+}
+
+/// What the physics thread measured of itself: busy time per loop, and
+/// per step its phases and allocations (APE-318).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PhysicsCost {
+    pub(crate) busy: Option<BusyTime>,
+    pub(crate) phases: Option<PhaseSummary>,
+    pub(crate) allocations: Option<AllocSummary>,
+}
+
+impl PhysicsCost {
+    pub(crate) fn of(busy: Option<BusyTime>, meter: &StepMeter) -> Self {
+        Self { busy, phases: meter.phases(), allocations: meter.allocations() }
+    }
 }
 
 /// A latency chain [ms] and its verdict against its target ("PASS",
@@ -91,10 +107,14 @@ pub(crate) struct RunTiming {
     /// `input_to_present` [ms].
     latency_ms: BTreeMap<String, Chain>,
     physics_busy_us: Option<BusyTime>,
+    /// The physics thread per step, by phase (APE-318).
+    physics_phases_us: Option<PhaseSummary>,
+    /// Heap allocations on the physics thread per step (APE-318).
+    physics_allocations: Option<AllocSummary>,
 }
 
 impl RunTiming {
-    pub(crate) fn new(ffb: &FfbStats, chains: &[Measured], busy: Option<BusyTime>) -> Self {
+    pub(crate) fn new(ffb: &FfbStats, chains: &[Measured], cost: PhysicsCost) -> Self {
         Self {
             ffb: Some(FfbCounters {
                 ticks: ffb.ticks,
@@ -105,7 +125,9 @@ impl RunTiming {
                 errors: ffb.errors,
             }),
             latency_ms: chains.iter().map(|m| (key(m.name), Chain::of(m))).collect(),
-            physics_busy_us: busy,
+            physics_busy_us: cost.busy,
+            physics_phases_us: cost.phases,
+            physics_allocations: cost.allocations,
         }
     }
 }
@@ -245,6 +267,10 @@ pub(crate) struct LapSession {
     furthest_from_line_m: f64,
     /// Furthest any tire went past the edge (negative: all inside) [m].
     outermost_tire_m: f64,
+    /// Per step (barriers, marshal, robot, tape, car), by phase (APE-318).
+    physics_phases_us: Option<PhaseSummary>,
+    /// Heap allocations in those steps (APE-318).
+    physics_allocations: Option<AllocSummary>,
 }
 
 impl LapSession {
@@ -270,7 +296,14 @@ impl LapSession {
             furthest_from_centreline_m: centreline,
             furthest_from_line_m: line,
             outermost_tire_m: if outermost.is_finite() { outermost } else { 0.0 },
+            physics_phases_us: None,
+            physics_allocations: None,
         }
+    }
+
+    /// With what its steps cost (APE-318).
+    pub(crate) fn with_cost(self, meter: &StepMeter) -> Self {
+        Self { physics_phases_us: meter.phases(), physics_allocations: meter.allocations(), ..self }
     }
 }
 
