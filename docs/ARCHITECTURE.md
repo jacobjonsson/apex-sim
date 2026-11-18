@@ -44,6 +44,9 @@ Follows it:
   quantity, indexed by station.
 - The track's triangle grid (`Grid` in `crates/track/src/lib.rs`):
   compressed rows, `starts` and `items` as `u32`s.
+- `StationCentres` (`crates/track/src/nearest.rs`): the stations'
+  centres as x and y columns, with a grid over them, for
+  `Track::locate` (APE-394).
 - `BrushState` (`crates/tire/src/brush.rs`): fixed-size arrays per
   bristle cell.
 - The car's wheels and corners (APE-393): `Wheels<N>`
@@ -56,9 +59,8 @@ Follows it:
   thermal, the tires on the body, wheel spin, brakes, suspension forces,
   unsprung masses.
 
-Brings the rest in line: APE-394 (`Track::locate` over station columns), APE-396 (the
-telemetry recorder as columns), APE-398 (the barrier walls' grid as
-compressed rows, not a `HashMap`).
+Brings the rest in line: APE-396 (the telemetry recorder as columns),
+APE-398 (the barrier walls' grid as compressed rows, not a `HashMap`).
 
 ### 2. Keep parameters apart from state
 

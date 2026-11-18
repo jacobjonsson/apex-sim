@@ -35,6 +35,7 @@ pub mod far;
 mod library;
 pub mod horizon;
 mod min_time;
+mod nearest;
 pub mod racing_line;
 pub mod scenery;
 mod spline;
@@ -835,6 +836,9 @@ pub const PIT_BOX_FROM_EDGE: f64 = 2.5;
 pub struct Track {
     pub definition: TrackDefinition,
     stations: Vec<Station>,
+    /// The stations' centres as columns, with a grid over them, for
+    /// [`Track::locate`].
+    centres: nearest::StationCentres,
     length: f64,
     /// Ring of cross-section nodes per station, plus a closing copy of the
     /// first ring at s = length.
@@ -1387,11 +1391,13 @@ impl Track {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
         let grid = Grid::build(&nodes, &triangles, 4.0);
+        let centres = nearest::StationCentres::build(stations.iter().map(|st| (st.centre.x, st.centre.y)), length / stations.len() as f64);
         let materials = material_table(&def.surface);
         let data_digest = debug_digest(&def);
         Ok(Self {
             definition: def,
             stations,
+            centres,
             length,
             ring: ring_len,
             nodes,
@@ -1639,21 +1645,11 @@ impl Track {
     }
 
     /// Nearest centreline position to `p` (horizontal). With a hint (the
-    /// previous result's index) only nearby stations are searched.
+    /// previous result's index) only the 60 stations either side of it
+    /// are searched. Of stations at equal distance, the first from the
+    /// window's start (from 0 without a hint) is chosen.
     pub fn locate(&self, p: Vec3, hint: Option<usize>) -> Location {
-        let n = self.stations.len();
-        let dist2 = |i: usize| {
-            let c = self.stations[i].centre;
-            (c.x - p.x).powi(2) + (c.y - p.y).powi(2)
-        };
-        let best = match hint {
-            Some(h) => {
-                let r = 60isize;
-                (-r..=r).map(|k| (h as isize + k).rem_euclid(n as isize) as usize).min_by(|&a, &b| dist2(a).total_cmp(&dist2(b)))
-            }
-            None => (0..n).min_by(|&a, &b| dist2(a).total_cmp(&dist2(b))),
-        }
-        .unwrap_or(0);
+        let best = self.centres.nearest(p.x, p.y, hint);
         let st = self.stations[best];
         let d = p - st.centre;
         let along = d.x * st.tangent.x + d.y * st.tangent.y;
