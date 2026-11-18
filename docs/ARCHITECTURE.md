@@ -157,7 +157,10 @@ which count a settled step's allocations by phase; and
 The render thread: `a_steady_frame_allocates_nothing`
 (`crates/render/tests/frame_allocations.rs`), and
 `render_allocations` per frame in `drive preview` and `bench`'s
-`--summary`: 0 in a steady frame.
+`--summary`: 0 in a steady frame. `cargo xtask verify --perf` gates
+both threads' steady counts against the baseline (at most 5 more):
+`physics_steady_allocations` and `render_steady_allocations`, the
+latter in the perf previews and each bench preset (APE-401).
 
 ### 5. Refer to items by index, not by reference
 

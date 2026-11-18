@@ -53,6 +53,13 @@
 //! render thread p99 +15 %, each phase's p50 and the step's +15 % (at
 //! least 1 and 5 us), the step's p99 +30 % (at least 20 us), and steady
 //! allocations at most 5 more: a step that allocates makes thousands.
+//!
+//! APE-401 added the render thread's allocations in a steady frame (after
+//! the first second, screenshot and video frames apart; `FrameMeter` in
+//! tools/drive/src/app/step_meter.rs), in the perf previews and each bench
+//! preset: 0 in every run since APE-326 (2,643 preview frames; 1,680 per
+//! preset), 34 in the first second. At most 5 more, like the physics
+//! step's: a frame that allocates makes thousands.
 
 use apex_evidence::provenance::cpu_name;
 use apex_evidence::{Metric, Source, SourceKind, Status, Threshold};
@@ -152,6 +159,9 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
         add("triangles_m", &r["triangles_m"]);
         add("upload_kb", &r["upload_kb"]);
         add("cpu_render_p99_ms", &r["cpu_render_p99_ms"]);
+        // Triple screens and two mirrors: the per-view lists the preview's
+        // one screen does not reach (APE-401).
+        add("render_steady_allocations", &r["render_allocations"]["steady"]["allocations"]);
     } else {
         add("fps", &r["fps"]);
         add("input_to_force_write_p99_ms", &r["latency_ms"]["input_to_force_write"]["p99"]);
@@ -168,6 +178,7 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
             add(&format!("physics_{phase}_p50_us"), &phases["phases"][phase]["p50"]);
         }
         add("physics_steady_allocations", &r["physics_allocations"]["steady"]["allocations"]);
+        add("render_steady_allocations", &r["render_allocations"]["steady"]["allocations"]);
     }
     out
 }
@@ -223,6 +234,9 @@ pub(crate) fn spec(name: &str) -> Spec {
         // One at the line per lap is the robot's learning; a step that
         // allocates makes thousands.
         "physics_steady_allocations" => s(Worse::Up, 0.0, 5.0, ""),
+        // 0 after the first second (APE-326); a frame that allocates
+        // makes ~2,000 in a bench preset and ~2,600 in a perf preview.
+        "render_steady_allocations" => s(Worse::Up, 0.0, 5.0, ""),
         p if p.starts_with("physics_") && p.ends_with("_p50_us") => s(Worse::Up, 0.15, 1.0, "us"),
         // A GPU pass's mean: small numbers, so an absolute floor.
         _ => s(Worse::Up, 0.10, 0.03, "ms"),
@@ -557,6 +571,27 @@ mod tests {
         assert_eq!(spec("perf.physics_marshal_p50_us").unit, "us");
         let a = spec("perf.physics_steady_allocations");
         assert_eq!((a.share, a.floor), (0.0, 5.0));
+    }
+
+    /// The render thread's steady-frame allocations are read from the
+    /// perf previews and each bench preset, and a frame that allocates
+    /// fails against a baseline of 0 (APE-401).
+    #[test]
+    fn render_steady_allocations_are_gated() {
+        let frames = |steady: u64| json!({ "render_allocations": { "warmup": { "allocations": 34 }, "steady": { "allocations": steady }, "shots": { "allocations": 900 } } });
+        for bench in [false, true] {
+            let m: BTreeMap<String, f64> = run_metrics(&frames(0), bench).into_iter().collect();
+            assert_eq!(m.get("render_steady_allocations"), Some(&0.0), "bench {bench}: only the steady frames count");
+        }
+        let preview = |steady| json!({ "preview": frames(steady) });
+        let runs = Runs { previews: vec![preview(0), preview(2600), preview(0)], bench: Some(json!({ "runs": [ { "quality": "low", "render_allocations": { "steady": { "allocations": 0 } } } ] })) };
+        let m = runs.metrics();
+        assert_eq!(median(&m["perf.render_steady_allocations"]), 0.0, "the median of three: one run's spike alone does not fail");
+        assert_eq!(m["bench.low.render_steady_allocations"], vec![0.0]);
+        for name in ["perf.render_steady_allocations", "bench.high.render_steady_allocations"] {
+            let s = spec(name);
+            assert_eq!((s.worse, s.share, s.floor), (Worse::Up, 0.0, 5.0), "{name}");
+        }
     }
 
     #[test]
