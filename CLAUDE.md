@@ -162,6 +162,14 @@ cargo clippy --workspace --all-targets
 
 The project targets Windows (DirectInput, Direct3D 12).
 
+`apex-render`'s build compiles the shaders to DXIL with a pinned DXC
+(`crates/render/dxc.toml`; nothing is compiled at startup, there is no
+shader cache). If the build says DXC is missing, `cargo xtask dxc fetch
+--dry-run` lists the download; run `cargo xtask dxc fetch` only after
+the user has OKed it in chat. A `shaders.hlsl` edit rebuilds the crate
+(all 38 entry points at 4 sample counts, about 2.5 s); DXC's errors
+point at the line.
+
 While iterating, build and run the tools with `--profile fast-release`
 in place of `--release` (rebuilds in ~5 s instead of ~40 s, same
 physics). Use `--release` for performance numbers (`bench`, FFB timing).

@@ -36,7 +36,7 @@ use crate::sky::{
 };
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
 use crate::pipeline_cache::{self, Pipelines};
-use crate::shader_cache;
+use crate::dxil;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
 use crate::{
     CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
@@ -45,20 +45,16 @@ use crate::{
 use apex_core::math::Vec3;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of, transmute_copy};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::Fxc::{
-    D3DCOMPILE_DEBUG, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile,
-};
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s, w};
+use windows::core::{Error, HRESULT, Interface, PCSTR, Result, s};
 
 const FRAME_COUNT: usize = 2;
 const BACKBUFFER_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -183,6 +179,9 @@ const DEPTH_READ_STATE: D3D12_RESOURCE_STATES =
 /// dropped. A front-end screen in the vector font takes a few thousand.
 const MAX_OVERLAY_RECTS: usize = 16_384;
 
+/// The shaders' source, for the tests that read its constants (the
+/// renderer runs the DXIL build.rs compiled from it: `dxil.rs`).
+#[cfg(test)]
 const SHADERS: &str = include_str!("shaders.hlsl");
 
 /// Renderer settings fixed at creation (the quality presets set them).
@@ -219,10 +218,10 @@ pub struct RenderOptions {
     /// (0.2 ms more in the scene pass on triple screens), so the groups'
     /// times are only fair without (they are timed either way).
     pub count_scene_pixels: bool,
-    /// A directory to keep compiled shaders in between runs
-    /// (`shader_cache.rs`): read when they are there, written when not.
-    /// None: compiled every time.
-    pub shader_cache: Option<&'static str>,
+    /// A directory to keep the driver's compiled pipelines in between runs
+    /// (`pipeline_cache.rs`): read when they are there, written when not.
+    /// None: made every time.
+    pub pipeline_cache: Option<&'static str>,
     /// The image's grade after the tone curve ([`Grade`]); changed later
     /// with [`Renderer::set_grade`].
     pub grade: Grade,
@@ -240,7 +239,7 @@ impl Default for RenderOptions {
             anisotropy: 16,
             detail_distance: 1.0,
             count_scene_pixels: false,
-            shader_cache: None,
+            pipeline_cache: None,
             grade: Grade::default(),
         }
     }
@@ -818,7 +817,9 @@ struct ParticleInstance {
 /// (`LIT_*` in shaders.hlsl). FXC inlines every call, so one entry point
 /// for every kind held a copy of the lighting per kind and took 1.75 s to
 /// compile, most of a cold start (APE-146); split, the longest takes
-/// under one, and each stays as specialised as before (APE-156).
+/// under one, and each stays as specialised as before (APE-156). DXC
+/// builds them now, with the crate, in about 0.25 s each (APE-404);
+/// whether the split still pays: APE-407.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lit {
     /// The cars: plain, mirror glass, carbon, brushed and turned metal.
@@ -1681,6 +1682,7 @@ impl Renderer {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
             let device = device.ok_or_else(Error::empty)?;
+            require_shader_model_6(&device)?;
             let info_queue = if layer != DebugLayer::Off { device.cast::<ID3D12InfoQueue>().ok() } else { None };
 
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -1732,14 +1734,13 @@ impl Renderer {
             let packer = MeshPacker::new(&device)?;
             let _ = packer_to_sky.send(packer.clone());
             steps.step("root signature");
-            let cache = options.shader_cache.map(std::path::Path::new);
-            let flags = compile_flags();
-            let (shaders, how) = load_or_compile(&ENTRY_POINTS, samples, flags, cache)?;
-            steps.step(&how);
+            let cache = options.pipeline_cache.map(std::path::Path::new);
+            // The shaders were compiled to DXIL with the crate (`dxil.rs`,
+            // APE-404): only looked up here, for the scene's sample count.
             let shader = |name: &str| -> Result<&[u8]> {
-                shaders.get(name).map(Vec::as_slice).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled")))
+                dxil::shader(name, samples).ok_or_else(|| Error::new(HRESULT(-1), format!("shader {name} not compiled for {samples} samples")))
             };
-            let pipeline_key = pipeline_cache::adapter_id(&adapter).map(|id| pipeline_cache::key(&id, &root_bytes, samples, flags));
+            let pipeline_key = pipeline_cache::adapter_id(&adapter).map(|id| pipeline_cache::key(&id, &root_bytes, samples, dxil::COMPILER));
             let pipelines = Pipelines::open(&device, cache.zip(pipeline_key).map(|(dir, _)| dir), pipeline_key.unwrap_or_default());
             // Every pipeline, made side by side (APE-143): a driver that
             // has not seen them compiles each (tens of ms apiece), unless
@@ -4214,9 +4215,10 @@ impl Drop for Renderer {
 
 /// The D3D12 debug layer, asked for with `APEX_D3D12_DEBUG` (APE-403):
 /// `1` turns it on, `gpu` adds GPU-based validation. Off unless asked, in
-/// test builds too: its DXBC-to-DXIL conversion (`dxilconv.dll`, under
-/// `D3D12SDKLayers.dll`) crashed a GPU test now and then while making
-/// pipelines, and its messages reached only a debugger. When on, they
+/// test builds too: while the shaders were DXBC, its conversion of them
+/// to DXIL (`dxilconv.dll`, under `D3D12SDKLayers.dll`) crashed a GPU test
+/// now and then while making pipelines (they are DXIL from the build now,
+/// APE-404), and its messages reached only a debugger. When on, they
 /// are printed to stderr after startup and when the renderer is dropped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DebugLayer {
@@ -4481,6 +4483,21 @@ fn ao_depth_mips(width: u32, height: u32) -> u16 {
     (w.max(h).ilog2() + 1).min(u32::from(AO_DEPTH_MIPS)) as u16
 }
 
+/// Fails unless the device runs shader model 6.0, what the embedded DXIL
+/// is compiled for (`dxil.rs`, APE-404); every D3D12 driver of recent
+/// years does.
+fn require_shader_model_6(device: &ID3D12Device) -> Result<()> {
+    let mut q = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_0 };
+    // SAFETY: the struct and its size match the feature queried.
+    let ok = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut q as *mut _ as *mut c_void, size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32)
+    };
+    if ok.is_err() || q.HighestShaderModel.0 < D3D_SHADER_MODEL_6_0.0 {
+        return Err(Error::new(HRESULT(-1), "the GPU's driver does not run shader model 6.0, which the renderer's shaders are compiled for"));
+    }
+    Ok(())
+}
+
 /// The largest MSAA sample count at or below `requested` (1, 2, 4 or 8) that
 /// the device supports for both the colour and the depth format.
 fn supported_samples(device: &ID3D12Device, requested: u32) -> u32 {
@@ -4574,7 +4591,7 @@ fn draw_order(detail: Detail) -> u8 {
 /// [`GROUND_ANISOTROPY`]x for the grass, soil and macro noise (s3).
 /// Also returns the root signature as serialised (for the pipeline
 /// library's key).
-fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D12RootSignature, Vec<u8>)> {
+pub(crate) fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D12RootSignature, Vec<u8>)> {
     let shadow_range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         NumDescriptors: SRV_COUNT,
@@ -4669,111 +4686,6 @@ fn create_root_signature(device: &ID3D12Device, anisotropy: u32) -> Result<(ID3D
     }
 }
 
-/// Every entry point of the shaders the renderer uses, and its target.
-const ENTRY_POINTS: [(&CStr, &CStr); 38] = [
-    (c"vs_main", c"vs_5_1"),
-    (c"vs_colored", c"vs_5_1"),
-    (c"vs_shadow", c"vs_5_1"),
-    (c"vs_decal", c"vs_5_1"),
-    (c"vs_fullscreen", c"vs_5_1"),
-    (c"vs_particle", c"vs_5_1"),
-    (c"vs_rain", c"vs_5_1"),
-    (c"vs_overlay", c"vs_5_1"),
-    (c"vs_leaves", c"vs_5_1"),
-    (c"vs_leaves_shadow", c"vs_5_1"),
-    (c"ps_leaves", c"ps_5_1"),
-    (c"ps_leaves_shadow", c"ps_5_1"),
-    (c"vs_visor_drop", c"vs_5_1"),
-    (c"ps_crown", c"ps_5_1"),
-    (c"vs_haze", c"vs_5_1"),
-    (c"ps_haze", c"ps_5_1"),
-    (c"ps_lit_plain", c"ps_5_1"),
-    (c"ps_lit_car", c"ps_5_1"),
-    (c"ps_lit_scenery", c"ps_5_1"),
-    (c"ps_lit_track", c"ps_5_1"),
-    (c"ps_lit_terrain", c"ps_5_1"),
-    (c"ps_lit_grass", c"ps_5_1"),
-    (c"ps_ground", c"ps_5_1"),
-    (c"ps_fence", c"ps_5_1"),
-    (c"ps_decal", c"ps_5_1"),
-    (c"ps_sky", c"ps_5_1"),
-    (c"ps_spokes", c"ps_5_1"),
-    (c"ps_particle", c"ps_5_1"),
-    (c"ps_rain", c"ps_5_1"),
-    (c"ps_ao", c"ps_5_1"),
-    (c"ps_ao_depth", c"ps_5_1"),
-    (c"ps_ao_depth_mip", c"ps_5_1"),
-    (c"ps_ssr", c"ps_5_1"),
-    (c"ps_ssr_streak", c"ps_5_1"),
-    (c"ps_luminance", c"ps_5_1"),
-    (c"ps_composite", c"ps_5_1"),
-    (c"ps_overlay", c"ps_5_1"),
-    (c"ps_visor_drop", c"ps_5_1"),
-];
-
-/// Set to 1, a release build compiles its shaders without FXC's
-/// optimiser (`/Od`), for fast iteration on them: every entry point in
-/// well under a second, but the pipelines run slower (APE-146: the scenery
-/// +0.003 ms), so never for measuring. Its shaders and pipelines are
-/// cached apart from the optimised ones (their flags are in both keys).
-const FAST_SHADERS_VAR: &str = "APEX_FAST_SHADERS";
-
-/// The flags the shaders are compiled with.
-fn compile_flags() -> u32 {
-    if cfg!(debug_assertions) {
-        D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
-    } else if std::env::var_os(FAST_SHADERS_VAR).is_some_and(|v| v == "1") {
-        D3DCOMPILE_SKIP_OPTIMIZATION
-    } else {
-        D3DCOMPILE_OPTIMIZATION_LEVEL3
-    }
-}
-
-/// What identifies the shader compiler in use, for the cache's key: the
-/// d3dcompiler DLL's path, size and modification time. None if it cannot
-/// be told (then nothing is cached).
-fn compiler_id() -> Option<String> {
-    let mut path = [0u16; 1024];
-    // SAFETY: a module handle looked up by name (no reference taken) and
-    // its file name written into a local buffer of the length passed.
-    let n = unsafe {
-        let module = GetModuleHandleW(w!("d3dcompiler_47.dll")).ok()?;
-        GetModuleFileNameW(Some(module), &mut path)
-    } as usize;
-    if n == 0 || n >= path.len() {
-        return None;
-    }
-    let path = String::from_utf16(&path[..n]).ok()?;
-    let meta = std::fs::metadata(&path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(format!("{path} {} {}", meta.len(), modified.as_nanos()))
-}
-
-/// The shaders' bytecode by name: from the disk cache in `cache` when it
-/// holds this set (`shader_cache.rs`), else compiled (and cached). Also
-/// says which it was.
-fn load_or_compile(
-    entries: &[(&'static CStr, &'static CStr)],
-    samples: u32,
-    flags: u32,
-    cache: Option<&std::path::Path>,
-) -> Result<(HashMap<&'static str, Vec<u8>>, String)> {
-    let names: Vec<&'static str> = entries.iter().map(|(e, _)| e.to_str().unwrap_or_default()).collect();
-    let key = cache.zip(compiler_id()).map(|(dir, id)| (dir, shader_cache::key(SHADERS, &id, flags, samples, entries)));
-    let unoptimised = if !cfg!(debug_assertions) && flags & D3DCOMPILE_SKIP_OPTIMIZATION != 0 { " /Od" } else { "" };
-    if let Some((dir, key)) = key
-        && let Some(codes) = shader_cache::load(dir, key, &names)
-    {
-        return Ok((names.into_iter().zip(codes).collect(), format!("shaders{unoptimised} (cached)")));
-    }
-    let shaders = compile_all(entries, samples, flags)?;
-    let Some((dir, key)) = key else { return Ok((shaders, format!("shaders{unoptimised} (compiled)"))) };
-    let set: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, shaders[n].as_slice())).collect();
-    // A cache that cannot be written only costs the next start the compile.
-    let how = if shader_cache::store(dir, key, &set).is_ok() { "compiled, cached" } else { "compiled, cache not written" };
-    Ok((shaders, format!("shaders{unoptimised} ({how})")))
-}
-
 /// A pipeline to make: its label, and what makes it.
 type PipelineJob<'a> = (String, Box<dyn FnOnce() -> Result<ID3D12PipelineState> + Send + 'a>);
 
@@ -4790,60 +4702,6 @@ fn make_pipelines(jobs: Vec<PipelineJob>) -> Result<HashMap<String, ID3D12Pipeli
             })
             .collect()
     })
-}
-
-/// Compile `entries` at once, a thread each: the compiler parses the whole
-/// file for every entry point (about 0.1 s apiece, 2 s one after another).
-/// Returns each one's bytecode by name.
-fn compile_all(entries: &[(&'static CStr, &'static CStr)], samples: u32, flags: u32) -> Result<HashMap<&'static str, Vec<u8>>> {
-    std::thread::scope(|scope| {
-        let threads: Vec<_> = entries.iter().map(|&(entry, target)| scope.spawn(move || compile(entry, target, samples, flags))).collect();
-        entries
-            .iter()
-            .zip(threads)
-            .map(|(&(entry, _), thread)| {
-                let code = thread.join().map_err(|_| Error::new(HRESULT(-1), "shader compiler thread panicked"))?;
-                let code = code.map_err(|(code, msg)| Error::new(code, msg))?;
-                Ok((entry.to_str().unwrap_or_default(), code))
-            })
-            .collect()
-    })
-}
-
-/// Compile one entry point of the shaders with `flags`, `MSAA_SAMPLES`
-/// defined to the scene's sample count: its bytecode, or the compiler's
-/// error (as parts, which cross threads).
-fn compile(entry: &CStr, target: &CStr, samples: u32, flags: u32) -> std::result::Result<Vec<u8>, (HRESULT, String)> {
-    let (entry, target) = (PCSTR(entry.as_ptr().cast()), PCSTR(target.as_ptr().cast()));
-    let value = format!("{samples}\0");
-    let macros = [
-        D3D_SHADER_MACRO { Name: s!("MSAA_SAMPLES"), Definition: PCSTR(value.as_ptr()) },
-        D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
-    ];
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source, the macro strings and the (null-terminated)
-    // macro array outlive the call; outputs are owned blobs.
-    unsafe {
-        let r = D3DCompile(
-            SHADERS.as_ptr() as *const c_void,
-            SHADERS.len(),
-            s!("shaders.hlsl"),
-            Some(macros.as_ptr()),
-            None,
-            entry,
-            target,
-            flags,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        if let Err(e) = r {
-            let msg = errors.map(|b| blob_text(&b)).unwrap_or_default();
-            return Err((e.code(), format!("shader compile failed: {msg}")));
-        }
-    }
-    code.map(|b| blob_bytes(&b).to_vec()).ok_or((HRESULT(-1), "shader compile gave no code".to_string()))
 }
 
 fn element(name: PCSTR, format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
@@ -5162,7 +5020,7 @@ mod tests {
                 // pipeline that shades it.
                 assert!(group.for_detail(detail).shades(detail));
             }
-            assert!(ENTRY_POINTS.iter().any(|(e, _)| e.to_str() == Ok(group.entry())), "{} compiled", group.entry());
+            assert!(dxil::shader(group.entry(), 1).is_some(), "{} compiled", group.entry());
         }
         assert_eq!(hlsl_kinds("PLAIN"), [0], "boxes are plain (`Material::matte`)");
         // The ground's draw groups take no detour.

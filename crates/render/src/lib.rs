@@ -54,7 +54,7 @@ mod jpeg;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
-mod shader_cache;
+mod dxil;
 #[cfg(windows)]
 mod pipeline_cache;
 pub mod texture;

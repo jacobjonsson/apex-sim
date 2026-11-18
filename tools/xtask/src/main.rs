@@ -56,6 +56,7 @@
 //! (ab/mod.rs; `cargo xtask ab --help`).
 
 mod ab;
+mod dxc;
 mod envelope;
 mod perf;
 mod refs;
@@ -104,7 +105,11 @@ Exit 0 pass, 1 fail, 3 needs review.
 
        cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
   the FF1600's frozen validation cases against its reference envelope
-  (`cargo xtask envelope --help`).";
+  (`cargo xtask envelope --help`).
+
+       cargo xtask dxc [fetch [--dry-run] [--force] [--yes]]
+  the pinned DirectX Shader Compiler apex-render builds its shaders with:
+  where it is looked for, and its download (`cargo xtask dxc --help`).";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -118,6 +123,7 @@ fn main() -> ExitCode {
         },
         Some("ab") => ab::main(&args[1..]),
         Some("envelope") => envelope::main(&args[1..]),
+        Some("dxc") => dxc::main(&args[1..]),
         Some("report") => report(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");

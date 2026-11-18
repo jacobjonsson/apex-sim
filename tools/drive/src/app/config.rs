@@ -15,8 +15,9 @@ use std::path::Path;
 use super::AnyResult;
 
 pub(crate) const CONFIG_PATH: &str = "config/controls.toml";
-/// Compiled shaders kept between runs (`RenderOptions::shader_cache`).
-const SHADER_CACHE: &str = "out/shader-cache";
+/// The driver's compiled pipelines kept between runs
+/// (`RenderOptions::pipeline_cache`).
+const PIPELINE_CACHE: &str = "out/pipeline-cache";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PedalAxis {
@@ -253,7 +254,7 @@ impl DisplayConfig {
             anisotropy: p.anisotropy,
             detail_distance: p.scenery_detail,
             count_scene_pixels: false,
-            shader_cache: Some(SHADER_CACHE),
+            pipeline_cache: Some(PIPELINE_CACHE),
             grade: Grade { contrast: self.contrast, saturation: self.saturation },
         }
     }

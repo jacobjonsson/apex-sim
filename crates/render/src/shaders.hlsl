@@ -1,5 +1,6 @@
-// apex-sim shaders. Compiled at startup with D3DCompile (shader model 5.1),
-// with MSAA_SAMPLES defined to the scene's sample count.
+// apex-sim shaders. Compiled to DXIL (shader model 6.0) when apex-render is
+// built, by the pinned DXC (build.rs, dxc.toml), once for each MSAA sample count,
+// with MSAA_SAMPLES defined to it.
 //
 // Positions arrive camera-relative (the CPU subtracts the camera position in
 // double precision), so world-space distances here are distances from the eye.
@@ -2391,7 +2392,7 @@ NearPlane near_plane(float2 px)
 float tap_depth(NearPlane p, float2 px, uint mip, out float3 at)
 {
     uint shift = mip + 1;
-    int2 lo = (int2(base.xy) + (1 << shift) - 1) >> shift;
+    int2 lo = (int2(base.xy) + (int(1) << shift) - 1) >> shift;
     int2 hi = (int2(base.xy + base.zw) >> shift) - 1;
     int2 t = clamp(int2(px) >> shift, lo, hi);
     float d = ao_depth_tex.Load(int3(t, mip));
@@ -2512,7 +2513,7 @@ int2 marched_texel(int2 texel)
 float march_depth(float2 s, uint mip)
 {
     uint shift = mip + 1;
-    int2 lo = (int2(base.xy) + (1 << shift) - 1) >> shift;
+    int2 lo = (int2(base.xy) + (int(1) << shift) - 1) >> shift;
     int2 hi = (int2(base.xy + base.zw) >> shift) - 1;
     return ao_depth_tex.Load(int3(clamp(int2(s) >> shift, lo, hi), mip));
 }

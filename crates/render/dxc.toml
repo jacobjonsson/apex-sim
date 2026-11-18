@@ -1,0 +1,17 @@
+# The DirectX Shader Compiler that apex-render's build.rs compiles
+# shaders.hlsl with, to DXIL (APE-404). Pinned: one release, checked by
+# size and SHA-256. Not in the repo: `cargo xtask dxc fetch` downloads it
+# (`--dry-run` lists the download) into %LOCALAPPDATA%\apex-sim\dxc\<version>,
+# shared by every checkout and worktree; `APEX_DXC_DIR` names another
+# directory holding bin\x64\dxc.exe. Changing the pin rebuilds the shaders.
+
+version = "v1.9.2609"
+file = "dxc_2026_09_29.zip"
+url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip"
+bytes = 32287592
+# As GitHub publishes it for the release asset.
+sha256 = "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
+page = "https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609"
+licence = "University of Illinois/NCSA Open Source License (LLVM) and MIT for dxc.exe and dxcompiler.dll; dxil.dll (the validator that signs the DXIL) under Microsoft's redistributable licence in the archive"
+# The files the build runs, inside the archive.
+files = ["bin/x64/dxc.exe", "bin/x64/dxcompiler.dll", "bin/x64/dxil.dll"]
