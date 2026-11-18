@@ -20,12 +20,6 @@ We track the project in Linear, team **APE**
   issue in APE. If it has none, create one first (see "File new work"
   below), then work from it. Keep its status current: In Progress when you start, Done
   when it lands.
-- **Always begin issue work with `/start APE-N`**, whenever a task
-  changes the repo (code, data, docs, tooling). Do this even when the
-  user only says "work on APE-N" or "do the next issue". Don't set the
-  status, branch or worktree up by hand. Finish with `/land APE-N` when
-  the user asks to land. Only questions, reviews and read-only
-  investigation need no `/start`.
 - **File new work when you find it.** If you spot a bug, a follow-up or
   missing work that is outside the current task, create an APE issue for it
   (`save_issue`, team APE) rather than fixing it in passing or only
@@ -53,12 +47,6 @@ We track the project in Linear, team **APE**
   history" document. Don't add a roadmap or status file to the repo.
 - Areas: Vehicle dynamics, Tires, Force feedback and latency, Graphics,
   Tracks, Audio, Foundations and tooling, Local racing.
-- Skills (`.claude/skills/`): `/start APE-N` reads the issue, sets it In
-  Progress and branches `claude/ape-N-<slug>` from `main`. `/land APE-N
-  [branch]` merges the branch, runs `cargo xtask verify`, then posts the
-  closing comment, sets the issue Done and appends one Roadmap history
-  line. Always use these skills for their jobs instead of doing the
-  steps by hand.
 
 ## Rules
 
@@ -67,12 +55,12 @@ We track the project in Linear, team **APE**
 - **Always work in a worktree, never in the main checkout.** Before you
   change any file, make a worktree on a new branch from local `main`:
   `git worktree add <main repo>/.claude/worktrees/<slug> -b claude/<slug>
-  main` (gitignored; for an issue `/start APE-N` does this, as
-  `claude/ape-N-<slug>`). Do all edits, builds and tests there. If the
+  main` (gitignored; for an issue, name it `claude/ape-N-<slug>`). Do
+  all edits, builds and tests there. If the
   session already runs in a fresh worktree made for this task, use that
   one. The main checkout (`C:\Users\jacob\code\apex-sim`) stays on a clean
-  `main`: only read it, and only `/land` merges into it (and then removes
-  the worktree and branch).
+  `main`: only read it, and merge into it only when the user asks (then
+  remove the worktree and branch).
 - **Never run force feedback while nobody is holding the wheel.** A direct
   drive wheel can spin hard and hurt someone or damage itself. Do not run
   `drive` (the driving mode), `drive calibrate*` or `ffb-spike` yourself.
