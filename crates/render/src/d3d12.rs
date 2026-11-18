@@ -1432,6 +1432,8 @@ struct DrawCounts {
 
 #[derive(Debug)]
 pub struct Renderer {
+    /// The debug layer's messages, when `APEX_D3D12_DEBUG` asked for it.
+    info_queue: Option<ID3D12InfoQueue>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     swap_chain: IDXGISwapChain3,
@@ -1659,20 +1661,27 @@ impl Renderer {
         // SAFETY: standard D3D12 initialisation. Every pointer passed below
         // references a local that outlives the call.
         unsafe {
-            if cfg!(debug_assertions) {
+            let layer = DebugLayer::from_env();
+            if layer != DebugLayer::Off {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(d) = debug
                 {
                     d.EnableDebugLayer();
+                    if layer == DebugLayer::Gpu
+                        && let Ok(d1) = d.cast::<ID3D12Debug1>()
+                    {
+                        d1.SetEnableGPUBasedValidation(true);
+                    }
                 }
             }
-            let factory_flags = if cfg!(debug_assertions) { DXGI_CREATE_FACTORY_DEBUG } else { DXGI_CREATE_FACTORY_FLAGS(0) };
+            let factory_flags = if layer != DebugLayer::Off { DXGI_CREATE_FACTORY_DEBUG } else { DXGI_CREATE_FACTORY_FLAGS(0) };
             let factory: IDXGIFactory6 = CreateDXGIFactory2(factory_flags)?;
             let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)?;
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
             let device = device.ok_or_else(Error::empty)?;
+            let info_queue = if layer != DebugLayer::Off { device.cast::<ID3D12InfoQueue>().ok() } else { None };
 
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1995,6 +2004,7 @@ impl Renderer {
                 packer.upload_texture(&map_desc(GROUND_MAP_FORMAT, 1, 2), &[&[128, 128, 128, 255, 0, 0, 0, 0]], 4)?,
             ];
             let mut r = Self {
+                info_queue,
                 device,
                 queue,
                 swap_chain,
@@ -2108,6 +2118,7 @@ impl Renderer {
             r.stand_in_track_maps();
 
             r.create_size_dependent()?;
+            r.report_debug_messages("startup");
             steps.step("targets");
             r.startup = steps.done();
             Ok(r)
@@ -4192,11 +4203,98 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let _ = self.wait_idle();
+        self.report_debug_messages("end");
         // SAFETY: handles owned by self, closed once.
         unsafe {
             let _ = CloseHandle(self.fence_event);
             let _ = CloseHandle(self.latency_waitable);
         }
+    }
+}
+
+/// The D3D12 debug layer, asked for with `APEX_D3D12_DEBUG` (APE-403):
+/// `1` turns it on, `gpu` adds GPU-based validation. Off unless asked, in
+/// test builds too: its DXBC-to-DXIL conversion (`dxilconv.dll`, under
+/// `D3D12SDKLayers.dll`) crashed a GPU test now and then while making
+/// pipelines, and its messages reached only a debugger. When on, they
+/// are printed to stderr after startup and when the renderer is dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DebugLayer {
+    Off,
+    On,
+    Gpu,
+}
+
+impl DebugLayer {
+    fn from_env() -> Self {
+        Self::parse(std::env::var("APEX_D3D12_DEBUG").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("" | "0") => Self::Off,
+            Some("gpu") => Self::Gpu,
+            Some(_) => Self::On,
+        }
+    }
+}
+
+#[cfg(test)]
+mod debug_layer_tests {
+    use super::DebugLayer;
+
+    #[test]
+    fn the_debug_layer_is_off_unless_asked_for() {
+        assert_eq!(DebugLayer::parse(None), DebugLayer::Off);
+        assert_eq!(DebugLayer::parse(Some("")), DebugLayer::Off);
+        assert_eq!(DebugLayer::parse(Some("0")), DebugLayer::Off);
+        assert_eq!(DebugLayer::parse(Some("1")), DebugLayer::On);
+        assert_eq!(DebugLayer::parse(Some("gpu")), DebugLayer::Gpu);
+    }
+}
+
+impl Renderer {
+    /// Print the debug layer's stored warnings, errors and corruption
+    /// messages to stderr, then clear them; how many were errors or
+    /// corruption. Nothing without `APEX_D3D12_DEBUG`.
+    fn report_debug_messages(&self, when: &str) -> usize {
+        let Some(queue) = &self.info_queue else { return 0 };
+        let mut errors = 0;
+        // SAFETY: each message is read into a buffer of the byte length the
+        // queue reports for it, aligned for D3D12_MESSAGE (u64s); its
+        // description points inside that buffer and is read only while it
+        // lives.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                if queue.GetMessage(i, None, &mut len).is_err() || len < std::mem::size_of::<D3D12_MESSAGE>() {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let message = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut len).is_err() {
+                    continue;
+                }
+                let m = &*message;
+                let severity = match m.Severity {
+                    D3D12_MESSAGE_SEVERITY_CORRUPTION => "corruption",
+                    D3D12_MESSAGE_SEVERITY_ERROR => "error",
+                    D3D12_MESSAGE_SEVERITY_WARNING => "warning",
+                    _ => continue,
+                };
+                if m.Severity != D3D12_MESSAGE_SEVERITY_WARNING {
+                    errors += 1;
+                }
+                let text = if m.pDescription.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1))
+                };
+                eprintln!("d3d12 {severity} ({when}): {}", String::from_utf8_lossy(text));
+            }
+            queue.ClearStoredMessages();
+        }
+        errors
     }
 }
 
