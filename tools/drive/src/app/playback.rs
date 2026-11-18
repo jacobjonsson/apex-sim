@@ -23,7 +23,7 @@ use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::render_loop;
-use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, hud_data, steering_lock_deg};
+use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, handoffs, hud_data, steering_lock_deg};
 use super::telemetry::{print_stream_stats, start_stream, telemetry_channels, telemetry_row};
 use super::venue::{Venue, surface_text, track_mismatch};
 
@@ -222,6 +222,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
     let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
     let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
     let shared = Arc::new(Shared::default());
+    let (mut to_render, from_physics) = handoffs();
     let lock_deg = steering_lock_deg(&venue.def);
     let physics_thread = {
         let (venue, shared) = (venue.clone(), Arc::clone(&shared));
@@ -238,6 +239,8 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
             // The replay's clock [s]: it stands while paused (P), and
             // F5 plays the session again from the start (APE-42).
             let (mut played, mut last) = (0.0, Instant::now());
+            // The last snapshot published, the next one carries on from.
+            let mut snap = Snapshot::default();
             while !shared.stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
                 if !shared.paused.load(Ordering::SeqCst) {
@@ -263,7 +266,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                             break;
                         }
                         sound_tap.touch(pb.touch.0, pb.touch.1);
-                        shared.sound.publish(sound_tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
+                        to_render.sound.publish(sound_tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
                         for line in lines.drain(..) {
                             println!("replay {line}");
                         }
@@ -275,12 +278,11 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                         }
                     }
                 }
-                if let Ok(mut s) = shared.snapshot.lock() {
-                    *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
-                    s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
-                    s.hud.paused = shared.paused.load(Ordering::SeqCst);
-                    s.input_stamp = latency::stamp(now);
-                }
+                snap = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &snap);
+                snap.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
+                snap.hud.paused = shared.paused.load(Ordering::SeqCst);
+                snap.input_stamp = latency::stamp(now);
+                to_render.snapshot.publish(&snap);
                 sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
             }
             print_stream_stats(streamer.as_ref());
@@ -288,7 +290,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
             Ok(())
         })?
     };
-    let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, &physics_thread, display, &shots, None);
+    let render_result = render_loop(&render_only_config(cfg.as_ref()), &venue, &shared, from_physics, &physics_thread, display, &shots, None);
     shared.stop.store(true, Ordering::SeqCst);
     physics_thread.join().map_err(|_| "physics thread panicked")??;
     let report = render_result?;

@@ -6,6 +6,7 @@
 pub mod clock;
 pub mod digest;
 pub mod latency;
+pub mod latest;
 pub mod math;
 pub mod phase;
 pub mod profile;

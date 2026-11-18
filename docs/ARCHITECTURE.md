@@ -113,8 +113,7 @@ Follows it:
   inside is an `Arc` set once when the car is put on it; the step
   borrows it and never clones it.
 
-Brings the rest in line: APE-392 (`Arc<Tire>` per wheel), APE-395 (the
-render snapshot's and sound frame's `Mutex`es).
+Brings the rest in line: APE-392 (`Arc<Tire>` per wheel).
 
 ### 4. No heap allocation in a steady step, frame or audio buffer
 
@@ -159,20 +158,21 @@ Follows it:
 ### 6. Hand values between threads lock-free, as latest-value buffers
 
 Physics publishes its newest value, and readers take the newest when
-they want it. Neither side waits for the other. Use atomics, a
-sequence-checked buffer or a ring, not a `Mutex`.
+they want it. Neither side waits for the other. Use atomics, an
+`apex_core::latest` buffer or a ring, not a `Mutex`.
 
 Why: physics runs at 1 kHz and must never wait for the renderer or the
 audio thread. A latest-value buffer also drops stale values for free.
 
 Follows it:
+- The render snapshot and the sound frame (`handoffs` in
+  `tools/drive/src/app/shared.rs`, APE-395): `apex_core::latest`, a
+  triple buffer whose halves each live on their thread. A value bigger
+  than a word goes through one of these.
 - The telemetry stream (`crates/core/src/telemetry/stream.rs`): a
   single-producer, single-consumer ring of `AtomicU64`s.
 - The FFB thread's targets and wheel position
   (`crates/platform/src/ffb.rs`): `AtomicF64` and `AtomicU64`.
-
-Brings the rest in line: APE-395 (the render snapshot and the sound
-frame, through `Mutex`es).
 
 ### 7. Diagnostics are numbers and codes
 

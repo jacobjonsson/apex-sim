@@ -28,7 +28,7 @@ use std::time::Instant;
 use super::config::{ControlsConfig, DEFAULT_YEAR, Place};
 use super::display::{DisplayArgs, SPARKS_BEHIND, SPARKS_SHOT, Shot, ShotView, frame_screens};
 use super::AnyResult;
-use super::shared::{REPEATABLE_FPS, Shared, lockstep_steps, repeatable_steps};
+use super::shared::{REPEATABLE_FPS, RenderIn, Shared, lockstep_steps, repeatable_steps};
 use super::venue::Venue;
 use super::video::Recorder;
 
@@ -201,10 +201,12 @@ impl PhotonMeter {
 /// are timed on. The physics clock starts about a second earlier (the
 /// scenery and track maps build in between), so a switch timed there
 /// beat the cockpit shot due just before it (APE-112).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_loop(
     cfg: &ControlsConfig,
     venue: &Venue,
     shared: &Shared,
+    from_physics: RenderIn,
     physics_thread: &thread::JoinHandle<impl Send>,
     args: &DisplayArgs,
     shots: &[Shot],
@@ -258,7 +260,8 @@ pub(crate) fn render_loop(
     // Sound lives as long as the window; dropping it stops the stream.
     // The config's volume unless --volume set one.
     let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
-    let audio = sound::start_output(Arc::clone(&shared.sound), sound_args);
+    let RenderIn { snapshot: mut snapshots, sound: sound_frames } = from_physics;
+    let audio = sound::start_output(sound_frames, sound_args);
     println!(
         "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
         display.quality.name(),
@@ -559,7 +562,7 @@ pub(crate) fn render_loop(
             track_maps = None;
             println!("track surface: ground and rubber maps built in {:.0} ms", took.as_secs_f64() * 1e3);
         }
-        let snap = Snapshot { number: 1, ..*shared.snapshot.lock().map_err(|_| "snapshot lock poisoned")? };
+        let snap = Snapshot { number: 1, ..*snapshots.read() };
         if let (Some(marks), Some(track)) = (&mut skid_marks, &venue.track) {
             new_marks.clear();
             marks.update(track, &snap.wheels, &mut new_marks);
