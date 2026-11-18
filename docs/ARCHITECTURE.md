@@ -83,9 +83,14 @@ Follows it:
 - The audio `Synth` (`crates/audio/src/lib.rs`): concrete filters in
   arrays.
 - `apex_core::phase`: per-thread `Cell`s, no lock and no `RefCell`.
+- `Ground` (`crates/vehicle/src/ground.rs`, APE-391): the car reaches
+  its ground through an enum over the grounds that exist (flat, a
+  track, the test and rig grounds as data), and the tire envelope takes
+  it as a generic `S: Surface` and asks for heights alone. The track
+  inside is an `Arc` set once when the car is put on it; the step
+  borrows it and never clones it.
 
-Brings the rest in line: APE-391 (ground queries through
-`Arc<dyn Surface>`), APE-392 (`Arc<Tire>` per wheel), APE-395 (the
+Brings the rest in line: APE-392 (`Arc<Tire>` per wheel), APE-395 (the
 render snapshot's and sound frame's `Mutex`es).
 
 ### 4. No heap allocation in a steady step, frame or audio buffer
@@ -210,8 +215,8 @@ These modules do (APE-390):
 
 - `apex_core`: `math`, `phase`, `surface`
 - `apex_tire`: `brush`, `friction`, `mf`, `thermal`, `tire`
-- `apex_vehicle`: `aero`, `aids`, `brakes`, `drivetrain`, `fuel`,
-  `invariants`, `steering`, `suspension`
+- `apex_vehicle`: `aero`, `aids`, `brakes`, `drivetrain`, `envelope`,
+  `fuel`, `invariants`, `steering`, `suspension`
 - `apex_audio`: the whole crate
 
 A new module that runs every step starts with the same two lines.
@@ -221,8 +226,8 @@ Not yet, with what brings each in:
 - `car.rs`, `wheel.rs`, `params.rs`: they mix load-time code, where an
   `Arc` is fine, with the step. APE-392 splits parameters from state;
   then they opt in.
-- `envelope.rs`: takes the ground as `&dyn Surface` (APE-391).
+- `ground.rs`: holds the track as an `Arc`, set at load (above).
 - `contact.rs`: its `WallMap` is a `HashMap` of cells (APE-398).
 
 `dyn` has no lint, since it isn't a type a path can name. Review catches
-it, and APE-391 removes the last one from the step.
+it; since APE-391 the step has none.

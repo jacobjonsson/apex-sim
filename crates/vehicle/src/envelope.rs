@@ -29,6 +29,10 @@
 //! exactly the point contact's results. The samples reach only as far as a
 //! road point `max_step` high could touch a cam, which bounds the cost.
 
+
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use apex_core::math::Vec3;
 use apex_core::surface::{Surface, SurfaceContact};
 use apex_tire::Enveloping;
@@ -191,8 +195,9 @@ impl TireEnvelope {
 
     /// The effective ground under a tire whose point contact is `centre`
     /// (found by asking `surface` at `query`), heading along the horizontal
-    /// unit vector `heading`.
-    pub fn contact(&self, surface: &dyn Surface, query: Vec3, centre: &SurfaceContact, heading: Vec3) -> SurfaceContact {
+    /// unit vector `heading`. Each sample asks the ground for its height
+    /// alone (APE-391).
+    pub fn contact<S: Surface + ?Sized>(&self, surface: &S, query: Vec3, centre: &SurfaceContact, heading: Vec3) -> SurfaceContact {
         apex_core::profile_scope!("tire envelope");
         let (n, c) = (centre.normal, centre.point);
         if n.z <= 1e-6 {
@@ -206,7 +211,7 @@ impl TireEnvelope {
             // Ask from the same height above the plane as the centre query,
             // so overlapping surfaces resolve the same way.
             let p = Vec3::new(c.x + heading.x * x, c.y + heading.y * x, query.z + slope0 * x);
-            surface.contact(p).point.z - (c.z + slope0 * x)
+            surface.height(p) - (c.z + slope0 * x)
         });
         if e.height.abs() < NEGLIGIBLE && e.slope.abs() < NEGLIGIBLE {
             return *centre;

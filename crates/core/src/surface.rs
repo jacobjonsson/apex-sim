@@ -1,14 +1,14 @@
 //! What the tires drive on.
 //!
 //! The vehicle asks a [`Surface`] for the ground under each wheel; tracks
-//! (`apex-track`) and the flat proving ground implement it. Kept here in
-//! core so vehicle and track crates don't depend on each other.
+//! (`apex-track`) and the flat proving ground implement it. The car holds
+//! its ground as a concrete enum (`apex_vehicle::Ground`) and reaches it by
+//! static dispatch: no `dyn` in the step (docs/ARCHITECTURE.md, rule 3).
 
 // Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use crate::math::Vec3;
-use std::fmt::Debug;
 
 /// How a material treats a tire.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,11 +41,26 @@ pub struct SurfaceContact {
     pub properties: SurfaceProperties,
 }
 
-pub trait Surface: Debug + Send + Sync {
+/// A ground the car can drive on. Callers name the concrete type (a
+/// generic, or an enum over the grounds that exist), never `dyn Surface`.
+pub trait Surface {
     /// The ground at the horizontal position of `p`. Where surfaces overlap
     /// (a bridge over a road), the highest one not far above `p` wins, so
     /// `p` should be near the wheel, not high above it.
     fn contact(&self, p: Vec3) -> SurfaceContact;
+
+    /// The ground's height under `p` [m]: `contact(p).point.z`, bit for
+    /// bit, without the normal and the material. What the tire envelope
+    /// samples along a patch (`apex_vehicle::envelope`).
+    fn height(&self, p: Vec3) -> f64 {
+        self.contact(p).point.z
+    }
+
+    /// [`Self::contact`] at four points, in order: one call for the four
+    /// wheels [FL, FR, RL, RR].
+    fn contacts(&self, p: [Vec3; 4]) -> [SurfaceContact; 4] {
+        p.map(|p| self.contact(p))
+    }
 }
 
 /// The plane z = 0, asphalt everywhere.
@@ -59,5 +74,9 @@ impl Surface for FlatGround {
             normal: Vec3::Z,
             properties: SurfaceProperties::ASPHALT,
         }
+    }
+
+    fn height(&self, _p: Vec3) -> f64 {
+        0.0
     }
 }

@@ -1569,32 +1569,6 @@ fn travel_limits(def: &CarDefinition) {
     println!("  (on rubber: time any corner's bump rubber carries load; rack: peak-to-peak steering torque on the kerb)\n");
 }
 
-/// Left side of the road (y > 0.3 m) carries a kerb from x = 0 to 12 m.
-#[derive(Debug)]
-struct KerbStrip;
-
-impl KerbStrip {
-    fn height(x: f64, y: f64) -> f64 {
-        if y < 0.3 || !(0.0..12.0).contains(&x) {
-            return 0.0;
-        }
-        let ramp = (x / 0.25).min((12.0 - x) / 0.25).min(1.0);
-        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).sin())
-    }
-}
-
-impl apex_core::surface::Surface for KerbStrip {
-    fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
-        let (h, z) = (1e-4, Self::height(p.x, p.y));
-        let slope = (Self::height(p.x + h, p.y) - Self::height(p.x - h, p.y)) / (2.0 * h);
-        apex_core::surface::SurfaceContact {
-            point: Vec3::new(p.x, p.y, z),
-            normal: Vec3::new(-slope, 0.0, 1.0).try_normalize().unwrap_or(Vec3::Z),
-            properties: apex_core::surface::SurfaceProperties::ASPHALT,
-        }
-    }
-}
-
 struct KerbStats {
     fl: (f64, f64),
     rl: (f64, f64),
@@ -1608,7 +1582,7 @@ fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbSta
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let mut car = Car::new(def.clone());
     if kerb {
-        car.set_surface(std::sync::Arc::new(KerbStrip));
+        car.set_surface(apex_vehicle::validation::KerbStrip);
     }
     car.place(-20.0, 0.0, 0.0);
     for _ in 0..1500 {

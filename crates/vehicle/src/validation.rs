@@ -806,6 +806,38 @@ impl apex_core::surface::Surface for SplitMu {
     }
 }
 
+/// The chassis rig's kerb: the left of the road (y > 0.3 m)
+/// carries a kerb from x = 0 to 12 m, 30 mm high with 6 mm ridges every
+/// 0.5 m, ramped up and down over 0.25 m.
+#[derive(Debug, Clone, Copy)]
+pub struct KerbStrip;
+
+impl KerbStrip {
+    fn profile(x: f64, y: f64) -> f64 {
+        if y < 0.3 || !(0.0..12.0).contains(&x) {
+            return 0.0;
+        }
+        let ramp = (x / 0.25).min((12.0 - x) / 0.25).min(1.0);
+        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).sin())
+    }
+}
+
+impl apex_core::surface::Surface for KerbStrip {
+    fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
+        let (h, z) = (1e-4, Self::profile(p.x, p.y));
+        let slope = (Self::profile(p.x + h, p.y) - Self::profile(p.x - h, p.y)) / (2.0 * h);
+        apex_core::surface::SurfaceContact {
+            point: Vec3::new(p.x, p.y, z),
+            normal: Vec3::new(-slope, 0.0, 1.0).try_normalize().unwrap_or(Vec3::Z),
+            properties: apex_core::surface::SurfaceProperties::ASPHALT,
+        }
+    }
+
+    fn height(&self, p: Vec3) -> f64 {
+        Self::profile(p.x, p.y)
+    }
+}
+
 /// A full-pedal stop on a split-friction road (APE-264), the steering
 /// wheel held straight or a driver steering against the yaw.
 #[derive(Debug, Clone, Copy, Default)]
@@ -828,7 +860,7 @@ pub struct SplitStop {
 /// heading and 1.2 deg per deg/s of yaw rate, after a 0.2 s reaction).
 pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bool) -> SplitStop {
     const REACTION: f64 = 0.2;
-    car.set_surface(std::sync::Arc::new(SplitMu { left, right }));
+    car.set_surface(SplitMu { left, right });
     car.set_speed(kmh / 3.6);
     let mut s = SplitStop::default();
     let mut t = 0.0;

@@ -1116,7 +1116,7 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
     let surface = site.track_at(spec.conditions.wetness).map_err(|e| e.to_string())?;
     let car = &mut s.focus;
     car.set_ambient(air);
-    car.set_surface(Arc::clone(&surface) as Arc<dyn apex_core::surface::Surface>);
+    car.set_surface(Arc::clone(&surface));
     if !st.warm {
         car.set_tire_temperatures(air.air);
         car.set_brake_temperatures(air.air);
@@ -1292,7 +1292,7 @@ fn simulate(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result
             next_change += 1;
             match site.track_at(c.wetness) {
                 Ok(track) => {
-                    w.focus.set_surface(Arc::clone(&track) as Arc<dyn apex_core::surface::Surface>);
+                    w.focus.set_surface(Arc::clone(&track));
                     wetness = c.wetness;
                     trace::emit(super::world::NO_CAR, What::Note(format!("wetness {wetness}")));
                 }

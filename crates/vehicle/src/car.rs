@@ -148,10 +148,10 @@ use crate::steering::{HalfShaft, KingpinAxis, KingpinGeometry, Rack, ShaftLever}
 use crate::suspension::{BumpStop, Compliance, CornerKinematics, DroopLimit};
 use crate::wheel::{TireModel, Wheel, WheelInput, WheelOutput};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
-use apex_core::surface::{FlatGround, Surface, SurfaceContact};
+use crate::ground::Ground;
+use apex_core::surface::{Surface, SurfaceContact};
 use apex_core::telemetry::Channel;
 use apex_tire::{Ambient, ThermalState};
-use std::sync::Arc;
 
 const AIR_DENSITY: f64 = 1.225; // kg/m^3, sea level
 
@@ -463,7 +463,9 @@ pub struct Car {
     prev_steer: Option<[f64; 4]>,
     /// CG acceleration at the previous step, world, gravity included [m/s^2].
     prev_accel: Vec3,
-    surface: Arc<dyn Surface>,
+    /// What the car drives on (flat by default), by static dispatch
+    /// (APE-391).
+    ground: Ground,
     /// Each tire's enveloping cams, at its static load.
     envelopes: [TireEnvelope; 4],
     /// Tires envelop the road (default); false for point contact.
@@ -603,7 +605,7 @@ impl Car {
             angular_velocity: Vec3::ZERO,
             prev_steer: None,
             prev_accel: Vec3::ZERO,
-            surface: Arc::new(FlatGround),
+            ground: Ground::Flat,
             envelopes,
             enveloping: true,
             external: (Vec3::ZERO, Vec3::ZERO),
@@ -620,9 +622,10 @@ impl Car {
         }
     }
 
-    /// Drive on `surface` from now on (flat ground by default).
-    pub fn set_surface(&mut self, surface: Arc<dyn Surface>) {
-        self.surface = surface;
+    /// Drive on `ground` from now on (flat ground by default): a track
+    /// (`Arc<Track>`), or a test ground ([`Ground`]).
+    pub fn set_surface(&mut self, ground: impl Into<Ground>) {
+        self.ground = ground.into();
     }
 
     /// Tires envelop the road over their contact patch (true, the default)
@@ -902,8 +905,9 @@ impl Car {
         self.enveloping
     }
 
-    pub fn surface(&self) -> &Arc<dyn Surface> {
-        &self.surface
+    /// What the car drives on.
+    pub fn ground(&self) -> &Ground {
+        &self.ground
     }
 
     /// Put the car at rest at horizontal position (x, y) facing `yaw`,
@@ -947,7 +951,7 @@ impl Car {
         let probe = Vec3::new(x, y, 0.0);
         let h = self.corners.map(|c| {
             let a = probe + heading.rotate(Vec3::new(c.anchor.x, c.anchor.y, 0.0));
-            self.surface.contact(a + Vec3::Z * 2.0).point.z
+            self.ground.height(a + Vec3::Z * 2.0)
         });
         let a = self.corners.map(|c| c.anchor);
         let grade = 0.5 * (h[FL] + h[FR] - h[RL] - h[RR]) / (0.5 * (a[FL].x + a[FR].x - a[RL].x - a[RR].x));
@@ -1147,7 +1151,7 @@ impl Car {
     /// the car is on wins.
     fn ground_under(&self, point: Vec3) -> SurfaceContact {
         let _phase = phase::enter(Phase::Surface);
-        self.surface.contact(point + Vec3::Z * 0.3)
+        self.ground.contact(point + Vec3::Z * 0.3)
     }
 
     /// What the aero map sees now: the ride height at each reference point
@@ -1319,7 +1323,9 @@ impl Car {
         let mut spin_on_axis = [0.0; 2]; // half-shaft's kingpin moment per N m, fronts
         let mut half_shaft = [None; 2];
 
-        for i in 0..4 {
+        // Each wheel's suspension and steering kinematics: where it stands
+        // on its upright, and the point its ground is asked from.
+        let kinematics: [_; 4] = std::array::from_fn(|i| {
             let c = self.corners[i];
             let front = i < 2;
             let (mut rack_at, rack_gear) = rack.filter(|_| front).unwrap_or((0.0, 0.0));
@@ -1395,19 +1401,31 @@ impl Car {
             // the tire deflects. The tire envelops the road over its patch
             // along its heading (see `crate::envelope`).
             let query = self.position + rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body_up * 0.3;
-            let (g, ground) = {
-                let _phase = phase::enter(Phase::Surface);
-                let mut g = self.surface.contact(query);
-                let ground = g.normal;
-                if self.enveloping {
+            (rack_yield, pose, heading_rate, travel_camber, kingpin, hub, spin, turned, query)
+        });
+
+        // The ground under the four wheels, asked in one call, then each
+        // tire's envelope of it along the wheel's heading.
+        let (ground_contact, ground_normal) = {
+            let _phase = phase::enter(Phase::Surface);
+            let mut g = self.ground.contacts(kinematics.each_ref().map(|k| k.8));
+            let ground = g.map(|g| g.normal);
+            if self.enveloping {
+                for i in 0..4 {
                     let (ss, cs) = steer[i].sin_cos();
                     let ahead = rot.mul_vec(Vec3::new(cs, ss, 0.0));
                     if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
-                        g = self.envelopes[i].contact(self.surface.as_ref(), query, &g, heading);
+                        g[i] = self.envelopes[i].contact(&self.ground, kinematics[i].8, &g[i], heading);
                     }
                 }
-                (g, ground)
-            };
+            }
+            (g, ground)
+        };
+
+        for (i, (rack_yield, pose, heading_rate, travel_camber, kingpin, hub, spin, turned, _)) in kinematics.into_iter().enumerate() {
+            let c = self.corners[i];
+            let front = i < 2;
+            let (g, ground) = (ground_contact[i], ground_normal[i]);
             // A steered wheel stands on its lowest point towards the ground
             // (with the body pitched or rolled, not along the body's z): the
             // surface's own normal, not the enveloped road's, whose slope
@@ -1876,7 +1894,7 @@ mod tests {
         warmer.set_tire_states(t);
         assert_ne!(warmer.state_digest(), a.state_digest());
         let mut elsewhere = a.clone();
-        elsewhere.set_surface(Arc::new(FlatGround));
+        elsewhere.set_surface(Ground::Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties::ASPHALT });
         assert_eq!(elsewhere.state_digest(), a.state_digest());
     }
 
@@ -2084,8 +2102,8 @@ mod tests {
     }
 
     /// Flat ground with next to no grip: only vertical forces act.
-    fn ice() -> Arc<dyn Surface> {
-        Arc::new(Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties { grip: 1e-6, rolling_resistance: 0.0 } })
+    fn ice() -> Ground {
+        Ground::Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties { grip: 1e-6, rolling_resistance: 0.0 } }
     }
 
     /// The car's potential energy [J]: gravity on the whole mass and on
@@ -3298,28 +3316,10 @@ mod tests {
         assert!((a / b - 1.0).abs() < 0.02, "360 Hz {a} vs 1 kHz {b}");
     }
 
-    /// The same material everywhere, on a plane that falls `grade` per metre
-    /// towards +x.
-    #[derive(Debug)]
-    struct Plane {
-        grade: f64,
-        properties: apex_core::surface::SurfaceProperties,
-    }
-
-    impl Surface for Plane {
-        fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
-            apex_core::surface::SurfaceContact {
-                point: Vec3::new(p.x, p.y, -self.grade * p.x),
-                normal: Vec3::new(self.grade, 0.0, 1.0).try_normalize().unwrap(),
-                properties: self.properties,
-            }
-        }
-    }
-
     fn on(grade: f64, grip: f64, rolling_resistance: f64) -> Car {
         let mut car = new_car();
         let properties = apex_core::surface::SurfaceProperties { grip, rolling_resistance };
-        car.set_surface(Arc::new(Plane { grade, properties }));
+        car.set_surface(Ground::Plane { grade, properties });
         car.place(0.0, 0.0, 0.0);
         car
     }
@@ -3439,25 +3439,11 @@ mod tests {
         }
     }
 
-    /// Road along x: z = f(x), level across.
-    #[derive(Debug)]
-    struct Profile(fn(f64) -> f64);
-
-    impl Surface for Profile {
-        fn contact(&self, p: Vec3) -> apex_core::surface::SurfaceContact {
-            apex_core::surface::SurfaceContact {
-                point: Vec3::new(p.x, p.y, (self.0)(p.x)),
-                normal: Vec3::Z,
-                properties: apex_core::surface::SurfaceProperties::ASPHALT,
-            }
-        }
-    }
-
     /// Peak front-left load [N] and peak |travel rate| [m/s] rolling over
     /// `road` at `speed` (coasting, clutch in), point contact or enveloping.
     fn over(road: fn(f64) -> f64, speed: f64, enveloping: bool) -> (f64, f64) {
         let mut car = new_car();
-        car.set_surface(Arc::new(Profile(road)));
+        car.set_surface(Ground::Road(road));
         car.set_tire_enveloping(enveloping);
         car.place(-5.0, 0.0, 0.0);
         for _ in 0..1500 {
@@ -3593,7 +3579,7 @@ mod tests {
     /// Peak front-left travel [m] and bump-stop force [N], full braking from
     /// 20 m/s on `road` from x = -5 m to x = 3 m.
     fn braking_over(car: &mut Car, road: fn(f64) -> f64) -> (f64, f64) {
-        car.set_surface(Arc::new(Profile(road)));
+        car.set_surface(Ground::Road(road));
         car.place(-5.0, 0.0, 0.0);
         for _ in 0..1500 {
             car.step(&Controls { clutch: Some(1.0), ..Default::default() }, 1e-3);
