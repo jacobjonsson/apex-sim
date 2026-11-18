@@ -20,8 +20,11 @@
 //!
 //! The compiler is looked for in `APEX_DXC_DIR`, else
 //! `%LOCALAPPDATA%\apex-sim\dxc\<version>` (`cargo xtask dxc fetch` puts
-//! it there). The build reruns when the shaders, the pin, the compiler's
-//! files or `APEX_DXC_DIR` change, and only then.
+//! it there). `APEX_DXC_FLAGS` adds flags to try (`-Gis`: strict IEEE
+//! rounding), to see how far a change of the compiler's rounding moves
+//! the pictures. The build reruns when the shaders, the pin, the
+//! compiler's files, `APEX_DXC_DIR` or `APEX_DXC_FLAGS` change, and only
+//! then.
 //!
 //! Off Windows nothing is compiled (the renderer is Windows only).
 
@@ -87,6 +90,7 @@ fn main() {
     println!("cargo::rerun-if-changed={SOURCE}");
     println!("cargo::rerun-if-changed={PIN}");
     println!("cargo::rerun-if-env-changed=APEX_DXC_DIR");
+    println!("cargo::rerun-if-env-changed=APEX_DXC_FLAGS");
     println!("cargo::rerun-if-env-changed=LOCALAPPDATA");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
@@ -121,6 +125,10 @@ fn main() {
     } else {
         flags.extend(["-O3", "-Qstrip_debug", "-Qstrip_reflect"]);
     }
+    // Extra flags to try (`APEX_DXC_FLAGS="-Gis"`: strict IEEE): how
+    // much the pictures move with the compiler's rounding (APE-405).
+    let extra = std::env::var("APEX_DXC_FLAGS").unwrap_or_default();
+    flags.extend(extra.split_whitespace());
     let source = std::fs::canonicalize(SOURCE).expect("src/shaders.hlsl");
 
     let jobs: Vec<(usize, usize)> = (0..ENTRY_POINTS.len()).flat_map(|e| (0..SAMPLE_COUNTS.len()).map(move |s| (e, s))).collect();

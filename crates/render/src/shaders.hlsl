@@ -2413,14 +2413,24 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     float3 c = np.r0 / d;
     float depth = NEAR / d;
     // Normal from the neighbouring texels on the flatter side of each axis,
-    // so it does not bend across an edge.
+    // so it does not bend across an edge. On the view's edge the texel past
+    // it is not there (its tap clamps onto this texel): the other side,
+    // decided on the texels, not on a length that comes out zero or the
+    // rounding of `tap_depth` against `c` (that made a normal of nothing,
+    // and each view's border shaded as the compiler happened to round,
+    // APE-405).
     float3 l, r, u, b;
     tap_depth(np, px - float2(2.0, 0.0), 0, l);
     tap_depth(np, px + float2(2.0, 0.0), 0, r);
     tap_depth(np, px - float2(0.0, 2.0), 0, u);
     tap_depth(np, px + float2(0.0, 2.0), 0, b);
-    float3 dx = dot(r - c, r - c) < dot(c - l, c - l) ? r - c : c - l;
-    float3 dy = dot(b - c, b - c) < dot(c - u, c - u) ? b - c : c - u;
+    int2 t = int2(half_pos.xy);
+    int2 lo = (int2(base.xy) + 1) >> 1;
+    int2 hi = (int2(base.xy + base.zw) >> 1) - 1;
+    bool use_r = t.x < hi.x && (t.x <= lo.x || dot(r - c, r - c) < dot(c - l, c - l));
+    bool use_b = t.y < hi.y && (t.y <= lo.y || dot(b - c, b - c) < dot(c - u, c - u));
+    float3 dx = use_r ? r - c : c - l;
+    float3 dy = use_b ? b - c : c - u;
     float3 n = normalize(cross(dx, dy));
     if (dot(n, c) > 0.0)
         n = -n;
