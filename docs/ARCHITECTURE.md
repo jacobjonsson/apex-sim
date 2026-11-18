@@ -144,6 +144,9 @@ Follows it:
   the trace's buffers and the barriers' contacts sized when a run
   starts, so a step that hits a wall or records an event allocates
   nothing; `a_steady_scenario_step_allocates_nothing` checks it.
+- The car's suspension, posed every frame (`CarModel::corner_parts` in
+  `tools/drive/src/car_model.rs`): each corner's links and joints in
+  arrays sized for the most a corner has (`Fixed`), not `Vec`s.
 
 Checked by: `a_steady_car_step_allocates_nothing`
 (`crates/vehicle/tests/step_allocations.rs`) and
@@ -153,11 +156,7 @@ which count a settled step's allocations by phase; and
 The render thread: `a_steady_frame_allocates_nothing`
 (`crates/render/tests/frame_allocations.rs`), and
 `render_allocations` per frame in `drive preview` and `bench`'s
-`--summary`.
-
-Brings the rest in line: the render thread's last, the car's suspension
-posed each frame (`CarModel::corner_parts`, two `Vec`s a corner: 10
-allocations a frame).
+`--summary`: 0 in a steady frame.
 
 ### 5. Refer to items by index, not by reference
 

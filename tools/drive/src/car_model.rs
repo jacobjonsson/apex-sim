@@ -264,8 +264,8 @@ impl CarModel {
         let lower_in = Vec3::new(ax, d.y + lp.lower_pivot.0, lp.lower_pivot.1);
         let upper_in = Vec3::new(ax, d.y + lp.upper_pivot.0, lp.upper_pivot.1);
         let (spread_lower, spread_upper) = if front { (0.17, 0.13) } else { (0.20, 0.14) };
-        let mut links = Vec::with_capacity(20);
-        let mut joints = Vec::with_capacity(8);
+        let mut links = Fixed::new(Link { a: Vec3::ZERO, b: Vec3::ZERO, radius: 0.0, part: Part::Arm });
+        let mut joints = Fixed::new((Vec3::ZERO, 0.0));
         let mut link = |a: Vec3, b: Vec3, radius: f64, part: Part| links.push(Link { a, b, radius, part });
 
         // Wishbones: two legs each from the ball joint to pivots on the
@@ -381,14 +381,55 @@ pub struct Link {
     pub part: Part,
 }
 
-/// One corner's suspension, ground frame.
-#[derive(Debug, Clone, PartialEq)]
+/// The most links and joints a corner has (the front's links, the rear's
+/// joints; `the_corners_fit_their_parts` checks them).
+pub const CORNER_LINKS: usize = 18;
+pub const CORNER_JOINTS: usize = 9;
+
+/// One corner's suspension, ground frame. Held in place, not on the heap:
+/// the car is posed from it every frame (ARCHITECTURE.md rule 4).
+#[derive(Debug, Clone, Copy)]
 pub struct CornerParts {
-    pub links: Vec<Link>,
+    pub links: Fixed<Link, CORNER_LINKS>,
     /// Ball joints, pivots and CV joints: centre and radius.
-    pub joints: Vec<(Vec3, f64)>,
+    pub joints: Fixed<(Vec3, f64), CORNER_JOINTS>,
     /// The damper's ends (lower, upper); the spring sits on its top part.
     pub spring: (Vec3, Vec3),
+}
+
+/// Up to `N` items in an array, read as a slice: a list whose most is
+/// known, kept off the heap. Pushing past `N` panics.
+#[derive(Debug, Clone, Copy)]
+pub struct Fixed<T: Copy, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> Fixed<T, N> {
+    /// Empty; `fill` stands in the unused places.
+    fn new(fill: T) -> Self {
+        Self { items: [fill; N], len: 0 }
+    }
+
+    fn push(&mut self, item: T) {
+        self.items[self.len] = item;
+        self.len += 1;
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::Deref for Fixed<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
+impl<'a, T: Copy, const N: usize> IntoIterator for &'a Fixed<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 // --------------------------------------------------------------- 2D help
@@ -1915,6 +1956,27 @@ mod tests {
         for travel in [0.04, -0.03] {
             assert!((rod(travel) - rod(0.0)).abs() < 1e-9, "pushrod {} -> {}", rod(0.0), rod(travel));
         }
+    }
+
+    /// Each corner has as many links and joints whatever the wheels do,
+    /// and the most of them any corner has is what [`CornerParts`] holds.
+    #[test]
+    fn the_corners_fit_their_parts() {
+        let m = model();
+        let mut most = (0, 0);
+        for i in 0..4 {
+            let count = |travel: f64, steer: f64| {
+                let w = [wheel(travel, 0.02, steer, 1.0); 4];
+                let p = m.corner_parts(i, &w);
+                (p.links.len(), p.joints.len())
+            };
+            let n = count(0.0, 0.0);
+            for (travel, steer) in [(0.05, 0.3), (-0.04, -0.3)] {
+                assert_eq!(count(travel, steer), n, "corner {i}");
+            }
+            most = (most.0.max(n.0), most.1.max(n.1));
+        }
+        assert_eq!(most, (CORNER_LINKS, CORNER_JOINTS));
     }
 
     /// Every material is physically sane (albedo and roughness in range,
