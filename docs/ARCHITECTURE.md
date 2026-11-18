@@ -117,8 +117,9 @@ Follows it:
   it as a generic `S: Surface` and asks for heights alone. The track
   inside is an `Arc` set once when the car is put on it; the step
   borrows it and never clones it.
-
-Brings the rest in line: APE-392 (`Arc<Tire>` per wheel).
+- The car's wheels (`crates/vehicle/src/wheel.rs`, APE-392): each
+  borrows its tire from the shared `CarModel` for the step, no
+  `Arc::clone`.
 
 ### 4. No heap allocation in a steady step, frame or audio buffer
 
