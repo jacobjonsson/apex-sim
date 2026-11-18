@@ -15,8 +15,9 @@
 //! Release builds (no debug assertions) optimise (`-O3`) and strip the
 //! debug and reflection data; debug builds keep debug info in the
 //! bytecode (`-Zi -Od -Qembed_debug`) for PIX and the debug layer.
-//! Warnings fail the build (`-WX`). The language stays HLSL 2018
-//! (`-HV 2018`), FXC's rules.
+//! Warnings fail the build (`-WX`). The language is HLSL 2021 (`-HV
+//! 2021`, APE-407): `&&`, `||` and `?:` take scalars and short-circuit;
+//! on vectors, `and()`, `or()` and `select()`.
 //!
 //! The compiler is looked for in `APEX_DXC_DIR`, else
 //! `%LOCALAPPDATA%\apex-sim\dxc\<version>` (`cargo xtask dxc fetch` puts
@@ -83,8 +84,8 @@ const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 const SHADER_MODEL: &str = "6_0";
 const SOURCE: &str = "src/shaders.hlsl";
 const PIN: &str = "dxc.toml";
-/// HLSL 2018: the language rules FXC compiled these shaders with.
-const LANGUAGE: [&str; 2] = ["-HV", "2018"];
+/// HLSL 2021 (it was 2018, FXC's rules, until APE-407).
+const LANGUAGE: [&str; 2] = ["-HV", "2021"];
 
 fn main() {
     println!("cargo::rerun-if-changed={SOURCE}");

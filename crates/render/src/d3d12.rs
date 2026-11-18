@@ -818,8 +818,10 @@ struct ParticleInstance {
 /// for every kind held a copy of the lighting per kind and took 1.75 s to
 /// compile, most of a cold start (APE-146); split, the longest takes
 /// under one, and each stays as specialised as before (APE-156). DXC
-/// builds them now, with the crate, in about 0.25 s each (APE-404);
-/// whether the split still pays: APE-407.
+/// builds them now, with the crate, in about 0.25 s each (APE-404), and
+/// the split still pays on the GPU: one entry point for every kind in one
+/// pipeline cost the bench's scene pass 0.020-0.023 ms (+4 %), most of it
+/// the terrain (+19 %) and the scenery (+5 %) (APE-407).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lit {
     /// The cars: plain, mirror glass, carbon, brushed and turned metal.

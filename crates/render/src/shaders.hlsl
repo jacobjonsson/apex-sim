@@ -152,11 +152,12 @@ static const uint DETAIL_GRAVEL = 16;
 // A set of detail kinds: a bit per kind.
 #define KIND(k) (1u << (k))
 // The kinds each lit entry point (`ps_lit_*`, one per draw group: `Lit`
-// in d3d12.rs) shades. FXC inlines every call, so one entry point for all
-// of them held a whole copy of the lighting per kind and took 1.75 s to
-// compile (APE-146); each of these holds only its own group's copies, as
-// specialised as before (APE-156). The grass's also takes the kinds with
-// no lit shading of their own, which the one entry point shaded as grass.
+// in d3d12.rs) shades. Split for FXC, which took 1.75 s to compile one
+// entry point for all of them (APE-146, APE-156); kept with DXC because
+// each holds only its own group's paths, specialised, and runs faster
+// than one for every kind (scene pass 4 % less, APE-407). The grass's
+// also takes the kinds with no lit shading of their own, which the one
+// entry point shaded as grass.
 static const uint LIT_PLAIN = KIND(DETAIL_NONE);
 static const uint LIT_CAR = KIND(DETAIL_NONE) | KIND(DETAIL_MIRROR) | KIND(DETAIL_CARBON) | KIND(DETAIL_BRUSHED) | KIND(DETAIL_TURNED) | KIND(DETAIL_TEXTURED);
 static const uint LIT_SCENERY = KIND(DETAIL_NONE) | KIND(DETAIL_FOLIAGE);
@@ -376,7 +377,7 @@ float3 sky_specular(float3 dir, float roughness)
 float3 optical_depth(float distance, float rise)
 {
     float2 x = rise * float2(ap_rayleigh.w, ap_mie.w);
-    float2 f = abs(x) < 1e-4 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+    float2 f = select(abs(x) < 1e-4, 1.0 - 0.5 * x, (1.0 - exp(-x)) / x);
     return distance * (ap_rayleigh.rgb * f.x + ap_mie.rgb * f.y);
 }
 
@@ -789,10 +790,10 @@ float2 water_at(float low, float rubber)
 // (one wave) grows to under half a cell as it fades. `footprint` is the
 // pixel's size on the ground [m]: the rings fade out before they are too
 // fine to draw (they shimmered as dashed loops further away).
-// Loops, not unrolled: the shader compiler unrolled the eight cells into
-// each of the four wet surfaces of `shade_surface`, 0.2 s of `ps_lit`'s
-// compile and 0.15 s of `ps_ground`'s; the scene pass takes no longer
-// (APE-146).
+// Loops, not unrolled: unrolled into each of the four wet surfaces of
+// `shade_surface`, the eight cells made FXC's compile 0.2 s longer
+// (APE-146), and with DXC they make `ps_lit_track` 8 kB larger (21.6 ->
+// 29.8 kB) for the same GPU time, in rain too (APE-407).
 float2 ripples(float2 p, float footprint)
 {
     float fade = 1.0 - smoothstep(0.004, 0.015, footprint);
@@ -877,13 +878,15 @@ float scene_alpha(float share, float roughness)
 // takes it.
 float2 decode_alpha(float a)
 {
-    float level = a >= 2.0 ? floor(a * 0.5) : 0.0;
+    // `select`: no branch (HLSL 2021's `?:` branches), per sample in the
+    // composite.
+    float level = select(a >= 2.0, floor(a * 0.5), 0.0);
     return float2(level, a - 2.0 * level);
 }
 
 // Whether a draw's `kind` is one of `set`, in an entry point that may
 // still be drawing the kinds in `left` (both constants): false where none
-// of `set` is left, true where nothing else is, so FXC keeps only the
+// of `set` is left, true where nothing else is, so the compiler keeps only the
 // paths of the entry point's own kinds (`LIT_*`) and drops their tests
 // where they cannot fail.
 bool of_kinds(uint left, uint kind, uint set)
@@ -1213,23 +1216,13 @@ float4 shade_foliage(float3 col, float roughness, float3 wpos, float3 nrm, float
     float3 ns = ng;
     [branch] if (fade > 0.0)
     {
-        // The clumps, the leaves and the bump's three axes, in a loop that
-        // shifts each noise into `four`: one copy of `noise3` for the
-        // compiler rather than five (APE-146: 0.1 s of `ps_lit`'s compile,
-        // and the scene pass takes no longer).
-        float4 four = float4(0.0, 0.0, 0.0, 0.0);
-        float last = 0.0;
-        [loop] for (uint k = 0; k < 5; ++k)
-        {
-            four = float4(four.yzw, last);
-            float scale = k == 0 ? 2.0 : (k == 1 ? 8.0 : 4.0);
-            float offset = k == 0 ? 0.0 : (k == 1 ? 31.0 : (k == 2 ? 7.0 : (k == 3 ? 19.0 : 43.0)));
-            last = noise3(p * scale + offset);
-        }
-        clump = four.x;
-        float leaf = four.y;
+        // The clumps, the leaves and the bump's three axes: five calls
+        // again (APE-407), not the loop that FXC compiled faster (APE-146);
+        // built with DXC, the two take the same GPU time.
+        clump = noise3(p * 2.0);
+        float leaf = noise3(p * 8.0 + 31.0);
         n = lerp(0.5, clump * 0.65 + leaf * 0.35, fade);
-        float3 bump = float3(four.zw, last) - 0.5;
+        float3 bump = float3(noise3(p * 4.0 + 7.0), noise3(p * 4.0 + 19.0), noise3(p * 4.0 + 43.0)) - 0.5;
         ns = ng + bump * 0.9 * fade;
     }
     ns = normalize(ns + v * 0.6);
@@ -2427,8 +2420,10 @@ float2 ps_ao(float4 half_pos : SV_Position) : SV_Target
     int2 t = int2(half_pos.xy);
     int2 lo = (int2(base.xy) + 1) >> 1;
     int2 hi = (int2(base.xy + base.zw) >> 1) - 1;
-    bool use_r = t.x < hi.x && (t.x <= lo.x || dot(r - c, r - c) < dot(c - l, c - l));
-    bool use_b = t.y < hi.y && (t.y <= lo.y || dot(b - c, b - c) < dot(c - u, c - u));
+    // `and`, `or`: both sides, no branch (HLSL 2021's `&&` and `||`
+    // branch, and cost the AO pass 3 %).
+    bool use_r = and(t.x < hi.x, or(t.x <= lo.x, dot(r - c, r - c) < dot(c - l, c - l)));
+    bool use_b = and(t.y < hi.y, or(t.y <= lo.y, dot(b - c, b - c) < dot(c - u, c - u)));
     float3 dx = use_r ? r - c : c - l;
     float3 dy = use_b ? b - c : c - u;
     float3 n = normalize(cross(dx, dy));
@@ -2626,7 +2621,7 @@ float4 ps_ssr(float4 half_pos : SV_Position) : SV_Target
     float k0 = 1.0 / h0.w, k1 = 1.0 / h1.w;
     float2 lo = base.xy + 1.0, hi = base.xy + base.zw - 1.0;
     float2 span = s1 - s0;
-    float2 leave = span > 0.0 ? (hi - s0) / max(span, 1e-6) : (span < 0.0 ? (lo - s0) / min(span, -1e-6) : 1.0);
+    float2 leave = select(span > 0.0, (hi - s0) / max(span, 1e-6), select(span < 0.0, (lo - s0) / min(span, -1e-6), 1.0));
     float t_max = min(1.0, min(leave.x, leave.y));
     // The march starts SSR_START pixels out: the depth is one sample per
     // 2x2 block, and within the first one a ray leaving a surface at a
@@ -2859,7 +2854,7 @@ float4 ps_ssr_streak(float4 pos : SV_Position) : SV_Target
         // This frame's range round the texel: itself, streaked and as
         // marched, and its four neighbours as marched, of its surface.
         float3 low = min(now, c.rgb), high = max(now, c.rgb);
-        [unroll] for (int k = 0; k < 4; ++k)
+        [loop] for (int k = 0; k < 4; ++k)
         {
             int2 o = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
             int2 t = clamp(texel + o, lo, hi);
@@ -3305,7 +3300,7 @@ float3 tone(float4 h, float ao)
 
 float3 linear_to_srgb(float3 c)
 {
-    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055);
 }
 
 // The grade (APE-193, `Grade` in lib.rs), on the tone-mapped image as
@@ -3476,9 +3471,13 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
         ao = sum / weight;
     }
     // Reflections (`surface.x`: drawn this frame), on the wet samples.
+    // Sample 0 loaded once, for the test and the loop below: in the `&&`,
+    // which short-circuits since HLSL 2021, it was loaded twice and the
+    // post pass took 9 % longer at 4 samples (APE-407).
+    float4 h0 = LOAD_HDR(p, 0);
     float3 reflection = 0.0;
     // `surface.z`: this frame's are in `ssr_b_tex`.
-    [branch] if (surface.x > 0.5 && LOAD_HDR(p, 0).a >= 2.0)
+    [branch] if (surface.x > 0.5 && h0.a >= 2.0)
     {
         [branch] if (surface.z > 0.5)
             reflection = reflection_at(ssr_b_tex, p, d0, rate);
@@ -3488,7 +3487,7 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
     float3 c = 0.0;
     [unroll] for (int s = 0; s < MSAA_SAMPLES; ++s)
     {
-        float4 h = LOAD_HDR(p, s);
+        float4 h = s == 0 ? h0 : LOAD_HDR(p, s);
         float2 wet = decode_alpha(h.a);
         if (wet.x > 0.0)
             h.rgb = max(h.rgb + reflection, 0.0);
@@ -3550,7 +3549,7 @@ float overlay_distance(uint kind, float2 p, float4 s)
         // Rounded box: half size, corner radius, half the outline's width.
         float2 q = abs(p) - s.xy + s.z;
         float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - s.z;
-        return s.w > 0.0 ? abs(d + s.w) - s.w : d;
+        return select(s.w > 0.0, abs(d + s.w) - s.w, d);
     }
     if (kind == 2)
     {
