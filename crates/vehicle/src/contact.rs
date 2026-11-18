@@ -46,9 +46,13 @@
 //! friction along it. A wall pushes out to the side the car's CG is on
 //! (APE-178): a capsule driven past the slab's centre line in a hard hit
 //! is pushed back the way it came, not on through, so a car never ends
-//! up hooked in a barrier. [`WallMap`] finds the walls near a car (a grid of
-//! cells). Walls do not move, so a car against them needs nothing from
-//! any other thread.
+//! up hooked in a barrier. [`WallMap`] finds the walls near a car (a dense
+//! grid of cells, then each wall's distance from the car's CG, APE-398).
+//! Walls do not move, so a car against them needs nothing from any other
+//! thread.
+
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
 
 use crate::{Car, CarDefinition};
 use apex_core::math::{Quat, Vec3};
@@ -438,54 +442,154 @@ pub fn wall_forces(shape: &ContactShape, car: &BodyState, walls: &[Wall], ids: &
     }
 }
 
-/// Walls by grid cell, to find those near a car quickly.
+/// A wall's centre line seen from above, for the cheap distance test
+/// before the capsules' (APE-398): from `a` along `d` (to `b`), `inv_len2`
+/// one over its length squared (0 for a point), `half` its half
+/// thickness [m].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    a: [f64; 2],
+    d: [f64; 2],
+    inv_len2: f64,
+    half: f64,
+}
+
+impl Span {
+    fn of(w: &Wall) -> Self {
+        let d = [w.b[0] - w.a[0], w.b[1] - w.a[1]];
+        let len2 = d[0] * d[0] + d[1] * d[1];
+        Self { a: w.a, d, inv_len2: if len2 > 1e-12 { 1.0 / len2 } else { 0.0 }, half: w.half_thickness }
+    }
+
+    /// Squared distance from `(x, y)` to the centre line [m^2].
+    fn distance2(&self, x: f64, y: f64) -> f64 {
+        let (px, py) = (x - self.a[0], y - self.a[1]);
+        let t = ((px * self.d[0] + py * self.d[1]) * self.inv_len2).clamp(0.0, 1.0);
+        let (ex, ey) = (px - self.d[0] * t, py - self.d[1] * t);
+        ex * ex + ey * ey
+    }
+}
+
+/// Walls by grid cell, to find those near a car quickly (APE-398): a
+/// dense grid over the walls' extent, each cell's wall ids (ascending) a
+/// run of `items` from `starts[cell]` to `starts[cell + 1]`, as the
+/// track's triangle grid; no hashing in a step.
 #[derive(Debug, Clone, Default)]
 pub struct WallMap {
     pub walls: Vec<Wall>,
-    cells: std::collections::HashMap<(i64, i64), Vec<u32>>,
+    /// Each wall's centre line, by wall id.
+    spans: Vec<Span>,
+    /// The grid's lower corner (world x, y [m]) and size in cells.
+    min: [f64; 2],
+    dims: [usize; 2],
+    starts: Vec<u32>,
+    items: Vec<u32>,
+    /// The thickest wall's half thickness [m]: how much further than a
+    /// car's reach a wall's centre line can be and still touch it.
+    max_half: f64,
 }
 
 impl WallMap {
     /// Cell size [m]: a wall is a few metres, a car reaches ~2 m.
-    const CELL: f64 = 16.0;
+    const CELL: f64 = 8.0;
+    /// The distance test's allowance for rounding [m].
+    const SLACK: f64 = 0.01;
 
     pub fn new(walls: Vec<Wall>) -> Self {
         let cell = Self::CELL;
-        let mut cells: std::collections::HashMap<(i64, i64), Vec<u32>> = std::collections::HashMap::new();
-        for (i, w) in walls.iter().enumerate() {
-            let pad = w.half_thickness;
-            let (x0, x1) = (w.a[0].min(w.b[0]) - pad, w.a[0].max(w.b[0]) + pad);
-            let (y0, y1) = (w.a[1].min(w.b[1]) - pad, w.a[1].max(w.b[1]) + pad);
-            for cx in (x0 / cell).floor() as i64..=(x1 / cell).floor() as i64 {
-                for cy in (y0 / cell).floor() as i64..=(y1 / cell).floor() as i64 {
-                    cells.entry((cx, cy)).or_default().push(i as u32);
-                }
+        let spans: Vec<Span> = walls.iter().map(Span::of).collect();
+        let max_half = walls.iter().map(|w| w.half_thickness).fold(0.0, f64::max);
+        // Each wall's box, padded by its half thickness.
+        let boxes: Vec<[f64; 4]> = walls
+            .iter()
+            .map(|w| {
+                let pad = w.half_thickness;
+                [w.a[0].min(w.b[0]) - pad, w.a[1].min(w.b[1]) - pad, w.a[0].max(w.b[0]) + pad, w.a[1].max(w.b[1]) + pad]
+            })
+            .collect();
+        if boxes.is_empty() {
+            return Self { walls, spans, starts: vec![0], max_half, ..Self::default() };
+        }
+        let min = [boxes.iter().map(|b| b[0]).fold(f64::MAX, f64::min), boxes.iter().map(|b| b[1]).fold(f64::MAX, f64::min)];
+        let max = [boxes.iter().map(|b| b[2]).fold(f64::MIN, f64::max), boxes.iter().map(|b| b[3]).fold(f64::MIN, f64::max)];
+        let dims = [((max[0] - min[0]) / cell).floor() as usize + 1, ((max[1] - min[1]) / cell).floor() as usize + 1];
+        let cells_of = |b: &[f64; 4]| {
+            let (x0, y0) = (((b[0] - min[0]) / cell).floor() as usize, ((b[1] - min[1]) / cell).floor() as usize);
+            let (x1, y1) = ((((b[2] - min[0]) / cell).floor() as usize).min(dims[0] - 1), (((b[3] - min[1]) / cell).floor() as usize).min(dims[1] - 1));
+            (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| y * dims[0] + x))
+        };
+        let mut starts = vec![0u32; dims[0] * dims[1] + 1];
+        for b in &boxes {
+            for c in cells_of(b) {
+                starts[c + 1] += 1;
             }
         }
-        Self { walls, cells }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut fill = starts.clone();
+        let mut items = vec![0u32; starts[starts.len() - 1] as usize];
+        // In wall order, so each cell's run is ascending.
+        for (i, b) in boxes.iter().enumerate() {
+            for c in cells_of(b) {
+                items[fill[c] as usize] = i as u32;
+                fill[c] += 1;
+            }
+        }
+        Self { walls, spans, min, dims, starts, items, max_half }
     }
 
-    /// The ids of the walls within about `reach` of `p`, each once, in
-    /// index order (the same set and order wherever it is asked), into
-    /// `ids`.
+    /// The ids of the walls whose centre line comes within `reach` plus
+    /// its half thickness of `p` (seen from above), each once, in index
+    /// order (the same set and order wherever it is asked), into `ids`.
     pub fn near(&self, p: Vec3, reach: f64, ids: &mut Vec<u32>) {
         ids.clear();
-        let c = Self::CELL;
-        for cx in ((p.x - reach) / c).floor() as i64..=((p.x + reach) / c).floor() as i64 {
-            for cy in ((p.y - reach) / c).floor() as i64..=((p.y + reach) / c).floor() as i64 {
-                if let Some(v) = self.cells.get(&(cx, cy)) {
-                    ids.extend_from_slice(v);
+        if self.dims[0] == 0 {
+            return;
+        }
+        let r = reach + self.max_half + Self::SLACK;
+        let cell = |v: f64, lo: f64, n: usize| ((v - lo) / Self::CELL).floor().clamp(-1.0, n as f64) as isize;
+        let (x0, x1) = (cell(p.x - r, self.min[0], self.dims[0]).max(0), cell(p.x + r, self.min[0], self.dims[0]));
+        let (y0, y1) = (cell(p.y - r, self.min[1], self.dims[1]).max(0), cell(p.y + r, self.min[1], self.dims[1]));
+        let (x1, y1) = (x1.min(self.dims[0] as isize - 1), y1.min(self.dims[1] as isize - 1));
+        if x1 < x0 || y1 < y0 {
+            return;
+        }
+        let mut cells = 0;
+        for y in y0 as usize..=y1 as usize {
+            for x in x0 as usize..=x1 as usize {
+                let c = y * self.dims[0] + x;
+                for &i in &self.items[self.starts[c] as usize..self.starts[c + 1] as usize] {
+                    let s = &self.spans[i as usize];
+                    let within = reach + s.half + Self::SLACK;
+                    if s.distance2(p.x, p.y) <= within * within {
+                        ids.push(i);
+                    }
                 }
+                cells += 1;
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
+        // A wall across cells is in each: sort and drop the repeats (only
+        // when it can have any; the runs are each ascending already).
+        if cells > 1 && ids.len() > 1 {
+            ids.sort_unstable();
+            ids.dedup();
+        }
     }
 
     /// The contacts on a car of `shape` at `car` from the walls near it,
     /// appended to `out` (`ids`: scratch).
+    ///
+    /// Only a wall whose centre line comes within the car's reach and its
+    /// half thickness of the car's CG can touch it, so no other wall is
+    /// tested capsule by capsule (APE-398). Every point `x` of a capsule's
+    /// axis is within the reach less the capsule's radius `r` of the CG
+    /// (seen from above too), and `nearest_on_wall` finds a touch only
+    /// where `x` is within `r` and the half thickness of the line, or
+    /// beside the wall on the far side of its line from the CG: then the
+    /// line is no further from the CG than `x` is.
     pub fn forces(&self, shape: &ContactShape, car: &BodyState, params: &ContactParams, ids: &mut Vec<u32>, out: &mut Vec<Contact>) {
-        self.near(car.position, shape.reach + 1.0, ids);
+        self.near(car.position, shape.reach, ids);
         if ids.is_empty() {
             return;
         }
