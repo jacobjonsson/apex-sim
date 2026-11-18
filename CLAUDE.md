@@ -56,15 +56,6 @@ We track the project in Linear, team **APE**
 
 - **Commit only when asked.** Leave changes uncommitted unless the user says
   to commit.
-- **Always work in a worktree, never in the main checkout.** Before you
-  change any file, make a worktree on a new branch from local `main`:
-  `git worktree add <main repo>/.claude/worktrees/<slug> -b claude/<slug>
-  main` (gitignored; for an issue, name it `claude/ape-N-<slug>`). Do
-  all edits, builds and tests there. If the
-  session already runs in a fresh worktree made for this task, use that
-  one. The main checkout (`C:\Users\jacob\code\apex-sim`) stays on a clean
-  `main`: only read it, and merge into it only when the user asks (then
-  remove the worktree and branch).
 - **Never run force feedback while nobody is holding the wheel.** A direct
   drive wheel can spin hard and hurt someone or damage itself. Do not run
   `drive` (the driving mode), `drive calibrate*` or `ffb-spike` yourself.
