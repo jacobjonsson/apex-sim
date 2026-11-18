@@ -1,5 +1,4 @@
-//! `drive bench`: the preview on triple screens with a full field, once
-//! per quality preset.
+//! `drive bench`: the preview on triple screens, once per quality preset.
 
 use crate::quality::{Check, Quality};
 use crate::sound;
@@ -14,9 +13,8 @@ use super::summary::Context;
 use super::venue::{Robot, Venue};
 
 pub(crate) const BENCH_PATH: &str = "out/drive/bench.csv";
-/// The bench's window (three 1920x1080 screens side by side) and field.
+/// The bench's window (three 1920x1080 screens side by side).
 pub(crate) const BENCH_SIZE: (u32, u32) = (5760, 1080);
-const BENCH_FIELD: usize = 24;
 
 /// Where the bench writes the scene pass by group.
 pub(crate) const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
@@ -143,12 +141,11 @@ fn print_lap_stretches(runs: &[(&str, Quality, RenderReport, Vec<Check>)]) -> An
     Ok(())
 }
 
-/// The preview on triple screens with a full field, once per quality
-/// preset, low to high, under each of the bench's skies, and a table of
-/// what each measured.
+/// The preview on triple screens, once per quality preset, low to high,
+/// under each of the bench's skies, and a table of what each measured.
 pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot, summary: Option<&Context>) -> AnyResult<()> {
     if venue.track.is_none() {
-        return Err("drive bench needs a track (the field drives on it)".into());
+        return Err("drive bench needs a track".into());
     }
     let seconds = if display.lap { lap_seconds(venue)? } else { seconds };
     // Held over every preset (the previews nest in it, `gpu_lock`).
@@ -166,7 +163,6 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
                 quality: Some(quality),
                 triple: true,
                 size: Some(display.size.unwrap_or(BENCH_SIZE)),
-                field: Some(display.field.unwrap_or(BENCH_FIELD)),
                 shots: None,
                 sound: sound::SoundArgs { enabled: false, ..display.sound },
                 ..sky_args.clone()
@@ -186,13 +182,12 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
     }
     let (w, h) = runs[0].2.size;
     println!(
-        "\nbench: {}, triple screens {w}x{h}, {} cars, {seconds:.0} s per preset and sky (GPU ms per frame, mean unless marked; shadows split by cascade):",
+        "\nbench: {}, triple screens {w}x{h}, {seconds:.0} s per preset and sky (GPU ms per frame, mean unless marked; shadows split by cascade):",
         venue.track_id.as_deref().unwrap_or("track"),
-        runs[0].2.field
     );
     println!("  sky      sun   quality  fps   frame  p99    max    shadows car   track circuit mirrors scene  effects depth  AO     SSR    post   draws  M tris  cpu p99  budget");
     let mut csv = String::from(
-        "sky,sun_elevation_deg,quality,width,height,cars,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,cars_full,cars_mid,cars_far,budget\n",
+        "sky,sun_elevation_deg,quality,width,height,fps,gpu_frame_ms,gpu_p50_ms,gpu_p99_ms,gpu_max_ms,shadows_ms,shadow_car_ms,shadow_track_ms,shadow_circuit_ms,mirrors_ms,scene_ms,effects_ms,depth_ms,ao_ms,ssr_ms,post_ms,draws,shadow_draws,triangles,cpu_p50_ms,cpu_p99_ms,budget\n",
     );
     let mut failed = Vec::new();
     for (sky, quality, r, checks) in &runs {
@@ -232,12 +227,11 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
             r.cpu_ms.1
         );
         csv += &format!(
-            "{sky},{:.1},{},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{:.2},{:.2},{:.2},{verdict}\n",
+            "{sky},{:.1},{},{},{},{:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.0},{:.0},{:.0},{:.3},{:.3},{verdict}\n",
             r.sun_elevation_deg,
             quality.name(),
             r.size.0,
             r.size.1,
-            r.field,
             r.fps,
             g.frame_ms,
             g.frame_p50_ms,
@@ -259,9 +253,6 @@ pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: 
             d.triangles,
             r.cpu_ms.0,
             r.cpu_ms.1,
-            r.field_lods[0],
-            r.field_lods[1],
-            r.field_lods[2]
         );
     }
     fs::create_dir_all("out/drive")?;

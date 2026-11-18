@@ -16,14 +16,14 @@
 //!   (data/verify/references.toml) against their approved versions on
 //!   `main`; any change needs review (refs.rs, APE-332)
 //! - with `--perf`, `bench`: `drive bench 8 --skies june` (the three
-//!   quality presets on triple screens with 24 cars), and `perf`: `drive
-//!   preview 12 --field 12` three times (`--repeats`), the medians of its
-//!   FFB, physics, render and audio timings; then the gate compares them
-//!   with this machine's baseline in data/perf/baseline.toml (see perf.rs)
+//!   quality presets on triple screens), and `perf`: `drive preview 12`
+//!   three times (`--repeats`), the medians of its FFB, physics, render
+//!   and audio timings; then the gate compares them with this machine's
+//!   baseline in data/perf/baseline.toml (see perf.rs)
 //! - with `--long`, `long`: `drive scenario long` (APE-335), the long-run
-//!   suite (many laps, a pack, rests, resets, barrier strikes, wet and
-//!   dry; every car's invariants every step, each run done twice and
-//!   compared): a few minutes; each run's check joins the report
+//!   suite (many laps, rests, resets, barrier strikes, wet and dry; the
+//!   car's invariants every step, each run done twice and compared): a
+//!   few minutes; each run's check joins the report
 //!
 //! `--quick` (under a minute when the release build is warm, about two
 //! after a change to drive): clippy, `drive lap 1` and `drive preview 5`;
@@ -79,7 +79,7 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--en
          reference envelope (`cargo xtask envelope`); always refs last
          (baselines and thresholds changed against main)
   --quick           clippy, lap 1, preview 5 (no tests)
-  --perf            also the bench and the field preview, gated against
+  --perf            also the bench and the perf preview, gated against
                     this machine's baseline (data/perf/baseline.toml)
   --save-baseline   write this run's perf numbers as the machine's baseline
                     (working tree: needs review until approved on main)
@@ -87,7 +87,7 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--en
                     scenarios against data/reference/ff1600_v1.toml (~2 min)
   --only STEPS      just these steps (comma list)
   --track ID        lap, preview, bench and perf on this track
-  --repeats N       field previews for the perf medians (default 3)
+  --repeats N       perf previews for the medians (default 3)
 
 Results: out/verify/summary.json (apex-evidence schema), logs
 out/verify/<step>.log, and the run's evidence bundle out/evidence/<id>
@@ -816,7 +816,7 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             let (ok, doc) = run_drive(exe, &args, &summary, log, o);
             let presets: Vec<Value> = doc.as_ref().and_then(|d| d["runs"].as_array()).map_or_else(Vec::new, |r| r.iter().map(preview_numbers).collect());
             // The bench is here for the gate: a run that finished every
-            // preset passes, its own GPU budget (triple screens, 24 cars,
+            // preset passes, its own GPU budget (triple screens,
             // over on a busy GPU) only reported; the gate judges change.
             let over_budget = doc.as_ref().and_then(|d| d["failure"].as_str()).is_some_and(|f| f.starts_with("GPU over budget"));
             let pass = presets.len() == 3 && (ok || over_budget);
@@ -864,8 +864,8 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             for k in 0..o.repeats {
                 let summary = format!("{OUT}/perf-{}.json", k + 1);
                 let run_log = format!("{OUT}/perf-{}.log", k + 1);
-                let (ok, doc) = run_drive(exe, &["preview", perf::PERF_SECONDS, "--field", perf::PERF_FIELD, "--volume", "0"], &summary, &run_log, o);
-                // A field preview over the GPU budget still times the
+                let (ok, doc) = run_drive(exe, &["preview", perf::PERF_SECONDS, "--volume", "0"], &summary, &run_log, o);
+                // A perf preview over the GPU budget still times the
                 // chain; only a run that did not finish fails here.
                 let measured = doc.as_ref().is_some_and(|d| d["preview"].is_object());
                 if !ok && !measured {
@@ -876,14 +876,14 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                     each.push(d);
                 }
             }
-            let _ = fs::write(log, format!("{} field previews: {OUT}/perf-N.log, summaries {OUT}/perf-N.json\n", o.repeats));
+            let _ = fs::write(log, format!("{} perf previews: {OUT}/perf-N.log, summaries {OUT}/perf-N.json\n", o.repeats));
             let numbers: Vec<Value> = each.iter().map(|d| preview_numbers(&d["preview"])).collect();
             let line = match perf::median_line(&numbers) {
-                Some(l) => format!("{} runs, {} cars: {l}", numbers.len(), perf::PERF_FIELD),
+                Some(l) => format!("{} runs: {l}", numbers.len()),
                 None => "no run measured".into(),
             };
             let evidence = (1..=o.repeats).flat_map(|k| [Artifact::new("summary", format!("{OUT}/perf-{k}.json")), Artifact::new("log", format!("{OUT}/perf-{k}.log"))]).collect();
-            let inputs = drive_inputs(each.first(), json!({ "seconds": perf::PERF_SECONDS.parse::<u32>().unwrap_or(0), "field": perf::PERF_FIELD.parse::<u32>().unwrap_or(0), "repeats": o.repeats }));
+            let inputs = drive_inputs(each.first(), json!({ "seconds": perf::PERF_SECONDS.parse::<u32>().unwrap_or(0), "repeats": o.repeats }));
             runs.previews = each;
             Outcome {
                 name: step,
@@ -1012,12 +1012,11 @@ fn render_metrics(r: &Value) -> Vec<Metric> {
     m
 }
 
-/// A preview run's key numbers (the preview, a bench run, a field run).
+/// A preview run's key numbers (the preview, a bench run, a perf run).
 fn preview_numbers(r: &Value) -> Value {
     let lat = |k: &str| r["latency_ms"][k]["p99"].as_f64();
     json!({
         "quality": r["quality"],
-        "cars": r["cars"],
         "adapter": r["adapter"],
         "fps": r["fps"].as_f64().map(|x| round(x, 1)),
         "gpu_frame_mean_ms": r["gpu_ms"]["frame_mean"].as_f64().map(|x| round(x, 4)),

@@ -3,12 +3,10 @@
 use apex_core::math::Vec3;
 use apex_core::latency;
 use apex_core::profile;
-use crate::race;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{self, Tape};
-use crate::field::board::FocusContact;
-use crate::field::{self, Field};
 use crate::scene::Snapshot;
+use crate::walls::Barriers;
 use crate::sound::SoundTap;
 use apex_track::LapTimer;
 use apex_platform::timing::PreciseSleeper;
@@ -24,7 +22,6 @@ use std::time::{Duration, Instant};
 use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
-use super::racing::{publish_field, race_step, touch_after, touch_before};
 use super::render_loop::render_loop;
 use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, hud_data, steering_lock_deg};
 use super::telemetry::{print_stream_stats, start_stream, telemetry_channels, telemetry_row};
@@ -40,22 +37,17 @@ pub(crate) struct Playback<'a> {
     pub(crate) out: CarOutput,
     pub(crate) controls: Controls,
     timer: LapTimer,
-    /// The other cars, driven again from their setup (APE-27), and
-    /// their contacts with the recorded car (APE-28).
-    field: Field,
-    contact: Option<FocusContact>,
+    /// The barriers the car can hit (APE-29).
+    barriers: Option<Barriers>,
     /// The last step's contact impulse and friction power, for the
     /// sound.
     pub(crate) touch: (f64, f64),
-    /// The race, as the recorded car saw it.
-    race: Option<race::RaceView>,
 }
 
 impl<'a> Playback<'a> {
     pub(crate) fn new(tape: &'a Tape, venue: &'a Venue) -> Self {
-        let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default().racing(venue.race, venue.number()) };
         let car = venue.new_car();
-        let contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
+        let barriers = venue.barriers();
         Self {
             player: tape.player(),
             venue,
@@ -64,10 +56,8 @@ impl<'a> Playback<'a> {
             out: CarOutput::default(),
             controls: Controls::default(),
             timer: LapTimer::new(),
-            field,
-            contact,
+            barriers,
             touch: (0.0, 0.0),
-            race: None,
         }
     }
 
@@ -93,40 +83,19 @@ impl<'a> Playback<'a> {
             lines.push("-- reset --".into());
         }
         self.controls = c;
-        touch_before(&mut self.contact, &mut self.car);
-        self.race = race_step(&mut self.contact, None);
+        crate::walls::before_step(&mut self.barriers, &mut self.car);
         self.out = self.car.step(&c, self.dt);
-        self.touch = touch_after(&mut self.contact, &self.car, self.dt);
+        self.touch = crate::walls::impulse_and_scrape(&self.barriers, &self.car, self.dt);
         if let Some(track) = &self.venue.track {
             let t = self.time();
             let ev = self.timer.update(track, self.car.position, Some(&wheel_contacts(&self.car, &self.out)), t);
             lines.extend(laps::event_lines(&ev, &self.timer));
-            self.field.step(track, self.dt);
         }
         true
     }
 
-    /// Whether the car, and the other cars, ended where the recording
-    /// did. Err if not.
+    /// Whether the car ended where the recording did. Err if not.
     pub(crate) fn verdict(&self, tape: &Tape) -> AnyResult<String> {
-        let car = self.car_verdict(tape)?;
-        let ended = tape.end.is_some_and(|e| self.steps() >= e.steps);
-        match (tape.field_digest, self.field.is_empty()) {
-            (Some(want), false) if ended => {
-                let got = self.field.digest();
-                if got == want {
-                    Ok(format!("{car}; the {} other cars too (field digest {got:016x})", self.field.len()))
-                } else {
-                    Err(format!("replay DIVERGED: the other cars' digest {got:016x}, recording ended at {want:016x} (the car itself: {car})").into())
-                }
-            }
-            (None, false) if ended => Ok(format!("{car}; the {} other cars were not recorded at the end (nothing to compare)", self.field.len())),
-            _ => Ok(car),
-        }
-    }
-
-    /// The recorded car's part of [`Self::verdict`].
-    fn car_verdict(&self, tape: &Tape) -> AnyResult<String> {
         let digest = self.car.state_digest();
         match tape.end {
             Some(e) if self.steps() < e.steps => {
@@ -253,14 +222,6 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
     let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
     let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
     let shared = Arc::new(Shared::default());
-    if venue.field > 1 {
-        // Any car in the field can be followed (APE-27).
-        shared.can_follow.store(true, Ordering::SeqCst);
-        println!("  {} cars: Left/Right arrows follow the previous/next car", venue.field);
-        if let Some(n) = display.follow {
-            shared.follow.store(n, Ordering::SeqCst);
-        }
-    }
     let lock_deg = steering_lock_deg(&venue.def);
     let physics_thread = {
         let (venue, shared) = (venue.clone(), Arc::clone(&shared));
@@ -268,7 +229,6 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
             profile::thread_name("physics");
             let sleeper = PreciseSleeper::new()?;
             let mut pb = Playback::new(&tape, &venue);
-            let (mut field_shots, mut field_sounds) = (Vec::new(), Vec::new());
             let mut sound_tap = SoundTap::new(&pb.car);
             let streamer = start_stream(stream_port, false);
             let mut row = Vec::with_capacity(telemetry_channels().len());
@@ -318,14 +278,8 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                 if let Ok(mut s) = shared.snapshot.lock() {
                     *s = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &s);
                     s.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
-                    s.hud.race = pb.race;
                     s.hud.paused = shared.paused.load(Ordering::SeqCst);
                     s.input_stamp = latency::stamp(now);
-                }
-                if !pb.field.is_empty() {
-                    pb.field.snapshots(&mut field_shots);
-                    pb.field.sounds(&mut field_sounds);
-                    publish_field(&shared, 0, &field_shots, &field_sounds);
                 }
                 sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
             }

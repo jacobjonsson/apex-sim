@@ -321,7 +321,7 @@ mod tests {
             // Paint only at the start/finish line, not along the lap.
             assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);
             assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
-            // A 60-car grid (`--field` at most): every slot on the asphalt with a car's width
+            // A 60-car grid (the track's slots): every slot on the asphalt with a car's width
             // clear to either side, behind the line, apart from the others.
             let slots: Vec<_> = (0..60).map(|k| track.grid_slot(k)).collect();
             for (k, &(x, y, yaw)) in slots.iter().enumerate() {

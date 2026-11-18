@@ -1,13 +1,9 @@
 //! `drive lap`: headless robot laps and their per-lap report.
 
-use apex_core::math::Vec3;
 use crate::autopilot::Plan;
-use crate::race;
 use crate::hud;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{TapeWriter, Taped};
-use crate::field::board::FocusContact;
-use crate::field::{self, Field};
 use apex_track::{LapTimer, Material};
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_tire::thermal::ZERO_CELSIUS;
@@ -15,12 +11,11 @@ use apex_vehicle::{Car, CarOutput, TireModel, GRAVITY};
 use std::path::Path;
 use std::time::Instant;
 use super::AnyResult;
-use super::racing::{QUALIFYING_GRACE, finish_session, format_lap, marshal_focus, print_contact, race_step, touch_after, touch_before, traffic};
 use super::shared::PHYSICS_HZ;
 use super::steer_stats::{SteeringLap, SteeringWatch};
 use apex_platform::ffb::FfbConfig;
 use super::summary::{LapSession, ThermalLap};
-use super::venue::{Robot, Venue, save_replay, surface_text};
+use super::venue::{Robot, Venue, format_lap, marshal_robot, save_replay, surface_text};
 
 /// The robot drives `laps` timed laps headless, as fast as the CPU
 /// allows: a check that the track and car work together.
@@ -94,21 +89,17 @@ fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
     Some(format!("skids worn {} um (front to back), deepest {:.2} um all told{limit}", worn.join(" / "), deepest * 1e6))
 }
 
-pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path, log: &mut Vec<LapSession>) -> AnyResult<Option<race::Director>> {
+pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &Path, log: &mut Vec<LapSession>) -> AnyResult<()> {
     let track = venue.track.as_ref().ok_or("drive lap needs a track")?;
     let mut car = venue.new_car();
     let mut tape = TapeWriter::new(&venue.replay_header("robot (drive lap)"));
     let planning = Instant::now();
     let mut pilot = robot.pilot(venue);
     let planning = planning.elapsed().as_secs_f64();
-    // The other robots (`--field`), from the grid behind this one,
-    // touching it and each other.
-    let mut field = venue.new_field(&pilot);
-    let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
-    let mut race = field::RaceWatch::default();
-    let mut marshal = field::marshal::Marshal::default();
+    let mut barriers = venue.barriers();
+    let mut marshal = crate::marshal::Marshal::default();
     // Largest distance from the line the robot follows once the first
-    // lap is done (lap 1 includes joining the line from the grid) [m].
+    // lap is done (lap 1 includes joining the line from the start) [m].
     let mut worst_line: f64 = 0.0;
     let mut tires = TireLapStats::default();
     // The rim torque per lap (APE-371).
@@ -131,12 +122,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let mut t = 0.0;
     let a = venue.tires.ambient;
     println!(
-        "robot driving {} of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}{}",
-        match venue.race {
-            Some(r) if r.is_qualifying() => format!("{:.0} minutes of qualifying as #{}", f64::from(r.qualifying) / 60.0, venue.number()),
-        Some(r) => format!("a {}-lap race from slot {} as #{}", r.laps, venue.grid_slot.map_or(1, |k| k + 1), venue.number()),
-            None => format!("{laps} timed laps"),
-        },
+        "robot driving {laps} timed laps of {} ({:.0} m), cornering at {:.2} g; air {:.0} degC, road {:.0} degC, tires {}{}{}",
         track.name(),
         track.length(),
         pilot.corner_accel / GRAVITY,
@@ -180,27 +166,13 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     }
     // Fuel aboard as the lap began [kg] (APE-189).
     let mut lap_fuel = car.fuel();
-    // A race (`--race`) runs to the flag and everyone home (or a
-    // minute after the flag), whatever `laps` says.
-    let racing = venue.race;
-    let qualifying = racing.is_some_and(|r| r.is_qualifying());
-    let running = |timer: &LapTimer, contact: &Option<FocusContact>| match contact.as_ref().and_then(|c| c.race.as_ref()) {
-        Some(r) => !r.done(if r.is_qualifying() { QUALIFYING_GRACE } else { 60.0 }),
-        None => timer.laps.len() < laps,
-    };
-    let limit = match racing {
-        Some(r) if r.is_qualifying() => f64::from(r.qualifying) + 600.0,
-        Some(r) => 600.0 * f64::from(r.laps + 1),
-        None => 600.0 * laps as f64,
-    };
-    while running(&timer, &contact) {
-        touch_before(&mut contact, &mut car);
-        race_step(&mut contact, Some(&mut pilot));
-        marshal_focus(&mut marshal, venue, &mut car, &contact, &mut tape, &mut pilot, dt);
-        let controls = pilot.controls_in_traffic(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, dt);
+    let limit = 600.0 * laps as f64;
+    while timer.laps.len() < laps {
+        crate::walls::before_step(&mut barriers, &mut car);
+        marshal_robot(&mut marshal, venue, &mut car, &mut tape, &mut pilot, dt);
+        let controls = pilot.controls(track, &mut Taped { car: &mut car, tape: &mut tape }, &out, dt);
         tape.step(&controls);
         out = car.step(&controls, dt);
-        touch_after(&mut contact, &car, dt);
         t += dt;
         if engine_ran.is_none() && !out.drivetrain.stalled && venue.tires.cold_engine {
             engine_ran = Some(t);
@@ -227,10 +199,6 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         }
         if let Some(i) = ev.invalidated {
             println!("  track limits at s = {:.0} m: lap {} invalid", i.s, timer.laps.len() + 1);
-        }
-        field.step(track, dt);
-        if !field.is_empty() {
-            race.update(track, t, &car, contact.as_ref().is_some_and(|c| !c.contacts.is_empty()), &field);
         }
         if let Some(lap) = ev.lap {
             let (text, thermal) = tires.take(&car);
@@ -263,7 +231,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
-            log.push(LapSession::of(qualifying, &timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
+            log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
             return Err("robot stopped making progress".into());
         }
     }
@@ -275,7 +243,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_offset,
         worst_line
     );
-    log.push(LapSession::of(qualifying, &timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
+    log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(
@@ -295,31 +263,11 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     if let Some(text) = plank_wear_text(&car, &[], "runs") {
         println!("plank over the run: {text}; {:.2} mm^3 lost", car.plank_lost() * 1e9);
     }
-    if !field.is_empty() {
-        print_field_laps(&field);
-        println!("{}", race.summary(&field));
+    if marshal.rescues > 0 {
+        println!("the marshal put the robot back on the track {} times", marshal.rescues);
     }
-    finish_session(&contact)?;
-    print_contact(&contact);
-    save_replay(tape, &car, (!field.is_empty()).then(|| field.digest()), record);
-    Ok(contact.and_then(|c| c.race))
-}
-
-/// `drive lap --field N`: each robot's laps, best and valid count, and
-/// what the field cost the physics thread.
-fn print_field_laps(field: &Field) {
-    println!("field (car number = grid slot):");
-    for r in &field.rivals {
-        let valid = r.timer.laps.iter().filter(|l| l.valid()).count();
-        let laps: Vec<String> = r.timer.laps.iter().map(|l| format_lap(l.time)).collect();
-        let contact = if r.touched > 0 { format!("; {:.2} s in contact, deepest {:.0} mm, hardest {:.1} kN", r.touched as f64 * 1e-3, r.deepest * 1e3, r.hardest / 1e3) } else { String::new() };
-        let upright = if r.car.orientation.rotate(Vec3::Z).z > 0.5 { "" } else { ", UPSIDE DOWN" };
-        let rescued = if r.marshal.rescues > 0 { format!(", put back on the track {} times", r.marshal.rescues) } else { String::new() };
-        println!("  #{:<2} slot {:>2}: {}/{} laps valid, best {}  [{}]{contact}{rescued}{upright}", r.number, r.slot + 1, valid, r.timer.laps.len(), hud::lap_text(r.timer.best()), laps.join(", "));
-    }
-    if let Some(t) = field.timing() {
-        println!("  physics: {t}");
-    }
+    save_replay(tape, &car, record);
+    Ok(())
 }
 
 /// Tire temperatures, pressures and thermal grip averaged over a lap

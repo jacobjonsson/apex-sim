@@ -129,7 +129,7 @@ fn verdict(r: &Run) -> String {
 
 /// The comparison table: one row a run.
 pub fn table(runs: &[Run]) -> String {
-    let mut rows = vec![["scenario".to_string(), "seed".into(), "result".into(), "checks".into(), "sim s".into(), "wall s".into(), "contacts".into(), "max N s".into(), "set".into(), "key numbers".into()]];
+    let mut rows = vec![["scenario".to_string(), "seed".into(), "result".into(), "checks".into(), "sim s".into(), "wall s".into(), "max N s".into(), "set".into(), "key numbers".into()]];
     for r in runs {
         let ok = r.verdicts.iter().filter(|v| v.1).count();
         rows.push([
@@ -139,13 +139,12 @@ pub fn table(runs: &[Run]) -> String {
             format!("{ok}/{}", r.verdicts.len()),
             format!("{:.1}", r.t),
             format!("{:.1}", r.wall),
-            r.contacts().len().to_string(),
             format!("{:.0}", r.max_impulse()),
             r.params.changed(),
             r.error.clone().unwrap_or_else(|| (r.scenario.numbers)(r)),
         ]);
     }
-    let widths: Vec<usize> = (0..10).map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0)).collect();
+    let widths: Vec<usize> = (0..9).map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0)).collect();
     let mut s = String::new();
     for (i, r) in rows.iter().enumerate() {
         let cells: Vec<String> = r.iter().enumerate().map(|(c, x)| if c == 9 { x.clone() } else { format!("{x:<w$}", w = widths[c]) }).collect();
@@ -196,8 +195,8 @@ pub fn trace_text(r: &Run) -> String {
     // same run gives the same trace to the byte, so its SHA-256 in an
     // evidence bundle can be checked against a rerun.
     let _ = writeln!(s, "# end at {:.3} s simulated: {}", r.t, verdict(r));
-    for (k, c) in r.cars.iter().enumerate() {
-        let _ = writeln!(s, "#   c{k} #{}: s={:.1} m, {:.2} m across, {:.1} m/s, covered {:.0} m, upright {}, on track {}, marshal {}", c.number, c.at.s, c.at.offset, c.speed, c.progress, c.upright, c.on_track, c.rescues);
+    if let Some(c) = &r.end {
+        let _ = writeln!(s, "#   c0: s={:.1} m, {:.2} m across, {:.1} m/s, covered {:.0} m, upright {}, on track {}, marshal {}", c.at.s, c.at.offset, c.speed, c.progress, c.upright, c.on_track, c.rescues);
     }
     for (name, ok, what) in &r.verdicts {
         let _ = writeln!(s, "# check {}: {name}: {what}", if *ok { "pass" } else { "FAIL" });
@@ -233,13 +232,12 @@ fn json_line(r: &Run, trace: &Path) -> String {
     // A spec's assertions' numbers (`cargo xtask ab` compares each).
     let metrics: Vec<String> = r.metrics.iter().filter_map(|m| m.value.map(|v| format!("{}:{}", json(&format!("{} [{}]", m.name, m.unit)), v))).collect();
     format!(
-        "{{\"scenario\":{},\"seed\":{},\"result\":{},\"sim_s\":{:.3},\"wall_s\":{:.3},\"contacts\":{},\"max_impulse\":{:.1},\"set\":{{{}}},\"marks\":{{{}}},\"metrics\":{{{}}},\"numbers\":{},\"checks\":[{}],\"error\":{},\"trace\":{}}}",
+        "{{\"scenario\":{},\"seed\":{},\"result\":{},\"sim_s\":{:.3},\"wall_s\":{:.3},\"max_impulse\":{:.1},\"set\":{{{}}},\"marks\":{{{}}},\"metrics\":{{{}}},\"numbers\":{},\"checks\":[{}],\"error\":{},\"trace\":{}}}",
         json(r.scenario.name),
         r.seed,
         json(if r.error.is_some() { "error" } else if r.passed() { "pass" } else { "fail" }),
         r.t,
         r.wall,
-        r.contacts().len(),
         r.max_impulse(),
         set.join(","),
         marks.join(","),
@@ -386,7 +384,7 @@ fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
         None => serde_json::json!({ "track": r.scenario.track, "car": super::CAR, "set": set_map }),
     };
     c.assertions = r.verdicts.iter().map(|(n, ok, what)| Assertion { name: n.to_string(), pass: *ok, detail: what.clone() }).collect();
-    c.metrics = vec![Metric::info("simulated", Some(r.t), "s"), Metric::info("contacts", Some(r.contacts().len() as f64), "count"), Metric::info("max_impulse", Some(r.max_impulse()), "N s")];
+    c.metrics = vec![Metric::info("simulated", Some(r.t), "s"), Metric::info("max_impulse", Some(r.max_impulse()), "N s")];
     c.metrics.extend(r.metrics.iter().cloned());
     let mut t = Artifact::new("trace", trace);
     t.hash_in_place(Path::new("."));
@@ -406,7 +404,7 @@ fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
     }
     c.rerun = Some(command(&args));
     if let Some(b) = &r.breach {
-        c.details["invariant"] = serde_json::json!({ "car": b.car, "invariant": b.invariant, "t": b.t, "step": b.step, "detail": b.detail, "state": b.state });
+        c.details["invariant"] = serde_json::json!({ "car": 0, "invariant": b.invariant, "t": b.t, "step": b.step, "detail": b.detail, "state": b.state });
     }
     c.details = serde_json::json!({ "marks": r.marks.iter().map(|(t, m)| serde_json::json!({ "mark": m, "t": t })).collect::<Vec<_>>() });
     c.settle(r.error.is_some() || !r.passed());

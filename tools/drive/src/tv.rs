@@ -1,4 +1,4 @@
-//! TV cameras for watching a race (APE-42): posts along the track, every
+//! TV cameras for watching the car (APE-42): posts along the track, every
 //! [`SPACING`] or so, on alternate sides beyond the edge and up a little,
 //! as a broadcaster places them. The car in view is shown from the post it
 //! is coming up to, until it is [`LEAD`] past it, then from the next; each

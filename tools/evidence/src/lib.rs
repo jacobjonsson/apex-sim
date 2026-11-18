@@ -110,7 +110,7 @@ pub struct Report {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Check {
     /// Stable and unique in the report: `verify.lap`, `test.apex-vehicle.validation::ff1600_targets`,
-    /// `scenario.two_car_pass.seed-3`, `refs.perf_baseline`.
+    /// `scenario.spin_recovery.seed-3`, `refs.perf_baseline`.
     pub id: String,
     pub status: Status,
     /// One line for a table.

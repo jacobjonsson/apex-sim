@@ -1,5 +1,5 @@
 //! The performance gate of `cargo xtask verify --perf`: the bench's and
-//! the field previews' numbers against this machine's baseline.
+//! the perf previews' numbers against this machine's baseline.
 //!
 //! Baselines live in data/perf/baseline.toml, one per machine (GPU, CPU
 //! and its threads: timings only compare on the same hardware) and
@@ -12,7 +12,7 @@
 //! once approved and merged to main. No approved baseline for the
 //! machine and track, or a metric without one, needs review too.
 //!
-//! Timing is noisy (other agents share the machine), so the field
+//! Timing is noisy (other agents share the machine), so the perf
 //! preview runs several times and its medians count, and each metric's
 //! tolerance (below, [`spec`]) is wider than the spread measured between
 //! runs on an unchanged tree, with an absolute floor for the small ones.
@@ -21,11 +21,12 @@
 //! (RTX 5070 Ti, other agents building and rendering alongside), as
 //! (max - min) / median of the three runs' numbers:
 //!
-//! - field previews (medians of 3, 12 cars): fps 0.1 % (vsync-capped at
+//! - perf previews (medians of 3; then with 12 cars, one since APE-386):
+//!   fps 0.1 % (vsync-capped at
 //!   240), GPU frame mean 0.3 % and p99 0.3 %, `set_torque -> write` p99
 //!   0.9 %, input -> force p99 0.9 %, physics busy p50 1.4 % but p99 50 %
 //!   (71 to 108 us; one run's 479), render thread p50 16 %, no underruns
-//! - bench (one run per preset, 24 cars, triple screens): GPU frame mean
+//! - bench (one run per preset, then 24 cars, triple screens): GPU frame mean
 //!   up to 1.1 %, p99 up to 4.5 %, passes up to 4 % (smaller ones less
 //!   than 0.01 ms apart), `set_torque -> write` p99 up to 15 %; fps 5 to
 //!   29 % (the cold first run), input -> force p99 up to 106 %
@@ -47,13 +48,13 @@ use super::{Options, Outcome, round, xtask_rerun};
 
 /// `drive bench` for the gate: the three presets under one sky [s each].
 pub(crate) const BENCH_SECONDS: &str = "8";
-/// The field preview: this long [s], with this many cars.
+/// The perf preview: this long [s] (one car, practice only since
+/// APE-386; it ran with a 12-car field before).
 pub(crate) const PERF_SECONDS: &str = "12";
-pub(crate) const PERF_FIELD: &str = "12";
 
 const BASELINE_PATH: &str = "data/perf/baseline.toml";
 
-/// What the perf steps measured: each field preview's summary and the
+/// What the perf steps measured: each perf preview's summary and the
 /// bench's.
 #[derive(Debug, Default)]
 pub(crate) struct Runs {
@@ -104,12 +105,12 @@ impl Runs {
     }
 }
 
-/// A run's gated numbers: a field preview's, or a bench run's. The bench
-/// runs once per preset, cold for the first, with 24 cars on triple
+/// A run's gated numbers: a perf preview's, or a bench run's. The bench
+/// runs once per preset, cold for the first, on triple
 /// screens and no sound: its GPU times hold to a few per cent, its
 /// `set_torque -> write` p99 to 15 %, but its fps (vsync-capped, 171 to
 /// 240 cold), input -> force p99 (3.3 to 7.0 ms) and physics loop (p99
-/// 200 to 700 us) do not, so only the field previews' medians gate those.
+/// 200 to 700 us) do not, so only the perf previews' medians gate those.
 pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     let mut add = |k: &str, v: &Value| {
@@ -230,7 +231,7 @@ pub(crate) fn parse_baselines(text: &str) -> Option<Vec<Baseline>> {
 
 const HEADER: &str = "# Performance baselines for `cargo xtask verify --perf` (tools/xtask/src/perf.rs):
 # one per machine (GPU / CPU) and track, written by
-# `cargo xtask verify --perf --save-baseline`. Medians of the field
+# `cargo xtask verify --perf --save-baseline`. Medians of the perf
 # previews (perf.*) and the bench's runs (bench.<preset>.*); times in ms
 # unless the name says us.
 ";
@@ -249,7 +250,7 @@ struct Comparison {
     name: String,
     baseline: Option<f64>,
     now: Option<f64>,
-    /// This run's values (one per field preview).
+    /// This run's values (one per perf preview).
     samples: Vec<f64>,
     limit: Option<f64>,
     spec: Spec,

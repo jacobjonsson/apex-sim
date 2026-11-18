@@ -87,8 +87,7 @@ pub struct VisualParams {
 #[serde(deny_unknown_fields)]
 pub struct RobotParams {
     /// Lateral (and braking) acceleration the reference robot plans for
-    /// on the racing line, without the downforce [g]; `--ai-level` and the
-    /// menu's AI level are shares of it.
+    /// on the racing line, without the downforce [g].
     pub pace_g: f64,
 }
 

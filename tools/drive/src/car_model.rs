@@ -1230,8 +1230,11 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
 
 // ------------------------------------------------------ levels of detail
 
-/// How much of a car is drawn ([`CarMeshes::instances_at`]).
+/// How much of a car is drawn ([`CarMeshes::instances_at`]). The mid and
+/// far levels drew the robot field's cars (APE-24, APE-25); with one car
+/// on the track (practice only, APE-386) only the tests draw them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum Lod {
     /// Every part, each moving as it does: ~130 draws.
     Full,
@@ -1242,29 +1245,6 @@ pub enum Lod {
     Far,
 }
 
-/// The pixels per radian [`LOD_DISTANCES`] are for: about a 900 px tall
-/// view with a 50 deg vertical field of view (965).
-pub const REFERENCE_PIXELS_PER_RADIAN: f64 = 1000.0;
-/// Full detail nearer than the first [m], [`Lod::Mid`] nearer than the
-/// second, at the reference resolution. At 15 m a wishbone is 1.5 px thick
-/// and the car 270 px long; at 60 m a wheel is 9 px tall.
-pub const LOD_DISTANCES: [f64; 2] = [15.0, 60.0];
-
-impl Lod {
-    /// The level for a car `distance` [m] from the camera of a view with
-    /// `pixels_per_radian`; `detail` scales the switch distances (the
-    /// quality preset's, 1 at high).
-    pub fn pick(distance: f64, pixels_per_radian: f64, detail: f64) -> Lod {
-        let scale = pixels_per_radian / REFERENCE_PIXELS_PER_RADIAN * detail;
-        if distance < LOD_DISTANCES[0] * scale {
-            Lod::Full
-        } else if distance < LOD_DISTANCES[1] * scale {
-            Lod::Mid
-        } else {
-            Lod::Far
-        }
-    }
-}
 
 /// The coarser levels' pieces, ground frame (wheels about the y axis like
 /// [`Parts::tires`]). Each merges parts of several materials under one, so
@@ -2472,26 +2452,6 @@ mod tests {
         assert!(tread[0] > wall[0] && tread[0] < 80, "tread {tread:?}, sidewall {wall:?}");
     }
 
-    #[test]
-    fn level_of_detail_follows_the_size_on_screen() {
-        let r = REFERENCE_PIXELS_PER_RADIAN;
-        assert_eq!(Lod::pick(5.0, r, 1.0), Lod::Full);
-        assert_eq!(Lod::pick(30.0, r, 1.0), Lod::Mid);
-        assert_eq!(Lod::pick(200.0, r, 1.0), Lod::Far);
-        // Never finer further away.
-        let mut last = Lod::Full;
-        for k in 0..400 {
-            let l = Lod::pick(f64::from(k) * 0.5, r, 1.0);
-            assert!(l >= last, "{k}");
-            last = l;
-        }
-        // Twice the pixels per radian (the triple screens' centre screen is
-        // about that): the same level twice as far; a lower preset's detail
-        // halves the distances.
-        assert_eq!(Lod::pick(25.0, 2.0 * r, 1.0), Lod::Full);
-        assert_eq!(Lod::pick(100.0, 2.0 * r, 1.0), Lod::Mid);
-        assert_eq!(Lod::pick(10.0, r, 0.5), Lod::Mid);
-    }
 
     /// GPU check of the levels: another car seen from 25 m in full and as
     /// [`Lod::Mid`], and from 80 m in full and as [`Lod::Far`], through a

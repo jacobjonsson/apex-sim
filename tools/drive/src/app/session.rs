@@ -8,15 +8,13 @@ use apex_core::{profile, profile_frame, profile_plot, profile_scope};
 use apex_platform::console;
 use apex_platform::dinput::{Access, DirectInput};
 use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
-use crate::autopilot::Autopilot;
 use crate::dash;
 use crate::pads;
 use crate::hud::{self, ClipMeter};
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{CarInputs, TapeWriter, Taped};
-use crate::field::{self, Field, Stepper};
 use crate::scene::Snapshot;
-use crate::sound::{self, SoundTap};
+use crate::sound::SoundTap;
 use apex_track::LapTimer;
 use apex_platform::timing::{PreciseSleeper, set_current_thread_time_critical};
 use apex_vehicle::car::{FL, FR, RL, RR};
@@ -33,11 +31,10 @@ use std::time::{Duration, Instant};
 use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, gear_label};
 use super::display::DisplayArgs;
 use super::AnyResult;
-use super::racing::{QUALIFYING_GRACE, finish_session, format_lap, print_contact, publish_field, race_step, recover, suggested_level, touch_after, touch_before};
 use super::render_loop::render_loop;
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, Shared, hud_data, steering_lock_deg};
 use super::telemetry::{FFB_LANE, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
-use super::venue::{Ended, Venue, save_replay, surface_text};
+use super::venue::{Ended, Venue, format_lap, recover, save_replay, surface_text};
 
 /// Soft lock reaches full opposing force this far past the car's lock.
 const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
@@ -123,7 +120,7 @@ pub(crate) fn drive(
     let mut rows = physics_result?;
     rows.extend(photon);
     write_latency_summary(Path::new(SESSION_LATENCY_PATH), &rows)?;
-    Ok(Ended { race: shared.session.lock().ok().and_then(|mut s| s.take()), restart: shared.restart.load(Ordering::SeqCst) })
+    Ok(Ended { restart: shared.restart.load(Ordering::SeqCst) })
 }
 
 /// The session's latency summary, next to session.csv.
@@ -317,27 +314,14 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let dt = clock.dt();
     let mut car = venue.new_car();
     let mut sound_tap = SoundTap::new(&car);
-    // Robots on the grid ahead (`--field`, APE-24): stepped after the
-    // player's car each step, once its force has gone to the wheel.
-    let mut field = if venue.field > 1 { venue.new_field(&venue.robots.pilot(venue)) } else { Field::default().racing(venue.race, venue.number()) };
-    let mut contact = venue.track.as_ref().map(|t| field::touching(&car, &mut field, &venue.def, t, venue.walls()));
-    let mut field_shots = Vec::with_capacity(field.len());
-    let mut field_sounds = Vec::with_capacity(field.len());
+    // The barriers it can hit (APE-29), on a track.
+    let mut barriers = venue.barriers();
     if venue.pit_box().is_some() {
         println!("practice: you start in the pit lane; the lap timing starts at the start/finish line");
     }
-    if !field.is_empty() {
-        let at = if venue.pit_box().is_some() { "on the grid" } else { "on the grid ahead of you" };
-        println!("field:  {} robots {at} (they follow and keep clear, but do not overtake yet)", field.len());
-    }
-    let mut field = {
-        let shared = Arc::clone(shared);
-        Stepper::new(field, venue.track.as_ref(), clock.dt(), false, move |first, s, a| publish_field(&shared, first, s, a))?
-    };
     // Every input that reaches the car, for `drive replay`.
     let mut tape = TapeWriter::new(&venue.replay_header("driver"));
     let mut timer = LapTimer::new();
-    let mut race_view = None;
     let mut track_hint = None;
     let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
     let mut row = Vec::with_capacity(telemetry_channels().len());
@@ -366,15 +350,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         // F5: this session again (`sessions` runs it anew).
         if shared.restart.load(Ordering::SeqCst) {
             println!("-- restart --");
-            break Ok(());
-        }
-        // Qualifying ends by itself once every car is in (the race
-        // stays: its results are on the screen until you leave).
-        if let Some(r) = contact.as_ref().and_then(|c| c.race.as_ref())
-            && r.is_qualifying()
-            && r.done(QUALIFYING_GRACE)
-        {
-            println!("qualifying is over");
             break Ok(());
         }
         if !ffb.is_running() {
@@ -411,7 +386,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             println!("{}", if paused { "-- paused --" } else { "-- going on --" });
         }
         if ButtonMap::pressed(b.reset, buttons, prev_buttons) || shared.reset.swap(false, Ordering::SeqCst) {
-            recover(venue, &mut car, &mut tape, &contact);
+            recover(venue, &mut car, &mut tape);
             timer.abort();
             resets += 1;
         }
@@ -448,20 +423,18 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         }
 
         // Paused (APE-42): no steps (the time is let go, not caught up
-        // after), no force on the wheel, the engine quiet; the field
-        // waits on the step count.
+        // after), no force on the wheel, the engine quiet.
         let paused = shared.paused.load(Ordering::SeqCst);
         if paused {
             ffb_out = 0.0;
             ffb.set_torque_stamped(0.0, input_stamp);
-            shared.sound.publish(&apex_audio::AudioFrame { stalled: true, listener: sound::listener(&car), ..Default::default() });
+            shared.sound.publish(&apex_audio::AudioFrame { stalled: true, ..Default::default() });
         }
         for _ in 0..if paused { 0 } else { plan.steps } {
             tape.step(&controls);
-            touch_before(&mut contact, &mut car);
-            race_view = race_step(&mut contact, None);
+            crate::walls::before_step(&mut barriers, &mut car);
             out = car.step(&controls, dt);
-            let (impulse, scrape) = touch_after(&mut contact, &car, dt);
+            let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
             sound_tap.touch(impulse, scrape);
             shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
             // Rack torque (ISO, + = turns wheel left) to device (+ = right).
@@ -498,20 +471,13 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
                     rec.record(&row);
                 }
             }
-            if let Some(track) = &venue.track {
-                field.stepped(track, steps, dt);
-            }
         }
 
         if let Ok(mut s) = shared.snapshot.lock() {
             *s = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &s);
             s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
-            s.hud.race = race_view;
             s.hud.paused = paused;
             s.input_stamp = input_stamp;
-        }
-        if field.snapshots(&mut field_shots, &mut field_sounds) {
-            publish_field(shared, 0, &field_shots, &field_sounds);
         }
 
         let t = (now - start).as_secs_f64();
@@ -560,18 +526,13 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     fs::create_dir_all("out/drive")?;
     let path = "out/drive/session.csv";
     rec.write_csv(BufWriter::new(File::create(path)?))?;
-    let finished = field.finish();
-    save_replay(tape, &car, finished.digest, record);
+    save_replay(tape, &car, record);
     // The pads this session ends with, for the next (APE-238).
     if let Some(p) = car.pad_thickness() {
         match pads::save(Path::new(pads::PADS_PATH), car_file, p) {
             Ok(()) => println!("pads:   {:.2} / {:.2} / {:.2} / {:.2} mm left, kept in {} (--pads carried)", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3, pads::PADS_PATH),
             Err(e) => eprintln!("warning: the pads were not kept: {e}"),
         }
-    }
-    finish_session(&contact)?;
-    if let Ok(mut s) = shared.session.lock() {
-        *s = contact.as_ref().and_then(|c| c.race.clone());
     }
     println!(
         "\nsession: {:.0} s, {resets} resets, {:.0} ms of physics dropped (hitches)",
@@ -582,21 +543,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         let valid = timer.laps.iter().filter(|l| l.valid()).count();
         println!("laps: {} ({valid} valid), best {}, ideal {}", timer.laps.len(), hud::lap_text(timer.best()), hud::lap_text(timer.ideal()));
     }
-    if let Some(t) = &finished.timing {
-        println!("field: {t}");
-    }
-    // The robots' level against yours (APE-34).
-    if let (Some(yours), Some(theirs)) = (timer.best(), finished.best) {
-        let level = venue.robots.pace_for(&venue.def) / Autopilot::reference_pace(&venue.def) * 100.0;
-        println!(
-            "robots: best lap {} at level {level:.0}; yours {} ({:+.3} s): to race them evenly, try --ai-level {:.0}",
-            format_lap(theirs),
-            format_lap(yours),
-            yours - theirs,
-            suggested_level(level, theirs, yours)
-        );
-    }
-    print_contact(&contact);
     print_ffb_stats(&stats);
     println!("latency, input to force ({}):", ffb_device_name);
     print_ffb_latency(&ffb_latency);

@@ -419,6 +419,8 @@ pub(crate) fn lap_entries(d: &Value) -> Vec<Entry> {
     }
     let sessions = d["sessions"].as_array().cloned().unwrap_or_default();
     for (k, s) in sessions.iter().enumerate() {
+        // One session; a base from before APE-386 may have had
+        // qualifying first.
         let p = match (sessions.len(), s["qualifying"].as_bool()) {
             (1, _) => String::new(),
             (_, Some(true)) => "qualifying ".into(),
@@ -465,7 +467,7 @@ fn pass_text(d: &Value) -> String {
 const PREVIEW_KEYS: [&str; 8] = ["fps", "gpu_frame_mean_ms", "gpu_frame_p99_ms", "set_torque_to_write_p99_ms", "input_to_force_write_p99_ms", "physics_busy_p99_us", "cpu_render_p50_ms", "audio_underruns"];
 
 /// One rendered run's timing (`drive preview`'s `preview`): the gate's
-/// numbers (`perf::run_metrics`, the field preview's and the bench's
+/// numbers (`perf::run_metrics`, the perf preview's and the bench's
 /// together), plus input -> photon, the render thread's p99 and the FFB
 /// thread's late ticks.
 pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry> {
@@ -522,7 +524,7 @@ pub(crate) fn bench_entries(d: &Value) -> Vec<Entry> {
     out
 }
 
-/// The field previews of `cargo xtask verify --perf`, named as its gate
+/// The perf previews of `cargo xtask verify --perf`, named as its gate
 /// names them (`perf.*`).
 pub(crate) fn perf_entries(d: &Value) -> Vec<Entry> {
     let runs = perf::Runs { previews: vec![d.clone()], bench: None };
@@ -536,7 +538,8 @@ pub(crate) fn perf_entries(d: &Value) -> Vec<Entry> {
 }
 
 /// `drive scenario`'s summary.jsonl: per scenario and seed, the result,
-/// each check, contacts, the marks and the key numbers.
+/// each check, the marks and the key numbers (and car-to-car contacts
+/// from a base before APE-386).
 pub(crate) fn scenario_entries(jsonl: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
@@ -858,18 +861,18 @@ mod tests {
 
     #[test]
     fn scenario_lines_become_metrics() {
-        let jsonl = r#"{"scenario":"two_car_pass","seed":1,"result":"pass","sim_s":20.5,"wall_s":3.1,"contacts":0,"max_impulse":0.0,"set":{},"marks":{"pass":12.25},"numbers":"passed at 12.3 s","checks":[{"name":"passed","pass":true,"detail":"at 12.3 s"}],"error":null,"trace":"x"}"#;
+        let jsonl = r#"{"scenario":"spin_recovery","seed":1,"result":"pass","sim_s":20.5,"wall_s":3.1,"max_impulse":0.0,"set":{},"marks":{"racing again":12.25},"numbers":"racing at 12.3 s","checks":[{"name":"c0 spins","pass":true,"detail":"at 1.2 s"}],"error":null,"trace":"x"}"#;
         let e = scenario_entries(jsonl);
         let names: Vec<&str> = e.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"two_car_pass seed 1: result"));
-        assert!(names.contains(&"two_car_pass seed 1: check passed"));
-        assert!(names.contains(&"two_car_pass seed 1: pass at [s]"));
+        assert!(names.contains(&"spin_recovery seed 1: result"));
+        assert!(names.contains(&"spin_recovery seed 1: check c0 spins"));
+        assert!(names.contains(&"spin_recovery seed 1: racing again at [s]"));
     }
 
     #[test]
     fn lap_summaries_become_metrics() {
         let d = json!({ "pass": true, "track": "zandvoort", "checks": [{ "name": "laps_valid", "pass": true }],
-            "sessions": [{ "qualifying": false, "laps": [{ "lap": 1, "time_s": 81.5, "sectors_s": [20.0, 30.0, 31.5], "valid": true, "validity": "valid" }], "valid": 1, "best_s": 81.5, "real_time_factor": 27.0 }] });
+            "sessions": [{ "laps": [{ "lap": 1, "time_s": 81.5, "sectors_s": [20.0, 30.0, 31.5], "valid": true, "validity": "valid" }], "valid": 1, "best_s": 81.5, "real_time_factor": 27.0 }] });
         let e = lap_entries(&d);
         let get = |n: &str| e.iter().find(|e| e.name == n).map(|e| (e.class, e.value.clone()));
         assert_eq!(get("lap 1 time [s]"), Some((Class::Exact, V::Num(81.5))));

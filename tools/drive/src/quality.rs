@@ -46,7 +46,7 @@ pub struct Preset {
     pub anisotropy: u32,
     /// Scales the scenery's level-of-detail distances (trees, tyre walls).
     pub scenery_detail: f64,
-    /// Scales the cars' level-of-detail distances.
+    /// Scales how far off a car throws only mist (`effects.rs`).
     pub car_detail: f64,
 }
 

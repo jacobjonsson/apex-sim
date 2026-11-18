@@ -40,8 +40,8 @@ NaN, `spin`: 1000 rad/s, `sink`: 5 km under the ground, `skew`: the
 quaternion off unit length), to see the checks catch it:
 
 ```bash
-cargo run --release -p apex-drive -- scenario side_contact --inject nan@1500
-# FAIL side_contact seed 1: invariants hold: c0 state.finite at 1.500 s (step 1500): velocity.x = NaN; state: pos (4.785, 3.927, 6.229) m; ...
+cargo run --release -p apex-drive -- scenario barrier_hit_25 --inject nan@1500
+# FAIL barrier_hit_25 seed 1: invariants hold: c0 state.finite at 1.500 s (step 1500): velocity.x = NaN; state: pos (4.785, 3.927, 6.229) m; ...
 ```
 
 ## Properties

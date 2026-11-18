@@ -3,10 +3,8 @@ use apex_core::telemetry::stream;
 use apex_core::telemetry::Recorder;
 use apex_platform::dinput::InputState;
 use crate::autopilot::Autopilot;
-use crate::race::RaceSetup;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{self, Command, Tape, TapeWriter, Taped};
-use crate::field::{self, Focus};
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_track::{LapTimer, Track, TrackLibrary};
@@ -25,12 +23,10 @@ use super::config::{ButtonMap, ControlsConfig, DisplayConfig, Place, ShifterMap,
 use super::display::{DisplayArgs, ShotView, frame_screens};
 use super::{Cli, DEFAULT_AIR_C, DEFAULT_CAR, FuelArg, Mode, Options, ROAD_ABOVE_AIR_C, parse};
 use super::playback::Playback;
-use super::racing::{format_lap, recover, suggested_level, touch_after, touch_before, traffic};
-use super::render_loop::next_followed;
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, lockstep_steps, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
-use super::venue::{PadsArg, Robot, TireStart, Venue, track_mismatch};
+use super::venue::{PadsArg, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
 /// Every library track says where it is, so the sun can be put
 /// where it is there; the default is a summer afternoon.
@@ -99,12 +95,7 @@ fn venue(tires: TireStart) -> Venue {
         track_file: None,
         track_id: None,
         wet: None,
-        field: 1,
-        grid_slot: None,
-        robots: Robot::default(),
         damage: false,
-        race: None,
-        grid: None,
         walls: Arc::default(),
         fuel_arg: None,
         fuel: None,
@@ -141,7 +132,7 @@ fn every_library_track_has_a_valid_robot_lap() {
             .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
             .map(|(car_file, pace, entry)| {
                 let data = &data;
-                let robot = Robot { centreline: false, pace, level: None };
+                let robot = Robot { centreline: false, pace };
                 s.spawn(move || {
                     let venue = Venue::open(data, car_file, Some(Some(&entry.id)), tires, true, None).expect("venue");
                     let track = venue.track.clone().expect("track");
@@ -314,7 +305,7 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let cold = v.new_car();
     let warm_oil = cold.definition().params.engine.oil.warm;
     assert!(cold.engine_temperature() == ambient.air && cold.drivetrain().stalled());
-    assert_eq!(v.robot_car().engine_temperature(), warm_oil);
+    assert_eq!(Venue { tires: TireStart { cold_engine: false, ..v.tires }, ..v.clone() }.new_car().engine_temperature(), warm_oil);
     let reset = v.reset_car(&cold);
     assert!(reset.engine_temperature() == ambient.air && !reset.drivetrain().stalled());
     assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
@@ -463,7 +454,7 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
             pilot.reset();
         }
         if k == 6500 {
-            recover(&v, &mut car, &mut tape, &None);
+            recover(&v, &mut car, &mut tape);
             pilot.reset();
         }
         let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
@@ -480,82 +471,48 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
     assert_eq!(pb.car.state_digest(), car.state_digest());
 }
 
-/// The session fuels the cars (APE-189): none in practice; a race
-/// its laps and a cool-down lap, qualifying its minutes and two
-/// laps, 5 % over the robot's estimate, up to a full tank;
-/// `--fuel` over all of it, within the tank. The cars carry it.
+/// Practice fuels the car (APE-189): none, the car as weighed; `--fuel`
+/// (or the menu's share) within the tank. The car carries it.
 #[test]
 fn the_session_sets_the_fuel() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) };
     let tank = v.def.params.fuel.unwrap();
-    let fuel = |race: Option<RaceSetup>, arg: Option<FuelArg>| Venue { race, fuel_arg: arg, ..v.clone() }.refuel().map(|v| v.fuel);
-    assert_eq!(fuel(None, None).unwrap(), None, "practice: the car as weighed");
+    let fuel = |arg: Option<FuelArg>| Venue { fuel_arg: arg, ..v.clone() }.refuel().map(|v| v.fuel);
+    assert_eq!(fuel(None).unwrap(), None, "practice: the car as weighed");
     let (per_lap, lap) = v.fuel_estimate().unwrap();
     assert!((0.4..0.6).contains(&per_lap) && (110.0..130.0).contains(&lap), "{per_lap} kg a lap, {lap} s");
-    let race = fuel(Some(RaceSetup::race(10, 1)), None).unwrap().unwrap();
-    assert!((race - 1.05 * 11.0 * per_lap).abs() < 1e-9, "{race} kg");
-    let qualifying = fuel(Some(RaceSetup::qualifying(600)), None).unwrap().unwrap();
-    assert!((qualifying - 1.05 * (600.0 / lap + 2.0) * per_lap).abs() < 1e-9, "{qualifying} kg");
-    assert_eq!(fuel(Some(RaceSetup::race(200, 1)), None).unwrap(), Some(tank.capacity()), "no more than a full tank");
-    assert_eq!(fuel(Some(RaceSetup::race(10, 1)), Some(FuelArg::Full)).unwrap(), Some(tank.capacity()));
-    assert_eq!(fuel(None, Some(FuelArg::Litres(10.0))).unwrap(), Some(10.0 * tank.density_kg_per_l));
-    assert_eq!(fuel(None, Some(FuelArg::Share(0.4))).unwrap(), Some(0.4 * tank.capacity()), "the menu's share");
-    assert!(fuel(None, Some(FuelArg::Litres(tank.capacity_l + 1.0))).is_err(), "more than the tank holds");
-    let fuelled = Venue { race: Some(RaceSetup::race(10, 1)), ..v.clone() }.refuel().unwrap();
-    assert_eq!(fuelled.new_car().fuel(), Some(race));
+    assert_eq!(fuel(Some(FuelArg::Full)).unwrap(), Some(tank.capacity()));
+    assert_eq!(fuel(Some(FuelArg::Litres(10.0))).unwrap(), Some(10.0 * tank.density_kg_per_l));
+    assert_eq!(fuel(Some(FuelArg::Share(0.4))).unwrap(), Some(0.4 * tank.capacity()), "the menu's share");
+    assert!(fuel(Some(FuelArg::Litres(tank.capacity_l + 1.0))).is_err(), "more than the tank holds");
+    let fuelled = Venue { fuel_arg: Some(FuelArg::Litres(10.0)), ..v.clone() }.refuel().unwrap();
+    assert_eq!(fuelled.new_car().fuel(), Some(10.0 * tank.density_kg_per_l));
     // A car without a tank carries none, and refuses --fuel.
     let mut bare = v.clone();
     bare.def.params.fuel = None;
     bare.fuel_plan = Arc::default();
-    assert_eq!(Venue { race: Some(RaceSetup::race(10, 1)), ..bare.clone() }.refuel().unwrap().fuel, None);
+    assert_eq!(bare.clone().refuel().unwrap().fuel, None);
     assert!(Venue { fuel_arg: Some(FuelArg::Full), ..bare }.refuel().is_err());
 }
 
-/// A grid from qualifying (APE-39): this car to the slot of its
-/// number, every robot to its number's slot with its own driver;
-/// the replay header keeps the grid.
-#[test]
-fn qualifying_sets_the_grid() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
-    let robots = Robot { centreline: false, pace: Some(1.0), level: None };
-    let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
-    assert_eq!((v.grid_slot, v.number()), (Some(3), 4));
-    let v = v.with_grid(vec![4, 2, 1, 3]);
-    assert_eq!((v.grid_slot, v.number()), (Some(0), 4));
-    let field = v.new_field(&robots.pilot(&v));
-    let slots: Vec<(usize, u32)> = field.rivals.iter().map(|r| (r.slot, r.number)).collect();
-    assert_eq!(slots, vec![(1, 2), (2, 1), (3, 3)]);
-    assert!(field.rivals.iter().all(|r| r.pilot.driver.number == r.number));
-    let track = v.track.clone().unwrap();
-    let (x, y, _) = track.grid_slot(2);
-    assert!((field.rivals[1].car.position - Vec3::new(x, y, field.rivals[1].car.position.z)).length() < 1e-9);
-    let h = v.replay_header("test");
-    assert_eq!(h.grid.as_deref(), Some(&[4, 2, 1, 3][..]));
-    assert_eq!(Venue::from_replay(&h, &data).unwrap().number(), 4);
-}
-
 /// Practice in `drive` starts the driver in the pit box, and a reset
-/// goes back there; the robots keep the grid, a race or qualifying
-/// starts on it, and a replay starts where the session did. Parked
-/// there the car stays put, and no lap is timed before it reaches the
+/// goes back there; the robot modes start at the track's start
+/// position, and a replay starts where the session did. Parked there
+/// the car stays put, and no lap is timed before it reaches the
 /// start/finish line.
 #[test]
 fn practice_starts_in_the_pit_lane() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
     let track = Arc::new(track);
-    let robots = Robot { centreline: false, pace: Some(1.0), level: None };
-    let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) }.with_field(4, Focus::Back, robots);
+    let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) };
     let (x, y, _) = track.pit_start().expect("zandvoort has a pit lane");
     let from = |car: &Car, (x, y): (f64, f64)| (car.position.x - x).hypot(car.position.y - y);
     let at = |car: &Car| from(car, (x, y));
     let mut car = v.new_car();
     assert!(at(&car) < 1e-9, "the driver starts in the pit box");
-    let field = v.new_field(&robots.pilot(&v));
-    assert!(field.rivals.iter().all(|r| r.slot < 3), "the robots keep the grid ahead");
     let mut timer = LapTimer::new();
     for k in 0..2000 {
         car.step(&Controls { brake: 0.3, ..Default::default() }, 1e-3);
@@ -570,78 +527,11 @@ fn practice_starts_in_the_pit_lane() {
     assert!(h.pit_start);
     let back = Venue::from_replay(&h, &data).unwrap();
     assert_eq!(back.new_car().state_digest(), h.start_digest);
-    // A race starts on the grid; so does practice in the robot modes.
-    let (gx, gy, _) = track.grid_slot(3);
-    let raced = Venue { race: Some(RaceSetup::race(3, 1)), ..v.clone() };
-    assert!(from(&raced.new_car(), (gx, gy)) < 1e-9);
-    assert!(!raced.replay_header("test").pit_start);
+    // The robot modes start at the track's start position.
+    let (sx, sy, _) = track.start_position();
     let robot_mode = Venue { pit_start: false, ..v };
-    assert!(from(&robot_mode.new_car(), (gx, gy)) < 1e-9);
-}
-
-/// A session with a field (APE-27): the header brings back the
-/// field, the car's grid slot and the robots; playback drives the
-/// robots again and ends with the field's digest. A field that ends
-/// elsewhere is caught.
-#[test]
-fn a_field_replays_bit_identical_and_a_changed_one_is_caught() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
-    let robots = Robot { centreline: false, pace: Some(1.0), level: None };
-    let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) }.with_field(4, Focus::Middle, robots);
-    assert_eq!((v.field, v.grid_slot, v.number()), (4, Some(2), 3));
-    let h = v.replay_header("test");
-    assert_eq!((h.field, h.grid_slot, h.robots_centreline, h.robots_pace), (4, Some(2), false, Some(1.0)));
-    let track = v.track.clone().unwrap();
-    let mut car = v.new_car();
-    let mut pilot = robots.pilot(&v);
-    let mut field = v.new_field(&pilot);
-    let mut contact = Some(field::touching(&car, &mut field, &v.def, &track, v.walls()));
-    let mut tape = TapeWriter::new(&h);
-    let mut out = CarOutput::default();
-    for _ in 0..4000 {
-        touch_before(&mut contact, &mut car);
-        let c = pilot.controls_in_traffic(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, traffic(&contact), 0, 1e-3);
-        tape.step(&c);
-        out = car.step(&c, 1e-3);
-        touch_after(&mut contact, &car, 1e-3);
-        field.step(&track, 1e-3);
-    }
-    tape.field_end(field.digest());
-    let bytes = tape.finish(&car);
-    let parsed = Tape::parse(bytes.clone()).unwrap();
-    assert_eq!(parsed.field_digest, Some(field.digest()));
-    let back = Venue::from_replay(&parsed.header, &data).unwrap();
-    assert_eq!((back.field, back.grid_slot, back.robots), (4, Some(2), robots));
-    let mut pb = Playback::new(&parsed, &back);
-    while pb.step(&mut Vec::new()) {}
-    let verdict = pb.verdict(&parsed).unwrap();
-    assert!(verdict.contains("the 3 other cars too"), "{verdict}");
-    // The same file with another field digest: diverged.
-    let mut bad = bytes;
-    let at = bad.len() - 17 - 8;
-    bad[at] ^= 1;
-    let parsed = Tape::parse(bad).unwrap();
-    let mut pb = Playback::new(&parsed, &back);
-    while pb.step(&mut Vec::new()) {}
-    assert!(pb.verdict(&parsed).is_err());
-}
-
-#[test]
-fn the_suggested_level_matches_your_pace() {
-    assert!((suggested_level(100.0, 58.0, 58.0) - 100.0).abs() < 1e-9);
-    let slower = suggested_level(100.0, 58.0, 59.5);
-    assert!((90.0..94.0).contains(&slower), "{slower}");
-    assert!(suggested_level(100.0, 58.0, 57.5) > 100.0);
-    assert_eq!(suggested_level(100.0, 58.0, 90.0), 50.0);
-}
-
-#[test]
-fn the_followed_car_steps_round_the_numbers() {
-    assert_eq!(next_followed(3, vec![1, 2, 4], 0, true), 4);
-    assert_eq!(next_followed(3, vec![1, 2, 4], 4, true), 1);
-    assert_eq!(next_followed(3, vec![1, 2, 4], 1, false), 4);
-    assert_eq!(next_followed(3, vec![1, 2, 4], 0, false), 2);
+    assert!(from(&robot_mode.new_car(), (sx, sy)) < 1e-9);
+    assert!(!robot_mode.replay_header("test").pit_start);
 }
 
 #[test]
@@ -745,7 +635,7 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
     let venue = Venue::open(&data, DEFAULT_CAR, Some(None), tires, true, None).expect("venue");
     let track = venue.track.clone().expect("track");
-    let robot = Robot { centreline: false, pace: None, level: None };
+    let robot = Robot { centreline: false, pace: None };
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let total = repeatable_steps(0.8);
     assert_eq!(total, 800);
@@ -923,14 +813,17 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
         &["--rain", "-0.5"],
         &["--volume", "1.5"],
         &["--msaa", "four"],
-        &["--field", "0"],
         &["--camera", "drone"],
-        &["--race", "0"],
-        &["--qualify", "0.1"],
+        // Races, qualifying and robot opponents went (APE-386).
+        &["--field", "12"],
+        &["--race", "5"],
+        &["--qualify", "10"],
+        &["--ai-level", "95"],
+        &["--follow", "2"],
+        &["--listen-at", "300"],
         &["--fuel", "-1"],
         &["--fuel", "half"],
         &["--fuel"],
-        &["--field", "61"],
         &["--gpu-budget", "0"],
         &["--wet", "2"],
         &["--pace", "0"],
@@ -964,15 +857,15 @@ fn the_documented_command_lines_parse() {
 
     let (mode, o) = runs(&["bench", "--lap", "--date", "01-15"]);
     assert!(mode == Mode::Bench { seconds: 20.0 } && o.display.lap && o.display.date.as_deref() == Some("01-15"));
-    let (mode, o) = runs(&["bench", "10", "--quality", "low", "--field", "24", "--size", "5760x1080", "--gpu-budget", "2.083", "--count-pixels", "--skies", "june,evening"]);
+    let (mode, o) = runs(&["bench", "10", "--quality", "low", "--size", "5760x1080", "--gpu-budget", "2.083", "--count-pixels", "--skies", "june,evening"]);
     assert_eq!(mode, Mode::Bench { seconds: 10.0 });
     let d = &o.display;
-    assert!(d.quality == Some(Quality::Low) && d.field == Some(24) && d.size == Some((5760, 1080)) && d.gpu_budget == Some(2.083) && d.count_pixels);
+    assert!(d.quality == Some(Quality::Low) && d.size == Some((5760, 1080)) && d.gpu_budget == Some(2.083) && d.count_pixels);
     assert_eq!(runs(&["bench", "--skies", "all"]).1.display.skies.as_deref(), Some("all"));
 
     assert_eq!(runs(&["lap"]).0, Mode::Lap { laps: 2 });
-    let (_, o) = runs(&["lap", "--race", "5", "--qualify", "10", "--camera", "tv"]);
-    assert!(o.race == Some(5) && o.qualify == Some(10.0) && o.display.camera.as_deref() == Some("tv"));
+    let (_, o) = runs(&["lap", "--camera", "tv"]);
+    assert_eq!(o.display.camera.as_deref(), Some("tv"));
     let (mode, o) = runs(&["lap", "3", "--track", "zandvoort"]);
     assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("zandvoort"));
     let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);
@@ -1070,7 +963,7 @@ fn every_option_parses() {
         "--no-shadows", "--no-ao", "--no-auto-exposure", "--head-movement", "--date", "2026-01-15", "--time", "18:30", "--sun", "-5,270",
         "--clouds", "0.5", "--visibility", "12", "--rain", "0.3", "--test-scene", "--ambient", "-5", "--track-temp", "10",
         "--warm-tires", "--no-thermal-grip", "--wet", "0.5", "--no-auto-start", "--record", "out/x.replay", "--stream-port", "5000",
-        "--no-sound", "--volume", "0", "--no-dash", "--listen-at", "300", "--damage", "--ai-level", "92",
+        "--no-sound", "--volume", "0", "--no-dash", "--damage",
     ]);
     assert_eq!(mode, Mode::Drive);
     assert!(o.car_file == "cars/x.toml" && o.track.as_deref() == Some("t") && o.proving_ground && o.gain == Some(0.8));
@@ -1080,8 +973,7 @@ fn every_option_parses() {
     assert!(d.clouds == Some(0.5) && d.visibility == Some(12.0) && d.rain == Some(0.3) && d.test_scene && !d.sound.enabled && d.volume_set);
     assert!(o.tires.warm && !o.tires.warm_brakes && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
     assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
-    assert_eq!(o.listen_at, Some(300.0));
-    assert!(o.damage && o.ai_level == Some(92.0));
+    assert!(o.damage);
     // The road defaults to the air plus 5; --no-stream; --track
     // after --proving-ground wins, as before.
     let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);
@@ -1109,7 +1001,7 @@ fn fluid_age_and_pads_set_the_driver_s_brakes() {
     assert!((f.water_percent - 2.0).abs() < 1e-12 && v.fluid_water == Some(f.water_percent));
     assert!(f.boiling_point() < f.dry_boiling_point_c + ZERO_CELSIUS - 40.0, "{}", f.boiling_point());
     assert_eq!(v.new_car().pad_thickness(), Some([4e-3; 4]));
-    assert_eq!(v.robot_car().pad_thickness(), Some([12e-3; 4]), "the robots start on new pads");
+    assert_eq!(Venue { pads: None, ..v.clone() }.new_car().pad_thickness(), Some([12e-3; 4]), "new pads unless set");
     assert!(v.brakes_text().starts_with("pads 4.00 / 4.00"), "{}", v.brakes_text());
     assert!(venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(30.0)), None).is_err());
     let new = venue(TireStart::default()).with_brakes(Some(PadsArg::New), None).unwrap();

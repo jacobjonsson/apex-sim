@@ -62,31 +62,21 @@ impl MainItem {
     }
 }
 
-/// The track screen's rows after the tracks: the session's options
-/// (APE-41): the race's laps (0: practice), qualifying first, how many
-/// robots and how fast; the fuel at the start (APE-220); your brake pads
-/// and every car's brake fluid (APE-238).
+/// The track screen's rows after the tracks: the practice session's
+/// options: the fuel at the start (APE-220); your brake pads and the
+/// car's brake fluid (APE-238).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackOption {
-    Laps,
-    Qualifying,
-    Opponents,
-    AiLevel,
     Fuel,
     Pads,
     Fluid,
 }
 
 impl TrackOption {
-    pub const ALL: [TrackOption; 7] =
-        [TrackOption::Laps, TrackOption::Qualifying, TrackOption::Opponents, TrackOption::AiLevel, TrackOption::Fuel, TrackOption::Pads, TrackOption::Fluid];
+    pub const ALL: [TrackOption; 3] = [TrackOption::Fuel, TrackOption::Pads, TrackOption::Fluid];
 
     pub fn label(self) -> &'static str {
         match self {
-            TrackOption::Laps => "Laps",
-            TrackOption::Qualifying => "Qualifying",
-            TrackOption::Opponents => "Opponents",
-            TrackOption::AiLevel => "AI level",
             TrackOption::Fuel => "Fuel",
             TrackOption::Pads => "Brake pads",
             TrackOption::Fluid => "Brake fluid",
@@ -98,17 +88,8 @@ impl TrackOption {
     }
 }
 
-/// Most laps the track screen offers.
-pub const MAX_LAPS: u32 = 50;
-/// Qualifying: 0 (none) to this many minutes, in steps.
-pub const MAX_QUALIFYING: u32 = 30;
-pub const QUALIFYING_STEP: u32 = 5;
-/// Robots: up to a 60-car grid.
-pub const MAX_OPPONENTS: u32 = 59;
-/// The robots' pace, percent of the reference robot's (`--ai-level`).
-pub const AI_LEVELS: [u32; 3] = [50, 110, 5];
-/// Fuel at the start: auto (0: what the session needs, none in practice)
-/// or a share of every car's tank, percent in steps (APE-220).
+/// Fuel at the start: none (0: the car as its `[mass]` weighs it) or a
+/// share of the tank, percent in steps (APE-220).
 pub const FUEL_STEP: u32 = 10;
 /// The brake fluid's age: fresh (0) to this many months, in steps
 /// (APE-238; water taken up, `apex_vehicle::brakes::FluidParams`).
@@ -171,38 +152,22 @@ pub struct Selection {
     pub track_id: String,
     /// Car file, relative to data/.
     pub car_file: String,
-    /// Laps to race; None: practice, no end.
-    pub laps: Option<u32>,
-    /// Qualifying first [minutes]; None: straight to the race.
-    pub qualifying: Option<u32>,
-    /// Robots on the track with you, and their pace [% of the reference
-    /// robot's].
-    pub opponents: u32,
-    pub ai_level: u32,
-    /// Every car's fuel at the start [% of its tank]; None: what the
-    /// session needs (none in practice).
+    /// The car's fuel at the start [% of its tank]; None: none.
     pub fuel: Option<u32>,
     /// Your car's brake pads as the last `drive` session left them
     /// (APE-238); false: new.
     pub pads_carried: bool,
-    /// Every car's brake fluid's age [months]; 0: fresh, as the car file
+    /// The car's brake fluid's age [months]; 0: fresh, as the car file
     /// gives it.
     pub fluid_months: u32,
 }
 
 impl Selection {
-    /// "5 laps after 10 minutes of qualifying, 6 opponents at 95 %".
+    /// "practice, tank 20 % full, pads carried over".
     pub fn session(&self) -> String {
-        let mut s = self.laps.map_or("practice".into(), |n| format!("{n} lap{}", if n == 1 { "" } else { "s" }));
-        if let Some(q) = self.qualifying {
-            s.push_str(&format!(" after {q} minutes of qualifying"));
-        }
-        match self.opponents {
-            0 => s.push_str(", alone"),
-            n => s.push_str(&format!(", {n} opponent{} at {} %", if n == 1 { "" } else { "s" }, self.ai_level)),
-        }
+        let mut s = String::from("practice");
         if let Some(f) = self.fuel {
-            s.push_str(&format!(", tanks {f} % full"));
+            s.push_str(&format!(", tank {f} % full"));
         }
         if self.pads_carried {
             s.push_str(", pads carried over");
@@ -480,15 +445,10 @@ pub struct Menu {
     /// `CAR_ROWS_SHOWN` at a time), moved to keep the highlight in view.
     pub track_scroll: usize,
     pub car_scroll: usize,
-    /// The chosen track and car (indices), and laps (0: practice).
+    /// The chosen track and car (indices).
     pub track: usize,
     pub car: usize,
-    pub laps: u32,
-    /// Qualifying [minutes, 0: none], robots and their level [%].
-    pub qualifying: u32,
-    pub opponents: u32,
-    pub ai_level: u32,
-    /// Fuel at the start [% of the tank, 0: auto].
+    /// Fuel at the start [% of the tank, 0: none].
     pub fuel: u32,
     /// Brake pads carried over (else new), the fluid's age [months].
     pub pads_carried: bool,
@@ -527,10 +487,6 @@ impl Menu {
             car_scroll: 0,
             track,
             car: 0,
-            laps: 0,
-            qualifying: 0,
-            opponents: 11,
-            ai_level: 100,
             fuel: 0,
             pads_carried: false,
             fluid_months: 0,
@@ -546,10 +502,6 @@ impl Menu {
         Selection {
             track_id: self.tracks[self.track].id.clone(),
             car_file: self.cars[self.car].file.clone(),
-            laps: (self.laps > 0).then_some(self.laps),
-            qualifying: (self.qualifying > 0).then_some(self.qualifying),
-            opponents: self.opponents,
-            ai_level: self.ai_level,
             fuel: (self.fuel > 0).then_some(self.fuel),
             pads_carried: self.pads_carried,
             fluid_months: self.fluid_months,
@@ -566,10 +518,6 @@ impl Menu {
             (v as i64 + i64::from(dir) * i64::from(by)).clamp(i64::from(lo), i64::from(hi)) as u32
         };
         match opt {
-            TrackOption::Laps => self.laps = step(self.laps, 0, MAX_LAPS, 1),
-            TrackOption::Qualifying => self.qualifying = step(self.qualifying, 0, MAX_QUALIFYING, QUALIFYING_STEP),
-            TrackOption::Opponents => self.opponents = step(self.opponents, 0, MAX_OPPONENTS, 1),
-            TrackOption::AiLevel => self.ai_level = step(self.ai_level, AI_LEVELS[0], AI_LEVELS[1], AI_LEVELS[2]),
             TrackOption::Fuel => self.fuel = step(self.fuel, 0, 100, FUEL_STEP),
             TrackOption::Pads => self.pads_carried = !self.pads_carried,
             TrackOption::Fluid => self.fluid_months = step(self.fluid_months, 0, MAX_FLUID_MONTHS, FLUID_STEP),
@@ -851,73 +799,30 @@ mod tests {
     }
 
     #[test]
-    fn track_screen_picks_the_track_and_laps_and_skips_what_is_not_there() {
+    fn track_screen_picks_the_track() {
         let mut m = menu();
         press(&mut m, &[Down, Select, Up]);
         assert_eq!((m.track_row, m.track), (0, 0));
         press(&mut m, &[Up]);
         assert_eq!(m.track_row, 0, "stays at the top");
-        // Down past the tracks to Laps.
+        // Down past the tracks to the first option, the fuel.
         press(&mut m, &[Down, Down, Down]);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel));
         assert_eq!(m.track, 2, "the last track highlighted stays chosen");
-        press(&mut m, &[Left, Right, Right, Right]);
-        assert_eq!(m.laps, 3);
-        press(&mut m, &[Left, Left, Left, Left]);
-        assert_eq!(m.laps, 0, "0 is practice");
-        press(&mut m, &[Right, Right, Right, Right, Right, Select, Back]);
+        press(&mut m, &[Back]);
         assert_eq!(m.screen, Screen::Main);
-        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), laps: Some(6), qualifying: None, opponents: 11, ai_level: 100, fuel: None, pads_carried: false, fluid_months: 0 }));
+        assert_eq!(press(&mut m, &[Up, Select]), Outcome::Drive(Selection { track_id: "c".into(), car_file: "cars/x.toml".into(), fuel: None, pads_carried: false, fluid_months: 0 }));
         // Reopened, the highlight starts on the chosen track.
         press(&mut m, &[Down, Select]);
         assert_eq!(m.track_row, 2);
     }
 
-    /// The session (APE-41): qualifying in 5-minute steps (select goes
-    /// round to none), opponents 0 to 59, the AI level 50 to 110 % in
-    /// 5s; all reach the selection.
-    #[test]
-    fn track_screen_sets_up_the_race() {
-        let mut m = menu();
-        press(&mut m, &[Down, Select, Home, Down, Down, Down, Right, Right, Down]);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Qualifying));
-        press(&mut m, &[Right, Right, Left, Right]);
-        assert_eq!(m.qualifying, 10);
-        for _ in 0..10 {
-            m.input(Right);
-        }
-        assert_eq!(m.qualifying, MAX_QUALIFYING);
-        press(&mut m, &[Select]);
-        assert_eq!(m.qualifying, 0, "round to none");
-        press(&mut m, &[Select, Select, Down]);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Opponents));
-        for _ in 0..70 {
-            m.input(Right);
-        }
-        assert_eq!(m.opponents, MAX_OPPONENTS);
-        for _ in 0..70 {
-            m.input(Left);
-        }
-        assert_eq!(m.opponents, 0);
-        press(&mut m, &[Right, Right, Right, Down, Left, Left]);
-        assert_eq!((m.track_option(m.track_row), m.ai_level), (Some(TrackOption::AiLevel), 90));
-        for _ in 0..20 {
-            m.input(Right);
-        }
-        assert_eq!(m.ai_level, 110);
-        press(&mut m, &[Back]);
-        m.main_row = 0;
-        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
-        assert_eq!((sel.laps, sel.qualifying, sel.opponents, sel.ai_level), (Some(2), Some(10), 3, 110));
-        assert_eq!(sel.fuel, None, "auto");
-    }
-
-    /// The fuel (APE-220): auto, then a share of the tank in 10 % steps up
-    /// to full; select goes round to auto.
+    /// The fuel (APE-220): none, then a share of the tank in 10 % steps
+    /// up to full; select goes round to none.
     #[test]
     fn track_screen_sets_the_fuel() {
         let mut m = menu();
-        press(&mut m, &[Down, Select, End, Down, Down, Down, Down, Down]);
+        press(&mut m, &[Down, Select, End, Down]);
         assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel));
         press(&mut m, &[Right, Right, Right]);
         assert_eq!(m.fuel, 30);
@@ -926,12 +831,12 @@ mod tests {
         }
         assert_eq!(m.fuel, 100);
         press(&mut m, &[Select]);
-        assert_eq!(m.fuel, 0, "round to auto");
+        assert_eq!(m.fuel, 0, "round to none");
         press(&mut m, &[Right, Right, Back]);
         m.main_row = 0;
         let Outcome::Drive(sel) = m.input(Select) else { panic!() };
         assert_eq!(sel.fuel, Some(20));
-        assert!(sel.session().ends_with(", tanks 20 % full"), "{}", sel.session());
+        assert_eq!(sel.session(), "practice, tank 20 % full");
     }
 
     /// The brakes (APE-238): pads new or carried over, either way round;
@@ -940,7 +845,7 @@ mod tests {
     #[test]
     fn track_screen_sets_the_pads_and_the_fluid() {
         let mut m = menu();
-        press(&mut m, &[Down, Select, End, Down, Down, Down, Down, Down, Down]);
+        press(&mut m, &[Down, Select, End, Down, Down]);
         assert_eq!(m.track_option(m.track_row), Some(TrackOption::Pads));
         press(&mut m, &[Right]);
         assert!(m.pads_carried);
@@ -972,7 +877,7 @@ mod tests {
         m.main_row = 0;
         let Outcome::Drive(sel) = m.input(Select) else { panic!() };
         assert_eq!(sel.car_file, "cars/y.toml");
-        assert_eq!(sel.laps, None);
+        assert_eq!(sel.session(), "practice");
     }
 
     #[test]
@@ -1086,9 +991,9 @@ mod tests {
             assert!(shown(m.track_scroll, TRACK_ROWS_SHOWN).contains(&i));
         }
         assert_eq!(m.track_scroll, 20 - TRACK_ROWS_SHOWN);
-        // On to the laps: the list stays at its end.
+        // On to the options: the list stays at its end.
         m.input(Down);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel));
         assert_eq!((m.track, m.track_scroll), (19, 20 - TRACK_ROWS_SHOWN));
         // Back up to the top.
         for _ in 0..25 {
@@ -1142,9 +1047,9 @@ mod tests {
         press(&mut m, &[Home]);
         assert_eq!((m.track, m.track_scroll), (0, 0));
         press(&mut m, &[End, Down]);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps));
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel));
         press(&mut m, &[PageDown, End]);
-        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Laps), "down a page from the options stays");
+        assert_eq!(m.track_option(m.track_row), Some(TrackOption::Fuel), "down a page from the options stays");
         press(&mut m, &[PageUp]);
         assert_eq!((m.track_row, m.track), (20 - TRACK_ROWS_SHOWN, 20 - TRACK_ROWS_SHOWN), "up a page from the options: from the last track");
         press(&mut m, &[Back]);

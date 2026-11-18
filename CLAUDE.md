@@ -80,8 +80,8 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- preview [SECONDS]`: renderer
     check, a robot drives
   - `cargo run --release -p apex-drive -- bench [SECONDS]`: the preview
-    on triple screens (5760x1080) with a 24-car field, once per quality
-    preset; GPU per pass against the budget, `out/drive/bench.csv`
+    on triple screens (5760x1080), once per quality preset; GPU per pass
+    against the budget, `out/drive/bench.csv`
   - `preview`, `bench`, `menu-preview` and the GPU tests queue on a
     machine-wide GPU lock (it prints who holds it and how long it waited;
     `APEX_GPU_LOCK=0` skips it, `APEX_GPU_LOCK_TIMEOUT=S` bounds the wait)
@@ -96,24 +96,23 @@ We track the project in Linear, team **APE**
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list
     [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE]`: named
-    headless scenarios (two_car_pass, standing_start_12, barrier_hit_25,
-    side_contact, spin_recovery, and the TOML specs in `data/scenarios/`:
-    ff1600_launch, ff1600_braking, ff1600_skidpad, ff1600_kerb;
-    docs/SCENARIOS.md), each checked, scenarios x seeds on every
-    core; a table, `out/scenario/summary.txt` and `summary.jsonl`, and a
-    trace per run in `out/scenario/<name>/<seed>.trace`: one line per
-    robot decision (follow, room, room.wait and why, defend, recover...),
-    contact or barrier episode, marshal, spin, pass. Grep the trace rather
-    than adding debug prints; add events in `trace.rs` where a decision
-    is made (hooks read only: tracing must not change the cars). `--set`
-    tries a scenario's number, `contact.*` or `driver.*` without editing
+    headless scenarios (barrier_hit_25, spin_recovery, and the TOML specs
+    in `data/scenarios/`: ff1600_launch, ff1600_braking, ff1600_skidpad,
+    ff1600_kerb; docs/SCENARIOS.md), each checked, scenarios x seeds on
+    every core; a table, `out/scenario/summary.txt` and `summary.jsonl`,
+    and a trace per run in `out/scenario/<name>/<seed>.trace`: one line
+    per robot decision (recover and why, its moves...), barrier episode,
+    marshal, spin, off, lap. Grep the trace rather than adding debug
+    prints; add events in `trace.rs` where a decision is made (hooks read
+    only: tracing must not change the car). `--set` tries a scenario's
+    number or `contact.*` without editing
     code (`scenario list` lists the keys; a spec takes any number in its
     file by its path, `--set start.speed=20`). A new situation to check
     is a spec file (start, input timeline, weather, assertions with their
     band's source), not code; `--file PATH` runs one from anywhere.
     `drive scenario long` (or `cargo xtask verify --long`) runs the
-    long-run suite, ~2.5 min: laps, a pack, rests, resets, barrier
-    strikes, wet and dry, each run twice and compared; a failing run
+    long-run suite, ~2 min: laps, rests, resets, barrier strikes, wet
+    and dry, each run twice and compared; a failing run
     leaves `<seed>.min.trace`
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
@@ -207,7 +206,7 @@ bundle (also `out/scenario/result.json` from `drive scenario`); `drive
 preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
-  a short `drive bench` and three `preview --field 12` runs, their
+  a short `drive bench` and three `preview 12` runs, their
   medians gated against this machine's baseline in
   `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
   pass, fps, audio underruns). `--save-baseline` writes this machine's
@@ -220,7 +219,7 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   removed). Jacob approves such changes when they land. Never loosen a
   reference to make a check pass, and report needs review as such.
 - `--long`: also the long-run scenario suite (`drive scenario long`,
-  ~2.5 min) as a step, each run a check in the report. For changes to
+  ~2 min) as a step, each run a check in the report. For changes to
   physics, the robot, contacts or the scenario world.
 - `--quick` (no tests; under a minute with the release build warm, about
   two after a change to drive): clippy, `lap 1`, `preview 5`, for
@@ -258,7 +257,7 @@ uncommitted changes alone, any ref) and on the working tree, and writes
 the before -> after tables to `out/ab/<id>/ab.md`, Markdown to paste into
 the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
 `preview[:S]` (each shot pair as one PNG, base | now | heat map, most
-changed first), `bench[:S]`, `perf` (verify's field previews),
+changed first), `bench[:S]`, `perf` (verify's perf previews),
 `scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`; arguments after
 `--` go to every run (`-- --track zandvoort`). Lap, scenario and
 rig numbers are deterministic, so any change is flagged; timing is flagged

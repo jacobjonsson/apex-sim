@@ -150,11 +150,12 @@ fn walk(long: bool) -> Vec<Step> {
     if long {
         s.extend([Press(PageDown), Press(PageDown), Settle, Shot("04b_track_paged_{track}")]);
     }
-    // The session: 5 laps, 10 minutes of qualifying, 6 opponents at 95 %.
-    s.extend([Press(End), Press(Down), Press(Right), Press(Right), Press(Right), Press(Right), Press(Right)]);
-    s.extend([Press(Down), Press(Right), Press(Right), Press(Down), Press(Left), Press(Left), Press(Left), Press(Left), Press(Left)]);
-    s.extend([Press(Down), Press(Left), Wait(0.3), Shot("05_track_session")]);
-    s.extend([Press(Up), Press(Up), Press(Up), Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
+    // The practice session: 20 % fuel, the pads carried over, the brake
+    // fluid six months old.
+    s.extend([Press(End), Press(Down), Press(Right), Press(Right)]);
+    s.extend([Press(Down), Press(Right), Press(Down), Press(Right), Press(Right)]);
+    s.extend([Wait(0.3), Shot("05_track_session")]);
+    s.extend([Press(Up), Press(Up), Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
     s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car")]);
     if long {
         s.extend([Press(Down), Settle, Shot("08b_car_second"), Press(End), Settle, Shot("08c_car_last")]);

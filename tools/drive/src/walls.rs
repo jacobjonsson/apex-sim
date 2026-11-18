@@ -14,10 +14,16 @@
 //! 5 %); a rail, tyres and a fence give themselves and spring back more
 //! (APE-191).
 
+use apex_core::math::Vec3;
 use apex_track::scenery::BarrierKind;
 use apex_track::{Scenery, Track};
-use apex_vehicle::contact::{Wall, WallMap};
+use apex_vehicle::contact::{self, BodyState, Contact, ContactParams, ContactShape, Wall, WallMap};
+use apex_vehicle::{Car, CarDefinition};
 use std::path::Path;
+use std::sync::Arc;
+
+/// The contact steering kick's cap at the rim [N m] (APE-30).
+pub const MAX_KICK: f64 = 8.0;
 
 /// (half thickness [m], stiffness [N/m], damping [N s/m], friction,
 /// unload): concrete's give is the car's crush and stays crushed; a rail,
@@ -96,13 +102,88 @@ pub fn of_track(data: &Path, track_file: &str, track: &Track) -> Result<WallMap,
     Ok(of_scenery(&Scenery::build(track, &file)))
 }
 
+/// The car against the track's barriers (APE-29): before each step their
+/// contacts on it, its force and the kick on its steering (APE-30).
+#[derive(Debug)]
+pub struct Barriers {
+    shape: ContactShape,
+    params: ContactParams,
+    walls: Option<Arc<WallMap>>,
+    /// The contacts on it for the step just taken.
+    pub contacts: Vec<Contact>,
+    ids: Vec<u32>,
+}
+
+impl Barriers {
+    /// For the car `def` describes against `walls` (None: nothing to hit).
+    pub fn new(def: &CarDefinition, walls: Option<Arc<WallMap>>, params: ContactParams) -> Self {
+        Self { shape: ContactShape::new(def), params, walls, contacts: Vec::new(), ids: Vec::new() }
+    }
+
+    /// Before its next step: the barriers' contacts on it, applied for the
+    /// step (their force, and bent toe with damage on, APE-31), and their
+    /// kick on the steering, in the step with the tires' (APE-277).
+    pub fn before_step(&mut self, car: &mut Car) {
+        self.contacts.clear();
+        let state = BodyState::of(car);
+        if let Some(w) = &self.walls {
+            w.forces(&self.shape, &state, &self.params, &mut self.ids, &mut self.contacts);
+            if crate::trace::on() {
+                crate::trace::walls(0, &self.contacts, w, state.velocity.length());
+            }
+        }
+        contact::apply(car, &self.shape, &self.contacts, 1e-3);
+        car.set_kingpin_kick(self.kingpin_kick(car), MAX_KICK);
+    }
+
+    /// The moments the contacts put about the front uprights [N m, FL and
+    /// FR, ISO: positive turns the wheel left] (APE-30): each force on a
+    /// front wheel about the body's vertical through the wheel's centre.
+    /// Taken in the pose the contacts were found in (APE-277), before the
+    /// step; [`Car::set_kingpin_kick`] takes them through the steering,
+    /// its rim torque capped at [`MAX_KICK`].
+    pub fn kingpin_kick(&self, car: &Car) -> [f64; 2] {
+        let up = car.orientation.rotate(Vec3::Z);
+        let mut moments = [0.0; 2];
+        for c in &self.contacts {
+            let contact::Part::Wheel(i @ (0 | 1)) = c.part_a else { continue };
+            let Some(cap) = self.shape.capsules.iter().find(|k| k.part == c.part_a) else { continue };
+            let centre = car.position + car.orientation.rotate((cap.a + cap.b) * 0.5);
+            moments[i] += (c.point - centre).cross(c.force_on_a).dot(up);
+        }
+        moments
+    }
+
+    /// The impulse of the last contacts [N s] (normal force times the
+    /// step) and their friction power [W], for the sound.
+    pub fn impulse_and_scrape(&self, car: &Car, dt: f64) -> (f64, f64) {
+        let speed = car.velocity.length();
+        self.contacts.iter().fold((0.0, 0.0), |(i, p), c| {
+            let n = c.force_on_a.dot(c.normal).max(0.0);
+            let t = (c.force_on_a - c.normal * n).length();
+            (i + n * dt, p + t * speed)
+        })
+    }
+}
+
+/// The barriers' contacts on `car` before its step (none off a track).
+pub fn before_step(barriers: &mut Option<Barriers>, car: &mut Car) {
+    if let Some(b) = barriers {
+        b.before_step(car);
+    }
+}
+
+/// Their impulse [N s] and friction power [W] in the step just taken,
+/// for the sound (`SoundTap::touch`).
+pub fn impulse_and_scrape(barriers: &Option<Barriers>, car: &Car, dt: f64) -> (f64, f64) {
+    barriers.as_ref().map_or((0.0, 0.0), |b| b.impulse_and_scrape(car, dt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apex_core::math::Vec3;
     use apex_track::TrackLibrary;
-    use apex_vehicle::contact::{BodyState, ContactParams, ContactShape};
-    use apex_vehicle::{Car, CarDefinition, Controls};
+    use apex_vehicle::Controls;
 
     fn data() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
@@ -154,7 +235,7 @@ mod tests {
     /// The whole chain as the physics loop runs it (APE-29, APE-30): a
     /// car aimed at 25 m/s at the barrier nearest Zandvoort's tightest bend
     /// (the Hans Ernst chicane), 20 deg off square from 15 m out, through
-    /// `FocusContact`, stops; the hit kicks the steering (within its cap)
+    /// [`Barriers`], stops; the hit kicks the steering (within its cap)
     /// and its impulse crunches in the car's sound. (Run straight on from
     /// the bend, the car crossed tens of metres of gravel and grass first
     /// and reached the barrier slowly, nose or tail first by chance: the
@@ -174,7 +255,6 @@ mod tests {
     }
 
     fn barrier_hit(car_file: &str) {
-        use crate::field::board::{FocusContact, MAX_KICK, Touch};
         let data = data();
         let track = std::sync::Arc::new(Track::load(&data, "tracks/zandvoort.toml").unwrap());
         let walls = std::sync::Arc::new(of_track(&data, "tracks/zandvoort.toml", &track).unwrap());
@@ -193,8 +273,7 @@ mod tests {
         let hit = walls.walls.iter().map(near).min_by(|a, b| flat(*a).total_cmp(&flat(*b))).unwrap();
         let yaw = (hit.y - apex.y).atan2(hit.x - apex.x) + 20f64.to_radians();
         let start = hit - Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 15.0;
-        let touch = Touch { shape: std::sync::Arc::new(ContactShape::new(&def)), params: ContactParams::default(), walls: Some(walls) };
-        let mut contact = FocusContact::new(None, touch, track.clone());
+        let mut contact = Barriers::new(&def, Some(walls), ContactParams::default());
         let mut car = Car::new(def);
         car.set_surface(track.clone());
         car.place(start.x, start.y, yaw);
@@ -209,7 +288,6 @@ mod tests {
         for step in 0..5000 {
             contact.before_step(&mut car);
             let out = car.step(&controls, 1e-3);
-            contact.after_step(&car);
             let k = out.kick_torque;
             if assisted {
                 // Never more than unassisted, never reversed: the safety
