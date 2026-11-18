@@ -22,9 +22,13 @@ env:
 # here opens a device; the GPU tests pass with a note when the runner has
 # no usable adapter. No preview shots and no perf gate: those need a GPU
 # and a fixed machine, so `cargo xtask verify` on the PC still runs them.
+# Two jobs on two runners, side by side. The tests are the long one
+# (first run: 7 min to build, 11.5 min to run); clippy rides in the sim
+# job, which finishes well before them. They can't usefully share one
+# runner: cargo locks the target directory, so one would wait.
 jobs:
   test:
-    name: Clippy, tests and references
+    name: Tests
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
@@ -40,21 +44,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      # clippy -D warnings, cargo test --workspace and the governed
-      # references (verify.refs: a branch that changes a baseline, lap
-      # window or band needs review).
-      - name: cargo xtask verify --only clippy,test
+      # cargo test --workspace, and the governed references (verify.refs,
+      # in every verify run: a branch that changes a baseline, lap window
+      # or band needs review).
+      - name: cargo xtask verify --only test
         shell: bash
-        run: bash .github/scripts/check.sh "Clippy, tests and references" out/verify/summary.json -- cargo xtask verify --only clippy,test
+        run: bash .github/scripts/check.sh "Tests and references" out/verify/summary.json -- cargo xtask verify --only test
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: verify
+          name: test
           retention-days: 14
           if-no-files-found: ignore
           path: |
@@ -62,7 +65,7 @@ jobs:
             out/evidence
 
   sim:
-    name: FF1600 envelope, scenarios and properties
+    name: Clippy, FF1600 envelope, scenarios and properties
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -73,13 +76,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      # clippy -D warnings (and the references check again, a second).
+      - name: cargo xtask verify --only clippy
+        shell: bash
+        run: bash .github/scripts/check.sh "Clippy" out/verify/summary.json -- cargo xtask verify --only clippy
 
       # The FF1600's frozen cases (chassis-rig, tire-rig, ffb-replay,
       # `drive lap 3` at Zandvoort, the ff1600_* scenarios) against
       # data/reference/ff1600_v1.toml as approved on main.
       - name: cargo xtask envelope
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           DETAILS_MD: out/envelope/envelope.md
@@ -104,6 +114,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
           path: |
+            out/verify
             out/envelope/*.md
             out/envelope/*.json
             out/envelope/build.log

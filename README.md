@@ -144,8 +144,8 @@ login`).
 
 | Workflow | When | Checks |
 |---|---|---|
-| `ci.yml`, job *Clippy, tests and references* | every PR and push to `main` | `cargo xtask verify --only clippy,test`: clippy `-D warnings`, `cargo test --workspace`, the governed references |
-| `ci.yml`, job *FF1600 envelope, scenarios and properties* | every PR and push to `main` | `cargo xtask envelope`, `drive scenario all --seeds 4`, `apex-props run all` |
+| `ci.yml`, job *Tests* | every PR and push to `main` | `cargo xtask verify --only test`: `cargo test --workspace`, the governed references |
+| `ci.yml`, job *Clippy, FF1600 envelope, scenarios and properties* | every PR and push to `main`, beside *Tests* | `cargo xtask verify --only clippy` (clippy `-D warnings`), `cargo xtask envelope`, `drive scenario all --seeds 4`, `apex-props run all` |
 | `nightly.yml` | 02:00 UTC when `main` moved that day; on demand | `cargo xtask verify --only long`, `cargo xtask envelope --twice`, `apex-props run all --cases 400` |
 
 All run on `windows-latest` (DirectInput and Direct3D 12; Linux is

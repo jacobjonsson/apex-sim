@@ -237,8 +237,9 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
 Every PR and every push to `main` runs `.github/workflows/ci.yml` on
 GitHub's Windows runners, in two parallel jobs: `cargo xtask verify
---only clippy,test` (clippy, tests, the references check), and `cargo
-xtask envelope`, `drive scenario all --seeds 4` and `apex-props run all`.
+--only test` (the tests and the references check, ~20 min), and `cargo
+xtask verify --only clippy`, `cargo xtask envelope`, `drive scenario all
+--seeds 4` and `apex-props run all` (~7 min).
 Each check's report is on the run's summary page; the `out/` results and
 evidence bundles are the run's artifacts. A needs-review result (exit 3)
 turns its check red and says "needs review": only Jacob's OK in chat lets

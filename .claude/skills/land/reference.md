@@ -29,8 +29,8 @@ issue. Use the sections that apply, in this order:
 A short landing note goes under an existing results comment. Example:
 
 > Merged as `94e4e70` on main through PR #12 (branch
-> `claude/ape-360-abs-360hz`, commit `bc09b0f`). CI: clippy, tests and
-> references, envelope, scenarios, properties passed. `cargo xtask
+> `claude/ape-360-abs-360hz`, commit `bc09b0f`). CI: tests and
+> references, clippy, envelope, scenarios, properties passed. `cargo xtask
 > verify --perf`: clippy, test, build, lap, preview, bench, perf passed;
 > perf gate within baseline. Nothing changed in the merge.
 
