@@ -105,8 +105,9 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
     let mut fail = |invariant: &'static str, value: f64, limit: f64, detail: String| v.push(Violation { invariant, value, limit, detail });
     let q = car.state.orientation;
     let temps = car.tire_temperatures();
-    let mut state = [("", 0.0); 29];
-    state[..13].copy_from_slice(&[
+    // Arrays sized by their literals and read through one chain: no
+    // offsets to keep in step, no filler slot that would pass as finite.
+    let body = [
         ("position.x", car.state.position.x),
         ("position.y", car.state.position.y),
         ("position.z", car.state.position.z),
@@ -120,31 +121,31 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
         ("orientation.x", q.x),
         ("orientation.y", q.y),
         ("orientation.z", q.z),
-    ]);
-    for (i, n) in WHEEL_STATE.iter().enumerate() {
-        let t = temps[i];
-        state[13 + 4 * i..17 + 4 * i].copy_from_slice(&[(n[0], car.wheel(i).omega()), (n[1], t.surface), (n[2], t.carcass), (n[3], t.gas)]);
-    }
-    if let Some((name, x)) = state.iter().find(|(_, x)| !x.is_finite()) {
-        let others = state.iter().filter(|(_, x)| !x.is_finite()).count();
+    ];
+    let wheels: [_; 4] = std::array::from_fn(|i| {
+        let (n, t) = (WHEEL_STATE[i], temps[i]);
+        [(n[0], car.wheel(i).omega()), (n[1], t.surface), (n[2], t.carcass), (n[3], t.gas)]
+    });
+    let state = || body.iter().chain(wheels.iter().flatten());
+    if let Some((name, x)) = state().find(|(_, x)| !x.is_finite()) {
+        let others = state().filter(|(_, x)| !x.is_finite()).count();
         fail("state.finite", *x, 0.0, format!("{name} = {x}{}", if others > 1 { format!(" (and {} more)", others - 1) } else { String::new() }));
         // Nothing else means much once the state is not finite.
         return v;
     }
     if let Some(out) = out {
-        let mut outs = [("", 0.0); 17];
-        outs[..5].copy_from_slice(&[
+        let whole = [
             ("steering_torque", out.steering_torque),
             ("rpm", out.drivetrain.rpm),
             ("acceleration.x", out.acceleration.x),
             ("acceleration.y", out.acceleration.y),
             ("acceleration.z", out.acceleration.z),
-        ]);
-        for (i, n) in CORNER_OUTPUT.iter().enumerate() {
-            let k = &out.corners[i];
-            outs[5 + 3 * i..8 + 3 * i].copy_from_slice(&[(n[0], k.fz), (n[1], k.wheel.forces.fx), (n[2], k.wheel.forces.fy)]);
-        }
-        if let Some((name, x)) = outs.iter().find(|(_, x)| !x.is_finite()) {
+        ];
+        let corners: [_; 4] = std::array::from_fn(|i| {
+            let (n, k) = (CORNER_OUTPUT[i], &out.corners[i]);
+            [(n[0], k.fz), (n[1], k.wheel.forces.fx), (n[2], k.wheel.forces.fy)]
+        });
+        if let Some((name, x)) = whole.iter().chain(corners.iter().flatten()).find(|(_, x)| !x.is_finite()) {
             fail("output.finite", *x, 0.0, format!("{name} = {x}"));
         }
     }
