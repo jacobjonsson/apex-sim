@@ -140,6 +140,9 @@
 //! correlations, the friction curves the shape published for club and
 //! endurance racing pads, not a measurement of either car's.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
 use serde::Deserialize;

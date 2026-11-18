@@ -126,6 +126,9 @@
 //! the body); it is the vertical motion of the contact patch, so J.z = 1.
 //! Body frame ISO: x forward, y left, z up.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use apex_core::math::Vec3;
 use serde::Deserialize;
 

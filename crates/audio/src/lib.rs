@@ -39,6 +39,9 @@
 //! the audio thread as running totals in the frame, so none is lost
 //! between blocks.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 mod dsp;
 pub mod wav;
 

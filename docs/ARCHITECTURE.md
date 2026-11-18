@@ -1,0 +1,224 @@
+# Architecture: data-oriented rules
+
+apex-sim is written data-oriented. Code is shaped by the data it reads
+and writes each step, not by objects that own everything about a thing.
+With agents writing the code, the best layout costs about the same to
+write as the convenient one, so use it from the start: don't wait for a
+profiler to find a problem. New code copies the code around it, so this
+file names the code to copy, and the issues that bring the rest in line.
+
+This is not an engine-wide ECS. The sim has one car on the track. Here,
+"data-oriented" means the seven rules below.
+
+## Scope
+
+The rules bind the shipped sim's hot paths: what runs every physics step
+(1 kHz), every render frame and every audio buffer. Code that runs once
+(loading a car, building a track, planning the robot's line) may use
+whatever is clearest: `Arc`, `HashMap`, `String`, fresh `Vec`s.
+
+Test-harness code (the robot, scenario scripts, the rigs, `drive lap`'s
+statistics) follows the allocation rule only where it runs every step.
+Once per lap is not every step: the robot's learning at the line, a lap's
+console lines. The `--repeatable` preview's lockstep (`Mutex` + `Condvar`
+in `tools/drive/src/app/shared.rs`) blocks on purpose and is exempt.
+
+[CONVENTIONS.md](CONVENTIONS.md) still holds: units, axes, and
+determinism (no `HashMap` iteration order in sim code).
+
+## The rules
+
+### 1. Lay data out by how it is read
+
+Use columns (a `Vec` per field) where a loop runs over many items:
+stations, scenery, telemetry. Use `[f64; 4]` lanes for per-wheel state,
+so a stage of the step runs over all four wheels at once.
+
+Why: a loop reads only the fields it needs, packed together, and the
+compiler can vectorize a lane loop.
+
+Follows it:
+- `RacingLine` (`crates/track/src/racing_line.rs`): one column per
+  quantity, indexed by station.
+- The track's triangle grid (`Grid` in `crates/track/src/lib.rs`):
+  compressed rows, `starts` and `items` as `u32`s.
+- `BrushState` (`crates/tire/src/brush.rs`): fixed-size arrays per
+  bristle cell.
+
+Brings the rest in line: APE-393 (the FF1600's wheels as 4-lane
+columns), APE-394 (`Track::locate` over station columns), APE-396 (the
+telemetry recorder as columns), APE-398 (the barrier walls' grid as
+compressed rows, not a `HashMap`).
+
+### 2. Keep parameters apart from state
+
+The stepped object borrows its definition, and does not own it. State is
+plain fixed-size data: `Copy` where it can be, no `Vec`, `String`, `Box`
+or `Arc` inside it.
+
+Why: the step reads parameters and writes state. Kept apart, state is
+small, cheap to snapshot, compare and replay, and the parameters are
+shared without reference counting.
+
+Follows it:
+- `Brush::step(&self, state: &mut BrushState, ...)`
+  (`crates/tire/src/brush.rs`): the tire file's brush section steps a
+  state it does not own.
+- `AxleBrakeParams::step(&self, state: &mut BrakeTemperatures, ...)`
+  (`crates/vehicle/src/brakes.rs`).
+
+Brings the rest in line: APE-392 (`Car` owns its whole `CarDefinition`,
+and each wheel clones an `Arc<Tire>` every step).
+
+### 3. Use concrete types in hot code
+
+No `dyn`, `Arc`, `Mutex` or `RefCell` in code run every step, frame or
+audio buffer. Use a concrete type or an `enum`; a generic where a caller
+picks the type. `Cell` is fine.
+
+Why: a virtual call can't be inlined, a reference count is an atomic
+write, and a lock can make the step wait.
+
+Follows it:
+- The audio `Synth` (`crates/audio/src/lib.rs`): concrete filters in
+  arrays.
+- `apex_core::phase`: per-thread `Cell`s, no lock and no `RefCell`.
+
+Brings the rest in line: APE-391 (ground queries through
+`Arc<dyn Surface>`), APE-392 (`Arc<Tire>` per wheel), APE-395 (the
+render snapshot's and sound frame's `Mutex`es).
+
+### 4. No heap allocation in a steady step, frame or audio buffer
+
+Buffers are owned by whoever steps and reused: `clear()` and refill, not
+`collect()`. Size them before the loop where the size is known.
+
+Why: an allocation can take a lock in the allocator, and its time is
+unbounded. A growing `Vec` copies itself when it doubles.
+
+Follows it:
+- `Barriers` (`tools/drive/src/walls.rs`): keeps its `contacts` and
+  `ids` and refills them every step; `WallMap::forces` iterates the
+  nearby walls rather than collecting them (APE-318).
+- The telemetry row (`telemetry_row` in `tools/drive/src/app/
+  telemetry.rs`): one `Vec` with the channels' capacity, refilled.
+
+Checked by: `a_steady_car_step_allocates_nothing`
+(`crates/vehicle/tests/step_allocations.rs`) and
+`a_steady_robot_step_allocates_nothing` (`tools/drive/src/app/tests.rs`),
+which count a settled step's allocations by phase; and
+`physics_allocations` in `drive preview` and `drive lap`'s `--summary`.
+
+Brings the rest in line: APE-326 (the renderer's ~20 fresh lists per
+frame), APE-396 (the recorder's doubling on the physics thread), APE-397
+(the invariant check's strings every step).
+
+### 5. Refer to items by index, not by reference
+
+Hold a `u32` or `usize` index into a column, not a reference or an
+`Arc` to the item.
+
+Why: an index is plain data. It can be stored in state, copied, compared
+and replayed, and it does not tie the holder's lifetime to the
+container's.
+
+Follows it:
+- The track grid's `items` and `WallMap`'s ids are `u32` indices.
+- `Track::locate`'s `Location::index`, kept by its caller as the next
+  query's hint.
+
+### 6. Hand values between threads lock-free, as latest-value buffers
+
+Physics publishes its newest value, and readers take the newest when
+they want it. Neither side waits for the other. Use atomics, a
+sequence-checked buffer or a ring, not a `Mutex`.
+
+Why: physics runs at 1 kHz and must never wait for the renderer or the
+audio thread. A latest-value buffer also drops stale values for free.
+
+Follows it:
+- The telemetry stream (`crates/core/src/telemetry/stream.rs`): a
+  single-producer, single-consumer ring of `AtomicU64`s.
+- The FFB thread's targets and wheel position
+  (`crates/platform/src/ffb.rs`): `AtomicF64` and `AtomicU64`.
+
+Brings the rest in line: APE-395 (the render snapshot and the sound
+frame, through `Mutex`es).
+
+### 7. Diagnostics are numbers and codes
+
+Every step records numbers: counts, times, codes. Text is built only when
+something has failed or is shown.
+
+Why: building a `String` allocates (rule 4), and most steps have nothing
+to say.
+
+Follows it:
+- `apex_core::phase` and `StepMeter` (`tools/drive/src/app/
+  step_meter.rs`): fixed histograms per phase; the lines are built when
+  the run prints them.
+- The preview and `drive` end the step before a lap's lines are built.
+
+Brings the rest in line: APE-397 (invariant checks and trace events
+without strings).
+
+## Constraints
+
+- **`unsafe` stays in `crates/platform` and `crates/render`.** So physics
+  has no SIMD intrinsics (`std::simd` is nightly-only). Write lane loops
+  the compiler can auto-vectorize: plain `for i in 0..4` over arrays, no
+  early exits. Keep transcendentals (`sin`, `exp`, `atan2`) scalar per
+  lane, so results stay bit-identical.
+- **Sums across wheels keep their order.** Floating-point addition is not
+  associative: FL, FR, RL, RR, as the code sums them now.
+- **A layout change is bit-identical.** Check it with `cargo xtask
+  envelope --twice` and `cargo xtask ab main lap chassis-rig tire-rig
+  parking`. A change to the numbers is its own issue; an envelope re-save
+  needs Jacob's approval.
+- **Physics stays readable.** Name the stages after what they compute, in
+  CONVENTIONS' units and axes.
+- **Measure before and after.** `cargo xtask verify --perf`, and the
+  per-phase times in `physics_phases_us`. Record the numbers in the
+  issue's closing comment.
+
+## Measuring
+
+`drive preview` and `drive lap` print the physics step's time per phase
+(car, surface, tires, drivetrain, barriers, robot, marshal, sound,
+telemetry, other) and the heap allocations each step makes. Their
+`--summary` has these as `physics_phases_us` and `physics_allocations`.
+`apex_core::phase` explains the clock; `APEX_PHASE_TIMES=0` turns it off
+to measure its cost (about 1 us of a ~50 us step).
+
+## Lints
+
+`clippy.toml` lists the types rules 3 and 4 keep out of hot code: `Arc`,
+`Rc`, `Mutex`, `RwLock`, `RefCell`, `HashMap` and `HashSet`. The lint is
+allowed across the workspace (`Cargo.toml`), and a module that runs whole
+per step denies it at its top:
+
+```rust
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+```
+
+These modules do (APE-390):
+
+- `apex_core`: `math`, `phase`, `surface`
+- `apex_tire`: `brush`, `friction`, `mf`, `thermal`, `tire`
+- `apex_vehicle`: `aero`, `aids`, `brakes`, `drivetrain`, `fuel`,
+  `invariants`, `steering`, `suspension`
+- `apex_audio`: the whole crate
+
+A new module that runs every step starts with the same two lines.
+
+Not yet, with what brings each in:
+
+- `car.rs`, `wheel.rs`, `params.rs`: they mix load-time code, where an
+  `Arc` is fine, with the step. APE-392 splits parameters from state;
+  then they opt in.
+- `envelope.rs`: takes the ground as `&dyn Surface` (APE-391).
+- `contact.rs`: its `WallMap` is a `HashMap` of cells (APE-398).
+
+`dyn` has no lint, since it isn't a type a path can name. Review catches
+it, and APE-391 removes the last one from the step.

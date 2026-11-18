@@ -4,6 +4,9 @@
 //! (`apex-track`) and the flat proving ground implement it. Kept here in
 //! core so vehicle and track crates don't depend on each other.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use crate::math::Vec3;
 use std::fmt::Debug;
 

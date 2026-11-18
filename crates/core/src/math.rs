@@ -4,6 +4,9 @@
 //! suspension travel and tire deflection are sub-millimetre, and f32 loses
 //! that resolution. Rendering converts to camera-relative f32 at the edge.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

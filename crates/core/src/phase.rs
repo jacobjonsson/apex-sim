@@ -43,6 +43,9 @@
 //! The per-thread state is fixed-size `Cell`s and [`PhaseTimes`] fixed
 //! histograms allocated once, so timing a step allocates nothing.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 

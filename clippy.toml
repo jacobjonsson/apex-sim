@@ -1,0 +1,16 @@
+# Types the data-oriented rules keep out of code run every physics step,
+# render frame or audio buffer (docs/ARCHITECTURE.md, rules 3 and 4, and
+# CONVENTIONS' determinism for the hash containers).
+#
+# The lint is allowed across the workspace (Cargo.toml) and denied by the
+# modules that run whole per step, with `#![deny(clippy::disallowed_types)]`
+# at their top. Load-time code may use these freely.
+disallowed-types = [
+    { path = "std::sync::Arc", reason = "a reference count per use; borrow the definition instead (ARCHITECTURE.md rules 2, 3)" },
+    { path = "std::rc::Rc", reason = "a reference count per use; borrow the definition instead (ARCHITECTURE.md rules 2, 3)" },
+    { path = "std::sync::Mutex", reason = "a lock can make the step wait; hand values over lock-free (ARCHITECTURE.md rules 3, 6)" },
+    { path = "std::sync::RwLock", reason = "a lock can make the step wait; hand values over lock-free (ARCHITECTURE.md rules 3, 6)" },
+    { path = "std::cell::RefCell", reason = "a runtime borrow check per use; use plain fields or Cell (ARCHITECTURE.md rule 3)" },
+    { path = "std::collections::HashMap", reason = "hashing per lookup and an unordered walk; use an index into a column (ARCHITECTURE.md rules 1, 5; CONVENTIONS.md, Time)" },
+    { path = "std::collections::HashSet", reason = "hashing per lookup and an unordered walk; use an index into a column (ARCHITECTURE.md rules 1, 5; CONVENTIONS.md, Time)" },
+]

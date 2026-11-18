@@ -35,6 +35,10 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+# clippy.toml's disallowed types (Arc, Mutex, RefCell, HashMap, ...) are
+# fine where code loads; the modules that run whole per step deny them
+# with `#![deny(clippy::disallowed_types)]` (docs/ARCHITECTURE.md, Lints).
+disallowed_types = "allow"
 
 # Physics code is unusably slow unoptimized; keep our own crates debuggable
 # while compiling dependencies at full speed.

@@ -99,6 +99,9 @@
 //! at the patch's mean pressure; with beta > 0 each cell then scales it by
 //! its own pressure (one curve evaluation per table node).
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use serde::Deserialize;
 
 /// 0 degC in kelvin.

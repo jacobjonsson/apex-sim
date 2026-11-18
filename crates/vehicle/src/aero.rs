@@ -52,6 +52,9 @@
 //! What a skid has lost is measured as real planks are after a session,
 //! against a rule-style limit when the car file gives one.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use serde::Deserialize;
 
 /// The map in the car file, `[aero.map]`. All factors are dimensionless,

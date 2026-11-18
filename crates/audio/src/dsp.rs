@@ -1,5 +1,8 @@
 //! Small DSP building blocks, all `f32`, all deterministic.
 
+// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
+#![deny(clippy::disallowed_types)]
+
 use std::f32::consts::{PI, TAU};
 
 /// White noise in [-1, 1) from a xorshift64* generator (deterministic).
