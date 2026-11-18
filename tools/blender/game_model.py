@@ -11,16 +11,16 @@ removed with those cars.)
 What the file holds (the naming rules the sim reads, `apex_render::gltf`
 and `car_model::ModelParts`):
 
-- `body`, `body_lod1`, `body_lod2`: everything on the sprung body, in the
-  car's ground frame (x forward, y left, z up, metres, the origin on the
-  ground under the CG at design ride height; glTF's +y up on disk, as
-  Blender's exporter writes it). The coarser levels leave the decals out
-  and hold the steering wheel and mirror glass at rest.
-- `wheel_front`, `wheel_rear` (and their `_lod1`, `_lod2`): the left wheel
-  of each axle in the wheel's own frame: the axle along y, the outboard
-  face to +y, the origin at the wheel's centre. The sim poses all four
-  (the right ones turned half round, as the procedural car's are). Each
-  node sits at its wheel's design place, which the sim ignores.
+- `body`: everything on the sprung body, in the car's ground frame (x
+  forward, y left, z up, metres, the origin on the ground under the CG at
+  design ride height; glTF's +y up on disk, as Blender's exporter writes
+  it). One level of detail: the sim draws one car, never small in the
+  picture (APE-388).
+- `wheel_front`, `wheel_rear`: the left wheel of each axle in the
+  wheel's own frame: the axle along y, the outboard face to +y, the
+  origin at the wheel's centre. The sim poses all four (the right ones
+  turned half round, as the procedural car's are). Each node sits at its
+  wheel's design place, which the sim ignores.
 - `steering_wheel`: what turns with the steering, its node's frame on
   the column: x along the column towards the front, the wheel turning
   about it.
@@ -48,14 +48,13 @@ from mathutils import Matrix, Vector
 
 import kit
 
-# Triangles each level of detail is reduced to: the sim draws the full one
-# nearer than 15 m, `_lod1` to 60 m, `_lod2` beyond (car_model::Lod). The
-# full level is what the shadow map's budget allows with a 24-car grid on
-# high (the AV-21 at 90k on the body took the January shadows to their
-# 0.292 ms; the procedural FF1600 draws 48k in all).
+# Triangles the body and each wheel are reduced to: what the shadow map's
+# budget allowed with a 24-car grid on high (the AV-21 at 90k on the body
+# took the January shadows to their 0.292 ms; the procedural FF1600 draws
+# 48k in all).
 TARGETS = {
-    "body": (60_000, 12_000, 3_000),
-    "wheel": (8_000, 1_500, 300),
+    "body": 60_000,
+    "wheel": 8_000,
 }
 # Objects smaller than this keep every triangle at the full level.
 KEEP_BELOW = 300
@@ -476,9 +475,9 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         _reduce([o for o in objs if not o.get("decal_target")], budget - sum(_tris(o) for o in decals))
         _rewrap(decals)
 
-    reduce_part(parts["body"], TARGETS["body"][0] - sum(before.get(k, 0) for k in ("steering_wheel", "mirror_left", "mirror_right")))
+    reduce_part(parts["body"], TARGETS["body"] - sum(before.get(k, 0) for k in ("steering_wheel", "mirror_left", "mirror_right")))
     for w in ("wheel_front", "wheel_rear"):
-        reduce_part(parts[w], TARGETS["wheel"][0])
+        reduce_part(parts[w], TARGETS["wheel"])
 
     atlases = {
         "body": parts["body"] + parts.get("steering_wheel", []) + parts.get("mirror_left", []) + parts.get("mirror_right", []),
@@ -512,24 +511,8 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         # the wheel's place.
         ob.matrix_world = place
         out.append(ob)
-
-    # Coarser levels: no decals, the steering wheel and mirrors at rest in
-    # the body.
-    def lod(name, objs, target, matrix=None):
-        keep = [o for o in objs if not o.get("decal")]
-        ob = _join(name, keep, matrix)
-        _decimate(ob, target / max(_tris(ob), 1))
-        return ob
-
-    rest = parts["body"] + parts.get("steering_wheel", []) + parts.get("mirror_left", []) + parts.get("mirror_right", [])
-    for k in (1, 2):
-        out.append(lod(f"body_lod{k}", rest, TARGETS["body"][k]))
-        for w, root in (("wheel_front", "wheel_FL"), ("wheel_rear", "wheel_RL")):
-            r = bpy.data.objects[root]
-            ob = lod(f"{w}_lod{k}", parts[w], TARGETS["wheel"][k], r.matrix_world.copy())
-            ob.matrix_world = Matrix.Translation(r.matrix_world.translation)
-            out.append(ob)
     if eye is not None:
+
         e = kit.link(bpy.data.objects.new("eye", None))
         e.location = eye
         out.append(e)

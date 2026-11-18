@@ -11,6 +11,7 @@ publish.workspace = true
 tracy = ["dep:tracy-client"]
 
 [dependencies]
+triple_buffer.workspace = true
 tracy-client = { workspace = true, optional = true }
 
 [lints]

@@ -61,8 +61,12 @@ Follows it:
   suspension kinematics, ground contact, contact patches, tire forces,
   thermal, the tires on the body, wheel spin, brakes, suspension forces,
   unsprung masses.
-
-Brings the rest in line: APE-396 (the telemetry recorder as columns).
+- The telemetry `Recorder` (`crates/core/src/telemetry.rs`, APE-396):
+  fixed-size column chunks of 1,000 rows, each channel contiguous in a
+  chunk; a full chunk is never moved. A real-time recorder takes new
+  chunks ready from a pool a helper thread fills, through a bounded
+  channel it only `try_recv`s (rule 4). Not a power-of-two stride: that
+  put a row's values in the same few cache sets, `record` ~15x slower.
 
 ### 2. Keep parameters apart from state
 
@@ -84,10 +88,15 @@ Follows it:
   parameters are a `CarModel` (the car file and what is derived from it
   at load: corner geometry, envelopes, drivetrain parameters, the rack),
   shared read-only by every clone through one `ModelRef`. Everything the
-  step writes is `car.state`, a `CarState` that is `Copy` (12.6 kB):
+  step writes is `car.state`, a `CarState` that is `Copy` (12.3 kB):
   corners, wheels, drivetrain, brakes, fuel, pose. The wheels'
   (`WheelState`) and drivetrain's (`Drivetrain`) methods borrow their
   tire and parameters in each call. A test checks it stays `Copy`.
+- The driver aids (`crates/vehicle/src/aids.rs`, APE-399): their ABS,
+  traction control and ESC tables are an `AidsParams` on the
+  `CarModel`, and `AidsParams::step(&self, state: &mut AidsState, ...)`
+  steps the controllers, the hydraulic unit and the driver's switches
+  in `CarState`.
 
 ### 3. Use concrete types in hot code
 
@@ -108,9 +117,9 @@ Follows it:
   it as a generic `S: Surface` and asks for heights alone. The track
   inside is an `Arc` set once when the car is put on it; the step
   borrows it and never clones it.
-
-Brings the rest in line: APE-392 (`Arc<Tire>` per wheel), APE-395 (the
-render snapshot's and sound frame's `Mutex`es).
+- The car's wheels (`crates/vehicle/src/wheel.rs`, APE-392): each
+  borrows its tire from the shared `CarModel` for the step, no
+  `Arc::clone`.
 
 ### 4. No heap allocation in a steady step, frame or audio buffer
 
@@ -127,16 +136,28 @@ Follows it:
   generic iterator there cost 2 us a step).
 - The telemetry row (`telemetry_row` in `tools/drive/src/app/
   telemetry.rs`): one `Vec` with the channels' capacity, refilled.
+- The renderer's draw lists (`FrameLists` in `crates/render/src/
+  d3d12.rs`, APE-326): kept by the renderer and refilled every frame
+  and view, sized when the static meshes are added; the hazes and leaf
+  cards sorted in place. The HUD writes its numbers into one `String`
+  kept by the render loop.
+- The scenario world (`tools/drive/src/scenario/world.rs`, APE-397):
+  the trace's buffers and the barriers' contacts sized when a run
+  starts, so a step that hits a wall or records an event allocates
+  nothing; `a_steady_scenario_step_allocates_nothing` checks it.
+- The car's suspension, posed every frame (`CarModel::corner_parts` in
+  `tools/drive/src/car_model.rs`): each corner's links and joints in
+  arrays sized for the most a corner has (`Fixed`), not `Vec`s.
 
 Checked by: `a_steady_car_step_allocates_nothing`
 (`crates/vehicle/tests/step_allocations.rs`) and
 `a_steady_robot_step_allocates_nothing` (`tools/drive/src/app/tests.rs`),
 which count a settled step's allocations by phase; and
 `physics_allocations` in `drive preview` and `drive lap`'s `--summary`.
-
-Brings the rest in line: APE-326 (the renderer's ~20 fresh lists per
-frame), APE-396 (the recorder's doubling on the physics thread), APE-397
-(the invariant check's strings every step).
+The render thread: `a_steady_frame_allocates_nothing`
+(`crates/render/tests/frame_allocations.rs`), and
+`render_allocations` per frame in `drive preview` and `bench`'s
+`--summary`: 0 in a steady frame.
 
 ### 5. Refer to items by index, not by reference
 
@@ -149,26 +170,29 @@ container's.
 
 Follows it:
 - The track grid's `items` and `WallMap`'s ids are `u32` indices.
+- The renderer's draw lists hold `u32`s into its static meshes (kept as
+  columns, `StaticMeshes`) and the frame's instances, not references.
 - `Track::locate`'s `Location::index`, kept by its caller as the next
   query's hint.
 
 ### 6. Hand values between threads lock-free, as latest-value buffers
 
 Physics publishes its newest value, and readers take the newest when
-they want it. Neither side waits for the other. Use atomics, a
-sequence-checked buffer or a ring, not a `Mutex`.
+they want it. Neither side waits for the other. Use atomics, an
+`apex_core::latest` buffer or a ring, not a `Mutex`.
 
 Why: physics runs at 1 kHz and must never wait for the renderer or the
 audio thread. A latest-value buffer also drops stale values for free.
 
 Follows it:
+- The render snapshot and the sound frame (`handoffs` in
+  `tools/drive/src/app/shared.rs`, APE-395): `apex_core::latest`, a
+  triple buffer whose halves each live on their thread. A value bigger
+  than a word goes through one of these.
 - The telemetry stream (`crates/core/src/telemetry/stream.rs`): a
   single-producer, single-consumer ring of `AtomicU64`s.
 - The FFB thread's targets and wheel position
   (`crates/platform/src/ffb.rs`): `AtomicF64` and `AtomicU64`.
-
-Brings the rest in line: APE-395 (the render snapshot and the sound
-frame, through `Mutex`es).
 
 ### 7. Diagnostics are numbers and codes
 
@@ -183,9 +207,11 @@ Follows it:
   step_meter.rs`): fixed histograms per phase; the lines are built when
   the run prints them.
 - The preview and `drive` end the step before a lap's lines are built.
-
-Brings the rest in line: APE-397 (invariant checks and trace events
-without strings).
+- `apex_vehicle::invariants::check` (APE-397): reads the state as
+  numbers against fixed tables of names; a violation's text is built
+  when one is found.
+- The scenario trace's events (`What` in `tools/drive/src/trace.rs`,
+  APE-397): typed records, written as text when the trace is.
 
 ## Constraints
 

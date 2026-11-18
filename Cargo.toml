@@ -19,6 +19,8 @@ apex-vehicle = { path = "crates/vehicle" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+# Latest-value buffers between threads (apex_core::latest, APE-395). MPL-2.0.
+triple_buffer = "9.0.1"
 apex-platform = { path = "crates/platform" }
 apex-render = { path = "crates/render" }
 apex-track = { path = "crates/track" }

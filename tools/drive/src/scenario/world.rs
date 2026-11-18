@@ -117,8 +117,10 @@ impl Setup {
             at,
             progress: 0.0,
             watch: Watch::default(),
-            marks: Vec::new(),
-            spins: Vec::new(),
+            // Room for a run's marks and spins: a step that records one
+            // allocates nothing.
+            marks: Vec::with_capacity(16),
+            spins: Vec::with_capacity(64),
             scripted,
         }
     }
@@ -229,7 +231,7 @@ impl World {
     pub fn mark(&mut self, what: &'static str) {
         if !self.marked(what) {
             self.marks.push((self.t, what));
-            trace::emit(NO_CAR, What::Note(what.to_string()));
+            trace::emit(NO_CAR, What::Note(what));
         }
     }
 
@@ -261,7 +263,7 @@ impl World {
             && i.step == self.steps
         {
             i.fault.apply(&mut self.focus);
-            trace::emit(0, What::Note(format!("fault injected: {i}")));
+            trace::emit(0, What::Fault(i));
             // Seen before the step would carry it on.
             self.check_invariants(None);
             if self.breach.is_some() {
@@ -284,7 +286,7 @@ impl World {
         let site = Arc::clone(&self.site);
         let scripted = self.script.as_mut().and_then(|s| s(&mut Ctx { t: self.t, car: &mut self.focus, out: &self.out, track: &track, site: &site }));
         if self.scripted && scripted.is_none() {
-            trace::emit(0, What::Note("script over: the robot drives".into()));
+            trace::emit(0, What::Note("script over: the robot drives"));
         }
         self.scripted = scripted.is_some();
         let controls = match scripted {

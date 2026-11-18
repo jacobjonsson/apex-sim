@@ -1,19 +1,19 @@
 //! Car sound: the physics thread fills an [`AudioFrame`] every step
-//! ([`SoundTap`]) and publishes it ([`SoundLink`]); the audio thread renders
-//! it with an [`apex_audio::Synth`] ([`start_output`]). `drive audio` renders
-//! the same sound to a WAV file instead ([`render_wav`]).
+//! ([`SoundTap`]) and publishes it to a latest-value buffer
+//! (`apex_core::latest`); the audio thread renders the latest with an
+//! [`apex_audio::Synth`] ([`start_output`]). `drive audio` renders the
+//! same sound to a WAV file instead ([`render_wav`]).
 //!
-//! Neither side ever waits on the other: both use `try_lock`, and a busy
-//! lock just means the publish or read is skipped this time (physics
-//! publishes again 1 ms later; the audio thread keeps the last frame).
+//! Neither side ever waits on the other, and the audio thread always
+//! gets the newest frame published.
 
 use apex_audio::{AudioFrame, Ground, Synth};
+use apex_core::latest::LatestReader;
 use apex_platform::audio::AudioOutput;
 use apex_track::{Material, Track};
 use apex_vehicle::{Car, CarOutput, Controls};
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 /// Output sample rate [Hz] (Windows converts to the device's own).
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -22,27 +22,6 @@ const MATERIAL_EVERY: u64 = 5;
 /// A load spike counts once the fast load is this far off the slow one
 /// (fraction of the slow load).
 const BUMP_THRESHOLD: f64 = 0.5;
-
-/// Latest frame, shared between physics and audio.
-#[derive(Debug, Default)]
-pub struct SoundLink(Mutex<AudioFrame>);
-
-impl SoundLink {
-    /// Physics side: never waits.
-    pub fn publish(&self, frame: &AudioFrame) {
-        if let Ok(mut f) = self.0.try_lock() {
-            *f = *frame;
-        }
-    }
-
-    /// Audio side: never waits; `last` keeps its value if the lock is busy.
-    pub fn read(&self, last: &mut AudioFrame) {
-        if let Ok(f) = self.0.try_lock() {
-            *last = *f;
-        }
-    }
-}
-
 
 /// Builds [`AudioFrame`]s from the car, one per physics step.
 #[derive(Debug, Clone)]
@@ -148,19 +127,16 @@ impl Default for SoundArgs {
     }
 }
 
-/// Start playing what `link` publishes. Sound is optional: on failure
+/// Start playing the frames physics publishes to `frames` (the audio
+/// thread takes the latest each buffer). Sound is optional: on failure
 /// this prints why and returns None.
-pub fn start_output(link: Arc<SoundLink>, args: SoundArgs) -> Option<AudioOutput> {
+pub fn start_output(mut frames: LatestReader<AudioFrame>, args: SoundArgs) -> Option<AudioOutput> {
     if !args.enabled {
         return None;
     }
     let mut synth = Synth::new(SAMPLE_RATE as f32);
     synth.mix.master = args.volume.clamp(0.0, 1.0);
-    let mut frame = AudioFrame::default();
-    match AudioOutput::start(SAMPLE_RATE, move |buf| {
-        link.read(&mut frame);
-        synth.render(&frame, buf);
-    }) {
+    match AudioOutput::start(SAMPLE_RATE, move |buf| synth.render(frames.read(), buf)) {
         Ok(out) => {
             println!("sound: {} Hz stereo, {:.0} ms device buffer, volume {:.2} (--volume, --no-sound)", out.sample_rate(), f64::from(out.buffer_frames()) * 1e3 / f64::from(SAMPLE_RATE), args.volume);
             Some(out)

@@ -1,24 +1,26 @@
-//! What the physics thread hands the render thread (`Shared`), the
-//! lockstep for repeatable frames, and the HUD from the physics state.
+//! What the physics thread hands the render thread (`Shared`, and the
+//! latest-value buffers of [`handoffs`]), the lockstep for repeatable
+//! frames, and the HUD from the physics state.
 
 use crate::hud::{self, FfbMeter, HudData};
 use crate::laps;
 use crate::scene::Snapshot;
-use crate::sound;
+use apex_audio::AudioFrame;
+use apex_core::latest::{LatestReader, LatestWriter, latest};
 use apex_track::LapTimer;
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_vehicle::car::{FL, RL};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriverAids};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 use super::AnyResult;
 
 pub(crate) const PHYSICS_HZ: u32 = 1000;
-/// State shared between the physics and render threads.
+/// State shared between the physics and render threads: flags and
+/// counters. The physics state itself goes through [`handoffs`].
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
-    pub(crate) snapshot: Mutex<Snapshot>,
     pub(crate) stop: AtomicBool,
     pub(crate) reset: AtomicBool,
     /// Keyboard shift requests, counted on the render thread.
@@ -34,12 +36,34 @@ pub(crate) struct Shared {
     /// asked for and those done; `lockstep_moved` wakes either side.
     lockstep: Mutex<Lockstep>,
     lockstep_moved: Condvar,
-    /// Latest sound frame, physics to the audio thread.
-    pub(crate) sound: Arc<sound::SoundLink>,
     /// Paused (P, APE-42): no physics steps; and a restart asked for
     /// (F5).
     pub(crate) paused: AtomicBool,
     pub(crate) restart: AtomicBool,
+}
+
+/// The physics thread's ends of its latest-value buffers (APE-395): it
+/// publishes its snapshot and sound frame and never waits on a reader.
+#[derive(Debug)]
+pub(crate) struct PhysicsOut {
+    pub(crate) snapshot: LatestWriter<Snapshot>,
+    pub(crate) sound: LatestWriter<AudioFrame>,
+}
+
+/// The render thread's ends: it reads the snapshot each frame and moves
+/// the sound frames' reader to the audio thread.
+#[derive(Debug)]
+pub(crate) struct RenderIn {
+    pub(crate) snapshot: LatestReader<Snapshot>,
+    pub(crate) sound: LatestReader<AudioFrame>,
+}
+
+/// The latest-value buffers from the physics thread to the render and
+/// audio threads, each holding its default until the first publish.
+pub(crate) fn handoffs() -> (PhysicsOut, RenderIn) {
+    let (snapshot_out, snapshot_in) = latest(&Snapshot::default());
+    let (sound_out, sound_in) = latest(&AudioFrame::default());
+    (PhysicsOut { snapshot: snapshot_out, sound: sound_out }, RenderIn { snapshot: snapshot_in, sound: sound_in })
 }
 
 /// `drive preview --repeatable` (APE-148): instead of keeping up with

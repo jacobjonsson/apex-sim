@@ -34,7 +34,7 @@ use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
 use super::step_meter::StepMeter;
-use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, Shared, hud_data, steering_lock_deg};
+use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PhysicsOut, Shared, handoffs, hud_data, steering_lock_deg};
 use super::telemetry::{FFB_LANE, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Ended, Venue, format_lap, recover, save_replay, surface_text};
 
@@ -96,16 +96,17 @@ pub(crate) fn drive(
     let venue = &Venue { brake_pedal: cfg.brake_pedal(), aids: cfg.driver_aids(), ..venue.clone() };
 
     let shared = Arc::new(Shared::default());
+    let (to_render, from_physics) = handoffs();
     let physics_thread = {
         let (cfg, venue, car_file, shared, record) = (cfg.clone(), venue.clone(), car_file.to_string(), Arc::clone(&shared), record.to_path_buf());
         thread::Builder::new()
             .name("physics".into())
-            .spawn(move || physics(cfg, &venue, &car_file, &shared, stream_port, &record))?
+            .spawn(move || physics(cfg, &venue, &car_file, &shared, to_render, stream_port, &record))?
     };
 
     // Whatever happens on the render side, physics must be stopped and
     // joined: that is what zeroes the wheel's force on the way out.
-    let render_result = render_loop(&cfg, venue, &shared, &physics_thread, display, &[], None);
+    let render_result = render_loop(&cfg, venue, &shared, from_physics, &physics_thread, display, &[], None);
     shared.stop.store(true, Ordering::SeqCst);
     let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
     let photon = match render_result {
@@ -203,8 +204,10 @@ fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer,
 }
 
 /// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
-fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shared>, stream_port: Option<u16>, record: &Path) -> AnyResult<Vec<Measured>> {
+fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shared>, mut to_render: PhysicsOut, stream_port: Option<u16>, record: &Path) -> AnyResult<Vec<Measured>> {
     profile::thread_name("physics");
+    // The last snapshot published, the next one carries on from.
+    let mut snap = Snapshot::default();
     let def = &venue.def;
     let di = DirectInput::new()?;
     let pedal_info = di
@@ -325,7 +328,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut tape = TapeWriter::new(&venue.replay_header("driver"));
     let mut timer = LapTimer::new();
     let mut track_hint = None;
-    let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
+    // The 100 Hz log in column chunks from a pool a helper thread fills,
+    // its list of chunks sized for 4 hours (APE-396).
+    let mut rec = Recorder::real_time(telemetry_channels(), 100 * 3600 * 4)?;
     let mut row = Vec::with_capacity(telemetry_channels().len());
 
     let start = Instant::now();
@@ -433,7 +438,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         if paused {
             ffb_out = 0.0;
             ffb.set_torque_stamped(0.0, input_stamp);
-            shared.sound.publish(&apex_audio::AudioFrame { stalled: true, ..Default::default() });
+            to_render.sound.publish(&apex_audio::AudioFrame { stalled: true, ..Default::default() });
         }
         for _ in 0..if paused { 0 } else { plan.steps } {
             meter.begin();
@@ -442,7 +447,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             out = car.step(&controls, dt);
             let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
             sound_tap.touch(impulse, scrape);
-            shared.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
+            to_render.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
             // Rack torque (ISO, + = turns wheel left) to device (+ = right).
             // Column friction and damping are added on the FFB thread.
             let device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;
@@ -482,12 +487,11 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             }
         }
 
-        if let Ok(mut s) = shared.snapshot.lock() {
-            *s = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &s);
-            s.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
-            s.hud.paused = paused;
-            s.input_stamp = input_stamp;
-        }
+        snap = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &snap);
+        snap.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
+        snap.hud.paused = paused;
+        snap.input_stamp = input_stamp;
+        to_render.snapshot.publish(&snap);
 
         let t = (now - start).as_secs_f64();
         if t >= next_print {
@@ -557,6 +561,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     println!("latency, input to force ({}):", ffb_device_name);
     print_ffb_latency(&ffb_latency);
     println!("telemetry: {path}");
+    if rec.pool_misses() > 0 {
+        println!("telemetry: {} chunks allocated on the physics thread (the pool was dry)", rec.pool_misses());
+    }
     print_stream_stats(streamer.as_ref());
     ffb_result?;
     result.map(|()| ffb_measured(&ffb_latency))

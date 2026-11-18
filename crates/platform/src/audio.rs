@@ -6,8 +6,8 @@
 //! stereo float as requested: Windows converts to the device's mix format.
 //!
 //! The callback runs on the audio thread at "Pro Audio" MMCSS priority. It
-//! must not block: read shared state with `try_lock` or atomics and keep the
-//! last value when it is busy.
+//! must not block: take shared state from a latest-value buffer
+//! (`apex_core::latest`) or atomics.
 
 use std::fmt;
 use std::sync::Arc;

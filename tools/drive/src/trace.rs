@@ -9,7 +9,10 @@
 //! there, [`tick`] once a step, [`finish`] at the end); `drive` and the
 //! preview report nothing. Tracing only reads: the robot and the physics
 //! come out bit-identical with it on or off (`drive lap 3` and its replay
-//! were checked byte for byte).
+//! were checked byte for byte). With it on, a step allocates nothing
+//! either (APE-397): events are typed records of numbers and static
+//! words ([`What`]), turned into text when the trace is written, and the
+//! sink's buffers are sized at [`start`].
 //!
 //! Each event has the simulated time, the car (`c0`, the only one; `--`
 //! for a scenario's own notes) and what happened, with its reason and
@@ -28,6 +31,7 @@
 //! deepest overlap and the capsule that touched.
 
 use apex_vehicle::contact::{Contact, Part, WallMap};
+use apex_vehicle::invariants::Inject;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
@@ -50,7 +54,7 @@ pub fn on() -> bool {
 
 /// Start tracing on this thread, from an empty trace at time 0.
 pub fn start() {
-    SINK.with_borrow_mut(|s| *s = Sink::new());
+    SINK.with_borrow_mut(|s| *s = Sink::sized());
     ON.with(|o| o.set(true));
 }
 
@@ -122,16 +126,18 @@ pub fn walls(car: usize, contacts: &[Contact], walls: &WallMap, speed: f64) {
     if on() && !contacts.is_empty() {
         // The deepest contact's barrier, by its numbers.
         let deepest = contacts.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)).expect("not empty");
-        let kind = wall_kind(walls, deepest);
-        SINK.with_borrow_mut(|s| s.touch(car, kind, contacts, speed));
+        SINK.with_borrow_mut(|s| {
+            let kind = wall_kind(walls, deepest, &mut s.ids);
+            s.touch(car, kind, contacts, speed);
+        });
     }
 }
 
 /// What kind of barrier the contact `c` is with: the nearest wall to its
-/// point, named from its numbers (`walls::kind_of`).
-fn wall_kind(walls: &WallMap, c: &Contact) -> &'static str {
-    let mut ids = Vec::new();
-    walls.near(c.point, 2.0, &mut ids);
+/// point, named from its numbers (`walls::kind_of`); `ids` the walls near
+/// it, refilled.
+fn wall_kind(walls: &WallMap, c: &Contact, ids: &mut Vec<u32>) -> &'static str {
+    walls.near(c.point, 2.0, ids);
     let distance = |w: &apex_vehicle::contact::Wall| {
         let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
         let len2 = dx * dx + dy * dy;
@@ -200,10 +206,22 @@ pub enum What {
     Spin { slip: f64, speed: f64 },
     /// The spin is over after `dur` [s]: caught, or `stopped`.
     SpinEnd { dur: f64, stopped: bool },
-    /// Anything a scenario wants to mark.
-    Note(String),
+    /// Anything a scenario wants to mark. This and the four below print
+    /// as `note`.
+    Note(&'static str),
+    /// A fault put into the car (`--inject`).
+    Fault(Inject),
+    /// The car put back at rest on the racing line at `s` [m] (a spec's
+    /// `reset`).
+    Reset { s: f64 },
+    /// The track's wetness changed to this (a spec's weather).
+    Wetness(f64),
+    /// A spec's input key `n` came: what it sets, described when it came
+    /// (once per key, a handful a run, not every step).
+    Input { n: usize, keys: String },
     /// A physical invariant broken (APE-334: `apex_vehicle::invariants`):
-    /// which, and what exactly. The run ends here.
+    /// which, and what exactly (its text built because it failed). The
+    /// run ends here.
     Invariant { name: &'static str, detail: String },
     /// A state that lasts is over (see [`level`]).
     End { slot: Slot, dur: f64 },
@@ -239,7 +257,7 @@ impl Event {
             What::OffEnd { .. } => "off.end",
             What::Spin { .. } => "spin",
             What::SpinEnd { .. } => "spin.end",
-            What::Note(_) => "note",
+            What::Note(_) | What::Fault(_) | What::Reset { .. } | What::Wetness(_) | What::Input { .. } => "note",
             What::Invariant { .. } => "invariant",
             What::End { slot, .. } => match slot {
                 Slot::RecoverBlocked => "recover.blocked.end",
@@ -291,6 +309,10 @@ impl fmt::Display for Event {
             What::Spin { slip, speed } => write!(f, "slip={slip:.0} speed={speed:.1}"),
             What::SpinEnd { dur, stopped } => write!(f, "dur={dur:.2} {}", if *stopped { "stopped" } else { "caught" }),
             What::Note(text) => write!(f, "\"{text}\""),
+            What::Fault(i) => write!(f, "\"fault injected: {i}\""),
+            What::Reset { s } => write!(f, "\"reset at s={s:.1} m\""),
+            What::Wetness(w) => write!(f, "\"wetness {w}\""),
+            What::Input { n, keys } => write!(f, "\"input {n}: {keys}\""),
             What::Invariant { name, detail } => write!(f, "{name} \"{detail}\""),
             What::End { dur, .. } => write!(f, "dur={dur:.2}"),
         }
@@ -332,11 +354,20 @@ struct Sink {
     events: Vec<Event>,
     levels: Vec<[Level; Slot::ALL]>,
     episodes: Vec<Episode>,
+    /// The walls near a contact ([`wall_kind`]), refilled.
+    ids: Vec<u32>,
 }
 
 impl Sink {
     const fn new() -> Self {
-        Self { t: 0.0, dt: 1e-3, step: 0, events: Vec::new(), levels: Vec::new(), episodes: Vec::new() }
+        Self { t: 0.0, dt: 1e-3, step: 0, events: Vec::new(), levels: Vec::new(), episodes: Vec::new(), ids: Vec::new() }
+    }
+
+    /// An empty trace with room for a run's usual events, states and
+    /// contacts, so the steps that record them allocate nothing until a
+    /// run outgrows it.
+    fn sized() -> Self {
+        Self { events: Vec::with_capacity(1024), levels: Vec::with_capacity(4), episodes: Vec::with_capacity(8), ids: Vec::with_capacity(64), ..Self::new() }
     }
 
     fn push(&mut self, car: usize, what: What) {
@@ -468,7 +499,7 @@ mod tests {
     /// trace comes back in time order.
     #[test]
     fn states_and_episodes_begin_and_end() {
-        emit(0, What::Note("not traced".into()));
+        emit(0, What::Note("not traced"));
         start();
         let mut t = 0.0;
         for k in 0..2000 {

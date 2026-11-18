@@ -631,6 +631,75 @@ mod tests {
         }
     }
 
+    /// A passing scenario step allocates nothing once settled (APE-397):
+    /// the whole world step, the barriers, the marshal, the robot or the
+    /// script, the car, the lap timer, the invariant check and the trace
+    /// hooks, with the trace on. The robot lapping Zandvoort, and a car
+    /// coasting into a barrier (every step touching it names the wall in
+    /// the trace). The drive binary's counting allocator counts this
+    /// thread's allocations by phase, so a failure names where.
+    #[test]
+    fn a_steady_scenario_step_allocates_nothing() {
+        use apex_core::phase::{self, Phase, PhaseTimes};
+        use apex_platform::alloc_count;
+        assert!(alloc_count::installed());
+        let allocations = || alloc_count::this_thread().count;
+        let sc = find_in(&data(), "barrier_hit_25").expect("a scenario");
+        let params = Params::of(sc, &[]);
+        let site = Site::get(&data(), sc.track, CAR).unwrap();
+        // Steps `from..to` of `w`, after stepping it to `from`: the
+        // allocations they made, by phase.
+        let count = |w: &mut World, from: u64, to: u64| {
+            while w.steps < from {
+                w.step();
+            }
+            phase::record_on_this_thread(true);
+            phase::count_allocations_with(Some(allocations));
+            let mut times = PhaseTimes::new();
+            let mut by_phase = [0u64; phase::COUNT];
+            let mut at = [(0u64, 0u64); 8];
+            let mut steps_allocating = 0;
+            let before = allocations();
+            while w.steps < to {
+                let n = allocations();
+                phase::begin_step();
+                w.step();
+                for (sum, n) in by_phase.iter_mut().zip(phase::end_step(&mut times)) {
+                    *sum += n;
+                }
+                let n = allocations() - n;
+                if n > 0 {
+                    at[steps_allocating.min(7)] = (w.steps, n);
+                    steps_allocating += 1;
+                }
+            }
+            let made = allocations() - before;
+            phase::record_on_this_thread(false);
+            phase::count_allocations_with(None);
+            let by: Vec<String> = Phase::ALL.iter().zip(by_phase).filter(|(_, n)| *n > 0).map(|(p, n)| format!("{} {n}", p.name())).collect();
+            (made, format!("{}; at steps (step, allocations) {:?}", by.join(", "), &at[..steps_allocating.min(8)]))
+        };
+
+        // The robot lapping, from the grid: away and up to speed first.
+        trace::start();
+        let mut w = Setup::new(&site, true, &params).start();
+        let (made, by) = count(&mut w, 6000, 10_000);
+        trace::finish();
+        assert!(w.breach.is_none() && w.focus.body_velocity().x > 20.0, "the robot is lapping: {:?}", w.focus.body_velocity());
+        assert_eq!(made, 0, "4000 lapping steps allocated {made} times: {by}");
+
+        // Into the barrier (at 3.1 s), off it and spun: the hit, every
+        // step touching, its end and the spin, from the first step on.
+        trace::start();
+        let mut w = (sc.setup)(&site, &params, 1).unwrap().start();
+        let (made, by) = count(&mut w, 1, 6000);
+        let hit = trace::finish();
+        let trace: Vec<String> = hit.iter().map(Event::to_string).collect();
+        assert!(w.breach.is_none());
+        assert!(["barrier", "barrier.end", "spin"].iter().all(|n| hit.iter().any(|e| e.name() == *n)), "{}", trace.join("\n"));
+        assert_eq!(made, 0, "6000 steps into the barrier allocated {made} times: {by}\n{}", trace.join("\n"));
+    }
+
     /// `--set` reaches the run: a contact constant and a scenario number.
     #[test]
     fn set_overrides_defaults() {

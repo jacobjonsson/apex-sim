@@ -371,7 +371,7 @@ fn first_row(rec: &Recorder, ch: &str, pred: impl Fn(f64) -> bool) -> Option<usi
 fn lockup(car: QuarterCar, model: &str) -> Recorder {
     const BRAKE: f64 = 5000.0; // N m, far beyond what the tire can react
     let rec = run_quarter_car(car, 0.0, BRAKE, 4.0);
-    let time = |i: usize| rec.row(i)[0];
+    let time = |i: usize| rec.value(i, 0);
     let lock = first_row(&rec, "wheel_speed", |w| w == 0.0);
     let stop = first_row(&rec, "speed", |v| v <= 0.0);
     let dt = time(0);
@@ -395,7 +395,7 @@ fn launch(car: QuarterCar, model: &str) -> Recorder {
     // case is covered by the wheel tests and comes back with the drivetrain.
     const DRIVE: f64 = 450.0;
     let rec = run_quarter_car(car, DRIVE, 0.0, 2.0);
-    let at = |t: f64| rec.row(((t / rec.row(0)[0]).round() as usize).min(rec.rows()) - 1).to_vec();
+    let at = |t: f64| rec.row(((t / rec.value(0, 0)).round() as usize).min(rec.rows()) - 1).collect::<Vec<_>>();
     let peak_g = rec.column(5).fold(0.0, f64::max);
     for t in [0.5, 1.0, 2.0] {
         let r = at(t);

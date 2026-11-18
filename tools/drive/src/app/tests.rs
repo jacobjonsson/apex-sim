@@ -24,7 +24,7 @@ use super::display::{DisplayArgs, ShotView, frame_screens};
 use super::{Cli, DEFAULT_AIR_C, DEFAULT_CAR, FuelArg, Mode, Options, ROAD_ABOVE_AIR_C, parse};
 use super::playback::Playback;
 use super::session::{StarterButton, column_feel};
-use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, lockstep_steps, repeatable_steps};
+use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, lockstep_steps, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
 use super::venue::{PadsArg, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
@@ -643,9 +643,11 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
     // sleeps a millisecond (0: never), to shuffle the timing.
     let run = |physics_pause: u64, render_pause: u64| -> Vec<[u64; 7]> {
         let shared = Shared::default();
+        let (mut to_render, mut from_physics) = handoffs();
         thread::scope(|s| {
             let physics = s.spawn(|| {
                 let (mut car, mut pilot) = (venue.new_car(), robot.pilot(&venue));
+                let mut snap = Snapshot::default();
                 let (mut out, mut c, mut steps, mut publishes) = (CarOutput::default(), Controls::default(), 0u64, 0u64);
                 while steps < total {
                     let Some(wanted) = shared.wanted_steps(steps) else { break };
@@ -654,9 +656,8 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
                         out = car.step(&c, dt);
                         steps += 1;
                     }
-                    if let Ok(mut snap) = shared.snapshot.lock() {
-                        *snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
-                    }
+                    snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
+                    to_render.snapshot.publish(&snap);
                     publishes += 1;
                     if physics_pause > 0 && publishes.is_multiple_of(physics_pause) {
                         thread::sleep(Duration::from_millis(1));
@@ -673,7 +674,7 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
                     thread::sleep(Duration::from_millis(1));
                 }
                 shared.wait_for_steps(|| physics.is_finished()).expect("lockstep");
-                let s = *shared.snapshot.lock().expect("snapshot");
+                let s = *from_physics.snapshot.read();
                 let shown = (frame * REPEATABLE_FRAME_STEPS).min(total) as f64 * dt;
                 assert!((s.time - shown).abs() < 1e-12, "frame {frame}: {} s, not {shown} s", s.time);
                 let w = &s.wheels[0];

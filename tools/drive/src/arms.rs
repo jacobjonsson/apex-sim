@@ -22,9 +22,7 @@
 //! Built in the car's ground frame (body axes, origin on the ground under
 //! the CG at ride height) like the rest of the car. Each arm is two meshes,
 //! the upper arm and the forearm with its glove (the right one the left
-//! one's mirror image), so four draws per car in full detail; the coarser
-//! levels merge them, straight ahead, into the body
-//! (`car_model::lod_parts`). Rendering only.
+//! one's mirror image), so four draws. Rendering only.
 
 use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS, WHEEL_CENTRE, wheel_pose};
 use apex_core::math::{Mat3, Quat, Vec3};
@@ -220,12 +218,9 @@ pub struct Detail {
     pub cap: usize,
     /// Rings along a limb between its ends.
     pub along: usize,
-    /// Four fingers round the rim and a thumb (else one curled band).
-    pub fingers: bool,
 }
 
-pub const FULL: Detail = Detail { around: 16, cap: 4, along: 8, fingers: true };
-pub const MID: Detail = Detail { around: 8, cap: 2, along: 3, fingers: false };
+pub const FULL: Detail = Detail { around: 16, cap: 4, along: 8 };
 
 /// A rounded limb along +z: radius `keys` (z, r) eased between them,
 /// rounded off past the first and last.
@@ -275,15 +270,14 @@ fn rim_frame() -> Quat {
     Quat::from_mat3(&Mat3::from_rows(Vec3::Y, Vec3::Z, Vec3::X).transpose())
 }
 
-/// A finger (or, without separate fingers, all four) curled round the rim
-/// in the rim frame ([`rim_frame`]): `x` along the rim [m], `half_width`
-/// along it, wrapping from the back of the hand round the rim's far side
-/// to `end` [rad, round the rim from its outer side towards the forearm's
-/// far end].
-fn finger(x: f64, half_width: f64, end: f64, detail: Detail) -> Mesh {
+/// A finger curled round the rim in the rim frame ([`rim_frame`]): `x`
+/// along the rim [m], `half_width` along it, wrapping from the back of the
+/// hand round the rim's far side to `end` [rad, round the rim from its
+/// outer side towards the forearm's far end].
+fn finger(x: f64, half_width: f64, end: f64) -> Mesh {
     let thick = 0.0085;
     let r = GRIP_RADIUS + thick - 0.0008;
-    let n = if detail.fingers { 8 } else { 6 };
+    let n = 8;
     let outline = |scale: f64| superellipse(thick * scale, half_width * scale.sqrt(), 2.6, 8);
     let start = -0.6;
     let at = |b: f64| Vec3::new(-r * b.cos(), r * b.sin(), x);
@@ -324,20 +318,12 @@ pub fn forearm(detail: Detail) -> Mesh {
     m.append(&back.with_color(GLOVE_COLOR));
     // Fingers round the rim: index (top) to little finger, the middle two
     // longest.
-    let fingers: Vec<(f64, f64, f64)> = if detail.fingers {
-        vec![(0.0255, 0.0082, 3.95), (0.0085, 0.0086, 4.1), (-0.0085, 0.0084, 4.0), (-0.0250, 0.0074, 3.75)]
-    } else {
-        vec![(0.0, 0.034, 3.9)]
-    };
+    let fingers = [(0.0255, 0.0082, 3.95), (0.0085, 0.0086, 4.1), (-0.0085, 0.0084, 4.0), (-0.0250, 0.0074, 3.75)];
     let to_forearm = |mesh: Mesh| mesh.transformed(rim_frame(), Vec3::new(0.0, 0.0, FOREARM));
     for (x, w, end) in fingers {
-        m.append(&to_forearm(finger(x, w, end, detail)).with_color(GRIP_COLOR));
+        m.append(&to_forearm(finger(x, w, end)).with_color(GRIP_COLOR));
     }
-    // The thumb along the rim's near side, pointing up it (too small to
-    // see in the distance).
-    if !detail.fingers {
-        return m;
-    }
+    // The thumb along the rim's near side, pointing up it.
     let (a, b) = (Vec3::new(0.010, 0.002, FOREARM - 0.026), Vec3::new(0.040, 0.006, FOREARM - 0.022));
     let thumb = limb(&[(0.0, 0.0095), (0.02, 0.0088), ((b - a).length(), 0.0078)], Detail { along: 2, ..detail });
     m.append(&thumb.transformed(z_to((b - a).try_normalize().unwrap_or(Vec3::X)), a).with_color(GLOVE_COLOR));
@@ -362,27 +348,21 @@ pub fn forearm_right(detail: Detail) -> Mesh {
     mirrored_y(forearm(detail))
 }
 
-/// The forearm for the arm on `side` (+1 left, -1 right).
-pub fn forearm_on(side: f64, detail: Detail) -> Mesh {
-    if side > 0.0 { forearm(detail) } else { forearm_right(detail) }
-}
-
-/// Both arms posed with the wheel at `steering_wheel_angle`, merged into
-/// one mesh in the ground frame (the coarser levels of detail): the upper
-/// arms in the sleeve colour.
-pub fn merged(steering_wheel_angle: f64, detail: Detail) -> Mesh {
-    let upper = upper_arm(detail).with_color(SLEEVE_COLOR);
-    let mut m = Mesh::new();
-    for (a, side) in pose(steering_wheel_angle).into_iter().zip([1.0, -1.0]) {
-        m.append(&upper.clone().transformed(a.upper_arm(), a.shoulder));
-        m.append(&forearm_on(side, detail).transformed(a.forearm, a.elbow));
-    }
-    m
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both arms posed with the wheel at `steering_wheel_angle`, merged
+    /// into one mesh in the ground frame.
+    fn merged(steering_wheel_angle: f64, detail: Detail) -> Mesh {
+        let mut m = Mesh::new();
+        for (a, side) in pose(steering_wheel_angle).into_iter().zip([1.0, -1.0]) {
+            m.append(&upper_arm(detail).transformed(a.upper_arm(), a.shoulder));
+            let forearm = if side > 0.0 { forearm(detail) } else { forearm_right(detail) };
+            m.append(&forearm.transformed(a.forearm, a.elbow));
+        }
+        m
+    }
 
     /// Every steering angle the car can reach (its 200 deg lock), finely.
     fn angles() -> impl Iterator<Item = f64> {
@@ -393,21 +373,20 @@ mod tests {
 
     #[test]
     fn meshes_are_closed_with_unit_outward_normals() {
-        for detail in [FULL, MID] {
-            for (name, m) in [
-                ("upper arm", upper_arm(detail)),
-                ("forearm", forearm(detail)),
-                ("right forearm", forearm_right(detail)),
-                ("merged", merged(0.7, detail)),
-            ] {
-                assert!(m.triangle_count() > 0, "{name}: empty");
-                assert!(m.signed_volume() > 0.0, "{name} inside out");
-                assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
-                assert!(m.max_normal_length_error() < 1e-5, "{name}: normals not unit");
-                assert_eq!(m.degenerate_triangles(), 0, "{name}: degenerate triangles");
-                assert_eq!(m.open_edges(), 0, "{name}: not closed");
-            }
+        for (name, m) in [
+            ("upper arm", upper_arm(FULL)),
+            ("forearm", forearm(FULL)),
+            ("right forearm", forearm_right(FULL)),
+            ("merged", merged(0.7, FULL)),
+        ] {
+            assert!(m.triangle_count() > 0, "{name}: empty");
+            assert!(m.signed_volume() > 0.0, "{name} inside out");
+            assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
+            assert!(m.max_normal_length_error() < 1e-5, "{name}: normals not unit");
+            assert_eq!(m.degenerate_triangles(), 0, "{name}: degenerate triangles");
+            assert_eq!(m.open_edges(), 0, "{name}: not closed");
         }
+
         // The hand is inside its envelope round the grip, and holds the rim
         // (the rim's tube runs through the curled fingers).
         let (lo, hi) = forearm(FULL).bounds();

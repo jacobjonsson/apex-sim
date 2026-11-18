@@ -140,7 +140,7 @@
 
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
-use crate::aids::{Aids, AidsInput, AidsOutput, DriverAids};
+use crate::aids::{AidsInput, AidsOutput, AidsState, DriverAids};
 use crate::brakes::{AxleBrake, BrakeOutput, BrakeTemperatures, PedalSensor};
 use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use apex_core::phase::{self, Phase};
@@ -465,9 +465,10 @@ pub struct CarState {
     /// The power steering's assist at the rim after the last step [N m]
     /// (APE-265); None before the first.
     assist: Option<f64>,
-    /// ABS, traction control and ESC (APE-264); None for a car file
-    /// without their tables.
-    aids: Option<Aids>,
+    /// ABS, traction control and ESC (APE-264): their controllers and
+    /// hydraulic unit, and the driver's switches. Stepped only for a car
+    /// whose model has their tables (APE-399).
+    aids: AidsState,
     /// Outside moments about the front kingpins for the next step [N m]
     /// and the most torque they may put on the rim [N m] (APE-277):
     /// [`Car::set_kingpin_kick`].
@@ -512,7 +513,7 @@ impl CarState {
             external: (Vec3::ZERO, Vec3::ZERO),
             damage: Damage::default(),
             assist: None,
-            aids: Aids::new(p.brakes.abs, p.traction_control, p.stability_control),
+            aids: AidsState::default(),
             kingpin_kick: None,
             steering_wheel_angle: 0.0,
         }
@@ -776,9 +777,9 @@ impl Car {
             self.state.damage,
         ));
         // The aids (APE-264) only where fitted: a car without them keeps
-        // the digest it had.
-        match &self.state.aids {
-            Some(a) => apex_core::digest::debug_digest(&(digest, a)),
+        // the digest it had. Printed with their tables, as before APE-399.
+        match &m.aids {
+            Some(params) => apex_core::digest::debug_digest(&(digest, st.aids.legacy_debug(params))),
             None => digest,
         }
     }
@@ -786,14 +787,12 @@ impl Car {
     /// Switch the driver aids on or off (all on as [`Self::new`] starts);
     /// an aid the car does not have stays off.
     pub fn set_aids(&mut self, on: DriverAids) {
-        if let Some(a) = &mut self.state.aids {
-            a.set_on(on);
-        }
+        self.state.aids.set_on(on);
     }
 
     /// The aids the car has, and which of those are on; None without any.
     pub fn aids(&self) -> Option<(DriverAids, DriverAids)> {
-        self.state.aids.as_ref().map(|a| (a.fitted(), a.on()))
+        self.model.aids.as_ref().map(|p| (p.fitted(), self.state.aids.on()))
     }
 
     /// Put `fuel` kg in the tank (up to its capacity) and burn it from now
@@ -939,9 +938,7 @@ impl Car {
         self.state.cg_rate = Vec3::ZERO;
         self.state.prev_steer = None;
         self.state.prev_accel = Vec3::ZERO;
-        if let Some(a) = &mut self.state.aids {
-            a.reset();
-        }
+        self.state.aids.reset();
         self.state.velocity = Vec3::ZERO;
         self.state.angular_velocity = Vec3::ZERO;
         let heading = Quat::from_axis_angle(Vec3::Z, yaw);
@@ -1069,9 +1066,7 @@ impl Car {
             _ => axle(RL, RR),
         };
         self.state.drivetrain.match_speed(&self.model.drivetrain, carrier);
-        if let Some(a) = &mut self.state.aids {
-            a.reset();
-        }
+        self.state.aids.reset();
     }
 
     /// CG velocity in body coordinates [m/s].
@@ -1290,7 +1285,7 @@ impl Car {
         let mut throttle = controls.throttle;
         let mut wheel_pedal = [hydraulics[0].0, hydraulics[0].0, hydraulics[1].0, hydraulics[1].0];
         let mut aids_out = AidsOutput::default();
-        if let Some(aids) = &mut self.state.aids {
+        if let Some(aids) = &self.model.aids {
             let input = AidsInput {
                 wheel_speed: std::array::from_fn(|i| self.state.wheels.omega(i) * self.model.sensor_radius[i]),
                 pedal: [hydraulics[0].0, hydraulics[1].0],
@@ -1308,7 +1303,7 @@ impl Car {
                 line_pressure: [p.brakes.line_pressure(true).unwrap_or(0.0), p.brakes.line_pressure(false).unwrap_or(0.0)],
                 wheelbase: p.geometry.wheelbase,
             };
-            (wheel_pedal, throttle, aids_out) = aids.step(&input, controls.throttle, dt);
+            (wheel_pedal, throttle, aids_out) = aids.step(&mut self.state.aids, &input, controls.throttle, dt);
         }
 
         let mut out = CarOutput { aids: aids_out, ..CarOutput::default() };
@@ -2212,7 +2207,7 @@ mod tests {
             plain::<Wheels<4>>(),
             plain::<Wheels<1>>(),
             plain::<Drivetrain>(),
-            plain::<Option<Aids>>()
+            plain::<AidsState>()
         );
         let mut car = new_car();
         let saved = car.state;

@@ -827,20 +827,19 @@ fn sphere_in_frustum(planes: &[[f64; 4]; 5], c: Vec3, radius: f64) -> bool {
     planes.iter().all(|p| p[0] * c.x + p[1] * c.y + p[2] * c.z + p[3] >= -radius)
 }
 
-/// The views of a scene in a `width` x `height` pixel window, left to right:
-/// (viewport x, viewport width, view-projection).
-fn views(scene: &Scene, width: u32, height: u32) -> Vec<(u32, u32, Mat4)> {
+/// The views of a scene in a `width` x `height` pixel window, left to right,
+/// into `out` (refilled): (viewport x, viewport width, view-projection).
+fn views(scene: &Scene, width: u32, height: u32, out: &mut Vec<(u32, u32, Mat4)>) {
+    out.clear();
     if scene.screens.is_empty() {
-        return vec![(0, width, view_projection(&scene.camera, f64::from(width) / f64::from(height)))];
+        out.push((0, width, view_projection(&scene.camera, f64::from(width) / f64::from(height))));
+        return;
     }
     let n = scene.screens.len() as u32;
-    (0..n)
-        .zip(scene.screens)
-        .map(|(i, s)| {
-            let (x0, x1) = (width * i / n, width * (i + 1) / n);
-            (x0, x1 - x0, screen_projection(&scene.camera, s))
-        })
-        .collect()
+    out.extend((0..n).zip(scene.screens).map(|(i, s)| {
+        let (x0, x1) = (width * i / n, width * (i + 1) / n);
+        (x0, x1 - x0, screen_projection(&scene.camera, s))
+    }));
 }
 
 #[cfg(test)]
@@ -1184,9 +1183,12 @@ mod tests {
             shadow_focus: None,
             effects: Effects::default(),
         };
-        let v = views(&scene, 5761, 1080);
+        let mut v = Vec::new();
+        views(&scene, 5761, 1080, &mut v);
         assert_eq!(v.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(), vec![(0, 1920), (1920, 1920), (3840, 1921)]);
+        // Refilled, not added to.
         let single = Scene { screens: &[], ..scene };
-        assert_eq!(views(&single, 1600, 900).len(), 1);
+        views(&single, 1600, 900, &mut v);
+        assert_eq!(v.len(), 1);
     }
 }

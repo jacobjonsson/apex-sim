@@ -27,7 +27,7 @@ use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::{RenderReport, render_loop};
-use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, hud_data, repeatable_steps, steering_lock_deg};
+use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, handoffs, hud_data, repeatable_steps, steering_lock_deg};
 use super::telemetry::{FFB_LANE, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Robot, Venue, marshal_robot, recover, save_replay};
 use super::step_meter::StepMeter;
@@ -45,6 +45,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
     // is sent to any device).
     let ffb_scale = cfg.as_ref().map(|c| c.ffb_gain / c.base_max_torque_nm);
     let shared = Arc::new(Shared::default());
+    let (mut to_render, from_physics) = handoffs();
     let lock_deg = steering_lock_deg(&venue.def);
     // The FFB thread runs against a simulated wheel (no device): the
     // robot turns it, physics stamps each torque with the wheel poll it
@@ -83,9 +84,9 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             // sky, scenery), and a run timed from here ended that much
             // before the shots due late in it, which were dropped
             // (APE-139).
-            if let Ok(mut s) = shared.snapshot.lock() {
-                *s = Snapshot::of(&car, &CarOutput::default(), &c, 0.0, &s);
-            }
+            // The last snapshot published, the next one carries on from.
+            let mut snap = Snapshot::of(&car, &CarOutput::default(), &c, 0.0, &Snapshot::default());
+            to_render.snapshot.publish(&snap);
             while !shared.rendering.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -138,7 +139,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     out = car.step(&c, dt);
                     let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
                     sound_tap.touch(impulse, scrape);
-                    shared.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
+                    to_render.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
                     steps += 1;
                     wheel_axis.set(-c.steering_wheel_angle / half_rotation);
                     let device = -out.steering_torque * device_scale;
@@ -163,11 +164,10 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     }
                 }
                 step_time.add(busy.elapsed());
-                if let Ok(mut s) = shared.snapshot.lock() {
-                    *s = Snapshot::of(&car, &out, &c, steps as f64 * dt, &s);
-                    s.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
-                    s.input_stamp = input_stamp;
-                }
+                snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
+                snap.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
+                snap.input_stamp = input_stamp;
+                to_render.snapshot.publish(&snap);
                 if repeatable {
                     // The frame waiting for these steps may go on.
                     shared.steps_done(steps);
@@ -279,7 +279,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
         }
         None => Vec::new(),
     };
-    let render_result = render_loop(&cfg_for_render, venue, &shared, &physics_thread, display, &shots, Some(seconds));
+    let render_result = render_loop(&cfg_for_render, venue, &shared, from_physics, &physics_thread, display, &shots, Some(seconds));
     shared.stop.store(true, Ordering::SeqCst);
     let busy = physics_thread.join().map_err(|_| "physics thread panicked")??;
     let ffb_latency = ffb.latency();
