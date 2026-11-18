@@ -61,8 +61,12 @@ Follows it:
   suspension kinematics, ground contact, contact patches, tire forces,
   thermal, the tires on the body, wheel spin, brakes, suspension forces,
   unsprung masses.
-
-Brings the rest in line: APE-396 (the telemetry recorder as columns).
+- The telemetry `Recorder` (`crates/core/src/telemetry.rs`, APE-396):
+  fixed-size column chunks of 1,000 rows, each channel contiguous in a
+  chunk; a full chunk is never moved. A real-time recorder takes new
+  chunks ready from a pool a helper thread fills, through a bounded
+  channel it only `try_recv`s (rule 4). Not a power-of-two stride: that
+  put a row's values in the same few cache sets, `record` ~15x slower.
 
 ### 2. Keep parameters apart from state
 

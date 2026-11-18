@@ -325,7 +325,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut tape = TapeWriter::new(&venue.replay_header("driver"));
     let mut timer = LapTimer::new();
     let mut track_hint = None;
-    let mut rec = Recorder::with_capacity(telemetry_channels(), 100 * 60 * 10);
+    // The 100 Hz log in column chunks from a pool a helper thread fills,
+    // its list of chunks sized for 4 hours (APE-396).
+    let mut rec = Recorder::real_time(telemetry_channels(), 100 * 3600 * 4)?;
     let mut row = Vec::with_capacity(telemetry_channels().len());
 
     let start = Instant::now();
@@ -557,6 +559,9 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     println!("latency, input to force ({}):", ffb_device_name);
     print_ffb_latency(&ffb_latency);
     println!("telemetry: {path}");
+    if rec.pool_misses() > 0 {
+        println!("telemetry: {} chunks allocated on the physics thread (the pool was dry)", rec.pool_misses());
+    }
     print_stream_stats(streamer.as_ref());
     ffb_result?;
     result.map(|()| ffb_measured(&ffb_latency))
