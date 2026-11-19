@@ -272,3 +272,32 @@ fn build_json(t: &TrackInfo, build: Build, track: &Track, frame: Option<Frame>, 
         "heightmap": heightmap,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Zandvoort's corners come back as stretches of the built lap, with
+    /// its edges either side of the centreline. Needs the raw
+    /// OpenStreetMap outline (data/raw/zandvoort): skipped without it.
+    #[test]
+    fn zandvoort_corner_names_and_edges() {
+        let ws = Workspace::at(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let t = ws.tracks().into_iter().find(|t| t.id == "zandvoort").unwrap();
+        if !t.has_raw {
+            eprintln!("skipped: no data/raw/zandvoort (link the main checkout's data/raw to run it)");
+            return;
+        }
+        let b = Built::load(&ws, &t, Build::Current).unwrap();
+        let tarzan = b.names.iter().find(|n| n.name == "Tarzanbocht").expect("Tarzanbocht");
+        assert!(tarzan.from > 200.0 && tarzan.to < 450.0 && tarzan.from < tarzan.to, "{tarzan:?}");
+        let arie = b.names.iter().find(|n| n.name == "Arie Luyendykbocht").expect("Arie Luyendykbocht");
+        assert!(arie.from > 3400.0 && arie.to < 4000.0, "{arie:?}");
+        let [left, right] = b.edges();
+        let q = &b.track.stations()[100];
+        let w = (left[100][0] - right[100][0]).hypot(left[100][1] - right[100][1]);
+        assert!((w - 2.0 * q.half_width * q.bank.cos()).abs() < 1e-9);
+        let p = b.track.stations()[300].centre;
+        assert_eq!(b.station_at(b.track.stations()[300].s), b.nearest(p.x, p.y));
+    }
+}

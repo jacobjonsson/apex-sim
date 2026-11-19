@@ -96,32 +96,43 @@ fn look(ws: &Workspace, t: &TrackInfo) -> Seen {
     }
 }
 
-/// The events between two looks at one track.
-fn changes(id: &str, before: &Seen, now: &Seen) -> Vec<Value> {
+/// The events between what was last sent for a track and a new look,
+/// and what has then been sent. Edits and notes are written whole (one
+/// event each); a build writes several files over a second or two, so it
+/// is sent once its files have stood still for one poll (`prev`, the look
+/// before this one, agrees).
+fn changes(id: &str, sent: &Seen, prev: &Seen, now: &Seen) -> (Vec<Value>, Seen) {
     let mut out = Vec::new();
-    if before.edits != now.edits {
+    let mut next = sent.clone();
+    if sent.edits != now.edits {
         out.push(json!({ "type": "edits", "track": id }));
+        next.edits = now.edits;
     }
-    if before.notes != now.notes {
+    if sent.notes != now.notes {
         out.push(json!({ "type": "notes", "track": id }));
+        next.notes = now.notes;
     }
-    if before.current != now.current {
+    if sent.current != now.current && prev.current == now.current {
         out.push(json!({ "type": "build", "track": id, "build": "current" }));
+        next.current.clone_from(&now.current);
     }
-    if before.preview != now.preview {
+    if sent.preview != now.preview && prev.preview == now.preview {
         out.push(json!({ "type": "build", "track": id, "build": "preview" }));
+        next.preview.clone_from(&now.preview);
     }
-    out
+    (out, next)
 }
 
 /// Poll the tracks' files forever, sending what changed. The track list
 /// is read again every few seconds (a new recipe shows up).
 pub fn watch(ws: &Workspace, hub: &Hub) {
-    let mut seen: HashMap<String, Seen> = HashMap::new();
+    // Per track: what the events sent so far say, and the last look.
+    let mut seen: HashMap<String, (Seen, Seen)> = HashMap::new();
     let mut tracks = ws.tracks();
     let mut listed = Instant::now();
     for t in &tracks {
-        seen.insert(t.id.clone(), look(ws, t));
+        let now = look(ws, t);
+        seen.insert(t.id.clone(), (now.clone(), now));
     }
     loop {
         std::thread::sleep(POLL);
@@ -131,12 +142,12 @@ pub fn watch(ws: &Workspace, hub: &Hub) {
         }
         for t in &tracks {
             let now = look(ws, t);
-            if let Some(before) = seen.get(&t.id) {
-                for e in changes(&t.id, before, &now) {
-                    hub.send(&e);
-                }
+            let (sent, prev) = seen.remove(&t.id).unwrap_or_else(|| (now.clone(), now.clone()));
+            let (events, sent) = changes(&t.id, &sent, &prev, &now);
+            for e in events {
+                hub.send(&e);
             }
-            seen.insert(t.id.clone(), now);
+            seen.insert(t.id.clone(), (sent, now));
         }
     }
 }
@@ -145,14 +156,20 @@ pub fn watch(ws: &Workspace, hub: &Hub) {
 mod tests {
     use super::*;
 
-    /// A change to each file is its event; nothing changed, none.
+    /// A change to the edits or notes is its event at once; a build's
+    /// once its files stand still for a poll; nothing changed, none.
     #[test]
     fn changes_become_events() {
         let a = Seen { edits: Some(1), notes: None, current: vec![Some(1), Some(2)], preview: vec![None] };
-        assert!(changes("z", &a, &a).is_empty());
+        assert!(changes("z", &a, &a, &a).0.is_empty());
         let b = Seen { edits: Some(2), notes: Some(5), current: vec![Some(1), Some(3)], preview: vec![Some(1)] };
-        let types: Vec<String> = changes("z", &a, &b).iter().map(|e| format!("{}:{}", e["type"].as_str().unwrap(), e["build"].as_str().unwrap_or(""))).collect();
-        assert_eq!(types, ["edits:", "notes:", "build:current", "build:preview"]);
+        let kinds = |v: &[Value]| v.iter().map(|e| format!("{}:{}", e["type"].as_str().unwrap(), e["build"].as_str().unwrap_or(""))).collect::<Vec<_>>();
+        let (ev, sent) = changes("z", &a, &a, &b);
+        assert_eq!(kinds(&ev), ["edits:", "notes:"]);
+        // The next poll sees the same files: the builds are done.
+        let (ev, sent) = changes("z", &sent, &b, &b);
+        assert_eq!(kinds(&ev), ["build:current", "build:preview"]);
+        assert!(changes("z", &sent, &b, &b).0.is_empty());
     }
 
     /// Events reach a subscriber; a gone one is dropped.

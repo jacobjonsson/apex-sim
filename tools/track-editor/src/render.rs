@@ -86,7 +86,7 @@ pub fn render(sc: &Scene) -> Canvas {
             c.over(&rgba);
         }
     }
-    let k = (v.w.max(v.h) as f64 / 1000.0).max(0.6);
+    let k = (v.w.max(v.h) as f64 / 1000.0).max(1.0);
     let has = |o: Overlay| sc.overlays.contains(&o);
     if has(Overlay::Grid) {
         grid(&mut c, &v, k);
