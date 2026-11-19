@@ -5,7 +5,8 @@ use apex_track::{Material, Track};
 use apex_track_import::apply::{self, Outcome};
 use apex_track_import::edits::{self, Edits};
 use apex_track_import::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
-use apex_track_import::{barriers, build, cover, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, runoff, scenery, stands};
+use apex_track_import::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, runoff, scenery, stands};
+
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -199,7 +200,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
 
     let grid = recipe.terrain.grid();
     let datum = recipe.terrain.datum();
-    let dtm = geotiff::Raster::read(&read(&recipe.dtm)?)?;
+    let mut dtm = geotiff::Raster::read(&read(&recipe.dtm)?)?;
     if !dtm.epsg.is_some_and(|e| grid.is_epsg(e)) {
         return Err(format!("{}: expected {}, found EPSG {:?}", raw.join(&recipe.dtm).display(), grid.name(), dtm.epsg).into());
     }
@@ -256,6 +257,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         grass_ways.iter().filter(|w| w.points.len() > 3 && w.points.first() == w.points.last()).map(|w| w.points.iter().map(to_grid).collect()).collect();
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
+    // Bridge decks the lap crosses, missing from the ground model (APE-417).
+    let deck_lines = if recipe.bridges { decks::bridge(&mut dtm, &geotiff::Raster::read(&read(&recipe.dsm)?)?, &outline) } else { Vec::new() };
     let (intensity, intensity_years) = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { (Vec::new(), Vec::new()) };
     let photo = if recipe.photo { Some(photo::read(&raw, recipe.terrain, &recipe_path)?) } else { None };
     let photo_band: Vec<geotiff::Raster> = photo.iter().map(|p| p.band(photo::Service::of(recipe.terrain).asphaltness())).collect();
@@ -271,6 +274,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let start_point = edits.start.as_ref().map_or_else(|| to_grid(&start), |e| (e.at[0], e.at[1]));
     let settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges };
     let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
+    built.report.splice(0..0, deck_lines);
     apply::edge_outcomes(&edits, &edge_ids, &built.forced_edges_set, &mut sum.edits);
     if edits.start.is_some() {
         sum.edits.push(Outcome::new("start", "start", apply::Status::Applied, format!("the start/finish line at the station {:.1} m from its point", built.start_miss)));

@@ -66,6 +66,11 @@ pub struct Recipe {
     /// `build::Settings::despike`). Off by default.
     #[serde(default)]
     pub despike: bool,
+    /// Fill the ground under the bridge decks the lap crosses, where the
+    /// surface model shows a deck over a dip in the ground model (a road
+    /// below; see `decks`). Needs the surface model. Off by default.
+    #[serde(default)]
+    pub bridges: bool,
     /// Where the kerbs come from (APE-354): `apex_track`'s rule by
     /// curvature (the default), or measured in the aerial photo
     /// (`"photo"`, needs `photo`; see `kerbs`).

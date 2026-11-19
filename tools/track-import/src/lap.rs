@@ -7,7 +7,7 @@
 //! for a way not tagged `oneway=yes`, ends there; it is then driven
 //! backwards). Every simple loop back to the first way's first node is a
 //! candidate layout. Ways that cannot be part of a lap are left out first:
-//! pit lanes (`raceway=pit_lane`, or "pit" in the name), disused, abandoned
+//! pit lanes (`raceway=pit_lane` or `pitlane`, or "pit" in the name), disused, abandoned
 //! or `access=no` ways, unpaved surfaces, closed ways other than the
 //! first (a separate loop such as a rally stage) and the hint's `avoid`.
 //! Of the loops through every `via` way, `pick` chooses the shortest (the
@@ -80,7 +80,7 @@ fn excluded(w: &Way, first: u64, hint: &Hint) -> Option<&'static str> {
     if w.id == first {
         return None;
     }
-    let pit = w.tag("raceway") == Some("pit_lane") || w.tag("name").is_some_and(|n| n.to_ascii_lowercase().contains("pit"));
+    let pit = matches!(w.tag("raceway"), Some("pit_lane" | "pitlane")) || w.tag("name").is_some_and(|n| n.to_ascii_lowercase().contains("pit"));
     let unpaved = w.tag("surface").is_some_and(|s| matches!(s, "unpaved" | "gravel" | "dirt" | "grass" | "ground" | "sand" | "compacted"));
     if pit {
         Some("pit lane")

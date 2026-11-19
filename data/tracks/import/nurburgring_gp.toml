@@ -1,0 +1,103 @@
+# Recipe for track-import: the Nurburgring Grand-Prix-Strecke (the modern
+# 5.148 km circuit with the Mercedes-Arena, not the Nordschleife), from
+# public data (APE-416 adds its sources; APE-417 builds it).
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/nurburgring_gp.toml
+#
+# writes data/tracks/nurburgring_gp.toml, .height, .scenery.toml and
+# .ground, and the library entry. Download the inputs into the git-ignored
+# data/raw/nurburgring_gp/ first (it shows each file, URL and size and
+# asks; --dry-run only shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/nurburgring_gp.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes overlays, plots and a checklist to out/track-import/nurburgring_gp/
+# to check.)
+
+name = "Nurburgring Grand-Prix-Strecke"
+output = "tracks/nurburgring_gp"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees. The GP circuit,
+# from the Dunlop-Kehre (Goodyear-Kehre in OpenStreetMap) to the
+# Coca-Cola-Kurve, with ~150 m round it.
+bbox = [50.3225, 6.9320, 50.3391, 6.9521]
+raw = "raw/nurburgring_gp"
+
+# Ground and surface from Rhineland-Palatinate's DGM1 and DOM1 (1 m, from
+# LiDAR, flown 2025), 1 km GeoTIFF tiles on ETRS89 / UTM 32N found by name
+# in the LVermGeo's download folders and assembled by fetch. Heights above
+# DHHN2016. Datenlizenz Deutschland Namensnennung 2.0.
+terrain = "rlp_dgm1"
+dtm = "dgm1_1m.tif"
+dsm = "dom1_1m.tif"
+dtm_margin = 300.0
+
+# The lap: OpenStreetMap tags the start/finish line's node (3099078401,
+# "Nurburgring Start-Finish") on the pit straight. From it the raceway ways
+# close several loops: the Sprintstrecke (3.6 km, without the
+# Mullenbachschleife), the GP circuit through the Mullenbachschleife
+# (Ford-Kurve, Goodyear-/Dunlop-Kehre, Michael-Schumacher-S) and the NGK
+# chicane (Veedol-Schikane), and the same past the chicane on its straight
+# bypass. The GP circuit is the one through the chicane and the
+# Mullenbachschleife: of those loops the shortest. Clockwise.
+start_node = 3099078401
+layout = { via = ["NGK-Schikane", "Goodyear-Kehre", "Ford-Kurve"], pick = "shortest" }
+
+# The pit lane: found in OpenStreetMap, one way (30815119, "Boxengasse",
+# raceway=pitlane) from the end of the NGK chicane to past the line,
+# beside the pit straight.
+
+# By the Mercedes-Arena the lap crosses the B258's cutting on bridges,
+# twice: the DGM1 is the ground under them (the road, 7-8 m below the
+# deck). The DOM1 has the decks: the build fills the ground under them to
+# their level (tools/track-import/src/decks.rs), and despikes what dips
+# are left.
+bridges = true
+despike = true
+
+# Asphalt edges from the state's aerial photo (DOP20, 20 cm, flown in the
+# summer of 2023), as JPEG tiles assembled by fetch into photo_rp_dop20.tif;
+# measured in its asphalt-ness band (tools/track-import/src/photo.rs), else
+# from the mapped grass.
+photo = true
+
+# Kerbs and run-off measured in the same photo (APE-354, APE-356).
+kerbs = "photo"
+runoff_zones = "photo"
+
+# Barriers: OpenStreetMap's ways checked against the DOM1 surface model,
+# and the ones it shows that are not mapped (APE-357).
+barriers = "measured"
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 5.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Nurburgring Grand-Prix-Strecke (5.148 km, with the Mercedes-Arena), built from public data for apex-sim.",
+    "",
+    "Ground and surface heights: LVermGeo RLP DGM1 and DOM1 (2025), 1 m,",
+    "  (c) GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet].",
+    "  Datenlizenz Deutschland Namensnennung 2.0: https://www.govdata.de/dl-de/by-2-0",
+    "Asphalt edges, kerbs and run-off: aerial photo LVermGeo RLP DOP20 (2023), 20 cm RGB, via the",
+    "  state's WMS, (c) GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0 [Daten bearbeitet].",
+    "Centreline (and track edges where the photo shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (photo and mapped grass edges), the kerbs (where and how wide from the",
+    "photo, where it finds them; their heights and shapes estimated), the ground as flown for the",
+    "DGM1, and under the three bridges the lap crosses filled to the decks the DOM1 shows. The",
+    "pit lane's width is the default (its edges are mostly in shade). Not an official or surveyed model.",
+]
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Nürburgring"
+layout = "Grand Prix"
+country = "DE"
+note = "the ground under three bridges filled from the surface model"
+

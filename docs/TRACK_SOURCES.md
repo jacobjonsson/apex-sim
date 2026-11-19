@@ -44,18 +44,23 @@ Notes:
   and edge levels are PDOK's; its kerbs are paler (the red at most
   (210, 127, 121), mostly pink mixed with white in the 0.2 m pixels; the
   white 165-210), so the kerb finder has its own levels for it
-  (`kerbs::RLP_LEVELS`).
+  (`kerbs::RLP_LEVELS`). The DGM1 leaves out bridge decks: where the lap
+  crosses a road on a bridge (three times at the Nurburgring, 6-8 m
+  above the road), `bridges = true` fills the ground under the deck the
+  DOM1 shows (`decks.rs`). OpenStreetMap tags the Nurburgring's pit lane
+  `raceway=pitlane`; the lap and pit finders take both spellings.
 - GLO-30 (`copernicus_glo30`) works anywhere between 80 S and 84 N. A
   recipe names it without a zone; `Source::located` puts it on the UTM
   zone of the bbox's centre and takes the photo (where on the same zone)
   and time zone of the national source whose region holds the bbox
   (else no photo and UTC). Its 10 m grid is coarse terrain for the
   build (APE-174: bank not measured, heights despiked and smoothed).
-  How good it is, against LiDAR along the built centreline (same lap,
+  How good it is, against LiDAR along the built centrelines (same lap,
   same photo edges; offset removed): Magny-Cours (open country) RMS
   0.44 m, max 1.92 m, relief 30.3 m against 30.5 m (offset -0.49 m,
-  EGM2008 against NGF-IGN69). The far land (`[far]`) does not take it
-  yet.
+  EGM2008 against NGF-IGN69); the Nurburgring GP (woods, cuttings,
+  bridges) RMS 0.43 m, max 1.81 m, relief 56.3 m against 56.0 m (offset
+  -0.11 m against DHHN2016). The far land (`[far]`) does not take it yet.
 
 ## Checked, not supported yet
 

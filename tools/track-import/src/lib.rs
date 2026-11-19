@@ -58,6 +58,7 @@ pub mod apply;
 pub mod barriers;
 pub mod build;
 pub mod copernicus;
+pub mod decks;
 pub mod cover;
 pub mod diagnostics;
 pub mod edits;

@@ -178,8 +178,24 @@ pub fn build(i: &Inputs) -> Built {
             dropped += 1;
             continue;
         }
-        let kind = if w.tag("building") == Some("grandstand") { BuildingKind::Grandstand } else { BuildingKind::Block };
-        buildings.push(FoundBuilding { kind, height: height.min(40.0), footprint: fp, mapped: true, roof: true, colour: None, note: grandstand_note(w, height) });
+        // The sim builds a grandstand as the footprint's smallest box: a
+        // curved one (the Nurburgring's Mercedes-Tribune, round the arena)
+        // would reach onto the track. It stays a building of its own shape.
+        let boxed_on_track = || {
+            min_area_rect(&fp).is_none_or(|(c, u, h)| {
+                [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)].iter().any(|(a, b)| {
+                    let (x, y) = (c[0] + a * h[0] * u[0] - b * h[1] * u[1], c[1] + a * h[0] * u[1] + b * h[1] * u[0]);
+                    i.track.on_mesh(x, y)
+                })
+            })
+        };
+        let grandstand = w.tag("building") == Some("grandstand");
+        let kind = if grandstand && !boxed_on_track() { BuildingKind::Grandstand } else { BuildingKind::Block };
+        let note = match grandstand_note(w, height) {
+            Some(n) if kind == BuildingKind::Block => Some(format!("{n}; curved: kept as a building, its box would reach onto the track")),
+            n => n,
+        };
+        buildings.push(FoundBuilding { kind, height: height.min(40.0), footprint: fp, mapped: true, roof: true, colour: None, note });
     }
     let mapped = buildings.len();
 
