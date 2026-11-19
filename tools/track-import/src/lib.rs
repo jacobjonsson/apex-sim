@@ -62,6 +62,7 @@ pub mod decks;
 pub mod cover;
 pub mod diagnostics;
 pub mod edits;
+pub mod elevation;
 pub mod far;
 pub mod fetch;
 pub mod geotiff;

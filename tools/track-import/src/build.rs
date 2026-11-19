@@ -49,7 +49,10 @@
 //!    heights are despiked too, on a shorter window and a smaller limit
 //!    ([`FINE_DESPIKE_LIMIT`]), the bank bridged over the same stations:
 //!    where the lap crosses a tunnel the ground model has a filled gap
-//!    under the deck (Zandvoort's main straight).
+//!    under the deck (Zandvoort's main straight). The edits file's
+//!    height and bank edits (`[[elevation]]`, APE-424: see
+//!    [`crate::elevation`]) go in last, on the smoothed profile, and the
+//!    ground beside the road follows them in step 5.
 //! 4. **Knots** every 4 m: [x, y, z, bank, width] in a frame with its
 //!    horizontal origin on the start/finish line (x east, y north) and z
 //!    up from the lowest ground in the heightmap. The width is the
@@ -60,7 +63,10 @@
 //!    outermost 150 m so it meets the flat world beyond. Measuring from the
 //!    lowest ground keeps all of it on or above the renderer's z = 0
 //!    ground plane, which would otherwise hide whatever lies below it.
+//!    Where elevation edits moved the road, the ground beside it moves
+//!    with it ([`Built::lift`]; the lowest height is taken after).
 
+use crate::elevation::{self, Lift};
 use crate::geotiff::Raster;
 
 /// What the importer needs besides the data files.
@@ -82,6 +88,9 @@ pub struct Settings {
     /// Asphalt edges drawn by hand (the edits file's `[[edge]]`, APE-413):
     /// where a station's cross-section meets one, it is that side's edge.
     pub forced_edges: Vec<ForcedEdge>,
+    /// Height and bank edits along the lap (the edits file's
+    /// `[[elevation]]`, APE-424), applied in order to the smoothed profile.
+    pub elevation: Vec<elevation::Edit>,
 }
 
 /// An asphalt edge drawn by hand on one side: at every station whose
@@ -265,6 +274,12 @@ pub struct Built {
     /// Where each station's numbers came from (the diagnostics'
     /// `stations.csv`).
     pub provenance: Provenance,
+    /// Per height and bank edit (`Settings::elevation`), what it did.
+    pub elevation: Vec<elevation::Applied>,
+    /// The ground's change beside the road those edits moved (empty
+    /// without): the heightmap has it; whatever else stands on the ground
+    /// (the pit lane) adds it to the terrain's heights.
+    pub lift: Lift,
 }
 
 #[derive(Debug, Clone)]
@@ -501,6 +516,36 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         report.extend(profile_report(&profile, &bank, &width, &centre));
         (smooth_closed(&height, HEIGHT_SIGMA / DS), bank, profile)
     };
+    let (z_measured, bank_measured) = (height.clone(), bank.clone());
+    let (mut height, mut bank) = (height, bank);
+
+    // The height and bank edits (APE-424), on the smoothed profile; the
+    // ground beside the road follows (step 5). Without any: nothing.
+    let (applied, edited_by, lift) = if settings.elevation.is_empty() {
+        (Vec::new(), vec![Vec::new(); m], Lift::none())
+    } else {
+        let mut s = vec![0.0; m];
+        for j in 1..m {
+            s[j] = s[j - 1] + dist(centre[j - 1], centre[j]);
+        }
+        let length = s[m - 1] + dist(centre[m - 1], centre[0]);
+        let lap = elevation::Lap { centre: &centre, lefts: &lefts, s: &s, length };
+        let (applied, by, verge) = elevation::apply(&settings.elevation, &lap, &mut height, &mut bank);
+        let dz: Vec<f64> = (0..m).map(|j| height[j] - z_measured[j]).collect();
+        let dt: Vec<f64> = (0..m).map(|j| bank[j].to_radians().tan() - bank_measured[j].to_radians().tan()).collect();
+        let lift = Lift::new(&centre, &lefts, &width, &dz, &dt, &verge);
+        let changed = by.iter().filter(|b| !b.is_empty()).count();
+        let worst = |v: &[f64]| v.iter().fold(0.0f64, |a, &x| if x.abs() > a.abs() { x } else { a });
+        let dbank: Vec<f64> = (0..m).map(|j| bank[j] - bank_measured[j]).collect();
+        report.push(format!(
+            "elevation edits: {} of {} applied, {changed} stations changed (height up to {:+.2} m, bank up to {:+.2} deg); the ground beside follows",
+            applied.iter().filter(|a| a.result.is_ok()).count(),
+            applied.len(),
+            worst(&dz),
+            worst(&dbank)
+        ));
+        (applied, by, lift)
+    };
 
     // Ground box and its raw heights; the lowest is the frame's z = 0.
     let (x_lo, x_hi) = min_max(&centre.iter().map(|p| p.0).collect::<Vec<_>>());
@@ -509,7 +554,16 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let (e0, n0) = (((x_lo - settings.margin) / cell).floor() * cell, ((y_lo - settings.margin) / cell).floor() * cell);
     let cols = ((x_hi + settings.margin - e0) / cell).ceil() as usize + 1;
     let rows = ((y_hi + settings.margin - n0) / cell).ceil() as usize + 1;
-    let ground: Vec<Option<f64>> = (0..rows).flat_map(|iy| (0..cols).map(move |ix| (ix, iy))).map(|(ix, iy)| dtm.sample(e0 + ix as f64 * cell, n0 + iy as f64 * cell)).collect();
+    let ground: Vec<Option<f64>> = (0..rows)
+        .flat_map(|iy| (0..cols).map(move |ix| (ix, iy)))
+        .map(|(ix, iy)| {
+            let (e, n) = (e0 + ix as f64 * cell, n0 + iy as f64 * cell);
+            dtm.sample(e, n).map(|h| match lift.at(e, n) {
+                Some(d) => h + d,
+                None => h,
+            })
+        })
+        .collect();
     let datum = ground.iter().flatten().copied().fold(f64::MAX, f64::min);
     if datum == f64::MAX {
         return Err("no LiDAR heights under the ground box".into());
@@ -555,8 +609,31 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations: Vec<[f64; 5]> = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
     let fits = FitColumns { rms: fit_rms, refit, despiked };
-    let provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, (&limits, &bent), fits);
-    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing, forced_edges_set: forced_set, provenance })
+    let mut provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, (&limits, &bent), fits);
+    (provenance.z_measured, provenance.bank_measured, provenance.elevation) = (z_measured, bank_measured, edited_by);
+    Ok(Built {
+        knots,
+        profile,
+        width: typical,
+        width_measured,
+        width_from_recipe: !measured,
+        edges_from_intensity: from_intensity,
+        edges_found: found,
+        edges_what: intensity.what,
+        edges_from_grass_alone: grass_alone,
+        origin,
+        heightmap,
+        report,
+        stations,
+        start_miss,
+        max_grade: grade,
+        fit_residual: residual,
+        missing_ground: missing,
+        forced_edges_set: forced_set,
+        provenance,
+        elevation: applied,
+        lift,
+    })
 }
 
 /// The surface fit's per-station columns, from the start line.
@@ -861,6 +938,12 @@ pub struct Provenance {
     pub refit: Vec<bool>,
     /// The height (and bank) bridged over a spike.
     pub despiked: Vec<bool>,
+    /// The height (in the terrain's datum [m]) and bank [deg] as measured
+    /// and smoothed, before the elevation edits.
+    pub z_measured: Vec<f64>,
+    pub bank_measured: Vec<f64>,
+    /// The elevation edits that changed the station's height or bank.
+    pub elevation: Vec<Vec<String>>,
 }
 
 /// The nearest crossing of the ray `p + t dir` (t in [`FORCED_MIN`],
@@ -1685,7 +1768,7 @@ mod tests {
     fn centre_width_height_and_bank_from_synthetic_data() {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,
@@ -1747,7 +1830,7 @@ mod tests {
         let bank = 17.0f64.to_radians();
         let dtm = raster(|x, y| 100.0 + bank.tan() * ((x - 200.0).hypot(y - 200.0) - 99.0));
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         for k in &b.knots {
             assert!((k[3].abs() - 17.0).abs() < 0.3, "bank {}", k[3]);
@@ -1756,6 +1839,70 @@ mod tests {
         }
         // The stations (diagnostics, the pit lane) keep the level width.
         assert!(b.stations.iter().all(|s| (s[4] - 12.0).abs() < 0.1));
+    }
+
+    /// Elevation edits (APE-424) on the level ring: a height set at two
+    /// points (north and west) and a bank set at one (south) reach the
+    /// knots at their points and nowhere far from them, the ground beside
+    /// the raised road comes up with it out over the verge, and
+    /// `stations.csv`'s columns name the edits.
+    #[test]
+    fn elevation_edits_reach_the_knots_and_the_ground() {
+        let dtm = raster(|_, _| 100.0);
+        let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
+        let edit = |id: &str, what, points: Vec<[f64; 3]>| elevation::Edit { id: id.into(), what, mode: elevation::Mode::Set, points, blend: 30.0, verge: 15.0 };
+        let elevation = vec![
+            edit("z1", elevation::What::Height, vec![[200.0, 299.0, 103.0], [101.0, 200.0, 102.0]]),
+            edit("z2", elevation::What::Bank, vec![[200.0, 101.0, 6.0]]),
+        ];
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation };
+        let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
+        assert!(b.elevation.iter().all(|a| a.result.is_ok()), "{:?}", b.elevation);
+        let near = |g: (f64, f64)| b.knots.iter().min_by(|p, q| (p[0] + b.origin.0 - g.0).hypot(p[1] + b.origin.1 - g.1).total_cmp(&(q[0] + b.origin.0 - g.0).hypot(q[1] + b.origin.1 - g.1))).unwrap();
+        // The bank lowers the ground on its outside: the lowest ground,
+        // the frame's z = 0, is that now (a set height is in the terrain's
+        // datum, so it does not care).
+        let low = 100.0 - 6f64.to_radians().tan() * (0.5 * b.stations[0][4] + elevation::FULL_BEYOND);
+        assert!((b.origin.2 - low).abs() < 0.02, "datum {} against {low}", b.origin.2);
+        assert!((near((200.0, 299.0))[2] + b.origin.2 - 103.0).abs() < 0.02, "{:?}", near((200.0, 299.0)));
+        assert!((near((101.0, 200.0))[2] + b.origin.2 - 102.0).abs() < 0.02, "{:?}", near((101.0, 200.0)));
+        assert!((near((200.0, 101.0))[3] - 6.0).abs() < 0.02 && (near((200.0, 101.0))[2] + b.origin.2 - 100.0).abs() < 1e-9, "{:?}", near((200.0, 101.0)));
+        // Far from the points (the start line, east): as measured.
+        assert!((near((299.0, 200.0))[2] + b.origin.2 - 100.0).abs() < 1e-9 && near((299.0, 200.0))[3].abs() < 0.01);
+        // The ground: under and beside the raised road up 3 m, fading out
+        // over the verge beyond the banked verge, none at the ring's middle.
+        let lift = |e: f64, n: f64| b.lift.at(e, n).unwrap_or(0.0);
+        assert!((lift(200.0, 299.0) - 3.0).abs() < 0.02, "{}", lift(200.0, 299.0));
+        let edge = 99.0 + 0.5 * b.stations[0][4] + elevation::FULL_BEYOND;
+        assert!((lift(200.0, 200.0 + edge - 0.1) - 3.0).abs() < 0.05);
+        let mid = lift(200.0, 200.0 + edge + 7.5);
+        assert!(mid > 1.0 && mid < 2.0, "{mid}");
+        assert_eq!(lift(200.0, 200.0 + edge + 15.5), 0.0);
+        assert_eq!(lift(200.0, 200.0), 0.0);
+        // The banked road's ground: the outside (right, away from the
+        // ring's middle) down, the inside up by the tilt.
+        let tilt = 6f64.to_radians().tan() * (0.5 * b.stations[0][4]);
+        assert!((lift(200.0, 101.0 + 0.5 * b.stations[0][4]) - tilt).abs() < 0.03 && (lift(200.0, 101.0 - 0.5 * b.stations[0][4]) + tilt).abs() < 0.03);
+        let h = &b.heightmap;
+        // The heightmap: the ground as lifted, over the new datum, faded
+        // towards its border as ever.
+        let ground = |e: f64, n: f64| {
+            let (ix, iy) = (((e - b.origin.0 - h.origin.0) / h.cell).round() as usize, ((n - b.origin.1 - h.origin.1) / h.cell).round() as usize);
+            let border = (ix.min(h.cols - 1 - ix) as f64).min(iy.min(h.rows - 1 - iy) as f64) * h.cell;
+            let t = (border / FADE).clamp(0.0, 1.0);
+            (f64::from(h.z[iy * h.cols + ix]) * HEIGHT_SCALE, t * t * (3.0 - 2.0 * t))
+        };
+        for (e, n, want) in [(200.0, 299.0, 103.0), (200.0, 200.0, 100.0), (299.0, 200.0, 100.0)] {
+            let (z, f) = ground(e, n);
+            assert!((z - (want - b.origin.2) * f).abs() < 0.02, "ground at ({e}, {n}): {z} against {}", (want - b.origin.2) * f);
+        }
+        // stations.csv: the measured height and the edits per station.
+        let p = &b.provenance;
+        let j = (0..b.stations.len()).min_by(|&a, &c| (b.stations[a][0] - 200.0).hypot(b.stations[a][1] - 299.0).total_cmp(&(b.stations[c][0] - 200.0).hypot(b.stations[c][1] - 299.0))).unwrap();
+        assert!(p.elevation[j] == ["z1"] && (p.z_measured[j] - 100.0).abs() < 1e-6 && (b.stations[j][2] - 103.0).abs() < 0.01);
+        assert!(p.elevation[0].is_empty());
+        let csv = crate::provenance::csv(&b);
+        assert!(csv.lines().nth(j + 1).unwrap().ends_with(",z1"));
     }
 
     /// A cross-section straight between the profile's places is found
@@ -1877,7 +2024,7 @@ mod tests {
         let mut line: Vec<P> = (0..6).map(|k| (275.0 + 5.0 * f64::from(k), 171.0)).collect();
         line.extend((1..32).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0).map(|a| (300.0 + 19.0 * a.cos(), 190.0 + 19.0 * a.sin())));
         line.extend((0..6).map(|k| (300.0 - 5.0 * f64::from(k), 209.0)));
-        let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
+        let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
         let drawn = Settings { forced_edges: vec![ForcedEdge { left: false, points: line }], ..plain.clone() };
         let a = build(&outline, &edges, &EdgeSource::NONE, &dtm, &plain).unwrap();
         let b = build(&outline, &edges, &EdgeSource::NONE, &dtm, &drawn).unwrap();

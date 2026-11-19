@@ -17,13 +17,16 @@
 //!   the scenery is written;
 //! - `[[stand]]`: added to the recipe's `[[stand]]` list;
 //! - `[pit_lane]`: the recipe's pit-lane width, and the lane's centreline in
-//!   place of OpenStreetMap's (in `main.rs`).
+//!   place of OpenStreetMap's (in `main.rs`);
+//! - `[[elevation]]`: the road's height and bank after the build measured
+//!   and smoothed them, before the knots, the ground beside following
+//!   (`build::Settings::elevation`, [`crate::elevation`]).
 //!
 //! Each edit's outcome ([`Outcome`]) goes into the console report and the
 //! build summary.
 
-use crate::edits::{Action, BarrierAction, BarrierEdit, CornerName, Edits, GridPoint, KerbEdit, Replace, RunoffEdit, Side, StandEdit};
-use crate::{barriers, build, kerbs, runoff, stands};
+use crate::edits::{Action, BarrierAction, BarrierEdit, CornerName, Edits, ElevationMode, ElevationWhat, GridPoint, KerbEdit, Replace, RunoffEdit, Side, StandEdit};
+use crate::{barriers, build, elevation, kerbs, runoff, stands};
 use apex_core::math::Vec3;
 use apex_track::scenery::BarrierKind;
 use apex_track::{KerbKind, RunoffDefinition, RunoffSide, RunoffSurface, Station, Track};
@@ -189,6 +192,37 @@ pub fn edge_outcomes(edits: &Edits, ids: &[String], set: &[usize], out: &mut Vec
         } else {
             out.push(Outcome::new(id, "edge", Status::Applied, format!("the {side} edge at {count} stations")));
         }
+    }
+}
+
+// ---- elevation ----
+
+/// The enabled `[[elevation]]`s as the build applies them
+/// (`build::Settings::elevation`); disabled ones are reported skipped.
+pub fn elevation_edits(edits: &Edits, out: &mut Vec<Outcome>) -> Vec<elevation::Edit> {
+    let mut list = Vec::new();
+    for e in &edits.elevations {
+        if !e.enabled {
+            out.push(skipped(&e.id, "elevation"));
+            continue;
+        }
+        list.push(elevation::Edit {
+            id: e.id.clone(),
+            what: if e.what == ElevationWhat::Height { elevation::What::Height } else { elevation::What::Bank },
+            mode: if e.mode == ElevationMode::Set { elevation::Mode::Set } else { elevation::Mode::Shift },
+            points: e.points.clone(),
+            blend: e.blend,
+            verge: e.verge.unwrap_or(elevation::DEFAULT_VERGE),
+        });
+    }
+    list
+}
+
+/// Each applied elevation edit's outcome (`build::Built::elevation`).
+pub fn elevation_outcomes(applied: &[elevation::Applied], out: &mut Vec<Outcome>) {
+    for a in applied {
+        let status = if a.result.is_ok() { Status::Applied } else { Status::Failed };
+        out.push(Outcome::new(&a.id, "elevation", status, a.message()));
     }
 }
 
