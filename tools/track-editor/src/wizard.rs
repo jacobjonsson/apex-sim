@@ -565,6 +565,8 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
         "has_photo": s.has_photo(),
         "has_intensity": s.has_intensity(),
         "has_far": s.has_far(),
+        // The far land from Copernicus GLO-30 (no far grids of its own).
+        "far_glo30": s.far_surface_only(),
         "datum": s.datum(),
         "time_zone": s.time_zone(),
         "licence": s.licence(),
@@ -794,7 +796,7 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
 
     let mut t = String::new();
     t.push_str(&format!("{MARK} (APE-417) on {today}.\n"));
-    t.push_str(&format!("# Import recipe: {name}, {}, from public data, built by the track editor.\n#\n", i.layout.trim()));
+    t.push_str(&format!("# Import recipe for the track editor: {name}, {}, from public data.\n#\n", i.layout.trim()));
     t.push_str(&format!("#   cargo run --release -p apex-track-editor -- build {id} --apply\n#\n"));
     t.push_str(&comment(&format!(
         "writes data/tracks/{id}.toml, .height{}{} and the library entry (without --apply: a preview into out/track-editor/{id}/preview/). Download the inputs into the git-ignored data/raw/{id}/ first (it shows each file, URL and size and asks; --dry-run only shows) with:",
@@ -1017,12 +1019,10 @@ fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> 
         return Err(format!("far: arable {arable} is a share (0 to 1), field {field} m a field's width (20 to 2000 m)"));
     }
     let surface_only = located.far_surface_only();
-    let centred = if f.centre.is_some() {
-        "the point chosen"
-    } else if i.start.is_some() {
-        "the start line"
-    } else {
-        "the circuit's box"
+    let centred = match (f.centre, i.start) {
+        (Some([lat, lon]), _) => format!("{lat:.5}, {lon:.5} (the start line's node, or a point chosen)"),
+        (None, Some(_)) => "the start line".to_string(),
+        (None, None) => "the middle of the circuit's box".to_string(),
     };
     let ground = if surface_only {
         "The ground is Copernicus DEM GLO-30 (a surface model, 1 arc-second), its blocks round the box read by HTTP Range and resampled to 10 m; the woods are OpenStreetMap's, the ground under them taken the depth the track's LiDAR measures under the surface model, and the heights moved onto the track's datum by the median against its LiDAR over open land."
@@ -1371,7 +1371,9 @@ pub fn cli(ws: &Workspace, args: &[String]) -> Result<(), String> {
                 let ids: Vec<String> = c["ways"].as_array().into_iter().flatten().map(|w| w["id"].to_string()).collect();
                 let bb = bbox_around(c["ways"].as_array().into_iter().flatten().flat_map(|w| points(&w["id"])), 150.0);
                 outln!("lap {}: {:.1} m ({}): {}", k + 1, c["length"].as_f64().unwrap_or(0.0), c["from"].as_str().unwrap_or(""), c["names"].as_str().unwrap_or(""));
-                outln!("    --ways {} --start-node {}{}", ids.join(","), c["start_node"], bb.map_or(String::new(), |b| format!(" --bbox {},{},{},{}", b[0], b[1], b[2], b[3])));
+                // The far land centred on the start line's node, as the browser's wizard does.
+                let centre = s["start_finish"].as_object().filter(|n| n["id"] == c["start_node"]).map_or(String::new(), |n| format!(" --far-centre {},{}", n["lat"], n["lon"]));
+                outln!("    --ways {} --start-node {}{}{centre}", ids.join(","), c["start_node"], bb.map_or(String::new(), |b| format!(" --bbox {},{},{},{}", b[0], b[1], b[2], b[3])));
             }
             let pit: Vec<String> = s["pit"].as_array().into_iter().flatten().map(Value::to_string).collect();
             outln!("pit-lane ways: {}", if pit.is_empty() { "none mapped".to_string() } else { pit.join(",") });

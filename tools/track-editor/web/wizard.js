@@ -232,7 +232,7 @@ function pickPlace(p) {
     const bb = p.bbox || [p.lat - 0.005, p.lon - 0.008, p.lat + 0.005, p.lon + 0.008];
     const small = L.metres([bb[0], bb[1]], [bb[2], bb[3]]) < 400;
     S.box = L.growBox(bb, small ? 1500 : 300);
-    Object.assign(S, { order: [], startNode: null, start: null, mode: 'auto', terrain: null, opts: null, written: null, plan: null, jobs: {}, overwrite: false });
+    Object.assign(S, { order: [], startNode: null, start: null, mode: 'auto', terrain: null, opts: null, written: null, plan: null, jobs: {}, overwrite: false, replaceFar: false });
     S.name = p.name;
     S.venue = p.name.replace(/^(circuit|autodromo|autódromo)\s+(de\s+|du\s+|of\s+)?/i, '').replace(/\s+(circuit|raceway)$/i, '') || p.name;
     S.country = p.country_code || '';
@@ -698,10 +698,13 @@ async function sourcesPage() {
   go2nav();
 }
 
+/** The far land's defaults (APE-429): 12 x 12 km; the unmapped land half crops, fields 300 m wide (the importer's own). */
+const FAR_DEFAULTS = { far: true, far_km: 12, far_arable: 0.5, far_field: 300 };
+
 function chooseSource(x, user) {
   if (S.terrain === x.id && S.opts) return;
   S.terrain = x.id;
-  S.opts = { ...x.defaults, width: x.defaults.width ?? '', despike: false, grid_offset: 5 };
+  S.opts = { ...x.defaults, width: x.defaults.width ?? '', despike: false, grid_offset: 5, ...FAR_DEFAULTS };
   if (user) M.check = null;
   save();
 }
@@ -733,10 +736,31 @@ function optionsForm(x) {
       h('label', null, 'Grid offset'), h('input', { type: 'number', step: '0.5', value: o.grid_offset, oninput: (e) => set('grid_offset', e.target.value, false) }),
       h('span', { class: 'hint' }, 'The pole car\'s distance behind the start line [m]; check it on the photo.'),
       h('label', null, 'Tunnel under the lap'), h('label', null, h('input', { type: 'checkbox', checked: !!o.despike, onchange: (e) => set('despike', e.target.checked) }), 'bridge dips in the heights (despike)')),
+    h('h2', null, 'The far land'),
+    h('p', { class: 'wz-muted' }, x.far_glo30
+      ? 'Kilometres of terrain round the circuit for the horizon: Copernicus GLO-30 (30 m, read by HTTP Range and resampled to 10 m), OpenStreetMap\'s land use, woods, buildings and roads over it. Fetch downloads it with the rest.'
+      : 'Kilometres of terrain round the circuit for the horizon: the source\'s own ground and surface scaled down to 10 m, OpenStreetMap\'s land use, buildings and roads over it. Fetch downloads it with the rest.'),
+    h('div', { class: 'wz-form' },
+      h('label', null, 'Far land'), h('label', null, h('input', { type: 'checkbox', checked: o.far !== false, onchange: (e) => set('far', e.target.checked) }), 'build it ([far] in the recipe)'),
+      o.far !== false ? [
+        h('label', null, 'Square'), h('input', { type: 'number', step: '1', min: 4, max: 20, value: o.far_km ?? FAR_DEFAULTS.far_km, oninput: (e) => set('far_km', e.target.value, false) }),
+        h('span', { class: 'hint' }, 'its side [km], centred on the start line (placed by hand) or the circuit'),
+        h('label', null, 'Unmapped fields'), h('input', { type: 'number', step: '0.05', min: 0, max: 1, value: o.far_arable ?? FAR_DEFAULTS.far_arable, oninput: (e) => set('far_arable', e.target.value, false) }),
+        h('span', { class: 'hint' }, 'the share of the land OpenStreetMap leaves unmapped that is under crops (the rest grass), from the region\'s farming'),
+        h('label', null, 'Field width'), h('input', { type: 'number', step: '10', min: 20, value: o.far_field ?? FAR_DEFAULTS.far_field, oninput: (e) => set('far_field', e.target.value, false) }),
+        h('span', { class: 'hint' }, 'their typical width [m]'),
+      ] : null),
   ];
 }
 
 // ---------------------------------------------------------------- 4 Recipe
+
+/** The start line's [lat, lon]: placed by hand, else its node's (the far land is centred on it). */
+function startPoint(r) {
+  if (r.start) return r.start;
+  const n = M.raceways && (M.raceways.nodes || []).find((x) => x.id === r.start_node);
+  return n ? [n.lat, n.lon] : null;
+}
 
 function recipeBody(dryRun) {
   const st = lapState();
@@ -754,6 +778,7 @@ function recipeBody(dryRun) {
     pit_lane: pit, width: num(o.width), despike: !!o.despike, grid_offset: num(o.grid_offset),
     notes: S.notes || undefined, lap_names: names.join(', ') || undefined, lap_length: Math.round(st.lap.length),
     expected_length: num(S.expectedKm) ? num(S.expectedKm) * 1000 : undefined,
+    far: o.far === false ? undefined : { size_km: num(o.far_km), arable: num(o.far_arable), field: num(o.far_field), centre: startPoint(r) || undefined, replace: !!S.replaceFar },
     overwrite: !!S.overwrite, dry_run: dryRun,
   };
 }
@@ -825,6 +850,12 @@ function recipeLive() {
       h('span', { class: 'spacer' }),
       h('button', { class: 'primary', disabled: !checked || checked.written || !idOk || !!M.busy.recipe || (checked.exists && !S.overwrite), onclick: () => checkRecipe(true) }, checked && checked.written ? 'Written' : 'Write recipe')),
     errBox('recipe'),
+    // Over a recipe already there, what its form does not edit is kept (APE-429).
+    checked && ((checked.kept && checked.kept.length) || S.replaceFar) ? h('div', { class: 'wz-box' },
+      checked.kept && checked.kept.length ? `Kept from the recipe there (the form does not edit them): ${checked.kept.join(', ')}.` : 'Nothing kept from the recipe there.',
+      checked.far_kept || S.replaceFar ? h('label', { style: { display: 'block', marginTop: '4px' } },
+        h('input', { type: 'checkbox', checked: !!S.replaceFar, onchange: (e) => { S.replaceFar = e.target.checked; M.check = null; save(); recipeLive(); scheduleCheck(); } }),
+        ' replace its [far] with the far land chosen here') : null) : null,
     S.written && S.written.id === S.id ? (writtenStale()
       ? h('div', { class: 'wz-box warn' }, `Changed since it was written to ${S.written.path} (${S.written.time}): fetch and build read the file, so tick "replace" and write it again.`)
       : h('div', { class: 'wz-box ok' }, `Written: ${S.written.path} (${S.written.time}). `, h('button', { class: 'link', onclick: () => go('fetch') }, 'Next: fetch the inputs'))) : null,
@@ -981,7 +1012,7 @@ async function startBuild(id, target) {
 
 async function confirmApply(id) {
   const ok = await modal('Apply the build', h('div', null,
-    h('p', null, `This builds ${id} into data/: data/tracks/${id}.toml, .height, .scenery.toml and .ground, and adds its entry to data/tracks/library.toml. Other tracks' files (Zandvoort's) are not touched.`),
+    h('p', null, `This builds ${id} into data/: data/tracks/${id}.toml, .height, .scenery.toml and .ground, the far land (.far, .far.toml) when the recipe has one, and adds its entry to data/tracks/library.toml. Other tracks' files (Zandvoort's) are not touched.`),
     h('p', null, 'A new library entry has no robot_lap window yet: until drive lap 3 measures one and it is added, cargo test\'s per-track checks fail for it.')),
   [{ label: 'Cancel', value: false }, { label: 'Apply', value: true, class: 'danger' }]);
   if (ok) startBuild(id, 'apply');
