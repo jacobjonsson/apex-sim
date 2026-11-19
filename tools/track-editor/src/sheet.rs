@@ -213,7 +213,7 @@ fn kerb_metres(b: &Built, i: usize, half: f64) -> [f64; 2] {
 
 pub fn run(server: Server, args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--help") {
-        println!("{USAGE}");
+        outln!("{USAGE}");
         return Ok(());
     }
     let o = parse(args)?;
@@ -314,11 +314,11 @@ pub fn run(server: Server, args: &[String]) -> Result<(), String> {
     finish(sheet.take(), &mut sheets)?;
     let index_path = dir.join("index.txt");
     std::fs::write(&index_path, &index).map_err(|err| format!("{}: {err}", index_path.display()))?;
-    println!("{} crops in {}", ss.len(), dir.display());
+    outln!("{} crops in {}", ss.len(), dir.display());
     for s in &sheets {
-        println!("{}", dir.join(s).display());
+        outln!("{}", dir.join(s).display());
     }
-    println!("{}", index_path.display());
+    outln!("{}", index_path.display());
     Ok(())
 }
 

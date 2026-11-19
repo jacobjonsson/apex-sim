@@ -73,9 +73,46 @@ pub struct Scene<'a> {
 
 const WHITE: Rgba = [255, 255, 255, 255];
 const HALO: Rgba = [0, 0, 0, 200];
-const EDGE: Rgba = [255, 255, 255, 235];
-const PREVIEW_EDGE: Rgba = [40, 255, 140, 255];
 const EDIT: Rgba = [255, 60, 230, 255];
+
+/// The browser's colours (`web/dom.js`, `C`), so a picture reads with the
+/// editor's legend: the asphalt edges cyan left and violet right, kerbs red
+/// raised and orange flat, run-off sand gravel and grey paved, barriers by
+/// kind, the pit lane, buildings and stands, notes by status.
+pub mod colour {
+    use crate::draw::Rgba;
+    pub const LEFT: Rgba = [0x4f, 0xc1, 0xc9, 255];
+    pub const RIGHT: Rgba = [0xc4, 0x8f, 0xe0, 255];
+    pub const RAISED: Rgba = [0xd4, 0x47, 0x3d, 255];
+    pub const FLAT: Rgba = [0xe0, 0x88, 0x2c, 255];
+    pub const GRAVEL: Rgba = [0xb5, 0x9b, 0x67, 255];
+    pub const PAVED: Rgba = [0x8d, 0x97, 0xa3, 255];
+    pub const PIT: Rgba = [0xb8, 0xbe, 0xc6, 255];
+    pub const BUILDING: Rgba = [0xb9, 0xbe, 0xc5, 255];
+    pub const GRANDSTAND: Rgba = [0x9f, 0xb0, 0xf0, 255];
+    pub const NOTE_OPEN: Rgba = [0xd9, 0xaa, 0x3c, 255];
+    pub const NOTE_ANSWERED: Rgba = [0x5f, 0xa3, 0xdc, 255];
+    pub const NOTE_RESOLVED: Rgba = [0x7d, 0x9c, 0x82, 255];
+
+    /// A barrier kind's colour, and whether the browser dashes it.
+    pub fn barrier(kind: apex_track::scenery::BarrierKind) -> (Rgba, bool) {
+        use apex_track::scenery::BarrierKind as B;
+        match kind {
+            B::Wall => ([0xe9, 0xe9, 0xe9, 255], false),
+            B::PitWall => ([0xff, 0xff, 0xff, 255], false),
+            B::GuardRail => ([0x9c, 0xc3, 0xe4, 255], false),
+            B::TyreWall => ([0x7f, 0xcf, 0x8a, 255], false),
+            B::CatchFence => ([0xd9, 0xcf, 0x6c, 255], true),
+            B::Fence => ([0xa5, 0xa5, 0xa5, 255], true),
+        }
+    }
+
+    /// `c` at `alpha` of 255.
+    pub fn alpha(c: Rgba, alpha: u8) -> Rgba {
+        [c[0], c[1], c[2], alpha]
+    }
+}
+use colour::alpha;
 
 /// Draw a scene.
 pub fn render(sc: &Scene) -> Canvas {
@@ -107,18 +144,19 @@ pub fn render(sc: &Scene) -> Canvas {
     if has(Overlay::Barriers) {
         barriers(&mut c, &v, sc.main, main_shift, k);
     }
+    // As the browser compares: the other build's edges dashed and dimmed
+    // under the main build's solid ones, both in the sides' colours.
     if let Some(cur) = sc.compare {
         let o = sc.main.origin();
         let shift = [cur.origin()[0] - o[0], cur.origin()[1] - o[1]];
-        for e in cur.edges() {
-            let pts = to_px(&v, &e, shift);
-            c.dashed(&pts, 2.0 * k, 8.0 * k, 6.0 * k, EDGE);
+        for (e, col) in cur.edges().iter().zip([colour::LEFT, colour::RIGHT]) {
+            let pts = to_px(&v, e, shift);
+            c.dashed(&pts, 2.0 * k, 8.0 * k, 6.0 * k, alpha(col, 170));
         }
     }
     if has(Overlay::Track) || sc.compare.is_some() {
-        let colour = if sc.compare.is_some() { PREVIEW_EDGE } else { EDGE };
-        for e in sc.main.edges() {
-            c.polyline(&to_px(&v, &e, main_shift), 2.0 * k, colour);
+        for (e, col) in sc.main.edges().iter().zip([colour::LEFT, colour::RIGHT]) {
+            c.polyline(&to_px(&v, e, main_shift), 2.0 * k, col);
         }
         s_labels(&mut c, &v, sc.main, k);
     }
@@ -140,8 +178,8 @@ pub fn render(sc: &Scene) -> Canvas {
     }
     if sc.compare.is_some() {
         let y = 8.0 * k + 20.0 * k;
-        let w = c.text(8.0 * k, y, 2.0 * k, "PREVIEW ", PREVIEW_EDGE, Some(HALO));
-        c.text(8.0 * k + w, y, 2.0 * k, "CURRENT (DASHED)", EDGE, Some(HALO));
+        let w = c.text(8.0 * k, y, 2.0 * k, "PREVIEW (SOLID) ", WHITE, Some(HALO));
+        c.text(8.0 * k + w, y, 2.0 * k, "CURRENT (DASHED)", alpha(WHITE, 190), Some(HALO));
     }
     c
 }
@@ -261,7 +299,7 @@ fn kerbs(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2]) {
     for side in [0, 1] {
         let sign = if side == 1 { 1.0 } else { -1.0 };
         for kind in [apex_track::KerbKind::Raised, apex_track::KerbKind::Flat] {
-            let colour = if kind == apex_track::KerbKind::Raised { [250, 215, 40, 220] } else { [255, 140, 30, 220] };
+            let colour = alpha(if kind == apex_track::KerbKind::Raised { colour::RAISED } else { colour::FLAT }, 230);
             for r in runs(kinds.len(), |i| kinds[i][side] == Some(kind)) {
                 let poly = band(b, r, &|i| edge_offset(b, i, side), &|i| edge_offset(b, i, side) + sign * b.track.kerb_strip(i)[side]);
                 c.polygon(&to_px(v, &poly, shift), colour);
@@ -275,7 +313,7 @@ fn runoff(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2]) {
     for side in [0, 1] {
         let sign = if side == 1 { 1.0 } else { -1.0 };
         for gravel in [true, false] {
-            let colour = if gravel { [225, 190, 120, 130] } else { [150, 150, 165, 130] };
+            let colour = if gravel { alpha(colour::GRAVEL, 110) } else { alpha(colour::PAVED, 90) };
             let is = |i: usize| b.track.runoff_at(i)[side].is_some_and(|r| (r.material == apex_track::Material::Gravel) == gravel);
             for r in runs(n, is) {
                 let inner = |i: usize| edge_offset(b, i, side) + sign * b.track.kerb_strip(i)[side];
@@ -288,33 +326,26 @@ fn runoff(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2]) {
 }
 
 fn barriers(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2], k: f64) {
-    use apex_track::scenery::BarrierKind as B;
     for bar in &b.scenery.barrier {
-        let colour = match bar.kind {
-            B::GuardRail => [215, 220, 230, 255],
-            B::TyreWall => [255, 80, 80, 255],
-            B::Wall => [170, 170, 170, 255],
-            B::PitWall => [120, 160, 255, 255],
-            B::CatchFence => [0, 220, 255, 255],
-            B::Fence => [190, 130, 255, 255],
-        };
+        let (col, dashed) = colour::barrier(bar.kind);
         let pts = to_px(v, &bar.points, shift);
-        if bar.solid {
-            c.polyline(&pts, 2.5 * k, colour);
+        if dashed {
+            c.dashed(&pts, 2.0 * k, 5.0 * k, 4.0 * k, col);
         } else {
-            c.dashed(&pts, 2.0 * k, 5.0 * k, 4.0 * k, colour);
+            c.polyline(&pts, 2.5 * k, col);
         }
     }
 }
 
 fn buildings(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2], k: f64) {
     for bd in &b.scenery.building {
+        let col = if bd.kind == apex_track::scenery::BuildingKind::Grandstand { colour::GRANDSTAND } else { colour::BUILDING };
         let mut pts = to_px(v, &bd.footprint, shift);
-        c.polygon(&pts, [255, 150, 40, 60]);
+        c.polygon(&pts, alpha(col, 45));
         if let Some(&first) = pts.first() {
             pts.push(first);
         }
-        c.polyline(&pts, 1.5 * k, [255, 150, 40, 230]);
+        c.polyline(&pts, 1.5 * k, col);
     }
 }
 
@@ -322,7 +353,7 @@ fn pit(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2], k: f64) {
     let Some(p) = b.track.pit_lane() else { return };
     for sign in [1.0, -1.0] {
         let pts: Vec<[f64; 2]> = p.stations().iter().map(|q| [q.centre.x + sign * q.half_width * q.left.x, q.centre.y + sign * q.half_width * q.left.y]).collect();
-        c.polyline(&to_px(v, &pts, shift), 1.5 * k, [80, 200, 255, 230]);
+        c.dashed(&to_px(v, &pts, shift), 1.5 * k, 6.0 * k, 4.0 * k, colour::PIT);
     }
 }
 
@@ -417,9 +448,9 @@ fn notes(c: &mut Canvas, v: &View, _b: &Built, n: &Notes, k: f64) {
     for note in &n.notes {
         let p = grid_px(v, &note.at);
         let colour = match note.status {
-            Status::Open => [255, 70, 60, 255],
-            Status::Answered => [60, 170, 255, 255],
-            Status::Resolved => [150, 150, 150, 220],
+            Status::Open => colour::NOTE_OPEN,
+            Status::Answered => colour::NOTE_ANSWERED,
+            Status::Resolved => colour::NOTE_RESOLVED,
         };
         c.disc(p, 7.0 * k, [0, 0, 0, 200]);
         c.disc(p, 5.5 * k, colour);
@@ -437,5 +468,30 @@ mod tests {
         assert!(runs(3, |_| false).is_empty());
         assert_eq!(Overlay::parse("kerbs").unwrap(), Overlay::Kerbs);
         assert!(Overlay::parse("trees").is_err());
+    }
+
+    /// The picture's colours are the browser's (`web/dom.js`, `C`).
+    #[test]
+    fn colours_match_the_browser() {
+        use apex_track::scenery::BarrierKind as B;
+        let dom = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/dom.js")).unwrap();
+        let hex = |c: Rgba| format!("'#{:02x}{:02x}{:02x}'", c[0], c[1], c[2]);
+        let has = |key: &str, c: Rgba| {
+            let line = format!("{key}: {}", hex(c));
+            assert!(dom.contains(&line), "web/dom.js has no `{line}`");
+        };
+        has("left", colour::LEFT);
+        has("right", colour::RIGHT);
+        has("raised", colour::RAISED);
+        has("flat", colour::FLAT);
+        has("gravel", colour::GRAVEL);
+        has("paved", colour::PAVED);
+        has("pit", colour::PIT);
+        has("building", colour::BUILDING);
+        has("grandstand", colour::GRANDSTAND);
+        has("open", colour::NOTE_OPEN);
+        for k in [B::Wall, B::PitWall, B::GuardRail, B::TyreWall, B::CatchFence, B::Fence] {
+            has(crate::findings::barrier_name(k), colour::barrier(k).0);
+        }
     }
 }

@@ -414,7 +414,7 @@ it says so) and prints the command it runs.
   envelope's frozen input (`cargo xtask envelope` then needs review;
   saving it needs Jacob's approval).
 - **lap**: `drive lap N --track <file> --summary
-  out/track-editor/<id>/lap-summary.json --record
+  out/track-editor/<id>/lap-<build>-summary.json --record
   out/track-editor/<id>/laps/lap-<start>-<job>.replay`, headless robot
   laps (no other drive mode is ever run), each job's replay its own file. The current build is named by its file
   relative to `data/` (`tracks/zandvoort.toml`: the library's entry, with
@@ -610,7 +610,8 @@ recipe as a track within 2 s).
 
 The point of the editor is that an agent sees and changes what Jacob
 sees. Every command runs from the repository; pictures are PNGs of at
-most 2000 px, to Read.
+most 2000 px, to Read. Output piped into a reader that stops early
+(`| head`) ends the command quietly.
 
 ```bash
 track-editor at TRACK S [--offset D] [--build current|preview]
@@ -621,6 +622,9 @@ track-editor render TRACK (--at S [--offset D] | --s S[:OFFSET] | --center X,Y |
 track-editor sheet TRACK [--every 100] [--size 90] [--px 656] [--from S --to S] [--build current|preview] [--compare]
     [--layers ...] [--overlays ...]
 track-editor kerbs TRACK [--build current|preview] [--from S --to S]
+track-editor section TRACK S [--build current|preview] [--half 20] [--png OUT]
+track-editor trace TRACK --side left|right --from S --to S (--line [--line-side inner|middle|outer] | --face [--dsm-only] | --edge)
+    [--every 2] [--window 4] [--bridge 10] [--build current|preview] [--against ID] [--write ID [--note "..."]] [--edits FILE]
 track-editor notes TRACK [--all]
 track-editor note TRACK add (--at E,N | --s S[:OFFSET]) "text" [--author A] [--title T]
 track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
@@ -644,17 +648,20 @@ track-editor findings TRACK [--build current|preview] [--json]
 - `render`: the browser's map in software, the same layers (as the
   tiles, on one view) and the overlays drawn antialiased: a 10 m grid
   (100 m zoomed out), a scale bar, the asphalt edges with lap distances
-  every 50 m (100 m) and the start line, kerbs (yellow raised, orange
-  flat), run-off (sand gravel, grey paved), barriers (by kind; dashed
-  where not solid), buildings, the pit lane, the edits (magenta, with
-  ids; disabled ones dashed) and the notes (red open, blue answered, grey
-  resolved). `--at S` centres on the centreline at lap distance S
+  every 50 m (100 m) and the start line, kerbs, run-off, barriers,
+  buildings, the pit lane, the edits (magenta, with ids; disabled ones
+  dashed) and the notes, in the browser's legend colours (`web/dom.js`,
+  checked by a test): edges cyan left, violet right; kerbs red raised,
+  orange flat; run-off sand gravel, grey paved; barriers by kind (wall
+  light grey, pit wall white, guard rail blue, tyre wall green, catch
+  fence yellow and fence grey, both dashed); stands blue; notes amber
+  open, blue answered, green-grey resolved. `--at S` centres on the centreline at lap distance S
   (`--offset D` metres to the left), `--center` on a track frame point,
   `--grid` on a source grid point (`--s S[:OFFSET]` is `--at S --offset
   OFFSET`, as in `note add`). Defaults: 120 m, 1000 px, photo (or
   the heightmap without raw data), every overlay but buildings and pit.
-  `--compare` draws the preview build with the current build's edges
-  dashed under its own (green): before and after. It prints how the
+  `--compare` draws the preview build's edges solid over the current
+  build's dashed and dimmed, as the browser compares: before and after. It prints how the
   picture's pixels map onto the grid (`E = E0 + (u + 0.5) * res, N = N0 -
   (v + 0.5) * res`, pixel (u, v) from the top left), so a point seen in
   the picture can go into an edit; `notes` prints the same under each
@@ -685,6 +692,56 @@ track-editor findings TRACK [--build current|preview] [--json]
   ticks every 50 m) and their marks; with `--from`/`--to` each cropped to
   the stretch, s labelled every 50 m, zoomed up to 4x or shrunk to fit
   2000 px, in `out/track-editor/<id>/kerbs/<build>_<strip>_<from>-<to>.png`.
+- `section`: the cross-section at lap distance S (the API's, above,
+  `--half` metres either side, default 20) as text: the station (s,
+  bank, curvature, centre z), its centre E, N and left vector on the grid
+  (offset d is at E + d left), then a line every 0.5 m, the left side at
+  the top: offset, ground and surface model z, their difference, the
+  photo's luma and asphalt-ness, the built surface z and material; then
+  the edges, kerbs (inner .. outer), run-off, verge, the barriers it
+  crosses and the pit lane's edges. `--png OUT` also draws the browser's
+  chart (1600 x 1000: heights with the surface by material, the ground
+  model solid, the surface model dashed, barriers as posts, the edges and
+  kerbs' outer edges; luma and asphalt-ness below; the photo's colours).
+- `trace` (APE-421): an edge traced along `--from` .. `--to` on `--side`,
+  for a hand `[[edge]]`. Every `--every` metres (default 2) it samples
+  the cross-section within `--window` metres (default 4) of the built
+  edge (`--build`, default current) and looks for one of:
+  - `--line`: the painted line, a band of the photo's luma at least 30
+    brighter than the ground 0.1-0.6 m either side, 0.05-1.6 m wide at
+    half that (a 1-1.5 m kerb counts; a 2 m white block does not); of
+    several, the clearest nearest the built edge. `--line-side` picks its
+    `outer` side (default: the line on the asphalt, track limits),
+    `middle` or `inner` (the line and kerb off the asphalt);
+  - `--face`: a barrier's face, the surface model's first step over the
+    ground model of 0.5 m or more (within 1.5 m), at half its height;
+    then, where the photo's luma rises 30 over the ground within 1.5 m
+    inside that step (a concrete wall's light top), moved onto that (the
+    surface model's 0.5 m pixels put its step 0.5-1 m beyond the face).
+    `--dsm-only` keeps the step;
+  - `--edge`: the asphalt's end in the photo's asphalt-ness band (the
+    importer's levels: asphalt at most 12 at the window's inner end, then
+    6 brighter for 0.6 m), halfway up.
+
+  It prints a line per section: s, the smoothed point's E, N, the built
+  edge's offset, what was found (offset outward from the centreline), the
+  smoothed offset, a confidence 0-1 and what it saw (the line's width and
+  luma either side, the step's height). Smoothing: each found offset
+  replaced by the median of five (dropped as an outlier when over 0.6 m
+  from it), then a Gaussian (sigma one sample, over two either side);
+  nothing is filled, so a gap stays a gap. Then the points as TOML, split
+  into runs where over `--bridge` metres (default 10) go without one.
+  `--against ID` measures the traced points against `[[edge]]` ID of the
+  edits file (mean and largest distance to its line, the share within
+  0.25 and 0.5 m; points beyond its ends left out). `--write ID` puts the
+  runs in the edits file (`--edits FILE` for another, a copy to try it)
+  as `[[edge]]` ID (and ID-2, ID-3, ... for more runs), replacing those
+  ids where the first stood, every other edit kept; `--note` its note
+  (default: how it was traced). Measured at Zandvoort: `--line
+  --line-side inner` at s 2420-2525 left lies 0.04 m from the reviewer's
+  hand trace e2 on average (0.19 m at the most); `--face` at s 3640-3815
+  left 0.10 m from e1 (0.19 m at the most; the surface model's step alone
+  1.1 m beyond it).
 - `notes`: the notes not resolved (`--all`: every one), each with its
   place on the current build and its thread, and a picture 60 m round it
   in `out/track-editor/<id>/notes/<nid>.png`.
@@ -696,11 +753,22 @@ track-editor findings TRACK [--build current|preview] [--json]
   (warnings, failures, capped widths, edge coverage, kerbs and run-off
   found, edits; `--log`: every line), then the summary (each edit
   applied, skipped or failed; the checklist; length and width before ->
-  after; the path of `report.txt`), a `--compare` picture round each
+  after; the path of `report.txt`), each enabled edge edit before ->
+  after on fixed grid points, a `--compare` picture round each
   enabled edit in `out/track-editor/<id>/preview/edits/<edit id>.png`, and
   all of them on one sheet, `edits/all.png` (each labelled with its id).
+  The edge edits are measured on the current build's station centres,
+  not each build's own stations (the preview's move with its centreline,
+  ~3 m): on each current station whose cross-section meets the edit's
+  line within 10 m of the edge, where the current edge, the edit's line
+  and the preview's edge cross it; printed as the stations and their s,
+  the edge's distance from the edit's line before -> after (mean, largest)
+  and how far the edge moved (+ outward).
 - `lap`: the lap job (`drive lap`, never another mode); prints the
-  command it runs, each lap's time and where it went off.
+  command it runs, each lap's time and where it went off. Its summary is
+  `out/track-editor/<id>/lap-<build>-summary.json`, one per build, so
+  laps on the current build and the preview at once do not overwrite each
+  other's.
 - `findings`: the findings (above), one line each: id, severity, kind,
   s, side, grid point, message; then the counts by kind. `--json` prints
   the API's answer.

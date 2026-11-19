@@ -40,6 +40,28 @@ pub fn mtime_ms(path: &Path) -> Option<u64> {
     Some(m.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
+/// One line to stdout (`outln!`). When stdout is a closed pipe (`track-editor
+/// kerbs zandvoort | head`), the process ends quietly with success instead
+/// of `println!`'s panic; another write error ends it with a message.
+pub fn out_line(args: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let r = out.write_fmt(args).and_then(|()| out.write_all(b"\n")).and_then(|()| out.flush());
+    if let Err(e) = r {
+        quit_on(&e);
+    }
+}
+
+/// End the process for a write error on stdout: quietly (0) for a closed
+/// pipe, else with the error (1).
+fn quit_on(e: &std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    eprintln!("track-editor: stdout: {e}");
+    std::process::exit(1);
+}
+
 /// Write a file whole: to a temporary name beside it, then renamed over
 /// it, so a reader sees the old text or the new, never half. Creates the
 /// folder.

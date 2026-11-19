@@ -72,6 +72,17 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    offset (left +), how far inside or beyond each edge, the corner and any
    other leg of the lap within 40 m (a hairpin's). Check every point you
    write with `where`.
+   **Trace rather than click** an edge that follows something measurable:
+   `te trace zandvoort --side left --from 2420 --to 2525 --line
+   [--line-side inner|middle|outer]` (the painted line or a narrow kerb;
+   default its outer side), `--face` (a barrier's face: the LiDAR step,
+   moved onto the wall in the photo) or `--edge` (the asphalt-ness
+   band's end) prints a point every 2 m with a confidence, smoothed, gaps
+   where nothing was found. Read the gaps and low confidences, then
+   `--write e7 --note "..."` puts it in the edits file as `[[edge]]` e7
+   (others kept); `--against e2` measures it against an existing edge.
+   `te section zandvoort 2455 [--png OUT]` prints one cross-section every
+   0.5 m (LiDAR, luma, asphalt-ness, built surface) to see why.
    **Kerbs:** `te kerbs zandvoort [--build preview] --from 300 --to 450`
    lists the kerbs there (side, s, width, kind, source: photo, curvature
    or hand edit id) and crops the importer's straightened `kerbs.png` and
@@ -101,11 +112,14 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
      end over 30 m from the outline fails);
    - the checks (`[warn]`, `[fail]`: read them; a new warn or fail is your
      edit's doing until shown otherwise);
-   - length and width before -> after.
+   - length and width before -> after;
+   - each edge edit before -> after on the current build's station
+     centres: the edge's distance from your line (mean, largest) and how
+     far it moved.
    Read `out/track-editor/zandvoort/preview/edits/all.png` (every edit's
    before/after on one sheet), then the ones to check closer in
-   `edits/<edit id>.png` (the current build's edges dashed green under the
-   preview's). Does the line now sit
+   `edits/<edit id>.png` (the preview's edges solid, the current build's
+   dashed). Does the line now sit
    on what the note asked for? If not, back to step 2.
 6. **Drive it (when the edit changes the asphalt).** `te lap zandvoort
    --build preview --laps 3` runs headless robot laps on the preview: lap

@@ -380,7 +380,9 @@ impl Server {
         };
         let out = self.ws.editor_dir(&t.id);
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-        let summary = out.join("lap-summary.json");
+        // One summary file per build: laps on the current build and on the
+        // preview at once would otherwise write over each other's.
+        let summary = out.join(format!("lap-{}-summary.json", build.name()));
         let replay = out.join("laps").join(format!("lap-{}.replay", jobs::JOB));
         std::fs::create_dir_all(out.join("laps")).map_err(|e| format!("{}: {e}", out.join("laps").display()))?;
         let (program, mut args) = jobs::program(Tool::Drive, self.exe_dir.as_deref());
