@@ -181,8 +181,9 @@ pub fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
     if !recipe.terrain.has_intensity() && recipe.intensity {
         return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity tiles yet; drop `intensity`", recipe.terrain).into());
     }
-    if !recipe.terrain.has_far() && recipe.far.is_some() {
-        return Err(format!("{path}: the terrain source {:?} has no far-land grids yet; drop `[far]`", recipe.terrain).into());
+    // Copernicus GLO-30's far grids (APE-418) are resampled to its 10 m.
+    if let Some(f) = recipe.far.as_ref().filter(|f| recipe.terrain.far_surface_only() && f.cell != crate::copernicus::CELL) {
+        return Err(format!("{path}: [far] cell = {}: the far land from Copernicus GLO-30 is resampled to {} m", f.cell, crate::copernicus::CELL).into());
     }
     if recipe.photo && !recipe.terrain.has_photo() {
         return Err(format!("{path}: no aerial photo is served for the terrain source {:?}'s region; drop `photo`", recipe.terrain).into());

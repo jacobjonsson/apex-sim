@@ -16,8 +16,8 @@
 #             Netherlands)
 #   true_north_deg  bearing of true north in the track's frame, clockwise
 #             from its +y [deg] (the national grid's north leans off it)
-#   time_zone the local clocks (IANA name; the European ones in
-#             apex_render::sun::TimeZone and UTC are known)
+#   time_zone the local clocks (IANA name: one of apex_render::sun::ZONES,
+#             each with its summer time)
 #   credits   where the data comes from
 #   licence   the licence of the track file and its data files
 #   robot_lap where the robot's flying lap must land, [fastest, slowest] [s]:

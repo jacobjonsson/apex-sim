@@ -94,6 +94,27 @@ notes = [
     "pit lane's width is the default (its edges are mostly in shade). Not an official or surveyed model.",
 ]
 
+# The far land (APE-418): 12 x 12 km on UTM 32N centred on the track's
+# ground: the Hohe Eifel's wooded hills, the Nordschleife's forest,
+# Nurburg's castle hill, Adenau and Mullenbach. The LVermGeo serves no
+# coarse grids, so the ground is Copernicus DEM GLO-30 (a surface model,
+# 1 arc-second; the box crosses 7 E, two files, blended across the line),
+# its blocks round the box read by HTTP Range and resampled to 10 m; the
+# woods are OpenStreetMap's, the ground under them taken the depth the
+# DGM1 measures under the surface model there, and the heights moved onto
+# DHHN2016 by the median against it over open land. OpenStreetMap's land
+# use, buildings and major roads over it. Fetch with:
+#
+#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/nurburgring_gp.toml
+[far]
+grid = [347500.0, 5571400.0, 359500.0, 5583400.0]
+cell = 10.0
+output = "tracks/nurburgring_gp"
+dtm = "far_glo30_10m.tif"
+# What OpenStreetMap leaves unmapped here: the Eifel's hay meadows and
+# pasture, some cereal and maize; small fields.
+unmapped = { arable = 0.25, field = 200.0 }
+
 # The entry in data/tracks/library.toml (written by the build).
 [library]
 name = "Nürburgring"

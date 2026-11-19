@@ -53,20 +53,41 @@ Notes:
   recipe names it without a zone; `Source::located` puts it on the UTM
   zone of the bbox's centre and takes the photo (where on the same zone)
   and time zone of the national source whose region holds the bbox
-  (else no photo and UTC). Its 10 m grid is coarse terrain for the
+  (else no photo, and the time zone of the bbox's centre from `zones.rs`'s
+  boxes, APE-419: the Americas, Japan and East Asia, Australia, the
+  Middle East; UTC where none holds it). Its 10 m grid is coarse terrain for the
   build (APE-174: bank not measured, heights despiked and smoothed).
   How good it is, against LiDAR along the built centrelines (same lap,
   same photo edges; offset removed): Magny-Cours (open country) RMS
   0.44 m, max 1.92 m, relief 30.3 m against 30.5 m (offset -0.49 m,
   EGM2008 against NGF-IGN69); the Nurburgring GP (woods, cuttings,
   bridges) RMS 0.43 m, max 1.81 m, relief 56.3 m against 56.0 m (offset
-  -0.11 m against DHHN2016). The far land (`[far]`) does not take it yet.
+  -0.11 m against DHHN2016).
+- The far land (`[far]`, APE-418): the Environment Agency's and AHN4
+  scale their own ground and surface down on the server; every other
+  source takes GLO-30 for it (`Source::far_source`), its blocks round the
+  box (12 km: one or two 1024 px blocks a file, 2.7 MB at Magny-Cours, 6.5
+  MB at the Nurburgring) resampled onto the track's own UTM grid, one
+  GeoTIFF for both (`[far] dtm`; `cell` must be 10). Across a whole degree
+  the posts of both files are interpolated (the Nurburgring's box crosses
+  7 E). A surface model gives no ground under the woods and no canopy, so
+  `far::woods_from_land_use` takes OpenStreetMap's woods: the ground a
+  depth under the model in them (tapered over 20 m at their edges), the
+  canopy that depth in them alone (no lone trees, hedge trees or roof
+  heights; the far file says `woods_only`). The depth and the datum's
+  offset are measured against the track's LiDAR ground where they meet,
+  and within its box the ground is the LiDAR's own (cell means, blended
+  over 200 m): Magny-Cours (NGF-IGN69) open land -0.69 m, RMS 0.78 m
+  about it over 28,180 cells; no mapped wood meets its LiDAR, so the
+  depth is the default 10 m. The Nurburgring (DHHN2016) open land -0.21
+  m, RMS 1.99 m (hillsides, cuttings); in its woods GLO-30 stands a
+  median 10.2 m over the DGM1 (RMS 7.0 m) over 33,439 cells. The credits
+  say so (`terrain::Source::far_credit`).
 
 ## Checked, not supported yet
 
 | Region / circuit | Data | Res. | Grid | Endpoint | Gap |
 |---|---|---|---|---|---|
-| Worldwide (far land) | Copernicus DEM GLO-30 / GLO-90 | 30 m / 90 m | | | GLO-30 is supported as a track's terrain (above), not yet as the far land's (`[far]`: the far land wants a ground and a canopy, and GLO-30 is one surface) |
 | Wallonia (Spa) | MNT / MNS 2021-2022 | 0.5 m | Lambert 72 / 2008 | ArcGIS `RELIEF/WALLONIE_MN{T,S}_2021_2022/MapServer` | pictures only (no floats by bbox); full data by a Geoportail download request |
 | Wallonia | ORTHO_LAST and yearly orthophotos | 0.25 m | 31370, served on 32631 | ArcGIS `IMAGERIE/ORTHO_LAST/MapServer/export` or its WMS, JPEG | none in the reader (baseline 4:4:4); needs a photo service entry. SPW conditions |
 | Germany, BW (Hockenheim) | DGM1 by WCS; DOP20 WMS | 1 m (whole metres), 0.2 m | 25832 | `owsproxy.lgl-bw.de` | the WCS answers uint16 whole metres; no open DSM |
@@ -85,14 +106,15 @@ Agency's LiDAR intensity takes its place there.
    `NAMES`, beside it in `BY_NAME`), and its arms: `grid`, `region` (the bbox check),
    `dtm` and `dsm` (URL and size estimate), `datum`, `licence_line`,
    `credits`, `licence`, `scenery_credit`, `time_zone` (a new IANA name
-   also goes into `apex_render::sun::TimeZone::from_name`). A server
+   also goes into `apex_render::sun::ZONES` with its summer time). A server
    that caps the request size: `tiled` and `tile_*` (tiles fetched and
    assembled in `fetch::fetch_mosaic`); files named by tile rather than
    answers to a box: `align` and a name lookup (`rlp.rs`). Rows of
    points instead of a raster: see the Wallonia profile path. Big
    cloud-optimised files: `by_ranges` (`copernicus.rs`, HTTP Range over
-   `geotiff::Header` and `Blocks`). Far land: `has_far` and
-   `far_coverage`.
+   `geotiff::Header` and `Blocks`). Far land: `far_source` (its own
+   scaled grids, else GLO-30 on its UTM zone), `far_coverage` and
+   `far_credit`.
 2. **Grid** (`grid.rs`): only if the data is not on a grid it has (the
    server may reproject: IGN's does).
 3. **Reader** (`geotiff.rs`, `jpeg.rs`): ask for one small tile first and

@@ -2555,3 +2555,9 @@ origin = [-575.9, -851.0]
 cell = 2.0
 cols = 650
 rows = 817
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# Easting and northing on ETRS89 / UTM zone 31N (EPSG:25831), and height above NGF-IGN69 [m].
+[far]
+file = "magny_cours.far.toml"
+frame = [512477.869, 5190072.999, 190.757]

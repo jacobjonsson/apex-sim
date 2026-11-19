@@ -785,7 +785,8 @@ mod tests {
     /// on the ground, no taller than the LiDAR's tallest trees; none of it
     /// casts a shadow; its water (APE-355) on the far land's ground, and
     /// where the grid reaches the sea, the sea beyond it at its level. Over
-    /// every library track with a `.far` file: Zandvoort's (APE-355).
+    /// every library track with a `.far` file: Zandvoort's (APE-355),
+    /// Magny-Cours' and the Nurburgring's (APE-418).
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");

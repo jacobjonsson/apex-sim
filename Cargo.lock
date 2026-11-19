@@ -165,6 +165,7 @@ name = "apex-track-import"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-render",
  "apex-track",
  "serde",
  "serde_json",

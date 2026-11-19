@@ -81,5 +81,6 @@ pub mod runoff;
 pub mod scenery;
 pub mod stands;
 pub mod terrain;
+pub mod zones;
 pub mod recipe;
 pub mod rlp;
