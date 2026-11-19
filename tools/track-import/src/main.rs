@@ -2,12 +2,82 @@
 //! library, `lib.rs`, for usage and how it works).
 
 use apex_track::{Material, Track};
+use apex_track_import::apply::{self, Outcome};
+use apex_track_import::edits::{self, Edits};
 use apex_track_import::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
 use apex_track_import::{barriers, build, cover, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, runoff, scenery, stands};
+use serde::Serialize;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] [--far] RECIPE | track-import [RECIPE]";
+const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] [--far] RECIPE | track-import [RECIPE] [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]";
+
+/// A build's options (see `lib.rs`).
+#[derive(Debug, Default)]
+struct BuildOptions {
+    /// The data folder (`data`; the tests run in the crate's folder).
+    data: PathBuf,
+    recipe: Option<String>,
+    /// Write every output here (a preview), leaving `data/` alone.
+    out: Option<PathBuf>,
+    /// The edits file in place of the recipe's (`edits::path_for`).
+    edits: Option<PathBuf>,
+    no_edits: bool,
+    /// Write the build summary (JSON) here.
+    summary: Option<PathBuf>,
+}
+
+impl BuildOptions {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut o = Self { data: PathBuf::from("data"), ..Self::default() };
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value; {USAGE}"));
+            match a.as_str() {
+                "--out" => o.out = Some(PathBuf::from(value("--out")?)),
+                "--edits" => o.edits = Some(PathBuf::from(value("--edits")?)),
+                "--summary" => o.summary = Some(PathBuf::from(value("--summary")?)),
+                "--no-edits" => o.no_edits = true,
+                s if s.starts_with('-') || o.recipe.is_some() => return Err(format!("{s}: unexpected; {USAGE}")),
+                s => o.recipe = Some(s.to_string()),
+            }
+        }
+        if o.no_edits && o.edits.is_some() {
+            return Err(format!("--edits and --no-edits: one or the other; {USAGE}"));
+        }
+        Ok(o)
+    }
+}
+
+/// The build summary (`--summary FILE`), for the track editor: written
+/// whether the build succeeds or not.
+#[derive(Debug, Default, Serialize)]
+struct Summary {
+    ok: bool,
+    recipe: String,
+    /// Where the track file and its companions went.
+    output_dir: String,
+    track_file: Option<String>,
+    /// The edits file read (None: no edits, or `--no-edits`).
+    edits_file: Option<String>,
+    /// The loaded lap: length [m], stations, asphalt width [min, max] [m].
+    length: Option<f64>,
+    stations: Option<usize>,
+    width: Option<[f64; 2]>,
+    /// The track frame's origin on the grid: easting, northing, height [m].
+    frame: Option<[f64; 3]>,
+    grid_epsg: Option<u32>,
+    edits: Vec<Outcome>,
+    checks: Vec<CheckLine>,
+    report: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckLine {
+    status: &'static str,
+    text: String,
+}
 
 
 /// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
@@ -79,11 +149,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         return fetch::run(&sources, data, opts);
     }
-    if args.len() > 1 || args.first().is_some_and(|a| a.starts_with('-')) {
-        return Err(USAGE.into());
+    let opts = BuildOptions::parse(&args)?;
+    let mut summary = Summary::default();
+    let result = build_track(&opts, &mut summary);
+    summary.ok = result.is_ok();
+    summary.error = result.as_ref().err().map(ToString::to_string);
+    if let Some(path) = &opts.summary {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(&summary)? + "\n")?;
+        println!("summary: {}", path.display());
     }
-    let recipe_path = args.first().cloned().unwrap_or_else(|| "data/tracks/import/zandvoort.toml".into());
-    let recipe = load_recipe(&recipe_path)?;
+    result
+}
+
+/// The build (see `lib.rs`), noting what it finds in `sum` as it goes.
+fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std::error::Error>> {
+    let data = opts.data.as_path();
+    let recipe_path = opts.recipe.clone().unwrap_or_else(|| "data/tracks/import/zandvoort.toml".into());
+    sum.recipe.clone_from(&recipe_path);
+    let mut recipe = load_recipe(&recipe_path)?;
+    // The hand edits (APE-413): the recipe's edits file unless told
+    // otherwise; one named with --edits must be there.
+    let edits_path = match (&opts.edits, opts.no_edits) {
+        (_, true) => None,
+        (Some(p), false) if !p.exists() => return Err(format!("--edits {}: no such file", p.display()).into()),
+        (Some(p), false) => Some(p.clone()),
+        (None, false) => Some(edits::path_for(Path::new(&recipe_path))),
+    };
+    let edits = match &edits_path {
+        Some(p) => Edits::load(p)?,
+        None => Edits::default(),
+    };
+    if !edits.is_empty() {
+        sum.edits_file = edits_path.as_ref().map(|p| p.display().to_string().replace('\\', "/"));
+        println!("edits: {}", edits_path.as_ref().map_or(String::new(), |p| p.display().to_string()));
+    }
+    // Every generated file says where it comes from.
+    let source = match &sum.edits_file {
+        Some(file) => format!("{recipe_path}{EDITS_JOIN}{}", file.replace('\\', "/")),
+        None => recipe_path.clone(),
+    };
+    let preview = opts.out.is_some();
     let raw = data.join(&recipe.raw);
     let read = |name: &str| {
         std::fs::read(raw.join(name)).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", raw.join(name).display()))
@@ -108,7 +216,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let to_grid = |&(lat, lon): &(f64, f64)| grid.to_grid(lat, lon);
     let ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.outline)?))?;
     let FoundLap { points: lap, lines: mut lap_lines, start, ways: lap_ways } = find_lap(&recipe, &ways)?;
-    let found_pit = if recipe.pit_lane.none { None } else { pit::find(&ways, &lap_ways, recipe.pit_lane.ways.as_deref())? };
+    // The pit lane's width and centreline drawn by hand (the edits'
+    // [pit_lane]) in place of the recipe's and OpenStreetMap's.
+    let pit_drawn: Option<Vec<(f64, f64)>> = edits.pit_lane.as_ref().and_then(|p| p.points.as_ref()).map(|ps| ps.iter().map(|g| (g[0], g[1])).collect());
+    if let Some(w) = edits.pit_lane.as_ref().and_then(|p| p.width) {
+        recipe.pit_lane.width = Some(w);
+    }
+    let found_pit = match &pit_drawn {
+        Some(ps) => Some(pit::Found { ways: Vec::new(), points: Vec::new(), lines: vec![format!("pit lane: drawn by hand ({} points, the edits file)", ps.len())] }),
+        None if recipe.pit_lane.none => None,
+        None => pit::find(&ways, &lap_ways, recipe.pit_lane.ways.as_deref())?,
+    };
     match &found_pit {
         Some(p) => lap_lines.extend(p.lines.iter().cloned()),
         None if recipe.pit_lane.none => lap_lines.push("pit lane: left out (the recipe's [pit_lane] none)".into()),
@@ -122,7 +240,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if outside > 0 {
         println!("warning: {outside} outline points lie outside the recipe's bbox; its edges and terrain may be cut off");
     }
-    let outline: Vec<(f64, f64)> = lap.iter().map(to_grid).collect();
+    // Stretches of centreline drawn by hand, spliced in before the outline
+    // is resampled and smoothed.
+    let outline = apply::centrelines(lap.iter().map(to_grid).collect(), &edits, &mut sum.edits);
     let edge_ways = osm::parse(&String::from_utf8_lossy(&read(&recipe.edges)?))?;
     let grass_ways: Vec<&osm::Way> = edge_ways.iter().filter(|w| w.tag("landuse") == Some("grass")).collect();
     let edges: Vec<_> = grass_ways
@@ -147,11 +267,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         build::EdgeSource { rasters: &intensity, tuning: build::EdgeTuning::LIDAR, what: "LiDAR intensity" }
     };
-    let settings = build::Settings { start: to_grid(&start), margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike };
+    let (forced_edges, edge_ids) = apply::forced_edges(&edits, &mut sum.edits);
+    let start_point = edits.start.as_ref().map_or_else(|| to_grid(&start), |e| (e.at[0], e.at[1]));
+    let settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges };
     let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
+    apply::edge_outcomes(&edits, &edge_ids, &built.forced_edges_set, &mut sum.edits);
+    if edits.start.is_some() {
+        sum.edits.push(Outcome::new("start", "start", apply::Status::Applied, format!("the start/finish line at the station {:.1} m from its point", built.start_miss)));
+    }
+    sum.frame = Some([built.origin.0, built.origin.1, built.origin.2]);
+    sum.grid_epsg = Some(grid.epsg());
     let pit_lane = match &found_pit {
         Some(found) => {
-            let points: Vec<(f64, f64)> = found.points.iter().map(to_grid).collect();
+            let points: Vec<(f64, f64)> = pit_drawn.clone().unwrap_or_else(|| found.points.iter().map(to_grid).collect());
             // The mapped buildings (the garages), which it keeps clear of.
             let buildings: Vec<Vec<(f64, f64)>> = match std::fs::read(raw.join(&recipe.features)) {
                 Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?
@@ -161,46 +289,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect(),
                 Err(_) => Vec::new(),
             };
-            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings)?;
+            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings);
+            let lane = match lane {
+                Ok(l) => l,
+                Err(e) => {
+                    if let Some(pe) = &edits.pit_lane {
+                        let what = if pe.points.is_some() { "the lane drawn by hand" } else { "the lane with its width" };
+                        sum.edits.push(Outcome::new("pit_lane", "pit_lane", apply::Status::Failed, format!("{what} did not build: {e}")));
+                    }
+                    return Err(e.into());
+                }
+            };
             built.report.extend(lane.report.iter().cloned());
             Some(lane)
         }
         None => None,
     };
+    if let Some(pe) = &edits.pit_lane {
+        let mut what = Vec::new();
+        if let Some(w) = pe.width {
+            what.push(format!("width {w:.2} m"));
+        }
+        if let Some(ps) = &pe.points {
+            what.push(format!("centreline of {} points in place of OpenStreetMap's", ps.len()));
+        }
+        let (status, message) = match &pit_lane {
+            Some(l) => (apply::Status::Applied, format!("{}; built {} m, {:.1} m wide", what.join(", "), l.centre.len(), l.width)),
+            None => (apply::Status::Failed, "no pit lane to apply it to (give it points)".to_string()),
+        };
+        sum.edits.push(Outcome::new("pit_lane", "pit_lane", status, message));
+    }
     for line in &built.report {
         println!("  {line}");
     }
 
-    let out = data.join(&recipe.output);
-    let stem = out.file_name().and_then(|s| s.to_str()).ok_or("bad output name")?.to_string();
+    // Where the outputs go: beside the recipe's output in data/, or all in
+    // the --out folder (a preview), with the diagnostics.
+    let recipe_out = data.join(&recipe.output);
+    let stem = recipe_out.file_name().and_then(|s| s.to_str()).ok_or("bad output name")?.to_string();
+    let (out, load_root, dir) = match &opts.out {
+        Some(d) => (d.join(&stem), d.clone(), d.join("diagnostics")),
+        None => (recipe_out.clone(), data.to_path_buf(), Path::new("out").join("track-import").join(&stem)),
+    };
+    let out_dir = out.parent().unwrap_or(Path::new(".")).to_path_buf();
+    sum.output_dir = out_dir.display().to_string().replace('\\', "/");
     let height_name = format!("{stem}.height");
     let toml_path = out.with_extension("toml");
-    if let Some(dir) = toml_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    std::fs::create_dir_all(&out_dir)?;
+    sum.track_file = Some(toml_path.display().to_string().replace('\\', "/"));
     std::fs::write(out.with_extension("height"), built.heightmap.bytes())?;
     let pit_pair = found_pit.as_ref().zip(pit_lane.as_ref());
-    let hand_runoff = runoff_toml(&recipe.runoff);
-    std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &[], &hand_runoff))?;
+    let mut hand_runoff = runoff_toml(&recipe.runoff);
+    std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &[], &hand_runoff))?;
     println!("wrote {} ({} points) and {height_name}", toml_path.display(), built.knots.len());
 
     // Check: load it as the sim will.
-    let rel = toml_path.strip_prefix(data)?.to_string_lossy().replace('\\', "/");
-    let mut loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+    let rel = toml_path.strip_prefix(&load_root)?.to_string_lossy().replace('\\', "/");
+    let mut loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
 
     // Kerbs measured in the photo (APE-354): the track file again with
     // them, loaded again.
     let mut kerb_list = Vec::new();
-    let diag_dir = Path::new("out").join("track-import").join(&stem);
+    let diag_dir = dir.clone();
     let names: Vec<(String, Vec<(f64, f64)>)> = lap_ways
         .iter()
         .filter_map(|id| ways.iter().find(|w| w.id == *id))
         .filter_map(|w| w.tag("name").map(|n| (n.to_string(), w.points.iter().map(to_grid).collect())))
         .collect();
+    let origin = (built.origin.0, built.origin.1);
+    let kerb_edits = edits.kerbs.iter().any(|e| e.enabled);
+    let runoff_edits = edits.runoff.iter().any(|e| e.enabled);
     if recipe.kerbs == KerbSource::Photo {
         let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("kerbs = \"photo\": the track did not load, or there is no photo".into()) };
-        let origin = (built.origin.0, built.origin.1);
-        let measured = kerbs::measure(track, p, origin, &names);
+        let mut measured = kerbs::measure(track, p, origin, &names);
+        // The hand edits over the stretches they name.
+        apply::kerbs(&mut measured.kerbs, &edits.kerbs, track, origin, &mut sum.edits);
         let rule = track.kerbs().to_vec();
         for line in &measured.report {
             println!("  {line}");
@@ -210,17 +373,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (w, h, rgb) = kerbs::straightened(track, p, origin, &rule, &measured);
         std::fs::write(diag_dir.join("kerbs.png"), diagnostics::png(w, h, &rgb))?;
         std::fs::write(diag_dir.join("kerbs.txt"), kerbs::text(&measured, &rule, track.length() / rule.len() as f64))?;
-        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &measured.kerbs, &hand_runoff))?;
+        std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &measured.kerbs, &hand_runoff))?;
         println!("wrote {} again with {} kerbs (kerbs.png and kerbs.txt in {})", toml_path.display(), measured.kerbs.len(), diag_dir.display());
-        loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+        loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
         kerb_list = measured.kerbs;
+    } else if kerb_edits {
+        // Kerbs by the track's curvature rule: listed, so the edits can
+        // change them; the track file again with the list.
+        let track = loaded.as_ref().map_err(|e| format!("kerb edits: the track did not load: {e}"))?;
+        let mut list = apply::curvature_kerbs(track.kerbs(), track.length());
+        apply::kerbs(&mut list, &edits.kerbs, track, origin, &mut sum.edits);
+        std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &list, &hand_runoff))?;
+        println!("wrote {} again with {} kerbs (the curvature rule's, edited by hand)", toml_path.display(), list.len());
+        loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
+        kerb_list = list;
+    } else {
+        sum.edits.extend(edits.kerbs.iter().map(|e| Outcome::new(&e.id, "kerb", apply::Status::Skipped, "disabled (enabled = false)")));
+    }
+
+    // Run-off placed by hand in the recipe, edited by hand too: the track
+    // file again with the edited zones.
+    if recipe.runoff_zones == RunoffSource::Recipe && runoff_edits {
+        let track = loaded.as_ref().map_err(|e| format!("run-off edits: the track did not load: {e}"))?;
+        let zones = apply::runoff_definitions(&recipe.runoff, &edits.runoff, track, origin, &mut sum.edits);
+        hand_runoff = runoff_toml(&zones);
+        std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &kerb_list, &hand_runoff))?;
+        println!("wrote {} again with {} run-off zones (the recipe's, edited by hand)", toml_path.display(), zones.len());
+        loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
+    } else if recipe.runoff_zones == RunoffSource::Recipe {
+        sum.edits.extend(edits.runoff.iter().map(|e| Outcome::new(&e.id, "runoff", apply::Status::Skipped, "disabled (enabled = false)")));
     }
 
     // Run-off measured in the photo (APE-356), beyond the kerbs: the track
     // file again with its zones, loaded again.
     if recipe.runoff_zones == RunoffSource::Photo {
         let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("runoff_zones = \"photo\": the track did not load, or there is no photo".into()) };
-        let origin = (built.origin.0, built.origin.1);
         // The barriers that bound it, and OpenStreetMap's sand areas (in the
         // far land's land use, where fetched) to check it against.
         let barriers: Vec<(String, Vec<(f64, f64)>)> = match std::fs::read(raw.join(&recipe.features)) {
@@ -236,9 +423,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => Vec::new(),
         };
         let inputs = runoff::Inputs { track, photo: p, origin, names: &names, barriers: &barriers, sand: &sand };
-        let measured = runoff::measure(&inputs);
-        std::fs::write(&toml_path, track_file(&recipe, &recipe_path, &built, &height_name, pit_pair, &kerb_list, &runoff::toml(&measured.zones)))?;
-        loaded = Track::load(data, &rel).map_err(|e| e.to_string());
+        let mut measured = runoff::measure(&inputs);
+        // The hand edits over the stretches they name.
+        apply::runoff_zones(&mut measured.zones, &edits.runoff, track, origin, &mut sum.edits);
+        std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &kerb_list, &runoff::toml(&measured.zones)))?;
+        loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
         let track = loaded.as_ref().map_err(|e| format!("the track with its run-off: {e}"))?;
         for line in &measured.report {
             println!("  {line}");
@@ -293,11 +482,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min, pit }
     });
 
-    let dir = Path::new("out").join("track-import").join(&stem);
-
     // The far land (APE-130): built when its inputs are here; named in the
-    // scenery file when its file is there (built now or before).
+    // scenery file when its file is there (built now or before). A preview
+    // does not build it: it copies data/'s, if there is one.
     let far_ref = match &recipe.far {
+        Some(f) if preview => {
+            let far_data = data.join(&f.output);
+            let far_name = format!("{}.far", far_data.file_name().and_then(|s| s.to_str()).ok_or("bad far output name")?);
+            let mut copied = true;
+            for name in [far_name.clone(), format!("{far_name}.toml")] {
+                match std::fs::copy(far_data.with_file_name(&name), out_dir.join(&name)) {
+                    Ok(_) => {}
+                    Err(_) => copied = false,
+                }
+            }
+            if copied {
+                println!("far land: not built for a preview; {far_name} copied from {}", far_data.parent().unwrap_or(data).display());
+            } else {
+                println!("far land: not built for a preview, and none in {} to copy", far_data.parent().unwrap_or(data).display());
+            }
+            copied.then(|| format!("{far_name}.toml"))
+        }
         Some(f) => {
             let far_out = data.join(&f.output);
             let far_name = format!("{}.far", far_out.file_name().and_then(|s| s.to_str()).ok_or("bad far output name")?);
@@ -377,7 +582,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let extent = [h.origin.0, h.origin.1, h.origin.0 + (h.cols - 1) as f64 * h.cell, h.origin.1 + (h.rows - 1) as f64 * h.cell];
             let barrier_inputs = barriers::Inputs { dtm: &dtm, dsm: &dsm, features: &features, origin: (built.origin.0, built.origin.1), track, to_grid: &to_grid };
             let measured_barriers = recipe.barriers == BarrierSource::Measured;
-            let measured = barriers::measure(&barrier_inputs, measured_barriers);
+            let mut measured = barriers::measure(&barrier_inputs, measured_barriers);
+            // Barriers added or deleted by hand.
+            apply::barriers(&mut measured, &edits.barriers, track, origin, &mut sum.edits);
             let inputs = scenery::Inputs { dtm: &dtm, dsm: &dsm, features: &features, origin: (built.origin.0, built.origin.1), extent, track, to_grid: &to_grid, barriers: &measured };
             let mut sc = scenery::build(&inputs);
             for line in &sc.report {
@@ -386,7 +593,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Grandstands and paddock buildings traced on the photo
             // (APE-359), in place of the buildings they cover.
             let stand_inputs = stands::Inputs { dtm: &dtm, dsm: &dsm, photo: photo.as_ref(), origin: (built.origin.0, built.origin.1), track };
-            let traced = stands::measure(&stand_inputs, &recipe.stand);
+            let mut stand_defs = recipe.stand.clone();
+            apply::stands(&mut stand_defs, &edits.stands, &mut sum.edits);
+            let traced = stands::measure(&stand_inputs, &stand_defs);
             let (keep, replaced) = stands::replaced(&traced, &sc.buildings);
             let mapped_stands: Vec<(String, f64, f64)> = sc
                 .buildings
@@ -407,7 +616,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 b.note = Some(format!("{} (traced on the 2024 photo): {from}{gone}", s.name));
                 sc.buildings.push(b);
             }
-            if !recipe.stand.is_empty() {
+            if !stand_defs.is_empty() {
                 println!(
                     "  stands: {} traced on the photo ({} grandstands, {} in the surface model), in place of {} buildings",
                     traced.len(),
@@ -441,7 +650,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                 "braking boards are placed by the sim from the track (apex_track::scenery).".into(),
                 String::new(),
             ];
-            header.push(format!("Generated by track-import from {recipe_path}; edit the recipe, not this file."));
+            header.push(generated_by(&source));
             header.push("Frame: the track file's (x east, y north from the start/finish line).".into());
             let mut text = scenery::file_text(&sc, &header, measured_barriers);
             // The ground's cover from the photo (APE-359).
@@ -476,7 +685,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
             let (w, hh, rgb) = &sc.image;
             std::fs::write(dir.join("scenery.png"), diagnostics::png(*w, *hh, rgb))?;
             // Check: it loads and places as the sim will.
-            let placed = apex_track::Scenery::load(data, &rel, track).map_err(|e| format!("{scenery_name}: {e}"))?;
+            let placed = apex_track::Scenery::load(&load_root, &rel, track).map_err(|e| format!("{scenery_name}: {e}"))?;
             // The barriers as the sim builds them (mapped, found and
             // placed; cut off the asphalt), per kind.
             let lengths = barriers::length_by_kind(placed.barriers.iter().map(|b| (b.kind, b.points.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum::<f64>(), b.solid)));
@@ -506,12 +715,26 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
         }
         (Ok(_), _, _) if recipe.terrain.dsm([0.0; 4]).is_none() => {
             println!("scenery: not built, the terrain source ({:?}) has no surface model", recipe.terrain);
+            scenery_not_built(&edits, &mut sum.edits);
         }
         (Ok(_), dsm, features) => {
             let missing: Vec<&str> = [(dsm.is_err(), recipe.dsm.as_str()), (features.is_err(), recipe.features.as_str())].iter().filter(|m| m.0).map(|m| m.1).collect();
             println!("scenery: not built, {} missing (fetch with: track-import fetch {recipe_path})", missing.join(" and "));
+            scenery_not_built(&edits, &mut sum.edits);
         }
-        (Err(_), _, _) => {}
+        (Err(_), _, _) => scenery_not_built(&edits, &mut sum.edits),
+    }
+
+    // Each edit's outcome, in the report too.
+    if !sum.edits.is_empty() {
+        println!("edits ({}):", sum.edits_file.as_deref().unwrap_or("-"));
+        for o in &sum.edits {
+            println!("  {}", o.line());
+            built.report.push(o.line());
+        }
+    }
+    if let Ok(f) = &facts {
+        (sum.length, sum.stations, sum.width) = (Some(f.length), Some(f.stations), Some([f.width.0, f.width.1]));
     }
 
     let inputs = diagnostics::Inputs {
@@ -531,18 +754,27 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
         pit_wanted: !recipe.pit_lane.none,
         kerbs: &kerb_lines,
     };
+    std::fs::create_dir_all(&dir)?;
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
+    sum.report.clone_from(&built.report);
     println!("checks (diagnostics in {}):", dir.display());
     for (status, line) in &checks {
         println!("  {} {line}", diagnostics::tag(*status));
+        let status = match status {
+            diagnostics::Status::Ok => "ok",
+            diagnostics::Status::Warn => "warn",
+            diagnostics::Status::Fail => "fail",
+        };
+        sum.checks.push(CheckLine { status, text: line.clone() });
     }
     let failed = checks.iter().filter(|(s, _)| *s == diagnostics::Status::Fail).count();
     if failed > 0 {
         return Err(format!("{failed} check(s) failed; see {}", dir.join("report.txt").display()).into());
     }
 
-    // The track's library entry.
+    // The track's library entry (not for a preview).
     match (&recipe.library, &facts) {
+        _ if preview => println!("library: a preview; {} not updated", apex_track::TrackLibrary::FILE),
         (Some(info), Ok(f)) => {
             let path = data.join(apex_track::TrackLibrary::FILE);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -562,6 +794,27 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
         (Some(_), Err(_)) => {}
     }
     Ok(())
+}
+
+/// Between the recipe and the edits file in a generated file's source.
+const EDITS_JOIN: &str = " and the hand edits in ";
+
+/// The line a generated file says where it comes from with: `source` is
+/// the recipe's path, or that and the edits file's.
+fn generated_by(source: &str) -> String {
+    if source.contains(EDITS_JOIN) {
+        format!("Generated by track-import from {source}; edit those, not this file.")
+    } else {
+        format!("Generated by track-import from {source}; edit the recipe, not this file.")
+    }
+}
+
+/// The barrier and stand edits when there is no scenery to put them in.
+fn scenery_not_built(edits: &Edits, out: &mut Vec<Outcome>) {
+    let ids = edits.barriers.iter().map(|e| (e.id.as_str(), e.enabled, "barrier")).chain(edits.stands.iter().map(|e| (e.id.as_str(), e.enabled, "stand")));
+    for (id, enabled, kind) in ids {
+        out.push(if enabled { Outcome::new(id, kind, apply::Status::Failed, "the scenery was not built") } else { Outcome::new(id, kind, apply::Status::Skipped, "disabled (enabled = false)") });
+    }
 }
 
 /// The lap's outline (lat, lon), a description of its ways, the start
@@ -635,13 +888,13 @@ fn kerb_outlines(track: &Track, origin: (f64, f64)) -> Vec<diagnostics::Outline>
 
 /// The track file. `runoff`: its `[[runoff]]` tables (the recipe's, or
 /// measured).
-fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb], runoff: &str) -> String {
+fn track_file(recipe: &Recipe, source: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb], runoff: &str) -> String {
     let mut t = String::new();
     for line in &recipe.notes {
         let _ = writeln!(t, "# {line}");
     }
     let _ = writeln!(t, "#");
-    let _ = writeln!(t, "# Generated by track-import from {recipe_path}; edit the recipe, not this file.");
+    let _ = writeln!(t, "# {}", generated_by(source));
     let grid = match recipe.terrain.grid() {
         grid::Grid::Osgb => "National Grid".to_string(),
         grid::Grid::Utm(z) => format!("ETRS89 / UTM {z}N"),
@@ -688,7 +941,11 @@ fn track_file(recipe: &Recipe, recipe_path: &str, b: &build::Built, height_name:
     let _ = writeln!(t, "scale = {}", build::HEIGHT_SCALE);
     if let Some((found, lane)) = pit {
         let ids: Vec<String> = found.ways.iter().map(u64::to_string).collect();
-        let _ = writeln!(t, "\n# The pit lane (APE-100): OpenStreetMap way {}, from the entry on the lap to the exit.", ids.join(", "));
+        if ids.is_empty() {
+            let _ = writeln!(t, "\n# The pit lane (APE-100): drawn by hand (the edits file), from the entry on the lap to the exit.");
+        } else {
+            let _ = writeln!(t, "\n# The pit lane (APE-100): OpenStreetMap way {}, from the entry on the lap to the exit.", ids.join(", "));
+        }
         let _ = writeln!(t, "# Width {}; it narrows to fit on the lap's asphalt at either end.", lane.width_source);
         let _ = writeln!(t, "# Points: [x, y, z, width], every 4 m.");
         let _ = writeln!(t, "[pit_lane]");
@@ -726,6 +983,66 @@ fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview build of Zandvoort (needs its raw inputs, data/raw/zandvoort,
+    /// else skipped): without edits it writes the committed track file
+    /// byte for byte; with the example edits file every edit applies, the
+    /// result loads, and Arie Luyendykbocht's outside edge comes in.
+    #[test]
+    fn zandvoort_previews_with_and_without_edits() {
+        if !Path::new("../../data/raw/zandvoort").is_dir() {
+            eprintln!("skipped: ../../data/raw/zandvoort is missing (fetch it with track-import fetch)");
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("track-import-preview-{}", std::process::id()));
+        let opts = |dir: &str, edits: Option<&str>| BuildOptions {
+            data: PathBuf::from("../../data"),
+            recipe: Some("../../data/tracks/import/zandvoort.toml".into()),
+            out: Some(tmp.join(dir)),
+            edits: edits.map(PathBuf::from),
+            no_edits: edits.is_none(),
+            summary: None,
+        };
+        let mut plain = Summary::default();
+        build_track(&opts("plain", None), &mut plain).unwrap();
+        assert!(plain.edits.is_empty() && plain.edits_file.is_none());
+        // (Its header names the recipe by the path it was given.)
+        let committed = std::fs::read_to_string("../../data/tracks/zandvoort.toml").unwrap();
+        let preview = std::fs::read_to_string(tmp.join("plain/zandvoort.toml")).unwrap().replace("../../data/tracks/import/", "data/tracks/import/");
+        assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml");
+        assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists());
+
+        let mut edited = Summary::default();
+        build_track(&opts("edited", Some("testdata/zandvoort_example.edits.toml")), &mut edited).unwrap();
+        for o in &edited.edits {
+            let want = if o.id == "s1" { apply::Status::Skipped } else { apply::Status::Applied };
+            assert_eq!(o.status, want, "{}", o.line());
+        }
+        let kinds: Vec<&str> = edited.edits.iter().map(|o| o.kind).collect();
+        for k in ["start", "edge", "kerb", "runoff", "barrier", "stand", "pit_lane"] {
+            assert!(kinds.contains(&k), "no {k} edit in {kinds:?}");
+        }
+        let track = Track::load(&tmp.join("edited"), "zandvoort.toml").unwrap();
+        let text = std::fs::read_to_string(tmp.join("edited/zandvoort.toml")).unwrap();
+        assert!(text.contains("by hand") && text.contains("hand edit r1") && text.contains("and the hand edits in"));
+        let scenery = std::fs::read_to_string(tmp.join("edited/zandvoort.scenery.toml")).unwrap();
+        assert!(scenery.contains("drawn by hand (edit b1)"));
+        apex_track::Scenery::load(&tmp.join("edited"), "zandvoort.toml", &track).unwrap();
+        // The outside of Arie Luyendykbocht, the edges' middle, against the
+        // committed track (the start moved 60 m on: located by position).
+        let before = Track::load(Path::new("../../data"), "tracks/zandvoort.toml").unwrap();
+        let shift = [edited.frame.unwrap()[0] - plain.frame.unwrap()[0], edited.frame.unwrap()[1] - plain.frame.unwrap()[1]];
+        for s in [3680.0, 3770.0] {
+            let st = before.stations()[before.station_index(s)];
+            let left_edge = st.centre + st.left * (st.half_width * st.bank.cos());
+            let p = apex_core::math::Vec3::new(left_edge.x - shift[0], left_edge.y - shift[1], 0.0);
+            let at = track.locate(p, None);
+            let now = track.stations()[at.index];
+            let inside = at.offset - now.half_width * now.bank.cos();
+            assert!(inside > 0.7, "s {s}: the old left edge is only {inside:.2} m outside the new one");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     /// Zandvoort's edges come from the aerial photo; a recipe may not ask
     /// for the photo where none is served, for both photo and intensity, or

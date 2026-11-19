@@ -3,10 +3,21 @@
 //! Usage:
 //!   track-import fetch [--dry-run] [--force] [--far] RECIPE   download the inputs
 //!     (--far: only the far land's)
-//!   track-import [RECIPE]   build (default data/tracks/import/zandvoort.toml)
+//!   track-import [RECIPE] [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
+//!     build (default data/tracks/import/zandvoort.toml)
+//!     --out DIR       a preview: every output into DIR (the far land copied
+//!                     from data/, not rebuilt), diagnostics in DIR/diagnostics;
+//!                     data/ and the library are left alone
+//!     --edits FILE    the hand edits from FILE, in place of the recipe's
+//!                     data/tracks/edits/<stem>.edits.toml (none if missing)
+//!     --no-edits      no hand edits
+//!     --summary FILE  the build's summary as JSON (written on failure too)
 //!
 //! A build whose recipe has a `[library]` table also adds or refreshes the
-//! track's entry in `data/tracks/library.toml` (see `library`).
+//! track's entry in `data/tracks/library.toml` (see `library`). Hand edits
+//! (`edits`: the track editor's, APE-413) are applied on every build, each
+//! as close to the measurement it corrects as it goes (see `apply`); a build
+//! without any is unchanged.
 //!
 //! The recipe gives the area (`bbox`, WGS84 south, west, north, east), the
 //! folder for its raw inputs (`raw`, relative to `data/`, normally under
@@ -38,6 +49,7 @@
 // them is no use, and they were private to the binary until track-editor.
 #![allow(missing_debug_implementations)]
 
+pub mod apply;
 pub mod barriers;
 pub mod build;
 pub mod cover;

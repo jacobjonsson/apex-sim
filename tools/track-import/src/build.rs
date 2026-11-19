@@ -76,7 +76,28 @@ pub struct Settings {
     /// `despike`: a gap in the ground under a deck, filled from a tunnel
     /// below; see [`FINE_DESPIKE_LIMIT`]).
     pub despike: bool,
+    /// Asphalt edges drawn by hand (the edits file's `[[edge]]`, APE-413):
+    /// where a station's cross-section meets one, it is that side's edge.
+    pub forced_edges: Vec<ForcedEdge>,
 }
+
+/// An asphalt edge drawn by hand on one side: at every station whose
+/// cross-section ray (out to [`FORCED_REACH`]) crosses `points`, the
+/// crossing is the edge on that side, in place of the photo's, the
+/// intensity's or the mapped grass's; the gaps between and the smoothing
+/// treat it as any measured edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForcedEdge {
+    /// The left side (in the direction of travel), else the right.
+    pub left: bool,
+    /// Grid easting, northing [m].
+    pub points: Vec<(f64, f64)>,
+}
+
+/// A hand-drawn edge counts out to this from the centreline [m].
+pub const FORCED_REACH: f64 = 15.0;
+/// ... and from this (the ray's start itself is no edge) [m].
+const FORCED_MIN: f64 = 0.5;
 
 /// Station spacing [m].
 const DS: f64 = 1.0;
@@ -233,6 +254,9 @@ pub struct Built {
     pub fit_residual: f64,
     /// Ground samples outside the LiDAR tile.
     pub missing_ground: usize,
+    /// Per hand-drawn edge (`Settings::forced_edges`), the stations it set
+    /// (in the last edge pass).
+    pub forced_edges_set: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -265,20 +289,24 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     // again from the centre moved onto the middle of the asphalt (where the
     // mapped outline runs metres off-centre, the near edge is too close to
     // find from it).
-    let first = edge_pass(&pts, &lefts, edges, intensity, settings.width, n)?;
+    let forced = &settings.forced_edges;
+    let first = edge_pass(&pts, &lefts, edges, intensity, forced, settings.width, n)?;
     let (pass, shift) = if intensity.is_empty() {
         let shift = first.shift.clone();
         (first, shift)
     } else {
         let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
-        let second = edge_pass(&base, &left_normals(&base), edges, intensity, settings.width, n)?;
+        let second = edge_pass(&base, &left_normals(&base), edges, intensity, forced, settings.width, n)?;
         let shift: Vec<f64> = (0..n).map(|i| (first.shift[i] + second.shift[i]).clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
         (second, shift)
     };
-    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, .. } = pass;
+    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, .. } = pass;
     // Against the mapped grass alone (the first pass without the edge
     // source; None if that could not measure a width).
-    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, settings.width, n).ok().map(|g| g.found) };
+    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
+    for (f, set) in forced.iter().zip(&forced_set) {
+        report.push(format!("edge drawn by hand on the {}: {set} stations", if f.left { "left" } else { "right" }));
+    }
     if !intensity.is_empty() {
         report.push(format!(
             "edges from {} at {:.0} % of station sides, from mapped grass at {:.0} %, none at {:.0} % (mapped grass alone: {})",
@@ -455,7 +483,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
-    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing })
+    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing, forced_edges_set: forced_set })
 }
 
 /// A closed series with the values more than `limit` off the median of
@@ -612,21 +640,58 @@ struct EdgePass {
     found: f64,
     /// 10th and 90th percentile of the measured widths [m].
     width_10_90: (f64, f64),
+    /// Per hand-drawn edge, the stations it set.
+    forced_set: Vec<usize>,
+}
+
+/// The nearest crossing of the ray `p + t dir` (t in [`FORCED_MIN`],
+/// [`FORCED_REACH`]) with the open polyline `line`.
+fn ray_crossing(p: P, dir: P, line: &[P]) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for w in line.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let den = dir.0 * ey - dir.1 * ex;
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let (wx, wy) = (a.0 - p.0, a.1 - p.1);
+        let t = (wx * ey - wy * ex) / den;
+        let u = (wx * dir.1 - wy * dir.0) / den;
+        if (FORCED_MIN..=FORCED_REACH).contains(&t) && (0.0..=1.0).contains(&u) && best.is_none_or(|b| t < b) {
+            best = Some(t);
+        }
+    }
+    best
 }
 
 /// Each side of each station: the LiDAR intensity edge where there is one,
 /// else the mapped grass edge. Width is the sum where both are found; the
 /// centre shift moves the station to their middle (or half the typical
 /// width from the one found); both are interpolated over gaps, smoothed
-/// and limited.
-fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
+/// and limited. Hand-drawn edges (`forced`) take the place of what is found
+/// at the stations whose cross-section they meet, but the typical width
+/// (and the widths' spread) is the measurement's alone: a hand edit stays
+/// local.
+fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
     let mut from_intensity = 0usize;
-    let hits: Vec<[Option<f64>; 2]> = (0..n)
+    let mut forced_set = vec![0usize; forced.len()];
+    // Per station side: what the measurement finds, and the hand-drawn
+    // edge there (the nearest it meets), if any.
+    let mut hand: Vec<[Option<f64>; 2]> = vec![[None; 2]; n];
+    let measured_hits: Vec<[Option<f64>; 2]> = (0..n)
         .map(|i| {
             let (l, p) = (lefts[i], base[i]);
-            [l, (-l.0, -l.1)].map(|d| {
+            [(0, l), (1, (-l.0, -l.1))].map(|(side, d)| {
+                let drawn = forced.iter().enumerate().filter(|(_, f)| f.left == (side == 0)).filter_map(|(k, f)| ray_crossing(p, d, &f.points).map(|t| (k, t))).min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((k, t)) = drawn {
+                    forced_set[k] += 1;
+                    hand[i][side] = Some(t);
+                }
                 if let Some(e) = intensity_edge(p, d, intensity) {
-                    from_intensity += 1;
+                    if drawn.is_none() {
+                        from_intensity += 1;
+                    }
                     Some(e)
                 } else {
                     nearest_edge(p, d, edges)
@@ -634,7 +699,8 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
             })
         })
         .collect();
-    let mut both: Vec<f64> = hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
+    let hits: Vec<[Option<f64>; 2]> = measured_hits.iter().zip(&hand).map(|(m, h)| [h[0].or(m[0]), h[1].or(m[1])]).collect();
+    let mut both: Vec<f64> = measured_hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
     both.sort_by(f64::total_cmp);
     let one_side = hits.iter().filter(|h| h[0].is_some() != h[1].is_some()).count();
     let found = hits.iter().flatten().filter(|h| h.is_some()).count();
@@ -670,6 +736,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         from_intensity: 0.5 * from_intensity as f64 / n as f64,
         found: 0.5 * found as f64 / n as f64,
         width_10_90,
+        forced_set,
     })
 }
 
@@ -1153,7 +1220,7 @@ mod tests {
     fn centre_width_height_and_bank_from_synthetic_data() {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         // Start line on the east of the circle; z = 0 is the lowest ground,
@@ -1199,7 +1266,7 @@ mod tests {
         let bank = 17.0f64.to_radians();
         let dtm = raster(|x, y| 100.0 + bank.tan() * ((x - 200.0).hypot(y - 200.0) - 99.0));
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         for k in &b.knots {
             assert!((k[3].abs() - 17.0).abs() < 0.3, "bank {}", k[3]);

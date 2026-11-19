@@ -487,6 +487,10 @@ fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, 
     if lengths.is_empty() { 0.0 } else { lengths.iter().sum::<f64>() / lengths.len() as f64 }
 }
 
+/// The name of a kerb set by hand (the edits file's `[[kerb]]`, APE-413)
+/// starts with this.
+pub const HAND: &str = "hand edit";
+
 /// The track file's `[[kerb]]` tables.
 pub fn toml(kerbs: &[Kerb]) -> String {
     let mut t = String::new();
@@ -498,7 +502,13 @@ pub fn toml(kerbs: &[Kerb]) -> String {
     let _ = writeln!(t, "# shapes are estimates (the photo shows none). \"by curvature\": the generic rule's, where");
     let _ = writeln!(t, "# the photo cannot be read (shade).");
     for k in kerbs {
-        let what = if k.from_photo { format!("photo, rgb {:?}", k.color) } else { "by curvature".to_string() };
+        let what = if k.from_photo {
+            format!("photo, rgb {:?}", k.color)
+        } else if k.name.starts_with(HAND) {
+            "by hand".to_string()
+        } else {
+            "by curvature".to_string()
+        };
         let _ = writeln!(t, "[[kerb]] # {}, {:.0} m, {what}", k.name, k.length);
         let _ = writeln!(t, "side = {:?}", if k.side == 1 { "left" } else { "right" });
         let _ = writeln!(t, "from = {:.1}", k.from);

@@ -118,6 +118,8 @@ pub enum Status {
     Found,
     /// Further than [`REACH`] from the track: not checked.
     Far,
+    /// Drawn by hand (the edits file's `[[barrier]]`, APE-413): not checked.
+    Hand,
 }
 
 impl Status {
@@ -128,8 +130,44 @@ impl Status {
             Self::Missing => "missing",
             Self::Found => "found",
             Self::Far => "far",
+            Self::Hand => "hand",
         }
     }
+}
+
+/// A barrier drawn by hand along `points` (track frame), solid, with its
+/// check (`tags`: what it is, for the scenery file's note).
+pub fn add_hand(m: &mut Measured, track: &Track, kind: BarrierKind, points: Vec<[f64; 2]>, tags: String) {
+    let mut hint = None;
+    let (mut from_edge, mut at, mut left) = (f64::MAX, 0usize, false);
+    for (p, _) in &resample(&points, 1.0) {
+        let (k, d, l) = beside(track, p[0], p[1], hint);
+        hint = Some(k);
+        if d < from_edge {
+            (from_edge, at, left) = (d, k, l);
+        }
+    }
+    let len = length(&points);
+    let s = track.stations().get(at).map_or(0.0, |st| st.s);
+    m.checks.push(Check { way: None, tags, kind: Some(kind), length: len, from_edge, s, left, status: Status::Hand, shift: 0.0, prominence: 0.0, height: f64::NAN, on_fence: false, solid: len });
+    m.barriers.push(Barrier { kind, points, solid: true, check: m.checks.len() - 1 });
+}
+
+/// Removes every barrier with a vertex or a segment within `radius` of `p`
+/// (track frame); how many.
+pub fn delete_near(m: &mut Measured, p: [f64; 2], radius: f64) -> usize {
+    let near = |b: &Barrier| {
+        b.points.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= radius)
+            || b.points.windows(2).any(|w| {
+                let (a, c) = (w[0], w[1]);
+                let (dx, dy) = (c[0] - a[0], c[1] - a[1]);
+                let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+                (a[0] + t * dx - p[0]).hypot(a[1] + t * dy - p[1]) <= radius
+            })
+    };
+    let before = m.barriers.len();
+    m.barriers.retain(|b| !near(b));
+    before - m.barriers.len()
 }
 
 /// One barrier for the scenery file.
@@ -939,6 +977,7 @@ fn status_rgb(s: Status) -> [u8; 3] {
         Status::Missing => [255, 0, 0],
         Status::Found => [0, 255, 255],
         Status::Far => [140, 140, 140],
+        Status::Hand => [255, 0, 255],
     }
 }
 
