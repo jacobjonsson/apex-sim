@@ -66,6 +66,11 @@ pub struct Recipe {
     /// `build::Settings::despike`). Off by default.
     #[serde(default)]
     pub despike: bool,
+    /// Fill the ground under the bridge decks the lap crosses, where the
+    /// surface model shows a deck over a dip in the ground model (a road
+    /// below; see `decks`). Needs the surface model. Off by default.
+    #[serde(default)]
+    pub bridges: bool,
     /// Where the kerbs come from (APE-354): `apex_track`'s rule by
     /// curvature (the default), or measured in the aerial photo
     /// (`"photo"`, needs `photo`; see `kerbs`).
@@ -169,7 +174,9 @@ fn default_features() -> String {
 }
 
 pub fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
-    let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
+    let mut recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
+    // A worldwide terrain source takes the UTM zone (and the photo) of the bbox.
+    recipe.terrain = recipe.terrain.located(recipe.bbox);
     fetch::check_bbox(recipe.terrain, recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
     if !recipe.terrain.has_intensity() && recipe.intensity {
         return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity tiles yet; drop `intensity`", recipe.terrain).into());

@@ -40,9 +40,13 @@
 //! - outline and edges: Overpass API answers in JSON with `out geom;`.
 //!   Edges are the `landuse=grass` ways (the asphalt's mapped border);
 //! - the asphalt's edges measured in LiDAR intensity tiles (`intensity`)
-//!   or in an aerial photo (`photo`, the Netherlands and France: an RGB
-//!   GeoTIFF that `fetch` assembles from PDOK's or IGN's JPEG tiles; see
-//!   `photo`).
+//!   or in an aerial photo (`photo`, the Netherlands, France and
+//!   Rhineland-Palatinate: an RGB GeoTIFF that `fetch` assembles from
+//!   PDOK's, IGN's or the LVermGeo's JPEG tiles; see `photo`).
+//!
+//! The terrain sources by region, and how to add one:
+//! docs/TRACK_SOURCES.md.
+
 //!
 //! The library: the importer's modules, shared with `track-editor`.
 
@@ -53,6 +57,8 @@
 pub mod apply;
 pub mod barriers;
 pub mod build;
+pub mod copernicus;
+pub mod decks;
 pub mod cover;
 pub mod diagnostics;
 pub mod edits;
@@ -75,3 +81,4 @@ pub mod scenery;
 pub mod stands;
 pub mod terrain;
 pub mod recipe;
+pub mod rlp;

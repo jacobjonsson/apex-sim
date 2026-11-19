@@ -1,10 +1,14 @@
 //! A small GeoTIFF reader: one band of 32-bit floats, uncompressed, LZW or
-//! deflate, without a predictor or with the floating-point one, in tiles or
-//! strips, either byte order, georeferenced by a model transformation or a
-//! tie point and pixel scale. That is what the Environment Agency's WCS
-//! returns for its LIDAR composites (uncompressed), what its National LIDAR
-//! Programme tiles hold (LZW, e.g. intensity), and what PDOK's AHN coverage
-//! service returns (deflate with the floating-point predictor, APE-312).
+//! deflate, without a predictor, with the horizontal one or the
+//! floating-point one, in tiles or strips, either byte order, georeferenced
+//! by a model transformation or a tie point and pixel scale. That is what
+//! the Environment Agency's WCS returns for its LIDAR composites
+//! (uncompressed), what its National LIDAR Programme tiles hold (LZW, e.g.
+//! intensity), what PDOK's AHN coverage service returns (deflate with the
+//! floating-point predictor, APE-312), Rhineland-Palatinate's 1 km tiles
+//! (LZW with the horizontal predictor) and Copernicus' cloud-optimised
+//! GLO-30 tiles (deflate, floating-point predictor, 1024 px tiles, read a
+//! block at a time through `Header` and `Blocks`, APE-416).
 //! Also an RGB photo of 8-bit samples (`Photo`), uncompressed: the aerial
 //! photo `fetch` assembles from PDOK's JPEG tiles (APE-316).
 
@@ -47,6 +51,7 @@ const TAG_GEO_ASCII: u16 = 34737;
 const TAG_NODATA: u16 = 42113;
 const GEOKEY_RASTER_TYPE: f64 = 1025.0;
 const GEOKEY_PROJECTED_CRS: f64 = 3072.0;
+const GEOKEY_GEOGRAPHIC_CRS: f64 = 2048.0;
 
 enum Value {
     Numbers(Vec<f64>),
@@ -159,6 +164,11 @@ impl Ifd {
         self.numbers.iter().find(|(t, _)| *t == tag).map(|(_, v)| v.as_slice())
     }
 
+    /// The GDAL no-data value, if the file names one.
+    fn nodata(&self) -> Option<f32> {
+        self.nodata_text.as_ref().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| v as f32)
+    }
+
     fn one(&self, tag: u16, default: Option<f64>) -> Result<f64, String> {
         self.get(tag).and_then(|v| v.first().copied()).or(default).ok_or(format!("TIFF: tag {tag} missing"))
     }
@@ -205,11 +215,28 @@ fn cited_epsg(text: &str) -> Option<u32> {
     digits.parse().ok().filter(|&e| e > 0 && e != 32767)
 }
 
-impl Raster {
-    pub fn read(bytes: &[u8]) -> Result<Self, String> {
-        let ifd = Ifd::parse(bytes)?;
-        let big = ifd.big;
-        let get = |tag: u16| ifd.get(tag);
+/// How a float raster's pixels are stored: its size, its blocks (tiles,
+/// or strips as full-width tiles) and how each is coded. Read from the
+/// first IFD alone, so a reader that fetches the header and then only the
+/// blocks it needs (HTTP Range: Copernicus' cloud-optimised tiles,
+/// `copernicus`) decodes them as `Raster::read` does.
+#[derive(Debug, Clone)]
+pub struct Blocks {
+    pub cols: usize,
+    pub rows: usize,
+    /// Block width and height [px].
+    pub bw: usize,
+    pub bh: usize,
+    /// Each block's byte offset and stored length, row by row of blocks.
+    pub offsets: Vec<u64>,
+    pub lengths: Vec<u64>,
+    big: bool,
+    compression: u32,
+    predictor: u32,
+}
+
+impl Blocks {
+    fn of(ifd: &Ifd) -> Result<Self, String> {
         let one = |tag: u16, default: Option<f64>| ifd.one(tag, default);
         let cols = one(TAG_WIDTH, None)? as usize;
         let rows = one(TAG_HEIGHT, None)? as usize;
@@ -217,56 +244,79 @@ impl Raster {
             (one(TAG_BITS, Some(1.0))?, one(TAG_COMPRESSION, Some(1.0))?, one(TAG_SAMPLES, Some(1.0))?, one(TAG_SAMPLE_FORMAT, Some(1.0))?);
         let predictor = one(TAG_PREDICTOR, Some(1.0))?;
         // Compression: 1 none, 5 LZW, 8 (and the old 32946) zlib deflate.
-        // Predictor: 1 none, 3 floating point (TIFF Technical Note 3).
-        if (bits, samples, format) != (32.0, 1.0, 3.0) || ![1.0, 5.0, 8.0, 32946.0].contains(&compression) || !(predictor == 1.0 || predictor == 3.0) {
+        // Predictor: 1 none, 2 horizontal differencing (of the 32-bit
+        // words, as integers: Rhineland-Palatinate's LAStools tiles), 3
+        // floating point (TIFF Technical Note 3).
+        if (bits, samples, format) != (32.0, 1.0, 3.0) || ![1.0, 5.0, 8.0, 32946.0].contains(&compression) || ![1.0, 2.0, 3.0].contains(&predictor) {
             return Err(format!(
-                "TIFF: need one band of 32-bit floats, uncompressed, LZW or deflate, with no predictor or the floating-point one; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
+                "TIFF: need one band of 32-bit floats, uncompressed, LZW or deflate, with no predictor, the horizontal or the floating-point one; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
             ));
         }
-        let float_predictor = predictor == 3.0;
-
-        // Blocks: tiles, or strips as full-width tiles.
-        let (bw, bh, offsets, lengths) = match (get(TAG_TILE_OFFSETS), get(TAG_TILE_BYTES)) {
+        let (bw, bh, offsets, lengths) = match (ifd.get(TAG_TILE_OFFSETS), ifd.get(TAG_TILE_BYTES)) {
             (Some(o), Some(l)) => (one(TAG_TILE_WIDTH, None)? as usize, one(TAG_TILE_HEIGHT, None)? as usize, o, l),
             _ => (
                 cols,
-                one(TAG_ROWS_PER_STRIP, Some(rows as f64))? as usize,
-                get(TAG_STRIP_OFFSETS).ok_or("TIFF: no tiles or strips")?,
-                get(TAG_STRIP_BYTES).ok_or("TIFF: no strip byte counts")?,
+                one(TAG_ROWS_PER_STRIP, Some(rows as f64))?.min(rows as f64) as usize,
+                ifd.get(TAG_STRIP_OFFSETS).ok_or("TIFF: no tiles or strips")?,
+                ifd.get(TAG_STRIP_BYTES).ok_or("TIFF: no strip byte counts")?,
             ),
         };
-        let across = cols.div_ceil(bw);
-        if bw == 0 || bh == 0 || offsets.len() != across * rows.div_ceil(bh) || lengths.len() != offsets.len() {
+        if bw == 0 || bh == 0 || offsets.len() != cols.div_ceil(bw) * rows.div_ceil(bh) || lengths.len() != offsets.len() {
             return Err("TIFF: block layout does not match the image size".into());
         }
-        let mut data = vec![0.0f32; cols * rows];
-        for (k, (&off, &len)) in offsets.iter().zip(lengths).enumerate() {
-            let (r0, c0) = ((k / across) * bh, (k % across) * bw);
-            let (off, len) = (off as usize, len as usize);
-            let stored = bytes.get(off..off + len).ok_or_else(|| format!("TIFF: block {k} past the end"))?;
-            // A strip may stop at the last image row; a tile is always whole.
-            let block_rows = if bw == cols { bh.min(rows - r0) } else { bh };
-            let size = 4 * bw * block_rows;
-            let decoded;
-            let block = match compression as u32 {
-                5 => {
-                    decoded = lzw_decode(stored).map_err(|e| format!("TIFF: block {k}: {e}"))?;
-                    &decoded[..]
-                }
-                8 | 32946 => {
-                    decoded = crate::inflate::zlib(stored, size).map_err(|e| format!("TIFF: block {k}: {e}"))?;
-                    &decoded[..]
-                }
-                _ => stored,
-            };
-            if block.len() < size {
-                return Err(format!("TIFF: block {k} is {} bytes, too short", block.len()));
+        Ok(Self {
+            cols,
+            rows,
+            bw,
+            bh,
+            offsets: offsets.iter().map(|&v| v as u64).collect(),
+            lengths: lengths.iter().map(|&v| v as u64).collect(),
+            big: ifd.big,
+            compression: compression as u32,
+            predictor: predictor as u32,
+        })
+    }
+
+    /// Blocks across.
+    pub fn across(&self) -> usize {
+        self.cols.div_ceil(self.bw)
+    }
+
+    /// Block `k`'s first row and column.
+    pub fn corner(&self, k: usize) -> (usize, usize) {
+        ((k / self.across()) * self.bh, (k % self.across()) * self.bw)
+    }
+
+    /// Decodes block `k` from its stored bytes into `data` (the whole
+    /// raster's, row-major, `cols` wide).
+    pub fn decode(&self, k: usize, stored: &[u8], data: &mut [f32]) -> Result<(), String> {
+        let (bw, cols, rows) = (self.bw, self.cols, self.rows);
+        let (r0, c0) = self.corner(k);
+        // A strip may stop at the last image row; a tile is always whole.
+        let block_rows = if bw == cols { self.bh.min(rows - r0) } else { self.bh };
+        let size = 4 * bw * block_rows;
+        let decoded;
+        let block = match self.compression {
+            5 => {
+                decoded = lzw_decode(stored).map_err(|e| format!("TIFF: block {k}: {e}"))?;
+                &decoded[..]
             }
-            let mut row_bytes = vec![0u8; 4 * bw];
-            for row in 0..block_rows.min(rows - r0) {
-                let stored_row = &block[4 * bw * row..4 * bw * (row + 1)];
-                let out = &mut data[(r0 + row) * cols + c0..];
-                if float_predictor {
+            8 | 32946 => {
+                decoded = crate::inflate::zlib(stored, size).map_err(|e| format!("TIFF: block {k}: {e}"))?;
+                &decoded[..]
+            }
+            _ => stored,
+        };
+        if block.len() < size {
+            return Err(format!("TIFF: block {k} is {} bytes, too short", block.len()));
+        }
+        let mut row_bytes = vec![0u8; 4 * bw];
+        for row in 0..block_rows.min(rows - r0) {
+            let stored_row = &block[4 * bw * row..4 * bw * (row + 1)];
+            let out = &mut data[(r0 + row) * cols + c0..];
+            let n = bw.min(cols - c0);
+            match self.predictor {
+                3 => {
                     // Undo the byte differencing along the row, then gather
                     // each float's four bytes from the four byte planes
                     // (most significant first, whatever the file's order).
@@ -274,23 +324,78 @@ impl Raster {
                     for i in 1..row_bytes.len() {
                         row_bytes[i] = row_bytes[i].wrapping_add(row_bytes[i - 1]);
                     }
-                    for c in 0..bw.min(cols - c0) {
+                    for c in 0..n {
                         let b = [row_bytes[c], row_bytes[bw + c], row_bytes[2 * bw + c], row_bytes[3 * bw + c]];
                         out[c] = f32::from_be_bytes(b);
                     }
-                } else {
-                    let br = Reader { b: stored_row, big };
-                    for (c, v) in out.iter_mut().enumerate().take(bw.min(cols - c0)) {
+                }
+                2 => {
+                    // Each 32-bit word (in the file's byte order) is the
+                    // difference from the one before it in the row, as an
+                    // unsigned integer: add them up, then read the bits as
+                    // a float.
+                    let br = Reader { b: stored_row, big: self.big };
+                    let mut word = 0u32;
+                    for (c, v) in out.iter_mut().enumerate().take(n) {
+                        word = word.wrapping_add(br.u32(4 * c)?);
+                        *v = f32::from_bits(word);
+                    }
+                }
+                _ => {
+                    let br = Reader { b: stored_row, big: self.big };
+                    for (c, v) in out.iter_mut().enumerate().take(n) {
                         *v = br.f32(4 * c)?;
                     }
                 }
             }
         }
+        Ok(())
+    }
+}
 
+/// A float raster's header, read from the start of its file: the block
+/// layout, the georeferencing as the file states it (tie point or
+/// transformation; `point`: PixelIsPoint, the tie point names a pixel's
+/// centre rather than its corner), the geographic or projected CRS's EPSG
+/// code and the no-data value. For readers that fetch blocks apart.
+#[derive(Debug, Clone)]
+pub struct Header {
+    pub blocks: Blocks,
+    /// Map position of pixel (0, 0)'s corner (its centre when `point`).
+    pub origin: (f64, f64),
+    pub pixel: (f64, f64),
+    pub point: bool,
+    /// The projected CRS (GeoKey 3072) or else the geographic one (2048).
+    pub epsg: Option<u32>,
+    pub nodata: Option<f32>,
+}
+
+impl Header {
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let ifd = Ifd::parse(bytes)?;
+        let blocks = Blocks::of(&ifd)?;
+        let (origin, pixel) = ifd.georef()?;
+        let geokey = |key: f64| ifd.get(TAG_GEOKEYS).and_then(|g| g.as_chunks::<4>().0.iter().skip(1).find(|k| k[0] == key).map(|k| k[3]));
+        let point = geokey(GEOKEY_RASTER_TYPE) == Some(2.0);
+        let epsg = geokey(GEOKEY_PROJECTED_CRS).or(geokey(GEOKEY_GEOGRAPHIC_CRS)).map(|v| v as u32);
+        Ok(Self { blocks, origin, pixel, point, epsg, nodata: ifd.nodata() })
+    }
+}
+
+impl Raster {
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        let ifd = Ifd::parse(bytes)?;
+        let blocks = Blocks::of(&ifd)?;
+        let (cols, rows) = (blocks.cols, blocks.rows);
+        let mut data = vec![0.0f32; cols * rows];
+        for (k, (&off, &len)) in blocks.offsets.iter().zip(&blocks.lengths).enumerate() {
+            let (off, len) = (off as usize, len as usize);
+            let stored = bytes.get(off..off + len).ok_or_else(|| format!("TIFF: block {k} past the end"))?;
+            blocks.decode(k, stored, &mut data)?;
+        }
         let (origin, pixel) = ifd.georef()?;
         let epsg = ifd.epsg()?;
-        let nodata = ifd.nodata_text.as_ref().and_then(|t| t.trim().parse::<f64>().ok()).map(|v| v as f32);
-        Ok(Self { cols, rows, origin, pixel, data, nodata, epsg })
+        Ok(Self { cols, rows, origin, pixel, data, nodata: ifd.nodata(), epsg })
     }
 
     /// The value at pixel (col, row), None outside or where there is no data.
@@ -962,6 +1067,84 @@ mod tests {
         }
         let r = Raster::read(&t).unwrap();
         assert_eq!(r.data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    /// The horizontal predictor (2) on floats, as Rhineland-Palatinate's
+    /// LAStools tiles have it: each 32-bit word, in the file's byte order,
+    /// is the integer difference from the one before it in the row.
+    #[test]
+    fn reads_the_horizontal_predictor_on_floats() {
+        for big in [false, true] {
+            let r16 = |t: &[u8], at: usize| if big { u16::from_be_bytes([t[at], t[at + 1]]) } else { u16::from_le_bytes([t[at], t[at + 1]]) };
+            let r32 = |t: &[u8], at: usize| {
+                let b: [u8; 4] = t[at..at + 4].try_into().unwrap();
+                if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+            };
+            let w16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let w32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let mut t = tiff(big, false);
+            // The 3 x 2 strip's floats, differenced along each row and
+            // LZW-compressed, appended.
+            let values = [431.25f32, 431.5, -0.75, 1e-3, 612.0, 611.875];
+            let mut diffs = Vec::new();
+            for row in values.chunks(3) {
+                let mut prev = 0u32;
+                for v in row {
+                    diffs.extend(w32(v.to_bits().wrapping_sub(prev)));
+                    prev = v.to_bits();
+                }
+            }
+            let packed = lzw_encode(&diffs);
+            let off = t.len() as u32;
+            t.extend(&packed);
+            // A new IFD: the old entries (LZW, the new strip) and the
+            // predictor, in tag order.
+            let ifd = r32(&t, 4) as usize;
+            let mut tags: Vec<(u16, u16, u32, [u8; 4])> = (0..r16(&t, ifd) as usize)
+                .map(|k| {
+                    let e = ifd + 2 + 12 * k;
+                    let mut value: [u8; 4] = t[e + 8..e + 12].try_into().unwrap();
+                    match r16(&t, e) {
+                        259 => value[..2].copy_from_slice(&w16(5)),
+                        273 => value = w32(off),
+                        279 => value = w32(packed.len() as u32),
+                        _ => {}
+                    }
+                    (r16(&t, e), r16(&t, e + 2), r32(&t, e + 4), value)
+                })
+                .collect();
+            let mut predictor = [0u8; 4];
+            predictor[..2].copy_from_slice(&w16(2));
+            tags.push((317, 3, 1, predictor));
+            tags.sort_by_key(|e| e.0);
+            let new_ifd = t.len() as u32;
+            t.extend(w16(tags.len() as u16));
+            for (tag, kind, count, value) in &tags {
+                t.extend(w16(*tag));
+                t.extend(w16(*kind));
+                t.extend(w32(*count));
+                t.extend(value);
+            }
+            t.extend(w32(0));
+            t[4..8].copy_from_slice(&w32(new_ifd));
+            let r = Raster::read(&t).unwrap();
+            assert_eq!(r.data, values.to_vec(), "big-endian {big}");
+        }
+    }
+
+    /// A real Rhineland-Palatinate DGM1 tile cut to its first strip (2 rows
+    /// of 1000, LZW with the horizontal predictor; the tile at E 353, N 5577
+    /// km, the Nurburgring's start/finish straight, 2025): ETRS89 / UTM 32N,
+    /// the Eifel's heights.
+    #[test]
+    fn reads_an_rlp_dgm1_strip() {
+        let r = Raster::read(include_bytes!("../testdata/rlp_dgm1_1000x2.tif")).unwrap();
+        assert_eq!((r.cols, r.rows, r.origin, r.pixel, r.epsg, r.nodata), (1000, 2, (353_000.0, 5_578_000.0), (1.0, 1.0), Some(25832), Some(-9999.0)));
+        assert!(r.data.iter().all(|v| (400.0..700.0).contains(v)), "{:?}", &r.data[..8]);
+        // A ground model: neighbours differ by centimetres to decimetres.
+        let step = r.data.windows(2).take(999).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 2.0, "{step}");
+        assert_eq!((&r.data[..4], &r.data[1000..1002]), (&[574.21, 574.13, 574.24, 574.26][..], &[574.24, 574.22][..]));
     }
 
     #[test]

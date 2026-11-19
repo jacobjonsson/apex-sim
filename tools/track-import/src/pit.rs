@@ -1,7 +1,7 @@
 //! The pit lane from OpenStreetMap (APE-100).
 //!
 //! 1. **Ways:** OpenStreetMap maps the pit lane as raceway ways tagged
-//!    `raceway=pit_lane` or with "pit" in the name (not disused), drawn in
+//!    `raceway=pit_lane` (or `pitlane`) or with "pit" in the name (not disused), drawn in
 //!    driving order (`oneway=yes`) from a node of the lap (the entry) to
 //!    another (the exit). Chains of them from a lap node to a lap node are
 //!    found by walking way to way from end node to start node; the longest
@@ -84,7 +84,8 @@ const HEIGHT_SIGMA: f64 = 3.0;
 const KNOT_EVERY: usize = 4;
 
 fn is_pit(w: &Way) -> bool {
-    let pit = w.tag("raceway") == Some("pit_lane") || w.tag("name").is_some_and(|n| n.to_ascii_lowercase().contains("pit"));
+    // Both spellings are mapped (the Nurburgring's is `pitlane`).
+    let pit = matches!(w.tag("raceway"), Some("pit_lane" | "pitlane")) || w.tag("name").is_some_and(|n| n.to_ascii_lowercase().contains("pit"));
     pit && w.tag("disused") != Some("yes") && w.tag("abandoned") != Some("yes") && w.points.len() >= 2 && w.nodes.len() == w.points.len()
 }
 

@@ -4,8 +4,12 @@
 //! New like the AHN terrain, CC BY 4.0, as JPEG only, at most 2500 x 2500
 //! pixels a request. The French ones (APE-416) have IGN's BD ORTHO, 20 cm,
 //! from the Geoplateforme's WMS-R on UTM 31N like IGN's LiDAR HD terrain,
-//! Licence Ouverte Etalab 2.0. Which photo a recipe gets follows its
-//! terrain source ([`Service::of`]).
+//! Licence Ouverte Etalab 2.0. Rhineland-Palatinate's (APE-416) the
+//! LVermGeo's DOP20, 20 cm, from the state's WMS on ETRS89 / UTM 32N,
+//! Datenlizenz Deutschland Namensnennung 2.0. Which photo a recipe gets
+//! follows its terrain source ([`Service::of`]; a worldwide one takes the
+//! national one's where it has the same grid).
+
 //!
 //! `fetch` asks the WMS for the photo over the circuit (the raceway ways'
 //! extent plus [`MARGIN`]) at the service's fetch cell, in tiles of
@@ -35,6 +39,10 @@ pub enum Service {
     /// the Geoplateforme's WMS-R, reprojected on the server to WGS84 /
     /// UTM 31N, Licence Ouverte Etalab 2.0 (with IGN LiDAR HD, APE-416).
     Ign,
+    /// Rhineland-Palatinate: the LVermGeo's DOP20, 20 cm, from the state's
+    /// WMS on ETRS89 / UTM 32N, Datenlizenz Deutschland Namensnennung 2.0
+    /// (with its DGM1 and DOM1, APE-416).
+    Rlp,
 }
 
 /// PDOK's WMS of the national aerial photos (Beeldmateriaal Nederland).
@@ -51,6 +59,10 @@ pub const YEAR: &str = "2024";
 /// Geoplateforme's WFS).
 pub const IGN_WMS: &str = "https://data.geopf.fr/wms-r";
 pub const IGN_LAYER: &str = "ORTHOIMAGERY.ORTHOPHOTOS";
+/// Rhineland-Palatinate's WMS of its digital orthophotos, 20 cm (the
+/// Nurburgring's flown in summer 2023), and the layer.
+pub const RLP_WMS: &str = "https://geo4.service24.rlp.de/wms/rp_dop20.fcgi";
+pub const RLP_LAYER: &str = "rp_dop20";
 /// The largest request side [px] (PDOK's cap; IGN's is 5010, kept to the
 /// same for tiles of about a megabyte).
 pub const MAX_PX: usize = 2500;
@@ -73,7 +85,13 @@ impl Service {
         match self {
             Self::Pdok => (WMS, LAYER, 28992),
             Self::Ign => (IGN_WMS, IGN_LAYER, 32631),
+            Self::Rlp => (RLP_WMS, RLP_LAYER, 25832),
         }
+    }
+
+    /// The EPSG code of the CRS it is asked for in (the terrain's grid).
+    pub fn crs(self) -> u32 {
+        self.wms().2
     }
 
     /// Pixel the photo is asked for at [m]: PDOK's 8 cm at 0.1 m (then
@@ -81,7 +99,7 @@ impl Service {
     pub fn fetch_cell(self) -> f64 {
         match self {
             Self::Pdok => 0.1,
-            Self::Ign => 0.2,
+            Self::Ign | Self::Rlp => 0.2,
         }
     }
 
@@ -97,11 +115,13 @@ impl Service {
 
     /// JPEG bytes a square metre at the fetch cell: a 250 m PDOK tile of
     /// dunes and track was 0.78 MB; a 500 m IGN tile over Magny-Cours'
-    /// paddock 0.9 MB.
+    /// paddock 0.9 MB; a 500 m RLP tile over the Nurburgring's Mercedes
+    /// Arena 1.25 MB.
     fn bytes_per_m2(self) -> f64 {
         match self {
             Self::Pdok => 12.5,
             Self::Ign => 4.0,
+            Self::Rlp => 5.0,
         }
     }
 
@@ -151,6 +171,7 @@ impl Service {
         match self {
             Self::Pdok => "aerial photo (PDOK Luchtfoto 8 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
             Self::Ign => "aerial photo (IGN BD ORTHO 20 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
+            Self::Rlp => "aerial photo (LVermGeo RLP DOP20 20 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
         }
     }
 
@@ -195,6 +216,7 @@ impl Service {
         match self {
             Self::Pdok => TUNING,
             Self::Ign => IGN_TUNING,
+            Self::Rlp => RLP_TUNING,
         }
     }
 
@@ -203,6 +225,7 @@ impl Service {
         match self {
             Self::Pdok => LICENCE,
             Self::Ign => "Licence Ouverte / Open Licence 2.0 (Etalab; IGN)",
+            Self::Rlp => crate::rlp::LICENCE,
         }
     }
 
@@ -211,6 +234,7 @@ impl Service {
         match self {
             Self::Pdok => "aerial photo (c) Beeldmateriaal Nederland via PDOK, CC BY 4.0",
             Self::Ign => "aerial photo IGN BD ORTHO via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN)",
+            Self::Rlp => "aerial photo LVermGeo RLP DOP20 under the Datenlizenz Deutschland Namensnennung 2.0 (credit: GeoBasis-DE / LVermGeoRP)",
         }
     }
 
@@ -219,6 +243,7 @@ impl Service {
         match self {
             Self::Pdok => format!(" Asphalt edges: aerial photo Luchtfoto {YEAR} Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0."),
             Self::Ign => " Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.".into(),
+            Self::Rlp => format!(" Asphalt edges: aerial photo DOP20 (2023), 20 cm RGB, {}.", crate::rlp::ATTRIBUTION),
         }
     }
 }
@@ -293,6 +318,13 @@ pub const TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 
 /// there too, its borders 8 and up.
 pub const IGN_TUNING: EdgeTuning = TUNING;
 
+/// Rhineland-Palatinate's DOP20 is as saturated as PDOK's (summer 2023 at
+/// the Nurburgring: green verges, sand-coloured gravel, red and white
+/// kerbs, bright lines): PDOK's band and levels, until its band says
+/// otherwise.
+pub const RLP_TUNING: EdgeTuning = TUNING;
+
+
 /// Asphalt-ness for IGN's BD ORTHO (APE-416). Its colours are duller than
 /// PDOK's (the 2023 photo of Magny-Cours, flown in a dry September): the
 /// asphalt is dark and a little blue, (75..105, 85..110, 95..115); the
@@ -322,10 +354,20 @@ const IGN_CHROMA_FROM: f32 = 32.0;
 const IGN_CHROMA_SCALE: f32 = 0.5;
 
 impl Service {
+    /// The colours its kerbs' paint and white read as (`kerbs`): PDOK's
+    /// levels (IGN's paler kerbs are partly missed with them), and
+    /// Rhineland-Palatinate's own.
+    pub fn kerb_levels(self) -> crate::kerbs::Levels {
+        match self {
+            Self::Pdok | Self::Ign => crate::kerbs::PDOK_LEVELS,
+            Self::Rlp => crate::kerbs::RLP_LEVELS,
+        }
+    }
+
     /// The service's asphalt-ness band.
     pub fn asphaltness(self) -> fn([u8; 3]) -> f32 {
         match self {
-            Self::Pdok => asphaltness,
+            Self::Pdok | Self::Rlp => asphaltness,
             Self::Ign => asphaltness_ign,
         }
     }
