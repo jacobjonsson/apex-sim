@@ -188,9 +188,21 @@ impl Ifd {
             return Err("TIFF: PixelIsPoint rasters are not supported".into());
         }
         // A user-defined CRS (32767) named as the British National Grid (the
-        // National LIDAR Programme tiles) is EPSG:27700.
-        Ok(geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32).map(|e| if e == 32767 && self.geo_ascii.contains("British_National_Grid") { 27700 } else { e }))
+        // National LIDAR Programme tiles) is EPSG:27700; one whose citation
+        // names its code (IGN's WMS-R, reprojecting: "EPSG:32631|") is that.
+        Ok(geokey(GEOKEY_PROJECTED_CRS).map(|v| v as u32).map(|e| match e {
+            32767 if self.geo_ascii.contains("British_National_Grid") => 27700,
+            32767 => cited_epsg(&self.geo_ascii).unwrap_or(e),
+            e => e,
+        }))
     }
+}
+
+/// The EPSG code a GeoTIFF's citation text names (`EPSG:32631`), if any.
+fn cited_epsg(text: &str) -> Option<u32> {
+    let rest = &text[text.find("EPSG:")? + 5..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|&e| e > 0 && e != 32767)
 }
 
 impl Raster {
@@ -686,7 +698,7 @@ fn lzw_decode(input: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Photo, Raster, lzw_decode};
+    use super::{Photo, Raster, cited_epsg, lzw_decode};
 
     /// A little-endian, stripped, tie-point GeoTIFF and a big-endian tiled
     /// one with a model transformation, both 3 x 2.
@@ -832,6 +844,23 @@ mod tests {
             assert!((r.data[40 + c] as f64 - last[c]).abs() < 1e-4, "row 5 col {c}: {}", r.data[40 + c]);
         }
         assert!((r.data[3 * 8 + 2] as f64 - 8.5749).abs() < 1e-4);
+    }
+
+    /// A real 4 x 3 answer of IGN's WMS-R (LiDAR HD MNT, 0.5 m, asked on
+    /// EPSG:32631 at Magny-Cours' pit straight): uncompressed floats, a
+    /// user-defined projected CRS (32767) whose citation says
+    /// "EPSG:32631|", GDAL no-data " -9999".
+    #[test]
+    fn reads_an_ign_answer_whose_crs_is_in_its_citation() {
+        let r = Raster::read(include_bytes!("../testdata/ign_mnt_4x3.tif")).unwrap();
+        assert_eq!((r.cols, r.rows, r.origin, r.pixel, r.epsg, r.nodata), (4, 3, (512_400.0, 5_190_100.0), (0.5, 0.5), Some(32631), Some(-9999.0)));
+        let want = [217.2518, 217.2513, 217.2534, 217.2681, 217.2636, 217.2617, 217.2657, 217.2846, 217.2759, 217.2765, 217.2836, 217.2967];
+        for (k, w) in want.iter().enumerate() {
+            assert!((f64::from(r.data[k]) - w).abs() < 1e-4, "cell {k}: {}", r.data[k]);
+        }
+        assert_eq!(cited_epsg("EPSG:32631|"), Some(32631));
+        assert_eq!(cited_epsg("WGS 84 / UTM zone 31N|EPSG:32631"), Some(32631));
+        assert_eq!((cited_epsg("British_National_Grid|"), cited_epsg("EPSG:|"), cited_epsg("EPSG:32767")), (None, None, None));
     }
 
     #[test]

@@ -75,7 +75,7 @@ impl Entry {
             ));
         }
         if sources.photo {
-            credits.push_str(&crate::photo::credits());
+            credits.push_str(&crate::photo::Service::of(sources.terrain).credits());
         }
         credits.push_str(" Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey");
         if let Some(note) = &info.note {
@@ -84,7 +84,7 @@ impl Entry {
         }
         credits.push('.');
         let data = if years.is_empty() { "Terrain data" } else { "Terrain and intensity data" };
-        let photo = if sources.photo { format!(" Aerial photo: {}.", crate::photo::LICENCE) } else { String::new() };
+        let photo = if sources.photo { format!(" Aerial photo: {}.", crate::photo::Service::of(sources.terrain).licence()) } else { String::new() };
         Self {
             id: id.into(),
             file: file.into(),

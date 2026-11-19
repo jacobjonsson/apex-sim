@@ -29,8 +29,9 @@
 //! - outline and edges: Overpass API answers in JSON with `out geom;`.
 //!   Edges are the `landuse=grass` ways (the asphalt's mapped border);
 //! - the asphalt's edges measured in LiDAR intensity tiles (`intensity`)
-//!   or in an aerial photo (`photo`, the Netherlands: an RGB GeoTIFF that
-//!   `fetch` assembles from PDOK's JPEG tiles; see `photo`).
+//!   or in an aerial photo (`photo`, the Netherlands and France: an RGB
+//!   GeoTIFF that `fetch` assembles from PDOK's or IGN's JPEG tiles; see
+//!   `photo`).
 //!
 //! The library: the importer's modules, shared with `track-editor`.
 
