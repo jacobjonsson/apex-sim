@@ -5,7 +5,7 @@ use apex_track::{Material, Track};
 use apex_track_import::apply::{self, Outcome};
 use apex_track_import::edits::{self, Edits};
 use apex_track_import::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
-use apex_track_import::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, runoff, scenery, stands};
+use apex_track_import::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, provenance, runoff, scenery, stands};
 
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -760,6 +760,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
     };
     std::fs::create_dir_all(&dir)?;
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
+    std::fs::write(dir.join(provenance::FILE), provenance::csv(&built))?;
     sum.report.clone_from(&built.report);
     println!("checks (diagnostics in {}):", dir.display());
     for (status, line) in &checks {
@@ -1015,6 +1016,9 @@ mod tests {
         let preview = std::fs::read_to_string(tmp.join("plain/zandvoort.toml")).unwrap().replace("../../data/tracks/import/", "data/tracks/import/");
         assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml");
         assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists());
+        // The provenance (APE-412): a row per 1 m station, under its header.
+        let csv = std::fs::read_to_string(tmp.join("plain/diagnostics/stations.csv")).unwrap();
+        assert!(csv.starts_with(apex_track_import::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());
 
         let mut edited = Summary::default();
         build_track(&opts("edited", Some("testdata/zandvoort_example.edits.toml")), &mut edited).unwrap();

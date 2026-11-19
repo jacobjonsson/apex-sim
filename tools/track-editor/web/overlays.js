@@ -22,6 +22,7 @@ export const OVERLAYS = [
   { key: 'compare', label: 'Preview over current', colour: [C.left, C.right], on: true },
   { key: 'edits', label: 'Edits', colour: ['#f0f0f0'], on: true },
   { key: 'notes', label: 'Notes', colour: [C.note.open, C.note.answered, C.note.resolved], on: true },
+  { key: 'findings', label: 'Findings (info, warn, fail)', colour: ['#7f9fc4', '#d9aa3c', '#e06a5f'], on: true },
 ];
 
 /** A Path2D cached on the track per name and tolerance. */

@@ -19,6 +19,9 @@ import { editsPanel } from './panels/edits.js';
 import { notesPanel } from './panels/notes.js';
 import { buildPanel } from './panels/build.js';
 import { diagnosticsPanel } from './panels/diagnostics.js';
+import { findingsPanel, drawFindings, findingAt } from './panels/findings.js';
+import { Section } from './section.js';
+import { View3D } from './view3d.js';
 
 const TILE_LAYERS = [
   { key: 'photo', label: 'Aerial photo', on: true, op: 1 },
@@ -107,7 +110,10 @@ const panels = {
   notes: notesPanel(app, $('tab-notes')),
   build: buildPanel(app, $('tab-build')),
   diagnostics: diagnosticsPanel(app, $('tab-diagnostics')),
+  findings: findingsPanel(app, $('tab-findings')),
 };
+app.section = new Section(app);
+app.view3d = new View3D(app);
 let activeTab = store.get('tab', 'inspect');
 
 function renderPanel(name) {
@@ -156,6 +162,8 @@ function drawMap(ctx, m) {
   m.screenTransform(ctx);
   drawLabels(ctx, m, t, show);
   app.tools.draw(ctx);
+  if (show.findings) drawFindings(ctx, m, app.findings, t.origin, app.selectedFinding);
+  app.section.drawOnMap(ctx, m);
   if (show.notes && app.notesAvailable) drawNotes(ctx, m, app.notes, t.origin, app.selectedNote);
   if (app.pinned != null) drawCursor(ctx, m, t, app.pinned, '#ffd27a');
   if (app.cursor && app.cursor.i != null) drawCursor(ctx, m, t, app.cursor.i);
@@ -187,6 +195,7 @@ function setCursor(c) {
   app.cursor = c;
   map.requestRender();
   app.profiles.requestRender();
+  app.emit('cursor');
   if (activeTab === 'inspect' && app.pinned == null) panels.inspect.render();
 }
 
@@ -203,6 +212,7 @@ app.setCursorStation = (i, src) => {
 
 app.pinStation = (i) => {
   app.pinned = i;
+  app.emit('cursor');
   map.requestRender();
   if (i != null && activeTab !== 'inspect') showTab('inspect');
   panels.inspect.render();
@@ -218,6 +228,16 @@ app.centreOnS = (s) => {
 };
 
 app.noteAt = (screen) => noteAt(map, app.notes, app.primary.origin, screen[0], screen[1]);
+app.findingAt = (screen) => (app.show.findings ? findingAt(map, app.findings, app.primary.origin, screen[0], screen[1]) : null);
+app.findings = [];
+app.selectedFinding = null;
+app.selectFinding = (id) => {
+  app.selectedFinding = id;
+  if (id && activeTab !== 'findings') showTab('findings');
+  else renderPanel('findings');
+  map.requestRender();
+  app.profiles.requestRender();
+};
 
 app.sOfGrid = (p) => sOfGrid(app.geo.current || app.primary, p);
 
@@ -322,6 +342,7 @@ async function loadTrack(id, hashView) {
   // The last track's edits and notes are on another grid: gone before the first draw.
   app.edits = E.normalize({}); app.editsMeta = null; app.notes = [];
   app.selected = null; app.selectedNote = null; app.pinned = null; app.cursor = null;
+  app.findings = []; app.findingsBand = null; app.selectedFinding = null;
   app.lastBuild = null; app.lastLap = null; app.activeJob = null;
   app.layerState = {};
   tiles.reset();
@@ -428,6 +449,7 @@ async function reloadGeometry(build) {
     else { app.error('Cannot reload the track', e); return; }
   }
   app.stamp[build]++;
+  app.emit('geometry');
   if (app.build === build) tiles.reset();
   if (app.build === 'preview' && !app.geo.preview) app.build = 'current';
   const t = app.primary;
@@ -448,6 +470,7 @@ function setBuild(b) {
   app.pinned = null; app.cursor = null;
   updateBuildToggle();
   app.profiles.invalidate();
+  app.emit('geometry');
   renderAll();
 }
 app.setBuild = setBuild;
@@ -671,6 +694,10 @@ app.selectedRange = () => {
       else { a = pts[0] - 8; b = pts[0] + 8; }
     }
     return a == null || b == null ? null : [Math.max(0, a), Math.min(t.length, b)];
+  }
+  if (app.selectedFinding) {
+    const f = app.findings.find((x) => x.id === app.selectedFinding);
+    if (f) return [f.s_from, f.s_to];
   }
   if (app.selectedNote) {
     const n = app.notes.find((x) => x.id === app.selectedNote);
@@ -980,7 +1007,7 @@ async function settings() {
 function help() {
   const groups = [
     ['Map', [['Drag, Shift+drag', 'pan'], ['Wheel', 'zoom about the cursor'], ['+ / −', 'zoom in / out'], ['Arrows', 'pan'],
-      ['F, Home', 'whole lap'], ['G', 'go to a lap distance'], ['P', 'current / preview build'], ['L', 'layers and overlays'], ['Click', 'pin a station (Inspect)']]],
+      ['F, Home', 'whole lap'], ['G', 'go to a lap distance'], ['P', 'current / preview build'], ['L', 'layers and overlays'], ['Click', 'pin a station (Inspect)'], ['X', 'cross-section at the cursor (arrows step 1 m when it has focus)']]],
     ['Tools', [['V', 'select'], ['E', 'draw an edge (Tab swaps the side)'], ['C', 'draw a centreline stretch'], ['K', 'kerb: set or delete'],
       ['R', 'run-off: set or delete'], ['B', 'add a barrier'], ['D', 'delete a barrier'], ['S', 'trace a stand'], ['T', 'move the start line'], ['N', 'pin a note']]],
     ['Drawing', [['Enter, double-click', 'finish a line'], ['Backspace', 'drop the last point'], ['Esc', 'cancel, back to select'],
@@ -1004,6 +1031,8 @@ function bindChrome() {
   $('btn-help').addEventListener('click', help);
   $('btn-fit').addEventListener('click', () => app.primary && map.fit(app.primary.bbox));
   $('btn-profile-reset').addEventListener('click', () => app.profiles.reset());
+  $('btn-section').addEventListener('click', () => app.section.toggle());
+  $('btn-3d').addEventListener('click', () => app.view3d.toggle());
   $('goto-s').addEventListener('keydown', (e) => { if (e.key === 'Enter') { goto(); e.target.blur(); } });
   for (const b of $('tabs').querySelectorAll('button')) b.addEventListener('click', () => showTab(b.dataset.tab));
   bindSplitter($('split-right'), 'x');
@@ -1037,6 +1066,7 @@ function onKey(ev) {
     case 'g': case 'G': $('goto-s').focus(); $('goto-s').select(); break;
     case 'p': case 'P': setBuild(app.build === 'current' ? 'preview' : 'current'); writeHash(); break;
     case 'l': case 'L': toggleLayersMenu(); break;
+    case 'x': case 'X': app.section.toggle(); break;
     case '?': help(); break;
     case 'Delete':
       if (app.selected) { const id = app.selected; app.change(`delete ${id}`, (e) => E.remove(e, id)); app.select(null); }

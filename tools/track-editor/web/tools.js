@@ -244,6 +244,8 @@ export class Tools {
       const n = app.noteAt(screen);
       if (n) { app.selectNote(n.id); return; }
     }
+    const finding = app.findingAt && app.findingAt(screen);
+    if (finding) { app.selectFinding(finding.id); return; }
     if (app.show.edits) {
       const id = this.editAt(screen);
       if (id) {

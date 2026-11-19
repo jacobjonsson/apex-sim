@@ -257,6 +257,9 @@ pub struct Built {
     /// Per hand-drawn edge (`Settings::forced_edges`), the stations it set
     /// (in the last edge pass).
     pub forced_edges_set: Vec<usize>,
+    /// Where each station's numbers came from (the diagnostics'
+    /// `stations.csv`).
+    pub provenance: Provenance,
 }
 
 #[derive(Debug, Clone)]
@@ -291,16 +294,17 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     // find from it).
     let forced = &settings.forced_edges;
     let first = edge_pass(&pts, &lefts, edges, intensity, forced, settings.width, n)?;
-    let (pass, shift) = if intensity.is_empty() {
+    let (pass, shift, pass_base) = if intensity.is_empty() {
         let shift = first.shift.clone();
-        (first, shift)
+        (first, shift, (pts.clone(), lefts.clone()))
     } else {
         let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
-        let second = edge_pass(&base, &left_normals(&base), edges, intensity, forced, settings.width, n)?;
+        let base_lefts = left_normals(&base);
+        let second = edge_pass(&base, &base_lefts, edges, intensity, forced, settings.width, n)?;
         let shift: Vec<f64> = (0..n).map(|i| (first.shift[i] + second.shift[i]).clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
-        (second, shift)
+        (second, shift, (base, base_lefts))
     };
-    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, .. } = pass;
+    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, .. } = pass;
     // Against the mapped grass alone (the first pass without the edge
     // source; None if that could not measure a width).
     let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
@@ -361,6 +365,8 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let mut slope = Vec::with_capacity(m);
     let mut residual: f64 = 0.0;
     let mut refitted = 0usize;
+    let mut fit_rms = Vec::with_capacity(m);
+    let mut refit = Vec::with_capacity(m);
     let mut profile: Vec<Option<[f64; PROFILE]>> = Vec::with_capacity(m);
     for j in 0..m {
         let (p, l, half) = (centre[j], lefts[j], 0.5 * width[j] - FIT_INSET);
@@ -383,6 +389,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         let (mut z0, mut g) = (sum / count, sum_d / sum_dd.max(1e-9));
         let mut rms = (samples.iter().map(|(d, z)| (z - z0 - g * d).powi(2)).sum::<f64>() / count).sqrt();
         let mut keep = f64::INFINITY;
+        let mut redone = false;
         if rms > ROBUST_ABOVE {
             // Something other than the road is under the fit (an earth bank,
             // a wall, a pit lane at another height): refit on the samples that
@@ -391,9 +398,12 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
                 (z0, g, rms) = (z, gr, r);
                 refitted += 1;
                 keep = PROFILE_KEEP;
+                redone = true;
             }
         }
         residual = residual.max(rms);
+        fit_rms.push(rms);
+        refit.push(redone);
         let off: Vec<(f64, f64)> = samples.iter().map(|&(d, z)| (d / (0.5 * width[j]), z - z0 - g * d)).filter(|o| o.1.abs() <= keep).collect();
         profile.push(fit_profile(&off));
         height.push(z0);
@@ -403,8 +413,10 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         report.push(format!("surface fit: {refitted} stations refitted without outlying ground (residual over {:.0} mm)", 1e3 * ROBUST_ABOVE));
     }
     let coarse = dtm.pixel.0.max(dtm.pixel.1) > COARSE_CELL * typical;
+    let mut despiked = vec![false; m];
     let (height, bank, profile) = if coarse {
-        let (height, replaced) = despike_closed(&height, (DESPIKE_HALF / DS).round() as usize, DESPIKE_LIMIT, (DESPIKE_PAD / DS).round() as usize);
+        despiked = spikes_closed(&height, (DESPIKE_HALF / DS).round() as usize, DESPIKE_LIMIT, (DESPIKE_PAD / DS).round() as usize);
+        let (height, replaced) = (bridge_closed(&height, &despiked), despiked.iter().filter(|&&s| s).count());
         report.push(format!(
             "coarse terrain ({:.0} m cells under {typical:.1} m of asphalt): bank not measured (level); {replaced} stations bridged (spikes over {DESPIKE_LIMIT} m off the median of {DESPIKE_HALF:.0} m either side, and {DESPIKE_PAD:.0} m round them); heights smoothed over {:.0} m",
             dtm.pixel.0,
@@ -424,7 +436,9 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
             for v in &mut across {
                 *v = bridge_closed(v, &mask);
             }
-            (bridge_closed(&height, &mask), bridge_closed(&slope, &mask))
+            let out = (bridge_closed(&height, &mask), bridge_closed(&slope, &mask));
+            despiked = mask;
+            out
         } else {
             (height, slope)
         };
@@ -486,8 +500,50 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     }
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
-    let stations = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
-    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing, forced_edges_set: forced_set })
+    let stations: Vec<[f64; 5]> = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
+    let fits = FitColumns { rms: fit_rms, refit, despiked };
+    let provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, fits);
+    Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing, forced_edges_set: forced_set, provenance })
+}
+
+/// The surface fit's per-station columns, from the start line.
+struct FitColumns {
+    rms: Vec<f64>,
+    refit: Vec<bool>,
+    despiked: Vec<bool>,
+}
+
+/// Each final station's provenance (see [`Provenance`]): the edge pass's
+/// station at the same fraction of the lap (`base`: its points and left
+/// normals; `hits` with their sources per side; `shift` the centre shift,
+/// per pass station), its measured edge points measured again from the
+/// final centreline (`centre`, `lefts`, from the start line: the
+/// unrotated order's station `start` first), and the surface fit's columns.
+fn provenance(centre: &[P], lefts: &[P], start: usize, base: &(Vec<P>, Vec<P>), (hits, sources): (&[[Option<f64>; 2]], &[[EdgeFrom; 2]]), shift: &[f64], fits: FitColumns) -> Provenance {
+    let (m, n) = (centre.len(), hits.len());
+    let mut p = Provenance { fit_rms: fits.rms, refit: fits.refit, despiked: fits.despiked, ..Provenance::default() };
+    let mut s = 0.0;
+    for j in 0..m {
+        if j > 0 {
+            s += dist(centre[j - 1], centre[j]);
+        }
+        p.s.push(s);
+        let u = ((j + start) % m) as f64 * n as f64 / m as f64;
+        let i = (u.round() as usize) % n;
+        let (b, l) = (base.0[i], base.1[i]);
+        let offset: [Option<f64>; 2] = std::array::from_fn(|side| {
+            let sign = if side == 0 { 1.0 } else { -1.0 };
+            hits[i][side].map(|t| {
+                let q = (b.0 + sign * t * l.0, b.1 + sign * t * l.1);
+                sign * ((q.0 - centre[j].0) * lefts[j].0 + (q.1 - centre[j].1) * lefts[j].1)
+            })
+        });
+        p.source.push(sources[i]);
+        p.raw.push(hits[i]);
+        p.raw_offset.push(offset);
+        p.shift.push(interp_closed(shift, u));
+    }
+    p
 }
 
 /// A closed series with the values more than `limit` off the median of
@@ -495,6 +551,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
 /// by `pad` either side and replaced by the straight line between its good
 /// neighbours (the median itself leans toward a spike that fills part of
 /// its window); and how many were replaced.
+#[cfg(test)]
 fn despike_closed(v: &[f64], half: usize, limit: f64, pad: usize) -> (Vec<f64>, usize) {
     let spike = spikes_closed(v, half, limit, pad);
     (bridge_closed(v, &spike), spike.iter().filter(|&&s| s).count())
@@ -646,6 +703,50 @@ struct EdgePass {
     width_10_90: (f64, f64),
     /// Per hand-drawn edge, the stations it set.
     forced_set: Vec<usize>,
+    /// Per station [left, right]: the edge used (distance along the ray
+    /// from the pass's base point [m]) and where it came from.
+    hits: Vec<[Option<f64>; 2]>,
+    sources: Vec<[EdgeFrom; 2]>,
+}
+
+/// Where a station side's edge came from, for the diagnostics'
+/// `stations.csv` (see `provenance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeFrom {
+    /// The edge source's band (the aerial photo or LiDAR intensity).
+    Band,
+    /// The mapped grass.
+    Grass,
+    /// A hand-drawn edge (the edits file).
+    Hand,
+    /// Nothing found: interpolated over the gap.
+    Filled,
+}
+
+/// What the build measured at each station of the lap (1 m apart, from
+/// the start line, as `Built::stations`), for the diagnostics'
+/// `stations.csv` (APE-412): where the numbers came from, before smoothing.
+#[derive(Debug, Clone, Default)]
+pub struct Provenance {
+    /// Distance along the built centreline from the start line [m].
+    pub s: Vec<f64>,
+    /// Per station [left, right]: the edge's source.
+    pub source: Vec<[EdgeFrom; 2]>,
+    /// The edge as measured: its distance along the cross-section ray from
+    /// the search's base point [m] (None where nothing was found).
+    pub raw: Vec<[Option<f64>; 2]>,
+    /// The measured edge point's distance from the final centreline,
+    /// outwards on its side [m] (None where nothing was found): what the
+    /// final half-width smoothed it to.
+    pub raw_offset: Vec<[Option<f64>; 2]>,
+    /// The centre shift applied (positive left) [m].
+    pub shift: Vec<f64>,
+    /// The surface plane fit's RMS residual [m], and whether it was redone
+    /// robustly.
+    pub fit_rms: Vec<f64>,
+    pub refit: Vec<bool>,
+    /// The height (and bank) bridged over a spike.
+    pub despiked: Vec<bool>,
 }
 
 /// The nearest crossing of the ray `p + t dir` (t in [`FORCED_MIN`],
@@ -683,6 +784,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
     // Per station side: what the measurement finds, and the hand-drawn
     // edge there (the nearest it meets), if any.
     let mut hand: Vec<[Option<f64>; 2]> = vec![[None; 2]; n];
+    let mut band = vec![[false; 2]; n];
     let measured_hits: Vec<[Option<f64>; 2]> = (0..n)
         .map(|i| {
             let (l, p) = (lefts[i], base[i]);
@@ -696,6 +798,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
                     if drawn.is_none() {
                         from_intensity += 1;
                     }
+                    band[i][side] = true;
                     Some(e)
                 } else {
                     nearest_edge(p, d, edges)
@@ -704,6 +807,16 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         })
         .collect();
     let hits: Vec<[Option<f64>; 2]> = measured_hits.iter().zip(&hand).map(|(m, h)| [h[0].or(m[0]), h[1].or(m[1])]).collect();
+    let sources: Vec<[EdgeFrom; 2]> = (0..n)
+        .map(|i| {
+            std::array::from_fn(|side| match (hand[i][side], measured_hits[i][side]) {
+                (Some(_), _) => EdgeFrom::Hand,
+                (None, Some(_)) if band[i][side] => EdgeFrom::Band,
+                (None, Some(_)) => EdgeFrom::Grass,
+                (None, None) => EdgeFrom::Filled,
+            })
+        })
+        .collect();
     let mut both: Vec<f64> = measured_hits.iter().filter_map(|h| Some(h[0]? + h[1]?)).collect();
     both.sort_by(f64::total_cmp);
     let one_side = hits.iter().filter(|h| h[0].is_some() != h[1].is_some()).count();
@@ -741,6 +854,8 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         found: 0.5 * found as f64 / n as f64,
         width_10_90,
         forced_set,
+        hits,
+        sources,
     })
 }
 
@@ -1334,6 +1449,22 @@ mod tests {
             let expected = (-0.05 * x / r).atan().to_degrees();
             assert!((k[3] - expected).abs() < 0.3, "bank {} vs {expected} at ({x:.0}, {y:.0})", k[3]);
         }
+        // Provenance: every side from the mapped grass, the measured edges
+        // 6 m out from the final centreline (as the smoothed half-width), a
+        // plane leaves only the 1 m pixels' steps (5 cm on the 5 % slope),
+        // the centre moved 2 m in (left) from the outline.
+        let p = &b.provenance;
+        assert_eq!(p.s.len(), b.stations.len());
+        assert!(p.source.iter().all(|s| *s == [EdgeFrom::Grass; 2]));
+        for (j, off) in p.raw_offset.iter().enumerate() {
+            for o in off {
+                let o = o.expect("measured");
+                assert!((o - 6.0).abs() < 0.2 && (o - 0.5 * b.stations[j][4]).abs() < 0.2, "edge {o} at {j}");
+            }
+        }
+        assert!(p.fit_rms.iter().all(|&r| r < 0.06), "{:?}", p.fit_rms.iter().fold(0.0f64, |a, &r| a.max(r)));
+        assert!(!p.refit.iter().any(|&r| r) && !p.despiked.iter().any(|&d| d));
+        assert!((p.s[1] - 1.0).abs() < 0.05 && p.shift.iter().all(|s| (s - 2.0).abs() < 0.3), "{:?}", &p.shift[..3]);
         // A plane leaves no profile.
         assert_eq!(b.profile.len(), b.knots.len());
         assert!(b.profile.iter().flatten().all(|h| h.abs() < 0.01), "{:?}", b.profile.iter().flatten().fold(0.0f64, |a, h| a.max(h.abs())));

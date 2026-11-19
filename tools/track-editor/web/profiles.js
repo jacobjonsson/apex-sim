@@ -58,7 +58,7 @@ export class Profiles {
     if (!t) return null;
     const cur = this.app.geo.current, prev = this.app.geo.preview;
     const key = `${t.build}:${t.n}:${cur ? cur.n : 0}:${prev ? prev.n : 0}`;
-    if (this.cache && this.cache.key === key && this.cache.t === t) return this.cache;
+    if (this.cache && this.cache.key === key && this.cache.t === t && this.cache.findings === this.app.findingsBand) return this.cache;
     const width = new Float64Array(t.n), curv = new Float64Array(t.n);
     for (let i = 0; i < t.n; i++) { width[i] = 2 * t.half_width[i]; curv[i] = t.curvature[i] * 1000; }
     const rows = [
@@ -78,7 +78,10 @@ export class Profiles {
       { label: 'Run-off left', codes: t.runoff_left, colours: [null, C.gravel, C.paved] },
       { label: 'Run-off right', codes: t.runoff_right, colours: [null, C.gravel, C.paved] },
     ];
-    this.cache = { key, t, rows, bands };
+    // The findings over the lap, worst severity per station (APE-412).
+    const fb = this.app.findingsBand;
+    if (fb && fb.length === t.n) bands.push({ label: 'Findings', codes: fb, colours: [null, '#7f9fc4', '#d9aa3c', '#e06a5f'] });
+    this.cache = { key, t, rows, bands, findings: fb };
     return this.cache;
   }
 
@@ -91,8 +94,8 @@ export class Profiles {
   sToX(s) { return GUTTER_L + ((s - this.s0) / (this.s1 - this.s0)) * (this.w - GUTTER_L - GUTTER_R); }
   xToS(x) { return this.s0 + ((x - GUTTER_L) / (this.w - GUTTER_L - GUTTER_R)) * (this.s1 - this.s0); }
 
-  layout(nRows) {
-    const bandsH = 4 * (BAND_H + 3) + 4;
+  layout(nRows, nBands = 4) {
+    const bandsH = nBands * (BAND_H + 3) + 4;
     const plotH = Math.max(20, this.h - AXIS_H - bandsH - 4);
     const rowH = plotH / nRows;
     return { rowH, bandsTop: 2 + plotH + 2, axisTop: this.h - AXIS_H };
@@ -112,7 +115,7 @@ export class Profiles {
     if (!S) return;
     const t = S.t;
     const { rows, bands } = S;
-    const L = this.layout(rows.length);
+    const L = this.layout(rows.length, bands.length);
     const plotR = this.w - GUTTER_R;
     const i0 = Math.max(0, stationAtS(t, this.s0) - 1);
     const i1 = this.s1 >= t.length - 0.5 ? t.n - 1 : Math.min(t.n - 1, stationAtS(t, this.s1) + 1);

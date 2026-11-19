@@ -8,6 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600&display=swap">
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="inspect.css">
 <script type="module" src="app.js"></script>
 <script type="module" src="wizard.js"></script>
 </head>
@@ -24,6 +25,7 @@
     <button id="layers-btn" title="Map layers and overlays (L)">Layers</button>
     <div class="menu" id="layers-menu" hidden></div>
   </div>
+  <button id="btn-3d" title="The built track in 3D (render mesh and terrain)">3D</button>
   <span class="spacer"></span>
   <span id="save-state" class="muted"></span>
   <button id="btn-save" title="Save the edits file (Ctrl+S)">Save</button>
@@ -48,6 +50,8 @@
     <div id="scalebar" class="mono"><span id="scalebar-bar"></span><span id="scalebar-text"></span></div>
     <div id="map-msg" hidden></div>
     <div id="banner" hidden></div>
+    <canvas id="view3d" tabindex="0" hidden></canvas>
+    <div id="view3d-help" class="mono" hidden></div>
   </section>
   <div class="splitter v" id="split-right" title="Drag to resize"></div>
   <aside id="panel">
@@ -57,12 +61,14 @@
       <button data-tab="notes">Notes <span class="badge mono" id="notes-count"></span></button>
       <button data-tab="build">Build</button>
       <button data-tab="diagnostics">Diagnostics</button>
+      <button data-tab="findings">Findings <span class="badge mono" id="findings-count"></span></button>
     </nav>
     <div id="tab-inspect" class="tab on"></div>
     <div id="tab-edits" class="tab"></div>
     <div id="tab-notes" class="tab"></div>
     <div id="tab-build" class="tab"></div>
     <div id="tab-diagnostics" class="tab"></div>
+    <div id="tab-findings" class="tab"></div>
   </aside>
   <div class="splitter h" id="split-bottom" title="Drag to resize"></div>
   <section id="profiles">
@@ -71,10 +77,17 @@
       <label class="goto">Go to s <input id="goto-s" class="mono" type="text" inputmode="decimal" placeholder="m" title="Distance from the line (G)"></label>
       <button id="btn-fit" title="Whole lap (F)">Whole lap</button>
       <button id="btn-profile-reset" title="Show the whole lap in the profiles">Reset profile zoom</button>
+      <button id="btn-section" title="Cross-section across the lap at the cursor (X)">Cross-section</button>
       <span class="spacer"></span>
       <span id="profile-readout" class="mono muted"></span>
     </div>
-    <canvas id="profile-canvas"></canvas>
+    <div id="profiles-body">
+      <canvas id="profile-canvas"></canvas>
+      <div id="section-wrap" hidden>
+        <div id="section-head"></div>
+        <canvas id="section-canvas" tabindex="0" title="Arrow keys step along the lap (Shift: 10 m)"></canvas>
+      </div>
+    </div>
   </section>
 </main>
 

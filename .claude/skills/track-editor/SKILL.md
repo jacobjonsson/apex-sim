@@ -41,7 +41,12 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    50 m), `kerbs`, `runoff`, `barriers`, `buildings`, `pit`, `edits`
    (magenta, with ids), `notes`, `grid` (10 m in the track frame).
    `--compare` draws the preview with the current build's edges dashed
-   under it.
+   under it. `te findings zandvoort` lists the build's suspicious places
+   (unmeasured or off-measurement edges, width jumps, edges past walls,
+   odd kerbs, plane-fit residuals), each with s, side and a grid point to
+   render at; `out/track-import/<stem>/stations.csv` says per 1 m station
+   where each edge came from (photo, intensity, grass, hand, filled) and
+   how far the smoothing moved it.
 3. **Get grid coordinates.** Every position in the edits file is on the
    recipe's source grid (easting, northing in metres: RD New for
    Zandvoort, UTM 31N for Magny-Cours), not in the track frame. `render`
