@@ -1,0 +1,103 @@
+# Recipe for track-import: Circuit de Nevers Magny-Cours, Grand Prix
+# circuit, from public data (APE-416 adds its sources; APE-417 builds it).
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/magny_cours.toml
+#
+# writes data/tracks/magny_cours.toml, .height and .scenery.toml, and the
+# library entry. Download the inputs into the git-ignored
+# data/raw/magny_cours/ first (it shows each file, URL and size and asks;
+# --dry-run only shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/magny_cours.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes overlays, plots and a checklist to out/track-import/magny_cours/
+# to check.)
+
+name = "Circuit de Nevers Magny-Cours"
+output = "tracks/magny_cours"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees. The Grand Prix
+# circuit, from Adelaide to the Lycee, with ~150 m round it.
+bbox = [46.8577, 3.1580, 46.8698, 3.1712]
+raw = "raw/magny_cours"
+
+# Ground and surface from IGN's LiDAR HD (0.5 m MNT and MNS), from the
+# Geoplateforme's WMS-R reprojected to WGS84 / UTM 31N, in tiles of 1 km
+# assembled by fetch. Heights above NGF-IGN69. Licence Ouverte Etalab 2.0.
+# The answers are uncompressed floats (16 MB a square kilometre), so the
+# terrain reaches only 250 m past the bbox: the heightmap's 300 m margin
+# round the lap needs no more.
+terrain = "ign_lidar_hd"
+dtm = "dtm_05m.tif"
+dsm = "dsm_05m.tif"
+dtm_margin = 250.0
+
+# The lap: OpenStreetMap maps the Grand Prix circuit as one closed, one-way
+# raceway way (63951656, "Circuit de Nevers Magny-Cours"), apart from the
+# club loops (45854556, 45854557, 45854558...), the karting track and the
+# pit lane. Clockwise: Grande Courbe, Estoril, the Golf straight, Adelaide,
+# Nurburgring, the 180, Imola, Chateau d'Eau, the Lycee chicane and the
+# pit straight. OpenStreetMap tags no start/finish node here, so the line
+# is placed by hand: the white line painted across the pit straight in
+# the 2023 photo, 13 m before the footbridge (UTM 31N E 512478.3,
+# N 5190073.4). Another line crosses the straight 189 m further back, by
+# the pit exit's end of the grid boxes; the lap is timed from this one.
+ways = [63951656]
+start = [46.86408, 3.16372]
+
+# Asphalt edges from IGN's aerial photo (BD ORTHO 2023, 20 cm, flown in
+# September 2023), as JPEG tiles assembled by fetch into
+# photo_ORTHOIMAGERY.ORTHOPHOTOS.tif; the edges are measured in its
+# asphalt-ness band (tools/track-import/src/photo.rs), else from the mapped
+# grass.
+photo = true
+
+# The edges are the inner sides of the painted edge lines (as at
+# Zandvoort): 9-14 m apart, 10.4 m typical. At Adelaide the outer line is
+# followed by paved run-off, so the search finds only the inner edge there;
+# the build caps the width round the apex (to 12 m) so the hairpin's inside
+# does not fold (build::fit_tight_bends).
+#
+# Kerbs and run-off measured in the same photo (APE-354, APE-356). The
+# photo shows red and white kerbs at most corners, but the kerb finder's
+# paint levels are PDOK's: it takes 16 of IGN's paler kerbs (the others
+# read pink-grey, under its red level), so the rest of the corners have
+# none. The run-off (the blue and green painted asphalt, the gravel) is
+# measured, which needs kerbs = "photo".
+kerbs = "photo"
+runoff_zones = "photo"
+
+# Barriers: OpenStreetMap's ways checked against the LiDAR HD surface model,
+# and the ones it shows that are not mapped (APE-357).
+barriers = "measured"
+
+kerb_width = 1.0
+verge_width = 8.0
+grid_offset = 5.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Circuit de Nevers Magny-Cours, Grand Prix circuit (4.411 km), built from public data for apex-sim.",
+    "",
+    "Ground and surface heights: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme",
+    "  (https://data.geopf.fr/wms-r), reprojected to UTM 31N. Licence Ouverte Etalab 2.0.",
+    "Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme.",
+    "  Licence Ouverte Etalab 2.0.",
+    "Centreline (and track edges where the photo shows none): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width (photo and mapped grass edges), the kerbs (where and how wide from the",
+    "photo, where it finds them: not at every corner; their heights and shapes estimated), and the",
+    "ground as flown for LiDAR HD. The width at Adelaide is capped to 12 m round the apex. The start",
+    "line is placed by hand from the aerial photo. Not an official or surveyed model.",
+]
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Magny-Cours"
+layout = "Grand Prix"
+country = "FR"
+note = "start line placed by hand from the aerial photo"

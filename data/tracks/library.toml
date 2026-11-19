@@ -39,3 +39,17 @@ time_zone = "Europe/Amsterdam"
 credits = "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0. Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: CC0 1.0 (Actueel Hoogtebestand Nederland). Aerial photo: Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)."
 robot_lap = [121.20, 122.20] # measured 2:01.702 (APE-358)
+
+[[track]]
+id = "magny_cours"
+file = "tracks/magny_cours.toml"
+name = "Magny-Cours"
+layout = "Grand Prix"
+length_m = 4446
+country = "FR"
+location = [46.86408, 3.16371]
+true_north_deg = -0.12
+time_zone = "Europe/Paris"
+credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
+licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
+robot_lap = [125.05, 126.05] # measured 2:05.550 (APE-417)
