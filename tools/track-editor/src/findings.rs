@@ -787,7 +787,7 @@ pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {
             "--build" => build = Some(it.next().ok_or(USAGE)?.clone()),
             "--json" => as_json = true,
             "--help" | "-h" => {
-                println!("{USAGE}");
+                outln!("{USAGE}");
                 return Ok(());
             }
             other if !other.starts_with("--") && id.is_none() => id = Some(other.to_string()),
@@ -798,16 +798,16 @@ pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {
     let e = server.entry(&id).map_err(|_| format!("no track {id:?}"))?;
     let v = findings(&server.ws, &e.info, Build::parse(build.as_deref())?)?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        outln!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
         return Ok(());
     }
     let list = v["findings"].as_array().cloned().unwrap_or_default();
-    println!("{} ({} build): {} findings; measurement from {}", e.info.name, v["build"].as_str().unwrap_or(""), list.len(), v["csv"].as_str().unwrap_or("nothing (no stations.csv)"));
+    outln!("{} ({} build): {} findings; measurement from {}", e.info.name, v["build"].as_str().unwrap_or(""), list.len(), v["csv"].as_str().unwrap_or("nothing (no stations.csv)"));
     for note in v["notes"].as_array().into_iter().flatten() {
-        println!("  note: {}", note.as_str().unwrap_or(""));
+        outln!("  note: {}", note.as_str().unwrap_or(""));
     }
     for f in &list {
-        println!(
+        outln!(
             "{:>4} {:<4} {:<20} s {:>7.1}..{:<7.1} {:<5} E {:.2} N {:.2}  {}",
             f["id"].as_str().unwrap_or(""),
             f["severity"].as_str().unwrap_or(""),
@@ -821,7 +821,7 @@ pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {
         );
     }
     let counts: Vec<String> = v["counts"].as_object().into_iter().flatten().map(|(k, c)| format!("{k} {c}")).collect();
-    println!("by kind: {}", counts.join(", "));
+    outln!("by kind: {}", counts.join(", "));
     Ok(())
 }
 

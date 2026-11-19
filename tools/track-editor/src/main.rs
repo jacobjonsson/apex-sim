@@ -17,12 +17,25 @@
 //!   track-editor findings TRACK [--build current|preview] [--json]   suspicious places to look at
 //!   track-editor at TRACK S [--offset D] | where TRACK E,N    lap distance <-> grid point
 //!   track-editor kerbs TRACK [--build preview] [--from S --to S]   the kerbs, the straightened strip cropped
+//!   track-editor section TRACK S [--half 20] [--png OUT]   the cross-section as text, a chart
+//!   track-editor trace TRACK --side left|right --from S --to S (--line | --face | --edge) [--write ID]   an edge traced
 //!
 //! Run from the repository (it finds `data/` upwards from the current
 //! directory). The server listens on 127.0.0.1 only. The API is in
 //! docs/TRACK_EDITOR.md; the browser UI is the static files in
 //! `tools/track-editor/web/` (plain ES modules, no build step), read from
 //! disk on every request so an edit shows on reload.
+
+/// `println!` that stops quietly when stdout is a closed pipe (`| head`)
+/// rather than panicking: every command prints through it.
+macro_rules! outln {
+    () => {
+        $crate::util::out_line(format_args!(""))
+    };
+    ($($t:tt)*) => {
+        $crate::util::out_line(format_args!($($t)*))
+    };
+}
 
 mod api;
 mod cli;
@@ -41,6 +54,7 @@ mod section;
 mod sheet;
 mod strip;
 mod tiles;
+mod trace;
 mod util;
 mod wizard;
 mod workspace;
@@ -64,7 +78,7 @@ fn run() -> Result<(), String> {
     match args.first().map(String::as_str) {
         None => return Err(cli::USAGE.into()),
         Some("help" | "-h" | "--help") => {
-            println!("{}", cli::USAGE);
+            outln!("{}", cli::USAGE);
             return Ok(());
         }
         Some(_) => {}
@@ -87,7 +101,7 @@ fn run() -> Result<(), String> {
             let (ws2, hub) = (server.ws.clone(), Arc::clone(&server.hub));
             std::thread::spawn(move || events::watch(&ws2, &hub));
             let addr = format!("127.0.0.1:{port}");
-            println!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
+            outln!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
             http::serve(&addr, move |r| wizard::route(&server, &r).unwrap_or_else(|| server.route(&r))).map_err(|e| format!("{addr}: {e}"))
         }
         Some("sheet") => sheet::run(api::Server::new(ws, web), &args[1..]),
