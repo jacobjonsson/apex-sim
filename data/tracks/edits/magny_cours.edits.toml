@@ -1,0 +1,242 @@
+# Hand edits for Circuit de Nevers Magny-Cours (APE-417), from the agent review of the
+# imported track with track-editor sheet/render, the importer's kerbs.png and the
+# 2023 IGN photo. Lap distances (s) in the notes are on the current build. Jacob
+# reviews these in the editor's Preview before they are applied.
+
+[[edge]]
+id = "e1"
+side = "left"
+note = "Adelaide, outside (left) of the hairpin, s 1640-1672: the painted outer edge line is a clear white arc in the photo with dark paved run-off beyond; the photo search missed it and the build capped the width to 12 m, its left edge up to 6 m inside the line. Traced at 7 cm a pixel, entry to exit"
+points = [
+    [512801.14, 5189606.76],
+    [512798.86, 5189603.79],
+    [512795.36, 5189600.99],
+    [512791.86, 5189599.24],
+    [512788.02, 5189598.01],
+    [512784.86, 5189597.83],
+    [512781.36, 5189598.54],
+    [512777.86, 5189599.94],
+    [512774.36, 5189601.69],
+    [512770.86, 5189604.49],
+    [512768.07, 5189607.29],
+    [512765.97, 5189610.44],
+    [512764.57, 5189613.24],
+]
+
+[[kerb]]
+id = "k1"
+action = "set"
+side = "left"
+from = [512627.99, 5190204.38]
+to = [512640.78, 5190229.60]
+width = 1.0
+kind = "raised"
+note = "Grande Courbe, inside (left) at the apex, s 201-232: narrow red and white kerb with blue paint beyond in the photo; none in the build"
+
+[[kerb]]
+id = "k2"
+action = "set"
+side = "right"
+from = [512656.36, 5190253.37]
+to = [512656.79, 5190323.68]
+width = 1.5
+kind = "raised"
+note = "Grande Courbe exit, outside (right), s 258-328: red and white kerb, blue beyond (kerbs.png row 1, render s 230); none in the build"
+
+[[kerb]]
+id = "k3"
+action = "set"
+side = "left"
+from = [512646.32, 5190349.51]
+to = [512641.17, 5190374.62]
+width = 1.0
+kind = "raised"
+note = "the left kink after Grande Courbe, inside, s 354-382: red and white kerb with green paint beyond (render s 365); none in the build"
+
+[[kerb]]
+id = "k4"
+action = "set"
+side = "left"
+from = [512812.89, 5190516.75]
+to = [512863.86, 5190415.74]
+width = 1.5
+kind = "raised"
+note = "Estoril exit, outside (left), s 714-826: red and white kerb, white blocks 1.4 m (kerbs.png 4x), blue beyond; none in the build. Kind a guess: raised like the importer's other kerbs"
+
+[[kerb]]
+id = "k5"
+action = "set"
+side = "left"
+from = [512815.79, 5189658.42]
+to = [512798.95, 5189608.17]
+width = 1.5
+kind = "raised"
+note = "Adelaide entry, outside (left), s 1595-1645: red and white kerb along the braking zone into the hairpin (render s 1615); none in the build"
+
+[[kerb]]
+id = "k6"
+action = "set"
+side = "right"
+from = [512796.91, 5189635.41]
+to = [512776.22, 5189641.29]
+width = 1.2
+kind = "raised"
+note = "Adelaide apex, inside (right): the red and white kerb runs round the grass island's tip from s 1622 to 1692 (render s 1615); the build had 18 m of it (1673-1690)"
+
+[[kerb]]
+id = "k7"
+action = "set"
+side = "left"
+from = [512764.57, 5189613.24]
+to = [512757.11, 5189664.05]
+width = 1.5
+kind = "raised"
+note = "Adelaide exit, outside (left), from the end of the outer arc (e1) up to where the club link road joins, about s 1672-1713: red and white kerb with blue beyond (render s 1715). The build had a kerb by curvature over 1653-1693 there, drawn along its capped edge, 6 m inside the line"
+
+[[kerb]]
+id = "k8"
+action = "set"
+side = "left"
+from = [512772.25, 5189856.32]
+to = [512774.06, 5189878.37]
+width = 0.8
+kind = "raised"
+note = "the left kink at s 1925, inside, s 1910-1933: short narrow red and white kerb, blue beyond (render s 1920); none in the build"
+
+[[kerb]]
+id = "k9"
+action = "set"
+side = "left"
+from = [512769.23, 5190031.30]
+to = [512767.44, 5190096.08]
+width = 1.5
+kind = "raised"
+note = "into the right-hander at s 2197, outside (left), s 2086-2151: red and white kerb, blue beyond (kerbs.png row 5); none in the build"
+
+[[kerb]]
+id = "k10"
+action = "set"
+side = "right"
+from = [512778.43, 5190129.74]
+to = [512785.16, 5190145.98]
+width = 1.0
+kind = "raised"
+note = "right-hander at s 2197, apex (right), s 2185-2207: the kerb is about 1 m wide in the photo (render s 2195); the build had it 0.3 m wide over 2188-2197"
+
+[[kerb]]
+id = "k11"
+action = "set"
+side = "left"
+from = [512775.10, 5190152.39]
+to = [512811.97, 5190205.43]
+width = 1.5
+kind = "raised"
+note = "left-hander at s 2265, inside (left), s 2205-2274: red and white kerb, blue beyond (render s 2195, kerbs.png row 5); none in the build"
+
+[[kerb]]
+id = "k12"
+action = "set"
+side = "right"
+from = [512824.98, 5190236.39]
+to = [512811.52, 5190335.46]
+width = 1.5
+kind = "raised"
+note = "exit of the left-hander at s 2265, outside (right), s 2306-2405: red and white kerb (kerbs.png row 5); none in the build"
+
+[[kerb]]
+id = "k13"
+action = "set"
+side = "left"
+from = [512738.48, 5190406.34]
+to = [512716.12, 5190368.68]
+width = 1.5
+kind = "raised"
+note = "left hairpin at s 2541, inside (left), s 2521-2585: red and white kerb, white blocks 1.6 m (kerbs.png 4x); the build had 9 m of it (2567-2575)"
+
+[[kerb]]
+id = "k14"
+action = "set"
+side = "right"
+from = [512701.10, 5190378.32]
+to = [512736.25, 5190253.61]
+width = 1.5
+kind = "raised"
+note = "left hairpin at s 2541, exit outside (right), s 2572-2707: red and white kerb, blue beyond (kerbs.png row 6); none in the build"
+
+[[kerb]]
+id = "k15"
+action = "set"
+side = "left"
+from = [512707.23, 5189782.88]
+to = [512669.13, 5189730.34]
+width = 1.5
+kind = "raised"
+note = "chicane at s 3165/3229, inside of its left (left), s 3180-3250: red and white kerb on blue (kerbs.png row 7); the build had 13 m of it (3208-3220)"
+
+[[kerb]]
+id = "k16"
+action = "set"
+side = "left"
+from = [512679.96, 5189622.74]
+to = [512704.47, 5189545.22]
+width = 1.5
+kind = "raised"
+note = "into the right hairpin at s 3454, outside (left), s 3361-3442: red and white kerb (kerbs.png row 7); the build had 15 m of it (3366-3380)"
+
+[[kerb]]
+id = "k17"
+action = "set"
+side = "left"
+from = [512690.46, 5189520.25]
+to = [512526.33, 5189637.74]
+width = 1.5
+kind = "raised"
+note = "right hairpin at s 3454, exit outside (left), s 3465-3670: one red and white kerb all the way, white blocks 1.4 m (kerbs.png 4x), blue beyond at first; the build had two pieces (3570-3598, 3608-3668), 0.8-0.9 m wide. Kind a guess"
+
+[[kerb]]
+id = "k18"
+action = "set"
+side = "right"
+from = [512483.40, 5189703.56]
+to = [512430.58, 5189756.47]
+width = 1.0
+kind = "raised"
+note = "the gentle left before the Lycee, outside (right), s 3748-3822: narrow red and white kerb along the edge (render s 3785); none in the build"
+
+[[kerb]]
+id = "k19"
+action = "set"
+side = "left"
+from = [512208.85, 5189885.30]
+to = [512251.50, 5189935.31]
+width = 1.2
+kind = "raised"
+note = "Lycee, between its two right-handers, outside (left), s 4105-4168: red and white kerb with green beyond (render s 4150); none in the build"
+
+[[kerb]]
+id = "k20"
+action = "set"
+side = "right"
+from = [512283.90, 5189915.60]
+to = [512580.38, 5190146.69]
+width = 1.9
+kind = "flat"
+note = "Lycee exit and the pit straight, right, s 4200 to 126 across the line: a painted strip of red and white blocks with a green and white row beyond (1.9 m in all), then blue, flat paint rather than a kerb (render s 0, s 4257); the build had 15 m of it (4397-4411)"
+
+[[kerb]]
+id = "k21"
+action = "delete"
+side = "left"
+from = [512801.14, 5189606.76]
+to = [512764.57, 5189613.24]
+note = "Adelaide, outside (left) along the outer arc (e1), s 1645-1673: no kerb there in the photo, only the painted white line; removes what is left of the kerb by curvature the build found (1653-1693) after k7"
+
+[[runoff]]
+id = "r1"
+action = "set"
+side = "left"
+from = [512801.14, 5189606.76]
+to = [512764.57, 5189613.24]
+surface = "asphalt"
+depth = 20.0
+note = "Adelaide, beyond the outer arc (e1): dark asphalt with tyre marks about 20-25 m deep, joined to the club circuit link road (render s 1660, 100 m); paved, not gravel"
