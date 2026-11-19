@@ -1,0 +1,40 @@
+terrain (EA LIDAR DTM 1 m, GeoTIFF): raw/brands_hatch_gp/dtm_1m.tif
+  area:   grid E 556400..558900, N 163100..165700 (2.5 x 2.6 km)
+  url:    https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m&format=image/tiff&subset=E(556400,558900)&subset=N(163100,165700)
+  size:   ~32.5 MB (estimate)
+  action: download
+outline (OSM highway=raceway, Overpass JSON): raw/brands_hatch_gp/osm_raceway.json
+  area:   lat 51.3511..51.3623, lon 0.2542..0.2706 (1.42 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:60];way["highway"="raceway"](51.3511,0.2542,51.3623,0.2706);out geom;
+  size:   ~85 KB (estimate)
+  action: download
+edges (OSM landuse=grass, Overpass JSON): raw/brands_hatch_gp/osm_grass.json
+  area:   lat 51.3511..51.3623, lon 0.2542..0.2706 (1.42 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:90];way["landuse"="grass"](51.3511,0.2542,51.3623,0.2706);out geom;
+  size:   ~255 KB (estimate)
+  action: download
+surface (EA LIDAR first return DSM 1 m, GeoTIFF): raw/brands_hatch_gp/dsm_1m.tif
+  area:   grid E 556400..558900, N 163100..165700 (as the terrain)
+  url:    https://environment.data.gov.uk/spatialdata/lidar-composite-digital-surface-model-first-return-dsm-1m/wcs?service=WCS&version=2.0.1&request=GetCoverage&CoverageId=df4e3ec3-315e-48aa-aaaf-b5ae74d7b2bb__Lidar_Composite_Elevation_FZ_DSM_1m&format=image/tiff&subset=E(556400,558900)&subset=N(163100,165700)
+  size:   ~32.5 MB (estimate)
+  action: download
+features (OSM barrier and building ways, Overpass JSON): raw/brands_hatch_gp/osm_features.json
+  area:   lat 51.3511..51.3623, lon 0.2542..0.2706 (1.42 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:120];(way["barrier"](51.3511,0.2542,51.3623,0.2706);way["building"](51.3511,0.2542,51.3623,0.2706););out geom;
+  size:   ~426 KB (estimate)
+  action: download
+intensity (EA National LIDAR Programme, 1 m, zip): raw/brands_hatch_gp/intensity_TQ5560_2018.tif
+  area:   OS tile TQ56se (5 x 5 km), surveyed 2018
+  url:    https://environment.data.gov.uk/tiles/collections/survey/national_lidar_programme_intensity/2018/1/TQ5560
+  size:   ~45.0 MB (estimate)
+  action: download
+intensity (EA National LIDAR Programme, 1 m, zip): raw/brands_hatch_gp/intensity_TQ5565_2018.tif
+  area:   OS tile TQ56ne (5 x 5 km), surveyed 2018
+  url:    https://environment.data.gov.uk/tiles/collections/survey/national_lidar_programme_intensity/2018/1/TQ5565
+  size:   ~45.0 MB (estimate)
+  action: download
+Licences: Environment Agency LiDAR under the Open Government Licence v3.0; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0.
+Dry run: would download 7 file(s), ~155.8 MB in all. Nothing downloaded.

@@ -1,0 +1,57 @@
+terrain (AHN4 DTM 0.5 m, tiles assembled into a GeoTIFF, gaps filled): raw/zandvoort/dtm_05m.tif
+  area:   grid E 96300..99100, N 487900..490800 (2.8 x 2.9 km); in 4 tiles of at most 2 km
+  url:    https://service.pdok.nl/rws/ahn/wcs/v1_0?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dtm_05m&format=image/tiff&subset=x(96300,99100)&subset=y(487900,490800)
+  size:   ~85.3 MB (estimate)
+  action: keep (already on disk; --force to fetch again)
+outline (OSM highway=raceway, Overpass JSON): raw/zandvoort/osm_raceway.json
+  area:   lat 52.382..52.396, lon 4.534..4.557 (2.43 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:60];way["highway"="raceway"](52.382,4.534,52.396,4.557);out geom;
+  size:   ~146 KB (estimate)
+  action: keep (already on disk; --force to fetch again)
+edges (OSM landuse=grass, Overpass JSON): raw/zandvoort/osm_grass.json
+  area:   lat 52.382..52.396, lon 4.534..4.557 (2.43 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:90];way["landuse"="grass"](52.382,4.534,52.396,4.557);out geom;
+  size:   ~437 KB (estimate)
+  action: keep (already on disk; --force to fetch again)
+surface (AHN4 DSM 0.5 m, tiles assembled into a GeoTIFF): raw/zandvoort/dsm_05m.tif
+  area:   grid E 96300..99100, N 487900..490800 (as the terrain)
+  url:    https://service.pdok.nl/rws/ahn/wcs/v1_0?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dsm_05m&format=image/tiff&subset=x(96300,99100)&subset=y(487900,490800)
+  size:   ~85.3 MB (estimate)
+  action: keep (already on disk; --force to fetch again)
+aerial photo (PDOK Luchtfoto 8 cm RGB, JPEG tiles assembled into an RGB GeoTIFF): raw/zandvoort/photo_2024_orthoHR.tif
+  area:   grid E 97170..98280, N 488770..489730 (round the raceway ways), 1110 x 960 m at 0.1 m in 20 tiles (the first's URL), kept at 0.2 m
+  url:    https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0?service=WMS&request=GetMap&version=1.3.0&layers=2024_orthoHR&styles=&crs=EPSG:28992&bbox=97170.0,489520.0,97420.0,489730.0&width=2500&height=2100&format=image/jpeg
+  size:   ~13.3 MB (estimate)
+  action: keep (already on disk; --force to fetch again)
+features (OSM barrier and building ways, Overpass JSON): raw/zandvoort/osm_features.json
+  area:   lat 52.382..52.396, lon 4.534..4.557 (2.43 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:120];(way["barrier"](52.382,4.534,52.396,4.557);way["building"](52.382,4.534,52.396,4.557););out geom;
+  size:   ~729 KB (estimate)
+  action: keep (already on disk; --force to fetch again)
+far terrain (AHN4 DTM, scaled down to the far cell, GeoTIFF): raw/zandvoort/far_dtm_10m.tif
+  area:   grid E 93600..105600, N 483400..495400 at 10 m (1200 x 1200)
+  url:    https://service.pdok.nl/rws/ahn/wcs/v1_0?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dtm_05m&format=image/tiff&subset=x(93600,105600)&subset=y(483400,495400)&SCALESIZE=x(1200),y(1200)
+  size:   ~4.3 MB (estimate); stops past 13.0 MB
+  action: keep (already on disk; --force to fetch again)
+far surface (AHN4 DSM, scaled down to the far cell, GeoTIFF): raw/zandvoort/far_dsm_10m.tif
+  area:   grid E 93600..105600, N 483400..495400 at 10 m (1200 x 1200), as the far terrain
+  url:    https://service.pdok.nl/rws/ahn/wcs/v1_0?service=WCS&request=GetCoverage&version=2.0.1&coverageId=dsm_05m&format=image/tiff&subset=x(93600,105600)&subset=y(483400,495400)&SCALESIZE=x(1200),y(1200)
+  size:   ~4.3 MB (estimate); stops past 13.0 MB
+  action: keep (already on disk; --force to fetch again)
+far land use (OSM landuse, natural=wood/water/beach/heath..., barrier=hedge, Overpass JSON): raw/zandvoort/far_osm_landuse.json
+  area:   lat 52.335..52.4442, lon 4.4841..4.6624 (147 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:180];(way["landuse"](52.335,4.4841,52.4442,4.6624);relation["landuse"](52.335,4.4841,52.4442,4.6624);way["natural"~"^(wood|water|beach|sand|dune|heath|scrub|grassland|wetland)$"](52.335,4.4841,52.4442,4.6624);relation["natural"~"^(wood|water|beach|sand|dune|heath|scrub|grassland|wetland)$"](52.335,4.4841,52.4442,4.6624);way["barrier"="hedge"](52.335,4.4841,52.4442,4.6624););out geom;
+  size:   ~29.4 MB (estimate); stops past 88.2 MB
+  action: keep (already on disk; --force to fetch again)
+far villages and roads (OSM building footprints, motorway..secondary roads, Overpass JSON): raw/zandvoort/far_osm_built.json
+  area:   lat 52.335..52.4442, lon 4.4841..4.6624 (147 km^2)
+  url:    https://overpass-api.de/api/interpreter
+  query:  [out:json][timeout:180];way["building"](52.335,4.4841,52.4442,4.6624);out skel geom qt;way["highway"~"^(motorway|trunk|primary|secondary)(_link)?$"](52.335,4.4841,52.4442,4.6624);out geom qt;
+  size:   ~102.9 MB (estimate); stops past 308.6 MB
+  action: keep (already on disk; --force to fetch again)
+Licences: AHN4 (Actueel Hoogtebestand Nederland) via PDOK under CC0 1.0; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0; aerial photo (c) Beeldmateriaal Nederland via PDOK, CC BY 4.0.
+Nothing to download.

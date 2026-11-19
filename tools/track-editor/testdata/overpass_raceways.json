@@ -1,0 +1,23 @@
+{"version": 0.6, "generator": "fixture: lap.rs's Brands Hatch in miniature, as Overpass answers it", "osm3s": {"copyright": "The data included in this document is from www.openstreetmap.org. The data is made available under ODbL."},
+"elements": [
+{"type": "node", "id": 766, "lat": 0.0, "lon": 0.001, "tags": {"raceway": "start-finish"}},
+{"type": "node", "id": 42, "lat": -0.001, "lon": 0.003, "tags": {"raceway": "timing", "ref": "T1"}},
+{"type": "way", "id": 25805012, "nodes": [148, 766, 158], "tags": {"name": "Brabham Straight", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 0.001}, {"lat": 0.0, "lon": 0.002}]},
+{"type": "way", "id": 25804653, "nodes": [158, 42], "tags": {"name": "Paddock Hill", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": 0.0, "lon": 0.002}, {"lat": -0.001, "lon": 0.003}]},
+{"type": "way", "id": 171570161, "nodes": [42, 47], "tags": {"name": "Hailwoods Hill", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.001, "lon": 0.003}, {"lat": -0.001, "lon": 0.004}]},
+{"type": "way", "id": 25804669, "nodes": [47, 960], "tags": {"name": "Druids Bend", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.001, "lon": 0.004}, {"lat": -0.002, "lon": 0.004}]},
+{"type": "way", "id": 171570167, "nodes": [960, 75], "tags": {"highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.004}, {"lat": -0.002, "lon": 0.003}]},
+{"type": "way", "id": 25804846, "nodes": [75, 109], "tags": {"name": "Graham Hill Bend", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.003}, {"lat": -0.002, "lon": 0.002}]},
+{"type": "way", "id": 25804824, "nodes": [109, 793], "tags": {"name": "Cooper Straight", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.002}, {"lat": -0.002, "lon": 0.001}]},
+{"type": "way", "id": 25804875, "nodes": [793, 933], "tags": {"name": "Surtees", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.001}, {"lat": -0.002, "lon": 0.0005}]},
+{"type": "way", "id": 4928103, "nodes": [933, 85], "tags": {"name": "McLaren", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.0005}, {"lat": -0.002, "lon": 0.0}]},
+{"type": "way", "id": 820329315, "nodes": [85, 998], "tags": {"name": "Clearways", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.0}, {"lat": -0.0015, "lon": -0.0005}]},
+{"type": "way", "id": 25804641, "nodes": [998, 14], "tags": {"name": "Clark Curve", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.0015, "lon": -0.0005}, {"lat": -0.0005, "lon": -0.0005}]},
+{"type": "way", "id": 171570166, "nodes": [14, 148], "tags": {"highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.0005, "lon": -0.0005}, {"lat": 0.0, "lon": 0.0}]},
+{"type": "way", "id": 820329314, "nodes": [933, 133], "tags": {"name": "Surtees", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.002, "lon": 0.0005}, {"lat": -0.003, "lon": 0.0005}]},
+{"type": "way", "id": 25804935, "nodes": [133, 981], "tags": {"name": "Pilgrims Drop", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.003, "lon": 0.0005}, {"lat": -0.006, "lon": 0.0005}]},
+{"type": "way", "id": 25805072, "nodes": [981, 85], "tags": {"name": "Stirlings Bend", "alt_name": "Stirlings", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": -0.006, "lon": 0.0005}, {"lat": -0.002, "lon": 0.0}]},
+{"type": "way", "id": 4906930, "nodes": [772, 782], "tags": {"name": "Pit Lane", "highway": "raceway", "oneway": "yes"}, "geometry": [{"lat": 0.0005, "lon": -0.0005}, {"lat": 0.0005, "lon": 0.002}]},
+{"type": "way", "id": 115379564, "nodes": [665, 666, 665], "tags": {"name": "Rally Stage 1", "highway": "raceway", "surface": "unpaved"}, "geometry": [{"lat": 0.01, "lon": 0.0}, {"lat": 0.01, "lon": 0.001}, {"lat": 0.01, "lon": 0.0}]},
+{"type": "way", "id": 999, "nodes": [1, 2, 3, 1], "tags": {"area:highway": "raceway", "area": "yes"}, "geometry": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 0.0005}, {"lat": -0.0002, "lon": 0.0005}, {"lat": 0.0, "lon": 0.0}]}
+]}

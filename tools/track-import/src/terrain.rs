@@ -53,6 +53,10 @@ pub enum Source {
     Ahn4,
 }
 
+/// Every terrain source (the track editor's import wizard lists those
+/// covering a point).
+pub const ALL: &[Source] = &[Source::EnvironmentAgency, Source::LombardiaDtm5, Source::WalloniaMnt, Source::Ahn4];
+
 /// Regione Lombardia's ImageServer for its DTM 5 m.
 pub const LOMBARDIA_DTM5: &str = "https://www.cartografia.servizirl.it/arcgis2/rest/services/BaseMap/DTM5_RL_img/ImageServer";
 /// Its cell [m].

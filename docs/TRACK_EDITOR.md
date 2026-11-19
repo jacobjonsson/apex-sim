@@ -265,7 +265,7 @@ A job runs a tool from the repository's root, one at a time per track
 apex-drive` puts them), else `cargo run --release -p <package> --`.
 
 ```text
-{ id: "j1", kind: "build" | "lap", track, target,   // target: preview | apply (builds), current | preview (laps)
+{ id: "j1", kind: "build" | "lap" | "fetch", track, target,   // target: preview | apply (builds), current | preview (laps), fetch
   status: "running" | "ok" | "failed", started, finished,
   command,                                         // the command line, to run it by hand
   log: [line, ...],                                // stdout and stderr, as they came
@@ -310,6 +310,166 @@ apex-drive` puts them), else `cargo run --release -p <package> --`.
   finished, lines}}` while a job runs, `lines` the output new since the
   last; the last one (status `ok` or `failed`) also has `result` and
   `error`.
+
+## Import a new circuit
+
+The **New track** button opens the import wizard (`web/wizard.js`, its
+pure logic in `web/wizard-logic.js`; the server side is
+`src/wizard.rs`): six steps, each one can be gone back to, the choices
+kept in the browser (`localStorage`) until **Start over**.
+
+1. **Find**: a circuit by name (Nominatim).
+2. **Lap**: the raceway ways round it on a map (local metres, drag to
+   pan, wheel to zoom): the lap picked, in order and with arrows, blue;
+   the suggested loop dashed; the pit lane dashed amber; the other ways
+   grey; a way that does not join the one before red. Click a way to add
+   it to the end of the lap or take it out; pick a loop the server found;
+   type the published length to see the difference (and pick the nearest
+   loop). It says whether the ways join, close, their length and which run
+   backwards. **Place start line** puts the line where the lap is clicked
+   (else the tagged `raceway=start-finish` node). The recipe takes the
+   ways in order (`ways`, when each starts where the one before ends),
+   else a start node and a layout hint (`start_node`, `layout = { via,
+   avoid, pick }`; also offered by hand). The pit lane: found by the
+   importer, or none, and its width.
+3. **Sources**: the terrain sources whose region holds the start line,
+   with their grid, cell, surface model, aerial photo, intensity, licence
+   and credit, and what is missing; choose one, and what the build
+   measures (defaults by source: the photo and its kerbs and run-off where
+   there is one, the intensity in England, measured barriers with a
+   surface model).
+4. **Recipe**: id, name, venue, layout, country, why; the recipe the
+   server would write, read-only, checked by the importer's own loader;
+   **Write recipe**.
+5. **Fetch**: the dry run's plan (each file, where from, its size and
+   action, the total); **Fetch...** asks first (the hosts, files and
+   sizes), then runs `track-import fetch` as a job with its log.
+6. **Build**: a preview build, then apply (asks first) through the build
+   job above; **Open in editor** reloads the editor on the new track.
+
+A new track's apply writes only its own files (`data/tracks/<id>.toml`,
+`.height`, `.scenery.toml`, `.ground`) and adds its library entry; other
+tracks' files are not touched. The new library entry has no `robot_lap`
+window: until `drive lap 3` measures one and it is added, `cargo test`'s
+per-track checks fail for it. A recipe the wizard writes has no `[far]`
+table, `[[stand]]` or `[[runoff]]`: add them by hand.
+
+OpenStreetMap's services are asked only when someone searches or opens a
+lap map, through the system `curl` with the importer's generic
+User-Agent (`track-import/0.1`; nothing personal is sent), Nominatim at
+most once a second. Every answer is kept in
+`out/track-editor/wizard/cache/` and served from there again
+(`refresh=1` asks again).
+
+| Method and path | What |
+|---|---|
+| `GET /api/wizard/search?q=` | circuits by name (below) |
+| `GET /api/wizard/raceways?bbox=s,w,n,e` | the raceway ways in a box and a suggested lap (below) |
+| `GET /api/wizard/sources?lat=&lon=` | the terrain sources covering a point (below) |
+| `POST /api/wizard/recipe` | check and write a recipe (below) |
+| `POST /api/wizard/{id}/fetch-plan` | `track-import fetch --dry-run` on the recipe, parsed (below) |
+| `POST /api/wizard/{id}/fetch` | `{confirm: true}`: `track-import fetch` as a job (below) |
+
+**Search** asks Nominatim (`format=jsonv2`, 40 results, extra tags and
+address) and answers `{q, cached, source, results: [Place], others:
+[Place]}`: `results` the motor-racing places, `others` the rest. A
+`Place` is `{name, display_name, lat, lon, bbox: [s, w, n, e], osm_type,
+osm_id, category, type, sport, country_code, why}`; `why` says why it
+counts (`highway=raceway`; `sport=motor` (or karting, motocross) on a
+leisure, landuse, amenity or tourism place; a `leisure=track` or
+`raceway`, or `landuse=raceway`, whose name has "circuit", "raceway",
+"autodromo", "motorsport", "speedway" or ends in "ring"; or such a name on
+anything but a town, road, boundary or the like), `null` in `others`.
+400 without `q`, 502 when Nominatim fails.
+
+**Raceways** asks Overpass (`https://overpass-api.de/api/interpreter`)
+for `way[highway=raceway]`, `way[area:highway=raceway]` and
+`node[raceway]` in the box (at most 0.2 x 0.3 deg), `out geom`, and
+answers:
+
+```text
+{ bbox, cached, query, source,
+  ways: [{ id, name, role, oneway, tags, nodes: [id], points: [[lat, lon]] }],
+        // role: raceway | pit (raceway=pit_lane, service=pit_lane, "pit" in the name) | area (area:highway)
+  nodes: [{ id, lat, lon, tags }],      // raceway=start-finish, timing, ...
+  suggestion: {
+    lap,                                // the first candidate, or null
+    candidates: [{ ways: [{id, reversed}], length, names, start_node, from }],
+                                        // longest first, at most 12
+    pit: [way id],
+    start_finish: { id, lat, lon, raceway } | null,
+                                        // a start/finish (else finish, else start) node on a raceway way
+    notes: [text] } }
+```
+
+The candidates are `apex_track_import::lap::find`'s loops, as a build
+finds them: from the tagged start/finish node the longest and the
+shortest (`from: "start_finish"`); without one, the longest and the
+shortest through each raceway way in turn (`"chain"`, from its second
+node; up to 80 ways or 4 s) and closed ways (`"closed_way"`), each set of
+ways once.
+
+**Sources** answers `{lat, lon, sources: [Source], others: [{id,
+region}], missing: [text]}`: `missing` says when no source covers the
+point ("the global fallback (Copernicus GLO-30) is not supported yet")
+or none has an aerial photo. A `Source` (from
+`apex_track_import::terrain`, every one in `terrain::ALL`):
+
+```text
+{ id,                                   // the recipe's terrain = "..."
+  covers, region: { name, bbox }, grid: { name, epsg }, resolution_m,
+  dtm, dsm,                             // what the files are (dsm null: no surface model)
+  has_dsm, has_photo, has_intensity, has_far, datum, time_zone,
+  licence, licence_line, credits, scenery_credit, photo_credit,
+  defaults: { photo, intensity, kerbs, runoff_zones, barriers, width },
+  notes: [text] }                       // what it lacks
+```
+
+**Recipe** takes
+
+```text
+{ id, name, venue?, layout, country, bbox: [s, w, n, e], terrain,
+  ways?: [id],                          // in driving order, each starting where the last ends
+  start_node?, hint?: { via, avoid, pick },   // or: from a node, the loop the hint says
+  start?: [lat, lon],                   // the line placed by hand
+  photo?, intensity?, kerbs?, runoff_zones?, barriers?, width?, despike?, grid_offset?,
+                                        // default by source (the sources' defaults)
+  pit_lane?: { none?, ways?, width? },
+  notes?, lap_names?, lap_length?, expected_length?,   // for the comments [m]
+  overwrite?, dry_run? }
+```
+
+checks the id (lower case letters, digits and `_`, starting with a
+letter, at most 40), writes the recipe's text with comments as
+Zandvoort's (the sources and their licences, the lap and why, what each
+option measures, the track file's `notes`, `[library]`), checks it with
+the importer's `load_recipe` (the bbox inside the source's region,
+options the source has), and unless `dry_run` writes
+`data/tracks/import/<id>.toml`. Answers `{id, path, written, replaced,
+exists, raw, track, text}`. 400 for a bad input or a recipe the loader
+refuses; 409 when the recipe exists and `overwrite` is not set, when it
+exists and was not written by the wizard (its first line says so: such a
+recipe is never replaced), or when `data/tracks/<id>.toml` is another
+track's.
+
+**Fetch plan** runs `track-import fetch --dry-run RECIPE` (it may ask the
+Environment Agency's survey catalogue which intensity tiles cover the
+box; it downloads nothing) and answers
+
+```text
+{ ok, command, recipe, error?,
+  files: [{ what, path, area, url, query, size: "~32.5 MB", bytes, cap, action }],
+                                        // action: download | replace | keep (...)
+  download, total_bytes,                // the files to download, their estimated bytes
+  licences, summary, lines: [stdout], stderr: [line] }
+```
+
+**Fetch** without `"confirm": true` is a 400. With it, a job (`kind:
+"fetch"`, `target: "fetch"`, one at a time per id, as builds) runs
+`track-import fetch RECIPE` and answers its `[y/N]` with `y` on stdin;
+its log is the tool's output, `result` null. Then the build job builds
+the new track (`POST /api/track/{id}/build`; the editor lists a written
+recipe as a track within 2 s).
 
 ## Command line (for agents)
 

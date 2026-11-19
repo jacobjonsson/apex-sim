@@ -7,11 +7,13 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="styles.css">
 <script type="module" src="app.js"></script>
+<script type="module" src="wizard.js"></script>
 </head>
 <body>
 <header id="topbar">
   <span class="brand">Track editor</span>
   <select id="track-picker" title="Track"></select>
+  <button id="btn-new-track" title="Import a new circuit from public data">New track</button>
   <div class="seg" id="build-toggle" title="Which build the map and profiles show (B)">
     <button data-build="current" class="on">Current</button>
     <button data-build="preview" disabled>Preview</button>
