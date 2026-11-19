@@ -48,6 +48,10 @@ track-import RECIPE [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
   from `data/` (not rebuilt) so the scenery's `[far]` resolves, the
   diagnostics go to `DIR/diagnostics/`, and `data/` and the library are
   not touched. `Track::load(DIR, "<stem>.toml")` loads the result.
+- Every build writes `stations.csv` to its diagnostics folder
+  (`out/track-import/<stem>/`, or `DIR/diagnostics/` for a preview): the
+  measurement's provenance (APE-412), below. The track files are the
+  same with or without it.
 - `--summary FILE` writes JSON, also when the build fails:
 
   ```text
@@ -99,6 +103,34 @@ carry on from there:
 `tools/track-import/testdata/zandvoort_example.edits.toml` has one of each
 (its `[[edge]]`s are a real fix: Arie Luyendykbocht's outside edge, APE-411).
 
+### Measurement provenance: `stations.csv`
+
+One row per 1 m station of the build's lap from the start line (before the
+4 m knots), saying where each number came from before it was smoothed
+(`tools/track-import/src/provenance.rs`):
+
+```text
+s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked
+1.00,97409.35,489403.96,photo,6.272,6.370,6.191,photo,6.025,5.927,6.191,-0.440,0.030,0,0
+```
+
+- `s`: along the build's centreline [m] (the track file's own s differs by
+  centimetres: match rows to its stations by `E`, `N`, the centre on the
+  source grid);
+- per side (`left`, `right`): `src` where the edge came from: `photo`,
+  `intensity`, `grass` (mapped), `hand` (an `[[edge]]`), `filled` (nothing
+  found: interpolated over the gap) or `none` (nothing found anywhere on
+  that side); `raw` the edge as measured, along the search ray from its
+  base point [m]; `off` that measured point's distance from the final
+  centreline, outwards [m]; `half` the final, smoothed half-width (level,
+  from above) [m]. `off - half` is what the smoothing, the width limits
+  and the centre's own smoothing moved the edge; `raw` and `off` are empty
+  where nothing was measured;
+- `shift` the centre shift applied (positive left) [m]; `fit_rms` the
+  surface plane fit's RMS residual [m]; `refit` 1 where it was redone
+  without outlying ground; `despiked` 1 where the height and bank were
+  bridged over a spike.
+
 ## HTTP API
 
 All JSON unless said. Errors are `{"error": "..."}` with status 400 (bad
@@ -125,7 +157,9 @@ relative to the repository, with `/`.
 | `POST /api/track/{id}/lap` | `{build?: "current", laps?: 1}`: robot laps, a job (below) |
 | `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such job's summary JSON (kept across restarts) |
 | `GET /api/track/{id}/diagnostics?build=` | `{build, dir, files: [{name, size, mtime}]}` |
-| `GET /api/track/{id}/diagnostics/{file}?build=` | one of them (png, txt, svg; its own content type) |
+| `GET /api/track/{id}/diagnostics/{file}?build=` | one of them (png, txt, svg, csv; its own content type) |
+| `GET /api/track/{id}/findings?build=` | suspicious places to look at (below) |
+| `GET /api/track/{id}/section?s=&build=&half=40` | a cross-section of the build and the LiDAR at a station (below) |
 | `GET /api/jobs?track=` | the jobs since the server started, newest first, without their logs (`log: null`, `log_lines`) |
 | `GET /api/jobs/{jid}` | one job (below) |
 | `GET /api/events` | server-sent events (below) |
@@ -204,6 +238,71 @@ hillshade and slope 3-7 ms, height 1-2 ms); a cached tile in under 2 ms
 round trip. The first tile of a layer loads its raster: photo 62 ms
 (80 MB), ground model 135 ms (130 MB), heightmap 67 ms. A close photo
 tile is 4-12 KB as JPEG (it was 262 KB as an uncompressed PNG).
+
+### Findings
+
+Suspicious places on a build for a human or an agent to look at
+(`tools/track-editor/src/findings.rs`, APE-412), from the built track and
+its `stations.csv` (matched by grid point; without the file the
+measurement's detectors are left out and `notes` says so):
+
+```text
+{ track, build, length, csv,                 // csv: the provenance file read, or null
+  notes: [text], counts: {kind: n},
+  kinds: [{ kind, what }],                   // every kind, in the UI's order
+  findings: [{ id, kind, severity,           // severity: info | warn | fail
+               s_from, s_to,                 // the stretch [m]; s_to below s_from across the line
+               side,                         // left | right | null
+               at: [E, N],                   // a grid point to look at (on that side's edge)
+               value, message }] }           // sorted by s; ids f1, f2, ... in that order
+```
+
+| Kind | What | Thresholds |
+|---|---|---|
+| `unmeasured_edge` | an edge interpolated over a gap (`filled`) | 15 m or more (fail from 60 m) |
+| `edge_off_measurement` | the built edge off the measured one, where the measurement agrees with itself | median over 15 stations more than 0.6 m off (fail 1 m), their spread (MAD) under 0.25 m, over 10 m |
+| `width_off_measurement` | both edges off the same way over the same stretch: the width (its limits or smoothing) | as above, the two joined (fail 2 m) |
+| `width_jump` | the width changing fast | over 1 m within 10 m (fail 2 m) |
+| `edge_past_barrier` | a solid barrier nearer the centreline than the asphalt edge (fail) or its kerb strip (warn); or the measured edge past one at 3+ stations over 5 m (warn: the search took the wall's foot, APE-411) | |
+| `barrier_close` | a solid barrier within 1.5 m of the asphalt beyond the kerb strip (info) | |
+| `kerb_width` | a `[[kerb]]` far from the median of its kind | by half the median and 0.4 m (info; twice that warn) |
+| `elevation_spike`, `bank_spike` | second-difference outliers over 3 m | 8 robust sigmas and 0.04 m / 1.5 deg |
+| `fit_residual` | the plane fit leaves a large residual | over 0.15 m RMS (fail 0.3 m) |
+| `despiked` | heights bridged over a spike (info) | |
+| `pit_close` | the pit lane's near edge within 1 m of the lap's asphalt, away from where it joins | |
+
+On this machine Zandvoort gives 62 (17 fail, 33 warn, 12 info; Arie
+Luyendykbocht's measured edge past the wall, APE-411, at s 3637-3801 left;
+the wide kerb over the white line, APE-384, at s 2434-2495 left) and
+Magny-Cours 30.
+
+### Cross-section
+
+`?s=` picks the station nearest that lap distance; samples every 0.25 m
+from `-half` to `+half` (default 40, at most 150) along its left vector,
+positive left (`tools/track-editor/src/section.rs`). Heights are in the
+track frame: z up from the frame's z0; the ground and surface models are
+their grid's datum minus `frame.origin[2]`.
+
+```text
+{ track, build, s, station, stations, length, half, step: 0.25, from,   // offset of sample 0 [m]
+  frame, at: [E, N], left: [x, y],           // the centre on the grid, the left vector
+  centre_z, bank_deg, half_width, curvature, // the station (half_width level, from above)
+  edges: [right, left],                      // asphalt edges' offsets [m]
+  kerbs: [{ side, kind, inner, outer, height }],   // kind null: no kerb (the strip is grass)
+  runoff: [{ side, surface, inner, outer }],
+  verge: [right, left],                      // where the track mesh ends
+  barriers: [{ offset, kind, solid, height }],     // every scenery barrier the line crosses
+  pit: { edges: [offset, ...] } | null,      // the pit lane's edges crossed
+  dtm: [z | null], dsm: [z | null],          // per sample; null without the raw data
+  photo: [[r, g, b] | null] | null,
+  surface: [z],                              // the built track's render mesh where it is, else its terrain
+  material: [asphalt | line | kerb | verge | gravel | runoff | terrain],
+  terrain: [z] }                             // the build's heightmap
+```
+
+A build is loaded once and kept while its files stand still, so a
+section answers in about a millisecond once the rasters are read.
 
 ### Edits
 
@@ -491,6 +590,7 @@ track-editor edits TRACK
 track-editor preview TRACK [--no-edits]
 track-editor lap TRACK [--build current|preview] [--laps N]
 track-editor geometry TRACK [--build current|preview]
+track-editor findings TRACK [--build current|preview] [--json]
 ```
 
 - `render`: the browser's map in software, the same layers (as the
@@ -521,6 +621,29 @@ track-editor geometry TRACK [--build current|preview]
   width before -> after), and a `--compare` picture round each enabled
   edit in `out/track-editor/<id>/preview/edits/<edit id>.png`.
 - `lap`: the lap job; prints each lap's time and where it went off.
+- `findings`: the findings (above), one line each: id, severity, kind,
+  s, side, grid point, message; then the counts by kind. `--json` prints
+  the API's answer.
+
+## Inspecting in the browser
+
+- **Findings** tab: the build's findings sorted by s, coloured by severity
+  (blue info, amber warn, red fail), filtered by kind (the chips) and
+  least severity. A click zooms the map to the stretch and pins its middle
+  station (the cross-section follows); **Make a note** pins a note at the
+  finding with its kind, stretch and message. On the map each finding is a
+  diamond (overlay "Findings"; a click selects it), and the profiles have
+  a **Findings** band, the worst severity per station.
+- **Cross-section** (the button in the profiles' bar, or X): beside the
+  profiles, the section at the pinned station or the cursor ("Follow"),
+  else its own; seen in the direction of travel (left on the left). The
+  ground model (orange) and surface model (blue, dashed) over the built
+  surface filled by material, the edges (cyan left, violet right), kerb
+  outer edges, barriers as posts of their height, the pit lane's edges,
+  the aerial photo's colours as a strip under it, and how much the
+  heights are stretched. Hover for the values at an offset; with the chart
+  focused (click it) the arrow keys step along the lap by 1 m (Shift
+  10 m). Its line shows on the map, dashed orange, an L at its left end.
 
 A loop with Jacob: `notes zandvoort` (read his notes and their
 pictures), edit `data/tracks/edits/zandvoort.edits.toml` (or PUT it),

@@ -58,6 +58,8 @@ export const api = {
   job: (jid) => call('GET', `/api/jobs/${encodeURIComponent(jid)}`),
   diagnostics: (id, build) => call('GET', `${t(id)}/diagnostics?build=${build}`),
   diagnosticUrl: (id, file, build) => `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`,
+  findings: (id, build) => call('GET', `${t(id)}/findings?build=${build}`),
+  section: (id, build, s, half) => call('GET', `${t(id)}/section?build=${build}&s=${s.toFixed(2)}&half=${half}`),
   diagnosticText: (id, file, build) => call('GET', `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`),
 };
 

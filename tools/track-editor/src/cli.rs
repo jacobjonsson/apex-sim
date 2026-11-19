@@ -26,7 +26,8 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   edits TRACK                                 the edits file, one line an edit
   preview TRACK [--no-edits]                  a preview build, its summary, before/after pictures
   lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
-  help                                        this text";
+  findings TRACK [--build current|preview] [--json]   suspicious places to look at (APE-412)
+  help                                       this text";
 
 /// The commands `run` takes (`serve` is main's).
 pub const COMMANDS: [&str; 7] = ["geometry", "render", "notes", "note", "edits", "preview", "lap"];

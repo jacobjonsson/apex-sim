@@ -13,6 +13,7 @@
 //!   track-editor edits TRACK                  the edits file, one line an edit
 //!   track-editor preview TRACK [--no-edits]   a preview build, its summary, before/after pictures
 //!   track-editor lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
+//!   track-editor findings TRACK [--build current|preview] [--json]   suspicious places to look at
 //!
 //! Run from the repository (it finds `data/` upwards from the current
 //! directory). The server listens on 127.0.0.1 only. The API is in
@@ -24,6 +25,7 @@ mod api;
 mod cli;
 mod draw;
 mod events;
+mod findings;
 mod geometry;
 mod http;
 mod jobs;
@@ -31,6 +33,7 @@ mod jpeg_enc;
 mod notes;
 mod rasters;
 mod render;
+mod section;
 mod tiles;
 mod util;
 mod wizard;
@@ -81,6 +84,7 @@ fn run() -> Result<(), String> {
             println!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
             http::serve(&addr, move |r| wizard::route(&server, &r).unwrap_or_else(|| server.route(&r))).map_err(|e| format!("{addr}: {e}"))
         }
+        Some("findings") => findings::cli(&api::Server::new(ws, web), &args[1..]),
         _ => cli::run(api::Server::new(ws, web), &args),
     }
 }

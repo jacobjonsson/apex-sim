@@ -218,6 +218,8 @@ impl Server {
             (_, ["summary"]) if get => self.summary(t, r),
             (_, ["diagnostics"]) if get => Ok(Response::json(&self.diagnostics(t, build()?))),
             (_, ["diagnostics", file]) if get => self.diagnostic_file(t, build()?, file),
+            (_, ["findings"]) if get => crate::findings::findings(&self.ws, t, build()?).map(|v| Response::json(&v)).map_err(not_found),
+            (_, ["section"]) if get => crate::section::route(self, &e, r).map(|v| Response::json(&v)).map_err(bad),
             _ => Err(not_found("not found")),
         }
     }
