@@ -20,9 +20,14 @@
 //! HTTP Range request (about 1.5-2.7 MB a tile; a circuit usually needs
 //! one or two), decodes them (`geotiff::Blocks`) and samples them
 //! bilinearly onto a [`CELL`] grid on the recipe's UTM zone, written as
-//! the DTM GeoTIFF the build reads. Within a pixel of a whole degree the
-//! bilinear weights stop at the file's last post (no posts are read
-//! across files).
+//! the DTM GeoTIFF the build reads. Between one file's last post and the
+//! next file's first (within a post of a whole degree) the heights are
+//! interpolated across the line (APE-418, `Cells`).
+//!
+//! The far land (`[far]`, APE-418) takes it too, over a box kilometres
+//! wide on the track's grid: for a track on a source without far grids of
+//! its own (all but the Environment Agency's and AHN4), one GeoTIFF that
+//! is both its ground and its surface (`far`).
 
 use crate::fetch;
 use crate::geotiff::{Header, Raster};
@@ -178,22 +183,75 @@ fn range(url: &str, first: u64, last: u64, part: &Path) -> Result<Option<Vec<u8>
 struct Cell {
     lat: i32,
     lon: i32,
-    posts: Option<(Header, Vec<f32>)>,
+    posts: Option<Posts>,
 }
 
-impl Cell {
-    /// Bilinear height at (lat, lon) inside the cell; None where a post
-    /// it needs was not read.
+/// A file's posts: post (0, 0) at `origin` (lon, lat), `pixel` apart.
+struct Posts {
+    origin: (f64, f64),
+    pixel: (f64, f64),
+    cols: usize,
+    rows: usize,
+    data: Vec<f32>,
+}
+
+/// The degree cells read, and the heights between their posts.
+///
+/// A file's posts run from its north-west corner: row 0 on its north
+/// edge, column 0 on its west edge; its south and east edges are the next
+/// files' first row and column. So the posts either side of a whole
+/// degree are in two files, and the height between them is interpolated
+/// across the line (APE-418; before, the last post was held to the line
+/// and the next file's first taken beyond it: a step of a post's rise).
+/// Rows are 1 arc-second everywhere, so a row line is the same latitude in
+/// every file; the columns along it are each file's own.
+struct Cells(Vec<Cell>);
+
+impl Cells {
+    fn find(&self, lat: i32, lon: i32) -> Option<&Cell> {
+        self.0.iter().find(|c| (c.lat, c.lon) == (lat, lon))
+    }
+
+    /// Height on row line `k` (latitude `k` arc-seconds) at `lon`: linear
+    /// between the posts either side along the row (the east one, past a
+    /// file's last column, the next file's first). None where a post it
+    /// needs was not read; 0 over open sea (no file).
+    fn on_row(&self, k: i64, lon: f64) -> Option<f64> {
+        // The file whose rows hold line k: lat * 3600 < k <= (lat + 1) * 3600.
+        let lat = i32::try_from((k - 1).div_euclid(3600)).ok()?;
+        let lon0 = lon.floor() as i32;
+        let post = |lon0: i32, row: i64, col: i64| -> Option<f64> {
+            let Some(p) = &self.find(lat, lon0)?.posts else { return Some(0.0) };
+            let (cols, rows) = (p.cols as i64, p.rows as i64);
+            if !(0..rows).contains(&row) || !(0..cols).contains(&col) {
+                return None;
+            }
+            Some(f64::from(p.data[(row * cols + col) as usize])).filter(|x| x.is_finite())
+        };
+        let Some(h) = &self.find(lat, lon0)?.posts else { return Some(0.0) };
+        let row = ((h.origin.1 - k as f64 / ROWS) / h.pixel.1).round() as i64;
+        let fx = ((lon - h.origin.0) / h.pixel.0).max(0.0);
+        let c = fx.floor() as i64;
+        let u = fx - c as f64;
+        let a = post(lon0, row, c)?;
+        if u == 0.0 {
+            return Some(a);
+        }
+        let b = if c + 1 < h.cols as i64 { post(lon0, row, c + 1)? } else { post(lon0 + 1, row, 0)? };
+        Some(a * (1.0 - u) + b * u)
+    }
+
+    /// Bilinear height at (lat, lon), across files where it lies between
+    /// two files' posts.
     fn height(&self, lat: f64, lon: f64) -> Option<f64> {
-        let Some((h, data)) = &self.posts else { return Some(0.0) };
-        let (cols, rows) = (h.blocks.cols, h.blocks.rows);
-        let fx = ((lon - h.origin.0) / h.pixel.0).clamp(0.0, (cols - 1) as f64);
-        let fy = ((h.origin.1 - lat) / h.pixel.1).clamp(0.0, (rows - 1) as f64);
-        let (c, r) = (fx.floor() as usize, fy.floor() as usize);
-        let (c1, r1) = ((c + 1).min(cols - 1), (r + 1).min(rows - 1));
-        let (u, v) = (fx - c as f64, fy - r as f64);
-        let at = |c: usize, r: usize| Some(f64::from(data[r * cols + c])).filter(|x| x.is_finite());
-        Some((at(c, r)? * (1.0 - u) + at(c1, r)? * u) * (1.0 - v) + (at(c, r1)? * (1.0 - u) + at(c1, r1)? * u) * v)
+        let g = lat * ROWS;
+        let k = g.floor();
+        let v = g - k;
+        let south = self.on_row(k as i64, lon)?;
+        if v == 0.0 {
+            return Some(south);
+        }
+        Some(south * (1.0 - v) + self.on_row(k as i64 + 1, lon)? * v)
     }
 }
 
@@ -237,17 +295,23 @@ pub fn fetch(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
             got += 1;
         }
         println!("  {}: {cols} x {rows} posts, {got} of {} tiles of {} px read", tile_name(lat, lon), h.blocks.offsets.len(), h.blocks.bw);
-        read.push(Cell { lat, lon, posts: Some((h, data)) });
+        read.push(Cell { lat, lon, posts: Some(Posts { origin: h.origin, pixel: h.pixel, cols, rows, data }) });
     }
     println!("  read {} by HTTP Range", fetch::human_size(total));
+    let out = resample(&Cells(read), grid, g)?;
+    println!("  resampled to {} x {} cells of {CELL} m on {}", out.cols, out.rows, grid.name());
+    std::fs::write(part, out.write()).map_err(|e| format!("{}: {e}", part.display()))
+}
+
+/// The heights at the middles of grid box `g`'s [`CELL`] cells.
+fn resample(cells: &Cells, grid: Grid, g: [f64; 4]) -> Result<Raster, String> {
     let (cols, rows) = (((g[2] - g[0]) / CELL).round() as usize, ((g[3] - g[1]) / CELL).round() as usize);
     let mut out = Raster::blank(cols, rows, (g[0], g[3]), CELL, -9999.0, Some(grid.epsg()));
     let mut gaps = 0;
     for r in 0..rows {
         for c in 0..cols {
             let (lat, lon) = grid.to_wgs84(g[0] + (c as f64 + 0.5) * CELL, g[3] - (r as f64 + 0.5) * CELL);
-            let cell = read.iter().find(|k| (f64::from(k.lat)..f64::from(k.lat) + 1.0).contains(&lat) && (f64::from(k.lon)..f64::from(k.lon) + 1.0).contains(&lon));
-            match cell.and_then(|k| k.height(lat, lon)) {
+            match cells.height(lat, lon) {
                 Some(h) => out.data[r * cols + c] = h as f32,
                 None => gaps += 1,
             }
@@ -256,8 +320,7 @@ pub fn fetch(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     if gaps > 0 {
         return Err(format!("{gaps} cells without posts (a bug in the tile span)"));
     }
-    println!("  resampled to {cols} x {rows} cells of {CELL} m on {}", grid.name());
-    std::fs::write(part, out.write()).map_err(|e| format!("{}: {e}", part.display()))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -286,5 +349,33 @@ mod tests {
         assert_eq!(tile_span((50, 6), b), ([2, 2], [2, 2]));
         assert_eq!(estimate(Grid::Utm(32), g), HEADER_BYTES + TILE_BYTES);
         assert_eq!(first_url(Grid::Utm(32), g), tile_url(50, 6));
+    }
+
+    /// Four files round 50 N 7 E holding one sloping plane (1000 m a degree
+    /// north, 100 m a degree east), their columns a quarter of a degree
+    /// apart: the heights between them, also across the whole degrees
+    /// (between one file's last post and the next one's first), are the
+    /// plane's; with the file east of the line not read there are none.
+    #[test]
+    fn heights_run_on_across_whole_degrees() {
+        let plane = |lat: f64, lon: f64| 1000.0 * (lat - 49.0) + 100.0 * (lon - 6.0);
+        let file = |lat: i32, lon: i32| {
+            let (cols, rows) = (4, ROWS as usize);
+            let (origin, pixel) = ((f64::from(lon), f64::from(lat) + 1.0), (0.25, 1.0 / ROWS));
+            let data = (0..rows * cols).map(|k| plane(origin.1 - (k / cols) as f64 * pixel.1, origin.0 + (k % cols) as f64 * pixel.0) as f32).collect();
+            Cell { lat, lon, posts: Some(Posts { origin, pixel, cols, rows, data }) }
+        };
+        let all = Cells(vec![file(50, 6), file(50, 7), file(49, 6), file(49, 7)]);
+        let post = 1.0 / ROWS;
+        for (lat, lon) in [(49.5, 6.5), (50.0 - 0.3 * post, 6.9), (50.0 + 0.3 * post, 6.99), (49.99999, 6.99999), (50.0, 7.0), (50.000_01, 7.000_01), (49.7, 6.875)] {
+            let h = all.height(lat, lon).unwrap();
+            // f32 posts: to a millimetre.
+            assert!((h - plane(lat, lon)).abs() < 2e-3, "({lat}, {lon}): {h} against {}", plane(lat, lon));
+        }
+        let west = Cells(vec![file(50, 6), file(49, 6)]);
+        assert!(west.height(49.5, 6.9).is_none() && west.height(49.5, 6.7).is_some());
+        // Open sea (no file) is at 0.
+        let sea = Cells(vec![Cell { lat: 49, lon: 6, posts: None }]);
+        assert_eq!(sea.height(49.5, 6.5), Some(0.0));
     }
 }

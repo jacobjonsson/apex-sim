@@ -513,7 +513,11 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             if far_out.parent() != out.parent() {
                 return Err(format!("[far] output {} must be beside the track file {}", f.output, recipe.output).into());
             }
-            match (std::fs::read(raw.join(&f.dtm)), std::fs::read(raw.join(&f.dsm)), std::fs::read(raw.join(&f.landuse))) {
+            // From one surface model (Copernicus GLO-30, APE-418): one grid
+            // for both.
+            let surface_only = recipe.terrain.far_surface_only();
+            let fdsm_file = if surface_only { &f.dtm } else { &f.dsm };
+            match (std::fs::read(raw.join(&f.dtm)), std::fs::read(raw.join(fdsm_file)), std::fs::read(raw.join(&f.landuse))) {
                 (Ok(fdtm), Ok(fdsm), Ok(landuse)) => {
                     let fdtm = geotiff::Raster::read(&fdtm).map_err(|e| format!("{}: {e}", f.dtm))?;
                     let fdsm = geotiff::Raster::read(&fdsm).map_err(|e| format!("{}: {e}", f.dsm))?;
@@ -541,6 +545,9 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                         outline: &outline,
                         unmapped: f.unmapped.clone(),
                         sea: f.sea,
+                        // Measured against the track's own LiDAR ground,
+                        // unless that is the same surface model.
+                        surface: surface_only.then_some(far::SurfaceModel { near: (!recipe.terrain.by_ranges()).then_some(&dtm) }),
                     };
                     let fb = far::build(&inputs)?;
                     for line in &fb.report {
@@ -548,6 +555,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                     }
                     let mut header = vec![format!("The far land round {}, built from public data for apex-sim (APE-130).", recipe.library.as_ref().map_or(recipe.name.as_str(), |l| l.name.as_str())), String::new()];
                     header.extend(recipe.terrain.far_credit());
+                    header.extend(fb.notes.iter().cloned());
                     header.extend([
                         "Land use, woods, hedges, building footprints and roads: (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright".into(),
                         "  This file and its samples are derived from OpenStreetMap data and are available".into(),

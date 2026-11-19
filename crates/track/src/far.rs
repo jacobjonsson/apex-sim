@@ -6,7 +6,9 @@
 //! A far file (`<venue>.far.toml`, with its samples in `<venue>.far` next
 //! to it) is on its terrain source's grid with heights above its datum
 //! (the British National Grid and Ordnance Datum; RD New and NAP for
-//! AHN4's, APE-355), so the layouts of one venue share it; each layout's scenery file
+//! AHN4's, APE-355; elsewhere Copernicus GLO-30 on the track's UTM zone,
+//! moved onto the track's datum, its canopy the mapped woods' alone,
+//! APE-418), so the layouts of one venue share it; each layout's scenery file
 //! names it and says where its own frame is (`[far]` in
 //! `<track>.scenery.toml`, [`FarRef`]). It is drawn only: it is not part of
 //! the track's data digest, and nothing the physics touches comes from it.
@@ -113,6 +115,11 @@ pub struct FarFile {
     /// beyond the grid's edge where they meet it.
     #[serde(default)]
     pub sea: Option<f64>,
+    /// The canopy is the mapped woods' alone (APE-418): the ground and the
+    /// surface came from one surface model (Copernicus GLO-30), which
+    /// shows no lone tree or hedge.
+    #[serde(default)]
+    pub woods_only: bool,
 }
 
 /// A major road on the far land (APE-154): its line and width, and on a
@@ -226,6 +233,8 @@ pub struct FarLand {
     pub roads: Vec<Road>,
     /// The sea's level [m, track frame], when the grid reaches it (APE-355).
     pub sea: Option<f32>,
+    /// The canopy is the mapped woods' alone ([`FarFile::woods_only`]).
+    pub woods_only: bool,
 }
 
 impl std::fmt::Debug for FarLand {
@@ -291,6 +300,7 @@ impl FarLand {
             canopy: Vec::with_capacity(n),
             land: Vec::with_capacity(n),
             sea: file.sea.map(|z| (z - frame[2]) as f32),
+            woods_only: file.woods_only,
             ..Self::default()
         };
         for s in bytes.as_chunks::<SAMPLE_BYTES>().0 {
@@ -376,7 +386,9 @@ mod tests {
                 Road { width: 9.0, line: vec![[0.0, 0.0], [40.0, 20.0]], deck: vec![101.0, 103.5] },
             ],
             sea: None,
+            woods_only: false,
         };
+        assert!(FarLand::from_file(&FarFile { woods_only: true, ..file.clone() }, &encode(&[0.0; 6], &[0.0; 6], &[0; 6], 0.05, 0.25), [0.0; 3]).unwrap().woods_only);
         let ground = [100.0, 101.05, 99.9, 120.0, 80.0, 100.0];
         let canopy = [0.0, 12.5, 0.0, 30.0, 0.0, 70.0];
         let land = [0x11, 0x23, 0x03, 0x05, 0x00, 0xF7];

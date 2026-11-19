@@ -953,7 +953,8 @@ mod tests {
 
     /// The library tracks with measured far land (a `.far` file named by
     /// their scenery): Zandvoort's (APE-355; the old tracks', APE-130 and
-    /// APE-155, went with them, APE-314).
+    /// APE-155, went with them, APE-314), Magny-Cours' and the Nurburgring's
+    /// (APE-418, from Copernicus GLO-30).
     fn measured() -> Vec<String> {
         let lib = TrackLibrary::load(&data()).unwrap();
         let files: Vec<String> = lib.tracks.iter().filter(|t| load(&t.file).1.far.is_some()).map(|t| t.file.clone()).collect();
@@ -985,7 +986,7 @@ mod tests {
     }
 
     /// Out across the edge of `inner` every 1 m, 64 times round it: no
-    /// step over [`STEP_MAX`] from the track's ground onto the far land's
+    /// step over [`step_max`] from the track's ground onto the far land's
     /// (the 20 m grid meets the 2 m one within its sampling, as the made-up
     /// land did). The largest step [m].
     fn seamless(file: &str, track: &Track, h: &Horizon) -> f64 {
@@ -1000,7 +1001,7 @@ mod tests {
             for s in -29..400 {
                 let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
                 let z = if h.covers(x, y) { h.height(x, y) } else { track.terrain().height(x, y) };
-                assert!((z - last).abs() < STEP_MAX, "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
+                assert!((z - last).abs() < step_max(file), "{file}: a {:.2} m step at ({x:.0}, {y:.0})", z - last);
                 worst = worst.max((z - last).abs());
                 last = z;
             }
@@ -1011,8 +1012,13 @@ mod tests {
     /// The largest step [`seamless`] allows [m]: Kent's chalk downs kept
     /// under 1.5 m; Zandvoort's edge crosses the dunes' faces, 1.83 m where
     /// it crosses one north of the circuit (APE-355; 5 of 27,456 steps over
-    /// 1.3 m).
-    const STEP_MAX: f64 = 2.0;
+    /// 1.3 m). The Nurburgring's crosses the Eifel's hillsides and the
+    /// circuit's embankments, 25 % and steeper, which the far land's 20 m
+    /// samples (its LiDAR ground's cell means there, APE-418) smooth: 2.00 m
+    /// where it crosses one west of the Mercedes-Arena.
+    fn step_max(file: &str) -> f64 {
+        if file.contains("nurburgring") { 2.5 } else { 2.0 }
+    }
 
     fn area(c: &[[f64; 2]; 4]) -> f64 {
         crate::scenery::polygon_area(c)
@@ -1200,7 +1206,7 @@ mod tests {
     /// Brands Hatch's, APE-130, and Cadwell Park's, Oulton Park's and
     /// Snetterton's, APE-155), 12 km square at 20 m: as stored away from
     /// the edges, the track's ground running on into it without a step (at
-    /// most [`STEP_MAX`] between 1 m samples out across the heightmap's
+    /// most [`step_max`] between 1 m samples out across the heightmap's
     /// edge), the plane beyond under all of it, the hedgerows outside the
     /// track's own scenery, and its villages and roads (APE-154) on it.
     /// Every measured far land's canopy is split into woods and trees
@@ -1237,7 +1243,14 @@ mod tests {
             let woods = m.woods.iter().filter(|&&w| w > 0.0).count();
             let treed = m.land.canopy.iter().filter(|&&w| w > 0.0).count();
             eprintln!("{file}: {} trees, {} hedgerows, {woods} of {treed} treed samples woods", h.trees.len(), h.hedgerows.len());
-            assert!(h.trees.len() > 2000 && woods > treed / 2, "{file}: {} trees, {woods} of {treed} woods", h.trees.len());
+            // From a surface model (APE-418) the canopy is the mapped
+            // woods' alone: almost all of it woods, few trees (at their
+            // edges); from LiDAR thousands of trees in the fields.
+            if m.land.woods_only {
+                assert!(woods > 9 * treed / 10 && woods > 10_000, "{file}: {woods} of {treed} woods");
+            } else {
+                assert!(h.trees.len() > 2000 && woods > treed / 2, "{file}: {} trees, {woods} of {treed} woods", h.trees.len());
+            }
         }
     }
 
@@ -1258,9 +1271,11 @@ mod tests {
                 let mid = [(g.from[0] + g.to[0]) * 0.5, (g.from[1] + g.to[1]) * 0.5];
                 assert!(h.covers(mid[0], mid[1]) && !(mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]), "{file}: {g:?}");
             }
-            // Villages and roads on the grid.
+            // Villages and roads on the grid (round Magny-Cours only the N7
+            // and two secondary roads: its departmental roads are tertiary,
+            // 32 lines in all, APE-418).
             let e = l.extent();
-            assert!(l.buildings.len() > 1000 && l.roads.len() > 50, "{file}: {l:?}");
+            assert!(l.buildings.len() > 1000 && l.roads.len() > 20, "{file}: {l:?}");
             for b in &l.buildings {
                 assert!(b.centre[0] > e[0] - 20.0 && b.centre[0] < e[2] + 20.0 && b.centre[1] > e[1] - 20.0 && b.centre[1] < e[3] + 20.0, "{file}: {b:?}");
                 assert!(b.half[0] >= b.half[1] && b.half[1] > 0.5 && b.height >= 0.25 && b.height <= 40.0, "{file}: {b:?}");

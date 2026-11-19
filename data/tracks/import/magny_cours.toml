@@ -95,6 +95,26 @@ notes = [
     "line is placed by hand from the aerial photo. Not an official or surveyed model.",
 ]
 
+# The far land (APE-418): 12 x 12 km on UTM 31N centred on the track's
+# ground, over the Allier's valley and the Nivernais' pasture and woods.
+# IGN serves no coarse grids, so the ground is Copernicus DEM GLO-30 (a
+# surface model, 1 arc-second), its blocks round the box read by HTTP
+# Range and resampled to 10 m; the woods are OpenStreetMap's, the ground
+# under them taken the depth the LiDAR HD ground measures under the
+# surface model there, and the heights moved onto NGF-IGN69 by the median
+# against it over open land. OpenStreetMap's land use, buildings and major
+# roads over it. Fetch with:
+#
+#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/magny_cours.toml
+[far]
+grid = [506600.0, 5184000.0, 518600.0, 5196000.0]
+cell = 10.0
+output = "tracks/magny_cours"
+dtm = "far_glo30_10m.tif"
+# What OpenStreetMap leaves unmapped here: the Charolais cattle country's
+# meadows and the cereal fields of the valley.
+unmapped = { arable = 0.4, field = 300.0 }
+
 # The entry in data/tracks/library.toml (written by the build).
 [library]
 name = "Magny-Cours"

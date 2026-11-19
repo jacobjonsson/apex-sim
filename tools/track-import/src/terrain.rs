@@ -246,11 +246,33 @@ impl Source {
     pub fn located(self, bbox: [f64; 4]) -> Self {
         match self {
             Self::CopernicusGlo30 { .. } => {
-                let zone = utm_zone(0.5 * (bbox[1] + bbox[3]));
-                Self::CopernicusGlo30 { zone, local: NATIONAL.iter().find(|s| holds(s.region().0, bbox)) }
+                let lon = 0.5 * (bbox[1] + bbox[3]);
+                Self::CopernicusGlo30 { zone: utm_zone(lon), local: NATIONAL.iter().find(|s| holds(s.region().0, bbox)) }
             }
             s => s,
         }
+    }
+
+    /// Who serves the far land's grids (`[far]`) for a track on this
+    /// source: its own ground and surface, scaled down on the server, for
+    /// the Environment Agency's and AHN4 (APE-130, APE-355); else
+    /// Copernicus GLO-30 resampled onto the track's grid (APE-418: every
+    /// other source is on a UTM zone), one surface model for both.
+    pub fn far_source(self) -> Self {
+        match self {
+            Self::EnvironmentAgency | Self::Ahn4 | Self::CopernicusGlo30 { .. } => self,
+            s => {
+                let Grid::Utm(zone) = s.grid() else { unreachable!("{s:?}: only the Environment Agency's and AHN4 are off UTM") };
+                Self::CopernicusGlo30 { zone, local: NATIONAL.iter().find(|n| **n == s) }
+            }
+        }
+    }
+
+    /// Whether the far land's grids are one surface model (Copernicus
+    /// GLO-30, APE-418), its ground and its surface one grid: the woods
+    /// then come from the land use, not from the surface less the ground.
+    pub fn far_surface_only(self) -> bool {
+        self.far_source().by_ranges()
     }
 
     /// The grid its rasters come on.
@@ -531,20 +553,26 @@ impl Source {
         self == Self::EnvironmentAgency
     }
 
-    /// Whether it serves the far land's coarse grids (`[far]`): the ground
-    /// and surface over a box kilometres wide, scaled down on the server
-    /// (the WCS scaling extension) to the far land's cell. The Environment
-    /// Agency's (APE-130) and AHN4's (APE-355).
+    /// Whether a track on it can have far land (`[far]`): every source can
+    /// since APE-418, from its own grids or from Copernicus GLO-30
+    /// ([`Source::far_source`]).
     pub fn has_far(self) -> bool {
-        matches!(self, Self::EnvironmentAgency | Self::Ahn4)
+        matches!(self.far_source(), Self::EnvironmentAgency | Self::Ahn4 | Self::CopernicusGlo30 { .. })
     }
 
     /// The far land's ground (`surface` false) or first-return surface over
-    /// grid box `g`, scaled down on the server to `cell` [m]; None for a
-    /// source without far grids.
+    /// grid box `g` at `cell` [m], from [`Source::far_source`]: scaled
+    /// down on the server (the WCS scaling extension), or Copernicus
+    /// GLO-30's blocks round the box resampled to 10 m, one grid for both
+    /// (asked for as the ground; None as the surface).
     pub fn far_coverage(self, g: [f64; 4], cell: f64, surface: bool) -> Option<Coverage> {
         let (w, h) = crate::fetch::far_size(g, cell);
-        match self {
+        match self.far_source() {
+            Self::CopernicusGlo30 { zone, .. } if !surface => Some(Coverage {
+                what: "far ground and surface (Copernicus DEM GLO-30, a surface model, 1 arc-second: the 1024 px blocks round the box, read by HTTP Range, resampled to 10 m)",
+                url: crate::copernicus::first_url(Grid::Utm(zone), g),
+                estimate: crate::copernicus::estimate(Grid::Utm(zone), g),
+            }),
             // About 6.5 bytes a cell (Brands Hatch's 1210 x 1200 were 9.4 MB).
             Self::EnvironmentAgency => Some(if surface {
                 Coverage { what: "far surface (EA LIDAR first return DSM, scaled down, GeoTIFF)", url: crate::fetch::scaled_url(crate::fetch::DSM_WCS, crate::fetch::DSM_COVERAGE, g, cell), estimate: w * h * 13 / 2 }
@@ -559,9 +587,8 @@ impl Source {
                 let (what, coverage) = if surface { ("far surface (AHN4 DSM, scaled down to the far cell, GeoTIFF)", AHN_DSM) } else { ("far terrain (AHN4 DTM, scaled down to the far cell, GeoTIFF)", AHN_DTM) };
                 Some(Coverage { what, url: format!("{}&SCALESIZE=x({w}),y({h})", ahn_url(coverage, g)), estimate: w * h * 3 })
             }
-            // IGN LiDAR HD: none yet (the far land would want Copernicus
-            // GLO-30 or IGN's RGE ALTI scaled down).
-            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::IgnLidarHd | Self::RlpDgm1 | Self::CopernicusGlo30 { .. } => None,
+            // The rest take GLO-30 (far_source), one grid.
+            _ => None,
         }
     }
 
@@ -569,17 +596,27 @@ impl Source {
     /// [bytes]: the land use, and the buildings and roads. Kent's farmland
     /// and villages ~35 and ~80 KB; the Netherlands are mapped field by
     /// field and house by house: round Zandvoort and Haarlem 24 and 88 MB
-    /// over 147 km^2 (163 and 600 KB, a third of it sea).
+    /// over 147 km^2 (163 and 600 KB, a third of it sea). Elsewhere a guess
+    /// between them (APE-418).
     pub fn far_osm_density(self) -> (f64, f64) {
         match self {
             Self::Ahn4 => (200e3, 700e3),
-            _ => (35e3, 80e3),
+            Self::EnvironmentAgency => (35e3, 80e3),
+            _ => (60e3, 160e3),
         }
     }
 
     /// The far file's credit for its ground and canopy, as comment lines.
     pub fn far_credit(self) -> Vec<String> {
-        match self {
+        match self.far_source() {
+            Self::CopernicusGlo30 { .. } => vec![
+                format!("Ground and woods: Copernicus DEM GLO-30, 1 arc-second, resampled to 10 m, {},", crate::copernicus::ATTRIBUTION),
+                "  from the AWS open-data bucket (https://copernicus-dem-30m.s3.amazonaws.com).".into(),
+                "  A surface model (TanDEM-X radar, 2011-2015): one grid for the ground and the surface, so no tree is".into(),
+                "  measured. The woods are OpenStreetMap's: under them the surface stands on the canopy, and the ground".into(),
+                "  is taken that far below it (the depth below); the canopy is drawn in them alone, at that depth.".into(),
+                "  No lone trees, hedge trees or roof heights (guessed from the footprints).".into(),
+            ],
             Self::Ahn4 => vec![
                 "Ground and canopy: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM scaled to 10 m,".into(),
                 "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0). CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/".into(),
@@ -638,7 +675,7 @@ mod tests {
         );
         // 660 x 880 cells: ~2.6 MB.
         assert!((2_000_000..3_000_000).contains(&c.estimate), "{}", c.estimate);
-        assert!(src.dsm(g).is_none() && !src.has_intensity() && !src.has_far());
+        assert!(src.dsm(g).is_none() && !src.has_intensity() && src.has_far() && src.far_surface_only());
         assert_eq!(src.time_zone(), "Europe/Rome");
         assert!(crate::fetch::check_bbox(src, [45.604, 9.270, 45.636, 9.299]).is_ok());
         assert!(crate::fetch::check_bbox(src, [51.356, 0.255, 51.3615, 0.266]).is_err());
@@ -684,7 +721,9 @@ mod tests {
         // axes x and y.
         let far = src.far_coverage(g, 10.0, true).unwrap();
         assert!(far.url.contains("coverageId=dsm_05m") && far.url.ends_with("&SCALESIZE=x(280),y(350)"), "{}", far.url);
-        assert!(Source::LombardiaDtm5.far_coverage(g, 10.0, false).is_none());
+        // Without far grids of its own, Lombardy's far land is GLO-30's (APE-418): one grid.
+        assert!(!src.far_surface_only() && Source::LombardiaDtm5.far_coverage(g, 10.0, true).is_none());
+        assert!(Source::LombardiaDtm5.far_coverage(g, 10.0, false).unwrap().url.starts_with(crate::copernicus::BUCKET));
         assert!(crate::fetch::check_bbox(src, [52.383, 4.535, 52.395, 4.552]).is_ok());
         assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_err());
         #[derive(serde::Deserialize)]
@@ -701,7 +740,10 @@ mod tests {
     fn ign_lidar_hd_over_a_box_in_tiles() {
         let src = Source::IgnLidarHd;
         assert_eq!(src.grid(), Grid::Utm(31));
-        assert!(src.tiled() && !src.by_profiles() && !src.has_far() && !src.has_intensity());
+        assert!(src.tiled() && !src.by_profiles() && src.has_far() && !src.has_intensity());
+        // The far land from GLO-30 on its grid (APE-418), credited so.
+        assert_eq!(src.far_source(), Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd) });
+        assert!(src.far_surface_only() && src.far_credit()[0].contains(crate::copernicus::ATTRIBUTION) && src.far_credit().iter().any(|l| l.contains("woods are OpenStreetMap's")));
         let g = [511_500.0, 5_188_600.0, 513_000.0, 5_190_400.0];
         let c = src.dtm(g);
         assert_eq!(
@@ -766,7 +808,7 @@ mod tests {
         let mc = named.located([46.8577, 3.1580, 46.8698, 3.1712]);
         assert_eq!(mc, Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd) });
         assert_eq!((mc.grid(), mc.time_zone(), mc.photo(), mc.dsm([0.0; 4]).is_none()), (Grid::Utm(31), "Europe/Paris", Some(crate::photo::Service::Ign), true));
-        assert!(mc.by_ranges() && !mc.tiled() && !mc.has_far() && mc.credits().contains("© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved"));
+        assert!(mc.by_ranges() && !mc.tiled() && mc.far_source() == mc && mc.far_surface_only() && mc.credits().contains("© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved"));
         // The Nurburgring: UTM 32, RLP's photo.
         assert_eq!(named.located([50.3225, 6.9320, 50.3391, 6.9521]).photo(), Some(crate::photo::Service::Rlp));
         let interlagos = named.located([-23.708, -46.703, -23.696, -46.692]);
@@ -788,7 +830,7 @@ mod tests {
         let c = src.dtm([711_000.0, 5_588_000.0, 713_000.0, 5_590_800.0]);
         assert_eq!(c.url, crate::profile::PROFIL);
         assert!((75_000_000..90_000_000).contains(&c.estimate), "{}", c.estimate);
-        assert!(src.dsm([0.0; 4]).is_none() && !src.has_intensity() && !src.has_far());
+        assert!(src.dsm([0.0; 4]).is_none() && !src.has_intensity() && src.far_surface_only());
         assert_eq!(src.time_zone(), "Europe/Brussels");
         assert!(crate::fetch::check_bbox(src, [50.4277, 5.9596, 50.4463, 5.9776]).is_ok());
         assert!(crate::fetch::check_bbox(src, [45.604, 9.270, 45.636, 9.299]).is_err());

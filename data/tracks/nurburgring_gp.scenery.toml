@@ -19431,3 +19431,9 @@ origin = [-1125.2, -1396.6]
 cell = 2.0
 cols = 887
 rows = 1053
+
+# The far land round the track (APE-130), and where this track's frame is on it:
+# Easting and northing on ETRS89 / UTM zone 32N (EPSG:25832), and height above DHHN2016 [m].
+[far]
+file = "nurburgring_gp.far.toml"
+frame = [353773.211, 5577786.588, 522.670]

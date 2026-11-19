@@ -42,6 +42,18 @@
 //! The grids come on the recipe's terrain source's grid (the British
 //! National Grid's, or RD New's for AHN4, APE-355) and heights above its
 //! datum.
+//!
+//! Elsewhere (APE-418: IGN's, Rhineland-Palatinate's or any other source
+//! without coarse grids of its own, and Copernicus GLO-30 itself) the far
+//! grids are GLO-30's, resampled onto the track's UTM grid: one surface
+//! model for both the ground and the surface ([`SurfaceModel`]). The woods
+//! then come from the land use ([`woods_from_land_use`]): the ground taken
+//! a depth under the model in the mapped woods (measured against the
+//! track's LiDAR ground where they meet, else [`WOOD_DEPTH`]), the canopy
+//! that depth in them and nowhere else; the heights moved onto the
+//! track's datum by the median against its ground over open land. No lone
+//! trees, hedge trees or roof heights (guessed); the far file says
+//! `woods_only`.
 
 use crate::geotiff::Raster;
 use crate::osm::{Relation, Way};
@@ -152,7 +164,37 @@ pub struct Inputs<'a> {
     pub unmapped: Unmapped,
     /// The sea's level (the recipe's `[far] sea`, APE-355).
     pub sea: Option<f64>,
+    /// Where `dtm` and `dsm` are one surface model (Copernicus GLO-30,
+    /// APE-418): the ground and the woods are then taken from it and the
+    /// land use ([`woods_from_land_use`]).
+    pub surface: Option<SurfaceModel<'a>>,
 }
+
+/// Far grids that are one surface model (APE-418).
+#[derive(Clone, Copy)]
+pub struct SurfaceModel<'a> {
+    /// The track's own LiDAR ground on the same grid, to measure the
+    /// surface model against where they meet; None where the track's
+    /// terrain is that surface model itself.
+    pub near: Option<&'a Raster>,
+}
+
+/// Under a mapped wood a surface model stands on the canopy: the ground
+/// is taken this far under it where the track's LiDAR does not measure it
+/// (APE-418: the Nurburgring's DGM1 measured Copernicus GLO-30 a median
+/// 10.2 m over the ground in 33,439 cells of the Eifel's woods; at
+/// Magny-Cours no mapped wood meets the LiDAR) [m].
+pub const WOOD_DEPTH: f64 = 10.0;
+/// The woods' edges taper over this many fetched cells either side (the
+/// radar's 30 m posts smear the canopy's edge).
+const WOOD_EDGE: usize = 2;
+/// Cells the near ground must share with the surface model to measure it:
+/// open land for its offset, the inside of woods for their depth.
+const OPEN_MIN: usize = 500;
+const WOODS_MIN: usize = 200;
+/// The track's LiDAR ground blends into the surface model's over this far
+/// inside its edge [m].
+const NEAR_BLEND: f64 = 200.0;
 
 /// The result.
 pub struct Built {
@@ -172,6 +214,10 @@ pub struct Built {
     pub roads: Vec<Road>,
     /// The sea's level, when the box reaches it (APE-355).
     pub sea: Option<f64>,
+    /// Its canopy is the mapped woods' alone (APE-418: from a surface
+    /// model), and what the far file's header says of how.
+    pub woods_only: bool,
+    pub notes: Vec<String>,
     pub report: Vec<String>,
     /// Overlay image (10 m a pixel, north up).
     pub image: (usize, usize, Vec<u8>),
@@ -359,6 +405,11 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
             *c = LandUse::Water as u8;
         }
     }
+    // One surface model (APE-418): the ground and the woods' canopy from it
+    // and the mapped woods.
+    let mut notes = Vec::new();
+    let woods = i.surface.map(|sm| woods_from_land_use(i.dtm, sm, &cells, &mut report, &mut notes));
+    let i = &Inputs { dtm: woods.as_ref().map_or(i.dtm, |w| &w.0), dsm: woods.as_ref().map_or(i.dsm, |w| &w.1), unmapped: i.unmapped.clone(), ..*i };
     // The shore: the unmapped land the sea washes (the beach below the
     // mapped one, wet sand to the waterline), sand.
     if let Some(z) = i.sea {
@@ -517,8 +568,9 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
     }
     report.push(format!("hedges: {} mapped, {:.0} km, {} trees standing in them", hedges.len(), hedge_length / 1000.0, hedge_trees.len()));
 
-    // Buildings and roads (APE-154).
-    let chm_cell = |c: isize, r: isize| (c >= 0 && r >= 0 && (c as usize) < cols10 && (r as usize) < rows10).then(|| chm[r as usize * cols10 + c as usize]);
+    // Buildings and roads (APE-154). A surface model's canopy (APE-418) is
+    // the woods', never a roof: no roof is read from it.
+    let chm_cell = |c: isize, r: isize| (woods.is_none() && c >= 0 && r >= 0 && (c as usize) < cols10 && (r as usize) < rows10).then(|| chm[r as usize * cols10 + c as usize]);
     let (buildings, roads) = villages(i, origin, &chm_cell, (west, north, fetched), &mut report);
 
     // Overlay at 10 m: land use, shaded by the hill, the canopy darker;
@@ -604,7 +656,160 @@ pub fn build(i: &Inputs) -> Result<Built, String> {
     }
 
     let sea = i.sea.filter(|_| sea_samples > 0);
-    Ok(Built { origin, cols, rows, ground, canopy, land, hedges, hedge_trees, buildings, roads, sea, report, image: (cols10, rows10, rgb) })
+    let woods_only = woods.is_some();
+    Ok(Built { origin, cols, rows, ground, canopy, land, hedges, hedge_trees, buildings, roads, sea, woods_only, notes, report, image: (cols10, rows10, rgb) })
+}
+
+/// The middle of a sorted list.
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The mean of `r`'s pixels whose middles lie in box [x0, y0, x1, y1];
+/// None where under half of them have data.
+fn cell_mean(r: &Raster, [x0, y0, x1, y1]: [f64; 4]) -> Option<f64> {
+    let (e0, n1, p, q) = (r.origin.0, r.origin.1, r.pixel.0, r.pixel.1);
+    let first = |v: f64| (v - 0.5).ceil();
+    let (c0, c1) = (first((x0 - e0) / p), first((x1 - e0) / p));
+    let (r0, r1) = (first((n1 - y1) / q), first((n1 - y0) / q));
+    let all = (c1 - c0) * (r1 - r0);
+    let (c0, c1) = (c0.max(0.0) as isize, c1.min(r.cols as f64) as isize);
+    let (r0, r1) = (r0.max(0.0) as isize, r1.min(r.rows as f64) as isize);
+    let (mut sum, mut count) = (0.0, 0usize);
+    for row in r0..r1 {
+        for col in c0..c1 {
+            if let Some(z) = r.at(col, row) {
+                sum += z;
+                count += 1;
+            }
+        }
+    }
+    (all > 0.0 && count as f64 >= 0.5 * all).then(|| sum / count as f64)
+}
+
+/// The ground and the surface from one surface model (APE-418: Copernicus
+/// GLO-30), given the fetched cells' land use.
+///
+/// Over open land the model is the ground. Under a mapped wood it stands
+/// on the canopy (the radar sees the crowns, partly through them), so the
+/// ground is taken a depth under it there, tapered over [`WOOD_EDGE`]
+/// cells either side of the wood's edge (the 30 m posts smear the edge),
+/// and the canopy is that depth in the wood alone (no lone trees, hedges
+/// or roofs: the model cannot tell them from the ground at 30 m). Where
+/// the track's LiDAR ground (`near`) shares cells with it, the model is
+/// measured against it: its offset over open land (the datums', EGM2008
+/// against the national one, and the radar's bias), taken off all of it,
+/// and the depth, the median over the cells inside woods; else
+/// [`WOOD_DEPTH`] and no offset. Where the track's LiDAR ground reaches,
+/// the ground is its own (the mean over each cell), blended into the
+/// model's over [`NEAR_BLEND`] inside its edge: the far land meets the
+/// track's ground as measured.
+///
+/// `surface`: the model on the fetched cells. Returns the ground and the
+/// surface (the ground with the canopy over the woods).
+fn woods_from_land_use(surface: &Raster, sm: SurfaceModel, cells: &[u8], report: &mut Vec<String>, notes: &mut Vec<String>) -> (Raster, Raster) {
+    let (cols, rows, cell) = (surface.cols, surface.rows, surface.pixel.0);
+    let n = cols * rows;
+    let wood: Vec<bool> = cells.iter().map(|&c| LandUse::from_code(c) == LandUse::Wood).collect();
+    // The share of wood in the (2 WOOD_EDGE + 1)^2 cells round each.
+    let mut sum = vec![0u32; (cols + 1) * (rows + 1)];
+    for r in 0..rows {
+        for c in 0..cols {
+            sum[(r + 1) * (cols + 1) + c + 1] = u32::from(wood[r * cols + c]) + sum[r * (cols + 1) + c + 1] + sum[(r + 1) * (cols + 1) + c] - sum[r * (cols + 1) + c];
+        }
+    }
+    let share: Vec<f64> = (0..n)
+        .map(|k| {
+            let (c, r) = (k % cols, k / cols);
+            let (c0, c1, r0, r1) = (c.saturating_sub(WOOD_EDGE), (c + WOOD_EDGE + 1).min(cols), r.saturating_sub(WOOD_EDGE), (r + WOOD_EDGE + 1).min(rows));
+            let s = sum[r1 * (cols + 1) + c1] + sum[r0 * (cols + 1) + c0] - sum[r0 * (cols + 1) + c1] - sum[r1 * (cols + 1) + c0];
+            f64::from(s) / ((c1 - c0) * (r1 - r0)) as f64
+        })
+        .collect();
+    // The track's ground over each cell, where it reaches, and how far in
+    // from its edge.
+    let near: Vec<Option<(f64, f64)>> = (0..n)
+        .map(|k| {
+            let near = sm.near?;
+            let (c, r) = (k % cols, k / cols);
+            let (x0, y1) = (surface.origin.0 + c as f64 * cell, surface.origin.1 - r as f64 * cell);
+            let mean = cell_mean(near, [x0, y1 - cell, x0 + cell, y1])?;
+            let (e0, n1) = near.origin;
+            let (e1, n0) = (e0 + near.cols as f64 * near.pixel.0, n1 - near.rows as f64 * near.pixel.1);
+            let inside = (x0 - e0).min(e1 - x0 - cell).min(y1 - cell - n0).min(n1 - y1);
+            Some((mean, inside))
+        })
+        .collect();
+    // The model against it.
+    let (mut open, mut inside) = (Vec::new(), Vec::new());
+    for k in 0..n {
+        let (Some(s), Some((g, _))) = (surface.at((k % cols) as isize, (k / cols) as isize), near[k]) else { continue };
+        let land = LandUse::from_code(cells[k]);
+        if share[k] == 0.0 && !matches!(land, LandUse::Built | LandUse::Water) {
+            open.push(s - g);
+        } else if wood[k] && share[k] == 1.0 {
+            inside.push(s - g);
+        }
+    }
+    let measured_open = open.len() >= OPEN_MIN;
+    let offset = if measured_open { median(&mut open) } else { 0.0 };
+    let measured_woods = inside.len() >= WOODS_MIN;
+    let depth = if measured_woods { (median(&mut inside) - offset).max(0.0) } else { WOOD_DEPTH };
+    let mut ground = surface.clone();
+    let mut top = surface.clone();
+    let mut lidar = 0usize;
+    for k in 0..n {
+        let Some(s) = surface.at((k % cols) as isize, (k / cols) as isize) else { continue };
+        let mut g = s - offset - depth * share[k];
+        // The track's own ground where it reaches.
+        if let Some((z, d)) = near[k] {
+            let b = (d / NEAR_BLEND).clamp(0.0, 1.0);
+            let b = b * b * (3.0 - 2.0 * b);
+            g += b * (z - g);
+            lidar += usize::from(b > 0.0);
+        }
+        ground.data[k] = g as f32;
+        top.data[k] = if wood[k] { (s - offset).max(g) as f32 } else { g as f32 };
+    }
+    if sm.near.is_some() {
+        report.push(format!("the track's LiDAR ground: {:.2} km^2 of the box, its own there (each cell's mean), blended into the surface model's over {NEAR_BLEND} m inside its edge", lidar as f64 * cell * cell / 1e6));
+    }
+    let woods = 100.0 * wood.iter().filter(|&&w| w).count() as f64 / n as f64;
+    if measured_open {
+        let rms = (open.iter().map(|d| (d - offset).powi(2)).sum::<f64>() / open.len() as f64).sqrt();
+        let mut abs: Vec<f64> = open.iter().map(|d| (d - offset).abs()).collect();
+        abs.sort_by(f64::total_cmp);
+        report.push(format!(
+            "surface model against the track's LiDAR ground over the {} open cells they share (no wood within {} m, not built on): median {offset:+.2} m, taken off all of it; then RMS {rms:.2} m, 95 % within {:.2} m",
+            open.len(),
+            WOOD_EDGE as f64 * cell,
+            abs[abs.len() * 95 / 100]
+        ));
+    } else {
+        report.push(format!("surface model: {} open cells shared with the track's LiDAR ground (under {OPEN_MIN}): no offset taken off", open.len()));
+    }
+    let how = if measured_woods {
+        let rms = (inside.iter().map(|d| (d - offset - depth).powi(2)).sum::<f64>() / inside.len() as f64).sqrt();
+        report.push(format!(
+            "woods: {woods:.0} % of the box mapped; inside them ({} cells shared with the track's LiDAR ground) the surface model stands a median {depth:.1} m over it (RMS {rms:.1} m about that): the ground taken that far under it in every mapped wood, tapered over {} m either side of its edge, its canopy that tall",
+            inside.len(),
+            WOOD_EDGE as f64 * cell
+        ));
+        format!("{depth:.1} m, the median the track's LiDAR ground measured under {} cells of mapped wood", inside.len())
+    } else {
+        report.push(format!(
+            "woods: {woods:.0} % of the box mapped; {} cells inside them shared with the track's LiDAR ground (under {WOODS_MIN}): the ground taken {WOOD_DEPTH} m under the surface model in every mapped wood, tapered over {} m either side of its edge, its canopy that tall",
+            inside.len(),
+            WOOD_EDGE as f64 * cell
+        ));
+        format!("{WOOD_DEPTH:.1} m, about what the Nurburgring's LiDAR ground measured under its woods (APE-418; none of the mapped woods here meets the track's LiDAR)")
+    };
+    notes.push(format!("  The depth here: {how}."));
+    if measured_open {
+        notes.push(format!("  All of it moved {:+.2} m onto the track's datum (the median against its LiDAR ground over open land).", -offset));
+    }
+    (ground, top)
 }
 
 /// What a fetched cell is (APE-355, [`find_water`]).
@@ -1235,6 +1440,10 @@ pub fn file_text(b: &Built, header: &[String], file: &str) -> String {
     let _ = writeln!(t, "rows = {}", b.rows);
     let _ = writeln!(t, "scale = {SCALE}");
     let _ = writeln!(t, "canopy_scale = {CANOPY_SCALE}");
+    if b.woods_only {
+        let _ = writeln!(t, "# The canopy is the mapped woods' alone (APE-418): the ground and the surface are one surface model.");
+        let _ = writeln!(t, "woods_only = true");
+    }
     if let Some(z) = b.sea {
         let _ = writeln!(t, "# The sea's level [m above the datum] (APE-355): its samples are water at it.");
         let _ = writeln!(t, "sea = {z:.2}");
@@ -1442,7 +1651,7 @@ mod tests {
     }
 
     fn inputs<'a>(dtm: &'a Raster, dsm: &'a Raster, to_grid: ToGrid<'a>, unmapped: Unmapped) -> Inputs<'a> {
-        Inputs { dtm, dsm, ways: &[], relations: &[], built: &[], grid: [0.0, 0.0, 10.0 * dtm.cols as f64, 10.0 * dtm.rows as f64], to_grid, outline: &[], unmapped, sea: None }
+        Inputs { dtm, dsm, ways: &[], relations: &[], built: &[], grid: [0.0, 0.0, 10.0 * dtm.cols as f64, 10.0 * dtm.rows as f64], to_grid, outline: &[], unmapped, sea: None, surface: None }
     }
 
     /// A bridge's deck (APE-160): over a valley 10 m deep, at the surface
@@ -1465,6 +1674,56 @@ mod tests {
         // under at most.
         let (deck, _) = deck_of_missed(&dtm, &line);
         assert!(deck.iter().all(|&z| (49.5 - 1e-6..=50.0).contains(&z)), "{deck:?}");
+    }
+
+    /// One surface model (APE-418) over 100 x 100 cells of 10 m sloping
+    /// 1 in 20, standing 18 m higher over a mapped wood 400 m square in the
+    /// middle, and 0.5 m over the track's LiDAR ground (its datum), which
+    /// covers the west 600 m and the wood's west half: the offset and the
+    /// woods' depth measured against that ground, the ground back on it
+    /// inside the wood and out in the open beyond the LiDAR, tapered at
+    /// the wood's edge, the canopy in the wood alone; over the LiDAR its
+    /// ground. Without the LiDAR ground, the depth is [`WOOD_DEPTH`] and
+    /// nothing is moved.
+    #[test]
+    fn woods_come_from_the_land_use_on_a_surface_model() {
+        let (cols, rows) = (100, 100);
+        let in_wood = |c: usize, r: usize| (30..70).contains(&c) && (30..70).contains(&r);
+        let plane = |x: f64, _: f64| 50.0 + 0.05 * x;
+        // A ditch the surface model is too coarse to see.
+        let near = raster(60, rows, |x, y| plane(x, y) - if (250.0..260.0).contains(&x) { 2.0 } else { 0.0 });
+        let mut surface = raster(cols, rows, |x, y| plane(x, y) + 0.5);
+        let mut cells = vec![LandUse::Arable as u8; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                if in_wood(c, r) {
+                    surface.data[r * cols + c] += 18.0;
+                    cells[r * cols + c] = LandUse::Wood as u8;
+                }
+            }
+        }
+        let (mut report, mut notes) = (Vec::new(), Vec::new());
+        let (ground, top) = woods_from_land_use(&surface, SurfaceModel { near: Some(&near) }, &cells, &mut report, &mut notes);
+        let at = |r: &Raster, c: usize, rr: usize| r.at(c as isize, rr as isize).unwrap();
+        let flat = |c: usize| plane((c as f64 + 0.5) * 10.0, 0.0);
+        for (c, r) in [(5, 5), (50, 50), (95, 40), (35, 35), (15, 50)] {
+            assert!((at(&ground, c, r) - flat(c)).abs() < 1e-3, "({c}, {r}): {} against {}", at(&ground, c, r), flat(c));
+        }
+        // The ditch, in the LiDAR's own ground (200 m inside its edge).
+        assert!((at(&ground, 25, 50) - (flat(25) - 2.0)).abs() < 1e-3, "{}", at(&ground, 25, 50));
+        // The canopy: 18 m in the wood, none outside.
+        assert!((at(&top, 50, 50) - at(&ground, 50, 50) - 18.0).abs() < 1e-3);
+        assert_eq!(at(&top, 27, 50), at(&ground, 27, 50));
+        // At the wood's east edge, inside and out, part of the depth.
+        let edge = at(&surface, 69, 50) - 0.5 - at(&ground, 69, 50);
+        assert!(edge > 5.0 && edge < 15.0, "{edge}");
+        assert!(at(&ground, 70, 50) < flat(70) - 1.0);
+        assert!(report.iter().any(|l| l.contains("median +0.50 m")) && report.iter().any(|l| l.contains("a median 18.0 m over it")), "{report:?}");
+        assert!(notes.iter().any(|l| l.contains("-0.50 m onto the track's datum")), "{notes:?}");
+        // Without it: the depth assumed, the heights as they are.
+        let (ground, _) = woods_from_land_use(&surface, SurfaceModel { near: None }, &cells, &mut Vec::new(), &mut notes);
+        assert!((at(&ground, 50, 50) - (at(&surface, 50, 50) - WOOD_DEPTH)).abs() < 1e-3);
+        assert_eq!(at(&ground, 5, 5), at(&surface, 5, 5));
     }
 
     fn deck_of_missed(dtm: &Raster, line: &[[f64; 2]]) -> (Vec<f64>, f64) {

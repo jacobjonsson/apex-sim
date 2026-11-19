@@ -26,7 +26,9 @@
 //! - with a `[far]` table (APE-130): the far land, a grid box kilometres
 //!   round the circuit, as the same DTM and DSM scaled down on the server
 //!   (the WCS scaling extension's `SCALESIZE`) to the table's cell (the
-//!   Environment Agency's, or AHN4's, APE-355), and an Overpass query for
+//!   Environment Agency's, or AHN4's, APE-355; for any other source
+//!   Copernicus GLO-30's blocks round the box by HTTP Range, resampled
+//!   onto the track's grid, one grid for both, APE-418), and an Overpass query for
 //!   the land use (`landuse=*`; `natural=wood` and the coast's and dunes'
 //!   `natural` areas, beach, sand, heath, water...; ways and multipolygons)
 //!   and `barrier=hedge` ways over it. These answers
@@ -257,7 +259,10 @@ pub fn built_query(bbox: [f64; 4]) -> String {
 /// (`terrain::Source::far_coverage`); Overpass land use runs ~25-40
 /// KB/km^2 in Kent's farmland (5.6 MB over 154 km^2). The buildings run
 /// ~500 bytes each as bare geometry; at ~160 a km^2 (Kent's villages and
-/// Swanley's edge) about 80 KB/km^2. None for a source without far grids.
+/// Swanley's edge) about 80 KB/km^2. Where the far grids are Copernicus
+/// GLO-30's (APE-418, `terrain::Source::far_source`) one download, the
+/// blocks round the box by HTTP Range resampled onto the track's grid, is
+/// both the ground and the surface (`dtm`; `dsm` is not fetched).
 pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let (w, h) = far_size(f.grid, f.cell);
     let source_grid = f.terrain.grid();
@@ -265,32 +270,50 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let km2 = area_km2(bbox);
     let [s, we, n, e] = bbox;
     let grid = |what: &str| format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} at {} m ({w} x {h}){what}", f.grid[0], f.grid[2], f.grid[1], f.grid[3], f.cell);
-    let (Some(dtm), Some(dsm)) = (f.terrain.far_coverage(f.grid, f.cell, false), f.terrain.far_coverage(f.grid, f.cell, true)) else {
+    let Some(dtm) = f.terrain.far_coverage(f.grid, f.cell, false) else {
         return Vec::new();
     };
-    let (landuse, built) = f.terrain.far_osm_density();
-    let (landuse, built) = ((km2 * landuse) as u64, (km2 * built) as u64);
-    vec![
-        Download {
+    let mut plan = if f.terrain.far_surface_only() {
+        vec![Download {
             what: dtm.what,
-            kind: Kind::Terrain(source_grid),
+            kind: Kind::Ranges { grid: source_grid, area: f.grid.map(|v| v.round() as i32) },
             path: f.dtm.clone(),
             url: dtm.url,
             query: None,
             estimate: dtm.estimate,
-            area: grid(""),
+            area: grid(&format!("; the 1024 px blocks that hold it, resampled to {} m", crate::copernicus::CELL)),
             cap: Some(FAR_CAP * dtm.estimate),
-        },
-        Download {
-            what: dsm.what,
-            kind: Kind::Terrain(source_grid),
-            path: f.dsm.clone(),
-            url: dsm.url,
-            query: None,
-            estimate: dsm.estimate,
-            area: grid(", as the far terrain"),
-            cap: Some(FAR_CAP * dsm.estimate),
-        },
+        }]
+    } else {
+        let Some(dsm) = f.terrain.far_coverage(f.grid, f.cell, true) else {
+            return Vec::new();
+        };
+        vec![
+            Download {
+                what: dtm.what,
+                kind: Kind::Terrain(source_grid),
+                path: f.dtm.clone(),
+                url: dtm.url,
+                query: None,
+                estimate: dtm.estimate,
+                area: grid(""),
+                cap: Some(FAR_CAP * dtm.estimate),
+            },
+            Download {
+                what: dsm.what,
+                kind: Kind::Terrain(source_grid),
+                path: f.dsm.clone(),
+                url: dsm.url,
+                query: None,
+                estimate: dsm.estimate,
+                area: grid(", as the far terrain"),
+                cap: Some(FAR_CAP * dsm.estimate),
+            },
+        ]
+    };
+    let (landuse, built) = f.terrain.far_osm_density();
+    let (landuse, built) = ((km2 * landuse) as u64, (km2 * built) as u64);
+    plan.extend([
         Download {
             what: "far land use (OSM landuse, natural=wood/water/beach/heath..., barrier=hedge, Overpass JSON)",
             kind: Kind::OverpassMaybeEmpty,
@@ -311,7 +334,8 @@ pub fn far_plan(f: &FarSources) -> Vec<Download> {
             area: format!("lat {s}..{n}, lon {we}..{e} ({km2:.0} km^2)"),
             cap: Some(FAR_CAP * built),
         },
-    ]
+    ]);
+    plan
 }
 
 fn overpass_bbox([s, w, n, e]: [f64; 4]) -> String {
@@ -892,13 +916,10 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
     if !src.terrain.has_intensity() && src.intensity.is_some() {
         return Err(format!("the terrain source {:?} has no LiDAR intensity tiles yet: drop `intensity` from the recipe", src.terrain).into());
     }
-    if !src.terrain.has_far() && src.far.is_some() {
-        return Err(format!("the terrain source {:?} has no far-land grids yet: drop `[far]` from the recipe", src.terrain).into());
-    }
     let mut all = if opts.far_only { Vec::new() } else { plan(src) };
     match &src.far {
         Some(f) => {
-            check_bbox(src.terrain, grid_to_bbox(src.terrain.grid(), f.grid))?;
+            check_bbox(src.terrain.far_source(), grid_to_bbox(src.terrain.grid(), f.grid))?;
             all.extend(far_plan(f));
         }
         None if opts.far_only => return Err("--far: the recipe has no [far] table".into()),
@@ -927,11 +948,21 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("  size:   ~{} (estimate){}", human_size(d.estimate), d.cap.map_or(String::new(), |c| format!("; stops past {}", human_size(c))));
         println!("  action: {state}");
     }
-    println!(
-        "Licences: {}; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0{}.",
-        src.terrain.licence_line(),
-        if src.photo.is_some() { format!("; {}", photo::Service::of(src.terrain).licence_line()) } else { String::new() }
-    );
+    // The far land's own grids' licence, where they are another source's
+    // (Copernicus GLO-30's, APE-418).
+    let far_grids = src.far.as_ref().map(|_| src.terrain.far_source()).filter(|&f| f != src.terrain);
+    let mut licences = Vec::new();
+    if !(opts.far_only && far_grids.is_some()) {
+        licences.push(src.terrain.licence_line().to_string());
+    }
+    if let Some(f) = far_grids {
+        licences.push(format!("the far land's grids: {}", f.licence_line()));
+    }
+    licences.push("OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0".into());
+    if src.photo.is_some() && !opts.far_only {
+        licences.push(photo::Service::of(src.terrain).licence_line().to_string());
+    }
+    println!("Licences: {}.", licences.join("; "));
     if todo.is_empty() {
         println!("Nothing to download.");
         return Ok(());
@@ -1191,8 +1222,30 @@ mod tests {
         let b = grid_to_bbox(Grid::Rd, f.grid);
         assert!(check_bbox(terrain::Source::Ahn4, b).is_ok(), "{b:?}");
         assert!(p[2].area.contains(&format!("lat {}..{}", b[0], b[2])), "{}", p[2].area);
-        // A source without far grids plans none.
-        assert!(far_plan(&FarSources { terrain: terrain::Source::WalloniaMnt, ..f }).is_empty());
+    }
+
+    /// Magny-Cours' far land (APE-418): IGN serves no coarse grids, so one
+    /// download of Copernicus GLO-30's blocks round the 12 km box (one 1024
+    /// px block of N46 E003), resampled onto UTM 31N, is its ground and
+    /// surface; then the Overpass queries.
+    #[test]
+    fn far_plan_from_copernicus() {
+        let f = FarSources {
+            terrain: terrain::Source::IgnLidarHd,
+            grid: [506_600.0, 5_184_000.0, 518_600.0, 5_196_000.0],
+            cell: 10.0,
+            dtm: "d/a.tif".into(),
+            dsm: "d/b.tif".into(),
+            landuse: "d/c.json".into(),
+            built: "d/e.json".into(),
+        };
+        let p = far_plan(&f);
+        assert_eq!(p.len(), 3);
+        assert_eq!((p[0].kind, p[0].path.as_path()), (Kind::Ranges { grid: Grid::Utm(31), area: [506_600, 5_184_000, 518_600, 5_196_000] }, Path::new("d/a.tif")));
+        assert_eq!(p[0].url, crate::copernicus::tile_url(46, 3));
+        assert_eq!(p[0].estimate, crate::copernicus::HEADER_BYTES + 2_700_000);
+        assert!(p[1].query.as_deref().is_some_and(|q| q.contains("way[\"landuse\"]")) && p[2].query.as_deref().is_some_and(|q| q.contains("way[\"building\"]")));
+        assert!(check_bbox(f.terrain.far_source(), grid_to_bbox(Grid::Utm(31), f.grid)).is_ok());
     }
 
     /// The photo (APE-316): one download over the box round the raceway
