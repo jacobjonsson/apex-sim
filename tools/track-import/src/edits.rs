@@ -8,9 +8,11 @@
 //! the National Grid in England, UTM elsewhere), not in the track frame:
 //! the track frame's origin is the start line, which moves when the
 //! centreline or the start moves, while the grid stays put. Stretches of
-//! the lap are given by two grid points (`from`, `to`), each taken to the
-//! nearest station of the built lap, in driving order (`to` before `from`
-//! runs across the start line).
+//! the lap are given by two grid points (`from`, `to`) in driving order
+//! (`to` before `from` runs across the start line), each taken to the leg
+//! of the built lap it lies beside on the edit's side, the two ends a
+//! plausible stretch apart (`apply::stretch_s`: in a hairpin the nearest
+//! centreline may be the other leg's).
 //!
 //! Every edit has an `id` (unique in the file, short: notes and reports name
 //! it), an optional `note` (why), and `enabled` (default true; false keeps
@@ -34,10 +36,12 @@
 //! id = "k1"                     # stretch with this one; delete: removes them
 //! action = "set"
 //! side = "right"
-//! from = [97500.0, 489600.0]
-//! to = [97520.0, 489640.0]
+//! from = [97500.0, 489600.0]    # just beyond the edge on `side`: each end goes to
+//! to = [97520.0, 489640.0]      # the leg of the lap it is beside (apply::stretch_s)
 //! width = 1.4                   # set only (default: the track's kerb_width)
 //! kind = "raised"               # set only: raised | flat
+//! replace = "whole"             # overlapping (default): what overlaps is trimmed
+//!                               # 1 m clear; whole: removed entirely
 //!
 //! [[runoff]]                    # as kerbs; set needs surface and depth
 //! id = "r1"
@@ -64,6 +68,11 @@
 //! [pit_lane]                    # the pit lane's width, and/or its centreline in
 //! width = 11.5                  # place of OpenStreetMap's (entry to exit)
 //! points = [[97500.0, 489600.0], [97520.0, 489640.0]]
+//!
+//! [[corner]]                    # a corner's name over a stretch (from, to on or by
+//! name = "Tarzanbocht"          # the centreline, in driving order): the editor's
+//! from = [97500.0, 489600.0]    # names ahead of OpenStreetMap's; no effect on the
+//! to = [97520.0, 489640.0]      # build but its report. No id.
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +111,8 @@ pub struct Edits {
     pub stands: Vec<StandEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pit_lane: Option<PitEdit>,
+    #[serde(default, rename = "corner", skip_serializing_if = "Vec::is_empty")]
+    pub corners: Vec<CornerName>,
 }
 
 fn yes() -> bool {
@@ -133,6 +144,27 @@ impl Side {
 pub enum Action {
     Set,
     Delete,
+}
+
+/// What a kerb or run-off edit does to the kerbs or zones on its side that
+/// overlap its stretch (before a set puts its own in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Replace {
+    /// Trimmed to 1 m clear of the stretch; what is left either side stays.
+    #[default]
+    Overlapping,
+    /// Removed entirely, however far they reach beyond the stretch.
+    Whole,
+}
+
+impl Replace {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Overlapping => "overlapping",
+            Self::Whole => "whole",
+        }
+    }
 }
 
 /// Add a barrier, or delete the ones near a point.
@@ -196,6 +228,9 @@ pub struct KerbEdit {
     /// `raised` or `flat` (set; default raised).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// What becomes of the kerbs it overlaps (default: trimmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<Replace>,
 }
 
 /// A run-off zone set or deleted over a stretch.
@@ -217,6 +252,9 @@ pub struct RunoffEdit {
     /// Beyond the kerb's outer edge [m] (set), 1 .. 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<f64>,
+    /// What becomes of the zones it overlaps (default: trimmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<Replace>,
 }
 
 /// A barrier added along a polyline, or the barriers near a point deleted.
@@ -253,6 +291,20 @@ pub struct StandEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f64>,
     pub corners: Vec<GridPoint>,
+}
+
+/// A corner's name over a stretch of the lap: `from` and `to` go to the
+/// lap as a kerb's do (on or beside the centreline, in driving order).
+/// Read by the track editor (ahead of OpenStreetMap's names) and listed in
+/// the build's report; the track itself is not changed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CornerName {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub from: GridPoint,
+    pub to: GridPoint,
 }
 
 /// The pit lane's width and/or centreline.
@@ -395,6 +447,14 @@ impl Edits {
         if self.start.as_ref().is_some_and(|s| !finite(&s.at)) {
             return Err("start: at must be numbers".into());
         }
+        for c in &self.corners {
+            if c.name.trim().is_empty() {
+                return Err("corner: needs a name".into());
+            }
+            if !finite(&c.from) || !finite(&c.to) {
+                return Err(format!("corner {:?}: from and to must be numbers", c.name));
+            }
+        }
         Ok(())
     }
 
@@ -453,6 +513,9 @@ impl Edits {
             if let Some(k) = &e.kind {
                 let _ = writeln!(t, "kind = {}", quote(k));
             }
+            if let Some(r) = e.replace {
+                let _ = writeln!(t, "replace = {}", quote(r.name()));
+            }
         }
         for e in &self.runoff {
             head(&mut t, "runoff", &e.id, e.enabled, &e.note);
@@ -465,6 +528,9 @@ impl Edits {
             }
             if let Some(d) = e.depth {
                 let _ = writeln!(t, "depth = {d:.1}");
+            }
+            if let Some(r) = e.replace {
+                let _ = writeln!(t, "replace = {}", quote(r.name()));
             }
         }
         for e in &self.barriers {
@@ -488,6 +554,15 @@ impl Edits {
                 let _ = writeln!(t, "height = {h:.1}");
             }
             pts(&mut t, "corners", &e.corners);
+        }
+        for c in &self.corners {
+            let _ = writeln!(t, "\n[[corner]]");
+            let _ = writeln!(t, "name = {}", quote(&c.name));
+            if let Some(n) = &c.note {
+                let _ = writeln!(t, "note = {}", quote(n));
+            }
+            let _ = writeln!(t, "from = {}", pt(&c.from));
+            let _ = writeln!(t, "to = {}", pt(&c.to));
         }
         if let Some(p) = &self.pit_lane {
             let _ = writeln!(t, "\n[pit_lane]");
@@ -551,6 +626,7 @@ mod tests {
                 to: [3.0, 4.0],
                 width: Some(1.4),
                 kind: Some("flat".into()),
+                replace: Some(Replace::Whole),
             }],
             runoff: vec![RunoffEdit {
                 id: "r1".into(),
@@ -562,6 +638,7 @@ mod tests {
                 to: [3.0, 4.0],
                 surface: Some("gravel".into()),
                 depth: Some(25.0),
+                replace: None,
             }],
             barriers: vec![BarrierEdit { id: "b1".into(), enabled: true, note: None, action: BarrierAction::Delete, kind: None, points: vec![[5.0, 6.0]] }],
             stands: vec![StandEdit {
@@ -575,6 +652,7 @@ mod tests {
                 corners: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
             }],
             pit_lane: Some(PitEdit { note: None, width: Some(11.5), points: None }),
+            corners: vec![CornerName { name: "Château d'Eau".into(), note: Some("placed by agent".into()), from: [7.0, 8.0], to: [9.0, 10.0] }],
         }
     }
 
@@ -603,6 +681,8 @@ mod tests {
             ("[[barrier]]\nid = \"x\"\naction = \"add\"\nkind = \"hedge\"\npoints = [[0.0, 0.0], [1.0, 1.0]]\n", "guard_rail"),
             ("[[stand]]\nid = \"x y\"\nname = \"a\"\ncorners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]\n", "letters"),
             ("[[edge]]\nid = \"x\"\nside = \"left\"\npoints = [[0.0, 0.0], [1.0, 1.0]]\ncolour = 3\n", "unknown field"),
+            ("[[kerb]]\nid = \"x\"\naction = \"set\"\nside = \"left\"\nfrom = [0.0, 0.0]\nto = [1.0, 1.0]\nreplace = \"all\"\n", "unknown variant"),
+            ("[[corner]]\nname = \" \"\nfrom = [0.0, 0.0]\nto = [1.0, 1.0]\n", "needs a name"),
         ] {
             let err = Edits::parse(bad).unwrap_err();
             assert!(err.contains(says), "{bad}: {err}");
