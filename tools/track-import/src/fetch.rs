@@ -36,6 +36,9 @@
 //!   trunk, primary, secondary and their links) over the same box, capped
 //!   alike. `--far` fetches only these.
 //!
+//! Copernicus GLO-30 comes as cloud-optimised files read in part, by HTTP
+//! Range, and resampled onto the UTM grid (`copernicus`).
+//!
 //! A terrain source that serves rows of heights rather than a GeoTIFF
 //! (Wallonia's profile service, APE-199) is fetched in batches of rows
 //! and written as a GeoTIFF over the same grid box (see `profile`).
@@ -132,6 +135,10 @@ pub enum Kind {
     /// IGN's) and assembled into one GeoTIFF; `fill`: its gaps filled (the
     /// ground).
     Mosaic { source: terrain::Source, grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
+    /// Copernicus GLO-30 over a grid box [e0, n0, e1, n1] in whole metres:
+    /// the cloud-optimised files' tiles that hold it, by HTTP Range,
+    /// resampled onto the grid and written as a GeoTIFF (`copernicus`).
+    Ranges { grid: Grid, area: [i32; 4] },
     /// The aerial photo on this grid, fetched in JPEG tiles over the box
     /// round the raceway ways (`photo_box`) and assembled into an RGB
     /// GeoTIFF.
@@ -352,6 +359,9 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     } else if src.terrain.tiled() {
         area += &format!("; in {tiles} tiles of at most {:.0} km", src.terrain.tile_side() / 1000.0);
         Kind::Mosaic { source: src.terrain, grid, area: g.map(|v| v.round() as i32), coverage: src.terrain.tile_coverage(false), fill: true }
+    } else if src.terrain.by_ranges() {
+        area += &format!("; resampled to {} m from the 1024 px tiles that hold it", crate::copernicus::CELL);
+        Kind::Ranges { grid, area: g.map(|v| v.round() as i32) }
     } else {
         Kind::Terrain(grid)
     };
@@ -609,7 +619,7 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
         },
         // Checked row by row as it comes (`profile::place`), or tile by
         // tile (`fetch_mosaic`).
-        Kind::Profiles { .. } | Kind::Mosaic { .. } | Kind::Photo(_) => Attempt::Ok,
+        Kind::Profiles { .. } | Kind::Mosaic { .. } | Kind::Ranges { .. } | Kind::Photo(_) => Attempt::Ok,
         // Decoded as it is placed (`fetch_photo`); a WMS error is XML.
         Kind::PhotoTile if bytes.starts_with(&[0xFF, 0xD8]) => Attempt::Ok,
         Kind::PhotoTile => {
@@ -928,6 +938,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         let result = match d.kind {
             Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
             Kind::Mosaic { source, grid, area, coverage, fill } => fetch_mosaic(source, grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
+            Kind::Ranges { grid, area } => crate::copernicus::fetch(grid, area.map(f64::from), &part).map(|()| 1),
             Kind::Photo(grid) => fetch_photo(photo::Service::of(src.terrain), grid, photo_box(src).0, &part).map(|()| 1),
             _ => with_backoff(
                 ATTEMPTS,

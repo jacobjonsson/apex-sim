@@ -169,7 +169,9 @@ fn default_features() -> String {
 }
 
 pub fn load_recipe(path: &str) -> Result<Recipe, Box<dyn std::error::Error>> {
-    let recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
+    let mut recipe: Recipe = toml::from_str(&std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
+    // A worldwide terrain source takes the UTM zone (and the photo) of the bbox.
+    recipe.terrain = recipe.terrain.located(recipe.bbox);
     fetch::check_bbox(recipe.terrain, recipe.bbox).map_err(|e| format!("{path}: {e}"))?;
     if !recipe.terrain.has_intensity() && recipe.intensity {
         return Err(format!("{path}: the terrain source {:?} has no LiDAR intensity tiles yet; drop `intensity`", recipe.terrain).into());

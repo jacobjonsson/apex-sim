@@ -44,12 +44,25 @@
 //! from 0 to 6 E; a French circuit outside it (Paul Ricard is at 5.8 E,
 //! inside; Pau or Nogaro, west of 0) would need another zone.
 
+//!
+//! Worldwide (APE-416): Copernicus DEM GLO-30, 1 arc-second, the fallback
+//! where no national source covers a circuit. A surface model (radar,
+//! 2011-2015: trees and buildings are in it), heights above EGM2008, as 1
+//! x 1 degree cloud-optimised GeoTIFFs (deflate, floating-point predictor,
+//! 1024 px tiles) on the AWS open-data bucket. `fetch` reads each file's
+//! header and then only the 1024 px blocks round the circuit, by HTTP
+//! Range (`copernicus`), and resamples them to a 10 m GeoTIFF on the UTM
+//! zone of the bbox's centre: coarse terrain, which the build smooths and
+//! lays level across (`build`, APE-174). No separate ground model, so no
+//! scenery is measured; where a national source's region holds the bbox
+//! its aerial photo (if it has one on the same UTM zone) and time zone
+//! are used ([`Source::located`]).
+
 use crate::grid::Grid;
 use serde::Deserialize;
 
 /// A terrain source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
     /// England: the Environment Agency LIDAR Composite DTM 2022 and First
     /// Return DSM, 1 m, from their WCS, on the British National Grid.
@@ -69,6 +82,46 @@ pub enum Source {
     /// Geoplateforme's WMS-R, reprojected to WGS84 / UTM 31N (EPSG:32631),
     /// heights above NGF-IGN69. Licence Ouverte Etalab 2.0.
     IgnLidarHd,
+    /// Worldwide: Copernicus DEM GLO-30 (a surface model), resampled to
+    /// 10 m on UTM zone `zone` (north), heights above EGM2008. `local`:
+    /// the national source whose region holds the recipe's bbox, if any,
+    /// for its photo and time zone. A recipe names it
+    /// `"copernicus_glo30"`; [`Source::located`] fills both in from the
+    /// bbox.
+    CopernicusGlo30 { zone: u8, local: Option<&'static Source> },
+}
+
+/// The sources a recipe can name, by their names (`terrain = "..."`).
+pub const NAMES: &[&str] = &["environment_agency", "lombardia_dtm5", "wallonia_mnt", "ahn4", "ign_lidar_hd", "copernicus_glo30"];
+const BY_NAME: [Source; 6] = [
+    Source::EnvironmentAgency,
+    Source::LombardiaDtm5,
+    Source::WalloniaMnt,
+    Source::Ahn4,
+    Source::IgnLidarHd,
+    Source::CopernicusGlo30 { zone: 0, local: None },
+];
+
+/// The national sources, in the order a worldwide one looks for the one
+/// whose region holds a bbox (France before the Environment Agency's box,
+/// which reaches over the Channel).
+static NATIONAL: [Source; 5] = [Source::IgnLidarHd, Source::Ahn4, Source::WalloniaMnt, Source::LombardiaDtm5, Source::EnvironmentAgency];
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Source::from_name(&name).ok_or_else(|| serde::de::Error::unknown_variant(&name, NAMES))
+    }
+}
+
+/// Whether bbox [south, west, north, east] lies inside region `r` (same order).
+fn holds(r: [f64; 4], [s, w, n, e]: [f64; 4]) -> bool {
+    (r[0]..=r[2]).contains(&s) && (r[0]..=r[2]).contains(&n) && (r[1]..=r[3]).contains(&w) && (r[1]..=r[3]).contains(&e)
+}
+
+/// The UTM zone of a longitude [deg] (no Norway or Svalbard exceptions).
+pub fn utm_zone(lon: f64) -> u8 {
+    (((lon + 180.0) / 6.0).floor() as i32).clamp(0, 59) as u8 + 1
 }
 
 /// IGN's Geoplateforme raster WMS.
@@ -154,6 +207,32 @@ pub struct Coverage {
 }
 
 impl Source {
+    /// The source a recipe names (`terrain = "..."`), if any. A worldwide
+    /// one is not located yet ([`Source::located`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        NAMES.iter().position(|n| *n == name).map(|k| BY_NAME[k])
+    }
+
+    /// Its name in a recipe.
+    pub fn name(self) -> &'static str {
+        let k = BY_NAME.iter().position(|s| std::mem::discriminant(s) == std::mem::discriminant(&self)).unwrap_or(0);
+        NAMES[k]
+    }
+
+    /// The source placed for a recipe's bbox: a worldwide one gets the UTM
+    /// zone of the bbox's centre and the national source whose region
+    /// holds the bbox (for its photo and time zone); the others are as
+    /// they are.
+    pub fn located(self, bbox: [f64; 4]) -> Self {
+        match self {
+            Self::CopernicusGlo30 { .. } => {
+                let zone = utm_zone(0.5 * (bbox[1] + bbox[3]));
+                Self::CopernicusGlo30 { zone, local: NATIONAL.iter().find(|s| holds(s.region().0, bbox)) }
+            }
+            s => s,
+        }
+    }
+
     /// The grid its rasters come on.
     pub fn grid(self) -> Grid {
         match self {
@@ -162,6 +241,7 @@ impl Source {
             Self::WalloniaMnt => Grid::Utm(31),
             Self::Ahn4 => Grid::Rd,
             Self::IgnLidarHd => Grid::Utm(31),
+            Self::CopernicusGlo30 { zone, .. } => Grid::Utm(zone),
         }
     }
 
@@ -176,6 +256,9 @@ impl Source {
             // Metropolitan France within UTM zone 31 (0 to 6 E; Corsica is
             // in zone 32).
             Self::IgnLidarHd => ([42.3, 0.0, 51.1, 6.0], "metropolitan France in UTM zone 31 (0 to 6 E)"),
+            // The DEM reaches the poles; the UTM grid it is put on, 80 S
+            // to 84 N.
+            Self::CopernicusGlo30 { .. } => ([-80.0, -180.0, 84.0, 180.0], "the world between 80 S and 84 N"),
         }
     }
 
@@ -183,6 +266,11 @@ impl Source {
     pub fn dtm(self, g: [f64; 4]) -> Coverage {
         let cells = (g[2] - g[0]) * (g[3] - g[1]);
         match self {
+            Self::CopernicusGlo30 { zone, .. } => Coverage {
+                what: "terrain (Copernicus DEM GLO-30, a surface model, 1 arc-second: the 1024 px blocks round the box, read by HTTP Range, resampled to 10 m)",
+                url: crate::copernicus::first_url(Grid::Utm(zone), g),
+                estimate: crate::copernicus::estimate(Grid::Utm(zone), g),
+            },
             // About 5 bytes a pixel as the WCS serves it (the 2100 x 2000
             // Brands Hatch tile is 21 MB).
             Self::EnvironmentAgency => {
@@ -226,13 +314,21 @@ impl Source {
                 url: ign_url(IGN_DSM, g),
                 estimate: (cells * IGN_BYTES_PER_M2) as u64,
             }),
-            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+            // GLO-30 is a surface model itself, and there is no ground
+            // model under it to take it from.
+            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::CopernicusGlo30 { .. } => None,
         }
     }
 
     /// Whether its rasters come in tiles (`tiles`) to be assembled.
     pub fn tiled(self) -> bool {
         matches!(self, Self::Ahn4 | Self::IgnLidarHd)
+    }
+
+    /// Whether it is read from cloud-optimised GeoTIFFs by HTTP Range and
+    /// resampled (`copernicus`).
+    pub fn by_ranges(self) -> bool {
+        matches!(self, Self::CopernicusGlo30 { .. })
     }
 
     /// A tiled source's coverage (or layer) for the ground or the surface,
@@ -284,6 +380,8 @@ impl Source {
             // Nivellement general de la France (IGN 1969): mean sea level
             // at Marseille.
             Self::IgnLidarHd => "NGF-IGN69",
+            // The Earth Gravitational Model 2008 geoid: about mean sea level.
+            Self::CopernicusGlo30 { .. } => "the EGM2008 geoid",
         }
     }
 
@@ -295,6 +393,7 @@ impl Source {
             Self::WalloniaMnt => "SPW Relief de la Wallonie MNT 2013-2014 under CC BY 4.0 (credit: Service public de Wallonie)",
             Self::Ahn4 => "AHN4 (Actueel Hoogtebestand Nederland) via PDOK under CC0 1.0",
             Self::IgnLidarHd => "IGN LiDAR HD (MNT, MNS) via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN)",
+            Self::CopernicusGlo30 { .. } => crate::copernicus::LICENCE_LINE,
         }
     }
 
@@ -318,7 +417,7 @@ impl Source {
                 "  via the Geoplateforme (https://data.geopf.fr/wms-r).",
                 "  Licence Ouverte / Open Licence 2.0 (Etalab): https://www.etalab.gouv.fr/licence-ouverte-open-licence/",
             ]),
-            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::CopernicusGlo30 { .. } => None,
         }
     }
 
@@ -332,6 +431,7 @@ impl Source {
             Self::WalloniaMnt => "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0.".into(),
             Self::Ahn4 => "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0.".into(),
             Self::IgnLidarHd => "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0.".into(),
+            Self::CopernicusGlo30 { .. } => crate::copernicus::CREDITS.into(),
         }
     }
 
@@ -343,10 +443,12 @@ impl Source {
             Self::WalloniaMnt => "Creative Commons Attribution 4.0 (Service public de Wallonie)",
             Self::Ahn4 => "CC0 1.0 (Actueel Hoogtebestand Nederland)",
             Self::IgnLidarHd => "Licence Ouverte / Open Licence 2.0 (Etalab; IGN)",
+            Self::CopernicusGlo30 { .. } => crate::copernicus::LICENCE,
         }
     }
 
-    /// The local clocks' time zone (IANA name).
+    /// The local clocks' time zone (IANA name): a worldwide source's is
+    /// the national one's where one holds the bbox, else UTC.
     pub fn time_zone(self) -> &'static str {
         match self {
             Self::EnvironmentAgency => "Europe/London",
@@ -354,6 +456,7 @@ impl Source {
             Self::WalloniaMnt => "Europe/Brussels",
             Self::Ahn4 => "Europe/Amsterdam",
             Self::IgnLidarHd => "Europe/Paris",
+            Self::CopernicusGlo30 { local, .. } => local.map_or("UTC", |s| s.time_zone()),
         }
     }
 
@@ -393,7 +496,7 @@ impl Source {
             }
             // IGN LiDAR HD: none yet (the far land would want Copernicus
             // GLO-30 or IGN's RGE ALTI scaled down).
-            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::IgnLidarHd => None,
+            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::IgnLidarHd | Self::CopernicusGlo30 { .. } => None,
         }
     }
 
@@ -426,11 +529,13 @@ impl Source {
     }
 
     /// Who serves the aerial photo (`photo`) over its region, if anyone:
-    /// PDOK in the Netherlands, IGN in France.
+    /// PDOK in the Netherlands, IGN in France; for a worldwide source, the
+    /// national one's where it is on the same grid.
     pub fn photo(self) -> Option<crate::photo::Service> {
         match self {
             Self::Ahn4 => Some(crate::photo::Service::Pdok),
             Self::IgnLidarHd => Some(crate::photo::Service::Ign),
+            Self::CopernicusGlo30 { local, .. } => local.and_then(|s| s.photo()).filter(|p| self.grid().is_epsg(p.crs())),
             Self::EnvironmentAgency | Self::LombardiaDtm5 | Self::WalloniaMnt => None,
         }
     }
@@ -556,6 +661,35 @@ mod tests {
             terrain: Source,
         }
         assert_eq!(toml::from_str::<T>("terrain = \"ign_lidar_hd\"").unwrap().terrain, src);
+    }
+
+    /// GLO-30 anywhere: named in a recipe without a zone, placed by the
+    /// bbox: Magny-Cours on UTM 31 with IGN's photo and Paris' clocks;
+    /// Interlagos on 23 (south of the equator) with neither.
+    #[test]
+    fn copernicus_is_located_by_the_bbox() {
+        #[derive(serde::Deserialize)]
+        struct T {
+            terrain: Source,
+        }
+        let named = toml::from_str::<T>("terrain = \"copernicus_glo30\"").unwrap().terrain;
+        assert_eq!(named, Source::CopernicusGlo30 { zone: 0, local: None });
+        assert!(toml::from_str::<T>("terrain = \"glo30\"").is_err());
+        for (k, name) in NAMES.iter().enumerate() {
+            assert_eq!((Source::from_name(name), BY_NAME[k].name()), (Some(BY_NAME[k]), *name));
+        }
+        let mc = named.located([46.8577, 3.1580, 46.8698, 3.1712]);
+        assert_eq!(mc, Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd) });
+        assert_eq!((mc.grid(), mc.time_zone(), mc.photo(), mc.dsm([0.0; 4]).is_none()), (Grid::Utm(31), "Europe/Paris", Some(crate::photo::Service::Ign), true));
+        assert!(mc.by_ranges() && !mc.tiled() && !mc.has_far() && mc.credits().contains("© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved"));
+        // The Nurburgring: UTM 32, no photo yet.
+        assert_eq!(named.located([50.3225, 6.9320, 50.3391, 6.9521]).grid(), Grid::Utm(32));
+        let interlagos = named.located([-23.708, -46.703, -23.696, -46.692]);
+        assert_eq!((interlagos.grid(), interlagos.time_zone(), interlagos.photo()), (Grid::Utm(23), "UTC", None));
+        assert!(crate::fetch::check_bbox(interlagos, [-23.708, -46.703, -23.696, -46.692]).is_ok());
+        assert_eq!((utm_zone(-180.0), utm_zone(3.16), utm_zone(6.94), utm_zone(179.99)), (1, 31, 32, 60));
+        let c = mc.dtm([511_700.0, 5_189_100.0, 513_400.0, 5_191_000.0]);
+        assert!(c.url.ends_with("Copernicus_DSM_COG_10_N46_00_E003_00_DEM.tif") && c.estimate < 3_000_000, "{c:?}");
     }
 
     /// Spa: rows from the profile service on UTM 31N, inside Wallonia,

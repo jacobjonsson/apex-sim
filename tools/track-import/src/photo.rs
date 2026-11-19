@@ -5,7 +5,8 @@
 //! pixels a request. The French ones (APE-416) have IGN's BD ORTHO, 20 cm,
 //! from the Geoplateforme's WMS-R on UTM 31N like IGN's LiDAR HD terrain,
 //! Licence Ouverte Etalab 2.0. Which photo a recipe gets follows its
-//! terrain source ([`Service::of`]).
+//! terrain source ([`Service::of`]; a worldwide one takes the national
+//! one's where it has the same grid).
 //!
 //! `fetch` asks the WMS for the photo over the circuit (the raceway ways'
 //! extent plus [`MARGIN`]) at the service's fetch cell, in tiles of
@@ -74,6 +75,11 @@ impl Service {
             Self::Pdok => (WMS, LAYER, 28992),
             Self::Ign => (IGN_WMS, IGN_LAYER, 32631),
         }
+    }
+
+    /// The EPSG code of the CRS it is asked for in (the terrain's grid).
+    pub fn crs(self) -> u32 {
+        self.wms().2
     }
 
     /// Pixel the photo is asked for at [m]: PDOK's 8 cm at 0.1 m (then
