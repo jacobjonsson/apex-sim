@@ -41,7 +41,7 @@ const HOLD: f64 = 60.0;
 /// Flat z = 0 beyond this distance [m].
 const FLAT: f64 = 260.0;
 /// A measured heightmap fades to z = 0 over this rim inside its border
-/// [m] (track-import builds it so): inside the rim it is the ground as
+/// [m] (the importer builds it so): inside the rim it is the ground as
 /// measured, the rim only meets the flat world beyond. The far land
 /// (`crate::horizon`) is laid over it.
 pub const HEIGHTMAP_FADE: f64 = 150.0;

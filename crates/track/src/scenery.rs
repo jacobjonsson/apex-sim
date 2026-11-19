@@ -5,7 +5,7 @@
 //! Two sources, combined by [`Scenery::build`]:
 //!
 //! - **Measured**, from `<track>.scenery.toml` next to the track file
-//!   ([`SceneryFile`], written by track-import for imported tracks):
+//!   ([`SceneryFile`], written by the importer for imported tracks):
 //!   barriers and building footprints from OpenStreetMap, building heights
 //!   and trees from LiDAR (the surface model minus the ground).
 //! - **Placed** from the track's own geometry, so every track has them:
@@ -1900,7 +1900,7 @@ mod tests {
             // terrain without one gives no scenery file: all placed,
             // APE-174.)
             if t.country != "--" && data().join(scenery_path(&t.file)).exists() {
-                assert!(sc.measured_trees && !file.trees.is_empty(), "{}: imported, but no measured trees (run track-import)", t.id);
+                assert!(sc.measured_trees && !file.trees.is_empty(), "{}: imported, but no measured trees (rebuild it: track-editor build ID --apply)", t.id);
                 assert!(!sc.buildings.is_empty(), "{}", t.id);
             }
             println!(

@@ -1,6 +1,7 @@
 # Track sources
 
-Open data `track-import` can build a circuit from, by region: ground
+Open data the importer (`track-editor build`, the `apex-track-import`
+library) can build a circuit from, by region: ground
 (DTM) and surface (DSM) heights, and the aerial photo the asphalt edges,
 kerbs and run-off are measured in. The lap, edges and scenery footprints
 come from OpenStreetMap everywhere (Overpass API, ODbL 1.0). Checked by
@@ -9,7 +10,7 @@ it today (`terrain = "..."`, `photo = true`).
 
 All projected requests use the source's grid in metres (`grid.rs`: the
 British National Grid, RD New, UTM on ETRS89/WGS84). Every download goes
-through `track-import fetch --dry-run RECIPE` first (names, URLs, sizes);
+through `track-editor fetch TRACK --dry-run` first (names, URLs, sizes);
 fetch without `--dry-run` only after the user has OKed the downloads.
 
 ## Supported

@@ -27,8 +27,8 @@ and the handling targets it is checked against.
 | `tools/chassis-rig` | Headless handling tests: suspension kinematics and load-transfer checks, skidpad, step steer, steering ramp, braking, acceleration, torque steer; driver aids (ABS stop and its cycle rate, launch, split-friction stop, FMVSS 126 sine with dwell, each with the aids on and off); `--layout fwd|awd` for the car driven through other wheels, with its own (estimated) validation targets |
 | `tools/ffb-replay` | Replays a logged drive through the physics and splits steering torque by source; hands-off release rig |
 | `tools/track-info` | Track corners, elevation and a centreline CSV |
-| `tools/track-import` | Fetches (after asking) and builds a track, its heightmap, its pit lane (the OpenStreetMap pit-lane ways from the lap back to it) and its scenery from LiDAR terrain and surface models and OpenStreetMap |
-| `tools/track-editor` | A local web editor for imported tracks (`track-editor serve`, http://127.0.0.1:8417; docs/TRACK_EDITOR.md): the built track over its aerial photo and LiDAR layers (tiles drawn from the raw rasters), hand fixes to edges, centreline, kerbs, run-off, barriers, stands and the start line saved to `data/tracks/edits/<id>.edits.toml` (track-import applies them on every build), notes pinned on the map, preview builds into `out/` with their summary and before/after, robot laps on the preview, apply to `data/` behind a confirmation; the same from the command line for agents (`render`, `notes`, `note`, `edits`, `preview`, `lap`, `geometry`), the pictures as PNGs to Read |
+| `tools/track-import` | The importer, a library the track editor runs (`track-editor fetch`, `build`): fetches (after asking) and builds a track, its heightmap, its pit lane (the OpenStreetMap pit-lane ways from the lap back to it) and its scenery from LiDAR terrain and surface models and OpenStreetMap |
+| `tools/track-editor` | A local web editor for imported tracks (`track-editor serve`, http://127.0.0.1:8417; docs/TRACK_EDITOR.md): the built track over its aerial photo and LiDAR layers (tiles drawn from the raw rasters), hand fixes to edges, centreline, kerbs, run-off, barriers, stands and the start line saved to `data/tracks/edits/<id>.edits.toml` (every build applies them), notes pinned on the map, preview builds into `out/` with their summary and before/after, robot laps on the preview, apply to `data/` behind a confirmation, a wizard that imports a new circuit; the same from the command line for agents (`build`, `fetch`, `new`, `render`, `notes`, `note`, `edits`, `preview`, `lap`, `geometry`), the pictures as PNGs to Read |
 | `tools/telemetry-plot` | Live strip charts of the channels `drive` streams over localhost UDP |
 | `tools/props` | Property and metamorphic tests of the car's physics (`props run all`, docs/PROPERTIES.md): seeded random cases on the flat proving ground, the invariants (`apex_vehicle::invariants`: finite state, physical bounds) every step, mirror, translation, rotation, coasting, braking, free fall and standstill relations under stated assumptions, shrinking a failure to a minimal case file with its step and state; kept cases in `data/props/cases` |
 | `tools/evidence` | The shared verification result schema (`apex-evidence`, docs/VERIFICATION.md): pass / fail / needs_review, provenance, metrics with units and threshold sources, evidence with SHA-256, rerun commands; written by `xtask verify` and `drive scenario`, read by `cargo xtask report` |
@@ -180,7 +180,7 @@ id, display name, layout, length, country, credits and licence. Every tool
 `ffb-replay track`) takes `--track ID` (`track-info ID`); a track file
 relative to `data/` (`--track tracks/zandvoort.toml`) still works.
 `drive tracks` lists the library (it touches no devices). A track needs
-an entry there to be picked by id: `track-import` writes an imported
+an entry there to be picked by id: an import (`track-editor build --apply`) writes the
 track's entry itself (from the recipe's `[library]` table: venue, layout,
 country, a note), with the built length and credits and licence for the
 data it used, replacing only that entry and keeping its `robot_lap`.
@@ -349,7 +349,7 @@ vapour_cm3_per_kelvin = 0.15
 ```
 
 - `zandvoort` (the default, and the only track since APE-314): Circuit
-  Zandvoort, the 4.26 km Grand Prix circuit, built by `track-import` from
+  Zandvoort, the 4.26 km Grand Prix circuit, built by the importer (`track-editor build`) from
   public data: AHN4 0.5 m LiDAR ground and surface models via PDOK (CC0),
   asphalt edges from PDOK's 2024 aerial photo (CC BY 4.0) and an
   OpenStreetMap outline (ODbL; the track file and its `.height` file are
@@ -374,15 +374,24 @@ Regione Lombardia and Wallonia sources are still there for other
 recipes), the aerial photo's tiles and the Overpass query from the
 recipe's bbox, shows each file's name, URL and estimated size and asks
 before downloading; `--dry-run` only shows, `--force` fetches files
-already on disk again), then build:
+already on disk again), then build. The track editor is the one way to
+import or rebuild a track (APE-435; `tools/track-import` is the importer's
+library, which it runs): `build` makes a preview into
+`out/track-editor/<id>/preview/` and leaves `data/` alone; `--apply` builds
+into `data/` (Zandvoort's files are the FF1600 envelope's frozen inputs:
+only with Jacob's OK):
 
 ```bash
-cargo run --release -p apex-track-import -- fetch --dry-run data/tracks/import/zandvoort.toml
-cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
-cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
+cargo run --release -p apex-track-editor -- fetch zandvoort --dry-run
+cargo run --release -p apex-track-editor -- fetch zandvoort
+cargo run --release -p apex-track-editor -- build zandvoort
+cargo run --release -p apex-track-editor -- build zandvoort --apply
 ```
 
-A new recipe needs a `bbox` ([south, west, north, east]), a `raw` folder,
+A new circuit is easiest from the editor's import wizard in the browser
+(`track-editor serve`, New track), or its steps from the command line:
+`track-editor new search NAME`, `new raceways --bbox ...`, `new sources
+--at LAT,LON`, `new recipe ID ...` (docs/TRACK_EDITOR.md). By hand, a new recipe needs a `bbox` ([south, west, north, east]), a `raw` folder,
 the OpenStreetMap node of the start/finish line (`start_node`, the node
 tagged `raceway=start-finish`, or one placed by hand where none is, as at
 Zandvoort), a layout hint and options; see the Zandvoort recipe. The
@@ -415,7 +424,8 @@ grass edge is used. Measured this way the English tracks were 8-10 m wide
 (typical), about 1 m narrower than the grass edges made them: OpenStreetMap's
 grass starts beyond the kerb.
 
-Every build also writes diagnostics to `out/track-import/<track>/`: an
+Every build also writes diagnostics, to `out/track-import/<track>/` (with
+`--apply`; a preview to its folder's `diagnostics/`): an
 overlay of the mapped edges, the outline and the built track on the LiDAR
 relief (`overlay.png`), the same on the intensity when the recipe uses it
 (`intensity.png`), elevation, bank and width along the lap
