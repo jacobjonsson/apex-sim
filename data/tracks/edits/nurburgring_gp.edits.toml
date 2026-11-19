@@ -1,0 +1,410 @@
+# Hand edits for the Nurburgring Grand-Prix-Strecke (APE-417), from the agent review of
+# the imported track with track-editor sheet/render/kerbs, the importer's kerbs.png and the
+# 2023 DOP20 photo (20 cm, looked at 6-12 cm a pixel). Lap distances (s) in the notes are on
+# the current build. Kerb widths are read off the photo (+-0.3 m); kinds raised, as the
+# importer's (the photo cannot show height). Jacob reviews these in the editor's Preview
+# before they are applied. (No k17: the Kumho-Kurve apex kerb lies inside the built edge, note n3.)
+
+[[edge]]
+id = "e1"
+side = "left"
+note = "Yokohama-S (T1), outside (left) of the right hairpin, s 330-500: the painted outer edge line (green paint beyond it at the apex, red and white kerb before and after) is up to 7-8 m outside the build's edge, which the width cap (centre bending at 10.5 m) drew in; the asphalt between is the track's. Traced at 10 cm a pixel (zoomed 2x), from the kerb before the corner round the apex to the exit kerb, leaving out the paved wedge between the green and the exit line"
+points = [
+    [353518.72, 5577556.84],
+    [353508.22, 5577549.71],
+    [353495.42, 5577540.53],
+    [353487.92, 5577535.03],
+    [353480.42, 5577531.53],
+    [353473.42, 5577529.03],
+    [353467.92, 5577529.53],
+    [353461.92, 5577532.03],
+    [353456.92, 5577536.03],
+    [353452.92, 5577541.53],
+    [353449.92, 5577547.53],
+    [353448.42, 5577554.03],
+    [353448.22, 5577560.03],
+    [353449.42, 5577568.03],
+    [353451.42, 5577575.03],
+    [353454.42, 5577585.03],
+    [353457.42, 5577594.03],
+    [353459.92, 5577601.03],
+    [353463.64, 5577609.40],
+    [353466.08, 5577615.00],
+    [353468.89, 5577620.59],
+    [353471.68, 5577626.20],
+    [353474.83, 5577631.09],
+]
+
+[[edge]]
+id = "e2"
+side = "right"
+note = "Mercedes-Arena, the right-hander at s 895-965, inside (right): the build's edge is up to 3.5 m inside the red and white kerb's inner line (the photo search found nothing there, findings f17). Traced along the kerb's track side at 7 cm a pixel"
+points = [
+    [353338.70, 5577645.21],
+    [353345.70, 5577643.95],
+    [353352.70, 5577642.55],
+    [353359.70, 5577641.15],
+    [353366.70, 5577639.89],
+    [353372.30, 5577638.70],
+    [353376.51, 5577636.81],
+    [353380.01, 5577633.80],
+    [353382.80, 5577629.95],
+    [353384.55, 5577625.05],
+    [353385.26, 5577619.45],
+]
+
+[[edge]]
+id = "e3"
+side = "left"
+note = "Ford-Kurve exit, outside (left), s 1605-1775: the build's edge runs over the red and white kerb and the green paint into the gravel, up to 3-4 m outside the kerb's inner line (the track is ~12.4 m between the painted right line and the kerb, built 15.3 m; findings f32, f33). Traced along the kerb's track side at 12 cm a pixel (zoomed 3x)"
+points = [
+    [353417.58, 5577076.34],
+    [353417.58, 5577064.34],
+    [353416.74, 5577054.74],
+    [353414.70, 5577046.34],
+    [353410.74, 5577039.14],
+    [353405.34, 5577033.14],
+    [353398.14, 5577026.30],
+    [353390.10, 5577021.50],
+    [353382.18, 5577017.18],
+    [353374.14, 5577013.34],
+    [353362.14, 5577007.94],
+    [353350.14, 5577001.58],
+    [353338.14, 5576995.94],
+    [353326.14, 5576989.94],
+    [353314.14, 5576984.30],
+    [353302.14, 5576978.54],
+]
+
+[[edge]]
+id = "e5"
+side = "right"
+note = "Ford-Kurve exit, right, s 1690-1770, with e3: the painted white edge line, a strip of dark asphalt run-off and sand beyond. The right edge is not measured here (findings f31: filled); with e3 alone it moves 3-4 m out onto that strip to keep the width. Traced at 6-12 cm a pixel"
+points = [
+    [353378.94, 5577030.02],
+    [353374.14, 5577027.74],
+    [353361.68, 5577020.93],
+    [353349.68, 5577015.02],
+    [353337.68, 5577009.11],
+    [353325.68, 5577003.11],
+    [353313.68, 5576997.11],
+    [353301.68, 5576991.53],
+]
+
+[[kerb]]
+id = "k1"
+action = "set"
+side = "left"
+from = [353563.92, 5577585.16]
+to = [353486.42, 5577533.03]
+width = 1.0
+kind = "raised"
+note = "into Yokohama-S, outside (left), s 290-360: red and white kerb along the edge up to where the green paint starts (render s 330, kerbs.png row 1); none in the build"
+
+[[kerb]]
+id = "k2"
+action = "set"
+side = "right"
+from = [353481.42, 5577553.83]
+to = [353467.72, 5577558.83]
+width = 1.0
+kind = "raised"
+replace = "whole"
+note = "Yokohama-S apex, inside (right): the red and white kerb runs round the grass tip for ~20 m (s ~372-395); the build had 8 m of it (377-385)"
+
+[[kerb]]
+id = "k3"
+action = "set"
+side = "left"
+from = [353459.08, 5577601.70]
+to = [353486.39, 5577648.25]
+width = 1.2
+kind = "raised"
+replace = "whole"
+note = "Yokohama-S exit, outside (left), s ~455-500 after e1: red and white kerb about 1.2 m wide (render s 480); the build had 479-499 at 2.9 m (findings f13: the paint search ran on into the junction)"
+
+[[kerb]]
+id = "k4"
+action = "set"
+side = "right"
+from = [353448.50, 5577760.55]
+to = [353302.27, 5577723.90]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "into the Mercedes-Arena, outside (right), s 655-802: one red and white kerb all the way in kerbs.png row 2; the build had two pieces (658-670, 710-802)"
+
+[[kerb]]
+id = "k5"
+action = "set"
+side = "left"
+from = [353313.37, 5577711.64]
+to = [353324.98, 5577663.13]
+width = 0.8
+kind = "raised"
+note = "Mercedes-Arena left hairpin, inside (left), s 802-885: narrow red and white kerb (render s 900, kerbs.png row 2); none in the build"
+
+[[kerb]]
+id = "k6"
+action = "set"
+side = "right"
+from = [353325.18, 5577645.85]
+to = [353386.22, 5577614.75]
+width = 1.0
+kind = "raised"
+note = "Mercedes-Arena right-hander, inside (right), s 893-980, with e2: red and white kerb round the apex (render s 935); none in the build"
+
+[[kerb]]
+id = "k7"
+action = "set"
+side = "left"
+from = [353401.48, 5577620.71]
+to = [353395.88, 5577578.71]
+width = 1.2
+kind = "raised"
+replace = "whole"
+note = "Mercedes-Arena exit, outside (left), s 976-1022: the kerb runs on to the side road's junction (render s 1010); the build had 976-997"
+
+[[kerb]]
+id = "k8"
+action = "set"
+side = "right"
+from = [353378.03, 5577571.36]
+to = [353363.45, 5577489.68]
+width = 0.7
+kind = "raised"
+replace = "whole"
+note = "after the Mercedes-Arena, right, s 1028-1112: red and white kerb from the junction on (render s 1010, kerbs.png row 3); the build had 1068-1112"
+
+[[kerb]]
+id = "k9"
+action = "set"
+side = "left"
+from = [353298.08, 5577227.33]
+to = [353369.04, 5577119.27]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "Valvoline-Kurve, inside (left), s 1383-1542: red and white kerb all through the left-hander (kerbs.png rows 3-4); the build had 1473-1525 at 0.3 m"
+
+[[kerb]]
+id = "k10"
+action = "set"
+side = "right"
+from = [353362.83, 5577107.47]
+to = [353377.83, 5577030.01]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "Ford-Kurve, inside (right), s 1541-1670: the kerb runs on round the apex to the exit (kerbs.png row 4, render s 1660); the build had 1541-1597"
+
+[[kerb]]
+id = "k11"
+action = "set"
+side = "left"
+from = [353418.54, 5577076.34]
+to = [353313.54, 5576983.34]
+width = 1.2
+kind = "raised"
+note = "Ford-Kurve exit, outside (left), s ~1605-1765, with e3: red and white kerb with green paint beyond, then gravel (render s 1690); none in the build. It may start before s 1605 (out of the frame I traced)"
+
+[[kerb]]
+id = "k12"
+action = "set"
+side = "right"
+from = [353036.45, 5576743.87]
+to = [352976.09, 5576762.13]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "Dunlop-Kehre, inside (right), s 2120-2305: red and white kerb all round the hairpin (sheet s 2200, kerbs.png row 5); the build had 2120-2162 at 0.5 m"
+
+[[kerb]]
+id = "k13"
+action = "set"
+side = "right"
+from = [353154.47, 5576933.83]
+to = [353171.27, 5576949.58]
+width = 0.9
+kind = "raised"
+note = "into the Michael-Schumacher-S, right, s ~2550-2575: short red and white kerb (render s 2560); none in the build"
+
+[[kerb]]
+id = "k14"
+action = "set"
+side = "left"
+from = [353148.13, 5576943.84]
+to = [353164.64, 5577111.58]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "Michael-Schumacher-S, left, s 2555-2740: one red and white kerb through the left-hander and on (render s 2604, sheet s 2700, kerbs.png row 6); the build had 2557-2586 and 2658-2678"
+
+[[kerb]]
+id = "k15"
+action = "set"
+side = "right"
+from = [353178.40, 5577110.76]
+to = [353189.02, 5577154.23]
+width = 0.8
+kind = "raised"
+replace = "whole"
+note = "Michael-Schumacher-S, the right-hander, inside (right), s 2740-2787: the kerb starts ~20 m earlier than the build's (2763-2787, 0.6 m) in kerbs.png row 6"
+
+[[kerb]]
+id = "k16"
+action = "set"
+side = "left"
+from = [353223.52, 5577295.77]
+to = [353247.79, 5577369.84]
+width = 0.8
+kind = "raised"
+replace = "whole"
+note = "after the Anbindung, left, s 2932-3010: the kerb runs on past the build's end (2934-2951) in kerbs.png rows 6-7"
+
+[[kerb]]
+id = "k18"
+action = "set"
+side = "right"
+from = [353304.24, 5577523.75]
+to = [353215.70, 5577581.53]
+width = 0.9
+kind = "raised"
+note = "Kumho-Kurve, outside (right), s 3172-3275: red and white kerb with green paint and paved run-off beyond (render s 3180, s 3230); none in the build"
+
+[[kerb]]
+id = "k19"
+action = "set"
+side = "right"
+from = [353175.02, 5577600.73]
+to = [353158.74, 5577695.62]
+width = 0.8
+kind = "raised"
+replace = "whole"
+note = "Bit-Kurve, inside (right), s 3320-3450: one red and white kerb in kerbs.png row 7; the build had two pieces (3323-3368, 3407-3448) at 0.3-0.5 m"
+
+[[kerb]]
+id = "k20"
+action = "set"
+side = "right"
+from = [353368.44, 5577936.54]
+to = [353449.25, 5577984.84]
+width = 1.0
+kind = "raised"
+note = "Advan-Bogen, inside (right), s 3770-3870: a clear red and white kerb along the edge (render s 3820, kerbs.png row 8); none in the build (the curvature rule had it)"
+
+[[kerb]]
+id = "k21"
+action = "set"
+side = "right"
+from = [353872.65, 5578094.39]
+to = [353966.28, 5578163.85]
+width = 0.8
+kind = "raised"
+replace = "whole"
+note = "NGK-Schikane, right, s 4305-4436: one red and white kerb from the left-hander's exit round the right-hander (render s 4350, s 4390); the build had 4323-4341 and 4392-4426"
+
+[[kerb]]
+id = "k22"
+action = "set"
+side = "left"
+from = [353915.49, 5578166.97]
+to = [353954.68, 5578175.72]
+width = 0.8
+kind = "raised"
+note = "NGK-Schikane exit, outside (left), s ~4380-4420: red and white kerb from where the chicane's loop road joins (render s 4390); none in the build"
+
+[[kerb]]
+id = "k23"
+action = "set"
+side = "left"
+from = [353986.16, 5578184.69]
+to = [354079.25, 5578200.63]
+width = 1.0
+kind = "raised"
+note = "into the Coca-Cola-Kurve, left, s 4460-4552: red and white kerb along the edge up to the side road (render s 4515); none in the build"
+
+[[kerb]]
+id = "k24"
+action = "set"
+side = "right"
+from = [354043.30, 5578180.04]
+to = [354027.80, 5578041.92]
+width = 1.4
+kind = "raised"
+replace = "whole"
+note = "Coca-Cola-Kurve, inside (right), s 4515-4762: one striped kerb along the strip between the lap and the pit lane, its lap row ~1.4 m (render s 4560, s 4700); the build had 4593-4615 (0.9 m) and 4666-4762 (1.9 m, findings f75)"
+
+[[kerb]]
+id = "k25"
+action = "set"
+side = "left"
+from = [354116.03, 5578107.07]
+to = [354050.28, 5578042.24]
+width = 0.9
+kind = "raised"
+replace = "whole"
+note = "Coca-Cola-Kurve exit, outside (left), s 4655-4746: one red and white kerb (render s 4700); the build had 4655-4678 and 4731-4746"
+
+[[kerb]]
+id = "k26"
+action = "set"
+side = "right"
+from = [354015.54, 5578028.99]
+to = [353972.37, 5577987.74]
+width = 1.3
+kind = "raised"
+replace = "whole"
+note = "start of the pit straight, right, s 4780-4840: red and white kerb ~1.3 m wide before the pit lane's barrier (render s 4810); the build had 4790-4825 at 2.9 m (findings f80: it took the barrier's paint)"
+
+[pit_lane]
+width = 15.0
+note = "measured on the photo where the pit lane is in sun, from the pit wall's inner face to the garage fronts (fast lane and working lane, as for Zandvoort's 11.5 m): 14.6 m at s 4950, 15.5 m at s 5050, 15.3 m at s 0 (lap distances beside it). The fast lane alone (pit wall to the red and white line) is 5-6 m; the walled entry past the Coca-Cola-Kurve ~7 m and the exit lane by the line ~11 m. The build still narrows it where mapped buildings stand within 1.5 m"
+
+[[corner]]
+name = "Yokohama-S"
+note = "placed by agent from the photo and published maps, check: T1, the right hairpin after the line and the left after it (e1, k1-k3), s 340-690"
+from = [353517.17, 5577564.96]
+to = [353413.76, 5577749.86]
+
+[[corner]]
+name = "Mercedes-Arena"
+note = "placed by agent from the photo and published maps, check: the left hairpin and the right-hander after it (e2, k4-k7), s 740-1010"
+from = [353364.71, 5577740.78]
+to = [353388.84, 5577588.54]
+
+[[corner]]
+name = "Valvoline-Kurve"
+note = "placed by agent from the photo and published maps, check: the left-hander before the Ford-Kurve (k9), s 1370-1510"
+from = [353296.52, 5577241.72]
+to = [353337.33, 5577126.48]
+
+[[corner]]
+name = "Dunlop-Kehre"
+note = "placed by agent from published maps, check: the right hairpin OpenStreetMap names Goodyear-Kehre (k12), s 2110-2330"
+from = [353048.14, 5576748.64]
+to = [352989.46, 5576784.76]
+
+[[corner]]
+name = "Kumho-Kurve"
+note = "placed by agent from the photo and published maps, check: the left-hander formerly RTL-Kurve (k18), s 3110-3240"
+from = [353289.29, 5577461.05]
+to = [353244.00, 5577559.57]
+
+[[corner]]
+name = "Bit-Kurve"
+note = "placed by agent from the photo and published maps, check: the right-hander after it (k19), s 3300-3470"
+from = [353189.73, 5577585.15]
+to = [353166.34, 5577715.38]
+
+[[corner]]
+name = "Advan-Bogen"
+note = "placed by agent from the photo and published maps, check: the fast right towards the chicane (k20), s 3740-3900"
+from = [353343.44, 5577918.80]
+to = [353476.68, 5577998.84]
+
+[[corner]]
+name = "Coca-Cola-Kurve"
+note = "placed by agent from the photo and published maps, check: the right-hander onto the pit straight (k23-k25), s 4500-4700"
+from = [354026.95, 5578184.76]
+to = [354077.80, 5578079.98]

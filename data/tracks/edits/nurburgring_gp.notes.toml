@@ -1,0 +1,86 @@
+# Notes pinned on the map (track-editor; see tools/track-editor/src/notes.rs).
+# `at` is on the recipe's source grid: [easting, northing] in metres; times UTC.
+
+[[note]]
+id = "n1"
+at = [353773.20, 5577786.60]
+s = 0.0
+status = "answered"
+created = "2026-11-19T05:57:18Z"
+title = "Agent review: edits ready to preview"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:18Z"
+text = "Agent review of the import (DOP20 photo at 5-12 cm a pixel, LiDAR height, kerbs.png), lap-wide with track-editor sheet, kerbs and render. Edits in nurburgring_gp.edits.toml, not applied: please review them in the editor's Preview. Edges: e1 Yokohama-S outer edge onto the painted line (width at the apex 12.7 -> 16.9 m, the 71-station width cap is gone); e2 the Mercedes-Arena right-hander's inside onto its kerb; e3 + e5 Ford-Kurve exit onto the kerb's inner line and the painted right line (15.4 -> 12.1 m: the build ran over the kerb and green paint into the gravel). Kerbs: 25 set where the photo shows red-and-white kerbs the build missed, cut short or made too wide (k1-k16, k18-k26: Yokohama-S, Mercedes-Arena, Valvoline, Ford, Dunlop, Schumacher-S, Kumho, Bit, Advan, NGK, Coca-Cola, pit straight); 26 kerbs (956 m) -> 31 (2747 m); widths read off the photo, kinds raised (a guess, as the importer's). Pit lane width 10 m default -> 15 m (pit wall to garage fronts, measured in sun at 3 places; see the note there). Corner names (placed by me, please check): Yokohama-S, Mercedes-Arena, Valvoline-Kurve, Dunlop-Kehre (OSM: Goodyear-Kehre), Kumho-Kurve, Bit-Kurve, Advan-Bogen, Coca-Cola-Kurve; OSM's Ford-Kurve, Michael-Schumacher-S, NGK-Schikane kept. Start line checked: on OSM's node (0.8 m), a painted line with the grid boxes behind it. Pit straight edges (in the grandstand's shade, 324-406 m interpolated) agree with the lit ends; not edited. Preview: every edit applied, checklist all ok, lap 5122.8 -> 5128.3 m; robot laps 2:28.752 / 2:24.574 / 2:23.690 -> 2:29.238 / 2:24.986 / 2:24.610 (lap 2 inside the 144.07-145.07 window, 3/3 valid). Findings 86 -> 100 (24 -> 27 fail): T1's width jumps are gone; the new ones are hand lines the width limits cannot reach (T1, s 940) and a re-measurement at T2 and the Mercedes-Arena hairpin, where the built edges did not move. Open questions in the other notes."
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:40Z"
+text = "Done and previewed (track-editor preview nurburgring_gp; before/after pictures in out/track-editor/nurburgring_gp/preview/edits/). Ready to apply once you have looked."
+edits = ["e1", "e2", "e3", "e5", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13", "k14", "k15", "k16", "k18", "k19", "k20", "k21", "k22", "k23", "k24", "k25", "k26", "pit_lane"]
+
+[[note]]
+id = "n2"
+at = [353394.01, 5577651.65]
+s = 951.0
+status = "open"
+created = "2026-11-19T05:57:27Z"
+title = "Wide corners held to 16.9 m"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:27Z"
+text = "Mercedes-Arena right-hander (s 905-1000, here) and Yokohama-S: the painted asphalt is 21-23 m wide at the apex (kerb to outer line), but the build keeps every width within the typical width + 3.5 m (16.9 m, build.rs WIDTH_ABOVE). With e2 the inside now sits on the kerb and the outside edge is 2-3 m inside the painted outer line here (before: the inside was 3.5 m short of the kerb, the outside on the line). I tried holding the outside with an edge too: the cap then trims both sides and the inside falls 3 m short again, so I left it out. At T1 the smoothing puts the outer edge up to ~2 m past my line onto the green paint at s 340-490 (findings). Fixing it fully needs the width limit raised for such corners: do you want that?"
+
+[[note]]
+id = "n3"
+at = [353290.10, 5577520.70]
+s = 3175.0
+status = "open"
+created = "2026-11-19T05:57:27Z"
+title = "Kumho-Kurve apex kerb inside the edge"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:27Z"
+text = "Kumho-Kurve apex, inside (left), s 3150-3195: the red-and-white kerb and its green paint lie inside the build's asphalt edge (the edge is on the paint's outer side, ~1.5 m out). A kerb edit puts the kerb beyond the edge, on the grass: I tried it (raised, 0.9 m) and the robot hit it every lap (lap 2 2:25.3 out of its window, lap 3 slower, steering spikes), so I left it out. The right fix is an inner-edge edit onto the kerb's inner line plus the kerb, which narrows the apex ~1.5 m; say if you want it."
+
+[[note]]
+id = "n4"
+at = [352977.49, 5576783.18]
+s = 2320.0
+status = "open"
+created = "2026-11-19T05:57:27Z"
+title = "Faded painted strips on two exits"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:27Z"
+text = "Not edited: on the Dunlop-Kehre exit (left, s 2270-2360, here) and the Bit-Kurve exit (left, s 3440-3525) there are faded red-and-white stripes inside the build's left edge, ~1 m wide, with green paint beyond. They look like flat painted kerbs on the asphalt, not raised ones, and the build's edge already includes them. Should they be flat kerbs (with the edge moved onto their inner line)?"
+
+[[note]]
+id = "n5"
+at = [353816.76, 5577846.55]
+s = 5050.0
+status = "open"
+created = "2026-11-19T05:57:34Z"
+title = "Pit lane width: 15 m?"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:34Z"
+text = "Pit lane width set to 15.0 m (was the 10 m default), as for Zandvoort: pit wall's inner face to the garage fronts, measured where it is in sun: 14.6 m at s 4950, 15.5 m here (s 5050), 15.3 m at s 0. That is the fast lane (5-6 m, pit wall to the red-and-white line) plus the concrete working lane. The walled entry past the Coca-Cola-Kurve is only ~7 m and the exit lane by the line ~11 m, but the lane has one width. The build narrows it by up to 9 m where mapped buildings stand within 1.5 m, and pushes it up to 4 m off the lap (was 1.6). If you would rather drive the fast lane only, 6 m is the number."
+
+[[note]]
+id = "n6"
+at = [353944.83, 5577952.20]
+s = 4883.8
+status = "open"
+created = "2026-11-19T05:57:34Z"
+title = "Chequered line on the grid"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:57:34Z"
+text = "Start line question, not edited: the build's line is on OpenStreetMap's start/finish node (s 0), a plain white line with grid boxes behind it. 230 m earlier (s ~4890, here) a chequered black-and-white strip crosses the right half of the straight, also among grid boxes. It may be the finish line or another layout's start. If laps should be timed from it, the edit is [start] at = [353944.83, 5577952.20], and the robot_lap window then needs a new lap."
