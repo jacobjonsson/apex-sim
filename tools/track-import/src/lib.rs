@@ -70,6 +70,7 @@ pub mod osm;
 pub mod photo;
 pub mod pit;
 pub mod profile;
+pub mod provenance;
 pub mod runoff;
 pub mod scenery;
 pub mod stands;
