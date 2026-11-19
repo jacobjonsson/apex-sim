@@ -33,6 +33,7 @@ mod rasters;
 mod render;
 mod tiles;
 mod util;
+mod wizard;
 mod workspace;
 
 use std::path::PathBuf;
@@ -78,7 +79,7 @@ fn run() -> Result<(), String> {
             std::thread::spawn(move || events::watch(&ws2, &hub));
             let addr = format!("127.0.0.1:{port}");
             println!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
-            http::serve(&addr, move |r| server.route(&r)).map_err(|e| format!("{addr}: {e}"))
+            http::serve(&addr, move |r| wizard::route(&server, &r).unwrap_or_else(|| server.route(&r))).map_err(|e| format!("{addr}: {e}"))
         }
         _ => cli::run(api::Server::new(ws, web), &args),
     }

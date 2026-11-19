@@ -138,6 +138,9 @@ pub struct Spec {
 pub enum Kind {
     Build,
     Lap,
+    /// `track-import fetch RECIPE` (the import wizard's): its download
+    /// prompt is answered "y" on stdin, as the caller confirmed.
+    Fetch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -256,7 +259,8 @@ impl Jobs {
     fn run(&self, id: &str, spec: &Spec, hub: &Hub) {
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let answer = (spec.kind == Kind::Fetch).then_some("y\n");
+        cmd.args(&spec.args).current_dir(&spec.cwd).stdin(if answer.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -267,6 +271,10 @@ impl Jobs {
         let (status, error) = match cmd.spawn() {
             Err(e) => (Status::Failed, Some(format!("{}: {e}", spec.program.display()))),
             Ok(mut child) => {
+                if let (Some(a), Some(mut stdin)) = (answer, child.stdin.take()) {
+                    use std::io::Write as _;
+                    let _ = stdin.write_all(a.as_bytes());
+                }
                 let readers: Vec<_> = [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>)]
                     .into_iter()
                     .flatten()
@@ -303,7 +311,7 @@ impl Jobs {
         let summary = std::fs::read_to_string(&spec.summary).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let log = self.get(id).map(|j| j.log).unwrap_or_default();
         let result = match spec.kind {
-            Kind::Build => summary.clone().unwrap_or(Value::Null),
+            Kind::Build | Kind::Fetch => summary.clone().unwrap_or(Value::Null),
             Kind::Lap => {
                 let mut r = parse_lap(&log, summary.clone());
                 r["replay"] = json!(spec.args.iter().skip_while(|a| *a != "--record").nth(1));
@@ -418,6 +426,33 @@ mod tests {
         let exe = dir.join(format!("drive{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&exe, b"").unwrap();
         assert_eq!(program(Tool::Drive, Some(&dir)), (exe, vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fetch job answers the tool's question with "y" on stdin (the
+    /// wizard's caller confirmed); other jobs get no stdin.
+    #[test]
+    fn a_fetch_job_answers_yes() {
+        let dir = std::env::temp_dir().join(format!("track-editor-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, args): (PathBuf, Vec<String>) = if cfg!(windows) {
+            let bat = dir.join("ask.bat");
+            std::fs::write(&bat, "@echo off\r\nset /p A=Download? [y/N] \r\necho.\r\necho got %A%\r\n").unwrap();
+            (bat, vec![])
+        } else {
+            let sh = dir.join("ask.sh");
+            std::fs::write(&sh, "printf 'Download? [y/N] '\nread a\necho\necho got $a\n").unwrap();
+            ("sh".into(), vec![sh.to_string_lossy().into_owned()])
+        };
+        let jobs = Arc::new(Jobs::default());
+        let hub = Arc::new(Hub::default());
+        let spec = Spec { kind: Kind::Fetch, track: "new".into(), target: "fetch".into(), program, args, cwd: dir.clone(), summary: dir.join("none.json") };
+        let j = jobs.start(spec, &hub).unwrap();
+        let done = jobs.wait(&j.id, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(done.status, Status::Ok, "{done:?}");
+        assert!(done.log.iter().any(|l| l == "got y"), "{:?}", done.log);
+        assert_eq!(done.result, Value::Null);
+        assert_eq!(serde_json::to_value(done.kind).unwrap(), "fetch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
