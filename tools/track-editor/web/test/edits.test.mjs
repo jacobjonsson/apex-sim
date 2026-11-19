@@ -60,6 +60,13 @@ test('the wire form leaves out empty optional fields', () => {
   assert.equal(w.edge[0].enabled, false);
   assert.ok(!('pit_lane' in w));
   assert.deepEqual(w.start, { at: [97408.9, 489403.0] });
+  assert.ok(!('corner' in w));
+  // Corner names and a kerb's replace pass through a save untouched.
+  const c = normalize({ ...e, corner: [{ name: 'Adelaide', from: [1, 2], to: [3, 4], note: null }] });
+  c.kerb[0].replace = 'whole';
+  const wc = toWire(c);
+  assert.deepEqual(wc.corner, [{ name: 'Adelaide', from: [1, 2], to: [3, 4] }]);
+  assert.equal(wc.kerb[0].replace, 'whole');
 });
 
 test('handles reach every point and move them', () => {

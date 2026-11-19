@@ -48,8 +48,19 @@ impl Built {
         let track = Track::load(&data_dir, &file).map_err(|e| format!("{}: {e}", data_dir.join(&file).display()))?;
         let frame = t.epsg.and_then(grid_of).and_then(|g| Frame::of_build(&data_dir, &file, g).ok());
         let scenery = apex_track::scenery::Scenery::load_file(&data_dir, &file).map_err(|e| format!("scenery: {e}"))?;
-        let names = frame.map(|f| lap_names(ws, t, &track, f).unwrap_or_default()).unwrap_or_default();
+        let osm = frame.map(|f| lap_names(ws, t, &track, f).unwrap_or_default()).unwrap_or_default();
+        let edits = match (frame, ws.edits_path(t)) {
+            (Some(f), Some(p)) => apex_track_import::edits::Edits::load(&p).map(|e| edit_names(&e.corners, &track, f)).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let names = corner_names(edits, osm, &track);
         Ok(Self { build, track, scenery, frame, names })
+    }
+
+    /// The named stretch of the lap holding `s` (see [`corner_names`]).
+    pub fn corner_at(&self, s: f64) -> Option<&Name> {
+        let len = self.track.length();
+        self.names.iter().find(|n| (s - n.from).rem_euclid(len) <= (n.to - n.from).rem_euclid(len))
     }
 
     /// The frame's origin on the grid ([0, 0] for a track without one).
@@ -79,6 +90,53 @@ impl Built {
         let s = s.rem_euclid(self.track.length());
         (0..st.len()).min_by(|&a, &b| (st[a].s - s).abs().total_cmp(&(st[b].s - s).abs())).unwrap_or(0)
     }
+}
+
+/// A place on the lap: lap distance and offset, and the point in the
+/// track frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    /// Lap distance [m], in [0, length).
+    pub s: f64,
+    /// From the centreline, left + [m].
+    pub offset: f64,
+    /// Track frame [m].
+    pub x: f64,
+    pub y: f64,
+    /// The station nearest.
+    pub station: usize,
+    /// The asphalt edges' horizontal offsets either side there [m] (the
+    /// half width along the banked plane, levelled).
+    pub half: f64,
+}
+
+/// The point at lap distance `s`, `offset` metres to the left of the
+/// centreline: the centre and the left direction straight between the
+/// stations either side.
+pub fn place_at(st: &[apex_track::Station], length: f64, s: f64, offset: f64) -> Place {
+    let n = st.len();
+    let s = s.rem_euclid(length);
+    let i = st.partition_point(|q| q.s <= s).saturating_sub(1).min(n - 1);
+    let (a, b) = (&st[i], &st[(i + 1) % n]);
+    let gap = (b.s - a.s).rem_euclid(length);
+    let f = if gap > 1e-9 { ((s - a.s).rem_euclid(length) / gap).clamp(0.0, 1.0) } else { 0.0 };
+    let lerp = |p: f64, q: f64| p + f * (q - p);
+    let (lx, ly) = (lerp(a.left.x, b.left.x), lerp(a.left.y, b.left.y));
+    let norm = lx.hypot(ly).max(1e-12);
+    let (cx, cy) = (lerp(a.centre.x, b.centre.x), lerp(a.centre.y, b.centre.y));
+    let half = lerp(a.half_width * a.bank.cos(), b.half_width * b.bank.cos());
+    Place { s, offset, x: cx + offset * lx / norm, y: cy + offset * ly / norm, station: if f < 0.5 { i } else { (i + 1) % n }, half }
+}
+
+/// Where a track frame point is on the lap: on the nearest station's
+/// cross-section, its distance along the lap and offset (as
+/// `Track::locate`).
+pub fn locate(st: &[apex_track::Station], length: f64, x: f64, y: f64) -> Place {
+    let i = (0..st.len()).min_by(|&a, &b| (st[a].centre.x - x).hypot(st[a].centre.y - y).total_cmp(&(st[b].centre.x - x).hypot(st[b].centre.y - y))).unwrap_or(0);
+    let q = &st[i];
+    let (dx, dy) = (x - q.centre.x, y - q.centre.y);
+    let s = (q.s + dx * q.tangent.x + dy * q.tangent.y).rem_euclid(length);
+    Place { s, offset: dx * q.left.x + dy * q.left.y, x, y, station: i, half: q.half_width * q.bank.cos() }
 }
 
 /// The geometry JSON of one build of a track (see docs/TRACK_EDITOR.md).
@@ -126,6 +184,126 @@ pub fn lap_names(ws: &Workspace, t: &TrackInfo, track: &Track, frame: Frame) -> 
         .collect();
     let ranges = apex_track_import::kerbs::name_ranges(track, (frame.origin[0], frame.origin[1]), &named);
     Ok(join_names(&ranges, track.length()))
+}
+
+/// The edits file's `[[corner]]` names as stretches of a built lap (their
+/// ends taken to the lap as a kerb edit's are, by the centreline).
+pub fn edit_names(corners: &[apex_track_import::edits::CornerName], track: &Track, frame: Frame) -> Vec<Name> {
+    use apex_track_import::apply::{KERB_REACH, stretch_s};
+    let origin = (frame.origin[0], frame.origin[1]);
+    corners
+        .iter()
+        .map(|c| {
+            let (from, to) = stretch_s(track, origin, &c.from, &c.to, None, KERB_REACH);
+            Name { name: c.name.clone(), from, to }
+        })
+        .collect()
+}
+
+/// Whether two stretches of a lap of `length` share any of it.
+fn overlap(a: &Name, b: &Name, length: f64) -> bool {
+    let inside = |s: f64, n: &Name| (s - n.from).rem_euclid(length) <= (n.to - n.from).rem_euclid(length);
+    inside(a.from, b) || inside(b.from, a)
+}
+
+/// The lap's corner names: the edits file's first, then OpenStreetMap's
+/// where they do not overlap those, and where OpenStreetMap names none,
+/// the bends numbered by curvature (T1, T2, ... [`bend_names`]) where no
+/// name is; in lap order.
+pub fn corner_names(edits: Vec<Name>, osm: Vec<Name>, track: &Track) -> Vec<Name> {
+    let numbered = if osm.is_empty() {
+        let st = track.stations();
+        bend_names(&st.iter().map(|q| q.s).collect::<Vec<_>>(), &st.iter().map(|q| q.curvature).collect::<Vec<_>>(), track.length())
+    } else {
+        Vec::new()
+    };
+    merge_names(edits, osm, numbered, track.length())
+}
+
+/// `first`'s names, then each of `osm`'s that overlaps none of those, then
+/// each of `numbered`'s that overlaps none of the names (neighbouring
+/// numbered bends may share their padding); in lap order.
+fn merge_names(first: Vec<Name>, osm: Vec<Name>, numbered: Vec<Name>, len: f64) -> Vec<Name> {
+    let mut out = first;
+    for n in osm {
+        if !out.iter().any(|m| overlap(m, &n, len)) {
+            out.push(n);
+        }
+    }
+    let named = out.len();
+    for n in numbered {
+        if !out[..named].iter().any(|m| overlap(m, &n, len)) {
+            out.push(n);
+        }
+    }
+    out.sort_by(|a, b| a.from.total_cmp(&b.from));
+    out
+}
+
+/// A bend is where the curvature (averaged over [`BEND_SMOOTH`] either
+/// side) is tighter than this radius [m] ...
+pub const BEND_RADIUS: f64 = 200.0;
+/// ... averaged over this either side [m] ...
+const BEND_SMOOTH: f64 = 5.0;
+/// ... one bend with the next the same way round if they are this close
+/// [m] ...
+const BEND_MERGE: f64 = 40.0;
+/// ... and at least this long [m]. A name covers its bend and this much
+/// either side [m].
+const BEND_MIN: f64 = 8.0;
+const BEND_PAD: f64 = 10.0;
+
+/// The bends of a lap (stations' `s` and `curvature`, left +) as names
+/// T1, T2, ... in lap order from the start line: stretches tighter than
+/// [`BEND_RADIUS`], one way round, neighbours the same way round within
+/// [`BEND_MERGE`] joined. A bend across the line is the last.
+pub fn bend_names(s: &[f64], curvature: &[f64], length: f64) -> Vec<Name> {
+    let n = s.len().min(curvature.len());
+    if n < 3 {
+        return Vec::new();
+    }
+    let ds = length / n as f64;
+    let w = (BEND_SMOOTH / ds).round().max(0.0) as usize;
+    let smooth: Vec<f64> = (0..n).map(|i| (0..=2 * w).map(|k| curvature[(i + n + k - w) % n]).sum::<f64>() / (2 * w + 1) as f64).collect();
+    let sign = |k: f64| if k.abs() < 1.0 / BEND_RADIUS { 0 } else if k > 0.0 { 1 } else { -1 };
+    // Start the scan where there is no bend, so none is split at it.
+    let Some(start) = (0..n).find(|&i| sign(smooth[i]) == 0) else { return Vec::new() };
+    // Runs: (sign, first station, last station), stations counted from start.
+    let mut runs: Vec<(i32, usize, usize)> = Vec::new();
+    for k in 0..n {
+        let g = sign(smooth[(start + k) % n]);
+        if g == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if r.0 == g && k - r.2 <= 1 => r.2 = k,
+            _ => runs.push((g, k, k)),
+        }
+    }
+    // Neighbours the same way round, close: one bend (a run of the other
+    // way between them keeps them apart).
+    let mut merged: Vec<(i32, usize, usize)> = Vec::new();
+    for r in runs {
+        match merged.last_mut() {
+            Some(m) if m.0 == r.0 && (r.1 - m.2) as f64 * ds <= BEND_MERGE => m.2 = r.2,
+            _ => merged.push(r),
+        }
+    }
+    let mut bends: Vec<(f64, f64)> = merged
+        .into_iter()
+        .filter(|r| (r.2 - r.1 + 1) as f64 * ds >= BEND_MIN)
+        .map(|r| (s[(start + r.1) % n], s[(start + r.2) % n]))
+        .collect();
+    // In lap order from the line; one across it last.
+    bends.sort_by(|a, b| {
+        let key = |x: &(f64, f64)| if x.1 < x.0 { f64::INFINITY } else { x.0 };
+        key(a).total_cmp(&key(b))
+    });
+    bends
+        .into_iter()
+        .enumerate()
+        .map(|(k, (from, to))| Name { name: format!("T{}", k + 1), from: (from - BEND_PAD).rem_euclid(length), to: (to + BEND_PAD).rem_euclid(length) })
+        .collect()
 }
 
 /// Neighbouring stretches of one name (ways split at a node) as one.
@@ -274,6 +452,91 @@ mod tests {
         let got = join_names(&[r("Tarzan", 260.0, 300.0), r("Tarzan", 302.0, 388.0), r("Gerlach", 390.0, 420.0), r("Tarzan", 500.0, 510.0), r("Arie", 4250.0, 2.0), r("Arie", 4.0, 20.0)], 4257.0);
         let names: Vec<(&str, f64, f64)> = got.iter().map(|n| (n.name.as_str(), n.from, n.to)).collect();
         assert_eq!(names, [("Tarzan", 260.0, 388.0), ("Gerlach", 390.0, 420.0), ("Tarzan", 500.0, 510.0), ("Arie", 4250.0, 20.0)]);
+    }
+
+    /// Bends tighter than 200 m are numbered in lap order: a left, a right,
+    /// two lefts 30 m apart as one, a gentle sweep and a one-station spike
+    /// left out, a bend across the line last.
+    #[test]
+    fn bends_are_numbered_by_curvature() {
+        let n = 1000;
+        let s: Vec<f64> = (0..n).map(f64::from).collect();
+        let k: Vec<f64> = (0..n)
+            .map(|i| match i {
+                100..=140 => 1.0 / 50.0,
+                300..=330 => -1.0 / 30.0,
+                600..=620 | 650..=670 => 1.0 / 40.0,
+                800..=900 => 1.0 / 500.0,
+                950 => 1.0 / 30.0,
+                0..=10 | 990.. => -1.0 / 60.0,
+                _ => 0.0,
+            })
+            .collect();
+        let names = bend_names(&s, &k, 1000.0);
+        let got: Vec<(&str, f64, f64)> = names.iter().map(|b| (b.name.as_str(), b.from, b.to)).collect();
+        let want = [("T1", 100.0, 140.0), ("T2", 300.0, 330.0), ("T3", 600.0, 670.0), ("T4", 990.0, 10.0)];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for ((name, from, to), (wn, wf, wt)) in got.iter().zip(want) {
+            // Each from its smoothed start to its end, 10 m either side.
+            assert_eq!(*name, wn);
+            assert!(((from - (wf - BEND_PAD)).rem_euclid(1000.0) + 6.0).rem_euclid(1000.0) < 12.0, "{got:?}");
+            assert!(((to - (wt + BEND_PAD)).rem_euclid(1000.0) + 6.0).rem_euclid(1000.0) < 12.0, "{got:?}");
+        }
+        // A straight lap, and one bend all round: none.
+        assert!(bend_names(&s, &[0.0; 1000], 1000.0).is_empty());
+        assert!(bend_names(&s, &[0.01; 1000], 1000.0).is_empty());
+    }
+
+    /// `at` and `where` agree: a lap distance and offset taken to a point
+    /// and back, round a circular lap (stations a metre apart) and across
+    /// the start line.
+    #[test]
+    fn at_and_where_round_trip() {
+        use apex_core::math::Vec3;
+        let r = 100.0;
+        let n = 628;
+        let len = 2.0 * std::f64::consts::PI * r;
+        let st: Vec<apex_track::Station> = (0..n)
+            .map(|i| {
+                let a = i as f64 / n as f64 * 2.0 * std::f64::consts::PI;
+                apex_track::Station {
+                    s: i as f64 / n as f64 * len,
+                    centre: Vec3::new(r * a.cos(), r * a.sin(), 0.0),
+                    tangent: Vec3::new(-a.sin(), a.cos(), 0.0),
+                    left: Vec3::new(-a.cos(), -a.sin(), 0.0),
+                    bank: 0.0,
+                    curvature: 1.0 / r,
+                    half_width: 6.0,
+                    profile: [0.0; apex_track::PROFILE_KNOTS],
+                }
+            })
+            .collect();
+        for (s, off) in [(0.0, 0.0), (123.4, 3.5), (310.7, -8.0), (len - 0.3, 2.0), (55.55, 6.0)] {
+            let p = place_at(&st, len, s, off);
+            // On the circle: the radius less the offset (left is inwards).
+            assert!(((p.x.hypot(p.y)) - (r - off)).abs() < 0.01, "{s} {off}: {p:?}");
+            let back = locate(&st, len, p.x, p.y);
+            let ds = (back.s - s).rem_euclid(len).min((s - back.s).rem_euclid(len));
+            assert!(ds < 0.06 && (back.offset - off).abs() < 0.01, "{s} {off} -> {back:?}");
+            assert!((p.half - 6.0).abs() < 1e-9);
+        }
+        // Past the last station, back to the first.
+        assert_eq!(place_at(&st, len, len + 10.0, 0.0).s, 10.0);
+    }
+
+    /// The edits file's names first; OpenStreetMap's and the numbered
+    /// bends only where they overlap none taken (across the line too).
+    #[test]
+    fn corner_names_by_precedence() {
+        let n = |name: &str, from: f64, to: f64| Name { name: name.into(), from, to };
+        let got = merge_names(
+            vec![n("Adelaide", 1580.0, 1720.0), n("Lycee", 4300.0, 40.0)],
+            vec![n("Golf", 830.0, 1600.0), n("Estoril", 450.0, 830.0)],
+            vec![n("T1", 20.0, 60.0), n("T9", 2000.0, 2100.0)],
+            4446.0,
+        );
+        let names: Vec<&str> = got.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Estoril", "Adelaide", "T9", "Lycee"]);
     }
 
     /// Zandvoort's corners come back as stretches of the built lap, with

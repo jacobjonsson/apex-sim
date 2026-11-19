@@ -14,6 +14,8 @@
 //!   track-editor preview TRACK [--no-edits]   a preview build, its summary, before/after pictures
 //!   track-editor lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
 //!   track-editor sheet TRACK [--every 100] [--size 90] [--from S --to S] ...   crops along the lap, contact sheets
+//!   track-editor at TRACK S [--offset D] | where TRACK E,N    lap distance <-> grid point
+//!   track-editor kerbs TRACK [--build preview] [--from S --to S]   the kerbs, the straightened strip cropped
 //!
 //! Run from the repository (it finds `data/` upwards from the current
 //! directory). The server listens on 127.0.0.1 only. The API is in
@@ -33,6 +35,7 @@ mod notes;
 mod rasters;
 mod render;
 mod sheet;
+mod strip;
 mod tiles;
 mod util;
 mod wizard;

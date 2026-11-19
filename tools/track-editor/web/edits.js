@@ -36,6 +36,8 @@ export function toWire(e) {
   if (e.start) out.start = clean({ at: e.start.at, note: e.start.note });
   for (const k of KINDS) out[k.key] = (e[k.key] || []).map((x) => clean({ ...x }));
   if (e.pit_lane) out.pit_lane = clean({ ...e.pit_lane });
+  // Corner names ([[corner]]: no id, not drawn) pass through untouched.
+  if (Array.isArray(e.corner) && e.corner.length) out.corner = e.corner.map((x) => clean({ ...x }));
   return out;
 }
 

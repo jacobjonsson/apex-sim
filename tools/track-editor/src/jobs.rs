@@ -5,9 +5,10 @@
 //!
 //! The tools are the sibling executables next to this one when they are
 //! there (`cargo build --profile fast-release -p apex-track-import -p
-//! apex-drive` puts them beside `track-editor`), else `cargo run --release
-//! -p <package> --`. Only `drive lap` is ever run: no mode that drives a
-//! wheel (CLAUDE.md).
+//! apex-drive` puts them beside `track-editor`; `drive` also from the
+//! target folder's `release` or `fast-release`, the newest), else `cargo
+//! run --profile fast-release -p <package> --`. Only `drive lap` is ever
+//! run: no mode that drives a wheel (CLAUDE.md).
 
 use crate::events::Hub;
 use crate::util::now_iso;
@@ -43,15 +44,37 @@ impl Tool {
 }
 
 /// The program and its leading arguments for a tool: the sibling
-/// executable in `exe_dir` if there is one, else `cargo run --release`.
+/// executable in `exe_dir` if there is one (for `drive`, the newest of
+/// that and the target folder's `release` and `fast-release` builds:
+/// robot laps need not wait for a build), else `cargo run --profile
+/// fast-release` (see [`build_command`]).
 pub fn program(tool: Tool, exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
-    if let Some(dir) = exe_dir {
-        let p = dir.join(format!("{}{}", tool.exe(), std::env::consts::EXE_SUFFIX));
-        if p.is_file() {
-            return (p, Vec::new());
+    if let Some(p) = find_exe(tool, exe_dir) {
+        return (p, Vec::new());
+    }
+    (PathBuf::from("cargo"), ["run", "--profile", "fast-release", "-p", tool.package(), "--"].iter().map(|s| s.to_string()).collect())
+}
+
+/// A tool's executable: beside this one (`exe_dir`); for `drive` also in
+/// the target folder's (`exe_dir`'s parent, or `CARGO_TARGET_DIR`)
+/// `release` and `fast-release`, the newest of them.
+pub fn find_exe(tool: Tool, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let name = format!("{}{}", tool.exe(), std::env::consts::EXE_SUFFIX);
+    let mut dirs: Vec<PathBuf> = exe_dir.map(Path::to_path_buf).into_iter().collect();
+    if tool == Tool::Drive {
+        let targets = exe_dir.and_then(Path::parent).map(Path::to_path_buf).into_iter().chain(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from));
+        for t in targets {
+            dirs.extend(["release", "fast-release"].map(|p| t.join(p)));
         }
     }
-    (PathBuf::from("cargo"), ["run", "--release", "-p", tool.package(), "--"].iter().map(|s| s.to_string()).collect())
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    dirs.iter().map(|d| d.join(&name)).filter(|p| p.is_file()).max_by_key(|p| mtime(p))
+}
+
+/// The command that builds a tool once (`cargo build --profile
+/// fast-release -p <package>`), for when [`find_exe`] finds none.
+pub fn build_command(tool: Tool) -> Vec<String> {
+    ["build", "--profile", "fast-release", "-p", tool.package()].iter().map(|s| s.to_string()).collect()
 }
 
 /// Where a build goes.
@@ -421,12 +444,39 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(format!("track-editor-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(program(Tool::Drive, Some(&dir)).0, PathBuf::from("cargo"));
-        assert_eq!(program(Tool::Drive, None).1, ["run", "--release", "-p", "apex-drive", "--"]);
-        let exe = dir.join(format!("drive{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(program(Tool::TrackImport, Some(&dir)).0, PathBuf::from("cargo"));
+        assert_eq!(program(Tool::TrackImport, None).1, ["run", "--profile", "fast-release", "-p", "apex-track-import", "--"]);
+        let exe = dir.join(format!("track-import{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&exe, b"").unwrap();
-        assert_eq!(program(Tool::Drive, Some(&dir)), (exe, vec![]));
+        assert_eq!(program(Tool::TrackImport, Some(&dir)), (exe, vec![]));
+        assert_eq!(build_command(Tool::Drive), ["build", "--profile", "fast-release", "-p", "apex-drive"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `drive` comes from beside the editor or from the target folder's
+    /// release or fast-release build, the newest.
+    #[test]
+    fn drive_is_found_in_either_profile() {
+        let target = std::env::temp_dir().join(format!("track-editor-target-{}", std::process::id()));
+        let editor = target.join("debug");
+        let (rel, fast) = (target.join("release"), target.join("fast-release"));
+        for d in [&editor, &rel, &fast] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe = |d: &Path| d.join(format!("drive{}", std::env::consts::EXE_SUFFIX));
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(find_exe(Tool::Drive, Some(&editor)), None);
+        }
+        std::fs::write(exe(&rel), b"old").unwrap();
+        assert_eq!(find_exe(Tool::Drive, Some(&editor)), Some(exe(&rel)));
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(exe(&fast), b"new").unwrap();
+        assert_eq!(program(Tool::Drive, Some(&editor)), (exe(&fast), vec![]));
+        // track-import only from beside the editor (a stale one elsewhere
+        // would build without the edits' newest rules).
+        std::fs::write(rel.join(format!("track-import{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
+        assert_eq!(find_exe(Tool::TrackImport, Some(&editor)), None);
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// A fetch job answers the tool's question with "y" on stdin (the

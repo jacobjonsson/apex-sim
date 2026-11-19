@@ -60,7 +60,8 @@ track-import RECIPE [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
   ```
 
   `kind` is `start`, `centreline`, `edge`, `kerb`, `runoff`, `barrier`,
-  `stand` or `pit_lane` (the singletons have the id `start`, `pit_lane`).
+  `stand`, `pit_lane` (the singletons have the id `start`, `pit_lane`) or
+  `corner` (a `[[corner]]` name, its name as the id: where it falls).
   The console prints the same outcomes after the scenery.
 
 How each edit applies (`tools/track-import/src/apply.rs`), as close to the
@@ -79,14 +80,28 @@ carry on from there:
   filling and smoothing (15 m) as for any measured edge. The typical width
   stays the measurement's, so the edit stays local. The message gives the
   stations it set; none is a failure.
-- `[[kerb]]`, `[[runoff]]`: `from` and `to` go to the nearest station of the
-  built lap. Delete removes or trims (1 m clear) the kerbs or zones on that
-  side that overlap the stretch; set does the same, then puts in the new one
-  (kerb: `width` default the track's `kerb_width`, `kind` default raised;
-  run-off: `surface` and `depth`). `both` does each side. Kerbs are edited
-  after they are measured in the photo, before run-off is measured beyond
-  them; with the curvature rule's kerbs, the rule's are listed first. The
-  track file marks them `by hand` / `hand edit <id>`.
+- `[[kerb]]`, `[[runoff]]`: `from` and `to` go to the built lap
+  (`apply::stretch_s`), each to a leg of the lap passing near it: in a
+  hairpin both legs pass near and the nearest centreline can be the other
+  leg's, so the pair is chosen with both ends on the edit's side of their
+  legs (out to 8 m beyond the edge for a kerb, 30 m for run-off), then with
+  `to` a plausible stretch after `from` (no more than three times their
+  distance apart and 100 m), then with the ends nearest that side's edge.
+  Where one leg passes, each goes to its nearest station as before. Put the
+  points just beyond the edge on the edit's side. Delete removes or trims
+  (1 m clear) the kerbs or zones on that side that overlap the stretch; set
+  does the same, then puts in the new one (kerb: `width` default the
+  track's `kerb_width`, `kind` default raised; run-off: `surface` and
+  `depth`). `replace = "whole"` removes the overlapping ones entirely
+  instead of trimming them (no leftover piece beside the new kerb;
+  default `"overlapping"`). `both` does each side. Kerbs are edited after
+  they are measured in the photo, before run-off is measured beyond them;
+  with the curvature rule's kerbs, the rule's are listed first. The track
+  file marks them `by hand` / `hand edit <id>`.
+- `[[corner]]` (`name`, `from`, `to`, optional `note`; no id): a corner's
+  name over a stretch, its ends taken to the lap by the centreline. It
+  changes nothing in the build; the report and summary list where it
+  falls, and the editor names that stretch with it (below).
 - `[[barrier]]`: add puts a solid barrier of that kind along the points;
   delete removes every barrier with a vertex or segment within 2 m of the
   first point (failed if none). Both before the scenery is written.
@@ -164,13 +179,19 @@ The left edge of station i is `(x, y) + half_width * cos(bank) * (left_x,
 left_y)`, the right edge the same with minus (the half width is along the
 banked plane); `edges` has them worked out.
 
-`names` are the OpenStreetMap lap ways' `name`s (Tarzanbocht,
-Hugenholtzbocht, ...): the lap found again from the recipe and the
-outline file as `track-import` finds it, each named way's nodes taken to
-their nearest stations, the stretch the lap less the widest gap between
-them (as `kerbs::name_ranges`), neighbouring ways of one name joined.
-`to` is below `from` for a stretch across the start line. Empty without
-raw data.
+`names` are the corner names, in lap order, from three sources: first
+the edits file's `[[corner]]`s; then the OpenStreetMap lap ways' `name`s
+(Tarzanbocht, Hugenholtzbocht, ...) where they overlap none of those: the
+lap found again from the recipe and the outline file as `track-import`
+finds it, each named way's nodes taken to their nearest stations, the
+stretch the lap less the widest gap between them (as
+`kerbs::name_ranges`), neighbouring ways of one name joined, a way named
+after the circuit left out; and where OpenStreetMap names none (it maps
+Magny-Cours as one way), the bends numbered T1, T2, ... in lap order
+(`geometry::bend_names`: tighter than 200 m radius, the curvature averaged
+over 5 m either side, one way round, neighbours the same way within 40 m
+joined, at least 8 m long, 10 m added either side) where no name is. `to`
+is below `from` for a stretch across the start line.
 
 ### Tiles
 
@@ -262,7 +283,11 @@ A job runs a tool from the repository's root, one at a time per track
 (409 otherwise). The tools are the sibling executables next to
 `track-editor` (`track-import.exe`, `drive.exe`, as `cargo build
 --profile fast-release -p apex-track-editor -p apex-track-import -p
-apex-drive` puts them), else `cargo run --release -p <package> --`.
+apex-drive` puts them; `drive.exe` also from the target folder's
+`release` or `fast-release`, the newest), else `cargo run --profile
+fast-release -p <package> --`. The command line's `lap` builds a missing
+`drive` once first (`cargo build --profile fast-release -p apex-drive`,
+it says so) and prints the command it runs.
 
 ```text
 { id: "j1", kind: "build" | "lap" | "fetch", track, target,   // target: preview | apply (builds), current | preview (laps), fetch
@@ -480,19 +505,33 @@ sees. Every command runs from the repository; pictures are PNGs of at
 most 2000 px, to Read.
 
 ```bash
-track-editor render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES] [--px N]
+track-editor at TRACK S [--offset D] [--build current|preview]
+track-editor where TRACK E,N [--build current|preview]
+track-editor render TRACK (--at S [--offset D] | --s S[:OFFSET] | --center X,Y | --grid E,N) [--size METRES] [--px N]
     [--layers photo,hillshade,height,asphalt,slope,heightmap] [--overlays track,kerbs,runoff,barriers,buildings,pit,edits,notes,grid]
     [--build current|preview] [--compare] OUT.png
+track-editor sheet TRACK [--every 100] [--size 90] [--px 656] [--from S --to S] [--build current|preview] [--compare]
+    [--layers ...] [--overlays ...]
+track-editor kerbs TRACK [--build current|preview] [--from S --to S]
 track-editor notes TRACK [--all]
-track-editor note TRACK add (--at E,N | --s S) "text" [--author A] [--title T]
+track-editor note TRACK add (--at E,N | --s S[:OFFSET]) "text" [--author A] [--title T]
 track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
 track-editor note TRACK resolve NID          # (reopen NID too)
 track-editor edits TRACK
-track-editor preview TRACK [--no-edits]
+track-editor preview TRACK [--no-edits] [--log]
 track-editor lap TRACK [--build current|preview] [--laps N]
 track-editor geometry TRACK [--build current|preview]
 ```
 
+- `at`: lap distance S (`--offset D` metres to the left, or `S:OFFSET`)
+  to the grid: E, N and the track frame's x, y (between stations,
+  straight), the corner, the station's asphalt width, each side's kerb
+  (kind, strip beyond the edge) and run-off, and both edges' E, N.
+- `where`: a grid point E,N on the lap: s and offset (left +) on the
+  nearest station's cross-section, how far it is inside the asphalt or
+  beyond which edge (on the kerb or past it), the corner, and the other
+  legs of the lap within 40 m (a hairpin's). `at` and `where` agree to a
+  few centimetres.
 - `render`: the browser's map in software, the same layers (as the
   tiles, on one view) and the overlays drawn antialiased: a 10 m grid
   (100 m zoomed out), a scale bar, the asphalt edges with lap distances
@@ -502,7 +541,8 @@ track-editor geometry TRACK [--build current|preview]
   ids; disabled ones dashed) and the notes (red open, blue answered, grey
   resolved). `--at S` centres on the centreline at lap distance S
   (`--offset D` metres to the left), `--center` on a track frame point,
-  `--grid` on a source grid point. Defaults: 120 m, 1000 px, photo (or
+  `--grid` on a source grid point (`--s S[:OFFSET]` is `--at S --offset
+  OFFSET`, as in `note add`). Defaults: 120 m, 1000 px, photo (or
   the heightmap without raw data), every overlay but buildings and pit.
   `--compare` draws the preview build with the current build's edges
   dashed under its own (green): before and after. It prints how the
@@ -510,17 +550,48 @@ track-editor geometry TRACK [--build current|preview]
   (v + 0.5) * res`, pixel (u, v) from the top left), so a point seen in
   the picture can go into an edit; `notes` prints the same under each
   note's picture.
+- `sheet`: the lap (or `--from` .. `--to`, across the line when `to` is
+  below `from`) as north-up crops centred on the centreline at the round
+  lap distances, the multiples of `--every` (default 100 m) from the first
+  at or after `--from`, each `--size` metres (default 90) at `--px`
+  (default and at most 656), titled with s and the corner. Crops are
+  `out/track-editor/<id>/sheet/<s>.png`, s zero-padded to the lap's digits
+  so they sort; 3 x 3 of them at their own size on each `sheet_<k>.png`
+  (at most 2000 px). `index.txt` has a line a crop: s, corner, file, its
+  sheet and place on it, the centre's E, N, the width, the tightest bend
+  within it, metres of kerb each side, and the line turning its pixels
+  (on the crop or on the sheet) into E, N. The mappings are for the PNGs
+  at their native size; a viewer showing a picture W px wide at W' px:
+  native u = (u' + 0.5) * W / W' - 0.5.
+- `kerbs`: the build's `[[kerb]]`s (or, without a list, the curvature
+  rule's runs), those meeting `--from` .. `--to`: side, s from .. to,
+  length, width beyond the edge, kind and where it came from (`photo
+  (<way name>)`, `curvature`, `hand edit <id>`, from the track file's
+  comments). Then the importer's straightened strips of that build
+  (`kerbs.png`, `runoff.png` in its diagnostics folder:
+  `out/track-import/<stem>/` for the current build, its last import;
+  `diagnostics/` in the preview folder), how their pixels map (rows of 500
+  m, 0.5 m a pixel along: row `floor(s / 500)`, x `(s - 500 row) / 0.5`;
+  each row the left side above, outside at the top, the right below,
+  ticks every 50 m) and their marks; with `--from`/`--to` each cropped to
+  the stretch, s labelled every 50 m, zoomed up to 4x or shrunk to fit
+  2000 px, in `out/track-editor/<id>/kerbs/<build>_<strip>_<from>-<to>.png`.
 - `notes`: the notes not resolved (`--all`: every one), each with its
   place on the current build and its thread, and a picture 60 m round it
   in `out/track-editor/<id>/notes/<nid>.png`.
 - `note add|reply|resolve`: as the API (the author defaults to `agent`).
-- `edits`: the edits file and one line an edit: id, kind, side, the
-  stretch of the current build it covers (s), point count, note.
-- `preview`: the preview build job (its output as it runs), then the
-  summary (each edit applied, skipped or failed; the checks; length and
-  width before -> after), and a `--compare` picture round each enabled
-  edit in `out/track-editor/<id>/preview/edits/<edit id>.png`.
-- `lap`: the lap job; prints each lap's time and where it went off.
+- `edits`: the edits file and one line an edit: id, kind (`whole` for
+  `replace = "whole"`), side, the stretch of the current build it covers
+  (s), point count, note; then the corner names and where they fall.
+- `preview`: the preview build job, its lines that matter as they come
+  (warnings, failures, capped widths, edge coverage, kerbs and run-off
+  found, edits; `--log`: every line), then the summary (each edit
+  applied, skipped or failed; the checklist; length and width before ->
+  after; the path of `report.txt`), a `--compare` picture round each
+  enabled edit in `out/track-editor/<id>/preview/edits/<edit id>.png`, and
+  all of them on one sheet, `edits/all.png` (each labelled with its id).
+- `lap`: the lap job (`drive lap`, never another mode); prints the
+  command it runs, each lap's time and where it went off.
 
 A loop with Jacob: `notes zandvoort` (read his notes and their
 pictures), edit `data/tracks/edits/zandvoort.edits.toml` (or PUT it),

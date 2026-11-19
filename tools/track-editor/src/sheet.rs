@@ -112,30 +112,33 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// The lap distances to crop at: every `every` metres from `from` (default
-/// 0) to `to` (default the end of the lap, not included; when given, it is
-/// included and may be below `from`, the stretch then running across the
-/// start line), each in 0 .. `length`.
+/// The lap distances to crop at: the round ones, multiples of `every`,
+/// from the first at or after `from` (default 0) to `to` (default: a whole
+/// lap on from `from`, round to it; when given, `to` is included and may
+/// be below `from`, the stretch then running across the start line, where
+/// the multiples start again at 0), each in 0 .. `length`.
 fn distances(length: f64, every: f64, from: Option<f64>, to: Option<f64>) -> Vec<f64> {
     let a = from.unwrap_or(0.0).rem_euclid(length);
-    let (end, inclusive) = match to {
-        Some(t) => {
-            let t = t.rem_euclid(length);
-            (if t < a { t + length } else { t }, true)
-        }
-        None => (a + length, false),
+    // Multiples of `every` in [lo, hi] (hi itself only if `closed`), below the lap's end.
+    let multiples = |lo: f64, hi: f64, closed: bool| {
+        let first = (lo / every - 1e-9).ceil().max(0.0) as usize;
+        (first..)
+            .map(|k| k as f64 * every)
+            .take_while(move |&s| s < length - 1e-6 && (s < hi - 1e-6 || (closed && s <= hi + 1e-6)))
+            .collect::<Vec<f64>>()
     };
-    let mut out = Vec::new();
-    let mut k = 0usize;
-    loop {
-        let s = a + k as f64 * every;
-        if s > end + 1e-6 || (!inclusive && s > end - 1e-6) {
-            break;
-        }
-        out.push(s.rem_euclid(length));
-        k += 1;
+    match to.map(|t| t.rem_euclid(length)) {
+        Some(t) if t >= a => multiples(a, t, true),
+        Some(t) => [multiples(a, length, false), multiples(0.0, t, true)].concat(),
+        None => [multiples(a, length, false), multiples(0.0, a, false)].concat(),
     }
-    out
+}
+
+/// A crop's file: its lap distance, zero-padded to the lap's digits so the
+/// files sort by s (a tenth of a metre where `every` is not whole).
+fn crop_name(s: f64, length: f64) -> String {
+    let digits = format!("{:.0}", length.floor()).len();
+    if (s - s.round()).abs() < 1e-6 { format!("{:0digits$.0}.png", s) } else { format!("{:0w$.1}.png", s, w = digits + 2) }
 }
 
 /// The named stretch of the lap holding `s`.
@@ -240,7 +243,6 @@ pub fn run(server: Server, args: &[String]) -> Result<(), String> {
     clear(&dir)?;
     let len = main.track.length();
     let ss = distances(len, o.every, o.from, o.to);
-    let digits = format!("{:.0}", len.floor()).len();
     let mut index = String::new();
     let _ = writeln!(
         index,
@@ -254,7 +256,12 @@ pub fn run(server: Server, args: &[String]) -> Result<(), String> {
         o.every,
         ss.len().div_ceil(COLS * ROWS)
     );
-    let _ = writeln!(index, "grid: the recipe's source grid (E, N [m]); a sheet's pixel is its crop's pixel, the crop at (ox, oy) on it\n");
+    let _ = writeln!(index, "grid: the recipe's source grid (E, N [m]); a sheet's pixel is its crop's pixel, the crop at (ox, oy) on it");
+    let _ = writeln!(
+        index,
+        "pixels: every mapping below is for the PNG at its native size (a crop {px} x {px} px, a sheet as written). A viewer that shows a picture W px wide at W' px scales it: native u = (u' + 0.5) * W / W' - 0.5 (v likewise with the heights)\n",
+        px = o.px
+    );
     let mut sheet: Option<(usize, Canvas)> = None;
     let mut sheets = Vec::new();
     let finish = |sheet: Option<(usize, Canvas)>, sheets: &mut Vec<String>| -> Result<(), String> {
@@ -268,12 +275,13 @@ pub fn run(server: Server, args: &[String]) -> Result<(), String> {
     for (i, &s) in ss.iter().enumerate() {
         let qi = main.station_at(s);
         let q = &main.track.stations()[qi];
-        let view = View { origin, x0: q.centre.x - 0.5 * o.size, y1: q.centre.y + 0.5 * o.size, res: o.size / o.px as f64, w: o.px, h: o.px };
+        let c = crate::geometry::place_at(main.track.stations(), len, s, 0.0);
+        let view = View { origin, x0: c.x - 0.5 * o.size, y1: c.y + 0.5 * o.size, res: o.size / o.px as f64, w: o.px, h: o.px };
         let name = corner(&main.names, s, len);
         let title = format!("S {s:.0}{} {:.0} M", name.map_or(String::new(), |n| format!(" {n}")), o.size).to_uppercase();
         let scene = Scene { view, layers: &layers, sources: &sources, overlays: &o.overlays, main: &main, compare: current.as_ref(), edits: edits.as_ref(), notes: notes.as_ref(), title };
         let crop = render::render(&scene);
-        let file = format!("{:0digits$.0}.png", s);
+        let file = crop_name(s, len);
         write_png(&dir.join(&file), &crop)?;
 
         let (k, at) = slot(i, o.px);
@@ -359,6 +367,26 @@ mod tests {
         assert_eq!(distances(4446.0, 50.0, Some(1000.0), Some(1100.0)), vec![1000.0, 1050.0, 1100.0]);
         // Across the start line.
         assert_eq!(distances(1000.0, 100.0, Some(800.0), Some(100.0)), vec![800.0, 900.0, 0.0, 100.0]);
+        // Round distances, whatever --from: the first multiple at or after it.
+        assert_eq!(distances(4446.0, 100.0, Some(1013.0), Some(1400.0)), vec![1100.0, 1200.0, 1300.0, 1400.0]);
+        assert_eq!(distances(4446.0, 50.0, Some(1013.0), Some(1099.0)), vec![1050.0]);
+        // Across the line the multiples start again at 0; never the lap's end.
+        assert_eq!(distances(4446.0, 100.0, Some(4350.0), Some(150.0)), vec![4400.0, 0.0, 100.0]);
+        // A whole lap from --from, round to it.
+        assert_eq!(distances(450.0, 100.0, Some(230.0), None), vec![300.0, 400.0, 0.0, 100.0, 200.0]);
+    }
+
+    /// Crop files are named by s, zero-padded to the lap's digits, so they
+    /// sort along the lap.
+    #[test]
+    fn crops_named_by_s() {
+        assert_eq!(crop_name(0.0, 4446.0), "0000.png");
+        assert_eq!(crop_name(1300.0, 4446.0), "1300.png");
+        assert_eq!(crop_name(50.0, 812.0), "050.png");
+        assert_eq!(crop_name(12.5, 4446.0), "0012.5.png");
+        let mut names: Vec<String> = [900.0, 1000.0, 50.0, 4400.0].iter().map(|&s| crop_name(s, 4446.0)).collect();
+        names.sort();
+        assert_eq!(names, ["0050.png", "0900.png", "1000.png", "4400.png"]);
     }
 
     #[test]
