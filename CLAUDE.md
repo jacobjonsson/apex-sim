@@ -137,6 +137,16 @@ We track the project in Linear, team **APE**
   - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
     download (name, URL, size) without fetching. Run `fetch` without
     `--dry-run` only after the user has OKed those downloads in chat
+  - `cargo run --release -p apex-track-editor -- render|notes|note|edits|preview|lap|geometry TRACK ...`:
+    the track editor's command line (docs/TRACK_EDITOR.md; the
+    `track-editor` skill has the loop for Jacob's notes): `render` a
+    picture of the map (Read it), `notes` his notes with a picture each,
+    `note TRACK reply NID "..." --edits e3`, `preview` a build of the
+    edits into `out/` with before/after pictures, `lap` robot laps on it.
+    `serve` is the browser editor (local only). Hand fixes go in
+    `data/tracks/edits/<id>.edits.toml`; never apply them to `data/`
+    (the build's `apply`) without Jacob's OK: it changes the FF1600
+    envelope's frozen track inputs
 - **`unsafe` only in `crates/platform` and `crates/render`.** The workspace
   denies `unsafe_code`; only those two FFI crates opt back in. Keep their
   unsafe surface small. Put everything else in safe code.

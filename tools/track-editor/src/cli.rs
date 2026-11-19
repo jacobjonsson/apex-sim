@@ -136,8 +136,9 @@ struct Pic {
     overlays: Vec<Overlay>,
 }
 
-/// Draw a picture of `main` (with `compare`'s edges dashed) to `out`.
-fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pic: &Pic, out: &Path) -> Result<(), String> {
+/// Draw a picture of `main` (with `compare`'s edges dashed) to `out`; the
+/// view it drew.
+fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pic: &Pic, out: &Path) -> Result<View, String> {
     let origin = main.origin();
     let (centre, where_) = match pic.centre {
         Centre::At(s, off) => {
@@ -176,7 +177,19 @@ fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pi
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
-    std::fs::write(out, crate::tiles::png_rgba(c.w, c.h, &c.rgba)).map_err(|err| format!("{}: {err}", out.display()))
+    std::fs::write(out, crate::tiles::png_rgba(c.w, c.h, &c.rgba)).map_err(|err| format!("{}: {err}", out.display()))?;
+    Ok(view)
+}
+
+/// How a picture's pixels map onto the source grid (north up, square
+/// pixels): what an agent needs to put an edit where it sees something.
+fn grid_of_pixels(v: &View) -> String {
+    let (e0, n0) = (v.origin[0] + v.x0, v.origin[1] + v.y1);
+    let (ec, nc) = (e0 + 0.5 * v.res * v.w as f64, n0 - 0.5 * v.res * v.h as f64);
+    format!(
+        "centre E {ec:.2} N {nc:.2}, {res:.4} m a pixel, north up: pixel (u, v) from the top left is E = {e0:.2} + (u + 0.5) * {res:.4}, N = {n0:.2} - (v + 0.5) * {res:.4}",
+        res = v.res
+    )
 }
 
 fn list<T>(v: Option<&str>, default: &[T], parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String>
@@ -216,8 +229,9 @@ fn render_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let build = if compare { Build::Preview } else { Build::parse(a.get("--build"))? };
     let main = Built::load(&server.ws, &e.info, build)?;
     let current = if compare { Some(Built::load(&server.ws, &e.info, Build::Current)?) } else { None };
-    picture(server, e, &main, current.as_ref(), &pic, &out)?;
+    let view = picture(server, e, &main, current.as_ref(), &pic, &out)?;
     println!("{}", out.display());
+    println!("{}", grid_of_pixels(&view));
     Ok(())
 }
 
@@ -253,7 +267,7 @@ fn notes_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         if let Some(b) = &main {
             let out = dir.join(format!("{}.png", n.id));
             match picture(server, e, b, None, &note_pic(n.at), &out) {
-                Ok(()) => println!("  picture: {}", out.display()),
+                Ok(v) => println!("  picture: {}\n    {}", out.display(), grid_of_pixels(&v)),
                 Err(err) => println!("  picture: {err}"),
             }
         }

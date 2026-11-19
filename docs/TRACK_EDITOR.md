@@ -345,7 +345,11 @@ track-editor geometry TRACK [--build current|preview]
   `--grid` on a source grid point. Defaults: 120 m, 1000 px, photo (or
   the heightmap without raw data), every overlay but buildings and pit.
   `--compare` draws the preview build with the current build's edges
-  dashed under its own (green): before and after.
+  dashed under its own (green): before and after. It prints how the
+  picture's pixels map onto the grid (`E = E0 + (u + 0.5) * res, N = N0 -
+  (v + 0.5) * res`, pixel (u, v) from the top left), so a point seen in
+  the picture can go into an edit; `notes` prints the same under each
+  note's picture.
 - `notes`: the notes not resolved (`--all`: every one), each with its
   place on the current build and its thread, and a picture 60 m round it
   in `out/track-editor/<id>/notes/<nid>.png`.
@@ -362,4 +366,5 @@ A loop with Jacob: `notes zandvoort` (read his notes and their
 pictures), edit `data/tracks/edits/zandvoort.edits.toml` (or PUT it),
 `preview zandvoort` (Read the before/after pictures), `lap zandvoort
 --build preview`, then `note zandvoort reply n1 "..." --edits e3`. His
-browser shows each change as it lands.
+browser shows each change as it lands. The project skill
+`.claude/skills/track-editor/SKILL.md` walks an agent through it.
