@@ -138,3 +138,23 @@ test('the fingerprint ignores key order (the server sorts its keys)', () => {
   assert.equal(fingerprint(ours), fingerprint(server));
   assert.notEqual(fingerprint(ours), fingerprint({ ...server, edge: [{ ...server.edge[0], side: 'right' }] }));
 });
+
+test('elevation edits: listed last, points keep their value when moved, checked and described (APE-424)', () => {
+  const e = sample();
+  const z = add(e, 'elevation', { what: 'height', mode: 'set', blend: 30, points: [[10, 20, 612.5], [30, 40, 614]] });
+  assert.equal(z.id, 'z1');
+  assert.deepEqual(ids(e).slice(-1), ['z1']);
+  assert.deepEqual(handles('elevation', z).map((hd) => hd.index), [0, 1]);
+  setHandlePoint(z, { key: 'points', index: 1 }, [31, 41]);
+  assert.deepEqual(z.points[1], [31, 41, 614]);
+  assert.equal(minPoints('elevation', z), 1);
+  assert.deepEqual(problems(e), []);
+  z.points[0][2] = 9000;
+  assert.match(problems(e)[0], /elevation z1/);
+  z.points[0][2] = 612.5;
+  assert.equal(describe('elevation', z, () => 100), 'height set, 612.50, 614.00 m, s 100–100');
+  assert.equal(describe('elevation', { what: 'bank', mode: 'shift', points: [[0, 0, 2]] }, () => 5), 'bank shift, +2.0°, s 5');
+  // The wire form keeps them; no verge or source when unset.
+  const wire = toWire(e);
+  assert.deepEqual(wire.elevation[0], { id: 'z1', enabled: true, what: 'height', mode: 'set', blend: 30, points: [[10, 20, 612.5], [31, 41, 614]] });
+});

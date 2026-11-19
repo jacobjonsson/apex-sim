@@ -272,10 +272,12 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     };
     let (forced_edges, edge_ids) = apply::forced_edges(&edits, &mut sum.edits);
     let start_point = edits.start.as_ref().map_or_else(|| to_grid(&start), |e| (e.at[0], e.at[1]));
-    let settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges };
+    let elevation = apply::elevation_edits(&edits, &mut sum.edits);
+    let settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges, elevation };
     let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
     built.report.splice(0..0, deck_lines);
     apply::edge_outcomes(&edits, &edge_ids, &built.forced_edges_set, &mut sum.edits);
+    apply::elevation_outcomes(&built.elevation, &mut sum.edits);
     if edits.start.is_some() {
         sum.edits.push(Outcome::new("start", "start", apply::Status::Applied, format!("the start/finish line at the station {:.1} m from its point", built.start_miss)));
     }
@@ -293,7 +295,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                     .collect(),
                 Err(_) => Vec::new(),
             };
-            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations }, built.origin, recipe.pit_lane.width, &buildings);
+            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations, lift: &built.lift }, built.origin, recipe.pit_lane.width, &buildings);
             let lane = match lane {
                 Ok(l) => l,
                 Err(e) => {
@@ -1037,10 +1039,52 @@ mod tests {
             assert_eq!(o.status, want, "{}", o.line());
         }
         let kinds: Vec<&str> = edited.edits.iter().map(|o| o.kind).collect();
-        for k in ["start", "edge", "kerb", "runoff", "barrier", "stand", "pit_lane"] {
+        for k in ["start", "edge", "kerb", "runoff", "barrier", "stand", "pit_lane", "elevation"] {
             assert!(kinds.contains(&k), "no {k} edit in {kinds:?}");
         }
         let track = Track::load(&tmp.join("edited"), "zandvoort.toml").unwrap();
+        // The elevation edits (APE-424): z1 raises the road 1.5 m at its
+        // point and the ground beside it with it; z2 banks the bend 4 deg.
+        // Heights in the datum (the frames' z = 0 may differ).
+        let plain_track = Track::load(&tmp.join("plain"), "zandvoort.toml").unwrap();
+        let (fp, fe) = (plain.frame.unwrap(), edited.frame.unwrap());
+        let station = |t: &Track, f: [f64; 3], g: [f64; 2]| {
+            let at = t.locate(apex_core::math::Vec3::new(g[0] - f[0], g[1] - f[1], 0.0), None);
+            t.stations()[at.index]
+        };
+        let ground = |t: &Track, f: [f64; 3], g: [f64; 2]| t.terrain().height(g[0] - f[0], g[1] - f[1]) + f[2];
+        let crest = [98083.09, 489336.83];
+        let rise = station(&track, fe, crest).centre.z + fe[2] - (station(&plain_track, fp, crest).centre.z + fp[2]);
+        assert!((rise - 1.5).abs() < 0.03, "the road rose {rise:.3} m");
+        // (The heightmap's origin is written to 0.1 m, so the two builds'
+        // grids sit up to 5 cm apart in the sim: a few cm on a dune.)
+        let st = station(&plain_track, fp, crest);
+        for (off, lo, hi) in [(st.half_width + 1.0, 1.4, 1.58), (st.half_width + 12.0, 0.2, 1.4)] {
+            let g = [crest[0] + off * st.left.x, crest[1] + off * st.left.y];
+            let up = ground(&track, fe, g) - ground(&plain_track, fp, g);
+            assert!((lo..=hi).contains(&up), "the ground {off:.1} m left of the crest rose {up:.3} m");
+        }
+        // The heightmaps sample by sample (the same grid on RD New, the
+        // same lowest ground): changed only round the two edits.
+        assert_eq!(fp[2], fe[2]);
+        let samples = |dir: &str| -> Vec<i16> { std::fs::read(tmp.join(dir).join("zandvoort.height")).unwrap().chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect() };
+        let (a, b) = (samples("plain"), samples("edited"));
+        let hm = plain_track.definition.heightmap.as_ref().unwrap();
+        let (e0, n0) = (((fp[0] + hm.origin[0]) / hm.cell).round() * hm.cell, ((fp[1] + hm.origin[1]) / hm.cell).round() * hm.cell);
+        let (mut changed, mut top) = (0, 0i16);
+        for (k, (x, y)) in a.iter().zip(&b).enumerate() {
+            if x == y {
+                continue;
+            }
+            changed += 1;
+            top = top.max(y - x);
+            let g = [e0 + (k % hm.cols) as f64 * hm.cell, n0 + (k / hm.cols) as f64 * hm.cell];
+            let near = [crest, [98053.51, 489142.02]].iter().map(|p| (g[0] - p[0]).hypot(g[1] - p[1])).fold(f64::INFINITY, f64::min);
+            assert!(near < 80.0, "ground at E {:.0} N {:.0} changed {} cm, {near:.0} m from the edits", g[0], g[1], y - x);
+        }
+        assert!(changed > 500 && (148..=152).contains(&top), "{changed} samples changed, at most {top} cm");
+        let bank = station(&track, fe, [98053.51, 489142.02]).bank.to_degrees();
+        assert!((bank - 4.0).abs() < 0.1, "bank {bank:.2}");
         let text = std::fs::read_to_string(tmp.join("edited/zandvoort.toml")).unwrap();
         assert!(text.contains("by hand") && text.contains("hand edit r1") && text.contains("and the hand edits in"));
         let scenery = std::fs::read_to_string(tmp.join("edited/zandvoort.scenery.toml")).unwrap();

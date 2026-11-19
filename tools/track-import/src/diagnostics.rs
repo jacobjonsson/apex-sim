@@ -691,6 +691,8 @@ mod tests {
             missing_ground: 0,
             forced_edges_set: Vec::new(),
             provenance: Default::default(),
+            elevation: Vec::new(),
+            lift: crate::elevation::Lift::none(),
         };
         let dtm = Raster { cols: 1, rows: 1, origin: (0.0, 0.0), pixel: (1.0, 1.0), data: vec![0.0], nodata: None, epsg: Some(27700) };
         let ring = |r: f64| vec![(50.0 - r, 50.0 - r), (50.0 + r, 50.0 - r), (50.0 + r, 50.0 + r), (50.0 - r, 50.0 + r), (50.0 - r, 50.0 - r)];

@@ -101,6 +101,7 @@ export const C = {
     stand: '#9fb0f0',
     start: '#ffffff',
     pit_lane: '#b8bec6',
+    elevation: '#e59ac4',
   },
   del: '#e06a5f',
   note: { open: '#d9aa3c', answered: '#5fa3dc', resolved: '#7d9c82' },

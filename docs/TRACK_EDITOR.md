@@ -64,8 +64,9 @@ track-import RECIPE [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
   ```
 
   `kind` is `start`, `centreline`, `edge`, `kerb`, `runoff`, `barrier`,
-  `stand`, `pit_lane` (the singletons have the id `start`, `pit_lane`) or
-  `corner` (a `[[corner]]` name, its name as the id: where it falls).
+  `stand`, `elevation`, `pit_lane` (the singletons have the id `start`,
+  `pit_lane`) or `corner` (a `[[corner]]` name, its name as the id: where
+  it falls).
   The console prints the same outcomes after the scenery.
 
 How each edit applies (`tools/track-import/src/apply.rs`), as close to the
@@ -134,10 +135,76 @@ carry on from there:
   traced.
 - `[pit_lane]`: `width` replaces the recipe's pit width, `points` replace
   OpenStreetMap's pit-lane centreline (entry to exit).
+- `[[elevation]]` (APE-424): the road's height or bank along the lap, after
+  the build measured and smoothed them and before the knots; see below.
 - `enabled = false`: left out, reported skipped.
 
 `tools/track-import/testdata/zandvoort_example.edits.toml` has one of each
 (its `[[edge]]`s are a real fix: Arie Luyendykbocht's outside edge, APE-411).
+
+### Height and bank: `[[elevation]]`
+
+For crests, dips and banked corners the terrain does not show: a coarse
+grid such as Copernicus GLO-30 (30 m, a surface model) smooths away crests
+and compressions and leaves the bank level (coarse terrain is not
+measured across), and a LiDAR ground model can miss a resurfacing.
+`tools/track-import/src/elevation.rs` applies them.
+
+```toml
+[[elevation]]
+id = "z1"
+what = "height"          # height [m] or bank [deg, left edge up +]
+mode = "set"             # set: the value there; shift: added to the measured
+blend = 60.0             # fade beyond the first and last point [m] (default 30, 5 .. 1000)
+verge = 25.0             # optional: how far beyond the banked verge the ground follows [m] (0 .. 200)
+source = "circuit plan, 2019"   # optional: where the numbers came from
+note = "the crest before T5"
+points = [               # [E, N, value] on the centreline, in driving order
+    [353411.03, 5577077.92, 592.451],
+    [353112.14, 5576836.07, 570.054],
+]
+```
+
+- **Points** are grid points taken to the nearest station of the built
+  centreline (put them on it: the editor does), in driving order, 2 m
+  apart or more, the first to the last at most half the lap (longer reads
+  as points the wrong way round: make two edits). One point is enough: a
+  smooth bump or dip a `blend` long either side. An edit may run across the
+  start line.
+- **Set heights are in the terrain source's own vertical datum**, the
+  numbers its DTM holds (`stations.csv`'s `z_measured`; `track-editor at`
+  and `profile` print them), not the track frame's z, which starts at the
+  lowest ground and moves when that does. Banks are degrees, positive when
+  the left edge is higher (docs/CONVENTIONS.md). Ranges: a height -500 ..
+  6000 m, a height shift ±30 m, a bank or bank shift ±35 deg.
+- **How it bends the profile:** each point's offset is its value minus the
+  measured there (set) or its value (shift); between the points a monotone
+  cubic through the offsets (Fritsch and Carlson's slopes, flat at the
+  first and last point: no overshoot, no kink); beyond them the offset
+  fades out over `blend` metres with a quintic smoothstep, so value, slope
+  and curvature are continuous at both ends. A set edit passes through its
+  values and keeps the measured crests and dips between its points, bent
+  onto them. Edits apply in file order, each on the last one's result: two
+  edits sharing an end point join smoothly (the second's offset there is
+  0). A short blend on a big change makes a sharp vertical curve
+  (curvature about 6 x change / blend^2): keep `blend` at tens of metres
+  for metres of change.
+- **The ground follows:** the heightmap beside the moved road moves with it
+  (`elevation::Lift`): at a ground point the nearest station's change (the
+  height change, plus the bank change's tilt out to the asphalt's edge and
+  2 m of banked verge) in full, fading out over `verge` metres (quintic
+  smoothstep), and over less where another leg of the lap passes closer
+  (it stops halfway to it, so that leg's ground is unchanged). The pit
+  lane's heights take the same change. Everything the sim stands on the
+  ground (the verge's outer edge, barriers, stands, trees) follows the
+  heightmap. The frame's z = 0, the lowest ground, is taken after: lowering
+  ground below it moves the frame (set heights do not care).
+- **Outcome:** `edit elevation z1: applied, height set at 2 point(s), s ..
+  .. ..; N stations changed, at most +0.79 m (s 1200); m: s 1601: 592.19 ->
+  592.45, ...` (failed: points off order or over half the lap).
+  `stations.csv` gains `z_measured`, `bank_measured` (before the edits),
+  `z`, `bank` (as built) and `elevation` (the edits that changed the
+  station). A build with no elevation edits is unchanged.
 
 ### Measurement provenance: `stations.csv`
 
@@ -146,8 +213,8 @@ One row per 1 m station of the build's lap from the start line (before the
 (`tools/track-import/src/provenance.rs`):
 
 ```text
-s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit
-1.00,97409.35,489403.96,photo,6.272,6.370,6.191,photo,6.025,5.927,6.191,-0.440,0.030,0,0,
+s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit,z_measured,bank_measured,z,bank,elevation
+1.00,97409.35,489403.96,photo,6.272,6.370,6.191,photo,6.025,5.927,6.191,-0.440,0.030,0,0,,3.415,0.31,3.415,0.31,
 ```
 
 - `s`: along the build's centreline [m] (the track file's own s differs by
@@ -174,7 +241,11 @@ s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_h
   edges set the width (the inside gave way first), `hand_min` hand edges
   closer than 4 m. On the stations a hand edge sets, `band_*` is only the
   measured side's half band and `shift` does not act. The editor's
-  findings name them (`edge_off_measurement`, `width_off_measurement`).
+  findings name them (`edge_off_measurement`, `width_off_measurement`);
+- `z_measured`, `bank_measured`: the height in the terrain's datum [m] and
+  the bank [deg] as measured and smoothed; `z`, `bank` as built, after the
+  elevation edits; `elevation` the edits that changed the station (joined
+  by `+`).
 
 ## HTTP API
 
@@ -369,7 +440,8 @@ I triangle indices. Zandvoort: 422k vertices, 20 MB, 0.12 s.
 `GET` answers `{path, mtime, text, edits, error}`: `text` the file as it
 is (empty if missing), `edits` it parsed (the serde JSON of
 `apex_track_import::edits::Edits`: `start`, `centreline`, `edge`,
-`kerb`, `runoff`, `barrier`, `stand`, `pit_lane`, as in the file) or
+`kerb`, `runoff`, `barrier`, `stand`, `elevation`, `pit_lane`, as in the
+file; an elevation point is `[E, N, value]`) or
 `null` with `error` saying why it does not parse.
 
 `PUT` takes `{edits, base_mtime?}`. The edits are checked
@@ -660,6 +732,7 @@ track-editor note TRACK add (--at E,N | --s S[:OFFSET]) "text" [--author A] [--t
 track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
 track-editor note TRACK resolve NID          # (reopen NID too)
 track-editor edits TRACK
+track-editor profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
 track-editor preview TRACK [--no-edits] [--log]
 track-editor lap TRACK [--build current|preview] [--laps N]
 track-editor geometry TRACK [--build current|preview]
@@ -669,7 +742,18 @@ track-editor findings TRACK [--build current|preview] [--json]
 - `at`: lap distance S (`--offset D` metres to the left, or `S:OFFSET`)
   to the grid: E, N and the track frame's x, y (between stations,
   straight), the corner, the station's asphalt width, each side's kerb
-  (kind, strip beyond the edge) and run-off, and both edges' E, N.
+  (kind, strip beyond the edge) and run-off, both edges' E, N, and the
+  height there (in the terrain's datum, what an elevation edit's `set`
+  takes, and the track frame's z), the bank (left edge up +) and the
+  grade over 4 m.
+- `profile`: the height (terrain datum [m]), bank [deg] and grade [%]
+  every `--every` metres (default 10) from `--from` to `--to` (default the
+  lap), against another build at the same grid points: by default the
+  other build of the track (the preview when there is one), `--against
+  TRACK` another track's current build on the same grid (a GLO-30 build
+  against the LiDAR one), `none` for the one build alone. Then dz's mean,
+  RMS and largest, the same with the mean taken out (another vertical
+  datum), and dbank's.
 - `where`: a grid point E,N on the lap: s and offset (left +) on the
   nearest station's cross-section, how far it is inside the asphalt or
   beyond which edge (on the kerb or past it), the corner, and the other
@@ -778,7 +862,9 @@ track-editor findings TRACK [--build current|preview] [--json]
 - `note add|reply|resolve`: as the API (the author defaults to `agent`).
 - `edits`: the edits file and one line an edit: id, kind (`whole` for
   `replace = "whole"`), side, the stretch of the current build it covers
-  (s), point count, note; then the corner names and where they fall.
+  (s), point count, note; each elevation edit (what and mode, its points'
+  s on the current build and values, blend, verge, source); then the
+  corner names and where they fall.
 - `preview`: the preview build job, its lines that matter as they come
   (warnings, failures, capped widths, edge coverage, kerbs and run-off
   found, edits; `--log`: every line), then the summary (each edit
@@ -793,7 +879,12 @@ track-editor findings TRACK [--build current|preview] [--json]
   line within 10 m of the edge, where the current edge, the edit's line
   and the preview's edge cross it; printed as the stations and their s,
   the edge's distance from the edit's line before -> after (mean, largest)
-  and how far the edge moved (+ outward).
+  and how far the edge moved (+ outward). Each enabled elevation edit:
+  at each point the height and bank before -> after (current -> preview,
+  at the point's grid position) and what the point asked for, and the
+  largest change of each over the stretch and its blend (with 10 m more
+  either side: the change there should be nothing, unless another edit
+  joins it).
 - `lap`: the lap job (`drive lap`, never another mode); prints the
   command it runs, each lap's time and where it went off. Its summary is
   `out/track-editor/<id>/lap-<build>-summary.json`, one per build, so
@@ -822,6 +913,25 @@ track-editor findings TRACK [--build current|preview] [--json]
   heights are stretched. Hover for the values at an offset; with the chart
   focused (click it) the arrow keys step along the lap by 1 m (Shift
   10 m). Its line shows on the map, dashed orange, an L at its left end.
+- **Height and bank** (APE-424): on the current build the profiles'
+  Elevation and Bank rows draw the profile with the elevation edits as
+  they stand in the editor, before any build (`web/elevation.js`, the
+  importer's maths), over the measured one dashed; with a preview and no
+  edits to show, the other build's dashed (the bar's readout gives the
+  difference at the cursor). Each edit's points are handles on its row
+  (the selected edit's pink): drag one up or down for its value or
+  sideways along the lap (the first few pixels choose which; it stops at
+  its neighbours), right-click removes it. The **Elevation** tool (Z;
+  what, mode and blend in its bar) adds a point where you click the
+  Elevation or Bank row, at the value clicked, into the selected edit of
+  that kind or a new one; a click on the lap adds one at the profile's
+  value there (Alt+click on a selected edit's line too). On the map an
+  edit is its stretch along the centreline (dashed) inside a faint band
+  over the stretch and its blend, its points as dots. The Edits tab lists
+  each with its what, mode, blend, verge, source and its points (s, value,
+  the measured value there); switching the mode converts the values
+  (set <-> shift against the current build), switching what starts them
+  at the profile as it is.
 - **3D** (top bar): the build's render mesh over the map (WebGL2), centred
   on the map's centre (the pinned station if any) looking along the lap;
   drag orbits, right-drag pans, the wheel zooms, + and - stretch the

@@ -8,6 +8,7 @@ import { api, connectEvents } from './api.js';
 import { h, fill, store, modal, num, signed } from './dom.js';
 import { prepareTrack, locate, stationAtS, sOfGrid, frameToGrid, gridToFrame, deltaS } from './geometry.js';
 import * as E from './edits.js';
+import * as Ev from './elevation.js';
 import { parseHash, formatHash } from './hash.js';
 import { MapView } from './map.js';
 import { Tiles } from './tiles.js';
@@ -240,6 +241,85 @@ app.selectFinding = (id) => {
 };
 
 app.sOfGrid = (p) => sOfGrid(app.geo.current || app.primary, p);
+
+// ------------------------------------------------- elevation edits (APE-424)
+
+let elevationCache = null;
+/**
+ * The current build's height (frame [m]) and bank [deg] per station with
+ * the elevation edits as they stand here applied (before any build): {z,
+ * bank, results}, or null without elevation edits or a current build.
+ */
+app.elevation = () => {
+  const t = app.geo.current;
+  const list = app.edits.elevation || [];
+  if (!t || !list.length) return null;
+  const key = JSON.stringify(list);
+  if (elevationCache && elevationCache.t === t && elevationCache.key === key) return elevationCache.value;
+  const value = Ev.edited(t, list);
+  elevationCache = { t, key, value };
+  return value;
+};
+
+/**
+ * The profile's value at s as shown on a build `t`: height in the
+ * terrain's datum [m] or bank [deg]; with the edits applied on the current
+ * build (`edited`), else as built.
+ */
+app.profileAt = (t, what, s, edited = true) => {
+  const live = edited && t === app.geo.current ? app.elevation() : null;
+  if (what === 'bank') return Ev.valueAt(t, live ? live.bank : t.bank_deg, s);
+  return Ev.valueAt(t, live ? live.z : t.z, s) + (t.origin[2] || 0);
+};
+
+/**
+ * A point at s on the shown build: into the selected elevation edit if it
+ * is of this kind, else a new one (the tool's mode and blend). `value`: the
+ * height (terrain datum) or bank, or the shift; null keeps the profile as
+ * it is there. Returns the edit's id.
+ */
+app.addElevationPoint = (what, s, value) => {
+  const t = app.primary;
+  if (!t) return null;
+  const f = app.selected ? E.find(app.edits, app.selected) : null;
+  const into = f && f.kind === 'elevation' && f.edit.what === what ? f.edit : null;
+  const mode = into ? into.mode : app.tools.opts.elevMode;
+  const here = app.profileAt(t, what, s);
+  const v = Ev.roundValue(what, value != null ? value : mode === 'shift' ? here - app.profileAt(t, what, s, false) : here);
+  const p = [...Ev.gridAtS(t, s), v];
+  let id = into ? into.id : null;
+  if (into) {
+    const k = Ev.insertIndex(t, into, s);
+    app.change(`add a point to ${id}`, (e) => { E.find(e, id).edit.points.splice(k, 0, p); });
+  } else {
+    const blend = parseFloat(app.tools.opts.elevBlend);
+    const fields = { what, mode, blend: Number.isFinite(blend) ? Math.min(Ev.BLEND_RANGE[1], Math.max(Ev.BLEND_RANGE[0], blend)) : Ev.DEFAULT_BLEND, points: [p] };
+    app.change(`new ${what} ${mode}`, (e) => { id = E.add(e, 'elevation', fields).id; });
+  }
+  app.select(id);
+  return id;
+};
+
+/**
+ * An elevation edit's mode or kind changed: its values said again in the
+ * new terms where they can be (set <-> shift against the current build's
+ * measured profile), else the profile as it is at each point.
+ */
+app.setElevationKind = (id, key, to) => {
+  const t = app.geo.current || app.primary;
+  app.change(`${id}: ${key}`, (e) => {
+    const x = E.find(e, id).edit;
+    if (x[key] === to) return;
+    x[key] = to;
+    for (const p of x.points) {
+      const s = sOfGrid(t, p);
+      if (s == null) continue;
+      const measured = app.profileAt(t, x.what, s, false);
+      if (key === 'mode') p[2] = Ev.roundValue(x.what, to === 'shift' ? p[2] - measured : p[2] + measured);
+      else p[2] = Ev.roundValue(x.what, x.mode === 'shift' ? 0 : measured);
+    }
+  });
+};
 
 function updateScaleBar() {
   const target = 110 / map.scale; // metres in ~110 px
@@ -690,7 +770,13 @@ app.selectedRange = () => {
     else {
       const pts = E.handles(f.kind, f.edit).map((hd) => sOf(E.handlePoint(f.edit, hd))).filter((v) => v != null);
       if (!pts.length) return null;
-      if (f.kind === 'edge' || f.kind === 'centreline' || f.kind === 'pit_lane') { a = pts[0]; b = pts[pts.length - 1]; if (deltaS(a, b, t.length) < 0) [a, b] = [b, a]; }
+      if (f.kind === 'elevation') {
+        // Where it applies: its points and the blend either side.
+        const blend = Number.isFinite(f.edit.blend) ? f.edit.blend : Ev.DEFAULT_BLEND;
+        a = pts[0] - blend; b = pts[pts.length - 1] + blend;
+        const L = t.length;
+        return [((a % L) + L) % L, ((b % L) + L) % L];
+      } else if (f.kind === 'edge' || f.kind === 'centreline' || f.kind === 'pit_lane') { a = pts[0]; b = pts[pts.length - 1]; if (deltaS(a, b, t.length) < 0) [a, b] = [b, a]; }
       else { a = pts[0] - 8; b = pts[0] + 8; }
     }
     return a == null || b == null ? null : [Math.max(0, a), Math.min(t.length, b)];
@@ -1053,7 +1139,7 @@ function onKey(ev) {
   if (app.tools.key(ev)) { ev.preventDefault(); return; }
   const t = app.primary;
   const k = ev.key;
-  const tool = { v: 'select', e: 'edge', c: 'centreline', k: 'kerb', r: 'runoff', b: 'barrier', d: 'barrier-delete', s: 'stand', t: 'start', n: 'note' }[k.toLowerCase()];
+  const tool = { v: 'select', e: 'edge', c: 'centreline', k: 'kerb', r: 'runoff', b: 'barrier', d: 'barrier-delete', s: 'stand', t: 'start', z: 'elevation', n: 'note' }[k.toLowerCase()];
   if (tool) { app.tools.setTool(tool); ev.preventDefault(); return; }
   switch (k) {
     case 'f': case 'F': case 'Home': if (t) map.fit(t.bbox); break;

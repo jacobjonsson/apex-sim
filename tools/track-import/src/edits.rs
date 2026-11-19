@@ -73,6 +73,18 @@
 //! name = "Tarzanbocht"          # the centreline, in driving order): the editor's
 //! from = [97500.0, 489600.0]    # names ahead of OpenStreetMap's; no effect on the
 //! to = [97520.0, 489640.0]      # build but its report. No id.
+//!
+//! [[elevation]]                 # the road's height or bank along the lap (APE-424,
+//! id = "z1"                     # crate::elevation): points [E, N, value] on the
+//! what = "height"               # centreline in driving order; height [m] or bank
+//! mode = "set"                  # [deg, left edge up +]; set: the value there (a
+//! blend = 30.0                  # height in the terrain's own datum), shift: added
+//! verge = 25.0                  # to the measured; blend: the fade beyond the end
+//! source = "circuit plan"       # points [m]; verge (default 25): how far beyond the
+//! points = [                    # banked verge the ground follows [m]; source:
+//!     [97500.0, 489600.0, 12.400],  # where the numbers came from
+//!     [97620.0, 489700.0, 14.100],
+//! ]
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -113,6 +125,8 @@ pub struct Edits {
     pub pit_lane: Option<PitEdit>,
     #[serde(default, rename = "corner", skip_serializing_if = "Vec::is_empty")]
     pub corners: Vec<CornerName>,
+    #[serde(default, rename = "elevation")]
+    pub elevations: Vec<ElevationEdit>,
 }
 
 fn yes() -> bool {
@@ -307,6 +321,54 @@ pub struct CornerName {
     pub to: GridPoint,
 }
 
+/// Height or bank (`crate::elevation::What`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevationWhat {
+    Height,
+    Bank,
+}
+
+/// The value is the profile's there, or added to the measured
+/// (`crate::elevation::Mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElevationMode {
+    Set,
+    Shift,
+}
+
+fn default_blend() -> f64 {
+    crate::elevation::DEFAULT_BLEND
+}
+
+/// The road's height or bank set or shifted at points along the lap,
+/// blended into the measured profile beyond them (see `crate::elevation`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevationEdit {
+    pub id: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub what: ElevationWhat,
+    pub mode: ElevationMode,
+    /// The fade beyond the first and last point [m].
+    #[serde(default = "default_blend")]
+    pub blend: f64,
+    /// How far beyond the banked verge the ground follows [m] (default
+    /// `crate::elevation::DEFAULT_VERGE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verge: Option<f64>,
+    /// Where the numbers came from (a circuit plan, a survey, a chart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// [E, N, value] in driving order: a height [m] or bank [deg] (set),
+    /// or what is added to it (shift).
+    pub points: Vec<[f64; 3]>,
+}
+
 /// The pit lane's width and/or centreline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,6 +412,7 @@ impl Edits {
         ids.extend(self.runoff.iter().map(|e| e.id.as_str()));
         ids.extend(self.barriers.iter().map(|e| e.id.as_str()));
         ids.extend(self.stands.iter().map(|e| e.id.as_str()));
+        ids.extend(self.elevations.iter().map(|e| e.id.as_str()));
         ids
     }
 
@@ -454,6 +517,9 @@ impl Edits {
             if !finite(&c.from) || !finite(&c.to) {
                 return Err(format!("corner {:?}: from and to must be numbers", c.name));
             }
+        }
+        for e in &self.elevations {
+            e.check()?;
         }
         Ok(())
     }
@@ -564,6 +630,23 @@ impl Edits {
             let _ = writeln!(t, "from = {}", pt(&c.from));
             let _ = writeln!(t, "to = {}", pt(&c.to));
         }
+        for e in &self.elevations {
+            head(&mut t, "elevation", &e.id, e.enabled, &e.note);
+            let _ = writeln!(t, "what = {}", quote(if e.what == ElevationWhat::Height { "height" } else { "bank" }));
+            let _ = writeln!(t, "mode = {}", quote(if e.mode == ElevationMode::Set { "set" } else { "shift" }));
+            let _ = writeln!(t, "blend = {:.1}", e.blend);
+            if let Some(v) = e.verge {
+                let _ = writeln!(t, "verge = {v:.1}");
+            }
+            if let Some(s) = &e.source {
+                let _ = writeln!(t, "source = {}", quote(s));
+            }
+            let _ = writeln!(t, "points = [");
+            for p in &e.points {
+                let _ = writeln!(t, "    [{:.2}, {:.2}, {:.3}],", p[0], p[1], p[2]);
+            }
+            let _ = writeln!(t, "]");
+        }
         if let Some(p) = &self.pit_lane {
             let _ = writeln!(t, "\n[pit_lane]");
             if let Some(n) = &p.note {
@@ -577,6 +660,40 @@ impl Edits {
             }
         }
         t
+    }
+}
+
+impl ElevationEdit {
+    /// The checks [`Edits::check`] makes: points there and numbers, values
+    /// in range, blend and verge in range. Where the points fall on the lap
+    /// (in driving order, apart) the build checks.
+    pub fn check(&self) -> Result<(), String> {
+        use crate::elevation::{BANK_LIMIT, BLEND_RANGE, HEIGHT_RANGE, SHIFT_LIMIT, VERGE_RANGE};
+        let id = &self.id;
+        if self.points.is_empty() {
+            return Err(format!("elevation {id}: needs one or more points"));
+        }
+        if !self.points.iter().flatten().all(|v| v.is_finite()) {
+            return Err(format!("elevation {id}: points must be numbers [E, N, value]"));
+        }
+        let (lo, hi, what) = match (self.what, self.mode) {
+            (ElevationWhat::Height, ElevationMode::Set) => (HEIGHT_RANGE[0], HEIGHT_RANGE[1], "a height"),
+            (ElevationWhat::Height, ElevationMode::Shift) => (-SHIFT_LIMIT, SHIFT_LIMIT, "a height shift"),
+            (ElevationWhat::Bank, ElevationMode::Set) => (-BANK_LIMIT, BANK_LIMIT, "a bank"),
+            (ElevationWhat::Bank, ElevationMode::Shift) => (-BANK_LIMIT, BANK_LIMIT, "a bank shift"),
+        };
+        if let Some(p) = self.points.iter().find(|p| !(lo..=hi).contains(&p[2])) {
+            return Err(format!("elevation {id}: {what} of {} is outside {lo} .. {hi} {}", p[2], if self.what == ElevationWhat::Bank { "deg" } else { "m" }));
+        }
+        if !(BLEND_RANGE[0]..=BLEND_RANGE[1]).contains(&self.blend) {
+            return Err(format!("elevation {id}: blend {} m is outside {} .. {} m", self.blend, BLEND_RANGE[0], BLEND_RANGE[1]));
+        }
+        if let Some(v) = self.verge
+            && !(VERGE_RANGE[0]..=VERGE_RANGE[1]).contains(&v)
+        {
+            return Err(format!("elevation {id}: verge {v} m is outside {} .. {} m", VERGE_RANGE[0], VERGE_RANGE[1]));
+        }
+        Ok(())
     }
 }
 
@@ -653,6 +770,20 @@ mod tests {
             }],
             pit_lane: Some(PitEdit { note: None, width: Some(11.5), points: None }),
             corners: vec![CornerName { name: "Château d'Eau".into(), note: Some("placed by agent".into()), from: [7.0, 8.0], to: [9.0, 10.0] }],
+            elevations: vec![
+                ElevationEdit {
+                    id: "z1".into(),
+                    enabled: true,
+                    note: Some("the crest".into()),
+                    what: ElevationWhat::Height,
+                    mode: ElevationMode::Set,
+                    blend: 40.0,
+                    verge: Some(15.0),
+                    source: Some("circuit plan, 2019".into()),
+                    points: vec![[353500.12, 5577600.5, 612.345], [353600.0, 5577700.0, 614.1]],
+                },
+                ElevationEdit { id: "z2".into(), enabled: false, note: None, what: ElevationWhat::Bank, mode: ElevationMode::Shift, blend: 30.0, verge: None, source: None, points: vec![[1.0, 2.0, -4.5]] },
+            ],
         }
     }
 
@@ -665,6 +796,11 @@ mod tests {
         assert_eq!(Edits::parse("").unwrap(), Edits::default());
         assert!(Edits::default().is_empty() && !e.is_empty());
         assert_eq!(e.next_id("e"), "e2");
+        assert_eq!(e.next_id("z"), "z3");
+        // The blend has a default; an elevation edit alone reads.
+        let one = Edits::parse("[[elevation]]\nid = \"z1\"\nwhat = \"bank\"\nmode = \"set\"\npoints = [[1.0, 2.0, 8.0]]\n").unwrap();
+        assert_eq!(one.elevations[0].blend, crate::elevation::DEFAULT_BLEND);
+        assert_eq!(one.elevations[0].verge, None);
     }
 
     /// Bad edits are refused with the edit's id.
@@ -683,6 +819,15 @@ mod tests {
             ("[[edge]]\nid = \"x\"\nside = \"left\"\npoints = [[0.0, 0.0], [1.0, 1.0]]\ncolour = 3\n", "unknown field"),
             ("[[kerb]]\nid = \"x\"\naction = \"set\"\nside = \"left\"\nfrom = [0.0, 0.0]\nto = [1.0, 1.0]\nreplace = \"all\"\n", "unknown variant"),
             ("[[corner]]\nname = \" \"\nfrom = [0.0, 0.0]\nto = [1.0, 1.0]\n", "needs a name"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"bank\"\nmode = \"set\"\npoints = [[0.0, 0.0, 40.0]]\n", "outside -35"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"height\"\nmode = \"shift\"\npoints = [[0.0, 0.0, -31.0]]\n", "a height shift"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"height\"\nmode = \"set\"\npoints = [[0.0, 0.0, 9000.0]]\n", "a height of 9000"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"height\"\nmode = \"set\"\npoints = []\n", "one or more points"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"height\"\nmode = \"set\"\nblend = 2.0\npoints = [[0.0, 0.0, 1.0]]\n", "blend 2 m"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"height\"\nmode = \"shift\"\nverge = 500.0\npoints = [[0.0, 0.0, 1.0]]\n", "verge 500 m"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"slope\"\nmode = \"set\"\npoints = [[0.0, 0.0, 1.0]]\n", "unknown variant"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"bank\"\nmode = \"add\"\npoints = [[0.0, 0.0, 1.0]]\n", "unknown variant"),
+            ("[[elevation]]\nid = \"z\"\nwhat = \"bank\"\nmode = \"set\"\npoints = [[0.0, 0.0]]\n", "invalid length"),
         ] {
             let err = Edits::parse(bad).unwrap_err();
             assert!(err.contains(says), "{bad}: {err}");

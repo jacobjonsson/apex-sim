@@ -108,6 +108,27 @@ enabled = false
 name = "a stand left out (enabled = false: reported skipped)"
 corners = [[97500.0, 489600.0], [97520.0, 489600.0], [97520.0, 489620.0]]
 
+[[elevation]]
+id = "z1"
+note = "a 1.5 m crest on the straight after Slotemakerbocht (a demonstration)"
+what = "height"
+mode = "shift"
+blend = 40.0
+source = "made up, to show the edit"
+points = [
+    [98083.09, 489336.83, 1.500],
+]
+
+[[elevation]]
+id = "z2"
+note = "the bend at s 2400 (the committed build) banked 4 deg, left edge up (a demonstration; measured about -1.6)"
+what = "bank"
+mode = "set"
+blend = 30.0
+points = [
+    [98053.51, 489142.02, 4.000],
+]
+
 [pit_lane]
 width = 12.0
 note = "the lane 12 m wide in place of the recipe's (a demonstration)"

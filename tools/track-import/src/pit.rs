@@ -192,6 +192,9 @@ pub struct Built {
 pub struct Lap<'a> {
     /// Every station: grid easting, northing, height, bank [deg], width [m].
     pub stations: &'a [[f64; 5]],
+    /// The ground's change where elevation edits moved the lap (APE-424):
+    /// the lane's heights take it too (empty: none).
+    pub lift: &'a crate::elevation::Lift,
 }
 
 impl Lap<'_> {
@@ -364,7 +367,16 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
     let mut z = Vec::with_capacity(m);
     for k in 0..m {
         let (p, l) = (centre[k], lefts[k]);
-        let samples: Vec<f64> = [-1.5, -0.75, 0.0, 0.75, 1.5].iter().filter_map(|&d| dtm.sample(p.0 + l.0 * d, p.1 + l.1 * d)).collect();
+        let samples: Vec<f64> = [-1.5, -0.75, 0.0, 0.75, 1.5]
+            .iter()
+            .filter_map(|&d| {
+                let (e, n) = (p.0 + l.0 * d, p.1 + l.1 * d);
+                dtm.sample(e, n).map(|h| match lap.lift.at(e, n) {
+                    Some(dz) => h + dz,
+                    None => h,
+                })
+            })
+            .collect();
         if samples.is_empty() {
             return Err(format!("pit lane: no LiDAR height at grid ({:.1}, {:.1})", p.0, p.1));
         }

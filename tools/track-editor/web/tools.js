@@ -1,8 +1,10 @@
 // The map's edit tools (APE-414) and how edits are drawn: select and drag
 // handles, draw an edge or a centreline stretch, set or delete kerbs and
 // run-off over a stretch, add or delete barriers, trace a stand, move the
-// start line, pin a note. Points are clicked in the shown build's frame and
-// stored on the source grid (grid = origin + frame point, to the cm).
+// start line, set the road's height or bank (APE-424: points on the lap,
+// their values set in the profiles), pin a note. Points are clicked in the
+// shown build's frame and stored on the source grid (grid = origin + frame
+// point, to the cm).
 
 import { h, fill, C, editColour, signed } from './dom.js';
 import { cm, locate, sOfGrid, stationAtS, stretch, polylineDistance, pointInPolygon, frameToGrid } from './geometry.js';
@@ -19,6 +21,7 @@ export const TOOLS = [
   { key: 'barrier-delete', label: 'Delete barrier', kb: 'D' },
   { key: 'stand', label: 'Stand', kb: 'S' },
   { key: 'start', label: 'Start line', kb: 'T' },
+  { key: 'elevation', label: 'Elevation', kb: 'Z' },
   null,
   { key: 'note', label: 'Note', kb: 'N' },
 ];
@@ -33,6 +36,7 @@ const HELP = {
   'barrier-delete': 'Click on a barrier to delete it (every barrier within 2 m of the point goes)',
   stand: 'Click the corners · double-click or Enter closes it · Esc cancels',
   start: 'Click on the lap where the start line goes',
+  elevation: 'Click on the Elevation or Bank row under the map (or on the lap) to add a point · in the profile drag a point up or down for its value, sideways along the lap · right-click removes it',
   note: 'Click on the map to pin a note',
 };
 
@@ -48,6 +52,7 @@ const DEFAULT_OPTS = {
   runoffAction: 'set', runoffSide: 'auto', runoffSurface: 'gravel', runoffDepth: 20,
   barrierKind: 'tyre_wall',
   standName: '', standKind: 'open', standHeight: 8, standRoof: false,
+  elevWhat: 'height', elevMode: 'set', elevBlend: 30,
 };
 
 export class Tools {
@@ -122,6 +127,13 @@ export class Tools {
         if (o.runoffAction === 'set') parts.push(label('Surface', seg('runoffSurface', E.RUNOFF_SURFACES)), label('Depth', number('runoffDepth', { min: 1, max: 200, step: 0.5, title: 'Beyond the kerb\'s outer edge [m]' }), 'm'));
         break;
       case 'barrier': parts = [label('Kind', select('barrierKind', E.BARRIER_KINDS))]; break;
+      case 'elevation':
+        parts = [
+          label('What', seg('elevWhat', ['height', 'bank'])),
+          label('Mode', seg('elevMode', ['set', 'shift'])),
+          label('Blend', number('elevBlend', { min: 5, max: 1000, step: 5, title: 'How far beyond the first and last point the edit fades into the measured profile [m]' }), 'm'),
+        ];
+        break;
       case 'stand':
         parts = [
           label('Name', h('input', { type: 'text', value: o.standName, placeholder: 'e.g. Tarzan, outside', onchange: (e) => { o.standName = e.target.value; this.saveOpts(); } })),
@@ -161,6 +173,14 @@ export class Tools {
         this.draft.points.push(world);
         break;
       case 'kerb': case 'runoff': this.stretchClick(world); break;
+      case 'elevation': {
+        // A point at the lap's centre there, its value the profile's as
+        // it is (drag it in the profiles).
+        const l = locate(this.t, world[0], world[1]);
+        if (!l) break;
+        app.addElevationPoint(this.opts.elevWhat, l.s, null);
+        break;
+      }
       case 'barrier-delete': this.barrierDelete(world, screen); break;
       case 'start': {
         const l = locate(this.t, world[0], world[1]);
@@ -199,8 +219,8 @@ export class Tools {
     const f = E.find(this.app.edits, d.id);
     if (!f) return;
     let p = world;
-    // Stretch ends and the start snap to the lap's centreline.
-    if (f.kind === 'kerb' || f.kind === 'runoff' || f.kind === 'start') {
+    // Stretch ends, the start and elevation points snap to the lap's centreline.
+    if (f.kind === 'kerb' || f.kind === 'runoff' || f.kind === 'start' || f.kind === 'elevation') {
       const l = locate(this.t, world[0], world[1]);
       if (l) p = [this.t.x[l.i], this.t.y[l.i]];
       this.app.setCursorStation(l ? l.i : null, 'map');
@@ -252,6 +272,11 @@ export class Tools {
         const f = E.find(app.edits, id);
         // Alt+click on the selected polyline adds a point there.
         if (ev.altKey && id === app.selected && f && E.handles(f.kind, f.edit).some((hh) => hh.index >= 0)) {
+          if (f.kind === 'elevation') {
+            const l = locate(this.t, world[0], world[1]);
+            if (l) app.addElevationPoint(f.edit.what, l.s, null);
+            return;
+          }
           this.insertPoint(f, world);
           return;
         }
@@ -401,6 +426,9 @@ export class Tools {
       if (x.kind === 'kerb' || x.kind === 'runoff') {
         const pts = this.stretchLine(x.kind, e).flat();
         if (pts.length) consider(e.id, polylineDistance(pts.map((p) => map.toScreen(...p)), ...screen).d);
+      } else if (x.kind === 'elevation') {
+        const pts = this.elevationLine(e, false).map((p) => map.toScreen(...p));
+        if (pts.length) consider(e.id, polylineDistance(pts, ...screen).d);
       } else if (x.kind === 'stand') {
         const pts = e.corners.map(S);
         if (pointInPolygon(pts, ...screen)) consider(e.id, 3);
@@ -431,6 +459,19 @@ export class Tools {
     return sides.map((side) => idx.map((i) => (side === 'left'
       ? [t.lex[i] + off * t.left_x[i], t.ley[i] + off * t.left_y[i]]
       : [t.rex[i] - off * t.left_x[i], t.rey[i] - off * t.left_y[i]])));
+  }
+
+  /**
+   * An elevation edit's stretch along the lap's centreline as a frame
+   * polyline: from its first point to its last, or (`blend`) a blend's
+   * length beyond them either way.
+   */
+  elevationLine(e, blend) {
+    const t = this.t;
+    const ss = (e.points || []).map((p) => sOfGrid(t, p)).filter((v) => v != null);
+    if (!ss.length) return [];
+    const b = blend ? (Number.isFinite(e.blend) ? e.blend : 30) : 0;
+    return stretch(t, ss[0] - b, ss[ss.length - 1] + b).map((i) => [t.x[i], t.y[i]]);
   }
 
   // ----- drawing -----
@@ -499,6 +540,25 @@ export class Tools {
             ctx.fill();
             line(pts, col, w - 0.5, dash, true);
             anchor = pts[0];
+            break;
+          }
+          case 'elevation': {
+            // Where it applies: the blend either side faint and wide, the
+            // stretch between its points along the centreline, its points.
+            const half = Math.max(4, 5.5 * map.scale);
+            const wide = this.elevationLine(e, true).map((p) => map.toScreen(...p));
+            ctx.globalAlpha = (off ? 0.45 : 1) * (sel ? 0.32 : 0.2);
+            line(wide, col, 2 * half, null);
+            ctx.globalAlpha = off ? 0.45 : 1;
+            const core = this.elevationLine(e, false).map((p) => map.toScreen(...p));
+            if (core.length > 1) line(core, col, sel ? 3.5 : 2.5, dash || [8, 4]);
+            for (const g of e.points) {
+              const [px, py] = S(g);
+              ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2);
+              ctx.fillStyle = col; ctx.fill();
+              ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(10,12,14,0.9)'; ctx.stroke();
+            }
+            anchor = S(e.points[0]);
             break;
           }
           case 'kerb': case 'runoff': {
@@ -626,6 +686,13 @@ export class Tools {
         break;
       }
       case 'start': text = `start at s ${l ? l.s.toFixed(0) : '–'}`; break;
+      case 'elevation': {
+        const sel = this.app.selected && E.find(this.app.edits, this.app.selected);
+        const into = sel && sel.kind === 'elevation' && sel.edit.what === this.opts.elevWhat ? `into ${sel.edit.id}` : `new ${this.opts.elevWhat} ${this.opts.elevMode}`;
+        text = `${this.opts.elevWhat} point at s ${l ? l.s.toFixed(0) : '–'} · ${into}`;
+        colour = C.edit.elevation;
+        break;
+      }
       case 'note': text = `note at s ${l ? l.s.toFixed(0) : '–'}`; break;
       default: text = `${this.tool}${this.draft ? ` · ${this.draft.points.length} pts` : ''}`; break;
     }
