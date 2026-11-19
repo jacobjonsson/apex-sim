@@ -3,6 +3,10 @@
 //! lane and scenery, in the track frame (metres, x east, y north from the
 //! start line). Numbers are rounded to the centimetre (angles to 0.01 deg).
 
+//!
+//! Also: the asphalt edges as polylines (`edges`) and the corner names as
+//! stretches of the lap (`names`), so clients needn't work them out.
+
 use crate::workspace::{Build, Frame, TrackInfo, Workspace};
 use apex_track::Track;
 use serde_json::{Value, json};
@@ -15,21 +19,140 @@ fn mm(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+/// One build of a track, loaded: the track as the sim loads it, its
+/// scenery file, where its frame sits on the grid, its corner names.
+#[derive(Debug)]
+pub struct Built {
+    pub build: Build,
+    pub track: Track,
+    pub scenery: apex_track::scenery::SceneryFile,
+    pub frame: Option<Frame>,
+    pub names: Vec<Name>,
+}
+
+/// A named stretch of the lap (an OpenStreetMap lap way's `name`): `from`
+/// to `to` [m], `to` below `from` across the start line.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Name {
+    pub name: String,
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Built {
+    pub fn load(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Self, String> {
+        let (data_dir, file) = ws.build_files(t, build);
+        if !data_dir.join(&file).exists() {
+            return Err(format!("{}: not built ({} build)", data_dir.join(&file).display(), build.name()));
+        }
+        let track = Track::load(&data_dir, &file).map_err(|e| format!("{}: {e}", data_dir.join(&file).display()))?;
+        let frame = t.epsg.and_then(grid_of).and_then(|g| Frame::of_build(&data_dir, &file, g).ok());
+        let scenery = apex_track::scenery::Scenery::load_file(&data_dir, &file).map_err(|e| format!("scenery: {e}"))?;
+        let names = frame.map(|f| lap_names(ws, t, &track, f).unwrap_or_default()).unwrap_or_default();
+        Ok(Self { build, track, scenery, frame, names })
+    }
+
+    /// The frame's origin on the grid ([0, 0] for a track without one).
+    pub fn origin(&self) -> [f64; 2] {
+        self.frame.map_or([0.0, 0.0], |f| [f.origin[0], f.origin[1]])
+    }
+
+    /// The left and right asphalt edges, station by station, in the frame.
+    pub fn edges(&self) -> [Vec<[f64; 2]>; 2] {
+        let st = self.track.stations();
+        let edge = |sign: f64| st.iter().map(move |q| {
+            let o = sign * q.half_width * q.bank.cos();
+            [q.centre.x + o * q.left.x, q.centre.y + o * q.left.y]
+        });
+        [edge(1.0).collect(), edge(-1.0).collect()]
+    }
+
+    /// The station nearest a track frame point: its index.
+    pub fn nearest(&self, x: f64, y: f64) -> usize {
+        let st = self.track.stations();
+        (0..st.len()).min_by(|&a, &b| (st[a].centre.x - x).hypot(st[a].centre.y - y).total_cmp(&(st[b].centre.x - x).hypot(st[b].centre.y - y))).unwrap_or(0)
+    }
+
+    /// The station nearest a lap distance: its index.
+    pub fn station_at(&self, s: f64) -> usize {
+        let st = self.track.stations();
+        let s = s.rem_euclid(self.track.length());
+        (0..st.len()).min_by(|&a, &b| (st[a].s - s).abs().total_cmp(&(st[b].s - s).abs())).unwrap_or(0)
+    }
+}
+
 /// The geometry JSON of one build of a track (see docs/TRACK_EDITOR.md).
 pub fn geometry(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, String> {
-    let (data_dir, file) = ws.build_files(t, build);
-    if !data_dir.join(&file).exists() {
-        return Err(format!("{}: not built ({} build)", data_dir.join(&file).display(), build.name()));
-    }
-    let track = Track::load(&data_dir, &file).map_err(|e| format!("{}: {e}", data_dir.join(&file).display()))?;
-    let grid = match t.epsg {
-        Some(e) => grid_of(e),
-        None => None,
-    };
-    let frame = grid.and_then(|g| Frame::of_build(&data_dir, &file, g).ok());
-    let scenery = apex_track::scenery::Scenery::load_file(&data_dir, &file).map_err(|e| format!("scenery: {e}"))?;
-    Ok(build_json(t, build, &track, frame, &scenery))
+    let b = Built::load(ws, t, build)?;
+    let mut v = build_json(t, build, &b.track, b.frame, &b.scenery);
+    let [left, right] = b.edges();
+    v["edges"] = json!({
+        "left_x": left.iter().map(|p| cm(p[0])).collect::<Vec<_>>(),
+        "left_y": left.iter().map(|p| cm(p[1])).collect::<Vec<_>>(),
+        "right_x": right.iter().map(|p| cm(p[0])).collect::<Vec<_>>(),
+        "right_y": right.iter().map(|p| cm(p[1])).collect::<Vec<_>>(),
+    });
+    v["names"] = json!(b.names.iter().map(|n| json!({ "name": n.name, "from": cm(n.from), "to": cm(n.to) })).collect::<Vec<_>>());
+    Ok(v)
 }
+
+/// The lap's named ways as stretches of the built lap: the lap found again
+/// from the recipe and the outline file (as `track-import` finds it), each
+/// named way's nodes taken to their nearest stations. Neighbouring ways of
+/// one name are joined. Empty without a recipe or raw data.
+pub fn lap_names(ws: &Workspace, t: &TrackInfo, track: &Track, frame: Frame) -> Result<Vec<Name>, String> {
+    use apex_track_import::{lap, osm};
+    let (_, recipe) = ws.recipe(t)?;
+    let raw = ws.data.join(&recipe.raw);
+    let text = std::fs::read_to_string(raw.join(&recipe.outline)).map_err(|e| format!("{}: {e}", raw.join(&recipe.outline).display()))?;
+    let ways = osm::parse(&text)?;
+    let ids: Vec<u64> = match (&recipe.ways, recipe.start_node) {
+        (Some(ids), _) => ids.clone(),
+        (None, Some(node)) => lap::find(&ways, node, &recipe.layout)?.legs.iter().map(|l| l.id).collect(),
+        (None, None) => return Err("the recipe names no lap".into()),
+    };
+    let grid = recipe.terrain.grid();
+    let named: Vec<(String, Vec<[f64; 2]>)> = ids
+        .iter()
+        .filter_map(|id| ways.iter().find(|w| w.id == *id))
+        .filter_map(|w| {
+            let pts = w.points.iter().map(|&(lat, lon)| {
+                let (e, n) = grid.to_grid(lat, lon);
+                [e - frame.origin[0], n - frame.origin[1]]
+            });
+            w.tag("name").map(|n| (n.to_string(), pts.collect()))
+        })
+        .collect();
+    Ok(name_ranges(track, &named))
+}
+
+/// Each named way's stretch of the lap (as `track-import`'s
+/// `kerbs::name_ranges`: the lap less the widest gap between its nodes'
+/// nearest stations), then neighbours of one name joined.
+pub fn name_ranges(track: &Track, named: &[(String, Vec<[f64; 2]>)]) -> Vec<Name> {
+    let st = track.stations();
+    let length = track.length();
+    if st.is_empty() {
+        return Vec::new();
+    }
+    let s_of = |p: &[f64; 2]| st.iter().min_by(|a, b| (a.centre.x - p[0]).hypot(a.centre.y - p[1]).total_cmp(&(b.centre.x - p[0]).hypot(b.centre.y - p[1]))).map_or(0.0, |a| a.s);
+    let mut out: Vec<Name> = Vec::new();
+    for (name, pts) in named {
+        let mut s: Vec<f64> = pts.iter().map(s_of).collect();
+        s.sort_by(f64::total_cmp);
+        let gap = |i: usize| (s[(i + 1) % s.len()] - s[i]).rem_euclid(length);
+        let Some(k) = (0..s.len()).max_by(|&a, &b| gap(a).total_cmp(&gap(b))) else { continue };
+        let (from, to) = (s[(k + 1) % s.len()], s[k]);
+        match out.last_mut() {
+            Some(last) if last.name == *name && (from - last.to).rem_euclid(length) < JOIN_WITHIN => last.to = to,
+            _ => out.push(Name { name: name.clone(), from, to }),
+        }
+    }
+    out
+}
+
+/// Ways of one name this close along the lap are one stretch [m].
+const JOIN_WITHIN: f64 = 5.0;
 
 /// The source grid for an EPSG code.
 pub fn grid_of(epsg: u32) -> Option<apex_track_import::grid::Grid> {

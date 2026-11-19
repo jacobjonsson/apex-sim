@@ -18,7 +18,6 @@ pub struct Request {
     /// The path without the query, percent-decoded.
     pub path: String,
     pub query: BTreeMap<String, String>,
-    pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
 }
 
@@ -31,11 +30,6 @@ impl Request {
     /// The path's segments (`/api/track/zandvoort` -> `["api", "track", "zandvoort"]`).
     pub fn segments(&self) -> Vec<&str> {
         self.path.split('/').filter(|s| !s.is_empty()).collect()
-    }
-
-    /// The body as UTF-8.
-    pub fn text(&self) -> Result<&str, Response> {
-        std::str::from_utf8(&self.body).map_err(|_| Response::error(400, "the body is not UTF-8"))
     }
 
     /// The body as JSON.
@@ -73,10 +67,6 @@ impl Response {
             Ok(body) => Self::bytes(200, "application/json", body),
             Err(e) => Self::error(500, &format!("JSON: {e}")),
         }
-    }
-
-    pub fn text(status: u16, text: &str) -> Self {
-        Self::bytes(status, "text/plain; charset=utf-8", text.as_bytes().to_vec())
     }
 
     /// An error as JSON: `{"error": "..."}`.
@@ -187,7 +177,7 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>, String> {
             (decode(k), decode(v))
         })
         .collect();
-    Ok(Some(Request { method, path: decode(path), query, headers, body }))
+    Ok(Some(Request { method, path: decode(path), query, body }))
 }
 
 /// Percent-decoding (and `+` as a space).

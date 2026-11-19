@@ -20,7 +20,7 @@ pub struct Workspace {
 }
 
 /// Which build of a track to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Build {
     /// The track files in `data/`, as the sim loads them.
     Current,
@@ -74,11 +74,44 @@ impl Workspace {
         let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
         loop {
             if dir.join("data").join("tracks").join("library.toml").exists() {
-                return Ok(Self { data: dir.join("data"), out: dir.join("out") });
+                return Ok(Self::at(&dir));
             }
             if !dir.pop() {
                 return Err("no data/tracks/library.toml here or above: run from the repository".into());
             }
+        }
+    }
+
+    /// The folders of a repository (or a test's copy) at `root`.
+    pub fn at(root: &Path) -> Self {
+        Self { data: root.join("data"), out: root.join("out") }
+    }
+
+    /// The repository's root (the folder holding `data/`).
+    pub fn root(&self) -> PathBuf {
+        self.data.parent().unwrap_or(Path::new(".")).to_path_buf()
+    }
+
+    /// The raw inputs' folder of a track, if it has a recipe.
+    pub fn raw_dir(&self, t: &TrackInfo) -> Option<PathBuf> {
+        t.raw.as_ref().map(|r| self.root().join(r))
+    }
+
+    /// Where the editor keeps a track's preview build, job summaries and
+    /// the command line's renders (`out/track-editor/<id>/`).
+    pub fn editor_dir(&self, id: &str) -> PathBuf {
+        self.out.join("track-editor").join(id)
+    }
+
+    /// The diagnostics folder of a build: `out/track-import/<stem>/` for
+    /// the current one, `diagnostics/` in the preview folder.
+    pub fn diagnostics_dir(&self, t: &TrackInfo, build: Build) -> PathBuf {
+        match build {
+            Build::Current => {
+                let stem = Path::new(&t.file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                self.out.join("track-import").join(stem)
+            }
+            Build::Preview => self.preview_dir(&t.id).join("diagnostics"),
         }
     }
 
@@ -127,11 +160,6 @@ impl Workspace {
         out
     }
 
-    /// One track by id.
-    pub fn track(&self, id: &str) -> Result<TrackInfo, String> {
-        self.tracks().into_iter().find(|t| t.id == id).ok_or_else(|| format!("no track {id:?}"))
-    }
-
     /// The recipe of a track, parsed, and its path.
     pub fn recipe(&self, t: &TrackInfo) -> Result<(PathBuf, Recipe), String> {
         let rel = t.recipe.as_ref().ok_or_else(|| format!("{} has no import recipe", t.id))?;
@@ -142,7 +170,7 @@ impl Workspace {
 
     /// The folder a preview build of a track goes to.
     pub fn preview_dir(&self, id: &str) -> PathBuf {
-        self.out.join("track-editor").join(id).join("preview")
+        self.editor_dir(id).join("preview")
     }
 
     /// The data folder and track file (relative to it) of a build, as
@@ -240,7 +268,7 @@ mod tests {
     #[test]
     fn zandvoort_is_a_track_with_a_recipe() {
         let ws = Workspace { data: PathBuf::from("../../data"), out: PathBuf::from("../../out") };
-        let t = ws.track("zandvoort").unwrap();
+        let t = ws.tracks().into_iter().find(|t| t.id == "zandvoort").unwrap();
         assert_eq!(t.recipe.as_deref(), Some("data/tracks/import/zandvoort.toml"));
         assert_eq!(t.epsg, Some(28992));
         let f = Frame::of_build(&ws.data, &t.file, Grid::Rd).unwrap();
