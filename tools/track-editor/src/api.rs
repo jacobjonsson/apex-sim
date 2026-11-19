@@ -220,6 +220,7 @@ impl Server {
             (_, ["diagnostics", file]) if get => self.diagnostic_file(t, build()?, file),
             (_, ["findings"]) if get => crate::findings::findings(&self.ws, t, build()?).map(|v| Response::json(&v)).map_err(not_found),
             (_, ["section"]) if get => crate::section::route(self, &e, r).map(|v| Response::json(&v)).map_err(bad),
+            (_, ["mesh"]) if get => crate::mesh::mesh(self, &e, build()?).map(|b| Response::bytes(200, "application/octet-stream", b)).map_err(not_found),
             _ => Err(not_found("not found")),
         }
     }

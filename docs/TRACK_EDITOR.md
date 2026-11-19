@@ -160,6 +160,7 @@ relative to the repository, with `/`.
 | `GET /api/track/{id}/diagnostics/{file}?build=` | one of them (png, txt, svg, csv; its own content type) |
 | `GET /api/track/{id}/findings?build=` | suspicious places to look at (below) |
 | `GET /api/track/{id}/section?s=&build=&half=40` | a cross-section of the build and the LiDAR at a station (below) |
+| `GET /api/track/{id}/mesh?build=` | the build's render mesh for the 3D view, binary (below) |
 | `GET /api/jobs?track=` | the jobs since the server started, newest first, without their logs (`log: null`, `log_lines`) |
 | `GET /api/jobs/{jid}` | one job (below) |
 | `GET /api/events` | server-sent events (below) |
@@ -303,6 +304,14 @@ their grid's datum minus `frame.origin[2]`.
 
 A build is loaded once and kept while its files stand still, so a
 section answers in about a millisecond once the rasters are read.
+
+### Mesh
+
+`Track::render_mesh()` (the track surface and the terrain lattice that is
+not flat, as the sim draws them), little-endian (`src/mesh.rs`): `u32`
+vertex count V, `u32` index count I, then `f32` x 3V positions (track
+frame, z up from z0), x 3V normals, x 3V colours (linear RGB), and `u32` x
+I triangle indices. Zandvoort: 422k vertices, 20 MB, 0.12 s.
 
 ### Edits
 
@@ -644,6 +653,10 @@ track-editor findings TRACK [--build current|preview] [--json]
   heights are stretched. Hover for the values at an offset; with the chart
   focused (click it) the arrow keys step along the lap by 1 m (Shift
   10 m). Its line shows on the map, dashed orange, an L at its left end.
+- **3D** (top bar): the build's render mesh over the map (WebGL2), centred
+  on the map's centre (the pinned station if any) looking along the lap;
+  drag orbits, right-drag pans, the wheel zooms, + and - stretch the
+  heights (x3 to start), Esc closes.
 
 A loop with Jacob: `notes zandvoort` (read his notes and their
 pictures), edit `data/tracks/edits/zandvoort.edits.toml` (or PUT it),

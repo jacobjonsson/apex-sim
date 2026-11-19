@@ -21,6 +21,7 @@ import { buildPanel } from './panels/build.js';
 import { diagnosticsPanel } from './panels/diagnostics.js';
 import { findingsPanel, drawFindings, findingAt } from './panels/findings.js';
 import { Section } from './section.js';
+import { View3D } from './view3d.js';
 
 const TILE_LAYERS = [
   { key: 'photo', label: 'Aerial photo', on: true, op: 1 },
@@ -112,6 +113,7 @@ const panels = {
   findings: findingsPanel(app, $('tab-findings')),
 };
 app.section = new Section(app);
+app.view3d = new View3D(app);
 let activeTab = store.get('tab', 'inspect');
 
 function renderPanel(name) {
@@ -1030,6 +1032,7 @@ function bindChrome() {
   $('btn-fit').addEventListener('click', () => app.primary && map.fit(app.primary.bbox));
   $('btn-profile-reset').addEventListener('click', () => app.profiles.reset());
   $('btn-section').addEventListener('click', () => app.section.toggle());
+  $('btn-3d').addEventListener('click', () => app.view3d.toggle());
   $('goto-s').addEventListener('keydown', (e) => { if (e.key === 'Enter') { goto(); e.target.blur(); } });
   for (const b of $('tabs').querySelectorAll('button')) b.addEventListener('click', () => showTab(b.dataset.tab));
   bindSplitter($('split-right'), 'x');

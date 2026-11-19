@@ -30,6 +30,7 @@ mod geometry;
 mod http;
 mod jobs;
 mod jpeg_enc;
+mod mesh;
 mod notes;
 mod rasters;
 mod render;

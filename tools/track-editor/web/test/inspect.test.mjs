@@ -54,3 +54,25 @@ test('section helpers: material runs, heights, sampling, stepping', () => {
   assert.equal(stepS(4256.5, 1, 4257), 0.5);
   assert.equal(stepS(0.5, -1, 4257), 4256.5);
 });
+
+test('3D view: the orbit camera looks at its target, the mesh parses', async () => {
+  const { perspective, lookAt, multiply, orbitEye, parseMesh } = await import('../view3d.js');
+  const eye = orbitEye([10, 20, 0], 0, 0, 5);
+  assert.deepEqual(eye.map((v) => Math.round(v * 1e9) / 1e9), [15, 20, 0]);
+  // The target lands in the middle of the view, in front of the camera.
+  const m = multiply(perspective(Math.PI / 4, 1, 0.1, 100), lookAt(orbitEye([10, 20, 3], 1, 0.5, 50), [10, 20, 3], [0, 0, 1]));
+  const p = [10, 20, 3, 1];
+  const clip = [0, 1, 2, 3].map((r) => m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * p[3]);
+  assert.ok(Math.abs(clip[0] / clip[3]) < 1e-9 && Math.abs(clip[1] / clip[3]) < 1e-9 && clip[3] > 0, `${clip}`);
+  // Two vertices, three indices, as src/mesh.rs writes them.
+  const buf = new ArrayBuffer(8 + 2 * 36 + 12);
+  const u = new Uint32Array(buf);
+  u[0] = 2; u[1] = 3;
+  new Float32Array(buf, 8, 18).set([1, 2, 3, 4, 5, 6.5, 0, 0, 1, 0, 0, 1, 0.5, 0.25, 0.125, 0.5, 0.25, 0.125]);
+  new Uint32Array(buf, 80, 3).set([0, 1, 1]);
+  const mesh = parseMesh(buf);
+  assert.equal(mesh.count, 2);
+  assert.deepEqual([...mesh.positions], [1, 2, 3, 4, 5, 6.5]);
+  assert.deepEqual([...mesh.colours.subarray(0, 3)], [0.5, 0.25, 0.125]);
+  assert.deepEqual([...mesh.indices], [0, 1, 1]);
+});
