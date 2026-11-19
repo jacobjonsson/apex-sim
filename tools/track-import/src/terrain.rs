@@ -100,10 +100,11 @@ pub enum Source {
     /// Worldwide: Copernicus DEM GLO-30 (a surface model), resampled to
     /// 10 m on UTM zone `zone` (north), heights above EGM2008. `local`:
     /// the national source whose region holds the recipe's bbox, if any,
-    /// for its photo and time zone. A recipe names it
-    /// `"copernicus_glo30"`; [`Source::located`] fills both in from the
-    /// bbox.
-    CopernicusGlo30 { zone: u8, local: Option<&'static Source> },
+    /// for its photo and time zone; `clock`: the time zone of the bbox's
+    /// centre, for where none holds it (APE-419, [`crate::zones`]). A
+    /// recipe names it `"copernicus_glo30"`; [`Source::located`] fills
+    /// them in from the bbox.
+    CopernicusGlo30 { zone: u8, local: Option<&'static Source>, clock: &'static str },
 }
 
 /// The sources a recipe can name, by their names (`terrain = "..."`).
@@ -115,7 +116,7 @@ const BY_NAME: [Source; 7] = [
     Source::Ahn4,
     Source::IgnLidarHd,
     Source::RlpDgm1,
-    Source::CopernicusGlo30 { zone: 0, local: None },
+    Source::CopernicusGlo30 { zone: 0, local: None, clock: "UTC" },
 ];
 
 /// The national sources, in the order a worldwide one looks for the one
@@ -241,13 +242,13 @@ impl Source {
 
     /// The source placed for a recipe's bbox: a worldwide one gets the UTM
     /// zone of the bbox's centre and the national source whose region
-    /// holds the bbox (for its photo and time zone); the others are as
-    /// they are.
+    /// holds the bbox (for its photo and time zone), and the time zone of
+    /// the bbox's centre (APE-419); the others are as they are.
     pub fn located(self, bbox: [f64; 4]) -> Self {
         match self {
             Self::CopernicusGlo30 { .. } => {
-                let lon = 0.5 * (bbox[1] + bbox[3]);
-                Self::CopernicusGlo30 { zone: utm_zone(lon), local: NATIONAL.iter().find(|s| holds(s.region().0, bbox)) }
+                let (lat, lon) = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]));
+                Self::CopernicusGlo30 { zone: utm_zone(lon), local: NATIONAL.iter().find(|s| holds(s.region().0, bbox)), clock: crate::zones::at(lat, lon) }
             }
             s => s,
         }
@@ -263,7 +264,7 @@ impl Source {
             Self::EnvironmentAgency | Self::Ahn4 | Self::CopernicusGlo30 { .. } => self,
             s => {
                 let Grid::Utm(zone) = s.grid() else { unreachable!("{s:?}: only the Environment Agency's and AHN4 are off UTM") };
-                Self::CopernicusGlo30 { zone, local: NATIONAL.iter().find(|n| **n == s) }
+                Self::CopernicusGlo30 { zone, local: NATIONAL.iter().find(|n| **n == s), clock: s.time_zone() }
             }
         }
     }
@@ -534,7 +535,8 @@ impl Source {
     }
 
     /// The local clocks' time zone (IANA name): a worldwide source's is
-    /// the national one's where one holds the bbox, else UTC.
+    /// the national one's where one holds the bbox, else the bbox centre's
+    /// (APE-419, [`crate::zones::at`]; UTC where none is known).
     pub fn time_zone(self) -> &'static str {
         match self {
             Self::EnvironmentAgency => "Europe/London",
@@ -543,7 +545,7 @@ impl Source {
             Self::Ahn4 => "Europe/Amsterdam",
             Self::IgnLidarHd => "Europe/Paris",
             Self::RlpDgm1 => "Europe/Berlin",
-            Self::CopernicusGlo30 { local, .. } => local.map_or("UTC", |s| s.time_zone()),
+            Self::CopernicusGlo30 { local, clock, .. } => local.map_or(clock, |s| s.time_zone()),
         }
     }
 
@@ -742,7 +744,7 @@ mod tests {
         assert_eq!(src.grid(), Grid::Utm(31));
         assert!(src.tiled() && !src.by_profiles() && src.has_far() && !src.has_intensity());
         // The far land from GLO-30 on its grid (APE-418), credited so.
-        assert_eq!(src.far_source(), Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd) });
+        assert_eq!(src.far_source(), Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd), clock: "Europe/Paris" });
         assert!(src.far_surface_only() && src.far_credit()[0].contains(crate::copernicus::ATTRIBUTION) && src.far_credit().iter().any(|l| l.contains("woods are OpenStreetMap's")));
         let g = [511_500.0, 5_188_600.0, 513_000.0, 5_190_400.0];
         let c = src.dtm(g);
@@ -792,7 +794,8 @@ mod tests {
 
     /// GLO-30 anywhere: named in a recipe without a zone, placed by the
     /// bbox: Magny-Cours on UTM 31 with IGN's photo and Paris' clocks;
-    /// Interlagos on 23 (south of the equator) with neither.
+    /// Interlagos on 23 (south of the equator) with no photo and Sao Paulo's
+    /// clocks (APE-419; UTC before).
     #[test]
     fn copernicus_is_located_by_the_bbox() {
         #[derive(serde::Deserialize)]
@@ -800,19 +803,23 @@ mod tests {
             terrain: Source,
         }
         let named = toml::from_str::<T>("terrain = \"copernicus_glo30\"").unwrap().terrain;
-        assert_eq!(named, Source::CopernicusGlo30 { zone: 0, local: None });
+        assert_eq!(named, Source::CopernicusGlo30 { zone: 0, local: None, clock: "UTC" });
         assert!(toml::from_str::<T>("terrain = \"glo30\"").is_err());
         for (k, name) in NAMES.iter().enumerate() {
             assert_eq!((Source::from_name(name), BY_NAME[k].name()), (Some(BY_NAME[k]), *name));
         }
         let mc = named.located([46.8577, 3.1580, 46.8698, 3.1712]);
-        assert_eq!(mc, Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd) });
+        assert_eq!(mc, Source::CopernicusGlo30 { zone: 31, local: Some(&Source::IgnLidarHd), clock: "Europe/Paris" });
         assert_eq!((mc.grid(), mc.time_zone(), mc.photo(), mc.dsm([0.0; 4]).is_none()), (Grid::Utm(31), "Europe/Paris", Some(crate::photo::Service::Ign), true));
         assert!(mc.by_ranges() && !mc.tiled() && mc.far_source() == mc && mc.far_surface_only() && mc.credits().contains("© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved"));
         // The Nurburgring: UTM 32, RLP's photo.
         assert_eq!(named.located([50.3225, 6.9320, 50.3391, 6.9521]).photo(), Some(crate::photo::Service::Rlp));
         let interlagos = named.located([-23.708, -46.703, -23.696, -46.692]);
-        assert_eq!((interlagos.grid(), interlagos.time_zone(), interlagos.photo()), (Grid::Utm(23), "UTC", None));
+        assert_eq!((interlagos.grid(), interlagos.time_zone(), interlagos.photo()), (Grid::Utm(23), "America/Sao_Paulo", None));
+        // Elsewhere the clocks of the bbox's centre (APE-419).
+        assert_eq!(named.located([34.836, 136.528, 34.852, 136.546]).time_zone(), "Asia/Tokyo");
+        assert_eq!(named.located([30.125, -97.648, 30.142, -97.628]).time_zone(), "America/Chicago");
+        assert_eq!(named.located([30.0, -40.0, 30.01, -39.99]).time_zone(), "UTC");
         assert!(crate::fetch::check_bbox(interlagos, [-23.708, -46.703, -23.696, -46.692]).is_ok());
         assert_eq!((utm_zone(-180.0), utm_zone(3.16), utm_zone(6.94), utm_zone(179.99)), (1, 31, 32, 60));
         let c = mc.dtm([511_700.0, 5_189_100.0, 513_400.0, 5_191_000.0]);

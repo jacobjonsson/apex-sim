@@ -53,7 +53,9 @@ Notes:
   recipe names it without a zone; `Source::located` puts it on the UTM
   zone of the bbox's centre and takes the photo (where on the same zone)
   and time zone of the national source whose region holds the bbox
-  (else no photo and UTC). Its 10 m grid is coarse terrain for the
+  (else no photo, and the time zone of the bbox's centre from `zones.rs`'s
+  boxes, APE-419: the Americas, Japan and East Asia, Australia, the
+  Middle East; UTC where none holds it). Its 10 m grid is coarse terrain for the
   build (APE-174: bank not measured, heights despiked and smoothed).
   How good it is, against LiDAR along the built centrelines (same lap,
   same photo edges; offset removed): Magny-Cours (open country) RMS
@@ -104,7 +106,7 @@ Agency's LiDAR intensity takes its place there.
    `NAMES`, beside it in `BY_NAME`), and its arms: `grid`, `region` (the bbox check),
    `dtm` and `dsm` (URL and size estimate), `datum`, `licence_line`,
    `credits`, `licence`, `scenery_credit`, `time_zone` (a new IANA name
-   also goes into `apex_render::sun::TimeZone::from_name`). A server
+   also goes into `apex_render::sun::ZONES` with its summer time). A server
    that caps the request size: `tiled` and `tile_*` (tiles fetched and
    assembled in `fetch::fetch_mosaic`); files named by tile rather than
    answers to a box: `align` and a name lookup (`rlp.rs`). Rows of
