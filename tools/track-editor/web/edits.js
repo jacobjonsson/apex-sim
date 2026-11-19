@@ -1,6 +1,8 @@
 // The hand-edits object (the serde form of tools/track-import/src/edits.rs:
 // field names as in the TOML) and its history. Pure: no DOM.
 
+import { problems as elevationProblems } from './elevation.js';
+
 /** The list kinds, their id prefixes, labels and the field holding their points. */
 export const KINDS = [
   { key: 'centreline', prefix: 'c', label: 'Centreline', points: 'points', min: 2 },
@@ -9,6 +11,8 @@ export const KINDS = [
   { key: 'runoff', prefix: 'r', label: 'Run-off', points: null, min: 0 },
   { key: 'barrier', prefix: 'b', label: 'Barrier', points: 'points', min: 2 },
   { key: 'stand', prefix: 's', label: 'Stand', points: 'corners', min: 3 },
+  // Points [E, N, value] along the lap (APE-424).
+  { key: 'elevation', prefix: 'z', label: 'Elevation', points: 'points', min: 1 },
 ];
 
 export const KIND = Object.fromEntries(KINDS.map((k) => [k.key, k]));
@@ -127,10 +131,13 @@ export function handlePoint(edit, h) {
   return h.index < 0 ? edit[h.key] : edit[h.key][h.index];
 }
 
-/** Moves a handle's point. */
+/** Moves a handle's point (an elevation point keeps its value). */
 export function setHandlePoint(edit, h, p) {
   if (h.index < 0) edit[h.key] = p;
-  else edit[h.key][h.index] = p;
+  else {
+    const old = edit[h.key][h.index];
+    edit[h.key][h.index] = Array.isArray(old) && old.length > 2 ? [p[0], p[1], ...old.slice(2)] : p;
+  }
 }
 
 /** The fewest points an edit's polyline can have. */
@@ -172,6 +179,7 @@ export function problems(e) {
     if (x.corners.length < 3) out.push(`stand ${x.id}: needs three or more corners`);
     if (x.kind != null && !STAND_KINDS.includes(x.kind)) out.push(`stand ${x.id}: kind is open or block`);
   }
+  for (const x of e.elevation || []) out.push(...elevationProblems(x));
   if (e.pit_lane) {
     const p = e.pit_lane;
     if (p.points && p.points.length < 2) out.push('pit_lane: points needs two or more points');
@@ -199,6 +207,12 @@ export function describe(kind, edit, sOf) {
     case 'stand': return `${edit.name || 'stand'}, ${edit.kind || 'open'}${edit.height != null ? ` ${edit.height} m` : ''}, near s ${s(edit.corners[0])}`;
     case 'start': return `start at s ${s(edit.at)}`;
     case 'pit_lane': return `pit lane${edit.width != null ? ` ${edit.width} m` : ''}${edit.points ? `, ${edit.points.length} pts` : ''}`;
+    case 'elevation': {
+      const n = edit.points.length;
+      const unit = edit.what === 'bank' ? '°' : ' m';
+      const vals = edit.points.slice(0, 3).map((p) => `${edit.mode === 'shift' && p[2] >= 0 ? '+' : ''}${(+p[2]).toFixed(edit.what === 'bank' ? 1 : 2)}`).join(', ');
+      return `${edit.what} ${edit.mode}, ${vals}${n > 3 ? ', …' : ''}${unit}, ${n > 1 ? range(edit.points[0], edit.points[n - 1]) : `s ${s(edit.points[0])}`}`;
+    }
     default: return '';
   }
 }

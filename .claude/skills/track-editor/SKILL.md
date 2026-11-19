@@ -1,6 +1,6 @@
 ---
 name: track-editor
-description: Fix an imported track by hand with the track editor's command line, and answer Jacob's notes on it. Use when Jacob asks to work the open notes on a track ("look at my notes on Zandvoort"), to fix a track's asphalt edges, centreline, kerbs, run-off, barriers, stands or start line, or to iterate on a track in the editor (preview, before/after pictures, robot laps).
+description: Fix an imported track by hand with the track editor's command line, and answer Jacob's notes on it. Use when Jacob asks to work the open notes on a track ("look at my notes on Zandvoort"), to fix a track's asphalt edges, centreline, kerbs, run-off, barriers, stands, start line, height or banking, or to iterate on a track in the editor (preview, before/after pictures, robot laps).
 ---
 
 # Working a track in the track editor
@@ -100,7 +100,17 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    what it overlaps and leaves the rest; `replace = "whole"` removes those
    kerbs entirely (no leftover piece, no extra delete edit). Name corners
    OpenStreetMap does not (the editor then shows T1, T2, ...) with
-   `[[corner]] name, from, to` (no id). Keep two decimals. Then `te edits
+   `[[corner]] name, from, to` (no id). **Height and bank**
+   (`[[elevation]]`, APE-424: a crest, dip or banked corner the terrain
+   misses, most of all on Copernicus GLO-30): `what` height or bank,
+   `mode` set (the value there: a height in the terrain's own datum, as
+   `te at` and `te profile` print it, a bank in degrees left edge up +) or
+   shift (added to the measured), `blend` (the fade beyond the end points,
+   tens of metres for metres of change), `source` (where the number came
+   from: always say), points `[E, N, value]` on the centreline (take E, N
+   from `te at TRACK S`) in driving order, at most half the lap per edit.
+   `te profile TRACK --from S --to S [--against OTHER]` shows height, bank
+   and grade to pick the points from. Keep two decimals. Then `te edits
    zandvoort`: one line an edit with the stretch of the lap it covers (s),
    or why the file does not parse.
 5. **Preview.** `te preview zandvoort` builds the track with the edits into
@@ -115,7 +125,11 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    - length and width before -> after;
    - each edge edit before -> after on the current build's station
      centres: the edge's distance from your line (mean, largest) and how
-     far it moved.
+     far it moved;
+   - each elevation edit before -> after: height and bank at its points
+     and what each asked for, the largest change over its stretch. `te
+     profile zandvoort --from S --to S` then compares the current and the
+     preview build along it (dz, dbank, grade).
    Read `out/track-editor/zandvoort/preview/edits/all.png` (every edit's
    before/after on one sheet), then the ones to check closer in
    `edits/<edit id>.png` (the preview's edges solid, the current build's
@@ -146,6 +160,9 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
 - **The edits and notes files are committed with the issue** (they are
   the source of the fix, read on every build); `out/` is not. Commit only
   when asked, as always.
+- **No elevation edits in Zandvoort's edits file** (or any change to its
+  heights) without Jacob's OK: its track is the FF1600 envelope's frozen
+  input.
 - Edits on a track without raw data (`has_raw: false` in `/api/tracks`)
   cannot be previewed: the build needs the photo and LiDAR. Say so rather
   than editing blind.

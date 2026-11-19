@@ -94,6 +94,9 @@ pub const SHIFT_LIMIT: f64 = 30.0;
 pub const HEIGHT_RANGE: [f64; 2] = [-500.0, 6000.0];
 /// An edit's points at least this far apart along the lap [m].
 pub const MIN_SPACING: f64 = 2.0;
+/// From an edit's first point to its last at most this share of the lap
+/// (longer reads as points out of driving order).
+pub const MAX_SPAN: f64 = 0.5;
 /// The ground follows the road's change in full out to this beyond the
 /// asphalt's edge (the banked verge the track lays), then fades [m].
 pub const FULL_BEYOND: f64 = 2.0;
@@ -288,10 +291,12 @@ fn apply_one(e: &Edit, lap: &Lap, v: &mut [f64]) -> Result<(Done, Vec<usize>), S
             ));
         }
     }
+    // Two points the wrong way round read as an edit round nearly the
+    // whole lap: one longer than half the lap is refused (make two).
     let span = u[u.len() - 1];
-    if span + 2.0 * e.blend > length - 1.0 {
+    if span > MAX_SPAN * length || span + 2.0 * e.blend > length - 1.0 {
         return Err(format!(
-            "from its first point to its last is {span:.0} m in driving order, which with 2 x {:.0} m of blend covers the whole {length:.0} m lap: are its points in driving order?",
+            "from its first point to its last is {span:.0} m in driving order (with 2 x {:.0} m of blend), over half the {length:.0} m lap: are its points in driving order? (a longer edit: make it two)",
             e.blend
         ));
     }
@@ -544,7 +549,7 @@ mod tests {
         for (bad, says) in [
             (edit(What::Height, Mode::Shift, &[(300.0, 1.0), (250.0, 1.0)], r, 30.0), "driving order"),
             (edit(What::Height, Mode::Shift, &[(300.0, 1.0), (301.0, 1.0)], r, 30.0), "driving order"),
-            (edit(What::Height, Mode::Shift, &[(0.0, 1.0), (1000.0, 1.0)], r, 200.0), "covers the whole"),
+            (edit(What::Height, Mode::Shift, &[(0.0, 1.0), (700.0, 1.0)], r, 30.0), "over half"),
         ] {
             let (out, _, _) = apply(&[bad], &lap, &mut h, &mut b);
             assert!(out[0].result.as_ref().unwrap_err().contains(says), "{:?}", out[0]);

@@ -32,6 +32,9 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
   note TRACK resolve NID | note TRACK reopen NID
   edits TRACK                                 the edits file, one line an edit
+  profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
+                                              height (in the terrain's datum), bank and grade along the lap,
+                                              against another build at the same grid points
   preview TRACK [--no-edits] [--log]          a preview build, its summary, before/after pictures
   lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
   sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
@@ -40,7 +43,7 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   help                                        this text";
 
 /// The commands `run` takes (`serve` is main's).
-pub const COMMANDS: [&str; 12] = ["geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace"];
+pub const COMMANDS: [&str; 13] = ["geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
 
 /// Flags and positional arguments, in order.
 pub struct Args {
@@ -146,6 +149,7 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
         "kerbs" => kerbs_cmd(&server, &e, &a),
         "section" => crate::section::cli(&server, &e, &a),
         "trace" => crate::trace::cli(&server, &e, &a),
+        "profile" => crate::elevation::profile_cmd(&server, &e, &a),
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -424,6 +428,9 @@ fn edits_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
             it.note.map_or(String::new(), |n| format!("  # {n}"))
         );
     }
+    for x in &edits.elevations {
+        outln!("{}", crate::elevation::edit_line(x, main.as_ref()));
+    }
     if let Some(p) = &edits.pit_lane {
         outln!("pit_lane width {:?}, {} points", p.width, p.points.as_ref().map_or(0, Vec::len));
     }
@@ -509,6 +516,14 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
                 ),
                 None => outln!("  {:<6} {:<5} no station of the current build meets its line", x.id, x.side.name()),
             }
+        }
+    }
+    // Each elevation edit before -> after (APE-424).
+    let lines = crate::elevation::preview_lines(&edits, &current, &preview);
+    if !lines.is_empty() {
+        outln!("\nelevation edits before -> after (current -> preview at the same grid points; heights in the terrain's datum):");
+        for l in lines {
+            outln!("{l}");
         }
     }
     let dir = server.ws.preview_dir(&e.info.id).join("edits");
@@ -651,6 +666,15 @@ fn at_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     outln!("  corner {}", b.corner_at(p.s).map_or("-", |n| n.name.as_str()));
     let i = p.station;
     outln!("  station {i} (s {:.1}): asphalt {:.2} m wide (half {:.2} m)", st[i].s, 2.0 * p.half, p.half);
+    let h = crate::elevation::at_s(&b, s);
+    outln!(
+        "  height {:.3} m{} (z {:.3} in the track frame), bank {:+.2} deg (left edge up +), grade {:+.2} %",
+        h.z,
+        b.frame.map_or(String::new(), |_| " in the terrain's datum".to_string()),
+        h.z - b.frame.map_or(0.0, |f| f.origin[2]),
+        h.bank,
+        h.grade
+    );
     outln!("    left:  {}", side_text(&b, i, 1));
     outln!("    right: {}", side_text(&b, i, 0));
     let l = geometry::place_at(st, len, s, p.half);

@@ -11,6 +11,7 @@
 //!   track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status answered]
 //!   track-editor note TRACK resolve NID     (reopen NID too)
 //!   track-editor edits TRACK                  the edits file, one line an edit
+//!   track-editor profile TRACK [--from S --to S] [--every M] [--against preview|TRACK]   height, bank, grade along the lap
 //!   track-editor preview TRACK [--no-edits]   a preview build, its summary, before/after pictures
 //!   track-editor lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
 //!   track-editor sheet TRACK [--every 100] [--size 90] [--from S --to S] ...   crops along the lap, contact sheets
@@ -40,6 +41,7 @@ macro_rules! outln {
 mod api;
 mod cli;
 mod draw;
+mod elevation;
 mod events;
 mod findings;
 mod geometry;
