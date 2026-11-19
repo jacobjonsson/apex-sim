@@ -136,7 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dsm: raw.join(&recipe.dsm),
             features: raw.join(&recipe.features),
             intensity: recipe.intensity.then(|| raw.clone()),
-            photo: recipe.photo.then(|| raw.join(photo::file_name())),
+            photo: recipe.photo.then(|| raw.join(photo::file_name_for(recipe.terrain))),
             far: recipe.far.as_ref().map(|f| fetch::FarSources {
                 terrain: recipe.terrain,
                 grid: f.grid,
@@ -257,13 +257,13 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     println!("outline: {} points; edges: {} segments of mapped grass", outline.len(), edges.len());
 
     let (intensity, intensity_years) = if recipe.intensity { read_intensity(&raw, &recipe_path)? } else { (Vec::new(), Vec::new()) };
-    let photo = if recipe.photo { Some(photo::read(&raw, grid, &recipe_path)?) } else { None };
-    let photo_band: Vec<geotiff::Raster> = photo.iter().map(|p| p.band(photo::asphaltness)).collect();
+    let photo = if recipe.photo { Some(photo::read(&raw, recipe.terrain, &recipe_path)?) } else { None };
+    let photo_band: Vec<geotiff::Raster> = photo.iter().map(|p| p.band(photo::Service::of(recipe.terrain).asphaltness())).collect();
     if let Some(p) = &photo {
-        println!("photo: {}, {} x {} at {} m", photo::file_name(), p.cols, p.rows, p.pixel);
+        println!("photo: {}, {} x {} at {} m", photo::file_name_for(recipe.terrain), p.cols, p.rows, p.pixel);
     }
     let edge_source = if recipe.photo {
-        build::EdgeSource { rasters: &photo_band, tuning: photo::TUNING, what: "the aerial photo" }
+        build::EdgeSource { rasters: &photo_band, tuning: photo::tuning(recipe.terrain), what: "the aerial photo" }
     } else {
         build::EdgeSource { rasters: &intensity, tuning: build::EdgeTuning::LIDAR, what: "LiDAR intensity" }
     };

@@ -29,6 +29,20 @@
 //! tiles and assembled (`fetch`), and its DTM leaves no data under
 //! buildings and water, which the assembly fills from round about
 //! (`geotiff::Raster::fill_holes`).
+//!
+//! France (Magny-Cours, APE-416): IGN's LiDAR HD, 0.5 m, the ground (MNT)
+//! and the surface (MNS), from the Geoplateforme's raster WMS (WMS-R
+//! GetMap as a GeoTIFF of floats: there is no WCS), Licence Ouverte
+//! Etalab 2.0, heights above NGF-IGN69. Stored on Lambert-93; asked for on
+//! WGS84 / UTM 31N, which the server reprojects to, so the terrain, the
+//! photo (IGN's BD ORTHO, `photo`) and OpenStreetMap meet on a grid
+//! `grid` already has. (Lambert-93 would spare the server's resampling, a
+//! sub-cell shift at 0.5 m that the build's 2 m samples do not see, but
+//! needs a conic projection in `grid`.) The answers are uncompressed, 4
+//! bytes a cell, at most 5010 cells a side: fetched in tiles of 1 km
+//! (2000 cells, 16 MB) and assembled like AHN4's. UTM 31 covers France
+//! from 0 to 6 E; a French circuit outside it (Paul Ricard is at 5.8 E,
+//! inside; Pau or Nogaro, west of 0) would need another zone.
 
 use crate::grid::Grid;
 use serde::Deserialize;
@@ -51,6 +65,46 @@ pub enum Source {
     /// The Netherlands: AHN4 0.5 m DTM and DSM from PDOK's WCS, on RD New
     /// (EPSG:28992), heights above NAP. CC0 1.0.
     Ahn4,
+    /// Metropolitan France: IGN LiDAR HD 0.5 m DTM and DSM from the
+    /// Geoplateforme's WMS-R, reprojected to WGS84 / UTM 31N (EPSG:32631),
+    /// heights above NGF-IGN69. Licence Ouverte Etalab 2.0.
+    IgnLidarHd,
+}
+
+/// IGN's Geoplateforme raster WMS.
+pub const IGN_WMS: &str = "https://data.geopf.fr/wms-r";
+/// LiDAR HD's ground (MNT) and surface (MNS) layers.
+pub const IGN_DTM: &str = "IGNF_LIDAR-HD_MNT_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93";
+pub const IGN_DSM: &str = "IGNF_LIDAR-HD_MNS_ELEVATION.ELEVATIONGRIDCOVERAGE.LAMB93";
+/// Its cell [m].
+pub const IGN_CELL: f64 = 0.5;
+/// Tile side [m]: 2000 cells (the server's cap is 5010), 16 MB, about
+/// half a minute.
+pub const IGN_TILE: f64 = 1000.0;
+/// Bytes a square metre as it serves them: uncompressed 32-bit floats.
+const IGN_BYTES_PER_M2: f64 = 4.0 / (IGN_CELL * IGN_CELL);
+
+/// GetMap of one LiDAR HD layer over a UTM 31N box [e0, n0, e1, n1] at
+/// 0.5 m, as a GeoTIFF of floats (no data -9999).
+pub fn ign_url(layer: &str, [e0, n0, e1, n1]: [f64; 4]) -> String {
+    let (w, h) = (((e1 - e0) / IGN_CELL).round(), ((n1 - n0) / IGN_CELL).round());
+    format!("{IGN_WMS}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=&CRS=EPSG:32631&BBOX={e0:.0},{n0:.0},{e1:.0},{n1:.0}&WIDTH={w:.0}&HEIGHT={h:.0}&FORMAT=image/geotiff")
+}
+
+/// A box cut into tiles of at most `side`, west to east in rows from the
+/// north: each [e0, n0, e1, n1].
+fn tiles_of([e0, n0, e1, n1]: [f64; 4], side: f64) -> Vec<[f64; 4]> {
+    let cuts = |a: f64, b: f64| {
+        let n = ((b - a) / side).ceil().max(1.0) as usize;
+        (0..n).map(move |k| (a + k as f64 * side, (a + (k + 1) as f64 * side).min(b)))
+    };
+    let mut tiles = Vec::new();
+    for (s, n) in cuts(n0, n1).collect::<Vec<_>>().into_iter().rev() {
+        for (w, e) in cuts(e0, e1) {
+            tiles.push([w, s, e, n]);
+        }
+    }
+    tiles
 }
 
 /// Regione Lombardia's ImageServer for its DTM 5 m.
@@ -86,18 +140,8 @@ pub fn ahn_url(coverage: &str, [e0, n0, e1, n1]: [f64; 4]) -> String {
 
 /// A box cut into tiles of at most `AHN_TILE` a side, west to east in
 /// rows from the north: each [e0, n0, e1, n1].
-pub fn ahn_tiles([e0, n0, e1, n1]: [f64; 4]) -> Vec<[f64; 4]> {
-    let cuts = |a: f64, b: f64| {
-        let n = ((b - a) / AHN_TILE).ceil().max(1.0) as usize;
-        (0..n).map(move |k| (a + k as f64 * AHN_TILE, (a + (k + 1) as f64 * AHN_TILE).min(b)))
-    };
-    let mut tiles = Vec::new();
-    for (s, n) in cuts(n0, n1).collect::<Vec<_>>().into_iter().rev() {
-        for (w, e) in cuts(e0, e1) {
-            tiles.push([w, s, e, n]);
-        }
-    }
-    tiles
+pub fn ahn_tiles(g: [f64; 4]) -> Vec<[f64; 4]> {
+    tiles_of(g, AHN_TILE)
 }
 
 /// One terrain file a source serves for a grid box.
@@ -117,6 +161,7 @@ impl Source {
             Self::LombardiaDtm5 => Grid::Utm(32),
             Self::WalloniaMnt => Grid::Utm(31),
             Self::Ahn4 => Grid::Rd,
+            Self::IgnLidarHd => Grid::Utm(31),
         }
     }
 
@@ -128,6 +173,9 @@ impl Source {
             Self::LombardiaDtm5 => ([44.6, 8.4, 46.7, 11.5], "Lombardy"),
             Self::WalloniaMnt => ([49.45, 2.8, 50.85, 6.45], "Wallonia"),
             Self::Ahn4 => ([50.7, 3.3, 53.6, 7.25], "the Netherlands"),
+            // Metropolitan France within UTM zone 31 (0 to 6 E; Corsica is
+            // in zone 32).
+            Self::IgnLidarHd => ([42.3, 0.0, 51.1, 6.0], "metropolitan France in UTM zone 31 (0 to 6 E)"),
         }
     }
 
@@ -154,6 +202,11 @@ impl Source {
                 estimate: (cells / (crate::profile::CELL * crate::profile::CELL) * crate::profile::ANSWER_BYTES) as u64,
             },
             Self::Ahn4 => Coverage { what: "terrain (AHN4 DTM 0.5 m, tiles assembled into a GeoTIFF, gaps filled)", url: ahn_url(AHN_DTM, g), estimate: (cells * AHN_BYTES_PER_M2) as u64 },
+            Self::IgnLidarHd => Coverage {
+                what: "terrain (IGN LiDAR HD MNT 0.5 m, WMS-R GeoTIFF tiles assembled into a GeoTIFF, gaps filled)",
+                url: ign_url(IGN_DTM, g),
+                estimate: (cells * IGN_BYTES_PER_M2) as u64,
+            },
         }
     }
 
@@ -168,13 +221,46 @@ impl Source {
                 estimate: (cells * 5.0) as u64,
             }),
             Self::Ahn4 => Some(Coverage { what: "surface (AHN4 DSM 0.5 m, tiles assembled into a GeoTIFF)", url: ahn_url(AHN_DSM, g), estimate: (cells * AHN_BYTES_PER_M2) as u64 }),
+            Self::IgnLidarHd => Some(Coverage {
+                what: "surface (IGN LiDAR HD MNS 0.5 m, WMS-R GeoTIFF tiles assembled into a GeoTIFF)",
+                url: ign_url(IGN_DSM, g),
+                estimate: (cells * IGN_BYTES_PER_M2) as u64,
+            }),
             Self::LombardiaDtm5 | Self::WalloniaMnt => None,
         }
     }
 
-    /// Whether its rasters come in tiles (`ahn_tiles`) to be assembled.
+    /// Whether its rasters come in tiles (`tiles`) to be assembled.
     pub fn tiled(self) -> bool {
-        self == Self::Ahn4
+        matches!(self, Self::Ahn4 | Self::IgnLidarHd)
+    }
+
+    /// A tiled source's coverage (or layer) for the ground or the surface,
+    /// its cell [m], and a box cut into its tiles.
+    pub fn tile_coverage(self, surface: bool) -> &'static str {
+        match (self, surface) {
+            (Self::IgnLidarHd, false) => IGN_DTM,
+            (Self::IgnLidarHd, true) => IGN_DSM,
+            (_, false) => AHN_DTM,
+            (_, true) => AHN_DSM,
+        }
+    }
+
+    pub fn tile_cell(self) -> f64 {
+        if self == Self::IgnLidarHd { IGN_CELL } else { AHN_CELL }
+    }
+
+    pub fn tile_side(self) -> f64 {
+        if self == Self::IgnLidarHd { IGN_TILE } else { AHN_TILE }
+    }
+
+    pub fn tiles(self, g: [f64; 4]) -> Vec<[f64; 4]> {
+        tiles_of(g, self.tile_side())
+    }
+
+    /// One tile of a tiled source's coverage.
+    pub fn tile_url(self, coverage: &str, t: [f64; 4]) -> String {
+        if self == Self::IgnLidarHd { ign_url(coverage, t) } else { ahn_url(coverage, t) }
     }
 
     /// Whether the terrain comes as rows from a profile service (many
@@ -195,6 +281,9 @@ impl Source {
             Self::WalloniaMnt => "the Ostend datum (DNG/TAW)",
             // Normaal Amsterdams Peil: about mean sea level.
             Self::Ahn4 => "NAP",
+            // Nivellement general de la France (IGN 1969): mean sea level
+            // at Marseille.
+            Self::IgnLidarHd => "NGF-IGN69",
         }
     }
 
@@ -205,6 +294,7 @@ impl Source {
             Self::LombardiaDtm5 => "Regione Lombardia DTM 5 m under CC BY 4.0 (credit: Regione Lombardia)",
             Self::WalloniaMnt => "SPW Relief de la Wallonie MNT 2013-2014 under CC BY 4.0 (credit: Service public de Wallonie)",
             Self::Ahn4 => "AHN4 (Actueel Hoogtebestand Nederland) via PDOK under CC0 1.0",
+            Self::IgnLidarHd => "IGN LiDAR HD (MNT, MNS) via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN)",
         }
     }
 
@@ -223,6 +313,11 @@ impl Source {
                 "  via PDOK (https://service.pdok.nl/rws/ahn/wcs/v1_0).",
                 "  CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/",
             ]),
+            Self::IgnLidarHd => Some([
+                "Trees and building heights: IGN, LiDAR HD, 0.5 m MNS (surface) minus the MNT (ground),",
+                "  via the Geoplateforme (https://data.geopf.fr/wms-r).",
+                "  Licence Ouverte / Open Licence 2.0 (Etalab): https://www.etalab.gouv.fr/licence-ouverte-open-licence/",
+            ]),
             Self::LombardiaDtm5 | Self::WalloniaMnt => None,
         }
     }
@@ -236,6 +331,7 @@ impl Source {
             Self::LombardiaDtm5 => "Terrain: Regione Lombardia DTM 5x5 (2015 edition), 5 m (c) Regione Lombardia, CC BY 4.0.".into(),
             Self::WalloniaMnt => "Terrain: Service public de Wallonie (SPW), Relief de la Wallonie - Modele Numerique de Terrain (MNT) 2013-2014, 1 m, sampled every 2 m, CC BY 4.0.".into(),
             Self::Ahn4 => "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0.".into(),
+            Self::IgnLidarHd => "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0.".into(),
         }
     }
 
@@ -246,6 +342,7 @@ impl Source {
             Self::LombardiaDtm5 => "Creative Commons Attribution 4.0 (Regione Lombardia)",
             Self::WalloniaMnt => "Creative Commons Attribution 4.0 (Service public de Wallonie)",
             Self::Ahn4 => "CC0 1.0 (Actueel Hoogtebestand Nederland)",
+            Self::IgnLidarHd => "Licence Ouverte / Open Licence 2.0 (Etalab; IGN)",
         }
     }
 
@@ -256,6 +353,7 @@ impl Source {
             Self::LombardiaDtm5 => "Europe/Rome",
             Self::WalloniaMnt => "Europe/Brussels",
             Self::Ahn4 => "Europe/Amsterdam",
+            Self::IgnLidarHd => "Europe/Paris",
         }
     }
 
@@ -293,7 +391,9 @@ impl Source {
                 let (what, coverage) = if surface { ("far surface (AHN4 DSM, scaled down to the far cell, GeoTIFF)", AHN_DSM) } else { ("far terrain (AHN4 DTM, scaled down to the far cell, GeoTIFF)", AHN_DTM) };
                 Some(Coverage { what, url: format!("{}&SCALESIZE=x({w}),y({h})", ahn_url(coverage, g)), estimate: w * h * 3 })
             }
-            Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+            // IGN LiDAR HD: none yet (the far land would want Copernicus
+            // GLO-30 or IGN's RGE ALTI scaled down).
+            Self::LombardiaDtm5 | Self::WalloniaMnt | Self::IgnLidarHd => None,
         }
     }
 
@@ -325,10 +425,19 @@ impl Source {
         }
     }
 
-    /// Whether the aerial photo (`photo`, PDOK's) covers its region: the
-    /// Netherlands'.
+    /// Who serves the aerial photo (`photo`) over its region, if anyone:
+    /// PDOK in the Netherlands, IGN in France.
+    pub fn photo(self) -> Option<crate::photo::Service> {
+        match self {
+            Self::Ahn4 => Some(crate::photo::Service::Pdok),
+            Self::IgnLidarHd => Some(crate::photo::Service::Ign),
+            Self::EnvironmentAgency | Self::LombardiaDtm5 | Self::WalloniaMnt => None,
+        }
+    }
+
+    /// Whether an aerial photo covers its region.
     pub fn has_photo(self) -> bool {
-        self == Self::Ahn4
+        self.photo().is_some()
     }
 }
 
@@ -411,6 +520,42 @@ mod tests {
             terrain: Source,
         }
         assert_eq!(toml::from_str::<T>("terrain = \"ahn4\"").unwrap().terrain, src);
+    }
+
+    /// Magny-Cours: IGN LiDAR HD ground and surface from the WMS-R on UTM
+    /// 31N, in tiles of 1 km (2000 cells, under the server's 5010), sized
+    /// as uncompressed floats; the photo is IGN's.
+    #[test]
+    fn ign_lidar_hd_over_a_box_in_tiles() {
+        let src = Source::IgnLidarHd;
+        assert_eq!(src.grid(), Grid::Utm(31));
+        assert!(src.tiled() && !src.by_profiles() && !src.has_far() && !src.has_intensity());
+        let g = [511_500.0, 5_188_600.0, 513_000.0, 5_190_400.0];
+        let c = src.dtm(g);
+        assert_eq!(
+            c.url,
+            format!("{IGN_WMS}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={IGN_DTM}&STYLES=&CRS=EPSG:32631&BBOX=511500,5188600,513000,5190400&WIDTH=3000&HEIGHT=3600&FORMAT=image/geotiff")
+        );
+        // 1.5 x 1.8 km at 16 bytes a square metre: 43 MB.
+        assert_eq!(c.estimate, 43_200_000);
+        assert!(src.dsm(g).unwrap().url.contains("LIDAR-HD_MNS"));
+        let tiles = src.tiles(g);
+        assert_eq!(tiles.len(), 2 * 2);
+        assert_eq!(tiles[0], [511_500.0, 5_189_600.0, 512_500.0, 5_190_400.0]);
+        assert!(tiles.iter().all(|t| (t[2] - t[0]) / IGN_CELL <= 5010.0 && (t[3] - t[1]) / IGN_CELL <= 5010.0));
+        assert_eq!((src.tile_coverage(false), src.tile_coverage(true), src.tile_cell()), (IGN_DTM, IGN_DSM, 0.5));
+        assert_eq!(src.tile_url(IGN_DSM, tiles[0]), ign_url(IGN_DSM, tiles[0]));
+        assert_eq!((Source::Ahn4.tile_coverage(true), Source::Ahn4.tiles(g).len()), (AHN_DSM, 1));
+        assert_eq!((src.datum(), src.time_zone()), ("NGF-IGN69", "Europe/Paris"));
+        assert_eq!(src.photo(), Some(crate::photo::Service::Ign));
+        assert!(src.scenery_credit().is_some() && src.credits().contains("Etalab 2.0"));
+        assert!(crate::fetch::check_bbox(src, [46.8575, 3.1580, 46.8700, 3.1715]).is_ok());
+        assert!(crate::fetch::check_bbox(src, [52.383, 4.535, 52.395, 4.552]).is_err());
+        #[derive(serde::Deserialize)]
+        struct T {
+            terrain: Source,
+        }
+        assert_eq!(toml::from_str::<T>("terrain = \"ign_lidar_hd\"").unwrap().terrain, src);
     }
 
     /// Spa: rows from the profile service on UTM 31N, inside Wallonia,

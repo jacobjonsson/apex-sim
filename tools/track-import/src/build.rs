@@ -341,6 +341,10 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let centre = resample(&smooth_points(&resample(&moved, DS), CENTRE_SIGMA / DS), DS);
     let m = centre.len();
     let width: Vec<f64> = (0..m).map(|j| interp_closed(&width, j as f64 * n as f64 / m as f64)).collect();
+    let (width, narrowed) = fit_tight_bends(&centre, width);
+    if let Some(line) = narrowed {
+        report.push(line);
+    }
     let lefts = left_normals(&centre);
 
     // Start/finish line.
@@ -1052,6 +1056,56 @@ fn interp_closed(v: &[f64], u: f64) -> f64 {
     v[i] * (1.0 - f) + v[(i + 1) % n] * f
 }
 
+/// `fit_tight_bends`: the share of a bend's radius the inside may take
+/// (`apex_track` refuses past 0.8: the mesh would fold), the room kept for
+/// a kerb's strip beyond the edge [m], how far along either side of the
+/// tightest point the cap holds [m, at DS], and the cap's easing [m].
+const BEND_SHARE: f64 = 0.75;
+const BEND_ROOM: f64 = 1.5;
+const BEND_REACH: isize = 30;
+const BEND_EASE: f64 = 5.0;
+
+/// Caps the width where the centre bends so tight that the inside (half
+/// the width and a kerb) would reach past `BEND_SHARE` of the radius, which
+/// `apex_track` refuses. That happens at a hairpin whose outer edge the
+/// search cannot find (a painted line, then paved run-off: Magny-Cours'
+/// Adelaide, APE-417): the centre is then set half the typical width from
+/// the inner edge while the width follows the wider neighbours, so the
+/// inside overhangs the kerb. Elsewhere the widths are left exactly as
+/// they are. Returns them and, if any were capped, a report line.
+fn fit_tight_bends(centre: &[P], width: Vec<f64>) -> (Vec<f64>, Option<String>) {
+    let m = centre.len();
+    let radius: Vec<f64> = (0..m)
+        .map(|j| {
+            let (a, b, c) = (centre[(j + m - 3) % m], centre[j], centre[(j + 3) % m]);
+            let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+            let k = 2.0 * cross.abs() / (dist(a, b) * dist(b, c) * dist(a, c)).max(1e-12);
+            if k > 1e-9 { 1.0 / k } else { f64::INFINITY }
+        })
+        .collect();
+    let cap: Vec<f64> = (0..m as isize)
+        .map(|j| {
+            let r = (-BEND_REACH..=BEND_REACH).map(|k| radius[(j + k).rem_euclid(m as isize) as usize]).fold(f64::INFINITY, f64::min);
+            2.0 * (BEND_SHARE * r - BEND_ROOM)
+        })
+        .collect();
+    let over: Vec<bool> = (0..m).map(|j| width[j] > cap[j]).collect();
+    let count = over.iter().filter(|&&o| o).count();
+    if count == 0 {
+        return (width, None);
+    }
+    let capped: Vec<f64> = (0..m).map(|j| width[j].min(cap[j])).collect();
+    let eased = smooth_closed(&capped, BEND_EASE / DS);
+    let near = |j: usize| (-BEND_REACH..=BEND_REACH).any(|k| over[(j as isize + k).rem_euclid(m as isize) as usize]);
+    let out: Vec<f64> = (0..m).map(|j| if near(j) { capped[j].min(eased[j]) } else { width[j] }).collect();
+    let least = (0..m).filter(|&j| over[j]).map(|j| out[j]).fold(f64::INFINITY, f64::min);
+    let tightest = radius.iter().copied().fold(f64::INFINITY, f64::min);
+    let line = format!(
+        "width capped at {count} stations (to {least:.1} m at the least) where the centre bends as tight as {tightest:.1} m: the inside would fold (a hairpin whose outer edge was not found)"
+    );
+    (out, Some(line))
+}
+
 
 /// Least-squares line z = z0 + g d through the samples that agree with the
 /// dominant plane: from a least-median-of-squares start, keep the samples
@@ -1113,6 +1167,44 @@ fn robust_line(samples: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A stadium (two 200 m straights joined by hairpins of 10 m radius)
+    /// 14 m wide: the hairpins' widths are capped so the inside (half the
+    /// width and a kerb's room) stays within `BEND_SHARE` of the radius;
+    /// the straights keep theirs, exactly. A circle of 60 m is left alone.
+    #[test]
+    fn caps_the_width_only_where_a_bend_would_fold() {
+        use super::*;
+        let mut pts = Vec::new();
+        for k in 0..200 {
+            pts.push((f64::from(k), 0.0));
+        }
+        for k in 0..32 {
+            let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0;
+            pts.push((200.0 + 10.0 * a.cos(), 10.0 + 10.0 * a.sin()));
+        }
+        for k in 0..200 {
+            pts.push((200.0 - f64::from(k), 20.0));
+        }
+        for k in 0..32 {
+            let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0;
+            pts.push((10.0 * a.cos(), 10.0 + 10.0 * a.sin()));
+        }
+        let centre = resample(&pts, DS);
+        let m = centre.len();
+        let (width, line) = fit_tight_bends(&centre, vec![14.0; m]);
+        let line = line.expect("the hairpins are capped");
+        assert!(line.contains("width capped"), "{line}");
+        let cap = 2.0 * (BEND_SHARE * 10.0 - BEND_ROOM);
+        let apex = (0..m).min_by(|&a, &b| dist(centre[a], (210.0, 10.0)).total_cmp(&dist(centre[b], (210.0, 10.0)))).unwrap();
+        assert!(width[apex] <= cap + 0.3, "{} at the apex, cap {cap}", width[apex]);
+        let mid = (0..m).min_by(|&a, &b| dist(centre[a], (100.0, 0.0)).total_cmp(&dist(centre[b], (100.0, 0.0)))).unwrap();
+        assert_eq!(width[mid], 14.0);
+        assert!(width.iter().all(|&w| w > 0.0 && w <= 14.0));
+        let circle: Vec<P> = (0..377).map(|k| (60.0 * (f64::from(k) / 60.0).cos(), 60.0 * (f64::from(k) / 60.0).sin())).collect();
+        let (same, none) = fit_tight_bends(&circle, vec![14.0; 377]);
+        assert!(none.is_none() && same.iter().all(|&w| w == 14.0));
+    }
 
     #[test]
     fn despike_takes_out_a_dip_and_keeps_a_slope() {

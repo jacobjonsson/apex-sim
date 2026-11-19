@@ -2,22 +2,40 @@
 //! no LiDAR intensity to find them in (AHN serves it only inside point
 //! clouds), but PDOK serves the national aerial photos: 8 cm, RGB, on RD
 //! New like the AHN terrain, CC BY 4.0, as JPEG only, at most 2500 x 2500
-//! pixels a request.
+//! pixels a request. The French ones (APE-416) have IGN's BD ORTHO, 20 cm,
+//! from the Geoplateforme's WMS-R on UTM 31N like IGN's LiDAR HD terrain,
+//! Licence Ouverte Etalab 2.0. Which photo a recipe gets follows its
+//! terrain source ([`Service::of`]).
 //!
 //! `fetch` asks the WMS for the photo over the circuit (the raceway ways'
-//! extent plus [`MARGIN`]) at [`FETCH_CELL`], in tiles of [`TILE`] (2500
-//! pixels), decodes each (`jpeg`), averages it down 2 x 2 to [`CELL`] and
-//! assembles one RGB GeoTIFF (`geotiff::Photo`), [`file_name`] in the
-//! recipe's raw folder. The build turns it into one band, [`asphaltness`],
-//! in which the edge search (`build::intensity_edge`) finds the asphalt's
-//! edges with this band's levels ([`TUNING`]) as it finds them in LiDAR
-//! intensity.
+//! extent plus [`MARGIN`]) at the service's fetch cell, in tiles of
+//! [`MAX_PX`] pixels, decodes each (`jpeg`), averages it down to [`CELL`]
+//! (PDOK's 0.1 m 2 x 2; IGN's comes at 0.2 m) and assembles one RGB
+//! GeoTIFF (`geotiff::Photo`), [`Service::file_name`] in the recipe's raw
+//! folder. The build turns it into one band, [`asphaltness`], in which the
+//! edge search (`build::intensity_edge`) finds the asphalt's edges with
+//! the service's levels ([`TUNING`], [`IGN_TUNING`]) as it finds them in
+//! LiDAR intensity.
 
 use crate::build::EdgeTuning;
 use crate::geotiff::Photo;
 use crate::grid::Grid;
 use crate::jpeg;
+use crate::terrain;
 use std::path::Path;
+
+/// Who serves the aerial photo: one per terrain source that has one
+/// (`terrain::Source::photo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    /// The Netherlands: PDOK's national aerial photos (Beeldmateriaal
+    /// Nederland), 8 cm, on RD New, CC BY 4.0 (with AHN4).
+    Pdok,
+    /// France: IGN's BD ORTHO (ORTHO HR, the latest mosaic: 20 cm), from
+    /// the Geoplateforme's WMS-R, reprojected on the server to WGS84 /
+    /// UTM 31N, Licence Ouverte Etalab 2.0 (with IGN LiDAR HD, APE-416).
+    Ign,
+}
 
 /// PDOK's WMS of the national aerial photos (Beeldmateriaal Nederland).
 pub const WMS: &str = "https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0";
@@ -26,36 +44,199 @@ pub const WMS: &str = "https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0";
 /// asphalt.)
 pub const LAYER: &str = "2024_orthoHR";
 pub const YEAR: &str = "2024";
-/// Pixel the photo is asked for at [m], and the largest request side [px].
-pub const FETCH_CELL: f64 = 0.1;
+/// IGN's Geoplateforme WMS (raster, any CRS asked for) and its latest
+/// orthophoto mosaic. At Magny-Cours (the Nievre) that is BD ORTHO 2023,
+/// 20 cm, flown on 10 and 15 September 2023 (the mosaic graph,
+/// `ORTHOIMAGERY.ORTHOPHOTOS.GRAPHE-MOSAIQUAGE:graphe_bdortho` on the
+/// Geoplateforme's WFS).
+pub const IGN_WMS: &str = "https://data.geopf.fr/wms-r";
+pub const IGN_LAYER: &str = "ORTHOIMAGERY.ORTHOPHOTOS";
+/// The largest request side [px] (PDOK's cap; IGN's is 5010, kept to the
+/// same for tiles of about a megabyte).
 pub const MAX_PX: usize = 2500;
-/// Tile side [m]: MAX_PX pixels of FETCH_CELL.
-pub const TILE: f64 = MAX_PX as f64 * FETCH_CELL;
-/// Pixel it is kept at [m]: 2 x 2 of the fetched ones averaged.
+/// Pixel it is kept at [m].
 pub const CELL: f64 = 0.2;
-const DOWN: usize = 2;
 /// Photo round the raceway ways' extent [m].
 pub const MARGIN: f64 = 60.0;
 /// The box is rounded out to this [m] (whole pixels at both cells).
 const ROUND: f64 = 10.0;
-/// JPEG bytes a square metre at FETCH_CELL: a 250 m tile of dunes and
-/// track was 0.78 MB.
-const BYTES_PER_M2: f64 = 12.5;
 
-/// The photo's file in the recipe's raw folder.
+impl Service {
+    /// The photo served with a terrain source (PDOK's for a source without
+    /// one: `recipe::load_recipe` refuses `photo` there).
+    pub fn of(src: terrain::Source) -> Self {
+        src.photo().unwrap_or(Self::Pdok)
+    }
+
+    /// Its WMS, layer and the CRS asked for.
+    fn wms(self) -> (&'static str, &'static str, u32) {
+        match self {
+            Self::Pdok => (WMS, LAYER, 28992),
+            Self::Ign => (IGN_WMS, IGN_LAYER, 32631),
+        }
+    }
+
+    /// Pixel the photo is asked for at [m]: PDOK's 8 cm at 0.1 m (then
+    /// averaged 2 x 2 to CELL), IGN's at its own 0.2 m.
+    pub fn fetch_cell(self) -> f64 {
+        match self {
+            Self::Pdok => 0.1,
+            Self::Ign => 0.2,
+        }
+    }
+
+    /// Fetched pixels to a kept one, a side.
+    fn down(self) -> usize {
+        (CELL / self.fetch_cell()).round() as usize
+    }
+
+    /// Tile side [m]: MAX_PX pixels at the fetch cell.
+    pub fn tile(self) -> f64 {
+        MAX_PX as f64 * self.fetch_cell()
+    }
+
+    /// JPEG bytes a square metre at the fetch cell: a 250 m PDOK tile of
+    /// dunes and track was 0.78 MB; a 500 m IGN tile over Magny-Cours'
+    /// paddock 0.9 MB.
+    fn bytes_per_m2(self) -> f64 {
+        match self {
+            Self::Pdok => 12.5,
+            Self::Ign => 4.0,
+        }
+    }
+
+    /// The photo's file in the recipe's raw folder.
+    pub fn file_name(self) -> String {
+        format!("photo_{}.tif", self.wms().1)
+    }
+
+    /// GetMap over a box [e0, n0, e1, n1] on its CRS at the fetch cell, as
+    /// JPEG.
+    pub fn url(self, [e0, n0, e1, n1]: [f64; 4]) -> String {
+        let (wms, layer, crs) = self.wms();
+        let (w, h) = self.px([e0, n0, e1, n1]);
+        format!("{wms}?service=WMS&request=GetMap&version=1.3.0&layers={layer}&styles=&crs=EPSG:{crs}&bbox={e0:.1},{n0:.1},{e1:.1},{n1:.1}&width={w}&height={h}&format=image/jpeg")
+    }
+
+    /// A box's size in fetched pixels.
+    fn px(self, g: [f64; 4]) -> (usize, usize) {
+        let cell = self.fetch_cell();
+        (((g[2] - g[0]) / cell).round() as usize, ((g[3] - g[1]) / cell).round() as usize)
+    }
+
+    /// A box cut into tiles of at most `tile` a side, west to east in rows
+    /// from the north: each [e0, n0, e1, n1].
+    pub fn tiles(self, [e0, n0, e1, n1]: [f64; 4]) -> Vec<[f64; 4]> {
+        let tile = self.tile();
+        let cuts = |a: f64, b: f64| {
+            let n = ((b - a) / tile - 1e-9).ceil().max(1.0) as usize;
+            (0..n).map(move |k| (a + k as f64 * tile, (a + (k + 1) as f64 * tile).min(b)))
+        };
+        let mut out = Vec::new();
+        for (s, n) in cuts(n0, n1).collect::<Vec<_>>().into_iter().rev() {
+            for (w, e) in cuts(e0, e1) {
+                out.push([w, s, e, n]);
+            }
+        }
+        out
+    }
+
+    /// Rough download size of the box [bytes].
+    pub fn estimate(self, g: [f64; 4]) -> u64 {
+        ((g[2] - g[0]) * (g[3] - g[1]) * self.bytes_per_m2()) as u64
+    }
+
+    /// What `fetch` lists it as.
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::Pdok => "aerial photo (PDOK Luchtfoto 8 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
+            Self::Ign => "aerial photo (IGN BD ORTHO 20 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
+        }
+    }
+
+    /// Decodes one tile's JPEG and places it into `photo`, averaged down
+    /// to CELL (PDOK's 2 x 2 pixels to one; IGN's as they come).
+    pub fn place(self, photo: &mut Photo, tile: [f64; 4], jpeg_bytes: &[u8]) -> Result<(), String> {
+        let img = jpeg::decode(jpeg_bytes)?;
+        let (w, h) = self.px(tile);
+        if (img.width, img.height) != (w, h) {
+            return Err(format!("photo tile is {} x {} pixels, asked for {w} x {h}", img.width, img.height));
+        }
+        let down = self.down();
+        let c0 = ((tile[0] - photo.origin.0) / photo.pixel).round() as usize;
+        let r0 = ((photo.origin.1 - tile[3]) / photo.pixel).round() as usize;
+        let (cols, rows) = (w / down, h / down);
+        if c0 + cols > photo.cols || r0 + rows > photo.rows {
+            return Err(format!("photo tile E {:.0}..{:.0}, N {:.0}..{:.0} runs past the photo", tile[0], tile[2], tile[1], tile[3]));
+        }
+        let n = (down * down) as u32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut sum = [0u32; 3];
+                for dy in 0..down {
+                    for dx in 0..down {
+                        let k = 3 * ((down * r + dy) * w + down * c + dx);
+                        for (s, &v) in sum.iter_mut().zip(&img.rgb[k..k + 3]) {
+                            *s += u32::from(v);
+                        }
+                    }
+                }
+                let k = 3 * ((r0 + r) * photo.cols + c0 + c);
+                for (o, s) in photo.rgb[k..k + 3].iter_mut().zip(sum) {
+                    *o = ((s + n / 2) / n) as u8;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The edge search's levels in the asphalt-ness band.
+    pub fn tuning(self) -> EdgeTuning {
+        match self {
+            Self::Pdok => TUNING,
+            Self::Ign => IGN_TUNING,
+        }
+    }
+
+    /// The photo's licence, for the track library.
+    pub fn licence(self) -> &'static str {
+        match self {
+            Self::Pdok => LICENCE,
+            Self::Ign => "Licence Ouverte / Open Licence 2.0 (Etalab; IGN)",
+        }
+    }
+
+    /// The licence line `fetch` prints.
+    pub fn licence_line(self) -> &'static str {
+        match self {
+            Self::Pdok => "aerial photo (c) Beeldmateriaal Nederland via PDOK, CC BY 4.0",
+            Self::Ign => "aerial photo IGN BD ORTHO via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN)",
+        }
+    }
+
+    /// The photo's credit in the track library.
+    pub fn credits(self) -> String {
+        match self {
+            Self::Pdok => format!(" Asphalt edges: aerial photo Luchtfoto {YEAR} Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0."),
+            Self::Ign => " Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.".into(),
+        }
+    }
+}
+
+/// The photo's file for a terrain source, in the recipe's raw folder.
+pub fn file_name_for(src: terrain::Source) -> String {
+    Service::of(src).file_name()
+}
+
+/// PDOK's photo's file (what callers that know only Zandvoort's ask for;
+/// `file_name_for` names any source's).
 pub fn file_name() -> String {
-    format!("photo_{LAYER}.tif")
+    Service::Pdok.file_name()
 }
 
-/// GetMap over an RD New box [e0, n0, e1, n1] at FETCH_CELL, as JPEG.
-pub fn url([e0, n0, e1, n1]: [f64; 4]) -> String {
-    let (w, h) = px([e0, n0, e1, n1]);
-    format!("{WMS}?service=WMS&request=GetMap&version=1.3.0&layers={LAYER}&styles=&crs=EPSG:28992&bbox={e0:.1},{n0:.1},{e1:.1},{n1:.1}&width={w}&height={h}&format=image/jpeg")
-}
-
-/// A box's size in fetched pixels.
-fn px(g: [f64; 4]) -> (usize, usize) {
-    (((g[2] - g[0]) / FETCH_CELL).round() as usize, ((g[3] - g[1]) / FETCH_CELL).round() as usize)
+/// The edge search's levels for a terrain source's photo.
+pub fn tuning(src: terrain::Source) -> EdgeTuning {
+    Service::of(src).tuning()
 }
 
 /// The box round grid points (the raceway ways): their extent plus MARGIN,
@@ -69,66 +250,10 @@ pub fn box_around(points: &[(f64, f64)]) -> Option<[f64; 4]> {
     Some([lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1)])
 }
 
-/// A box cut into tiles of at most TILE a side, west to east in rows from
-/// the north: each [e0, n0, e1, n1].
-pub fn tiles([e0, n0, e1, n1]: [f64; 4]) -> Vec<[f64; 4]> {
-    let cuts = |a: f64, b: f64| {
-        let n = ((b - a) / TILE - 1e-9).ceil().max(1.0) as usize;
-        (0..n).map(move |k| (a + k as f64 * TILE, (a + (k + 1) as f64 * TILE).min(b)))
-    };
-    let mut out = Vec::new();
-    for (s, n) in cuts(n0, n1).collect::<Vec<_>>().into_iter().rev() {
-        for (w, e) in cuts(e0, e1) {
-            out.push([w, s, e, n]);
-        }
-    }
-    out
-}
-
-/// Rough download size of the box [bytes].
-pub fn estimate(g: [f64; 4]) -> u64 {
-    ((g[2] - g[0]) * (g[3] - g[1]) * BYTES_PER_M2) as u64
-}
-
 /// An empty photo over the box at CELL.
 pub fn blank(g: [f64; 4], grid: Grid) -> Photo {
     let (cols, rows) = (((g[2] - g[0]) / CELL).round() as usize, ((g[3] - g[1]) / CELL).round() as usize);
     Photo::blank(cols, rows, (g[0], g[3]), CELL, Some(grid.epsg()))
-}
-
-/// Decodes one tile's JPEG and averages it into `photo` (2 x 2 pixels to
-/// one).
-pub fn place(photo: &mut Photo, tile: [f64; 4], jpeg_bytes: &[u8]) -> Result<(), String> {
-    let img = jpeg::decode(jpeg_bytes)?;
-    let (w, h) = px(tile);
-    if (img.width, img.height) != (w, h) {
-        return Err(format!("photo tile is {} x {} pixels, asked for {w} x {h}", img.width, img.height));
-    }
-    let c0 = ((tile[0] - photo.origin.0) / photo.pixel).round() as usize;
-    let r0 = ((photo.origin.1 - tile[3]) / photo.pixel).round() as usize;
-    let (cols, rows) = (w / DOWN, h / DOWN);
-    if c0 + cols > photo.cols || r0 + rows > photo.rows {
-        return Err(format!("photo tile E {:.0}..{:.0}, N {:.0}..{:.0} runs past the photo", tile[0], tile[2], tile[1], tile[3]));
-    }
-    for r in 0..rows {
-        for c in 0..cols {
-            let mut sum = [0u32; 3];
-            for dy in 0..DOWN {
-                for dx in 0..DOWN {
-                    let k = 3 * ((DOWN * r + dy) * w + DOWN * c + dx);
-                    for (s, &v) in sum.iter_mut().zip(&img.rgb[k..k + 3]) {
-                        *s += u32::from(v);
-                    }
-                }
-            }
-            let k = 3 * ((r0 + r) * photo.cols + c0 + c);
-            let n = (DOWN * DOWN) as u32;
-            for (o, s) in photo.rgb[k..k + 3].iter_mut().zip(sum) {
-                *o = ((s + n / 2) / n) as u8;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Asphalt-ness, inverted: low on asphalt, high on what borders it. Grey
@@ -164,12 +289,56 @@ const BRIGHT_SCALE: f32 = 1.0;
 /// takes the dull verges: 12 finds a third fewer sides, 16 a third as many.
 pub const TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 1.0, brighter_by: 6.0 };
 
+/// The same levels for IGN's band (`asphaltness_ign`): asphalt reads 0-3
+/// there too, its borders 8 and up.
+pub const IGN_TUNING: EdgeTuning = TUNING;
+
+/// Asphalt-ness for IGN's BD ORTHO (APE-416). Its colours are duller than
+/// PDOK's (the 2023 photo of Magny-Cours, flown in a dry September): the
+/// asphalt is dark and a little blue, (75..105, 85..110, 95..115); the
+/// white lines and kerbs' white only 150..200 bright (PDOK's band starts
+/// counting brightness at 200: the lines read as asphalt); the dry verges
+/// and the gravel straw-grey and barely warm, (115..150, 115..150,
+/// 105..135); the painted run-off green or blue, (86, 151, 145). So: the
+/// same warmth, plus the brightness above the lightest asphalt's
+/// ([`IGN_BRIGHT_FROM`]) at half weight, plus the colourfulness beyond
+/// asphalt's slight blue ([`IGN_CHROMA_FROM`]): asphalt 0-1, asphalt
+/// run-off and shade 0, dry verges 9-25, white lines 20-45, kerbs 25-60,
+/// painted run-off 20-40.
+pub fn asphaltness_ign([r, g, b]: [u8; 3]) -> f32 {
+    let warm_bright = asphaltness([r, g, b]);
+    let (rf, gf, bf) = (f32::from(r), f32::from(g), f32::from(b));
+    let y = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+    let chroma = f32::from(r.max(g).max(b) - r.min(g).min(b));
+    warm_bright + IGN_BRIGHT_SCALE * (y - IGN_BRIGHT_FROM).max(0.0) + IGN_CHROMA_SCALE * (chroma - IGN_CHROMA_FROM).max(0.0)
+}
+
+/// `asphaltness_ign`: the lightest asphalt's brightness, and the scale above
+/// it; the most colour asphalt shows (the run-off's bluest), and the scale
+/// beyond it.
+const IGN_BRIGHT_FROM: f32 = 112.0;
+const IGN_BRIGHT_SCALE: f32 = 0.5;
+const IGN_CHROMA_FROM: f32 = 32.0;
+const IGN_CHROMA_SCALE: f32 = 0.5;
+
+impl Service {
+    /// The service's asphalt-ness band.
+    pub fn asphaltness(self) -> fn([u8; 3]) -> f32 {
+        match self {
+            Self::Pdok => asphaltness,
+            Self::Ign => asphaltness_ign,
+        }
+    }
+}
+
 /// The band drawn white at this in `photo_band.png`.
 pub const BAND_WHITE: f64 = 50.0;
 
-/// The photo in `raw`, checked to be on `grid`.
-pub fn read(raw: &Path, grid: Grid, recipe_path: &str) -> Result<Photo, String> {
-    let path = raw.join(file_name());
+/// The photo of the terrain source's service in `raw`, checked to be on
+/// the source's grid.
+pub fn read(raw: &Path, src: terrain::Source, recipe_path: &str) -> Result<Photo, String> {
+    let grid = src.grid();
+    let path = raw.join(file_name_for(src));
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", path.display()))?;
     let p = Photo::read(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if !p.epsg.is_some_and(|e| grid.is_epsg(e)) {
@@ -178,13 +347,8 @@ pub fn read(raw: &Path, grid: Grid, recipe_path: &str) -> Result<Photo, String> 
     Ok(p)
 }
 
-/// The photo's licence, for the track library.
+/// PDOK's photo's licence, for the track library.
 pub const LICENCE: &str = "Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)";
-
-/// The photo's credit in the track library.
-pub fn credits() -> String {
-    format!(" Asphalt edges: aerial photo Luchtfoto {YEAR} Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0.")
-}
 
 #[cfg(test)]
 mod tests {
@@ -198,23 +362,24 @@ mod tests {
         let g = box_around(&[(97_231.4, 488_830.2), (98_217.9, 489_668.0)]).unwrap();
         assert_eq!(g, [97_170.0, 488_770.0, 98_280.0, 489_730.0]);
         assert!(box_around(&[]).is_none());
-        let t = tiles(g);
+        let pdok = Service::Pdok;
+        let t = pdok.tiles(g);
         assert_eq!(t.len(), 5 * 4);
         assert_eq!(t[0], [97_170.0, 489_520.0, 97_420.0, 489_730.0]);
         assert_eq!(t[19], [98_170.0, 488_770.0, 98_280.0, 489_020.0]);
         let area: f64 = t.iter().map(|t| (t[2] - t[0]) * (t[3] - t[1])).sum();
         assert!((area - 1110.0 * 960.0).abs() < 1e-6);
         for t in &t {
-            let (w, h) = px(*t);
+            let (w, h) = pdok.px(*t);
             assert!(w <= MAX_PX && h <= MAX_PX && w % 2 == 0 && h % 2 == 0, "{t:?}: {w} x {h}");
         }
-        assert_eq!(tiles([0.0, 0.0, 250.0, 250.0]).len(), 1);
+        assert_eq!(pdok.tiles([0.0, 0.0, 250.0, 250.0]).len(), 1);
         assert_eq!(
-            url(t[0]),
+            pdok.url(t[0]),
             "https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0?service=WMS&request=GetMap&version=1.3.0&layers=2024_orthoHR&styles=&crs=EPSG:28992&bbox=97170.0,489520.0,97420.0,489730.0&width=2500&height=2100&format=image/jpeg"
         );
         // ~0.8 MB a full tile.
-        assert!((10_000_000..20_000_000).contains(&estimate(g)), "{}", estimate(g));
+        assert!((10_000_000..20_000_000).contains(&pdok.estimate(g)), "{}", pdok.estimate(g));
         let p = blank(g, Grid::Rd);
         assert_eq!((p.cols, p.rows, p.origin, p.pixel, p.epsg), (5550, 4800, (97_170.0, 489_730.0), CELL, Some(28992)));
     }
@@ -228,7 +393,7 @@ mod tests {
         let img = jpeg::decode(bytes).unwrap();
         let tile = [97_627.0, 489_294.0, 97_631.0, 489_300.0];
         let mut p = blank([97_625.0, 489_290.0, 97_635.0, 489_300.0], Grid::Rd);
-        place(&mut p, tile, bytes).unwrap();
+        Service::Pdok.place(&mut p, tile, bytes).unwrap();
         // Tile pixel (2c, 2r) lands on photo pixel (10 + c, r).
         for (c, r) in [(0, 0), (7, 13), (19, 29)] {
             for ch in 0..3 {
@@ -237,8 +402,8 @@ mod tests {
             }
         }
         assert_eq!(&p.rgb[..3], &[0, 0, 0], "outside the tile: untouched");
-        assert!(place(&mut p, [97_627.0, 489_294.0, 97_632.0, 489_300.0], bytes).unwrap_err().contains("asked for 50 x 60"));
-        assert!(place(&mut p, [97_633.0, 489_294.0, 97_637.0, 489_300.0], bytes).unwrap_err().contains("runs past"));
+        assert!(Service::Pdok.place(&mut p, [97_627.0, 489_294.0, 97_632.0, 489_300.0], bytes).unwrap_err().contains("asked for 50 x 60"));
+        assert!(Service::Pdok.place(&mut p, [97_633.0, 489_294.0, 97_637.0, 489_300.0], bytes).unwrap_err().contains("runs past"));
     }
 
     /// The band on what the photo shows: asphalt (in sun and in shade) at
@@ -302,7 +467,58 @@ mod tests {
 
     #[test]
     fn credits_name_the_year_and_licence() {
-        assert!(credits().contains("Luchtfoto 2024") && credits().contains("CC BY 4.0"));
-        assert_eq!(file_name(), "photo_2024_orthoHR.tif");
+        let pdok = Service::Pdok.credits();
+        assert!(pdok.contains("Luchtfoto 2024") && pdok.contains("CC BY 4.0"));
+        assert_eq!((file_name(), file_name_for(terrain::Source::Ahn4)), ("photo_2024_orthoHR.tif".to_string(), "photo_2024_orthoHR.tif".to_string()));
+        let ign = Service::Ign.credits();
+        assert!(ign.contains("IGN BD ORTHO 2023") && ign.contains("Etalab 2.0"), "{ign}");
+        assert_eq!(file_name_for(terrain::Source::IgnLidarHd), "photo_ORTHOIMAGERY.ORTHOPHOTOS.tif");
+        assert_eq!((Service::of(terrain::Source::Ahn4), Service::of(terrain::Source::IgnLidarHd)), (Service::Pdok, Service::Ign));
+    }
+
+    /// IGN's band on colours sampled across Magny-Cours in the 2023 photo:
+    /// asphalt (track, paved run-off, light patches) at most 1, everything
+    /// bordering it (white lines dimmer than PDOK's, kerbs, dry verges,
+    /// gravel, the green and blue painted run-off) at least 2 + the step.
+    /// PDOK's band reads the dim lines and paint as asphalt.
+    #[test]
+    fn ign_asphalt_reads_low_and_its_borders_high() {
+        let band = Service::Ign.asphaltness();
+        let high = 2.0 + IGN_TUNING.brighter_by;
+        for asphalt in [[81, 91, 101], [88, 101, 110], [75, 83, 96], [102, 111, 116], [98, 106, 109], [73, 89, 102], [84, 103, 107], [44, 51, 57]] {
+            assert!(f64::from(band(asphalt)) <= 1.0, "asphalt {asphalt:?}: {}", band(asphalt));
+        }
+        for border in [[156, 164, 175], [152, 157, 153], [184, 197, 203], [180, 144, 146], [206, 146, 141], [125, 122, 113], [137, 135, 122], [188, 187, 182], [86, 151, 145], [107, 185, 223]] {
+            assert!(f64::from(band(border)) >= high, "border {border:?}: {}", band(border));
+        }
+        assert!(asphaltness([156, 164, 175]) < 1.0 && asphaltness([86, 151, 145]) < 1.0, "PDOK's band misses them");
+        assert_eq!(Service::Pdok.asphaltness()([125, 122, 113]), asphaltness([125, 122, 113]));
+    }
+
+    /// IGN's photo: asked for at its own 0.2 m on UTM 31N, in tiles of
+    /// 500 m (2500 pixels), placed as it comes (no averaging).
+    #[test]
+    fn ign_tiles_requests_and_placing() {
+        let ign = Service::Ign;
+        let g = [511_900.0, 5_188_900.0, 512_960.0, 5_190_100.0];
+        let t = ign.tiles(g);
+        assert_eq!(t.len(), 3 * 3);
+        assert_eq!(t[0], [511_900.0, 5_189_900.0, 512_400.0, 5_190_100.0]);
+        assert!(t.iter().all(|t| ign.px(*t).0 <= MAX_PX && ign.px(*t).1 <= MAX_PX));
+        assert_eq!(
+            ign.url(t[0]),
+            "https://data.geopf.fr/wms-r?service=WMS&request=GetMap&version=1.3.0&layers=ORTHOIMAGERY.ORTHOPHOTOS&styles=&crs=EPSG:32631&bbox=511900.0,5189900.0,512400.0,5190100.0&width=2500&height=1000&format=image/jpeg"
+        );
+        // ~1.3 km^2 at ~4 bytes a square metre.
+        assert!((4_000_000..6_000_000).contains(&ign.estimate(g)), "{}", ign.estimate(g));
+        // The PDOK fixture (40 x 60) as if it were an IGN tile of 8 x 12 m.
+        let bytes = include_bytes!("../testdata/pdok_2024_40x60.jpg");
+        let img = jpeg::decode(bytes).unwrap();
+        let mut p = blank([0.0, 0.0, 10.0, 12.0], Grid::Utm(31));
+        assert_eq!(p.epsg, Some(25831));
+        ign.place(&mut p, [2.0, 0.0, 10.0, 12.0], bytes).unwrap();
+        for (c, r) in [(0, 0), (7, 13), (39, 59)] {
+            assert_eq!(&p.rgb[3 * (r * p.cols + 10 + c)..3 * (r * p.cols + 10 + c) + 3], &img.rgb[3 * (r * 40 + c)..3 * (r * 40 + c) + 3]);
+        }
     }
 }

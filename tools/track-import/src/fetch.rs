@@ -17,7 +17,8 @@
 //!   cover the bbox, the latest survey of each, found through the survey
 //!   catalogue's search and unzipped with the system `tar` to
 //!   `intensity_<tile>_<year>.tif` (the year goes into the credits);
-//! - with `photo = true` (APE-316, the Netherlands): PDOK's aerial photo
+//! - with `photo = true` (APE-316, the Netherlands; APE-416, France): the
+//!   terrain source's aerial photo (PDOK's, IGN's)
 //!   over the raceway ways' extent (from the outline, fetched first; the
 //!   bbox's grid box until it is), in JPEG tiles of at most 2500 pixels,
 //!   decoded and assembled into one RGB GeoTIFF (see `photo`);
@@ -127,9 +128,10 @@ pub enum Kind {
     /// grid box [e0, n0, e1, n1] in whole metres, written as a GeoTIFF.
     Profiles { grid: Grid, area: [i32; 4] },
     /// A tiled source's coverage over a grid box [e0, n0, e1, n1] in whole
-    /// metres, fetched tile by tile (`terrain::ahn_tiles`) and assembled
-    /// into one GeoTIFF; `fill`: its gaps filled (the ground).
-    Mosaic { grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
+    /// metres, fetched tile by tile (`terrain::Source::tiles`: AHN4's,
+    /// IGN's) and assembled into one GeoTIFF; `fill`: its gaps filled (the
+    /// ground).
+    Mosaic { source: terrain::Source, grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
     /// The aerial photo on this grid, fetched in JPEG tiles over the box
     /// round the raceway ways (`photo_box`) and assembled into an RGB
     /// GeoTIFF.
@@ -341,15 +343,15 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     let ll = format!("lat {s}..{n}, lon {we}..{e} ({km2:.2} km^2)");
     let dtm = src.terrain.dtm(g);
     let mut area = format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} ({:.1} x {:.1} km)", g[0], g[2], g[1], g[3], w / 1000.0, h / 1000.0);
-    let tiles = terrain::ahn_tiles(g).len();
+    let tiles = src.terrain.tiles(g).len();
     let kind = if src.terrain.by_profiles() {
         let (cols, rows) = profile::size(g, profile::CELL);
         let n = profile::batches(cols, rows, profile::MAX_SAMPLES).len();
         area += &format!("; {rows} rows of {cols} heights, {} m apart, in {n} requests", profile::CELL);
         Kind::Profiles { grid, area: g.map(|v| v.round() as i32) }
     } else if src.terrain.tiled() {
-        area += &format!("; in {tiles} tiles of at most {:.0} km", terrain::AHN_TILE / 1000.0);
-        Kind::Mosaic { grid, area: g.map(|v| v.round() as i32), coverage: terrain::AHN_DTM, fill: true }
+        area += &format!("; in {tiles} tiles of at most {:.0} km", src.terrain.tile_side() / 1000.0);
+        Kind::Mosaic { source: src.terrain, grid, area: g.map(|v| v.round() as i32), coverage: src.terrain.tile_coverage(false), fill: true }
     } else {
         Kind::Terrain(grid)
     };
@@ -380,7 +382,7 @@ pub fn plan(src: &Sources) -> Vec<Download> {
         p.push(Download {
             what: dsm.what,
             kind: if src.terrain.tiled() {
-                Kind::Mosaic { grid, area: g.map(|v| v.round() as i32), coverage: terrain::AHN_DSM, fill: false }
+                Kind::Mosaic { source: src.terrain, grid, area: g.map(|v| v.round() as i32), coverage: src.terrain.tile_coverage(true), fill: false }
             } else {
                 Kind::Terrain(grid)
             },
@@ -394,13 +396,14 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     }
     if let Some(path) = &src.photo {
         let (g, from) = photo_box(src);
+        let svc = photo::Service::of(src.terrain);
         p.push(Download {
-            what: "aerial photo (PDOK Luchtfoto 8 cm RGB, JPEG tiles assembled into an RGB GeoTIFF)",
+            what: svc.what(),
             kind: Kind::Photo(grid),
             path: path.clone(),
-            url: photo::url(photo::tiles(g)[0]),
+            url: svc.url(svc.tiles(g)[0]),
             query: None,
-            estimate: photo::estimate(g),
+            estimate: svc.estimate(g),
             area: format!(
                 "grid E {:.0}..{:.0}, N {:.0}..{:.0} ({from}), {} x {} m at {} m in {} tiles (the first's URL), kept at {} m",
                 g[0],
@@ -409,8 +412,8 @@ pub fn plan(src: &Sources) -> Vec<Download> {
                 g[3],
                 g[2] - g[0],
                 g[3] - g[1],
-                photo::FETCH_CELL,
-                photo::tiles(g).len(),
+                svc.fetch_cell(),
+                svc.tiles(g).len(),
                 photo::CELL
             ),
             cap: None,
@@ -759,18 +762,18 @@ fn fetch_profiles(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
 /// and retried like a download), assembles the tiles, fills the gaps when
 /// `fill` (the ground: no data under buildings and water), and writes it
 /// to `part` as a GeoTIFF.
-fn fetch_mosaic(grid: Grid, g: [f64; 4], coverage: &'static str, fill: bool, part: &Path) -> Result<(), String> {
-    let cell = terrain::AHN_CELL;
+fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'static str, fill: bool, part: &Path) -> Result<(), String> {
+    let cell = source.tile_cell();
     let (cols, rows) = (((g[2] - g[0]) / cell).round() as usize, ((g[3] - g[1]) / cell).round() as usize);
     let mut all = geotiff::Raster::blank(cols, rows, (g[0], g[3]), cell, f32::MAX, Some(grid.epsg()));
-    let tiles = terrain::ahn_tiles(g);
+    let tiles = source.tiles(g);
     let tile_part = part.with_extension("tile");
     for (k, t) in tiles.iter().enumerate() {
         let d = Download {
             what: coverage,
             kind: Kind::Terrain(grid),
             path: tile_part.clone(),
-            url: terrain::ahn_url(coverage, *t),
+            url: source.tile_url(coverage, *t),
             query: None,
             estimate: 0,
             area: String::new(),
@@ -817,12 +820,12 @@ pub fn photo_box(src: &Sources) -> ([f64; 4], &'static str) {
 /// Fetches the aerial photo over grid box `g` tile by tile (each checked
 /// and retried like a download), decodes and assembles the tiles, and
 /// writes the photo to `part` as an RGB GeoTIFF.
-fn fetch_photo(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
+fn fetch_photo(svc: photo::Service, grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     let mut all = photo::blank(g, grid);
-    let tiles = photo::tiles(g);
+    let tiles = svc.tiles(g);
     let tile_part = part.with_extension("jpg.part");
     for (k, t) in tiles.iter().enumerate() {
-        let d = Download { what: "photo tile", kind: Kind::PhotoTile, path: tile_part.clone(), url: photo::url(*t), query: None, estimate: 0, area: String::new(), cap: None };
+        let d = Download { what: "photo tile", kind: Kind::PhotoTile, path: tile_part.clone(), url: svc.url(*t), query: None, estimate: 0, area: String::new(), cap: None };
         let got = with_backoff(
             ATTEMPTS,
             FIRST_WAIT,
@@ -834,7 +837,7 @@ fn fetch_photo(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
         );
         let placed = got.and_then(|_| {
             let bytes = std::fs::read(&tile_part).map_err(|e| format!("{}: {e}", tile_part.display()))?;
-            photo::place(&mut all, *t, &bytes)
+            svc.place(&mut all, *t, &bytes)
         });
         let _ = std::fs::remove_file(&tile_part);
         placed.map_err(|e| format!("tile E {:.0}..{:.0}, N {:.0}..{:.0}: {e}", t[0], t[2], t[1], t[3]))?;
@@ -897,7 +900,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
     println!(
         "Licences: {}; OpenStreetMap data (c) OpenStreetMap contributors, ODbL 1.0{}.",
         src.terrain.licence_line(),
-        if src.photo.is_some() { "; aerial photo (c) Beeldmateriaal Nederland via PDOK, CC BY 4.0" } else { "" }
+        if src.photo.is_some() { format!("; {}", photo::Service::of(src.terrain).licence_line()) } else { String::new() }
     );
     if todo.is_empty() {
         println!("Nothing to download.");
@@ -924,8 +927,8 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("fetching {} ...", d.path.display());
         let result = match d.kind {
             Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
-            Kind::Mosaic { grid, area, coverage, fill } => fetch_mosaic(grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
-            Kind::Photo(grid) => fetch_photo(grid, photo_box(src).0, &part).map(|()| 1),
+            Kind::Mosaic { source, grid, area, coverage, fill } => fetch_mosaic(source, grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
+            Kind::Photo(grid) => fetch_photo(photo::Service::of(src.terrain), grid, photo_box(src).0, &part).map(|()| 1),
             _ => with_backoff(
                 ATTEMPTS,
                 FIRST_WAIT,
@@ -1186,7 +1189,7 @@ mod tests {
         assert!(g[0] > a.0 - photo::MARGIN - 10.0 && g[3] < b.1 + photo::MARGIN + 10.0, "{g:?}");
         let after = plan(&src);
         let p = after.iter().find(|d| matches!(d.kind, Kind::Photo(_))).unwrap();
-        assert_eq!(p.url, photo::url(photo::tiles(g)[0]));
+        assert_eq!(p.url, photo::Service::Pdok.url(photo::Service::Pdok.tiles(g)[0]));
         assert!(plan(&Sources { photo: None, ..src.clone() }).iter().all(|d| !matches!(d.kind, Kind::Photo(_))));
         assert_eq!(check(Kind::PhotoTile, &[0xFF, 0xD8, 0xFF, 0xE0]), Attempt::Ok);
         assert!(matches!(check(Kind::PhotoTile, b"<?xml version=\"1.0\"?><ServiceExceptionReport>"), Attempt::Fail(_)));
