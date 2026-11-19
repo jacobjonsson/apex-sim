@@ -27,10 +27,14 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    current build), its thread, and a picture 60 m round it in
    `out/track-editor/zandvoort/notes/n3.png`. Read every picture. Under
    each picture is the line that turns its pixels into grid points (step 3).
-2. **Look around.** `te render zandvoort --at 330 --size 60 --px 1000
+2. **Look around.** For a whole track or a long stretch, `te sheet
+   zandvoort [--from 1000 --to 1600] [--every 50]`: north-up crops at the
+   round lap distances, 3 x 3 on `sheet_<k>.png`, with `index.txt` (s,
+   corner, width, tightest bend, kerb metres, each crop's pixel -> E, N
+   line). Then `te render zandvoort --at 330 --size 60 --px 1000
    out/track-editor/look/tarzan.png` centres on lap distance 330 m
-   (`--offset D`: D metres to the left; `--grid E,N` centres on a grid
-   point). Pick the layers for the question:
+   (`--offset D` or `--s 330:D`: D metres to the left; `--grid E,N`
+   centres on a grid point). Pick the layers for the question:
    - `photo` (default): edges, kerbs, gravel, white lines;
    - `asphalt`: the photo's asphalt-ness band, black asphalt, bright verge
      (the edge search measures in it);
@@ -61,10 +65,18 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    closer, the rect in the picture's own pixels), then work out E and N
    with that line. Render small (40-60 m at 1000 px, 4-6 cm a pixel) where
    it matters; trace an edge with a point every 5-10 m, closer in a tight
-   corner. Other sources of grid points: a note's `at`; `te geometry
-   zandvoort` (JSON) has `frame.origin` [E, N, z] and the stations in the
-   track frame, so a station's grid point is `origin + (x, y)` and its
-   edges are in `edges.left_x/left_y/right_x/right_y`.
+   corner. The mappings are for the PNG at its native size: if your
+   viewer scaled it, scale back first. Lap distance to grid and back:
+   `te at zandvoort 330 [--offset -6]` prints E, N, the edges' E, N, the
+   width, kerbs and run-off there; `te where zandvoort E,N` prints s,
+   offset (left +), how far inside or beyond each edge, the corner and any
+   other leg of the lap within 40 m (a hairpin's). Check every point you
+   write with `where`.
+   **Kerbs:** `te kerbs zandvoort [--build preview] --from 300 --to 450`
+   lists the kerbs there (side, s, width, kind, source: photo, curvature
+   or hand edit id) and crops the importer's straightened `kerbs.png` and
+   `runoff.png` to that stretch (s labelled every 50 m): Read it to see
+   where the paint starts and ends.
 4. **Edit the file.** `data/tracks/edits/<id>.edits.toml`; the schema with
    an example of every kind is the header of
    `tools/track-import/src/edits.rs` (one of each in
@@ -72,25 +84,33 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    per fix, ids short and unique (`e3`, `k2`, `r1`, `b4`), `note` saying
    why and naming the note (`note = "n3: the edge follows the white
    line"`). Points in driving order; kerb and run-off stretches `from`
-   then `to` in driving order. Keep two decimals. Then `te edits
+   then `to` in driving order, each just beyond the edge on the edit's
+   side (in a hairpin that is what picks the right leg). A kerb `set` trims
+   what it overlaps and leaves the rest; `replace = "whole"` removes those
+   kerbs entirely (no leftover piece, no extra delete edit). Name corners
+   OpenStreetMap does not (the editor then shows T1, T2, ...) with
+   `[[corner]] name, from, to` (no id). Keep two decimals. Then `te edits
    zandvoort`: one line an edit with the stretch of the lap it covers (s),
    or why the file does not parse.
 5. **Preview.** `te preview zandvoort` builds the track with the edits into
-   `out/track-editor/zandvoort/preview/` (data/ is left alone) and prints
-   the summary:
+   `out/track-editor/zandvoort/preview/` (data/ is left alone), prints the
+   build's lines that matter (warnings, capped widths, edge coverage,
+   edits; `--log` for all) and the summary:
    - each edit `applied`, `skipped` (disabled) or `failed`, with a message
      (an edge: the stations it set; none set is a failure; a centreline
      end over 30 m from the outline fails);
    - the checks (`[warn]`, `[fail]`: read them; a new warn or fail is your
      edit's doing until shown otherwise);
    - length and width before -> after.
-   Read the before/after picture of every edit in
-   `out/track-editor/zandvoort/preview/edits/<edit id>.png` (the current
-   build's edges dashed green under the preview's). Does the line now sit
+   Read `out/track-editor/zandvoort/preview/edits/all.png` (every edit's
+   before/after on one sheet), then the ones to check closer in
+   `edits/<edit id>.png` (the current build's edges dashed green under the
+   preview's). Does the line now sit
    on what the note asked for? If not, back to step 2.
 6. **Drive it (when the edit changes the asphalt).** `te lap zandvoort
    --build preview --laps 3` runs headless robot laps on the preview: lap
-   times, track-limit offs (s) and the marshal's rescues. Compare with
+   times, track-limit offs (s) and the marshal's rescues (it uses the
+   newest built `drive`, or builds one once). Compare with
    `te lap zandvoort --laps 3` on the current build. An off near your
    edit, or a lap several tenths away, is worth a look.
 7. **Answer.** `te note zandvoort reply n3 "Moved the outside edge onto the

@@ -8,9 +8,11 @@
 //! - `[[edge]]`: a measured edge in the edge search
 //!   (`build::Settings::forced_edges`);
 //! - `[[kerb]]`, `[[runoff]]`: the kerbs and run-off zones after they are
-//!   measured (or listed), over the stretch between the stations nearest
-//!   `from` and `to` ([`s_at`]): delete removes or trims what overlaps it on
-//!   that side, set does that and puts the new one in;
+//!   measured (or listed), over the stretch from `from` to `to`, each taken
+//!   to the leg of the lap it lies beside on the edit's side
+//!   ([`stretch_s`]): delete removes or trims (`replace = "whole"`: removes)
+//!   what overlaps it on that side, set does that and puts the new one in;
+//! - `[[corner]]`: where each name falls, in the report only ([`corners`]);
 //! - `[[barrier]]`: added to or deleted from the measured barriers before
 //!   the scenery is written;
 //! - `[[stand]]`: added to the recipe's `[[stand]]` list;
@@ -20,11 +22,11 @@
 //! Each edit's outcome ([`Outcome`]) goes into the console report and the
 //! build summary.
 
-use crate::edits::{Action, BarrierAction, BarrierEdit, Edits, GridPoint, KerbEdit, RunoffEdit, Side, StandEdit};
+use crate::edits::{Action, BarrierAction, BarrierEdit, CornerName, Edits, GridPoint, KerbEdit, Replace, RunoffEdit, Side, StandEdit};
 use crate::{barriers, build, kerbs, runoff, stands};
 use apex_core::math::Vec3;
 use apex_track::scenery::BarrierKind;
-use apex_track::{KerbKind, RunoffDefinition, RunoffSide, RunoffSurface, Track};
+use apex_track::{KerbKind, RunoffDefinition, RunoffSide, RunoffSurface, Station, Track};
 use serde::Serialize;
 
 type P = (f64, f64);
@@ -198,6 +200,129 @@ pub fn s_at(track: &Track, origin: P, g: &GridPoint) -> f64 {
     track.locate(Vec3::new(g[0] - origin.0, g[1] - origin.1, 0.0), None).s
 }
 
+/// How far beyond the asphalt edge a kerb edit's end may lie and still be
+/// beside that leg of the lap [m].
+pub const KERB_REACH: f64 = 8.0;
+/// The same for a run-off edit's ends (the zone reaches far out).
+pub const RUNOFF_REACH: f64 = 30.0;
+/// Legs of the lap farther from a point than the nearest by this much are
+/// not considered for it [m].
+const LEG_SPREAD: f64 = 60.0;
+
+/// One leg of the lap passing a point: where on the lap [m] (the nearest
+/// centreline point of that leg), the point's offset from it (left +) and
+/// distance from its centre, and the asphalt's half width there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Leg {
+    s: f64,
+    offset: f64,
+    dist: f64,
+    half: f64,
+}
+
+/// The legs of the lap near `p` (track frame): the stations whose centre
+/// is nearer to it than both neighbours' (one a leg; the nearest always),
+/// at most [`LEG_SPREAD`] farther than the nearest.
+fn legs(st: &[Station], length: f64, p: P) -> Vec<Leg> {
+    let n = st.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let d: Vec<f64> = st.iter().map(|q| (p.0 - q.centre.x).hypot(p.1 - q.centre.y)).collect();
+    let best = d.iter().copied().fold(f64::INFINITY, f64::min);
+    let leg = |i: usize| {
+        let q = &st[i];
+        let (dx, dy) = (p.0 - q.centre.x, p.1 - q.centre.y);
+        let along = dx * q.tangent.x + dy * q.tangent.y;
+        Leg { s: (q.s + along).rem_euclid(length), offset: dx * q.left.x + dy * q.left.y, dist: d[i], half: q.half_width * q.bank.cos() }
+    };
+    let minimum = |i: usize| n == 1 || (d[i] <= d[(i + n - 1) % n] && d[i] < d[(i + 1) % n]);
+    (0..n).filter(|&i| d[i] <= best + LEG_SPREAD && minimum(i)).map(leg).collect()
+}
+
+/// The legs of the lap passing near a track frame point (see [`legs`]):
+/// (s, offset left +, distance from the centre) [m] each, nearest first.
+pub fn legs_near(st: &[Station], length: f64, p: P) -> Vec<(f64, f64, f64)> {
+    let mut v: Vec<(f64, f64, f64)> = legs(st, length, p).iter().map(|l| (l.s, l.offset, l.dist)).collect();
+    v.sort_by(|a, b| a.2.total_cmp(&b.2));
+    v
+}
+
+/// How far out to the edit's side a leg has the point [m] (left +, right
+/// -, either for both); None for a name (no side).
+fn lateral(l: &Leg, side: Option<Side>) -> Option<f64> {
+    side.map(|s| match s {
+        Side::Left => l.offset,
+        Side::Right => -l.offset,
+        Side::Both => l.offset.abs(),
+    })
+}
+
+/// Whether the point lies on the edit's side of a leg, out to `reach`
+/// beyond its edge (a name: within `reach` of the asphalt).
+fn beside(l: &Leg, side: Option<Side>, reach: f64) -> bool {
+    match lateral(l, side) {
+        Some(x) => x > 0.0 && x <= l.half + reach,
+        None => l.offset.abs() <= l.half + reach,
+    }
+}
+
+/// How far the point is from where an edit's end should be [m]: the edge
+/// on its side (kerbs and run-off start there) when it is beside the leg,
+/// else (and for a name) the centreline.
+fn misfit(l: &Leg, side: Option<Side>, beside: bool) -> f64 {
+    match lateral(l, side) {
+        Some(x) if beside => (x - l.half).abs(),
+        _ => l.dist,
+    }
+}
+
+/// The longest stretch [m] two ends `chord` metres apart plausibly cover
+/// along the lap: three times the chord and 100 m, at most 3/4 of the lap.
+fn plausible(chord: f64, length: f64) -> f64 {
+    (3.0 * chord + 100.0).min(0.75 * length)
+}
+
+/// Where a stretch edit's ends `from` and `to` (track frame) go on the lap
+/// (`st`: the stations, `length` the lap's) [m, from and to]. Each end
+/// goes to a leg of the lap passing near it (in a hairpin both legs pass
+/// near; the nearest centre may be the other's); the pair is chosen:
+/// first with both ends on the edit's side of their legs (out to `reach`
+/// beyond the edge; a name has no side: within `reach` of the asphalt),
+/// then with `to` after `from` by a plausible length (no more than three
+/// times their distance apart and 100 m), then with the ends nearest the
+/// edge on that side (a name: the centreline), then nearest at all. Where
+/// one leg passes (most places) each end goes to its nearest station, as
+/// [`s_at`] does.
+pub fn stretch_on(st: &[Station], length: f64, from: P, to: P, side: Option<Side>, reach: f64) -> (f64, f64) {
+    let (a, b) = (legs(st, length, from), legs(st, length, to));
+    let chord = dist(from, to);
+    // (ends off their side, implausible span, misfit, distance): the least wins.
+    type Key = (u8, u8, f64, f64);
+    let better = |k: &Key, than: &Key| k.0.cmp(&than.0).then(k.1.cmp(&than.1)).then(k.2.total_cmp(&than.2)).then(k.3.total_cmp(&than.3)).is_lt();
+    let mut best: Option<(Key, (f64, f64))> = None;
+    for la in &a {
+        for lb in &b {
+            let (ba, bb) = (beside(la, side, reach), beside(lb, side, reach));
+            let off = u8::from(!ba) + u8::from(!bb);
+            let span = (lb.s - la.s).rem_euclid(length);
+            let odd = u8::from(!(MIN_PIECE..=plausible(chord, length)).contains(&span));
+            let key = (off, odd, misfit(la, side, ba) + misfit(lb, side, bb), la.dist + lb.dist);
+            if best.as_ref().is_none_or(|(k, _)| better(&key, k)) {
+                best = Some((key, (la.s, lb.s)));
+            }
+        }
+    }
+    best.map_or((0.0, 0.0), |(_, ends)| ends)
+}
+
+/// [`stretch_on`] for grid points on a built track (`origin`: the track
+/// frame's on the grid).
+pub fn stretch_s(track: &Track, origin: P, from: &GridPoint, to: &GridPoint, side: Option<Side>, reach: f64) -> (f64, f64) {
+    let local = |g: &GridPoint| (g[0] - origin.0, g[1] - origin.1);
+    stretch_on(track.stations(), track.length(), local(from), local(to), side, reach)
+}
+
 /// A lap position rounded to the track file's 0.1 m, in [0, length).
 fn wrap(v: f64, length: f64) -> f64 {
     let r = (v.rem_euclid(length) * 10.0).round() / 10.0;
@@ -292,9 +417,10 @@ pub fn split_both(zones: &[RunoffDefinition]) -> Vec<RunoffDefinition> {
         .collect()
 }
 
-/// Takes `cut` out of every entry on `side`; how many it removed or
-/// trimmed.
-pub fn cut<T: Span>(list: &mut Vec<T>, side: usize, cut: (f64, f64), length: f64) -> usize {
+/// Takes `cut` out of every entry on `side` (`replace`: what is left of an
+/// entry either side stays, or the entry goes entirely); how many it
+/// removed or trimmed.
+pub fn cut<T: Span>(list: &mut Vec<T>, side: usize, cut: (f64, f64), length: f64, replace: Replace) -> usize {
     let mut touched = 0;
     let mut out = Vec::with_capacity(list.len() + 1);
     for e in list.drain(..) {
@@ -306,6 +432,9 @@ pub fn cut<T: Span>(list: &mut Vec<T>, side: usize, cut: (f64, f64), length: f64
             None => out.push(e),
             Some(pieces) => {
                 touched += 1;
+                if replace == Replace::Whole {
+                    continue;
+                }
                 for (a, b) in pieces {
                     let mut piece = e.clone();
                     piece.set_ends(a, b, length);
@@ -326,18 +455,21 @@ struct Stretch<'a> {
     side: Side,
     from: GridPoint,
     to: GridPoint,
+    replace: Replace,
 }
 
 /// Applies stretch edits to `list`: `make(side, from, to, edit index)` is
 /// the new entry for a set. Kept sorted by start and side.
 fn stretches<T: Span>(list: &mut Vec<T>, edits: &[Stretch], what: &'static str, track: &Track, origin: P, out: &mut Vec<Outcome>, make: impl Fn(usize, f64, f64, usize) -> T) {
     let length = track.length();
+    let reach = if what == "kerb" { KERB_REACH } else { RUNOFF_REACH };
     for (k, e) in edits.iter().enumerate() {
         if !e.enabled {
             out.push(skipped(e.id, what));
             continue;
         }
-        let (from, to) = (wrap(s_at(track, origin, &e.from), length), wrap(s_at(track, origin, &e.to), length));
+        let (from, to) = stretch_s(track, origin, &e.from, &e.to, Some(e.side), reach);
+        let (from, to) = (wrap(from, length), wrap(to, length));
         let span = (to - from).rem_euclid(length);
         if span < MIN_PIECE {
             out.push(Outcome::new(e.id, what, Status::Failed, format!("from and to meet the lap at the same place (s = {from:.1} m)")));
@@ -345,24 +477,36 @@ fn stretches<T: Span>(list: &mut Vec<T>, edits: &[Stretch], what: &'static str, 
         }
         let mut touched = 0;
         for &side in sides(e.side) {
-            touched += cut(list, side, (from, to), length);
+            touched += cut(list, side, (from, to), length, e.replace);
             if e.action == Action::Set {
                 list.push(make(side, from, to, k));
             }
         }
         let verb = if e.action == Action::Set { "set" } else { "deleted" };
         let names = if what == "kerb" { "kerb(s)" } else { "zone(s)" };
-        out.push(Outcome::new(e.id, what, Status::Applied, format!("{verb} on the {} from s = {from:.1} to {to:.1} m ({span:.0} m); {touched} {names} there removed or trimmed", e.side.name())));
+        let done = if e.replace == Replace::Whole { "removed whole" } else { "removed or trimmed" };
+        out.push(Outcome::new(e.id, what, Status::Applied, format!("{verb} on the {} from s = {from:.1} to {to:.1} m ({span:.0} m); {touched} {names} there {done}", e.side.name())));
     }
     list.sort_by(|a, b| a.ends().0.total_cmp(&b.ends().0).then(a.side().cmp(&b.side())));
 }
 
 fn kerb_stretches(edits: &[KerbEdit]) -> Vec<Stretch<'_>> {
-    edits.iter().map(|e| Stretch { id: &e.id, enabled: e.enabled, action: e.action, side: e.side, from: e.from, to: e.to }).collect()
+    edits.iter().map(|e| Stretch { id: &e.id, enabled: e.enabled, action: e.action, side: e.side, from: e.from, to: e.to, replace: e.replace.unwrap_or_default() }).collect()
 }
 
 fn runoff_stretches(edits: &[RunoffEdit]) -> Vec<Stretch<'_>> {
-    edits.iter().map(|e| Stretch { id: &e.id, enabled: e.enabled, action: e.action, side: e.side, from: e.from, to: e.to }).collect()
+    edits.iter().map(|e| Stretch { id: &e.id, enabled: e.enabled, action: e.action, side: e.side, from: e.from, to: e.to, replace: e.replace.unwrap_or_default() }).collect()
+}
+
+/// The `[[corner]]` names as outcomes for the report (kind `corner`, the
+/// name as id): where each falls on the lap. The build is not changed.
+pub fn corners(names: &[CornerName], track: &Track, origin: P, out: &mut Vec<Outcome>) {
+    let length = track.length();
+    for c in names {
+        let (from, to) = stretch_s(track, origin, &c.from, &c.to, None, KERB_REACH);
+        let (from, to) = (wrap(from, length), wrap(to, length));
+        out.push(Outcome::new(&c.name, "corner", Status::Applied, format!("named from s = {from:.1} to {to:.1} m ({:.0} m)", (to - from).rem_euclid(length))));
+    }
 }
 
 /// The kerbs with the `[[kerb]]` edits applied (`origin`: the track
@@ -579,12 +723,12 @@ mod tests {
         let mut list = vec![kerb(1, 950.0, 30.0), kerb(0, 960.0, 20.0), kerb(1, 100.0, 150.0)];
         // Delete the left across the line: the left kerb there loses its
         // middle, the right one stays.
-        assert_eq!(cut(&mut list, 1, (990.0, 10.0), len), 1);
+        assert_eq!(cut(&mut list, 1, (990.0, 10.0), len, Replace::Overlapping), 1);
         let ends: Vec<(usize, f64, f64)> = list.iter().map(|k| (k.side, k.from, k.to)).collect();
         assert_eq!(ends, [(1, 950.0, 989.0), (1, 11.0, 30.0), (0, 960.0, 20.0), (1, 100.0, 150.0)]);
         // A set over the left's 120 .. 200: the old one trimmed, then the
         // new one; on the track's rule no station is on two.
-        assert_eq!(cut(&mut list, 1, (120.0, 200.0), len), 1);
+        assert_eq!(cut(&mut list, 1, (120.0, 200.0), len, Replace::Overlapping), 1);
         list.push(kerb(1, 120.0, 200.0));
         list.sort_by(|a, b| a.from.total_cmp(&b.from).then(a.side.cmp(&b.side)));
         let ends: Vec<(usize, f64, f64)> = list.iter().map(|k| (k.side, k.from, k.to)).collect();
@@ -598,8 +742,133 @@ mod tests {
         // Run-off from a recipe, on both sides, split one a side.
         let both = RunoffDefinition { surface: RunoffSurface::Gravel, side: RunoffSide::Both, from: 400.0, to: 500.0, depth: 10.0 };
         let mut zones = split_both(&[both]);
-        assert_eq!(cut(&mut zones, 0, (450.0, 600.0), len), 1);
+        assert_eq!(cut(&mut zones, 0, (450.0, 600.0), len, Replace::Overlapping), 1);
         assert_eq!(zones.iter().map(|z| (z.side, z.from, z.to)).collect::<Vec<_>>(), [(RunoffSide::Right, 400.0, 449.0), (RunoffSide::Left, 400.0, 500.0)]);
+    }
+
+    /// `replace = "whole"` removes every kerb on the side that the stretch
+    /// meets, however far it reaches; the default trims and keeps the rest.
+    #[test]
+    fn replace_whole_removes_what_it_overlaps() {
+        let len = 1000.0;
+        let start = vec![kerb(1, 653.0, 693.0), kerb(1, 720.0, 760.0), kerb(0, 650.0, 700.0)];
+        // The reviewer's case: a set over 672 .. 713 next to a kerb by
+        // curvature over 653 .. 693. Trimmed: 653 .. 671 is left over.
+        let mut trimmed = start.clone();
+        assert_eq!(cut(&mut trimmed, 1, (672.0, 713.0), len, Replace::Overlapping), 1);
+        assert_eq!(trimmed.iter().map(|k| (k.side, k.from, k.to)).collect::<Vec<_>>(), [(1, 653.0, 671.0), (1, 720.0, 760.0), (0, 650.0, 700.0)]);
+        // Whole: it goes; the kerb beyond the stretch (and its 1 m) and
+        // the other side's stay.
+        let mut whole = start;
+        assert_eq!(cut(&mut whole, 1, (672.0, 713.0), len, Replace::Whole), 1);
+        assert_eq!(whole.iter().map(|k| (k.side, k.from, k.to)).collect::<Vec<_>>(), [(1, 720.0, 760.0), (0, 650.0, 700.0)]);
+        // Across the start line too.
+        let mut wrap = vec![kerb(0, 950.0, 40.0), kerb(0, 100.0, 120.0)];
+        assert_eq!(cut(&mut wrap, 0, (20.0, 60.0), len, Replace::Whole), 1);
+        assert_eq!(wrap.iter().map(|k| (k.from, k.to)).collect::<Vec<_>>(), [(100.0, 120.0)]);
+    }
+
+    /// A station every metre along a closed polyline, its half width from
+    /// `half(x, y)` (driving along `pts` in order).
+    fn stations_along(pts: &[P], half: impl Fn(f64, f64) -> f64) -> (Vec<Station>, f64) {
+        let mut out = Vec::new();
+        let mut s = 0.0;
+        for k in 0..pts.len() {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            let seg = dist(a, b);
+            let (tx, ty) = ((b.0 - a.0) / seg, (b.1 - a.1) / seg);
+            let steps = seg.round().max(1.0) as usize;
+            for j in 0..steps {
+                let f = j as f64 / steps as f64;
+                let (x, y) = (a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1));
+                out.push(Station {
+                    s: s + f * seg,
+                    centre: Vec3::new(x, y, 0.0),
+                    tangent: Vec3::new(tx, ty, 0.0),
+                    left: Vec3::new(-ty, tx, 0.0),
+                    bank: 0.0,
+                    curvature: 0.0,
+                    half_width: half(x, y),
+                    profile: [0.0; apex_track::PROFILE_KNOTS],
+                });
+            }
+            s += seg;
+        }
+        (out, s)
+    }
+
+    /// A hairpin lap, clockwise: up leg A (x = 0, 3 m half width) from y = 0
+    /// to 100, round the top (radius 7) and down leg B (x = 14, 8 m half
+    /// width: its asphalt from x = 6 to 22), round the bottom. Between the
+    /// legs a grass island from x = 3 to 6, its middle nearer A's centre
+    /// than B's: there the nearest centreline is the wrong leg's.
+    fn hairpin() -> (Vec<Station>, f64) {
+        let mut pts: Vec<P> = (0..100).map(|y| (0.0, f64::from(y))).collect();
+        pts.extend((0..22).map(|k| {
+            let a = std::f64::consts::PI * (1.0 - f64::from(k) / 22.0);
+            (7.0 + 7.0 * a.cos(), 100.0 + 7.0 * a.sin())
+        }));
+        pts.extend((0..100).map(|y| (14.0, 100.0 - f64::from(y))));
+        pts.extend((0..22).map(|k| {
+            let a = -std::f64::consts::PI * f64::from(k) / 22.0;
+            (7.0 + 7.0 * a.cos(), 7.0 * a.sin())
+        }));
+        stations_along(&pts, |x, _| if x < 1.0 { 3.0 } else if x > 13.0 { 8.0 } else { 5.0 })
+    }
+
+    /// The nearest station's s, as the importer took it before (`s_at`).
+    fn nearest_s(st: &[Station], length: f64, p: P) -> f64 {
+        let q = st.iter().min_by(|a, b| (a.centre.x - p.0).hypot(a.centre.y - p.1).total_cmp(&(b.centre.x - p.0).hypot(b.centre.y - p.1))).unwrap();
+        (q.s + (p.0 - q.centre.x) * q.tangent.x + (p.1 - q.centre.y) * q.tangent.y).rem_euclid(length)
+    }
+
+    /// Where B's s is at height y (B runs down from y = 100).
+    fn b_at(st: &[Station], y: f64) -> f64 {
+        st.iter().find(|q| q.centre.x == 14.0 && (q.centre.y - y).abs() < 0.5).unwrap().s
+    }
+
+    /// In a hairpin, a kerb edit's ends go to the leg they are beside on
+    /// the edit's side, not to the nearest centreline (the other leg's).
+    #[test]
+    fn stretch_ends_in_a_hairpin_go_to_their_own_leg() {
+        let (st, len) = hairpin();
+        // B's inside (right) kerb, 0.5 m beyond its edge (x = 6), y 60 down
+        // to 20: the nearest centres are A's (5.5 m against 8.5 m).
+        let (from, to) = ((5.5, 60.0), (5.5, 20.0));
+        let (a0, a1) = (nearest_s(&st, len, from), nearest_s(&st, len, to));
+        assert!((a0 - 60.0).abs() < 1.0 && (a1 - 20.0).abs() < 1.0, "the old rule: A, backwards ({a0}, {a1})");
+        let (s0, s1) = stretch_on(&st, len, from, to, Some(Side::Right), KERB_REACH);
+        assert!((s0 - b_at(&st, 60.0)).abs() < 1.0 && (s1 - b_at(&st, 20.0)).abs() < 1.0, "{s0} {s1}");
+        assert!(((s1 - s0).rem_euclid(len) - 40.0).abs() < 1.0);
+    }
+
+    /// A kerb round the island's tip, from A's inside edge to B's: both
+    /// ends' nearest centre is A's (the old rule met the lap at one place
+    /// and failed); the stretch goes round the top, as drawn.
+    #[test]
+    fn a_kerb_round_the_tip_runs_on_to_the_other_leg() {
+        let (st, len) = hairpin();
+        let (from, to) = ((3.4, 92.0), (5.6, 92.0));
+        assert!((nearest_s(&st, len, from) - nearest_s(&st, len, to)).abs() < 1.0);
+        let (s0, s1) = stretch_on(&st, len, from, to, Some(Side::Right), KERB_REACH);
+        assert!((s0 - 92.0).abs() < 1.0, "{s0}");
+        assert!((s1 - b_at(&st, 92.0)).abs() < 1.0, "{s1}");
+        let span = (s1 - s0).rem_euclid(len);
+        assert!(span > 30.0 && span < 45.0, "{span}");
+    }
+
+    /// Where one leg passes (a straight, the outside of the hairpin), each
+    /// end goes to its nearest station, as before, whatever the side.
+    #[test]
+    fn stretch_ends_on_one_leg_are_the_nearest() {
+        let (st, len) = hairpin();
+        for (p, q, side) in [((-3.5, 30.0), (-3.5, 70.0), Side::Left), ((22.6, 80.0), (22.6, 30.0), Side::Left), ((-3.2, 50.0), (22.4, 50.0), Side::Both)] {
+            let (s0, s1) = stretch_on(&st, len, p, q, Some(side), KERB_REACH);
+            assert!((s0 - nearest_s(&st, len, p)).abs() < 1e-9 && (s1 - nearest_s(&st, len, q)).abs() < 1e-9, "{p:?} {q:?}: {s0} {s1}");
+        }
+        // A corner's name (no side) by the centreline.
+        let (s0, s1) = stretch_on(&st, len, (0.5, 90.0), (13.5, 90.0), None, KERB_REACH);
+        assert!((s0 - 90.0).abs() < 1.0 && (s1 - b_at(&st, 90.0)).abs() < 1.0, "{s0} {s1}");
     }
 
     /// A barrier delete removes what passes within 2 m of its point, by a

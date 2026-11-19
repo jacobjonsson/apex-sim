@@ -3,28 +3,32 @@
 
 use crate::api::{Entry, Server, place_note};
 use crate::geometry::{self, Built};
-use crate::jobs::{Status as JobStatus, Target};
+use crate::jobs::{self, Status as JobStatus, Target};
+use crate::strip;
 use crate::notes::{Notes, Status};
 use crate::render::{self, MAX_PX, Overlay, Scene};
 use crate::tiles::{Layer, Sources, View};
 use crate::workspace::Build;
-use apex_track_import::edits::{Action, BarrierAction, Edits, GridPoint};
+use apex_track_import::edits::{Action, BarrierAction, Edits, GridPoint, Replace};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repository; docs/TRACK_EDITOR.md)
   serve [--port 8417] [--web DIR]             the editor at http://127.0.0.1:8417 (local only)
   geometry TRACK [--build current|preview]    a build's geometry JSON to stdout
-  render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES] [--px N]
+  at TRACK S [--offset D] [--build current|preview]   lap distance -> grid E,N, edges, kerbs
+  where TRACK E,N [--build current|preview]   grid point -> s, offset, edges, corner
+  kerbs TRACK [--build current|preview] [--from S --to S]   the kerb list, the straightened strip (cropped)
+  render TRACK (--at S [--offset D] | --s S[:OFFSET] | --center X,Y | --grid E,N) [--size METRES] [--px N]
       [--layers photo,hillshade,height,asphalt,slope,heightmap]
       [--overlays track,kerbs,runoff,barriers,buildings,pit,edits,notes,grid]
       [--build current|preview] [--compare] OUT.png      a picture of the map, as the browser draws it
   notes TRACK [--all]                         the notes not resolved, with a picture of each
-  note TRACK add (--at E,N | --s S) \"text\" [--author A] [--title T]
+  note TRACK add (--at E,N | --s S[:OFFSET]) \"text\" [--author A] [--title T]
   note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
   note TRACK resolve NID | note TRACK reopen NID
   edits TRACK                                 the edits file, one line an edit
-  preview TRACK [--no-edits]                  a preview build, its summary, before/after pictures
+  preview TRACK [--no-edits] [--log]          a preview build, its summary, before/after pictures
   lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
   sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
       [--layers ...] [--overlays ...]          a crop every N m along the lap, 3 x 3 contact sheets, index.txt
@@ -32,7 +36,7 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   help                                        this text";
 
 /// The commands `run` takes (`serve` is main's).
-pub const COMMANDS: [&str; 7] = ["geometry", "render", "notes", "note", "edits", "preview", "lap"];
+pub const COMMANDS: [&str; 10] = ["geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs"];
 
 /// Flags and positional arguments, in order.
 struct Args {
@@ -41,7 +45,7 @@ struct Args {
 }
 
 /// Flags that take no value.
-const SWITCHES: [&str; 4] = ["--compare", "--all", "--no-edits", "--help"];
+const SWITCHES: [&str; 5] = ["--compare", "--all", "--no-edits", "--log", "--help"];
 
 impl Args {
     fn parse(a: &[String]) -> Result<Self, String> {
@@ -82,6 +86,11 @@ impl Args {
             .transpose()
     }
 
+    /// `S[:OFFSET]`: a lap distance and an offset to the left (default 0) [m].
+    fn s_offset(&self, k: &str) -> Result<Option<(f64, f64)>, String> {
+        self.get(k).map(|v| parse_s_offset(v).ok_or(format!("{k} {v:?}: S or S:OFFSET, metres (OFFSET left +)"))).transpose()
+    }
+
     /// Only these flags allowed.
     fn only(&self, allowed: &[&str]) -> Result<(), String> {
         match self.flags.iter().find(|f| !allowed.contains(&f.0.as_str())) {
@@ -89,6 +98,19 @@ impl Args {
             None => Ok(()),
         }
     }
+}
+
+/// `S` or `S:OFFSET` [m].
+fn parse_s_offset(v: &str) -> Option<(f64, f64)> {
+    let (s, off) = v.split_once(':').unwrap_or((v, "0"));
+    let (s, off) = (s.trim().parse::<f64>().ok()?, off.trim().parse::<f64>().ok()?);
+    (s.is_finite() && off.is_finite()).then_some((s, off))
+}
+
+/// `E,N` [m].
+fn parse_grid(v: &str) -> Option<[f64; 2]> {
+    let (e, n) = v.split_once(',')?;
+    Some([e.trim().parse().ok()?, n.trim().parse().ok()?])
 }
 
 pub fn run(server: Server, all: &[String]) -> Result<(), String> {
@@ -115,6 +137,9 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
         "edits" => edits_cmd(&server, &e, &a),
         "preview" => preview_cmd(&server, &e, &a),
         "lap" => lap_cmd(&server, &e, &a),
+        "at" => at_cmd(&server, &e, &a),
+        "where" => where_cmd(&server, &e, &a),
+        "kerbs" => kerbs_cmd(&server, &e, &a),
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -169,11 +194,7 @@ fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pi
     }
     let edits = server.ws.edits_path(&e.info).and_then(|p| Edits::load(&p).ok());
     let notes = server.ws.notes_path(&e.info).and_then(|p| Notes::load(&p).ok());
-    let name = main.names.iter().find(|n| {
-        let s = main.track.stations()[main.nearest(centre[0], centre[1])].s;
-        let len = main.track.length();
-        (s - n.from).rem_euclid(len) <= (n.to - n.from).rem_euclid(len)
-    });
+    let name = main.corner_at(main.track.stations()[main.nearest(centre[0], centre[1])].s);
     let title = format!("{} {} {}{} {:.0} M", e.info.id, main.build.name(), where_, name.map_or(String::new(), |n| format!(" {}", n.name)), pic.size).to_uppercase();
     let scene = Scene { view, layers: &pic.layers, sources: &sources, overlays: &pic.overlays, main, compare, edits: edits.as_ref(), notes: notes.as_ref(), title };
     let c = render::render(&scene);
@@ -209,13 +230,18 @@ where
 const DEFAULT_OVERLAYS: [Overlay; 7] = [Overlay::Track, Overlay::Kerbs, Overlay::Runoff, Overlay::Barriers, Overlay::Edits, Overlay::Notes, Overlay::Grid];
 
 fn render_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
-    a.only(&["--at", "--offset", "--center", "--centre", "--grid", "--size", "--px", "--layers", "--overlays", "--build", "--compare"])?;
+    a.only(&["--at", "--s", "--offset", "--center", "--centre", "--grid", "--size", "--px", "--layers", "--overlays", "--build", "--compare"])?;
     let out = PathBuf::from(a.positional.get(1).ok_or("render needs OUT.png")?);
-    let centre = match (a.num("--at")?, a.pair("--center")?.or(a.pair("--centre")?), a.pair("--grid")?) {
-        (Some(s), None, None) => Centre::At(s, a.num("--offset")?.unwrap_or(0.0)),
+    let at = match (a.num("--at")?, a.s_offset("--s")?) {
+        (Some(s), None) => Some((s, a.num("--offset")?.unwrap_or(0.0))),
+        (None, at) => at,
+        (Some(_), Some(_)) => return Err("render: --at or --s, not both".into()),
+    };
+    let centre = match (at, a.pair("--center")?.or(a.pair("--centre")?), a.pair("--grid")?) {
+        (Some((s, off)), None, None) => Centre::At(s, off),
         (None, Some(p), None) => Centre::Frame(p),
         (None, None, Some(g)) => Centre::Grid(g),
-        _ => return Err("render needs one of --at S, --center X,Y (track frame) or --grid E,N (source grid)".into()),
+        _ => return Err("render needs one of --at S [--offset D], --s S[:OFFSET], --center X,Y (track frame) or --grid E,N (source grid)".into()),
     };
     let default_layer = if e.photo.is_some() { vec![Layer::Photo] } else { vec![Layer::Heightmap] };
     let pic = Pic {
@@ -286,7 +312,16 @@ fn note_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         "add" => {
             a.only(&["--at", "--s", "--author", "--title"])?;
             let text = a.positional.get(2).ok_or("note add needs the text")?;
-            let (at, s) = place_note(&server.ws, &e.info, a.pair("--at")?, a.num("--s")?)?;
+            let (at, s) = match (a.pair("--at")?, a.s_offset("--s")?) {
+                // Off the centreline: the point there on the current build.
+                (None, Some((s, off))) if off != 0.0 => {
+                    let b = Built::load(&server.ws, &e.info, Build::Current)?;
+                    let f = b.frame.ok_or("the current build has no frame on the grid")?;
+                    let p = geometry::place_at(b.track.stations(), b.track.length(), s, off);
+                    (f.grid_point(p.x, p.y), Some(s))
+                }
+                (at, s) => place_note(&server.ws, &e.info, at, s.map(|x| x.0))?,
+            };
             let id = notes.add(at, s, text, a.get("--author").unwrap_or("agent"), a.get("--title"))?;
             notes.save(&path)?;
             println!("{id} at E {:.2} N {:.2}{}", at[0], at[1], s.map_or(String::new(), |s| format!(", s {s:.1}")));
@@ -334,11 +369,13 @@ fn items(e: &Edits) -> Vec<Item> {
     }
     let act = |a: Action| if a == Action::Set { "set" } else { "delete" };
     for x in &e.kerbs {
-        let what = format!("kerb {}{}", act(x.action), x.kind.as_ref().map_or(String::new(), |k| format!(" {k}")));
+        let whole = if x.replace == Some(Replace::Whole) { " whole" } else { "" };
+        let what = format!("kerb {}{}{whole}", act(x.action), x.kind.as_ref().map_or(String::new(), |k| format!(" {k}")));
         v.push(item(&x.id, what, Some(x.side.name()), x.enabled, vec![x.from, x.to], &x.note));
     }
     for x in &e.runoff {
-        let what = format!("runoff {}{}", act(x.action), x.surface.as_ref().map_or(String::new(), |k| format!(" {k}")));
+        let whole = if x.replace == Some(Replace::Whole) { " whole" } else { "" };
+        let what = format!("runoff {}{}{whole}", act(x.action), x.surface.as_ref().map_or(String::new(), |k| format!(" {k}")));
         v.push(item(&x.id, what, Some(x.side.name()), x.enabled, vec![x.from, x.to], &x.note));
     }
     for x in &e.barriers {
@@ -384,15 +421,22 @@ fn edits_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     if let Some(p) = &edits.pit_lane {
         println!("pit_lane width {:?}, {} points", p.width, p.points.as_ref().map_or(0, Vec::len));
     }
+    // The corner names, where they fall on the current build.
+    let names = main.as_ref().and_then(|b| Some(geometry::edit_names(&edits.corners, &b.track, b.frame?))).unwrap_or_default();
+    for (k, c) in edits.corners.iter().enumerate() {
+        let range = names.get(k).map_or("s ?".to_string(), |n| format!("s {:.0}..{:.0}", n.from, n.to));
+        println!("corner {:<22} {range}{}", c.name, c.note.as_ref().map_or(String::new(), |n| format!("  # {n}")));
+    }
     Ok(())
 }
 
-/// Run a job to the end, printing its output as it comes.
-fn follow(server: &Server, id: &str) -> Result<crate::jobs::Job, String> {
+/// Run a job to the end, printing its output as it comes: every line, or
+/// only those `show` keeps.
+fn follow(server: &Server, id: &str, show: impl Fn(&str) -> bool) -> Result<crate::jobs::Job, String> {
     let mut shown = 0;
     loop {
         let j = server.jobs.wait(id, Some(std::time::Duration::from_millis(250))).ok_or("the job went")?;
-        for l in &j.log[shown.min(j.log.len())..] {
+        for l in j.log[shown.min(j.log.len())..].iter().filter(|l| show(l)) {
             println!("  | {l}");
         }
         shown = j.log.len();
@@ -402,16 +446,33 @@ fn follow(server: &Server, id: &str) -> Result<crate::jobs::Job, String> {
     }
 }
 
+/// A build log line worth reading without `--log`: warnings and failures,
+/// widths capped, edits, edge coverage (how much of each side the photo,
+/// intensity or a hand edit found), the files written.
+pub fn matters(line: &str) -> bool {
+    let l = line.to_lowercase();
+    !l.contains("[ok]")
+        && ["warn", "fail", "error", "capped", "edit ", "edits (", "edge", "coverage", "kerbs from", "run-off from", "loaded:"].iter().any(|k| l.contains(k))
+}
+
 fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
-    a.only(&["--no-edits"])?;
+    a.only(&["--no-edits", "--log"])?;
     let spec = server.build_spec(&e.info, Target::Preview, !a.has("--no-edits"))?;
-    println!("preview build: {}", spec.args.join(" "));
+    println!("preview build: {} {}", spec.program.display(), spec.args.join(" "));
+    let whole = a.has("--log");
+    if !whole {
+        println!("(the lines that matter: warnings, failures, capped widths, edits, edge coverage; --log for every line)");
+    }
     let job = server.jobs.start(spec, &server.hub)?;
-    let job = follow(server, &job.id)?;
+    let job = follow(server, &job.id, |l| whole || matters(l))?;
     let s = &job.result;
     println!("\npreview build {}{}", if job.status == JobStatus::Ok { "ok" } else { "FAILED" }, job.error.as_ref().map_or(String::new(), |e| format!(": {e}")));
     let current = Built::load(&server.ws, &e.info, Build::Current).ok();
     print_summary(s, current.as_ref());
+    let report = server.ws.diagnostics_dir(&e.info, Build::Preview).join("report.txt");
+    if report.is_file() {
+        println!("report and checklist: {}", report.display());
+    }
     if job.status != JobStatus::Ok {
         return Err("the preview build failed".into());
     }
@@ -419,6 +480,13 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let Some(current) = current else { return Ok(()) };
     let edits = server.ws.edits_path(&e.info).map(|p| Edits::load(&p)).transpose()?.unwrap_or_default();
     let dir = server.ws.preview_dir(&e.info.id).join("edits");
+    // The last run's pictures go: an edit since removed leaves none.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for f in rd.flatten().filter(|f| f.path().extension().is_some_and(|x| x == "png")) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    let mut tiles = Vec::new();
     for it in items(&edits).into_iter().filter(|i| i.enabled && !i.points.is_empty()) {
         let (lo, hi) = it.points.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
         let size = ((hi[0] - lo[0]).max(hi[1] - lo[1]) + 40.0).clamp(60.0, 400.0);
@@ -432,6 +500,14 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         let out = dir.join(format!("{}.png", it.id));
         picture(server, e, &preview, Some(&current), &pic, &out)?;
         println!("{} ({}): {}", it.id, it.kind, out.display());
+        if let Ok(c) = std::fs::read(&out).map_err(|e| e.to_string()).and_then(|b| strip::read_png(&b)) {
+            tiles.push((format!("{} {} {:.0} m", it.id, it.kind, size), c));
+        }
+    }
+    if !tiles.is_empty() {
+        let all = dir.join("all.png");
+        strip::write_png(&all, &strip::contact_sheet(&tiles, MAX_PX))?;
+        println!("all {} edits on one sheet (the preview, the current build's edges dashed green): {}", tiles.len(), all.display());
     }
     Ok(())
 }
@@ -448,9 +524,10 @@ fn print_summary(s: &Value, current: Option<&Built>) {
     }
     if let Some(edits) = s["edits"].as_array() {
         println!("edits: {}", if edits.is_empty() { "none" } else { "" });
+        let w = edits.iter().filter_map(|x| x["id"].as_str()).map(|s| s.chars().count()).max().unwrap_or(6).max(6);
         for x in edits {
             println!(
-                "  {:<6} {:<10} {:<8} {}",
+                "  {:<w$} {:<7} {:<8} {}",
                 x["id"].as_str().unwrap_or("?"),
                 x["kind"].as_str().unwrap_or(""),
                 x["status"].as_str().unwrap_or(""),
@@ -459,7 +536,7 @@ fn print_summary(s: &Value, current: Option<&Built>) {
         }
     }
     if let Some(checks) = s["checks"].as_array() {
-        println!("checks:");
+        println!("checklist:");
         for c in checks {
             println!("  [{}] {}", c["status"].as_str().unwrap_or("?"), c["text"].as_str().unwrap_or(""));
         }
@@ -484,10 +561,20 @@ fn lap_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&["--build", "--laps"])?;
     let build = Build::parse(a.get("--build"))?;
     let laps = a.num("--laps")?.unwrap_or(1.0) as u32;
-    let spec = server.lap_spec(&e.info, build, laps)?;
-    println!("drive {}", spec.args.join(" "));
+    let mut spec = server.lap_spec(&e.info, build, laps)?;
+    if jobs::find_exe(jobs::Tool::Drive, server.exe_dir.as_deref()).is_none() {
+        // None built: build it once (a few minutes), then run it.
+        let args = jobs::build_command(jobs::Tool::Drive);
+        println!("no drive executable beside track-editor or in the target folder's release or fast-release: building it once: cargo {}", args.join(" "));
+        let ok = std::process::Command::new("cargo").args(&args).current_dir(server.ws.root()).status().map_err(|e| format!("cargo: {e}"))?;
+        if !ok.success() {
+            return Err(format!("cargo {} failed", args.join(" ")));
+        }
+        spec = server.lap_spec(&e.info, build, laps)?;
+    }
+    println!("running: {} {}", spec.program.display(), spec.args.join(" "));
     let job = server.jobs.start(spec, &server.hub)?;
-    let job = follow(server, &job.id)?;
+    let job = follow(server, &job.id, |_| true)?;
     let r = &job.result;
     for l in r["laps"].as_array().into_iter().flatten() {
         println!("lap {}: {}", l["lap"], l["time"].as_str().unwrap_or("?"));
@@ -499,4 +586,226 @@ fn lap_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         return Err(job.error.unwrap_or_else(|| "drive lap failed".into()));
     }
     Ok(())
+}
+
+/// What is beside the asphalt on one side of station `i` (0 right, 1
+/// left): the kerb and its strip, the run-off.
+fn side_text(b: &Built, i: usize, side: usize) -> String {
+    let kerb = match b.track.kerb_kinds()[i][side] {
+        Some(k) => format!("kerb {} {:.2} m", k.name(), b.track.kerb_strip(i)[side]),
+        None => format!("no kerb (grass strip {:.2} m)", b.track.kerb_strip(i)[side]),
+    };
+    let runoff = match b.track.runoff_at(i)[side] {
+        Some(r) => format!("run-off {} {:.0} m", if r.material == apex_track::Material::Gravel { "gravel" } else { "paved" }, r.depth),
+        None => "no run-off (grass verge)".to_string(),
+    };
+    format!("{kerb}, {runoff}")
+}
+
+/// `at TRACK S [--offset D]`: a lap distance on the grid, with the
+/// station's edges, kerbs and run-off.
+fn at_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
+    a.only(&["--offset", "--build"])?;
+    let v = a.positional.get(1).ok_or("at needs a lap distance: at TRACK S [--offset D] (or S:OFFSET)")?;
+    let (s, off) = parse_s_offset(v).ok_or(format!("{v:?}: a lap distance S or S:OFFSET [m]"))?;
+    let off = a.num("--offset")?.unwrap_or(off);
+    let b = Built::load(&server.ws, &e.info, Build::parse(a.get("--build"))?)?;
+    let (st, len) = (b.track.stations(), b.track.length());
+    let p = geometry::place_at(st, len, s, off);
+    let g = b.origin();
+    println!("{} {} build ({len:.1} m lap, {} stations): s {:.1} m, {:.2} m {} of the centreline", e.info.id, b.build.name(), st.len(), p.s, off.abs(), if off >= 0.0 { "left" } else { "right" });
+    println!("  grid   E {:.2} N {:.2}{}", g[0] + p.x, g[1] + p.y, if b.frame.is_none() { " (no frame on the grid: the track frame)" } else { "" });
+    println!("  track  x {:.2} y {:.2}", p.x, p.y);
+    println!("  corner {}", b.corner_at(p.s).map_or("-", |n| n.name.as_str()));
+    let i = p.station;
+    println!("  station {i} (s {:.1}): asphalt {:.2} m wide (half {:.2} m)", st[i].s, 2.0 * p.half, p.half);
+    println!("    left:  {}", side_text(&b, i, 1));
+    println!("    right: {}", side_text(&b, i, 0));
+    let l = geometry::place_at(st, len, s, p.half);
+    let r = geometry::place_at(st, len, s, -p.half);
+    println!("  left edge   E {:.2} N {:.2}", g[0] + l.x, g[1] + l.y);
+    println!("  right edge  E {:.2} N {:.2}", g[0] + r.x, g[1] + r.y);
+    Ok(())
+}
+
+/// `where TRACK E,N`: a grid point on the lap: s, offset, the edges, the
+/// corner, and other legs of the lap passing near (a hairpin's).
+fn where_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
+    a.only(&["--build"])?;
+    let v = a.positional.get(1).ok_or("where needs a grid point: where TRACK E,N")?;
+    let at = parse_grid(v).ok_or(format!("{v:?}: a grid point E,N [m]"))?;
+    let b = Built::load(&server.ws, &e.info, Build::parse(a.get("--build"))?)?;
+    let (st, len) = (b.track.stations(), b.track.length());
+    let o = b.origin();
+    let (x, y) = (at[0] - o[0], at[1] - o[1]);
+    let p = geometry::locate(st, len, x, y);
+    println!("{} {} build: E {:.2} N {:.2} (track x {x:.2} y {y:.2})", e.info.id, b.build.name(), at[0], at[1]);
+    println!("  s {:.1} m, {:.2} m {} of the centreline (offset {:+.2}, left +); nearest station {} (s {:.1})", p.s, p.offset.abs(), if p.offset >= 0.0 { "left" } else { "right" }, p.offset, p.station, st[p.station].s);
+    let (to_left, to_right) = (p.half - p.offset, p.half + p.offset);
+    if to_left >= 0.0 && to_right >= 0.0 {
+        println!("  on the asphalt ({:.2} m wide): {to_left:.2} m from the left edge, {to_right:.2} m from the right", 2.0 * p.half);
+    } else {
+        let (side, by, k) = if to_left < 0.0 { ("left", -to_left, 1) } else { ("right", -to_right, 0) };
+        let strip = b.track.kerb_strip(p.station)[k];
+        let what = match b.track.kerb_kinds()[p.station][k] {
+            Some(kind) if by <= strip => format!("on the {} kerb ({strip:.2} m)", kind.name()),
+            Some(kind) => format!("past the {} kerb ({strip:.2} m)", kind.name()),
+            None => "no kerb there".to_string(),
+        };
+        println!("  beyond the {side} edge by {by:.2} m ({what}); {:.2} m from the other edge", if k == 1 { to_right } else { to_left });
+    }
+    println!("    left:  {}", side_text(&b, p.station, 1));
+    println!("    right: {}", side_text(&b, p.station, 0));
+    println!("  corner {}", b.corner_at(p.s).map_or("-", |n| n.name.as_str()));
+    let others: Vec<String> = apex_track_import::apply::legs_near(st, len, (x, y))
+        .into_iter()
+        .filter(|l| ((l.0 - p.s).rem_euclid(len)).min((p.s - l.0).rem_euclid(len)) > 20.0 && l.2 < 40.0)
+        .map(|l| format!("s {:.1} ({:.1} m away, offset {:+.1})", l.0, l.2, l.1))
+        .collect();
+    if !others.is_empty() {
+        println!("  other legs of the lap within 40 m: {} (a kerb or run-off edit's end goes to the leg it is beside on its side)", others.join(", "));
+    }
+    Ok(())
+}
+
+/// Where each `[[kerb]]` of a track file came from, in order, from its
+/// comment (`# <name>, <m> m, photo, rgb [..]` / `by curvature` / `by
+/// hand` with the name `hand edit <id>`): `photo (<name>)`, `curvature`,
+/// `hand edit <id>`, or `-` without one.
+pub fn kerb_sources(track_file: &str) -> Vec<String> {
+    track_file
+        .lines()
+        .filter(|l| l.trim_start().starts_with("[[kerb]]"))
+        .map(|l| {
+            let Some((_, c)) = l.split_once('#') else { return "-".to_string() };
+            let c = c.trim();
+            let name = c.split(", ").next().unwrap_or("").trim();
+            if c.ends_with("by hand") {
+                name.to_string()
+            } else if c.ends_with("by curvature") {
+                "curvature".to_string()
+            } else if c.contains(", photo") {
+                if name.is_empty() || name == "-" { "photo".to_string() } else { format!("photo ({name})") }
+            } else {
+                "-".to_string()
+            }
+        })
+        .collect()
+}
+
+/// Whether `s` is in the stretch `from` .. `to` of a lap (across the line
+/// when `to` is below `from`).
+fn within(s: f64, from: f64, to: f64, len: f64) -> bool {
+    (s - from).rem_euclid(len) <= (to - from).rem_euclid(len)
+}
+
+/// `kerbs TRACK [--from S --to S]`: the build's kerbs, where they came
+/// from, and the importer's straightened strips (cropped to the stretch).
+fn kerbs_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
+    a.only(&["--build", "--from", "--to"])?;
+    let build = Build::parse(a.get("--build"))?;
+    let b = Built::load(&server.ws, &e.info, build)?;
+    let len = b.track.length();
+    let range = match (a.num("--from")?, a.num("--to")?) {
+        (Some(f), Some(t)) => Some((f.rem_euclid(len), t.rem_euclid(len))),
+        (None, None) => None,
+        _ => return Err("kerbs: --from and --to together".into()),
+    };
+    let (dir, file) = server.ws.build_files(&e.info, build);
+    let track_path = dir.join(&file);
+    let text = std::fs::read_to_string(&track_path).map_err(|err| format!("{}: {err}", track_path.display()))?;
+    let def = &b.track.definition;
+    let sources = kerb_sources(&text);
+    let meets = |from: f64, to: f64| range.is_none_or(|(rf, rt)| within(from, rf, rt, len) || within(rf, from, to, len));
+    let what = range.map_or(String::new(), |(f, t)| format!(", s {f:.0} .. {t:.0}"));
+    if def.kerbs.is_empty() {
+        let rule = b.track.kerbs();
+        let runs = apex_track_import::kerbs::curvature_runs(rule, len / rule.len().max(1) as f64);
+        println!("{} {} build{what}: no [[kerb]] list; the curvature rule's kerbs:", e.info.id, b.build.name());
+        for (side, from, to, l) in runs.into_iter().filter(|r| meets(r.1, r.2)) {
+            println!("  {:<5} s {from:>7.1} .. {to:>7.1}  {l:>5.0} m  width {:.2} m  raised  curvature", if side == 1 { "left" } else { "right" }, def.kerb_width);
+        }
+    } else {
+        let shown: Vec<(usize, &apex_track::KerbDefinition)> = def.kerbs.iter().enumerate().filter(|(_, k)| meets(k.from, k.to)).collect();
+        let metres: f64 = 0.0 + shown.iter().map(|(_, k)| (k.to - k.from).rem_euclid(len)).sum::<f64>();
+        println!("{} {} build{what}: {} of {} kerbs, {metres:.0} m (side, s from .. to, length, width beyond the edge, kind, source)", e.info.id, b.build.name(), shown.len(), def.kerbs.len());
+        for (i, k) in shown {
+            println!(
+                "  {:<5} s {:>7.1} .. {:>7.1}  {:>5.0} m  width {:.2} m  {:<6}  {}",
+                k.side.name(),
+                k.from,
+                k.to,
+                (k.to - k.from).rem_euclid(len),
+                k.width.unwrap_or(def.kerb_width),
+                k.kind.name(),
+                sources.get(i).map_or("-", String::as_str)
+            );
+        }
+    }
+    // The importer's straightened strips of this build.
+    let diag = server.ws.diagnostics_dir(&e.info, build);
+    let track_time = std::fs::metadata(&track_path).and_then(|m| m.modified()).ok();
+    let mut any = false;
+    for name in ["kerbs.png", "runoff.png"] {
+        let path = diag.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        any = true;
+        println!("\n{}: the lap straightened, rows of {:.0} m, {} m a pixel along (row = floor(s / 500), x = (s - 500 * row) / {}); each row the left side above (outside at the top), the right below, ticks every 50 m", path.display(), strip::ROW_M, strip::PX_ALONG, strip::PX_ALONG);
+        let stale = std::fs::metadata(&path).and_then(|m| m.modified()).ok().zip(track_time).and_then(|(p, t)| t.duration_since(p).ok()).filter(|d| d.as_secs() > 600);
+        if let Some(d) = stale {
+            println!("  (made {} min before the build's track file: it may be from an older build)", d.as_secs() / 60);
+        }
+        if name == "kerbs.png" {
+            println!("  marks: cyan the curvature rule's kerbs (1 m in); yellow raised, orange flat, white by curvature or by hand: their width out and 1.2 m in; magenta the paint's outer edge; purple the photo unreadable");
+        }
+        if let Some((f, t)) = range {
+            let img = strip::read_png(&std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?)?;
+            match strip::crop(&img, len, f, t, MAX_PX) {
+                Ok(c) => {
+                    let out = server.ws.editor_dir(&e.info.id).join("kerbs").join(format!("{}_{}_{f:04.0}-{t:04.0}.png", build.name(), name.trim_end_matches(".png")));
+                    strip::write_png(&out, &c)?;
+                    println!("  s {f:.0} .. {t:.0} cropped ({} x {} px): {}", c.w, c.h, out.display());
+                }
+                Err(err) => println!("  not cropped: {err}"),
+            }
+        }
+    }
+    if !any {
+        println!("\nno kerbs.png or runoff.png in {} (the importer writes them where the recipe measures kerbs or run-off in the photo; {})", diag.display(), if build == Build::Current { "a current build's from the last track-import into data/" } else { "track-editor preview makes them" });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lap_distances_and_offsets() {
+        assert_eq!(parse_s_offset("1640"), Some((1640.0, 0.0)));
+        assert_eq!(parse_s_offset("1640:-3.5"), Some((1640.0, -3.5)));
+        assert_eq!(parse_s_offset("x:1"), None);
+        assert_eq!(parse_grid("512790.1, 5189620.3"), Some([512_790.1, 5_189_620.3]));
+        assert_eq!(parse_grid("512790.1"), None);
+    }
+
+    /// The source of each kerb comes from its comment in the track file.
+    #[test]
+    fn kerb_sources_from_the_track_file() {
+        let text = "[[kerb]] # Circuit de Nevers Magny-Cours, 71 m, photo, rgb [206, 146, 141]\nside = \"left\"\n\
+                    [[kerb]] # Adelaide, 41 m, by curvature\n[[kerb]] # hand edit k7, 41 m, by hand\n[[kerb]] # -, 15 m, photo, rgb [1, 2, 3]\n[[kerb]]\n";
+        assert_eq!(kerb_sources(text), ["photo (Circuit de Nevers Magny-Cours)", "curvature", "hand edit k7", "photo", "-"]);
+    }
+
+    #[test]
+    fn the_lines_that_matter() {
+        assert!(matters("  width capped at 31 stations (to 12.0 m at the least) where the centre bends as tight as 7.9 m"));
+        assert!(matters("  edit kerb k21: applied, deleted on the left"));
+        assert!(matters("  [warn] something"));
+        assert!(matters("  edges from the aerial photo at 92 % of station sides, from mapped grass at 0 %"));
+        assert!(!matters("  [ok]   width 9.0 .. 13.9 m"));
+        assert!(!matters("dtm: 12 tiles"));
+    }
 }

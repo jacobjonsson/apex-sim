@@ -450,6 +450,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             println!("  {line}");
         }
         built.report.extend(corners);
+        // The edits file's corner names: where they fall, for the report.
+        apply::corners(&edits.corners, track, origin, &mut sum.edits);
     }
     let mut kerb_lines = loaded.as_ref().map_or_else(|_| Vec::new(), |track| kerb_outlines(track, (built.origin.0, built.origin.1)));
     if let Ok(track) = &loaded {
