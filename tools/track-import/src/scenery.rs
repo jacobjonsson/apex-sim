@@ -363,7 +363,7 @@ pub fn build(i: &Inputs) -> Built {
                 Status::Present => "in the DSM".to_string(),
                 Status::Moved => format!("moved {:.1} m onto the DSM's ridge", c.shift.abs()),
                 Status::Missing => "not in the DSM".to_string(),
-                Status::Found | Status::Far => format!("over {:.0} m from the track, not checked", crate::barriers::REACH),
+                Status::Found | Status::Far | Status::Hand => format!("over {:.0} m from the track, not checked", crate::barriers::REACH),
             };
             let on = match (c.on_fence, b.kind) {
                 (false, _) => String::new(),
@@ -372,6 +372,7 @@ pub fn build(i: &Inputs) -> Built {
             };
             let note = match c.way {
                 Some(id) => format!("way {id} ({}): {what}{on}", c.tags),
+                None if c.status == Status::Hand => c.tags.clone(),
                 None => format!("not mapped, found in the DSM: a ridge {:.1} m high", c.height),
             };
             (b.kind, b.points.clone(), b.solid, note)

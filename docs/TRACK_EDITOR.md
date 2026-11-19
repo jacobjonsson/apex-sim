@@ -33,6 +33,72 @@ cargo run --release -p apex-track-editor -- serve      # http://127.0.0.1:8417
   Jacob writes what is wrong, an agent answers. Both files are watched; a
   change from the command line shows in the open browser.
 
+## track-import and the edits file
+
+```bash
+track-import RECIPE [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
+```
+
+- The edits are read from `data/tracks/edits/<stem>.edits.toml` (none if
+  the file is missing); `--edits FILE` reads that file instead (it must
+  exist), `--no-edits` leaves them out. Without edits the build is
+  byte-identical to one before edits existed.
+- `--out DIR` is a preview: the track file, `.height`, `.scenery.toml` and
+  `.ground` go into DIR under their usual names, the far land is copied
+  from `data/` (not rebuilt) so the scenery's `[far]` resolves, the
+  diagnostics go to `DIR/diagnostics/`, and `data/` and the library are
+  not touched. `Track::load(DIR, "<stem>.toml")` loads the result.
+- `--summary FILE` writes JSON, also when the build fails:
+
+  ```text
+  { ok, recipe, output_dir, track_file, edits_file,
+    length, stations, width: [min, max],      // the loaded lap [m]
+    frame: [E, N, z0], grid_epsg,             // the track frame on the grid
+    edits: [{ id, kind, status, message }],   // status applied | skipped | failed
+    checks: [{ status, text }],               // status ok | warn | fail
+    report: [line, ...], error }              // error: null, or why it failed
+  ```
+
+  `kind` is `start`, `centreline`, `edge`, `kerb`, `runoff`, `barrier`,
+  `stand` or `pit_lane` (the singletons have the id `start`, `pit_lane`).
+  The console prints the same outcomes after the scenery.
+
+How each edit applies (`tools/track-import/src/apply.rs`), as close to the
+measurement it corrects as it can, so the build's own smoothing and checks
+carry on from there:
+
+- `[start]`: the start/finish line at the station nearest `at`, in place of
+  the recipe's start. It moves the track frame (`frame` in the summary).
+- `[[centreline]]`: spliced into OpenStreetMap's outline between the outline
+  points nearest its first and last points, before the outline is resampled
+  and smoothed. Failed if an end is over 30 m from the outline or it runs
+  against the driving direction.
+- `[[edge]]`: in the edge search, every station on that side whose
+  cross-section ray (out to 15 m) crosses the line takes the crossing as its
+  edge, ahead of the photo, LiDAR intensity or mapped grass; then gap
+  filling and smoothing (15 m) as for any measured edge. The typical width
+  stays the measurement's, so the edit stays local. The message gives the
+  stations it set; none is a failure.
+- `[[kerb]]`, `[[runoff]]`: `from` and `to` go to the nearest station of the
+  built lap. Delete removes or trims (1 m clear) the kerbs or zones on that
+  side that overlap the stretch; set does the same, then puts in the new one
+  (kerb: `width` default the track's `kerb_width`, `kind` default raised;
+  run-off: `surface` and `depth`). `both` does each side. Kerbs are edited
+  after they are measured in the photo, before run-off is measured beyond
+  them; with the curvature rule's kerbs, the rule's are listed first. The
+  track file marks them `by hand` / `hand edit <id>`.
+- `[[barrier]]`: add puts a solid barrier of that kind along the points;
+  delete removes every barrier with a vertex or segment within 2 m of the
+  first point (failed if none). Both before the scenery is written.
+- `[[stand]]`: added to the recipe's `[[stand]]` list before the stands are
+  traced.
+- `[pit_lane]`: `width` replaces the recipe's pit width, `points` replace
+  OpenStreetMap's pit-lane centreline (entry to exit).
+- `enabled = false`: left out, reported skipped.
+
+`tools/track-import/testdata/zandvoort_example.edits.toml` has one of each
+(its `[[edge]]`s are a real fix: Arie Luyendykbocht's outside edge, APE-411).
+
 ## HTTP API
 
 All JSON. Errors are `{"error": "..."}` with status 400 or 404.

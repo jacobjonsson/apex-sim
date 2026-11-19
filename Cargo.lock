@@ -167,6 +167,7 @@ dependencies = [
  "apex-core",
  "apex-track",
  "serde",
+ "serde_json",
  "toml",
 ]
 

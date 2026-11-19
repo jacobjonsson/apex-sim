@@ -1,0 +1,113 @@
+# An example edits file for Zandvoort (APE-413), one edit of each kind, to try
+# the importer's hand edits without touching data/:
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml \
+#     --edits tools/track-import/testdata/zandvoort_example.edits.toml \
+#     --out out/track-editor/zandvoort/preview --summary out/track-editor/zandvoort/preview/summary.json
+#
+# The edges e1 and e2 are a real fix (APE-411): on the outside of Arie
+# Luyendykbocht the photo's edge runs up to 1 m past the wall's foot (the DSM's
+# ridge). The rest show how each kind applies; they are not surveyed.
+# Positions on RD New: [easting, northing] [m]. The real file for a track is
+# data/tracks/edits/<recipe stem>.edits.toml (track-editor writes it). The
+# importer's test zandvoort_previews_with_and_without_edits builds with this file.
+
+[start]
+at = [97431.83, 489458.51]
+note = "60 m down the straight (a demonstration)"
+
+[[edge]]
+id = "e1"
+note = "APE-411: Arie Luyendykbocht's outside edge, s 3641-3711, 0.2 m inside the wall's foot in the AHN4 DSM (half its height, on the track side), where the photo's edge ran up to 1 m past it"
+side = "left"
+points = [
+    [97306.89, 488844.91],
+    [97302.42, 488847.69],
+    [97298.06, 488850.66],
+    [97293.54, 488853.30],
+    [97289.13, 488856.15],
+    [97284.99, 488859.36],
+    [97280.82, 488862.51],
+    [97276.79, 488865.84],
+    [97273.04, 488869.48],
+    [97269.25, 488873.06],
+    [97265.65, 488876.89],
+    [97262.17, 488880.79],
+    [97259.01, 488884.95],
+    [97255.69, 488888.99],
+    [97252.77, 488893.27],
+]
+
+[[edge]]
+id = "e2"
+note = "APE-411: the same, s 3746-3806"
+side = "left"
+points = [
+    [97236.67, 488925.64],
+    [97235.16, 488930.69],
+    [97233.61, 488935.72],
+    [97232.20, 488940.82],
+    [97231.24, 488946.01],
+    [97230.63, 488951.24],
+    [97229.67, 488956.41],
+    [97229.22, 488961.64],
+    [97229.20, 488966.90],
+    [97229.12, 488972.19],
+    [97229.17, 488977.46],
+    [97229.64, 488982.71],
+    [97230.13, 488987.94],
+]
+[[kerb]]
+id = "k1"
+note = "the curvature rule's kerb before Tarzanbocht, where the photo cannot be read: none there (a demonstration)"
+action = "delete"
+side = "right"
+from = [97502.11, 489619.72]
+to = [97522.28, 489657.95]
+
+[[kerb]]
+id = "k2"
+note = "a flat kerb after Slotemakerbocht (a demonstration)"
+action = "set"
+side = "left"
+from = [98031.23, 489340.55]
+to = [98075.11, 489337.42]
+width = 1.2
+kind = "flat"
+
+[[runoff]]
+id = "r1"
+note = "Tarzanbocht's two gravel zones on the outside as one (a demonstration)"
+action = "set"
+side = "left"
+from = [97510.17, 489642.32]
+to = [97587.45, 489615.85]
+surface = "gravel"
+depth = 30.0
+
+[[barrier]]
+id = "b1"
+note = "a tyre wall by the Hans Ernst approach (a demonstration)"
+action = "add"
+kind = "tyre_wall"
+points = [
+    [97771.82, 489210.28],
+    [97756.59, 489206.75],
+    [97741.29, 489202.79],
+]
+
+[[barrier]]
+id = "b2"
+note = "the guard rail inside Arie Luyendykbocht the DSM does not show (way 1319031229)"
+action = "delete"
+points = [[97287.85, 488883.85]]
+
+[[stand]]
+id = "s1"
+enabled = false
+name = "a stand left out (enabled = false: reported skipped)"
+corners = [[97500.0, 489600.0], [97520.0, 489600.0], [97520.0, 489620.0]]
+
+[pit_lane]
+width = 12.0
+note = "the lane 12 m wide in place of the recipe's (a demonstration)"
