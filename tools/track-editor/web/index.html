@@ -1,1 +1,90 @@
-<!doctype html><title>Track editor</title><p>placeholder
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Track editor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="topbar">
+  <span class="brand">Track editor</span>
+  <select id="track-picker" title="Track"></select>
+  <div class="seg" id="build-toggle" title="Which build the map and profiles show (B)">
+    <button data-build="current" class="on">Current</button>
+    <button data-build="preview" disabled>Preview</button>
+  </div>
+  <div class="dropdown" id="layers-dd">
+    <button id="layers-btn" title="Map layers and overlays (L)">Layers</button>
+    <div class="menu" id="layers-menu" hidden></div>
+  </div>
+  <span class="spacer"></span>
+  <span id="save-state" class="muted"></span>
+  <button id="btn-save" title="Save the edits file (Ctrl+S)">Save</button>
+  <span class="sep"></span>
+  <button id="btn-preview" title="Save, then build a preview from the recipe and the edits">Preview build</button>
+  <button id="btn-laps" title="Robot laps on the preview build">Robot laps</button>
+  <button id="btn-apply" class="danger" title="Rebuild into data/ (asks first)">Apply…</button>
+  <span id="job-status" class="mono muted"></span>
+  <span class="sep"></span>
+  <button id="btn-theme" title="Light or dark theme">Theme</button>
+  <button id="btn-settings" title="Settings">Settings</button>
+  <button id="btn-help" title="Keyboard shortcuts (?)">?</button>
+</header>
+
+<main id="workspace">
+  <section id="map-wrap">
+    <canvas id="map" tabindex="0"></canvas>
+    <div id="toolbar" class="floating"></div>
+    <div id="tool-options" class="floating" hidden></div>
+    <div id="tool-hint" class="mono" hidden></div>
+    <div id="readout" class="floating mono"></div>
+    <div id="scalebar" class="mono"><span id="scalebar-bar"></span><span id="scalebar-text"></span></div>
+    <div id="map-msg" hidden></div>
+    <div id="banner" hidden></div>
+  </section>
+  <div class="splitter v" id="split-right" title="Drag to resize"></div>
+  <aside id="panel">
+    <nav id="tabs">
+      <button data-tab="inspect" class="on">Inspect</button>
+      <button data-tab="edits">Edits <span class="badge mono" id="edits-count"></span></button>
+      <button data-tab="notes">Notes <span class="badge mono" id="notes-count"></span></button>
+      <button data-tab="build">Build</button>
+      <button data-tab="diagnostics">Diagnostics</button>
+    </nav>
+    <div id="tab-inspect" class="tab on"></div>
+    <div id="tab-edits" class="tab"></div>
+    <div id="tab-notes" class="tab"></div>
+    <div id="tab-build" class="tab"></div>
+    <div id="tab-diagnostics" class="tab"></div>
+  </aside>
+  <div class="splitter h" id="split-bottom" title="Drag to resize"></div>
+  <section id="profiles">
+    <div id="profiles-head">
+      <span class="label">Along the lap</span>
+      <label class="goto">Go to s <input id="goto-s" class="mono" type="text" inputmode="decimal" placeholder="m" title="Distance from the line (G)"></label>
+      <button id="btn-fit" title="Whole lap (F)">Whole lap</button>
+      <button id="btn-profile-reset" title="Show the whole lap in the profiles">Reset profile zoom</button>
+      <span class="spacer"></span>
+      <span id="profile-readout" class="mono muted"></span>
+    </div>
+    <canvas id="profile-canvas"></canvas>
+  </section>
+</main>
+
+<div id="modal" hidden>
+  <div class="modal-box">
+    <h2 id="modal-title"></h2>
+    <div id="modal-body"></div>
+    <div id="modal-actions"></div>
+  </div>
+</div>
+
+<div id="viewer" hidden>
+  <div class="viewer-head"><span id="viewer-title" class="mono"></span><span class="spacer"></span><button id="viewer-fit">Fit</button><button id="viewer-close">Close</button></div>
+  <div id="viewer-stage"><img id="viewer-img" alt=""></div>
+</div>
+</body>
+</html>
