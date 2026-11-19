@@ -17,8 +17,9 @@
 //!   cover the bbox, the latest survey of each, found through the survey
 //!   catalogue's search and unzipped with the system `tar` to
 //!   `intensity_<tile>_<year>.tif` (the year goes into the credits);
-//! - with `photo = true` (APE-316, the Netherlands; APE-416, France): the
-//!   terrain source's aerial photo (PDOK's, IGN's)
+//! - with `photo = true` (APE-316, the Netherlands; APE-416, France and
+//!   Rhineland-Palatinate): the terrain source's aerial photo (PDOK's,
+//!   IGN's, the LVermGeo's)
 //!   over the raceway ways' extent (from the outline, fetched first; the
 //!   bbox's grid box until it is), in JPEG tiles of at most 2500 pixels,
 //!   decoded and assembled into one RGB GeoTIFF (see `photo`);
@@ -36,10 +37,13 @@
 //!   trunk, primary, secondary and their links) over the same box, capped
 //!   alike. `--far` fetches only these.
 //!
-//! Copernicus GLO-30 comes as cloud-optimised files read in part, by HTTP
+//! Rhineland-Palatinate's terrain comes as 1 km files named by tile and
+//! year, each found in the download folder's index first (`rlp`);
+//! Copernicus GLO-30 as cloud-optimised files read in part, by HTTP
 //! Range, and resampled onto the UTM grid (`copernicus`).
 //!
 //! A terrain source that serves rows of heights rather than a GeoTIFF
+
 //! (Wallonia's profile service, APE-199) is fetched in batches of rows
 //! and written as a GeoTIFF over the same grid box (see `profile`).
 //!
@@ -343,7 +347,7 @@ fn area_km2([s, w, n, e]: [f64; 4]) -> f64 {
 /// build then makes no scenery).
 pub fn plan(src: &Sources) -> Vec<Download> {
     let grid = src.terrain.grid();
-    let g = grid_box(grid, src.bbox, src.dtm_margin);
+    let g = src.terrain.align(grid_box(grid, src.bbox, src.dtm_margin));
     let (w, h) = (g[2] - g[0], g[3] - g[1]);
     let km2 = area_km2(src.bbox);
     let [s, we, n, e] = src.bbox;
@@ -778,12 +782,20 @@ fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'st
     let mut all = geotiff::Raster::blank(cols, rows, (g[0], g[3]), cell, f32::MAX, Some(grid.epsg()));
     let tiles = source.tiles(g);
     let tile_part = part.with_extension("tile");
+    let mut total = 0;
     for (k, t) in tiles.iter().enumerate() {
+        // Rhineland-Palatinate's tiles are files named with their year:
+        // found in the download folder's index first.
+        let url = if source == terrain::Source::RlpDgm1 {
+            crate::rlp::resolve(coverage, t[0], t[1]).map_err(|e| format!("tile E {:.0}, N {:.0}: {e}", t[0], t[1]))?
+        } else {
+            source.tile_url(coverage, *t)
+        };
         let d = Download {
             what: coverage,
             kind: Kind::Terrain(grid),
             path: tile_part.clone(),
-            url: source.tile_url(coverage, *t),
+            url,
             query: None,
             estimate: 0,
             area: String::new(),
@@ -803,10 +815,13 @@ fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'st
             let tile = geotiff::Raster::read(&bytes)?;
             all.paste(&tile)
         });
+        let size = std::fs::metadata(&tile_part).map_or(0, |m| m.len());
+        total += size;
         let _ = std::fs::remove_file(&tile_part);
         pasted.map_err(|e| format!("tile E {:.0}..{:.0}, N {:.0}..{:.0}: {e}", t[0], t[2], t[1], t[3]))?;
-        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0}", k + 1, tiles.len(), t[0], t[2], t[1], t[3]);
+        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0} ({})", k + 1, tiles.len(), t[0], t[2], t[1], t[3], human_size(size));
     }
+    println!("  downloaded {} in {} tiles", human_size(total), tiles.len());
     if fill {
         let filled = all.fill_holes();
         println!("  filled {filled} cells ({:.1} %) without ground data (under buildings, water)", 100.0 * filled as f64 / (cols * rows) as f64);
@@ -834,7 +849,9 @@ fn fetch_photo(svc: photo::Service, grid: Grid, g: [f64; 4], part: &Path) -> Res
     let mut all = photo::blank(g, grid);
     let tiles = svc.tiles(g);
     let tile_part = part.with_extension("jpg.part");
+    let mut total = 0;
     for (k, t) in tiles.iter().enumerate() {
+
         let d = Download { what: "photo tile", kind: Kind::PhotoTile, path: tile_part.clone(), url: svc.url(*t), query: None, estimate: 0, area: String::new(), cap: None };
         let got = with_backoff(
             ATTEMPTS,
@@ -849,10 +866,13 @@ fn fetch_photo(svc: photo::Service, grid: Grid, g: [f64; 4], part: &Path) -> Res
             let bytes = std::fs::read(&tile_part).map_err(|e| format!("{}: {e}", tile_part.display()))?;
             svc.place(&mut all, *t, &bytes)
         });
+        let size = std::fs::metadata(&tile_part).map_or(0, |m| m.len());
+        total += size;
         let _ = std::fs::remove_file(&tile_part);
         placed.map_err(|e| format!("tile E {:.0}..{:.0}, N {:.0}..{:.0}: {e}", t[0], t[2], t[1], t[3]))?;
-        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0}", k + 1, tiles.len(), t[0], t[2], t[1], t[3]);
+        println!("  tile {}/{}: E {:.0}..{:.0}, N {:.0}..{:.0} ({})", k + 1, tiles.len(), t[0], t[2], t[1], t[3], human_size(size));
     }
+    println!("  downloaded {} in {} tiles", human_size(total), tiles.len());
     std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
@@ -939,6 +959,7 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
             Kind::Profiles { grid, area } => fetch_profiles(grid, area.map(f64::from), &part).map(|()| 1),
             Kind::Mosaic { source, grid, area, coverage, fill } => fetch_mosaic(source, grid, area.map(f64::from), coverage, fill, &part).map(|()| 1),
             Kind::Ranges { grid, area } => crate::copernicus::fetch(grid, area.map(f64::from), &part).map(|()| 1),
+
             Kind::Photo(grid) => fetch_photo(photo::Service::of(src.terrain), grid, photo_box(src).0, &part).map(|()| 1),
             _ => with_backoff(
                 ATTEMPTS,

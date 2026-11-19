@@ -1,11 +1,12 @@
 //! A small GeoTIFF reader: one band of 32-bit floats, uncompressed, LZW or
-//! deflate, without a predictor or with the floating-point one, in tiles
-//! or strips, either byte order, georeferenced by a model transformation
-//! or a tie point and pixel scale. That is what the Environment Agency's
-//! WCS returns for its LIDAR composites (uncompressed), what its National
-//! LIDAR Programme tiles hold (LZW, e.g. intensity), what PDOK's AHN
-//! coverage service returns (deflate with the floating-point predictor,
-//! APE-312) and Copernicus' cloud-optimised
+//! deflate, without a predictor, with the horizontal one or the
+//! floating-point one, in tiles or strips, either byte order, georeferenced
+//! by a model transformation or a tie point and pixel scale. That is what
+//! the Environment Agency's WCS returns for its LIDAR composites
+//! (uncompressed), what its National LIDAR Programme tiles hold (LZW, e.g.
+//! intensity), what PDOK's AHN coverage service returns (deflate with the
+//! floating-point predictor, APE-312), Rhineland-Palatinate's 1 km tiles
+//! (LZW with the horizontal predictor) and Copernicus' cloud-optimised
 //! GLO-30 tiles (deflate, floating-point predictor, 1024 px tiles, read a
 //! block at a time through `Header` and `Blocks`, APE-416).
 //! Also an RGB photo of 8-bit samples (`Photo`), uncompressed: the aerial
@@ -243,10 +244,12 @@ impl Blocks {
             (one(TAG_BITS, Some(1.0))?, one(TAG_COMPRESSION, Some(1.0))?, one(TAG_SAMPLES, Some(1.0))?, one(TAG_SAMPLE_FORMAT, Some(1.0))?);
         let predictor = one(TAG_PREDICTOR, Some(1.0))?;
         // Compression: 1 none, 5 LZW, 8 (and the old 32946) zlib deflate.
-        // Predictor: 1 none, 3 floating point (TIFF Technical Note 3).
-        if (bits, samples, format) != (32.0, 1.0, 3.0) || ![1.0, 5.0, 8.0, 32946.0].contains(&compression) || !(predictor == 1.0 || predictor == 3.0) {
+        // Predictor: 1 none, 2 horizontal differencing (of the 32-bit
+        // words, as integers: Rhineland-Palatinate's LAStools tiles), 3
+        // floating point (TIFF Technical Note 3).
+        if (bits, samples, format) != (32.0, 1.0, 3.0) || ![1.0, 5.0, 8.0, 32946.0].contains(&compression) || ![1.0, 2.0, 3.0].contains(&predictor) {
             return Err(format!(
-                "TIFF: need one band of 32-bit floats, uncompressed, LZW or deflate, with no predictor or the floating-point one; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
+                "TIFF: need one band of 32-bit floats, uncompressed, LZW or deflate, with no predictor, the horizontal or the floating-point one; got {bits} bits, compression {compression}, predictor {predictor}, {samples} samples, format {format}"
             ));
         }
         let (bw, bh, offsets, lengths) = match (ifd.get(TAG_TILE_OFFSETS), ifd.get(TAG_TILE_BYTES)) {
@@ -324,6 +327,18 @@ impl Blocks {
                     for c in 0..n {
                         let b = [row_bytes[c], row_bytes[bw + c], row_bytes[2 * bw + c], row_bytes[3 * bw + c]];
                         out[c] = f32::from_be_bytes(b);
+                    }
+                }
+                2 => {
+                    // Each 32-bit word (in the file's byte order) is the
+                    // difference from the one before it in the row, as an
+                    // unsigned integer: add them up, then read the bits as
+                    // a float.
+                    let br = Reader { b: stored_row, big: self.big };
+                    let mut word = 0u32;
+                    for (c, v) in out.iter_mut().enumerate().take(n) {
+                        word = word.wrapping_add(br.u32(4 * c)?);
+                        *v = f32::from_bits(word);
                     }
                 }
                 _ => {
@@ -1052,6 +1067,84 @@ mod tests {
         }
         let r = Raster::read(&t).unwrap();
         assert_eq!(r.data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    /// The horizontal predictor (2) on floats, as Rhineland-Palatinate's
+    /// LAStools tiles have it: each 32-bit word, in the file's byte order,
+    /// is the integer difference from the one before it in the row.
+    #[test]
+    fn reads_the_horizontal_predictor_on_floats() {
+        for big in [false, true] {
+            let r16 = |t: &[u8], at: usize| if big { u16::from_be_bytes([t[at], t[at + 1]]) } else { u16::from_le_bytes([t[at], t[at + 1]]) };
+            let r32 = |t: &[u8], at: usize| {
+                let b: [u8; 4] = t[at..at + 4].try_into().unwrap();
+                if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+            };
+            let w16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let w32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let mut t = tiff(big, false);
+            // The 3 x 2 strip's floats, differenced along each row and
+            // LZW-compressed, appended.
+            let values = [431.25f32, 431.5, -0.75, 1e-3, 612.0, 611.875];
+            let mut diffs = Vec::new();
+            for row in values.chunks(3) {
+                let mut prev = 0u32;
+                for v in row {
+                    diffs.extend(w32(v.to_bits().wrapping_sub(prev)));
+                    prev = v.to_bits();
+                }
+            }
+            let packed = lzw_encode(&diffs);
+            let off = t.len() as u32;
+            t.extend(&packed);
+            // A new IFD: the old entries (LZW, the new strip) and the
+            // predictor, in tag order.
+            let ifd = r32(&t, 4) as usize;
+            let mut tags: Vec<(u16, u16, u32, [u8; 4])> = (0..r16(&t, ifd) as usize)
+                .map(|k| {
+                    let e = ifd + 2 + 12 * k;
+                    let mut value: [u8; 4] = t[e + 8..e + 12].try_into().unwrap();
+                    match r16(&t, e) {
+                        259 => value[..2].copy_from_slice(&w16(5)),
+                        273 => value = w32(off),
+                        279 => value = w32(packed.len() as u32),
+                        _ => {}
+                    }
+                    (r16(&t, e), r16(&t, e + 2), r32(&t, e + 4), value)
+                })
+                .collect();
+            let mut predictor = [0u8; 4];
+            predictor[..2].copy_from_slice(&w16(2));
+            tags.push((317, 3, 1, predictor));
+            tags.sort_by_key(|e| e.0);
+            let new_ifd = t.len() as u32;
+            t.extend(w16(tags.len() as u16));
+            for (tag, kind, count, value) in &tags {
+                t.extend(w16(*tag));
+                t.extend(w16(*kind));
+                t.extend(w32(*count));
+                t.extend(value);
+            }
+            t.extend(w32(0));
+            t[4..8].copy_from_slice(&w32(new_ifd));
+            let r = Raster::read(&t).unwrap();
+            assert_eq!(r.data, values.to_vec(), "big-endian {big}");
+        }
+    }
+
+    /// A real Rhineland-Palatinate DGM1 tile cut to its first strip (2 rows
+    /// of 1000, LZW with the horizontal predictor; the tile at E 353, N 5577
+    /// km, the Nurburgring's start/finish straight, 2025): ETRS89 / UTM 32N,
+    /// the Eifel's heights.
+    #[test]
+    fn reads_an_rlp_dgm1_strip() {
+        let r = Raster::read(include_bytes!("../testdata/rlp_dgm1_1000x2.tif")).unwrap();
+        assert_eq!((r.cols, r.rows, r.origin, r.pixel, r.epsg, r.nodata), (1000, 2, (353_000.0, 5_578_000.0), (1.0, 1.0), Some(25832), Some(-9999.0)));
+        assert!(r.data.iter().all(|v| (400.0..700.0).contains(v)), "{:?}", &r.data[..8]);
+        // A ground model: neighbours differ by centimetres to decimetres.
+        let step = r.data.windows(2).take(999).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 2.0, "{step}");
+        assert_eq!((&r.data[..4], &r.data[1000..1002]), (&[574.21, 574.13, 574.24, 574.26][..], &[574.24, 574.22][..]));
     }
 
     #[test]

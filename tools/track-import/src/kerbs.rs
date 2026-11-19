@@ -75,17 +75,57 @@ const NAME_WITHIN: f64 = 60.0;
 /// Stripes are looked for every this far along [m] (the photo's pixel).
 const STRIPE_STEP: f64 = 0.2;
 
-/// White paint: bright and grey.
-fn white([r, g, b]: [u8; 3]) -> bool {
-    let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
-    lo >= 200 && hi - lo <= 25
+/// The colours a photo's kerb paint and white paint read as: each photo
+/// service's own (`photo::Service::kerb_levels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Levels {
+    /// White: every channel at least `white_min`, within `white_spread`
+    /// of each other.
+    pub white_min: u8,
+    pub white_spread: u8,
+    /// Paint: red at least `paint_min`, at least `over_blue` above blue
+    /// and `over_green` above green.
+    pub paint_min: u8,
+    pub over_blue: i16,
+    pub over_green: i16,
 }
 
-/// Kerb paint: red, orange or yellow, brighter and warmer than sand
-/// (which reads up to about 25 red over blue at Zandvoort; the narrow
-/// kerbs' red, mixed with white in the 0.2 m pixels, 30-50).
-fn paint([r, g, b]: [u8; 3]) -> bool {
-    r >= 200 && i32::from(r) - i32::from(b) >= 32 && r >= g
+/// PDOK's 2024 photo (Zandvoort): white lines and kerbs' white 230-255;
+/// the paint red, orange or yellow, brighter and warmer than sand (which
+/// reads up to about 25 red over blue there; the narrow kerbs' red, mixed
+/// with white in the 0.2 m pixels, 30-50).
+pub const PDOK_LEVELS: Levels = Levels { white_min: 200, white_spread: 25, paint_min: 200, over_blue: 32, over_green: 0 };
+
+/// Rhineland-Palatinate's DOP20 (the Nurburgring, summer 2023): duller,
+/// its kerbs' white 175-210 and their red at most (210, 127, 121), mostly
+/// (150-190, 110-135, 105-125) mixed with white in the 0.2 m pixels; the
+/// gravel traps' sand (198, 191, 184) reads white, but never as paint.
+/// The paint must be redder than green by `over_green` as well, so that
+/// bare earth (brown: red barely over green) is not.
+pub const RLP_LEVELS: Levels = Levels { white_min: 165, white_spread: 22, paint_min: 140, over_blue: 22, over_green: 15 };
+
+impl Levels {
+    fn white(self, [r, g, b]: [u8; 3]) -> bool {
+        let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
+        lo >= self.white_min && hi - lo <= self.white_spread
+    }
+
+    fn paint(self, [r, g, b]: [u8; 3]) -> bool {
+        let (r16, g16, b16) = (i16::from(r), i16::from(g), i16::from(b));
+        r >= self.paint_min && r16 - b16 >= self.over_blue && r16 - g16 >= self.over_green
+    }
+}
+
+/// White paint in PDOK's photo.
+#[cfg(test)]
+fn white(p: [u8; 3]) -> bool {
+    PDOK_LEVELS.white(p)
+}
+
+/// Kerb paint in PDOK's photo.
+#[cfg(test)]
+fn paint(p: [u8; 3]) -> bool {
+    PDOK_LEVELS.paint(p)
 }
 
 /// Grass (green or straw-green): the road's border, not the road.
@@ -156,6 +196,11 @@ pub struct Measured {
 /// stand where the photo cannot be read) in `photo`; `origin` is the
 /// track frame's on the photo's grid, `names` the lap's named ways (grid).
 pub fn measure(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)]) -> Measured {
+    measure_with(track, photo, origin, names, PDOK_LEVELS)
+}
+
+/// `measure` with a photo's own colour levels.
+pub fn measure_with(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)], levels: Levels) -> Measured {
     let st = track.stations();
     let n = st.len();
     let ds = track.length() / n as f64;
@@ -173,8 +218,8 @@ pub fn measure(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(Strin
             .map(|i| {
                 (0..cells)
                     .map(|k| match photo_at(track, photo, origin, i, side, offset(k)) {
-                        Some(p) if paint(p) => 2,
-                        Some(p) if white(p) => 1,
+                        Some(p) if levels.paint(p) => 2,
+                        Some(p) if levels.white(p) => 1,
                         _ => 0,
                     })
                     .collect()
@@ -302,7 +347,7 @@ let ranges = name_ranges(track, origin, names);
                     let l = offset(k);
                     if l > inner + painted / 3.0
                         && l < inner + 2.0 * painted / 3.0
-                        && let Some(p) = photo_at(track, photo, origin, i, side, l).filter(|&p| paint(p))
+                        && let Some(p) = photo_at(track, photo, origin, i, side, l).filter(|&p| levels.paint(p))
                     {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += u64::from(v);
@@ -314,7 +359,7 @@ let ranges = name_ranges(track, origin, names);
             let color = if count > 0 { sum.map(|s| (s / count) as u8) } else { [0, 0, 0] };
             // Flat: wide, in long blocks of paint (Zandvoort's are about
             // 7 m); the narrow serrated kerbs' stripes are about a metre.
-            let stripe = stripe_length(track, photo, origin, side, (from, length), inner.max(0.0) + 0.5 * painted);
+            let stripe = stripe_length(track, photo, origin, side, (from, length), inner.max(0.0) + 0.5 * painted, levels);
             let kind = if painted >= FLAT_FROM && stripe >= FLAT_STRIPE { KerbKind::Flat } else { KerbKind::Raised };
             kerbs.push(Kerb { side, from, to, length, width: Some((width * 10.0).round() / 10.0), kind, from_photo: true, inner, color, stripe, name });
         }
@@ -451,7 +496,7 @@ pub(crate) fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) ->
 /// Mean length of the runs of one colour (paint or white) along a kerb
 /// on `side` from `span.0` for `span.1` metres, `l` beyond the edge,
 /// looked at every STRIPE_STEP [m]: stripes or blocks.
-fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, span: (f64, f64), l: f64) -> f64 {
+fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, span: (f64, f64), l: f64, levels: Levels) -> f64 {
     let st = track.stations();
     let n = st.len();
     let ds = track.length() / n as f64;
@@ -468,7 +513,8 @@ fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, 
         };
         let (p, q) = (at(a), at(b));
         let px = photo.at(origin.0 + p.0 + (q.0 - p.0) * f, origin.1 + p.1 + (q.1 - p.1) * f);
-        classes.push(px.map_or(0, |p| if paint(p) { 2 } else { u8::from(white(p)) }));
+        classes.push(px.map_or(0, |p| if levels.paint(p) { 2 } else { u8::from(levels.white(p)) }));
+
     }
     // Runs of paint or white, a stray other pixel inside one ignored.
     let mut lengths = Vec::new();

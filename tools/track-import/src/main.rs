@@ -361,7 +361,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let runoff_edits = edits.runoff.iter().any(|e| e.enabled);
     if recipe.kerbs == KerbSource::Photo {
         let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("kerbs = \"photo\": the track did not load, or there is no photo".into()) };
-        let mut measured = kerbs::measure(track, p, origin, &names);
+        let mut measured = kerbs::measure_with(track, p, origin, &names, photo::Service::of(recipe.terrain).kerb_levels());
         // The hand edits over the stretches they name.
         apply::kerbs(&mut measured.kerbs, &edits.kerbs, track, origin, &mut sum.edits);
         let rule = track.kerbs().to_vec();
