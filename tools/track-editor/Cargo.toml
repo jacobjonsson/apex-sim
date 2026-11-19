@@ -1,0 +1,22 @@
+[package]
+name = "apex-track-editor"
+description = "A local web editor for imported tracks: the built track over its aerial photo and LiDAR, hand edits the importer applies, notes for agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "track-editor"
+path = "src/main.rs"
+
+[dependencies]
+apex-core.workspace = true
+apex-track.workspace = true
+apex-track-import = { path = "../track-import" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

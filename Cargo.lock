@@ -149,6 +149,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-track-editor"
+version = "0.1.0"
+dependencies = [
+ "apex-core",
+ "apex-track",
+ "apex-track-import",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "apex-track-import"
 version = "0.1.0"
 dependencies = [
