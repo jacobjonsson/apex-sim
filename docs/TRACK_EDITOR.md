@@ -101,14 +101,39 @@ carry on from there:
 
 ## HTTP API
 
-All JSON. Errors are `{"error": "..."}` with status 400 or 404.
-`build` is `current` (default: the files in `data/`) or `preview`.
+All JSON unless said. Errors are `{"error": "..."}` with status 400 (bad
+request), 404 (no such track, note, job or file), 409 (a stale edits
+save, or a job already running on the track) or 500. `build` is `current`
+(default: the files in `data/`) or `preview` (`out/track-editor/<id>/preview/`).
+`mtime` is a file's modification time in milliseconds since 1970 (`null`:
+no file). Times are ISO 8601 UTC (`2026-11-18T21:04:05Z`). Paths are
+relative to the repository, with `/`.
 
 | Method and path | What |
 |---|---|
 | `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout` |
 | `GET /api/track/{id}/geometry?build=` | the built track (below) |
+| `GET /api/track/{id}/layers` | `[{name, available}]`: which tile layers the track has data for |
 | `GET /api/track/{id}/tile/{layer}/{z}/{x}/{y}.png?build=` | a map tile (below) |
+| `GET /api/track/{id}/edits` | the edits file (below) |
+| `PUT /api/track/{id}/edits` | save it (below) |
+| `GET /api/track/{id}/notes` | `{path, mtime, notes: [Note]}` |
+| `POST /api/track/{id}/notes` | `{at?: [E, N], s?, text, author?, title?}`: a new note (below) |
+| `POST /api/track/{id}/notes/{nid}/reply` | `{text, author?, edits?: [id], status?}` |
+| `POST /api/track/{id}/notes/{nid}/status` | `{status}`: `open`, `answered` or `resolved` |
+| `POST /api/track/{id}/build` | `{target: "preview" \| "apply", edits?: true, confirm?}`: a build job (below) |
+| `POST /api/track/{id}/lap` | `{build?: "current", laps?: 1}`: robot laps, a job (below) |
+| `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such job's summary JSON (kept across restarts) |
+| `GET /api/track/{id}/diagnostics?build=` | `{build, dir, files: [{name, size, mtime}]}` |
+| `GET /api/track/{id}/diagnostics/{file}?build=` | one of them (png, txt, svg; its own content type) |
+| `GET /api/jobs?track=` | the jobs since the server started, newest first, without their logs (`log: null`, `log_lines`) |
+| `GET /api/jobs/{jid}` | one job (below) |
+| `GET /api/events` | server-sent events (below) |
+
+The note and edits endpoints answer with the file's new state, so a
+client needn't read it again. Notes and edits are read, changed and
+written under one lock, and written whole (to a temporary file renamed
+over the old), so a watcher never sees half a file.
 
 ### Geometry
 
@@ -124,6 +149,8 @@ All JSON. Errors are `{"error": "..."}` with status 400 or 404.
     runoff_left, runoff_right,             // 0 grass, 1 gravel, 2 paved
     runoff_left_depth, runoff_right_depth, // [m] beyond the kerb
     verge_left, verge_right },             // verge's outer offset [m]
+  edges: { left_x, left_y, right_x, right_y },       // the asphalt edges, one point a station
+  names: [{ name, from, to }],                       // corner names as stretches of the lap
   kerbs: [{ side, from, to, width, kind }],          // the track file's [[kerb]]
   runoff: [{ side, from, to, depth, surface }],      // the track file's [[runoff]]
   pit: { length, side, x, y, half_width, left_x, left_y } | null,
@@ -135,13 +162,202 @@ All JSON. Errors are `{"error": "..."}` with status 400 or 404.
 
 The left edge of station i is `(x, y) + half_width * cos(bank) * (left_x,
 left_y)`, the right edge the same with minus (the half width is along the
-banked plane).
+banked plane); `edges` has them worked out.
+
+`names` are the OpenStreetMap lap ways' `name`s (Tarzanbocht,
+Hugenholtzbocht, ...): the lap found again from the recipe and the
+outline file as `track-import` finds it, each named way's nodes taken to
+their nearest stations, the stretch the lap less the widest gap between
+them (as `kerbs::name_ranges`), neighbouring ways of one name joined.
+`to` is below `from` for a stretch across the start line. Empty without
+raw data.
 
 ### Tiles
 
 Level `z` has `2^-z` metres a pixel (z = 0: 1 m, z = 2: 0.25 m, z = -3:
 8 m), z from -6 to 4. A tile is 256 px square; tile (x, y) covers track
 frame x in `[x, x + 1) * 256 * 2^-z` and y likewise, with its first image
-row at the north (largest y). Transparent where the layer has no data.
+row at the north (largest y). The `?build=` picks the frame (a preview
+whose start moved has its own).
 
-Layers: `photo` (the aerial photo the edges are measured in).
+The answer is a JPEG when the tile is opaque all over (quality 85, 4:2:0)
+and a PNG when it has transparency (whatever the `.png` in the path
+says: go by `Content-Type`), or **204 No Content** where the layer has no
+data. A tile is drawn from the raw rasters' mip pyramids (each level the
+last 2 x 2 averaged, built once when a raster is first used, then kept
+in memory) on the level whose pixels are no larger than the tile's, so
+every level costs the same. Drawn tiles are kept (3000, then cleared).
+The `X-Tile` header says `cached` or how long it took to draw.
+
+| Layer | What | From |
+|---|---|---|
+| `photo` | the aerial photo the edges are measured in | recipe's raw folder, `photo_<layer>.tif` |
+| `hillshade` | the ground model lit from the north-west (45 deg up), heights x2; grey | `dtm` |
+| `height` | surface minus ground, 0.5 m (purple) to 25 m (yellow), clear below 0.5 m, 86 % opaque | `dsm`, `dtm` |
+| `asphalt` | the photo's asphalt-ness band (`photo::asphaltness`), black asphalt, white at 50 | photo |
+| `slope` | the ground model's slope: white flat, yellow 2, orange 5, red 9, dark red 15 deg | `dtm` |
+| `heightmap` | the built track's own `.height`, lit as `hillshade` (for tracks without raw data) | the build |
+
+Measured on this machine (fast-release build, Zandvoort): a tile is drawn
+in 0.4-7 ms at every level once its raster is loaded (photo 1-3 ms,
+hillshade and slope 3-7 ms, height 1-2 ms); a cached tile in under 2 ms
+round trip. The first tile of a layer loads its raster: photo 62 ms
+(80 MB), ground model 135 ms (130 MB), heightmap 67 ms. A close photo
+tile is 4-12 KB as JPEG (it was 262 KB as an uncompressed PNG).
+
+### Edits
+
+`GET` answers `{path, mtime, text, edits, error}`: `text` the file as it
+is (empty if missing), `edits` it parsed (the serde JSON of
+`apex_track_import::edits::Edits`: `start`, `centreline`, `edge`,
+`kerb`, `runoff`, `barrier`, `stand`, `pit_lane`, as in the file) or
+`null` with `error` saying why it does not parse.
+
+`PUT` takes `{edits, base_mtime?}`. The edits are checked
+(`Edits::check`: ids unique, enough points, known kinds) and written in
+the file's fixed layout (`Edits::to_toml`); the answer is the new state.
+With `base_mtime` (the `mtime` the client read; `null` for "there was no
+file"), a file changed since is not overwritten: **409** with `{error,
+current, current_mtime}`, `current` the file's state now, to merge and
+send again. Without it the file is overwritten.
+
+### Notes
+
+The file is `data/tracks/edits/<stem>.notes.toml`
+(`tools/track-editor/src/notes.rs`):
+
+```toml
+[[note]]
+id = "n1"
+at = [97520.40, 489611.25]        # easting, northing on the source grid [m]
+s = 312.4                         # lap distance on the build it was made on [m] (optional)
+status = "open"                   # open | answered | resolved
+created = "2026-11-18T21:04:05Z"
+title = "Kerb missing on the exit of Tarzan"
+
+[[note.thread]]
+author = "jacob"                  # any string: "jacob", "agent", ...
+time = "2026-11-18T21:04:05Z"
+text = "Kerb missing on the exit of Tarzan"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-18T21:10:00Z"
+text = "Added k1 (raised, 1.2 m)."
+edits = ["k1"]                    # the edits it made or means
+```
+
+A `Note` in JSON is the same: `{id, at, s, status, created, title,
+thread: [{author, time, text, edits}]}` (`s` and `edits` may be missing).
+A new note needs `at` or `s`: given only one, the other is found on the
+current build (the nearest station; the centreline point at `s`). Its
+`title` defaults to the text's first line (80 characters). Ids are `n` and
+one more than the highest. A reply by `agent` to an open note makes it
+`answered` unless `status` says otherwise; the new note's answer has
+`id`.
+
+### Jobs
+
+A job runs a tool from the repository's root, one at a time per track
+(409 otherwise). The tools are the sibling executables next to
+`track-editor` (`track-import.exe`, `drive.exe`, as `cargo build
+--profile fast-release -p apex-track-editor -p apex-track-import -p
+apex-drive` puts them), else `cargo run --release -p <package> --`.
+
+```text
+{ id: "j1", kind: "build" | "lap", track, target,   // target: preview | apply (builds), current | preview (laps)
+  status: "running" | "ok" | "failed", started, finished,
+  command,                                         // the command line, to run it by hand
+  log: [line, ...],                                // stdout and stderr, as they came
+  result, error }
+```
+
+- **build**: `track-import RECIPE --out out/track-editor/<id>/preview
+  --summary out/track-editor/<id>/preview-summary.json` (preview), or
+  into `data/` with `apply-summary.json` (apply); `--no-edits` with
+  `edits: false`. `result` is the summary JSON (track-import's, above). A
+  summary with `ok: false` fails the job. **Apply needs `"confirm":
+  true`**, else 400: it rewrites the track in `data/`, the FF1600
+  envelope's frozen input (`cargo xtask envelope` then needs review;
+  saving it needs Jacob's approval).
+- **lap**: `drive lap N --track <file> --summary
+  out/track-editor/<id>/lap-summary.json`, headless robot laps (no other
+  drive mode is ever run). The current build is named by its file
+  relative to `data/` (`tracks/zandvoort.toml`: the library's entry, with
+  its lap window), a preview by its absolute path. N is 1 to 10.
+  `result`:
+
+  ```text
+  { laps: [{ lap, time: "1:38.214", seconds }], best,   // best [s]
+    offs: [{ lap, s }],                                 // where a lap went invalid (track limits)
+    valid: "2/2", marshal_rescues,
+    summary }                                           // drive's own --summary JSON
+  ```
+
+### Events
+
+`GET /api/events` is `text/event-stream`: `retry: 2000`, then one
+`data: {json}` line per event, and a `: heartbeat` comment every 15 s.
+
+- `{"type": "hello"}` on connecting;
+- `{"type": "edits" | "notes", "track"}`: the file changed on disk (from
+  the editor, the command line, another agent or a text editor; a
+  watcher polls every 500 ms);
+- `{"type": "build", "track", "build": "current" | "preview"}`: the
+  build's track file, `.height`, `.scenery.toml` or `.ground` changed
+  (sent once they have stood still for a poll);
+- `{"type": "job", "job": {id, kind, track, target, status, started,
+  finished, lines}}` while a job runs, `lines` the output new since the
+  last; the last one (status `ok` or `failed`) also has `result` and
+  `error`.
+
+## Command line (for agents)
+
+The point of the editor is that an agent sees and changes what Jacob
+sees. Every command runs from the repository; pictures are PNGs of at
+most 2000 px, to Read.
+
+```bash
+track-editor render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES] [--px N]
+    [--layers photo,hillshade,height,asphalt,slope,heightmap] [--overlays track,kerbs,runoff,barriers,buildings,pit,edits,notes,grid]
+    [--build current|preview] [--compare] OUT.png
+track-editor notes TRACK [--all]
+track-editor note TRACK add (--at E,N | --s S) "text" [--author A] [--title T]
+track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
+track-editor note TRACK resolve NID          # (reopen NID too)
+track-editor edits TRACK
+track-editor preview TRACK [--no-edits]
+track-editor lap TRACK [--build current|preview] [--laps N]
+track-editor geometry TRACK [--build current|preview]
+```
+
+- `render`: the browser's map in software, the same layers (as the
+  tiles, on one view) and the overlays drawn antialiased: a 10 m grid
+  (100 m zoomed out), a scale bar, the asphalt edges with lap distances
+  every 50 m (100 m) and the start line, kerbs (yellow raised, orange
+  flat), run-off (sand gravel, grey paved), barriers (by kind; dashed
+  where not solid), buildings, the pit lane, the edits (magenta, with
+  ids; disabled ones dashed) and the notes (red open, blue answered, grey
+  resolved). `--at S` centres on the centreline at lap distance S
+  (`--offset D` metres to the left), `--center` on a track frame point,
+  `--grid` on a source grid point. Defaults: 120 m, 1000 px, photo (or
+  the heightmap without raw data), every overlay but buildings and pit.
+  `--compare` draws the preview build with the current build's edges
+  dashed under its own (green): before and after.
+- `notes`: the notes not resolved (`--all`: every one), each with its
+  place on the current build and its thread, and a picture 60 m round it
+  in `out/track-editor/<id>/notes/<nid>.png`.
+- `note add|reply|resolve`: as the API (the author defaults to `agent`).
+- `edits`: the edits file and one line an edit: id, kind, side, the
+  stretch of the current build it covers (s), point count, note.
+- `preview`: the preview build job (its output as it runs), then the
+  summary (each edit applied, skipped or failed; the checks; length and
+  width before -> after), and a `--compare` picture round each enabled
+  edit in `out/track-editor/<id>/preview/edits/<edit id>.png`.
+- `lap`: the lap job; prints each lap's time and where it went off.
+
+A loop with Jacob: `notes zandvoort` (read his notes and their
+pictures), edit `data/tracks/edits/zandvoort.edits.toml` (or PUT it),
+`preview zandvoort` (Read the before/after pictures), `lap zandvoort
+--build preview`, then `note zandvoort reply n1 "..." --edits e3`. His
+browser shows each change as it lands.
