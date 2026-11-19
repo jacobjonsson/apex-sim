@@ -5,7 +5,7 @@
 //! tell a measured edge from one interpolated over a gap.
 //!
 //! ```text
-//! s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked
+//! s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit
 //! ```
 //!
 //! - `s`: distance along the built centreline from the start line [m]
@@ -27,7 +27,15 @@
 //! - `shift`: the centre shift applied (positive left) [m];
 //! - `fit_rms`: the surface plane fit's RMS residual [m];
 //! - `refit`: 1 where that fit was redone without outlying ground;
-//! - `despiked`: 1 where the height and bank were bridged over a spike.
+//! - `despiked`: 1 where the height and bank were bridged over a spike;
+//! - `limit`: the limits that held the width or the centre there, joined by
+//!   `+` (empty: none): `band_max` / `band_min` (the measured width held to
+//!   the typical + 3.5 m / - 1.5 m), `shift` (the measured centre shift held
+//!   to 3 m), `bend` (the hairpin cap, an outer edge not found), `fold`
+//!   (the same cap where hand edges set the width, the inside giving way
+//!   first), `hand_min` (hand edges closer than the narrowest width). On
+//!   the stations a hand edge sets, `band_*` is only the measured side's
+//!   half band and `shift` does not act (APE-422).
 
 use crate::build::{Built, EdgeFrom};
 use std::fmt::Write as _;
@@ -36,7 +44,7 @@ use std::fmt::Write as _;
 pub const FILE: &str = "stations.csv";
 
 /// The header line.
-pub const HEADER: &str = "s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked";
+pub const HEADER: &str = "s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit";
 
 /// The edge source's name for a side: the band by what it is (`what`: the
 /// build's `edges_what`), `none` for a side never found anywhere.
@@ -65,7 +73,8 @@ pub fn csv(built: &Built) -> String {
         for side in 0..2 {
             let _ = write!(out, ",{},{},{},{half:.3}", source_name(p.source[j][side], built.edges_what, found[side]), opt(p.raw[j][side]), opt(p.raw_offset[j][side]));
         }
-        let _ = writeln!(out, ",{:.3},{:.3},{},{}", p.shift[j], p.fit_rms[j], u8::from(p.refit[j]), u8::from(p.despiked[j]));
+        let limit = p.limit.get(j).map_or(String::new(), |l| l.names());
+        let _ = writeln!(out, ",{:.3},{:.3},{},{},{limit}", p.shift[j], p.fit_rms[j], u8::from(p.refit[j]), u8::from(p.despiked[j]));
     }
     out
 }
@@ -73,7 +82,7 @@ pub fn csv(built: &Built) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::{Heightmap, Provenance};
+    use crate::build::{Heightmap, Limits, Provenance};
 
     fn built(sources: Vec<[EdgeFrom; 2]>, what: &'static str) -> Built {
         let n = sources.len();
@@ -103,6 +112,17 @@ mod tests {
                 raw,
                 source: sources,
                 shift: vec![0.5; n],
+                limit: (0..n)
+                    .map(|i| match i {
+                        1 => Limits::BAND_MAX,
+                        2 => {
+                            let mut l = Limits::SHIFT;
+                            l.add(Limits::FOLD);
+                            l
+                        }
+                        _ => Limits::NONE,
+                    })
+                    .collect(),
                 fit_rms: vec![0.0123; n],
                 refit: (0..n).map(|i| i == 1).collect(),
                 despiked: (0..n).map(|i| i == 2).collect(),
@@ -121,11 +141,11 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], HEADER);
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[1], "0.00,100.00,200.00,photo,5.250,5.150,5.250,none,,,5.250,0.500,0.012,0,0");
-        assert_eq!(lines[2], "1.00,101.00,200.00,grass,5.250,5.150,5.250,none,,,5.250,0.500,0.012,1,0");
-        assert!(lines[3].starts_with("2.00,102.00,200.00,hand,") && lines[3].ends_with(",0,1"), "{}", lines[3]);
+        assert_eq!(lines[1], "0.00,100.00,200.00,photo,5.250,5.150,5.250,none,,,5.250,0.500,0.012,0,0,");
+        assert_eq!(lines[2], "1.00,101.00,200.00,grass,5.250,5.150,5.250,none,,,5.250,0.500,0.012,1,0,band_max");
+        assert!(lines[3].starts_with("2.00,102.00,200.00,hand,") && lines[3].ends_with(",0,1,shift+fold"), "{}", lines[3]);
         assert!(lines[4].contains(",filled,,,5.250,"), "{}", lines[4]);
-        assert_eq!(lines.iter().map(|l| l.split(',').count()).collect::<Vec<_>>(), [15; 5]);
+        assert_eq!(lines.iter().map(|l| l.split(',').count()).collect::<Vec<_>>(), [16; 5]);
         let lidar = csv(&built(vec![[Band, Band]], "LiDAR intensity"));
         assert!(lidar.lines().nth(1).unwrap().contains(",intensity,"));
     }

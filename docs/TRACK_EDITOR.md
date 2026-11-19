@@ -78,12 +78,33 @@ carry on from there:
   points nearest its first and last points, before the outline is resampled
   and smoothed. Failed if an end is over 30 m from the outline or it runs
   against the driving direction.
-- `[[edge]]`: in the edge search, every station on that side whose
-  cross-section ray (out to 15 m) crosses the line takes the crossing as its
-  edge, ahead of the photo, LiDAR intensity or mapped grass; then gap
-  filling and smoothing (15 m) as for any measured edge. The typical width
-  stays the measurement's, so the edit stays local. The message gives the
-  stations it set; none is a failure.
+- `[[edge]]`: every station on that side whose cross-section ray (out to
+  15 m from the last edge search's base) crosses the line takes the
+  crossing as its edge, ahead of the photo, LiDAR intensity or mapped
+  grass. The message gives the stations it set; none is a failure. It goes
+  in after the measurement (APE-422, `build::hand_edges`), each side on its
+  own:
+  - The measurement's width and centre are smoothed (15 m) and limited as
+    before: the width to the typical - 1.5 m .. + 3.5 m (the band), the
+    centre shift to 3 m. Without edits nothing else happens.
+  - Within 15 m of the stations an edge sets, each side is its own edge:
+    the hand line (smoothed over 2 m) where one is drawn, else that side's
+    measured edge, its gaps filled and smoothed by itself (not from the
+    width and the shift), so an edge on one side leaves the other where it
+    was measured. The hand edge escapes the band and the shift limit (the
+    asphalt is at least 4 m wide); the measured side keeps half the band
+    from the measurement's centre, so a stray edge (a shadow, a paved
+    strip) is still held as before. Over those 15 m the edges ease back
+    into the measurement's.
+  - The hairpin cap (`fit_tight_bends`: the inside and a kerb's room
+    within 0.75 of the bend's radius, under `apex_track`'s 0.8, so the
+    track loads) still holds where hand edges set the width, because the
+    track would fold there. The inside gives way first, which moves the
+    centre out and eases the bend, and the hand line is kept; only what
+    is left after 4 such tries is capped on both sides. The report says
+    where the inside gave way.
+  - `stations.csv`'s `limit` names what held each station (below).
+  - The typical width stays the measurement's, so the edit stays local.
 - `[[kerb]]`, `[[runoff]]`: `from` and `to` go to the built lap
   (`apply::stretch_s`), each to a leg of the lap passing near it: in a
   hairpin both legs pass near and the nearest centreline can be the other
@@ -125,8 +146,8 @@ One row per 1 m station of the build's lap from the start line (before the
 (`tools/track-import/src/provenance.rs`):
 
 ```text
-s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked
-1.00,97409.35,489403.96,photo,6.272,6.370,6.191,photo,6.025,5.927,6.191,-0.440,0.030,0,0
+s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit
+1.00,97409.35,489403.96,photo,6.272,6.370,6.191,photo,6.025,5.927,6.191,-0.440,0.030,0,0,
 ```
 
 - `s`: along the build's centreline [m] (the track file's own s differs by
@@ -144,7 +165,16 @@ s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_h
 - `shift` the centre shift applied (positive left) [m]; `fit_rms` the
   surface plane fit's RMS residual [m]; `refit` 1 where it was redone
   without outlying ground; `despiked` 1 where the height and bank were
-  bridged over a spike.
+  bridged over a spike;
+- `limit`: what held the width or the centre there, joined by `+` (empty:
+  nothing): `band_max` / `band_min` the measured width held to the typical
+  + 3.5 m / - 1.5 m (beside a hand edge: the measured side held to half of
+  that from the measurement's centre), `shift` the measured centre shift
+  held to 3 m, `bend` the hairpin cap, `fold` the same cap where hand
+  edges set the width (the inside gave way first), `hand_min` hand edges
+  closer than 4 m. On the stations a hand edge sets, `band_*` is only the
+  measured side's half band and `shift` does not act. The editor's
+  findings name them (`edge_off_measurement`, `width_off_measurement`).
 
 ## HTTP API
 
