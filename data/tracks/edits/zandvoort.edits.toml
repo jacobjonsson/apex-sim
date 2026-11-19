@@ -1,0 +1,177 @@
+[[edge]]
+id = "e1"
+note = "APE-411 (findings f42, f43, f45, f46): Arie Luyendykbocht's outside edge, s 3630-3815, on the asphalt's end at the barrier's inner face in the photo (the first bright barrier pixels past the asphalt, every 5 m). The build ran up to 2.1 m past it (s 3675), over the barrier to its back; the AHN4 DSM's ridge stands 0.5-0.9 m beyond the photo face (half height at 5.2-5.6 m left at s 3660-3690, photo face 4.3-4.6 m)"
+side = "left"
+points = [
+    [97317.95, 488841.91],
+    [97308.52, 488846.00],
+    [97303.86, 488848.26],
+    [97299.34, 488850.83],
+    [97294.93, 488853.57],
+    [97290.57, 488856.40],
+    [97286.29, 488859.36],
+    [97282.18, 488862.53],
+    [97278.22, 488865.87],
+    [97274.32, 488869.30],
+    [97270.57, 488872.88],
+    [97267.03, 488876.70],
+    [97263.50, 488880.52],
+    [97260.11, 488884.48],
+    [97257.05, 488888.67],
+    [97254.07, 488892.88],
+    [97251.24, 488897.21],
+    [97248.60, 488901.64],
+    [97246.16, 488906.18],
+    [97243.74, 488910.69],
+    [97241.63, 488915.35],
+    [97239.56, 488920.09],
+    [97237.88, 488924.99],
+    [97236.22, 488929.94],
+    [97234.76, 488934.95],
+    [97233.45, 488940.03],
+    [97232.33, 488945.14],
+    [97231.47, 488950.29],
+    [97230.85, 488955.47],
+    [97230.36, 488960.64],
+    [97230.06, 488965.86],
+    [97229.91, 488971.10],
+    [97230.08, 488976.34],
+    [97230.38, 488981.55],
+    [97230.91, 488986.75],
+    [97231.62, 488991.89],
+    [97232.41, 488996.95],
+]
+
+[[edge]]
+id = "e2"
+note = "APE-384 / APE-360 (finding f33): the left edge of the S after Mastersbocht (T10), s 2420-2525, on the inner side of the painted line and kerb in the photo (asphalt grey ~135, the paint 210-255, every 5 m). The build stopped 1.2-2.7 m short of it (2.68 m at s 2455) and filled the gap with a 3.2 m kerb"
+side = "left"
+points = [
+    [98064.93, 489157.21],
+    [98067.64, 489160.51],
+    [98070.06, 489164.07],
+    [98072.13, 489167.82],
+    [98073.61, 489171.72],
+    [98074.66, 489175.66],
+    [98075.49, 489179.60],
+    [98075.85, 489183.57],
+    [98075.81, 489187.52],
+    [98075.25, 489191.48],
+    [98074.39, 489195.41],
+    [98073.14, 489199.35],
+    [98071.45, 489203.26],
+    [98069.31, 489206.95],
+    [98066.78, 489210.37],
+    [98063.91, 489213.47],
+    [98060.79, 489216.26],
+    [98057.43, 489218.71],
+    [98053.87, 489220.85],
+    [98050.13, 489222.66],
+    [98041.68, 489224.96],
+]
+
+
+[[edge]]
+id = "e3"
+note = "Findings f9-f13 (Hunserug, s 860-970 left): the left edge on the outer side of the painted track-limit line in the photo (track asphalt ~150, the line 210-225, the darker paved run-off beyond it ~117). The edge search found no edge on the paved run-off (filled, f10) and the build ran 2.2-3.1 m past the line into it (s 880-915, width 12.7 m at s 900 against ~9 m between the line and the right kerb). The width floor (typical - 1.5 m = 9.6 m) will still hold it at 9.6 m"
+side = "left"
+points = [
+    [97465.23, 489262.67],
+    [97469.97, 489263.91],
+    [97474.68, 489265.40],
+    [97479.43, 489266.87],
+    [97484.19, 489268.39],
+    [97488.99, 489269.88],
+    [97493.75, 489271.52],
+    [97498.52, 489273.09],
+    [97503.32, 489274.63],
+    [97508.11, 489276.15],
+    [97512.91, 489277.61],
+    [97517.71, 489279.09],
+    [97522.52, 489280.65],
+    [97527.39, 489282.05],
+    [97532.21, 489283.54],
+    [97537.08, 489284.75],
+    [97541.90, 489286.07],
+    [97546.77, 489287.28],
+    [97551.59, 489288.61],
+    [97556.47, 489289.81],
+    [97561.37, 489290.92],
+    [97566.28, 489292.15],
+    [97571.28, 489293.12],
+]
+
+[[edge]]
+id = "e4"
+note = "Finding f35 (s 2645-2720 left, the straight after T10): the left edge on the outer side of the painted line in the photo (asphalt ~148, the line 200-238 at 5.6-6.1 m, grass ~110 beyond). The build ran up to 1.4 m past it into the grass (s 2680), the width 14.3 m against ~12 m between the lines"
+side = "left"
+points = [
+    [97923.51, 489235.47],
+    [97918.60, 489235.36],
+    [97913.66, 489235.22],
+    [97908.71, 489235.14],
+    [97903.74, 489234.97],
+    [97898.76, 489234.75],
+    [97893.78, 489234.52],
+    [97888.78, 489234.32],
+    [97883.80, 489234.02],
+    [97878.83, 489233.70],
+    [97873.91, 489233.28],
+    [97868.96, 489232.81],
+    [97864.04, 489232.40],
+    [97859.10, 489231.95],
+    [97854.21, 489231.38],
+    [97849.27, 489230.88],
+]
+
+[[edge]]
+id = "e5"
+note = "Finding f34 (s 2605-2740 right, the same straight): the right edge on the outer side of the painted line in the photo (asphalt ~160, the line at 5.5-5.9 m, the paddock's lighter paving beyond, so the search found no edge over 51 m). The build ran up to 1.2 m past it. s 2701-2719 left out: a truck and its shadow lie across the line in the photo"
+side = "right"
+points = [
+    [97963.79, 489246.70],
+    [97958.72, 489246.84],
+    [97953.66, 489247.06],
+    [97948.59, 489247.15],
+    [97943.53, 489247.24],
+    [97938.50, 489247.34],
+    [97933.42, 489247.47],
+    [97928.37, 489247.45],
+    [97923.30, 489247.39],
+    [97918.24, 489247.23],
+    [97913.18, 489247.16],
+    [97908.12, 489247.02],
+    [97903.11, 489246.80],
+    [97898.10, 489246.64],
+    [97893.09, 489246.40],
+    [97888.11, 489246.12],
+    [97883.09, 489245.81],
+    [97878.08, 489245.42],
+    [97873.05, 489245.02],
+    [97868.03, 489244.55],
+    [97847.97, 489242.22],
+    [97842.98, 489241.60],
+    [97837.97, 489241.05],
+    [97833.01, 489240.42],
+    [97827.98, 489239.83],
+]
+
+[[runoff]]
+id = "r1"
+note = "APE-364: the MSC logo beyond T10's kerb, s 2440-2507 left, is painted paving (uniform blue-grey #4e6265 in the photo, the logo's letters white on it), not grass: paved run-off from the kerb out to 17.9-23 m from the centreline (median 11 m beyond the kerb strip once e2 has moved the edge), short of the catch fence at 22-24 m"
+action = "set"
+side = "left"
+from = [98071.74, 489172.55]
+to = [98054.85, 489217.59]
+surface = "asphalt"
+depth = 11.0
+
+[[runoff]]
+id = "r2"
+note = "APE-364: the Rolex logo inside Kumho, s 3415-3502 right, is painted paving (uniform green #557260 with the logo's yellow letters; grass beyond is lighter and mottled), not grass: paved run-off from the kerb out to 18-19.5 m from the centreline at s 3420-3480, 13.5-15 m at s 3490-3500 (median 12 m beyond the kerb strip), inside the catch fence at 19-21 m"
+action = "set"
+side = "right"
+from = [97487.50, 488897.59]
+to = [97445.74, 488846.16]
+surface = "asphalt"
+depth = 12.0

@@ -1,0 +1,80 @@
+# Notes pinned on the map (track-editor; see tools/track-editor/src/notes.rs).
+# `at` is on the recipe's source grid: [easting, northing] in metres; times UTC.
+
+[[note]]
+id = "n1"
+at = [97408.95, 489403.05]
+s = 0.0
+status = "open"
+created = "2026-11-19T05:47:26Z"
+title = "Hand edits ready to review: APE-411, APE-384/360, APE-364, APE-363 (+ 3 edges from findings)"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:26Z"
+text = "Seven edits in zandvoort.edits.toml, previewed, not applied.\nAPE-411 e1: Arie Luyendykbocht's outside edge (s 3630-3815) on the barrier's inner face in the photo: the edge comes in up to 2.1 m (s 3675); width 12.7 -> 10.7 m at s 3670.\nAPE-384 / APE-360 e2: T10's left edge (s 2420-2525) out to the painted line and kerb: up to +2.9 m (s 2455), width 11.6 -> 14.2 m; the 3.2 m kerb is measured again as 1.1 m.\nAPE-364 r1, r2: paved run-off over the MSC logo (T10 left, s 2440-2505, 11 m, 648 m2) and the Rolex logo (Kumho right, s 3413-3500, 12 m, 1004 m2).\nAPE-363: no edit; Hans Ernst's gravel is cut by the hairpin's inner limit in apex_track, see the note there.\nFrom the findings: e3 Hunserug left (s 860-970) back to the track-limit line out of the paved run-off (width 12.7 -> 9.65 m at s 900, held at the 9.6 m floor); e4, e5 the straight after T10 (s 2605-2740) both edges onto the lines (width 14.3 -> 11.8 m at s 2680).\nPreview: every edit applied, no new check warnings, lap 4256.9 -> 4253.8 m. Findings 62 -> 45 (fail 17 -> 16, warn 33 -> 19, info 12 -> 10); one new warn (s 3810-3816 right, the inside guard rail) is the raw photo search overshooting at 5 stations, the built edge did not move. Robot laps 3/3 valid both builds; lap 2 2:01.793 -> 2:01.714, inside the [121.20, 122.20] window.\nPlease review in Preview and apply when happy. Applying rewrites data/tracks/zandvoort.* (the FF1600 envelope's frozen inputs), so cargo xtask envelope will need review and its reference re-saved with your OK."
+
+[[note]]
+id = "n2"
+at = [97282.01, 488862.44]
+s = 3670.0
+status = "open"
+created = "2026-11-19T05:47:44Z"
+title = "Arie Luyendykbocht: photo face or DSM ridge for the outside edge? (e1, APE-411)"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:44Z"
+text = "Question on e1. I put the outside edge on the barrier's inner face as the photo shows it (the first bright barrier pixels past the asphalt, 4.2-4.6 m left at s 3660-3690). The AHN4 DSM's ridge stands 0.5-0.9 m further out (half height 5.2-5.6 m), and the example file's e1 used the DSM (0.2 m inside its foot), which keeps ~0.8 m more asphalt. The checkered band in the photo is ~1.2 m wide (4.4-5.6 m) and the ridge sits on its outer half, so I read the band as the barrier seen from above. If you see the barrier differently on the rig or in the 3D view, e1 is easy to shift. The scenery wall follows the edge (0.3 m past the 1 m strip), so it moves in with it: from 7.9 to about 5.7 m left of the current centreline at s 3670."
+
+[[note]]
+id = "n3"
+at = [97497.99, 489165.11]
+s = 3100.0
+status = "open"
+created = "2026-11-19T05:47:44Z"
+title = "Hans Ernst gravel (APE-363): an edit can't fix it"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:44Z"
+text = "No edit for APE-363. The photo has 2,841 m2 of gravel at Hans Ernst, the track 1,317 m2. The zone (s 3055-3148 left) is measured right: depth 29.5 m beyond the kerb strip, and that is in the track file. The track draws only ~15 m of it because apex_track stops a verge at a bend's inner limit (the inside normals of the hairpin meet), so the lower half of the trap, towards the CM.com strip, is cut off. A [[runoff]] edit only sets the same depth again. Fixing it needs apex_track to let run-off reach past the inner limit (an area, or up to the barriers). Shall I file that as an issue?"
+
+[[note]]
+id = "n4"
+at = [97749.45, 489269.77]
+s = 1150.0
+status = "open"
+created = "2026-11-19T05:47:44Z"
+title = "Back section is narrower than the width floor (findings f14-f30)"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:44Z"
+text = "Question. From Hunserug to past Scheivlak (s ~950-1900) the painted lines are 8.5-9.5 m apart (inner sides; s 960-1850 sampled), but the build keeps every width within 1.5 m below the typical (11.1 - 1.5 = 9.6 m, WIDTH_BELOW in track-import), so both edges sit 0.3-1.0 m outside the lines there. That is most of the edge_off_measurement and width_off_measurement findings at s 1055-1862 (f15-f18, f21, f24-f30). Hand edges can't get under the floor (e3 at Hunserug stops at 9.65 m). Do you want the floor lowered for Zandvoort (an importer change, then this section re-checked), or is 9.6 m wide enough?"
+
+[[note]]
+id = "n5"
+at = [97408.29, 489269.26]
+s = 800.0
+status = "open"
+created = "2026-11-19T05:47:44Z"
+title = "Hugenholtzbocht outside edge: unmeasured, left as is (f7, f8)"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:44Z"
+text = "Doubt, no edit. The right (outside) edge at s 760-841 is not measured (f8): the track asphalt (~165) meets a paved strip (~130) with only a faint line (177-194), too weak to trace reliably. The filled edge sits 0.4-0.8 m inside that line at s 800-840, 0-0.4 m at s 760-780. f7 (left built up to 1.3 m outside the measurement) is the measurement's fault: the photo puts the kerb's inner side at 5.9-6.0 m and the built edge is within 0.7 m of it. Worth a look in the 3D view if the outside feels narrow."
+
+[[note]]
+id = "n6"
+at = [97541.90, 489148.25]
+s = 3046.0
+status = "open"
+created = "2026-11-19T05:47:44Z"
+title = "Hans Ernst entry: the asphalt runs 1.4 m onto the inside kerb (f37)"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:47:44Z"
+text = "Doubt, no edit. At s 3037-3052 right the photo puts the kerb's inner side at 5.3-5.7 m (measured consistently) but the build's edge is at 6.6-7.0 m, 1.4 m onto the kerb: the 15 m width smoothing cannot follow the short apex. An [[edge]] goes through the same smoothing, so it would not help; it needs a shorter smoothing at kerbed apexes in track-import. The robot doesn't seem to use it (no offs), but a driver could cut there."
