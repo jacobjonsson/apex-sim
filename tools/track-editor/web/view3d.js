@@ -80,6 +80,10 @@ export class View3D {
     this.centreOnMap();
     this.load();
     this.resize();
+    // Its keys (+ and - stretch the heights, Esc closes) are the canvas's:
+    // opened from the button, focus stayed there and Esc did nothing while
+    // + and - zoomed the hidden map (APE-427).
+    this.canvas.focus();
   }
 
   init() {

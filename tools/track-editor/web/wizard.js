@@ -783,9 +783,30 @@ function recipePage() {
   if (!recipeChecked() && L.validId(S.id) && !M.busy.recipe && !M.err.recipe) checkRecipe(false);
 }
 
+/** On Fetch and Build: the recipe on disk is not what was chosen since. */
+function staleBox() {
+  return writtenStale() ? h('div', { class: 'wz-box warn' }, 'The choices changed since the recipe was written; this step reads the file as written. ',
+    h('button', { class: 'link', onclick: () => go('recipe') }, 'Write it again')) : null;
+}
+
+/** What the recipe says, as a key: the check's and the write's (not whether to replace). */
+function recipeKey() {
+  return JSON.stringify({ ...recipeBody(true), overwrite: false });
+}
+
+/**
+ * Whether the choices changed since the recipe was written (a source
+ * option, the lap, a field): the file on disk is not what the wizard shows.
+ */
+function writtenStale() {
+  if (!S.written || !S.written.key || S.written.id !== S.id) return false;
+  const st = lapState();
+  return !!(st && !st.recipe.error) && S.written.key !== recipeKey();
+}
+
 /** The last check's answer if it is for the recipe as it stands now. */
 function recipeChecked() {
-  return M.check && M.checkKey === JSON.stringify(recipeBody(true)) ? M.check : null;
+  return M.check && M.checkKey === recipeKey() ? M.check : null;
 }
 
 /** The recipe page's parts that follow the form: paths, the id's hint, the buttons, the check. */
@@ -804,7 +825,9 @@ function recipeLive() {
       h('span', { class: 'spacer' }),
       h('button', { class: 'primary', disabled: !checked || checked.written || !idOk || !!M.busy.recipe || (checked.exists && !S.overwrite), onclick: () => checkRecipe(true) }, checked && checked.written ? 'Written' : 'Write recipe')),
     errBox('recipe'),
-    S.written && S.written.id === S.id ? h('div', { class: 'wz-box ok' }, `Written: ${S.written.path} (${S.written.time}). `, h('button', { class: 'link', onclick: () => go('fetch') }, 'Next: fetch the inputs')) : null,
+    S.written && S.written.id === S.id ? (writtenStale()
+      ? h('div', { class: 'wz-box warn' }, `Changed since it was written to ${S.written.path} (${S.written.time}): fetch and build read the file, so tick "replace" and write it again.`)
+      : h('div', { class: 'wz-box ok' }, `Written: ${S.written.path} (${S.written.time}). `, h('button', { class: 'link', onclick: () => go('fetch') }, 'Next: fetch the inputs'))) : null,
     checked ? [h('h2', null, checked.written ? `The recipe, as written to ${checked.path}` : checked.exists ? `The recipe (replaces ${checked.path})` : 'The recipe, as it will be written'), h('pre', { class: 'wz-toml' }, tomlView(checked.text))] : h('p', { class: 'wz-muted' }, 'Check shows the recipe before anything is written; the importer\'s own loader checks it.'),
   );
 }
@@ -825,11 +848,11 @@ async function checkRecipe(write) {
   M.busy.recipe = true; M.err.recipe = null;
   if (S.step === 'recipe') recipeLive();
   const bodyNow = recipeBody(!write);
-  const key = JSON.stringify(recipeBody(true));
+  const key = recipeKey();
   try {
     const r = await wapi.recipe(bodyNow);
     if (write) {
-      S.written = { id: r.id, path: r.path, time: new Date().toLocaleTimeString() };
+      S.written = { id: r.id, path: r.path, time: new Date().toLocaleTimeString(), key };
       S.plan = null;
       S.overwrite = false;
       save();
@@ -843,7 +866,7 @@ async function checkRecipe(write) {
   if (S.step === 'recipe') {
     recipeLive();
     // Typed into while it ran: check what stands now.
-    if (!write && M.checkKey !== JSON.stringify(recipeBody(true)) && !M.err.recipe) scheduleCheck();
+    if (!write && M.checkKey !== recipeKey() && !M.err.recipe) scheduleCheck();
   }
   go2nav();
 }
@@ -855,12 +878,15 @@ function fetchPage() {
   const plan = S.plan;
   const job = S.jobs.fetch;
   const todo = plan ? plan.files.filter((f) => /^(download|replace)$/.test(f.action || '')) : [];
+  // No plan yet (or the recipe was written again): the dry run downloads nothing, so run it.
+  if (!plan && id && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
   // A plan from before the last fetch ended lists files now on disk: run it again.
   if (plan && job && job.status !== 'running' && job.finished && !(plan.at > job.finished) && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
   page(
     h('h2', null, `Fetch the inputs: ${S.written ? S.written.path : ''}`),
     h('p', null, 'First a dry run: track-import fetch --dry-run lists each file, where it comes from and its estimated size, and downloads nothing. Fetch then downloads them into data/raw/', h('span', { class: 'mono' }, id || ''), '/ (git-ignored), after you confirm.'),
     h('div', { class: 'wz-actions' }, h('button', { disabled: !!M.busy.plan, onclick: () => loadPlan(id) }, M.busy.plan ? 'Running the dry run…' : plan ? 'Dry run again' : 'Show the plan (dry run)')),
+    staleBox(),
     errBox('plan'),
     plan ? [
       plan.error ? h('div', { class: 'wz-box fail mono' }, plan.error) : null,
@@ -934,6 +960,7 @@ function buildPage() {
       h('button', { class: 'danger', disabled: running, onclick: () => confirmApply(id) }, 'Apply…'),
       h('span', { class: 'spacer' }),
       h('button', { disabled: !(ap && ap.status === 'ok'), title: 'Reload the editor on the new track', onclick: () => openInEditor(id) }, 'Open in editor')),
+    staleBox(),
     errBox('build'),
     pv ? jobView('preview', pv) : null,
     ap ? jobView('apply', ap) : null,

@@ -772,7 +772,10 @@ app.apply = async () => {
   if (app.dirty && !(await app.save())) return;
   const ok = await modal('Apply the edits to data/?', h('div', null,
     h('p', null, 'This rebuilds ', h('span', { class: 'mono' }, app.track.file), ', its heightmap and scenery in ', h('span', { class: 'mono' }, 'data/'), ' from the recipe and the edits file.'),
-    h('p', null, 'The FF1600 envelope\'s frozen track inputs change with it: ', h('span', { class: 'mono' }, 'cargo xtask envelope'), ' will need review, and saving the reference again needs Jacob\'s approval.'),
+    // Only a track the FF1600 envelope pins (Zandvoort) has frozen inputs (APE-427).
+    app.track.frozen
+      ? h('p', null, 'The FF1600 envelope\'s frozen track inputs change with it: ', h('span', { class: 'mono' }, 'cargo xtask envelope'), ' will need review, and saving the reference again needs Jacob\'s approval.')
+      : h('p', null, 'No governed reference pins this track\'s files; its library entry\'s robot_lap window may need measuring again (', h('span', { class: 'mono' }, 'drive lap 3'), ').'),
     h('p', null, 'Preview first if you have not.')),
   [{ label: 'Cancel', value: false }, { label: 'Apply to data/', value: true, class: 'danger' }]);
   if (!ok) return;
@@ -1072,7 +1075,8 @@ function onKey(ev) {
       if (app.selected) { const id = app.selected; app.change(`delete ${id}`, (e) => E.remove(e, id)); app.select(null); }
       break;
     case 'Escape':
-      if (app.selected) app.select(null);
+      if (app.view3d.on) app.view3d.toggle(false); // focus elsewhere than the 3D view
+      else if (app.selected) app.select(null);
       else if (app.pinned != null) app.pinStation(null);
       break;
     default: return;
