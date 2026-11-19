@@ -139,6 +139,34 @@ pub struct Measured {
     pub half: f64,
     pub fit_rms: f64,
     pub despiked: bool,
+    /// The limits that held the width or centre there (`band_max`,
+    /// `band_min`, `shift`, `bend`, `fold`, `hand_min` joined by `+`; empty:
+    /// none, or a `stations.csv` from before APE-422).
+    pub limit: String,
+}
+
+/// The limits that held the width over stations `r` (each name once, in
+/// the order met), for a finding's text.
+fn limits_over(m: &[Option<Measured>], r: (usize, usize)) -> Vec<String> {
+    let n = m.len();
+    let mut names: Vec<String> = Vec::new();
+    for k in 0..(r.1 + n - r.0) % n + 1 {
+        if let Some(row) = &m[(r.0 + k) % n] {
+            for name in row.limit.split('+').filter(|v| !v.is_empty()) {
+                if !names.iter().any(|x| x == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// A finding's note on the limits over its stretch: " (held by the width
+/// limits: band_min)", or `otherwise` where none acted.
+fn limits_note(m: &[Option<Measured>], r: (usize, usize), otherwise: &str) -> String {
+    let names = limits_over(m, r);
+    if names.is_empty() { otherwise.to_string() } else { format!("; held by the limits: {}", names.join(", ")) }
 }
 
 /// A solid barrier (frame points).
@@ -314,7 +342,13 @@ pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> 
                 r,
                 None,
                 -both,
-                format!("built asphalt up to {:.2} m {way} than measured over {len:.0} m (left edge {:+.2} m, right {:+.2} m off the measured; the width's limits or smoothing?)", both.abs(), -pa, -pb),
+                format!(
+                    "built asphalt up to {:.2} m {way} than measured over {len:.0} m (left edge {:+.2} m, right {:+.2} m off the measured{})",
+                    both.abs(),
+                    -pa,
+                    -pb,
+                    limits_note(m, r, "; the smoothing?")
+                ),
             ));
             break;
         }
@@ -333,7 +367,7 @@ pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> 
                 r,
                 Some(side),
                 peak,
-                format!("built {} edge up to {:.2} m {way} the measured edge over {len:.0} m (the asphalt stops {what} what was measured)", SIDES[side], peak.abs()),
+                format!("built {} edge up to {:.2} m {way} the measured edge over {len:.0} m (the asphalt stops {what} what was measured{})", SIDES[side], peak.abs(), limits_note(m, r, "")),
             ));
         }
     }
@@ -648,6 +682,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<([f64; 2], Measured)>, String> {
     let off = [col("left_off")?, col("right_off")?];
     let half = col("left_half")?;
     let (rms, despiked) = (col("fit_rms")?, col("despiked")?);
+    let limit = col("limit").ok();
     let mut out = Vec::new();
     for (k, line) in lines.enumerate() {
         let f: Vec<&str> = line.split(',').collect();
@@ -661,6 +696,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<([f64; 2], Measured)>, String> {
                 half: h,
                 fit_rms: num(rms).unwrap_or(0.0),
                 despiked: f.get(despiked) == Some(&"1"),
+                limit: limit.and_then(|i| f.get(i)).map_or(String::new(), |v| (*v).to_string()),
             },
         ));
     }
@@ -847,7 +883,7 @@ mod tests {
     }
 
     fn row(src: &str, off: Option<f64>) -> Option<Measured> {
-        Some(Measured { src: [src.to_string(), "photo".to_string()], off: [off, Some(5.0)], half: 5.0, fit_rms: 0.02, despiked: false })
+        Some(Measured { src: [src.to_string(), "photo".to_string()], off: [off, Some(5.0)], half: 5.0, fit_rms: 0.02, despiked: false, limit: String::new() })
     }
 
     #[test]
@@ -889,7 +925,14 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].severity, Severity::Fail);
         assert!(f[0].s_from >= 40.0 && f[0].s_to <= 60.0 && f[0].value > 1.1, "{f:?}");
-        assert!(f[0].message.contains("inside"));
+        assert!(f[0].message.contains("inside") && !f[0].message.contains("held by"), "{}", f[0].message);
+        // The limits stations.csv names over the stretch go in the text.
+        let mut held = m.clone();
+        for r in held[45..50].iter_mut().flatten() {
+            r.limit = "band_max+shift".into();
+        }
+        let f = edges_off_measurement(&lap, &held);
+        assert!(f[0].message.ends_with("; held by the limits: band_max, shift)"), "{}", f[0].message);
     }
 
     #[test]
@@ -977,6 +1020,10 @@ mod tests {
         assert_eq!(rows[0].1.src, ["photo".to_string(), "filled".to_string()]);
         assert_eq!(rows[0].1.off, [Some(5.4), None]);
         assert!(rows[1].1.despiked && rows[1].1.fit_rms == 0.18);
+        // Without the limit column (before APE-422) none is read.
+        assert!(rows.iter().all(|r| r.1.limit.is_empty()));
+        let with_limit = text.replacen("despiked\n", "despiked,limit\n", 1).replacen(",0.180,1,1\n", ",0.180,1,1,band_min+fold\n", 1);
+        assert_eq!(parse_csv(&with_limit).unwrap()[1].1.limit, "band_min+fold");
         let m = align(&lap, &rows);
         assert_eq!(m.iter().map(|r| r.as_ref().map(|r| r.src[0].clone())).collect::<Vec<_>>(), [Some("photo".into()), Some("grass".into()), Some("hand".into()), Some("hand".into()), None]);
     }

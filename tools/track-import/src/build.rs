@@ -15,7 +15,10 @@
 //!    width is the median of the two-sided widths; with fewer than 10 % of
 //!    stations mapped on both sides it is the recipe's `width`. Both are
 //!    interpolated over the gaps, smoothed over 15 m and limited (shift
-//!    3 m), which also absorbs most of the few metres of datum-shift error.
+//!    3 m, width typical - 1.5 .. + 3.5 m), which also absorbs most of the
+//!    few metres of datum-shift error. Hand-drawn edges (the edits file's
+//!    `[[edge]]`) go in after, each side on its own and free of those
+//!    limits (`hand_edges`, APE-422).
 //! 3. **Surface:** at every station a plane is fitted to the LiDAR heights
 //!    across the asphalt (0.6 m in from each edge, 1 m either side along
 //!    the track, 0.5 m apart): its height on the centreline is the track
@@ -84,8 +87,8 @@ pub struct Settings {
 /// An asphalt edge drawn by hand on one side: at every station whose
 /// cross-section ray (out to [`FORCED_REACH`]) crosses `points`, the
 /// crossing is the edge on that side, in place of the photo's, the
-/// intensity's or the mapped grass's; the gaps between and the smoothing
-/// treat it as any measured edge.
+/// intensity's or the mapped grass's. It goes in over the measured edges
+/// side by side, free of the width limits (see `hand_edges`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForcedEdge {
     /// The left side (in the direction of travel), else the right.
@@ -213,6 +216,8 @@ const FADE: f64 = apex_track::HEIGHTMAP_FADE;
 pub const HEIGHT_SCALE: f64 = 0.01;
 
 type P = (f64, f64);
+/// Per station [left, right]: an edge's distance along the ray, if any [m].
+type Sides = [Option<f64>; 2];
 
 /// The result: the track's knots, the ground and a report.
 #[derive(Debug, Clone)]
@@ -292,19 +297,32 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     // again from the centre moved onto the middle of the asphalt (where the
     // mapped outline runs metres off-centre, the near edge is too close to
     // find from it).
+    // The hand-drawn edges are looked for in the last pass only, from its
+    // base; they go in after the measurement (`hand_edges`).
     let forced = &settings.forced_edges;
-    let first = edge_pass(&pts, &lefts, edges, intensity, forced, settings.width, n)?;
-    let (pass, shift, pass_base) = if intensity.is_empty() {
+    let first = edge_pass(&pts, &lefts, edges, intensity, if intensity.is_empty() { forced } else { &[] }, settings.width, n)?;
+    let (pass, mut shift, pass_base) = if intensity.is_empty() {
         let shift = first.shift.clone();
         (first, shift, (pts.clone(), lefts.clone()))
     } else {
         let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
         let base_lefts = left_normals(&base);
-        let second = edge_pass(&base, &base_lefts, edges, intensity, forced, settings.width, n)?;
-        let shift: Vec<f64> = (0..n).map(|i| (first.shift[i] + second.shift[i]).clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+        let mut second = edge_pass(&base, &base_lefts, edges, intensity, forced, settings.width, n)?;
+        let shift: Vec<f64> = (0..n)
+            .map(|i| {
+                let sum = first.shift[i] + second.shift[i];
+                let held = sum.clamp(-SHIFT_LIMIT, SHIFT_LIMIT);
+                if held != sum {
+                    second.limits[i].add(Limits::SHIFT);
+                }
+                held
+            })
+            .collect();
         (second, shift, (base, base_lefts))
     };
-    let EdgePass { width, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, .. } = pass;
+    let EdgePass { mut width, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, .. } = pass;
+    // The hand edges, each side over its measured edge (no edits: none).
+    let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), typical, (&mut shift, &mut width, &mut limits));
     // Against the mapped grass alone (the first pass without the edge
     // source; None if that could not measure a width).
     let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
@@ -341,14 +359,49 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     report.push(format!("centre moved {s_lo:+.1} .. {s_hi:+.1} m (positive left) onto the middle of the asphalt"));
 
     // Shifted centreline, resampled; width carried by fraction of the lap.
-    let moved: Vec<P> = (0..n).map(|i| (pts[i].0 + shift[i] * lefts[i].0, pts[i].1 + shift[i] * lefts[i].1)).collect();
-    let centre = resample(&smooth_points(&resample(&moved, DS), CENTRE_SIGMA / DS), DS);
+    // Where hand edges set a width the bend cannot take (the fold limit,
+    // `fit_tight_bends`), the inside gives way, not both edges: the centre
+    // moves out with it, which eases the bend, so it is done again on the
+    // new centre (without edits: once, as before).
+    let mut tries = 0;
+    let mut gave = vec![0.0f64; n];
+    let (centre, width, narrowed, bent) = loop {
+        let moved: Vec<P> = (0..n).map(|i| (pts[i].0 + shift[i] * lefts[i].0, pts[i].1 + shift[i] * lefts[i].1)).collect();
+        let centre = resample(&smooth_points(&resample(&moved, DS), CENTRE_SIGMA / DS), DS);
+        let m = centre.len();
+        let wide: Vec<f64> = (0..m).map(|j| interp_closed(&width, j as f64 * n as f64 / m as f64)).collect();
+        // Where a hand edge has a say in the width (none without edits).
+        let by_hand: Vec<bool> = if hand_weight.is_empty() { vec![false; m] } else { (0..m).map(|j| interp_closed(&hand_weight, j as f64 * n as f64 / m as f64) > 0.0).collect() };
+        let (capped, line, held) = fit_tight_bends(&centre, wide.clone(), &by_hand);
+        tries += 1;
+        if tries > FOLD_TRIES || !held.iter().any(|h| h.has(Limits::FOLD)) {
+            break (centre, capped, line, held);
+        }
+        for i in (0..n).filter(|&i| hand_weight[i] > 0.0) {
+            let j = ((i as f64 * m as f64 / n as f64).round() as usize) % m;
+            if !held[j].has(Limits::FOLD) {
+                continue;
+            }
+            // For a round bend the inside giving way by x moves the centre
+            // out by x / 2 and the cap by BEND_SHARE x / 2 per side.
+            let x = (wide[j] - capped[j]) / (1.0 + BEND_SHARE);
+            let (a, b, c) = (centre[(j + m - 3) % m], centre[j], centre[(j + 3) % m]);
+            let inside_left = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0) > 0.0;
+            width[i] -= x;
+            shift[i] += if inside_left { -0.5 * x } else { 0.5 * x };
+            gave[i] += x;
+            limits[i].add(Limits::FOLD);
+        }
+    };
     let m = centre.len();
-    let width: Vec<f64> = (0..m).map(|j| interp_closed(&width, j as f64 * n as f64 / m as f64)).collect();
-    let (width, narrowed) = fit_tight_bends(&centre, width);
-    if let Some(line) = narrowed {
-        report.push(line);
+    let given = gave.iter().filter(|&&x| x > 0.0).count();
+    if given > 0 {
+        report.push(format!(
+            "the inside gave way at {given} stations (up to {:.1} m) where hand edges set a width the bend could not take (it would fold), the hand line kept",
+            gave.iter().fold(0.0f64, |a, &x| a.max(x))
+        ));
     }
+    report.extend(narrowed);
     let lefts = left_normals(&centre);
 
     // Start/finish line.
@@ -502,7 +555,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations: Vec<[f64; 5]> = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
     let fits = FitColumns { rms: fit_rms, refit, despiked };
-    let provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, fits);
+    let provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, (&limits, &bent), fits);
     Ok(Built { knots, profile, width: typical, width_measured, width_from_recipe: !measured, edges_from_intensity: from_intensity, edges_found: found, edges_what: intensity.what, edges_from_grass_alone: grass_alone, origin, heightmap, report, stations, start_miss, max_grade: grade, fit_residual: residual, missing_ground: missing, forced_edges_set: forced_set, provenance })
 }
 
@@ -519,7 +572,8 @@ struct FitColumns {
 /// per pass station), its measured edge points measured again from the
 /// final centreline (`centre`, `lefts`, from the start line: the
 /// unrotated order's station `start` first), and the surface fit's columns.
-fn provenance(centre: &[P], lefts: &[P], start: usize, base: &(Vec<P>, Vec<P>), (hits, sources): (&[[Option<f64>; 2]], &[[EdgeFrom; 2]]), shift: &[f64], fits: FitColumns) -> Provenance {
+#[allow(clippy::too_many_arguments)]
+fn provenance(centre: &[P], lefts: &[P], start: usize, base: &(Vec<P>, Vec<P>), (hits, sources): (&[[Option<f64>; 2]], &[[EdgeFrom; 2]]), shift: &[f64], (limits, bent): (&[Limits], &[Limits]), fits: FitColumns) -> Provenance {
     let (m, n) = (centre.len(), hits.len());
     let mut p = Provenance { fit_rms: fits.rms, refit: fits.refit, despiked: fits.despiked, ..Provenance::default() };
     let mut s = 0.0;
@@ -542,6 +596,9 @@ fn provenance(centre: &[P], lefts: &[P], start: usize, base: &(Vec<P>, Vec<P>), 
         p.raw.push(hits[i]);
         p.raw_offset.push(offset);
         p.shift.push(interp_closed(shift, u));
+        let mut limit = limits[i];
+        limit.add(bent[(j + start) % m]);
+        p.limit.push(limit);
     }
     p
 }
@@ -689,6 +746,13 @@ struct EdgePass {
     /// Smoothed width and centre shift (positive left) per station [m].
     width: Vec<f64>,
     shift: Vec<f64>,
+    /// Per station, the limits that held the width or the shift.
+    limits: Vec<Limits>,
+    /// Per station [left, right]: what the measurement found and the
+    /// hand-drawn edge, if one meets it (distances along the ray from the
+    /// pass's base point [m]).
+    measured_hits: Vec<[Option<f64>; 2]>,
+    hand: Vec<[Option<f64>; 2]>,
     /// Median width where both edges are found, or the recipe's.
     typical: f64,
     /// Enough stations have both edges for `typical` to be measured.
@@ -723,6 +787,54 @@ pub enum EdgeFrom {
     Filled,
 }
 
+/// The limits that held a station's width or centre (`stations.csv`'s
+/// `limit`): a set of the flags below.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits(u8);
+
+impl Limits {
+    pub const NONE: Self = Self(0);
+    /// The measured width held to the typical + [`WIDTH_ABOVE`].
+    pub const BAND_MAX: Self = Self(1);
+    /// ... to the typical - [`WIDTH_BELOW`].
+    pub const BAND_MIN: Self = Self(2);
+    /// The measured centre shift held to [`SHIFT_LIMIT`].
+    pub const SHIFT: Self = Self(4);
+    /// The hairpin cap (`fit_tight_bends`: a bend whose outer edge was
+    /// not found).
+    pub const BEND: Self = Self(8);
+    /// Where a hand edge sets the width: the same cap, the inside having
+    /// given way first (the hand line kept; see `build`).
+    pub const FOLD: Self = Self(16);
+    /// Where a hand edge sets the width: held to [`HAND_MIN_WIDTH`].
+    pub const HAND_MIN: Self = Self(32);
+    const NAMES: [(Self, &'static str); 6] = [
+        (Self::BAND_MAX, "band_max"),
+        (Self::BAND_MIN, "band_min"),
+        (Self::SHIFT, "shift"),
+        (Self::BEND, "bend"),
+        (Self::FOLD, "fold"),
+        (Self::HAND_MIN, "hand_min"),
+    ];
+
+    pub fn add(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0 && other.0 != 0
+    }
+
+    /// The flags' names joined by `+` (empty for none).
+    pub fn names(self) -> String {
+        Self::NAMES.iter().filter(|(f, _)| self.has(*f)).map(|(_, name)| *name).collect::<Vec<_>>().join("+")
+    }
+}
+
 /// What the build measured at each station of the lap (1 m apart, from
 /// the start line, as `Built::stations`), for the diagnostics'
 /// `stations.csv` (APE-412): where the numbers came from, before smoothing.
@@ -741,6 +853,8 @@ pub struct Provenance {
     pub raw_offset: Vec<[Option<f64>; 2]>,
     /// The centre shift applied (positive left) [m].
     pub shift: Vec<f64>,
+    /// The limits that held the width or the centre there.
+    pub limit: Vec<Limits>,
     /// The surface plane fit's RMS residual [m], and whether it was redone
     /// robustly.
     pub fit_rms: Vec<f64>,
@@ -774,10 +888,11 @@ fn ray_crossing(p: P, dir: P, line: &[P]) -> Option<f64> {
 /// else the mapped grass edge. Width is the sum where both are found; the
 /// centre shift moves the station to their middle (or half the typical
 /// width from the one found); both are interpolated over gaps, smoothed
-/// and limited. Hand-drawn edges (`forced`) take the place of what is found
-/// at the stations whose cross-section they meet, but the typical width
-/// (and the widths' spread) is the measurement's alone: a hand edit stays
-/// local.
+/// and limited. Hand-drawn edges (`forced`) are found where they meet a
+/// station's cross-section (`hand`, and in place of the measurement in
+/// `hits` and `sources`, the provenance), but the width, the shift and the
+/// typical width are the measurement's alone: `hand_edges` puts the hand
+/// edges in afterwards.
 fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
     let mut from_intensity = 0usize;
     let mut forced_set = vec![0usize; forced.len()];
@@ -828,8 +943,11 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         (false, None) => return Err(format!("only {} of {n} stations have mapped edges on both sides; set `width` in the recipe", both.len())),
     };
     let width_10_90 = if both.is_empty() { (typical, typical) } else { (both[both.len() / 10], both[both.len() * 9 / 10]) };
-    let width_raw: Vec<Option<f64>> = hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
-    let shift_raw: Vec<Option<f64>> = hits
+    // The width and shift are the measurement's alone: the hand edges go
+    // in afterwards, edge by edge (`hand_edges`), so they neither move the
+    // other side nor meet the limits.
+    let width_raw: Vec<Option<f64>> = measured_hits.iter().map(|h| Some(h[0]? + h[1]?)).collect();
+    let shift_raw: Vec<Option<f64>> = measured_hits
         .iter()
         .map(|h| match *h {
             [Some(l), Some(r)] => Some(0.5 * (l - r)),
@@ -838,14 +956,37 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
             [None, None] => None,
         })
         .collect();
+    let mut limits = vec![Limits::NONE; n];
     let width: Vec<f64> = smooth_closed(&fill_gaps(&width_raw, typical), EDGE_SIGMA / DS)
         .into_iter()
-        .map(|w| w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE))
+        .zip(&mut limits)
+        .map(|(w, lim)| {
+            let held = w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE);
+            if held < w {
+                lim.add(Limits::BAND_MAX);
+            } else if held > w {
+                lim.add(Limits::BAND_MIN);
+            }
+            held
+        })
         .collect();
-    let shift: Vec<f64> = smooth_closed(&fill_gaps(&shift_raw, 0.0), EDGE_SIGMA / DS).into_iter().map(|c| c.clamp(-SHIFT_LIMIT, SHIFT_LIMIT)).collect();
+    let shift: Vec<f64> = smooth_closed(&fill_gaps(&shift_raw, 0.0), EDGE_SIGMA / DS)
+        .into_iter()
+        .zip(&mut limits)
+        .map(|(c, lim)| {
+            let held = c.clamp(-SHIFT_LIMIT, SHIFT_LIMIT);
+            if held != c {
+                lim.add(Limits::SHIFT);
+            }
+            held
+        })
+        .collect();
     Ok(EdgePass {
         width,
         shift,
+        limits,
+        measured_hits,
+        hand,
         typical,
         measured,
         both: both.len() as f64 / n as f64,
@@ -857,6 +998,104 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         hits,
         sources,
     })
+}
+
+/// A hand edge eases into the measured edge over this either side of the
+/// stations it sets [m].
+const HAND_EASE: f64 = 15.0;
+/// The hand line's own smoothing [m] (sigma): it is drawn, not measured,
+/// so it only loses the corners between its points.
+const HAND_SIGMA: f64 = 2.0;
+/// The narrowest asphalt hand edges may make [m].
+const HAND_MIN_WIDTH: f64 = 4.0;
+
+/// Puts the hand-drawn edges over the measured ones, each side on its own
+/// (APE-422). `shift` and `width` (relative to `pts`, along its normals
+/// `lefts`) are the measurement's, smoothed and limited; `hits` are what
+/// the last pass measured and the hand edges it met, per station [left,
+/// right] along the rays from its `base`.
+///
+/// Near a hand edge (within [`HAND_EASE`] of a station it sets) each side's
+/// edge is its own: the hand line where one is drawn (smoothed over
+/// [`HAND_SIGMA`]), else that side's measured edge (its gaps filled and
+/// smoothed over [`EDGE_SIGMA`] by itself, not from the width and the
+/// shift, and held to half the width band from the measurement's centre),
+/// so a hand edge does not move the other side. The width and shift there
+/// are the two edges' sum and middle: a hand edge is free of the width
+/// band and the shift limit (at least [`HAND_MIN_WIDTH`] wide). Over the
+/// ease they blend back into the measurement's, which is left exactly as
+/// it was everywhere else. The hairpin cap still holds where the bend
+/// would fold (`build` lets the inside give way first).
+///
+/// Returns each station's weight of the hand edges (0: the measurement's
+/// alone, 1: each side its own), empty when no hand edge meets the lap.
+fn hand_edges(pts: &[P], lefts: &[P], base: &(Vec<P>, Vec<P>), (measured, hand): (&[Sides], &[Sides]), typical: f64, (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<f64> {
+    let n = pts.len();
+    if hand.iter().all(|h| h[0].is_none() && h[1].is_none()) {
+        return Vec::new();
+    }
+    // A distance along `base`'s ray as an outward offset from `pts`.
+    let offset = |i: usize, side: usize, t: f64| {
+        let sign = if side == 0 { 1.0 } else { -1.0 };
+        let (b, l) = (base.0[i], base.1[i]);
+        let q = (b.0 + sign * t * l.0, b.1 + sign * t * l.1);
+        sign * ((q.0 - pts[i].0) * lefts[i].0 + (q.1 - pts[i].1) * lefts[i].1)
+    };
+    let reach = (HAND_EASE / DS).round() as isize;
+    let mut weight = vec![[0.0f64; 2]; n];
+    let mut line: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for side in 0..2 {
+        let drawn: Vec<Option<f64>> = (0..n).map(|i| hand[i][side].map(|t| offset(i, side, t))).collect();
+        if drawn.iter().all(Option::is_none) {
+            continue;
+        }
+        for i in (0..n).filter(|&i| drawn[i].is_some()) {
+            for k in -reach..=reach {
+                let t = 1.0 - k.unsigned_abs() as f64 / (reach + 1) as f64;
+                let j = (i as isize + k).rem_euclid(n as isize) as usize;
+                weight[j][side] = weight[j][side].max(t * t * (3.0 - 2.0 * t));
+            }
+        }
+        line[side] = smooth_closed(&fill_gaps(&drawn, 0.0), HAND_SIGMA / DS);
+    }
+    let own: [Vec<f64>; 2] = std::array::from_fn(|side| {
+        let found: Vec<Option<f64>> = (0..n).map(|i| measured[i][side].map(|t| offset(i, side, t))).collect();
+        smooth_closed(&fill_gaps(&found, 0.5 * typical), EDGE_SIGMA / DS)
+    });
+    let (half_min, half_max) = (0.5 * (typical - WIDTH_BELOW), 0.5 * (typical + WIDTH_ABOVE));
+    let mut out = vec![0.0; n];
+    for i in 0..n {
+        let a = weight[i][0].max(weight[i][1]);
+        if a == 0.0 {
+            continue;
+        }
+        out[i] = a;
+        if a >= 1.0 {
+            limits[i] = limits[i].without(Limits::BAND_MAX).without(Limits::BAND_MIN).without(Limits::SHIFT);
+        }
+        let limited = [shift[i] + 0.5 * width[i], 0.5 * width[i] - shift[i]];
+        let edge: [f64; 2] = std::array::from_fn(|side| {
+            // A measured edge keeps half the band, from the measurement's
+            // centre: one side's stray measurement (a shadow, a paved
+            // strip) is held as the width band held it.
+            let centre = if side == 0 { shift[i] } else { -shift[i] };
+            let found = own[side][i] - centre;
+            let held = found.clamp(half_min, half_max);
+            if held != found && weight[i][side] < 1.0 {
+                limits[i].add(if held > found { Limits::BAND_MIN } else { Limits::BAND_MAX });
+            }
+            let measured = centre + held;
+            let free = if line[side].is_empty() { measured } else { measured + weight[i][side] * (line[side][i] - measured) };
+            limited[side] + a * (free - limited[side])
+        });
+        let (mut w, c) = (edge[0] + edge[1], 0.5 * (edge[0] - edge[1]));
+        if w < HAND_MIN_WIDTH {
+            w = HAND_MIN_WIDTH;
+            limits[i].add(Limits::HAND_MIN);
+        }
+        (width[i], shift[i]) = (w, c);
+    }
+    out
 }
 
 /// The asphalt edge along `dir` from `p` in LiDAR intensity (or another
@@ -1179,6 +1418,9 @@ const BEND_SHARE: f64 = 0.75;
 const BEND_ROOM: f64 = 1.5;
 const BEND_REACH: isize = 30;
 const BEND_EASE: f64 = 5.0;
+/// How many times the inside gives way to the fold limit before the cap
+/// takes both edges in (see `build`).
+const FOLD_TRIES: usize = 4;
 
 /// Caps the width where the centre bends so tight that the inside (half
 /// the width and a kerb) would reach past `BEND_SHARE` of the radius, which
@@ -1187,8 +1429,17 @@ const BEND_EASE: f64 = 5.0;
 /// Adelaide, APE-417): the centre is then set half the typical width from
 /// the inner edge while the width follows the wider neighbours, so the
 /// inside overhangs the kerb. Elsewhere the widths are left exactly as
-/// they are. Returns them and, if any were capped, a report line.
-fn fit_tight_bends(centre: &[P], width: Vec<f64>) -> (Vec<f64>, Option<String>) {
+/// they are.
+///
+/// The cap is the fold itself (with a margin under `apex_track`'s 0.8 for
+/// its own curvature, from the 4 m knots, and the kerbs), so where a hand
+/// edge has a say in the width (`by_hand`) it holds too: the track must
+/// load. There `build` lets the inside give way first, keeping the hand
+/// line, and calls this again (APE-422: Magny-Cours' Adelaide with its
+/// outer edge drawn). Returns the widths, a report line if any were capped,
+/// and per station the cap that held it (none, [`Limits::BEND`], or
+/// [`Limits::FOLD`] where `by_hand`).
+fn fit_tight_bends(centre: &[P], width: Vec<f64>, by_hand: &[bool]) -> (Vec<f64>, Option<String>, Vec<Limits>) {
     let m = centre.len();
     let radius: Vec<f64> = (0..m)
         .map(|j| {
@@ -1207,18 +1458,24 @@ fn fit_tight_bends(centre: &[P], width: Vec<f64>) -> (Vec<f64>, Option<String>) 
     let over: Vec<bool> = (0..m).map(|j| width[j] > cap[j]).collect();
     let count = over.iter().filter(|&&o| o).count();
     if count == 0 {
-        return (width, None);
+        return (width, None, vec![Limits::NONE; m]);
     }
     let capped: Vec<f64> = (0..m).map(|j| width[j].min(cap[j])).collect();
     let eased = smooth_closed(&capped, BEND_EASE / DS);
     let near = |j: usize| (-BEND_REACH..=BEND_REACH).any(|k| over[(j as isize + k).rem_euclid(m as isize) as usize]);
     let out: Vec<f64> = (0..m).map(|j| if near(j) { capped[j].min(eased[j]) } else { width[j] }).collect();
+    let held: Vec<Limits> = (0..m).map(|j| if out[j] >= width[j] { Limits::NONE } else if by_hand[j] { Limits::FOLD } else { Limits::BEND }).collect();
     let least = (0..m).filter(|&j| over[j]).map(|j| out[j]).fold(f64::INFINITY, f64::min);
     let tightest = radius.iter().copied().fold(f64::INFINITY, f64::min);
-    let line = format!(
-        "width capped at {count} stations (to {least:.1} m at the least) where the centre bends as tight as {tightest:.1} m: the inside would fold (a hairpin whose outer edge was not found)"
-    );
-    (out, Some(line))
+    let hand = (0..m).filter(|&j| over[j] && by_hand[j]).count();
+    let line = if hand == 0 {
+        format!("width capped at {count} stations (to {least:.1} m at the least) where the centre bends as tight as {tightest:.1} m: the inside would fold (a hairpin whose outer edge was not found)")
+    } else {
+        format!(
+            "width capped at {count} stations (to {least:.1} m at the least) where the centre bends as tight as {tightest:.1} m: the inside would fold ({hand} of them where hand edges set the width)"
+        )
+    };
+    (out, Some(line), held)
 }
 
 
@@ -1307,7 +1564,7 @@ mod tests {
         }
         let centre = resample(&pts, DS);
         let m = centre.len();
-        let (width, line) = fit_tight_bends(&centre, vec![14.0; m]);
+        let (width, line, held) = fit_tight_bends(&centre, vec![14.0; m], &vec![false; m]);
         let line = line.expect("the hairpins are capped");
         assert!(line.contains("width capped"), "{line}");
         let cap = 2.0 * (BEND_SHARE * 10.0 - BEND_ROOM);
@@ -1315,9 +1572,10 @@ mod tests {
         assert!(width[apex] <= cap + 0.3, "{} at the apex, cap {cap}", width[apex]);
         let mid = (0..m).min_by(|&a, &b| dist(centre[a], (100.0, 0.0)).total_cmp(&dist(centre[b], (100.0, 0.0)))).unwrap();
         assert_eq!(width[mid], 14.0);
+        assert!(held[apex] == Limits::BEND && held[mid] == Limits::NONE);
         assert!(width.iter().all(|&w| w > 0.0 && w <= 14.0));
         let circle: Vec<P> = (0..377).map(|k| (60.0 * (f64::from(k) / 60.0).cos(), 60.0 * (f64::from(k) / 60.0).sin())).collect();
-        let (same, none) = fit_tight_bends(&circle, vec![14.0; 377]);
+        let (same, none, _) = fit_tight_bends(&circle, vec![14.0; 377], &[false; 377]);
         assert!(none.is_none() && same.iter().all(|&w| w == 14.0));
     }
 
@@ -1521,5 +1779,129 @@ mod tests {
         assert_eq!(fill_gaps(&[None, None], 7.0), vec![7.0, 7.0]);
         let s = smooth_closed(&[1.0, 1.0, 1.0, 1.0], 1.0);
         assert!(s.iter().all(|x| (x - 1.0).abs() < 1e-12));
+    }
+
+    /// `hand_edges` on synthetic stations: a straight 400 m along x, the
+    /// measurement 10 m wide and centred (both edges 5 m out), typical
+    /// 10 m. Returns the shift, width, limits and weights after putting in
+    /// `hand` (left, right) at stations 150..250.
+    fn with_hand(hand: [Option<f64>; 2], right_measured: impl Fn(usize) -> Option<f64>) -> (Vec<f64>, Vec<f64>, Vec<Limits>, Vec<f64>) {
+        let n = 400;
+        let pts: Vec<P> = (0..n).map(|i| (i as f64, 0.0)).collect();
+        let lefts = vec![(0.0, 1.0); n];
+        let base = (pts.clone(), lefts.clone());
+        let measured: Vec<[Option<f64>; 2]> = (0..n).map(|i| [Some(5.0), right_measured(i)]).collect();
+        let drawn: Vec<[Option<f64>; 2]> = (0..n).map(|i| if (150..250).contains(&i) { hand } else { [None, None] }).collect();
+        let (mut shift, mut width, mut limits) = (vec![0.0; n], vec![10.0; n], vec![Limits::NONE; n]);
+        let weight = hand_edges(&pts, &lefts, &base, (&measured, &drawn), 10.0, (&mut shift, &mut width, &mut limits));
+        (shift, width, limits, weight)
+    }
+
+    /// A hand edge sets its side free of the width band (above and below)
+    /// and leaves the other side's measured edge where it was; past its
+    /// ease the measurement's numbers are untouched, bit for bit.
+    #[test]
+    fn a_hand_edge_escapes_the_band_and_leaves_the_other_side() {
+        // 9 m out on the left: 14 m wide, over the band's 13.5 m.
+        let (shift, width, limits, weight) = with_hand([Some(9.0), None], |_| Some(5.0));
+        let edges = |i: usize| (shift[i] + 0.5 * width[i], 0.5 * width[i] - shift[i]);
+        let (l, r) = edges(200);
+        assert!((l - 9.0).abs() < 1e-9 && (r - 5.0).abs() < 1e-9, "{l} {r}");
+        assert!((width[200] - 14.0).abs() < 1e-9 && limits[200] == Limits::NONE && weight[200] == 1.0);
+        // The right edge stays at 5 m through the ease, the left eases in.
+        assert!((150 - HAND_EASE as usize..250 + HAND_EASE as usize).all(|i| (edges(i).1 - 5.0).abs() < 1e-9));
+        assert!(edges(140).0 > 5.0 && edges(140).0 < 9.0);
+        for i in (0..150 - HAND_EASE as usize).chain(250 + HAND_EASE as usize..400) {
+            assert!(shift[i] == 0.0 && width[i] == 10.0 && weight[i] == 0.0, "station {i}");
+        }
+        // 3 m out: 8 m wide, under the band's 8.5 m.
+        let (shift, width, _, _) = with_hand([Some(3.0), None], |_| Some(5.0));
+        assert!((width[200] - 8.0).abs() < 1e-9 && (0.5 * width[200] - shift[200] - 5.0).abs() < 1e-9);
+        // Both sides by hand, 1.5 + 1.5 m: held at the
+        // narrowest the hand edges may make.
+        let (_, width, limits, _) = with_hand([Some(1.5), Some(1.5)], |_| Some(5.0));
+        assert!(width[200] == HAND_MIN_WIDTH && limits[200].has(Limits::HAND_MIN));
+        // No hand edge: nothing changes and no weights.
+        let (shift, width, limits, weight) = with_hand([None, None], |_| Some(5.0));
+        assert!(weight.is_empty() && shift.iter().all(|&s| s == 0.0) && width.iter().all(|&w| w == 10.0) && limits.iter().all(|&l| l == Limits::NONE));
+    }
+
+    /// Beside a hand edge the other side's own measurement is held to half
+    /// the band from the measurement's centre, as the width band held it:
+    /// a stray 3 m edge (a shadow) on the right stays at 4.25 m, and
+    /// `stations.csv` says so.
+    #[test]
+    fn the_other_side_keeps_half_the_band() {
+        let (shift, width, limits, _) = with_hand([Some(7.0), None], |i| if (190..210).contains(&i) { Some(3.0) } else { Some(5.0) });
+        let right = 0.5 * width[200] - shift[200];
+        assert!((right - 0.5 * (10.0 - WIDTH_BELOW)).abs() < 1e-9, "{right}");
+        assert!(limits[200].has(Limits::BAND_MIN) && limits[200].names() == "band_min");
+        // Further off the stray edge it is the measurement's.
+        assert!((0.5 * width[160] - shift[160] - 5.0).abs() < 0.05);
+    }
+
+    /// The limits' names in `stations.csv`.
+    #[test]
+    fn limits_are_named() {
+        let mut l = Limits::BAND_MAX;
+        l.add(Limits::SHIFT);
+        l.add(Limits::FOLD);
+        assert_eq!(l.names(), "band_max+shift+fold");
+        assert_eq!(Limits::NONE.names(), "");
+        assert_eq!(l.without(Limits::SHIFT).names(), "band_max+fold");
+        assert!(!Limits::NONE.has(Limits::NONE));
+    }
+
+    /// A stadium (two 200 m straights joined by hairpins of 10 m radius),
+    /// its grass edges 6 m either side (12 m wide), with the east hairpin's
+    /// outside drawn by hand 9 m out (15 m wide): the bend cannot take
+    /// that (the inside would fold), so the inside gives way and the hand
+    /// line is kept, the stations say `fold`; the west hairpin, with no
+    /// hand edge, is built as without it.
+    #[test]
+    fn a_folding_hand_edge_keeps_its_line_and_the_inside_gives_way() {
+        let dtm = raster(|_, _| 100.0);
+        // Anticlockwise: east along y = 180, round (300, 190), west along
+        // y = 200, round (100, 190). Left is the inside.
+        let stadium = |off: f64| -> Vec<P> {
+            let mut p: Vec<P> = (0..200).map(|k| (100.0 + f64::from(k), 180.0 - off)).collect();
+            p.extend((0..64).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (300.0 + (10.0 + off) * a.cos(), 190.0 + (10.0 + off) * a.sin())));
+            p.extend((0..200).map(|k| (300.0 - f64::from(k), 200.0 + off)));
+            p.extend((0..64).map(|k| std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (100.0 + (10.0 + off) * a.cos(), 190.0 + (10.0 + off) * a.sin())));
+            p
+        };
+        let ring = |p: Vec<P>| -> Vec<(P, P)> { (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).collect() };
+        let edges: Vec<(P, P)> = ring(stadium(-6.0)).into_iter().chain(ring(stadium(6.0))).collect();
+        let outline = stadium(0.0);
+        // The hand line: 9 m out round the east hairpin and 25 m either side.
+        let mut line: Vec<P> = (0..6).map(|k| (275.0 + 5.0 * f64::from(k), 171.0)).collect();
+        line.extend((1..32).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0).map(|a| (300.0 + 19.0 * a.cos(), 190.0 + 19.0 * a.sin())));
+        line.extend((0..6).map(|k| (300.0 - 5.0 * f64::from(k), 209.0)));
+        let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new() };
+        let drawn = Settings { forced_edges: vec![ForcedEdge { left: false, points: line }], ..plain.clone() };
+        let a = build(&outline, &edges, &EdgeSource::NONE, &dtm, &plain).unwrap();
+        let b = build(&outline, &edges, &EdgeSource::NONE, &dtm, &drawn).unwrap();
+        assert!(b.forced_edges_set[0] > 50, "{:?}", b.forced_edges_set);
+        // The east apex: the station nearest (310, 190).
+        let near = |st: &[[f64; 5]], q: P| (0..st.len()).min_by(|&i, &j| dist((st[i][0], st[i][1]), q).total_cmp(&dist((st[j][0], st[j][1]), q))).unwrap();
+        let apex = near(&b.stations, (311.0, 190.0));
+        let st = b.stations[apex];
+        let r = dist((st[0], st[1]), (300.0, 190.0));
+        let outer = r + 0.5 * st[4];
+        let inner = r - 0.5 * st[4];
+        // On the line but for the centreline's own smoothing (sigma 4 m),
+        // which pulls a bend of radius R in by about sigma^2 / 2R (0.7 m).
+        assert!((outer - 19.0).abs() < 0.8, "outer edge at radius {outer:.2} (centre {r:.2}, width {:.2})", st[4]);
+        assert!(inner > 4.5 && st[4] < 15.0, "inner edge at radius {inner:.2}, width {:.2}", st[4]);
+        assert!(b.provenance.limit[apex].has(Limits::FOLD), "{:?}", b.provenance.limit[apex]);
+        assert!(b.report.iter().any(|l| l.starts_with("the inside gave way at")), "{:?}", b.report);
+        // Without the hand edge: the measured hairpin, 12 m (the cap's
+        // margin holds it at 12 m or a little under).
+        let plain_apex = near(&a.stations, (311.0, 190.0));
+        assert!(a.stations[plain_apex][4] <= 12.05 && !a.provenance.limit[plain_apex].has(Limits::FOLD));
+        // The west hairpin is the same in both builds.
+        let (wa, wb) = (near(&a.stations, (89.0, 190.0)), near(&b.stations, (89.0, 190.0)));
+        assert!((a.stations[wa][4] - b.stations[wb][4]).abs() < 0.02, "{} vs {}", a.stations[wa][4], b.stations[wb][4]);
+        assert!(dist((a.stations[wa][0], a.stations[wa][1]), (b.stations[wb][0], b.stations[wb][1])) < 0.6);
     }
 }
