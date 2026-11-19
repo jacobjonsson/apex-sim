@@ -1,0 +1,22 @@
+# Hand edits on top of the recipe's measurements (track-import applies them on
+# every build; see tools/track-import/src/edits.rs). Positions on the recipe's
+# source grid: [easting, northing] in metres. Written by track-editor; edit by
+# hand or with the editor.
+
+[pit_lane]
+note = "APE-427: OpenStreetMap maps no pit lane here (the lane beside the pit straight is untagged service road). Drawn by hand from the BD ORTHO photo and the cross-sections: 17.5 m right of the lap's centreline along the pit straight (its asphalt -12 .. -23 m at s 40), leaving the lap at s 5615 and rejoining it at s 290; 11 m wide."
+width = 11.0
+points = [
+    [726868.88, 4792408.05],
+    [726849.16, 4792432.03],
+    [726832.03, 4792451.07],
+    [726808.22, 4792469.37],
+    [726766.93, 4792498.80],
+    [726721.44, 4792531.12],
+    [726679.90, 4792560.35],
+    [726636.64, 4792586.29],
+    [726596.28, 4792614.44],
+    [726563.16, 4792636.81],
+    [726531.45, 4792652.66],
+    [726498.10, 4792666.22],
+]

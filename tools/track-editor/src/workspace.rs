@@ -65,6 +65,17 @@ pub struct TrackInfo {
     pub epsg: Option<u32>,
     pub country: Option<String>,
     pub layout: Option<String>,
+    /// Whether a governed reference (`data/reference/*.toml`, the FF1600
+    /// envelope) pins the track file by its hash: applying a build then
+    /// needs review. Zandvoort's is; a new track's is not.
+    pub frozen: bool,
+}
+
+/// Whether any reference in `data/reference/` names `data/<file>` as a
+/// frozen input (`"data/tracks/zandvoort.toml" = "<sha256>"`).
+pub fn frozen_in(references: &[String], file: &str) -> bool {
+    let key = format!("\"data/{file}\"");
+    references.iter().any(|t| t.contains(&key))
 }
 
 impl Workspace {
@@ -129,6 +140,9 @@ impl Workspace {
         let library = apex_track::TrackLibrary::load(&self.data).map(|l| l.tracks).unwrap_or_default();
         let recipes: Vec<(PathBuf, Recipe)> = self.recipes().into_iter().filter_map(|p| load_recipe(&p.to_string_lossy()).ok().map(|r| (p, r))).collect();
         let mut out = Vec::new();
+        let references: Vec<String> = std::fs::read_dir(self.data.join("reference"))
+            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "toml")).filter_map(|p| std::fs::read_to_string(p).ok()).collect())
+            .unwrap_or_default();
         let rel = |p: &Path| p.strip_prefix(self.data.parent().unwrap_or(Path::new("."))).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let info = |id: String, name: String, file: String, recipe: Option<&(PathBuf, Recipe)>, country: Option<String>, layout: Option<String>| {
             let raw = recipe.map(|(_, r)| self.data.join(&r.raw));
@@ -136,6 +150,7 @@ impl Workspace {
                 id,
                 name,
                 built: self.data.join(&file).exists(),
+                frozen: frozen_in(&references, &file),
                 file,
                 recipe: recipe.map(|(p, _)| rel(p)),
                 has_raw: raw.as_ref().is_some_and(|r| r.is_dir()),
@@ -275,5 +290,17 @@ mod tests {
         assert!((f.origin[0] - 97408.9).abs() < 0.1 && (f.origin[1] - 489403.0).abs() < 0.1, "{f:?}");
         assert!(ws.edits_path(&t).unwrap().ends_with("tracks/edits/zandvoort.edits.toml"));
         assert!(ws.notes_path(&t).unwrap().ends_with("tracks/edits/zandvoort.notes.toml"));
+        // The FF1600 envelope pins Zandvoort's files; Magny-Cours' are its own (APE-427).
+        assert!(t.frozen);
+        assert!(!ws.tracks().into_iter().find(|t| t.id == "magny_cours").unwrap().frozen);
+    }
+
+    #[test]
+    fn frozen_means_named_by_a_reference() {
+        let refs = vec!["[inputs]\n\"data/tracks/zandvoort.toml\" = \"ff62\"\n".to_string()];
+        assert!(frozen_in(&refs, "tracks/zandvoort.toml"));
+        assert!(!frozen_in(&refs, "tracks/zandvoort.height.toml"));
+        assert!(!frozen_in(&refs, "tracks/paul_ricard.toml"));
+        assert!(!frozen_in(&[], "tracks/zandvoort.toml"));
     }
 }

@@ -15,6 +15,7 @@ use crate::api::Server;
 use crate::http::{Request, Response};
 use crate::jobs::{self, Kind, Spec, Tool};
 use crate::util::{now_iso, write_atomic};
+use apex_track_import::fetch::{self, Attempt};
 use apex_track_import::lap::{self, Hint, Pick};
 use apex_track_import::osm::{self, Way};
 use apex_track_import::terrain::{self, Source};
@@ -82,8 +83,46 @@ pub fn encode(s: &str) -> String {
         .collect()
 }
 
-/// GET (or POST `data=query`) through the system curl; the body, or why not.
-fn curl(url: &str, post: Option<&str>) -> Result<String, String> {
+/// Tries of a busy service (HTTP 429/502-504, a network hiccup, an
+/// Overpass runtime error), as `track-import fetch` does.
+const ATTEMPTS: u32 = 4;
+/// The first wait between them (then 2x, 4x): ~40 s in all.
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+
+/// GET (or POST `data=query`) through the system curl, tried again with
+/// backoff while the service is busy (Overpass often is: "all query
+/// workers are busy"); the body, or why not. `check` sorts a 200's body
+/// (an Overpass runtime error comes back as a 200 with a `remark`).
+fn curl(url: &str, post: Option<&str>, check: impl Fn(&str) -> Attempt) -> Result<String, String> {
+    let mut body = String::new();
+    let mut last = String::new();
+    fetch::with_backoff(
+        ATTEMPTS,
+        FIRST_WAIT,
+        |_| match curl_once(url, post) {
+            Ok(t) => match check(&t) {
+                Attempt::Ok => {
+                    body = t;
+                    Attempt::Ok
+                }
+                a => a,
+            },
+            Err((a, why)) => {
+                last = why;
+                a
+            }
+        },
+        |wait, why| {
+            eprintln!("wizard: {url}: {why}; trying again in {} s", wait.as_secs());
+            std::thread::sleep(wait);
+        },
+    )
+    .map(|_| body)
+    .map_err(|e| if last.is_empty() { format!("{url}: {e}") } else { format!("{last} ({e})") })
+}
+
+/// One curl run: the body of a 2xx, else how it failed (worth retrying or not) and why.
+fn curl_once(url: &str, post: Option<&str>) -> Result<String, (Attempt, String)> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["--silent", "--show-error", "--location", "--connect-timeout", "20", "--max-time", "120", "--user-agent", apex_track_import::fetch::USER_AGENT]);
     cmd.args(["--write-out", "\n%{http_code}"]);
@@ -96,13 +135,26 @@ fn curl(url: &str, post: Option<&str>) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("could not run curl: {e}"))?;
+    let out = cmd.output().map_err(|e| (Attempt::Fail(format!("could not run curl: {e}")), format!("could not run curl: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
-    match code.trim().parse::<u16>() {
-        Ok(200..=299) => Ok(body.to_string()),
-        Ok(c) => Err(format!("{url}: HTTP {c}: {}", body.chars().take(200).collect::<String>())),
-        Err(_) => Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    let http = code.trim().parse::<u16>().unwrap_or(0);
+    match fetch::classify(out.status.code().unwrap_or(-1), http) {
+        Attempt::Ok => Ok(body.to_string()),
+        a if http != 0 => Err((a, format!("{url}: HTTP {http}: {}", body.chars().take(200).collect::<String>()))),
+        a => Err((a, format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+/// Whether an Overpass answer is usable: JSON with `elements` (kept), a
+/// runtime error `remark` or an HTML page (busy: try again), else not.
+pub fn overpass_check(t: &str) -> Attempt {
+    match serde_json::from_str::<Value>(t) {
+        Ok(v) if v["remark"].as_str().is_some_and(|r| r.contains("error")) => Attempt::Retry(format!("Overpass: {}", v["remark"].as_str().unwrap_or(""))),
+        Ok(v) if v["elements"].is_array() => Attempt::Ok,
+        Ok(_) => Attempt::Fail("Overpass JSON without elements".into()),
+        Err(_) if t.trim_start().starts_with('<') => Attempt::Retry("Overpass answered with a page, not JSON".into()),
+        Err(e) => Attempt::Fail(format!("Overpass: {e}")),
     }
 }
 
@@ -211,7 +263,7 @@ fn search(server: &Server, r: &Request) -> Answer {
             if let Some(t) = *last {
                 std::thread::sleep(NOMINATIM_GAP.saturating_sub(t.elapsed()));
             }
-            let answer = curl(&url, None);
+            let answer = curl(&url, None, |_| Attempt::Ok);
             *last = Some(Instant::now());
             answer
         },
@@ -411,10 +463,8 @@ fn raceways(server: &Server, r: &Request) -> Answer {
     let bbox = parse_bbox(r.param("bbox").ok_or_else(|| bad("raceways needs ?bbox=s,w,n,e"))?).map_err(bad)?;
     let key = format!("raceways-{:016x}.json", fnv(&format!("{:.5},{:.5},{:.5},{:.5}", bbox[0], bbox[1], bbox[2], bbox[3])));
     let query = raceways_query(bbox);
-    let (text, from_cache) = cached(server, &key, r.param("refresh") == Some("1"), || curl(apex_track_import::fetch::OVERPASS, Some(&query)), |t| {
-        serde_json::from_str::<Value>(t).is_ok_and(|v| v["elements"].is_array() && v["remark"].as_str().is_none_or(|r| !r.contains("error")))
-    })
-    .map_err(|e| Response::error(502, &e))?;
+    let (text, from_cache) = cached(server, &key, r.param("refresh") == Some("1"), || curl(fetch::OVERPASS, Some(&query), overpass_check), |t| overpass_check(t) == Attempt::Ok)
+        .map_err(|e| Response::error(502, &e))?;
     let mut v = raceways_json(&text).map_err(|e| Response::error(502, &e))?;
     v["bbox"] = json!(bbox);
     v["cached"] = json!(from_cache);
@@ -503,13 +553,11 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
     })
 }
 
-/// The aerial photo's credit for the notes, if the source's region has one.
-fn photo_credit(s: Source) -> Option<&'static str> {
-    match s {
-        Source::Ahn4 => Some("aerial photo Luchtfoto Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK (https://service.pdok.nl/hwh/luchtfotorgb/wms/v1_0). CC BY 4.0."),
-        s if s.has_photo() => Some("the aerial photo track-import fetch downloads for this region (its credit is in fetch's licence line)"),
-        _ => None,
-    }
+/// The aerial photo's credit for the notes, if the source's region has one:
+/// the photo service's own, as the library's credits say it (APE-427: it
+/// was a placeholder outside the Netherlands, written into the track file).
+fn photo_credit(s: Source) -> Option<String> {
+    s.photo().map(|p| p.credits().trim().trim_start_matches("Asphalt edges: ").to_string())
 }
 
 /// `GET /api/wizard/sources?lat=&lon=`.
@@ -1094,6 +1142,20 @@ mod tests {
         assert!(c["missing"][0].as_str().unwrap().contains("Copernicus GLO-30"), "{c}");
     }
 
+    /// Overpass under load (APE-427): a runtime-error remark or an HTML
+    /// page is tried again (and not cached), JSON with elements is kept.
+    #[test]
+    fn overpass_answers_are_sorted_for_retry() {
+        assert_eq!(overpass_check(r#"{"elements": []}"#), Attempt::Ok);
+        let busy = r#"{"elements": [], "remark": "runtime error: Query timed out in \"query\" at line 1 after 61 seconds."}"#;
+        assert!(matches!(overpass_check(busy), Attempt::Retry(_)));
+        assert!(matches!(overpass_check("<html><body>Too Many Requests</body></html>"), Attempt::Retry(_)));
+        assert!(matches!(overpass_check(r#"{"version": 0.6}"#), Attempt::Fail(_)));
+        assert!(matches!(overpass_check("not json"), Attempt::Fail(_)));
+        // A busy gateway (502, as overpass-api.de answers when its queue is full) is retried.
+        assert!(matches!(fetch::classify(0, 502), Attempt::Retry(_)));
+    }
+
     #[test]
     fn nominatim_answers_are_sorted_into_circuits_and_others() {
         let v = parse_search(&testdata("nominatim_search.json")).unwrap();
@@ -1235,6 +1297,18 @@ mod tests {
         assert_eq!(r.pit_lane.width, Some(11.5));
         assert!(text.contains("Beeldmateriaal Nederland") && text.contains("CC0 1.0"));
         assert_eq!(r.library.unwrap().note.as_deref(), Some("start line placed by hand"));
+
+        // Paul Ricard on IGN (APE-427): the photo's credit names the photo,
+        // not a placeholder.
+        let mut f = z.clone();
+        f.id = "paul_ricard_test".into();
+        f.country = "FR".into();
+        f.bbox = [43.2456, 5.7762, 43.2600, 5.8056];
+        f.terrain = "ign_lidar_hd".into();
+        f.start = Some([43.25119, 5.79306]);
+        let text = recipe_text(&f, Source::IgnLidarHd, "2026-11-19").unwrap();
+        assert!(text.contains("\"Asphalt edges: aerial photo IGN BD ORTHO"), "{text}");
+        assert!(!text.contains("licence line"), "{text}");
 
         // Refusals: a bad id, a bad country, no lap, ways without a start,
         // and a bbox outside the source's region (the loader's check).

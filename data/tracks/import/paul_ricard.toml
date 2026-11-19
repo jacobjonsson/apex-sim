@@ -1,0 +1,115 @@
+# Written by the track editor's import wizard (APE-417) on 2026-11-19.
+# Recipe for track-import: Circuit Paul Ricard, 1A-V2, from public data.
+#
+#   cargo run --release -p apex-track-import -- data/tracks/import/paul_ricard.toml
+#
+# writes data/tracks/paul_ricard.toml, .height, .scenery.toml and the
+# library entry. Download the inputs into the git-ignored
+# data/raw/paul_ricard/ first (it shows each file, URL and size and asks;
+# --dry-run only shows) with:
+#
+#   cargo run --release -p apex-track-import -- fetch data/tracks/import/paul_ricard.toml
+#
+# (OpenStreetMap data changes; the build prints the ways it chained, and
+# writes overlays, plots and a checklist to out/track-import/ to check.) A
+# new track in the library needs a robot_lap window from `drive lap 3`
+# before `cargo test` passes.
+#
+# Chosen in the wizard: The 1A-V2 layout (5.770 km published: the full
+# Mistral straight, without its chicane), the loop OpenStreetMap chains from
+# the tagged start/finish node (5.771 km). The F1 layout (1C-V2, 5.842 km)
+# turns through the Chicane Nord, whose ways leave the straight in the
+# middle of a way, so it cannot be picked as ways in order.
+
+name = "Circuit Paul Ricard"
+output = "tracks/paul_ricard"
+
+# Area to fetch: [south, west, north, east], WGS84 degrees: the lap's ways
+# with some 150 m round them.
+bbox = [43.2456, 5.7762, 43.2600, 5.8056]
+raw = "raw/paul_ricard"
+
+# Ground and surface from IGN, LiDAR HD, 0.5 m MNT and MNS, via the
+# Geoplateforme, Licence Ouverte Etalab 2.0. On ETRS89 / UTM zone 31N
+# (EPSG:25831); heights above NGF-IGN69. Licence Ouverte / Open Licence 2.0
+# (Etalab; IGN).
+terrain = "ign_lidar_hd"
+dtm = "dtm_05m.tif"
+dsm = "dsm_05m.tif"
+
+# The lap: these OpenStreetMap highway=raceway ways in driving order, picked
+# in the wizard (each starts where the one before ends). Round: Ligne droite
+# des stands, "S" de la Verrerie, Circuit Paul Ricard, Virage de l'hotel,
+# Virage du camp, Virage de la Sainte-Baume, Circuit Paul Ricard, Ligne
+# droite du Mistral, Courbe de Signes, Circuit Paul Ricard, Double droite du
+# Beausset, Circuit Paul Ricard, Virage de Bendor, Courbe du Garlaban,
+# Virage du Lac, Circuit Paul Ricard, Virage du Pont (5.771 km in
+# OpenStreetMap; 5.770 km expected).
+ways = [686705499, 1209342415, 790806550, 790806552, 686705508, 686705513, 686705515, 686705517, 1209342418, 686705519, 229454179, 1282557464, 1282552677, 686700676, 686700678, 686700682, 686700685, 686700689, 686700844, 686705495, 686705498]
+# The start/finish line: at OpenStreetMap node 2255501646 (tagged raceway=start-finish).
+start_node = 2255501646
+
+# Asphalt edges measured in the aerial photo (its asphalt-ness band,
+# tools/track-import/src/photo.rs); fetch downloads it over the raceway
+# ways. Else from the mapped grass.
+photo = true
+# Bridge dips in the lap's heights where the ground model has a filled gap
+# under the track (a tunnel).
+despike = true
+# Kerbs measured in the same photo (tools/track-import/src/kerbs.rs).
+kerbs = "photo"
+# Barriers: OpenStreetMap's barrier ways checked against the surface model,
+# and the ones it shows that are not mapped
+# (tools/track-import/src/barriers.rs).
+barriers = "measured"
+# Run-off measured in the same photo beyond the kerbs (tools/track-import/src/runoff.rs).
+runoff_zones = "photo"
+kerb_width = 1.0
+verge_width = 8.0
+# The pole car's distance behind the start line [m] (check it on the photo).
+grid_offset = 5.0
+margin = 300.0
+cell = 2.0
+
+notes = [
+    "Circuit Paul Ricard, 1A-V2 (5.771 km), built from public data for apex-sim.",
+    "",
+    "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0.",
+    "  IGN LiDAR HD (MNT, MNS) via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN).",
+    "Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.",
+    "Centreline (and track edges where nothing else shows them): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
+    "  This file and its .height file are derived from OpenStreetMap data and are",
+    "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
+    "",
+    "Approximate: the width, the kerbs (from the photo; heights estimated), and the ground as the LiDAR was flown. Not an official or surveyed model.",
+]
+
+# The far land (APE-418), added by hand (APE-427): 12 x 12 km on UTM 31N
+# centred on the start line, over the Plateau du Camp's garrigue and pine
+# woods, the Castellet's vineyards and, at its south-west corner, the
+# hills above La Ciotat. IGN serves no coarse grids, so the ground is
+# Copernicus DEM GLO-30 (a surface model, 1 arc-second), its blocks round
+# the box read by HTTP Range and resampled to 10 m, as at Magny-Cours; the
+# woods are OpenStreetMap's, the ground under them taken the depth the
+# LiDAR HD ground measures under the surface model there, and the heights
+# moved onto NGF-IGN69 by the median against it over open land.
+# OpenStreetMap's land use, buildings and major roads over it. Fetch with:
+#
+#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/paul_ricard.toml
+[far]
+grid = [720700.0, 4786500.0, 732700.0, 4798500.0]
+cell = 10.0
+output = "tracks/paul_ricard"
+dtm = "far_glo30_10m.tif"
+# What OpenStreetMap leaves unmapped here: small vineyards and fields
+# between the scrub.
+unmapped = { arable = 0.3, field = 150.0 }
+
+# The entry in data/tracks/library.toml (written by the build).
+[library]
+name = "Paul Ricard"
+layout = "1A-V2"
+country = "FR"
+# OpenStreetMap maps no pit lane here: it is drawn by hand in
+# data/tracks/edits/paul_ricard.edits.toml (APE-427).
+note = "pit lane drawn by hand from the aerial photo"

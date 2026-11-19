@@ -123,6 +123,8 @@ test('boxes, lengths, ids and sizes', () => {
   assert.ok(validId('brands_hatch_gp') && !validId('Brands') && !validId('2x') && !validId(''));
   assert.equal(fmtBytes(85.3e6), '85.3 MB');
   assert.equal(fmtBytes(146e3), '146 KB');
+  assert.equal(fmtBytes(300), '1 KB');
+  assert.equal(fmtBytes(0), '0 KB'); // a plan with nothing to download (APE-427)
   const hosts = hostsOf([
     { url: 'https://environment.data.gov.uk/a', action: 'download', bytes: 10 },
     { url: 'https://environment.data.gov.uk/b', action: 'replace', bytes: 5 },

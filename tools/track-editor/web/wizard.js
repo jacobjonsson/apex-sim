@@ -65,7 +65,7 @@ function fresh() {
 
 // What is kept (localStorage) and what is only in memory.
 const S = Object.assign(fresh(), store.get('wizard', {}));
-const M = { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, busy: {}, err: {}, logs: {}, timers: {} };
+const M = { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, busy: {}, err: {}, logs: {}, asked: {}, timers: {} };
 const save = () => store.set('wizard', S);
 
 let root, body, stepsEl;
@@ -122,7 +122,7 @@ async function startOver() {
   if (!ok) return;
   Object.keys(S).forEach((k) => delete S[k]);
   Object.assign(S, fresh());
-  Object.assign(M, { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, err: {}, logs: {} });
+  Object.assign(M, { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, err: {}, logs: {}, asked: {} });
   save();
   go('find');
 }
@@ -145,6 +145,13 @@ function go(step) {
   save();
   if (S.place && S.box && !M.raceways && step !== 'find' && step !== 'lap') {
     // After a reload: the lap needs its ways again (from the server's cache).
+    // Asked once: a failure shows with a button, not asked again in a loop.
+    if (M.err.raceways) {
+      page(h('h2', null, 'The raceway ways'), errBox('raceways'), h('div', { class: 'wz-actions' },
+        h('button', { onclick: () => { M.err.raceways = null; go(step); } }, 'Try again'),
+        h('button', { onclick: () => go('lap') }, 'Back: the lap')));
+      return;
+    }
     if (!M.busy.raceways) loadRaceways(false).then(() => { if (S.step === step) go(step); });
     page(h('p', { class: 'wz-muted' }, 'Loading the raceway ways…'));
     return;
@@ -308,13 +315,14 @@ function lapPage() {
   const side = h('div', { class: 'wz-side' }, lapSide());
   fill(body, h('div', { class: 'wz-lap' }, wrap, side));
   bindMap(canvas);
-  if (!M.raceways && !M.busy.raceways && S.box) { loadRaceways(false); return; }
+  // Asked once on opening; after a failure only the "Try again" button asks.
+  if (!M.raceways && !M.busy.raceways && !M.err.raceways && S.box) { loadRaceways(false); return; }
   if (M.raceways && !view.proj) { view.proj = L.projection(S.place.lat, S.place.lon); for (const w of M.raceways.ways) w.xy = w.points.map(([a, b]) => view.proj.toXY(a, b)); }
   requestAnimationFrame(draw);
 }
 
 function lapSide() {
-  if (M.busy.raceways) return h('p', { class: 'wz-muted' }, 'Asking Overpass for the raceway ways…');
+  if (M.busy.raceways) return h('p', { class: 'wz-muted' }, 'Asking Overpass for the raceway ways… (when it is busy, the server asks again for up to a minute)');
   if (M.err.raceways) return [errBox('raceways'), h('button', { onclick: () => loadRaceways(true) }, 'Try again')];
   if (!M.raceways) return h('p', { class: 'wz-muted' }, 'No raceways yet.');
   const R = M.raceways;
@@ -659,7 +667,9 @@ async function sourcesPage() {
   }
   const s = M.sources;
   if (!s) { page(h('h2', null, 'Terrain source'), errBox('sources')); return; }
-  if (!S.terrain && s.sources.length === 1) chooseSource(s.sources[0], false);
+  // The first (the national source where there is one: the server lists
+  // the worldwide fallback last) unless one was chosen.
+  if (!s.sources.some((x) => x.id === S.terrain) && s.sources.length) chooseSource(s.sources[0], false);
   const chosen = s.sources.find((x) => x.id === S.terrain);
   const yes = (b) => h('span', { class: b ? 'wz-ok' : 'wz-muted' }, b ? 'yes' : 'no');
   page(
@@ -698,7 +708,9 @@ function chooseSource(x, user) {
 
 function optionsForm(x) {
   const o = S.opts;
-  const set = (k, v) => { o[k] = v; M.check = null; save(); sourcesPage(); };
+  // A choice redraws the page (it changes what else can be chosen); a
+  // number does not, so Tab goes on to the next field.
+  const set = (k, v, redraw = true) => { o[k] = v; M.check = null; save(); if (redraw) sourcesPage(); };
   return [
     h('h2', null, 'What the build measures'),
     h('p', { class: 'wz-muted' }, 'Defaults by source: the photo (and the kerbs and run-off in it) where the source has one, the intensity in England, measured barriers where there is a surface model.'),
@@ -716,9 +728,9 @@ function optionsForm(x) {
       h('label', null, 'Barriers'), h('select', { onchange: (e) => set('barriers', e.target.value) },
         h('option', { value: 'measured', disabled: !x.has_dsm, selected: o.barriers === 'measured' }, 'mapped and measured'),
         h('option', { value: 'mapped', selected: o.barriers !== 'measured' }, 'mapped only')),
-      h('label', null, 'Typical width'), h('input', { type: 'number', step: '0.5', value: o.width, placeholder: 'm', onchange: (e) => set('width', e.target.value) }),
+      h('label', null, 'Typical width'), h('input', { type: 'number', step: '0.5', value: o.width, placeholder: 'm', oninput: (e) => set('width', e.target.value, false) }),
       h('span', { class: 'hint' }, "Only for edges from the mapped grass: the asphalt's typical width where too little grass is mapped."),
-      h('label', null, 'Grid offset'), h('input', { type: 'number', step: '0.5', value: o.grid_offset, onchange: (e) => set('grid_offset', e.target.value) }),
+      h('label', null, 'Grid offset'), h('input', { type: 'number', step: '0.5', value: o.grid_offset, oninput: (e) => set('grid_offset', e.target.value, false) }),
       h('span', { class: 'hint' }, 'The pole car\'s distance behind the start line [m]; check it on the photo.'),
       h('label', null, 'Tunnel under the lap'), h('label', null, h('input', { type: 'checkbox', checked: !!o.despike, onchange: (e) => set('despike', e.target.checked) }), 'bridge dips in the heights (despike)')),
   ];
@@ -746,34 +758,86 @@ function recipeBody(dryRun) {
   };
 }
 
+// The form is drawn once; typing updates only what depends on it (the
+// paths, the id's hint, the check below), so focus and what is being typed
+// stay put while a check comes back (APE-427).
 function recipePage() {
   if (!S.id) S.id = L.slug(S.name);
-  const field = (label, key, attrs = {}) => [h('label', null, label), h('input', { type: 'text', value: S[key] ?? '', ...attrs, oninput: (e) => { S[key] = e.target.value; M.check = null; save(); }, onchange: () => recipePage() })];
-  const key = JSON.stringify(recipeBody(true));
-  const checked = M.check && M.checkKey === key ? M.check : null;
-  const idOk = L.validId(S.id);
+  const edited = (key, v) => { S[key] = v; M.check = null; M.err.recipe = null; save(); recipeLive(); scheduleCheck(); };
+  const field = (label, key, attrs = {}) => [h('label', null, label), h('input', { type: 'text', value: S[key] ?? '', ...attrs, oninput: (e) => edited(key, e.target.value) })];
   page(
     h('h2', null, 'Recipe'),
-    h('p', null, `Written to data/tracks/import/${idOk ? S.id : '<id>'}.toml; the track builds into data/tracks/${idOk ? S.id : '<id>'}.toml, its raw inputs go to data/raw/${idOk ? S.id : '<id>'}/.`),
+    h('p', { id: 'wz-recipe-paths' }),
     h('div', { class: 'wz-form' },
       field('Id', 'id', { class: 'mono' }),
-      h('span', { class: 'hint' }, idOk ? 'lower case, digits and _' : h('span', { class: 'wz-fail' }, 'lower case letters, digits and _, starting with a letter')),
+      h('span', { class: 'hint', id: 'wz-id-hint' }),
       field('Name', 'name'),
       field('Venue', 'venue'),
       h('span', { class: 'hint' }, 'the library\'s name (Brands Hatch); the layout beside it'),
       field('Layout', 'layout'),
       field('Country', 'country', { class: 'mono', maxlength: 2 }),
-      h('label', null, 'Why'), h('textarea', { placeholder: 'What was chosen and why (goes into the recipe\'s comments)', oninput: (e) => { S.notes = e.target.value; M.check = null; save(); } }, S.notes)),
-    h('div', { class: 'wz-actions' },
-      h('button', { disabled: !idOk || !!M.busy.recipe, onclick: () => checkRecipe(false) }, 'Check'),
-      checked && checked.exists ? h('label', null, h('input', { type: 'checkbox', checked: !!S.overwrite, onchange: (e) => { S.overwrite = e.target.checked; save(); recipePage(); } }), 'replace the wizard\'s recipe already there') : null,
-      h('span', { class: 'spacer' }),
-      h('button', { class: 'primary', disabled: !checked || !idOk || !!M.busy.recipe || (checked.exists && !S.overwrite), onclick: () => checkRecipe(true) }, 'Write recipe')),
-    errBox('recipe'),
-    S.written && S.written.id === S.id ? h('div', { class: 'wz-box ok' }, `Written: ${S.written.path} (${S.written.time}). `, h('button', { class: 'link', onclick: () => go('fetch') }, 'Next: fetch the inputs')) : null,
-    checked ? [h('h2', null, checked.exists ? `The recipe (replaces ${checked.path})` : 'The recipe, as it will be written'), h('pre', { class: 'wz-toml' }, tomlView(checked.text))] : h('p', { class: 'wz-muted' }, 'Check shows the recipe before anything is written; the importer\'s own loader checks it.'),
+      h('label', null, 'Why'), h('textarea', { placeholder: 'What was chosen and why (goes into the recipe\'s comments)', oninput: (e) => edited('notes', e.target.value) }, S.notes)),
+    h('div', { id: 'wz-recipe-live' }),
   );
-  if (!checked && idOk && !M.busy.recipe && !M.err.recipe) checkRecipe(false);
+  recipeLive();
+  if (!recipeChecked() && L.validId(S.id) && !M.busy.recipe && !M.err.recipe) checkRecipe(false);
+}
+
+/** On Fetch and Build: the recipe on disk is not what was chosen since. */
+function staleBox() {
+  return writtenStale() ? h('div', { class: 'wz-box warn' }, 'The choices changed since the recipe was written; this step reads the file as written. ',
+    h('button', { class: 'link', onclick: () => go('recipe') }, 'Write it again')) : null;
+}
+
+/** What the recipe says, as a key: the check's and the write's (not whether to replace). */
+function recipeKey() {
+  return JSON.stringify({ ...recipeBody(true), overwrite: false });
+}
+
+/**
+ * Whether the choices changed since the recipe was written (a source
+ * option, the lap, a field): the file on disk is not what the wizard shows.
+ */
+function writtenStale() {
+  if (!S.written || !S.written.key || S.written.id !== S.id) return false;
+  const st = lapState();
+  return !!(st && !st.recipe.error) && S.written.key !== recipeKey();
+}
+
+/** The last check's answer if it is for the recipe as it stands now. */
+function recipeChecked() {
+  return M.check && M.checkKey === recipeKey() ? M.check : null;
+}
+
+/** The recipe page's parts that follow the form: paths, the id's hint, the buttons, the check. */
+function recipeLive() {
+  const live = el('wz-recipe-live');
+  if (!live) return;
+  const checked = recipeChecked();
+  const idOk = L.validId(S.id);
+  const id = idOk ? S.id : '<id>';
+  el('wz-recipe-paths').textContent = `Written to data/tracks/import/${id}.toml; the track builds into data/tracks/${id}.toml, its raw inputs go to data/raw/${id}/.`;
+  fill(el('wz-id-hint'), idOk ? 'lower case, digits and _' : h('span', { class: 'wz-fail' }, 'lower case letters, digits and _, starting with a letter'));
+  fill(live,
+    h('div', { class: 'wz-actions' },
+      h('button', { disabled: !idOk || !!M.busy.recipe, onclick: () => checkRecipe(false) }, M.busy.recipe ? 'Checking…' : 'Check'),
+      checked && checked.exists ? h('label', null, h('input', { type: 'checkbox', checked: !!S.overwrite, onchange: (e) => { S.overwrite = e.target.checked; save(); recipeLive(); } }), 'replace the wizard\'s recipe already there') : null,
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'primary', disabled: !checked || checked.written || !idOk || !!M.busy.recipe || (checked.exists && !S.overwrite), onclick: () => checkRecipe(true) }, checked && checked.written ? 'Written' : 'Write recipe')),
+    errBox('recipe'),
+    S.written && S.written.id === S.id ? (writtenStale()
+      ? h('div', { class: 'wz-box warn' }, `Changed since it was written to ${S.written.path} (${S.written.time}): fetch and build read the file, so tick "replace" and write it again.`)
+      : h('div', { class: 'wz-box ok' }, `Written: ${S.written.path} (${S.written.time}). `, h('button', { class: 'link', onclick: () => go('fetch') }, 'Next: fetch the inputs'))) : null,
+    checked ? [h('h2', null, checked.written ? `The recipe, as written to ${checked.path}` : checked.exists ? `The recipe (replaces ${checked.path})` : 'The recipe, as it will be written'), h('pre', { class: 'wz-toml' }, tomlView(checked.text))] : h('p', { class: 'wz-muted' }, 'Check shows the recipe before anything is written; the importer\'s own loader checks it.'),
+  );
+}
+
+/** A check half a second after the typing stops. */
+function scheduleCheck() {
+  clearTimeout(M.timers.check);
+  M.timers.check = setTimeout(() => {
+    if (S.step === 'recipe' && L.validId(S.id) && !M.busy.recipe && !recipeChecked()) checkRecipe(false);
+  }, 500);
 }
 
 function tomlView(text) {
@@ -782,12 +846,13 @@ function tomlView(text) {
 
 async function checkRecipe(write) {
   M.busy.recipe = true; M.err.recipe = null;
+  if (S.step === 'recipe') recipeLive();
   const bodyNow = recipeBody(!write);
-  const key = JSON.stringify(recipeBody(true));
+  const key = recipeKey();
   try {
     const r = await wapi.recipe(bodyNow);
     if (write) {
-      S.written = { id: r.id, path: r.path, time: new Date().toLocaleTimeString() };
+      S.written = { id: r.id, path: r.path, time: new Date().toLocaleTimeString(), key };
       S.plan = null;
       S.overwrite = false;
       save();
@@ -798,7 +863,11 @@ async function checkRecipe(write) {
     M.check = null;
   }
   M.busy.recipe = false;
-  if (S.step === 'recipe') recipePage();
+  if (S.step === 'recipe') {
+    recipeLive();
+    // Typed into while it ran: check what stands now.
+    if (!write && M.checkKey !== recipeKey() && !M.err.recipe) scheduleCheck();
+  }
   go2nav();
 }
 
@@ -809,10 +878,15 @@ function fetchPage() {
   const plan = S.plan;
   const job = S.jobs.fetch;
   const todo = plan ? plan.files.filter((f) => /^(download|replace)$/.test(f.action || '')) : [];
+  // No plan yet (or the recipe was written again): the dry run downloads nothing, so run it.
+  if (!plan && id && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
+  // A plan from before the last fetch ended lists files now on disk: run it again.
+  if (plan && job && job.status !== 'running' && job.finished && !(plan.at > job.finished) && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
   page(
     h('h2', null, `Fetch the inputs: ${S.written ? S.written.path : ''}`),
     h('p', null, 'First a dry run: track-import fetch --dry-run lists each file, where it comes from and its estimated size, and downloads nothing. Fetch then downloads them into data/raw/', h('span', { class: 'mono' }, id || ''), '/ (git-ignored), after you confirm.'),
     h('div', { class: 'wz-actions' }, h('button', { disabled: !!M.busy.plan, onclick: () => loadPlan(id) }, M.busy.plan ? 'Running the dry run…' : plan ? 'Dry run again' : 'Show the plan (dry run)')),
+    staleBox(),
     errBox('plan'),
     plan ? [
       plan.error ? h('div', { class: 'wz-box fail mono' }, plan.error) : null,
@@ -820,11 +894,11 @@ function fetchPage() {
         h('thead', null, h('tr', null, h('th', null, 'What'), h('th', null, 'File'), h('th', null, 'From'), h('th', { class: 'num' }, 'Size'), h('th', null, 'Action'))),
         h('tbody', null, plan.files.map((f) => h('tr', null,
           h('td', null, f.what, f.area ? h('div', { class: 'wz-muted' }, f.area) : null),
-          h('td', { class: 'path' }, f.path),
+          h('td', { class: 'path' }, (f.path || '').replace(/\//g, '/​')),
           h('td', { class: 'url', title: f.query || '' }, hostOf(f.url)),
           h('td', { class: 'num' }, f.size || '–', f.cap ? h('div', { class: 'wz-muted' }, `stops past ${L.fmtBytes(f.cap)}`) : null),
           h('td', { class: /^(download|replace)$/.test(f.action) ? 'wz-warn' : 'wz-muted' }, f.action || '–')))),
-        h('tfoot', null, h('tr', null, h('td', { colspan: 3 }, `${todo.length} to download`), h('td', { class: 'num' }, `~${L.fmtBytes(plan.total_bytes)}`), h('td', null, '')))),
+        h('tfoot', null, h('tr', null, h('td', { colspan: 3 }, todo.length ? `${todo.length} to download` : 'Nothing to download: every file is on disk'), h('td', { class: 'num' }, todo.length ? `~${L.fmtBytes(plan.total_bytes)}` : '–'), h('td', null, '')))),
       plan.licences ? h('p', { class: 'wz-muted' }, `Licences: ${plan.licences}`) : null,
       plan.summary ? h('p', { class: 'mono' }, plan.summary) : null,
       h('details', null, h('summary', { class: 'wz-muted' }, 'The dry run\'s output'), h('pre', { class: 'log' }, [plan.command, ...plan.lines, ...plan.stderr].join('\n'))),
@@ -844,7 +918,7 @@ function hostOf(url) {
 async function loadPlan(id) {
   M.busy.plan = true; M.err.plan = null; fetchPage();
   try {
-    S.plan = await wapi.plan(id);
+    S.plan = { ...(await wapi.plan(id)), at: new Date().toISOString() };
     save();
   } catch (e) {
     M.err.plan = e.message;
@@ -865,7 +939,7 @@ async function confirmFetch(id, plan, todo) {
   try {
     const j = await wapi.fetch(id);
     S.jobs.fetch = brief(j); save();
-    follow('fetch', j.id, () => loadPlan(id));
+    follow('fetch', j.id);
   } catch (e) {
     M.err.plan = e.message;
   }
@@ -880,12 +954,13 @@ function buildPage() {
   const running = [pv, ap].some((j) => j && j.status === 'running');
   page(
     h('h2', null, `Build ${id || ''}`),
-    h('p', null, 'A preview build writes the track into out/track-editor/', h('span', { class: 'mono' }, id || ''), '/preview/ and leaves data/ alone; its checks and overlays show whether the lap, edges and heights came out right. Apply builds it into data/: its own new files and its library entry. Zandvoort\'s files are not touched.'),
+    h('p', null, 'A preview build writes the track into out/track-editor/', h('span', { class: 'mono' }, id || ''), '/preview/ and leaves data/ alone; its checks and overlays show whether the lap, edges and heights came out right. Apply builds it into data/: its own new files and its library entry. Other tracks\' files are not touched.'),
     h('div', { class: 'wz-actions' },
       h('button', { class: 'primary', disabled: running, onclick: () => startBuild(id, 'preview') }, 'Preview build'),
       h('button', { class: 'danger', disabled: running, onclick: () => confirmApply(id) }, 'Apply…'),
       h('span', { class: 'spacer' }),
       h('button', { disabled: !(ap && ap.status === 'ok'), title: 'Reload the editor on the new track', onclick: () => openInEditor(id) }, 'Open in editor')),
+    staleBox(),
     errBox('build'),
     pv ? jobView('preview', pv) : null,
     ap ? jobView('apply', ap) : null,
@@ -920,15 +995,31 @@ function openInEditor(id) {
 
 // ------------------------------------------------------------------- jobs
 
-const brief = (j) => ({ id: j.id, status: j.status, command: j.command, error: j.error || null, result: j.result || null });
+/** A build's diagnostics worth a look, as track-import writes them (report.txt says what each shows). */
+const DIAGNOSTICS = [
+  ['overlay.png', 'overlay (LiDAR)'], ['photo.png', 'photo'], ['photo_closeups.png', 'close-ups'],
+  ['profile.svg', 'profile'], ['scenery.png', 'scenery'], ['report.txt', 'report'],
+];
 
-/** Polls a job until it ends, keeping its log in memory. */
-function follow(key, jid, then) {
+const brief = (j) => ({ id: j.id, status: j.status, command: j.command, error: j.error || null, result: j.result || null, finished: j.finished || null });
+
+/** Whether a job the server answers with is this wizard's (its track). */
+const sameJob = (j) => !!(S.written && j && j.track === S.written.id);
+
+/** What follows a job's end: after a fetch, the dry run again (the files now on disk). */
+const AFTER = { fetch: () => { if (S.written) loadPlan(S.written.id); } };
+
+/**
+ * Polls a job until it ends, keeping its log in memory. Also when picked
+ * up again after a reload (`jobView`), so what follows its end still runs.
+ */
+function follow(key, jid, then = AFTER[key]) {
   clearTimeout(M.timers[key]);
   M.timers[key] = 'pending';
   const tick = async () => {
     try {
-      const j = await api.job(jid);
+      let j = await api.job(jid);
+      if (!sameJob(j)) j = { ...S.jobs[key], status: 'failed', error: 'the server restarted: the job is gone (run it again)', log: [] };
       M.logs[key] = j.log || [];
       S.jobs[key] = brief(j); save();
       if (!root.hidden && (S.step === 'fetch' || S.step === 'build')) {
@@ -938,6 +1029,13 @@ function follow(key, jid, then) {
       if (j.status === 'running') M.timers[key] = setTimeout(tick, 700);
       else { go2nav(); if (then) then(); }
     } catch (e) {
+      if (e.status === 404) {
+        // The server restarted (its jobs went with it): not followed for ever.
+        S.jobs[key] = { ...S.jobs[key], status: 'failed', error: 'the server restarted: the job is gone (run it again)' }; save();
+        M.timers[key] = null;
+        if (!root.hidden && (S.step === 'fetch' || S.step === 'build')) go(S.step);
+        return;
+      }
       M.timers[key] = setTimeout(tick, 2000);
     }
   };
@@ -946,6 +1044,17 @@ function follow(key, jid, then) {
 
 function jobView(key, j) {
   if (j.status === 'running' && !M.timers[key]) follow(key, j.id);
+  else if (j.status !== 'running' && !M.logs[key] && !M.asked[key]) {
+    // After a reload: the server still has the job's log (until it restarts).
+    M.asked[key] = true;
+    api.job(j.id).then((full) => {
+      // Job ids start again with the server: another track's j1 is not ours.
+      if (!sameJob(full)) return;
+      M.logs[key] = full.log || [];
+      S.jobs[key] = brief(full); save();
+      if (!root.hidden && (S.step === 'fetch' || S.step === 'build')) go(S.step);
+    }).catch(() => { /* gone with a server restart */ });
+  }
   const res = j.result;
   return h('div', { class: 'wz-box' },
     h('div', { class: 'wz-row' },
@@ -958,8 +1067,12 @@ function jobView(key, j) {
     res && res.length ? h('div', { class: 'summary-grid' },
       h('span', { class: 'k' }, 'Length'), h('span', { class: 'mono' }, `${res.length.toFixed(1)} m`),
       h('span', { class: 'k' }, 'Width'), h('span', { class: 'mono' }, res.width ? `${res.width[0].toFixed(1)}–${res.width[1].toFixed(1)} m` : '–'),
-      h('span', { class: 'k' }, 'Checks'), h('span', null, (res.checks || []).map((c) => h('div', { class: c.status === 'ok' ? 'wz-ok' : c.status === 'warn' ? 'wz-warn' : 'wz-fail' }, `${c.status}: ${c.text}`)))) : null,
-    h('pre', { class: 'log', 'data-job': key }, (M.logs[key] || []).join('\n') || (j.status === 'running' ? 'starting…' : '(log not kept across reloads: see the job in the editor\'s Build tab)')));
+      h('span', { class: 'k' }, 'Checks'), h('span', null, (res.checks || []).map((c) => h('div', { class: c.status === 'ok' ? 'wz-ok' : c.status === 'warn' ? 'wz-warn' : 'wz-fail' }, `${c.status}: ${c.text}`))),
+      // The build's own pictures, to judge the lap, edges and heights by (APE-427).
+      key !== 'fetch' && S.written ? [h('span', { class: 'k' }, 'Look at'), h('span', { class: 'wz-links' }, DIAGNOSTICS.map(([file, label]) => h('a', {
+        href: `/api/track/${encodeURIComponent(S.written.id)}/diagnostics/${file}?build=${key === 'apply' ? 'current' : 'preview'}`, target: '_blank', rel: 'noopener', title: file,
+      }, label)))] : null) : null,
+    h('pre', { class: 'log', 'data-job': key }, (M.logs[key] || []).join('\n') || (j.status === 'running' ? 'starting…' : '(the log went with the server\'s restart)')));
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

@@ -34,7 +34,11 @@ table.wz-table td.num, table.wz-table th.num { text-align: right; font-family: v
 table.wz-table tr.pick { cursor: pointer; }
 table.wz-table tr.pick:hover td { background: var(--bg-3); }
 table.wz-table tr.on td { background: var(--accent-bg); }
-table.wz-table td.path, table.wz-table td.url { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+table.wz-table td.path, table.wz-table td.url { font-family: var(--mono); font-size: 11px; }
+/* A path breaks after its folder (and anywhere only when it must); a host stays whole. */
+table.wz-table td.path { overflow-wrap: anywhere; }
+.wz-links a { margin-right: 12px; color: var(--accent); }
+table.wz-table td.url { white-space: nowrap; }
 table.wz-table tfoot td { border-bottom: none; color: var(--fg); font-weight: 500; }
 
 .wz-box { border: 1px solid var(--line); border-radius: 3px; padding: 8px 10px; margin: 6px 0; background: var(--bg-2); }
@@ -85,4 +89,6 @@ pre.wz-toml .c { color: var(--fg-3); }
 .wz-cand .num { font-family: var(--mono); text-align: right; }
 .wz-cand .names { color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wz-side .wz-form { grid-template-columns: 100px minmax(0, 1fr); }
+/* The lap's lines in the narrow side panel: a long ways = [...] wraps. */
+.wz-side pre.wz-toml { white-space: pre-wrap; overflow-wrap: anywhere; }
 .wz-side input[type="text"], .wz-side input[type="number"] { width: 100%; }

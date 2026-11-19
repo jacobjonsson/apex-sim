@@ -259,7 +259,7 @@ relative to the repository, with `/`.
 
 | Method and path | What |
 |---|---|
-| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout` |
+| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
 | `GET /api/track/{id}/geometry?build=` | the built track (below) |
 | `GET /api/track/{id}/layers` | `[{name, available}]`: which tile layers the track has data for |
 | `GET /api/track/{id}/tile/{layer}/{z}/{x}/{y}.png?build=` | a map tile (below) |
@@ -571,18 +571,25 @@ kept in the browser (`localStorage`) until **Start over**.
    importer, or none, and its width.
 3. **Sources**: the terrain sources whose region holds the start line,
    with their grid, cell, surface model, aerial photo, intensity, licence
-   and credit, and what is missing; choose one, and what the build
+   and credit, and what is missing; choose one (the first, the national
+   source where there is one, to start with), and what the build
    measures (defaults by source: the photo and its kerbs and run-off where
    there is one, the intensity in England, measured barriers with a
    surface model).
 4. **Recipe**: id, name, venue, layout, country, why; the recipe the
-   server would write, read-only, checked by the importer's own loader;
-   **Write recipe**.
+   server would write, read-only, checked by the importer's own loader
+   half a second after the typing stops; **Write recipe** (once written,
+   **replace** writes it again). When a choice changes after the recipe
+   was written, this step, Fetch and Build say so: they read the file.
 5. **Fetch**: the dry run's plan (each file, where from, its size and
-   action, the total); **Fetch...** asks first (the hosts, files and
-   sizes), then runs `track-import fetch` as a job with its log.
+   action, the total), run on opening and again once a fetch has ended;
+   **Fetch...** asks first (the hosts, files and sizes), then runs
+   `track-import fetch` as a job with its log (read back from the server
+   after a reload).
 6. **Build**: a preview build, then apply (asks first) through the build
-   job above; **Open in editor** reloads the editor on the new track.
+   job above, each with its checks and links to its overlay, photo,
+   close-ups, profile, scenery and report; **Open in editor** reloads the
+   editor on the new track.
 
 A new track's apply writes only its own files (`data/tracks/<id>.toml`,
 `.height`, `.scenery.toml`, `.ground`) and adds its library entry; other
@@ -594,7 +601,11 @@ table, `[[stand]]` or `[[runoff]]`: add them by hand.
 OpenStreetMap's services are asked only when someone searches or opens a
 lap map, through the system `curl` with the importer's generic
 User-Agent (`track-import/0.1`; nothing personal is sent), Nominatim at
-most once a second. Every answer is kept in
+most once a second. A busy service (HTTP 429 or 502-504, a network
+hiccup, an Overpass runtime error or HTML page) is asked again with
+backoff, 4 tries 5, 10 and 20 s apart, as `track-import fetch` does
+(overpass-api.de answers 502 when its queue is full); the map asks once
+and shows a failure with **Try again**. Every good answer is kept in
 `out/track-editor/wizard/cache/` and served from there again
 (`refresh=1` asks again).
 
@@ -647,9 +658,10 @@ node; up to 80 ways or 4 s) and closed ways (`"closed_way"`), each set of
 ways once.
 
 **Sources** answers `{lat, lon, sources: [Source], others: [{id,
-region}], missing: [text]}`: `missing` says when no source covers the
-point ("the global fallback (Copernicus GLO-30) is not supported yet")
-or none has an aerial photo. A `Source` (from
+region}], missing: [text]}`, the national sources first and the
+worldwide Copernicus GLO-30 last: `missing` says when no national source
+covers the point (only GLO-30: 30 m, a surface model) or none has an
+aerial photo. A `Source` (from
 `apex_track_import::terrain`, every one in `terrain::ALL`):
 
 ```text

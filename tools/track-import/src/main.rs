@@ -538,6 +538,13 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                             Vec::new()
                         }
                     };
+                    // The track's LiDAR surface, for the woods' canopy where
+                    // the far surface model sees through them (APE-427).
+                    let near_dsm = if surface_only && !recipe.terrain.by_ranges() && !recipe.dsm.is_empty() {
+                        std::fs::read(raw.join(&recipe.dsm)).ok().and_then(|b| geotiff::Raster::read(&b).ok())
+                    } else {
+                        None
+                    };
                     let inputs = far::Inputs {
                         dtm: &fdtm,
                         dsm: &fdsm,
@@ -551,7 +558,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                         sea: f.sea,
                         // Measured against the track's own LiDAR ground,
                         // unless that is the same surface model.
-                        surface: surface_only.then_some(far::SurfaceModel { near: (!recipe.terrain.by_ranges()).then_some(&dtm) }),
+                        surface: surface_only.then_some(far::SurfaceModel { near: (!recipe.terrain.by_ranges()).then_some(&dtm), near_surface: near_dsm.as_ref() }),
                     };
                     let fb = far::build(&inputs)?;
                     for line in &fb.report {

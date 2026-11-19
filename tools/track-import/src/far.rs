@@ -123,6 +123,10 @@ pub const HEDGE_TREE_GAP: f64 = 10.0;
 const HEDGE_TOLERANCE: f64 = 1.0;
 /// Footprints smaller than this are left out (sheds) [m^2].
 pub const BUILDING_MIN: f64 = 15.0;
+/// Footprints narrower than this (half their width, once shrunk to their
+/// area) are left out: walls and shelters mapped as buildings (APE-427).
+/// A metre wide or less as the far file stores it, in 5 cm steps [m].
+const SLIVER_HALF: f64 = 0.525;
 /// A roof is this far over the ground [m]: canopy outside it is a garden
 /// or a tree, and the height is guessed.
 pub const ROOF_RANGE: (f64, f64) = (2.5, 40.0);
@@ -177,7 +181,17 @@ pub struct SurfaceModel<'a> {
     /// surface model against where they meet; None where the track's
     /// terrain is that surface model itself.
     pub near: Option<&'a Raster>,
+    /// The track's own LiDAR surface model (its DSM) on the same grid, to
+    /// measure the woods' canopy where the radar sees through it (APE-427).
+    pub near_surface: Option<&'a Raster>,
 }
+
+/// The radar sees through a wood when it stands under this share of the
+/// canopy the LiDAR measures there: Paul Ricard's pines and holm oaks
+/// (APE-427), GLO-30 0.5 m over the LiDAR ground where the LiDAR's surface
+/// stands 6-12 m over it. The Eifel's woods (10.2 m) and anywhere the
+/// radar sees the crowns keep its own canopy.
+const SEE_THROUGH: f64 = 0.5;
 
 /// Under a mapped wood a surface model stands on the canopy: the ground
 /// is taken this far under it where the track's LiDAR does not measure it
@@ -704,7 +718,10 @@ fn cell_mean(r: &Raster, [x0, y0, x1, y1]: [f64; 4]) -> Option<f64> {
 /// [`WOOD_DEPTH`] and no offset. Where the track's LiDAR ground reaches,
 /// the ground is its own (the mean over each cell), blended into the
 /// model's over [`NEAR_BLEND`] inside its edge: the far land meets the
-/// track's ground as measured.
+/// track's ground as measured. Where the radar sees through the woods
+/// (APE-427: it stands under [`SEE_THROUGH`] of the canopy the track's
+/// LiDAR surface measures in the cells they share), the canopy is the
+/// LiDAR's median there instead, over the ground the radar shows.
 ///
 /// `surface`: the model on the fetched cells. Returns the ground and the
 /// surface (the ground with the canopy over the woods).
@@ -741,8 +758,8 @@ fn woods_from_land_use(surface: &Raster, sm: SurfaceModel, cells: &[u8], report:
             Some((mean, inside))
         })
         .collect();
-    // The model against it.
-    let (mut open, mut inside) = (Vec::new(), Vec::new());
+    // The model against it, and the LiDAR's own canopy inside the woods.
+    let (mut open, mut inside, mut lidar_canopy) = (Vec::new(), Vec::new(), Vec::new());
     for k in 0..n {
         let (Some(s), Some((g, _))) = (surface.at((k % cols) as isize, (k / cols) as isize), near[k]) else { continue };
         let land = LandUse::from_code(cells[k]);
@@ -750,12 +767,21 @@ fn woods_from_land_use(surface: &Raster, sm: SurfaceModel, cells: &[u8], report:
             open.push(s - g);
         } else if wood[k] && share[k] == 1.0 {
             inside.push(s - g);
+            let (x0, y1) = (surface.origin.0 + (k % cols) as f64 * cell, surface.origin.1 - (k / cols) as f64 * cell);
+            if let Some(top) = sm.near_surface.and_then(|d| cell_mean(d, [x0, y1 - cell, x0 + cell, y1])) {
+                lidar_canopy.push((top - g).max(0.0));
+            }
         }
     }
     let measured_open = open.len() >= OPEN_MIN;
     let offset = if measured_open { median(&mut open) } else { 0.0 };
     let measured_woods = inside.len() >= WOODS_MIN;
     let depth = if measured_woods { (median(&mut inside) - offset).max(0.0) } else { WOOD_DEPTH };
+    // Where the radar sees through the woods (it stands under SEE_THROUGH of
+    // the canopy the LiDAR measures in them), the crowns are the LiDAR's
+    // (its median over those cells) over the ground the radar shows.
+    let lidar_canopy = (measured_woods && lidar_canopy.len() >= WOODS_MIN).then(|| median(&mut lidar_canopy));
+    let crowns = lidar_canopy.filter(|&c| depth < SEE_THROUGH * c);
     let mut ground = surface.clone();
     let mut top = surface.clone();
     let mut lidar = 0usize;
@@ -770,7 +796,7 @@ fn woods_from_land_use(surface: &Raster, sm: SurfaceModel, cells: &[u8], report:
             lidar += usize::from(b > 0.0);
         }
         ground.data[k] = g as f32;
-        top.data[k] = if wood[k] { (s - offset).max(g) as f32 } else { g as f32 };
+        top.data[k] = if wood[k] { (s - offset).max(g + crowns.unwrap_or(0.0)) as f32 } else { g as f32 };
     }
     if sm.near.is_some() {
         report.push(format!("the track's LiDAR ground: {:.2} km^2 of the box, its own there (each cell's mean), blended into the surface model's over {NEAR_BLEND} m inside its edge", lidar as f64 * cell * cell / 1e6));
@@ -806,6 +832,13 @@ fn woods_from_land_use(surface: &Raster, sm: SurfaceModel, cells: &[u8], report:
         format!("{WOOD_DEPTH:.1} m, about what the Nurburgring's LiDAR ground measured under its woods (APE-418; none of the mapped woods here meets the track's LiDAR)")
     };
     notes.push(format!("  The depth here: {how}."));
+    if let Some(c) = crowns {
+        report.push(format!(
+            "woods' crowns: the radar sees through them (it stands {depth:.1} m over the ground where the track's LiDAR surface stands a median {c:.1} m over it, in {} cells of mapped wood): their canopy taken {c:.1} m over the ground",
+            inside.len()
+        ));
+        notes.push(format!("  The woods' crowns {c:.1} m over the ground, the median the track's LiDAR measured in them: the surface model sees through them."));
+    }
     if measured_open {
         notes.push(format!("  All of it moved {:+.2} m onto the track's datum (the median against its LiDAR ground over open land).", -offset));
     }
@@ -1267,7 +1300,7 @@ fn villages(i: &Inputs, origin: [f64; 2], chm: &dyn Fn(isize, isize) -> Option<f
         [g.0, g.1]
     };
     let mut buildings = Vec::new();
-    let (mut sheds, mut measured, mut floor) = (0usize, 0usize, 0.0);
+    let (mut sheds, mut slivers, mut measured, mut floor) = (0usize, 0usize, 0usize, 0.0);
     for w in i.built.iter().filter(|w| w.tag("highway").is_none()) {
         if w.points.len() < 4 || w.points.first() != w.points.last() {
             continue;
@@ -1280,6 +1313,13 @@ fn villages(i: &Inputs, origin: [f64; 2], chm: &dyn Fn(isize, isize) -> Option<f
         }
         let (centre, half, angle) = min_rect(&ring);
         if !in_box(centre) || half[1] <= 0.0 {
+            continue;
+        }
+        // A sliver a metre wide or less once shrunk to its area (below) is
+        // left out: a wall or a long shelter mapped as a building (one 17 x
+        // 1 m by Paul Ricard, APE-427).
+        if half[1] * (area / (4.0 * half[0] * half[1])).sqrt().clamp(0.6, 1.0) < SLIVER_HALF {
+            slivers += 1;
             continue;
         }
         // The roof: the canopy of the cells whose middles are inside, or
@@ -1320,7 +1360,7 @@ fn villages(i: &Inputs, origin: [f64; 2], chm: &dyn Fn(isize, isize) -> Option<f
     }
     let mean = buildings.iter().map(|b| b.height).sum::<f64>() / buildings.len().max(1) as f64;
     report.push(format!(
-        "buildings: {} mapped over {BUILDING_MIN} m^2 ({sheds} smaller left out), {:.0} % of the box built on, {:.0} % with a roof height from the LiDAR, {mean:.1} m tall on average",
+        "buildings: {} mapped over {BUILDING_MIN} m^2 ({sheds} smaller and {slivers} slivers a metre wide or less left out), {:.0} % of the box built on, {:.0} % with a roof height from the LiDAR, {mean:.1} m tall on average",
         buildings.len(),
         100.0 * floor / ((i.grid[2] - i.grid[0]) * (i.grid[3] - i.grid[1])),
         100.0 * measured as f64 / buildings.len().max(1) as f64
@@ -1676,6 +1716,28 @@ mod tests {
         assert!(deck.iter().all(|&z| (49.5 - 1e-6..=50.0).contains(&z)), "{deck:?}");
     }
 
+    /// A house is kept; a wall and a long shelter mapped as buildings, a
+    /// metre wide or less, are left out (APE-427: a 17 x 1 m one by Paul
+    /// Ricard stored half a metre wide).
+    #[test]
+    fn slivers_mapped_as_buildings_are_left_out() {
+        let dtm = raster(100, 100, |_, _| 10.0);
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        let rect = |id: u64, e: f64, n: f64, w: f64, h: f64| crate::osm::Way {
+            id,
+            nodes: vec![1, 2, 3, 4, 1],
+            points: vec![(n, e), (n, e + w), (n + h, e + w), (n + h, e), (n, e)],
+            tags: vec![("building".into(), "yes".into())],
+        };
+        let built = [rect(1, 300.0, 300.0, 10.0, 8.0), rect(2, 500.0, 500.0, 17.0, 1.0), rect(3, 600.0, 600.0, 30.0, 0.9)];
+        let i = Inputs { built: &built, ..inputs(&dtm, &dtm, &to_grid, Unmapped::default()) };
+        let mut report = Vec::new();
+        let (buildings, _) = villages(&i, [0.0, 0.0], &|_, _| None, (0.0, 1000.0, 10.0), &mut report);
+        assert_eq!(buildings.len(), 1, "{buildings:?}");
+        assert!(buildings[0].half[1] > 3.0);
+        assert!(report.iter().any(|l| l.contains("2 slivers")), "{report:?}");
+    }
+
     /// One surface model (APE-418) over 100 x 100 cells of 10 m sloping
     /// 1 in 20, standing 18 m higher over a mapped wood 400 m square in the
     /// middle, and 0.5 m over the track's LiDAR ground (its datum), which
@@ -1703,7 +1765,10 @@ mod tests {
             }
         }
         let (mut report, mut notes) = (Vec::new(), Vec::new());
-        let (ground, top) = woods_from_land_use(&surface, SurfaceModel { near: Some(&near) }, &cells, &mut report, &mut notes);
+        // The LiDAR's surface 24 m over its ground in the wood: the radar's
+        // 18 m is over half of it, so its canopy stays.
+        let near_top = raster(60, rows, |x, y| plane(x, y) + if (300.0..700.0).contains(&x) && (300.0..700.0).contains(&(1000.0 - y)) { 24.0 } else { 0.0 });
+        let (ground, top) = woods_from_land_use(&surface, SurfaceModel { near: Some(&near), near_surface: Some(&near_top) }, &cells, &mut report, &mut notes);
         let at = |r: &Raster, c: usize, rr: usize| r.at(c as isize, rr as isize).unwrap();
         let flat = |c: usize| plane((c as f64 + 0.5) * 10.0, 0.0);
         for (c, r) in [(5, 5), (50, 50), (95, 40), (35, 35), (15, 50)] {
@@ -1720,10 +1785,30 @@ mod tests {
         assert!(at(&ground, 70, 50) < flat(70) - 1.0);
         assert!(report.iter().any(|l| l.contains("median +0.50 m")) && report.iter().any(|l| l.contains("a median 18.0 m over it")), "{report:?}");
         assert!(notes.iter().any(|l| l.contains("-0.50 m onto the track's datum")), "{notes:?}");
+        assert!(!report.iter().any(|l| l.contains("sees through")), "{report:?}");
         // Without it: the depth assumed, the heights as they are.
-        let (ground, _) = woods_from_land_use(&surface, SurfaceModel { near: None }, &cells, &mut Vec::new(), &mut notes);
+        let (ground, _) = woods_from_land_use(&surface, SurfaceModel { near: None, near_surface: None }, &cells, &mut Vec::new(), &mut notes);
         assert!((at(&ground, 50, 50) - (at(&surface, 50, 50) - WOOD_DEPTH)).abs() < 1e-3);
         assert_eq!(at(&ground, 5, 5), at(&surface, 5, 5));
+
+        // Paul Ricard's woods (APE-427): the radar 1 m over the ground in
+        // the wood, the LiDAR's surface 9 m: the ground as the radar shows
+        // it, the crowns the LiDAR's 9 m over it.
+        let mut thin = raster(cols, rows, |x, y| plane(x, y) + 0.5);
+        for r in 0..rows {
+            for c in 0..cols {
+                if in_wood(c, r) {
+                    thin.data[r * cols + c] += 1.0;
+                }
+            }
+        }
+        let pines = raster(60, rows, |x, y| plane(x, y) + if (300.0..700.0).contains(&x) && (300.0..700.0).contains(&(1000.0 - y)) { 9.0 } else { 0.0 });
+        let mut report = Vec::new();
+        let (ground, top) = woods_from_land_use(&thin, SurfaceModel { near: Some(&near), near_surface: Some(&pines) }, &cells, &mut report, &mut notes);
+        assert!((at(&ground, 50, 50) - (flat(50) - 0.0)).abs() < 1e-3, "{}", at(&ground, 50, 50));
+        assert!((at(&top, 50, 50) - at(&ground, 50, 50) - 9.0).abs() < 1e-3, "{}", at(&top, 50, 50) - at(&ground, 50, 50));
+        assert_eq!(at(&top, 27, 50), at(&ground, 27, 50));
+        assert!(report.iter().any(|l| l.contains("sees through") && l.contains("a median 9.0 m")), "{report:?}");
     }
 
     fn deck_of_missed(dtm: &Raster, line: &[[f64; 2]]) -> (Vec<f64>, f64) {
