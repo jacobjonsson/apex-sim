@@ -698,11 +698,29 @@ mod tests {
                 );
                 assert!(pieces > 20, "{id}: {pieces} road pieces");
                 assert!(by_track > 0, "{id}: no buildings round the track");
-                // Its roads cross the track's ground (the old Oulton
-                // Park's did not come near it, APE-155).
-                assert!(closest < 0.01, "{id}: the roads stop {closest:.1} m short of the track's ground");
-                // (Far, the valleys under them are smoothed over.)
-                assert!(bridged >= 2 && (far == 1 || highest > 2.5), "{id}: {bridged} bridges, up to {highest:.1} m over the ground");
+                // Its roads come as near the track's ground as the mapped
+                // ones do, and cross it where they do (the old Oulton
+                // Park's stopped short of it, APE-155). Magny-Cours' major
+                // roads end 440 m away: its lanes are mapped as tertiary.
+                let mapped = m
+                    .land
+                    .roads
+                    .iter()
+                    .flat_map(|r| r.line.windows(2))
+                    .flat_map(|w| {
+                        let n = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / 5.0).ceil().max(1.0) as usize;
+                        (0..=n).map(move |k| {
+                            let t = k as f64 / n as f64;
+                            [w[0][0] + t * (w[1][0] - w[0][0]), w[0][1] + t * (w[1][1] - w[0][1])]
+                        })
+                    })
+                    .map(|p| apex_track::horizon::nearest_edge(&h.inner, p[0], p[1]).1)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(closest <= mapped + 0.01, "{id}: the roads stop {closest:.1} m short of the track's ground, the mapped ones {mapped:.1} m");
+                // (Far, the valleys under them are smoothed over; and a
+                // surface model's ground, Copernicus GLO-30's (woods only),
+                // has the decks in it, not the valleys.)
+                assert!(bridged >= 2 && (far == 1 || m.land.woods_only || highest > 2.5), "{id}: {bridged} bridges, up to {highest:.1} m over the ground");
             }
         }
     }
