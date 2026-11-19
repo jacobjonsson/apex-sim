@@ -161,7 +161,10 @@ export class Tiles {
     this.loading++;
     try {
       const res = await fetch(e.url, { signal: e.ctrl.signal });
-      if (!res.ok) {
+      if (res.status === 204) {
+        // No data there (outside the raster): nothing to draw, nothing to ask again.
+        e.state = 'empty';
+      } else if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         const msg = body.error || `${res.status}`;
         e.state = 'error';

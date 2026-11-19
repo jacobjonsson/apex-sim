@@ -292,39 +292,24 @@ function halo(ctx, text, x, y, colour, align = 'center', size = 11, sans = false
   ctx.fillText(text, x, y);
 }
 
-/** Labels in screen space: start, sectors, distance ticks, corner names. */
+/**
+ * Labels in screen space: start, sectors, corner names, distance ticks, in
+ * that order of rank; a label that would overlap one placed before it is
+ * left out (zoomed out, the names win over the ticks).
+ */
 export function drawLabels(ctx, map, t, show) {
   const S = (x, y) => map.toScreen(x, y);
   const b = map.bounds(40);
   const inView = (x, y) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1;
+  const labels = []; // [text, x, y, colour, size, sans]
   if (show.lines) {
     const sectors = t.raw.sectors || [];
     sectors.forEach((s, k) => {
       const i = stationAtS(t, s);
       if (!inView(t.x[i], t.y[i])) return;
       const [x, y] = S(t.lex[i] + 6 / map.scale * t.left_x[i], t.ley[i] + 6 / map.scale * t.left_y[i]);
-      halo(ctx, k === 0 ? 'S/F' : `S${k + 1}`, x, y - 8, k === 0 ? C.start : C.sector, 'center', 11);
+      labels.push([k === 0 ? 'S/F' : `S${k + 1}`, x, y - 8, k === 0 ? C.start : C.sector, 11, false]);
     });
-  }
-  if (show.ticks) {
-    const steps = [25, 50, 100, 200, 500, 1000];
-    const step = steps.find((v) => v * map.scale >= 70) || 1000;
-    ctx.strokeStyle = C.tick;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    const labels = [];
-    for (let s = step; s < t.length - step * 0.3; s += step) {
-      const i = stationAtS(t, s);
-      if (!inView(t.x[i], t.y[i])) continue;
-      const [ax, ay] = S(t.rex[i], t.rey[i]);
-      // Outwards on the right: screen y is flipped.
-      const dx = -t.left_x[i], dy = t.left_y[i];
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(ax + dx * 7, ay + dy * 7);
-      labels.push([`${s}`, ax + dx * 18, ay + dy * 18]);
-    }
-    ctx.stroke();
-    for (const [text, x, y] of labels) halo(ctx, text, x, y, '#e8ebef', 'center', 10);
   }
   if (show.names && t.names.length) {
     for (const nm of t.names) {
@@ -338,8 +323,35 @@ export function drawLabels(ctx, map, t, show) {
       const out = k > 0 ? -1 : 1;
       const off = t.half_width[i] + 8 + 22 / map.scale;
       const [x, y] = S(t.x[i] + out * off * t.left_x[i], t.y[i] + out * off * t.left_y[i]);
-      halo(ctx, nm.name, x, y, '#f2f4f6', 'center', 12, true);
+      labels.push([nm.name, x, y, '#f2f4f6', 12, true]);
     }
+  }
+  if (show.ticks) {
+    const steps = [25, 50, 100, 200, 500, 1000];
+    const step = steps.find((v) => v * map.scale >= 70) || 1000;
+    ctx.strokeStyle = C.tick;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let s = step; s < t.length - step * 0.3; s += step) {
+      const i = stationAtS(t, s);
+      if (!inView(t.x[i], t.y[i])) continue;
+      const [ax, ay] = S(t.rex[i], t.rey[i]);
+      // Outwards on the right: screen y is flipped.
+      const dx = -t.left_x[i], dy = t.left_y[i];
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax + dx * 7, ay + dy * 7);
+      labels.push([`${s}`, ax + dx * 18, ay + dy * 18, '#e8ebef', 10, false]);
+    }
+    ctx.stroke();
+  }
+  const placed = [];
+  for (const [text, x, y, colour, size, sans] of labels) {
+    ctx.font = fontOf(size, sans);
+    const w = ctx.measureText(text).width + 6, hgt = size + 4;
+    const box = [x - w / 2, y - hgt / 2, x + w / 2, y + hgt / 2];
+    if (placed.some((p) => box[0] < p[2] && p[0] < box[2] && box[1] < p[3] && p[1] < box[3])) continue;
+    placed.push(box);
+    halo(ctx, text, x, y, colour, 'center', size, sans);
   }
 }
 

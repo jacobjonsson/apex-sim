@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalize, toWire, ids, nextId, list, find, remove, add, handles, handlePoint, setHandlePoint,
+  normalize, toWire, fingerprint, ids, nextId, list, find, remove, add, handles, handlePoint, setHandlePoint,
   minPoints, problems, describe, History, mentionedIds,
 } from '../edits.js';
 
@@ -123,4 +123,11 @@ test('history undoes and redoes snapshots', () => {
 test('note text mentions known edit ids', () => {
   const e = sample();
   assert.deepEqual(mentionedIds('I moved e1 and added k1; see e1, k9 and the start', e), ['e1', 'k1']);
+});
+
+test('the fingerprint ignores key order (the server sorts its keys)', () => {
+  const ours = normalize({ edge: [{ id: 'e1', side: 'left', points: [[1, 2], [3, 4]] }] });
+  const server = { barrier: [], centreline: [], edge: [{ enabled: true, id: 'e1', points: [[1, 2], [3, 4]], side: 'left' }], kerb: [], runoff: [], stand: [] };
+  assert.equal(fingerprint(ours), fingerprint(server));
+  assert.notEqual(fingerprint(ours), fingerprint({ ...server, edge: [{ ...server.edge[0], side: 'right' }] }));
 });

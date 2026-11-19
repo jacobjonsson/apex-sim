@@ -43,6 +43,8 @@ const t = (id) => `/api/track/${encodeURIComponent(id)}`;
 export const api = {
   tracks: () => call('GET', '/api/tracks'),
   geometry: (id, build, signal) => call('GET', `${t(id)}/geometry?build=${build}`, undefined, signal),
+  layers: (id) => call('GET', `${t(id)}/layers`),
+  summary: (id, target) => call('GET', `${t(id)}/summary?target=${target}`),
   tileUrl: (id, layer, z, x, y, build, stamp = '') => `${t(id)}/tile/${layer}/${z}/${x}/${y}.png?build=${build}${stamp ? `&v=${stamp}` : ''}`,
   edits: (id) => call('GET', `${t(id)}/edits`),
   saveEdits: (id, edits, baseMtime) => call('PUT', `${t(id)}/edits`, { edits, base_mtime: baseMtime }),
@@ -52,6 +54,7 @@ export const api = {
   noteStatus: (id, nid, status) => call('POST', `${t(id)}/notes/${encodeURIComponent(nid)}/status`, { status }),
   build: (id, body) => call('POST', `${t(id)}/build`, body),
   lap: (id, body) => call('POST', `${t(id)}/lap`, body),
+  jobs: (id) => call('GET', `/api/jobs?track=${encodeURIComponent(id)}`),
   job: (jid) => call('GET', `/api/jobs/${encodeURIComponent(jid)}`),
   diagnostics: (id, build) => call('GET', `${t(id)}/diagnostics?build=${build}`),
   diagnosticUrl: (id, file, build) => `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`,

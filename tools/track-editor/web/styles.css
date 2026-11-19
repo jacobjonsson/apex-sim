@@ -251,3 +251,11 @@ pre.log { font: 11px/1.35 var(--mono); background: var(--bg); border: 1px solid 
 #viewer-img { position: absolute; left: 0; top: 0; transform-origin: 0 0; image-rendering: pixelated; user-select: none; -webkit-user-drag: none; }
 kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2); border-radius: 2px; padding: 0 4px; color: var(--fg-2); }
 .keys { display: grid; grid-template-columns: 110px 1fr; gap: 3px 10px; font-size: 12px; }
+
+/* Failures: a banner over the map and a boxed message in the panels. */
+#banner.error { border-color: var(--fail); }
+#banner.error > span:first-child { color: var(--fail); }
+.error-box { border: 1px solid var(--fail); border-radius: 3px; padding: 4px 6px; white-space: pre-wrap; word-break: break-word; }
+p.cmd { font-size: 11px; word-break: break-all; margin: 4px 0; }
+td.best { color: var(--fg); font-weight: 600; }
+.keys h3 { grid-column: 1 / -1; margin: 8px 0 2px; font-size: 11px; font-weight: 600; color: var(--fg-3); text-transform: uppercase; letter-spacing: 0.04em; }

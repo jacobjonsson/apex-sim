@@ -85,6 +85,20 @@ test('the spatial index finds the same point as a scan', () => {
   }
 });
 
+test('the spatial index answers a point far off its grid quickly (a point on another track grid)', () => {
+  const xs = [], ys = [];
+  for (let i = 0; i < 4000; i++) { xs.push(Math.cos(i / 637) * 500); ys.push(Math.sin(i / 637) * 300); }
+  const idx = new PointIndex(Float64Array.from(xs), Float64Array.from(ys), 16);
+  const t0 = Date.now();
+  for (const [x, y] of [[-6.1e5, -4.7e6], [9.7e4, 4.9e5], [1e9, -1e9], [0, 2000]]) {
+    let bd = Infinity;
+    for (let i = 0; i < xs.length; i++) bd = Math.min(bd, Math.hypot(xs[i] - x, ys[i] - y));
+    const r = idx.nearest(x, y);
+    assert.ok(Math.abs(r.d - bd) <= 1e-6 * bd, `query ${x},${y}: ${r.d} vs ${bd}`);
+  }
+  assert.ok(Date.now() - t0 < 500, `${Date.now() - t0} ms`);
+});
+
 test('stations by s, s of grid points and stretches across the line', () => {
   const t = prepareTrack(circle());
   assert.equal(stationAtS(t, 10.4), 10);

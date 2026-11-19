@@ -132,13 +132,19 @@ export class PointIndex {
   nearest(x, y) {
     let best = -1, bd = Infinity;
     if (!this.xs.length) return { i: -1, d: Infinity };
-    // Outside the grid the clamped cell is still a fine start: rings grow
-    // until the best distance is inside the searched radius.
-    const c0 = Math.floor((x - this.x0) / this.cell), r0 = Math.floor((y - this.y0) / this.cell);
-    const maxRing = Math.max(this.cols, this.rows) + Math.max(Math.abs(c0), Math.abs(r0), Math.abs(c0 - this.cols), Math.abs(r0 - this.rows));
+    // Rings of cells round the point's cell, clamped onto the grid (a point
+    // far outside starts at the nearest cell: cells k rings out are still
+    // at least (k - 1) cells away), until the best distance is inside the
+    // searched radius. At most the grid's size in rings, whatever the
+    // point's distance (a point a continent away once looped for ever).
+    const c0 = this.col(x), r0 = this.row(y);
+    const maxRing = Math.max(this.cols, this.rows);
+    // How far outside the grid the point is (0 inside): no cell is nearer.
+    const ox = Math.max(this.x0 - x, 0, x - (this.x0 + this.cols * this.cell));
+    const oy = Math.max(this.y0 - y, 0, y - (this.y0 + this.rows * this.cell));
+    const out = Math.hypot(ox, oy);
     for (let ring = 0; ring <= maxRing; ring++) {
-      for (let r = r0 - ring; r <= r0 + ring; r++) {
-        if (r < 0 || r >= this.rows) continue;
+      for (let r = Math.max(0, r0 - ring); r <= Math.min(this.rows - 1, r0 + ring); r++) {
         const edge = r === r0 - ring || r === r0 + ring;
         for (let c = c0 - ring; c <= c0 + ring; c += edge ? 1 : 2 * ring || 1) {
           if (c < 0 || c >= this.cols) continue;
@@ -152,7 +158,7 @@ export class PointIndex {
         }
       }
       // Everything not yet searched is at least `ring * cell` away.
-      if (best >= 0 && Math.sqrt(bd) <= ring * this.cell) break;
+      if (best >= 0 && Math.sqrt(bd) <= Math.max(ring * this.cell, out)) break;
     }
     return { i: best, d: Math.sqrt(bd) };
   }

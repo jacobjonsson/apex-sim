@@ -81,8 +81,14 @@ export class MapView {
 
   /** Fit a frame rectangle [x0, y0, x1, y1]. */
   fit(b) {
-    const s = Math.min(this.w / Math.max(1, b[2] - b[0]), this.h / Math.max(1, b[3] - b[1])) * 0.92;
-    this.setView((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, s);
+    // Clear of what floats over the map: the toolbar on the left, the
+    // tool's hint on top, the readout and scale bar below (CSS px).
+    const inset = this.w > 700 ? { l: 140, t: 52, r: 24, b: 44 } : { l: 8, t: 8, r: 8, b: 8 };
+    const w = this.w - inset.l - inset.r, hgt = this.h - inset.t - inset.b;
+    const s = Math.min(w / Math.max(1, b[2] - b[0]), hgt / Math.max(1, b[3] - b[1])) * 0.96;
+    // The box's centre goes to the middle of the free rectangle.
+    const dx = (inset.l - inset.r) / 2 / s, dy = (inset.b - inset.t) / 2 / s;
+    this.setView((b[0] + b[2]) / 2 - dx, (b[1] + b[3]) / 2 - dy, s);
   }
 
   /** Zoom by a factor about a CSS px point. */

@@ -191,14 +191,20 @@ export class Profiles {
       ctx.font = `12px ${sans}`;
       ctx.textAlign = 'left'; ctx.textBaseline = 'top';
       ctx.fillStyle = fg2;
+      const labelW = ctx.measureText(twoLines ? row.label : shortLabel).width;
       ctx.fillText(twoLines ? row.label : shortLabel, 8, top);
       ctx.font = `11px ${mono}`;
       if (ci >= 0) {
         ctx.fillStyle = fg;
         const v = row.data[ci];
-        const text = `${row.zero ? signed(v, row.d) : num(v, row.d)} ${row.unit}`;
+        const value = row.zero ? signed(v, row.d) : num(v, row.d);
+        let text = `${value} ${row.unit}`;
         if (twoLines) ctx.fillText(text, 8, top + 15);
-        else { ctx.textAlign = 'right'; ctx.fillText(text, GUTTER_L - 6, top + 1); }
+        else {
+          // Beside the name: the unit goes first if they would touch.
+          if (8 + labelW + 6 > GUTTER_L - 6 - ctx.measureText(text).width) text = value;
+          ctx.textAlign = 'right'; ctx.fillText(text, GUTTER_L - 6, top + 1);
+        }
       }
       ctx.fillStyle = fg3;
       ctx.font = `10px ${mono}`;

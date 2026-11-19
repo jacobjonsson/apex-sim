@@ -39,6 +39,17 @@ export function toWire(e) {
   return out;
 }
 
+/**
+ * The edits' identity for "unsaved?": their wire form as JSON with the
+ * keys sorted (the server answers its keys in alphabetical order, the
+ * editor builds them in its own).
+ */
+export function fingerprint(e) {
+  const sort = (v) => (Array.isArray(v) ? v.map(sort) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sort(v[k])])) : v);
+  return JSON.stringify(sort(toWire(normalize(e))));
+}
+
 function clean(o) {
   for (const key of Object.keys(o)) {
     const v = o[key];

@@ -44,7 +44,7 @@ const app = {
   editsMeta: null,
   editsAvailable: false,
   editsError: null,
-  saved: JSON.stringify(E.normalize({})),
+  saved: E.fingerprint({}),
   dirty: false,
   history: new E.History(),
   selected: null,
@@ -93,11 +93,12 @@ const tiles = new Tiles(
   (layer, z, x, y) => api.tileUrl(app.track.id, layer, z, x, y, app.build, app.stamp[app.build]),
   () => map.requestRender(),
   (layer, msg, missing) => {
-    app.layerState[layer] = missing ? 'not available on this server' : msg;
+    app.layerState[layer] = msg || (missing ? 'no data for this track' : 'cannot be drawn');
     renderLayersMenu();
   },
 );
 
+app.tiles = tiles;
 app.tools = new Tools(app);
 app.profiles = new Profiles($('profile-canvas'), app);
 const panels = {
@@ -318,11 +319,16 @@ async function loadTrack(id, hashView) {
   app.track = app.tracks.find((t) => t.id === id);
   $('track-picker').value = id;
   app.geo = { current: null, preview: null };
+  // The last track's edits and notes are on another grid: gone before the first draw.
+  app.edits = E.normalize({}); app.editsMeta = null; app.notes = [];
   app.selected = null; app.selectedNote = null; app.pinned = null; app.cursor = null;
   app.lastBuild = null; app.lastLap = null; app.activeJob = null;
   app.layerState = {};
   tiles.reset();
   message(`Loading ${app.track.name}…`);
+  // Which tile layers have data, asked alongside the geometry and applied
+  // before the first draw (no tile is asked of a layer without data).
+  const layers = api.layers(id).catch((e) => e);
   try {
     app.geo.current = prepareTrack(await api.geometry(id, 'current'));
   } catch (e) {
@@ -335,29 +341,71 @@ async function loadTrack(id, hashView) {
   updateBuildToggle();
   const t = app.primary;
   if (!(hashView && applyHashView(hashView))) map.fit(t.bbox);
-  renderLayersMenu();
-  probeLayers();
+  applyLayers(await layers);
   app.profiles.invalidate();
   updateScaleBar();
-  await Promise.all([loadEdits(), app.loadNotes()]);
+  await Promise.all([loadEdits(), app.loadNotes(), loadLastJobs()]);
   app.emit('geometry');
   renderAll();
   writeHash();
 }
 
-/** Asks each tile layer for one coarse tile, so the layers menu marks the ones this server cannot draw. */
-async function probeLayers() {
+/**
+ * Which tile layers the track has data for (`/api/track/{id}/layers`, or
+ * the error asking for it): the rest greyed out in the layers menu; a
+ * track without raw data starts on its own heightmap.
+ */
+function applyLayers(list) {
+  if (list instanceof Error) list = null;
+  const have = new Map((list || []).map((l) => [l.name, l.available]));
+  for (const l of TILE_LAYERS) {
+    if (list && !have.has(l.key)) app.layerState[l.key] = 'not available on this server';
+    else if (list && !have.get(l.key)) app.layerState[l.key] = 'no data for this track';
+  }
+  app.noRaw = !app.track.has_raw || (!!list && !have.get('photo') && !have.get('hillshade'));
+  if (app.noRaw) {
+    // First run without raw data: the build's own heightmap is all there is.
+    for (const l of TILE_LAYERS) if (app.layerState[l.key]) app.layers[l.key].on = false;
+    if (have.get('heightmap') !== false) app.layers.heightmap = { on: true, op: 1 };
+    banner(`${app.track.name} has no raw data here (${app.track.raw || 'no recipe'}): the map shows the built track's own heightmap. The aerial photo, the LiDAR layers and the corner names need the raw inputs (track-import fetch).`, [], 0, null, 'raw');
+  } else {
+    clearBanner('raw');
+    if (!TILE_LAYERS.some((l) => app.layers[l.key].on && !app.layerState[l.key])) app.layers.photo.on = true;
+  }
+  renderLayersMenu();
+  map.requestRender();
+}
+
+/**
+ * The Build tab after a reload: a job still running (followed again), the
+ * last build's and laps' results from this server's jobs, else the last
+ * preview summary on disk.
+ */
+async function loadLastJobs() {
   const id = app.track.id;
-  await Promise.all(TILE_LAYERS.map(async (l) => {
-    try {
-      const r = await fetch(api.tileUrl(id, l.key, -6, 0, 0, 'current'));
-      if (r.status === 400 || r.status === 404) {
-        const body = await r.json().catch(() => ({}));
-        app.layerState[l.key] = r.status === 404 || /no layer/i.test(body.error || '') ? 'not available on this server' : body.error || `${r.status}`;
-      }
-    } catch { /* leave it to the map */ }
-  }));
-  if (app.track && app.track.id === id) renderLayersMenu();
+  let list = [];
+  try { list = await api.jobs(id); } catch { /* an older server: no jobs list */ }
+  if (!app.track || app.track.id !== id) return;
+  const full = async (j) => { try { return await api.job(j.id); } catch { return null; } };
+  const purpose = (j) => (j.kind === 'lap' ? 'laps' : j.target === 'apply' ? 'apply' : 'preview');
+  const running = list.find((j) => j.status === 'running');
+  if (running) {
+    const j = await full(running);
+    if (j) { app.activeJob = { ...j, purpose: purpose(j), t0: Date.parse(j.started) || Date.now() }; updateJobStatus(); pollJob(); }
+  }
+  const build = list.find((j) => j.kind === 'build' && j.status !== 'running');
+  const lap = list.find((j) => j.kind === 'lap' && j.status !== 'running');
+  if (build) {
+    const j = await full(build);
+    if (j) app.lastBuild = { ...(j.result || {}), target: j.target, jobError: j.status === 'failed' ? j.error : null };
+  } else {
+    try { app.lastBuild = { ...(await api.summary(id, 'preview')).summary, target: 'preview' }; } catch { /* none yet */ }
+  }
+  if (lap) {
+    const j = await full(lap);
+    if (j) app.lastLap = { ...(j.result || {}), ok: j.status === 'ok', error: j.error, build: j.target };
+  }
+  renderPanel('build');
 }
 
 async function loadPreview() {
@@ -436,13 +484,13 @@ async function loadEdits(keepSelection) {
 function applyEditsFile(r, keepSelection) {
   app.edits = E.normalize(r.edits || {});
   app.editsMeta = { path: r.path, mtime: r.mtime, text: r.text };
-  app.saved = JSON.stringify(E.toWire(app.edits));
+  app.saved = E.fingerprint(app.edits);
   app.dirty = false;
   if (!keepSelection || !E.find(app.edits, app.selected)) app.selected = null;
 }
 
 function updateSaveState() {
-  app.dirty = app.editsAvailable && JSON.stringify(E.toWire(app.edits)) !== app.saved;
+  app.dirty = app.editsAvailable && E.fingerprint(app.edits) !== app.saved;
   const el = $('save-state');
   el.textContent = !app.editsAvailable ? '' : app.dirty ? 'unsaved' : 'saved';
   el.classList.toggle('dirty', app.dirty);
@@ -502,12 +550,14 @@ app.save = async () => {
     const r = await api.saveEdits(app.track.id, E.toWire(app.edits), app.editsMeta ? app.editsMeta.mtime : null);
     // Keep the history: the saved state is now the reference for "unsaved".
     app.editsMeta = { path: r.path, mtime: r.mtime, text: r.text };
-    app.saved = JSON.stringify(E.toWire(E.normalize(r.edits || app.edits)));
+    app.saved = E.fingerprint(r.edits || app.edits);
+    clearBanner('edits');
     updateSaveState();
     renderPanel('edits');
     return true;
   } catch (e) {
-    if (e.status === 409) return conflict(e.body);
+    // 409: {error, current: the file's state now, current_mtime}.
+    if (e.status === 409) return conflict(e.body && e.body.current ? { ...e.body.current, mtime: e.body.current_mtime ?? e.body.current.mtime } : null);
     app.error('Save failed', e);
     return false;
   }
@@ -547,15 +597,30 @@ async function editsChangedOutside() {
   banner('The edits file changed on disk; you have unsaved changes here.', [
     { label: 'Reload theirs', run: () => { app.history.record(app.edits); applyEditsFile(r, true); afterChange(true); } },
     { label: 'Keep mine', run: () => { app.editsMeta = { ...(app.editsMeta || {}), mtime: r.mtime }; } },
-  ]);
+  ], 0, null, 'edits');
 }
 
-function banner(text, actions, timeout) {
+let bannerToken = 0;
+let bannerTag = null;
+/**
+ * A line over the map: `kind` 'error' for a failure; actions as buttons,
+ * else an OK; `tag` names it for clearBanner.
+ */
+function banner(text, actions, timeout, kind, tag = null) {
   const el = $('banner');
+  const token = ++bannerToken;
+  bannerTag = tag;
   fill(el, h('span', null, text), actions.map((a) => h('button', { class: 'small', onclick: () => { el.hidden = true; a.run(); } }, a.label)),
     actions.length ? null : h('button', { class: 'small', onclick: () => { el.hidden = true; } }, 'OK'));
+  el.classList.toggle('error', kind === 'error');
   el.hidden = false;
-  if (timeout) setTimeout(() => { el.hidden = true; }, timeout);
+  if (timeout) setTimeout(() => { if (token === bannerToken) el.hidden = true; }, timeout);
+}
+app.banner = banner;
+
+/** Hides the banner if it is the one tagged so. */
+function clearBanner(tag) {
+  if (bannerTag === tag) $('banner').hidden = true;
 }
 
 app.select = (id, reveal) => {
@@ -719,11 +784,19 @@ function pollJob() {
   }, app.events === 'open' ? 2000 : 500);
 }
 
+/**
+ * A job's state, from an event (`lines`: the output new since the last
+ * event) or a poll (`log`: all of it).
+ */
 function onJob(job) {
   const j = app.activeJob;
   if (!j || !job || job.id !== j.id) return;
   const was = j.status;
-  app.activeJob = { ...j, ...job, purpose: j.purpose, t0: j.t0 };
+  let log = j.log || [];
+  if (Array.isArray(job.log)) log = job.log;
+  else if (Array.isArray(job.lines) && job.lines.length) log = log.concat(job.lines);
+  const { lines: _new, ...rest } = job;
+  app.activeJob = { ...j, ...rest, log, purpose: j.purpose, t0: j.t0 };
   updateJobStatus();
   renderPanel('build');
   if (was === 'running' && job.status !== 'running') jobDone(app.activeJob);
@@ -731,10 +804,14 @@ function onJob(job) {
 
 async function jobDone(j) {
   const r = j.result || {};
+  const name = j.purpose === 'apply' ? 'Apply' : j.purpose === 'laps' ? 'Robot laps' : 'Preview build';
+  if (j.status === 'failed') {
+    banner(`${name} failed: ${j.error || r.error || 'see the log in the Build tab'}`, [{ label: 'Show log', run: () => showTab('build') }], 0, 'error');
+  }
   if (j.purpose === 'laps') {
-    app.lastLap = j.status === 'ok' ? r : { error: (r && r.error) || 'failed' };
+    app.lastLap = { ...r, ok: j.status === 'ok', error: j.error, build: j.target };
   } else {
-    app.lastBuild = { ...r, target: j.purpose === 'apply' ? 'apply' : 'preview' };
+    app.lastBuild = { ...r, target: j.purpose === 'apply' ? 'apply' : 'preview', jobError: j.status === 'failed' ? j.error : null };
     if (j.status === 'ok' && r.ok !== false) {
       if (j.purpose === 'preview') {
         await reloadGeometry('preview');
@@ -901,16 +978,16 @@ async function settings() {
 }
 
 function help() {
-  const keys = [
-    ['Drag, Shift+drag', 'pan the map'], ['Wheel', 'zoom about the cursor'], ['F, Home', 'whole lap'], ['+ / −', 'zoom in / out'],
-    ['Arrows', 'pan'], ['G', 'go to s'], ['P', 'current / preview build'], ['L', 'layers menu'],
-    ['V', 'select'], ['E', 'draw an edge (Tab swaps side)'], ['C', 'draw a centreline stretch'], ['K', 'kerb set or delete'],
-    ['R', 'run-off set or delete'], ['B', 'add a barrier'], ['D', 'delete a barrier'], ['S', 'trace a stand'], ['T', 'move the start line'],
-    ['N', 'pin a note'], ['Enter, double-click', 'finish a line'], ['Backspace', 'drop the last point'], ['Esc', 'cancel, back to select'],
-    ['Delete', 'remove the selected edit'], ['Alt+click', 'add a point to the selected line'], ['Right-click', 'remove a point'],
-    ['Ctrl+Z, Ctrl+Y', 'undo, redo'], ['Ctrl+S', 'save the edits'],
+  const groups = [
+    ['Map', [['Drag, Shift+drag', 'pan'], ['Wheel', 'zoom about the cursor'], ['+ / −', 'zoom in / out'], ['Arrows', 'pan'],
+      ['F, Home', 'whole lap'], ['G', 'go to a lap distance'], ['P', 'current / preview build'], ['L', 'layers and overlays'], ['Click', 'pin a station (Inspect)']]],
+    ['Tools', [['V', 'select'], ['E', 'draw an edge (Tab swaps the side)'], ['C', 'draw a centreline stretch'], ['K', 'kerb: set or delete'],
+      ['R', 'run-off: set or delete'], ['B', 'add a barrier'], ['D', 'delete a barrier'], ['S', 'trace a stand'], ['T', 'move the start line'], ['N', 'pin a note']]],
+    ['Drawing', [['Enter, double-click', 'finish a line'], ['Backspace', 'drop the last point'], ['Esc', 'cancel, back to select'],
+      ['Alt+click', 'add a point to the selected line'], ['Right-click', 'remove a point'], ['Delete', 'remove the selected edit']]],
+    ['File', [['Ctrl+Z, Ctrl+Y', 'undo, redo'], ['Ctrl+S', 'save the edits'], ['?', 'this list']]],
   ];
-  modal('Keyboard and mouse', h('div', { class: 'keys' }, keys.map(([k, v]) => [h('kbd', null, k), h('span', null, v)])), [{ label: 'Close', value: null }]);
+  modal('Keyboard and mouse', h('div', { class: 'keys' }, groups.map(([title, keys]) => [h('h3', null, title), keys.map(([k, v]) => [h('kbd', null, k), h('span', null, v)])])), [{ label: 'Close', value: null }]);
 }
 
 function bindChrome() {
