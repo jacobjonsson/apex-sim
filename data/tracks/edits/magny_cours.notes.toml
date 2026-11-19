@@ -1,0 +1,86 @@
+# Notes pinned on the map (track-editor; see tools/track-editor/src/notes.rs).
+# `at` is on the recipe's source grid: [easting, northing] in metres; times UTC.
+
+[[note]]
+id = "n1"
+at = [512330.98, 5189955.21]
+s = 4257.7
+status = "open"
+created = "2026-11-19T05:04:58Z"
+title = "Which line is the start/finish?"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:04:58Z"
+text = "Start line question. The recipe puts the line on the plain white line 13 m before the footbridge (s 0). The 2023 photo shows two lines across the pit straight: that white line, with a field of cars lined up on the grid boxes behind it (so it reads as the start line), and 189 m earlier this chequered black-and-white line (s 4257 on the current build), the usual pattern for the finish/timing line. I left the start where it is (no [start] edit). If laps should be timed from the chequered line, the edit is [start] at = [512330.98, 5189955.21]; the robot_lap window would then need a new lap. Which do you want?"
+
+[[note]]
+id = "n2"
+at = [512785.31, 5189609.35]
+s = 1654.9
+status = "open"
+created = "2026-11-19T05:04:58Z"
+title = "Adelaide still narrower than painted"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:04:58Z"
+text = "Adelaide: e1 puts the outer edge on the painted white arc (photo, 7 cm a pixel), but the build still caps the width round the apex: 36 stations, to 13.5 m at the least (was 12.0 m at 34 stations), because the centre bends at 11.2 m radius and the inside may reach only 0.75 of it (build::fit_tight_bends). The painted asphalt is about 16.5 m wide at the apex (island kerb to arc), so the edge sits up to ~1.5 m inside the arc at the bottom; the paved run-off beyond (r1) is still drivable. Fixing it fully needs a centreline edit or the cap rule changed: do you want either?"
+
+[[note]]
+id = "n3"
+at = [512676.12, 5190285.15]
+s = 290.0
+status = "open"
+created = "2026-11-19T05:05:07Z"
+title = "Pale run-off: gravel or paved?"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:05:07Z"
+text = "Run-off surfaces, not edited. Outside Grande Courbe (s 206-333 here) and at many corners the run-off is a smooth pale beige-grey with no texture at 5 cm a pixel. The importer calls such areas paved at some corners and gravel at others with the same look (e.g. right of s 350-408 paved, s 409-492 gravel, side by side). I could not tell gravel from pale paving in the photo, so I only set the one I am sure of (r1, dark asphalt beyond Adelaide's arc). Do you know which corners have gravel?"
+
+[[note]]
+id = "n4"
+at = [512570.93, 5189583.84]
+s = 3599.7
+status = "open"
+created = "2026-11-19T05:05:07Z"
+title = "Long exit kerbs: raised or flat?"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:05:07Z"
+text = "Kerb kinds: I set every red-and-white block kerb raised (as the importer does), widths from the photo (white blocks 1.0-1.5 m). The long exit kerbs - k4 Estoril exit (112 m), k14 (135 m), k17 after the right hairpin (205 m, here) - may be flat painted strips at the real track; the photo cannot show height. k20 (the 372 m strip along the pit straight, red-white plus a green-white row, 1.9 m) I set flat. Say if any should change kind."
+
+[[note]]
+id = "n5"
+at = [512284.88, 5189929.55]
+s = 4199.7
+status = "open"
+created = "2026-11-19T05:05:07Z"
+title = "Lycee pit-entry nose"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:05:07Z"
+text = "Not edited: at the Lycee, s 4192-4209 on the left, there is a short red-and-white kerb with a green dome where the pit entry splits off (kerbs.png row 9). It may be the nose of the pit entry rather than a kerb of the lap, so I left it out. Add it if it is part of the lap's edge."
+
+[[note]]
+id = "n6"
+at = [512478.30, 5190073.40]
+s = 1.0
+status = "answered"
+created = "2026-11-19T05:06:25Z"
+title = "Agent review: edits ready to preview"
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:06:25Z"
+text = "Agent review of the import (photo, LiDAR, kerbs.png), lap-wide with track-editor sheet. Edits in magny_cours.edits.toml, not applied: please review them in the editor's Preview. Kerbs: 20 set where the photo shows red-and-white kerbs the build missed or cut short (k1-k20: Grande Courbe k1 k2 k3, Estoril exit k4, Adelaide k5 k6 k7, s 1925 k8, s 2086-2405 k9-k12, left hairpin s 2541 k13 k14, chicane k15, right hairpin s 3454 k16 k17, s 3750 k18, Lycee k19, pit straight painted strip k20 flat) and one delete (k21, no kerb on Adelaide's outer arc); 17 kerbs (367 m) -> 28 (1931 m). Adelaide: e1 outer edge on the painted arc, r1 paved run-off beyond it; width round the apex 12.0 -> 13.5 m (still capped, see n2). Pit lane and start line checked against the photo, unchanged (start line question in n1). Preview: every edit applied, no new warn or fail, lap 4445.7 -> 4450.8 m; robot lap 2 2:05.550 -> 2:05.527 (3 laps, no offs). Open questions: n1-n5."
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-19T05:06:28Z"
+text = "Done and previewed (track-editor preview magny_cours; before/after pictures in out/track-editor/magny_cours/preview/edits/). Ready to apply once you have looked."
+edits = ["e1", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13", "k14", "k15", "k16", "k17", "k18", "k19", "k20", "k21", "r1"]
