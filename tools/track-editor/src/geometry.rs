@@ -98,8 +98,11 @@ pub fn geometry(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
 
 /// The lap's named ways as stretches of the built lap: the lap found again
 /// from the recipe and the outline file (as `track-import` finds it), each
-/// named way's nodes taken to their nearest stations. Neighbouring ways of
-/// one name are joined. Empty without a recipe or raw data.
+/// named way's nodes taken to their nearest stations
+/// (`kerbs::name_ranges`). Neighbouring ways of one name are joined; a way
+/// named after the circuit (its name holds the track's: "CM.com Circuit
+/// Zandvoort", "Circuit de Nevers Magny-Cours") is not a corner and is left
+/// out. Empty without a recipe or raw data.
 pub fn lap_names(ws: &Workspace, t: &TrackInfo, track: &Track, frame: Frame) -> Result<Vec<Name>, String> {
     use apex_track_import::{lap, osm};
     let (_, recipe) = ws.recipe(t)?;
@@ -112,40 +115,26 @@ pub fn lap_names(ws: &Workspace, t: &TrackInfo, track: &Track, frame: Frame) -> 
         (None, None) => return Err("the recipe names no lap".into()),
     };
     let grid = recipe.terrain.grid();
-    let named: Vec<(String, Vec<[f64; 2]>)> = ids
+    let circuit = t.name.to_lowercase();
+    let named: Vec<(String, Vec<(f64, f64)>)> = ids
         .iter()
         .filter_map(|id| ways.iter().find(|w| w.id == *id))
         .filter_map(|w| {
-            let pts = w.points.iter().map(|&(lat, lon)| {
-                let (e, n) = grid.to_grid(lat, lon);
-                [e - frame.origin[0], n - frame.origin[1]]
-            });
-            w.tag("name").map(|n| (n.to_string(), pts.collect()))
+            let name = w.tag("name")?;
+            (circuit.is_empty() || !name.to_lowercase().contains(&circuit)).then(|| (name.to_string(), w.points.iter().map(|&(lat, lon)| grid.to_grid(lat, lon)).collect()))
         })
         .collect();
-    Ok(name_ranges(track, &named))
+    let ranges = apex_track_import::kerbs::name_ranges(track, (frame.origin[0], frame.origin[1]), &named);
+    Ok(join_names(&ranges, track.length()))
 }
 
-/// Each named way's stretch of the lap (as `track-import`'s
-/// `kerbs::name_ranges`: the lap less the widest gap between its nodes'
-/// nearest stations), then neighbours of one name joined.
-pub fn name_ranges(track: &Track, named: &[(String, Vec<[f64; 2]>)]) -> Vec<Name> {
-    let st = track.stations();
-    let length = track.length();
-    if st.is_empty() {
-        return Vec::new();
-    }
-    let s_of = |p: &[f64; 2]| st.iter().min_by(|a, b| (a.centre.x - p[0]).hypot(a.centre.y - p[1]).total_cmp(&(b.centre.x - p[0]).hypot(b.centre.y - p[1]))).map_or(0.0, |a| a.s);
+/// Neighbouring stretches of one name (ways split at a node) as one.
+pub fn join_names(ranges: &[(String, f64, f64)], length: f64) -> Vec<Name> {
     let mut out: Vec<Name> = Vec::new();
-    for (name, pts) in named {
-        let mut s: Vec<f64> = pts.iter().map(s_of).collect();
-        s.sort_by(f64::total_cmp);
-        let gap = |i: usize| (s[(i + 1) % s.len()] - s[i]).rem_euclid(length);
-        let Some(k) = (0..s.len()).max_by(|&a, &b| gap(a).total_cmp(&gap(b))) else { continue };
-        let (from, to) = (s[(k + 1) % s.len()], s[k]);
+    for (name, from, to) in ranges {
         match out.last_mut() {
-            Some(last) if last.name == *name && (from - last.to).rem_euclid(length) < JOIN_WITHIN => last.to = to,
-            _ => out.push(Name { name: name.clone(), from, to }),
+            Some(last) if last.name == *name && (from - last.to).rem_euclid(length) < JOIN_WITHIN => last.to = *to,
+            _ => out.push(Name { name: name.clone(), from: *from, to: *to }),
         }
     }
     out
@@ -276,6 +265,16 @@ fn build_json(t: &TrackInfo, build: Build, track: &Track, frame: Option<Frame>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ways of one name split at a node come back as one stretch; another
+    /// name, or the same name farther on, stays apart (also across the line).
+    #[test]
+    fn neighbouring_names_are_joined() {
+        let r = |n: &str, a: f64, b: f64| (n.to_string(), a, b);
+        let got = join_names(&[r("Tarzan", 260.0, 300.0), r("Tarzan", 302.0, 388.0), r("Gerlach", 390.0, 420.0), r("Tarzan", 500.0, 510.0), r("Arie", 4250.0, 2.0), r("Arie", 4.0, 20.0)], 4257.0);
+        let names: Vec<(&str, f64, f64)> = got.iter().map(|n| (n.name.as_str(), n.from, n.to)).collect();
+        assert_eq!(names, [("Tarzan", 260.0, 388.0), ("Gerlach", 390.0, 420.0), ("Tarzan", 500.0, 510.0), ("Arie", 4250.0, 20.0)]);
+    }
 
     /// Zandvoort's corners come back as stretches of the built lap, with
     /// its edges either side of the centreline. Needs the raw

@@ -253,8 +253,8 @@ A new note needs `at` or `s`: given only one, the other is found on the
 current build (the nearest station; the centreline point at `s`). Its
 `title` defaults to the text's first line (80 characters). Ids are `n` and
 one more than the highest. A reply by `agent` to an open note makes it
-`answered` unless `status` says otherwise; the new note's answer has
-`id`.
+`answered`, a reply by anyone else to an answered note `open` again,
+unless `status` says otherwise; the new note's answer has `id`.
 
 ### Jobs
 
@@ -281,8 +281,9 @@ apex-drive` puts them), else `cargo run --release -p <package> --`.
   envelope's frozen input (`cargo xtask envelope` then needs review;
   saving it needs Jacob's approval).
 - **lap**: `drive lap N --track <file> --summary
-  out/track-editor/<id>/lap-summary.json`, headless robot laps (no other
-  drive mode is ever run). The current build is named by its file
+  out/track-editor/<id>/lap-summary.json --record
+  out/track-editor/<id>/laps/lap-<start>-<job>.replay`, headless robot
+  laps (no other drive mode is ever run), each job's replay its own file. The current build is named by its file
   relative to `data/` (`tracks/zandvoort.toml`: the library's entry, with
   its lap window), a preview by its absolute path. N is 1 to 10.
   `result`:
@@ -291,6 +292,7 @@ apex-drive` puts them), else `cargo run --release -p <package> --`.
   { laps: [{ lap, time: "1:38.214", seconds }], best,   // best [s]
     offs: [{ lap, s }],                                 // where a lap went invalid (track limits)
     valid: "2/2", marshal_rescues,
+    replay,                                             // the robot's replay (drive replay FILE)
     summary }                                           // drive's own --summary JSON
   ```
 

@@ -160,8 +160,8 @@ impl Notes {
         Ok(id)
     }
 
-    /// Answer a note; `status` defaults to answered when an agent replies,
-    /// else leaves it.
+    /// Answer a note; without `status`, an agent's reply answers an open
+    /// note and anyone else's reopens an answered one, else it stays.
     pub fn reply(&mut self, id: &str, text: &str, author: &str, edits: Vec<String>, status: Option<Status>) -> Result<(), String> {
         check_text(text, author)?;
         if let Some(e) = edits.iter().find(|e| e.is_empty() || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
@@ -173,6 +173,9 @@ impl Notes {
             note.status = s;
         } else if author == "agent" && note.status == Status::Open {
             note.status = Status::Answered;
+        } else if author != "agent" && note.status == Status::Answered {
+            // Jacob answers back: the note is the agent's to look at again.
+            note.status = Status::Open;
         }
         Ok(())
     }
@@ -276,6 +279,11 @@ mod tests {
         assert_eq!(back.notes[1].title, "A title");
         assert_eq!(Notes::parse("").unwrap(), Notes::default());
         assert!(n.reply("n9", "x", "agent", vec![], None).unwrap_err().contains("no note"));
+        // Jacob answers back: open again; resolved stays resolved.
+        n.reply("n1", "Still too short.", "jacob", vec![], None).unwrap();
+        assert_eq!(n.notes[0].status, Status::Open);
+        n.reply("n2", "Thanks.", "jacob", vec![], None).unwrap();
+        assert_eq!(n.notes[1].status, Status::Resolved);
         assert!(n.add([0.0, 0.0], None, "  ", "jacob", None).is_err());
         assert!(Notes::parse("[[note]]\nid = \"n1\"\nat = [0.0, 0.0]\nstatus = \"open\"\ncreated = \"\"\ntitle = \"\"\n[[note]]\nid = \"n1\"\nat = [0.0, 0.0]\nstatus = \"open\"\ncreated = \"\"\ntitle = \"\"\n").unwrap_err().contains("twice"));
         assert!(Status::parse("closed").is_err());

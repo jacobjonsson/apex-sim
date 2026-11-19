@@ -70,6 +70,8 @@ pub struct Sources {
     pub dsm: Option<Arc<Pyramid>>,
     /// The built track's heightmap, moved onto the grid.
     pub heightmap: Option<Arc<Pyramid>>,
+    /// The photo's asphalt-ness band (its service's: PDOK's or IGN's).
+    pub band: Option<fn([u8; 3]) -> f32>,
 }
 
 /// A north-up view: `w` x `h` pixels of `res` metres, its top-left corner
@@ -126,9 +128,10 @@ pub fn render(layer: Layer, src: &Sources, v: &View) -> Option<Vec<u8>> {
         Layer::Asphalt => {
             let l = src.photo.as_ref()?.level(v.res);
             let white = apex_track_import::photo::BAND_WHITE as f32;
+            let band = src.band.unwrap_or(apex_track_import::photo::asphaltness);
             put(&|[e, n]| {
                 let c = l.sample(e, n)?;
-                let band = apex_track_import::photo::asphaltness([c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]);
+                let band = band([c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]);
                 let g = (255.0 * (band / white).clamp(0.0, 1.0)).round() as u8;
                 Some([g, g, g, 255])
             });

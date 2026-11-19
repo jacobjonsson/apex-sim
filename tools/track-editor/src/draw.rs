@@ -120,32 +120,59 @@ impl Canvas {
     }
 
     /// A dashed polyline: `on` pixels drawn, `off` left, along its length.
+    ///
+    /// Each segment is clipped to the canvas (plus the pen): the pattern
+    /// runs on over the parts outside by arithmetic, so the work is bounded
+    /// by what is on the canvas, whatever the line's length; a segment that
+    /// is not finite is skipped, and dashes shorter than half a pixel are
+    /// drawn half a pixel long.
     pub fn dashed(&mut self, pts: &[[f64; 2]], width: f64, on: f64, off: f64, c: Rgba) {
         let hw = 0.5 * width;
         let (on, off) = (on.max(0.5), off.max(0.5));
-        // Whether a dash is being drawn, and how much of it (or the gap) is
-        // left: carried from segment to segment.
-        let (mut drawing, mut left) = (true, on);
+        let period = on + off;
+        // Where in the pattern the line is: [0, on) a dash, [on, period) a gap.
+        let mut phase = 0.0f64;
+        let pad = hw + 1.0;
+        let rect = [-pad, -pad, self.w as f64 + pad, self.h as f64 + pad];
         for s in pts.windows(2) {
             let (a, b) = (s[0], s[1]);
             let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-            if !len.is_finite() {
+            if !len.is_finite() || !a.iter().chain(&b).all(|v| v.is_finite()) {
+                continue;
+            }
+            if len <= 0.0 {
                 continue;
             }
             let p = |u: f64| [a[0] + (b[0] - a[0]) * u / len, a[1] + (b[1] - a[1]) * u / len];
-            let mut t = 0.0;
-            while len - t > 1e-9 {
-                let step = left.min(len - t);
-                if drawing {
+            let Some((u0, u1)) = clip(a, b, rect) else {
+                phase = (phase + len).rem_euclid(period);
+                continue;
+            };
+            let (t0, t1) = (u0 * len, u1 * len);
+            phase = (phase + t0).rem_euclid(period);
+            let mut t = t0;
+            // At most two pieces a period, and the visible stretch is at
+            // most the canvas's diagonal (the bound also stops a loop that
+            // rounding could keep from ending).
+            let most = 2 * ((t1 - t0) / period).ceil() as usize + 4;
+            for _ in 0..most {
+                if t1 - t <= 1e-9 {
+                    break;
+                }
+                let (dash, left) = if phase < on { (true, on - phase) } else { (false, period - phase) };
+                let step = left.min(t1 - t).max(1e-9);
+                if dash {
                     self.capsule(p(t), p(t + step), hw);
                 }
                 t += step;
-                left -= step;
-                if left <= 1e-9 {
-                    drawing = !drawing;
-                    left = if drawing { on } else { off };
+                phase += step;
+                if phase >= period - 1e-9 {
+                    phase = 0.0;
+                } else if (phase - on).abs() < 1e-9 {
+                    phase = on;
                 }
             }
+            phase = (phase + (len - t1).max(0.0)).rem_euclid(period);
         }
         self.flush(c);
     }
@@ -345,6 +372,28 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
+/// The part of segment a-b inside `rect` ([x0, y0, x1, y1]) as fractions
+/// of its length (Liang-Barsky), or None when it misses.
+fn clip(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (mut u0, mut u1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, a[0] - rect[0]), (dx, rect[2] - a[0]), (-dy, a[1] - rect[1]), (dy, rect[3] - a[1])] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                u0 = u0.max(r);
+            } else {
+                u1 = u1.min(r);
+            }
+        }
+    }
+    (u0 < u1).then_some((u0, u1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +431,47 @@ mod tests {
         assert_eq!(red_at(&e, 3, 1), 255);
         assert_eq!(red_at(&e, 8, 1), 0);
         assert_eq!(red_at(&e, 13, 1), 255);
+    }
+
+    /// The dashed line's former endless loop: lines far longer than the
+    /// canvas (a whole lap at a close zoom, or a stray point at 1e15),
+    /// zero-length dashes, points that are not finite, and a pattern
+    /// whose remainder rounding cannot use up all end, quickly; the
+    /// pattern runs on unbroken across a stretch off the canvas.
+    #[test]
+    fn dashed_lines_always_end() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut c = Canvas::new(64, 64, [0, 0, 0, 255]);
+            c.dashed(&[[-1e15, 32.0], [1e15, 32.0]], 2.0, 6.0, 4.0, RED);
+            c.dashed(&[[0.0, 10.0], [64.0, 10.0]], 2.0, 0.0, 0.0, RED);
+            c.dashed(&[[0.0, 20.0], [f64::NAN, 20.0], [64.0, 20.0], [f64::INFINITY, 1.0]], 2.0, 6.0, 4.0, RED);
+            c.dashed(&[[0.1, 40.0], [63.9, 40.0]], 2.0, 0.1 + 1e-12, 0.2 - 1e-13, RED);
+            let mut many = Vec::new();
+            for k in 0..20_000 {
+                many.push([1e7 + k as f64 * 1e-3, 50.0]);
+            }
+            c.dashed(&many, 2.0, 6.0, 4.0, RED);
+            let _ = tx.send(c);
+        });
+        let c = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("dashed() did not end in 10 s");
+        // The long line is dashed where it crosses the canvas.
+        let lit = (0..64).filter(|&x| red_at(&c, x, 32) == 255).count();
+        assert!((20..=50).contains(&lit), "{lit} of 64 lit");
+        // One line, or the same line through a point far off the canvas:
+        // the same pixels (the pattern counted along the part outside).
+        let mut a = Canvas::new(40, 8, [0, 0, 0, 255]);
+        a.dashed(&[[0.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
+        let mut b = Canvas::new(40, 8, [0, 0, 0, 255]);
+        b.dashed(&[[0.0, 4.0], [20.0, 4.0], [20.0, 504.0], [20.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
+        let mut d = Canvas::new(40, 8, [0, 0, 0, 255]);
+        d.dashed(&[[-1000.0, 4.0], [0.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
+        // 1000 px before: 100 whole periods, so the canvas starts on a dash.
+        assert_eq!(a.rgba, d.rgba);
+        // 1000 px off and back: also 100 periods, the dashes line up again.
+        let row = |c: &Canvas| (0..40).map(|x| red_at(c, x, 3)).collect::<Vec<_>>();
+        assert_eq!(row(&a)[..19], row(&b)[..19]);
+        assert_eq!(row(&a)[21..], row(&b)[21..]);
     }
 
     /// A square on half pixels covers its inside fully and its border

@@ -12,18 +12,24 @@ use apex_track_import::edits::{Action, BarrierAction, Edits, GridPoint};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: track-editor serve [--port N] [--web DIR]
-       track-editor geometry TRACK [--build current|preview]
-       track-editor render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES] [--px N]
-           [--layers photo,hillshade,height,asphalt,slope,heightmap] [--overlays track,kerbs,runoff,barriers,buildings,pit,edits,notes,grid]
-           [--build current|preview] [--compare] OUT.png
-       track-editor notes TRACK [--all]
-       track-editor note TRACK add (--at E,N | --s S) \"text\" [--author A]
-       track-editor note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
-       track-editor note TRACK resolve NID
-       track-editor edits TRACK
-       track-editor preview TRACK [--no-edits]
-       track-editor lap TRACK [--build current|preview] [--laps N]";
+pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repository; docs/TRACK_EDITOR.md)
+  serve [--port 8417] [--web DIR]             the editor at http://127.0.0.1:8417 (local only)
+  geometry TRACK [--build current|preview]    a build's geometry JSON to stdout
+  render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES] [--px N]
+      [--layers photo,hillshade,height,asphalt,slope,heightmap]
+      [--overlays track,kerbs,runoff,barriers,buildings,pit,edits,notes,grid]
+      [--build current|preview] [--compare] OUT.png      a picture of the map, as the browser draws it
+  notes TRACK [--all]                         the notes not resolved, with a picture of each
+  note TRACK add (--at E,N | --s S) \"text\" [--author A] [--title T]
+  note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
+  note TRACK resolve NID | note TRACK reopen NID
+  edits TRACK                                 the edits file, one line an edit
+  preview TRACK [--no-edits]                  a preview build, its summary, before/after pictures
+  lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
+  help                                        this text";
+
+/// The commands `run` takes (`serve` is main's).
+pub const COMMANDS: [&str; 7] = ["geometry", "render", "notes", "note", "edits", "preview", "lap"];
 
 /// Flags and positional arguments, in order.
 struct Args {
@@ -84,12 +90,15 @@ impl Args {
 
 pub fn run(server: Server, all: &[String]) -> Result<(), String> {
     let cmd = all[0].as_str();
+    if !COMMANDS.contains(&cmd) {
+        return Err(format!("unknown command {cmd:?}\n{USAGE}"));
+    }
     let a = Args::parse(&all[1..])?;
     if a.has("--help") {
         println!("{USAGE}");
         return Ok(());
     }
-    let id = a.positional.first().ok_or(USAGE)?.clone();
+    let id = a.positional.first().ok_or_else(|| format!("{cmd} needs a track (track-editor serve lists them at /api/tracks)\n{USAGE}"))?.clone();
     let e = server.entry(&id).map_err(|_| format!("no track {id:?} (track-editor serve lists them at /api/tracks)"))?;
     match cmd {
         "geometry" => {
@@ -146,6 +155,7 @@ fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pi
         match server.sources(e, l, main.build, origin) {
             Ok(s) => {
                 sources.photo = sources.photo.or(s.photo);
+                sources.band = sources.band.or(s.band);
                 sources.dtm = sources.dtm.or(s.dtm);
                 sources.dsm = sources.dsm.or(s.dsm);
                 sources.heightmap = sources.heightmap.or(s.heightmap);

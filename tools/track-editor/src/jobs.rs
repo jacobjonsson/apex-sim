@@ -96,10 +96,25 @@ pub fn build_args(recipe: &str, target: Target, preview_dir: &Path, summary: &Pa
 }
 
 /// `drive lap`'s arguments: the laps, the track (`--track` takes an id or
-/// a file relative to `data/`; an absolute path works as one), the summary.
-pub fn lap_args(laps: u32, track: &str, summary: &Path) -> Vec<String> {
-    vec!["lap".into(), laps.to_string(), "--track".into(), track.into(), "--summary".into(), summary.to_string_lossy().into_owned()]
+/// a file relative to `data/`; an absolute path works as one), the summary,
+/// and where the robot's replay goes (`--record`; [`JOB`] in it becomes
+/// the job's own name, so laps never overwrite each other's replay).
+pub fn lap_args(laps: u32, track: &str, summary: &Path, replay: &Path) -> Vec<String> {
+    vec![
+        "lap".into(),
+        laps.to_string(),
+        "--track".into(),
+        track.into(),
+        "--summary".into(),
+        summary.to_string_lossy().into_owned(),
+        "--record".into(),
+        replay.to_string_lossy().into_owned(),
+    ]
 }
+
+/// In a job's arguments: replaced by its start time and id
+/// (`20261118T210405-j3`) when it starts.
+pub const JOB: &str = "{job}";
 
 /// Most laps a job drives.
 pub const MAX_LAPS: u32 = 10;
@@ -184,19 +199,23 @@ impl Jobs {
     }
 
     /// Start a job; Err (409) if one is running on the track.
-    pub fn start(self: &Arc<Self>, spec: Spec, hub: &Arc<Hub>) -> Result<Job, String> {
+    pub fn start(self: &Arc<Self>, mut spec: Spec, hub: &Arc<Hub>) -> Result<Job, String> {
         let job = {
             let mut list = self.lock();
             if let Some(j) = list.iter().find(|j| j.track == spec.track && j.status == Status::Running) {
                 return Err(format!("job {} is running on {}", j.id, spec.track));
             }
+            let id = format!("j{}", list.len() + 1);
+            let started = now_iso();
+            let tag = format!("{}-{id}", started.replace(['-', ':', 'Z'], ""));
+            spec.args.iter_mut().for_each(|a| *a = a.replace(JOB, &tag));
             let job = Job {
-                id: format!("j{}", list.len() + 1),
+                id,
                 kind: spec.kind,
                 track: spec.track.clone(),
                 target: spec.target.clone(),
                 status: Status::Running,
-                started: now_iso(),
+                started,
                 finished: None,
                 command: std::iter::once(spec.program.to_string_lossy().into_owned()).chain(spec.args.iter().cloned()).collect::<Vec<_>>().join(" "),
                 log: Vec::new(),
@@ -285,11 +304,16 @@ impl Jobs {
         let log = self.get(id).map(|j| j.log).unwrap_or_default();
         let result = match spec.kind {
             Kind::Build => summary.clone().unwrap_or(Value::Null),
-            Kind::Lap => parse_lap(&log, summary.clone()),
+            Kind::Lap => {
+                let mut r = parse_lap(&log, summary.clone());
+                r["replay"] = json!(spec.args.iter().skip_while(|a| *a != "--record").nth(1));
+                r
+            }
         };
-        // A summary that says it failed fails the job, whatever the exit.
+        // A summary that says it failed fails the job, whatever the exit,
+        // and says why better than an exit status does.
         let (status, error) = match (&summary, status) {
-            (Some(s), Status::Ok) if s.get("ok") == Some(&Value::Bool(false)) => {
+            (Some(s), _) if s.get("ok") == Some(&Value::Bool(false)) => {
                 (Status::Failed, Some(s.get("error").and_then(Value::as_str).unwrap_or("the summary says it failed").to_string()))
             }
             _ => (status, error),
@@ -383,7 +407,10 @@ mod tests {
         assert_eq!(a, ["data/tracks/import/zandvoort.toml", "--out", "out/p", "--summary", "out/s.json"]);
         let b = build_args("r.toml", Target::Apply, Path::new("out/p"), Path::new("s.json"), false);
         assert_eq!(b, ["r.toml", "--summary", "s.json", "--no-edits"]);
-        assert_eq!(lap_args(2, "tracks/zandvoort.toml", Path::new("l.json")), ["lap", "2", "--track", "tracks/zandvoort.toml", "--summary", "l.json"]);
+        assert_eq!(
+            lap_args(2, "tracks/zandvoort.toml", Path::new("l.json"), Path::new("lap-{job}.replay")),
+            ["lap", "2", "--track", "tracks/zandvoort.toml", "--summary", "l.json", "--record", "lap-{job}.replay"]
+        );
         let dir = std::env::temp_dir().join(format!("track-editor-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(program(Tool::Drive, Some(&dir)).0, PathBuf::from("cargo"));

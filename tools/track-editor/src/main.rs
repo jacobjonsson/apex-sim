@@ -7,9 +7,9 @@
 //!   track-editor render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES]
 //!       [--px N] [--layers photo,...] [--overlays track,...] [--build current|preview] [--compare] OUT.png
 //!   track-editor notes TRACK [--all]          open notes, with a picture of each
-//!   track-editor note TRACK add (--at E,N | --s S) "text" [--author A]
+//!   track-editor note TRACK add (--at E,N | --s S) "text" [--author A] [--title T]
 //!   track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status answered]
-//!   track-editor note TRACK resolve NID
+//!   track-editor note TRACK resolve NID     (reopen NID too)
 //!   track-editor edits TRACK                  the edits file, one line an edit
 //!   track-editor preview TRACK [--no-edits]   a preview build, its summary, before/after pictures
 //!   track-editor lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
@@ -51,6 +51,14 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => return Err(cli::USAGE.into()),
+        Some("help" | "-h" | "--help") => {
+            println!("{}", cli::USAGE);
+            return Ok(());
+        }
+        Some(_) => {}
+    }
     let ws = Workspace::find()?;
     let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
     match args.first().map(String::as_str) {
@@ -72,7 +80,6 @@ fn run() -> Result<(), String> {
             println!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
             http::serve(&addr, move |r| server.route(&r)).map_err(|e| format!("{addr}: {e}"))
         }
-        Some(_) => cli::run(api::Server::new(ws, web), &args),
-        None => Err(cli::USAGE.into()),
+        _ => cli::run(api::Server::new(ws, web), &args),
     }
 }

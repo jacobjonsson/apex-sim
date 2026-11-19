@@ -408,7 +408,7 @@ pub(crate) fn median(mut v: Vec<f64>) -> f64 {
 
 /// Each named way's stretch of the lap: (name, start, end) [m], its nodes'
 /// nearest stations, `end` below `start` across the line.
-pub(crate) fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)]) -> Vec<(String, f64, f64)> {
+pub fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, Vec<(f64, f64)>)]) -> Vec<(String, f64, f64)> {
     let st = track.stations();
     let length = track.length();
     let s_of = |p: &(f64, f64)| {
@@ -433,7 +433,7 @@ pub(crate) fn name_ranges(track: &Track, origin: (f64, f64), names: &[(String, V
 /// The corner a kerb at `s` belongs to: the named way whose stretch holds
 /// it, else the nearest within NAME_WITHIN along the lap ("after X",
 /// "before X"), else "-".
-pub(crate) fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) -> String {
+pub fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) -> String {
     let within = |a: f64, b: f64| (s - a).rem_euclid(length) <= (b - a).rem_euclid(length);
     if let Some((name, _, _)) = ranges.iter().find(|(_, a, b)| within(*a, *b)) {
         return name.clone();

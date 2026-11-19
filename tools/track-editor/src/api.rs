@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub info: TrackInfo,
+    /// The aerial photo (its terrain source's file) and that photo
+    /// service's asphalt-ness band.
     pub photo: Option<PathBuf>,
+    pub band: fn([u8; 3]) -> f32,
     pub dtm: Option<PathBuf>,
     pub dsm: Option<PathBuf>,
 }
@@ -100,8 +103,10 @@ impl Server {
                 let raw = self.ws.raw_dir(&info);
                 let recipe = self.ws.recipe(&info).ok().map(|(_, r)| r);
                 let file = |name: Option<String>| raw.as_ref().zip(name).map(|(r, n)| r.join(n)).filter(|p| p.is_file());
+                let service = recipe.as_ref().map(|r| apex_track_import::photo::Service::of(r.terrain));
                 Entry {
-                    photo: file(Some(apex_track_import::photo::file_name())),
+                    photo: file(service.map(|s| s.file_name())),
+                    band: service.map_or(apex_track_import::photo::asphaltness, |s| s.asphaltness()),
                     dtm: file(recipe.as_ref().map(|r| r.dtm.clone())),
                     dsm: file(recipe.as_ref().map(|r| r.dsm.clone())),
                     info,
@@ -139,7 +144,10 @@ impl Server {
         let mut s = Sources::default();
         let need = |p: &Option<PathBuf>, what: &str| p.clone().ok_or_else(|| format!("{}: no {what} (data/raw missing?)", e.info.id));
         match layer {
-            Layer::Photo | Layer::Asphalt => s.photo = Some(self.rasters.photo(&need(&e.photo, "aerial photo")?)?),
+            Layer::Photo | Layer::Asphalt => {
+                s.photo = Some(self.rasters.photo(&need(&e.photo, "aerial photo")?)?);
+                s.band = Some(e.band);
+            }
             Layer::Hillshade | Layer::Slope => s.dtm = Some(self.rasters.float(&need(&e.dtm, "ground model")?)?),
             Layer::Height => {
                 s.dtm = Some(self.rasters.float(&need(&e.dtm, "ground model")?)?);
@@ -370,8 +378,10 @@ impl Server {
         let out = self.ws.editor_dir(&t.id);
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         let summary = out.join("lap-summary.json");
+        let replay = out.join("laps").join(format!("lap-{}.replay", jobs::JOB));
+        std::fs::create_dir_all(out.join("laps")).map_err(|e| format!("{}: {e}", out.join("laps").display()))?;
         let (program, mut args) = jobs::program(Tool::Drive, self.exe_dir.as_deref());
-        args.extend(jobs::lap_args(laps, &track, &summary));
+        args.extend(jobs::lap_args(laps, &track, &summary, &replay));
         Ok(Spec { kind: Kind::Lap, track: t.id.clone(), target: build.name().into(), program, args, cwd: self.ws.root(), summary })
     }
 
