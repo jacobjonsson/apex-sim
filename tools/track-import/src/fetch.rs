@@ -1,4 +1,4 @@
-//! `track-import fetch RECIPE`: download the inputs a recipe describes.
+//! `track-editor fetch TRACK` (`pipeline::fetch`): download the inputs a recipe describes.
 //!
 //! From the recipe's `bbox` (WGS84 south, west, north, east) it builds:
 //! - the terrain: the Environment Agency LIDAR Composite DTM 2022 (1 m)
@@ -907,9 +907,11 @@ pub struct Options {
     pub force: bool,
     /// Only the far land's files (`--far`).
     pub far_only: bool,
+    /// Download without asking (`--yes`: the downloads were OKed already).
+    pub yes: bool,
 }
 
-/// Prints the plan, asks, and downloads. `data` is the folder the paths
+/// Prints the plan, asks (unless `yes`), and downloads. `data` is the folder the paths
 /// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     check_bbox(src.terrain, src.bbox)?;
@@ -972,13 +974,17 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("Dry run: would download {} file(s), ~{} in all. Nothing downloaded.", todo.len(), human_size(total));
         return Ok(());
     }
-    print!("Download {} file(s), ~{} in all? [y/N] ", todo.len(), human_size(total));
-    std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        println!("Not downloading.");
-        return Ok(());
+    if opts.yes {
+        println!("Downloading {} file(s), ~{} in all (--yes: OKed already).", todo.len(), human_size(total));
+    } else {
+        print!("Download {} file(s), ~{} in all? [y/N] ", todo.len(), human_size(total));
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Not downloading.");
+            return Ok(());
+        }
     }
     for d in todo {
         if let Some(dir) = d.path.parent() {

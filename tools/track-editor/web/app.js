@@ -390,7 +390,7 @@ async function init() {
   fill($('track-picker'), app.tracks.map((t) => h('option', { value: t.id, disabled: !t.built }, `${t.name}${t.built ? '' : ' (not built)'}`)));
   const p = parseHash(location.hash);
   const want = app.tracks.find((t) => t.id === p.track && t.built) || app.tracks.find((t) => t.built);
-  if (!want) { message('No built track. Run track-import first.'); return; }
+  if (!want) { message('No built track. Build it first (track-editor build ID --apply, or the wizard).'); return; }
   if (p.build) app.build = p.build;
   await loadTrack(want.id, p);
   connectEvents(onEvent, (state) => {
@@ -468,7 +468,7 @@ function applyLayers(list) {
     // First run without raw data: the build's own heightmap is all there is.
     for (const l of TILE_LAYERS) if (app.layerState[l.key]) app.layers[l.key].on = false;
     if (have.get('heightmap') !== false) app.layers.heightmap = { on: true, op: 1 };
-    banner(`${app.track.name} has no raw data here (${app.track.raw || 'no recipe'}): the map shows the built track's own heightmap. The aerial photo, the LiDAR layers and the corner names need the raw inputs (track-import fetch).`, [], 0, null, 'raw');
+    banner(`${app.track.name} has no raw data here (${app.track.raw || 'no recipe'}): the map shows the built track's own heightmap. The aerial photo, the LiDAR layers and the corner names need the raw inputs (track-editor fetch ${app.track.id}).`, [], 0, null, 'raw');
   } else {
     clearBanner('raw');
     if (!TILE_LAYERS.some((l) => app.layers[l.key].on && !app.layerState[l.key])) app.layers.photo.on = true;

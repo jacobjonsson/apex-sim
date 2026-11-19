@@ -1,5 +1,5 @@
 //! The recipe a track is built from (`data/tracks/import/<track>.toml`):
-//! the area, the raw inputs, the lap and the options (see `main.rs` for
+//! the area, the raw inputs, the lap and the options (see `pipeline` for
 //! how a build uses it).
 
 use crate::{far, fetch, lap, library, pit, stands, terrain};

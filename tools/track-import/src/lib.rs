@@ -1,17 +1,18 @@
-//! track-import: a track file and heightmap from public data.
-//!
-//! Usage:
-//!   track-import fetch [--dry-run] [--force] [--far] RECIPE   download the inputs
-//!     (--far: only the far land's)
-//!   track-import [RECIPE] [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
-//!     build (default data/tracks/import/zandvoort.toml)
-//!     --out DIR       a preview: every output into DIR (the far land copied
-//!                     from data/, not rebuilt), diagnostics in DIR/diagnostics;
-//!                     data/ and the library are left alone
+//! The track importer: a track file and heightmap from public data. A
+//! library only: the track editor is the one program that imports a track
+//! (APE-435), and runs it:
+//!   track-editor fetch TRACK [--dry-run] [--force] [--far]   download the inputs
+//!     (--far: only the far land's)          (`pipeline::fetch`)
+//!   track-editor build TRACK [--apply] [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]
+//!     a preview build into out/track-editor/<id>/preview/ (or DIR): the far
+//!     land copied from data/, not rebuilt, diagnostics in DIR/diagnostics;
+//!     data/ and the library are left alone. --apply builds into data/
+//!     (the far land too) and writes the library entry.   (`pipeline::build`)
 //!     --edits FILE    the hand edits from FILE, in place of the recipe's
 //!                     data/tracks/edits/<stem>.edits.toml (none if missing)
 //!     --no-edits      no hand edits
 //!     --summary FILE  the build's summary as JSON (written on failure too)
+//! TRACK is a track's id or its recipe's path; docs/TRACK_EDITOR.md.
 //!
 //! A build whose recipe has a `[library]` table also adds or refreshes the
 //! track's entry in `data/tracks/library.toml` (see `library`). Hand edits
@@ -47,11 +48,8 @@
 //! The terrain sources by region, and how to add one:
 //! docs/TRACK_SOURCES.md.
 
-//!
-//! The library: the importer's modules, shared with `track-editor`.
-
 // The modules' input bundles hold borrowed rasters and tracks; printing
-// them is no use, and they were private to the binary until track-editor.
+// them is no use.
 #![allow(missing_debug_implementations)]
 
 pub mod apply;
@@ -75,6 +73,7 @@ pub mod lap;
 pub mod library;
 pub mod osm;
 pub mod photo;
+pub mod pipeline;
 pub mod pit;
 pub mod profile;
 pub mod provenance;

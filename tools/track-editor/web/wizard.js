@@ -884,7 +884,7 @@ function fetchPage() {
   if (plan && job && job.status !== 'running' && job.finished && !(plan.at > job.finished) && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
   page(
     h('h2', null, `Fetch the inputs: ${S.written ? S.written.path : ''}`),
-    h('p', null, 'First a dry run: track-import fetch --dry-run lists each file, where it comes from and its estimated size, and downloads nothing. Fetch then downloads them into data/raw/', h('span', { class: 'mono' }, id || ''), '/ (git-ignored), after you confirm.'),
+    h('p', null, 'First a dry run: track-editor fetch --dry-run lists each file, where it comes from and its estimated size, and downloads nothing. Fetch then downloads them into data/raw/', h('span', { class: 'mono' }, id || ''), '/ (git-ignored), after you confirm.'),
     h('div', { class: 'wz-actions' }, h('button', { disabled: !!M.busy.plan, onclick: () => loadPlan(id) }, M.busy.plan ? 'Running the dry run…' : plan ? 'Dry run again' : 'Show the plan (dry run)')),
     staleBox(),
     errBox('plan'),
@@ -933,7 +933,7 @@ async function confirmFetch(id, plan, todo) {
     h('p', null, `This downloads ${todo.length} file${todo.length > 1 ? 's' : ''}, about ${L.fmtBytes(plan.total_bytes)} in all (estimates), into data/raw/${id}/, from:`),
     h('table', { class: 'kv' }, hosts.map((x) => h('tr', null, h('td', { class: 'mono' }, x.host), h('td', { class: 'num mono' }, `${x.files} file${x.files > 1 ? 's' : ''}, ~${L.fmtBytes(x.bytes)}`)))),
     plan.licences ? h('p', { class: 'muted' }, plan.licences) : null,
-    h('p', null, 'Files already on disk are kept. It runs track-import fetch and answers its question with yes.')),
+    h('p', null, 'Files already on disk are kept. It runs track-editor fetch --yes.')),
   [{ label: 'Cancel', value: false }, { label: `Download ~${L.fmtBytes(plan.total_bytes)}`, value: true, class: 'danger' }]);
   if (!ok) return;
   try {
@@ -995,7 +995,7 @@ function openInEditor(id) {
 
 // ------------------------------------------------------------------- jobs
 
-/** A build's diagnostics worth a look, as track-import writes them (report.txt says what each shows). */
+/** A build's diagnostics worth a look, as the importer writes them (report.txt says what each shows). */
 const DIAGNOSTICS = [
   ['overlay.png', 'overlay (LiDAR)'], ['photo.png', 'photo'], ['photo_closeups.png', 'close-ups'],
   ['profile.svg', 'profile'], ['scenery.png', 'scenery'], ['report.txt', 'report'],

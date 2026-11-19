@@ -1,7 +1,7 @@
 # An example edits file for Zandvoort (APE-413), one edit of each kind, to try
 # the importer's hand edits without touching data/:
 #
-#   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml \
+#   cargo run --release -p apex-track-editor -- build zandvoort \
 #     --edits tools/track-import/testdata/zandvoort_example.edits.toml \
 #     --out out/track-editor/zandvoort/preview --summary out/track-editor/zandvoort/preview/summary.json
 #

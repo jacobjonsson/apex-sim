@@ -155,7 +155,7 @@ pub fn geometry(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
 }
 
 /// The lap's named ways as stretches of the built lap: the lap found again
-/// from the recipe and the outline file (as `track-import` finds it), each
+/// from the recipe and the outline file (as the importer finds it), each
 /// named way's nodes taken to their nearest stations
 /// (`kerbs::name_ranges`). Neighbouring ways of one name are joined; a way
 /// named after the circuit (its name holds the track's: "CM.com Circuit

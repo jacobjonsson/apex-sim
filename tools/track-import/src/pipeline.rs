@@ -1,85 +1,131 @@
-//! track-import: a track file and heightmap from public data (see the
-//! library, `lib.rs`, for usage and how it works).
+//! The import pipeline: a track's build from its recipe ([`build`]) and the
+//! download of its inputs ([`fetch`]), as the track editor runs them
+//! (`track-editor build TRACK`, `track-editor fetch TRACK`; see `lib.rs`
+//! for what a build does and writes).
 
+use crate::apply::{self, Outcome};
+use crate::edits::{self, Edits};
+use crate::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
+use crate::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, provenance, runoff, scenery, stands};
 use apex_track::{Material, Track};
-use apex_track_import::apply::{self, Outcome};
-use apex_track_import::edits::{self, Edits};
-use apex_track_import::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
-use apex_track_import::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, provenance, runoff, scenery, stands};
 
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: track-import fetch [--dry-run] [--force] [--far] RECIPE | track-import [RECIPE] [--out DIR] [--no-edits] [--edits FILE] [--summary FILE]";
-
-/// A build's options (see `lib.rs`).
-#[derive(Debug, Default)]
-struct BuildOptions {
+/// A build's options. Paths are as given: the recipe's path goes into the
+/// generated files' headers as written (`data/tracks/import/<id>.toml`,
+/// relative to the repository, for the files in `data/`), and a build into
+/// `data/` writes its diagnostics to `out/track-import/<name>/` relative
+/// to the current directory (the repository's root).
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
     /// The data folder (`data`; the tests run in the crate's folder).
-    data: PathBuf,
-    recipe: Option<String>,
+    pub data: PathBuf,
+    /// The recipe's path.
+    pub recipe: String,
     /// Write every output here (a preview), leaving `data/` alone.
-    out: Option<PathBuf>,
+    pub out: Option<PathBuf>,
     /// The edits file in place of the recipe's (`edits::path_for`).
-    edits: Option<PathBuf>,
-    no_edits: bool,
-    /// Write the build summary (JSON) here.
-    summary: Option<PathBuf>,
+    pub edits: Option<PathBuf>,
+    pub no_edits: bool,
 }
 
 impl BuildOptions {
-    fn parse(args: &[String]) -> Result<Self, String> {
-        let mut o = Self { data: PathBuf::from("data"), ..Self::default() };
-        let mut it = args.iter();
-        while let Some(a) = it.next() {
-            let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value; {USAGE}"));
-            match a.as_str() {
-                "--out" => o.out = Some(PathBuf::from(value("--out")?)),
-                "--edits" => o.edits = Some(PathBuf::from(value("--edits")?)),
-                "--summary" => o.summary = Some(PathBuf::from(value("--summary")?)),
-                "--no-edits" => o.no_edits = true,
-                s if s.starts_with('-') || o.recipe.is_some() => return Err(format!("{s}: unexpected; {USAGE}")),
-                s => o.recipe = Some(s.to_string()),
-            }
-        }
-        if o.no_edits && o.edits.is_some() {
-            return Err(format!("--edits and --no-edits: one or the other; {USAGE}"));
-        }
-        Ok(o)
+    /// A build of `recipe` into `data` with the recipe's edits file.
+    pub fn new(data: impl Into<PathBuf>, recipe: impl Into<String>) -> Self {
+        Self { data: data.into(), recipe: recipe.into(), out: None, edits: None, no_edits: false }
     }
 }
 
 /// The build summary (`--summary FILE`), for the track editor: written
 /// whether the build succeeds or not.
 #[derive(Debug, Default, Serialize)]
-struct Summary {
-    ok: bool,
-    recipe: String,
+pub struct Summary {
+    pub ok: bool,
+    pub recipe: String,
     /// Where the track file and its companions went.
-    output_dir: String,
-    track_file: Option<String>,
+    pub output_dir: String,
+    pub track_file: Option<String>,
     /// The edits file read (None: no edits, or `--no-edits`).
-    edits_file: Option<String>,
+    pub edits_file: Option<String>,
     /// The loaded lap: length [m], stations, asphalt width [min, max] [m].
-    length: Option<f64>,
-    stations: Option<usize>,
-    width: Option<[f64; 2]>,
+    pub length: Option<f64>,
+    pub stations: Option<usize>,
+    pub width: Option<[f64; 2]>,
     /// The track frame's origin on the grid: easting, northing, height [m].
-    frame: Option<[f64; 3]>,
-    grid_epsg: Option<u32>,
-    edits: Vec<Outcome>,
-    checks: Vec<CheckLine>,
-    report: Vec<String>,
-    error: Option<String>,
+    pub frame: Option<[f64; 3]>,
+    pub grid_epsg: Option<u32>,
+    pub edits: Vec<Outcome>,
+    pub checks: Vec<CheckLine>,
+    pub report: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct CheckLine {
-    status: &'static str,
-    text: String,
+pub struct CheckLine {
+    pub status: &'static str,
+    pub text: String,
 }
 
+impl Summary {
+    /// The summary as JSON into `path` (its folder made).
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("summary: {}", path.display());
+        Ok(())
+    }
+}
+
+/// Builds a track from its recipe: the track file and its companions into
+/// `data/` (and the library entry and the far land), or all into `out` (a
+/// preview). Prints its progress; the summary says how it went (`ok`,
+/// `error`) and what it found.
+pub fn build(opts: &BuildOptions) -> Summary {
+    let mut summary = Summary::default();
+    let result = build_track(opts, &mut summary);
+    summary.ok = result.is_ok();
+    summary.error = result.err().map(|e| e.to_string());
+    summary
+}
+
+/// Downloads a recipe's inputs into its raw folder in `data` (after asking
+/// on stdin; see `fetch::run`).
+pub fn fetch(recipe_path: &str, data: &Path, opts: fetch::Options) -> Result<(), Box<dyn std::error::Error>> {
+    let recipe = load_recipe(recipe_path)?;
+    let raw = data.join(&recipe.raw);
+    let sources = fetch::Sources {
+        bbox: recipe.bbox,
+        terrain: recipe.terrain,
+        dtm_margin: recipe.dtm_margin.unwrap_or(2.0 * recipe.margin),
+        dtm: raw.join(&recipe.dtm),
+        outline: raw.join(&recipe.outline),
+        edges: raw.join(&recipe.edges),
+        dsm: raw.join(&recipe.dsm),
+        features: raw.join(&recipe.features),
+        intensity: recipe.intensity.then(|| raw.clone()),
+        photo: recipe.photo.then(|| raw.join(photo::file_name_for(recipe.terrain))),
+        far: recipe.far.as_ref().map(|f| fetch::FarSources {
+            terrain: recipe.terrain,
+            grid: f.grid,
+            cell: f.cell,
+            dtm: raw.join(&f.dtm),
+            dsm: raw.join(&f.dsm),
+            landuse: raw.join(&f.landuse),
+            built: raw.join(&f.built),
+        }),
+    };
+    fetch::run(&sources, data, opts)
+}
+
+/// How a missing input is fetched (for messages).
+fn fetch_hint(recipe_path: &str) -> String {
+    format!("fetch it with: track-editor fetch {recipe_path}")
+}
 
 /// The LiDAR intensity tiles in `raw` (`intensity_*.tif`), on the
 /// British National Grid (the Environment Agency's).
@@ -90,14 +136,14 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>
         .collect();
     names.sort();
     if names.is_empty() {
-        return Err(format!("{}: no intensity_*.tif tiles (fetch them with: track-import fetch {recipe_path})", raw.display()).into());
+        return Err(format!("{}: no intensity_*.tif tiles ({})", raw.display(), fetch_hint(recipe_path)).into());
     }
     let (mut tiles, mut years) = (Vec::new(), Vec::new());
     for name in &names {
         // intensity_<tile>_<survey year>.tif (as fetch names them).
         match name.trim_end_matches(".tif").rsplit_once('_').map(|(_, y)| y) {
             Some(y) if y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) => years.push(y.to_string()),
-            _ => return Err(format!("{name}: expected intensity_<tile>_<year>.tif (fetch it with: track-import fetch {recipe_path})").into()),
+            _ => return Err(format!("{name}: expected intensity_<tile>_<year>.tif ({})", fetch_hint(recipe_path)).into()),
         }
         let r = geotiff::Raster::read(&std::fs::read(raw.join(name))?).map_err(|e| format!("{name}: {e}"))?;
         if r.epsg.is_some_and(|e| e != 27700) {
@@ -109,66 +155,10 @@ fn read_intensity(raw: &Path, recipe_path: &str) -> Result<(Vec<geotiff::Raster>
     Ok((tiles, years))
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let data = Path::new("data");
-    if args.first().map(String::as_str) == Some("fetch") {
-        let mut opts = fetch::Options::default();
-        let mut recipe_path = None;
-        for a in &args[1..] {
-            match a.as_str() {
-                "--dry-run" => opts.dry_run = true,
-                "--force" => opts.force = true,
-                "--far" => opts.far_only = true,
-                s if s.starts_with('-') || recipe_path.is_some() => return Err(format!("{s}: unexpected; {USAGE}").into()),
-                s => recipe_path = Some(s.to_string()),
-            }
-        }
-        let recipe_path = recipe_path.ok_or(USAGE)?;
-        let recipe = load_recipe(&recipe_path)?;
-        let raw = data.join(&recipe.raw);
-        let sources = fetch::Sources {
-            bbox: recipe.bbox,
-            terrain: recipe.terrain,
-            dtm_margin: recipe.dtm_margin.unwrap_or(2.0 * recipe.margin),
-            dtm: raw.join(&recipe.dtm),
-            outline: raw.join(&recipe.outline),
-            edges: raw.join(&recipe.edges),
-            dsm: raw.join(&recipe.dsm),
-            features: raw.join(&recipe.features),
-            intensity: recipe.intensity.then(|| raw.clone()),
-            photo: recipe.photo.then(|| raw.join(photo::file_name_for(recipe.terrain))),
-            far: recipe.far.as_ref().map(|f| fetch::FarSources {
-                terrain: recipe.terrain,
-                grid: f.grid,
-                cell: f.cell,
-                dtm: raw.join(&f.dtm),
-                dsm: raw.join(&f.dsm),
-                landuse: raw.join(&f.landuse),
-                built: raw.join(&f.built),
-            }),
-        };
-        return fetch::run(&sources, data, opts);
-    }
-    let opts = BuildOptions::parse(&args)?;
-    let mut summary = Summary::default();
-    let result = build_track(&opts, &mut summary);
-    summary.ok = result.is_ok();
-    summary.error = result.as_ref().err().map(ToString::to_string);
-    if let Some(path) = &opts.summary {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, serde_json::to_string_pretty(&summary)? + "\n")?;
-        println!("summary: {}", path.display());
-    }
-    result
-}
-
 /// The build (see `lib.rs`), noting what it finds in `sum` as it goes.
 fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std::error::Error>> {
     let data = opts.data.as_path();
-    let recipe_path = opts.recipe.clone().unwrap_or_else(|| "data/tracks/import/zandvoort.toml".into());
+    let recipe_path = opts.recipe.clone();
     sum.recipe.clone_from(&recipe_path);
     let mut recipe = load_recipe(&recipe_path)?;
     // The hand edits (APE-413): the recipe's edits file unless told
@@ -195,7 +185,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let preview = opts.out.is_some();
     let raw = data.join(&recipe.raw);
     let read = |name: &str| {
-        std::fs::read(raw.join(name)).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", raw.join(name).display()))
+        std::fs::read(raw.join(name)).map_err(|e| format!("{}: {e} ({})", raw.join(name).display(), fetch_hint(&recipe_path)))
     };
 
     let grid = recipe.terrain.grid();
@@ -534,7 +524,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                     let built_ways = match std::fs::read(raw.join(&f.built)) {
                         Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?,
                         Err(_) => {
-                            println!("far land: no buildings or roads, {} is missing (fetch with: track-import fetch --far {recipe_path})", f.built);
+                            println!("far land: no buildings or roads, {} is missing (fetch with: track-editor fetch --far {recipe_path})", f.built);
                             Vec::new()
                         }
                     };
@@ -584,7 +574,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                     std::fs::write(dir.join("far.txt"), fb.report.join("\n") + "\n")?;
                     println!("wrote {far_name}.toml and {far_name} (far.png and far.txt in {})", dir.display());
                 }
-                _ => println!("far land: not built, its inputs are missing (fetch with: track-import fetch --far {recipe_path})"),
+                _ => println!("far land: not built, its inputs are missing (fetch with: track-editor fetch --far {recipe_path})"),
             }
             far_out.with_file_name(format!("{far_name}.toml")).exists().then(|| format!("{far_name}.toml"))
         }
@@ -742,7 +732,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
         }
         (Ok(_), dsm, features) => {
             let missing: Vec<&str> = [(dsm.is_err(), recipe.dsm.as_str()), (features.is_err(), recipe.features.as_str())].iter().filter(|m| m.0).map(|m| m.1).collect();
-            println!("scenery: not built, {} missing (fetch with: track-import fetch {recipe_path})", missing.join(" and "));
+            println!("scenery: not built, {} missing (fetch with: track-editor fetch {recipe_path})", missing.join(" and "));
             scenery_not_built(&edits, &mut sum.edits);
         }
         (Err(_), _, _) => scenery_not_built(&edits, &mut sum.edits),
@@ -824,7 +814,10 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
 const EDITS_JOIN: &str = " and the hand edits in ";
 
 /// The line a generated file says where it comes from with: `source` is
-/// the recipe's path, or that and the edits file's.
+/// the recipe's path, or that and the edits file's. ("track-import" is
+/// this library, the importer: the words stay as the built files have
+/// them, so a rebuild is byte for byte the same; Zandvoort's are frozen
+/// inputs of the FF1600 envelope.)
 fn generated_by(source: &str) -> String {
     if source.contains(EDITS_JOIN) {
         format!("Generated by track-import from {source}; edit those, not this file.")
@@ -1015,17 +1008,16 @@ mod tests {
     #[test]
     fn zandvoort_previews_with_and_without_edits() {
         if !Path::new("../../data/raw/zandvoort").is_dir() {
-            eprintln!("skipped: ../../data/raw/zandvoort is missing (fetch it with track-import fetch)");
+            eprintln!("skipped: ../../data/raw/zandvoort is missing (fetch it with: track-editor fetch zandvoort)");
             return;
         }
         let tmp = std::env::temp_dir().join(format!("track-import-preview-{}", std::process::id()));
         let opts = |dir: &str, edits: Option<&str>| BuildOptions {
             data: PathBuf::from("../../data"),
-            recipe: Some("../../data/tracks/import/zandvoort.toml".into()),
+            recipe: "../../data/tracks/import/zandvoort.toml".into(),
             out: Some(tmp.join(dir)),
             edits: edits.map(PathBuf::from),
             no_edits: edits.is_none(),
-            summary: None,
         };
         let mut plain = Summary::default();
         build_track(&opts("plain", None), &mut plain).unwrap();
@@ -1037,7 +1029,7 @@ mod tests {
         assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists());
         // The provenance (APE-412): a row per 1 m station, under its header.
         let csv = std::fs::read_to_string(tmp.join("plain/diagnostics/stations.csv")).unwrap();
-        assert!(csv.starts_with(apex_track_import::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());
+        assert!(csv.starts_with(crate::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());
 
         let mut edited = Summary::default();
         build_track(&opts("edited", Some("testdata/zandvoort_example.edits.toml")), &mut edited).unwrap();

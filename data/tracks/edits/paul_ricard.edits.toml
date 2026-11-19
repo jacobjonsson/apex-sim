@@ -1,5 +1,5 @@
-# Hand edits on top of the recipe's measurements (track-import applies them on
-# every build; see tools/track-import/src/edits.rs). Positions on the recipe's
+# Hand edits on top of the recipe's measurements (every build applies them,
+# track-editor build; see tools/track-import/src/edits.rs). Positions on the recipe's
 # source grid: [easting, northing] in metres. Written by track-editor; edit by
 # hand or with the editor.
 

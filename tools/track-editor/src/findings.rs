@@ -5,7 +5,7 @@
 //!
 //! What is looked at: the built track (its stations, kerbs, barriers and
 //! pit lane), and the build's measurement provenance (`stations.csv` in its
-//! diagnostics folder, written by `track-import`; see
+//! diagnostics folder, written by the importer's build; see
 //! `apex_track_import::provenance`), matched to the built stations by grid
 //! point. Without that file the detectors that need it are left out and a
 //! finding says so.
@@ -742,7 +742,7 @@ pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
             Some(m)
         }
         Err(_) => {
-            notes.push(format!("no {}: the measurement findings (unmeasured edges, edges off the measurement, plane fit) need a build by this track-import; rebuild", rel(ws, &csv_path)));
+            notes.push(format!("no {}: the measurement findings (unmeasured edges, edges off the measurement, plane fit) need a build by this importer; rebuild (track-editor build)", rel(ws, &csv_path)));
             None
         }
     };
@@ -1006,7 +1006,7 @@ mod tests {
         assert_eq!((f[0].s_from, f[0].s_to, f[0].value), (140.0, 154.0, 0.6));
     }
 
-    /// The CSV as track-import writes it, matched to the stations by grid
+    /// The CSV as the importer writes it, matched to the stations by grid
     /// point (a row missing is a station without one).
     #[test]
     fn csv_rows_align_to_stations() {

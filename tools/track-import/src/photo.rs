@@ -381,7 +381,7 @@ pub const BAND_WHITE: f64 = 50.0;
 pub fn read(raw: &Path, src: terrain::Source, recipe_path: &str) -> Result<Photo, String> {
     let grid = src.grid();
     let path = raw.join(file_name_for(src));
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (fetch it with: track-import fetch {recipe_path})", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (fetch it with: track-editor fetch {recipe_path})", path.display()))?;
     let p = Photo::read(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if !p.epsg.is_some_and(|e| grid.is_epsg(e)) {
         return Err(format!("{}: expected {}, found EPSG {:?}", path.display(), grid.name(), p.epsg));
