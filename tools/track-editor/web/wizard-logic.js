@@ -214,6 +214,7 @@ export function validId(id) {
 /** "85.3 MB". */
 export function fmtBytes(b) {
   if (!Number.isFinite(b)) return '–';
+  if (b <= 0) return '0 KB'; // nothing (not "1 KB")
   if (b >= 1e9) return `${(b / 1e9).toFixed(2)} GB`;
   if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(b / 1e3))} KB`;
