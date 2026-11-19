@@ -125,18 +125,29 @@ We track the project in Linear, team **APE**
     `drive scenario` run checks the same invariants on every car, every
     step (`--inject nan@1500` shows a break caught)
   - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
-  - `track-import`: rebuilds an imported track from the files in
-    `data/raw/` (downloading new source data needs the user's OK). It
-    writes `out/track-import/<track>/overlay.png`, `intensity.png` (when
-    the recipe measures edges in LiDAR intensity), `scenery.png` (trees,
-    buildings, barriers on the canopy height), `profile.svg` and
-    `report.txt` (checklist); look at the overlays (Read the PNGs) before
-    trusting an import. It also writes `data/tracks/<track>.scenery.toml`. It also adds or refreshes the track's entry in
-    `data/tracks/library.toml` (from the recipe's `[library]` table); a
-    new entry still needs a `robot_lap` window from `drive lap 3`
-  - `track-import fetch --dry-run RECIPE`: lists the files a recipe would
+  - The track editor is the one way to import a track (`apex-track-import`
+    is its library). `cargo run --release -p apex-track-editor -- build
+    TRACK` (an id or a recipe's path) rebuilds a track from its recipe and
+    the files in `data/raw/` as a preview into
+    `out/track-editor/<id>/preview/` (`--out DIR` elsewhere; `--no-edits`,
+    `--edits FILE`, `--summary FILE`), its overlays, `scenery.png`,
+    `profile.svg` and `report.txt` (checklist) in `diagnostics/` there;
+    look at the overlays (Read the PNGs) before trusting an import.
+    `build TRACK --apply` writes into `data/`: the track, `.scenery.toml`,
+    the far land and its entry in `data/tracks/library.toml` (a new entry
+    still needs a `robot_lap` window from `drive lap 3`), diagnostics in
+    `out/track-import/<track>/`. Never `--apply` without Jacob's OK: it
+    changes the FF1600 envelope's frozen track inputs (Zandvoort), and the
+    other tracks' edits files hold proposals for him
+  - `track-editor fetch TRACK --dry-run`: lists the files a recipe would
     download (name, URL, size) without fetching. Run `fetch` without
-    `--dry-run` only after the user has OKed those downloads in chat
+    `--dry-run` (it asks; `--yes` after the OK) only after the user has
+    OKed those downloads in chat. `--far`: only the far land's
+  - `track-editor new search|raceways|sources|recipe ...`: a new circuit
+    from the command line, the browser wizard's steps (`track-editor new
+    help`): find it, its laps, the terrain sources, then write
+    `data/tracks/import/<id>.toml` (the far land too); then `fetch`,
+    `build`, `build --apply` and `drive lap 3`
   - `cargo run --release -p apex-track-editor -- render|sheet|notes|note|findings|at|where|kerbs|edits|preview|lap|geometry TRACK ...`:
     the track editor's command line (docs/TRACK_EDITOR.md; the
     `track-editor` skill has the loop for Jacob's notes): `render` a
@@ -148,8 +159,8 @@ We track the project in Linear, team **APE**
     pictures, `lap` robot laps on it.
     `serve` is the browser editor (local only). Hand fixes go in
     `data/tracks/edits/<id>.edits.toml`; never apply them to `data/`
-    (the build's `apply`) without Jacob's OK: it changes the FF1600
-    envelope's frozen track inputs
+    (the editor's Apply, `build --apply`) without Jacob's OK: it changes
+    the FF1600 envelope's frozen track inputs
 - **`unsafe` only in `crates/platform` and `crates/render`.** The workspace
   denies `unsafe_code`; only those two FFI crates opt back in. Keep their
   unsafe surface small. Put everything else in safe code.

@@ -1,14 +1,16 @@
-//! Jobs: `track-import` builds (a preview into `out/`, or applied into
-//! `data/`) and `drive lap` runs on a build, as subprocesses from the
-//! repository's root, their output kept line by line and sent as events.
-//! One job at a time per track.
+//! Jobs: builds (a preview into `out/`, or applied into `data/`), the
+//! import wizard's fetch, and `drive lap` runs on a build, as subprocesses
+//! from the repository's root, their output kept line by line and sent as
+//! events. One job at a time per track.
 //!
-//! The tools are the sibling executables next to this one when they are
-//! there (`cargo build --profile fast-release -p apex-track-import -p
-//! apex-drive` puts them beside `track-editor`; `drive` also from the
-//! target folder's `release` or `fast-release`, the newest), else `cargo
-//! run --profile fast-release -p <package> --`. Only `drive lap` is ever
-//! run: no mode that drives a wheel (CLAUDE.md).
+//! Builds and fetches run this executable again (`track-editor build ...`,
+//! `track-editor fetch ...`: the importer's pipeline in a process of its
+//! own, so a job is isolated from the server and can be stopped), never
+//! another program. Robot laps run `drive`: the sibling executable next to
+//! this one, or the target folder's `release` or `fast-release` one, the
+//! newest (`cargo build --profile fast-release -p apex-drive` makes it),
+//! else `cargo run --profile fast-release -p apex-drive --`. Only `drive
+//! lap` is ever run: no mode that drives a wheel (CLAUDE.md).
 
 use crate::events::Hub;
 use crate::util::now_iso;
@@ -20,61 +22,43 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// A tool a job runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tool {
-    TrackImport,
-    Drive,
-}
+/// `drive`'s package, for `cargo run` and `cargo build`.
+const DRIVE_PACKAGE: &str = "apex-drive";
 
-impl Tool {
-    fn exe(self) -> &'static str {
-        match self {
-            Self::TrackImport => "track-import",
-            Self::Drive => "drive",
-        }
-    }
-
-    fn package(self) -> &'static str {
-        match self {
-            Self::TrackImport => "apex-track-import",
-            Self::Drive => "apex-drive",
-        }
-    }
-}
-
-/// The program and its leading arguments for a tool: the sibling
-/// executable in `exe_dir` if there is one (for `drive`, the newest of
-/// that and the target folder's `release` and `fast-release` builds:
-/// robot laps need not wait for a build), else `cargo run --profile
-/// fast-release` (see [`build_command`]).
-pub fn program(tool: Tool, exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
-    if let Some(p) = find_exe(tool, exe_dir) {
+/// The program and its leading arguments for `drive`: the newest of the
+/// sibling executable in `exe_dir` and the target folder's `release` and
+/// `fast-release` builds (robot laps need not wait for a build), else
+/// `cargo run --profile fast-release` (see [`drive_build_command`]).
+pub fn drive_program(exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
+    if let Some(p) = find_drive(exe_dir) {
         return (p, Vec::new());
     }
-    (PathBuf::from("cargo"), ["run", "--profile", "fast-release", "-p", tool.package(), "--"].iter().map(|s| s.to_string()).collect())
+    (PathBuf::from("cargo"), ["run", "--profile", "fast-release", "-p", DRIVE_PACKAGE, "--"].iter().map(|s| s.to_string()).collect())
 }
 
-/// A tool's executable: beside this one (`exe_dir`); for `drive` also in
-/// the target folder's (`exe_dir`'s parent, or `CARGO_TARGET_DIR`)
-/// `release` and `fast-release`, the newest of them.
-pub fn find_exe(tool: Tool, exe_dir: Option<&Path>) -> Option<PathBuf> {
-    let name = format!("{}{}", tool.exe(), std::env::consts::EXE_SUFFIX);
+/// `drive`'s executable: beside this one (`exe_dir`), or in the target
+/// folder's (`exe_dir`'s parent, or `CARGO_TARGET_DIR`) `release` and
+/// `fast-release`, the newest of them.
+pub fn find_drive(exe_dir: Option<&Path>) -> Option<PathBuf> {
+    let name = format!("drive{}", std::env::consts::EXE_SUFFIX);
     let mut dirs: Vec<PathBuf> = exe_dir.map(Path::to_path_buf).into_iter().collect();
-    if tool == Tool::Drive {
-        let targets = exe_dir.and_then(Path::parent).map(Path::to_path_buf).into_iter().chain(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from));
-        for t in targets {
-            dirs.extend(["release", "fast-release"].map(|p| t.join(p)));
-        }
+    let targets = exe_dir.and_then(Path::parent).map(Path::to_path_buf).into_iter().chain(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from));
+    for t in targets {
+        dirs.extend(["release", "fast-release"].map(|p| t.join(p)));
     }
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     dirs.iter().map(|d| d.join(&name)).filter(|p| p.is_file()).max_by_key(|p| mtime(p))
 }
 
-/// The command that builds a tool once (`cargo build --profile
-/// fast-release -p <package>`), for when [`find_exe`] finds none.
-pub fn build_command(tool: Tool) -> Vec<String> {
-    ["build", "--profile", "fast-release", "-p", tool.package()].iter().map(|s| s.to_string()).collect()
+/// The command that builds `drive` once (`cargo build --profile
+/// fast-release -p apex-drive`), for when [`find_drive`] finds none.
+pub fn drive_build_command() -> Vec<String> {
+    ["build", "--profile", "fast-release", "-p", DRIVE_PACKAGE].iter().map(|s| s.to_string()).collect()
+}
+
+/// This executable (`track-editor`), which runs the builds and fetches.
+pub fn editor_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from(format!("track-editor{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Where a build goes.
@@ -104,18 +88,26 @@ impl Target {
     }
 }
 
-/// `track-import`'s arguments: the recipe (relative to the root), the
-/// preview folder for a preview, the summary file, `--no-edits`.
+/// `track-editor build`'s arguments: the recipe (relative to the root),
+/// the preview folder for a preview or `--apply`, the summary file,
+/// `--no-edits`.
 pub fn build_args(recipe: &str, target: Target, preview_dir: &Path, summary: &Path, edits: bool) -> Vec<String> {
-    let mut a = vec![recipe.to_string()];
-    if target == Target::Preview {
-        a.extend(["--out".to_string(), preview_dir.to_string_lossy().into_owned()]);
+    let mut a = vec!["build".to_string(), recipe.to_string()];
+    match target {
+        Target::Preview => a.extend(["--out".to_string(), preview_dir.to_string_lossy().into_owned()]),
+        Target::Apply => a.push("--apply".into()),
     }
     a.extend(["--summary".to_string(), summary.to_string_lossy().into_owned()]);
     if !edits {
         a.push("--no-edits".into());
     }
     a
+}
+
+/// `track-editor fetch`'s arguments: the recipe, `--dry-run` (the plan,
+/// nothing downloaded) or `--yes` (the downloads, confirmed by the caller).
+pub fn fetch_args(recipe: &str, dry_run: bool) -> Vec<String> {
+    vec!["fetch".into(), if dry_run { "--dry-run" } else { "--yes" }.into(), recipe.into()]
 }
 
 /// `drive lap`'s arguments: the laps, the track (`--track` takes an id or
@@ -161,8 +153,8 @@ pub struct Spec {
 pub enum Kind {
     Build,
     Lap,
-    /// `track-import fetch RECIPE` (the import wizard's): its download
-    /// prompt is answered "y" on stdin, as the caller confirmed.
+    /// `track-editor fetch --yes RECIPE` (the import wizard's, once the
+    /// caller confirmed the downloads).
     Fetch,
 }
 
@@ -282,8 +274,7 @@ impl Jobs {
     fn run(&self, id: &str, spec: &Spec, hub: &Hub) {
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let mut cmd = Command::new(&spec.program);
-        let answer = (spec.kind == Kind::Fetch).then_some("y\n");
-        cmd.args(&spec.args).current_dir(&spec.cwd).stdin(if answer.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -294,10 +285,6 @@ impl Jobs {
         let (status, error) = match cmd.spawn() {
             Err(e) => (Status::Failed, Some(format!("{}: {e}", spec.program.display()))),
             Ok(mut child) => {
-                if let (Some(a), Some(mut stdin)) = (answer, child.stdin.take()) {
-                    use std::io::Write as _;
-                    let _ = stdin.write_all(a.as_bytes());
-                }
                 let readers: Vec<_> = [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>)]
                     .into_iter()
                     .flatten()
@@ -430,26 +417,29 @@ pub fn parse_lap(log: &[String], summary: Option<Value>) -> Value {
 mod tests {
     use super::*;
 
-    /// The command lines: a preview goes to its folder, an apply does not
-    /// say where (data/); laps name the track and summary.
+    /// The command lines: builds and fetches are this executable's own
+    /// `build` and `fetch`; a preview goes to its folder, an apply says
+    /// `--apply` (data/); laps name the track and summary.
     #[test]
     fn arguments() {
         let a = build_args("data/tracks/import/zandvoort.toml", Target::Preview, Path::new("out/p"), Path::new("out/s.json"), true);
-        assert_eq!(a, ["data/tracks/import/zandvoort.toml", "--out", "out/p", "--summary", "out/s.json"]);
+        assert_eq!(a, ["build", "data/tracks/import/zandvoort.toml", "--out", "out/p", "--summary", "out/s.json"]);
         let b = build_args("r.toml", Target::Apply, Path::new("out/p"), Path::new("s.json"), false);
-        assert_eq!(b, ["r.toml", "--summary", "s.json", "--no-edits"]);
+        assert_eq!(b, ["build", "r.toml", "--apply", "--summary", "s.json", "--no-edits"]);
+        assert_eq!(fetch_args("r.toml", true), ["fetch", "--dry-run", "r.toml"]);
+        assert_eq!(fetch_args("r.toml", false), ["fetch", "--yes", "r.toml"]);
         assert_eq!(
             lap_args(2, "tracks/zandvoort.toml", Path::new("l.json"), Path::new("lap-{job}.replay")),
             ["lap", "2", "--track", "tracks/zandvoort.toml", "--summary", "l.json", "--record", "lap-{job}.replay"]
         );
+        // No second program to find: the editor runs itself.
+        assert_eq!(editor_exe(), std::env::current_exe().unwrap());
         let dir = std::env::temp_dir().join(format!("track-editor-prog-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(program(Tool::TrackImport, Some(&dir)).0, PathBuf::from("cargo"));
-        assert_eq!(program(Tool::TrackImport, None).1, ["run", "--profile", "fast-release", "-p", "apex-track-import", "--"]);
-        let exe = dir.join(format!("track-import{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&exe, b"").unwrap();
-        assert_eq!(program(Tool::TrackImport, Some(&dir)), (exe, vec![]));
-        assert_eq!(build_command(Tool::Drive), ["build", "--profile", "fast-release", "-p", "apex-drive"]);
+        std::fs::create_dir_all(dir.join("debug")).unwrap();
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(drive_program(Some(&dir.join("debug"))), (PathBuf::from("cargo"), ["run", "--profile", "fast-release", "-p", "apex-drive", "--"].map(String::from).to_vec()));
+        }
+        assert_eq!(drive_build_command(), ["build", "--profile", "fast-release", "-p", "apex-drive"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -465,33 +455,29 @@ mod tests {
         }
         let exe = |d: &Path| d.join(format!("drive{}", std::env::consts::EXE_SUFFIX));
         if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            assert_eq!(find_exe(Tool::Drive, Some(&editor)), None);
+            assert_eq!(find_drive(Some(&editor)), None);
         }
         std::fs::write(exe(&rel), b"old").unwrap();
-        assert_eq!(find_exe(Tool::Drive, Some(&editor)), Some(exe(&rel)));
+        assert_eq!(find_drive(Some(&editor)), Some(exe(&rel)));
         std::thread::sleep(Duration::from_millis(30));
         std::fs::write(exe(&fast), b"new").unwrap();
-        assert_eq!(program(Tool::Drive, Some(&editor)), (exe(&fast), vec![]));
-        // track-import only from beside the editor (a stale one elsewhere
-        // would build without the edits' newest rules).
-        std::fs::write(rel.join(format!("track-import{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
-        assert_eq!(find_exe(Tool::TrackImport, Some(&editor)), None);
+        assert_eq!(drive_program(Some(&editor)), (exe(&fast), vec![]));
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// A fetch job answers the tool's question with "y" on stdin (the
-    /// wizard's caller confirmed); other jobs get no stdin.
+    /// A job's program reads no stdin (a fetch job is confirmed by its
+    /// `--yes`, not by an answer typed in): a question gets end of input.
     #[test]
-    fn a_fetch_job_answers_yes() {
+    fn a_job_gets_no_stdin() {
         let dir = std::env::temp_dir().join(format!("track-editor-fetch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (program, args): (PathBuf, Vec<String>) = if cfg!(windows) {
             let bat = dir.join("ask.bat");
-            std::fs::write(&bat, "@echo off\r\nset /p A=Download? [y/N] \r\necho.\r\necho got %A%\r\n").unwrap();
+            std::fs::write(&bat, "@echo off\r\nset A=none\r\nset /p A=Download? [y/N] \r\necho.\r\necho got %A%\r\n").unwrap();
             (bat, vec![])
         } else {
             let sh = dir.join("ask.sh");
-            std::fs::write(&sh, "printf 'Download? [y/N] '\nread a\necho\necho got $a\n").unwrap();
+            std::fs::write(&sh, "printf 'Download? [y/N] '\na=none\nread a\necho\necho got $a\n").unwrap();
             ("sh".into(), vec![sh.to_string_lossy().into_owned()])
         };
         let jobs = Arc::new(Jobs::default());
@@ -499,8 +485,8 @@ mod tests {
         let spec = Spec { kind: Kind::Fetch, track: "new".into(), target: "fetch".into(), program, args, cwd: dir.clone(), summary: dir.join("none.json") };
         let j = jobs.start(spec, &hub).unwrap();
         let done = jobs.wait(&j.id, Some(Duration::from_secs(30))).unwrap();
-        assert_eq!(done.status, Status::Ok, "{done:?}");
-        assert!(done.log.iter().any(|l| l == "got y"), "{:?}", done.log);
+        assert!(done.log.iter().any(|l| l.trim() == "got none" || l.trim() == "got"), "{:?}", done.log);
+        assert!(!done.log.iter().any(|l| l.contains("got y")), "{:?}", done.log);
         assert_eq!(done.result, Value::Null);
         assert_eq!(serde_json::to_value(done.kind).unwrap(), "fetch");
         let _ = std::fs::remove_dir_all(&dir);

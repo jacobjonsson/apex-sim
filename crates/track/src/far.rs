@@ -1,6 +1,6 @@
 //! Measured far land (APE-130): the ground, canopy and land use kilometres
 //! round a circuit, and its hedges, from coarse LiDAR and OpenStreetMap
-//! (built by `track-import` from a recipe's `[far]` table), for
+//! (built by the importer, `track-editor build --apply`, from a recipe's `[far]` table), for
 //! [`crate::horizon`] to draw in place of its made-up land.
 //!
 //! A far file (`<venue>.far.toml`, with its samples in `<venue>.far` next

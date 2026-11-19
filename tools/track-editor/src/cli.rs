@@ -15,6 +15,16 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repository; docs/TRACK_EDITOR.md)
   serve [--port 8417] [--web DIR]             the editor at http://127.0.0.1:8417 (local only)
+  build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+                                              build a track from its recipe: a preview into
+                                              out/track-editor/<id>/preview/ (or DIR); --apply into data/
+                                              with the far land and the library entry (only with Jacob's OK)
+  fetch TRACK [--dry-run] [--force] [--far] [--yes]   download a recipe's inputs (only with Jacob's OK;
+                                              --dry-run lists them)
+  new search QUERY | new raceways --bbox S,W,N,E | new sources --at LAT,LON
+  new recipe ID --name N --layout L --country CC --bbox S,W,N,E --terrain SOURCE (--ways IDS | --start-node N) ...
+                                              a new circuit from the command line: the wizard's steps
+                                              (track-editor new help)
   geometry TRACK [--build current|preview]    a build's geometry JSON to stdout
   at TRACK S [--offset D] [--build current|preview]   lap distance -> grid E,N, edges, kerbs
   where TRACK E,N [--build current|preview]   grid point -> s, offset, edges, corner
@@ -35,7 +45,8 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
                                               height (in the terrain's datum), bank and grade along the lap,
                                               against another build at the same grid points
-  preview TRACK [--no-edits] [--log]          a preview build, its summary, before/after pictures
+  preview TRACK [--no-edits] [--log]          a preview build (as the browser's Preview), its summary,
+                                              before/after pictures
   lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
   sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
       [--layers ...] [--overlays ...]          a crop every N m along the lap, 3 x 3 contact sheets, index.txt
@@ -52,10 +63,33 @@ pub struct Args {
 }
 
 /// Flags that take no value.
-const SWITCHES: [&str; 9] = ["--compare", "--all", "--no-edits", "--log", "--help", "--line", "--face", "--edge", "--dsm-only"];
+const SWITCHES: &[&str] = &[
+    "--compare",
+    "--all",
+    "--no-edits",
+    "--log",
+    "--help",
+    "--line",
+    "--face",
+    "--edge",
+    "--dsm-only",
+    // build, fetch, new
+    "--apply",
+    "--dry-run",
+    "--force",
+    "--far",
+    "--yes",
+    "--refresh",
+    "--json",
+    "--despike",
+    "--no-pit",
+    "--no-far",
+    "--replace-far",
+    "--overwrite",
+];
 
 impl Args {
-    fn parse(a: &[String]) -> Result<Self, String> {
+    pub fn parse(a: &[String]) -> Result<Self, String> {
         let (mut flags, mut positional) = (Vec::new(), Vec::new());
         let mut it = a.iter();
         while let Some(x) = it.next() {
@@ -609,9 +643,9 @@ fn lap_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let build = Build::parse(a.get("--build"))?;
     let laps = a.num("--laps")?.unwrap_or(1.0) as u32;
     let mut spec = server.lap_spec(&e.info, build, laps)?;
-    if jobs::find_exe(jobs::Tool::Drive, server.exe_dir.as_deref()).is_none() {
+    if jobs::find_drive(server.exe_dir.as_deref()).is_none() {
         // None built: build it once (a few minutes), then run it.
-        let args = jobs::build_command(jobs::Tool::Drive);
+        let args = jobs::drive_build_command();
         outln!("no drive executable beside track-editor or in the target folder's release or fast-release: building it once: cargo {}", args.join(" "));
         let ok = std::process::Command::new("cargo").args(&args).current_dir(server.ws.root()).status().map_err(|e| format!("cargo: {e}"))?;
         if !ok.success() {
@@ -829,7 +863,7 @@ fn kerbs_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         }
     }
     if !any {
-        outln!("\nno kerbs.png or runoff.png in {} (the importer writes them where the recipe measures kerbs or run-off in the photo; {})", diag.display(), if build == Build::Current { "a current build's from the last track-import into data/" } else { "track-editor preview makes them" });
+        outln!("\nno kerbs.png or runoff.png in {} (the importer writes them where the recipe measures kerbs or run-off in the photo; {})", diag.display(), if build == Build::Current { "a current build's from the last track-editor build --apply" } else { "track-editor preview makes them" });
     }
     Ok(())
 }

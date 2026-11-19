@@ -528,8 +528,8 @@ impl Edits {
     /// the editor's saves diff cleanly and read back equal.
     pub fn to_toml(&self) -> String {
         let mut t = String::new();
-        let _ = writeln!(t, "# Hand edits on top of the recipe's measurements (track-import applies them on");
-        let _ = writeln!(t, "# every build; see tools/track-import/src/edits.rs). Positions on the recipe's");
+        let _ = writeln!(t, "# Hand edits on top of the recipe's measurements (every build applies them,");
+        let _ = writeln!(t, "# track-editor build; see tools/track-import/src/edits.rs). Positions on the recipe's");
         let _ = writeln!(t, "# source grid: [easting, northing] in metres. Written by track-editor; edit by");
         let _ = writeln!(t, "# hand or with the editor.");
         let pt = |p: &GridPoint| format!("[{:.2}, {:.2}]", p[0], p[1]);

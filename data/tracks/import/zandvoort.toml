@@ -1,7 +1,7 @@
-# Recipe for track-import: Circuit Zandvoort, Grand Prix circuit, from
+# Import recipe for the track editor: Circuit Zandvoort, Grand Prix circuit, from
 # public data (APE-312 sets up its sources; APE-313 builds the track).
 #
-#   cargo run --release -p apex-track-import -- data/tracks/import/zandvoort.toml
+#   cargo run --release -p apex-track-editor -- build zandvoort --apply
 #
 # writes data/tracks/zandvoort.toml, .height and .scenery.toml, the far
 # land's .far and .far.toml (APE-355), and the library entry. Download the
@@ -9,7 +9,7 @@
 # the git-ignored data/raw/zandvoort/ first (it shows each file, URL and
 # size and asks; --dry-run only shows) with:
 #
-#   cargo run --release -p apex-track-import -- fetch data/tracks/import/zandvoort.toml
+#   cargo run --release -p apex-track-editor -- fetch zandvoort
 #
 # (OpenStreetMap data changes; the build prints the ways it chained, and
 # writes overlays, plots and a checklist to out/track-import/zandvoort/ to
@@ -250,7 +250,7 @@ width = 11.5
 # OpenStreetMap's land use, the dunes' and the coast's natural areas,
 # buildings and major roads over it. Fetch with:
 #
-#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/zandvoort.toml
+#   cargo run --release -p apex-track-editor -- fetch --far zandvoort
 #
 # The sea: where AHN4 has neither ground nor surface, kilometres of it
 # reaching the box's edge, at NAP 0 m (mean sea level on this coast is

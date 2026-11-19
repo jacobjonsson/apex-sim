@@ -1,15 +1,15 @@
-# Recipe for track-import: the Nurburgring Grand-Prix-Strecke (the modern
+# Import recipe for the track editor: the Nurburgring Grand-Prix-Strecke (the modern
 # 5.148 km circuit with the Mercedes-Arena, not the Nordschleife), from
 # public data (APE-416 adds its sources; APE-417 builds it).
 #
-#   cargo run --release -p apex-track-import -- data/tracks/import/nurburgring_gp.toml
+#   cargo run --release -p apex-track-editor -- build nurburgring_gp --apply
 #
 # writes data/tracks/nurburgring_gp.toml, .height, .scenery.toml and
 # .ground, and the library entry. Download the inputs into the git-ignored
 # data/raw/nurburgring_gp/ first (it shows each file, URL and size and
 # asks; --dry-run only shows) with:
 #
-#   cargo run --release -p apex-track-import -- fetch data/tracks/import/nurburgring_gp.toml
+#   cargo run --release -p apex-track-editor -- fetch nurburgring_gp
 #
 # (OpenStreetMap data changes; the build prints the ways it chained, and
 # writes overlays, plots and a checklist to out/track-import/nurburgring_gp/
@@ -105,7 +105,7 @@ notes = [
 # DHHN2016 by the median against it over open land. OpenStreetMap's land
 # use, buildings and major roads over it. Fetch with:
 #
-#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/nurburgring_gp.toml
+#   cargo run --release -p apex-track-editor -- fetch --far nurburgring_gp
 [far]
 grid = [347500.0, 5571400.0, 359500.0, 5583400.0]
 cell = 10.0

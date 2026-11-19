@@ -8,8 +8,11 @@ description: Fix an imported track by hand with the track editor's command line,
 The editor (`tools/track-editor`, docs/TRACK_EDITOR.md) shows a built track
 over its aerial photo and LiDAR. Jacob pins notes on the map in his
 browser; you answer them from the command line. Hand fixes go into the
-**edits file**, `data/tracks/edits/<id>.edits.toml`, which `track-import`
-applies on every build. You never edit the track file itself.
+**edits file**, `data/tracks/edits/<id>.edits.toml`, which every build
+(`track-editor build`, the editor's Preview and Apply) applies. You never edit the
+track file itself. The editor is the only way to build or import a track:
+`track-editor build TRACK` (a preview), `fetch TRACK --dry-run`, `new ...` for
+a new circuit (docs/TRACK_EDITOR.md).
 
 Run the commands from the repository. They touch no devices:
 
@@ -152,7 +155,8 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
 ## Rules
 
 - **Never apply to `data/` without Jacob's OK in chat.** Applying (the
-  browser's Apply, or a build with `"target": "apply", "confirm": true`)
+  browser's Apply, `te build TRACK --apply`, or a build with `"target":
+  "apply", "confirm": true`)
   rebuilds the track file, heightmap and scenery in `data/`: the FF1600
   envelope's frozen track inputs. `cargo xtask envelope` then needs
   review, and saving its reference again needs Jacob's approval. Preview

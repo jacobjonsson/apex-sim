@@ -1,8 +1,14 @@
 //! track-editor: a local web editor for imported tracks (APE-412), and the
-//! command line an agent uses to see and change the same things.
+//! command line an agent uses to see and change the same things. The one
+//! program that imports a track (APE-435): the importer itself is the
+//! `apex-track-import` library, which `build` and `fetch` run.
 //!
 //! Usage:
 //!   track-editor serve [--port 8417] [--web DIR]   the editor at http://127.0.0.1:8417
+//!   track-editor build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+//!       a preview build into out/track-editor/<id>/preview/ (--apply: into data/, the library entry)
+//!   track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]   download a recipe's inputs
+//!   track-editor new search|raceways|sources|recipe ...   a new circuit, the wizard's steps
 //!   track-editor geometry TRACK [--build current|preview]   a build's geometry JSON to stdout
 //!   track-editor render TRACK (--at S [--offset D] | --center X,Y | --grid E,N) [--size METRES]
 //!       [--px N] [--layers photo,...] [--overlays track,...] [--build current|preview] [--compare] OUT.png
@@ -46,11 +52,13 @@ mod events;
 mod findings;
 mod geometry;
 mod http;
+mod import;
 mod jobs;
 mod jpeg_enc;
 mod mesh;
 mod notes;
 mod rasters;
+mod recipe_merge;
 mod render;
 mod section;
 mod sheet;
@@ -106,6 +114,9 @@ fn run() -> Result<(), String> {
             outln!("track-editor: http://{addr}/ (data in {}, UI from {})", server.ws.data.display(), server.web.display());
             http::serve(&addr, move |r| wizard::route(&server, &r).unwrap_or_else(|| server.route(&r))).map_err(|e| format!("{addr}: {e}"))
         }
+        Some("build") => import::build(&ws, &args[1..]),
+        Some("fetch") => import::fetch(&ws, &args[1..]),
+        Some("new") => wizard::cli(&ws, &args[1..]),
         Some("sheet") => sheet::run(api::Server::new(ws, web), &args[1..]),
         Some("findings") => findings::cli(&api::Server::new(ws, web), &args[1..]),
         _ => cli::run(api::Server::new(ws, web), &args),

@@ -1,14 +1,14 @@
 # Written by the track editor's import wizard (APE-417) on 2026-11-19.
-# Recipe for track-import: Circuit Paul Ricard, 1A-V2, from public data.
+# Import recipe for the track editor: Circuit Paul Ricard, 1A-V2, from public data.
 #
-#   cargo run --release -p apex-track-import -- data/tracks/import/paul_ricard.toml
+#   cargo run --release -p apex-track-editor -- build paul_ricard --apply
 #
 # writes data/tracks/paul_ricard.toml, .height, .scenery.toml and the
 # library entry. Download the inputs into the git-ignored
 # data/raw/paul_ricard/ first (it shows each file, URL and size and asks;
 # --dry-run only shows) with:
 #
-#   cargo run --release -p apex-track-import -- fetch data/tracks/import/paul_ricard.toml
+#   cargo run --release -p apex-track-editor -- fetch paul_ricard
 #
 # (OpenStreetMap data changes; the build prints the ways it chained, and
 # writes overlays, plots and a checklist to out/track-import/ to check.) A
@@ -95,7 +95,7 @@ notes = [
 # moved onto NGF-IGN69 by the median against it over open land.
 # OpenStreetMap's land use, buildings and major roads over it. Fetch with:
 #
-#   cargo run --release -p apex-track-import -- fetch --far data/tracks/import/paul_ricard.toml
+#   cargo run --release -p apex-track-editor -- fetch --far paul_ricard
 [far]
 grid = [720700.0, 4786500.0, 732700.0, 4798500.0]
 cell = 10.0

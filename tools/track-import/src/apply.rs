@@ -17,7 +17,7 @@
 //!   the scenery is written;
 //! - `[[stand]]`: added to the recipe's `[[stand]]` list;
 //! - `[pit_lane]`: the recipe's pit-lane width, and the lane's centreline in
-//!   place of OpenStreetMap's (in `main.rs`);
+//!   place of OpenStreetMap's (in `pipeline`);
 //! - `[[elevation]]`: the road's height and bank after the build measured
 //!   and smoothed them, before the knots, the ground beside following
 //!   (`build::Settings::elevation`, [`crate::elevation`]).

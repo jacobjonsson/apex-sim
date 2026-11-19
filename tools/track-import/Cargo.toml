@@ -1,14 +1,10 @@
 [package]
 name = "apex-track-import"
-description = "Builds a track file and heightmap from LiDAR terrain and an OpenStreetMap outline."
+description = "The track importer: a track file and heightmap from LiDAR terrain and an OpenStreetMap outline (a library; the track editor runs it)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-
-[[bin]]
-name = "track-import"
-path = "src/main.rs"
 
 [dependencies]
 apex-core.workspace = true

@@ -5,7 +5,7 @@
 use crate::events::{self, Hub};
 use crate::geometry::{self, Built};
 use crate::http::{self, Request, Response};
-use crate::jobs::{self, Jobs, Kind, Spec, Target, Tool};
+use crate::jobs::{self, Jobs, Kind, Spec, Target};
 use crate::notes::{Notes, Status};
 use crate::rasters::{Level, Pyramid, RasterCache};
 use crate::tiles::{self, Layer, Sources, View};
@@ -47,7 +47,7 @@ pub struct Server {
     pub rasters: RasterCache,
     pub hub: Arc<Hub>,
     pub jobs: Arc<Jobs>,
-    /// Where the tools' sibling executables are looked for.
+    /// Where `drive` is looked for first (this executable's folder).
     pub exe_dir: Option<PathBuf>,
     tracks: Mutex<Option<(Instant, Vec<Entry>)>>,
     frames: Mutex<HashMap<PathBuf, FrameAt>>,
@@ -358,8 +358,8 @@ impl Server {
         let dir = self.ws.editor_dir(&t.id);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let summary = dir.join(format!("{}-summary.json", target.name()));
-        let (program, mut args) = jobs::program(Tool::TrackImport, self.exe_dir.as_deref());
-        args.extend(jobs::build_args(&recipe, target, &self.ws.preview_dir(&t.id), &summary, edits));
+        let program = jobs::editor_exe();
+        let args = jobs::build_args(&recipe, target, &self.ws.preview_dir(&t.id), &summary, edits);
         Ok(Spec { kind: Kind::Build, track: t.id.clone(), target: target.name().into(), program, args, cwd: self.ws.root(), summary })
     }
 
@@ -385,7 +385,7 @@ impl Server {
         let summary = out.join(format!("lap-{}-summary.json", build.name()));
         let replay = out.join("laps").join(format!("lap-{}.replay", jobs::JOB));
         std::fs::create_dir_all(out.join("laps")).map_err(|e| format!("{}: {e}", out.join("laps").display()))?;
-        let (program, mut args) = jobs::program(Tool::Drive, self.exe_dir.as_deref());
+        let (program, mut args) = jobs::drive_program(self.exe_dir.as_deref());
         args.extend(jobs::lap_args(laps, &track, &summary, &replay));
         Ok(Spec { kind: Kind::Lap, track: t.id.clone(), target: build.name().into(), program, args, cwd: self.ws.root(), summary })
     }
