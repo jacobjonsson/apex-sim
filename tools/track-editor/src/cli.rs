@@ -26,6 +26,8 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   edits TRACK                                 the edits file, one line an edit
   preview TRACK [--no-edits]                  a preview build, its summary, before/after pictures
   lap TRACK [--build current|preview] [--laps N]   robot laps (drive lap, headless)
+  sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
+      [--layers ...] [--overlays ...]          a crop every N m along the lap, 3 x 3 contact sheets, index.txt
   help                                        this text";
 
 /// The commands `run` takes (`serve` is main's).
