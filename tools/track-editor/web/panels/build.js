@@ -6,6 +6,7 @@ import { h, fill, num } from '../dom.js';
 
 export function buildPanel(app, el) {
   let logEl = null;
+  let logOpen = false;
   const render = () => draw();
 
   /** The lap job's result: `{laps: [{lap, time, seconds}], best, offs: [{lap, s}], valid, marshal_rescues, summary}`. */
@@ -96,9 +97,13 @@ export function buildPanel(app, el) {
       parts.push(h('h2', null, `${job.purpose === 'apply' ? 'Apply' : job.purpose === 'laps' ? 'Robot laps' : 'Preview build'} · `,
         h('span', { class: job.status === 'ok' ? 'st-ok' : job.status === 'failed' ? 'st-fail' : '' }, job.status), h('span', { class: 'muted mono' }, `  ${num(Math.max(0, elapsed), 1)} s · ${job.id}`)));
       if (job.status === 'failed' && job.error) parts.push(h('p', { class: 'st-fail mono error-box' }, job.error));
-      if (job.command) parts.push(h('p', { class: 'mono muted cmd', title: 'The command line, to run it by hand' }, job.command));
       logEl = h('pre', { class: 'log' }, (job.log || []).join('\n') || '…');
-      parts.push(logEl);
+      const cmd = job.command ? h('p', { class: 'mono muted cmd', title: 'The command line, to run it by hand' }, job.command) : null;
+      // Open while it runs or after it failed; a finished job's results
+      // are below, its output folded (open stays open across updates).
+      const open = job.status !== 'ok' || logOpen;
+      parts.push(h('details', { open, ontoggle: (ev) => { if (job.status === 'ok') logOpen = ev.target.open; } },
+        h('summary', { class: 'muted' }, `Output, ${(job.log || []).length} lines, and the command`), cmd, logEl));
     }
     if (app.lastLap) parts.push(h('h2', null, `Robot laps (${app.lastLap.build || 'preview'} build)`), lapResult(app.lastLap));
     if (app.lastBuild) parts.push(h('h2', null, `Last build (${app.lastBuild.target || 'preview'})`), buildSummary(app.lastBuild));
