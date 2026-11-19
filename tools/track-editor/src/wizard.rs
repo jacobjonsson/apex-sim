@@ -428,18 +428,7 @@ fn raceways(server: &Server, r: &Request) -> Answer {
 /// A source's name in a recipe (`terrain = "..."`): its variant in snake
 /// case, as serde reads it.
 pub fn source_id(s: Source) -> String {
-    let mut out = String::new();
-    for (i, c) in format!("{s:?}").chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    s.name().to_string()
 }
 
 /// The source a recipe name means.
@@ -531,15 +520,21 @@ fn sources(r: &Request) -> Answer {
 }
 
 pub fn sources_at(lat: f64, lon: f64) -> Value {
-    let (cover, other): (Vec<Source>, Vec<Source>) = terrain::ALL.iter().partition(|s| covers(**s, lat, lon));
+    // The worldwide source placed where the point is (its UTM zone, and the
+    // national source there for a photo), listed after the national ones.
+    let here = [lat, lon, lat, lon];
+    let all: Vec<Source> = terrain::ALL.iter().map(|s| s.located(here)).collect();
+    let (cover, other): (Vec<Source>, Vec<Source>) = all.iter().partition(|s| covers(**s, lat, lon));
+    let national = cover.iter().filter(|s| !matches!(s, Source::CopernicusGlo30 { .. })).count();
     let mut missing = Vec::new();
-    if cover.is_empty() {
+    if national == 0 {
         missing.push(format!(
-            "no source covers {lat:.4}, {lon:.4}: the global fallback (Copernicus GLO-30) is not supported yet. Sources: {}",
-            terrain::ALL.iter().map(|s| s.region().1).collect::<Vec<_>>().join(", ")
+            "no national LiDAR covers {lat:.4}, {lon:.4}: only the worldwide Copernicus GLO-30 (30 m, a surface model: trees and buildings in it; heights good to about 0.4 m RMS along a lap, no barriers or trees measured). National sources: {}",
+            all.iter().filter(|s| !matches!(s, Source::CopernicusGlo30 { .. })).map(|s| s.region().1).collect::<Vec<_>>().join(", ")
         ));
-    } else if !cover.iter().any(|s| s.has_photo()) {
-        missing.push("no aerial photo is served here: kerbs come from the curvature rule and run-off from the recipe's [[runoff]] (none until added by hand)".into());
+    }
+    if !cover.iter().any(|s| s.has_photo()) {
+        missing.push("no aerial photo is served here: kerbs come from the curvature rule and run-off from the recipe's [[runoff]] (none until added by hand); trace edges in the editor".into());
     }
     json!({
         "lat": lat,
@@ -1078,13 +1073,14 @@ mod tests {
         assert_eq!(resolution(Source::LombardiaDtm5), Some(5.0));
     }
 
-    /// Brands Hatch: the Environment Agency only; Zandvoort: AHN4 with its
-    /// photo; the Paul Ricard circuit: nothing yet, and it says so.
+    /// Brands Hatch: the Environment Agency, then the worldwide source;
+    /// Zandvoort: AHN4 with its photo; Paul Ricard: IGN; the Circuit of
+    /// the Americas: only the worldwide source, and it says so.
     #[test]
     fn sources_at_points() {
+        let ids = |v: &Value| v["sources"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let b = sources_at(51.357, 0.26);
-        assert_eq!(b["sources"].as_array().unwrap().len(), 1);
-        assert_eq!(b["sources"][0]["id"], "environment_agency");
+        assert_eq!(ids(&b), ["environment_agency", "copernicus_glo30"]);
         assert_eq!(b["sources"][0]["has_intensity"], true);
         assert_eq!(b["sources"][0]["defaults"]["intensity"], true);
         assert_eq!(b["sources"][0]["grid"]["epsg"], 27700);
@@ -1092,9 +1088,10 @@ mod tests {
         assert_eq!(z["sources"][0]["id"], "ahn4");
         assert_eq!(z["sources"][0]["defaults"]["kerbs"], "photo");
         assert_eq!(z["missing"].as_array().unwrap().len(), 0);
-        let p = sources_at(43.25, 5.79);
-        assert!(p["sources"].as_array().unwrap().is_empty());
-        assert!(p["missing"][0].as_str().unwrap().contains("Copernicus GLO-30"), "{p}");
+        assert_eq!(ids(&sources_at(43.25, 5.79))[0], "ign_lidar_hd");
+        let c = sources_at(30.133, -97.641);
+        assert_eq!(ids(&c), ["copernicus_glo30"]);
+        assert!(c["missing"][0].as_str().unwrap().contains("Copernicus GLO-30"), "{c}");
     }
 
     #[test]
