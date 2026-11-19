@@ -240,3 +240,57 @@ to = [512764.57, 5189613.24]
 surface = "asphalt"
 depth = 20.0
 note = "Adelaide, beyond the outer arc (e1): dark asphalt with tyre marks about 20-25 m deep, joined to the club circuit link road (render s 1660, 100 m); paved, not gravel"
+
+[[corner]]
+name = "Grande Courbe"
+note = "placed by agent from the photo and published maps, check: the fast left after the line and the left kink after it (k1-k3), s 165-400"
+from = [512606.39, 5190176.50]
+to = [512637.28, 5190392.62]
+
+[[corner]]
+name = "Estoril"
+note = "placed by agent from the photo and published maps, check: the long right round the lake end (k4 on its exit), s 400-770"
+from = [512637.28, 5190392.62]
+to = [512835.35, 5190464.38]
+
+[[corner]]
+name = "Golf"
+note = "placed by agent from the photo and published maps, check: the curving straight down to Adelaide, s 770-1580"
+from = [512835.35, 5190464.38]
+to = [512813.44, 5189674.38]
+
+[[corner]]
+name = "Adelaide"
+note = "placed by agent from the photo and published maps, check: the right hairpin (e1, k5-k7, k21, r1), s 1580-1725"
+from = [512813.44, 5189674.38]
+to = [512763.92, 5189672.62]
+
+[[corner]]
+name = "Nürburgring"
+note = "placed by agent from the photo and published maps, check: the right then left (k10-k12), s 2160-2310"
+from = [512773.02, 5190105.42]
+to = [512819.18, 5190240.40]
+
+[[corner]]
+name = "180°"
+note = "placed by agent from the photo and published maps, check: the left hairpin at the top (k13, k14), s 2420-2600"
+from = [512802.15, 5190348.73]
+to = [512718.45, 5190353.15]
+
+[[corner]]
+name = "Imola"
+note = "placed by agent from the photo and published maps, check: the right-left chicane (k15), s 3130-3275"
+from = [512713.69, 5189833.62]
+to = [512662.37, 5189705.88]
+
+[[corner]]
+name = "Château d'Eau"
+note = "placed by agent from the photo and published maps, check: the right hairpin and its long exit (k16, k17), s 3420-3590"
+from = [512691.70, 5189564.60]
+to = [512582.63, 5189581.06]
+
+[[corner]]
+name = "Lycée"
+note = "placed by agent from the photo and published maps, check: the two right-handers onto the pit straight (k19), s 4030-4210"
+from = [512236.59, 5189832.34]
+to = [512294.07, 5189925.59]
