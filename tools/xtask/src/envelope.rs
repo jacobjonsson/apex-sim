@@ -49,11 +49,11 @@ const OUT: &str = "out/envelope";
 const EVIDENCE: &str = "out/evidence";
 
 /// The frozen set-up and conditions.
-const CAR: &str = "cars/ff1600_placeholder.toml";
-const TRACK: &str = "zandvoort";
-const LAPS: usize = 3;
-const AIR_C: f64 = 20.0;
-const ROAD_C: f64 = 25.0;
+pub(crate) const CAR: &str = "cars/ff1600_placeholder.toml";
+pub(crate) const TRACK: &str = "zandvoort";
+pub(crate) const LAPS: usize = 3;
+pub(crate) const AIR_C: f64 = 20.0;
+pub(crate) const ROAD_C: f64 = 25.0;
 const SCENARIOS: [&str; 4] = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"];
 /// Files whose content decides the numbers besides the code, by SHA-256.
 const TRACK_FILES: [&str; 4] = ["data/tracks/zandvoort.toml", "data/tracks/zandvoort.height", "data/tracks/zandvoort.ground", "data/tracks/zandvoort.scenery.toml"];

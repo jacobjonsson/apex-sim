@@ -264,6 +264,21 @@ physics, tires, FFB or the robot. The rigs' own `--summary FILE`
 (chassis-rig, tire-rig, ffb-replay hands-off|parking) write the named
 metrics as JSON (`apex_core::rig_summary`).
 
+### Which parameters matter
+
+```bash
+cargo xtask sensitivity
+```
+
+Scales each numeric FF1600 car, tire and wheel parameter by -/+10 %
+(`--step`), one at a time, reruns `chassis-rig --validation-only` (~2 s)
+and, on Windows, `drive lap 3` at Zandvoort, and ranks the parameters by
+the elasticity of the lap time and the validation targets, each with its
+provenance kind (APE-436). `out/sensitivity/sensitivity.md` and `.json`;
+`--cases chassis|lap`, `--kinds est,...|all` (default all but `model`),
+`--only TEXT`, `--jobs N`. Use it to decide which estimates are worth
+better data, and before tuning one.
+
 ### Before -> after numbers
 
 ```bash
