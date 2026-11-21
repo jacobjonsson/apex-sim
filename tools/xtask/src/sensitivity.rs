@@ -25,9 +25,22 @@
 //! arrays of tables are listed as skipped: a relative step is undefined
 //! or meaningless for them.
 //!
+//! The lap time is not a smooth function of a parameter: the robot's
+//! decisions are discrete, and a small change can tip one of them. With
+//! either rear tire's surface heat capacity or cold window 10 % down,
+//! sector 1 is 35-44 ms quicker on every lap while the other sectors move
+//! by at most 1 ms, and 10 % up moves nothing. So each parameter's lap
+//! response is classified against a noise floor (`--lap-noise`, 0.05 s):
+//! `noise` when neither side moves the lap past it, `monotone` when the two
+//! sides move it in opposite directions, `not monotone` otherwise (both
+//! faster or both slower, or one side alone past the floor: a step, not a
+//! slope). Only monotone responses are ranked by their elasticity, and
+//! only they count towards an estimate's score.
+//!
 //! Each run gets its own copy of the five files under
 //! `out/sensitivity/work/<run>/data/` (the car naming its tire and wheel
 //! copies by absolute path); runs go in parallel over `--jobs` workers.
+//! `drive lap` always writes a replay (3.9 MB); only the base run's is kept.
 //! Results: `out/sensitivity/sensitivity.md` (rankings) and
 //! `sensitivity.json` (every parameter, run and metric).
 
@@ -50,9 +63,12 @@ const CASES: [&str; 2] = ["chassis", "lap"];
 const LAP_TIME: &str = "lap.best";
 /// The chassis metrics the target ranking is over.
 const TARGET_PREFIX: &str = "chassis.validation.";
+/// The default lap-time noise floor, s: above the robot's discrete steps
+/// (35-44 ms measured, see the module docs).
+const LAP_NOISE_S: f64 = 0.05;
 
 const USAGE: &str = "usage: cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]|all]
-                               [--only TEXT[,TEXT]] [--jobs N] [--top N]
+                               [--only TEXT[,TEXT]] [--lap-noise S] [--jobs N] [--top N]
 
 Scales each numeric FF1600 car, tire and wheel parameter by 1 -/+ step, one
 at a time, reruns the headless cases and ranks the parameters by the
@@ -64,7 +80,11 @@ elasticity of the lap time and the validation targets (APE-436).
                  on Windows, chassis elsewhere
   --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, model
                  (default all but model; `all` for every kind)
-  --only LIST    sweep only parameters whose file:path contains one of these
+  --only LIST    sweep only parameters whose file:path or short name
+                 (car:mass.mass, tire.f:lateral.pdy1...) contains one of these
+  --lap-noise S  lap-time noise floor in s (default 0.05): the robot's
+                 decisions move the lap in steps of up to ~0.045 s, so a
+                 response is ranked only past this and monotone
   --jobs N       parallel runs (default: every core)
   --top N        rows per ranking in the Markdown (default 25)
 
@@ -77,6 +97,7 @@ struct Options {
     cases: Vec<String>,
     kinds: Vec<Kind>,
     only: Vec<String>,
+    lap_noise: f64,
     jobs: usize,
     top: usize,
 }
@@ -88,6 +109,7 @@ impl Options {
             cases: if cfg!(windows) { CASES.map(String::from).to_vec() } else { vec!["chassis".into()] },
             kinds: Kind::ALL.into_iter().filter(|k| *k != Kind::Model).collect(),
             only: Vec::new(),
+            lap_noise: LAP_NOISE_S,
             jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
             top: 25,
         };
@@ -124,6 +146,10 @@ impl Options {
                     };
                 }
                 "--only" => o.only = list(value()?),
+                "--lap-noise" => {
+                    let v = value()?;
+                    o.lap_noise = v.parse().ok().filter(|s: &f64| *s >= 0.0 && s.is_finite()).ok_or_else(|| format!("--lap-noise {v}: not a time in s"))?;
+                }
                 "--jobs" => {
                     let v = value()?;
                     o.jobs = v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--jobs {v}: not a positive count"))?;
@@ -403,6 +429,10 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
         };
         let _ = fs::remove_file(&summary);
         let ok = run_logged(&mut cmd, &log.to_string_lossy());
+        if case == "lap" && job.param.is_some() {
+            // Nothing reads a perturbed run's replay; 785 of them are ~3 GB.
+            let _ = fs::remove_file(dir.join("lap.replay"));
+        }
         let doc = fs::read_to_string(&summary).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
         match doc {
             Some(doc) => {
@@ -412,14 +442,25 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
                     }
                 }
                 if !ok && case != "chassis" {
-                    r.failures.push(format!("{case}: exited non-zero (log {})", log.display()));
+                    r.failures.push(format!("{case}: {} (log {})", last_line(&log), log.display()));
                 }
             }
-            None => r.failures.push(format!("{case}: no summary (log {})", log.display())),
+            None => r.failures.push(format!("{case}: no summary, {} (log {})", last_line(&log), log.display())),
         }
     }
     r.seconds = t.elapsed().as_secs_f64();
     r
+}
+
+/// A run's log's last line, its error when it failed: often the car
+/// refusing a changed value that must agree with others (the steering
+/// ratio with the rack and tie rods, the fuel with the tank).
+fn last_line(log: &Path) -> String {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("exited non-zero");
+    // The car file's path is in the run's folder, named above already.
+    let line = line.rsplit_once(".toml: ").map_or(line, |(_, rest)| rest);
+    line.strip_prefix("drive: ").unwrap_or(line).to_string()
 }
 
 /// A metric's elasticity from the base and the two runs: central when
@@ -437,6 +478,41 @@ fn elasticity(base: f64, minus: Option<f64>, plus: Option<f64>, step: f64) -> Op
     e.is_finite().then_some(e)
 }
 
+/// How the lap time answers a parameter's two steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Response {
+    /// Neither side moves the lap past the noise floor.
+    Noise,
+    /// Past the floor, the two sides in opposite directions: a slope.
+    Monotone,
+    /// Past the floor, but both sides the same way or one side alone: a
+    /// step of the robot's, not a slope.
+    NotMonotone,
+}
+
+impl Response {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Noise => "noise",
+            Self::Monotone => "monotone",
+            Self::NotMonotone => "not monotone",
+        }
+    }
+}
+
+/// The lap response from its changes at `1 - step` and `1 + step` (s, run
+/// minus base) and the noise floor; `None` when a side has no lap time.
+fn response(minus: Option<f64>, plus: Option<f64>, noise: f64) -> Option<Response> {
+    let (m, p) = (minus?, plus?);
+    Some(if m.abs() < noise && p.abs() < noise {
+        Response::Noise
+    } else if m.abs() >= noise && p.abs() >= noise && m.signum() != p.signum() {
+        Response::Monotone
+    } else {
+        Response::NotMonotone
+    })
+}
+
 /// One parameter's results.
 #[derive(Debug)]
 struct Swept {
@@ -445,11 +521,20 @@ struct Swept {
     plus: RunResult,
     /// Metric -> elasticity.
     elasticities: BTreeMap<String, f64>,
+    /// How the lap time answers, when the lap case ran.
+    lap_response: Option<Response>,
 }
 
 impl Swept {
-    fn lap(&self) -> Option<f64> {
+    /// The lap time's elasticity, whatever its response.
+    fn lap_raw(&self) -> Option<f64> {
         self.elasticities.get(LAP_TIME).copied()
+    }
+
+    /// The lap time's elasticity when the response is a slope past the
+    /// noise floor; noise and robot steps rank nothing.
+    fn lap(&self) -> Option<f64> {
+        self.lap_raw().filter(|_| self.lap_response == Some(Response::Monotone))
     }
 
     /// The largest |elasticity| over the validation targets, and which.
@@ -505,7 +590,8 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     for r in &audit.resolved {
         let kind = audit.kind_of(r);
         let name = format!("{}:{}", r.leaf.file, r.leaf.path);
-        if !o.kinds.contains(&kind) || (!o.only.is_empty() && !o.only.iter().any(|s| name.contains(s.as_str()))) {
+        let short = short_name(&name);
+        if !o.kinds.contains(&kind) || (!o.only.is_empty() && !o.only.iter().any(|s| name.contains(s.as_str()) || short.contains(s.as_str()))) {
             by_kind += 1;
             continue;
         }
@@ -578,7 +664,11 @@ fn run(o: &Options) -> Result<ExitCode, String> {
             .iter()
             .filter_map(|(k, b)| elasticity(*b, minus.metrics.get(k).copied(), plus.metrics.get(k).copied(), o.step).map(|e| (k.clone(), e)))
             .collect();
-        swept.push(Swept { param, minus, plus, elasticities });
+        let lap_response = base.metrics.get(LAP_TIME).and_then(|b| {
+            let delta = |r: &RunResult| r.metrics.get(LAP_TIME).map(|t| t - b);
+            response(delta(&minus), delta(&plus), o.lap_noise)
+        });
+        swept.push(Swept { param, minus, plus, elasticities, lap_response });
     }
 
     let md = markdown(o, &base, &swept, &skipped, t0.elapsed().as_secs_f64());
@@ -629,15 +719,46 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
 
     let row = |p: &Swept, cells: String| format!("| `{}` | {} | {} | {cells} |", p.param.short(), p.param.kind.label(), p.param.value);
     if let Some(lap) = base.metrics.get(LAP_TIME) {
+        let at = |r: &RunResult| r.metrics.get(LAP_TIME).map_or_else(|| "-".into(), |t| format!("{:+.3}", t - lap));
+        let count = |r: Response| swept.iter().filter(|p| p.lap_response == Some(r)).count();
         let mut v: Vec<_> = swept.iter().filter(|p| p.lap().is_some()).collect();
         v.sort_by(|a, b| b.lap().map_or(0.0, f64::abs).total_cmp(&a.lap().map_or(0.0, f64::abs)));
-        let _ = writeln!(s, "## By lap time\n\nBest of {} laps at {}: {lap:.3} s.\n", envelope::LAPS, envelope::TRACK);
+        let _ = writeln!(
+            s,
+            "## By lap time\n\nThe robot plans its corners and braking at a fixed pace (the car's `[robot] pace_g`, else 1.1 g), \
+             not at what the tires can do, so this ranking sees power, mass, drag and gearing; grip parameters show here only through \
+             the plan's execution. Rank grip by the validation targets below.\n\nBest of {} laps at {}: {lap:.3} s. Noise floor {:.3} s (`--lap-noise`): the robot's discrete decisions move the \
+             lap in steps of up to ~0.045 s. Of {} parameters, {} move the lap past it both ways in opposite directions (ranked here), \
+             {} not monotone (listed below), {} within the noise.\n",
+            envelope::LAPS,
+            envelope::TRACK,
+            o.lap_noise,
+            swept.iter().filter(|p| p.lap_response.is_some()).count(),
+            count(Response::Monotone),
+            count(Response::NotMonotone),
+            count(Response::Noise),
+        );
         let _ = writeln!(s, "| # | Parameter | Kind | Value | Elasticity | Lap time at -{0}% / +{0}% (s) |\n|---|---|---|---|---|---|", o.step * 100.0);
         for (i, p) in v.iter().take(o.top).enumerate() {
-            let at = |r: &RunResult| r.metrics.get(LAP_TIME).map_or_else(|| "-".into(), |t| format!("{:+.3}", t - lap));
             let _ = writeln!(s, "| {} {}", i + 1, row(p, format!("{} | {} / {}", fmt_e(p.lap()), at(&p.minus), at(&p.plus))));
         }
         let _ = writeln!(s);
+        let mut odd: Vec<_> = swept.iter().filter(|p| p.lap_response == Some(Response::NotMonotone)).collect();
+        if !odd.is_empty() {
+            let big = |p: &Swept| [&p.minus, &p.plus].iter().filter_map(|r| r.metrics.get(LAP_TIME)).map(|t| (t - lap).abs()).fold(0.0, f64::max);
+            odd.sort_by(|a, b| big(b).total_cmp(&big(a)));
+            let _ = writeln!(
+                s,
+                "### Not monotone\n\nPast the floor, but both sides move the lap the same way or one side alone: an optimum (both \
+                 slower, e.g. a gear ratio set where it is best), a robot step, or a real effect with one on top. Not ranked; worth a \
+                 look with `--step` or `--only`.\n"
+            );
+            let _ = writeln!(s, "| Parameter | Kind | Value | Lap time at -{0}% / +{0}% (s) |\n|---|---|---|---|", o.step * 100.0);
+            for p in odd.iter().take(o.top) {
+                let _ = writeln!(s, "| `{}` | {} | {} | {} / {} |", p.param.short(), p.param.kind.label(), p.param.value, at(&p.minus), at(&p.plus));
+            }
+            let _ = writeln!(s);
+        }
     }
 
     let mut v: Vec<_> = swept.iter().filter(|p| p.target().is_some()).collect();
@@ -705,7 +826,8 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
                 "path": p.param.path,
                 "kind": p.param.kind.label(),
                 "value": p.param.value,
-                "lap_elasticity": p.lap(),
+                "lap_elasticity": p.lap_raw(),
+                "lap_response": p.lap_response.map(Response::label),
                 "target": p.target().map(|(m, e)| json!({ "metric": m, "elasticity": e })),
                 "score": p.score(),
                 "failures": p.minus.failures.iter().chain(&p.plus.failures).collect::<Vec<_>>(),
@@ -720,6 +842,7 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
         "cases": o.cases,
         "kinds": o.kinds.iter().map(|k| k.label()).collect::<Vec<_>>(),
         "only": o.only,
+        "lap_noise_s": o.lap_noise,
         "base": base.metrics,
         "parameters": params,
         "skipped": skipped.iter().map(|k| json!({ "name": k.name, "kind": k.kind.label(), "value": k.value, "why": k.why })).collect::<Vec<_>>(),
@@ -779,6 +902,20 @@ mod tests {
         assert!((f(&a["long"][4]) - 5.5).abs() < 1e-12);
         assert_eq!(f(&a["curve"][1][0]), 2000.0);
         assert!((f(&a["curve"][1][1]) - 132.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lap_responses_against_the_noise_floor() {
+        let r = |m, p| response(Some(m), Some(p), 0.05).unwrap();
+        // Within the floor either way.
+        assert_eq!(r(-0.03, 0.04), Response::Noise);
+        // A slope: past the floor, opposite ways.
+        assert_eq!(r(-0.2, 0.18), Response::Monotone);
+        // The robot step measured on the rear tires: one side alone.
+        assert_eq!(r(-0.06, 0.0), Response::NotMonotone);
+        // Both sides faster.
+        assert_eq!(r(-0.1, -0.08), Response::NotMonotone);
+        assert_eq!(response(None, Some(0.1), 0.05), None);
     }
 
     #[test]
