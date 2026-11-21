@@ -864,6 +864,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "apex-evidence",
+ "apex-vehicle",
  "serde",
  "serde_json",
  "toml",

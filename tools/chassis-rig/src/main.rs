@@ -1,7 +1,11 @@
 //! Headless vehicle test scenarios, the standard handling tests run on a
 //! proving ground.
 //!
-//! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR] [--layout rwd|fwd|awd]
+//! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR] [--layout rwd|fwd|awd] [--validation-only]
+//!
+//! `--validation-only` runs just the validation table (no kinematics,
+//! rigs or CSVs): what `cargo xtask sensitivity` reruns per parameter
+//! (APE-436).
 //!
 //! `--layout` drives the car file's car through other wheels, built in code
 //! (APE-209, `validation::layout_variant`): `fwd` the fronts (its `[lsd]`
@@ -159,6 +163,7 @@ fn main() -> ExitCode {
     let mut positional = Vec::new();
     let mut layout = None;
     let mut summary = None;
+    let mut validation_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--summary" {
@@ -167,6 +172,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             summary = Some(PathBuf::from(path));
+        } else if a == "--validation-only" {
+            validation_only = true;
         } else if a == "--layout" {
             layout = match args.next().as_deref() {
                 Some("rwd" | "rear") => Some(DriveLayout::Rear),
@@ -201,7 +208,7 @@ fn main() -> ExitCode {
         _ => DEFAULT_OUT.into(),
     };
     let out_dir = PathBuf::from(positional.next().unwrap_or(default_out));
-    let result = run(&car_file, layout, &out_dir);
+    let result = run(&car_file, layout, &out_dir, validation_only);
     if let Some(path) = summary {
         let failure = result.as_ref().err().map(ToString::to_string);
         let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
@@ -256,11 +263,17 @@ fn snake(name: &str) -> String {
     out
 }
 
-fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path, validation_only: bool) -> Result<(), Box<dyn Error>> {
     let mut def = CarDefinition::load(Path::new("data"), car_file)?;
     let variant = layout.is_some_and(|l| l != def.params.layout());
     if let Some(l) = layout {
         def = validation::layout_variant(&def, l);
+    }
+    if validation_only {
+        let Some(targets) = (if variant { None } else { validation::car_targets(car_file) }) else {
+            return Err(format!("--validation-only: no validation targets for {car_file}").into());
+        };
+        return validate(&def, car_file, targets, variant);
     }
     fs::create_dir_all(out_dir)?;
     if variant {

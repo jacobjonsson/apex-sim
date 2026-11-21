@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 apex-evidence.workspace = true
+apex-vehicle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

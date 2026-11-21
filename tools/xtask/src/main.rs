@@ -60,6 +60,7 @@ mod dxc;
 mod envelope;
 mod perf;
 mod refs;
+mod sensitivity;
 
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
 use serde_json::{Value, json};
@@ -107,6 +108,10 @@ Exit 0 pass, 1 fail, 3 needs review.
   the FF1600's frozen validation cases against its reference envelope
   (`cargo xtask envelope --help`).
 
+       cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]] [--only TEXT[,TEXT]]
+  ranks the FF1600's parameters by how much each moves its lap time and
+  validation targets (`cargo xtask sensitivity --help`).
+
        cargo xtask dxc [fetch [--dry-run] [--force] [--yes]]
   the pinned DirectX Shader Compiler apex-render builds its shaders with:
   where it is looked for, and its download (`cargo xtask dxc --help`).";
@@ -123,6 +128,7 @@ fn main() -> ExitCode {
         },
         Some("ab") => ab::main(&args[1..]),
         Some("envelope") => envelope::main(&args[1..]),
+        Some("sensitivity") => sensitivity::main(&args[1..]),
         Some("dxc") => dxc::main(&args[1..]),
         Some("report") => report(&args[1..]),
         Some("--help" | "-h" | "help") => {
