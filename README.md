@@ -53,8 +53,14 @@ cargo xtask dxc fetch
 ```
 
 ```bash
-cargo test --workspace
+cargo xtask test
 ```
+
+`cargo xtask test` is `cargo test --workspace` with the test binaries
+run side by side (8 at a time, the slowest first; the GPU tests one after
+another, as they queue on the machine-wide lock anyway): about 45 s on
+the 9800X3D against 97 s. `-p PKG`, `--jobs N`, `-- FILTER` (passed to
+every binary); `cargo test` works as ever.
 
 ```bash
 cargo run --release -p apex-tire-rig
@@ -106,7 +112,7 @@ each with its own empty `target/`. What helps them, measured on the Ryzen 7
 | `cargo build --release -p apex-drive`, new worktree | 64-82 s | 60-75 s with a warm sccache; 31-32 s with `--profile fast-release` |
 | The same after a change in `tools/drive` | 36-43 s | 4.6-5.8 s with `--profile fast-release` |
 | `cargo test --workspace --no-run`, new worktree | 44-80 s | 34-37 s with a warm sccache |
-| `cargo test --workspace` | 402 s cold, 289 s with nothing to build | the same, less the build saving above |
+| `cargo test --workspace`, nothing to build | 289 s (2026-11) | 97 s (2026-11-20); 45 s with `cargo xtask test` |
 
 - **`--profile fast-release`** (in `Cargo.toml`): release without LTO, with
   16 codegen units and incremental builds, in `target/fast-release/`. Use
@@ -135,9 +141,16 @@ each with its own empty `target/`. What helps them, measured on the Ryzen 7
   from the main checkout saves no more than sccache, because a fresh
   checkout's files are newer than the copied artifacts and our crates
   rebuild anyway.
-- **`cargo test` is mostly the tests running**: apex-track's
-  `the_caster_follows_the_measured_far_land` alone takes about 178 s, the
-  longest single test (raising its opt-level to 3 doesn't change it).
+- **`cargo test` is mostly the tests running** (measured 2026-11-20):
+  451 s of test time over ~40 binaries, which `cargo test` runs one after
+  another (97 s); `cargo xtask test` runs them side by side (45 s, bound
+  by the CPU: the same at 4, 8 or 16 at a time). Two thirds of it is
+  `drive`'s robot laps at Zandvoort (302 s; the longest test 25 s), and
+  in a lap 63 % of the physics step is the ground under the tires
+  (`surface` in `drive lap`'s phase table: the tire envelope's ~160
+  track lookups a step). Building our crates at opt-level 3 changes no
+  test's time (447 s against 451 s): they already run near release
+  speed.
 - **`.claude/settings.json`** (Claude Code project settings): Python prints
   UTF-8 (`PYTHONUTF8`, `PYTHONIOENCODING`; the console's cp1252 crashed on
   `−` and `→`), common safe commands run without asking (cargo

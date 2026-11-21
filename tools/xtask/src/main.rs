@@ -6,7 +6,8 @@
 //! command, in order, each step logged to `out/verify/<step>.log`:
 //!
 //! - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
-//! - `test`: `cargo test --workspace`
+//! - `test`: `cargo xtask test` (`cargo test --workspace` with the test
+//!   binaries side by side, run_tests.rs)
 //! - `build`: `cargo build --release -p apex-drive` (for the steps below)
 //! - `lap`: `drive lap 3`: every lap valid, lap 2 in the track's
 //!   `robot_lap` window
@@ -27,7 +28,7 @@
 //!
 //! `--quick` (under a minute when the release build is warm, about two
 //! after a change to drive): clippy, `drive lap 1` and `drive preview 5`;
-//! no tests (the workspace's take about five minutes on a busy machine,
+//! no tests (the workspace's take about 45 s, more on a busy machine,
 //! and which crates a change touches says little: run the full verify
 //! before committing). `--only` runs just the steps
 //! named (any of the above, `bench` and `perf` too). `--save-baseline`
@@ -60,6 +61,7 @@ mod dxc;
 mod envelope;
 mod perf;
 mod refs;
+mod run_tests;
 mod sensitivity;
 
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
@@ -96,6 +98,10 @@ out/verify/<step>.log, and the run's evidence bundle out/evidence/<id>
 (manifest.json, every file the checks name, the uncommitted changes).
 Exit 0 pass, 1 fail, 3 needs review.
 
+       cargo xtask test [-p PKG]... [--jobs N] [--no-doc] [-- TEST_ARGS]
+  the workspace's tests, the test binaries side by side (about half the
+  time of `cargo test --workspace`; `cargo xtask test --help`).
+
        cargo xtask report [PATH]
   read a result (summary.json, result.json, a bundle directory) and print
   its checks, why each non-passing one failed and how to rerun it.
@@ -126,6 +132,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("test") => run_tests::main(&args[1..]),
         Some("ab") => ab::main(&args[1..]),
         Some("envelope") => envelope::main(&args[1..]),
         Some("sensitivity") => sensitivity::main(&args[1..]),
@@ -563,9 +570,13 @@ fn clippy(log: &str) -> Outcome {
     }
 }
 
-/// `cargo test --workspace`.
+/// The workspace's tests, `cargo xtask test` (this program, the test
+/// binaries side by side; its log reads as `cargo test --workspace`'s).
 fn test(log: &str) -> Outcome {
-    let ok = run_logged(cargo().args(["test", "--workspace"]), log);
+    let ok = match std::env::current_exe() {
+        Ok(me) => run_logged(Command::new(me).arg("test"), log),
+        Err(_) => run_logged(cargo().args(["test", "--workspace"]), log),
+    };
     let lines = read_log(log);
     // "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; ..."
     let (mut passed, mut failed, mut ignored) = (0u64, 0u64, 0u64);
@@ -603,7 +614,7 @@ fn test(log: &str) -> Outcome {
         log: log.into(),
         failure,
         metrics: vec![Metric::info("passed", Some(passed as f64), "count"), none_allowed("failed", failed as usize, "every test passes"), Metric::info("ignored", Some(ignored as f64), "count")],
-        rerun: Some("cargo test --workspace".into()),
+        rerun: Some("cargo xtask test".into()),
         extra,
         ..Outcome::default()
     }
