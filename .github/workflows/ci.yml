@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Pinned (APE-214): with -D warnings, a new stable's lints would turn
       # main red with no code change. Bump on purpose and fix the new lints
@@ -37,7 +37,7 @@ jobs:
       # apex-render's build.rs compiles the shaders with the DXC pinned in
       # crates/render/dxc.toml (APE-404) and fails without it. Cached by the
       # pin; a miss downloads it (size and SHA-256 checked by xtask).
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: dxc-cache
         with:
           path: ~/AppData/Local/apex-sim/dxc
