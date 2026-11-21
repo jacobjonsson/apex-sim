@@ -168,8 +168,12 @@ We track the project in Linear, team **APE**
 ## Build and test
 
 ```bash
-cargo test --workspace
+cargo xtask test
 ```
+
+(`cargo test --workspace` with the test binaries side by side, about
+45 s against 97 s; `-p PKG`, `-- FILTER`. Plain `cargo test` for one
+package or test.)
 
 ```bash
 cargo clippy --workspace --all-targets

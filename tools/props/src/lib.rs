@@ -809,14 +809,38 @@ mod tests {
     }
 
     /// Every property holds on its first cases (the campaigns run more:
-    /// `props run all`).
+    /// `props run all`). The cases on every core, as `props run` runs
+    /// them: one after another they take ~15 s.
     #[test]
     fn every_property_holds() {
+        const SEEDS: u64 = 12;
+        let cases: Vec<(&Property, u64)> = PROPERTIES.iter().flat_map(|p| (1..=SEEDS).map(move |seed| (p, seed))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(cases.len());
+        let mut results: Vec<(usize, Result<Option<f64>, Failure>)> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(p, seed)) = cases.get(k) else { break };
+                            mine.push((k, check(lab(), p, &generate(p, seed))));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a case panicked")).collect()
+        });
+        // In the cases' order: each property's seeds together.
+        results.sort_by_key(|r| r.0);
         let mut bad = Vec::new();
-        for p in &PROPERTIES {
+        for (p, chunk) in PROPERTIES.iter().zip(results.chunks(SEEDS as usize)) {
             let mut worst: f64 = 0.0;
-            for seed in 1..=12 {
-                match check(lab(), p, &generate(p, seed)) {
+            for (k, r) in chunk {
+                let seed = cases[*k].1;
+                match r {
                     Ok(e) => worst = worst.max(e.unwrap_or(0.0)),
                     Err(f) => bad.push(format!("{} seed {seed}: {f}", p.name)),
                 }

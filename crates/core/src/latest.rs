@@ -63,7 +63,7 @@ impl<T: Send> fmt::Debug for LatestReader<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
 
     /// About the render snapshot's size: 128 words, each the publish's
@@ -85,19 +85,27 @@ mod tests {
 
     /// Both sides hammer the buffer at once: every read is one whole
     /// publish (never torn), never older than the last read, and once
-    /// the writer is done the reader has its last value.
+    /// the writer is done the reader has its last value. The writer goes
+    /// on past its 200,000 publishes until the reader has seen a few
+    /// while they were being made: on a busy machine the reader's thread
+    /// may not run at all during the first 200,000.
     #[test]
     fn hammered_from_both_sides_nothing_is_torn_or_goes_back() {
         const PUBLISHES: u64 = 200_000;
+        const FRESH: u64 = 3;
         let (mut w, mut r) = latest(&[0u64; 128]);
         let done = AtomicBool::new(false);
+        let (seen, published) = (AtomicU64::new(0), AtomicU64::new(0));
         thread::scope(|s| {
             s.spawn(|| {
                 let mut frame: Frame = [0; 128];
-                for n in 1..=PUBLISHES {
+                let mut n = 0;
+                while n < PUBLISHES || (seen.load(Ordering::Relaxed) < FRESH && n < 100 * PUBLISHES) {
+                    n += 1;
                     frame.fill(n);
                     w.publish(&frame);
                 }
+                published.store(n, Ordering::Relaxed);
                 done.store(true, Ordering::Release);
             });
             let (mut last, mut reads, mut fresh) = (0u64, 0u64, 0u64);
@@ -107,14 +115,17 @@ mod tests {
                 let n = f[0];
                 assert!(f.iter().all(|&v| v == n), "read {reads}: torn, {n} and {:?}", f.iter().find(|&&v| v != n));
                 assert!(n >= last, "read {reads}: {n} after {last}");
-                fresh += u64::from(n > last);
+                if n > last && !finished {
+                    fresh += 1;
+                    seen.store(fresh, Ordering::Relaxed);
+                }
                 (last, reads) = (n, reads + 1);
                 if finished {
                     break;
                 }
             }
-            assert_eq!(last, PUBLISHES, "the last publish is read after the writer is done");
-            assert!(fresh > 1, "the reader saw publishes while they were being made ({reads} reads)");
+            assert_eq!(last, published.load(Ordering::Relaxed), "the last publish is read after the writer is done");
+            assert!(fresh >= FRESH, "the reader saw publishes while they were being made ({reads} reads)");
         });
     }
 }

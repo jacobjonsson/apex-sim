@@ -16,9 +16,13 @@ use apex_render::{Camera, Overlay, RenderOptions, Renderer, Scene};
 
 const W: u32 = 320;
 const H: u32 = 200;
+/// The time the auto exposure adapts by per frame [s]: a fixed one
+/// (`Renderer::set_fixed_frame_time`), so settling takes as many frames
+/// as at 30 fps whatever the GPU's pace, not 7.5 s of the clock.
+const FRAME: f64 = 1.0 / 30.0;
 
-/// Render the view over the grass towards the horizon for `seconds` and
-/// return the exposure and the scene key reached.
+/// Render the view over the grass towards the horizon for `seconds` of
+/// frames and return the exposure and the scene key reached.
 fn settle(renderer: &mut Renderer, window: &mut Window, seconds: f64) -> (f64, f64) {
     let overlay = Overlay::new();
     let camera = Camera {
@@ -27,8 +31,7 @@ fn settle(renderer: &mut Renderer, window: &mut Window, seconds: f64) -> (f64, f
         vertical_fov: 0.9,
     };
     let scene = Scene { camera, boxes: &[], meshes: &[], paved_ground: false, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() };
-    let start = std::time::Instant::now();
-    while start.elapsed().as_secs_f64() < seconds {
+    for _ in 0..(seconds / FRAME).round() as usize {
         window.pump();
         renderer.render(&scene).unwrap();
     }
@@ -48,6 +51,7 @@ fn an_evening_scene_settles_on_more_exposure_than_midday() {
         Ok(r) => r,
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
     };
+    renderer.set_fixed_frame_time(Some(FRAME));
     renderer.set_sky(&SkySettings { cloud_cover: 0.0, ..SkySettings::default() }).unwrap();
     let (midday, midday_key) = settle(&mut renderer, &mut window, 1.5);
     renderer.set_sky(&SkySettings { cloud_cover: 0.0, sun_elevation: 6f64.to_radians(), ..SkySettings::default() }).unwrap();
