@@ -34,6 +34,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # apex-render's build.rs compiles the shaders with the DXC pinned in
+      # crates/render/dxc.toml (APE-404) and fails without it. Cached by the
+      # pin; a miss downloads it (size and SHA-256 checked by xtask).
+      - uses: actions/cache@v4
+        id: dxc-cache
+        with:
+          path: ~/AppData/Local/apex-sim/dxc
+          key: dxc-${{ hashFiles('crates/render/dxc.toml') }}
+
+      - name: Fetch DXC
+        if: steps.dxc-cache.outputs.cache-hit != 'true'
+        run: cargo xtask dxc fetch --yes
+
       - name: Test
         run: cargo test --workspace
 
