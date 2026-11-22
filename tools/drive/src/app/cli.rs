@@ -19,8 +19,8 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
   textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]
 
 The command comes first, then the options (--track ID, --car FILE,
---triple, --quality low|medium|high, ...): see the header of
-tools/drive/src/main.rs for all of them.";
+--triple, --quality low|medium|high, ...): docs/DRIVE.md has all
+of them, the keys and the config.";
 
 pub(crate) const COMMANDS: [&str; 11] = [
     "calibrate",

@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `LEAD`, `HAND`)
-- Issues: APE-20, APE-35, APE-176, APE-188, APE-215
+- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376
 
 ## Context
 
@@ -10,7 +10,7 @@ The racing robot follows its plan's line and speed profile near the car's limit,
 
 ## Decision
 
-- **Steering**: the line's curvature a little ahead (`LEAD` 0.12 s: the hand's low-pass and the tires' relaxation make the car answer late), fed forward through the car's own measured understeer gradient, plus feedback on the lateral error (proportional and integral), the heading error and the yaw-rate error: a damped path follower over a preview distance that grows with speed. Yaw-rate damping gives a car rotating faster than the line asks less lock, or opposite lock, at once. The hand is low-passed (`HAND` 0.03 s). The gains were tuned on `drive lap`: tighter ones spin the car at the hairpin on cold tires.
+- **Steering**: the line's curvature a little ahead (`LEAD` 0.12 s: the hand's low-pass and the tires' relaxation make the car answer late), fed forward through the car's own measured understeer gradient, plus feedback on the lateral error (proportional and integral), the heading error and the yaw-rate error: a damped path follower over a preview distance that grows with speed. Yaw-rate damping gives a car rotating faster than the line asks less lock, or opposite lock, at once. The hand is low-passed (`HAND` 0.03 s). The line's direction is taken between its stations (`interp_dir`), not the nearest station's: that one turned the heading error, and with it the steering rate, in a step twice a station (APE-376; `track/nearest-station-lookup.md`). The gains were tuned on `drive lap`: tighter ones spin the car at the hairpin on cold tires.
 - **Brakes**: the brakes give what the plan's deceleration needs beyond what drag, rolling resistance and the hill give anyway, with feedback on the speed; asked for less than nothing (slower than the plan, or the hill doing it all), it drives instead. Up a steep hill, full braking left a car 3 m/s under its plan (APE-215).
 - **Brake feel** (APE-215): the deceleration its brakes give per unit of pedal is learned while braking (pedal at least 0.2, no wheel locking) over a 0.3 s time constant, within 0.3-2.0 times the car file's figure, from what the pedal gave last step beyond drag and rolling resistance. Cold pads bite less, warm ones more, and the overrun adds engine braking: the car file's figure alone over-braked on warm brakes.
 - **Locking** (`feather`): past `LOCK_SLIP` (0.12; the tires' peak is near 0.1) it eases the brake at once to

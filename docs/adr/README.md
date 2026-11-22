@@ -85,6 +85,7 @@ decision, change its record in the same commit.
 
 - [The driver's arms are two-bone IK to hands that shuffle round the rim as a function of the steering angle alone](drive/arms-hand-shuffle-ik.md)
 - [The robot measures its car before it plans, and plans its speeds from that car's grip, drive and drag](drive/autopilot-car-feel-and-plan.md)
+- [The robot's line may run onto a kerb: its band widens only where there is one, ramped at the kerb's ends, and is the default line to the bit without kerbs](drive/autopilot-kerb-line.md)
 - [The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control](drive/autopilot-racing-controls.md)
 - [The robot driver has a racing-line mode and a centreline mode, turns itself round after a spin, and learns its speeds lap to lap](drive/autopilot-robot-driver.md)
 - [Front-end calibration sees only device polls and takes buttons on a press](drive/calibrate-front-end.md)
@@ -232,7 +233,7 @@ decision, change its record in the same commit.
 - [Measured far land is a drawn-only grid file on its source's datum, shared by a venue's layouts](track/far-measured-far-land-format.md)
 - [The land beyond a track's ground is measured where a far file exists and made up from noise elsewhere](track/horizon-far-land-model.md)
 - [The minimum-curvature line is refined towards minimum time by local bumps with an incremental speed profile](track/min_time-local-bump-refinement.md)
-- [The nearest station is found from columnar centres with a grid and a proven narrow window, equal to the plain scan](track/nearest-station-lookup.md)
+- [The nearest station is found from columnar centres with a grid and a proven narrow window, equal to the plain scan, and the lap distance is continuous between stations](track/nearest-station-lookup.md)
 - [The robot's line is a minimum-curvature line and its speeds a two-pass profile on per-axle friction ellipses](track/racing_line-min-curvature-speed-profile.md)
 - [Scenery is measured where the scenery file has it and placed from the track's geometry everywhere else](track/scenery-sources-and-placement.md)
 - [The centreline is a closed centripetal Catmull-Rom spline resampled at even arc length](track/spline-centripetal-catmull-rom.md)
