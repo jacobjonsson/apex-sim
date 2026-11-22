@@ -540,9 +540,8 @@ note = "Wong's 0.19e-6 per (km/h)^2 in (m/s)^2: x 3.6^2 = 2.46e-6 (APE-383); mea
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
 key = "structure.hysteresis_force_share"
-kind = "pub"
-sources = ["S27"]
-note = "Tremlett & Limebeer's anisotropy of the carcass deflection heat, k1 = k2 = 0.1 of k3 (APE-383); its scale p2 is too loosely fitted to use (0 on two of four tires), so the rolling resistance sets it"
+kind = "feel"
+note = "the carcass heat's share from the horizontal forces, set so the tires come up to the ACB10's 70-110 degC (bulk) in a few laps driven at their grip (APE-385): 0.8, from Tremlett & Limebeer's 0.1 for a road tire (S27, APE-383); a treaded racing tire's tall blocks and high-loss compound deform under the horizontal forces nearly as much as under the load. Drag too: ~1.1 s a lap at Zandvoort at the limit"
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]

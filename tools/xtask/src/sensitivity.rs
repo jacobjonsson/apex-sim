@@ -89,7 +89,7 @@ elasticity of the lap time and the validation targets (APE-436).
                  car's grip; Windows only) and lap-fixed (the same at the
                  fixed 1.1 g, for comparison; Windows only). Default chassis
                  and lap on Windows, chassis elsewhere
-  --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, model
+  --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, feel, model
                  (default all but model; `all` for every kind)
   --only LIST    sweep only parameters whose file:path or short name
                  (car:mass.mass, tire.f:lateral.pdy1...) contains one of these
@@ -152,7 +152,7 @@ impl Options {
                     } else {
                         list(v)
                             .iter()
-                            .map(|k| Kind::ALL.into_iter().find(|x| x.label() == k).ok_or_else(|| format!("--kinds: unknown kind {k} (reg, pub, inf, est, model)")))
+                            .map(|k| Kind::ALL.into_iter().find(|x| x.label() == k).ok_or_else(|| format!("--kinds: unknown kind {k} (reg, pub, inf, est, feel, model)")))
                             .collect::<Result<_, _>>()?
                     };
                 }

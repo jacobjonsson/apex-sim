@@ -890,7 +890,7 @@ min_speed_kmh = 20.0
     /// from 90 km/h, a launch at full throttle on a slippery road, and a weave at speed; how
     /// many steps each aid acted in [ABS, TC, ESC].
     fn drive(on: DriverAids) -> (Car, [u32; 3]) {
-        let mut car = Car::new(aided());
+        let mut car = Car::new(crate::car::tests::as_digested(aided()));
         car.set_aids(on);
         let mut acted = [0; 3];
         let mut count = |out: &AidsOutput| {
@@ -922,7 +922,7 @@ min_speed_kmh = 20.0
     /// The values were taken at 5a6f40f, before the move.
     #[test]
     fn aided_state_digest_is_unchanged() {
-        assert_eq!(Car::new(aided()).state_digest(), 0x455f_698b_1281_91de, "new");
+        assert_eq!(Car::new(crate::car::tests::as_digested(aided())).state_digest(), 0x455f_698b_1281_91de, "new");
         let (mut car, acted) = drive(DriverAids::default());
         assert_eq!(acted, [2100, 2570, 1940], "steps each aid acted in");
         assert_eq!(car.state_digest(), 0x0a23_ca9f_7009_b4a9, "driven");
