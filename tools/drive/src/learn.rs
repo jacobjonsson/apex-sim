@@ -21,9 +21,17 @@
 //!   braking zones and slow corners, the controller running behind the
 //!   plan, with the front far from its peak), and by [`UP`] more where it
 //!   stayed well inside every limit (the [`FRONT_EASY`] .. [`LOCK_EASY`]
-//!   ones);
+//!   ones). Time flat out does not count as lost: asking for more speed
+//!   cannot make a car at full throttle faster, and a stretch driven flat
+//!   out for more than [`FLAT_OUT`] of it learns nothing (APE-442: on
+//!   Zandvoort's straight before T8 the factor rose 1.5 % a lap, and
+//!   being smooth along the lap, it moved the braking point into T8 later
+//!   each lap until the car left the track there);
 //!
-//! within [`FACTOR_MIN`] .. [`FACTOR_MAX`]. A stretch where traffic, a
+//! within [`FACTOR_MIN`] .. [`FACTOR_MAX`], and never past the plan's
+//! ceiling ([`Learning::ceiling`], APE-442): a factor f asks for about
+//! f^2 of the grip the plan was made at, so a plan at the car's own grip
+//! learns only down. A stretch where traffic, a
 //! flag, the grid or the cool-down changed what the robot did, or one it
 //! drove only partly, learns nothing that lap; nor does the first lap from
 //! rest. The factor is smooth along the lap (linear between the stretches'
@@ -68,6 +76,9 @@ pub const CATCH_UP_MAX: f64 = 0.012;
 /// Bounds on the factor [-].
 pub const FACTOR_MIN: f64 = 0.9;
 pub const FACTOR_MAX: f64 = 1.08;
+/// A stretch driven flat out for more than this share of it learns
+/// nothing [-].
+pub const FLAT_OUT: f64 = 0.8;
 
 /// What the robot saw at one step.
 #[derive(Debug, Clone, Copy)]
@@ -84,6 +95,9 @@ pub struct Sight {
     pub edge: f64,
     /// Traffic, a flag, the grid or the cool-down changed its driving.
     pub disturbed: bool,
+    /// At full throttle, off the brakes: it could not have gone faster
+    /// by asking.
+    pub flat_out: bool,
     /// The planned speed here, and the car's [m/s].
     pub planned: f64,
     pub speed: f64,
@@ -94,6 +108,8 @@ pub struct Sight {
 struct Seen {
     steps: u32,
     disturbed: bool,
+    /// Steps flat out.
+    flat: u32,
     front: f64,
     rear_out: f64,
     lock: f64,
@@ -107,7 +123,7 @@ struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        Self { steps: 0, disturbed: false, front: 0.0, rear_out: f64::NEG_INFINITY, lock: 0.0, error: 0.0, edge: f64::INFINITY, planned_time: 0.0, time: 0.0 }
+        Self { steps: 0, disturbed: false, flat: 0, front: 0.0, rear_out: f64::NEG_INFINITY, lock: 0.0, error: 0.0, edge: f64::INFINITY, planned_time: 0.0, time: 0.0 }
     }
 }
 
@@ -126,6 +142,10 @@ pub struct Learning {
     length: f64,
     /// Laps learned from.
     pub laps: u32,
+    /// The highest factor it may learn (APE-442: the plan's
+    /// `learn_ceiling`, from the car's grip over the plan's pace); None:
+    /// [`FACTOR_MAX`].
+    pub ceiling: Option<f64>,
 }
 
 impl Learning {
@@ -175,8 +195,12 @@ impl Learning {
         w.lock = w.lock.max(sight.lock);
         w.error = w.error.max(sight.error);
         w.edge = w.edge.min(sight.edge);
-        w.time += 1.0;
-        w.planned_time += sight.speed / sight.planned.max(1.0);
+        if sight.flat_out {
+            w.flat += 1;
+        } else {
+            w.time += 1.0;
+            w.planned_time += sight.speed / sight.planned.max(1.0);
+        }
     }
 
     /// A lap is done: learn from it (`learn`: false for a lap to forget,
@@ -211,14 +235,16 @@ impl Learning {
                     step[k] = f64::min(step[k], -DOWN);
                     let before = (k + n - 1) % n;
                     step[before] = f64::min(step[before], -0.5 * DOWN);
-                } else if step[k] == 0.0 {
-                    // Behind the plan here: the share of the time lost.
-                    let behind = ((w.time - w.planned_time) / w.time).max(0.0);
+                } else if step[k] == 0.0 && f64::from(w.flat) <= FLAT_OUT * f64::from(w.steps) {
+                    // Behind the plan here, off full throttle: the share
+                    // of the time lost.
+                    let behind = if w.time > 0.0 { ((w.time - w.planned_time) / w.time).max(0.0) } else { 0.0 };
                     step[k] = (CATCH_UP * behind).min(CATCH_UP_MAX) + if easy { UP } else { 0.0 };
                 }
             }
+            let max = self.ceiling.map_or(FACTOR_MAX, |c| c.min(FACTOR_MAX)).max(FACTOR_MIN);
             for k in 0..n {
-                self.factor[k] = (self.factor[k] + step[k]).clamp(FACTOR_MIN, FACTOR_MAX);
+                self.factor[k] = (self.factor[k] + step[k]).clamp(FACTOR_MIN, max);
             }
             self.laps += 1;
         }
@@ -232,7 +258,7 @@ mod tests {
     use super::*;
 
     fn calm() -> Sight {
-        Sight { front: 0.5, rear_out: 0.0, lock: 0.05, error: 0.1, edge: 1.0, disturbed: false, planned: 30.0, speed: 30.0 }
+        Sight { front: 0.5, rear_out: 0.0, lock: 0.05, error: 0.1, edge: 1.0, disturbed: false, flat_out: false, planned: 30.0, speed: 30.0 }
     }
 
     /// Easy stretches creep up, and faster where it was behind the plan;
@@ -291,5 +317,35 @@ mod tests {
         assert!((l.factor_at(500.0) - FACTOR_MIN).abs() < 1e-12);
         assert!((l.factor_at(450.0) - 0.5 * (at(425.0) + at(475.0))).abs() < 1e-12);
         assert_eq!(Learning::default().factor_at(123.0), 1.0);
+    }
+
+    /// Flat out and behind the plan (APE-442: a straight the car cannot
+    /// take faster), a stretch learns nothing; partly flat out, only the
+    /// time off full throttle counts as lost.
+    #[test]
+    fn flat_out_is_not_behind_the_plan() {
+        let mut l = Learning::default();
+        let len = 1000.0;
+        for lap in 0..5 {
+            for i in 0..1000 {
+                let s = 10.0 + i as f64;
+                let mut sight = calm();
+                // 5 % behind the plan, flat out.
+                if (200.0..250.0).contains(&s) {
+                    sight = Sight { flat_out: true, speed: 28.5, ..sight };
+                }
+                // 5 % behind, flat out for half of it and 1 % behind in
+                // the rest.
+                if (400.0..450.0).contains(&s) {
+                    sight = if s < 425.0 { Sight { flat_out: true, speed: 28.5, ..sight } } else { Sight { speed: 29.7, ..sight } };
+                }
+                l.see(s, len, sight);
+            }
+            l.end_lap(lap > 0);
+        }
+        let at = |s: f64| l.factor[(s / STRETCH) as usize];
+        assert_eq!(at(225.0), 1.0, "flat out: nothing to learn");
+        let calm_step = UP;
+        assert!((at(425.0) - 1.0 - 4.0 * (CATCH_UP * 0.01 + calm_step)).abs() < 1e-9, "{}", at(425.0));
     }
 }

@@ -59,6 +59,11 @@ pub struct Plan {
     brake_full: f64,
     /// What the robot measured of its car.
     pub feel: CarFeel,
+    /// The highest speed factor the robot may learn on this plan
+    /// (APE-442): a factor f asks for about f^2 of the plan's grip, so at
+    /// most the root of the car's grip over the plan's pace, and never
+    /// past `learn::FACTOR_MAX`.
+    pub learn_ceiling: f64,
     /// How the line was refined towards minimum time (APE-232; None: the
     /// line as given).
     pub refinement: Option<Refinement>,
@@ -89,6 +94,11 @@ pub struct CarFeel {
     /// where it stopped gaining speed, there just holding the drag;
     /// above, that power over speed.
     pub drive: Arc<[f64]>,
+    /// Its grip [g]: the most lateral acceleration it holds on
+    /// chassis-rig's slow ramp steer at 72 km/h, tires warm
+    /// (`validation::ramp_steer`, the `max_lateral` validation target;
+    /// APE-438, APE-442).
+    pub grip: f64,
 }
 
 /// The understeer gradient is measured at this speed [m/s].
@@ -113,6 +123,7 @@ impl CarFeel {
             growth: downforce_growth(def),
             front_peak_slip: peak_slip(&def.front_tire, static_front),
             drive: drive_curve(def).into(),
+            grip: apex_vehicle::validation::ramp_steer(def).max_ay,
         };
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((key, feel.clone()));
         feel
@@ -319,7 +330,8 @@ impl Plan {
         });
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
         let brake_full = p.brakes.max_torque() / (r * m);
-        Self { line, profile, full, grip, inset, brake_full, feel, refinement: None }
+        let learn_ceiling = (feel.grip / pace_g).sqrt().min(crate::learn::FACTOR_MAX);
+        Self { line, profile, full, grip, inset, brake_full, feel, learn_ceiling, refinement: None }
     }
 
     /// The grip and speed profile of the car of `def` weighing `mass` [kg]
@@ -367,7 +379,7 @@ impl Plan {
         // The speed cap: where power meets drag, but at least the 60 m/s
         // the FF1600 was always planned under (it never reaches it).
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase };
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()) };
         with(&grip, &power, &drag)
     }
 
@@ -547,7 +559,7 @@ impl Autopilot {
     /// (`validation::ramp_steer`, the `max_lateral` validation target), its
     /// tires warm.
     pub fn grip_of(def: &CarDefinition) -> f64 {
-        apex_vehicle::validation::ramp_steer(def).max_ay
+        CarFeel::of(def).grip
     }
 
     /// A robot on its racing line ([`Plan::new`]), cornering and braking
@@ -559,7 +571,10 @@ impl Autopilot {
     /// A robot following a prepared plan.
     pub fn with_plan(plan: Arc<Plan>) -> Self {
         let corner_accel = plan.grip.lateral;
-        Self { corner_accel, max_speed: plan.grip.top_speed, plan: Some(plan), ..Self::new() }
+        let mut pilot = Self { corner_accel, max_speed: plan.grip.top_speed, ..Self::new() };
+        pilot.learning.ceiling = Some(plan.learn_ceiling);
+        pilot.plan = Some(plan);
+        pilot
     }
 
     pub fn plan(&self) -> Option<&Arc<Plan>> {
@@ -793,6 +808,8 @@ impl Autopilot {
             planned: interp(&plan.profile.speed, u),
             speed,
             disturbed: self.shift.abs() > 0.05 || speed < 5.0,
+            // The pedals it gave last step (APE-442).
+            flat_out: self.last_throttle >= 0.99 && self.last_brake == 0.0,
         };
         self.learning.see(loc.s, track.length(), sight);
         if front > peak && speed > 5.0 {

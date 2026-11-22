@@ -889,7 +889,11 @@ const KERB_BLEND: f64 = 30.0;
 /// The kerb lane at `s` [m]: the racing line, blending over
 /// [`KERB_BLEND`] onto `kerb`, where the wheels on its side are `overlap`
 /// [m] onto it, and back to the line by the kerb's end (so no wheel runs
-/// on beyond it onto the grass).
+/// on beyond it onto the grass). Before the kerb starts there is grass
+/// past the edge, so there the lane takes the wheels only to the
+/// asphalt's edge (APE-442: with the wheels aimed 0.4 m past it from 30 m
+/// out, a racing line nearer the edge at Tarzan's entry put a wheel on
+/// the grass for 0.3-0.6 s before the kerb on every seed).
 fn kerb_lane(site: &Site, kerb: &KerbRun, half_track: f64, s: f64, overlap: f64) -> f64 {
     let len = site.track.length();
     // Along the lap from the kerb's start, -len/2 .. len/2.
@@ -902,7 +906,8 @@ fn kerb_lane(site: &Site, kerb: &KerbRun, half_track: f64, s: f64, overlap: f64)
         return line;
     }
     let st = site.track.stations()[site.track.station_index(s.rem_euclid(len))];
-    let on = kerb.side * (st.half_width + overlap - half_track);
+    let onto = if d < 0.0 { 0.0 } else { overlap };
+    let on = kerb.side * (st.half_width + onto - half_track);
     line + w * (on - line)
 }
 
