@@ -13,6 +13,10 @@ the car's provenance file, `data/provenance/ff1600_placeholder.toml`
 - **[inf]** worked out from reg / pub values by stated arithmetic or
   physics (a tire's radius from its approved size)
 - **[est]** our estimate. Plausible for the class, **not measured**
+- **[feel]** set for how the car drives (APE-385): a physical term kept
+  in its form, its value tuned on the wheel or on what the sim does with
+  it, not measured or published (the single-seater ladder's cars are
+  tuned for feel)
 - **[model]** a modelling or numerical choice, no property of the real car
   (sample spacing, solver elements, the sim's sequential gearbox)
 
@@ -529,6 +533,47 @@ degC (best 85-105): the window stays at 65 degC. At the grip limit
 (`--pace 1.35`, where the robot leaves the track on most laps) its clean
 laps 4-6 reach 62-69 / 75-83 degC in the bulk. The rest of the heat is
 open (APE-385).
+
+### Into the window, set for feel (APE-385)
+
+Most of the missing heat was the robot: it drove at 1.1 g, 83 % of the
+FF1600's 1.32 g. Driven at its grip (`drive lap --pace grip:1.0`, which
+APE-442 made possible without leaving the track), the bulk reached 65 / 76
+degC by lap 8: the rear inside the ACB10's 70-110, the front 5 K short,
+and lap 3 at 52 / 60.
+
+Brake heat into the rim and the gas (APE-87) is not it: the disc's 0.8
+W/K into the hub holds a rim ~12 K over the air at a 400 degC front disc,
+still colder than the tire, so it only sinks ~40 W less.
+
+The rest is set for feel (the single-seater ladder's cars are tuned for
+it; `[feel]`, a provenance kind since APE-385): the carcass loss's share
+from the horizontal forces, `structure.hysteresis_force_share`, 0.1 (a
+road tire's, S27) -> 0.8. A treaded racing tire's tall blocks and
+high-loss compound deform under the horizontal forces nearly as much as
+under the load; the heat goes where the car works its tires (corners,
+braking, traction) and it is drag too, so the energy balances. Robot laps
+at Zandvoort, air 20 degC, road 25 degC (bulk front / rear):
+
+| | k 0.1 | k 0.8 |
+|-|-|-|
+| at its grip: lap 3 bulk | 52 / 60 degC | 61 / 75 |
+| lap 5 | 61 / 71 | 71 / 89 |
+| lap 8: surface, bulk | 56/65 \| 63/76 | 61/76 \| 73/96 |
+| lap 8 hot pressure | 167 / 174 kPa | 174 / 186 |
+| lap 8 lap time | 1:56.830 | 1:57.951 |
+| default robot (1.1 g): lap 3 bulk | 48 / 56 | 56 / 71 |
+| lap 8 bulk, lap time | 60 / 72, 1:59.922 | 71 / 91, 2:00.715 |
+
+Driven at its grip, the rear is in the window by lap 3 and the front by
+lap 5; the grip factor goes 0.976 / 0.982 on lap 1 to 0.996 / 0.998 by
+lap 3. The rear's surface runs 8 K over the 65 degC optimum by lap 8 and
+its hot pressure 13 % over 165 kPa, so its grip eases to 0.988: about 10
+kPa less cold pressure at the rear would hold it (a setup choice, not
+made here). The extra loss costs ~1.1 s a lap at the limit and ~0.8 s at
+1.1 g; the robot's lap windows moved with it. Cooling and the window are
+as before: the published cooling (TRT's convection, the road contact)
+would need about three times the heat for an optimum at ~95 degC.
 
 ## Tire surface in a burnout (APE-369)
 

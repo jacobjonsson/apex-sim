@@ -44,13 +44,18 @@ pub enum Kind {
     Inf,
     /// Our estimate for the class: plausible, not measured.
     Est,
+    /// Set for how the car drives (APE-385): tuned on the wheel or on
+    /// what the sim does with it, its physical form kept, its value not
+    /// measured or published. The single-seater ladder's made-up cars are
+    /// tuned for feel.
+    Feel,
     /// A modelling or numerical choice, not a property of the real car
     /// (sample spacing, solver elements, low-speed stabilising damping).
     Model,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Reg, Kind::Pub, Kind::Inf, Kind::Est, Kind::Model];
+    pub const ALL: [Kind; 6] = [Kind::Reg, Kind::Pub, Kind::Inf, Kind::Est, Kind::Feel, Kind::Model];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -58,6 +63,7 @@ impl Kind {
             Kind::Pub => "pub",
             Kind::Inf => "inf",
             Kind::Est => "est",
+            Kind::Feel => "feel",
             Kind::Model => "model",
         }
     }
@@ -204,7 +210,7 @@ impl Audit {
             let e = &self.provenance.entries[r.entry];
             let _ = write!(s, "\n  {:<3} {}: {} = {} ({}): {}", e.kind.label(), r.leaf.file, r.leaf.path, r.leaf.value, e.sources.join(", "), e.note);
         }
-        for kind in [Kind::Est, Kind::Model] {
+        for kind in [Kind::Est, Kind::Feel, Kind::Model] {
             let _ = write!(s, "\n  {} per table:", kind.label());
             for file in &self.provenance.files {
                 let mut tables: BTreeMap<&str, usize> = BTreeMap::new();

@@ -757,6 +757,8 @@ impl Car {
     /// and state were split (APE-392): each corner's geometry beside its
     /// travel, each wheel and the drivetrain with their parameters ahead
     /// of their state. A replay recorded before the split still checks.
+    /// The parameters are in it, so a change to the car's data changes it
+    /// (as it changes how the car drives).
     pub fn state_digest(&self) -> u64 {
         let (m, st) = (&*self.model, &self.state);
         let corners: [_; 4] = std::array::from_fn(|i| digest::Corner::of(&m.corners[i], &st.corners, i));
@@ -2137,7 +2139,7 @@ mod digest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::steering::SteeringStiffness;
     use crate::suspension::Compliance;
@@ -2146,6 +2148,19 @@ mod tests {
     fn new_car() -> Car {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data"))
+    }
+
+    /// The FF1600's data as the digest tests' values were taken: what has
+    /// changed in its files since is undone, so those tests check the
+    /// digest's form (an old replay still checks), not the car's data.
+    /// APE-385: the carcass loss's force share, 0.8 -> 0.1.
+    pub(crate) fn as_digested(mut def: CarDefinition) -> CarDefinition {
+        for tire in [&mut def.front_tire, &mut def.rear_tire] {
+            let mut t = (**tire).clone();
+            t.structure.hysteresis_force_share = 0.1;
+            *tire = t.into();
+        }
+        def
     }
 
     fn car_with(edit: impl FnOnce(&mut crate::CarParams)) -> Car {
@@ -2176,7 +2191,7 @@ mod tests {
     /// values were taken on main at b7ee364.
     #[test]
     fn state_digest_is_the_same_as_before_the_split() {
-        let mut car = new_car();
+        let mut car = Car::new(as_digested(new_car().definition().clone()));
         assert_eq!(car.state_digest(), 0xfabb_042f_f263_15af, "new");
         car.place(3.0, -2.0, 0.4);
         assert_eq!(car.state_digest(), 0xba85_98b8_f287_70e3, "placed");
