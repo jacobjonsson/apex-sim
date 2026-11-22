@@ -240,8 +240,10 @@ ride heights and plank touchdowns). The skids wear by Archard's law
 scrape is heard (`drive audio` lists each one) and throws titanium
 sparks. An optional `[robot] pace_g` sets the lateral g the
 reference robot plans for in that car (default 1.1; `--pace G` overrides
-it), and the robot's speed plan counts the downforce (at the design ride
-height).
+it, and `--pace grip[:SHARE]` plans at a share of the car's own grip, its
+ramp-steer limit, 0.832 by default: 1.1 g in the FF1600, more in a car
+with more grip, APE-438), and the robot's speed plan counts the downforce
+(at the design ride height).
 
 A car drives its rear wheels unless `[driveline]` says `layout = "front"`
 or `layout = "all"` (`crates/vehicle/src/drivetrain.rs`). `[lsd]` is the

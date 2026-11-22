@@ -9,8 +9,13 @@
 //!
 //! - `chassis`: `chassis-rig --validation-only` (the validation table:
 //!   mass, power, 0-100, lateral g, understeer gradient, braking...), ~2 s
-//! - `lap`: `drive lap 3` at Zandvoort in the envelope's fixed conditions
-//!   (Windows only: drive needs DirectInput to build)
+//! - `lap`: `drive lap 3 --pace grip` at Zandvoort in the envelope's fixed
+//!   conditions (Windows only: drive needs DirectInput to build): the robot
+//!   plans at a fixed share of the car's own grip, its ramp-steer limit
+//!   (APE-438), so a change of grip moves its pace and the lap with it
+//! - `lap-fixed`: the same lap at the car's fixed reference pace (1.1 g),
+//!   as the envelope drives it, for comparison: it sees power, mass, drag
+//!   and gearing but hardly grip (APE-436)
 //!
 //! For each parameter and metric the elasticity is the metric's relative
 //! change over the parameter's, `(m+ - m-) / (2 step m0)`: 1 means a 10 %
@@ -58,9 +63,13 @@ use super::envelope::{self, flatten};
 use super::{cargo, root, round, run_logged, tail};
 
 const OUT: &str = "out/sensitivity";
-const CASES: [&str; 2] = ["chassis", "lap"];
+const CASES: [&str; 3] = ["chassis", "lap", "lap-fixed"];
 /// The lap metric the lap ranking is by.
 const LAP_TIME: &str = "lap.best";
+/// The same at the fixed pace.
+const LAP_FIXED_TIME: &str = "lap_fixed.best";
+/// The pace the robot planned the grip-paced lap at, g.
+const LAP_PACE: &str = "lap.pace_g";
 /// The chassis metrics the target ranking is over.
 const TARGET_PREFIX: &str = "chassis.validation.";
 /// The default lap-time noise floor, s: above the robot's discrete steps
@@ -75,9 +84,11 @@ at a time, reruns the headless cases and ranks the parameters by the
 elasticity of the lap time and the validation targets (APE-436).
 
   --step F       relative step (default 0.1: -/+10 %)
-  --cases LIST   chassis (chassis-rig validation table, ~2 s a run) and/or
-                 lap (drive lap 3 at Zandvoort; Windows only). Default both
-                 on Windows, chassis elsewhere
+  --cases LIST   chassis (chassis-rig validation table, ~2 s a run), lap
+                 (drive lap 3 at Zandvoort, the robot's pace a share of the
+                 car's grip; Windows only) and lap-fixed (the same at the
+                 fixed 1.1 g, for comparison; Windows only). Default chassis
+                 and lap on Windows, chassis elsewhere
   --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, model
                  (default all but model; `all` for every kind)
   --only LIST    sweep only parameters whose file:path or short name
@@ -106,7 +117,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self {
             step: 0.1,
-            cases: if cfg!(windows) { CASES.map(String::from).to_vec() } else { vec!["chassis".into()] },
+            cases: if cfg!(windows) { vec!["chassis".into(), "lap".into()] } else { vec!["chassis".into()] },
             kinds: Kind::ALL.into_iter().filter(|k| *k != Kind::Model).collect(),
             only: Vec::new(),
             lap_noise: LAP_NOISE_S,
@@ -128,7 +139,7 @@ impl Options {
                 "--cases" => {
                     o.cases = list(value()?);
                     if let Some(c) = o.cases.iter().find(|c| !CASES.contains(&c.as_str())) {
-                        return Err(format!("--cases: unknown case {c} (chassis, lap)"));
+                        return Err(format!("--cases: unknown case {c} (chassis, lap, lap-fixed)"));
                     }
                     if o.cases.is_empty() {
                         return Err("--cases: no case".into());
@@ -350,7 +361,7 @@ struct Exes {
 
 fn build(cases: &[String], log: &str) -> Result<Exes, String> {
     let chassis = cases.iter().any(|c| c == "chassis");
-    let lap = cases.iter().any(|c| c == "lap");
+    let lap = cases.iter().any(|c| c.starts_with("lap"));
     let mut cmd = cargo();
     cmd.args(["build", "--release", "--message-format=json-render-diagnostics"]);
     if chassis {
@@ -421,26 +432,25 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
                     .args(["lap", &laps, "--car"])
                     .arg(dir.join("data").join(&files.car))
                     .args(["--track", envelope::TRACK, "--ambient", &air, "--track-temp", &road, "--record"])
-                    .arg(dir.join("lap.replay"))
+                    .arg(dir.join(format!("{case}.replay")))
                     .arg("--summary")
                     .arg(&summary);
+                if case == "lap" {
+                    c.args(["--pace", "grip"]);
+                }
                 c
             }
         };
         let _ = fs::remove_file(&summary);
         let ok = run_logged(&mut cmd, &log.to_string_lossy());
-        if case == "lap" && job.param.is_some() {
+        if case != "chassis" && job.param.is_some() {
             // Nothing reads a perturbed run's replay; 785 of them are ~3 GB.
-            let _ = fs::remove_file(dir.join("lap.replay"));
+            let _ = fs::remove_file(dir.join(format!("{case}.replay")));
         }
         let doc = fs::read_to_string(&summary).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
         match doc {
             Some(doc) => {
-                for (name, e) in flatten(case, &doc) {
-                    if let Some(v) = e.value.filter(|v| v.is_finite()) {
-                        r.metrics.insert(name, v);
-                    }
-                }
+                r.metrics.extend(case_metrics(case, &doc));
                 if !ok && case != "chassis" {
                     r.failures.push(format!("{case}: {} (log {})", last_line(&log), log.display()));
                 }
@@ -450,6 +460,26 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
     }
     r.seconds = t.elapsed().as_secs_f64();
     r
+}
+
+/// A case's finite metrics from its summary, as the envelope names them
+/// (`chassis.validation...`, `lap.best`...), a `lap-fixed` run's as
+/// `lap_fixed.`, with the pace a lap's robot planned at (`lap.pace_g`).
+fn case_metrics(case: &str, doc: &Value) -> Vec<(String, f64)> {
+    let (kind, prefix) = if case == "chassis" { ("chassis", "chassis".to_string()) } else { ("lap", case.replace('-', "_")) };
+    let mut v: Vec<(String, f64)> = flatten(kind, doc)
+        .into_iter()
+        .filter_map(|(name, e)| {
+            let name = name.strip_prefix(kind).map_or_else(|| name.clone(), |rest| format!("{prefix}{rest}"));
+            e.value.filter(|v| v.is_finite()).map(|v| (name, v))
+        })
+        .collect();
+    if kind == "lap"
+        && let Some(g) = doc["sessions"][0]["robot_pace_g"].as_f64()
+    {
+        v.push((format!("{prefix}.pace_g"), g));
+    }
+    v
 }
 
 /// A run's log's last line, its error when it failed: often the car
@@ -719,17 +749,25 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
 
     let row = |p: &Swept, cells: String| format!("| `{}` | {} | {} | {cells} |", p.param.short(), p.param.kind.label(), p.param.value);
     if let Some(lap) = base.metrics.get(LAP_TIME) {
-        let at = |r: &RunResult| r.metrics.get(LAP_TIME).map_or_else(|| "-".into(), |t| format!("{:+.3}", t - lap));
+        let delta = |key: &str, r: &RunResult, digits: usize| match (base.metrics.get(key), r.metrics.get(key)) {
+            (Some(b), Some(t)) => format!("{:+.digits$}", t - b),
+            _ => "-".into(),
+        };
+        let at = |r: &RunResult| delta(LAP_TIME, r, 3);
+        let fixed = base.metrics.contains_key(LAP_FIXED_TIME);
         let count = |r: Response| swept.iter().filter(|p| p.lap_response == Some(r)).count();
         let mut v: Vec<_> = swept.iter().filter(|p| p.lap().is_some()).collect();
         v.sort_by(|a, b| b.lap().map_or(0.0, f64::abs).total_cmp(&a.lap().map_or(0.0, f64::abs)));
+        let pace = base.metrics.get(LAP_PACE).map_or_else(String::new, |g| format!(" (base {g:.4} g)"));
         let _ = writeln!(
             s,
-            "## By lap time\n\nThe robot plans its corners and braking at a fixed pace (the car's `[robot] pace_g`, else 1.1 g), \
-             not at what the tires can do, so this ranking sees power, mass, drag and gearing; grip parameters show here only through \
-             the plan's execution. Rank grip by the validation targets below.\n\nBest of {} laps at {}: {lap:.3} s. Noise floor {:.3} s (`--lap-noise`): the robot's discrete decisions move the \
+            "## By lap time\n\nThe robot plans its corners and braking at a fixed share of the car's own grip (`drive lap --pace grip`: \
+             0.832 of its ramp-steer limit{pace}, APE-438), so a parameter that changes the grip changes the robot's pace and the lap \
+             with it, as power, mass, drag and gearing do. The grip is chassis-rig's steady limit at 72 km/h: what moves only the \
+             transient or the high-speed balance moves the pace little.{}\n\nBest of {} laps at {}: {lap:.3} s. Noise floor {:.3} s (`--lap-noise`): the robot's discrete decisions move the \
              lap in steps of up to ~0.045 s. Of {} parameters, {} move the lap past it both ways in opposite directions (ranked here), \
              {} not monotone (listed below), {} within the noise.\n",
+            if fixed { " The last column is the same lap at the fixed 1.1 g (`lap-fixed`, the envelope's), for comparison." } else { "" },
             envelope::LAPS,
             envelope::TRACK,
             o.lap_noise,
@@ -738,9 +776,19 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
             count(Response::NotMonotone),
             count(Response::Noise),
         );
-        let _ = writeln!(s, "| # | Parameter | Kind | Value | Elasticity | Lap time at -{0}% / +{0}% (s) |\n|---|---|---|---|---|---|", o.step * 100.0);
+        let _ = writeln!(
+            s,
+            "| # | Parameter | Kind | Value | Elasticity | Lap time at -{0}% / +{0}% (s) | Pace (g) |{1}\n|---|---|---|---|---|---|---|{2}",
+            o.step * 100.0,
+            if fixed { " Fixed pace (s) |" } else { "" },
+            if fixed { "---|" } else { "" }
+        );
         for (i, p) in v.iter().take(o.top).enumerate() {
-            let _ = writeln!(s, "| {} {}", i + 1, row(p, format!("{} | {} / {}", fmt_e(p.lap()), at(&p.minus), at(&p.plus))));
+            let mut cells = format!("{} | {} / {} | {} / {}", fmt_e(p.lap()), at(&p.minus), at(&p.plus), delta(LAP_PACE, &p.minus, 4), delta(LAP_PACE, &p.plus, 4));
+            if fixed {
+                let _ = write!(cells, " | {} / {}", delta(LAP_FIXED_TIME, &p.minus, 3), delta(LAP_FIXED_TIME, &p.plus, 3));
+            }
+            let _ = writeln!(s, "| {} {}", i + 1, row(p, cells));
         }
         let _ = writeln!(s);
         let mut odd: Vec<_> = swept.iter().filter(|p| p.lap_response == Some(Response::NotMonotone)).collect();
@@ -837,6 +885,7 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
         .collect();
     json!({
         "issue": "APE-436",
+        "lap_pace": "grip: 0.832 of the car's ramp-steer limit (APE-438)",
         "car": envelope::CAR,
         "step": o.step,
         "cases": o.cases,
@@ -916,6 +965,18 @@ mod tests {
         // Both sides faster.
         assert_eq!(r(-0.1, -0.08), Response::NotMonotone);
         assert_eq!(response(None, Some(0.1), 0.05), None);
+    }
+
+    #[test]
+    fn lap_cases_name_their_metrics_and_pace() {
+        let doc = json!({ "sessions": [{ "valid": 3, "best_s": 121.1, "robot_pace_g": 1.1, "laps": [] }] });
+        let names = |case| case_metrics(case, &doc).into_iter().collect::<BTreeMap<_, _>>();
+        let grip = names("lap");
+        assert_eq!(grip.get(LAP_TIME), Some(&121.1));
+        assert_eq!(grip.get(LAP_PACE), Some(&1.1));
+        let fixed = names("lap-fixed");
+        assert_eq!(fixed.get(LAP_FIXED_TIME), Some(&121.1));
+        assert!(fixed.keys().all(|k| k.starts_with("lap_fixed.")), "{fixed:?}");
     }
 
     #[test]

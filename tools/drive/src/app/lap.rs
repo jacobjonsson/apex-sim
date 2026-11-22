@@ -97,6 +97,8 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let planning = Instant::now();
     let mut pilot = robot.pilot(venue);
     let planning = planning.elapsed().as_secs_f64();
+    // The lateral g its plan is at, for the car as weighed (APE-438).
+    let pace_g = pilot.plan().map(|p| p.grip.lateral / GRAVITY);
     let mut barriers = venue.barriers();
     let mut marshal = crate::marshal::Marshal::default();
     // Largest distance from the line the robot follows once the first
@@ -238,7 +240,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             lap_margin = f64::NEG_INFINITY;
         }
         if t > limit {
-            log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter));
+            log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter).with_pace(pace_g));
             return Err("robot stopped making progress".into());
         }
     }
@@ -251,7 +253,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         worst_line
     );
     meter.print();
-    log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter));
+    log.push(LapSession::of(&timer, &steering_laps, &thermal_laps, t, wall, worst_offset, worst_line, outermost).with_cost(&meter).with_pace(pace_g));
     let valid = timer.laps.iter().filter(|l| l.valid()).count();
     let best = timer.best_sectors().map(|b| b.map_or("--.---".into(), |t| hud::sector_text(Some(t))));
     println!(
