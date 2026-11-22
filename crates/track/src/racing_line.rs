@@ -115,6 +115,12 @@ pub struct GripLimits {
     /// Accelerating at a moves `transfer a / g` of the weight from the
     /// front axle to the rear (0: none).
     pub transfer: f64,
+    /// The front axle's share of the braking force, fixed by the brakes'
+    /// balance (APE-442); None: the axles share it as their grip allows,
+    /// an ideal balance no car's brakes give. With a fixed balance, an
+    /// axle whose ellipse has little left after its lateral share (the
+    /// rear, unloaded by the braking, into a corner) limits the braking.
+    pub brake_front: Option<f64>,
 }
 
 /// One axle, for [`GripLimits`].
@@ -157,7 +163,7 @@ impl GripLimits {
     /// `downforce` per unit mass over v^2 on both axles [1/m].
     pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
         let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
-        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0 }
+        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None }
     }
 
     /// Each axle's load at station `i` of `line` at speed `v`, over its
@@ -237,12 +243,16 @@ impl GripLimits {
     /// at speed `v` [m/s^2]: each axle brakes with what its ellipse has
     /// left after its lateral share, at the loads the braking itself
     /// moves (the front's up, the rear's down), and neither runs out of
-    /// lateral grip.
+    /// lateral grip. With a fixed balance ([`Self::brake_front`]) each
+    /// axle must also have room for its share of the braking force.
     pub fn braking_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
         let ay = self.demand(line, i, v);
         let wf = self.weight_front;
         Self::largest(4.0 * self.braking, |b| {
-            self.left(self.loads_at(line, i, v, -b), ay).is_some_and(|[f, r]| b <= self.braking * (wf * f + (1.0 - wf) * r))
+            self.left(self.loads_at(line, i, v, -b), ay).is_some_and(|[f, r]| match self.brake_front {
+                Some(bf) => bf * b <= self.braking * wf * f && (1.0 - bf) * b <= self.braking * (1.0 - wf) * r,
+                None => b <= self.braking * (wf * f + (1.0 - wf) * r),
+            })
         })
     }
 
@@ -794,5 +804,29 @@ mod tests {
         let (with, without) = (g.traction_at(&l, 0, v), none.traction_at(&l, 0, v));
         assert!(with > 0.0 && with < without, "drive {with} with transfer vs {without}");
         assert!(g.braking_at(&l, 0, v) < none.braking_at(&l, 0, v));
+    }
+
+    /// A fixed brake balance (APE-442): in a corner, braking unloads the
+    /// rear, which still carries its share of the cornering force and its
+    /// share of the braking, so the car brakes less than with the ideal
+    /// split; on the straight, a balance matching the loads the braking
+    /// itself leaves brakes as hard as the ideal one, and one too far
+    /// forward less.
+    #[test]
+    fn a_fixed_brake_balance_brakes_less_in_a_corner() {
+        let l = ring(100.0);
+        let g = GripLimits { transfer: 0.12, weight_front: 0.4, ..grip(1.3) };
+        let v = (0.8 * g.lateral * 100.0).sqrt();
+        let ideal = g.braking_at(&l, 0, v);
+        let fixed = GripLimits { brake_front: Some(0.55), ..g }.braking_at(&l, 0, v);
+        assert!(fixed > 0.0 && fixed < ideal, "fixed {fixed} vs ideal {ideal}");
+        let mut straight = ring(100.0);
+        straight.curvature.fill(0.0);
+        let ideal = g.braking_at(&straight, 0, 20.0);
+        // At b = 1.3 g, 0.4 + 0.12 * 1.3 = 0.556 of the load is on the front.
+        let matched = GripLimits { brake_front: Some(0.556), ..g }.braking_at(&straight, 0, 20.0);
+        let forward = GripLimits { brake_front: Some(0.7), ..g }.braking_at(&straight, 0, 20.0);
+        assert!((matched - ideal).abs() < 0.01 * ideal, "matched {matched} vs ideal {ideal}");
+        assert!(forward < 0.95 * ideal, "too far forward {forward} vs {ideal}");
     }
 }
