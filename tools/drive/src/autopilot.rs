@@ -536,6 +536,20 @@ impl Autopilot {
         def.params.robot.map_or(Self::RACING_PACE, |r| r.pace_g)
     }
 
+    /// The share of its car's grip the robot plans at with `--pace grip`
+    /// (APE-438): the reference pace's 1.1 g over the FF1600's 1.322 g
+    /// ramp-steer limit, so the FF1600 as it is drives as before and a
+    /// car with more or less grip plans for it.
+    pub const GRIP_SHARE: f64 = 0.832;
+
+    /// The car of `def`'s grip [g]: the most lateral acceleration it holds
+    /// on chassis-rig's slow ramp steer at 72 km/h
+    /// (`validation::ramp_steer`, the `max_lateral` validation target), its
+    /// tires warm.
+    pub fn grip_of(def: &CarDefinition) -> f64 {
+        apex_vehicle::validation::ramp_steer(def).max_ay
+    }
+
     /// A robot on its racing line ([`Plan::new`]), cornering and braking
     /// at `pace_g` g.
     pub fn racing(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {

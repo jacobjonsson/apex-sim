@@ -26,7 +26,7 @@ use super::playback::Playback;
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, lockstep_steps, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
-use super::venue::{PadsArg, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
+use super::venue::{PadsArg, Pace, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
 /// Every library track says where it is, so the sun can be put
 /// where it is there; the default is a summer afternoon.
@@ -127,7 +127,7 @@ fn every_library_track_has_a_valid_robot_lap() {
     const LEARNED_SLOWER: f64 = 0.05;
     let wall = Instant::now();
     let results: Vec<_> = thread::scope(|s| {
-        let runs: Vec<_> = [(DEFAULT_CAR, None::<f64>)]
+        let runs: Vec<_> = [(DEFAULT_CAR, None::<Pace>)]
             .into_iter()
             .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
             .map(|(car_file, pace, entry)| {
@@ -156,7 +156,7 @@ fn every_library_track_has_a_valid_robot_lap() {
     });
     let mut failures = Vec::new();
     for (car_file, pace, entry, laps) in &results {
-        let id = format!("{} in {car_file}{}", entry.id, pace.map_or(String::new(), |g| format!(" at {g} g")));
+        let id = format!("{} in {car_file}{}", entry.id, pace.map_or(String::new(), |p| format!(" at {p:?}")));
         let times: Vec<String> = laps.iter().map(|l| format!("{} {}", format_lap(l.time), laps::validity_text(l))).collect();
         println!("{id}: {}", times.join(", "));
         let Some([fastest, slowest]) = entry.robot_lap else {
@@ -828,6 +828,9 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
         &["--gpu-budget", "0"],
         &["--wet", "2"],
         &["--pace", "0"],
+        &["--pace", "grip:0"],
+        &["--pace", "grip0.9"],
+        &["--pace", "fast"],
         &["--gain", "nan"],
         &["--ambient", "warm"],
         &["--stream-port", "70000"],
@@ -870,7 +873,9 @@ fn the_documented_command_lines_parse() {
     let (mode, o) = runs(&["lap", "3", "--track", "zandvoort"]);
     assert!(mode == Mode::Lap { laps: 3 } && o.track.as_deref() == Some("zandvoort"));
     let (_, o) = runs(&["lap", "1", "--pace", "0.9", "--centreline"]);
-    assert!(o.robot.pace == Some(0.9) && o.robot.centreline);
+    assert!(o.robot.pace == Some(Pace::G(0.9)) && o.robot.centreline);
+    assert_eq!(runs(&["lap", "--pace", "grip"]).1.robot.pace, Some(Pace::Grip(Autopilot::GRIP_SHARE)));
+    assert_eq!(runs(&["lap", "--pace", "grip:0.9"]).1.robot.pace, Some(Pace::Grip(0.9)));
     assert_eq!(runs(&["lap", "--fuel", "full"]).1.fuel, Some(FuelArg::Full));
     assert_eq!(runs(&["lap", "--fuel", "12.5"]).1.fuel, Some(FuelArg::Litres(12.5)));
     assert_eq!(runs(&["lap"]).1.fuel, None);

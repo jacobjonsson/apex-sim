@@ -44,24 +44,59 @@ pub(crate) enum PadsArg {
 pub(crate) struct Robot {
     /// The old centreline robot instead of the racing line.
     pub(crate) centreline: bool,
-    /// Planned lateral (and racing-line braking) acceleration [g]; None:
-    /// the car's reference pace.
-    pub(crate) pace: Option<f64>,
+    /// Planned lateral (and racing-line braking) acceleration; None: the
+    /// car's reference pace.
+    pub(crate) pace: Option<Pace>,
+}
+
+/// `--pace G` or `--pace grip[:SHARE]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Pace {
+    /// This lateral acceleration [g].
+    G(f64),
+    /// This share of the car's own grip (APE-438): its ramp-steer limit
+    /// ([`Autopilot::grip_of`]), so a car with more grip is driven
+    /// faster.
+    Grip(f64),
+}
+
+impl std::str::FromStr for Pace {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let positive = |v: &str, what: &str| v.parse::<f64>().ok().filter(|x| *x > 0.0 && x.is_finite()).ok_or_else(|| format!("--pace {s:?}: expected {what}"));
+        match s.strip_prefix("grip") {
+            Some("") => Ok(Self::Grip(Autopilot::GRIP_SHARE)),
+            Some(rest) => rest.strip_prefix(':').map_or_else(
+                || Err(format!("--pace {s:?}: expected G or grip[:SHARE]")),
+                |share| positive(share, "a positive share of the car's grip after grip:, e.g. grip:0.85").map(Self::Grip),
+            ),
+            None => positive(s, "a positive lateral g, or grip[:SHARE]").map(Self::G),
+        }
+    }
 }
 
 impl Robot {
     /// The racing-line pace in the car of `def` [g].
     pub(crate) fn pace_for(self, def: &CarDefinition) -> f64 {
-        self.pace.unwrap_or_else(|| Autopilot::reference_pace(def))
+        match self.pace {
+            Some(Pace::G(g)) => g,
+            Some(Pace::Grip(share)) => share * Autopilot::grip_of(def),
+            None => Autopilot::reference_pace(def),
+        }
     }
 
     pub(crate) fn pilot(self, venue: &Venue) -> Autopilot {
+        let pace = self.pace_for(&venue.def);
+        if let Some(Pace::Grip(share)) = self.pace {
+            println!("robot pace from the car's grip: {share} x {:.4} g (ramp steer at 72 km/h) = {pace:.4} g", pace / share);
+        }
         match (&venue.track, self.centreline) {
-            (Some(track), false) => Autopilot::racing(track, &venue.def, self.pace_for(&venue.def)),
+            (Some(track), false) => Autopilot::racing(track, &venue.def, pace),
             _ => {
                 let mut pilot = Autopilot::new();
-                if let Some(g) = self.pace {
-                    pilot.corner_accel = g * GRAVITY;
+                if self.pace.is_some() {
+                    pilot.corner_accel = pace * GRAVITY;
                     pilot.max_speed = 60.0;
                 }
                 pilot

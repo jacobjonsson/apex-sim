@@ -280,6 +280,9 @@ pub(crate) struct LapSession {
     physics_phases_us: Option<PhaseSummary>,
     /// Heap allocations in those steps (APE-318).
     physics_allocations: Option<AllocSummary>,
+    /// The lateral g the robot's racing line is planned at (APE-438;
+    /// None: the centreline robot).
+    robot_pace_g: Option<f64>,
 }
 
 impl LapSession {
@@ -307,7 +310,13 @@ impl LapSession {
             outermost_tire_m: if outermost.is_finite() { outermost } else { 0.0 },
             physics_phases_us: None,
             physics_allocations: None,
+            robot_pace_g: None,
         }
+    }
+
+    /// With the pace its robot planned at (APE-438).
+    pub(crate) fn with_pace(self, pace_g: Option<f64>) -> Self {
+        Self { robot_pace_g: pace_g, ..self }
     }
 
     /// With what its steps cost (APE-318).

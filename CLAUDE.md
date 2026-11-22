@@ -276,15 +276,17 @@ cargo xtask sensitivity
 
 Scales each numeric FF1600 car, tire and wheel parameter by -/+10 %
 (`--step`), one at a time, reruns `chassis-rig --validation-only` (~2 s)
-and, on Windows, `drive lap 3` at Zandvoort, and ranks the parameters by
-the elasticity of the lap time and the validation targets, each with its
-provenance kind (APE-436). The robot moves the lap in discrete steps
-of up to ~0.045 s, so a lap response is ranked only when both sides
-pass `--lap-noise` (0.05 s) in opposite directions; the rest are listed
-as noise or not monotone. The robot plans at a fixed 1.1 g, so the lap
-ranking sees power, mass, drag and gearing, not grip (APE-438): rank
-grip by the validation targets. `out/sensitivity/sensitivity.md` and `.json`;
-`--cases chassis|lap`, `--kinds est,...|all` (default all but `model`),
+and, on Windows, `drive lap 3 --pace grip` at Zandvoort, and ranks the
+parameters by the elasticity of the lap time and the validation targets,
+each with its provenance kind (APE-436). The robot plans that lap at
+0.832 of the car's own ramp-steer limit (1.1 g as the FF1600 is), so a
+grip change moves its pace and the lap (APE-438); `lap-fixed` adds the
+envelope's fixed 1.1 g lap beside it for comparison. The robot moves the
+lap in discrete steps of up to ~0.045 s, so a lap response is ranked
+only when both sides pass `--lap-noise` (0.05 s) in opposite
+directions; the rest are listed as noise or not monotone.
+`out/sensitivity/sensitivity.md` and `.json`;
+`--cases chassis,lap,lap-fixed`, `--kinds est,...|all` (default all but `model`),
 `--only TEXT` (file path or short name, `tire.f:lateral`), `--jobs N`.
 A full run is ~25 min. Use it to decide which estimates are worth
 better data, and before tuning one.

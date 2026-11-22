@@ -262,6 +262,10 @@
 //!                        the racing line, braking) at G (default on the
 //!                        racing line: the car's [robot] pace_g, else 1.1;
 //!                        0.8 on the centreline)
+//!          --pace grip[:SHARE]  preview/lap: at SHARE (default 0.832) of
+//!                        the car's own grip, its ramp-steer limit at
+//!                        72 km/h (chassis-rig's max lateral), so a car
+//!                        with more grip is driven faster (APE-438)
 //!          --centreline  preview/lap: the old robot, pure pursuit on the
 //!                        centreline (default: a racing line, minimum
 //!                        curvature refined towards minimum time, with a
@@ -476,7 +480,7 @@ mod app {
     use self::playback::play;
     use self::preview::{budget_verdict, preview};
     use self::session::drive;
-    use self::venue::{PadsArg, Robot, TireStart, Venue, list_tracks, practice};
+    use self::venue::{PadsArg, Pace, Robot, TireStart, Venue, list_tracks, practice};
 
     pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -708,7 +712,7 @@ mod app {
                 "--tire-model" => tires.model = value(&mut it, flag, "mf or brush")?.parse()?,
                 "--wet" => wet = Some(real(flag, value(&mut it, flag, "a wetness 0..1")?, "0 (dry) .. 1 (fully wet)", |w| (0.0..=1.0).contains(&w))?),
                 "--no-auto-start" => auto_start = false,
-                "--pace" => pace = Some(real(flag, value(&mut it, flag, "a lateral g")?, "a positive lateral g", |g| g > 0.0)?),
+                "--pace" => pace = Some(value(&mut it, flag, "a lateral g or grip[:SHARE]")?.parse::<Pace>()?),
                 "--centreline" => centreline = true,
                 "--gain" => gain = Some(real(flag, value(&mut it, flag, "a value")?, "a number", |_| true)?),
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
