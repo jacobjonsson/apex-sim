@@ -63,8 +63,15 @@ impl RacingLine {
     /// as for [`RacingLine::speed_profile`]. Never slower than this line:
     /// if no bump helps, this line again.
     pub fn minimum_time(&self, track: &Track, inset: f64, grip: &GripLimits, power: impl Fn(f64) -> f64, drag: impl Fn(f64) -> f64) -> (RacingLine, Refinement) {
+        self.minimum_time_within(track, inset, &[], grip, power, drag)
+    }
+
+    /// As [`Self::minimum_time`], in the band widened as
+    /// [`RacingLine::minimum_curvature_within`] widens it (APE-377: onto
+    /// the kerbs).
+    pub fn minimum_time_within(&self, track: &Track, inset: f64, widen: &[[f64; 2]], grip: &GripLimits, power: impl Fn(f64) -> f64, drag: impl Fn(f64) -> f64) -> (RacingLine, Refinement) {
         let before = self.speed_profile(grip, &power, &drag).lap_time(self);
-        let mut work = Work::new(self, track, inset, grip, &power, &drag);
+        let mut work = Work::new(self, track, inset, widen, grip, &power, &drag);
         let corners = corners(self, track);
         let ds = track.length() / track.stations().len() as f64;
         let (mut tried, mut kept) = (0, 0);
@@ -117,8 +124,8 @@ fn corners(line: &RacingLine, track: &Track) -> Vec<isize> {
 struct Work<'a, P, D> {
     line: RacingLine,
     stations: &'a [crate::Station],
-    /// Each station's band: |offset| at most this [m].
-    band: Vec<f64>,
+    /// Each station's band: the offset from this to this [m].
+    band: Vec<[f64; 2]>,
     /// Segment lengths [m] (the line's `distance` is not kept up to date).
     seg: Vec<f64>,
     /// The speed profile's corner speeds, the backward pass's and the
@@ -153,7 +160,7 @@ struct Geometry {
 }
 
 impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
-    fn new(line: &RacingLine, track: &'a Track, inset: f64, grip: &'a GripLimits, power: &'a P, drag: &'a D) -> Self {
+    fn new(line: &RacingLine, track: &'a Track, inset: f64, widen: &[[f64; 2]], grip: &'a GripLimits, power: &'a P, drag: &'a D) -> Self {
         let stations = track.stations();
         let n = stations.len();
         let line = line.clone();
@@ -171,7 +178,16 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
             let j = (i + 1) % n;
             speed[j] = speed[j].min(line.driven(grip, power, drag, i, speed[i], seg[i]));
         }
-        let band = stations.iter().map(|s| (s.half_width - inset).max(0.0)).collect();
+        assert!(widen.is_empty() || widen.len() == n, "one widening per station");
+        let band = stations
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let w = (s.half_width - inset).max(0.0);
+                let [right, left] = widen.get(i).copied().unwrap_or([0.0; 2]);
+                [-(w + right), w + left]
+            })
+            .collect();
         Self {
             line,
             stations,
@@ -233,7 +249,7 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
         for i in centre - half + 1..centre + half {
             let k = self.idx(i);
             let x = (i - centre) as f64 / half as f64;
-            let o = (self.line.offsets[k] + amplitude * (1.0 - x * x).powi(3)).clamp(-self.band[k], self.band[k]);
+            let o = (self.line.offsets[k] + amplitude * (1.0 - x * x).powi(3)).clamp(self.band[k][0], self.band[k][1]);
             moved |= (o - self.line.offsets[k]).abs() > 1e-9;
             self.line.offsets[k] = o;
             self.line.points[k] = line_point(&self.stations[k], o);
@@ -360,7 +376,7 @@ mod tests {
         let line = RacingLine::minimum_curvature(&track, 1.2);
         let (grip, power, drag) = car();
         let base = line.speed_profile(&grip, &power, &drag).lap_time(&line);
-        let mut work = Work::new(&line, &track, 1.2, &grip, &power, &drag);
+        let mut work = Work::new(&line, &track, 1.2, &[], &grip, &power, &drag);
         let n = track.stations().len() as isize;
         for (centre, half, amplitude) in [(300, 40, 0.8), (900, 120, -1.0), (5, 30, 0.5), (n - 10, 60, -0.6), (1500, 20, 1.0)] {
             let gain = work.try_bump(centre, half, amplitude).expect("moved");
@@ -372,6 +388,45 @@ mod tests {
         }
         assert_eq!(work.line.offsets, line.offsets);
         assert_eq!(work.speed, work.speed_kept);
+    }
+
+    /// A band widened on one side over part of the lap (APE-377: onto a
+    /// kerb): both lines stay in it and use the extra room, the other side
+    /// and the rest of the lap keep the plain band.
+    #[test]
+    fn a_widened_band_is_kept_and_used() {
+        let track = track("zandvoort");
+        let n = track.stations().len();
+        // A metre more on the right from 250 to 400 m (into and out of
+        // Tarzan, a right-hander), half a metre on the left from 2200 to
+        // 2500 m.
+        let ds = track.length() / n as f64;
+        let widen: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let s = i as f64 * ds;
+                [if (250.0..400.0).contains(&s) { 1.0 } else { 0.0 }, if (2200.0..2500.0).contains(&s) { 0.5 } else { 0.0 }]
+            })
+            .collect();
+        let line = RacingLine::minimum_curvature_within(&track, 1.2, &widen);
+        let (grip, power, drag) = car();
+        let (fast, r) = line.minimum_time_within(&track, 1.2, &widen, &grip, &power, &drag);
+        println!("widened: {r:?}");
+        for l in [&line, &fast] {
+            let mut beyond = [0usize; 2];
+            for ((s, o), w) in track.stations().iter().zip(&l.offsets).zip(&widen) {
+                let band = (s.half_width - 1.2).max(0.0);
+                assert!(*o >= -(band + w[0]) - 1e-9 && *o <= band + w[1] + 1e-9, "{o} at {:.0} m", s.s);
+                if -*o > band + 1e-6 {
+                    beyond[0] += 1;
+                }
+                if *o > band + 1e-6 {
+                    beyond[1] += 1;
+                }
+            }
+            assert!(beyond[0] > 0, "the right-hand room is not used: {beyond:?}");
+        }
+        // Empty: the plain band's line, to the bit.
+        assert_eq!(RacingLine::minimum_curvature_within(&track, 1.2, &[]).offsets, RacingLine::minimum_curvature(&track, 1.2).offsets);
     }
 
     /// The refined line is predicted faster, stays in the band, and is

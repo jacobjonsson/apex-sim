@@ -12,6 +12,10 @@
 //! - `hands_off`, `parking`: ffb-replay's FFB rigs
 //! - `lap`: `drive lap 3` at Zandvoort in the frozen conditions (times,
 //!   sectors, the rim torque per lap (APE-371), tire and brake temperatures)
+//! - `lap_kerbs`: the same laps on a racing line that runs onto the
+//!   kerbs, the wheels up to [`KERB_ONTO`] past the asphalt's edge
+//!   (`drive lap --kerbs`, APE-377): the rim torque's kerb split from
+//!   Zandvoort's real kerbs (the default line keeps off them)
 //! - `scenarios`: the `ff1600_*` declarative scenarios (their metrics and
 //!   sourced bands)
 //!
@@ -54,6 +58,9 @@ pub(crate) const TRACK: &str = "zandvoort";
 pub(crate) const LAPS: usize = 3;
 pub(crate) const AIR_C: f64 = 20.0;
 pub(crate) const ROAD_C: f64 = 25.0;
+/// `lap_kerbs`: the wheels on a kerb's side this far past the asphalt's
+/// edge [m] (`drive lap --kerbs`), as far as `ff1600_kerb` takes them.
+pub(crate) const KERB_ONTO: f64 = 0.4;
 const SCENARIOS: [&str; 4] = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"];
 /// Files whose content decides the numbers besides the code, by SHA-256.
 const TRACK_FILES: [&str; 4] = ["data/tracks/zandvoort.toml", "data/tracks/zandvoort.height", "data/tracks/zandvoort.ground", "data/tracks/zandvoort.scenery.toml"];
@@ -67,7 +74,8 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
   Runs the FF1600's frozen validation cases headless and checks their
   numbers against the reference envelope data/reference/ff1600_v1.toml
   as approved on main.
-  cases: chassis, tire_front, tire_rear, hands_off, parking, lap, scenarios
+  cases: chassis, tire_front, tire_rear, hands_off, parking, lap, lap_kerbs,
+         scenarios
   --twice   run every case twice; fail unless both runs agree exactly
   --save    write this run as the working tree's reference (needs review)
   --only    just these cases (the rest of the reference is not judged)
@@ -75,7 +83,7 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
 Results: out/envelope/result.json, out/envelope/envelope.md, logs under
 out/envelope/run-N/, an evidence bundle. Exit 0 pass, 1 fail, 3 needs review.";
 
-const CASES: [&str; 7] = ["chassis", "tire_front", "tire_rear", "hands_off", "parking", "lap", "scenarios"];
+const CASES: [&str; 8] = ["chassis", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
 
 #[derive(Debug, Default)]
 struct Options {
@@ -189,7 +197,7 @@ fn conditions() -> Conditions {
 fn case_commands() -> BTreeMap<String, String> {
     let s = |v: &[&str]| shell_join(v);
     let laps = LAPS.to_string();
-    let (air, road) = (AIR_C.to_string(), ROAD_C.to_string());
+    let (air, road, onto) = (AIR_C.to_string(), ROAD_C.to_string(), KERB_ONTO.to_string());
     BTreeMap::from([
         ("chassis".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", CAR, "--summary", "FILE"])),
         ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", "data/tires/ff1600_front_placeholder.toml", "data/wheels/ff1600_front_placeholder.toml", "OUT_DIR", "--summary", "FILE"])),
@@ -197,6 +205,7 @@ fn case_commands() -> BTreeMap<String, String> {
         ("hands_off".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "hands-off", "--car", CAR, "--summary", "FILE"])),
         ("parking".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "parking", "--car", CAR, "--summary", "FILE"])),
         ("lap".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--summary", "FILE"])),
+        ("lap_kerbs".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--summary", "FILE"])),
         ("scenarios".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario", &SCENARIOS.join(","), "--trace", "DIR"])),
     ])
 }
@@ -477,7 +486,7 @@ fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
     let _ = fs::create_dir_all(&dir);
     let mut run = Run::default();
     let laps = LAPS.to_string();
-    let (air, road) = (AIR_C.to_string(), ROAD_C.to_string());
+    let (air, road, onto) = (AIR_C.to_string(), ROAD_C.to_string(), KERB_ONTO.to_string());
     let scenarios = SCENARIOS.join(",");
     for case in CASES.iter().filter(|c| o.wants(c)) {
         let log = format!("{dir}/{case}.log");
@@ -495,6 +504,10 @@ fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
             "hands_off" => (&exes.ffb, vec!["hands-off".into(), "--car".into(), CAR.into(), "--summary".into(), summary.clone()]),
             "parking" => (&exes.ffb, vec!["parking".into(), "--car".into(), CAR.into(), "--summary".into(), summary.clone()]),
             "lap" => (&exes.drive, ["lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--record", &format!("{dir}/lap.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect()),
+            "lap_kerbs" => (
+                &exes.drive,
+                ["lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--record", &format!("{dir}/lap_kerbs.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect(),
+            ),
             _ => (&exes.drive, vec!["scenario".into(), scenarios.clone(), "--trace".into(), format!("{dir}/scenario")]),
         };
         let mut cmd = Command::new(exe);
@@ -520,7 +533,7 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
         m.insert(format!("{case}.{name}"), Entry { value, unit: unit.into(), case: case.into(), min: None, max: None, basis: None, source: None });
     };
     match case {
-        "lap" => {
+        "lap" | "lap_kerbs" => {
             let session = &doc["sessions"][0];
             put("valid_laps".into(), session["valid"].as_f64(), "count");
             put("best".into(), session["best_s"].as_f64(), "s");
@@ -605,6 +618,14 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
                     },
                 );
             }
+        }
+    }
+    if case == "lap_kerbs" {
+        // The case happened: a front wheel on a kerb on every lap.
+        for (_, e) in m.iter_mut().filter(|(k, _)| k.ends_with(".steering_kerb.steps")) {
+            e.min = Some(1.0);
+            e.basis = Some("policy".into());
+            e.source = Some("tools/xtask/src/envelope.rs#lap_kerbs: the case happened, a front wheel on a kerb".into());
         }
     }
     m

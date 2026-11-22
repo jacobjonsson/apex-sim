@@ -132,7 +132,7 @@ fn every_library_track_has_a_valid_robot_lap() {
             .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
             .map(|(car_file, pace, entry)| {
                 let data = &data;
-                let robot = Robot { centreline: false, pace };
+                let robot = Robot { centreline: false, pace, kerbs: None };
                 s.spawn(move || {
                     let venue = Venue::open(data, car_file, Some(Some(&entry.id)), tires, true, None).expect("venue");
                     let track = venue.track.clone().expect("track");
@@ -635,7 +635,7 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
     let venue = Venue::open(&data, DEFAULT_CAR, Some(None), tires, true, None).expect("venue");
     let track = venue.track.clone().expect("track");
-    let robot = Robot { centreline: false, pace: None };
+    let robot = Robot { centreline: false, pace: None, kerbs: None };
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let total = repeatable_steps(0.8);
     assert_eq!(total, 800);
@@ -831,6 +831,9 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
         &["--pace", "grip:0"],
         &["--pace", "grip0.9"],
         &["--pace", "fast"],
+        &["--kerbs"],
+        &["--kerbs", "-0.1"],
+        &["--kerbs", "3"],
         &["--gain", "nan"],
         &["--ambient", "warm"],
         &["--stream-port", "70000"],
@@ -876,6 +879,8 @@ fn the_documented_command_lines_parse() {
     assert!(o.robot.pace == Some(Pace::G(0.9)) && o.robot.centreline);
     assert_eq!(runs(&["lap", "--pace", "grip"]).1.robot.pace, Some(Pace::Grip(Autopilot::GRIP_SHARE)));
     assert_eq!(runs(&["lap", "--pace", "grip:0.9"]).1.robot.pace, Some(Pace::Grip(0.9)));
+    assert_eq!(runs(&["lap", "3", "--track", "zandvoort", "--kerbs", "0.4"]).1.robot.kerbs, Some(0.4));
+    assert_eq!(runs(&["lap"]).1.robot.kerbs, None);
     assert_eq!(runs(&["lap", "--fuel", "full"]).1.fuel, Some(FuelArg::Full));
     assert_eq!(runs(&["lap", "--fuel", "12.5"]).1.fuel, Some(FuelArg::Litres(12.5)));
     assert_eq!(runs(&["lap"]).1.fuel, None);

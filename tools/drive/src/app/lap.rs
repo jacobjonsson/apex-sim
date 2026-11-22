@@ -141,8 +141,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             let refined = plan.refinement.map_or(String::new(), |r| {
                 format!(", refined towards minimum time ({} of {} bumps kept round {} corners; minimum curvature alone {})", r.kept, r.tried, r.corners, format_lap(r.before))
             });
+            let kerbs = plan.kerbs.map_or(String::new(), |onto| format!(" (on the kerbs: the wheels up to {onto:.2} m past it there)"));
             println!(
-                "  racing line: minimum curvature with the line {:.2} m inside the track edge{refined}, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
+                "  racing line: minimum curvature with the line {:.2} m inside the track edge{kerbs}{refined}, {:.0} m long; speed profile predicts {} (the centreline: {}; planned in {:.0} ms)",
                 plan.inset,
                 plan.line.length,
                 format_lap(plan.predicted_lap()),

@@ -55,6 +55,12 @@ pub struct Plan {
     /// The line point is kept this far inside the track edge [m] (half
     /// the car's track and a margin).
     pub inset: f64,
+    /// Where the line may run onto a kerb (APE-377): how much wider its
+    /// band is at each station [m], [right, left]; empty: nowhere.
+    pub widen: Vec<[f64; 2]>,
+    /// The wheels on a kerb's side this far past the asphalt's edge at
+    /// most [m]; None: the line keeps off the kerbs.
+    pub kerbs: Option<f64>,
     /// Full-pedal braking deceleration from the brakes alone [m/s^2].
     brake_full: f64,
     /// What the robot measured of its car.
@@ -278,23 +284,43 @@ impl Plan {
     /// track edge: minimum curvature, then refined towards minimum time
     /// for this car at this pace.
     pub fn new(track: &Track, def: &CarDefinition, pace_g: f64, margin: f64) -> Self {
+        Self::using_kerbs(track, def, pace_g, margin, None)
+    }
+
+    /// As [`Self::new`], and with `kerbs` the line may run onto the
+    /// kerbs (APE-377), the wheels on a kerb's side up to `kerbs` [m] past
+    /// the asphalt's edge ([`kerb_widening`]).
+    pub fn using_kerbs(track: &Track, def: &CarDefinition, pace_g: f64, margin: f64, kerbs: Option<f64>) -> Self {
         let p = &def.params;
         let half_car = 0.5 * p.geometry.track_front.max(p.geometry.track_rear);
         let inset = half_car + margin;
-        let line = RacingLine::minimum_curvature(track, inset);
+        let widen = kerbs.map_or_else(Vec::new, |onto| kerb_widening(track, margin, onto));
+        let line = RacingLine::minimum_curvature_within(track, inset, &widen);
         // Then corner by corner towards minimum time (APE-232), for the
         // car as weighed at this pace.
         let feel = CarFeel::of(def);
-        let (line, refinement) = Self::limits(def, pace_g, &feel, p.mass.mass, |grip, power, drag| line.minimum_time(track, inset, grip, power, drag));
+        let (line, refinement) = Self::limits(def, pace_g, &feel, p.mass.mass, |grip, power, drag| line.minimum_time_within(track, inset, &widen, grip, power, drag));
         let mut plan = Self::on_line_feeling(line, def, pace_g, inset, feel);
         plan.refinement = Some(refinement);
+        plan.widen = widen;
+        plan.kerbs = kerbs;
         plan
     }
 
     /// The same line with the speeds planned at `pace_g` instead (the
     /// line does not depend on the pace; only the speed profile does).
     pub fn repaced(&self, def: &CarDefinition, pace_g: f64) -> Self {
-        Self::on_line_feeling(self.line.clone(), def, pace_g, self.inset, self.feel.clone())
+        let mut plan = Self::on_line_feeling(self.line.clone(), def, pace_g, self.inset, self.feel.clone());
+        plan.widen.clone_from(&self.widen);
+        plan.kerbs = self.kerbs;
+        plan
+    }
+
+    /// How much further than the asphalt's edge the plan lets the car go
+    /// at station `index` on the side of `offset` [m] (APE-377: onto a
+    /// kerb; 0 elsewhere and without kerbs).
+    pub fn widened(&self, index: usize, offset: f64) -> f64 {
+        self.widen.get(index).map_or(0.0, |w| w[usize::from(offset >= 0.0)])
     }
 
     /// The racing robot's plan ([`Autopilot::racing`] at its default pace).
@@ -331,7 +357,7 @@ impl Plan {
         let r = def.rear_tire.mf.unloaded_radius.min(def.front_tire.mf.unloaded_radius);
         let brake_full = p.brakes.max_torque() / (r * m);
         let learn_ceiling = (feel.grip / pace_g).sqrt().min(crate::learn::FACTOR_MAX);
-        Self { line, profile, full, grip, inset, brake_full, feel, learn_ceiling, refinement: None }
+        Self { line, profile, full, grip, inset, widen: Vec::new(), kerbs: None, brake_full, feel, learn_ceiling, refinement: None }
     }
 
     /// The grip and speed profile of the car of `def` weighing `mass` [kg]
@@ -562,10 +588,11 @@ impl Autopilot {
         CarFeel::of(def).grip
     }
 
-    /// A robot on its racing line ([`Plan::new`]), cornering and braking
-    /// at `pace_g` g.
-    pub fn racing(track: &Track, def: &CarDefinition, pace_g: f64) -> Self {
-        Self::with_plan(Arc::new(Plan::new(track, def, pace_g, RACING_MARGIN)))
+    /// A robot on its racing line ([`Plan::using_kerbs`]), cornering and
+    /// braking at `pace_g` g; with `kerbs` the line runs onto the kerbs
+    /// (APE-377).
+    pub fn racing(track: &Track, def: &CarDefinition, pace_g: f64, kerbs: Option<f64>) -> Self {
+        Self::with_plan(Arc::new(Plan::using_kerbs(track, def, pace_g, RACING_MARGIN, kerbs)))
     }
 
     /// A robot following a prepared plan.
@@ -807,7 +834,9 @@ impl Autopilot {
             rear_out: rear - front,
             lock: -lock,
             error: e_line.abs(),
-            edge: track.stations()[loc.index].half_width - loc.offset.abs() - half_car,
+            // From the edge the plan keeps to: past the asphalt's onto a
+            // kerb it may use (APE-377).
+            edge: track.stations()[loc.index].half_width + plan.widened(loc.index, loc.offset) - loc.offset.abs() - half_car,
             planned: interp(&plan.profile.speed, u),
             speed,
             disturbed: self.shift.abs() > 0.05 || speed < 5.0,
@@ -1048,6 +1077,56 @@ const LEARN_AFTER: f64 = 1.5;
 /// Racing mode: the planned line keeps the outer tires' centres this far
 /// inside the track edge [m]; tracking error (up to ~0.6 m) eats into it.
 const RACING_MARGIN: f64 = 0.45;
+/// On the kerbs (APE-377): the line's band widens onto a kerb over this
+/// far from each of its ends [m], so it does not step out where the kerb
+/// begins (grass before it) or ends.
+pub const KERB_RAMP: f64 = 10.0;
+/// On the kerbs: the wheels go at most this share of the kerb's width
+/// past the asphalt's edge.
+const KERB_SHARE: f64 = 0.5;
+
+/// How much wider than the band `margin` [m] inside the edge keeps the
+/// racing line may go at each station [m], [right, left], to put the
+/// wheels on a kerb's side `onto` [m] past the asphalt's edge (at most
+/// [`KERB_SHARE`] of the kerb's width), only where there is a kerb and
+/// ramped in and out over [`KERB_RAMP`] at each of its ends (APE-377).
+/// The tracking error the margin was for comes out of `onto`.
+pub fn kerb_widening(track: &Track, margin: f64, onto: f64) -> Vec<[f64; 2]> {
+    let flags = track.kerbs();
+    let n = flags.len();
+    let ds = track.length() / n as f64;
+    let mut widen = vec![[0.0; 2]; n];
+    for side in 0..2 {
+        let on = |i: usize| flags[i % n][side];
+        // Stations into the kerb from its start, and to its end
+        // (counting this one), each way round the closed lap.
+        let mut from_start = vec![0usize; n];
+        let mut to_end = vec![0usize; n];
+        let Some(first) = (0..n).find(|&i| !on(i)) else {
+            // A kerb all the way round: no ends.
+            for (i, w) in widen.iter_mut().enumerate() {
+                w[side] = margin + onto.min(KERB_SHARE * track.kerb_strip(i)[side]);
+            }
+            continue;
+        };
+        for k in 1..=n {
+            let (i, prev) = ((first + k) % n, (first + k - 1) % n);
+            from_start[i] = if on(i) { from_start[prev] + 1 } else { 0 };
+        }
+        for k in 1..=n {
+            let (i, next) = ((first + n - k) % n, (first + n - k + 1) % n);
+            to_end[i] = if on(i) { to_end[next] + 1 } else { 0 };
+        }
+        for (i, w) in widen.iter_mut().enumerate() {
+            if on(i) {
+                let ends = from_start[i].min(to_end[i]) as f64 * ds;
+                let ramp = (ends / KERB_RAMP).min(1.0);
+                w[side] = ramp * (margin + onto.min(KERB_SHARE * track.kerb_strip(i)[side]));
+            }
+        }
+    }
+    widen
+}
 /// Racing mode: preview distance for the path feedback, base [m] and
 /// growth with speed [s].
 const PREVIEW_BASE: f64 = 4.0;
@@ -1567,6 +1646,71 @@ mod racing_tests {
         }
     }
 
+    /// On the kerbs (APE-377): the band widens only where there is a kerb,
+    /// by the margin and `onto` (at most half the kerb's width), ramped
+    /// over `KERB_RAMP` at each end; the line stays in that band, runs
+    /// onto kerbs on both sides, and without kerbs is the default line to
+    /// the bit.
+    #[test]
+    fn the_line_on_the_kerbs_stays_in_its_widened_band() {
+        let (track, def) = venue();
+        let onto = 0.4;
+        let widen = kerb_widening(&track, RACING_MARGIN, onto);
+        let flags = track.kerbs();
+        let ds = track.length() / flags.len() as f64;
+        let (mut full, mut ramped) = (0, 0);
+        for (i, (w, f)) in widen.iter().zip(flags).enumerate() {
+            for side in 0..2 {
+                let most = RACING_MARGIN + onto.min(KERB_SHARE * track.kerb_strip(i)[side]);
+                if !f[side] {
+                    assert_eq!(w[side], 0.0, "station {i} side {side}: widened with no kerb");
+                    continue;
+                }
+                assert!(w[side] > 0.0 && w[side] <= most + 1e-12, "station {i} side {side}: {} of {most}", w[side]);
+                // A kerb's first and last stations are within a ramp of
+                // its end.
+                let (prev, next) = (flags[(i + flags.len() - 1) % flags.len()][side], flags[(i + 1) % flags.len()][side]);
+                if !prev || !next {
+                    assert!(w[side] <= most * ds / KERB_RAMP + 1e-12, "station {i}: {} at a kerb's end", w[side]);
+                }
+                if (w[side] - most).abs() < 1e-12 {
+                    full += 1;
+                } else {
+                    ramped += 1;
+                }
+            }
+        }
+        assert!(full > 0 && ramped > 0, "{full} stations fully widened, {ramped} ramped");
+
+        let plan = Plan::using_kerbs(&track, &def, Autopilot::RACING_PACE, RACING_MARGIN, Some(onto));
+        assert_eq!(plan.kerbs, Some(onto));
+        let (mut onto_kerb, mut furthest) = ([0usize; 2], 0.0f64);
+        for (i, (st, &o)) in track.stations().iter().zip(&plan.line.offsets).enumerate() {
+            let band = st.half_width - plan.inset;
+            let side = usize::from(o >= 0.0);
+            let room = band + widen[i][side];
+            assert!(o.abs() <= room + 1e-12, "line {o:.3} m out at s = {:.0} m, band {room:.3}", st.s);
+            assert_eq!(plan.widened(i, o), widen[i][side]);
+            // The outer wheels' centres past the asphalt's edge.
+            let past = o.abs() + plan.inset - RACING_MARGIN - st.half_width;
+            if past > 0.0 {
+                onto_kerb[side] += 1;
+                furthest = furthest.max(past);
+            }
+        }
+        println!("on the kerbs: {onto_kerb:?} stations [right, left] with the wheels past the edge, at most {furthest:.3} m; predicted {:.3} s", plan.predicted_lap());
+        assert!(onto_kerb[0] > 0 && onto_kerb[1] > 0, "the line runs onto kerbs on both sides: {onto_kerb:?}");
+        assert!(furthest > 0.5 * onto && furthest <= onto + 1e-9, "wheels {furthest:.3} m past the edge");
+        // Repaced, it keeps its band.
+        let again = plan.repaced(&def, 1.0);
+        assert_eq!((again.kerbs, &again.widen), (plan.kerbs, &plan.widen));
+        // No kerbs: the default plan exactly.
+        let off = Plan::using_kerbs(&track, &def, Autopilot::RACING_PACE, RACING_MARGIN, None);
+        let default = Plan::new(&track, &def, Autopilot::RACING_PACE, RACING_MARGIN);
+        assert!(off.widen.is_empty() && off.kerbs.is_none());
+        assert_eq!(off.line.offsets, default.line.offsets);
+    }
+
     struct LapRun {
         laps: Vec<apex_track::Lap>,
         /// Furthest any tire got past the edge (negative: all stayed on) [m].
@@ -1609,7 +1753,7 @@ mod racing_tests {
     #[test]
     fn racing_robot_is_faster_and_keeps_all_tires_on_track() {
         let (track, def) = venue();
-        let new = run(Autopilot::racing(&track, &def, Autopilot::RACING_PACE), 2);
+        let new = run(Autopilot::racing(&track, &def, Autopilot::RACING_PACE, None), 2);
         let old = run(Autopilot::new(), 1);
         let times: Vec<f64> = new.laps.iter().map(|l| l.time).collect();
         println!(
@@ -1692,7 +1836,7 @@ mod racing_tests {
         let mut centre = Autopilot::new();
         centre.offset = 0.25;
         assert!((centre.line_error(&track, loc) - 0.75).abs() < 1e-12);
-        let racing = Autopilot::racing(&track, &def, 1.0);
+        let racing = Autopilot::racing(&track, &def, 1.0, None);
         let off = racing.plan().unwrap().line.offsets[100];
         assert!((racing.line_error(&track, loc) - (1.0 - off)).abs() < 1e-9);
     }

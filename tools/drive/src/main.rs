@@ -266,6 +266,12 @@
 //!                        the car's own grip, its ramp-steer limit at
 //!                        72 km/h (chassis-rig's max lateral), so a car
 //!                        with more grip is driven faster (APE-438)
+//!          --kerbs M     preview/lap: the racing line runs onto the kerbs,
+//!                        the wheels on a kerb's side up to M m past the
+//!                        asphalt's edge (at most half the kerb's width;
+//!                        ramped in over 10 m at each of its ends), so a
+//!                        lap's steering torque has kerb strikes (APE-377;
+//!                        default: the line keeps off them)
 //!          --centreline  preview/lap: the old robot, pure pursuit on the
 //!                        centreline (default: a racing line, minimum
 //!                        curvature refined towards minimum time, with a
@@ -602,6 +608,7 @@ mod app {
         let mut auto_start = true;
         let mut pace = None;
         let mut centreline = false;
+        let mut kerbs = None;
         let mut wet = None;
         let mut record = None;
         let mut summary = None;
@@ -714,6 +721,7 @@ mod app {
                 "--no-auto-start" => auto_start = false,
                 "--pace" => pace = Some(value(&mut it, flag, "a lateral g or grip[:SHARE]")?.parse::<Pace>()?),
                 "--centreline" => centreline = true,
+                "--kerbs" => kerbs = Some(real(flag, value(&mut it, flag, "metres onto the kerb")?, "0 .. 2 m past the asphalt's edge", |m| (0.0..=2.0).contains(&m))?),
                 "--gain" => gain = Some(real(flag, value(&mut it, flag, "a value")?, "a number", |_| true)?),
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--summary" => summary = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
@@ -802,7 +810,7 @@ mod app {
                 stream_port,
                 tires,
                 auto_start,
-                robot: Robot { centreline, pace },
+                robot: Robot { centreline, pace, kerbs },
                 wet,
                 record,
                 summary,
