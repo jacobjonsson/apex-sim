@@ -324,10 +324,22 @@ impl RacingLine {
     /// the track edge (half the car's track and a margin), wherever the
     /// track is wider than that; on the centreline where it is not.
     pub fn minimum_curvature(track: &Track, inset: f64) -> Self {
+        Self::minimum_curvature_within(track, inset, &[])
+    }
+
+    /// As [`Self::minimum_curvature`], with the band widened at station
+    /// `i` by `widen[i]` [m], [right, left]: where the line may run onto a
+    /// kerb (APE-377). Empty: nowhere, the same line as
+    /// [`Self::minimum_curvature`] to the bit.
+    pub fn minimum_curvature_within(track: &Track, inset: f64, widen: &[[f64; 2]]) -> Self {
         let st = track.stations();
         let n = st.len();
+        assert!(widen.is_empty() || widen.len() == n, "one widening per station");
         let length = track.length();
         let band = |half_width: f64| (half_width - inset).max(0.0);
+        let sides: [Vec<f64>; 2] = std::array::from_fn(|side| widen.iter().map(|w| w[side]).collect());
+        // How much wider on `side` at fractional station `u` [m].
+        let wider = |u: f64, side: usize| if widen.is_empty() { 0.0 } else { interp_closed(&sides[side], u) };
         // Coarse to fine; each level starts from the previous one's offsets.
         let mut coarse: Option<(Vec<f64>, f64)> = None; // offsets, spacing
         let fine_ds = length / n as f64;
@@ -340,11 +352,14 @@ impl RacingLine {
                 let samples: Vec<(Vec3, Vec3, f64)> = (0..m).map(|j| sample_station(track, j as f64 * ds)).collect();
                 (samples.iter().map(|q| q.0).collect(), samples.iter().map(|q| q.1).collect(), samples.iter().map(|q| band(q.2)).collect())
             };
+            let u = |j: usize| j as f64 * ds / fine_ds;
+            let lo: Vec<f64> = (0..m).map(|j| -(w[j] + wider(u(j), 0))).collect();
+            let hi: Vec<f64> = (0..m).map(|j| w[j] + wider(u(j), 1)).collect();
             let mut off: Vec<f64> = match &coarse {
                 None => vec![0.0; m],
-                Some((o, cds)) => (0..m).map(|j| interp_closed(o, j as f64 * ds / cds).clamp(-w[j], w[j])).collect(),
+                Some((o, cds)) => (0..m).map(|j| interp_closed(o, j as f64 * ds / cds).clamp(lo[j], hi[j])).collect(),
             };
-            solve_min_curvature(&centre, &left, &mut off, &w, if m == n { 4000 } else { 3000 });
+            solve_min_curvature(&centre, &left, &mut off, &lo, &hi, if m == n { 4000 } else { 3000 });
             coarse = Some((off, ds));
         }
         let (off, _) = coarse.expect("at least one level");
@@ -504,8 +519,9 @@ pub(crate) fn interp_closed(v: &[f64], u: f64) -> f64 {
 }
 
 /// Projected SOR on `sum |p[j-1] - 2 p[j] + p[j+1]|^2` (horizontal) with
-/// `p[j] = centre[j] + off[j] left[j]` and `|off[j]| <= w[j]`, closed loop.
-fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], w: &[f64], max_sweeps: usize) {
+/// `p[j] = centre[j] + off[j] left[j]` and `lo[j] <= off[j] <= hi[j]`,
+/// closed loop.
+fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], lo: &[f64], hi: &[f64], max_sweeps: usize) {
     let m = off.len();
     let idx = |j: isize| j.rem_euclid(m as isize) as usize;
     let p = |off: &[f64], j: isize| {
@@ -527,7 +543,7 @@ fn solve_min_curvature(centre: &[Vec3], left: &[Vec3], off: &mut [f64], w: &[f64
             let l = left[k];
             let g = l.x * (em.0 - 2.0 * e0.0 + ep.0) + l.y * (em.1 - 2.0 * e0.1 + ep.1);
             let hess = 6.0 * (l.x * l.x + l.y * l.y);
-            let new = (off[k] - OMEGA * g / hess).clamp(-w[k], w[k]);
+            let new = (off[k] - OMEGA * g / hess).clamp(lo[k], hi[k]);
             biggest = biggest.max((new - off[k]).abs());
             off[k] = new;
         }

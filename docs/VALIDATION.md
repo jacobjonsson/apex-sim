@@ -617,6 +617,30 @@ the V1 car's own numbers, a regression reference and not truth: a value
 that moves needs review. `--twice` checks that two runs agree bit for
 bit (they do: 0 of 376 differ).
 
+APE-377 added a case, `lap_kerbs` (131 metrics): the same three laps on a
+racing line that runs onto Zandvoort's kerbs (`drive lap 3 --kerbs 0.4`:
+where there is a kerb the line's band widens so the wheels on its side go
+up to 0.4 m past the asphalt's edge, at most half the kerb's width,
+ramped in and out over 10 m at its ends). The default line keeps its
+outer wheels 0.45 m inside the edge and never touches a kerb, so the
+`lap` case's kerb split of the rim torque is empty; this one's is not.
+Its kerb steps carry a policy band (at least one: the case happened).
+518 metrics in all, 0 of 518 differ over `--twice`.
+
+| `lap_kerbs`, laps 1 / 2 / 3 | |
+|---|---|
+| lap time | 2:06.644 / 2:02.705 / 2:01.907 (default line 2:06.438 / 2:02.522 / 2:01.748) |
+| time with a front wheel on a kerb | 7.13 / 7.15 / 7.12 s |
+| on kerbs: peak \|T\| | 14.79 / 15.09 / 15.90 N m |
+| on kerbs: p99 / peak slew | 849 / 1238, 850 / 1248, 868 / 1273 N m/s |
+| on kerbs: largest 10 ms step | 7.09 / 6.98 / 7.21 N m |
+| on kerbs: spikes (> 5 N m in 10 ms) | 20 / 18 / 24 (the whole lap 20 / 18 / 25; default line 0) |
+| closest to the limits; outermost tire | 0.96 m inside; 0.58 m past the edge (default 1.70 m; 0.16 m inside) |
+
+The plan predicts the kerb line 0.23 s faster (1:59.219 against
+1:59.453) but the robot laps it 0.16 s slower (APE-444): the speed plan counts a
+kerb's grip and bumps as asphalt's.
+
 ## Validation targets and results
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-17):

@@ -47,6 +47,9 @@ pub(crate) struct Robot {
     /// Planned lateral (and racing-line braking) acceleration; None: the
     /// car's reference pace.
     pub(crate) pace: Option<Pace>,
+    /// `--kerbs M` (APE-377): the racing line runs onto the kerbs, the
+    /// wheels up to this far past the asphalt's edge [m].
+    pub(crate) kerbs: Option<f64>,
 }
 
 /// `--pace G` or `--pace grip[:SHARE]`.
@@ -92,7 +95,7 @@ impl Robot {
             println!("robot pace from the car's grip: {share} x {:.4} g (ramp steer at 72 km/h) = {pace:.4} g", pace / share);
         }
         match (&venue.track, self.centreline) {
-            (Some(track), false) => Autopilot::racing(track, &venue.def, pace),
+            (Some(track), false) => Autopilot::racing(track, &venue.def, pace, self.kerbs),
             _ => {
                 let mut pilot = Autopilot::new();
                 if self.pace.is_some() {
